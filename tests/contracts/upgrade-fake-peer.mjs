@@ -23,6 +23,9 @@ const state = {
   npmHits: 0,
   ghHeadHits: 0,
   ghDownloadHits: 0,
+  cloudflaredStatus: 404,
+  cloudflaredHits: 0,
+  cloudflaredPayload: "#!/bin/sh\necho fake-cloudflared-ok\n",
 };
 
 function buildFakeTarball(version, badWalkDir, emptyWebDir) {
@@ -116,6 +119,16 @@ Bun.serve({
       if (!state.ghAssetPresent) return new Response("not found", { status: 404 });
       return new Response(currentArtifact().bytes, { status: 200 });
     }
+    if (url.pathname.startsWith("/cloudflare/cloudflared/releases/latest/download/")) {
+      state.cloudflaredHits++;
+      if (state.cloudflaredStatus !== 200) {
+        return new Response("cloudflared unavailable", { status: state.cloudflaredStatus });
+      }
+      return new Response(state.cloudflaredPayload, {
+        status: 200,
+        headers: { "Content-Length": String(Buffer.byteLength(state.cloudflaredPayload)) },
+      });
+    }
     return new Response("not found", { status: 404 });
   },
 });
@@ -132,6 +145,16 @@ Bun.serve({
       const patch = await request.json();
       Object.assign(state, patch);
       return Response.json(state);
+    }
+    if (url.pathname.startsWith("/cloudflare/cloudflared/releases/latest/download/")) {
+      state.cloudflaredHits++;
+      if (state.cloudflaredStatus !== 200) {
+        return new Response("cloudflared unavailable", { status: state.cloudflaredStatus });
+      }
+      return new Response(state.cloudflaredPayload, {
+        status: 200,
+        headers: { "Content-Length": String(Buffer.byteLength(state.cloudflaredPayload)) },
+      });
     }
     return new Response("not found", { status: 404 });
   },

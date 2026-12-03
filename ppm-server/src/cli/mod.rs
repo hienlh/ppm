@@ -187,7 +187,7 @@ pub async fn run(args: &[String]) -> storage::Result<()> {
                 Err(e) => fail(&e),
             };
             print_banner_unless_help(&cmd_args[1..]);
-            lifecycle::cmd_init(&ctx, &cmd_args[1..]);
+            lifecycle::cmd_init(&ctx, &cmd_args[1..]).await;
             return Ok(());
         }
         "open" => {

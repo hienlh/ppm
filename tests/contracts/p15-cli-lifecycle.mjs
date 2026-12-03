@@ -5,7 +5,7 @@
 //   3. `report` (redacted GitHub issue URL via stubbed xdg-open + fallback when opener fails)
 //   4. `upgrade --check` (both TS & RS) + `upgrade` swap on scratch copy via loopback upgrade-fake-peer.mjs
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const PORTS = {
@@ -54,7 +54,7 @@ function baseEnv(extra = {}) {
   };
 }
 
-async function runCli(side, args, extraEnv = {}, binOverride = null) {
+async function runCli(side, args, extraEnv = {}, binOverride = null, stdinText = null) {
   const cmd = binOverride
     ? [binOverride, ...args]
     : side === "ts"
@@ -62,9 +62,16 @@ async function runCli(side, args, extraEnv = {}, binOverride = null) {
       : ["/tools/ppm-server", ...args];
   const proc = Bun.spawn(cmd, {
     env: baseEnv(extraEnv),
+    stdin: stdinText === null ? "ignore" : "pipe",
     stdout: "pipe",
     stderr: "pipe",
   });
+  if (stdinText !== null) {
+    if (stdinText.length > 0) {
+      proc.stdin.write(stdinText);
+    }
+    proc.stdin.end();
+  }
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
@@ -120,8 +127,40 @@ async function setFakePeerState(patch) {
   if (!res.ok) throw new Error(`fake peer state HTTP ${res.status}`);
 }
 
+async function getFakePeerState() {
+  const res = await fetch("http://127.0.0.1:18455/state");
+  if (!res.ok) throw new Error(`fake peer state GET HTTP ${res.status}`);
+  return res.json();
+}
+
+async function configGet(side, key, extraEnv = {}) {
+  const res = await runCli(side, ["config", "get", key], extraEnv);
+  if (res.exitCode !== 0) return null;
+  const prefix = `${key} = `;
+  for (const line of res.stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith(prefix)) return trimmed.slice(prefix.length);
+  }
+  return null;
+}
+
+function readRawToken(side, homeDir) {
+  const dbPath = join(homeDir, side === "ts" ? "ppm.db" : "ppm-rs.db");
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    if (side === "ts") {
+      const row = db.query("SELECT value FROM config WHERE key = 'auth'").get();
+      return row ? JSON.parse(row.value).token : null;
+    }
+    const row = db.query("SELECT token FROM auth LIMIT 1").get();
+    return row ? row.token : null;
+  } finally {
+    db.close();
+  }
+}
+
 // =========================================================================
-// 1. `init --yes` and `open` (stubbed xdg-open)
+// 1. `init --yes`, re-init preservation, interactive init, `init --share`, and `open`
 // =========================================================================
 for (const side of SIDES) {
   const port = PORTS[side];
@@ -143,7 +182,7 @@ for (const side of SIDES) {
     { exitCode: initRes.exitCode, stdout: initRes.stdout.slice(0, 400), stderr: initRes.stderr },
   );
 
-  // Verify DB holds port and demo-repo
+  // Verify DB holds port, demo-repo, and default Claude AI config written by init
   const dbPath = join(HOMES[side], side === "ts" ? "ppm.db" : "ppm-rs.db");
   const db = new Database(dbPath, { readonly: true });
   try {
@@ -152,12 +191,115 @@ for (const side of SIDES) {
   } finally {
     db.close();
   }
+  const initAiModel = await configGet(side, "ai.providers.claude.model");
+  const initAiTurns = await configGet(side, "ai.providers.claude.max_turns");
+  const initAiEffort = await configGet(side, "ai.providers.claude.effort");
+  const initAiKeyEnv = await configGet(side, "ai.providers.claude.api_key_env");
+  check(
+    `${side}: init --yes persists Claude AI config (model=claude-opus-5-5, effort=high, max_turns=100)`,
+    initAiModel === "claude-opus-5-5" &&
+      initAiEffort === "high" &&
+      initAiTurns === "100" &&
+      initAiKeyEnv === "ANTHROPIC_API_KEY",
+    { initAiModel, initAiEffort, initAiTurns, initAiKeyEnv },
+  );
 
-  // Bind loopback host and disable quick tunnel cleanly inside bwrap
+  // Bind loopback host, set custom ai.new_chat_provider_mode, and disable quick tunnel cleanly inside bwrap
   const hostSet = await runCli(side, ["config", "set", "host", "127.0.0.1"]);
   check(`${side}: config set host 127.0.0.1`, hostSet.exitCode === 0, hostSet);
+  const modeSet = await runCli(side, ["config", "set", "ai.new_chat_provider_mode", "default"]);
+  check(`${side}: config set ai.new_chat_provider_mode default`, modeSet.exitCode === 0, modeSet);
   const tunnelOff = await runCli(side, ["config", "set", "tunnel.enabled", "false"]);
   check(`${side}: config set tunnel.enabled false`, tunnelOff.exitCode === 0, tunnelOff);
+
+  // Declined re-init (no --yes, answering "n") must NOT rotate token, reset port, or alter host
+  const declined = await runCli(side, ["init"], {}, null, "n\n");
+  const afterDeclineHost = await configGet(side, "host");
+  const afterDeclinePort = await configGet(side, "port");
+  const afterDeclineTok = readRawToken(side, HOMES[side]);
+  check(
+    `${side}: declined re-init cancels and preserves token, port, and host`,
+    declined.exitCode === 0 &&
+      declined.stdout.includes("Cancelled.") &&
+      afterDeclineHost === "127.0.0.1" &&
+      afterDeclinePort === String(port) &&
+      afterDeclineTok === "init-secret-9999",
+    {
+      exitCode: declined.exitCode,
+      host: afterDeclineHost,
+      port: afterDeclinePort,
+      tokenMatch: afterDeclineTok === "init-secret-9999",
+    },
+  );
+
+  // Accepted --yes re-init must preserve existing host=127.0.0.1 AND ai.new_chat_provider_mode=default
+  const yesReinit = await runCli(side, [
+    "init",
+    "--yes",
+    "--port",
+    String(port),
+    "--scan",
+    "/scratch/repos",
+    "--password",
+    "init-secret-9999",
+  ]);
+  const afterYesHost = await configGet(side, "host");
+  const afterYesMode = await configGet(side, "ai.new_chat_provider_mode");
+  check(
+    `${side}: init --yes re-init preserves existing host=127.0.0.1 and ai.new_chat_provider_mode=default`,
+    yesReinit.exitCode === 0 && afterYesHost === "127.0.0.1" && afterYesMode === "default",
+    { exitCode: yesReinit.exitCode, host: afterYesHost, mode: afterYesMode },
+  );
+
+  // `init --yes --share` against loopback fake GitHub proxy (success + failure) on fresh scratch homes
+  const shareOkHome = `/scratch/share-ok-${side}`;
+  const shareFailHome = `/scratch/share-fail-${side}`;
+  rmSync(shareOkHome, { recursive: true, force: true });
+  rmSync(shareFailHome, { recursive: true, force: true });
+  mkdirSync(shareOkHome, { recursive: true });
+  mkdirSync(shareFailHome, { recursive: true });
+  const envKey = side === "ts" ? "PPM_HOME" : "PPM_RS_HOME";
+
+  await setFakePeerState({ cloudflaredStatus: 200, cloudflaredHits: 0 });
+  const shareOkRes = await runCli(
+    side,
+    ["init", "--yes", "--share", "--port", String(port), "--scan", "/scratch/repos", "--password", "share-ok-pw"],
+    { [envKey]: shareOkHome },
+  );
+  const cfBin = join(shareOkHome, "bin", "cloudflared");
+  const cfExists = existsSync(cfBin);
+  const cfBody = cfExists ? readFileSync(cfBin, "utf8") : "";
+  const cfExec = cfExists ? (statSync(cfBin).mode & 0o111) !== 0 : false;
+  const peerAfterOk = await getFakePeerState();
+  check(
+    `${side}: init --yes --share installs cloudflared via ensureCloudflared`,
+    shareOkRes.exitCode === 0 &&
+      shareOkRes.stdout.includes("Installing cloudflared...") &&
+      shareOkRes.stdout.includes("cloudflared ready") &&
+      shareOkRes.stdout.includes("ppm start --share") &&
+      cfExists &&
+      cfExec &&
+      cfBody.includes("fake-cloudflared-ok") &&
+      peerAfterOk.cloudflaredHits >= 1,
+    { exitCode: shareOkRes.exitCode, cfExists, cfExec, hits: peerAfterOk.cloudflaredHits, stderr: shareOkRes.stderr },
+  );
+
+  await setFakePeerState({ cloudflaredStatus: 500, cloudflaredHits: 0 });
+  const shareFailRes = await runCli(
+    side,
+    ["init", "--yes", "--share", "--port", String(port), "--scan", "/scratch/repos", "--password", "share-fail-pw"],
+    { [envKey]: shareFailHome },
+  );
+  const cfFailBin = join(shareFailHome, "bin", "cloudflared");
+  const peerAfterFail = await getFakePeerState();
+  check(
+    `${side}: init --yes --share fails cleanly and cleans up when download returns 500`,
+    shareFailRes.exitCode !== 0 &&
+      !existsSync(cfFailBin) &&
+      peerAfterFail.cloudflaredHits >= 1 &&
+      (shareFailRes.stderr.includes("500") || shareFailRes.stdout.includes("500") || shareFailRes.stderr.includes("Download failed")),
+    { exitCode: shareFailRes.exitCode, exists: existsSync(cfFailBin), hits: peerAfterFail.cloudflaredHits, stderr: shareFailRes.stderr },
+  );
 
   // `open` invokes stubbed xdg-open with http://localhost:<port>
   clearXdgLog();
@@ -173,6 +315,112 @@ for (const side of SIDES) {
       Array.isArray(logged) &&
       logged[0] === `http://localhost:${port}`,
     { exitCode: openRes.exitCode, stdout: openRes.stdout, logged },
+  );
+}
+
+// Rust interactive `init` end-to-end: declined EOF, accepted re-init preserving host + new_chat_provider_mode,
+// interactive auth/password, interactive share download, advanced AI selections, and auth=no.
+{
+  const intHome = "/scratch/rs-init-interactive";
+  rmSync(intHome, { recursive: true, force: true });
+  mkdirSync(intHome, { recursive: true });
+  const env = { PPM_RS_HOME: intHome };
+
+  // Seed initial DB with host=127.0.0.1, port=8591, token=orig-tok-123, new_chat_provider_mode=default
+  const seed = await runCli(
+    "rs",
+    ["init", "--yes", "--port", "8591", "--scan", "/scratch/repos", "--password", "orig-tok-123"],
+    env,
+  );
+  check("rs: interactive test seed init", seed.exitCode === 0, seed);
+  await runCli("rs", ["config", "set", "host", "127.0.0.1"], env);
+  await runCli("rs", ["config", "set", "ai.new_chat_provider_mode", "default"], env);
+
+  // Closed EOF stdin on configured DB cancels without touching token/port/host
+  const eofCancel = await runCli("rs", ["init"], env, null, "");
+  check(
+    "rs: plain init with closed EOF stdin cancels and preserves token/port/host",
+    eofCancel.exitCode === 0 &&
+      eofCancel.stdout.includes("Cancelled.") &&
+      readRawToken("rs", intHome) === "orig-tok-123" &&
+      (await configGet("rs", "host", env)) === "127.0.0.1" &&
+      (await configGet("rs", "port", env)) === "8591",
+    eofCancel,
+  );
+
+  // Interactive accepted re-init with custom auth/password, share=y (downloads via fake peer),
+  // and advanced AI (model, effort, max_turns, api_key_env), preserving host + new_chat_provider_mode
+  await setFakePeerState({ cloudflaredStatus: 200, cloudflaredHits: 0 });
+  const interactiveAnswers = [
+    "y",                  // Re-initialize?
+    "interactive-box",    // Device name
+    "8593",               // Port
+    "/scratch/repos",     // Scan dir
+    "y",                  // Enable authentication?
+    "int-pass-777",       // Access password
+    "y",                  // Install cloudflared (--share)?
+    "y",                  // Configure advanced AI settings?
+    "claude-sonnet-5-5",  // AI model
+    "xhigh",              // Thinking effort
+    "250",                // Max turns
+    "CUSTOM_ANTHROPIC",   // API key env
+  ].join("\n") + "\n";
+  const intRes = await runCli("rs", ["init"], env, null, interactiveAnswers);
+  const intHost = await configGet("rs", "host", env);
+  const intPort = await configGet("rs", "port", env);
+  const intDev = await configGet("rs", "device_name", env);
+  const intAuthEn = await configGet("rs", "auth.enabled", env);
+  const intMode = await configGet("rs", "ai.new_chat_provider_mode", env);
+  const intModel = await configGet("rs", "ai.providers.claude.model", env);
+  const intEffort = await configGet("rs", "ai.providers.claude.effort", env);
+  const intTurns = await configGet("rs", "ai.providers.claude.max_turns", env);
+  const intKeyEnv = await configGet("rs", "ai.providers.claude.api_key_env", env);
+  const intTok = readRawToken("rs", intHome);
+  const intCf = join(intHome, "bin", "cloudflared");
+  check(
+    "rs: interactive re-init persists auth/password/share/advanced-AI and preserves host + new_chat_provider_mode",
+    intRes.exitCode === 0 &&
+      intRes.stdout.includes("cloudflared ready") &&
+      existsSync(intCf) &&
+      intHost === "127.0.0.1" &&
+      intPort === "8593" &&
+      intDev === "interactive-box" &&
+      intAuthEn === "true" &&
+      intTok === "int-pass-777" &&
+      intMode === "default" &&
+      intModel === "claude-sonnet-5-5" &&
+      intEffort === "xhigh" &&
+      intTurns === "250" &&
+      intKeyEnv === "CUSTOM_ANTHROPIC",
+    {
+      exitCode: intRes.exitCode,
+      intHost,
+      intPort,
+      intDev,
+      intAuthEn,
+      tokOk: intTok === "int-pass-777",
+      intMode,
+      intModel,
+      intEffort,
+      intTurns,
+      intKeyEnv,
+      cfExists: existsSync(intCf),
+      stderr: intRes.stderr,
+    },
+  );
+
+  // Interactive re-init disabling auth (auth=n skips password prompt)
+  const noAuthAnswers = ["y", "no-auth-box", "8595", "/scratch/repos", "n", "n", "n"].join("\n") + "\n";
+  const noAuthRes = await runCli("rs", ["init"], env, null, noAuthAnswers);
+  const noAuthEn = await configGet("rs", "auth.enabled", env);
+  const noAuthHost = await configGet("rs", "host", env);
+  check(
+    "rs: interactive re-init with auth=n disables auth and preserves host",
+    noAuthRes.exitCode === 0 &&
+      noAuthEn === "false" &&
+      noAuthHost === "127.0.0.1" &&
+      !noAuthRes.stdout.includes("Access password:"),
+    { exitCode: noAuthRes.exitCode, noAuthEn, noAuthHost, stderr: noAuthRes.stderr },
   );
 }
 

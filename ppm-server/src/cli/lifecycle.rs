@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     env, fs,
-    io::{self, BufRead, IsTerminal, Write},
+    io::{self, BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -1078,10 +1078,34 @@ struct InitArgs {
     auth: Option<bool>,
     password: Option<String>,
     device_name: Option<String>,
-    share: bool,
+    share: Option<bool>,
     yes: bool,
     help: bool,
 }
+
+const CLAUDE_INIT_MODELS: &[(&str, &str)] = &[
+    ("claude-opus-5-5", "Claude Opus 5.5 (balanced, recommended)"),
+    ("claude-fable-5-2", "Claude Fable 5.2 (flagship)"),
+    ("claude-fable-5-1", "Claude Fable 5.1 (flagship)"),
+    ("claude-opus-5", "Claude Opus 5 (most powerful)"),
+    ("claude-fable-5", "Claude Fable 5 (flagship)"),
+    ("claude-opus-4-8", "Claude Opus 4.8 (powerful)"),
+    ("claude-opus-4-7", "Claude Opus 4.7 (powerful)"),
+    ("claude-opus-4-6", "Claude Opus 4.6 (powerful)"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5 (fast)"),
+    ("claude-sonnet-5", "Claude Sonnet 5 (fast)"),
+    ("claude-sonnet-4-6", "Claude Sonnet 4.6 (fast)"),
+    ("claude-haiku-5-5", "Claude Haiku 5.5 (fast, cheap)"),
+    ("claude-haiku-4-5", "Claude Haiku 4.5 (cheap)"),
+];
+
+const CLAUDE_INIT_EFFORTS: &[(&str, &str)] = &[
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High (recommended)"),
+    ("xhigh", "Extra"),
+    ("max", "Max"),
+];
 
 fn parse_init_args(args: &[String]) -> Result<InitArgs, String> {
     let mut out = InitArgs::default();
@@ -1096,7 +1120,7 @@ fn parse_init_args(args: &[String]) -> Result<InitArgs, String> {
             "-y" | "--yes" => out.yes = true,
             "--no-auth" => out.auth = Some(false),
             "--auth" => out.auth = Some(true),
-            "--share" => out.share = true,
+            "--share" => out.share = Some(true),
             "-p" | "--port" => {
                 let raw = args
                     .get(i + 1)
@@ -1188,19 +1212,194 @@ fn generate_random_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn prompt_line(prompt: &str, default: &str) -> String {
-    if !io::stdin().is_terminal() {
-        return default.to_owned();
+/// Read-only non-initializing check matching TS `hasConfig()` (`Object.keys(getAllConfig()).length > 0`).
+fn has_existing_config(home: &Path, db_file: &str) -> Result<bool, String> {
+    if !home.join(db_file).exists() {
+        return Ok(false);
     }
-    print!("  {prompt} [{default}]: ");
-    let _ = io::stdout().flush();
+    let db = storage::open_db_file_readonly(home, db_file).map_err(|e| e.to_string())?;
+    let has_settings: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !has_settings {
+        return Ok(false);
+    }
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    Ok(count > 0)
+}
+
+fn prompt_input<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+    default: &str,
+) -> String {
+    let _ = write!(writer, "  {prompt} [{default}]: ");
+    let _ = writer.flush();
     let mut line = String::new();
-    let _ = io::stdin().lock().read_line(&mut line);
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        default.to_owned()
-    } else {
-        trimmed.to_owned()
+    match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => default.to_owned(),
+        Ok(_) => {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                default.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+    }
+}
+
+fn prompt_confirm<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+    default: bool,
+) -> bool {
+    let hint = if default { "Y/n" } else { "y/N" };
+    loop {
+        let _ = write!(writer, "  {prompt} [{hint}]: ");
+        let _ = writer.flush();
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return default,
+            Ok(_) => match line.trim().to_ascii_lowercase().as_str() {
+                "" => return default,
+                "y" | "yes" | "true" => return true,
+                "n" | "no" | "false" => return false,
+                _ => {
+                    let _ = writeln!(writer, "  Please answer y or n.");
+                }
+            },
+        }
+    }
+}
+
+fn prompt_password<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+) -> String {
+    let _ = write!(writer, "  {prompt} ");
+    let _ = writer.flush();
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => String::new(),
+        Ok(_) => line.trim_end_matches(&['\r', '\n'][..]).to_owned(),
+    }
+}
+
+fn prompt_port<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+    default: u16,
+) -> u16 {
+    loop {
+        let _ = write!(writer, "  {prompt} [{default}]: ");
+        let _ = writer.flush();
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return default,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return default;
+                }
+                if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(p) = trimmed.parse::<u16>() {
+                        if p > 0 {
+                            return p;
+                        }
+                    }
+                }
+                let _ = writeln!(writer, "  Enter valid port (1-65535)");
+            }
+        }
+    }
+}
+
+fn prompt_max_turns<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+    default: u32,
+) -> u32 {
+    loop {
+        let _ = write!(writer, "  {prompt} [{default}]: ");
+        let _ = writer.flush();
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return default,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return default;
+                }
+                if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(n) = trimmed.parse::<u32>() {
+                        if (1..=500).contains(&n) {
+                            return n;
+                        }
+                    }
+                }
+                let _ = writeln!(writer, "  Enter 1-500");
+            }
+        }
+    }
+}
+
+fn prompt_select<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+    choices: &[(&str, &str)],
+    default_value: &str,
+) -> String {
+    let _ = writeln!(writer, "  {prompt}");
+    for (idx, (val, label)) in choices.iter().enumerate() {
+        let mark = if *val == default_value { " [default]" } else { "" };
+        let _ = writeln!(writer, "    {}. {label}{mark}", idx + 1);
+    }
+    loop {
+        let _ = write!(
+            writer,
+            "  Select [1-{} or value, default: {default_value}]: ",
+            choices.len()
+        );
+        let _ = writer.flush();
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return default_value.to_owned(),
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return default_value.to_owned();
+                }
+                if let Ok(n) = trimmed.parse::<usize>() {
+                    if n >= 1 && n <= choices.len() {
+                        return choices[n - 1].0.to_owned();
+                    }
+                }
+                if let Some((val, _)) = choices
+                    .iter()
+                    .find(|(v, _)| v.eq_ignore_ascii_case(trimmed))
+                {
+                    return (*val).to_owned();
+                }
+                let _ = writeln!(
+                    writer,
+                    "  Invalid choice (enter 1-{} or a listed value)",
+                    choices.len()
+                );
+            }
+        }
     }
 }
 
@@ -1245,148 +1444,294 @@ pub(crate) fn scan_for_git_repos(root: &Path) -> Vec<PathBuf> {
     repos
 }
 
-pub(crate) fn cmd_init(ctx: &CliContext, args: &[String]) {
-    let parsed = match parse_init_args(args) {
-        Ok(p) => p,
-        Err(e) => fail(&e),
-    };
+pub(crate) async fn cmd_init(ctx: &CliContext, args: &[String]) {
+    let mut reader = BufReader::new(io::stdin());
+    let mut writer = io::stdout();
+    if let Err(e) = run_init_with_io(ctx, args, &mut reader, &mut writer).await {
+        fail(&e);
+    }
+}
+
+async fn run_init_with_io<R: BufRead, W: Write>(
+    ctx: &CliContext,
+    args: &[String],
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), String> {
+    let parsed = parse_init_args(args)?;
     if parsed.help {
-        println!(
+        let _ = writeln!(
+            writer,
             "Usage: ppm init [options]\n\n\
-             Interactive setup wizard for PPM\n\n\
+             Initialize PPM configuration (interactive or via flags)\n\n\
              Options:\n\
-             \x20 -p, --port <port>      Port number (default: 3210)\n\
-             \x20 -s, --scan <dir>       Projects directory to scan\n\
+             \x20 -p, --port <port>      Port to listen on (default: 3210)\n\
+             \x20 -s, --scan <dir>       Directory to scan for git repos\n\
+             \x20 --auth                 Enable authentication\n\
              \x20 --no-auth              Disable authentication\n\
-             \x20 --password <password>  Access password\n\
-             \x20 --share                Install cloudflared for public sharing\n\
-             \x20 -y, --yes              Skip prompts, use defaults + flags\n\
+             \x20 --password <password>  Set access password\n\
+             \x20 --share                Pre-install cloudflared for sharing\n\
+             \x20 -y, --yes              Non-interactive mode (use defaults + flags)\n\
              \x20 -h, --help             display help for command"
         );
-        return;
+        return Ok(());
     }
 
-    let non_interactive = parsed.yes || !io::stdin().is_terminal();
-    println!("\n  PPM Setup\n");
+    let non_interactive = parsed.yes;
 
+    // Check if already initialized (strictly read-only; never mutates DB if declined).
+    if !non_interactive && has_existing_config(&ctx.home, &ctx.db_file)? {
+        let overwrite = prompt_confirm(
+            reader,
+            writer,
+            "PPM is already configured. Re-initialize? (this will overwrite your config)",
+            false,
+        );
+        if !overwrite {
+            let _ = writeln!(writer, "  Cancelled.");
+            return Ok(());
+        }
+    }
+
+    let _ = writeln!(writer, "\n  🔧 PPM Setup\n");
+
+    // 1. Device name
     let default_host = machine_hostname();
     let device_name = parsed.device_name.unwrap_or_else(|| {
         if non_interactive {
             default_host.clone()
         } else {
-            prompt_line("Device name", &default_host)
+            prompt_input(
+                reader,
+                writer,
+                "Device name (shown in UI to identify this machine):",
+                &default_host,
+            )
         }
     });
+
+    // 2. Port
     let port_val = parsed.port.unwrap_or_else(|| {
         if non_interactive {
             DEFAULT_INIT_PORT
         } else {
-            prompt_line("Port", &DEFAULT_INIT_PORT.to_string())
-                .parse::<u16>()
-                .ok()
-                .filter(|&p| p > 0)
-                .unwrap_or(DEFAULT_INIT_PORT)
+            prompt_port(reader, writer, "Port:", DEFAULT_INIT_PORT)
         }
     });
+
+    // 3. Scan directory
     let default_scan = platform::user_home_dir().unwrap_or_else(|| PathBuf::from("."));
     let scan_dir = parsed.scan.unwrap_or_else(|| {
         if non_interactive {
             default_scan.clone()
         } else {
-            PathBuf::from(prompt_line(
-                "Projects directory to scan",
+            PathBuf::from(prompt_input(
+                reader,
+                writer,
+                "Projects directory to scan:",
                 &default_scan.to_string_lossy(),
             ))
         }
     });
-    let auth_enabled = parsed.auth.unwrap_or(true);
+
+    // 4. Auth
+    let auth_enabled = parsed.auth.unwrap_or_else(|| {
+        if non_interactive {
+            true
+        } else {
+            prompt_confirm(reader, writer, "Enable authentication?", true)
+        }
+    });
+
+    // 5. Password (if auth enabled)
     let auth_token = if auth_enabled {
-        parsed
-            .password
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(generate_random_token)
+        let chosen = match parsed.password {
+            Some(pw) => pw,
+            None if non_interactive => generate_random_token(),
+            None => prompt_password(
+                reader,
+                writer,
+                "Set access password (leave empty to auto-generate):",
+            ),
+        };
+        if chosen.is_empty() {
+            generate_random_token()
+        } else {
+            chosen
+        }
     } else {
         String::new()
     };
 
-    if let Err(e) = storage::platform_win::create_private_dir_all(&ctx.home) {
-        fail(&e.to_string());
-    }
-    let db = storage::open_db_file(&ctx.home, &ctx.db_file, None)
-        .unwrap_or_else(|e| fail(&e.to_string()));
+    // 6. Share (install cloudflared)
+    let want_share = parsed.share.unwrap_or_else(|| {
+        if non_interactive {
+            false
+        } else {
+            prompt_confirm(
+                reader,
+                writer,
+                "Install cloudflared for public sharing (--share)?",
+                false,
+            )
+        }
+    });
 
-    settings_store::put(&db, "device_name", &json!(device_name))
-        .unwrap_or_else(|e| fail(&e.to_string()));
-    settings_store::put(&db, "port", &json!(port_val))
-        .unwrap_or_else(|e| fail(&e.to_string()));
-    settings_store::put(&db, "host", &json!("0.0.0.0"))
-        .unwrap_or_else(|e| fail(&e.to_string()));
-    settings_store::put(&db, "auth", &json!({"enabled": auth_enabled, "token": ""}))
-        .unwrap_or_else(|e| fail(&e.to_string()));
-    if auth_enabled && !auth_token.is_empty() {
-        db.execute("UPDATE auth SET token=?1", [&auth_token])
-            .unwrap_or_else(|e| fail(&e.to_string()));
+    // 7. Advanced AI settings
+    let mut ai_model = "claude-opus-5-5".to_owned();
+    let mut ai_effort = "high".to_owned();
+    let mut ai_max_turns: u32 = 100;
+    let mut ai_api_key_env = "ANTHROPIC_API_KEY".to_owned();
+
+    if !non_interactive {
+        let want_advanced =
+            prompt_confirm(reader, writer, "Configure advanced AI settings?", false);
+        if want_advanced {
+            ai_model = prompt_select(
+                reader,
+                writer,
+                "AI model:",
+                CLAUDE_INIT_MODELS,
+                "claude-opus-5-5",
+            );
+            ai_effort = prompt_select(
+                reader,
+                writer,
+                "Thinking effort:",
+                CLAUDE_INIT_EFFORTS,
+                "high",
+            );
+            ai_max_turns = prompt_max_turns(reader, writer, "Max turns per chat:", 100);
+            ai_api_key_env = prompt_input(
+                reader,
+                writer,
+                "API key env variable:",
+                "ANTHROPIC_API_KEY",
+            );
+        }
     }
 
-    println!("\n  Scanning {} for git repositories...", scan_dir.display());
-    let repos = scan_for_git_repos(&scan_dir);
-    let mut existing_paths = HashSet::new();
-    let mut existing_names = HashSet::new();
-    let mut next_order: i64 = 0;
-    if let Ok(mut stmt) = db.prepare("SELECT name, path, sort_order FROM projects") {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                existing_names.insert(row.0);
-                existing_paths.insert(row.1);
-                next_order = next_order.max(row.2 + 1);
+    // Apply config (never overwrites `host`, preserves `ai.new_chat_provider_mode`).
+    storage::platform_win::create_private_dir_all(&ctx.home).map_err(|e| e.to_string())?;
+    {
+        let db = storage::open_db_file(&ctx.home, &ctx.db_file, None).map_err(|e| e.to_string())?;
+
+        let new_chat_provider_mode = settings_store::get(&db, "ai")
+            .map_err(|e| e.to_string())?
+            .and_then(|v| {
+                v.get("new_chat_provider_mode")
+                    .and_then(Value::as_str)
+                    .filter(|m| matches!(*m, "default" | "follow-focus"))
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "follow-focus".to_owned());
+
+        settings_store::put(&db, "device_name", &json!(device_name)).map_err(|e| e.to_string())?;
+        settings_store::put(&db, "port", &json!(port_val)).map_err(|e| e.to_string())?;
+        settings_store::put(&db, "auth", &json!({"enabled": auth_enabled, "token": ""}))
+            .map_err(|e| e.to_string())?;
+        if auth_enabled && !auth_token.is_empty() {
+            db.execute("UPDATE auth SET token=?1", [&auth_token])
+                .map_err(|e| e.to_string())?;
+        }
+        settings_store::put(
+            &db,
+            "ai",
+            &json!({
+                "default_provider": "claude",
+                "new_chat_provider_mode": new_chat_provider_mode,
+                "providers": {
+                    "claude": {
+                        "type": "agent-sdk",
+                        "api_key_env": ai_api_key_env,
+                        "model": ai_model,
+                        "effort": ai_effort,
+                        "max_turns": ai_max_turns,
+                    }
+                }
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let _ = writeln!(
+            writer,
+            "\n  Scanning {} for git repositories...",
+            scan_dir.display()
+        );
+        let repos = scan_for_git_repos(&scan_dir);
+        let mut existing_paths = HashSet::new();
+        let mut existing_names = HashSet::new();
+        let mut next_order: i64 = 0;
+        if let Ok(mut stmt) = db.prepare("SELECT name, path, sort_order FROM projects") {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    existing_names.insert(row.0);
+                    existing_paths.insert(row.1);
+                    next_order = next_order.max(row.2 + 1);
+                }
             }
         }
-    }
-    let mut added = 0usize;
-    for repo in &repos {
-        let Some(name) = repo.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let path_str = repo.to_string_lossy().into_owned();
-        if existing_paths.contains(&path_str) || existing_names.contains(name) {
-            continue;
+        let mut added = 0usize;
+        for repo in &repos {
+            let Some(name) = repo.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let path_str = repo.to_string_lossy().into_owned();
+            if existing_paths.contains(&path_str) || existing_names.contains(name) {
+                continue;
+            }
+            if db
+                .execute(
+                    "INSERT INTO projects(name, path, sort_order) VALUES(?1, ?2, ?3)",
+                    rusqlite::params![name, path_str, next_order],
+                )
+                .is_ok()
+            {
+                existing_names.insert(name.to_owned());
+                existing_paths.insert(path_str);
+                next_order += 1;
+                added += 1;
+            }
         }
-        if db
-            .execute(
-                "INSERT INTO projects(name, path, sort_order) VALUES(?1, ?2, ?3)",
-                rusqlite::params![name, path_str, next_order],
-            )
-            .is_ok()
-        {
-            existing_names.insert(name.to_owned());
-            existing_paths.insert(path_str);
-            next_order += 1;
-            added += 1;
-        }
+        let _ = writeln!(
+            writer,
+            "  Found {} repo(s), added {} new project(s).",
+            repos.len(),
+            added
+        );
     }
-    println!(
-        "  Found {} repo(s), added {} new project(s).",
-        repos.len(),
-        added
-    );
 
-    println!("\n  ✓ Config saved to {}\n", ctx.db_path.display());
-    println!("  Next steps:");
-    println!("    ppm start              # Start (daemon, port {port_val})");
-    println!("    ppm start -f           # Start in foreground");
-    if parsed.share {
-        println!("    ppm start --share      # Start + public URL");
+    // Install cloudflared if requested (matching TS `ensureCloudflared()`).
+    if want_share {
+        let _ = writeln!(writer, "\n  Installing cloudflared...");
+        let _ = writer.flush();
+        crate::network::cloudflared::ensure_cloudflared(&ctx.home)
+            .await
+            .map_err(|e| format!("Failed to install cloudflared: {e}"))?;
+        let _ = writeln!(writer, "  ✓ cloudflared ready");
+    }
+
+    let _ = writeln!(writer, "\n  ✓ Config saved to {}\n", ctx.db_path.display());
+    let _ = writeln!(writer, "  Next steps:");
+    let _ = writeln!(
+        writer,
+        "    ppm start              # Start (daemon, port {port_val})"
+    );
+    let _ = writeln!(writer, "    ppm start -f           # Start in foreground");
+    if want_share {
+        let _ = writeln!(writer, "    ppm start --share      # Start + public URL");
     }
     if auth_enabled {
-        println!("\n  Access password: {auth_token}");
+        let _ = writeln!(writer, "\n  Access password: {auth_token}");
     }
-    println!();
+    let _ = writeln!(writer);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1691,8 +2036,8 @@ mod tests {
         assert_eq!(found[0].file_name().unwrap(), "alpha");
     }
 
-    #[test]
-    fn init_non_interactive_seeds_db_and_registers_repos() {
+    #[tokio::test]
+    async fn init_non_interactive_seeds_db_and_registers_repos_and_ai() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("ppm-home");
         let scan = dir.path().join("projects");
@@ -1719,7 +2064,11 @@ mod tests {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        cmd_init(&ctx, &args);
+        let mut input = io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        run_init_with_io(&ctx, &args, &mut input, &mut output)
+            .await
+            .unwrap();
 
         let (tok, enabled, port) = ctx.read_db_auth_and_port().unwrap();
         assert_eq!(tok, "init-pass-1234");
@@ -1727,6 +2076,17 @@ mod tests {
         assert_eq!(port, 8489);
 
         let db = storage::open_db_file_readonly(&home, "ppm-rs.db").unwrap();
+        // `init` never writes `host` directly; defaults_of("host") supplies 0.0.0.0 when unset.
+        assert_eq!(settings_store::get(&db, "host").unwrap(), None);
+        let ai = settings_store::get(&db, "ai").unwrap().unwrap();
+        assert_eq!(ai["default_provider"], "claude");
+        assert_eq!(ai["new_chat_provider_mode"], "follow-focus");
+        assert_eq!(ai["providers"]["claude"]["type"], "agent-sdk");
+        assert_eq!(ai["providers"]["claude"]["model"], "claude-opus-5-5");
+        assert_eq!(ai["providers"]["claude"]["effort"], "high");
+        assert_eq!(ai["providers"]["claude"]["max_turns"], 100);
+        assert_eq!(ai["providers"]["claude"]["api_key_env"], "ANTHROPIC_API_KEY");
+
         let projects: Vec<String> = db
             .prepare("SELECT name FROM projects")
             .unwrap()
@@ -1735,5 +2095,177 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(projects, vec!["demo-app"]);
+    }
+
+    #[tokio::test]
+    async fn init_declined_reinit_preserves_token_port_host_and_accepted_preserves_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ppm-home");
+        let scan = dir.path().join("projects");
+        fs::create_dir_all(&scan).unwrap();
+
+        let ctx = CliContext {
+            home: home.clone(),
+            profile: None,
+            db_file: "ppm-rs.db".into(),
+            db_path: home.join("ppm-rs.db"),
+            strict_instance: None,
+        };
+        // Seed initial config with loopback host and custom new_chat_provider_mode.
+        {
+            storage::platform_win::create_private_dir_all(&home).unwrap();
+            let db = storage::open_db_file(&home, "ppm-rs.db", None).unwrap();
+            settings_store::put(&db, "host", &json!("127.0.0.1")).unwrap();
+            settings_store::put(&db, "port", &json!(8777)).unwrap();
+            settings_store::put(&db, "auth", &json!({"enabled": true, "token": ""})).unwrap();
+            db.execute("UPDATE auth SET token=?1", ["keep-token-original"])
+                .unwrap();
+            settings_store::put(
+                &db,
+                "ai",
+                &json!({"default_provider": "claude", "new_chat_provider_mode": "default"}),
+            )
+            .unwrap();
+        }
+
+        // 1. Declined re-init (explicit "n" AND closed EOF stdin) must leave token/port/host intact.
+        for decline_input in ["n\n", ""] {
+            let mut reader = io::Cursor::new(decline_input.as_bytes().to_vec());
+            let mut out = Vec::<u8>::new();
+            run_init_with_io(&ctx, &[], &mut reader, &mut out)
+                .await
+                .unwrap();
+            let out_str = String::from_utf8(out).unwrap();
+            assert!(out_str.contains("Cancelled."), "expected Cancelled: {out_str}");
+
+            let (tok, enabled, port) = ctx.read_db_auth_and_port().unwrap();
+            assert_eq!(tok, "keep-token-original");
+            assert!(enabled);
+            assert_eq!(port, 8777);
+            let db = storage::open_db_file_readonly(&home, "ppm-rs.db").unwrap();
+            assert_eq!(settings_store::get(&db, "host").unwrap(), Some(json!("127.0.0.1")));
+        }
+
+        // 2. `--yes` re-init also preserves `host` and `ai.new_chat_provider_mode`.
+        let yes_args: Vec<String> = [
+            "--yes",
+            "--port",
+            "8779",
+            "--scan",
+            scan.to_str().unwrap(),
+            "--password",
+            "yes-rotated-pw",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut empty = io::Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::<u8>::new();
+        run_init_with_io(&ctx, &yes_args, &mut empty, &mut out)
+            .await
+            .unwrap();
+        let (tok, enabled, port) = ctx.read_db_auth_and_port().unwrap();
+        assert_eq!(tok, "yes-rotated-pw");
+        assert!(enabled);
+        assert_eq!(port, 8779);
+        let db = storage::open_db_file_readonly(&home, "ppm-rs.db").unwrap();
+        assert_eq!(settings_store::get(&db, "host").unwrap(), Some(json!("127.0.0.1")));
+        assert_eq!(
+            settings_store::get(&db, "ai").unwrap().unwrap()["new_chat_provider_mode"],
+            "default"
+        );
+    }
+
+    #[tokio::test]
+    async fn init_interactive_persists_auth_password_advanced_ai_and_preserves_host_and_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ppm-home");
+        let scan = dir.path().join("projects");
+        fs::create_dir_all(&scan).unwrap();
+
+        let ctx = CliContext {
+            home: home.clone(),
+            profile: None,
+            db_file: "ppm-rs.db".into(),
+            db_path: home.join("ppm-rs.db"),
+            strict_instance: None,
+        };
+        // Pre-seed host=127.0.0.1 + new_chat_provider_mode=default + pre-existing cloudflared stub
+        // so selecting share=y exercises the share branch without external network.
+        {
+            storage::platform_win::create_private_dir_all(&home).unwrap();
+            let db = storage::open_db_file(&home, "ppm-rs.db", None).unwrap();
+            settings_store::put(&db, "host", &json!("127.0.0.1")).unwrap();
+            settings_store::put(&db, "port", &json!(8111)).unwrap();
+            settings_store::put(
+                &db,
+                "ai",
+                &json!({"default_provider": "claude", "new_chat_provider_mode": "default"}),
+            )
+            .unwrap();
+            let cf_path = crate::network::cloudflared::cloudflared_path(&home);
+            fs::create_dir_all(cf_path.parent().unwrap()).unwrap();
+            fs::write(&cf_path, "#!/bin/sh\necho ok\n").unwrap();
+        }
+
+        // Answers:
+        // 1. Re-init confirm: y
+        // 2. Device name: interactive-box
+        // 3. Port: bad -> 99999 -> 8555
+        // 4. Scan dir: <scan>
+        // 5. Enable auth: y
+        // 6. Password: interactive-pw-99
+        // 7. Install cloudflared (--share): y
+        // 8. Configure advanced AI settings: y
+        // 9. AI model: claude-sonnet-5-5
+        // 10. Thinking effort: xhigh
+        // 11. Max turns: 0 (invalid) -> 250
+        // 12. API key env: CUSTOM_CLAUDE_KEY
+        let answers = format!(
+            "y\ninteractive-box\nbad\n99999\n8555\n{}\ny\ninteractive-pw-99\ny\ny\nclaude-sonnet-5-5\nxhigh\n0\n250\nCUSTOM_CLAUDE_KEY\n",
+            scan.display()
+        );
+        let mut reader = io::Cursor::new(answers.into_bytes());
+        let mut out = Vec::<u8>::new();
+        run_init_with_io(&ctx, &[], &mut reader, &mut out)
+            .await
+            .unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(out_str.contains("Enter valid port (1-65535)"));
+        assert!(out_str.contains("Enter 1-500"));
+        assert!(out_str.contains("Installing cloudflared..."));
+        assert!(out_str.contains("✓ cloudflared ready"));
+        assert!(out_str.contains("ppm start --share"));
+        assert!(out_str.contains("Access password: interactive-pw-99"));
+
+        let (tok, enabled, port) = ctx.read_db_auth_and_port().unwrap();
+        assert_eq!(tok, "interactive-pw-99");
+        assert!(enabled);
+        assert_eq!(port, 8555);
+
+        let db = storage::open_db_file_readonly(&home, "ppm-rs.db").unwrap();
+        assert_eq!(settings_store::get(&db, "device_name").unwrap(), Some(json!("interactive-box")));
+        assert_eq!(settings_store::get(&db, "host").unwrap(), Some(json!("127.0.0.1")));
+        let ai = settings_store::get(&db, "ai").unwrap().unwrap();
+        assert_eq!(ai["default_provider"], "claude");
+        assert_eq!(ai["new_chat_provider_mode"], "default");
+        assert_eq!(ai["providers"]["claude"]["type"], "agent-sdk");
+        assert_eq!(ai["providers"]["claude"]["model"], "claude-sonnet-5-5");
+        assert_eq!(ai["providers"]["claude"]["effort"], "xhigh");
+        assert_eq!(ai["providers"]["claude"]["max_turns"], 250);
+        assert_eq!(ai["providers"]["claude"]["api_key_env"], "CUSTOM_CLAUDE_KEY");
+
+        // Also test interactive auth=no path (skips password prompt).
+        let no_auth_answers = format!("y\nno-auth-box\n8557\n{}\nn\nn\nn\n", scan.display());
+        let mut reader2 = io::Cursor::new(no_auth_answers.into_bytes());
+        let mut out2 = Vec::<u8>::new();
+        run_init_with_io(&ctx, &[], &mut reader2, &mut out2)
+            .await
+            .unwrap();
+        let out2_str = String::from_utf8(out2).unwrap();
+        assert!(!out2_str.contains("Access password:"));
+        let (_, enabled2, port2) = ctx.read_db_auth_and_port().unwrap();
+        assert!(!enabled2);
+        assert_eq!(port2, 8557);
     }
 }
