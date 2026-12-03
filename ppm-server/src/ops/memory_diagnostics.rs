@@ -444,6 +444,7 @@ pub(crate) struct RouteCount {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RequestSnapshot {
     pub total: u64,
+    pub order: Vec<String>,
     pub routes: HashMap<String, RouteCount>,
 }
 
@@ -493,8 +494,11 @@ impl RequestTracker {
             return;
         };
         guard.total = guard.total.saturating_add(1);
-        if !guard.routes.contains_key(&key) && guard.routes.len() >= MAX_REQUEST_KEYS {
-            return;
+        if !guard.routes.contains_key(&key) {
+            if guard.routes.len() >= MAX_REQUEST_KEYS {
+                return;
+            }
+            guard.order.push(key.clone());
         }
         let entry = guard.routes.entry(key).or_default();
         entry.count = entry.count.saturating_add(1);
@@ -516,7 +520,10 @@ pub(crate) fn diff_request_counts(
     limit: usize,
 ) -> (u64, Vec<(String, u64, f64, u64)>) {
     let mut rows: Vec<(String, u64, u64, u64)> = Vec::new();
-    for (key, v) in &now.routes {
+    for key in &now.order {
+        let Some(v) = now.routes.get(key) else {
+            continue;
+        };
         let p = prev.and_then(|s| s.routes.get(key));
         let n = v.count.saturating_sub(p.map_or(0, |r| r.count));
         if n == 0 {
@@ -526,7 +533,8 @@ pub(crate) fn diff_request_counts(
         let streamed = v.streamed.saturating_sub(p.map_or(0, |r| r.streamed));
         rows.push((key.clone(), n, bytes, streamed));
     }
-    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Stable sort preserves first-seen Map insertion order on equal counts (matches TS diffRequestCounts).
+    rows.sort_by(|a, b| b.1.cmp(&a.1));
     rows.truncate(limit);
     let top = rows
         .into_iter()
@@ -699,33 +707,45 @@ impl WatchdogState {
         let gauge_desc = describe_gauges(gauges);
 
         if let Some(priv_mb) = native.private_mb {
-            for &t in &SELF_ALERT_MB {
-                if priv_mb >= t && self.self_alerted.insert(t) {
-                    let (req_total, req_top) =
-                        diff_request_counts(Some(&self.last_requests), requests_now, 6);
-                    let req_desc = describe_requests(req_total, &req_top);
-                    lines.push((
-                        "WARN",
-                        format!(
-                            "self private memory crossed {t}MB: {self_desc} | {tree_desc} | {req_desc}{}",
-                            if gauge_desc.is_empty() { String::new() } else { format!(" | {gauge_desc}") }
-                        ),
-                    ));
+            let crossed_self: Vec<u64> = SELF_ALERT_MB
+                .iter()
+                .copied()
+                .filter(|&t| priv_mb >= t && !self.self_alerted.contains(&t))
+                .collect();
+            if let Some(&highest) = crossed_self.iter().max() {
+                for t in crossed_self {
+                    self.self_alerted.insert(t);
                 }
+                let (req_total, req_top) =
+                    diff_request_counts(Some(&self.last_requests), requests_now, 6);
+                let req_desc = describe_requests(req_total, &req_top);
+                lines.push((
+                    "WARN",
+                    format!(
+                        "self private memory crossed {highest}MB: {self_desc} | {tree_desc} | {req_desc}{}",
+                        if gauge_desc.is_empty() { String::new() } else { format!(" | {gauge_desc}") }
+                    ),
+                ));
             }
         }
 
         if let Some(tr) = tree {
-            for &t in &CHILDREN_ALERT_MB {
-                if tr.private_mb >= t && self.child_alerted.insert(t) {
-                    lines.push((
-                        "WARN",
-                        format!(
-                            "children private memory crossed {t}MB: {self_desc} | {tree_desc}{}",
-                            if gauge_desc.is_empty() { String::new() } else { format!(" | {gauge_desc}") }
-                        ),
-                    ));
+            let crossed_children: Vec<u64> = CHILDREN_ALERT_MB
+                .iter()
+                .copied()
+                .filter(|&t| tr.private_mb >= t && !self.child_alerted.contains(&t))
+                .collect();
+            if let Some(&highest) = crossed_children.iter().max() {
+                for t in crossed_children {
+                    self.child_alerted.insert(t);
                 }
+                lines.push((
+                    "WARN",
+                    format!(
+                        "children private memory crossed {highest}MB: {self_desc} | {tree_desc}{}",
+                        if gauge_desc.is_empty() { String::new() } else { format!(" | {gauge_desc}") }
+                    ),
+                ));
             }
         }
 
@@ -1136,5 +1156,86 @@ Threads:\t12
         assert_eq!(summary.len(), 1);
         assert_eq!(summary[0].0, "WARN");
         assert!(summary[0].1.contains("+2050MB"));
+    }
+
+    #[test]
+    fn watchdog_marks_all_crossed_thresholds_but_emits_only_highest_per_category() {
+        let t0 = 10_000_000u64;
+        let mut wd = WatchdogState::new(t0, RequestSnapshot::default());
+        let reqs = RequestSnapshot::default();
+        let gauges = Map::new();
+        // Cross multiple self thresholds (2048, 4096) and multiple child thresholds (8192, 16384)
+        // in one sample before the first summary is due.
+        let native = NativeMemory {
+            rss_mb: Some(5200),
+            private_mb: Some(5000),
+            ..Default::default()
+        };
+        let tree = TreeSummary {
+            count: 3,
+            private_mb: 17_000,
+            by_name: HashMap::new(),
+            branches: vec![],
+            mcp_servers: 0,
+        };
+        let first = wd.evaluate("server", 1, t0 + 1_000, &native, Some(&tree), &reqs, &gauges);
+        assert_eq!(first.len(), 2, "expected 1 self + 1 child warning, got {first:?}");
+        assert_eq!(first[0].0, "WARN");
+        assert!(first[0].1.contains("crossed 4096MB"), "{}", first[0].1);
+        assert_eq!(first[1].0, "WARN");
+        assert!(first[1].1.contains("crossed 16384MB"), "{}", first[1].1);
+
+        // Unchanged sample emits no warnings (lower crossed thresholds were marked too).
+        let second = wd.evaluate("server", 1, t0 + 2_000, &native, Some(&tree), &reqs, &gauges);
+        assert!(second.is_empty(), "expected no repeat warnings, got {second:?}");
+
+        // Dropping back to the lower crossed threshold does not refire either.
+        let lower_native = NativeMemory {
+            rss_mb: Some(2500),
+            private_mb: Some(2500),
+            ..Default::default()
+        };
+        let lower_tree = TreeSummary {
+            count: 2,
+            private_mb: 9_000,
+            by_name: HashMap::new(),
+            branches: vec![],
+            mcp_servers: 0,
+        };
+        let third = wd.evaluate(
+            "server",
+            1,
+            t0 + 3_000,
+            &lower_native,
+            Some(&lower_tree),
+            &reqs,
+            &gauges,
+        );
+        assert!(third.is_empty(), "lower crossed thresholds must stay marked: {third:?}");
+    }
+
+    #[test]
+    fn diff_request_counts_preserves_first_seen_order_for_ties_at_limit() {
+        let tracker = RequestTracker::default();
+        let before = tracker.read();
+        // Record 5 distinct routes with identical counts in reverse lexical order.
+        for path in [
+            "/api/zulu",
+            "/api/yankee",
+            "/api/xray",
+            "/api/whiskey",
+            "/api/victor",
+        ] {
+            tracker.record("GET", path, Some("128"));
+        }
+        let after = tracker.read();
+        let (total, top) = diff_request_counts(Some(&before), &after, 3);
+        assert_eq!(total, 5);
+        let keys: Vec<&str> = top.iter().map(|(k, _, _, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["GET /api/zulu", "GET /api/yankee", "GET /api/xray"],
+            "tied counts must keep first-seen insertion order rather than lexical order"
+        );
     }
 }
