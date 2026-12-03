@@ -314,6 +314,10 @@ fn print_page(mut html: String, slides: bool) -> String {
 }
 
 impl Tokens {
+    pub(crate) fn mint_standalone(&self, dir: PathBuf, slug: &str) -> Result<String, Failure> {
+        let (cap, _) = self.issue_at(dir, slug, "standalone", None, now())?;
+        Ok(cap.token)
+    }
     fn issue_at(
         &self,
         dir: PathBuf,

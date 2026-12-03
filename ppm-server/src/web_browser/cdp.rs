@@ -265,29 +265,49 @@ pub struct CdpConnection {
     pending: Arc<PendingMap>,
     events: broadcast::Sender<CdpEvent>,
     closed: Arc<AtomicBool>,
+    closed_notify: Arc<tokio::sync::Notify>,
 }
 
 impl CdpConnection {
-    fn new(out_tx: mpsc::UnboundedSender<String>) -> (Arc<Self>, Arc<PendingMap>, broadcast::Sender<CdpEvent>, Arc<AtomicBool>) {
+    fn new(
+        out_tx: mpsc::UnboundedSender<String>,
+    ) -> (
+        Arc<Self>,
+        Arc<PendingMap>,
+        broadcast::Sender<CdpEvent>,
+        Arc<AtomicBool>,
+        Arc<tokio::sync::Notify>,
+    ) {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(512);
         let closed = Arc::new(AtomicBool::new(false));
+        let closed_notify = Arc::new(tokio::sync::Notify::new());
         let conn = Arc::new(Self {
             next_id: AtomicU64::new(1),
             out_tx,
             pending: pending.clone(),
             events: events.clone(),
             closed: closed.clone(),
+            closed_notify: closed_notify.clone(),
         });
-        (conn, pending, events, closed)
+        (conn, pending, events, closed, closed_notify)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
         self.events.subscribe()
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn closed_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.closed_notify.clone()
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.closed_notify.notify_waiters();
         fail_all_pending(&self.pending, "connection closed");
     }
 
@@ -297,12 +317,27 @@ impl CdpConnection {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<Value, String> {
+        self.send_timeout(method, params, session_id, SEND_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn send_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(format!("CDP {method}: connection closed"));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
+        if self.closed.load(Ordering::SeqCst) {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(format!("CDP {method}: connection closed"));
+        }
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(sid) = session_id {
             msg["sessionId"] = json!(sid);
@@ -311,12 +346,15 @@ impl CdpConnection {
             self.pending.lock().unwrap().remove(&id);
             return Err(format!("CDP {method}: transport closed"));
         }
-        match tokio::time::timeout(SEND_TIMEOUT, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(format!("CDP {method}: connection closed")),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
-                Err(format!("CDP {method}: timed out after {}ms", SEND_TIMEOUT.as_millis()))
+                Err(format!(
+                    "CDP {method}: timed out after {}ms",
+                    timeout.as_millis()
+                ))
             }
         }
     }
@@ -395,7 +433,7 @@ async fn read_devtools_url(port: u16, deadline: Instant) -> Result<String, Strin
 }
 
 /// Minimal RFC 6455 loopback client WebSocket (no `Origin` header, matching Chrome DevTools).
-async fn connect_ws_cdp(ws_url: &str) -> Result<Arc<CdpConnection>, String> {
+pub(crate) async fn connect_ws_cdp(ws_url: &str) -> Result<Arc<CdpConnection>, String> {
     let parsed = url::Url::parse(ws_url).map_err(|e| format!("invalid DevTools URL: {e}"))?;
     let host = parsed.host_str().unwrap_or("127.0.0.1");
     let port = parsed.port().ok_or("DevTools URL missing port")?;
@@ -404,7 +442,8 @@ async fn connect_ws_cdp(ws_url: &str) -> Result<Arc<CdpConnection>, String> {
         path.push('?');
         path.push_str(q);
     }
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host, port)))
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect((host, port)))
         .await
         .map_err(|_| "DevTools socket connect timed out".to_string())?
         .map_err(|e| format!("DevTools socket connect failed: {e}"))?;
@@ -414,26 +453,31 @@ async fn connect_ws_cdp(ws_url: &str) -> Result<Arc<CdpConnection>, String> {
     let handshake = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
-    stream
-        .write_all(handshake.as_bytes())
-        .await
-        .map_err(|e| format!("DevTools handshake write failed: {e}"))?;
-
-    let mut resp = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
+    let resp = tokio::time::timeout_at(deadline, async {
         stream
-            .read_exact(&mut byte)
+            .write_all(handshake.as_bytes())
             .await
-            .map_err(|e| format!("DevTools handshake read failed: {e}"))?;
-        resp.push(byte[0]);
-        if resp.len() > 16384 {
-            return Err("DevTools handshake header too large".into());
+            .map_err(|e| format!("DevTools handshake write failed: {e}"))?;
+
+        let mut resp = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stream
+                .read_exact(&mut byte)
+                .await
+                .map_err(|e| format!("DevTools handshake read failed: {e}"))?;
+            resp.push(byte[0]);
+            if resp.len() > 16384 {
+                return Err("DevTools handshake header too large".into());
+            }
+            if resp.ends_with(b"\r\n\r\n") {
+                break;
+            }
         }
-        if resp.ends_with(b"\r\n\r\n") {
-            break;
-        }
-    }
+        Ok::<Vec<u8>, String>(resp)
+    })
+    .await
+    .map_err(|_| "The browser's DevTools did not answer".to_string())??;
     let head = String::from_utf8_lossy(&resp);
     if !head.starts_with("HTTP/1.1 101") {
         return Err(format!(
@@ -443,11 +487,12 @@ async fn connect_ws_cdp(ws_url: &str) -> Result<Arc<CdpConnection>, String> {
     }
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    let (conn, pending, events, closed) = CdpConnection::new(out_tx);
+    let (conn, pending, events, closed, closed_notify) = CdpConnection::new(out_tx);
     let (mut reader, mut writer) = stream.into_split();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
 
     let closed_w = closed.clone();
+    let notify_w = closed_notify.clone();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -465,6 +510,7 @@ async fn connect_ws_cdp(ws_url: &str) -> Result<Arc<CdpConnection>, String> {
             }
         }
         closed_w.store(true, Ordering::SeqCst);
+        notify_w.notify_waiters();
     });
 
     tokio::spawn(async move {
@@ -497,6 +543,7 @@ async fn connect_ws_cdp(ws_url: &str) -> Result<Arc<CdpConnection>, String> {
             }
         }
         closed.store(true, Ordering::SeqCst);
+        closed_notify.notify_waiters();
         fail_all_pending(&pending, "connection closed");
     });
 
@@ -720,6 +767,89 @@ impl RunningChrome {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn spawn_pipe_cdp(
+    cmd: &mut Command,
+    executable: &str,
+) -> Result<(Child, Arc<CdpConnection>), String> {
+    let (to_r, mut to_w) = std::io::pipe().map_err(|e| format!("pipe failed: {e}"))?;
+    let (mut from_r, from_w) = std::io::pipe().map_err(|e| format!("pipe failed: {e}"))?;
+    let to_r_fd = to_r.as_raw_fd();
+    let from_w_fd = from_w.as_raw_fd();
+    // SAFETY: runs in forked child before exec, uses only async-signal-safe fcntl/dup2.
+    unsafe {
+        cmd.as_std_mut().pre_exec(move || {
+            let tmp_r = rustix::io::fcntl_dupfd_cloexec(BorrowedFd::borrow_raw(to_r_fd), 10)
+                .map_err(std::io::Error::from)?;
+            let tmp_w = rustix::io::fcntl_dupfd_cloexec(BorrowedFd::borrow_raw(from_w_fd), 10)
+                .map_err(std::io::Error::from)?;
+            let mut fd3 = OwnedFd::from_raw_fd(3);
+            rustix::io::dup2(&tmp_r, &mut fd3).map_err(std::io::Error::from)?;
+            std::mem::forget(fd3);
+            let mut fd4 = OwnedFd::from_raw_fd(4);
+            rustix::io::dup2(&tmp_w, &mut fd4).map_err(std::io::Error::from)?;
+            std::mem::forget(fd4);
+            Ok(())
+        });
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn browser {executable}: {e}"))?;
+    drop(to_r);
+    drop(from_w);
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (conn, pending, events, closed, closed_notify) = CdpConnection::new(out_tx);
+    let closed_w = closed.clone();
+    let notify_w = closed_notify.clone();
+    tokio::task::spawn_blocking(move || {
+        while let Some(msg) = out_rx.blocking_recv() {
+            if to_w.write_all(msg.as_bytes()).is_err()
+                || to_w.write_all(&[0u8]).is_err()
+                || to_w.flush().is_err()
+            {
+                break;
+            }
+        }
+        closed_w.store(true, Ordering::SeqCst);
+        notify_w.notify_waiters();
+    });
+    tokio::task::spawn_blocking(move || {
+        const MAX_PIPE_MSG: usize = 64 * 1024 * 1024;
+        let mut buf = [0u8; 16384];
+        let mut acc = Vec::new();
+        'read: loop {
+            match from_r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let slice = &buf[..n];
+                    let mut start = 0usize;
+                    while let Some(pos) = slice[start..].iter().position(|&b| b == 0) {
+                        if acc.len().saturating_add(pos) > MAX_PIPE_MSG {
+                            break 'read;
+                        }
+                        acc.extend_from_slice(&slice[start..start + pos]);
+                        let raw = String::from_utf8_lossy(&acc).into_owned();
+                        acc.clear();
+                        dispatch_raw(&raw, &pending, &events);
+                        start += pos + 1;
+                    }
+                    if start < slice.len() {
+                        if acc.len().saturating_add(slice.len() - start) > MAX_PIPE_MSG {
+                            break 'read;
+                        }
+                        acc.extend_from_slice(&slice[start..]);
+                    }
+                }
+            }
+        }
+        closed.store(true, Ordering::SeqCst);
+        closed_notify.notify_waiters();
+        fail_all_pending(&pending, "connection closed");
+    });
+    Ok((child, conn))
+}
+
 pub async fn start_chrome(
     home: &Path,
     executable: &str,
@@ -740,87 +870,7 @@ pub async fn start_chrome(
 
     let (child, cdp) = match transport {
         #[cfg(unix)]
-        CdpTransportKind::Pipe => {
-            let (to_r, mut to_w) = std::io::pipe().map_err(|e| format!("pipe failed: {e}"))?;
-            let (mut from_r, from_w) = std::io::pipe().map_err(|e| format!("pipe failed: {e}"))?;
-            let to_r_fd = to_r.as_raw_fd();
-            let from_w_fd = from_w.as_raw_fd();
-            // SAFETY: runs in forked child before exec, uses only async-signal-safe fcntl/dup2.
-            unsafe {
-                cmd.as_std_mut().pre_exec(move || {
-                    let tmp_r = rustix::io::fcntl_dupfd_cloexec(
-                        BorrowedFd::borrow_raw(to_r_fd),
-                        10,
-                    )
-                    .map_err(std::io::Error::from)?;
-                    let tmp_w = rustix::io::fcntl_dupfd_cloexec(
-                        BorrowedFd::borrow_raw(from_w_fd),
-                        10,
-                    )
-                    .map_err(std::io::Error::from)?;
-                    let mut fd3 = OwnedFd::from_raw_fd(3);
-                    rustix::io::dup2(&tmp_r, &mut fd3).map_err(std::io::Error::from)?;
-                    std::mem::forget(fd3);
-                    let mut fd4 = OwnedFd::from_raw_fd(4);
-                    rustix::io::dup2(&tmp_w, &mut fd4).map_err(std::io::Error::from)?;
-                    std::mem::forget(fd4);
-                    Ok(())
-                });
-            }
-            let child = cmd
-                .spawn()
-                .map_err(|e| format!("failed to spawn browser {executable}: {e}"))?;
-            drop(to_r);
-            drop(from_w);
-
-            let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-            let (conn, pending, events, closed) = CdpConnection::new(out_tx);
-            let closed_w = closed.clone();
-            tokio::task::spawn_blocking(move || {
-                while let Some(msg) = out_rx.blocking_recv() {
-                    if to_w.write_all(msg.as_bytes()).is_err()
-                        || to_w.write_all(&[0u8]).is_err()
-                        || to_w.flush().is_err()
-                    {
-                        break;
-                    }
-                }
-                closed_w.store(true, Ordering::SeqCst);
-            });
-            tokio::task::spawn_blocking(move || {
-                const MAX_PIPE_MSG: usize = 64 * 1024 * 1024;
-                let mut buf = [0u8; 16384];
-                let mut acc = Vec::new();
-                'read: loop {
-                    match from_r.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let slice = &buf[..n];
-                            let mut start = 0usize;
-                            while let Some(pos) = slice[start..].iter().position(|&b| b == 0) {
-                                if acc.len().saturating_add(pos) > MAX_PIPE_MSG {
-                                    break 'read;
-                                }
-                                acc.extend_from_slice(&slice[start..start + pos]);
-                                let raw = String::from_utf8_lossy(&acc).into_owned();
-                                acc.clear();
-                                dispatch_raw(&raw, &pending, &events);
-                                start += pos + 1;
-                            }
-                            if start < slice.len() {
-                                if acc.len().saturating_add(slice.len() - start) > MAX_PIPE_MSG {
-                                    break 'read;
-                                }
-                                acc.extend_from_slice(&slice[start..]);
-                            }
-                        }
-                    }
-                }
-                closed.store(true, Ordering::SeqCst);
-                fail_all_pending(&pending, "connection closed");
-            });
-            (child, conn)
-        }
+        CdpTransportKind::Pipe => spawn_pipe_cdp(&mut cmd, executable)?,
         CdpTransportKind::Port => {
             let port = devtools_port.ok_or("missing DevTools port")?;
             let mut child = cmd
@@ -949,7 +999,7 @@ mod tests {
 
     fn dummy_cdp() -> Arc<CdpConnection> {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (conn, _, _, _) = CdpConnection::new(tx);
+        let (conn, _, _, _, _) = CdpConnection::new(tx);
         conn.close();
         conn
     }
