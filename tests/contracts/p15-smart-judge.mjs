@@ -134,6 +134,14 @@ for (const [tool, input] of calls) {
     expected.push(callKind(claudeSmartCall(tool, input), projectRoot));
   }
 }
+// An empty root keeps a relative path as it is (`!projectRoot`), so it never meets the absolute one;
+// a relative root resolves against the process's folder, as Node's `resolve` does.
+for (const projectRoot of ["", "repo", "../up", "/", "/r/./x/..", root]) {
+  for (const input of [{ file_path: "src/main.rs" }, { file_path: "/src/main.rs" }, { files: ["src/main.rs", "/src/main.rs", "./src/main.rs"] }, { file_path: "../../../../x" }]) {
+    rows.push({ op: "callKind", tool: "Edit", input, projectRoot });
+    expected.push(callKind(claudeSmartCall("Edit", input), projectRoot));
+  }
+}
 
 // decideSmart over smartFacts
 const settings = { approvalStrictness: "strict", productionKeywords: ["prod"], productionHosts: ["db.acme.io"] };

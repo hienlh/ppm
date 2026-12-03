@@ -3,7 +3,7 @@
 //! the folder it runs in, the edited files, a tool's every argument; a failed judgement is never kept.
 //! Exact port of `src/services/smart-approval/judge-cache.ts` (TS `76b70b9d1`).
 
-use super::{project_settings::ApprovalStrictness, smart_call::SmartCall};
+use super::{node_path, project_settings::ApprovalStrictness, smart_call::SmartCall};
 use crate::{basic::appearance::js_trim, logs::jsutil::js_len};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -94,32 +94,6 @@ fn write_js(value: &Value, out: &mut String) {
     }
 }
 
-fn is_absolute(p: &str) -> bool {
-    if cfg!(windows) {
-        p.starts_with(['/', '\\']) || super::shell_temp_paths::has_win_drive(p)
-    } else {
-        p.starts_with('/')
-    }
-}
-
-/// Node's `path.resolve(root, p)` for a relative `p` under an absolute root.
-fn resolve(root: &str, p: &str) -> String {
-    if cfg!(windows) {
-        return super::shell_temp_paths::lexical_resolve(&format!("{root}/{p}")).replace('/', "\\");
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in root.split('/').chain(p.split('/')) {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            s => parts.push(s),
-        }
-    }
-    format!("/{}", parts.join("/"))
-}
-
 /// The call as the cache compares it, or `None` when it is too large to keep.
 pub(crate) fn call_kind(call: &SmartCall, project_root: Option<&str>) -> Option<String> {
     static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]+").unwrap());
@@ -134,8 +108,9 @@ pub(crate) fn call_kind(call: &SmartCall, project_root: Option<&str>) -> Option<
             }
             let mut seen: Vec<String> = Vec::new();
             for p in paths {
-                let path = match project_root.filter(|_| !is_absolute(p)) {
-                    Some(root) => resolve(root, p),
+                // `isAbsolute(p) || !projectRoot ? p : resolve(projectRoot, p)`: an empty root keeps `p`.
+                let path = match project_root.filter(|r| !r.is_empty() && !node_path::is_absolute(p)) {
+                    Some(root) => node_path::resolve(root, p),
                     None => p.clone(),
                 };
                 if !seen.contains(&path) {

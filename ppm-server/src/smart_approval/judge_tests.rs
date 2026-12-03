@@ -145,6 +145,10 @@ fn the_cache_keys_a_verdict_on_the_exact_call() {
         call_kind(&claude_smart_call("Edit", &json!({"file_path": "/p/src/a.ts"}), None), Some("/p"))
     );
     assert_eq!(k(&"x".repeat(20_000)), None);
+    // An empty root resolves nothing (`!projectRoot`): a relative path never meets the absolute one.
+    let edit = |path: &str, root: &str| call_kind(&claude_smart_call("Edit", &json!({"file_path": path}), None), Some(root));
+    assert_ne!(edit("src/main.rs", ""), edit("/src/main.rs", ""));
+    assert!(edit("src/main.rs", "").unwrap().contains(r#"["src/main.rs"]"#));
 }
 
 #[test]
