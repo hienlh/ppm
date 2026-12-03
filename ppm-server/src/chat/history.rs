@@ -25,12 +25,17 @@ pub(crate) fn project_slug(canonical: &std::path::Path) -> String {
         .collect()
 }
 
+/// The folder Claude keeps a project's transcripts in under an explicit Claude config directory.
+pub(crate) fn project_transcript_dir_in(base: &std::path::Path, path: &str) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    base.join("projects").join(project_slug(&canonical))
+}
+
 /// The folder Claude keeps a project's transcripts in: the project's canonical path with everything but ASCII letters and digits as `-`.
 pub(crate) fn project_transcript_dir(path:&str)->Result<PathBuf,api::Failure>{
     let base = crate::platform::claude_config_dir()
         .ok_or_else(|| api::bad("Claude config directory unavailable"))?;
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
-    Ok(base.join("projects").join(project_slug(&canonical)))
+    Ok(project_transcript_dir_in(&base, path))
 }
 pub(crate) fn transcript_path(path:&str,id:&str)->Result<PathBuf,api::Failure>{
     if uuid::Uuid::parse_str(id).is_err(){return Err(api::bad("Invalid session id"))}

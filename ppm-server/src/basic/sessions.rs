@@ -106,8 +106,14 @@ async fn rename(State(s): State<Server>, Path((name, id)): Path<(String, String)
         let path = chat_project_path(c, &home, &name)?;
         let body = json_body(&body).map_err(server_error)?;
         let title = match &body["title"] {
-            Value::String(t) if !t.trim().is_empty() => t.trim().to_owned(),
-            Value::Null | Value::String(_) | Value::Bool(false) => return Err(bad("title is required")),
+            Value::String(t) => {
+                let trimmed = t.trim_matches(crate::chat::sessions::is_ecmascript_whitespace);
+                if trimmed.is_empty() {
+                    return Err(bad("title is required"));
+                }
+                trimmed.to_owned()
+            }
+            Value::Null | Value::Bool(false) => return Err(bad("title is required")),
             _ => return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "title?.trim is not a function".into())),
         };
         // The title is kept first; a chat whose conversation is missing then answers with the provider's complaint.

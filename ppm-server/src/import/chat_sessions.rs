@@ -327,9 +327,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| match provider {
                         "codex" => "Codex session".into(),
-                        "antigravity" => {
-                            format!("Antigravity {}", &live_id[..8.min(live_id.len())])
-                        }
+                        "antigravity" => crate::chat::sessions::antigravity_default_title(&live_id),
                         "claude" => "Chat".into(),
                         _ => "New Chat".into(),
                     })
@@ -344,6 +342,33 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                 "INSERT OR IGNORE INTO chat_sessions(id, project, title, created) VALUES(?1, ?2, ?3, ?4)",
                 params![row_id, project, title, created],
             )?;
+            // Preserve the historical backing directory for imported `__assistant__` sessions
+            // so Claude `.jsonl` directories and copied Codex rollout `cwd`s remain resolvable
+            // when `dest_home` differs from `source_home`.
+            if project.is_none() {
+                let backing = row
+                    .project_path
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .or_else(|| {
+                        orig.and_then(|o| o.project_path.as_deref())
+                            .filter(|p| !p.trim().is_empty())
+                    })
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        ctx.source_home.map(|sh| {
+                            crate::api::assistant_work_dir(sh)
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                    });
+                if let Some(bp) = backing {
+                    ctx.tx.execute(
+                        "INSERT OR REPLACE INTO chat_session_backing_paths(id, path) VALUES(?1, ?2)",
+                        params![row_id, bp],
+                    )?;
+                }
+            }
             live_to_row_id.insert(live_id.clone(), row_id.clone());
             sessions_count += 1;
 

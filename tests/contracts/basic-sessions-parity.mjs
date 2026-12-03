@@ -193,4 +193,30 @@ check("?q=Real finds stripped shared-context title on both", JSON.stringify(norm
 const [tsQMiss, rsQMiss] = [await call("ts", c + "/sessions?q=secret"), await call("rs", c + "/sessions?q=secret")];
 check("?q=secret does not match stripped shared-context wrapper on both", JSON.stringify(normList("ts")(tsQMiss)) === JSON.stringify(normList("rs")(rsQMiss)) && normList("rs")(rsQMiss).rows.length === 0, { ts: normList("ts")(tsQMiss), rs: normList("rs")(rsQMiss) });
 
+// Verify ECMAScript whitespace parity: U+FEFF (BOM) IS stripped, U+0085 (NEL) is NOT
+await compareIds(
+  "rename live claude with leading BOM + shared-context wrapper",
+  liveClaude,
+  (id) => c + "/sessions/" + id,
+  "PATCH",
+  { title: "\uFEFF<ppm-shared-context>\nbomsecret\n</ppm-shared-context>\uFEFFBOM Real Title\uFEFF" },
+  { normalize: statusOnly },
+);
+const [tsBom, rsBom] = [await call("ts", c + "/sessions?providerId=claude"), await call("rs", c + "/sessions?providerId=claude")];
+check("leading BOM U+FEFF strips shared-context identically on TS == Rust", JSON.stringify(normList("ts")(tsBom)) === JSON.stringify(normList("rs")(rsBom)) && normList("rs")(rsBom).rows[0]?.title === "BOM Real Title", { ts: normList("ts")(tsBom), rs: normList("rs")(rsBom) });
+
+const [tsBomMiss, rsBomMiss] = [await call("ts", c + "/sessions?q=bomsecret"), await call("rs", c + "/sessions?q=bomsecret")];
+check("?q=bomsecret does not match BOM-prefixed stripped context on both", JSON.stringify(normList("ts")(tsBomMiss)) === JSON.stringify(normList("rs")(rsBomMiss)) && normList("rs")(rsBomMiss).rows.length === 0, { ts: normList("ts")(tsBomMiss), rs: normList("rs")(rsBomMiss) });
+
+await compareIds(
+  "rename live claude with leading NEL U+0085 before shared-context",
+  liveClaude,
+  (id) => c + "/sessions/" + id,
+  "PATCH",
+  { title: "\u0085<ppm-shared-context>nelsecret</ppm-shared-context> Keep NEL" },
+  { normalize: statusOnly },
+);
+const [tsNel, rsNel] = [await call("ts", c + "/sessions?providerId=claude"), await call("rs", c + "/sessions?providerId=claude")];
+check("leading NEL U+0085 does NOT strip shared-context on TS == Rust", JSON.stringify(normList("ts")(tsNel)) === JSON.stringify(normList("rs")(rsNel)) && normList("rs")(rsNel).rows[0]?.title === "\u0085<ppm-shared-context>nelsecret</ppm-shared-context> Keep NEL", { ts: normList("ts")(tsNel), rs: normList("rs")(rsNel) });
+
 finish("basic-sessions-parity");

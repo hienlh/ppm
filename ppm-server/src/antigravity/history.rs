@@ -927,7 +927,7 @@ pub fn list_disk_sessions(
                 continue;
             }
             seen.insert(sid.clone());
-            let title = title.unwrap_or_else(|| format!("Antigravity {}", &sid[..8.min(sid.len())]));
+            let title = title.unwrap_or_else(|| crate::chat::sessions::antigravity_default_title(&sid));
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let mut updated_at = now.clone();
             if let Ok(meta) = std::fs::metadata(&loc.transcript_path) {

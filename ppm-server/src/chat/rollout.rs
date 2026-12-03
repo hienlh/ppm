@@ -380,7 +380,7 @@ fn plain_codex_path(raw: &str) -> String {
     crate::platform::strip_windows_verbatim(&decoded)
 }
 
-fn normalize_cwd_for_match(raw: &str) -> String {
+pub(crate) fn normalize_cwd_for_match(raw: &str) -> String {
     let plain = plain_codex_path(raw);
     let resolved = fs::canonicalize(&plain)
         .map(|p| crate::platform::strip_windows_verbatim(&p.to_string_lossy()))
@@ -476,9 +476,15 @@ fn read_rollout_meta(path: &Path) -> Option<(String, String, bool)> {
     None
 }
 
-fn index_rollouts_filtered(ppm_home: &Path, project_cwd: Option<&str>) -> std::collections::HashMap<String, PathBuf> {
-    let target_cwd = project_cwd.map(normalize_cwd_for_match);
-    let mut out: std::collections::HashMap<String, (std::time::SystemTime, PathBuf)> =
+/// Indexes all non-subagent Codex rollouts matching any of `cwds` in a single filesystem pass.
+/// Returns a map keyed by `(normalized_cwd, thread_id)` -> newest rollout path.
+pub(crate) fn index_rollouts_for_cwds(
+    ppm_home: &Path,
+    cwds: &[&str],
+) -> std::collections::HashMap<(String, String), PathBuf> {
+    let want: std::collections::HashSet<String> =
+        cwds.iter().map(|c| normalize_cwd_for_match(c)).collect();
+    let mut out: std::collections::HashMap<(String, String), (std::time::SystemTime, PathBuf)> =
         std::collections::HashMap::new();
     for root in codex_session_roots(ppm_home) {
         for entry in ignore::WalkBuilder::new(&root)
@@ -500,13 +506,69 @@ fn index_rollouts_filtered(ppm_home: &Path, project_cwd: Option<&str>) -> std::c
             let Some((id, cwd, has_parent)) = read_rollout_meta(&path) else {
                 continue;
             };
-            if has_parent {
+            if has_parent || cwd.is_empty() {
                 continue;
             }
-            if let Some(ref want) = target_cwd {
-                if cwd.is_empty() || normalize_cwd_for_match(&cwd) != *want {
-                    continue;
+            let norm_cwd = normalize_cwd_for_match(&cwd);
+            if !want.contains(&norm_cwd) {
+                continue;
+            }
+            let mtime = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            match out.entry((norm_cwd, id)) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert((mtime, path));
                 }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    if mtime >= o.get().0 {
+                        o.insert((mtime, path));
+                    }
+                }
+            }
+        }
+    }
+    out.into_iter().map(|(k, (_, p))| (k, p)).collect()
+}
+
+/// Indexes all non-subagent Codex rollouts matching `project_cwd` in one pass.
+#[cfg(test)]
+pub(crate) fn index_project_rollouts(
+    ppm_home: &Path,
+    project_cwd: &str,
+) -> std::collections::HashMap<String, PathBuf> {
+    index_rollouts_for_cwds(ppm_home, &[project_cwd])
+        .into_iter()
+        .map(|((_, id), path)| (id, path))
+        .collect()
+}
+
+/// Indexes all non-subagent Codex rollouts across all projects in one pass (used by the snapshot importer).
+pub(crate) fn index_all_rollouts(ppm_home: &Path) -> std::collections::HashMap<String, PathBuf> {
+    let mut out: std::collections::HashMap<String, (std::time::SystemTime, PathBuf)> =
+        std::collections::HashMap::new();
+    for root in codex_session_roots(ppm_home) {
+        for entry in ignore::WalkBuilder::new(&root)
+            .standard_filters(false)
+            .follow_links(false)
+            .build()
+            .flatten()
+        {
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let Some(fname) = entry.file_name().to_str() else {
+                continue;
+            };
+            if !fname.starts_with("rollout-") || !fname.ends_with(".jsonl") {
+                continue;
+            }
+            let path = entry.into_path();
+            let Some((id, _, has_parent)) = read_rollout_meta(&path) else {
+                continue;
+            };
+            if has_parent {
+                continue;
             }
             let mtime = fs::metadata(&path)
                 .and_then(|m| m.modified())
@@ -524,19 +586,6 @@ fn index_rollouts_filtered(ppm_home: &Path, project_cwd: Option<&str>) -> std::c
         }
     }
     out.into_iter().map(|(k, (_, p))| (k, p)).collect()
-}
-
-/// Indexes all non-subagent Codex rollouts matching `project_cwd` in one pass.
-pub(crate) fn index_project_rollouts(
-    ppm_home: &Path,
-    project_cwd: &str,
-) -> std::collections::HashMap<String, PathBuf> {
-    index_rollouts_filtered(ppm_home, Some(project_cwd))
-}
-
-/// Indexes all non-subagent Codex rollouts across all projects in one pass (used by the snapshot importer).
-pub(crate) fn index_all_rollouts(ppm_home: &Path) -> std::collections::HashMap<String, PathBuf> {
-    index_rollouts_filtered(ppm_home, None)
 }
 
 fn truncate_utf16_ellipsis(s: &str, max_units: usize) -> String {

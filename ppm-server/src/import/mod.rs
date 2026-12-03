@@ -2008,19 +2008,24 @@ mod tests {
         ).unwrap();
         conn.execute("INSERT INTO session_titles VALUES('ag-orig','Stale AG Orig Title')", []).unwrap();
 
-        // Antigravity without transcript -> "Antigravity <id[:8]>"
+        // Antigravity without transcript -> "Antigravity <id[:8]>" (including multibyte char at byte 8)
+        let ag_utf8_id = "1234567éx";
         conn.execute(
             "INSERT INTO session_metadata VALUES(?1,'demo','/work/demo','2026-12-01 00:03:00',NULL,0,NULL,'Ignore AG Last Known','antigravity',NULL,NULL,NULL,NULL,NULL,NULL,0)",
             [ag_missing_id],
         ).unwrap();
+        conn.execute(
+            "INSERT INTO session_metadata VALUES(?1,'demo','/work/demo','2026-12-01 00:03:30',NULL,0,NULL,'Ignore AG UTF8','antigravity',NULL,NULL,NULL,NULL,NULL,NULL,0)",
+            [ag_utf8_id],
+        ).unwrap();
 
-        // Live session_titles with shared-context wrapper -> stripped
+        // Live session_titles with shared-context wrapper -> stripped (including leading BOM U+FEFF)
         conn.execute(
             "INSERT INTO session_metadata VALUES('cx-ctx','demo','/work/demo','2026-12-01 00:04:00',NULL,0,NULL,'Ignored','codex',NULL,NULL,NULL,NULL,NULL,NULL,0)",
             [],
         ).unwrap();
         conn.execute(
-            "INSERT INTO session_titles VALUES('cx-ctx','<ppm-shared-context>\nsecret\n</ppm-shared-context>\n\nClean Live Title')",
+            "INSERT INTO session_titles VALUES('cx-ctx','\u{FEFF}<ppm-shared-context>\nsecret\n</ppm-shared-context>\n\nClean Live Title')",
             [],
         ).unwrap();
         drop(conn);
@@ -2042,6 +2047,7 @@ mod tests {
         assert_eq!(title_of(cx_no_rollout_id), "Codex session");
         assert_eq!(title_of("ag-orig"), "AG Disk Title");
         assert_eq!(title_of(ag_missing_id), "Antigravity ag-miss-");
+        assert_eq!(title_of(ag_utf8_id), "Antigravity 1234567é");
         assert_eq!(title_of("cx-ctx"), "Clean Live Title");
     }
 }
