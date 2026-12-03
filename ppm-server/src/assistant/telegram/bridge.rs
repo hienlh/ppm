@@ -571,6 +571,7 @@ impl Bridge {
                 })),
                 scrubber: Some(s.vault.scrubber.clone()),
                 zone: Some(Arc::new(move || zone_backend.assistant_zone())),
+                clock: Arc::new(SystemClock),
                 rewrite_card: {
                     let rs = s.clone();
                     Some(Arc::new(move |card: &Value| {
