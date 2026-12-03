@@ -501,10 +501,7 @@ pub(crate) async fn cmd_logs(ctx: CliContext, args: &[String]) {
         Some(lvl) => filter_log_lines(&all_lines, lvl),
         None => all_lines,
     };
-    let tail_str = tail_raw
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("50");
+    let tail_str = tail_raw.as_deref().unwrap_or("50");
     let slice = tail_slice(&shown, tail_str);
     let last_n = slice.join("\n");
     if last_n.trim_matches(is_js_whitespace).is_empty() {
@@ -1070,5 +1067,10 @@ mod tests {
         // while U+0085 (NEL) is NOT ECMAScript whitespace (NaN -> all five).
         assert_eq!(tail_slice(&lines, "\u{FEFF}+2"), &["d", "e"]);
         assert_eq!(tail_slice(&lines, "\u{0085}-2"), &["a", "b", "c", "d", "e"]);
+        // Empty string (`--tail=`) yields NaN -> all lines (unlike omitted `--tail` -> "50").
+        let sixty_owned: Vec<String> = (1..=60).map(|i| format!("L{i:02}")).collect();
+        let sixty: Vec<&str> = sixty_owned.iter().map(String::as_str).collect();
+        assert_eq!(tail_slice(&sixty, "").len(), 60);
+        assert_eq!(tail_slice(&sixty, "50").len(), 50);
     }
 }

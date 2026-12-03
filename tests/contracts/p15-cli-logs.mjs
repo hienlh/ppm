@@ -209,6 +209,33 @@ for (const side of SIDES) {
     { tailBomPlus, tailNelMinus, bomBody, nelBody },
   );
 
+  // 60 lines without trailing newline: omitted --tail defaults to 50 (L11..L60), --tail= passes "" -> NaN -> all 60 (L01..L60)
+  const sixtyLines = Array.from({ length: 60 }, (_, idx) => `L${String(idx + 1).padStart(2, "0")}`).join("\n");
+  writeFileSync(logFile, sixtyLines);
+  const tailDefault = await runCli(side, ["logs"]);
+  const tailEmpty = await runCli(side, ["logs", "--tail="]);
+  const defaultMatches = tailDefault.stdout.split("\n").filter((l) => /^L\d\d$/.test(l));
+  const emptyMatches = tailEmpty.stdout.split("\n").filter((l) => /^L\d\d$/.test(l));
+  check(
+    `${side}: 60-line file omitted --tail prints 50 (L11..L60) while --tail= prints all 60 (L01..L60)`,
+    tailDefault.exitCode === 0 &&
+      tailEmpty.exitCode === 0 &&
+      defaultMatches.length === 50 &&
+      defaultMatches[0] === "L11" &&
+      defaultMatches[49] === "L60" &&
+      emptyMatches.length === 60 &&
+      emptyMatches[0] === "L01" &&
+      emptyMatches[59] === "L60",
+    {
+      defaultCount: defaultMatches.length,
+      defaultFirst: defaultMatches[0],
+      defaultLast: defaultMatches[defaultMatches.length - 1],
+      emptyCount: emptyMatches.length,
+      emptyFirst: emptyMatches[0],
+      emptyLast: emptyMatches[emptyMatches.length - 1],
+    },
+  );
+
   // Invalid UTF-8 byte renders U+FFFD and continues to valid lines after it
   writeFileSync(logFile, Buffer.from([0x62, 0x61, 0x64, 0xff, 0x62, 0x79, 0x74, 0x65, 0x0a, ...Buffer.from("valid-after-bad-utf8\n")]));
   const lossyRes = await runCli(side, ["logs"]);
