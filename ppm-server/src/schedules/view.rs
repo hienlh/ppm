@@ -1,7 +1,7 @@
 //! The shape a schedule leaves the server in (`scheduler-view.ts`, `schedules-overview.ts`): the row
 //! without its secrets or state, the status of its process, and what the Schedules window shows
 //! beside it. A prompt schedule's status is whether a run of it is in flight.
-use super::{cron, scheduler::Live, secrets, store};
+use super::{cron, scheduler::{ChatTargetState, Live}, secrets, store};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::Path};
@@ -88,37 +88,78 @@ fn project_default_mode(db: &Connection, session: &str) -> Option<String> {
     None
 }
 
-/// `storedOrDefaultMode`: the mode a message would run in now in a chat — the stored one under any id, else its project's
-/// mode for new chats, else the provider's configured default, else Bypass.
-fn stored_or_default_mode(db: &Connection, session: &str, provider: &str) -> String {
-    if !session.is_empty() {
-        for id in chat_ids(db, session).unwrap_or_default() {
-            let stored: Option<String> = db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?", [&id], |r| r.get(0)).optional().ok().flatten();
-            if let Some(mode) = stored.filter(|m| !m.is_empty()) {
+/// What decides a chat's mode for one response: the database, the live chats (where the route has them) and the AI
+/// configuration with its defaults filled in, read once and only when a schedule needs it.
+struct Modes<'a> {
+    db: &'a Connection,
+    chats: &'a Option<HashMap<String, ChatTargetState>>,
+    config: std::cell::OnceCell<Value>,
+}
+
+impl<'a> Modes<'a> {
+    fn new(db: &'a Connection, live: &'a Live) -> Self {
+        Modes { db, chats: &live.chats, config: Default::default() }
+    }
+
+    /// `configService.get("ai").providers[provider].permission_mode`, with the defaults a fresh install has.
+    fn configured(&self, provider: &str) -> Option<String> {
+        let config = self.config.get_or_init(|| crate::chat::prepare::config(self.db).unwrap_or(Value::Null));
+        config["providers"][provider]["permission_mode"].as_str().map(str::to_owned)
+    }
+
+    /// `getStoredPermissionModeAnyAlias`.
+    fn stored(&self, session: &str) -> Option<String> {
+        chat_ids(self.db, session).unwrap_or_default().into_iter().find_map(|id| {
+            let mode: Option<String> = self.db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?", [&id], |r| r.get(0)).optional().ok().flatten();
+            mode.filter(|m| !m.is_empty())
+        })
+    }
+
+    /// `storedOrDefaultMode`: the stored mode, else the chat's project's mode for new chats, else the provider's
+    /// configured default, else Bypass.
+    fn stored_or_default(&self, session: &str, provider: &str) -> String {
+        if !session.is_empty() {
+            if let Some(mode) = self.stored(session).or_else(|| project_default_mode(self.db, session)) {
                 return mode;
             }
         }
-        if let Some(mode) = project_default_mode(db, session) {
-            return mode;
-        }
+        self.configured(provider).unwrap_or_else(|| "bypassPermissions".into())
     }
-    db.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get::<_, String>(0))
-        .optional()
-        .ok()
-        .flatten()
-        .and_then(|v| serde_json::from_str::<Value>(&v).ok())
-        .and_then(|v| v["providers"][provider]["permission_mode"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| "bypassPermissions".into())
-}
 
-/// `effectivePermissionMode`: a session schedule's turn is an ordinary turn of its chat, so the chat's mode decides,
-/// whatever the row's own (unused) column says.
-fn effective_permission_mode(db: &Connection, row: &Value) -> Value {
-    if row["kind"] != "session" {
-        return row["permission_mode"].clone();
+    /// `chatTargetMode` (what the chat socket answers): a running turn's mode, else the stored one, else the mode the
+    /// latest message asked for, else the project's mode for new chats, else the provider's default (`providerDefaultMode`:
+    /// a configured value that is no mode does not count).
+    fn target(&self, chats: &HashMap<String, ChatTargetState>, session: &str, provider: &str) -> String {
+        let entry = chat_ids(self.db, session).unwrap_or_default().into_iter().find_map(|id| chats.get(&id));
+        let provider = entry.map(|e| e.provider.as_str()).unwrap_or(provider);
+        if let Some(live) = entry.filter(|e| e.running).and_then(|e| e.live_mode.clone()) {
+            return live;
+        }
+        if let Some(stored) = self.stored(session) {
+            return stored;
+        }
+        if let Some(asked) = entry.and_then(|e| e.entry_mode.clone()) {
+            return asked;
+        }
+        project_default_mode(self.db, session)
+            .or_else(|| self.configured(provider).filter(|m| crate::smart_approval::project_settings::CHAT_PERMISSION_MODES.contains(&m.as_str())))
+            .unwrap_or_else(|| "bypassPermissions".into())
     }
-    let provider = row["provider_id"].as_str().unwrap_or("");
-    json!(stored_or_default_mode(db, row["target_session_id"].as_str().filter(|t| !t.is_empty()).unwrap_or(""), provider))
+
+    /// `effectivePermissionMode`: a session schedule's turn is an ordinary turn of its chat, so the chat's mode decides,
+    /// whatever the row's own (unused) column says.
+    fn effective(&self, row: &Value) -> Value {
+        if row["kind"] != "session" {
+            return row["permission_mode"].clone();
+        }
+        let provider = row["provider_id"].as_str().unwrap_or("");
+        let mode = match (row["target_session_id"].as_str().filter(|t| !t.is_empty()), self.chats) {
+            (Some(target), Some(chats)) => self.target(chats, target, provider),
+            (Some(target), None) => self.stored_or_default(target, provider),
+            (None, _) => self.stored_or_default("", provider),
+        };
+        json!(mode)
+    }
 }
 
 fn parse_or(text: Option<&str>, fallback: Value) -> Value {
@@ -151,6 +192,7 @@ pub fn overviews(db: &Connection, home: &Path, live: &Live, rows: Vec<Value>) ->
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
+    let modes = Modes::new(db, live);
     let mut titles: HashMap<String, Option<String>> = HashMap::new();
     let mut title = |id: &str| -> Option<String> {
         titles
@@ -206,7 +248,7 @@ pub fn overviews(db: &Connection, home: &Path, live: &Live, rows: Vec<Value>) ->
         let project = projects.iter().find(|(_, p)| folder_key(p) == key).map(|(n, _)| n.clone());
         v.insert("last_run".into(), store::last_run(db, id)?.unwrap_or(Value::Null));
         v.insert("project_name".into(), json!(project));
-        v.insert("effective_permission_mode".into(), effective_permission_mode(db, &row));
+        v.insert("effective_permission_mode".into(), modes.effective(&row));
         v.insert("next_fires".into(), json!(next_fires(&row, 3)));
         v.insert("task".into(), super::task_reminder::link_of(db, row["task_id"].as_str()));
         out.push(Value::Object(v));
@@ -288,25 +330,55 @@ mod tests {
         json!({"kind":kind,"permission_mode":"bypassPermissions","target_session_id":target,"provider_id":"claude"})
     }
 
+    fn effective(db: &Connection, chats: Option<HashMap<String, ChatTargetState>>, row: &Value) -> Value {
+        let live = Live { chats, ..Default::default() };
+        Modes::new(db, &live).effective(row)
+    }
+
     #[test]
     fn a_session_schedule_runs_in_its_chats_mode_and_any_other_in_its_own() {
         let (_dir, db) = db();
-        assert_eq!(effective_permission_mode(&db, &row("prompt", "")), json!("bypassPermissions"));
-        // No stored mode, no project mode, no provider setting: Bypass.
-        assert_eq!(effective_permission_mode(&db, &row("session", "c1")), json!("bypassPermissions"));
+        assert_eq!(effective(&db, None, &row("prompt", "")), json!("bypassPermissions"));
+        // No ai row at all: the provider default is what the effective configuration says, not a literal.
+        let fresh = crate::chat::prepare::config(&db).unwrap()["providers"]["claude"]["permission_mode"].clone();
+        assert_eq!(effective(&db, None, &row("session", "c1")), fresh);
         // The provider's configured default.
         db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)", [json!({"providers":{"claude":{"permission_mode":"plan"}}}).to_string()]).unwrap();
-        assert_eq!(effective_permission_mode(&db, &row("session", "c1")), json!("plan"));
+        assert_eq!(effective(&db, None, &row("session", "c1")), json!("plan"));
         // The project's mode for new chats comes before it; a value that is no mode does not count.
         db.execute("INSERT INTO project_settings(name,extra) VALUES('demo',?)", [json!({"defaultPermissionMode":"nonsense"}).to_string()]).unwrap();
-        assert_eq!(effective_permission_mode(&db, &row("session", "c1")), json!("plan"));
+        assert_eq!(effective(&db, None, &row("session", "c1")), json!("plan"));
         db.execute("UPDATE project_settings SET extra=?", [json!({"defaultPermissionMode":"default"}).to_string()]).unwrap();
-        assert_eq!(effective_permission_mode(&db, &row("session", "c1")), json!("default"));
+        assert_eq!(effective(&db, None, &row("session", "c1")), json!("default"));
         // The stored mode comes before both; the row's own column is never read for a session schedule.
         db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES('c1','acceptEdits')", []).unwrap();
-        assert_eq!(effective_permission_mode(&db, &row("session", "c1")), json!("acceptEdits"));
+        assert_eq!(effective(&db, None, &row("session", "c1")), json!("acceptEdits"));
         // A schedule with no chat reads the provider's default.
-        assert_eq!(effective_permission_mode(&db, &row("session", "")), json!("plan"));
-        assert_eq!(effective_permission_mode(&db, &row("prompt", "c1")), json!("bypassPermissions"));
+        assert_eq!(effective(&db, None, &row("session", "")), json!("plan"));
+        assert_eq!(effective(&db, None, &row("prompt", "c1")), json!("bypassPermissions"));
+    }
+
+    #[test]
+    fn the_route_answers_the_chats_running_mode_and_the_stored_one_once_it_is_released() {
+        let (_dir, db) = db();
+        db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES('c1','bypassPermissions')", []).unwrap();
+        let chat = |running: bool, live: Option<&str>, entry: Option<&str>| {
+            HashMap::from([("c1".to_owned(), ChatTargetState { provider: "claude".into(), running, live_mode: live.map(Into::into), entry_mode: entry.map(Into::into) })])
+        };
+        let schedule = row("session", "c1");
+        // A running turn started in plan answers plan although the stored mode is Bypass.
+        assert_eq!(effective(&db, Some(chat(true, Some("plan"), Some("bypassPermissions"))), &schedule), json!("plan"));
+        // Released (no turn running): the stored mode, whatever mode the finished turn started in.
+        assert_eq!(effective(&db, Some(chat(false, Some("plan"), Some("bypassPermissions"))), &schedule), json!("bypassPermissions"));
+        // A chat nobody has open: stored. Without the live answer (a tool path): stored too.
+        assert_eq!(effective(&db, Some(HashMap::new()), &schedule), json!("bypassPermissions"));
+        assert_eq!(effective(&db, None, &schedule), json!("bypassPermissions"));
+        // No stored mode: the mode the latest message asked for, then the project's, then the provider's.
+        db.execute("DELETE FROM chat_permission_modes", []).unwrap();
+        assert_eq!(effective(&db, Some(chat(false, None, Some("default"))), &schedule), json!("default"));
+        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)", [json!({"providers":{"claude":{"permission_mode":"nonsense"}}}).to_string()]).unwrap();
+        assert_eq!(effective(&db, Some(HashMap::new()), &schedule), json!("bypassPermissions"));
+        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)", [json!({"providers":{"claude":{"permission_mode":"plan"}}}).to_string()]).unwrap();
+        assert_eq!(effective(&db, Some(HashMap::new()), &schedule), json!("plan"));
     }
 }

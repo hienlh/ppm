@@ -45,6 +45,21 @@ pub struct Live {
     pub blocked: HashMap<i64, u32>,
     /// Chats whose pending session schedules wait after a Stop.
     pub held: HashSet<String>,
+    /// The live state of every open chat, for the routes that answer a chat's mode as the chat socket does
+    /// (`chatTargetMode`); `None` where the stored-or-default answer stands in.
+    pub chats: Option<HashMap<String, ChatTargetState>>,
+}
+
+/// What the chat socket knows of a chat's mode right now (`ChatDeliveryState`).
+#[derive(Clone, Debug, Default)]
+pub struct ChatTargetState {
+    pub provider: String,
+    /// A turn is running: a message joins it.
+    pub running: bool,
+    /// The mode the running turn started in.
+    pub live_mode: Option<String>,
+    /// The mode the chat's latest message asked for.
+    pub entry_mode: Option<String>,
 }
 
 impl State {
@@ -55,6 +70,7 @@ impl State {
             always_on: self.0.always.statuses(),
             blocked: self.0.blocked.lock().unwrap().clone(),
             held: self.0.dispatch.held_sessions(),
+            chats: None,
         }
     }
     /// The schedule's log ring, made on first use (`logRing`).

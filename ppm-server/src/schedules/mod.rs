@@ -14,7 +14,7 @@ mod providers;
 mod run;
 mod run_block;
 pub(crate) use run_block::neutralize_ppm_tags;
-mod scheduler;
+pub(crate) mod scheduler;
 mod script;
 mod script_routes;
 pub(crate) mod secrets;
@@ -112,8 +112,16 @@ pub(super) fn read_body(bytes: &Bytes) -> Option<Map<String, Value>> {
     }
 }
 
+/// What the schedule routes read once for a response: the scheduler's state, and the open chats' modes, which these
+/// routes (not the task-reminder route or the tools) answer a session schedule's mode from (`chatTargetMode`).
+fn live_for_routes(s: &Server) -> scheduler::Live {
+    let mut live = s.schedules.live();
+    live.chats = Some(s.chats.chat_target_states());
+    live
+}
+
 async fn list(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
-    let live = s.schedules.live();
+    let live = live_for_routes(&s);
     let home = s.home.clone();
     api::db(s, move |db| {
         let id_ok = |v: &str| (8..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
@@ -139,7 +147,7 @@ async fn list(State(s): State<Server>, Query(q): Query<HashMap<String, String>>)
 }
 
 async fn read(State(s): State<Server>, Path(id): Path<String>) -> Reply {
-    let live = s.schedules.live();
+    let live = live_for_routes(&s);
     let home = s.home.clone();
     api::db(s, move |db| {
         let Some(id) = numeric(&id) else { return Ok(missing()) };
@@ -165,7 +173,7 @@ async fn create(State(s): State<Server>, bytes: Bytes) -> Reply {
         return Ok(fail(StatusCode::BAD_REQUEST, "The body must be a JSON object"));
     };
     let kind = body.get("kind").filter(|k| !k.is_null());
-    let live = s.schedules.live();
+    let live = live_for_routes(&s);
     let home = s.home.clone();
     let session_kind = kind.is_some_and(|k| k == "session");
     let out = api::db(s.clone(), move |db| {
@@ -201,7 +209,7 @@ async fn create(State(s): State<Server>, bytes: Bytes) -> Reply {
 }
 
 async fn update(State(s): State<Server>, Path(id): Path<String>, bytes: Bytes) -> Reply {
-    let live = s.schedules.live();
+    let live = live_for_routes(&s);
     let home = s.home.clone();
     let out = api::db(s.clone(), move |db| {
         let Some(id) = numeric(&id) else { return Ok(missing()) };
@@ -267,7 +275,7 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> Reply {
 }
 
 async fn dismiss(State(s): State<Server>, Path(id): Path<String>, bytes: Bytes) -> Reply {
-    let live = s.schedules.live();
+    let live = live_for_routes(&s);
     let home = s.home.clone();
     let out = api::db(s.clone(), move |db| {
         let Some(id) = numeric(&id) else { return Ok(missing()) };

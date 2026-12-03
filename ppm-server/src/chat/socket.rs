@@ -422,6 +422,28 @@ impl Chats {
         }
         id.to_owned()
     }
+    /// What `chatTargetMode` reads of each live chat: its provider, whether a turn runs, the mode that turn started in and the
+    /// mode the latest message asked for. Keyed by the id the chat is open under and by its canonical id.
+    pub(crate) fn chat_target_states(&self) -> HashMap<String, crate::schedules::scheduler::ChatTargetState> {
+        let mut out = HashMap::new();
+        for (key, handle) in self.entries() {
+            let Some((_, raw_id)) = key.rsplit_once('/') else { continue };
+            let (running, entry_mode) = {
+                let state = handle.state.lock().unwrap();
+                (state["phase"] != "idle", state["permissionMode"].as_str().map(str::to_owned))
+            };
+            let (canonical, live_mode) = {
+                let preview = handle.preview.lock().unwrap();
+                (preview.canonical.clone(), preview.live_mode.clone())
+            };
+            let chat = crate::schedules::scheduler::ChatTargetState { provider: handle.provider.as_str().to_owned(), running, live_mode, entry_mode };
+            if let Some(canon) = canonical.filter(|c| c != raw_id) {
+                out.insert(canon, chat.clone());
+            }
+            out.insert(raw_id.to_owned(), chat);
+        }
+        out
+    }
     pub(crate) fn session_live(&self,id:&str)->Option<crate::assistant::telegram::ports::Live>{
         for handle in &self.handles(){
             let state=handle.state.lock().unwrap();
@@ -1381,6 +1403,8 @@ struct Preview {
     notify_on_done: bool,
     /// Who will own the next turn opened from the queue behind the running turn (`nextTurnOrigin`).
     next_origin: Option<crate::assistant::full_mode::TurnOrigin>,
+    /// The mode the provider's running turn started in (`entry.liveMode`); read only while the chat is not idle.
+    live_mode: Option<String>,
     /// Whether this session has completed a turn and holds warm state (mirrors TS `hasStreamingSession`).
     warm: bool,
     /// Deferred subprocess restart waiting for the session's next idle moment.
@@ -4072,6 +4096,7 @@ impl Turn {
         self.store_mode(&msg).await?;
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
         let selected_mode=mode;
+        self.preview.lock().unwrap().live_mode=Some(mode.to_owned());
         let restricted = self.project == "__assistant__";
         let (assistant_model, assistant_effort) = if restricted {
             crate::assistant::persona::provider_defaults(&assistant_cfg, "claude")
@@ -5614,6 +5639,7 @@ impl Turn {
         let mode=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned).or(mode);
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=active_mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
+        self.preview.lock().unwrap().live_mode=Some(active_mode.to_owned());
         let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),design,self.project=="__assistant__"){
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
@@ -6555,6 +6581,7 @@ impl Turn {
                 .or_else(|| live.permission_mode.clone())
                 .or(stored_perm)
                 .or(cfg_perm);
+            self.preview.lock().unwrap().live_mode = chosen_perm.clone();
             live.permission_mode = chosen_perm;
 
             let agy_ref = live.agy_models.as_ref().or(stored_models.as_ref());
@@ -7213,6 +7240,7 @@ impl Turn {
             .or(stored_perm.as_deref())
             .or(cfg["permission_mode"].as_str())
             .or(Some("bypassPermissions"));
+        self.preview.lock().unwrap().live_mode = perm.map(str::to_owned);
         let model = cfg["model"].as_str().filter(|s| !s.is_empty());
         let initial_ctx = self.prepare_shared_context(&msg, design, extension).await;
         let content = msg["content"].as_str().unwrap_or("");
@@ -11973,4 +12001,67 @@ async fn live_card_state_preserves_open_card_when_another_request_is_queued_in_s
         crate::assistant::card_store::read(&db, "card-swept-absent").unwrap().unwrap()["status"],
         "gone"
     );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn the_schedule_route_answers_a_running_chats_mode_and_the_stored_one_once_it_is_released() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path());
+    let path = tmp.path().to_string_lossy().into_owned();
+    api::db(server.clone(), move |db| {
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&path])?;
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('route-chat','demo','Chat','2026-12-02T00:00:00.000Z')", [])?;
+        db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES('route-chat','bypassPermissions')", [])?;
+        db.execute(
+            "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,kind,target_session_id,enabled) VALUES('n','0 7 * * *','claude',?1,'p','session','route-chat',1)",
+            [&path],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let handle = Handle {
+        server: server.weak.clone(),
+        project: "demo".into(),
+        project_path: tmp.path().to_path_buf(),
+        provider: Provider::Claude,
+        wakes: mpsc::channel(1).0,
+        cards: Arc::default(),
+        tab_results: broadcast::channel(4).0,
+        preview: Arc::default(),
+        commands: tx,
+        events: broadcast::channel(8).0,
+        state: Arc::new(Mutex::new(json!({"sessionId": "route-chat", "phase": "thinking", "pendingApproval": null, "permissionMode": "bypassPermissions"}))),
+        deleted: Arc::default(),
+        delete_scope: server.chats.begin_scope(),
+        deleted_signal: tokio::sync::watch::channel(false).0,
+        acks: Default::default(),
+        ack_timeout: std::time::Duration::from_secs(10),
+    };
+    handle.preview.lock().unwrap().live_mode = Some("plan".into());
+    let state = handle.state.clone();
+    server.chats.0.lock().unwrap().insert("demo/route-chat".into(), handle);
+
+    let app = crate::schedules::routes().with_state(server.clone());
+    let mode = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+            let body: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+            let data = &body["data"];
+            let schedule = if data.is_array() { &data[0] } else { data };
+            schedule["effective_permission_mode"].clone()
+        }
+    };
+    // The chat's turn runs in plan although its stored mode is Bypass: the list and the one schedule both say plan.
+    assert_eq!(mode("/api/schedules").await, json!("plan"));
+    assert_eq!(mode("/api/schedules/1").await, json!("plan"));
+    // Released: the stored mode answers, whatever mode the finished turn started in.
+    state.lock().unwrap()["phase"] = json!("idle");
+    assert_eq!(mode("/api/schedules").await, json!("bypassPermissions"));
+    assert_eq!(mode("/api/schedules/1").await, json!("bypassPermissions"));
 }
