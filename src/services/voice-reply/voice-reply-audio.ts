@@ -16,15 +16,13 @@ import { createLogger } from "../logger.ts";
 import { DEFAULT_TTS_MODEL_ID, ttsModelById } from "../text-to-speech/tts-catalog.ts";
 import { ttsLibDir, ttsModelDir, ttsTmpDir } from "../text-to-speech/tts-paths.ts";
 import { runTtsSynth } from "../text-to-speech/tts-synth-runner.ts";
-import { readSystemCommit } from "../system-commit.ts";
-import { configService } from "../config.service.ts";
-import { memoryGuardSettings } from "../../shared/memory-guard.ts";
+import { commitExhausted, readSystemCommit } from "../system-commit.ts";
 
 const log = createLogger("voice-reply");
 
 const CONVERT_TIMEOUT_MS = 30_000;
 /** ONNX Runtime and the model take ~450 MB while a reply is read. */
-const SYNTH_NEEDS_MB = 600;
+export const SYNTH_NEEDS_MB = 600;
 
 export function ffmpegAvailable(): boolean {
   return !!findFfmpegBinary("ffmpeg");
@@ -71,12 +69,15 @@ export interface SynthesizeInput {
   steps: number;
 }
 
-/** Free commit below the PPM memory floor: reading a reply aloud would only push the machine further. */
+/**
+ * The machine is out of memory now (`commitExhausted`: 2 GB or 5% free), or too short for the ~600 MB
+ * a reply takes. Not the memory guard's block floor (10 GB by default): that holds back heavy jobs
+ * such as test runs, and a desktop that normally runs with 7-14 GB free would almost never hear a
+ * reply under it.
+ */
 async function memoryTooLow(): Promise<boolean> {
   const commit = await readSystemCommit().catch(() => null);
-  if (!commit) return false;
-  const { blockFreeGB } = memoryGuardSettings(configService.get("ai"));
-  return commit.freeMB < Math.max(SYNTH_NEEDS_MB, blockFreeGB * 1024);
+  return !!commit && (commitExhausted(commit) || commit.freeMB < SYNTH_NEEDS_MB);
 }
 
 /**
@@ -86,7 +87,7 @@ async function memoryTooLow(): Promise<boolean> {
 export async function synthesizeVoiceReply(input: SynthesizeInput): Promise<VoiceReplyAudio | null> {
   const model = ttsModelById(DEFAULT_TTS_MODEL_ID)!;
   if (await memoryTooLow()) {
-    log.warn("voice reply skipped: free memory is below the configured floor");
+    log.warn("voice reply skipped: the machine is out of memory");
     return null;
   }
   mkdirSync(ttsTmpDir(), { recursive: true });
