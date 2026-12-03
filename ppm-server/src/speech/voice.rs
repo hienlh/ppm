@@ -160,13 +160,22 @@ fn is_vietnamese_letter(c: char) -> bool {
     ('\u{00e0}'..='\u{1ef9}').contains(&c) || ('\u{00c0}'..='\u{1ef8}').contains(&c) || c == 'đ' || c == 'Đ'
 }
 
-struct Replacement {
-    from: String,
-    to: String,
-    kind: &'static str,
+pub(crate) struct Replacement {
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) kind: &'static str,
 }
 
-fn replacement_kind(to: &str, known: &HashSet<String>) -> &'static str {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LearnReading {
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) status: &'static str,
+    pub(crate) hits: Option<u64>,
+    pub(crate) reason: Option<&'static str>,
+}
+
+pub(crate) fn replacement_kind(to: &str, known: &HashSet<String>) -> &'static str {
     if to.chars().any(is_vietnamese_letter) {
         return "phrase";
     }
@@ -316,7 +325,10 @@ fn fixes_to_show(raw: &str, cleaned: &str) -> Vec<Value> {
         .collect()
 }
 
-fn ready_to_learn(r: &Replacement, hits: u64, known: &HashSet<String>) -> bool {
+pub(crate) fn ready_to_learn(r: &Replacement, hits: u64, known: &HashSet<String>, source: &str) -> bool {
+    if source == "chat" {
+        return hits >= 3;
+    }
     if r.kind == "term" && known.contains(&r.to.to_lowercase()) {
         hits >= 2
     } else {
@@ -336,18 +348,47 @@ pub(crate) fn word_used_in(text: &str, word: &str) -> bool {
     regex::Regex::new(&pat).is_ok_and(|re| re.is_match(text))
 }
 
-fn record_cleanup_replacements(
-    db: &rusqlite::Connection,
+const CANDIDATE_CHATS: usize = 5;
+
+/// `<chatId>@YYYY-MM-DD` in the user's configured time zone (`chatReadingKey`).
+pub(crate) fn chat_reading_key(chat_id: &str, at_ms: i64, zone: Option<&str>) -> String {
+    format!("{chat_id}@{}", crate::assistant::telegram::tasks_deck::today_ymd(at_ms, zone))
+}
+
+fn dated_reading(entry: &str, candidate_at: &str, zone: Option<&str>) -> String {
+    static DAY_SUFFIX: OnceLock<Regex> = OnceLock::new();
+    let re = DAY_SUFFIX.get_or_init(|| Regex::new(r"@\d{4}-\d{2}-\d{2}$").unwrap());
+    if re.is_match(entry) {
+        return entry.to_owned();
+    }
+    match candidate_at.parse::<jiff::Timestamp>() {
+        Ok(ts) => chat_reading_key(entry, ts.as_millisecond(), zone),
+        Err(_) => entry.to_owned(),
+    }
+}
+
+pub(crate) fn iso_at_ms(now_ms: i64) -> String {
+    let ts = jiff::Timestamp::from_millisecond(now_ms).unwrap_or_else(|_| jiff::Timestamp::now());
+    format!("{ts:.3}")
+}
+
+/// Counts replacements inside an open `BEGIN IMMEDIATE` transaction (`recordCleanupReplacements`).
+pub(crate) fn record_cleanup_replacements_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    cfg: &mut Value,
     project: &str,
     found: &[Replacement],
     known: &HashSet<String>,
-) -> Vec<Value> {
+    now_ms: i64,
+    source: &str,
+    chat_id: Option<&str>,
+    zone: Option<&str>,
+) -> Result<(Vec<Value>, Vec<LearnReading>), String> {
     if project.trim().is_empty() || project.encode_utf16().count() > 200 || found.is_empty() {
-        return vec![];
+        return Ok((vec![], vec![]));
     }
-    let mut cfg = voice_settings::read_config(db);
-    let own = voice_settings::project_words(&cfg, project);
-    let at = now_iso();
+    let own = voice_settings::project_words(cfg, project);
+    let at = iso_at_ms(now_ms);
     let blocked: HashSet<String> = own["blocked"]
         .as_array()
         .map(|a| {
@@ -386,15 +427,36 @@ fn record_cleanup_replacements(
         }
     }
 
+    let is_chat = source == "chat";
     let mut newly_learned = Vec::new();
+    let mut report = Vec::new();
     let mut seen_this = HashSet::new();
+    let mut dirty = false;
+
     for r in found {
         let word = r.to.to_lowercase();
-        let key = voice_settings::candidate_key(&r.from, &r.to, false);
+        let key = voice_settings::candidate_key(&r.from, &r.to, is_chat);
         if !seen_this.insert(key.clone()) {
             continue;
         }
-        if blocked.contains(&word) || typed.contains(&word) {
+        if blocked.contains(&word) {
+            report.push(LearnReading {
+                from: r.from.clone(),
+                to: r.to.clone(),
+                status: "skipped",
+                hits: None,
+                reason: Some("undone"),
+            });
+            continue;
+        }
+        if typed.contains(&word) {
+            report.push(LearnReading {
+                from: r.from.clone(),
+                to: r.to.clone(),
+                status: "skipped",
+                hits: None,
+                reason: Some("typed-word"),
+            });
             continue;
         }
         if let Some(&idx) = learned_at.get(&word) {
@@ -404,19 +466,70 @@ fn record_cleanup_replacements(
                 obj.insert("hits".into(), json!(bumped));
                 obj.insert("lastUsedAt".into(), json!(at));
             }
+            dirty = true;
+            report.push(LearnReading {
+                from: r.from.clone(),
+                to: r.to.clone(),
+                status: "learned",
+                hits: Some(bumped),
+                reason: None,
+            });
             continue;
         }
-        let prev_hits = candidates
-            .get(&key)
-            .and_then(|c| c["hits"].as_u64())
-            .unwrap_or(0);
+        let previous = candidates.get(&key);
+        let reading = if is_chat {
+            chat_id
+                .filter(|id| !id.is_empty())
+                .map(|id| chat_reading_key(id, now_ms, zone))
+        } else {
+            None
+        };
+        let readings: Vec<String> = match previous {
+            Some(prev) => {
+                let prev_at = prev["at"].as_str().unwrap_or("");
+                prev["chats"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(|c| dated_reading(c, prev_at, zone))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        if let Some(ref r_key) = reading {
+            if let Some(prev) = previous {
+                if readings.iter().any(|c| c == r_key) {
+                    report.push(LearnReading {
+                        from: r.from.clone(),
+                        to: r.to.clone(),
+                        status: "skipped",
+                        hits: prev["hits"].as_u64(),
+                        reason: Some("same-chat"),
+                    });
+                    continue;
+                }
+            }
+        }
+        let chats: Option<Vec<String>> = reading.map(|r_key| {
+            let mut next = readings;
+            next.push(r_key);
+            if next.len() > CANDIDATE_CHATS {
+                next.drain(..next.len() - CANDIDATE_CHATS);
+            }
+            next
+        });
+        let prev_hits = previous.and_then(|c| c["hits"].as_u64()).unwrap_or(0);
         let hits = prev_hits + 1;
-        if ready_to_learn(r, hits, known) {
+        dirty = true;
+        if ready_to_learn(r, hits, known, source) {
             let entry = json!({
                 "word": r.to,
                 "from": r.from,
                 "at": at,
-                "source": "cleanup",
+                "source": source,
                 "hits": hits,
                 "kind": r.kind,
             });
@@ -425,35 +538,89 @@ fn record_cleanup_replacements(
             candidates.remove(&key);
             cand_order.retain(|k| k != &key);
             newly_learned.push(entry);
+            report.push(LearnReading {
+                from: r.from.clone(),
+                to: r.to.clone(),
+                status: "learned",
+                hits: Some(hits),
+                reason: None,
+            });
         } else {
             if !candidates.contains_key(&key) {
                 cand_order.push(key.clone());
             }
-            candidates.insert(
-                key,
-                json!({
-                    "from": r.from,
-                    "to": r.to,
-                    "hits": hits,
-                    "at": at,
-                }),
-            );
+            let mut cand = serde_json::Map::new();
+            cand.insert("from".into(), json!(r.from));
+            cand.insert("to".into(), json!(r.to));
+            cand.insert("hits".into(), json!(hits));
+            cand.insert("at".into(), json!(at));
+            if is_chat {
+                cand.insert("source".into(), json!("chat"));
+            }
+            if let Some(c) = chats {
+                cand.insert("chats".into(), json!(c));
+            }
+            candidates.insert(key, Value::Object(cand));
+            report.push(LearnReading {
+                from: r.from.clone(),
+                to: r.to.clone(),
+                status: "learning",
+                hits: Some(hits),
+                reason: None,
+            });
         }
     }
 
-    let cand_vec: Vec<Value> = cand_order
-        .into_iter()
-        .filter_map(|k| candidates.remove(&k))
-        .collect();
-    let mut new_own = own.clone();
-    new_own["learned"] = Value::Array(voice_settings::clean_learned(&Value::Array(learned)));
-    new_own["candidates"] = Value::Array(voice_settings::clean_candidates(&Value::Array(cand_vec)));
-    if let Some(projects) = cfg["projects"].as_object_mut() {
-        projects.insert(project.to_string(), new_own);
+    if dirty {
+        let cand_vec: Vec<Value> = cand_order
+            .into_iter()
+            .filter_map(|k| candidates.remove(&k))
+            .collect();
+        let mut new_own = own.clone();
+        new_own["learned"] = Value::Array(voice_settings::clean_learned(&Value::Array(learned)));
+        new_own["candidates"] = Value::Array(voice_settings::clean_candidates(&Value::Array(cand_vec)));
+        if let Some(projects) = cfg["projects"].as_object_mut() {
+            projects.insert(project.to_string(), new_own);
+        }
+        let normalized = voice_settings::normalize(cfg);
+        notifications::write(tx, "voice_message", &normalized).map_err(|e| e.to_string())?;
     }
-    let normalized = voice_settings::normalize(&cfg);
-    let _ = notifications::write(db, "voice_message", &normalized);
-    newly_learned
+    Ok((newly_learned, report))
+}
+
+fn record_cleanup_replacements(
+    db: &mut rusqlite::Connection,
+    project: &str,
+    found: &[Replacement],
+    known: &HashSet<String>,
+) -> Vec<Value> {
+    if project.trim().is_empty() || project.encode_utf16().count() > 200 || found.is_empty() {
+        return vec![];
+    }
+    let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return vec![];
+    };
+    let Ok(mut cfg) = voice_settings::read_config_strict(&tx) else {
+        return vec![];
+    };
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let Ok((newly, _)) = record_cleanup_replacements_in_tx(
+        &tx,
+        &mut cfg,
+        project,
+        found,
+        known,
+        now_ms,
+        "cleanup",
+        None,
+        None,
+    ) else {
+        return vec![];
+    };
+    if tx.commit().is_err() {
+        return vec![];
+    }
+    newly
 }
 
 fn mark_learned_use(db: &rusqlite::Connection, project: &str, texts: &[&str]) {

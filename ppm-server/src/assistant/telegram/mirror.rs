@@ -563,6 +563,7 @@ mod tests {
         for origin in ["ws", "telegram", "schedule", "watch"] {
             r.mirror.handle(Lifecycle::UserMessage {
                 session_id: "s1".into(),
+                project_name: "__assistant__".into(),
                 text: "deploy <b>it</b>".into(),
                 origin: origin.into(),
                 trace_origin: None,
@@ -702,8 +703,8 @@ mod tests {
         });
 
         // ws line is silent whenever switch is on (even if in_ppm is false); watch line follows in_ppm once released.
-        r.mirror.handle(Lifecycle::UserMessage { session_id: "s1".into(), text: "from ppm".into(), origin: "ws".into(), trace_origin: None, image_count: 0 });
-        r.mirror.handle(Lifecycle::UserMessage { session_id: "s1".into(), text: "news".into(), origin: "watch".into(), trace_origin: None, image_count: 0 });
+        r.mirror.handle(Lifecycle::UserMessage { session_id: "s1".into(), project_name: "__assistant__".into(), text: "from ppm".into(), origin: "ws".into(), trace_origin: None, image_count: 0 });
+        r.mirror.handle(Lifecycle::UserMessage { session_id: "s1".into(), project_name: "__assistant__".into(), text: "news".into(), origin: "watch".into(), trace_origin: None, image_count: 0 });
         r.mirror.handle(text("watch update"));
         r.queue.when_idle().await;
         r.mirror.handle(ended(TurnOutcome::Done, None, false, Some("watch")));
@@ -753,6 +754,7 @@ mod tests {
         let r = rig();
         r.mirror.handle(Lifecycle::UserMessage {
             session_id: "s1".into(),
+            project_name: "__assistant__".into(),
             text: NEWS_OPENER.into(),
             origin: "watch".into(),
             trace_origin: None,
@@ -780,6 +782,7 @@ mod tests {
         // Real manager news releases MANAGER_NEWS_LINE, held tools, and text in order.
         r.mirror.handle(Lifecycle::UserMessage {
             session_id: "s1".into(),
+            project_name: "__assistant__".into(),
             text: NEWS_OPENER.into(),
             origin: "watch".into(),
             trace_origin: None,
@@ -821,6 +824,7 @@ mod tests {
         // Clean turn: message recorded as trusted for session "own-mirror-s1".
         mirror.handle(Lifecycle::UserMessage {
             session_id: "own-mirror-s1".into(),
+            project_name: "__assistant__".into(),
             text: "hi".into(),
             origin: "telegram".into(),
             trace_origin: None,

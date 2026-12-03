@@ -5,7 +5,9 @@ pub mod gpu;
 pub mod install;
 pub mod transcribe;
 pub mod voice;
+pub mod voice_chat_learning;
 pub mod voice_hints;
+pub mod voice_understood;
 
 use crate::{api, Server};
 use axum::body::Bytes;

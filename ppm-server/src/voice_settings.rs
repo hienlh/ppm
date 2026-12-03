@@ -417,6 +417,28 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 
 // ---- fading ---------------------------------------------------------------------------------------------------------
 
+pub(crate) fn self_learning_on(config: &Value) -> bool {
+    config["enabled"] == true && config["self_learning"] == true
+}
+
+/// Every word the user gave or PPM learned for `project`: its own, what it learned, then everyone's (`vocabularyOf`).
+pub(crate) fn vocabulary_of(config: &Value, project: &str) -> Vec<String> {
+    let own = project_words(config, project);
+    let mut out = Vec::new();
+    for w in list(&own, "words").iter().filter_map(Value::as_str) {
+        out.push(w.to_owned());
+    }
+    for l in list(&own, "learned") {
+        if let Some(w) = l["word"].as_str() {
+            out.push(w.to_owned());
+        }
+    }
+    for w in list(config, "words").iter().filter_map(Value::as_str) {
+        out.push(w.to_owned());
+    }
+    out
+}
+
 pub(crate) fn self_taught(l: &Value) -> bool {
     matches!(l["source"].as_str(), Some("cleanup" | "chat"))
 }
@@ -1122,7 +1144,7 @@ async fn write(State(s): State<Server>, body: Bytes) -> Result<Response, Failure
 
 /// Strict read of the `voice_message` settings row inside a write transaction: propagates SQLite
 /// and JSON parse errors instead of silently defaulting to an empty object and overwriting user data.
-fn read_config_strict(tx: &Connection) -> Result<Value, String> {
+pub(crate) fn read_config_strict(tx: &Connection) -> Result<Value, String> {
     let raw: Option<String> = tx
         .query_row("SELECT value FROM settings WHERE key = 'voice_message'", [], |r| r.get(0))
         .optional()

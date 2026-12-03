@@ -975,6 +975,7 @@ mod tests {
         // Send clean user turn opening.
         tx.send(Lifecycle::UserMessage {
             session_id: "asst-lag".into(),
+            project_name: "__assistant__".into(),
             text: "check status".into(),
             origin: "ws".into(),
             trace_origin: None,
