@@ -1881,7 +1881,7 @@ mod router_fallback_tests {
     #[test]
     fn instance_and_assistant_env_propagate_profile_instance_id_and_assistant_db() {
         let dir = tempfile::tempdir().unwrap();
-        let mut server = open_offline_server(dir.path(), "ppm-rs.db").unwrap();
+        let (mut server, _direct_token) = open_offline_server(dir.path(), "ppm-rs.db").unwrap();
         // Offline server (port == 0): empty PPM_PROFILE and empty PPM_INSTANCE_ID
         assert_eq!(server.profile_name(), None);
         assert_eq!(
