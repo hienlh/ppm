@@ -598,6 +598,89 @@ async function testLiveEnsureSupervisor() {
       "live __ensure_supervisor__ after clean takedown (no status.json): Rust leaves PPM down",
       `exit=${rsRun3.exitCode} wd=${JSON.stringify(rsWd3)} down=${rsStillDown}`,
     );
+
+    // 3d. Give-up notification fires ONCE on first give-up, then is suppressed on next run.
+    const guNow = Date.now();
+    const guStarts = Array.from({ length: 5 }, (_, i) => guNow - 60_000 * (5 - i));
+    const guState = { starts: guStarts, bootHandledAt: guNow - 1000 };
+    const guStatus = { state: "running", supervisorPid: 999999, port: TS_PORT, host: "127.0.0.1" };
+    writeFileSync(join(tsDir, "watchdog-state.json"), JSON.stringify(guState));
+    writeFileSync(join(tsDir, "status.json"), JSON.stringify(guStatus));
+    writeFileSync(join(rsDir, "watchdog-state.json"), JSON.stringify(guState));
+    writeFileSync(
+      join(rsDir, "status.json"),
+      JSON.stringify({ ...guStatus, port: RS_PORT }),
+    );
+    // Ensure notifications.events.memory is enabled and telegram/ntfy are off so offline bwrap runs cleanly.
+    const rsGuDb = new Database(join(rsDir, "ppm-rs.db"));
+    rsGuDb
+      .query("INSERT OR REPLACE INTO settings(key, value) VALUES('notifications', ?)")
+      .run(JSON.stringify({ events: { memory: true }, delay_seconds: 0, telegram: false, ntfy: false }));
+    rsGuDb.close();
+
+    const tsGuDriver = `
+      import { runEnsureSupervisor } from "/oracle/src/services/supervisor-watchdog/ensure-supervisor.ts";
+      const dir = ${JSON.stringify(tsDir)};
+      const notified = [];
+      const first = await runEnsureSupervisor({
+        ppmDir: dir,
+        start: async () => { throw new Error("unexpected start"); },
+        notifyGaveUp: async (starts) => { notified.push(starts); },
+      });
+      const second = await runEnsureSupervisor({
+        ppmDir: dir,
+        start: async () => { throw new Error("unexpected start"); },
+        notifyGaveUp: async (starts) => { notified.push(starts); },
+      });
+      console.log(JSON.stringify({ first, second, notified }));
+    `;
+    const tsGu = runCmd(
+      [BUN, "-e", tsGuDriver],
+      { HOME: "/scratch/home", PATH: "/tools:/usr/bin", PPM_HOME: tsDir },
+      10_000,
+    );
+    const rsGu1 = runCmd(
+      [RS_BIN, "__ensure_supervisor__"],
+      { HOME: "/scratch/home", PATH: "/tools:/usr/bin", PPM_RS_HOME: rsDir, PPM_RS_PORT: "0" },
+      10_000,
+    );
+    const rsGu2 = runCmd(
+      [RS_BIN, "__ensure_supervisor__"],
+      { HOME: "/scratch/home", PATH: "/tools:/usr/bin", PPM_RS_HOME: rsDir, PPM_RS_PORT: "0" },
+      10_000,
+    );
+    let tsGuJson = null;
+    try {
+      tsGuJson = JSON.parse(tsGu.stdout.trim().split("\n").pop());
+    } catch {}
+    const rsGuDbRead = new Database(join(rsDir, "ppm-rs.db"), { readonly: true });
+    const rsFeedRows = rsGuDbRead
+      .query("SELECT kind, title, body FROM notification_feed WHERE title = 'PPM is down'")
+      .all();
+    rsGuDbRead.close();
+    const rsGuState = JSON.parse(readFileSync(join(rsDir, "watchdog-state.json"), "utf-8"));
+    const rsGuLog = readFileSync(join(rsDir, "ppm.log"), "utf-8");
+
+    assert(
+      tsGu.exitCode === 0 &&
+        tsGuJson?.first?.action === "give-up" &&
+        tsGuJson?.second?.action === "none" &&
+        tsGuJson?.second?.reason === "gave-up" &&
+        deepEq(tsGuJson?.notified, [5]),
+      "live give-up notification: TS notifies once on first give-up and suppresses follow-up",
+      `exit=${tsGu.exitCode} out=${tsGu.stdout.trim()} err=${tsGu.stderr.trim()}`,
+    );
+    assert(
+      rsGu1.exitCode === 0 &&
+        rsGu2.exitCode === 0 &&
+        typeof rsGuState.gaveUpAt === "number" &&
+        rsGuLog.includes("PPM was started 5 times in 30 minutes") &&
+        rsFeedRows.length === 1 &&
+        rsFeedRows[0].title === "PPM is down" &&
+        rsFeedRows[0].body.includes("5 times in 30 minutes"),
+      "live give-up notification: Rust delivers 'PPM is down' once and suppresses follow-up",
+      `exits=${rsGu1.exitCode}/${rsGu2.exitCode} rows=${JSON.stringify(rsFeedRows)} state=${JSON.stringify(rsGuState)} err=${rsGu1.stderr.trim()} ${rsGu2.stderr.trim()}`,
+    );
   } finally {
     try {
       decoy.kill("SIGKILL");

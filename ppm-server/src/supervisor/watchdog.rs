@@ -7,7 +7,7 @@
 //! without opening SQLite or starting a Tokio runtime.
 use crate::{
     assistant::restart_news::StartReason,
-    storage,
+    notifications, storage,
     supervisor::{
         autostart,
         start_reason::{now_ms, write_restart_request},
@@ -685,8 +685,57 @@ fn spawn_detached_supervisor(
     Ok(())
 }
 
+/// Best-effort coalesced `"PPM is down"` alert when the watchdog hits its 30-minute restart cap
+/// (`notifyGaveUp` in `b22b8718:src/services/supervisor-watchdog/ensure-supervisor.ts`).
+/// Only called on `EnsureAction::GiveUp`; the healthy/wait/start paths never open SQLite or Tokio.
+fn notify_gave_up_best_effort(home: &Path, starts: usize) {
+    let home = home.to_path_buf();
+    let deliver = move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        let payload = notifications::Payload {
+            title: "PPM is down".into(),
+            body: format!(
+                "PPM went down {starts} times in 30 minutes; its watchdog stopped restarting it for now. Start it with 'ppm start' once the machine has memory again."
+            ),
+            project: String::new(),
+            session_id: String::new(),
+            ..Default::default()
+        };
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                notifications::broadcast_standalone(
+                    &home,
+                    "memory",
+                    payload,
+                    Some("watchdog-gave-up"),
+                ),
+            )
+            .await
+        });
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let _ = std::thread::spawn(deliver).join();
+    } else {
+        deliver();
+    }
+}
+
 /// Run one watchdog pass against `home` (`ppm __ensure_supervisor__`).
 pub fn run_ensure_supervisor(home: &Path) -> storage::Result<EnsureAction> {
+    run_ensure_supervisor_with(home, &mut notify_gave_up_best_effort)
+}
+
+/// Testable entry point accepting a custom `notify_gave_up` sink (matching TS `EnsureRunOptions`).
+pub fn run_ensure_supervisor_with(
+    home: &Path,
+    notify_gave_up: &mut dyn FnMut(&Path, usize),
+) -> storage::Result<EnsureAction> {
     let status = read_status(home);
     let has_status = status.is_object() && !status.as_object().is_none_or(|m| m.is_empty());
     let written = status_written_at(home);
@@ -741,6 +790,7 @@ pub fn run_ensure_supervisor(home: &Path) -> storage::Result<EnsureAction> {
                     "PPM was started {starts} times in 30 minutes and is down again: not starting it again for now"
                 ),
             );
+            notify_gave_up(home, *starts);
         }
         EnsureAction::Start { why, after_wait_ms } => {
             let waited = after_wait_ms
@@ -1014,5 +1064,164 @@ mod tests {
         assert_eq!(c, SystemCommit { free_mb: 1000, limit_mb: 32000 });
         assert!(commit_exhausted(Some(&c)));
         assert_eq!(describe_commit(&c), "1.0 of 31.3 GB free");
+    }
+
+    #[test]
+    fn give_up_notifies_once_and_suppresses_next_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let now = now_ms();
+        let starts: Vec<i64> = (0..MAX_STARTS)
+            .map(|i| now - 60_000 * (MAX_STARTS as i64 - i as i64))
+            .collect();
+        write_watchdog_state(
+            home,
+            &WatchdogState {
+                starts,
+                boot_handled_at: Some(now - 1_000),
+                waiting_since: None,
+                gave_up_at: None,
+            },
+        );
+        fs::write(
+            home.join("status.json"),
+            r#"{"state":"running","supervisorPid":999999}"#,
+        )
+        .unwrap();
+
+        let mut delivered = Vec::new();
+        let first = run_ensure_supervisor_with(home, &mut |_h, n| delivered.push(n)).unwrap();
+        assert_eq!(first, EnsureAction::GiveUp { starts: MAX_STARTS });
+        assert_eq!(delivered, vec![MAX_STARTS]);
+
+        // Second run while rate limit holds: suppressed ("gave-up"), no duplicate notification.
+        let second = run_ensure_supervisor_with(home, &mut |_h, n| delivered.push(n)).unwrap();
+        assert_eq!(
+            second,
+            EnsureAction::None {
+                reason: "gave-up".into()
+            }
+        );
+        assert_eq!(delivered, vec![MAX_STARTS]);
+        assert!(
+            !home.join("ppm-rs.db").exists(),
+            "custom sink / non-DB path must never create ppm-rs.db"
+        );
+    }
+
+    #[test]
+    fn give_up_best_effort_delivers_to_feed_and_ntfy_once_and_respects_memory_switch() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let srv_received = received.clone();
+        let srv_stop = stop.clone();
+        let server_thread = std::thread::spawn(move || {
+            while !srv_stop.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        srv_received
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        {
+            let db = storage::open(home).unwrap();
+            notifications::write(
+                &db,
+                "ntfy",
+                &json!({
+                    "server": format!("http://{addr}"),
+                    "topic": "ppm-watchdog-test",
+                    "token": ""
+                }),
+            )
+            .unwrap();
+            notifications::write(
+                &db,
+                "notifications",
+                &json!({
+                    "events": { "memory": true },
+                    "delay_seconds": 0,
+                    "telegram": false,
+                    "ntfy": true
+                }),
+            )
+            .unwrap();
+        }
+
+        let now = now_ms();
+        let starts: Vec<i64> = (0..MAX_STARTS)
+            .map(|i| now - 60_000 * (MAX_STARTS as i64 - i as i64))
+            .collect();
+        write_watchdog_state(
+            home,
+            &WatchdogState {
+                starts,
+                boot_handled_at: Some(now - 1_000),
+                waiting_since: None,
+                gave_up_at: None,
+            },
+        );
+        fs::write(
+            home.join("status.json"),
+            r#"{"state":"running","supervisorPid":999999}"#,
+        )
+        .unwrap();
+
+        // First GiveUp -> records feed row AND posts once to ntfy.
+        let first = run_ensure_supervisor(home).unwrap();
+        assert_eq!(first, EnsureAction::GiveUp { starts: MAX_STARTS });
+
+        // Second run -> suppressed ("gave-up"), MUST NOT post or insert a second feed row.
+        let second = run_ensure_supervisor(home).unwrap();
+        assert_eq!(
+            second,
+            EnsureAction::None {
+                reason: "gave-up".into()
+            }
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = server_thread.join();
+
+        let db = storage::open(home).unwrap();
+        let rows: Vec<(String, String, String)> = db
+            .prepare("SELECT kind, title, body FROM notification_feed ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 1, "expected exactly one feed row, got {rows:?}");
+        assert_eq!(rows[0].0, "other");
+        assert_eq!(rows[0].1, "PPM is down");
+        assert!(rows[0].2.contains("5 times in 30 minutes"));
+
+        let posts = received.lock().unwrap();
+        assert_eq!(posts.len(), 1, "expected exactly one ntfy POST, got {}", posts.len());
+        assert!(posts[0].contains("PPM is down"));
+        assert!(posts[0].contains("5 times in 30 minutes"));
     }
 }

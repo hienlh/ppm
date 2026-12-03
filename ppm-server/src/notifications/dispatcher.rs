@@ -1,10 +1,11 @@
 //! The dispatcher every producer goes through: switch, delay, replace, "still unseen?", then the feed
 //! and each channel. Producers in other phases call [`broadcast`]; nothing here knows who they are.
 use super::{feed, ntfy, push::service as push, settings, telegram};
-use crate::{api, Server};
+use crate::{api, storage, Server};
 use serde_json::json;
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{LazyLock, Mutex},
     time::Duration,
 };
@@ -272,6 +273,117 @@ async fn deliver(
         "[notify] Notification {kind} session={} → push {push_result}, telegram {telegram_result}, ntfy {ntfy_result}",
         if event.session_id.is_empty() { "-" } else { &event.session_id }
     );
+}
+
+/// Standalone notification broadcast for CLI paths (such as the watchdog `GiveUp` alert) when
+/// no `Server` is running. Opens `<home>/ppm-rs.db` only when the database already exists, checks
+/// `events[kind]`, records the in-app feed row, and fans out best-effort to Web Push/FCM, Telegram,
+/// and ntfy coalesced under `coalesce_key`.
+pub async fn broadcast_standalone(
+    home: &Path,
+    kind: &str,
+    event: Payload,
+    coalesce_key: Option<&str>,
+) -> Outcome {
+    if !home.join("ppm-rs.db").is_file() {
+        return Outcome::Off;
+    }
+    let home_buf = home.to_path_buf();
+    let kind_owned = kind.to_owned();
+    let event_for_db = event.clone();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let db = storage::open(&home_buf).map_err(|e| e.to_string())?;
+        let config = settings::resolve(super::read(&db, "notifications").as_ref());
+        if config["events"][&kind_owned] != true {
+            return Ok(None);
+        }
+        let _ = feed::record(
+            &db,
+            &feed::Input {
+                kind: feed::kind_for_event(&kind_owned),
+                project: &event_for_db.project,
+                session_id: Some(&event_for_db.session_id),
+                schedule_id: event_for_db.schedule_id.as_deref(),
+                title: &event_for_db.title,
+                body: &event_for_db.body,
+            },
+        );
+        Ok::<_, String>(Some((
+            config,
+            super::device_name(&db),
+            ntfy::saved(&db),
+            telegram::token(&db),
+            telegram::chats(&db),
+        )))
+    })
+    .await;
+    let (config, device, ntfy_config, bot, chats) = match loaded {
+        Ok(Ok(Some(v))) => v,
+        Ok(Ok(None)) => return Outcome::Off,
+        Ok(Err(err)) => {
+            eprintln!("[notify] standalone delivery of {kind} failed: {err}");
+            return Outcome::Off;
+        }
+        Err(err) => {
+            eprintln!("[notify] standalone delivery of {kind} failed: {err}");
+            return Outcome::Off;
+        }
+    };
+
+    let base_url = crate::supervisor::state::read_status(home)
+        .get("shareUrl")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let urgent = URGENT.contains(&kind);
+    let tag = match coalesce_key {
+        Some(k) => format!("ppm-{k}"),
+        None if !event.session_id.is_empty() => format!("ppm-{}", event.session_id),
+        None => format!("ppm-{kind}-{}", uuid::Uuid::new_v4()),
+    };
+
+    let push_part = async {
+        let (title, body) = super::format::push(&event, &device);
+        let message = push::Message {
+            title,
+            body,
+            path: super::format::payload_path(&event),
+            tag,
+            project: event.project.clone(),
+            session_id: event.session_id.clone(),
+            provider_id: event.provider_id.clone().unwrap_or_default(),
+            kind: Some(feed::kind_for_event(kind).to_owned()),
+            urgent,
+        };
+        let r = push::send_standalone(home, &message, base_url.as_deref()).await;
+        format!("sent={} failed={} removed={}", r.sent, r.failed, r.removed)
+    };
+    let telegram_part = async {
+        if config["telegram"] != true {
+            return "off".to_owned();
+        }
+        telegram::deliver(&bot, &chats, &event, &device, base_url.as_deref()).await
+    };
+    let ntfy_part = async {
+        if config["ntfy"] != true {
+            return "off".to_owned();
+        }
+        let Some(c) = ntfy_config else {
+            return "not set up".to_owned();
+        };
+        match ntfy::send(&c, &event, &device, urgent, base_url.as_deref()).await {
+            Ok(()) => "sent".to_owned(),
+            Err(e) => {
+                eprintln!("[notify] ntfy failed: {}", ntfy::loggable(&e.message, &c));
+                "failed".to_owned()
+            }
+        }
+    };
+    let (push_result, telegram_result, ntfy_result) = tokio::join!(push_part, telegram_part, ntfy_part);
+    eprintln!(
+        "[notify] Standalone notification {kind} → push {push_result}, telegram {telegram_result}, ntfy {ntfy_result}"
+    );
+    Outcome::Sent
 }
 
 /// Sessions PPM created have their provider recorded; others have no row.
