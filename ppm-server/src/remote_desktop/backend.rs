@@ -2058,7 +2058,11 @@ impl HostBackend for SystemHostBackend {
         {
             super::host::list_darwin_displays()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            super::displays_win32::list_windows_displays()
+        }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
         match detect_linux_session() {
             Some(LinuxSession::X11 { display, .. }) => probe_x11(&display).displays,
             _ => Vec::new(),

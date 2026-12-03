@@ -773,10 +773,20 @@ impl OggOpusDemuxer {
 // Clipboard helpers (`remote-desktop-clipboard.ts`)
 // -----------------------------------------------------------------------------
 
+const WIN_CLIPBOARD_READ: &str = concat!(
+    "$t = Get-Clipboard -Raw; if ($null -eq $t) { '' } else ",
+    "{ [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t)) }",
+);
+const WIN_CLIPBOARD_WRITE: &str = concat!(
+    "Set-Clipboard -Value ",
+    "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd())))",
+);
+
 #[derive(Debug, Clone)]
 pub struct ClipboardTool {
     pub read: Vec<String>,
     pub write: Vec<String>,
+    pub base64: bool,
     pub install: Option<&'static str>,
 }
 
@@ -790,10 +800,29 @@ fn clipboard_tool_for_platform(plat: &str, session: Option<&LinuxSession>) -> Op
             return Some(ClipboardTool {
                 read: vec!["pbpaste".into()],
                 write: vec!["pbcopy".into()],
+                base64: false,
                 install: None,
             });
         }
         return None;
+    }
+    if plat == "win32" {
+        let pwsh = [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+        ];
+        let mut read: Vec<String> = pwsh.iter().map(|s| (*s).into()).collect();
+        read.push(WIN_CLIPBOARD_READ.into());
+        let mut write: Vec<String> = pwsh.iter().map(|s| (*s).into()).collect();
+        write.push(WIN_CLIPBOARD_WRITE.into());
+        return Some(ClipboardTool {
+            read,
+            write,
+            base64: true,
+            install: None,
+        });
     }
     if plat != "linux" {
         return None;
@@ -810,12 +839,14 @@ fn clipboard_tool_for_platform(plat: &str, session: Option<&LinuxSession>) -> Op
                         "text/plain".into(),
                     ],
                     write: vec!["wl-copy".into()],
+                    base64: false,
                     install: Some("wl-clipboard"),
                 })
             } else {
                 Some(ClipboardTool {
                     read: Vec::new(),
                     write: Vec::new(),
+                    base64: false,
                     install: Some("wl-clipboard"),
                 })
             }
@@ -825,18 +856,21 @@ fn clipboard_tool_for_platform(plat: &str, session: Option<&LinuxSession>) -> Op
                 Some(ClipboardTool {
                     read: vec!["xclip".into(), "-selection".into(), "clipboard".into(), "-o".into()],
                     write: vec!["xclip".into(), "-selection".into(), "clipboard".into(), "-i".into()],
+                    base64: false,
                     install: Some("xclip"),
                 })
             } else if find_on_path("xsel").is_some() {
                 Some(ClipboardTool {
                     read: vec!["xsel".into(), "--clipboard".into(), "--output".into()],
                     write: vec!["xsel".into(), "--clipboard".into(), "--input".into()],
+                    base64: false,
                     install: Some("xsel"),
                 })
             } else {
                 Some(ClipboardTool {
                     read: Vec::new(),
                     write: Vec::new(),
+                    base64: false,
                     install: Some("xclip"),
                 })
             }
@@ -857,6 +891,42 @@ fn clipboard_support_for_platform(plat: &str, session: Option<&LinuxSession>) ->
         .and_then(linux_install_action)
         .unwrap_or(Value::Null);
     json!({ "available": false, "action": action })
+}
+
+fn truncate_clipboard_utf16(text: &str, max_utf16: usize) -> String {
+    let mut units = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let need = ch.len_utf16();
+        if units + need > max_utf16 {
+            return text[..end].to_string();
+        }
+        units += need;
+        end = idx + ch.len_utf8();
+    }
+    text.to_string()
+}
+
+fn decode_clipboard_output(stdout: &[u8], base64: bool) -> Option<String> {
+    let raw = String::from_utf8_lossy(stdout);
+    let text = if base64 {
+        use base64::Engine as _;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .ok()?;
+        let decoded = String::from_utf8_lossy(&bytes).into_owned();
+        if decoded.is_empty() {
+            return None;
+        }
+        decoded
+    } else {
+        raw.into_owned()
+    };
+    Some(truncate_clipboard_utf16(&text, MAX_CLIPBOARD_CHARS))
 }
 
 pub async fn read_host_clipboard() -> Option<String> {
@@ -883,28 +953,36 @@ pub async fn read_host_clipboard() -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    if text.encode_utf16().count() > MAX_CLIPBOARD_CHARS {
-        return Some(text.chars().take(MAX_CLIPBOARD_CHARS).collect());
-    }
-    Some(text)
+    decode_clipboard_output(&out.stdout, tool.base64)
 }
 
-pub async fn write_host_clipboard(text: &str) -> bool {
-    let session = detect_linux_session();
-    let Some(tool) = clipboard_tool(session.as_ref()) else {
-        return false;
-    };
+async fn write_clipboard_with_tool(
+    tool: &ClipboardTool,
+    session: Option<&LinuxSession>,
+    text: &str,
+    timeout: Duration,
+) -> bool {
     if tool.write.is_empty() {
         return false;
     }
+    if tool.base64 && (text.is_empty() || text.encode_utf16().count() > MAX_CLIPBOARD_CHARS) {
+        return false;
+    }
+    let payload = if tool.base64 {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .encode(text.as_bytes())
+            .into_bytes()
+    } else {
+        text.as_bytes().to_vec()
+    };
     let mut cmd = Command::new(&tool.write[0]);
     cmd.args(&tool.write[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    if let Some(ref s) = session {
+    if let Some(s) = session {
         for (k, v) in linux_session_env(s) {
             cmd.env(k, v);
         }
@@ -912,14 +990,37 @@ pub async fn write_host_clipboard(text: &str) -> bool {
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes()).await;
-        let _ = stdin.shutdown().await;
+    let mut stdin = child.stdin.take();
+    let outcome = tokio::time::timeout(timeout, async {
+        if let Some(mut pipe) = stdin.take() {
+            if pipe.write_all(&payload).await.is_err() {
+                return false;
+            }
+            if pipe.shutdown().await.is_err() {
+                return false;
+            }
+            drop(pipe);
+        }
+        matches!(child.wait().await, Ok(st) if st.success())
+    })
+    .await;
+    match outcome {
+        Ok(true) => true,
+        Ok(false) | Err(_) => {
+            drop(stdin);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            false
+        }
     }
-    matches!(
-        tokio::time::timeout(CLIPBOARD_TIMEOUT, child.wait()).await,
-        Ok(Ok(st)) if st.success()
-    )
+}
+
+pub async fn write_host_clipboard(text: &str) -> bool {
+    let session = detect_linux_session();
+    let Some(tool) = clipboard_tool(session.as_ref()) else {
+        return false;
+    };
+    write_clipboard_with_tool(&tool, session.as_ref(), text, CLIPBOARD_TIMEOUT).await
 }
 
 // -----------------------------------------------------------------------------
@@ -1265,16 +1366,21 @@ pub(crate) fn list_darwin_displays() -> Vec<RemoteDisplay> {
 
 pub async fn build_capabilities(auth_enabled: bool, backend: &dyn HostBackend) -> Value {
     let plat = node_platform();
-    let (mac_perms, darwin_displays) = if plat == "darwin" {
+    let (mac_perms, platform_displays) = if plat == "darwin" {
         let perms = mac_permission_status();
         let displays = tokio::task::spawn_blocking(list_darwin_displays)
             .await
             .unwrap_or_default();
         (perms, displays)
+    } else if plat == "win32" {
+        let displays = tokio::task::spawn_blocking(super::displays_win32::list_windows_displays)
+            .await
+            .unwrap_or_default();
+        ((true, true), displays)
     } else {
         ((true, true), Vec::new())
     };
-    build_capabilities_for_platform(plat, auth_enabled, backend, mac_perms, darwin_displays).await
+    build_capabilities_for_platform(plat, auth_enabled, backend, mac_perms, platform_displays).await
 }
 
 async fn build_capabilities_for_platform(
@@ -1282,7 +1388,7 @@ async fn build_capabilities_for_platform(
     auth_enabled: bool,
     backend: &dyn HostBackend,
     mac_perms: (bool, bool),
-    darwin_displays: Vec<RemoteDisplay>,
+    platform_displays: Vec<RemoteDisplay>,
 ) -> Value {
     let session = if plat == "linux" {
         backend.detect_session()
@@ -1291,7 +1397,7 @@ async fn build_capabilities_for_platform(
     };
     let platform_supported = match plat {
         "linux" => session.is_some(),
-        "darwin" => true,
+        "darwin" | "win32" => true,
         _ => false,
     };
 
@@ -1303,8 +1409,8 @@ async fn build_capabilities_for_platform(
     let ffmpeg_available = caps.ffmpeg.is_some();
 
     let mut requirements: Vec<Value> = Vec::new();
-    let mut displays: Vec<RemoteDisplay> = if plat == "darwin" {
-        darwin_displays
+    let mut displays: Vec<RemoteDisplay> = if matches!(plat, "darwin" | "win32") {
+        platform_displays
     } else {
         Vec::new()
     };
@@ -1321,6 +1427,11 @@ async fn build_capabilities_for_platform(
                 "kind": "terminal",
                 "label": "Install with Homebrew",
                 "command": "brew install ffmpeg",
+            }));
+        } else if plat == "win32" {
+            ff_actions.push(json!({
+                "kind": "install",
+                "label": "Install ffmpeg",
             }));
         }
         ff_actions.push(json!({
@@ -1443,10 +1554,10 @@ async fn build_capabilities_for_platform(
             .iter()
             .filter(|r| r["gates"].as_str() == Some("video"))
             .all(|r| r["ok"].as_bool() == Some(true));
-    let input_supported = if plat == "darwin" {
-        true
-    } else {
-        backend.input_available()
+    let input_supported = match plat {
+        "darwin" | "win32" => true,
+        "linux" => backend.input_available(),
+        _ => false,
     };
     let input_ready = input_supported
         && requirements
@@ -1979,5 +2090,215 @@ mod darwin_caps_tests {
             run_mac_permission_action_with("darwin", "accessibility", "reattach", || true, || true, || true, |_, _| {}),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod win32_caps_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn win32_capabilities_match_ts_shape_displays_ffmpeg_clipboard_audio_privacy_resolutions() {
+        let backend = super::super::backend::SystemHostBackend;
+        let sample_displays = vec![
+            RemoteDisplay {
+                id: r"\\.\DISPLAY1".into(),
+                label: "Display 1".into(),
+                primary: true,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                capture_index: 0,
+            },
+            RemoteDisplay {
+                id: r"\\.\DISPLAY2".into(),
+                label: "Display 2".into(),
+                primary: false,
+                x: -2560,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                capture_index: 1,
+            },
+        ];
+
+        let caps =
+            build_capabilities_for_platform("win32", true, &backend, (true, true), sample_displays)
+                .await;
+        assert_eq!(caps["platform"], "win32");
+        assert_eq!(caps["platformSupported"], true);
+        assert_eq!(caps["authRequired"], true);
+        assert_eq!(
+            caps["displays"],
+            json!([
+                {
+                    "id": r"\\.\DISPLAY1",
+                    "label": "Display 1",
+                    "primary": true,
+                    "x": 0,
+                    "y": 0,
+                    "width": 1920,
+                    "height": 1080,
+                    "captureIndex": 0,
+                },
+                {
+                    "id": r"\\.\DISPLAY2",
+                    "label": "Display 2",
+                    "primary": false,
+                    "x": -2560,
+                    "y": 0,
+                    "width": 2560,
+                    "height": 1440,
+                    "captureIndex": 1,
+                },
+            ])
+        );
+        let reqs = caps["requirements"].as_array().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["id"], "ffmpeg");
+        assert_eq!(reqs[0]["gates"], "video");
+        assert_eq!(
+            reqs[0]["actions"],
+            json!([
+                { "kind": "install", "label": "Install ffmpeg" },
+                { "kind": "link", "label": "Download page", "url": "https://ffmpeg.org/download.html" },
+            ])
+        );
+        assert_eq!(caps["videoReady"], reqs[0]["ok"]);
+        assert_eq!(caps["videoAvailable"], reqs[0]["ok"]);
+        assert_eq!(caps["inputReady"], true);
+        assert_eq!(caps["inputAvailable"], true);
+        assert_eq!(caps["clipboard"], json!({ "available": true, "action": null }));
+        assert_eq!(
+            caps["audio"],
+            json!({
+                "available": false,
+                "reason": "Windows has no loopback capture ffmpeg can use — enable \"Stereo Mix\" in Sound settings, or install a virtual audio cable.",
+            })
+        );
+        assert_eq!(
+            caps["privacy"],
+            json!({
+                "available": false,
+                "reason": "Only implemented on Linux (X11) so far.",
+                "canBlank": false,
+            })
+        );
+        assert_eq!(
+            caps["resolutions"],
+            json!({
+                "output": null,
+                "modes": [],
+                "reason": "Only implemented on Linux (X11) so far.",
+            })
+        );
+
+        let tool = clipboard_tool_for_platform("win32", None).expect("win32 clipboard tool");
+        assert!(tool.base64);
+        assert_eq!(tool.install, None);
+        assert_eq!(tool.read[0], "powershell");
+        assert!(tool.read.last().unwrap().contains("Get-Clipboard -Raw"));
+        assert_eq!(tool.write[0], "powershell");
+        assert!(tool.write.last().unwrap().contains("Set-Clipboard -Value"));
+
+        // Unsupported platforms stay unsupported.
+        let freebsd =
+            build_capabilities_for_platform("freebsd", true, &backend, (true, true), Vec::new())
+                .await;
+        assert_eq!(freebsd["platformSupported"], false);
+        assert_eq!(freebsd["requirements"], json!([]));
+        assert_eq!(freebsd["displays"], json!([]));
+        assert_eq!(freebsd["videoReady"], false);
+        assert_eq!(freebsd["inputReady"], false);
+    }
+
+    #[test]
+    fn clipboard_read_bounds_non_bmp_text_by_utf16_code_units() {
+        use base64::Engine as _;
+
+        // 32,769 emoji = 65,538 UTF-16 code units; must truncate to 32,768 emoji (65,536 units).
+        let emoji_over = "😀".repeat(32_769);
+        assert_eq!(emoji_over.encode_utf16().count(), 65_538);
+        let b64 = format!(
+            "{}\r\n",
+            base64::engine::general_purpose::STANDARD.encode(emoji_over.as_bytes())
+        );
+        let decoded = decode_clipboard_output(b64.as_bytes(), true).expect("base64 clipboard");
+        assert_eq!(decoded.chars().count(), 32_768);
+        assert_eq!(decoded.encode_utf16().count(), MAX_CLIPBOARD_CHARS);
+
+        // Plain (non-base64) path enforces the same UTF-16 bound.
+        let plain = decode_clipboard_output(emoji_over.as_bytes(), false).expect("plain clipboard");
+        assert_eq!(plain.chars().count(), 32_768);
+        assert_eq!(plain.encode_utf16().count(), MAX_CLIPBOARD_CHARS);
+
+        // Boundary where a surrogate pair would straddle unit 65,536 keeps valid UTF-8 <= 65,536.
+        let straddle = format!("a{}", "😀".repeat(32_768));
+        assert_eq!(straddle.encode_utf16().count(), 65_537);
+        let bounded = truncate_clipboard_utf16(&straddle, MAX_CLIPBOARD_CHARS);
+        assert_eq!(bounded.chars().count(), 32_768); // 'a' + 32,767 emoji
+        assert_eq!(bounded.encode_utf16().count(), 65_535);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clipboard_write_enforces_single_deadline_on_stalled_helper_and_fails_on_broken_pipe() {
+        // 32,768 emoji = 65,536 UTF-16 units (valid max), 131 KiB UTF-8 -> ~175 KiB base64 payload,
+        // larger than the OS pipe buffer so write_all blocks if the helper never reads stdin.
+        let large_valid = "😀".repeat(32_768);
+        assert_eq!(large_valid.encode_utf16().count(), MAX_CLIPBOARD_CHARS);
+
+        let stalled_tool = ClipboardTool {
+            read: Vec::new(),
+            write: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+            base64: true,
+            install: None,
+        };
+        let start = Instant::now();
+        let ok = write_clipboard_with_tool(
+            &stalled_tool,
+            None,
+            &large_valid,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(!ok, "stalled helper must time out and return false");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stalled helper exceeded deadline: {:?}",
+            start.elapsed()
+        );
+
+        // Helper that exits 0 without consuming stdin causes a broken pipe -> must return false.
+        let closed_stdin_tool = ClipboardTool {
+            read: Vec::new(),
+            write: vec!["sh".into(), "-c".into(), "exit 0".into()],
+            base64: true,
+            install: None,
+        };
+        let ok = write_clipboard_with_tool(
+            &closed_stdin_tool,
+            None,
+            &large_valid,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(!ok, "broken pipe on stdin must return false even if helper exits 0");
+
+        // Helper that consumes stdin succeeds and receives exact UTF-8 base64 payload.
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let dest = tmp.path().to_string_lossy().into_owned();
+        let ok_tool = ClipboardTool {
+            read: Vec::new(),
+            write: vec!["sh".into(), "-c".into(), "cat > \"$1\"".into(), "_".into(), dest],
+            base64: true,
+            install: None,
+        };
+        let sample = "hello 😀 tiếng Việt";
+        let ok = write_clipboard_with_tool(&ok_tool, None, sample, Duration::from_secs(2)).await;
+        assert!(ok, "healthy helper must return true");
+        let written = std::fs::read(tmp.path()).unwrap();
+        assert_eq!(decode_clipboard_output(&written, true).as_deref(), Some(sample));
     }
 }
