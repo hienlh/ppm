@@ -167,7 +167,7 @@ impl Target {
                 Some(open_fn) => open_fn(&open_path, flags)?,
                 None => Connection::open_with_flags(&open_path, flags)?,
             };
-            #[cfg(unix)]
+            #[cfg(all(unix, ppm_bundled_sqlite))]
             {
                 use std::os::fd::AsRawFd;
                 let fail = || Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into());
@@ -176,6 +176,14 @@ impl Target {
                 let (sql_dev, sql_ino, sql_nlink) =
                     unix_sqlite_fd_identity(&db, Some(file.as_raw_fd())).map_err(|_| fail())?;
                 if (self.saved.is_some() && sql_nlink == 0) || (sql_dev, sql_ino) != (checked_dev, checked_ino) {
+                    drop(db);
+                    return Err(fail());
+                }
+            }
+            #[cfg(all(unix, not(ppm_bundled_sqlite)))]
+            {
+                let fail = || Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into());
+                if self.saved.is_some() && !matches!(unix_sqlite_has_moved(&db), Ok(false)) {
                     drop(db);
                     return Err(fail());
                 }
@@ -252,20 +260,25 @@ impl Target {
                 Some(open_fn) => open_fn(Path::new(&fd_link), flags)?,
                 None => Connection::open_with_flags(&fd_link, flags)?,
             };
-            // Inspect SQLite's own open file descriptor directly so a transient swap restored
-            // between `open_with_flags` and the pathname checks cannot slip through.
-            let (sql_dev, sql_ino, sql_nlink) =
-                match unix_sqlite_fd_identity(&db, Some(file.as_raw_fd())) {
-                    Ok(id) => id,
-                    Err(_) => {
-                        drop(db);
-                        return Err(fail());
-                    }
-                };
-            if sql_nlink == 0
-                || (sql_dev, sql_ino) != (checked_dev, checked_ino)
-                || !matches!(unix_sqlite_has_moved(&db), Ok(false))
+            // Inspect SQLite's own open file descriptor directly when compiled against the
+            // audited bundled amalgamation; otherwise fall back to public `SQLITE_FCNTL_HAS_MOVED`
+            // without touching private SQLite struct layout.
+            #[cfg(ppm_bundled_sqlite)]
             {
+                let (sql_dev, sql_ino, sql_nlink) =
+                    match unix_sqlite_fd_identity(&db, Some(file.as_raw_fd())) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            drop(db);
+                            return Err(fail());
+                        }
+                    };
+                if sql_nlink == 0 || (sql_dev, sql_ino) != (checked_dev, checked_ino) {
+                    drop(db);
+                    return Err(fail());
+                }
+            }
+            if !matches!(unix_sqlite_has_moved(&db), Ok(false)) {
                 drop(db);
                 return Err(fail());
             }
@@ -321,18 +334,23 @@ impl Target {
                 Some(open_fn) => open_fn(native, open_flags)?,
                 None => Connection::open_with_flags(native, open_flags)?,
             };
-            use std::os::fd::AsRawFd;
-            let (sql_dev, sql_ino, sql_nlink) =
-                match unix_sqlite_fd_identity(&db, Some(file.as_raw_fd())) {
-                    Ok(id) => id,
-                    Err(_) => {
-                        drop(db);
-                        return Err(fail());
-                    }
-                };
-            if sql_nlink == 0
-                || (sql_dev, sql_ino) != (checked_dev, checked_ino)
-                || !matches!(unix_sqlite_has_moved(&db), Ok(false))
+            #[cfg(ppm_bundled_sqlite)]
+            {
+                use std::os::fd::AsRawFd;
+                let (sql_dev, sql_ino, sql_nlink) =
+                    match unix_sqlite_fd_identity(&db, Some(file.as_raw_fd())) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            drop(db);
+                            return Err(fail());
+                        }
+                    };
+                if sql_nlink == 0 || (sql_dev, sql_ino) != (checked_dev, checked_ino) {
+                    drop(db);
+                    return Err(fail());
+                }
+            }
+            if !matches!(unix_sqlite_has_moved(&db), Ok(false))
                 || check_unix_binding().is_err()
             {
                 drop(db);
@@ -794,13 +812,53 @@ pub(super) async fn with_file<T: Send + 'static>(
     .map_err(|e| bad(e.to_string()))?
 }
 
-/// Prefix of SQLite's Unix `unixFile` struct (`os_unix.c`, stable since SQLite 3.6).
-/// Verified at runtime against `SQLITE_FCNTL_VFS_POINTER`, VFS name `"unix"`, `szOsFile`,
-/// alignment, non-null `pMethod`, matching `pVfs`, non-negative `h` distinct from `exclude_fd`,
-/// and `fstat(h)` as a regular file so any VFS wrapper or layout drift fails closed.
+/// Exact locked bundled SQLite amalgamation audited for `UnixFilePrefix`
+/// (`libsqlite3-sys 0.40.0` `sqlite3/sqlite3.c`: `pMethod`, `pVfs`, `pInode`, `h`).
+/// Any future `libsqlite3-sys` bump fails this compile-time check until the new bundled
+/// `struct unixFile` prefix is re-audited and these constants are updated.
+#[cfg(all(unix, ppm_bundled_sqlite))]
+const AUDITED_SQLITE_VERSION_NUMBER: i32 = 3_054_001;
+#[cfg(all(unix, ppm_bundled_sqlite))]
+const AUDITED_SQLITE_SOURCE_ID: &std::ffi::CStr =
+    c"2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76";
+
+#[cfg(all(unix, ppm_bundled_sqlite))]
+const _: () = {
+    assert!(rusqlite::ffi::SQLITE_VERSION_NUMBER == AUDITED_SQLITE_VERSION_NUMBER);
+    let expected = AUDITED_SQLITE_SOURCE_ID.to_bytes();
+    let actual = rusqlite::ffi::SQLITE_SOURCE_ID.to_bytes();
+    assert!(expected.len() == actual.len());
+    let mut i = 0;
+    while i < expected.len() {
+        assert!(expected[i] == actual[i]);
+        i += 1;
+    }
+};
+
+/// Confirms at runtime that the linked SQLite library is the exact audited bundled amalgamation
+/// before any `UnixFilePrefix` access is attempted.
+#[cfg(all(unix, ppm_bundled_sqlite))]
+fn is_verified_audited_sqlite() -> bool {
+    use rusqlite::ffi;
+    use std::ffi::CStr;
+    unsafe {
+        if ffi::sqlite3_libversion_number() != AUDITED_SQLITE_VERSION_NUMBER {
+            return false;
+        }
+        let src = ffi::sqlite3_sourceid();
+        !src.is_null() && CStr::from_ptr(src) == AUDITED_SQLITE_SOURCE_ID
+    }
+}
+
+/// Prefix of SQLite's Unix `unixFile` struct in the locked bundled `libsqlite3-sys 0.40.0`
+/// amalgamation (`sqlite3/sqlite3.c`: `pMethod`, `pVfs`, `pInode`, `h`).
+/// Compiled and used ONLY under `ppm_bundled_sqlite` (never against an external system `libsqlite3`),
+/// and gated at runtime by exact `sqlite3_libversion_number()` + `sqlite3_sourceid()`, VFS identity
+/// `"unix"`, `szOsFile`, alignment, non-null `pMethod`, matching `pVfs`, non-negative `h` distinct
+/// from `exclude_fd`, and `fstat(h)` as a regular file.
 /// (`p_inode` is intentionally not required to be non-null because macOS non-POSIX locking
 /// styles such as flock/AFP/dotlock leave `pInode == NULL` while still setting `h`.)
-#[cfg(unix)]
+#[cfg(all(unix, ppm_bundled_sqlite))]
 #[repr(C)]
 struct UnixFilePrefix {
     p_method: *const rusqlite::ffi::sqlite3_io_methods,
@@ -833,7 +891,8 @@ fn unix_sqlite_has_moved(db: &Connection) -> std::io::Result<bool> {
 /// Returns `(dev, ino, nlink)` for SQLite's own open file descriptor on `"main"` without
 /// taking ownership, duplicating, or closing the descriptor (closing any dup on POSIX drops
 /// `fcntl` advisory locks held on the inode).
-#[cfg(unix)]
+/// Only compiled for the audited bundled SQLite amalgamation (`ppm_bundled_sqlite`).
+#[cfg(all(unix, ppm_bundled_sqlite))]
 fn unix_sqlite_fd_identity(
     db: &Connection,
     exclude_fd: Option<std::os::fd::RawFd>,
@@ -849,6 +908,9 @@ fn unix_sqlite_fd_identity(
     };
 
     let err = |msg: &'static str| io::Error::other(msg);
+    if !is_verified_audited_sqlite() {
+        return Err(err("sqlite runtime does not match audited bundled amalgamation"));
+    }
     let (file_ptr, vfs_ptr) = unsafe {
         let handle = db.handle();
         let mut file_ptr: *mut ffi::sqlite3_file = ptr::null_mut();
@@ -1192,9 +1254,13 @@ mod tests {
         drop(held);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, ppm_bundled_sqlite))]
     #[test]
     fn unix_sqlite_fd_identity_matches_opened_file_and_distinguishes_siblings() {
+        assert!(
+            is_verified_audited_sqlite(),
+            "bundled Unix build must link the exact audited SQLite amalgamation"
+        );
         let dir = tempfile::tempdir().unwrap();
         let db_a = dir.path().join("a.sqlite");
         let db_b = dir.path().join("b.sqlite");
