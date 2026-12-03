@@ -1,6 +1,6 @@
 #!/bin/sh
-# Paired supervisor / autostart / watchdog / tunnels / share-host contract runner inside a private bwrap namespace.
-#   PPM_RS_BINARY=<binary> [PPM_RS_PORT=8413] [PPM_TS_PORT=8415] tests/contracts/run-p15-supervisor.sh [p15-supervisor-core|p15-supervisor-tunnels|p15-supervisor-share-host|p15-autostart|p15-watchdog]
+# Paired supervisor / autostart / watchdog / tunnels / share-host / cloud-ws contract runner inside a private bwrap namespace.
+#   PPM_RS_BINARY=<binary> [PPM_RS_PORT=8413] [PPM_TS_PORT=8415] tests/contracts/run-p15-supervisor.sh [p15-supervisor-core|p15-supervisor-tunnels|p15-supervisor-share-host|p15-supervisor-cloud-ws|p15-autostart|p15-watchdog]
 set -eu
 if [ "${1:-}" != --inside-scope ]; then
     exec systemd-run --user --scope --slice=app.slice -p CPUQuota=800% -p MemoryMax=8G -p MemorySwapMax=0 -q -- "$0" --inside-scope "$@"
@@ -53,6 +53,18 @@ if [ "$suite" = p15-supervisor-tunnels ] || [ "$suite" = p15-supervisor-share-ho
     sed -i \
         -e 's/^const READY_TIMEOUT_MS = 30_000;$/const READY_TIMEOUT_MS = Number(process.env.PPM_SUPERVISOR_TUNNEL_TIMEOUT_MS || 30_000);/' \
         "$scratch/source/src/services/share-host/share-host-connector.ts"
+fi
+
+if [ "$suite" = p15-supervisor-cloud-ws ]; then
+    sed -i \
+        -e 's/^const BACKOFF_STEPS = \[1000, 2000, 4000, 8000, 15000, 30000, 60000\];$/const BACKOFF_STEPS = process.env.PPM_CLOUD_WS_BACKOFF_MS ? process.env.PPM_CLOUD_WS_BACKOFF_MS.split(",").map(Number) : [1000, 2000, 4000, 8000, 15000, 30000, 60000];/' \
+        -e 's/^const HEARTBEAT_INTERVAL_MS = 60_000;.*$/const HEARTBEAT_INTERVAL_MS = Number(process.env.PPM_CLOUD_WS_HEARTBEAT_INTERVAL_MS || 60_000);/' \
+        -e 's/}, 500); \/\/ 500ms for DB auth round-trip/}, Number(process.env.PPM_CLOUD_WS_AUTH_DELAY_MS || 500));/' \
+        "$scratch/source/src/services/cloud-ws.service.ts"
+    sed -i \
+        -e 's/^const BACKOFF_BASE_MS = 1000;$/const BACKOFF_BASE_MS = Number(process.env.PPM_SUPERVISOR_BACKOFF_BASE_MS || 1000);/' \
+        -e 's/^  const CLOUD_MONITOR_INTERVAL_MS = 60_000;.*$/  const CLOUD_MONITOR_INTERVAL_MS = Number(process.env.PPM_CLOUD_MONITOR_INTERVAL_MS || 60_000);/' \
+        "$scratch/source/src/services/supervisor.ts"
 fi
 
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \

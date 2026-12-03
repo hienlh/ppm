@@ -940,6 +940,15 @@ impl TunnelController {
         (st.named_tunnel_mode.clone(), st.sharing_enabled)
     }
 
+    /// Current public PPM tunnel URL (if any), used by Cloud WS heartbeats and `status` command.
+    pub fn current_tunnel_url(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tunnel_url
+            .clone()
+    }
+
     /// PIDs owned by the tunnel controller that server-tree kills must never touch.
     pub fn protected_pids(&self) -> Vec<u32> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
