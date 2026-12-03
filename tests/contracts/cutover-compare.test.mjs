@@ -420,6 +420,63 @@ register("pagination fails closed as DIFF (incomplete) on truncation, empty page
   assert.equal(exactEnd.items.length, 200);
 });
 
+register("pagination requires exact {sessions:[], hasMore:boolean} envelope and rejects missing/null hasMore as DIFF", async () => {
+  const oneRow = [{ id: "first", title: "First", isPinned: false, providerId: "claude" }];
+
+  // Missing hasMore on full identical 1-row pages (limit=1) -> DIFF on both chat rows.
+  const missingFlag = await compareChatSessions({
+    targets: ["demo"],
+    limit: 1,
+    fetchPage: async () => okObj({ sessions: oneRow }),
+  });
+  assert.equal(missingFlag.sessionsRow.pass, false, "missing hasMore must be DIFF");
+  assert.equal(missingFlag.titlesPinsRow.pass, false, "missing hasMore must fail chat-titles-pins");
+  assert.equal(missingFlag.hadErrors, true);
+  assert.match(missingFlag.sessionsRow.details, /expected \{sessions:\[\], hasMore:boolean\}/);
+
+  // Null hasMore on full identical 1-row pages (limit=1) -> DIFF on both chat rows.
+  const nullFlag = await compareChatSessions({
+    targets: ["demo"],
+    limit: 1,
+    fetchPage: async () => okObj({ sessions: oneRow, hasMore: null }),
+  });
+  assert.equal(nullFlag.sessionsRow.pass, false, "null hasMore must be DIFF");
+  assert.equal(nullFlag.titlesPinsRow.pass, false, "null hasMore must fail chat-titles-pins");
+  assert.equal(nullFlag.hadErrors, true);
+  assert.match(nullFlag.sessionsRow.details, /expected \{sessions:\[\], hasMore:boolean\}/);
+
+  // Bare array without hasMore envelope -> DIFF.
+  const bareArr = await compareChatSessions({
+    targets: ["demo"],
+    limit: 1,
+    fetchPage: async () => okObj(oneRow),
+  });
+  assert.equal(bareArr.sessionsRow.pass, false, "bare array without hasMore must be DIFF");
+  assert.equal(bareArr.hadErrors, true);
+
+  // Valid non-empty last page with explicit hasMore: false -> PASS.
+  const validFalse = await compareChatSessions({
+    targets: ["demo"],
+    limit: 1,
+    fetchPage: async () => okObj({ sessions: oneRow, hasMore: false }),
+  });
+  assert.equal(validFalse.sessionsRow.pass, true);
+  assert.equal(validFalse.titlesPinsRow.pass, true);
+  assert.equal(validFalse.tsTotal, 1);
+  assert.equal(validFalse.rsTotal, 1);
+
+  // Valid empty last page with explicit hasMore: false -> PASS.
+  const validEmpty = await compareChatSessions({
+    targets: ["demo"],
+    limit: 1,
+    fetchPage: async () => okObj({ sessions: [], hasMore: false }),
+  });
+  assert.equal(validEmpty.sessionsRow.pass, true);
+  assert.equal(validEmpty.titlesPinsRow.pass, true);
+  assert.equal(validEmpty.tsTotal, 0);
+  assert.equal(validEmpty.rsTotal, 0);
+});
+
 register("actual CLI --phase compare reports DIFF when first 5000 sessions match and page 26 diverges", async () => {
   const TOTAL = 5020; // 25 full pages (5000) + 1 final page (20)
   const cacheRoot = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");

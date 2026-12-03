@@ -843,9 +843,10 @@ export async function fetchAllSessions(fetchPage, { limit = 200, maxPages = 10_0
   for (let page = 0; page < maxPages; page++) {
     const resp = await fetchPage(limit, offset);
     const chk = requireOk(resp, (data) => {
-      const arr = arrayOrField(data, "sessions");
-      if (!arr.ok) return arr;
-      return { ok: true, value: { list: arr.value, hasMore: Boolean(data?.hasMore) } };
+      if (!isPlainObject(data) || !Array.isArray(data.sessions) || typeof data.hasMore !== "boolean") {
+        return { ok: false, reason: "expected {sessions:[], hasMore:boolean}" };
+      }
+      return { ok: true, value: { list: data.sessions, hasMore: data.hasMore } };
     });
     if (!chk.valid) return { error: chk.error };
     const { list, hasMore } = chk.value;
