@@ -189,6 +189,26 @@ for (const side of SIDES) {
     { tailPlus, tailMinus, plusLines, minusLines },
   );
 
+  // ECMAScript parseInt leading whitespace parity: U+FEFF is trimmed (+2 -> d,e); U+0085 is NOT (-2 -> NaN -> all 5)
+  const tailBomPlus = await runCli(side, ["logs", "--tail=\uFEFF+2"]);
+  const tailNelMinus = await runCli(side, ["logs", "--tail=\u0085-2"]);
+  const bomBody = tailBomPlus.stdout
+    .split("\n")
+    .filter((l) => /^[a-e]$/.test(l))
+    .join(",");
+  const nelBody = tailNelMinus.stdout
+    .split("\n")
+    .filter((l) => /^[a-e]$/.test(l))
+    .join(",");
+  check(
+    `${side}: logs --tail=\\uFEFF+2 prints d,e and --tail=\\u0085-2 prints a,b,c,d,e`,
+    tailBomPlus.exitCode === 0 &&
+      tailNelMinus.exitCode === 0 &&
+      bomBody === "d,e" &&
+      nelBody === "a,b,c,d,e",
+    { tailBomPlus, tailNelMinus, bomBody, nelBody },
+  );
+
   // Invalid UTF-8 byte renders U+FFFD and continues to valid lines after it
   writeFileSync(logFile, Buffer.from([0x62, 0x61, 0x64, 0xff, 0x62, 0x79, 0x74, 0x65, 0x0a, ...Buffer.from("valid-after-bad-utf8\n")]));
   const lossyRes = await runCli(side, ["logs"]);

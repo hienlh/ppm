@@ -48,9 +48,31 @@ fn is_help_flag(args: &[String]) -> bool {
     args.iter().any(|a| a == "-h" || a == "--help")
 }
 
+/// ECMAScript `WhiteSpace | LineTerminator` (matches `String.prototype.trim` / `parseInt` leading
+/// whitespace: includes `U+FEFF`, excludes `U+0085`).
+fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n'
+            | '\u{b}'
+            | '\u{c}'
+            | '\r'
+            | ' '
+            | '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+            | '\u{feff}'
+    )
+}
+
 /// `"WARN"`, `" warn "` -> `Some("warn")`; anything else -> `None` (`log-levels.ts`).
 pub(crate) fn parse_log_level(raw: &str) -> Option<&'static str> {
-    let lower = raw.trim().to_ascii_lowercase();
+    let lower = raw.trim_matches(is_js_whitespace).to_ascii_lowercase();
     LOG_LEVELS.iter().copied().find(|&lvl| lvl == lower)
 }
 
@@ -103,7 +125,7 @@ pub(crate) fn filter_log_lines<'a>(lines: &[&'a str], min_level: &str) -> Vec<&'
 
 /// Matches JS `parseInt(raw, 10)` for signed decimal integers (`+2`, `-2`, `50`, etc.).
 pub(crate) fn parse_js_int(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim_start();
+    let trimmed = raw.trim_start_matches(is_js_whitespace);
     let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
         (true, r)
     } else if let Some(r) = trimmed.strip_prefix('+') {
@@ -479,10 +501,13 @@ pub(crate) async fn cmd_logs(ctx: CliContext, args: &[String]) {
         Some(lvl) => filter_log_lines(&all_lines, lvl),
         None => all_lines,
     };
-    let tail_str = tail_raw.as_deref().unwrap_or("50");
+    let tail_str = tail_raw
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("50");
     let slice = tail_slice(&shown, tail_str);
     let last_n = slice.join("\n");
-    if last_n.trim().is_empty() {
+    if last_n.trim_matches(is_js_whitespace).is_empty() {
         println!("Log file is empty.");
         return;
     }
@@ -1041,5 +1066,9 @@ mod tests {
         assert_eq!(tail_slice(&lines, "-99"), &[] as &[&str]);
         assert_eq!(tail_slice(&lines, "0"), &["a", "b", "c", "d", "e"]);
         assert_eq!(tail_slice(&lines, "notanumber"), &["a", "b", "c", "d", "e"]);
+        // ECMAScript leading whitespace: U+FEFF is trimmed (parsed as +2 -> d,e),
+        // while U+0085 (NEL) is NOT ECMAScript whitespace (NaN -> all five).
+        assert_eq!(tail_slice(&lines, "\u{FEFF}+2"), &["d", "e"]);
+        assert_eq!(tail_slice(&lines, "\u{0085}-2"), &["a", "b", "c", "d", "e"]);
     }
 }
