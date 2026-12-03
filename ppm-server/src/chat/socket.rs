@@ -4317,9 +4317,13 @@ impl Turn {
         // What else the CLI is started with: its environment, what its MCP config files hold and its handshake.
         let warm_paths:Vec<&str>=[extension_access.as_ref().map(|a|a.path()),spec_access.as_ref().map(|a|a.path()),db_access.as_ref().map(|a|a.path()),
             design_access.as_ref().map(|a|a.path()),tab_access.as_ref().map(|a|a.path()),assistant_access.as_ref().map(|a|a.path())].into_iter().flatten().collect();
+        // Bypass's hard-limit hook is installed only while the switch is on when the CLI starts, and the
+        // hooks are part of what a kept CLI must match, so a switch change never reuses one with the old set.
+        let limits_in_bypass = mode == "bypassPermissions" && super::smart::limits_in_bypass(&self.server);
+        let hooks_init = crate::basic::file_changes::capture::hooks(mode=="bypassPermissions",limits_in_bypass);
         let warm_facts=json!({"cwd":self.cwd,"env":claude_env,"restricted":restricted,"assistant":assistant_cfg,"binding":binding,"design":design,
             "specs":spec_access.as_ref().map(|a|[a.has_specs(),a.has_sessions()]),"configDir":login.config_dir,
-            "init":crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")});
+            "init":hooks_init});
         let warm_print=super::claude_warm::SpawnPrint::new(&args,&warm_paths,warm_facts);
         let adopted=Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.id,&warm_print.digest(login.token.as_deref()),&retry_args);
         let reused=adopted.is_some();
@@ -4348,7 +4352,7 @@ impl Turn {
             if reused { None } else if self.started { torn.or_else(|| Some("resume".into())) } else { torn }
         };
         if !reused {
-        conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
+        conn.initialize_with(hooks_init.clone()).await?;
         }
         self.preview.lock().unwrap().claude_control = Some(conn.controller());
         let mut turn = uuid::Uuid::new_v4().to_string();
@@ -4390,6 +4394,8 @@ impl Turn {
             rule: Option<super::approval_rules::ApprovalRule>,
             /// The Smart hard limits the card showed.
             hard_limits: Vec<crate::smart_approval::types::HardLimitHit>,
+            /// Bypass's hard-limit hook: a refusal is the bare "User denied tool execution".
+            limit_hook: bool,
         }
         let mut pending: HashMap<String, PendingClaudeApproval> = HashMap::new();
         let cwd_str = self.cwd.to_string_lossy().into_owned();
@@ -4529,6 +4535,7 @@ impl Turn {
                                         input: request["input"].clone(),
                                         rule,
                                         hard_limits,
+                                        limit_hook: false,
                                     });
                                     self.approval_with(request, is_extension_turn, false);
                                 }
@@ -4552,7 +4559,7 @@ impl Turn {
                     warm_keep=None;
                     warm_window.respawned();
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
-                    conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
+                    conn.initialize_with(hooks_init.clone()).await?;
                     self.preview.lock().unwrap().claude_control = Some(conn.controller());
                     // Whatever the old CLI was waiting on or about to do went with it.
                     self.held_cards.extend(pending.drain().map(|(id,_)|id));
@@ -4685,8 +4692,8 @@ impl Turn {
                                     json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"User decision"}})
                                 } else {
                                     let reason = match &choice.message {
-                                        Some(m) => format!("User denied tool execution and said what to do instead: {m}"),
-                                        None => "User denied tool execution".into(),
+                                        Some(m) if !entry.limit_hook => format!("User denied tool execution and said what to do instead: {m}"),
+                                        _ => "User denied tool execution".into(),
                                     };
                                     json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}})
                                 }
@@ -5122,24 +5129,41 @@ impl Turn {
                                 input: f["request"]["input"].clone(),
                                 rule: None,
                                 hard_limits: Vec::new(),
+                                limit_hook: false,
                             });
                             let mut ev = json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"});
                             if let Some(rem) = remember {
                                 ev["remember"] = rem;
                             }
                             self.approval(ev, is_extension_turn);
-                        }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
+                        }else if f["request"]["subtype"]=="hook_callback" && matches!(f["request"]["callback_id"].as_str(), Some("approve-write" | "hard-limit")) && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
                             let tool=&f["request"]["input"];
                             let tool_name = tool["tool_name"].as_str().unwrap_or("");
-                            if mode == "bypassPermissions" || tool_name == "AskUserQuestion" {
+                            // Bypass's one check (`hardLimitHook`): a call that hits a hard limit goes
+                            // through the pipeline below with no saved-rule pass and no legacy rule;
+                            // everything else runs as Bypass always has. Turned off mid-chat, it stands aside.
+                            let limit_hook = f["request"]["callback_id"] == "hard-limit";
+                            let mut limit_hits = None;
+                            if limit_hook {
+                                if tool_name.is_empty() || tool_name == "AskUserQuestion" || !super::smart::limits_in_bypass(&self.server) {
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
+                                    continue;
+                                }
+                                let hits = super::smart::fixed_hard_limits(&self.server, tool_name, &tool["tool_input"], &cwd_str, tool["cwd"].as_str());
+                                if hits.is_empty() {
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
+                                    continue;
+                                }
+                                limit_hits = Some(hits);
+                            } else if mode == "bypassPermissions" || tool_name == "AskUserQuestion" {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                 continue;
                             }
-                            if super::allowed_tools::is_preapproved_ppm_mcp_tool(tool_name, attached_ppm_mcp) {
+                            if !limit_hook && super::allowed_tools::is_preapproved_ppm_mcp_tool(tool_name, attached_ppm_mcp) {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                 continue;
                             }
-                            if restricted {
+                            if restricted && !limit_hook {
                                 let call_id = tool["tool_use_id"].as_str();
                                 match decide_assistant_claude(&self.server, &self.id, &turn, turn_origin, &self.cwd, tool_name, &tool["tool_input"], tool["cwd"].as_str(), call_id).await? {
                                     crate::assistant::shell_decision::AssistantDecision::Ask(_) => {}
@@ -5168,7 +5192,7 @@ impl Turn {
                                         continue;
                                     }
                                 }
-                            } else if design_policy {
+                            } else if design_policy && !limit_hook {
                                 if crate::design_mcp::allow_file_tool(&self.cwd, tool_name, &tool["tool_input"]) {
                                     conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                     continue;
@@ -5177,7 +5201,9 @@ impl Turn {
                             // A call that hits a Smart hard limit is never let through by the read-only
                             // pass or a saved rule, nor offers one: only a remembered waiver of exactly its
                             // limits passes, below.
-                            let fixed_limits = if restricted || design_policy {
+                            let fixed_limits = if let Some(hits) = limit_hits {
+                                hits
+                            } else if restricted || design_policy {
                                 Vec::new()
                             } else {
                                 super::smart::fixed_hard_limits(&self.server, tool_name, &tool["tool_input"], &cwd_str, tool["cwd"].as_str())
@@ -5217,7 +5243,8 @@ impl Turn {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                 continue;
                             }
-                            let heavy = if crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
+                            // In Bypass the heavy-command gate is a hook of its own.
+                            let heavy = if !limit_hook && crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
                                 crate::memory_guard::heavy_gate::shell_command_from_input(&tool["tool_input"])
                                     .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
                                     .map(str::to_owned)
@@ -5357,6 +5384,7 @@ impl Turn {
                                 input: tool["tool_input"].clone(),
                                 rule: legacy_rule,
                                 hard_limits: asked,
+                                limit_hook,
                             });
                             self.approval(ev, is_extension_turn);
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}

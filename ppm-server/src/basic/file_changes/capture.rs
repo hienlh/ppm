@@ -4,7 +4,13 @@ use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
 use std::{fs,io::{Read,Write},path::Path};
 
-pub(crate) fn hooks(bypass:bool)->Value {
+/// How long the CLI waits on a hook that may hold a card (`PERMISSION_HOOK_TIMEOUT_SECONDS` in TS):
+/// the longest a timer can wait, i.e. until the person answers.
+pub(crate) const PERMISSION_HOOK_TIMEOUT_SECONDS: u64 = 2_147_483_647 / 1000;
+
+/// The CLI's hooks for a chat. `hard_limits`: Bypass's one check (`hardLimitHook`), installed last
+/// and only while "Always-ask limits also in Bypass" is on when the CLI starts.
+pub(crate) fn hooks(bypass:bool,hard_limits:bool)->Value {
     let matcher=json!({"matcher":"Write|Edit|MultiEdit|NotebookEdit","hookCallbackIds":["capture-write"]});
     let mut pre=vec![matcher.clone()];
     if bypass {
@@ -13,6 +19,9 @@ pub(crate) fn hooks(bypass:bool)->Value {
             "hookCallbackIds":["heavy-gate"],
             "timeout":crate::memory_guard::heavy_gate::SHELL_GATE_HOOK_TIMEOUT_SECONDS
         }));
+        if hard_limits {
+            pre.push(json!({"matcher":".*","hookCallbackIds":["hard-limit"],"timeout":PERMISSION_HOOK_TIMEOUT_SECONDS}));
+        }
     } else {
         pre.push(json!({"hookCallbackIds":["approve-write"]}));
     }
