@@ -3,6 +3,7 @@ pub(crate) mod assistant;
 pub(crate) mod clawbot;
 pub(crate) mod journal;
 pub(crate) mod manager;
+pub(crate) mod notifications;
 pub(crate) mod org;
 pub(crate) mod schedules;
 pub(crate) mod tasks;
@@ -83,6 +84,9 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
     report.add_count("vault_keys", v.keys);
     report.add_count("vault_items", v.items);
     report.add_count("vault_attachments", v.attachments);
+    let n = notifications::import_db(ctx.source, ctx.tx)?;
+    report.add_count("notification_feed", n.feed);
+    report.add_count("notification_settings", n.settings);
     Ok(())
 }
 
