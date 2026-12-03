@@ -7,14 +7,15 @@ pub(crate) mod http_loopback;
 pub(crate) mod profile_argv;
 
 use crate::{
-    basic::settings_config,
+    basic::{settings_config, system_procs::redact_secrets},
     ops::upgrade::VERSION,
     storage,
 };
 use client::{in_ai_chat, note_direct_write, CliClient, CliContext, ClientError};
 use profile_argv::{extract_profile_argv, resolve_cli_profile, PROFILE_ENV};
+use serde::Serialize;
 use serde_json::{json, Value};
-use std::{env, fs, path::Path, time::Duration};
+use std::{env, fs, path::Path, process::Command, time::Duration};
 
 /// Returns true when `args` should be handled by the user CLI rather than the default server
 /// entrypoint (`ppm-server` with no args starts the server on `PPM_RS_PORT`).
@@ -129,12 +130,125 @@ async fn probe_health(port: u16) -> bool {
         .is_ok_and(|r| (200..300).contains(&r.status))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ProcessInfo {
+    pid: u32,
+    command: String,
+    args: String,
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_pgrep_output(output: &str, name: &str) -> Vec<ProcessInfo> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let (pid_str, rest) = trimmed.split_once(' ')?;
+            let pid = pid_str.parse::<u32>().ok()?;
+            Some(ProcessInfo {
+                pid,
+                command: name.to_owned(),
+                args: rest.to_owned(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn scan_proc_processes(name: &str) -> Vec<ProcessInfo> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Ok(pid) = fname.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let args = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if args.contains(name) {
+            out.push(ProcessInfo {
+                pid,
+                command: name.to_owned(),
+                args,
+            });
+        }
+    }
+    out.sort_by_key(|p| p.pid);
+    out
+}
+
+fn find_system_processes(name: &str) -> Vec<ProcessInfo> {
+    #[cfg(windows)]
+    {
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Vec::new();
+        }
+        let script = format!(
+            "Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{name}*' }} | ForEach-Object {{ \"$($_.ProcessId)`t$($_.CommandLine)\" }}"
+        );
+        let Ok(out) = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+        else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        return text
+            .lines()
+            .filter_map(|line| {
+                let (pid_str, args) = line.trim().split_once('\t')?;
+                let pid = pid_str.parse::<u32>().ok()?;
+                if !args.contains(name) {
+                    return None;
+                }
+                Some(ProcessInfo {
+                    pid,
+                    command: name.to_owned(),
+                    args: args.to_owned(),
+                })
+            })
+            .collect();
+    }
+    #[cfg(not(windows))]
+    {
+        match Command::new("pgrep").args(["-afl", name]).output() {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                parse_pgrep_output(&text, name)
+            }
+            Err(_) => {
+                #[cfg(target_os = "linux")]
+                {
+                    scan_proc_processes(name)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Vec::new()
+                }
+            }
+        }
+    }
+}
+
 async fn cmd_status(ctx: &CliContext, args: &[String]) {
     let mut as_json = false;
+    let mut show_all = false;
     for a in args {
         match a.as_str() {
             "--json" => as_json = true,
-            "-a" | "--all" => {}
+            "-a" | "--all" => show_all = true,
             "-h" | "--help" => {
                 println!("Usage: ppm status [options]\n\nShow PPM daemon status\n\nOptions:\n  -a, --all   Show all PPM and cloudflared processes\n  --json      Output as JSON\n  -h, --help  display help for command");
                 return;
@@ -183,43 +297,156 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
         }
     }
 
-    let healthy = match (running, port) {
-        (true, Some(p)) => probe_health(p).await,
-        _ => false,
+    let tracked = json!({
+        "minimalMode": minimal_mode,
+        "running": running,
+        "pid": pid,
+        "port": port,
+        "host": host,
+        "shareUrl": share_url,
+        "tunnelPid": tunnel_pid,
+        "tunnelAlive": tunnel_alive,
+        "supervisorPid": supervisor_pid,
+        "supervisorAlive": supervisor_alive,
+        "state": state,
+        "pausedAt": paused_at,
+        "pauseReason": pause_reason,
+        "lastCrashError": last_crash_error,
+    });
+
+    if show_all {
+        let ppm_procs = find_system_processes("ppm");
+        let cf_procs = find_system_processes("cloudflared");
+
+        if as_json {
+            let out = json!({
+                "tracked": tracked,
+                "ppm": ppm_procs,
+                "cloudflared": cf_procs,
+            });
+            println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| out.to_string()));
+            return;
+        }
+
+        println!("\n  PPM system processes\n");
+        println!("  Tracked daemon:");
+        if running {
+            println!("    Server:  running (PID: {})", pid.unwrap_or(0));
+            if let Some(p) = port {
+                println!("    Local:   http://localhost:{p}/");
+            }
+        } else {
+            println!("    Server:  not running");
+        }
+        if let Some(tpid) = tunnel_pid {
+            println!(
+                "    Tunnel:  {} (PID: {tpid})",
+                if tunnel_alive { "running" } else { "stopped" }
+            );
+        }
+        if let Some(ref url) = share_url {
+            println!("    Share:   {url}");
+        }
+
+        let server_procs: Vec<&ProcessInfo> = ppm_procs
+            .iter()
+            .filter(|p| p.args.contains("ppm") && !p.args.contains("pgrep"))
+            .collect();
+        if !server_procs.is_empty() {
+            println!("\n  PPM-related processes ({}):", server_procs.len());
+            for p in &server_procs {
+                println!("    PID {}  {}", p.pid, redact_secrets(&p.args));
+            }
+        }
+        if !cf_procs.is_empty() {
+            println!("\n  Cloudflared processes ({}):", cf_procs.len());
+            for p in &cf_procs {
+                println!("    PID {}  {}", p.pid, redact_secrets(&p.args));
+            }
+        }
+        if server_procs.is_empty() && cf_procs.is_empty() && !running {
+            println!("\n  No PPM or cloudflared processes found.");
+        }
+        println!();
+        return;
+    }
+
+    let healthy = match port {
+        Some(p) => probe_health(p).await,
+        None => false,
     };
 
     if as_json {
-        let out = json!({
-            "minimalMode": minimal_mode,
-            "running": running,
-            "pid": pid,
-            "port": port,
-            "host": host,
-            "shareUrl": share_url,
-            "tunnelPid": tunnel_pid,
-            "tunnelAlive": tunnel_alive,
-            "supervisorPid": supervisor_pid,
-            "supervisorAlive": supervisor_alive,
-            "state": state,
-            "pausedAt": paused_at,
-            "pauseReason": pause_reason,
-            "lastCrashError": last_crash_error,
-            "healthy": healthy,
-        });
+        let mut out = tracked;
+        out["healthy"] = json!(healthy);
         println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| out.to_string()));
         return;
     }
 
-    if running {
-        println!(
-            "  Status: running (pid {}, port {}, healthy: {})",
-            pid.unwrap_or(0),
-            port.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
-            if healthy { "yes" } else { "no" }
-        );
-    } else {
-        println!("  Status: not running");
+    if !running && !tunnel_alive {
+        println!("  PPM is not running.");
+        return;
     }
+
+    println!("\n  PPM daemon status\n");
+    if let Some(spid) = supervisor_pid {
+        println!(
+            "  Supervisor: {} (PID: {spid})",
+            if supervisor_alive { "running" } else { "stopped" }
+        );
+    }
+    println!(
+        "  Mode:    {}",
+        if minimal_mode {
+            "minimal (chat + editor)"
+        } else {
+            "full"
+        }
+    );
+    let eff_state = state
+        .as_deref()
+        .unwrap_or(if running { "running" } else { "stopped" });
+    if eff_state == "paused" {
+        println!(
+            "  State:   PAUSED — {}",
+            pause_reason.as_deref().unwrap_or("unknown reason")
+        );
+        if let Some(ref at) = paused_at {
+            println!("  Paused:  {at}");
+        }
+        if let Some(ref err) = last_crash_error {
+            println!("  Error:   {err}");
+        }
+        println!("\n  Resume:  ppm restart --force");
+    } else if eff_state == "upgrading" {
+        println!("  State:   UPGRADING");
+    }
+    println!(
+        "  Server:  {} (PID: {})",
+        if running { "running" } else { "stopped" },
+        pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into())
+    );
+    if let Some(p) = port {
+        println!("  Local:   http://localhost:{p}/");
+        println!(
+            "  Health:  {}",
+            if healthy {
+                "ok"
+            } else {
+                "NOT RESPONDING — run: ppm restart"
+            }
+        );
+    }
+    if let Some(tpid) = tunnel_pid {
+        println!(
+            "  Tunnel:  {} (PID: {tpid})",
+            if tunnel_alive { "running" } else { "stopped" }
+        );
+    }
+    if let Some(ref url) = share_url {
+        println!("  Share:   {url}");
+    }
+    println!();
 }
 
 async fn cmd_config(ctx: CliContext, args: &[String]) {
@@ -240,12 +467,16 @@ async fn cmd_config(ctx: CliContext, args: &[String]) {
                 println!("(secret — use the API's masked status endpoint)");
                 return;
             }
-            let value = if ctx.db_path.is_file() {
-                let db = storage::open_db_file(&ctx.home, &ctx.db_file, None)
-                    .unwrap_or_else(|e| fail(&e.to_string()));
-                settings_config::read_key(&db, key).unwrap_or_else(|e| fail(&e.1))
-            } else {
-                settings_config::read_default_key(key)
+            let value = match fs::symlink_metadata(&ctx.db_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    settings_config::read_default_key(key)
+                }
+                Err(e) => fail(&format!("Failed to inspect {}: {e}", ctx.db_path.display())),
+                Ok(_) => {
+                    let db = storage::open_db_file_readonly(&ctx.home, &ctx.db_file)
+                        .unwrap_or_else(|e| fail(&e.to_string()));
+                    settings_config::read_key(&db, key).unwrap_or_else(|e| fail(&e.1))
+                }
             };
             let Some(val) = value else {
                 fail(&format!("Config key \"{key}\" not found"));
@@ -314,5 +545,23 @@ async fn cmd_config(ctx: CliContext, args: &[String]) {
             }
         }
         other => fail(&format!("unknown config subcommand '{other}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pgrep_output_extracts_pid_and_args() {
+        let sample = "1234 /tools/ppm-server __serve__ 8483 127.0.0.1\n5678 cloudflared tunnel --token=secret123\nbadline\n";
+        let procs = parse_pgrep_output(sample, "ppm");
+        assert_eq!(procs.len(), 2);
+        assert_eq!(procs[0].pid, 1234);
+        assert_eq!(procs[0].command, "ppm");
+        assert_eq!(procs[0].args, "/tools/ppm-server __serve__ 8483 127.0.0.1");
+        assert_eq!(procs[1].pid, 5678);
+        assert!(redact_secrets(&procs[1].args).contains("--token=[REDACTED]"));
+        assert!(!redact_secrets(&procs[1].args).contains("secret123"));
     }
 }

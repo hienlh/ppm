@@ -245,6 +245,33 @@ async function rawHttp(port, path, headers = {}) {
       stJson[side].exitCode === 0 && parsed !== null && parsed.running === false && parsed.healthy === false,
       { exitCode: stJson[side].exitCode, stdout: stJson[side].stdout, stderr: stJson[side].stderr },
     );
+
+    const stAllJson = await runCli(side, ["status", "--all", "--json"]);
+    let allParsed = null;
+    try {
+      allParsed = JSON.parse(stAllJson.stdout.trim());
+    } catch {}
+    check(
+      `${side}: stopped status --all --json returns {tracked,ppm,cloudflared}`,
+      stAllJson.exitCode === 0 &&
+        allParsed !== null &&
+        typeof allParsed.tracked === "object" &&
+        allParsed.tracked !== null &&
+        allParsed.tracked.running === false &&
+        !("healthy" in allParsed.tracked) &&
+        Array.isArray(allParsed.ppm) &&
+        Array.isArray(allParsed.cloudflared),
+      { exitCode: stAllJson.exitCode, stdout: stAllJson.stdout.slice(0, 300), stderr: stAllJson.stderr },
+    );
+
+    const stAllHuman = await runCli(side, ["status", "--all"]);
+    check(
+      `${side}: stopped status --all prints process listing`,
+      stAllHuman.exitCode === 0 &&
+        stAllHuman.stdout.includes("PPM system processes") &&
+        stAllHuman.stdout.includes("Tracked daemon:"),
+      { exitCode: stAllHuman.exitCode, stdout: stAllHuman.stdout.slice(0, 300) },
+    );
   }
   check("paired: --version stdout identical", ver.ts.stdout.trim() === ver.rs.stdout.trim());
   check("paired: invalid --profile exit parity", (badProf.ts.exitCode !== 0) === (badProf.rs.exitCode !== 0));
@@ -358,6 +385,67 @@ for (const side of SIDES) {
   // Restore port to this side's assigned scratch port.
   const restorePort = await runCli(side, ["config", "set", "port", String(PORTS[side])]);
   check(`${side}: restore offline config port=${PORTS[side]}`, restorePort.exitCode === 0, restorePort);
+
+  // Corrupt DB must propagate a real read failure (never silently return defaults or overwrite).
+  const corruptPath = join(HOMES[side], "ppm.corrupt.db");
+  writeFileSync(corruptPath, "not-a-sqlite-database");
+  const corruptGet = await runCli(side, ["--profile", "corrupt", "config", "get", "port"]);
+  check(`${side}: corrupt DB config get propagates read error`, corruptGet.exitCode !== 0, corruptGet);
+  const corruptSet = await runCli(side, ["--profile", "corrupt", "config", "set", "device_name", "nope"]);
+  check(
+    `${side}: corrupt DB config set propagates read error and leaves file intact`,
+    corruptSet.exitCode !== 0 && readFileSync(corruptPath, "utf8") === "not-a-sqlite-database",
+    corruptSet,
+  );
+  rmSync(corruptPath, { force: true });
+}
+
+// Rust non-initializing read-only guarantee: older DB with refused --instance AND config get
+// must keep schema, user_version, journal_mode, and absence of auth/WAL completely unchanged.
+{
+  const oldPath = join(HOMES.rs, "ppm.oldtest.db");
+  {
+    const seed = new Database(oldPath);
+    seed.exec("CREATE TABLE legacy(v TEXT); INSERT INTO legacy VALUES('keep'); PRAGMA user_version = 0;");
+    seed.close();
+  }
+  const verifyOldUntouched = (label) => {
+    const db = new Database(oldPath, { readonly: true });
+    try {
+      const uv = db.query("PRAGMA user_version").get().user_version;
+      const jm = db.query("PRAGMA journal_mode").get().journal_mode;
+      const tables = db
+        .query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        .all()
+        .map((r) => r.name);
+      const val = db.query("SELECT v FROM legacy").get()?.v;
+      const hasWal = existsSync(`${oldPath}-wal`);
+      check(
+        label,
+        uv === 0 && jm.toLowerCase() === "delete" && tables.length === 1 && tables[0] === "legacy" && val === "keep" && !hasWal,
+        { uv, jm, tables, val, hasWal },
+      );
+    } finally {
+      db.close();
+    }
+  };
+
+  const refusedOld = await runCli("rs", ["--profile", "oldtest", "--instance", "999999", "config", "set", "device_name", "nope"]);
+  check(
+    "rs: refused --instance against older DB exits non-zero with refusal",
+    refusedOld.exitCode !== 0 && refusedOld.stderr.includes("is instance 999999"),
+    refusedOld,
+  );
+  verifyOldUntouched("rs: refused --instance left older DB schema/user_version/auth/WAL unchanged");
+
+  const getOld = await runCli("rs", ["--profile", "oldtest", "config", "get", "port"]);
+  check(
+    "rs: config get on older DB returns default without mutating DB",
+    getOld.exitCode === 0 && getOld.stdout.includes("port = 8080"),
+    getOld,
+  );
+  verifyOldUntouched("rs: config get left older DB schema/user_version/auth/WAL unchanged");
+  rmSync(oldPath, { force: true });
 }
 
 // =========================================================================
@@ -457,6 +545,44 @@ for (const side of SIDES) {
     );
     const liveGet = await runCli(side, ["config", "get", "device_name"]);
     check(`${side}: config get reflects live server write`, liveGet.exitCode === 0 && liveGet.stdout.includes("device_name = live-box"), liveGet);
+
+    // Live status --all and status --all --json show running PPM process info (and redact secrets)
+    const probeProc = Bun.spawn(["/tools/bun", "-e", "await Bun.sleep(15000)", "ppm-status-probe", "--token=supersecret999"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    try {
+      const liveAllJson = await runCli(side, ["status", "--all", "--json"]);
+      let liveAllParsed = null;
+      try {
+        liveAllParsed = JSON.parse(liveAllJson.stdout.trim());
+      } catch {}
+      const validProcEntries =
+        Array.isArray(liveAllParsed?.ppm) &&
+        liveAllParsed.ppm.some((p) => p.pid === probeProc.pid) &&
+        liveAllParsed.ppm.every((p) => typeof p.pid === "number" && typeof p.command === "string" && typeof p.args === "string");
+      check(
+        `${side}: live status --all --json lists running ppm processes`,
+        liveAllJson.exitCode === 0 &&
+          typeof liveAllParsed?.tracked === "object" &&
+          Array.isArray(liveAllParsed?.cloudflared) &&
+          validProcEntries,
+        { exitCode: liveAllJson.exitCode, ppmCount: liveAllParsed?.ppm?.length },
+      );
+      const liveAllHuman = await runCli(side, ["status", "--all"]);
+      check(
+        `${side}: live status --all prints PPM-related processes listing and redacts secrets`,
+        liveAllHuman.exitCode === 0 &&
+          liveAllHuman.stdout.includes("PPM system processes") &&
+          liveAllHuman.stdout.includes("PPM-related processes (") &&
+          liveAllHuman.stdout.includes(`PID ${probeProc.pid}`) &&
+          liveAllHuman.stdout.includes("--token=[REDACTED]") &&
+          !liveAllHuman.stdout.includes("supersecret999"),
+        { exitCode: liveAllHuman.exitCode, stdout: liveAllHuman.stdout.slice(0, 400) },
+      );
+    } finally {
+      await stopProc(probeProc);
+    }
 
     // Bogus proof server + multi-server ambiguity + --instance disambiguation
     const fakeSrv = startFakeHelloServer("fake-inst-1");

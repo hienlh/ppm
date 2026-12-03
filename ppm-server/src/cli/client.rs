@@ -123,43 +123,64 @@ impl CliContext {
         })
     }
 
-    /// Reads auth token, auth.enabled, and configured port from SQLite (or defaults if DB is absent).
-    fn read_db_auth_and_port(&self) -> (String, bool, u16) {
-        if !self.db_path.is_file() {
-            return (String::new(), true, 8080);
+    /// Reads auth token, auth.enabled, and configured port from SQLite strictly read-only without
+    /// initializing or migrating the database. Real read/corruption/safety failures are propagated.
+    pub(crate) fn read_db_auth_and_port(&self) -> Result<(String, bool, u16), String> {
+        match fs::symlink_metadata(&self.db_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((String::new(), true, 8080));
+            }
+            Err(e) => {
+                return Err(format!("Failed to inspect {}: {e}", self.db_path.display()));
+            }
+            Ok(_) => {}
         }
-        let Ok(db) = storage::open_db_file(&self.home, &self.db_file, None) else {
-            return (String::new(), true, 8080);
+        let db = storage::open_db_file_readonly(&self.home, &self.db_file)
+            .map_err(|e| format!("Failed to read {}: {e}", self.db_path.display()))?;
+        let has_table = |name: &str| -> Result<bool, String> {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [name],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| format!("Failed to read {}: {e}", self.db_path.display()))
         };
-        let token: String = db
-            .query_row("SELECT token FROM auth", [], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let auth_enabled: bool = db
-            .query_row("SELECT value FROM settings WHERE key='auth'", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v["enabled"].as_bool())
-            .unwrap_or(true);
-        let port: u16 = db
-            .query_row("SELECT value FROM settings WHERE key='port'", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.as_u64())
-            .and_then(|p| u16::try_from(p).ok())
-            .filter(|&p| p > 0)
-            .unwrap_or(8080);
-        (token, auth_enabled, port)
+
+        let token: String = if has_table("auth")? {
+            db.query_row("SELECT token FROM auth", [], |r| r.get(0))
+                .optional()
+                .map_err(|e| format!("Failed to read {}: {e}", self.db_path.display()))?
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let (auth_enabled, port) = if has_table("settings")? {
+            let auth_enabled = db
+                .query_row("SELECT value FROM settings WHERE key='auth'", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+                .map_err(|e| format!("Failed to read {}: {e}", self.db_path.display()))?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v["enabled"].as_bool())
+                .unwrap_or(true);
+            let port = db
+                .query_row("SELECT value FROM settings WHERE key='port'", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+                .map_err(|e| format!("Failed to read {}: {e}", self.db_path.display()))?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(8080);
+            (auth_enabled, port)
+        } else {
+            (true, 8080)
+        };
+        Ok((token, auth_enabled, port))
     }
 
     pub fn read_supervisor_status(&self) -> Option<Value> {
@@ -193,9 +214,12 @@ impl CliClient {
         &self.ctx
     }
 
-    async fn resolve(&mut self) -> &ResolvedTarget {
+    async fn resolve(&mut self) -> Result<&ResolvedTarget, ClientError> {
         if self.resolved.is_none() {
-            let (token, auth_enabled, config_port) = self.ctx.read_db_auth_and_port();
+            let (token, auth_enabled, config_port) = self
+                .ctx
+                .read_db_auth_and_port()
+                .map_err(ClientError::ServerRefused)?;
             let preferred = env::var(INSTANCE_ENV).ok().filter(|s| !s.is_empty());
             let supervisor_status = self.ctx.read_supervisor_status();
             let discovery = discover_server(&DiscoveryInput {
@@ -215,7 +239,7 @@ impl CliClient {
                 auth_enabled,
             });
         }
-        self.resolved.as_ref().expect("just initialized")
+        Ok(self.resolved.as_ref().expect("just initialized"))
     }
 
     fn print_target(&self, ep: &ServerEndpoint) {
@@ -241,7 +265,7 @@ impl CliClient {
         }
         let db_file = self.ctx.db_file.clone();
         let (ep, token, auth_enabled) = {
-            let target = self.resolve().await;
+            let target = self.resolve().await?;
             match &target.discovery {
                 Discovery::None => {
                     return Err(ClientError::ServerDown(format!(
@@ -329,5 +353,76 @@ mod tests {
         assert!(ai_chat_write_refusal_with(&a, &b, false).is_none());
         let msg = ai_chat_write_refusal_with(&a, &b, true).unwrap();
         assert!(msg.contains("ppm.dev.db") && msg.contains("ppm-rs.db"));
+    }
+
+    #[tokio::test]
+    async fn refused_instance_leaves_older_db_untouched_and_corrupt_db_propagates_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("ppm.legacy.db");
+        {
+            let seed = rusqlite::Connection::open(&old_path).unwrap();
+            seed.execute_batch(
+                "CREATE TABLE legacy(note TEXT);
+                 INSERT INTO legacy VALUES('v0');
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        }
+        let ctx = CliContext {
+            home: dir.path().to_path_buf(),
+            profile: Some("legacy".into()),
+            db_file: "ppm.legacy.db".into(),
+            db_path: old_path.clone(),
+            strict_instance: Some("999999".into()),
+        };
+        let mut cli = CliClient::new(ctx);
+        let err = cli
+            .request(
+                "PUT",
+                "/settings/config-key",
+                Some(json!({"key": "device_name", "value": "nope"})),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::ServerRefused(ref m) if m.contains("is instance 999999")));
+
+        // Verify older DB was NOT migrated, NOT switched to WAL, and had NO auth/settings created.
+        assert!(!dir.path().join("ppm.legacy.db-wal").exists());
+        let check = storage::open_db_file_readonly(dir.path(), "ppm.legacy.db").unwrap();
+        let uv: i64 = check.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let jm: String = check.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let tables: Vec<String> = check
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(uv, 0);
+        assert_eq!(jm.to_ascii_lowercase(), "delete");
+        assert_eq!(tables, vec!["legacy"]);
+
+        // Corrupt DB propagates a real read failure (ServerRefused, never ServerDown).
+        let corrupt_path = dir.path().join("ppm.corrupt.db");
+        fs::write(&corrupt_path, b"not a sqlite database").unwrap();
+        let corrupt_ctx = CliContext {
+            home: dir.path().to_path_buf(),
+            profile: Some("corrupt".into()),
+            db_file: "ppm.corrupt.db".into(),
+            db_path: corrupt_path,
+            strict_instance: None,
+        };
+        let mut corrupt_cli = CliClient::new(corrupt_ctx);
+        let err = corrupt_cli
+            .request(
+                "PUT",
+                "/settings/config-key",
+                Some(json!({"key": "device_name", "value": "nope"})),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::ServerRefused(ref m) if m.contains("Failed to read")));
     }
 }

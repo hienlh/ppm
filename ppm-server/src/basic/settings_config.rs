@@ -441,10 +441,21 @@ fn section_of(key: &str) -> Option<&'static str> {
     }
 }
 
+fn has_table(c: &Connection, table: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [table],
+        |r| r.get(0),
+    )
+}
+
 pub(crate) fn read_key(c: &Connection, key: &str) -> Result<Option<Value>, Failure> {
     let top = key.split('.').next().unwrap_or_default();
     if top.is_empty() {
         return Ok(None);
+    }
+    if !has_table(c, "settings")? {
+        return Ok(read_default_key(key));
     }
     let Some(cur) = current_top(c, top)? else {
         return Ok(None);

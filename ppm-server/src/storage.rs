@@ -160,7 +160,7 @@ pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> 
     let path = db_path(home)?;
     open_at(&path, known)
 }
-pub fn open_db_file(home: &Path, db_file: &str, known: Option<(u64, u64)>) -> Result<Connection> {
+fn validate_db_file(home: &Path, db_file: &str, known: Option<(u64, u64)>) -> Result<(PathBuf, bool)> {
     if db_file.is_empty()
         || db_file == "."
         || db_file == ".."
@@ -201,6 +201,24 @@ pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
             _ => (),
         }
     }
+    Ok((path, known_match))
+}
+
+/// Opens an existing SQLite database strictly read-only without switching journal mode, creating
+/// tables, running migrations, seeding auth, or modifying `user_version`.
+pub fn open_db_file_readonly(home: &Path, db_file: &str) -> Result<Connection> {
+    let (path, _) = validate_db_file(home, db_file, None)?;
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    db.execute_batch("PRAGMA query_only=ON;")?;
+    Ok(db)
+}
+
+pub fn open_db_file(home: &Path, db_file: &str, known: Option<(u64, u64)>) -> Result<Connection> {
+    let (path, known_match) = validate_db_file(home, db_file, known)?;
     let db = Connection::open(path)?;
     // Set busy_timeout before any pragma or statement so concurrent openers never fail in 0 ms.
     db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
@@ -581,5 +599,48 @@ mod tests {
         drop(upgraded);
         // a second open (columns already there) is a no-op
         open(dir.path()).expect("reopen");
+    }
+
+    #[test]
+    fn open_db_file_readonly_leaves_old_db_unmodified_and_rejects_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ppm.old.db");
+        {
+            let old = Connection::open(&db_path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE legacy(v TEXT);
+                 INSERT INTO legacy VALUES('untouched');
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        }
+        let ro = open_db_file_readonly(dir.path(), "ppm.old.db").expect("readonly open");
+        let val: String = ro.query_row("SELECT v FROM legacy", [], |r| r.get(0)).unwrap();
+        assert_eq!(val, "untouched");
+        let uv: i64 = ro.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let jm: String = ro.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let tables: Vec<String> = ro
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(uv, 0);
+        assert_eq!(jm.to_ascii_lowercase(), "delete");
+        assert_eq!(tables, vec!["legacy"]);
+        assert!(!dir.path().join("ppm.old.db-wal").exists());
+        drop(ro);
+
+        // Corrupt file fails when queried (not silently initialized).
+        fs::write(dir.path().join("ppm.corrupt.db"), b"not a sqlite database").unwrap();
+        let corrupt_res = open_db_file_readonly(dir.path(), "ppm.corrupt.db").and_then(|c| {
+            c.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| r.get::<_, i64>(0))
+                .map_err(Into::into)
+        });
+        assert!(corrupt_res.is_err());
+
+        // Path traversal is rejected.
+        assert!(open_db_file_readonly(dir.path(), "../evil.db").is_err());
     }
 }
