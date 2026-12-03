@@ -1,0 +1,333 @@
+//! Authenticated loopback HTTP client for the `ppm` CLI
+//! (`b22b8718:src/cli/utils/ppm-server-client.ts`).
+//!
+//! Resolves the target server via [`super::discovery::discover_server`] once, prints the stderr
+//! target line, sends the Bearer token only after the HMAC hello proof succeeds, and refuses
+//! cross-DB writes from AI chats (`PPM_ASSISTANT_DB`).
+
+use super::{
+    discovery::{discover_server, Discovery, DiscoveryInput},
+    http_loopback::{self, parse_loopback_url, LoopbackError},
+    profile_argv::INSTANCE_ENV,
+};
+use crate::{
+    ops::{
+        endpoint_file::{db_basename, ServerEndpoint},
+        upgrade::VERSION,
+    },
+    storage,
+};
+use rusqlite::OptionalExtension;
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+#[derive(Debug)]
+pub enum ClientError {
+    ServerDown(String),
+    ServerRefused(String),
+    ServerTimeout(String),
+    ServerHttp(String),
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ServerDown(m)
+            | Self::ServerRefused(m)
+            | Self::ServerTimeout(m)
+            | Self::ServerHttp(m) => f.write_str(m),
+        }
+    }
+}
+
+pub fn in_ai_chat() -> bool {
+    env::var("PPM_AI_CHAT").ok().as_deref() == Some("1")
+}
+
+fn normalize_db_path(p: &Path) -> String {
+    let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = abs.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
+/// Advisory refusal when an AI chat attempts to write a different PPM database than its own
+/// (`aiChatWriteRefusal`).
+pub fn ai_chat_write_refusal(db_path: &Path) -> Option<String> {
+    if !in_ai_chat() {
+        return None;
+    }
+    let expected = env::var("PPM_ASSISTANT_DB").ok().filter(|s| !s.is_empty())?;
+    ai_chat_write_refusal_with(db_path, Path::new(&expected), true)
+}
+
+pub(crate) fn ai_chat_write_refusal_with(
+    db_path: &Path,
+    expected_db: &Path,
+    ai_chat: bool,
+) -> Option<String> {
+    if !ai_chat {
+        return None;
+    }
+    if normalize_db_path(db_path) == normalize_db_path(expected_db) {
+        return None;
+    }
+    let exp_name = db_basename(&expected_db.to_string_lossy()).to_owned();
+    let cur_name = db_basename(&db_path.to_string_lossy()).to_owned();
+    Some(format!(
+        "This chat belongs to the PPM on {exp_name}; this command would change {cur_name}. Run it from that PPM, or give the user the command."
+    ))
+}
+
+/// Prints the direct-write notice to stderr after verifying AI-chat DB scoping (`noteDirectWrite`).
+pub fn note_direct_write(db_path: &Path) -> Result<(), ClientError> {
+    if let Some(why) = ai_chat_write_refusal(db_path) {
+        return Err(ClientError::ServerRefused(why));
+    }
+    let raw = db_path.to_string_lossy();
+    let name = db_basename(&raw);
+    eprintln!("→ No PPM is running on {name}; written directly");
+    Ok(())
+}
+
+pub struct CliContext {
+    pub home: PathBuf,
+    pub profile: Option<String>,
+    pub db_file: String,
+    pub db_path: PathBuf,
+    pub strict_instance: Option<String>,
+}
+
+impl CliContext {
+    pub fn from_profile(profile: Option<String>, strict_instance: Option<String>) -> Result<Self, String> {
+        let home = storage::data_home_path().map_err(|e| e.to_string())?;
+        let db_file = storage::db_file_name(profile.as_deref()).map_err(|e| e.to_string())?;
+        let db_path = home.join(&db_file);
+        Ok(Self {
+            home,
+            profile,
+            db_file,
+            db_path,
+            strict_instance,
+        })
+    }
+
+    /// Reads auth token, auth.enabled, and configured port from SQLite (or defaults if DB is absent).
+    fn read_db_auth_and_port(&self) -> (String, bool, u16) {
+        if !self.db_path.is_file() {
+            return (String::new(), true, 8080);
+        }
+        let Ok(db) = storage::open_db_file(&self.home, &self.db_file, None) else {
+            return (String::new(), true, 8080);
+        };
+        let token: String = db
+            .query_row("SELECT token FROM auth", [], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let auth_enabled: bool = db
+            .query_row("SELECT value FROM settings WHERE key='auth'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v["enabled"].as_bool())
+            .unwrap_or(true);
+        let port: u16 = db
+            .query_row("SELECT value FROM settings WHERE key='port'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(8080);
+        (token, auth_enabled, port)
+    }
+
+    pub fn read_supervisor_status(&self) -> Option<Value> {
+        let raw = fs::read_to_string(self.home.join("status.json")).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+}
+
+struct ResolvedTarget {
+    discovery: Discovery,
+    token: String,
+    auth_enabled: bool,
+}
+
+pub struct CliClient {
+    ctx: CliContext,
+    resolved: Option<ResolvedTarget>,
+    target_printed: AtomicBool,
+}
+
+impl CliClient {
+    pub fn new(ctx: CliContext) -> Self {
+        Self {
+            ctx,
+            resolved: None,
+            target_printed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn context(&self) -> &CliContext {
+        &self.ctx
+    }
+
+    async fn resolve(&mut self) -> &ResolvedTarget {
+        if self.resolved.is_none() {
+            let (token, auth_enabled, config_port) = self.ctx.read_db_auth_and_port();
+            let preferred = env::var(INSTANCE_ENV).ok().filter(|s| !s.is_empty());
+            let supervisor_status = self.ctx.read_supervisor_status();
+            let discovery = discover_server(&DiscoveryInput {
+                db_file: &self.ctx.db_file,
+                profile: self.ctx.profile.as_deref(),
+                token: &token,
+                config_port,
+                strict_instance: self.ctx.strict_instance.as_deref(),
+                preferred_instance: preferred.as_deref(),
+                dir: &self.ctx.home,
+                supervisor_status,
+            })
+            .await;
+            self.resolved = Some(ResolvedTarget {
+                discovery,
+                token,
+                auth_enabled,
+            });
+        }
+        self.resolved.as_ref().expect("just initialized")
+    }
+
+    fn print_target(&self, ep: &ServerEndpoint) {
+        if !self.target_printed.swap(true, Ordering::SeqCst) {
+            let prof = self.ctx.profile.as_deref().unwrap_or("default");
+            let addr = ep.base_url.strip_prefix("http://").unwrap_or(&ep.base_url);
+            eprintln!("→ PPM {prof} ({}) at {addr}", self.ctx.db_file);
+        }
+    }
+
+    /// Calls `/api<path>` on the verified running PPM server (`serverRequest`).
+    pub async fn request(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, ClientError> {
+        if method != "GET" {
+            if let Some(why) = ai_chat_write_refusal(&self.ctx.db_path) {
+                return Err(ClientError::ServerRefused(why));
+            }
+        }
+        let db_file = self.ctx.db_file.clone();
+        let (ep, token, auth_enabled) = {
+            let target = self.resolve().await;
+            match &target.discovery {
+                Discovery::None => {
+                    return Err(ClientError::ServerDown(format!(
+                        "No PPM is running on {db_file} — start it with 'ppm start'"
+                    )));
+                }
+                Discovery::Refused(reason) => {
+                    return Err(ClientError::ServerRefused(reason.clone()));
+                }
+                Discovery::Server(ep) => (ep.clone(), target.token.clone(), target.auth_enabled),
+            }
+        };
+
+        self.print_target(&ep);
+        let Some(lb) = parse_loopback_url(&ep.base_url) else {
+            return Err(ClientError::ServerRefused(format!(
+                "The PPM on {db_file} (pid {}) is not on a loopback address ({})",
+                ep.pid, ep.base_url
+            )));
+        };
+
+        let ua = format!("ppm-cli/{VERSION}");
+        let auth_hdr = format!("Bearer {token}");
+        let mut headers: Vec<(&str, &str)> = vec![("X-PPM-Request", "1"), ("User-Agent", &ua)];
+        if auth_enabled {
+            headers.push(("Authorization", &auth_hdr));
+        }
+        if in_ai_chat() {
+            headers.push(("X-PPM-AI-Chat", "1"));
+        }
+        let payload_bytes = if method == "GET" {
+            None
+        } else {
+            headers.push(("Content-Type", "application/json"));
+            let val = body.unwrap_or_else(|| json!({}));
+            Some(serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec()))
+        };
+
+        let full_path = format!("/api{path}");
+        let reply = http_loopback::request(
+            &lb,
+            method,
+            &full_path,
+            &headers,
+            payload_bytes.as_deref(),
+            timeout,
+        )
+        .await
+        .map_err(|e| match e {
+            LoopbackError::Timeout(_) => ClientError::ServerTimeout(format!(
+                "The PPM at {} did not answer within {}s",
+                ep.base_url,
+                timeout.as_secs().max(1)
+            )),
+            other => ClientError::ServerRefused(format!(
+                "The PPM at {} did not answer ({other})",
+                ep.base_url
+            )),
+        })?;
+
+        let parsed: Option<Value> = serde_json::from_slice(&reply.body).ok();
+        let ok_flag = parsed.as_ref().is_some_and(|v| v["ok"] == true);
+        if !ok_flag {
+            let msg = parsed
+                .as_ref()
+                .and_then(|v| v["error"].as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("HTTP {}", reply.status));
+            return Err(ClientError::ServerHttp(msg));
+        }
+        Ok(parsed.and_then(|mut v| v.get_mut("data").map(Value::take)).unwrap_or(Value::Null))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_chat_write_refusal_blocks_cross_db_and_allows_same_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("ppm-rs.db");
+        let b = dir.path().join("ppm.dev.db");
+        assert!(ai_chat_write_refusal_with(&a, &a, true).is_none());
+        assert!(ai_chat_write_refusal_with(&a, &b, false).is_none());
+        let msg = ai_chat_write_refusal_with(&a, &b, true).unwrap();
+        assert!(msg.contains("ppm.dev.db") && msg.contains("ppm-rs.db"));
+    }
+}

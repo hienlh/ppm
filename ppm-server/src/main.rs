@@ -30,6 +30,7 @@ mod terminal;
 mod api;
 mod body;
 mod basic;
+mod cli;
 mod logs;
 mod ops;
 mod session_trace;
@@ -161,6 +162,7 @@ pub struct Server {
     events: tokio::sync::broadcast::Sender<String>,
     pub(crate) minimal_mode: bool,
     pub(crate) instance_id: String,
+    pub(crate) db_file: String,
     pub(crate) port: u16,
 }
 
@@ -260,6 +262,9 @@ async fn run() -> storage::Result<()> {
             .map_err(|e| -> storage::Error { e.into() })?;
         return Ok(());
     }
+    if cli::is_cli_invocation(&args) {
+        return cli::run(&raw_args).await;
+    }
     let home = storage::data_home()?;
     if let Some(sup_opts) = supervisor::parse_supervise_args(&args) {
         return supervisor::run_supervisor(home, sup_opts, args).await;
@@ -303,7 +308,9 @@ async fn run() -> storage::Result<()> {
         )
     };
 
-    let db = storage::open(&home)?;
+    let effective_profile = storage::active_profile_resolved()?;
+    let db_file = storage::db_file_name(effective_profile.as_deref())?;
+    let db = storage::open_db_file(&home, &db_file, None)?;
     let token: String = db.query_row("SELECT token FROM auth", [], |r| r.get(0))?;
     if args.get(1).map(String::as_str) == Some("token") {
         println!("{token}");
@@ -427,6 +434,7 @@ async fn run() -> storage::Result<()> {
         events: tokio::sync::broadcast::channel(128).0,
         minimal_mode,
         instance_id: instance.clone(),
+        db_file: db_file.clone(),
         port,
     });
     let state=(*root).clone();
@@ -545,6 +553,27 @@ async fn run() -> storage::Result<()> {
     } else {
         None
     };
+    let hello_port = if publish_server_port {
+        ops::cli_hello::start_cli_hello_listener((*root).clone(), port).await
+    } else {
+        None
+    };
+    let bind_host = serve_opts
+        .as_ref()
+        .map(|so| so.host.as_str())
+        .unwrap_or("127.0.0.1");
+    let endpoint_guard = ops::endpoint_file::publish_server_endpoint(
+        &root.home,
+        &ops::endpoint_file::PublishEndpointInfo {
+            port,
+            host: bind_host,
+            db_file: &db_file,
+            version: ops::upgrade::VERSION,
+            instance_id: &root.instance_id,
+            hello_port,
+        },
+    )
+    .ok();
     #[cfg(windows)]
     {
         use axum::serve::ListenerExt;
@@ -559,7 +588,7 @@ async fn run() -> storage::Result<()> {
                 shutdown_net.shutdown(&shutdown_home).await;
                 res?;
             }
-            _ = shutdown_signal() => {
+            _ = server_shutdown_signal() => {
                 shutdown_net.shutdown(&shutdown_home).await;
             }
         }
@@ -574,31 +603,43 @@ async fn run() -> storage::Result<()> {
                 shutdown_net.shutdown(&shutdown_home).await;
                 res?;
             }
-            _ = shutdown_signal() => {
+            _ = server_shutdown_signal() => {
                 shutdown_net.shutdown(&shutdown_home).await;
             }
         }
     }
+    drop(endpoint_guard);
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+async fn server_shutdown_signal() {
     #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            sig.recv().await;
-        } else {
-            std::future::pending::<()>().await;
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).ok();
+        let mut int = signal(SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = async {
+                if let Some(s) = term.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; }
+            } => {}
+            _ = async {
+                if let Some(s) = int.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; }
+            } => {}
         }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+        let mut c = ctrl_c().ok();
+        let mut b = ctrl_break().ok();
+        let mut cl = ctrl_close().ok();
+        let mut sh = ctrl_shutdown().ok();
+        tokio::select! {
+            _ = async { if let Some(s) = c.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+            _ = async { if let Some(s) = b.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+            _ = async { if let Some(s) = cl.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+            _ = async { if let Some(s) = sh.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+        }
     }
 }
 
@@ -991,6 +1032,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         events: tokio::sync::broadcast::channel(128).0,
         minimal_mode: false,
         instance_id: "test-instance".into(),
+        db_file: "ppm-rs.db".into(),
         port: 0,
     });
     let server = (*root).clone();

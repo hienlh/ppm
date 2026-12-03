@@ -16,6 +16,23 @@ const SCHEMA_VERSION: i64 = 3;
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
 
+static SERVER_DB_FILE: OnceLock<String> = OnceLock::new();
+
+pub fn set_server_db_file(name: String) {
+    let _ = SERVER_DB_FILE.set(name);
+}
+
+pub fn server_db_file() -> &'static str {
+    SERVER_DB_FILE.get().map(String::as_str).unwrap_or("ppm-rs.db")
+}
+
+pub fn db_file_name(profile: Option<&str>) -> String {
+    match profile {
+        Some(p) if !p.is_empty() => format!("ppm.{p}.db"),
+        _ => "ppm-rs.db".to_owned(),
+    }
+}
+
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -142,6 +159,16 @@ pub fn open(home: &Path) -> Result<Connection> {
 pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
     let path = db_path(home)?;
     open_at(&path, known)
+}
+pub fn open_db_file(home: &Path, db_file: &str, known: Option<(u64, u64)>) -> Result<Connection> {
+    if db_file.is_empty()
+        || db_file == "."
+        || db_file == ".."
+        || db_file.contains(['/', '\\', '\0'])
+    {
+        return Err("unsafe database file".into());
+    }
+    open_at(&home.join(db_file), known)
 }
 pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
     let home = path.parent().ok_or("database path must have a parent directory")?;

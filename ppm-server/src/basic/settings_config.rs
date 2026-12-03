@@ -242,6 +242,33 @@ fn has_prefix(key: &str, pattern: &str) -> bool {
     k.len() >= p.len() && p.iter().zip(&k).all(|(seg, part)| *seg == "*" || seg == part)
 }
 
+pub(crate) fn is_secret_key(key: &str) -> bool {
+    SECRET.iter().any(|p| has_prefix(key, p))
+}
+
+pub(crate) fn redact_secret_value(key: &str, value: &Value) -> Value {
+    if is_secret_key(key) {
+        return Value::String("[REDACTED]".to_owned());
+    }
+    if let Value::Object(map) = value {
+        let mut out = Map::new();
+        for (k, v) in map {
+            let child = if key.is_empty() {
+                k.clone()
+            } else {
+                format!("{key}.{k}")
+            };
+            out.insert(k.clone(), redact_secret_value(&child, v));
+        }
+        return Value::Object(out);
+    }
+    value.clone()
+}
+
+pub(crate) fn refusal_for(key: &str, ai_chat: bool) -> Option<String> {
+    refusal(key, ai_chat)
+}
+
 fn refusal(key: &str, ai_chat: bool) -> Option<String> {
     if SECRET.iter().any(|p| has_prefix(key, p)) {
         return Some(format!("\"{key}\" is a secret and is never set through `config set`: change it in PPM's Settings."));
@@ -414,6 +441,76 @@ fn section_of(key: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn read_key(c: &Connection, key: &str) -> Result<Option<Value>, Failure> {
+    let top = key.split('.').next().unwrap_or_default();
+    if top.is_empty() {
+        return Ok(None);
+    }
+    let Some(cur) = current_top(c, top)? else {
+        return Ok(None);
+    };
+    let whole = json!({ top: cur });
+    Ok(nested(&whole, key).cloned())
+}
+
+pub(crate) fn read_default_key(key: &str) -> Option<Value> {
+    let top = key.split('.').next().unwrap_or_default();
+    let cur = defaults_of(top)?;
+    let whole = json!({ top: cur });
+    nested(&whole, key).cloned()
+}
+
+fn note_for_key(key: &str) -> Option<&'static str> {
+    match key {
+        "tunnel.enabled" => Some("takes effect on next start (no-supervisor)"),
+        "port" | "host" => Some("takes effect when PPM restarts"),
+        _ => None,
+    }
+}
+
+/// Validates, coerces, and persists a config key directly into `settings` (`PUT /api/settings/config-key`
+/// and offline `ppm config set` fallback).
+pub(crate) fn write_key_direct(
+    c: &Connection,
+    key: &str,
+    raw: &Value,
+    ai_chat: bool,
+) -> Result<(Value, Option<&'static str>), Failure> {
+    if let Some(why) = refusal(key, ai_chat) {
+        return Err(Failure(StatusCode::FORBIDDEN, why));
+    }
+    let top = key.split('.').next().unwrap_or_default().to_string();
+    let current = current_top(c, &top)?;
+    let whole = current.as_ref().map(|v| json!({ top.clone(): v }));
+    let existing = whole.as_ref().and_then(|w| nested(w, key));
+    let declared = ALLOWED.iter().find(|(k, _)| *k == key).map(|(_, t)| *t);
+    if existing.is_none() && declared.is_none() {
+        return Err(Failure(StatusCode::NOT_FOUND, format!("Config key \"{key}\" not found")));
+    }
+    let typed = coerce(existing, raw, declared).map_err(|e| bad(format!("\"{key}\" {e}")))?;
+    let value = checked(key, typed, whole.as_ref().unwrap_or(&Value::Null)).map_err(bad)?;
+    // Stored beside what was stored before, not beside the defaults: only the key written is added.
+    let mut stored = store::get(c, &top)?.unwrap_or_else(|| json!({}));
+    if key == top {
+        stored = value.clone();
+    } else {
+        let mut cursor = &mut stored;
+        let parts: Vec<&str> = key.split('.').skip(1).collect();
+        for part in &parts[..parts.len() - 1] {
+            if !cursor.get(*part).is_some_and(Value::is_object) {
+                cursor[*part] = Value::Object(Map::new());
+            }
+            cursor = cursor.get_mut(*part).expect("just made");
+        }
+        if !cursor.is_object() {
+            *cursor = json!({});
+        }
+        cursor[parts[parts.len() - 1]] = value.clone();
+    }
+    store::put(c, &top, &stored)?;
+    Ok((value, note_for_key(key)))
+}
+
 async fn config_key(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Reply {
     const EXPECTED: &str = "Expected { key, value }";
     let parsed: Option<Value> = serde_json::from_slice(&body).ok();
@@ -427,48 +524,7 @@ async fn config_key(State(s): State<Server>, headers: HeaderMap, body: Bytes) ->
     }
     let events = s.clone();
     let reply_key = key.clone();
-    let (value, note) = db(s, move |c| {
-        let top = key.split('.').next().unwrap_or_default().to_string();
-        let current = current_top(c, &top)?;
-        let whole = current.as_ref().map(|v| json!({ top.clone(): v }));
-        let existing = whole.as_ref().and_then(|w| nested(w, &key));
-        let declared = ALLOWED.iter().find(|(k, _)| *k == key).map(|(_, t)| *t);
-        if existing.is_none() && declared.is_none() {
-            return Err(Failure(StatusCode::NOT_FOUND, format!("Config key \"{key}\" not found")));
-        }
-        let typed = coerce(existing, &raw, declared).map_err(|e| bad(format!("\"{key}\" {e}")))?;
-        let value = checked(&key, typed, whole.as_ref().unwrap_or(&Value::Null)).map_err(bad)?;
-        // Stored beside what was stored before, not beside the defaults: only the key written is added.
-        let mut stored = store::get(c, &top)?.unwrap_or_else(|| json!({}));
-        if key == top {
-            stored = value.clone();
-        } else {
-            let mut cursor = &mut stored;
-            let parts: Vec<&str> = key.split('.').skip(1).collect();
-            for part in &parts[..parts.len() - 1] {
-                if !cursor.get(*part).is_some_and(Value::is_object) {
-                    cursor[*part] = Value::Object(Map::new());
-                }
-                cursor = cursor.get_mut(*part).expect("just made");
-            }
-            if !cursor.is_object() {
-                *cursor = json!({});
-            }
-            cursor[parts[parts.len() - 1]] = value.clone();
-        }
-        store::put(c, &top, &stored)?;
-        Ok(ok(value))
-    })
-    .await
-    .map(|r| {
-        let v = r.0["data"].clone();
-        let note = match reply_key.as_str() {
-            "tunnel.enabled" => Some("takes effect on next start (no-supervisor)"),
-            "port" | "host" => Some("takes effect when PPM restarts"),
-            _ => None,
-        };
-        (v, note)
-    })?;
+    let (value, note) = db(s, move |c| write_key_direct(c, &key, &raw, ai_chat)).await?;
     if let Some(section) = section_of(&reply_key) {
         store::announce(&events, &HeaderMap::new(), section);
     }
@@ -536,5 +592,55 @@ mod tests {
             assert_eq!(body["data"]["key"], "update_channel");
             assert_eq!(body["data"]["value"], ch);
         }
+    }
+
+    #[test]
+    fn secret_key_detection_and_deep_redaction() {
+        assert!(is_secret_key("auth.token"));
+        assert!(is_secret_key("tunnel.namedTunnelToken"));
+        assert!(is_secret_key("tunnel.namedTunnelToken.raw"));
+        assert!(is_secret_key("ai.providers.codex.api_key"));
+        assert!(is_secret_key("assistant.mcp_servers"));
+        assert!(!is_secret_key("tunnel.mode"));
+        assert!(!is_secret_key("auth.enabled"));
+        assert!(!is_secret_key("device_name"));
+
+        let tunnel = json!({"enabled": true, "mode": "named", "namedTunnelToken": "top-secret"});
+        assert_eq!(
+            redact_secret_value("tunnel", &tunnel),
+            json!({"enabled": true, "mode": "named", "namedTunnelToken": "[REDACTED]"})
+        );
+        let auth = json!({"enabled": true, "token": "abc123"});
+        assert_eq!(
+            redact_secret_value("auth", &auth),
+            json!({"enabled": true, "token": "[REDACTED]"})
+        );
+        let ai = json!({"providers": {"codex": {"api_key": "sk-1", "model": "o3"}}});
+        assert_eq!(
+            redact_secret_value("ai", &ai),
+            json!({"providers": {"codex": {"api_key": "[REDACTED]", "model": "o3"}}})
+        );
+    }
+
+    #[test]
+    fn read_and_write_key_direct_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        assert_eq!(read_key(&db, "port").unwrap(), Some(json!(8080)));
+        assert_eq!(read_key(&db, "device_name").unwrap(), Some(json!("")));
+
+        let (v, note) = write_key_direct(&db, "device_name", &json!("my-box"), false).unwrap();
+        assert_eq!(v, json!("my-box"));
+        assert_eq!(note, None);
+        assert_eq!(read_key(&db, "device_name").unwrap(), Some(json!("my-box")));
+
+        let (p, p_note) = write_key_direct(&db, "port", &json!("9091"), false).unwrap();
+        assert_eq!(p, json!(9091));
+        assert_eq!(p_note, Some("takes effect when PPM restarts"));
+        assert_eq!(read_key(&db, "port").unwrap(), Some(json!(9091)));
+
+        // AI chat cannot write exposure keys, and nobody can write secrets.
+        assert!(write_key_direct(&db, "port", &json!("9093"), true).is_err());
+        assert!(write_key_direct(&db, "auth.token", &json!("new"), false).is_err());
     }
 }

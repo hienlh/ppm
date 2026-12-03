@@ -114,7 +114,7 @@ pub(crate) async fn db<T: Send + 'static>(
     action: impl FnOnce(&mut rusqlite::Connection) -> std::result::Result<T, Failure> + Send + 'static,
 ) -> std::result::Result<T, Failure> {
     tokio::task::spawn_blocking(move || {
-        let mut conn = storage::open_known(&s.home,Some(s.db_id))
+        let mut conn = storage::open_db_file(&s.home, &s.db_file, Some(s.db_id))
             .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         action(&mut conn)
     })
