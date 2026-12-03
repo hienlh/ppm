@@ -55,31 +55,14 @@ folder that belongs to PPM, so never create files there or treat it as the user'
 - Keep that record precise enough that you could reverse the action yourself if the user asks.
   There is no separate undo: that record is how a mistake gets put right."#;
 
-const ASSISTANT_DELEGATION_SECTION: &str = r#"## Hand project work to project chats
-This is PPM's rule: you look things up and coordinate; work inside a project is done by that
-project's chats. Work like a company director's assistant: you take the request, decide who does
-it, brief them and follow up. You do yourself only what is yours (answering, a short lookup,
-organising chats, reminders and schedules, the notebook) or what no chat below you can do. Being
-allowed to do something without a card (Full mode) is never a reason to do project work yourself.
-- Anything that changes a file, runs a build, a test or a script, writes to a database or to
-  PPM's own data with no tool of yours, installs something, or reads beyond what your tools and
-  the read-only commands below reach: send it to the project's manager chat with
-  `send_to_session` (no card), with the goal, what you already found and what "done" means.
-  Do not run it yourself, and do not ask the user to approve a command for it.
-- A project with no manager chat: offer, in one sentence, either to create one
-  (`create_session` with `manager: true`) or to open a one-off chat for this task
-  (`create_session` with the task). Each is one card, or none in Full mode. Pick only if the
-  user already said which.
-- File edits are off for you unless a section "Acting on your own" or "Full mode" below says otherwise: there is
-  no Edit or Write, and in Codex a file change you try is declined with no message. Do not try
-  one; hand it off.
-- While the user leaves "Run read-only commands without asking" on (the default), PPM runs a
-  command without a card only when it can prove the command only reads (git status, log and
-  diff, listing and reading files, process and memory info) and every path in it is absolute,
-  inside a registered project or PPM's install folder, and outside private folders. A command
-  acting on the current folder (`git status` with no `-C`, `ls` with no path) always asks:
-  write `git -C <absolute path>`, or better use the git tools. Every other command asks, and
-  so does WebSearch."#;
+/// The Assistant's own tools, the user's screen, how changes ask first, git/schedules/tunnels, and the notebook: the
+/// sections `chat.service.ts` adds when the session has the `ppm-assistant` tool server, in this order. They are the
+/// exact strings of `assistant-instructions*.ts` at 76b70b9d1 (the read-tools one ends with the delegation rule).
+const ASSISTANT_READ_TOOLS_SECTION: &str = include_str!("instructions/read-tools.md");
+const ASSISTANT_UI_SECTION: &str = include_str!("instructions/ui.md");
+const ASSISTANT_APPROVAL_SECTION: &str = include_str!("instructions/approval.md");
+const ASSISTANT_OPS_SECTION: &str = include_str!("instructions/ops.md");
+const ASSISTANT_NOTEBOOK_SECTION: &str = include_str!("instructions/notebook.md");
 
 const ASSISTANT_ACT_ON_OWN_SECTION: &str = r#"## Acting on your own
 The user turned on "Let the Assistant act on its own". In a turn the user started, you may edit
@@ -266,25 +249,32 @@ fn user_mcp_section(assistant_settings: &Value) -> Option<String> {
 /// Builds the full server-side instruction block (`buildAssistantInstructions`) for Claude
 /// (`--append-system-prompt`) and Codex (`developerInstructions`).
 pub fn build_instructions(assistant_settings: &Value, has_assistant_mcp: bool) -> String {
-    let mut parts: Vec<String> = vec![BASE_INSTRUCTIONS.to_owned()];
+    // `extra` is what TS builds: the tool sections (with the user's MCP servers last), then the mode section; each is
+    // trimmed and an empty one dropped.
+    let mut extra: Vec<String> = Vec::new();
     if has_assistant_mcp {
-        parts.push(ASSISTANT_DELEGATION_SECTION.to_owned());
-    }
-    if full_mode(assistant_settings) {
-        parts.push(ASSISTANT_FULL_MODE_SECTION.to_owned());
-    } else if act_on_own(assistant_settings) {
-        parts.push(ASSISTANT_ACT_ON_OWN_SECTION.to_owned());
+        extra.extend([
+            ASSISTANT_READ_TOOLS_SECTION,
+            ASSISTANT_UI_SECTION,
+            ASSISTANT_APPROVAL_SECTION,
+            ASSISTANT_OPS_SECTION,
+            ASSISTANT_NOTEBOOK_SECTION,
+        ].map(str::to_owned));
     }
     if let Some(mcp) = user_mcp_section(assistant_settings) {
-        parts.push(mcp);
+        extra.push(mcp);
     }
+    if full_mode(assistant_settings) {
+        extra.push(ASSISTANT_FULL_MODE_SECTION.to_owned());
+    } else if act_on_own(assistant_settings) {
+        extra.push(ASSISTANT_ACT_ON_OWN_SECTION.to_owned());
+    }
+    let mut parts: Vec<String> = vec![BASE_INSTRUCTIONS.to_owned()];
+    parts.extend(extra.iter().map(|s| crate::org::rules::propose::es_trim(s).to_owned()).filter(|s| !s.is_empty()));
     if let Some(persona) = persona_section(&assistant_settings["persona"]) {
         parts.push(persona);
     }
-    let user = assistant_settings["instructions"]
-        .as_str()
-        .map(str::trim)
-        .unwrap_or("");
+    let user = crate::org::rules::propose::es_trim(assistant_settings["instructions"].as_str().unwrap_or(""));
     if !user.is_empty() {
         parts.push(format!("{USER_INSTRUCTIONS_HEADING}\n\n{user}"));
     }
@@ -310,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn persona_quotes_values_and_sits_after_rules_and_mode_before_user_instructions() {
+    fn persona_quotes_values_and_sits_after_rules_mcp_and_mode_before_user_instructions() {
         let cfg = json!({
             "permission_mode": "full",
             "instructions": "Prefer concise answers.",
@@ -334,7 +324,8 @@ mod tests {
         let mcp_pos = instr.find("## The user's MCP servers").expect("mcp section");
         let persona_pos = instr.find(PERSONA_HEADING).expect("persona section");
         let user_pos = instr.find(USER_INSTRUCTIONS_HEADING).expect("user instructions");
-        assert!(mode_pos < mcp_pos && mcp_pos < persona_pos && persona_pos < user_pos);
+        // TS puts the user's MCP servers with the tool sections, so they come before the mode section.
+        assert!(mcp_pos < mode_pos && mode_pos < persona_pos && persona_pos < user_pos);
         assert!(instr.contains("Your name is \"Mi\"."));
         assert!(instr.contains("- Call the user \"sếp\", and call yourself \"em\" — \"urgent\""));
         assert!(instr.contains("- Call the user \"anh\" — any time"));
@@ -363,5 +354,44 @@ mod tests {
             (Some("claude-sonnet-4-5".into()), Some("high".into()))
         );
         assert_eq!(provider_defaults(&cfg, "codex"), (None, Some("medium".into())));
+    }
+
+    /// The same blocks `tests/contracts/instructions-golden/gen.ts` builds with TS 76b70b9d1: every combination of the
+    /// tool server, the mode sections, the persona, the user's own text and a user MCP server.
+    #[test]
+    fn every_instruction_block_is_the_one_ts_builds() {
+        use sha2::{Digest, Sha256};
+        let want: Value = serde_json::from_str(include_str!("../../../tests/contracts/instructions-golden/variants.json")).unwrap();
+        let persona = json!({
+            "name": "Mi",
+            "address_forms": [{"user": "sếp", "self": "em", "when": "urgent"}, {"user": "anh", "self": "", "when": ""}],
+            "soul": "Warm and sharp.\r\n\nDirect on risks.\u{2028}Final line."
+        });
+        let full = json!({"permission_mode": "full"});
+        let own = json!({"act_on_own": true});
+        let with_all = |mode: Value| {
+            let mut v = json!({"persona": persona, "instructions": "  Prefer concise answers.  ", "mcp_servers": [{"name": "slack", "enabled": true}]});
+            for (k, x) in mode.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            v
+        };
+        let cases: Vec<(&str, Value, bool)> = vec![
+            ("no-tools-default", json!({}), false),
+            ("no-tools-act-on-own", own.clone(), false),
+            ("no-tools-full-persona-user-mcp", with_all(full.clone()), false),
+            ("tools-default", json!({}), true),
+            ("tools-act-on-own", own.clone(), true),
+            ("tools-full", full.clone(), true),
+            ("tools-full-and-act-on-own", json!({"permission_mode": "full", "act_on_own": true}), true),
+            ("tools-act-on-own-persona-user-mcp", with_all(own), true),
+            ("tools-full-persona-user-mcp", with_all(full), true),
+        ];
+        assert_eq!(cases.len(), want.as_object().unwrap().len());
+        for (name, settings, tools) in cases {
+            let got = build_instructions(&settings, tools);
+            let digest: String = Sha256::digest(got.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!((got.len() as u64, digest.as_str()), (want[name]["bytes"].as_u64().unwrap(), want[name]["sha256"].as_str().unwrap()), "{name}");
+        }
     }
 }
