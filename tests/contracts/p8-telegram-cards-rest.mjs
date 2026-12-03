@@ -295,7 +295,7 @@ async function runSide(side) {
     (c) =>
       c.method === "sendMessage" &&
       typeof c.body?.text === "string" &&
-      c.body.text.includes("New card:") &&
+      c.body.text.includes("↩ The manager answered with a new card:") &&
       c.body.text.includes("Pointer fallback card"),
     "fallback card pointer after dropped threaded card",
     20_000,

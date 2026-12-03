@@ -1777,7 +1777,7 @@ mod tests {
         assert_eq!(sent[1]["reply_parameters"]["message_id"], 88);
         assert_ne!(sent[1]["disable_notification"], true, "loud reply thread stays loud on pointer");
         let ptr_text = sent[1]["text"].as_str().unwrap();
-        assert!(ptr_text.contains("New card:"), "{ptr_text}");
+        assert!(ptr_text.contains("↩ The manager answered with a new card:"), "{ptr_text}");
         assert!(ptr_text.contains("[vault:API key]"), "vault value scrubbed in pointer: {ptr_text}");
         assert!(!ptr_text.contains("top-secret-token-999"));
         assert_eq!(sent[1]["reply_markup"]["inline_keyboard"][0][0]["url"], "https://ppm.example/chat/mgr-1");
