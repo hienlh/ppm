@@ -30,6 +30,10 @@
       "t": "bye"
     },
     {
+      "reason": "no-console-user",
+      "t": "bye"
+    },
+    {
       "algs": [
         -7,
         -8
@@ -59,6 +63,7 @@
         "confirm": false,
         "cursor": true,
         "enrollCode": false,
+        "lock": true,
         "privacy": true,
         "sas": true
       },
@@ -77,6 +82,7 @@
         }
       ],
       "expiresAt": 1764576000000,
+      "passkeyId": "Y3JlZGlk",
       "path": "relay",
       "quality": {
         "fps": 30,
@@ -97,6 +103,7 @@
         "confirm": false,
         "cursor": true,
         "enrollCode": false,
+        "lock": true,
         "privacy": true,
         "sas": true
       },
@@ -115,6 +122,7 @@
         }
       ],
       "expiresAt": 1764576000000,
+      "passkeyId": "dHVubmVs",
       "path": "tunnel",
       "quality": {
         "fps": 30,
@@ -278,6 +286,10 @@
       "why": "unknown field"
     },
     {
+      "json": "{\"t\":\"lock\",\"extra\":1}",
+      "why": "unknown field"
+    },
+    {
       "json": "{\"t\":\"quality\",\"tier\":\"best\",\"percent\":50}",
       "why": "both tier and percent"
     },
@@ -330,6 +342,7 @@
     "{\"t\":\"input\",\"e\":{\"k\":\"text\",\"text\":\"xin chào\\n\"}}",
     "{\"t\":\"input\",\"e\":{\"k\":\"release-all\"}}",
     "{\"t\":\"sas\"}",
+    "{\"t\":\"lock\"}",
     "{\"t\":\"control\",\"enabled\":true}",
     "{\"t\":\"quality\",\"tier\":\"balanced\"}",
     "{\"t\":\"quality\",\"percent\":150,\"fps\":60}",

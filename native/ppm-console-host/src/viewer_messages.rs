@@ -93,6 +93,8 @@ pub enum ViewerMsg {
     // Sealed, inside a session.
     Input { e: InputEvent },
     Sas {},
+    /// Lock the console now (Windows' lock screen), as Win+L would; Windows ignores a simulated Win+L.
+    Lock {},
     Control { enabled: bool },
     Quality {
         #[serde(default)]

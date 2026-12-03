@@ -147,7 +147,7 @@ impl Handshake {
                         let checked = (|| {
                             let cred = st.credentials.find(&cred_id, self.path).ok_or("no such passkey on this path")?.clone();
                             let count = verify_assertion(&cred, self.path, Framing::for_path(self.path, tunnel_framers(id)), &auth_challenge(&th), &unb64(&authenticator_data)?, &unb64(&client_data_json)?, &unb64(&signature)?)?;
-                            st.credentials.set_sign_count(&cred_id, count);
+                            st.credentials.mark_used(&cred_id, count, now_ms / 1000);
                             Ok::<_, String>(())
                         })();
                         match checked {
@@ -217,13 +217,14 @@ impl Handshake {
                 if now_ms.saturating_sub(at_ms) > ENROLL_FINISH_MS {
                     return (seal_bye(&mut sealer, ByeReason::Timeout), reject(ByeReason::Timeout, false, "enrollment took too long"));
                 }
-                let ViewerMsg::EnrollFinish { cred_id, authenticator_data, client_data_json, alg, public_key, .. } = msg else {
+                let ViewerMsg::EnrollFinish { cred_id, authenticator_data, client_data_json, alg, public_key, name, .. } = msg else {
                     return (seal_bye(&mut sealer, ByeReason::Protocol), reject(ByeReason::Protocol, true, "expected enroll-finish"));
                 };
                 let result = (|| {
                     let (id_bytes, ad, cd, spki) = (unb64(&cred_id)?, unb64(&authenticator_data)?, unb64(&client_data_json)?, unb64(&public_key)?);
                     let reg = Registration { credential_id: &id_bytes, auth_data: &ad, client_data_json: &cd, alg, public_key_spki: &spki };
-                    let cred = verify_registration(&reg, self.path, Framing::for_path(self.path, tunnel_framers(id)), &rp_id, &origin, &enroll_challenge(&th), now_ms / 1000)?;
+                    let mut cred = verify_registration(&reg, self.path, Framing::for_path(self.path, tunnel_framers(id)), &rp_id, &origin, &enroll_challenge(&th), now_ms / 1000)?;
+                    cred.name = name.clone();
                     if st.credentials.find_any(&cred.id).is_some_and(|c| c.path != self.path) {
                         return Err("this passkey is already enrolled for the other path".to_string());
                     }

@@ -210,7 +210,8 @@ that surface is open. Releases always pass. A session with full rights never ask
 | Message | Meaning / limits |
 |---|---|
 | `input{e}` | `e.k`: `pointer{x,y,button?,down?}` (x, y fractions 0..1 of the shown display; `button` ∈ left/right/middle, with `down`), `wheel{dy,dx?}` (\|v\| ≤ 12000), `key{code,down}` (`KeyboardEvent.code`, ASCII alnum ≤ 32), `text{text}` (1-256 chars, no control chars except `\n` `\t`), `release-all`. ≤ 120 events/s |
-| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, with full rights only (the direct path, the relay, or the tunnel door when an administrator gave it full rights); a capped session gets `blocked{needs-direct}` |
+| `sas` | Ctrl+Alt+Del, as the real keys: from the sign-in or lock screen, and from the normal desktop (Windows shows its security screen); not on UAC or the secure desktop. Once per 5 s, with full rights only (the direct path, the relay, or the tunnel door when an administrator gave it full rights); a capped session gets `blocked{needs-direct}` |
+| `lock` | Lock the console, as Win+L does (Windows ignores a simulated Win+L): the worker calls `LockWorkStation` inside the console session. Offered when `caps.lock` is true. Control on (else `blocked{view-only}`), full rights (a capped session: `blocked{needs-direct}`), from the normal desktop (sign-in, lock, UAC: `blocked{not-desktop}`); once per 5 s with `sas` (`blocked{rate-limited}`). Not answered: the `surface` message shows the lock screen |
 | `control{enabled}` | Turn input on or off |
 | `quality{tier}` or `quality{percent, fps?}` | `tier` ∈ best/balanced/low; `percent` 10-2000 (RustDesk custom quality), `fps` 5-120. Exactly one of `tier`/`percent` |
 | `display{id}` | Choose a display by `displays[].id` |
@@ -229,7 +230,7 @@ that surface is open. Releases always pass. A session with full rights never ask
 
 | Message | Meaning |
 |---|---|
-| `session{sessionId, path, capped, control, displays, display, caps, quality, expiresAt, coreVersion, uiVersion}` | First message of a session. `capped`: `true` when the session acts with the signed-in user's rights only (the tunnel door unless an administrator gave it full rights), `false` on the direct path and the relay (section 3). `expiresAt` = Unix ms of the 8-hour cap |
+| `session{sessionId, path, passkeyId, capped, control, displays, display, caps, quality, expiresAt, coreVersion, uiVersion}` | First message of a session. `passkeyId`: the first 8 characters of the id of the passkey that opened it, as the log and `list-passkeys` show it (not a secret). `capped`: `true` when the session acts with the signed-in user's rights only (the tunnel door unless an administrator gave it full rights), `false` on the direct path and the relay (section 3). `expiresAt` = Unix ms of the 8-hour cap |
 | `displays{displays, display}` | The display list changed |
 | `surface{kind, desktop}` | `kind` ∈ desktop, login, lock, uac, cad, elevated, secure, unknown |
 | `blocked{reason, surface}` | `reason` ∈ needs-direct (a capped session, i.e. the tunnel door by default, on a sensitive surface or an admin window), view-only, rate-limited, not-desktop, unsupported; needs-confirm only from a service with `caps.confirm: true` |
@@ -241,7 +242,7 @@ that surface is open. Releases always pass. A session with full rights never ask
 | `pong{n}` | |
 | `confirm-challenge{n, nonce, surface, windowMs, process}` | Section 3.1 |
 | `confirmed{n, surface, untilMs}` | Section 3.1 |
-| `bye{reason}` | Then close. `reason` ∈ closed, replaced, expired, off, service-stopping, protocol, auth-failed, locked-out, busy, version, timeout, relay-disabled, wrong-user |
+| `bye{reason}` | Then close. `reason` ∈ closed, replaced, expired, off, service-stopping, protocol, auth-failed, locked-out, busy, version, timeout, relay-disabled, wrong-user, no-console-user |
 
 `vectors/messages.json` lists accepted and refused viewer messages and the exact JSON of every service message.
 
@@ -278,8 +279,9 @@ Audio header, 16 bytes: `codec u8` (1 = Opus, 48 kHz) · `channels u8` · `reser
   client never hangs. A viewer arriving while a session is open is **not** refused: it sees `active: true`
   in `challenge` and replaces the session if it authenticates.
 - The service accepts a pipe client only when the user of the process at the other end
-  (`GetNamedPipeClientProcessId` → token) is the user signed in at the console; otherwise
-  `bye{reason:"wrong-user"}`.
+  (`GetNamedPipeClientProcessId` → token) is the user signed in at the console. With nobody signed in
+  at the console (the sign-in screen, a disconnected console session, Remote Desktop holding the user's
+  session) it answers `bye{reason:"no-console-user"}`; with someone else signed in, `bye{reason:"wrong-user"}`.
 - Relay off in the service's config → `bye{reason:"relay-disabled"}` right after `hello`.
 
 ## 5. Control pipe (PPM ↔ service, not the viewer)
@@ -290,7 +292,7 @@ Any signed-in user may connect; only these five commands exist.
 | Request | Response |
 |---|---|
 | `{"cmd":"hello"}` | `{"ok":true,"coreVersion","uiVersion","protocolVersion":1,"minProtocol":1,"relay":bool}` |
-| `{"cmd":"status"}` | `{"ok":true,"mode":"test"\|"real","expiresAt","runEndsAt","direct":{"listening","url"},"relay":{"enabled","pipe"},"session":{"path","since"}\|null,"tunnel":{"hostname","rights":"user"\|"full"}\|null,"lockout":{"direct","relay","tunnel"}}` (no secrets) |
+| `{"cmd":"status"}` | `{"ok":true,"mode":"test"\|"real","expiresAt","runEndsAt","direct":{"listening","url"},"relay":{"enabled","pipe"},"session":{"path","since"}\|null,"tunnel":{"hostname","rights":"user"\|"full"}\|null,"lockout":{"direct","relay","tunnel"},"passkeys":{"direct","relay","tunnel"}}` (no secrets) |
 | `{"cmd":"off"}` | `{"ok":true}`, then the service stops |
 | `{"cmd":"stage-ui","dir":"C:\\…"}` / `{"cmd":"stage-core","dir":"C:\\…"}` | `{"ok":true,"kind":"ui","version"}`. `dir` is a local folder (`X:\…`, no `\\` paths) holding `manifest.json` (`name`, `version`, `minProtocol`, `files[]` with `path`, `size`, `sha256`), `manifest.json.minisig` (minisign signature of the manifest by a release key) and the listed files, nothing else. The service reads it as the user who asked, checks the signature first, refuses a version not newer than the installed one, and serves a staged viewer package at once. `stage-core` (package name `ppm-console-host`, must carry `ppm-console-host.exe`) answers `{"ok":true,"kind":"core","version"}`, then the service ends its run and its launcher starts the new core, going back to the previous one by itself after three quick failures; refused when the service does not run under the launcher |
 
@@ -301,6 +303,12 @@ A bare `off` line (earlier clients) still turns the service off. `ppm-console-ho
 **Admin pipe** `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin`: one request line,
 `{"cmd":"enroll-code","path":"direct|relay|tunnel"}` (answered `{"ok":true,"path","code","expiresAt"}`) or
 `{"cmd":"reopen","path":"direct|relay|tunnel"}` (clears that path's lockout; `{"ok":true,"path","reopened":true}`),
+`{"cmd":"list-passkeys"}` (answered `{"ok":true,"passkeys":[{"path","id","name","enrolledAt","lastUsedAt","origin"}]}`,
+oldest first: `id` is the first 8 characters of the credential id, as in the log; `name` the device name given at
+enrollment or `null`; times in Unix seconds, `lastUsedAt` `null` until the passkey signs in after enrolling; never a key),
+`{"cmd":"remove-passkey","id":"<at least those 8 characters>"}` (removes the one passkey whose id starts with that, ends
+the session it opened and its resume tickets; answered `{"ok":true,"removed":{…},"endedSession"}`, refused when no passkey
+or more than one matches),
 `{"cmd":"set-tunnel","hostname","tunnelId","ppmOrigins":["https://…"],"full":false,"credentials":"<cloudflared credentials JSON>"}`
 (answered `{"ok":true,"hostname","full","endedSession","removedPasskeys"}`; checks the hostname (not `*.ts.net`, not `*.trycloudflare.com`), the tunnel id,
 the origins and that the credentials belong to that tunnel, then writes `ProgramData\PPM Console Host\tunnel\` with its own
@@ -309,8 +317,8 @@ DACL and opens the tunnel door at once; `full` defaults to false, the signed-in 
 and enrollment codes; removing the door or changing its hostname also removes the passkeys enrolled under the old
 hostname. The credentials never appear in a reply or the log. All only when the
 caller is an elevated administrator (the DACL admits SYSTEM and Administrators; the service also impersonates the
-caller and checks). Used by the installer and `ppm-console-host.exe enroll-code <direct|relay>`. PPM has no
-reason to open it.
+caller and checks). Used by the installer and `ppm-console-host.exe enroll-code <direct|relay>`, `reopen`,
+`passkeys` and `remove-passkey <id>`. PPM has no reason to open it.
 
 ## 7. Developer mode (for the viewer's and PPM's end-to-end tests)
 

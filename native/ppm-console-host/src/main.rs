@@ -9,6 +9,8 @@
 //! - `dev --state <dir> ...`: the protocol on a developer PC for end-to-end tests (no service, no SYSTEM).
 //! - `enroll-code <direct|relay|tunnel>`: from an elevated shell, ask the running service for one code.
 //! - `reopen <direct|relay|tunnel>`: from an elevated shell, clear a path's lockout.
+//! - `passkeys`: from an elevated shell, list the enrolled passkeys (never their keys).
+//! - `remove-passkey <short id>`: from an elevated shell, remove one and end the session it opened.
 
 #[cfg(windows)]
 fn main() {
@@ -40,6 +42,28 @@ fn main() {
                 Err(e) => {
                     eprintln!("{e}");
                     1
+                }
+            }
+        }
+        // From an elevated shell: the passkey list, or one passkey removed by its short id.
+        Some(cmd @ ("passkeys" | "remove-passkey")) => {
+            let req = match (cmd, args.get(2)) {
+                ("passkeys", None) => Some(serde_json::json!({"cmd": "list-passkeys"})),
+                ("remove-passkey", Some(id)) => Some(serde_json::json!({"cmd": "remove-passkey", "id": id})),
+                _ => None,
+            };
+            match req.map(|r| admin_pipe::request_json(admin_pipe::ADMIN_PIPE, &r)) {
+                Some(Ok(reply)) => {
+                    println!("{reply}");
+                    if reply.contains("\"ok\":true") { 0 } else { 1 }
+                }
+                Some(Err(e)) => {
+                    eprintln!("{e}");
+                    1
+                }
+                None => {
+                    eprintln!("usage: ppm-console-host passkeys | remove-passkey <short id>");
+                    2
                 }
             }
         }
@@ -91,7 +115,7 @@ fn main() {
             0
         }
         _ => {
-            eprintln!("usage: ppm-console-host <service|off|status|check|dev|enroll-code|reopen>");
+            eprintln!("usage: ppm-console-host <service|off|status|check|dev|enroll-code|reopen|passkeys|remove-passkey>");
             2
         }
     };

@@ -286,6 +286,7 @@ fn control_answers(gate: Arc<Gatekeeper>, cfg: SpikeConfig, deadline: Option<u64
                 locked_relay: o.locked_relay,
                 tunnel: o.tunnel,
                 locked_tunnel: o.locked_tunnel,
+                passkeys: o.passkeys,
             }
         })
     })

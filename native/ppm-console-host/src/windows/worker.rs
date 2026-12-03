@@ -276,6 +276,15 @@ impl State {
                     }
                 };
                 self.send_report(&WorkerReport::Clipboard { text });
+            }
+            WorkerCommand::Lock => {
+                if !self.on_working_desktop() {
+                    return self.log("lock dropped: not on the normal desktop");
+                }
+                match super::desktop::lock_workstation() {
+                    Ok(()) => self.log("console locked"),
+                    Err(e) => self.log(&format!("lock failed: {e}")),
+                }
             }        }
     }
 

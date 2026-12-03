@@ -61,6 +61,9 @@ pub enum ByeReason {
     RelayDisabled,
     /// The relay peer is not the user signed in at the console.
     WrongUser,
+    /// Nobody is signed in at the console (the sign-in screen, a disconnected console session, or
+    /// Remote Desktop holding the user's session), so there is no one the relay could act for.
+    NoConsoleUser,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -90,6 +93,9 @@ pub struct Caps {
     pub enroll_code: bool,
     /// Actions on sensitive surfaces need a passkey confirmation each (the relay).
     pub confirm: bool,
+    /// `lock` is offered: the service can lock the console. A capped session is answered
+    /// `blocked{needs-direct}` all the same.
+    pub lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -141,7 +147,12 @@ pub enum ServiceMsg {
     Session {
         session_id: String,
         path: Path,
-        /// True on the relay: the service refuses input above the user's own privileges.
+        /// The first 8 characters of the id of the passkey that opened the session, as the log and
+        /// the admin passkey list show it, so the viewer can tell the user which passkey this device
+        /// uses. Not a secret.
+        passkey_id: String,
+        /// True when the service refuses input above the signed-in user's own privileges (the
+        /// tunnel door unless an administrator gave it full rights).
         capped: bool,
         control: bool,
         displays: Vec<Display>,

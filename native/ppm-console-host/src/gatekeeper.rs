@@ -203,6 +203,45 @@ impl Gatekeeper {
         self.lock().codes.issue(code, path, now_ms)
     }
 
+    /// Every enrolled passkey without its key, oldest first: what `list-passkeys` shows an
+    /// administrator. The id is the short form the log uses.
+    pub fn passkeys(&self) -> Vec<PasskeySummary> {
+        let st = self.lock();
+        let mut out: Vec<PasskeySummary> = st.credentials.credentials.iter().map(PasskeySummary::of).collect();
+        out.sort_by_key(|p| p.enrolled_at);
+        out
+    }
+
+    /// Removes the one passkey whose id starts with `prefix` (at least the short form the list and
+    /// the log show). The open session it opened ends, and so do its resume tickets: a removal that
+    /// left a way back in would remove nothing.
+    pub fn remove_passkey(&self, prefix: &str, log: &dyn Fn(&str)) -> Result<(PasskeySummary, bool), String> {
+        if prefix.len() < SHORT_ID {
+            return Err(format!("give at least the {SHORT_ID} characters list-passkeys shows"));
+        }
+        let mut st = self.lock();
+        let id = match st.credentials.matching(prefix).as_slice() {
+            [] => return Err("no passkey starts with that".into()),
+            [one] => one.id.clone(),
+            _ => return Err("more than one passkey starts with that; give more of its id".into()),
+        };
+        let removed = st.credentials.remove(&id).expect("matched above");
+        let ended = st.current.as_ref().is_some_and(|c| c.policy.credential_id() == id);
+        if ended {
+            st.current = None;
+        }
+        st.tickets.retain(|t| t.credential_id != id);
+        self.save(&st, log);
+        let summary = PasskeySummary::of(&removed);
+        log(&format!(
+            "admin pipe: removed {:?} passkey {} ({}); open session ended: {ended}",
+            summary.path,
+            summary.id,
+            summary.name.as_deref().map(clip).unwrap_or_else(|| "no device name".into())
+        ));
+        Ok((summary, ended))
+    }
+
     /// Clear a path's lockout, a turned-off path included (the admin pipe's `reopen`).
     pub fn reopen(&self, path: Path, log: &dyn Fn(&str)) {
         let mut st = self.lock();
@@ -352,6 +391,11 @@ impl Gatekeeper {
         st.tickets.retain(|t| t.session_id != session_id);
         st.tickets.push(ticket.clone());
         self.save(&st, log);
+        if o.enrolled {
+            // A passkey nobody recognises later is the sign of a viewer that read a code (D18.4).
+            let name = st.credentials.find(&o.credential_id, path).and_then(|c| c.name.clone());
+            log(&format!("{path:?} passkey enrolled: {} ({})", short(&o.credential_id), name.as_deref().map(clip).unwrap_or_else(|| "no device name".into())));
+        }
         log(&format!("{path:?} session {} for passkey {}", if resumed { "resumed" } else { "opened" }, short(&o.credential_id)));
         // Read back from the session itself; one that is somehow not ours any more stays capped.
         let capped = st.current.as_ref().filter(|c| c.id == session_id).is_none_or(|c| c.policy.capped());
@@ -506,7 +550,9 @@ impl Gatekeeper {
         let locked = |g: Gate| g != Gate::Open;
         let (locked_direct, locked_relay) = (locked(st.lockouts.path(Path::Direct).gate(now)), locked(st.lockouts.path(Path::Relay).gate(now)));
         let locked_tunnel = locked(st.lockouts.path(Path::Tunnel).gate(now));
-        Overview { session, locked_direct, locked_relay, locked_tunnel, tunnel, direct_origin: (!direct_origin.is_empty()).then_some(direct_origin) }
+        let count = |p: Path| st.credentials.credentials.iter().filter(|c| c.path == p).count();
+        let passkeys = [count(Path::Direct), count(Path::Relay), count(Path::Tunnel)];
+        Overview { session, locked_direct, locked_relay, locked_tunnel, tunnel, direct_origin: (!direct_origin.is_empty()).then_some(direct_origin), passkeys }
     }
 }
 
@@ -525,6 +571,8 @@ pub struct Overview {
     /// The tunnel door's hostname and whether it has full rights.
     pub tunnel: Option<(String, bool)>,
     pub direct_origin: Option<String>,
+    /// Enrolled passkeys per door: direct, relay, tunnel.
+    pub passkeys: [usize; 3],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -552,6 +600,36 @@ fn check_confirm(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: &[
     Ok((p.surface, until))
 }
 
+/// Characters of a passkey id the log and the passkey list show.
+pub const SHORT_ID: usize = 8;
+
 fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    short_id(id)
+}
+
+/// The short form of a passkey id the log, the admin list and the `session` message show.
+pub fn short_id(id: &str) -> &str {
+    // Ids are base64url (ASCII), so slicing by bytes stays on a character boundary.
+    &id[..id.len().min(SHORT_ID)]
+}
+
+/// One enrolled passkey as an administrator sees it: never its key.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeySummary {
+    pub path: Path,
+    /// The first [`SHORT_ID`] characters of its id, as in the log.
+    pub id: String,
+    pub name: Option<String>,
+    /// Unix seconds.
+    pub enrolled_at: u64,
+    pub last_used_at: Option<u64>,
+    /// The page it was enrolled on (for the relay, PPM's address).
+    pub origin: String,
+}
+
+impl PasskeySummary {
+    fn of(c: &crate::webauthn_verify::Credential) -> Self {
+        Self { path: c.path, id: short(&c.id).to_string(), name: c.name.clone(), enrolled_at: c.enrolled_at, last_used_at: c.last_used_at, origin: c.origin.clone() }
+    }
 }

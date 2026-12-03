@@ -77,6 +77,8 @@ export type QualityTier = "best" | "balanced" | "low";
 export type ViewerSessionMsg =
   | { t: "input"; e: InputEvent }
   | { t: "sas" }
+  /** Lock the console, as Win+L (which Windows ignores when simulated). Control on, full rights, from the normal desktop; once per 5 s. */
+  | { t: "lock" }
   | { t: "control"; enabled: boolean }
   | { t: "quality"; tier: QualityTier; percent?: never; fps?: number }
   | { t: "quality"; percent: number; tier?: never; fps?: number }
@@ -100,7 +102,9 @@ export type ViewerMsg = HelloMsg | ViewerPreSessionMsg | ViewerSessionMsg;
 
 export type ByeReason =
   | "closed" | "replaced" | "expired" | "off" | "service-stopping" | "protocol" | "auth-failed"
-  | "locked-out" | "busy" | "version" | "timeout" | "relay-disabled" | "wrong-user";
+  | "locked-out" | "busy" | "version" | "timeout" | "relay-disabled" | "wrong-user"
+  /** The relay: nobody is signed in at the console (sign-in screen, disconnected console, or Remote Desktop holding the user's session). */
+  | "no-console-user";
 
 export type SurfaceKind = "desktop" | "login" | "lock" | "uac" | "cad" | "elevated" | "secure" | "unknown";
 /** `needs-direct`: a capped session (the tunnel door with the signed-in user's rights) on a sensitive surface or an admin window (act on it over the direct path or the relay). `needs-confirm`: only when `caps.confirm` is true. */
@@ -129,6 +133,8 @@ export interface ConsoleCaps {
   enrollCode: boolean;
   /** Whether this service offers per-action passkey confirmations. `false` on every current service: the relay has full rights, and a capped tunnel session never acts on sensitive surfaces (`blocked{needs-direct}`). */
   confirm: boolean;
+  /** `lock` is offered. A capped session (`session.capped`) is answered `blocked{needs-direct}` all the same. */
+  lock: boolean;
 }
 
 export interface QualityState { tier?: QualityTier; percent?: number; fps: number }
@@ -153,6 +159,8 @@ export interface SessionMsg {
   t: "session";
   sessionId: B64u;
   path: Path;
+  /** The first 8 characters of the id of the passkey that opened this session, as the service's log and its admin passkey list show it. Not a secret; for telling the user which passkey this device uses. */
+  passkeyId: string;
   /** True when this session acts with the signed-in user's rights only: the tunnel door unless an administrator gave it full rights. False on the direct path and the relay, which reach every surface (PROTOCOL.md section 3). */
   capped: boolean;
   control: boolean;

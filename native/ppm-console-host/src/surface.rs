@@ -108,9 +108,11 @@ impl SurfaceKind {
         }
     }
 
-    /// Ctrl+Alt+Del is only sent from the sign-in or lock screen.
+    /// Where Ctrl+Alt+Del is sent, as the real keys would be: the sign-in and lock screens, and the
+    /// normal desktop (with or without an admin window in front), where Windows shows its security
+    /// screen. Not on UAC, the secure desktop already showing, or a desktop of unknown kind.
     pub fn accepts_sas(self) -> bool {
-        matches!(self, SurfaceKind::Login | SurfaceKind::Lock)
+        matches!(self, SurfaceKind::Login | SurfaceKind::Lock | SurfaceKind::None | SurfaceKind::Elevated)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -241,12 +243,14 @@ mod tests {
     }
 
     #[test]
-    fn sas_only_from_sign_in_or_lock_and_fps_caps_follow_the_design() {
+    fn sas_goes_where_the_real_keys_would_and_fps_caps_follow_the_design() {
         assert!(SurfaceKind::Lock.accepts_sas());
         assert!(SurfaceKind::Login.accepts_sas());
+        assert!(SurfaceKind::None.accepts_sas(), "on the desktop it brings up the security screen");
+        assert!(SurfaceKind::Elevated.accepts_sas());
         assert!(!SurfaceKind::Uac.accepts_sas());
         assert!(!SurfaceKind::Secure.accepts_sas());
-        assert!(!SurfaceKind::Elevated.accepts_sas());
+        assert!(!SurfaceKind::Unknown.accepts_sas());
         assert_eq!(SurfaceKind::Elevated.max_fps(), 20);
         assert_eq!(SurfaceKind::Uac.max_fps(), 10);
     }

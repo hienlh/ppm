@@ -187,24 +187,20 @@ fn the_dev_binary_serves_both_doors() {
     let input = dev.wait("input");
     assert_eq!((input["kind"].as_str(), input["surface"].as_str()), (Some("button"), Some("desktop")));
 
-    // Relay: enroll on http://localhost. It acts with the signed-in user's rights: a click on UAC
-    // is refused as the direct path's job, a click on the desktop goes through (guarded).
+    // Relay: enroll on http://localhost. It has the direct path's rights (security design D18.4):
+    // a click on UAC goes through, unguarded.
     let file = std::fs::OpenOptions::new().read(true).write(true).open(&pipe).expect("open the dev relay pipe");
     let mut relay = PipeClient(file);
     let mut rv = Viewer::new(Path::Relay, 2);
     let rauth = Authenticator::new(2);
     let ppm_origin = "http://localhost:8099";
     let rsession = enroll(&mut relay, &mut rv, &rauth, ready["relayCode"].as_str().unwrap(), "localhost", ppm_origin);
-    assert_eq!(rsession["caps"]["confirm"], false);
+    assert_eq!((rsession["caps"]["confirm"].as_bool(), rsession["capped"].as_bool()), (Some(false), Some(false)));
     assert_eq!(next(&mut direct, &mut v, "bye")["reason"], "replaced", "one session at a time");
     dev.command("surface uac");
+    std::thread::sleep(Duration::from_millis(300));
     relay.send(&rv.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut relay, &mut rv, "control");
-    relay.send(&rv.seal(&json!({"t":"input","e":{"k":"pointer","x":0.5,"y":0.5,"button":"left","down":true}}))).unwrap();
-    let b = next(&mut relay, &mut rv, "blocked");
-    assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("needs-direct"), Some("uac")));
-    dev.command("surface desktop");
-    std::thread::sleep(Duration::from_millis(300));
     relay.send(&rv.seal(&json!({"t":"input","e":{"k":"pointer","x":0.5,"y":0.5,"button":"left","down":true}}))).unwrap();
     // The replaced direct session let go of everything when it ended; skip that release.
     let input = loop {
@@ -213,5 +209,5 @@ fn the_dev_binary_serves_both_doors() {
             break e;
         }
     };
-    assert_eq!((input["kind"].as_str(), input["surface"].as_str(), input["guarded"].as_bool()), (Some("button"), Some("desktop"), Some(true)));
+    assert_eq!((input["kind"].as_str(), input["surface"].as_str(), input["guarded"].as_bool()), (Some("button"), Some("uac"), Some(false)));
 }

@@ -36,6 +36,12 @@ pub struct Credential {
     pub public_key: String,
     pub sign_count: u32,
     pub enrolled_at: u64,
+    /// The device name the viewer gave at enrollment, if any (shown in the log and passkey list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Unix seconds of the last sign-in with it; `None` until it is used after enrolling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +219,8 @@ pub fn verify_registration(reg: &Registration, path: Path, framing: Framing, rp_
         public_key: URL_SAFE_NO_PAD.encode(raw),
         sign_count: count,
         enrolled_at: now,
+        name: None,
+        last_used_at: None,
     })
 }
 
