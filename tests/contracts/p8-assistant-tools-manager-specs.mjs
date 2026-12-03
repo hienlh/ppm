@@ -3,7 +3,7 @@
 // the one-time `spec_manager` grant card, SpecHold submission wake & settlement, drawing review,
 // manager approval undo/revoke, journal logging, `/ws/global` event, and vault secret scrubbing.
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { assertNoCard, runPaired, toolText } from "./p8-assistant-tools-lib.mjs";
 
 const H = process.env.HOME;
@@ -394,6 +394,64 @@ await runPaired(
         drawApprove: drawApprove.results,
         approveDesign: approveDesign.results,
         approveTasks: approveTasks.results,
+      });
+
+      // 6b. Drawing hash parity: >50 MiB asset approves cleanly; failed walk (>32 nested dirs) returns 403 error, NOT 409 "The drawing has no files yet.".
+      const bigChat = (await call("POST", "/api/project/demo/chat/sessions", { providerId: "claude", title: "Big Draw Driver" }))[1].data.id;
+      const deepChat = (await call("POST", "/api/project/demo/chat/sessions", { providerId: "claude", title: "Deep Draw Driver" }))[1].data.id;
+      assert.equal((await call("POST", "/api/project/demo/specs", { title: "Big Drawing", sessionId: bigChat }))[0], 201);
+      assert.equal((await call("POST", "/api/project/demo/specs", { title: "Deep Drawing", sessionId: deepChat }))[0], 201);
+      for (const slug of ["big-drawing", "deep-drawing"]) {
+        const p = `${demoDir}/specs/${slug}/requirements.md`;
+        writeFileSync(p, `${readFileSync(p, "utf8").replace("UI: no", "UI: yes")}\n`);
+      }
+      const openBig = await runChat("demo", bigChat, "SPEC: drawing {}");
+      assert.ok(openBig.results.some((r) => r.includes("designs/big-drawing-screens/")), JSON.stringify(openBig.results));
+      const openDeep = await runChat("demo", deepChat, "SPEC: drawing {}");
+      assert.ok(openDeep.results.some((r) => r.includes("designs/deep-drawing-screens/")), JSON.stringify(openDeep.results));
+      // Replace index.html with a single 51 MiB binary asset in big-drawing-screens.
+      const bigAssetPath = `${demoDir}/designs/big-drawing-screens/big.bin`;
+      rmSync(`${demoDir}/designs/big-drawing-screens/index.html`, { force: true });
+      writeFileSync(bigAssetPath, Buffer.alloc(51 * 1024 * 1024, 0x5a));
+      const bigApprove = await runChat(
+        "demo",
+        mgr,
+        [
+          sessionLine("manager_spec_review", {
+            slug: "big-drawing",
+            phase: "drawing",
+            decision: "approve",
+            reason: "Approve 51 MiB drawing asset",
+          }),
+          sessionLine("manager_spec_status", { slug: "big-drawing" }),
+        ].join("\n"),
+      );
+      rmSync(bigAssetPath, { force: true });
+      // Nest >32 directories inside deep-drawing-screens to trigger a walk failure.
+      let deepDir = `${demoDir}/designs/deep-drawing-screens`;
+      for (let i = 0; i < 34; i++) deepDir += `/d${i}`;
+      mkdirSync(deepDir, { recursive: true });
+      writeFileSync(`${deepDir}/leaf.html`, "<p>deep</p>");
+      const [deepRestStatus, deepRestBody] = await call(
+        "POST",
+        "/api/project/demo/specs/deep-drawing/approve/drawing",
+        {},
+      );
+      const deepMcp = await runChat(
+        "demo",
+        mgr,
+        sessionLine("manager_spec_review", {
+          slug: "deep-drawing",
+          phase: "drawing",
+          decision: "approve",
+          reason: "Try approving failed-walk drawing",
+        }),
+      );
+      rmSync(`${demoDir}/designs/deep-drawing-screens/d0`, { recursive: true, force: true });
+      rec("drawing hash >50MiB asset and failed-walk parity", {
+        bigApprove: bigApprove.results,
+        deepRest: [deepRestStatus, deepRestBody],
+        deepMcp: deepMcp.results,
       });
 
       // Own-spec refusal + leave_to_user.

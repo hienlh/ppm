@@ -81,10 +81,10 @@ pub(super) fn load(s: &Server, name: &str, path: &str, slug: &str) -> Result<Val
         };
         docs[phase] = json!(load_file(&dir, &format!("{base}.md"), s)?);
     }
-    let drawing_hash = state["designSlug"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .and_then(|dslug| drawing_hash(s, path, dslug));
+    let drawing_hash = match state["designSlug"].as_str().filter(|v| !v.is_empty()) {
+        Some(dslug) => drawing_hash(s, path, dslug)?,
+        None => None,
+    };
     Ok(json!({
         "state": state,
         "docs": docs,
@@ -95,11 +95,34 @@ pub(super) fn load(s: &Server, name: &str, path: &str, slug: &str) -> Result<Val
     }))
 }
 
+fn map_walk_io_err(e: std::io::Error) -> Failure {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => Failure(StatusCode::FORBIDDEN, e.to_string()),
+        std::io::ErrorKind::NotFound => Failure(StatusCode::NOT_FOUND, e.to_string()),
+        _ => internal(e),
+    }
+}
+
 /// Port of TS `drawingHash` (`src/services/specs/spec-design-link.ts` + `safeWalkDesignTree`).
-pub(super) fn drawing_hash(s: &Server, project_path: &str, design_slug: &str) -> Option<String> {
-    let real_root = crate::design_comments::store::resolve_design_dir(s, project_path, design_slug).ok()?;
+///
+/// Missing/unresolvable design folders answer `Ok(None)`, matching TS's `try { resolveDesignDir }`.
+/// Once the design root resolves, traversal/read errors propagate (`Err(Failure)`) instead of
+/// masquerading as an empty drawing, and file contents stream through a fixed-size buffer with no
+/// per-file byte limit (matching TS `readDesignFileSafe(entry.abs)` without `maxBytes`).
+pub(super) fn drawing_hash(
+    s: &Server,
+    project_path: &str,
+    design_slug: &str,
+) -> Result<Option<String>, Failure> {
+    let Ok(real_root) =
+        crate::design_comments::store::resolve_design_dir(s, project_path, design_slug)
+    else {
+        return Ok(None);
+    };
     let mut hasher = Sha256::new();
     let mut files = 0usize;
+    let mut buf = [0u8; 64 * 1024];
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         s: &Server,
         real_root: &std::path::Path,
@@ -108,17 +131,25 @@ pub(super) fn drawing_hash(s: &Server, project_path: &str, design_slug: &str) ->
         depth: usize,
         hasher: &mut Sha256,
         files: &mut usize,
-    ) -> Result<(), ()> {
+        buf: &mut [u8],
+    ) -> Result<(), Failure> {
         if depth > 32 {
-            return Err(());
+            return Err(Failure(
+                StatusCode::FORBIDDEN,
+                "Design tree nests deeper than 32 levels".into(),
+            ));
         }
-        let entries = fs::read_dir(dir_abs).map_err(|_| ())?;
-        let mut names: Vec<String> = entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
+        let entries = fs::read_dir(dir_abs).map_err(map_walk_io_err)?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(map_walk_io_err)?;
+            let Some(name) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            names.push(name);
+        }
         names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        let dir_fd = crate::platform::open_dir_readonly(dir_abs).map_err(|_| ())?;
+        let dir_fd = crate::platform::open_dir_readonly(dir_abs).map_err(map_walk_io_err)?;
         for name in names {
             if depth == 0 && name == ".design" {
                 continue;
@@ -129,49 +160,96 @@ pub(super) fn drawing_hash(s: &Server, project_path: &str, design_slug: &str) ->
             } else {
                 format!("{rel_dir}/{name}")
             };
-            let Ok(meta) = fs::symlink_metadata(&abs) else {
-                continue;
+            let meta = match fs::symlink_metadata(&abs) {
+                Ok(m) => m,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(map_walk_io_err(e)),
             };
             if crate::storage::platform_win::is_symlink_or_reparse(&meta) {
                 continue;
             }
             if meta.is_dir() {
-                let real = fs::canonicalize(&abs).map_err(|_| ())?;
-                if !crate::storage::platform_win::path_starts_with(&real, real_root)
-                    || s.protected.refuses(&meta).unwrap_or(true)
-                {
-                    return Err(());
+                let real = fs::canonicalize(&abs).map_err(map_walk_io_err)?;
+                if !crate::storage::platform_win::path_starts_with(&real, real_root) {
+                    return Err(Failure(
+                        StatusCode::FORBIDDEN,
+                        format!("Entry resolves outside the design: {}", abs.display()),
+                    ));
                 }
-                walk(s, real_root, &real, &rel, depth + 1, hasher, files)?;
+                if s.protected.refuses(&meta).map_err(internal)? {
+                    return Err(Failure(
+                        StatusCode::FORBIDDEN,
+                        "Refusing to read a credential path".into(),
+                    ));
+                }
+                walk(s, real_root, &real, &rel, depth + 1, hasher, files, buf)?;
             } else if meta.is_file() {
                 if rel == "design.json" {
                     continue;
                 }
-                let real = fs::canonicalize(&abs).map_err(|_| ())?;
+                let real = fs::canonicalize(&abs).map_err(map_walk_io_err)?;
                 if !crate::storage::platform_win::path_starts_with(&real, real_root) {
-                    return Err(());
+                    return Err(Failure(
+                        StatusCode::FORBIDDEN,
+                        format!("Entry resolves outside the design: {}", abs.display()),
+                    ));
                 }
-                let fd = crate::platform::openat_file_nofollow(&dir_fd, &name).map_err(|_| ())?;
-                let st = fd.metadata().map_err(|_| ())?;
-                if !st.is_file() || s.protected.refuses(&st).unwrap_or(true) {
-                    return Err(());
+                let mut fd =
+                    crate::platform::openat_file_nofollow(&dir_fd, &name).map_err(|e| {
+                        if crate::platform::is_eloop_or_notdir(&e) {
+                            return Failure(
+                                StatusCode::FORBIDDEN,
+                                format!("Not a regular file: {}", abs.display()),
+                            );
+                        }
+                        map_walk_io_err(e)
+                    })?;
+                let st = fd.metadata().map_err(map_walk_io_err)?;
+                if !st.is_file() {
+                    return Err(Failure(
+                        StatusCode::FORBIDDEN,
+                        format!("Not a regular file: {}", abs.display()),
+                    ));
                 }
-                let mut bytes = Vec::new();
-                fd.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| ())?;
-                if bytes.len() as u64 > LIMIT {
-                    return Err(());
+                if s.protected.refuses(&st).map_err(internal)? {
+                    return Err(Failure(
+                        StatusCode::FORBIDDEN,
+                        "Refusing to read a credential path".into(),
+                    ));
                 }
                 hasher.update(rel.as_bytes());
                 hasher.update(b"\0");
-                hasher.update(&bytes);
+                loop {
+                    let n = fd.read(buf).map_err(map_walk_io_err)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
                 hasher.update(b"\0");
                 *files += 1;
             }
         }
         Ok(())
     }
-    walk(s, &real_root, &real_root, "", 0, &mut hasher, &mut files).ok()?;
-    (files > 0).then(|| format!("{:x}", hasher.finalize()))
+    walk(
+        s,
+        &real_root,
+        &real_root,
+        "",
+        0,
+        &mut hasher,
+        &mut files,
+        &mut buf,
+    )?;
+    Ok((files > 0).then(|| format!("{:x}", hasher.finalize())))
 }
 pub(super) async fn view(input: Value) -> Result<Value, Failure> {
     let bytes = serde_json::to_vec(&input).map_err(internal)?;

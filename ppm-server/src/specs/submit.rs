@@ -75,17 +75,17 @@ pub(super) fn apply_with_by(
     if approve && phase == "drawing" {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut input = read::load(s, name, &path, slug)?;
-        let Some(design_slug) = input["state"]["designSlug"]
+        if input["state"]["designSlug"]
             .as_str()
             .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-        else {
+            .is_none()
+        {
             return Err(Failure(
                 StatusCode::CONFLICT,
                 "This spec has no drawing yet.".into(),
             ));
-        };
-        let Some(hash) = read::drawing_hash(s, &path, &design_slug) else {
+        }
+        let Some(hash) = input["drawingHash"].as_str().map(str::to_owned) else {
             return Err(Failure(
                 StatusCode::CONFLICT,
                 "The drawing has no files yet.".into(),
@@ -94,7 +94,6 @@ pub(super) fn apply_with_by(
         let now = format!("{:.3}", jiff::Timestamp::now());
         input["state"]["approvals"]["drawing"] = json!({"hash": hash, "at": now});
         input["state"]["updatedAt"] = json!(now);
-        input["drawingHash"] = json!(hash);
         let state = input["state"].clone();
         let handle = tokio::runtime::Handle::current();
         let spec = handle.block_on(read::view(input))?;

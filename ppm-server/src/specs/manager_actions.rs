@@ -334,32 +334,29 @@ async fn spec_of(
     s: &Server,
     m: &ManagerRef,
     raw: Option<&Value>,
-) -> Result<Value, ActionOutcome> {
+) -> Result<Result<Value, ActionOutcome>, Failure> {
     let Some(slug) = raw
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|v| !v.is_empty() && valid(v))
         .map(str::to_owned)
     else {
-        return Err(ActionOutcome::no(
+        return Ok(Err(ActionOutcome::no(
             "`slug` must name a spec of this project (manager_spec_status lists them).",
-        ));
+        )));
     };
     let s_db = s.clone();
     let name = m.project_name.clone();
     let path = m.project_path.clone();
-    let slugs = api::db(s.clone(), move |_db| read::slugs(&s_db, &name, &path))
-        .await
-        .map_err(|e| ActionOutcome::no(e.1))?;
+    let slugs = api::db(s.clone(), move |_db| read::slugs(&s_db, &name, &path)).await?;
     if !slugs.iter().any(|x| x == &slug) {
-        return Err(ActionOutcome::no(format!(
+        return Ok(Err(ActionOutcome::no(format!(
             "There is no spec \"{slug}\" in {}.",
             m.project_name
-        )));
+        ))));
     }
-    read::detail(s.clone(), m.project_name.clone(), slug)
-        .await
-        .map_err(|e| ActionOutcome::no(e.1))
+    let view = read::detail(s.clone(), m.project_name.clone(), slug).await?;
+    Ok(Ok(view))
 }
 
 async fn is_own_spec(s: &Server, m: &ManagerRef, view: &Value) -> bool {
@@ -640,7 +637,7 @@ async fn handle_status(
         "You do not manage specs yet: your first action shows the user a card asking to allow it, once."
     };
     if let Some(raw_slug) = args.get("slug") {
-        let view = match spec_of(s, &m, Some(raw_slug)).await {
+        let view = match spec_of(s, &m, Some(raw_slug)).await? {
             Ok(v) => v,
             Err(outcome) => return Ok(outcome),
         };
@@ -710,7 +707,7 @@ async fn handle_review(
         Ok(m) => m,
         Err(outcome) => return Ok(outcome),
     };
-    let view = match spec_of(s, &m, args.get("slug")).await {
+    let view = match spec_of(s, &m, args.get("slug")).await? {
         Ok(v) => v,
         Err(outcome) => return Ok(outcome),
     };
@@ -881,7 +878,7 @@ async fn handle_task(
         Ok(m) => m,
         Err(outcome) => return Ok(outcome),
     };
-    let view = match spec_of(s, &m, args.get("slug")).await {
+    let view = match spec_of(s, &m, args.get("slug")).await? {
         Ok(v) => v,
         Err(outcome) => return Ok(outcome),
     };
@@ -988,7 +985,7 @@ async fn handle_run(
         Ok(m) => m,
         Err(outcome) => return Ok(outcome),
     };
-    let view = match spec_of(s, &m, args.get("slug")).await {
+    let view = match spec_of(s, &m, args.get("slug")).await? {
         Ok(v) => v,
         Err(outcome) => return Ok(outcome),
     };
@@ -1331,7 +1328,7 @@ async fn handle_setup(
         ));
     }
 
-    let view = match spec_of(s, &m, args.get("slug")).await {
+    let view = match spec_of(s, &m, args.get("slug")).await? {
         Ok(v) => v,
         Err(outcome) => return Ok(outcome),
     };
@@ -1599,8 +1596,9 @@ mod tests {
 
         let s = crate::test_server(&home);
         let proj_str = proj.to_string_lossy().into_owned();
-        // Only design.json + .design/* present -> no drawing files yet.
-        assert_eq!(read::drawing_hash(&s, &proj_str, "hero"), None);
+        // Missing design folder and design with only design.json + .design/* both return Ok(None).
+        assert_eq!(read::drawing_hash(&s, &proj_str, "missing").unwrap(), None);
+        assert_eq!(read::drawing_hash(&s, &proj_str, "hero").unwrap(), None);
 
         std::fs::write(design.join("index.html"), b"<h1>Hi</h1>").unwrap();
         std::fs::write(design.join("sub/style.css"), b"body{}").unwrap();
@@ -1608,9 +1606,99 @@ mod tests {
         expected.update(b"index.html\0<h1>Hi</h1>\0");
         expected.update(b"sub/style.css\0body{}\0");
         assert_eq!(
-            read::drawing_hash(&s, &proj_str, "hero"),
+            read::drawing_hash(&s, &proj_str, "hero").unwrap(),
             Some(format!("{:x}", expected.finalize()))
         );
+    }
+
+    #[test]
+    fn drawing_hash_streams_over_50mib_asset_and_propagates_walk_errors() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        let s = crate::test_server(&home);
+        let proj_str = proj.to_string_lossy().into_owned();
+
+        // 1. >50 MiB asset (51 MiB): must stream into SHA-256 and hash successfully, never None/409.
+        let large = proj.join("designs/large");
+        std::fs::create_dir_all(&large).unwrap();
+        let chunk = vec![0x5au8; 1024 * 1024];
+        let mut expected = Sha256::new();
+        expected.update(b"big.bin\0");
+        {
+            let mut f = std::fs::File::create(large.join("big.bin")).unwrap();
+            for _ in 0..51 {
+                f.write_all(&chunk).unwrap();
+                expected.update(&chunk);
+            }
+        }
+        expected.update(b"\0");
+        let got = read::drawing_hash(&s, &proj_str, "large").expect("51 MiB asset must hash");
+        assert_eq!(got, Some(format!("{:x}", expected.finalize())));
+
+        // 2. Failed walk (nesting deeper than 32 levels): must return Err(403), NEVER Ok(None).
+        let mut deep = proj.join("designs/deep");
+        for i in 0..34 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.html"), b"<p>deep</p>").unwrap();
+        let err = read::drawing_hash(&s, &proj_str, "deep")
+            .expect_err("walk exceeding max depth must propagate Err, not Ok(None)");
+        assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN);
+        assert!(
+            err.1.contains("Design tree nests deeper than 32 levels"),
+            "unexpected walk error: {}",
+            err.1
+        );
+
+        // 3. Approve drawing on the failing-walk design propagates the 403 walk error rather than
+        //    masquerading as 409 "The drawing has no files yet.".
+        {
+            let mut db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            db.execute(
+                "INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)",
+                [&proj_str],
+            )
+            .unwrap();
+            let spec_dir = proj.join("specs/draw-err");
+            std::fs::create_dir_all(&spec_dir).unwrap();
+            std::fs::write(spec_dir.join("requirements.md"), "# Spec\n\nUI: yes\n").unwrap();
+            let state_dir = s
+                .home
+                .join("specs")
+                .join(&format!("{:x}", Sha256::digest(proj_str.as_bytes()))[..16]);
+            std::fs::create_dir_all(&state_dir).unwrap();
+            std::fs::write(
+                state_dir.join("draw-err.json"),
+                json!({
+                    "version": 1,
+                    "slug": "draw-err",
+                    "title": "Draw Err",
+                    "kind": "feature",
+                    "workflow": "requirements-first",
+                    "checks": "standard",
+                    "createdAt": "2026-12-03T00:00:00.000Z",
+                    "updatedAt": "2026-12-03T00:00:00.000Z",
+                    "designSlug": "deep",
+                    "approvals": {},
+                    "tasks": {}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let approve_err = submit::apply_with_by(&mut db, &s, "demo", "draw-err", "drawing", true, None)
+                .expect_err("approve drawing must propagate walk error");
+            assert_eq!(approve_err.0, axum::http::StatusCode::FORBIDDEN);
+            assert!(
+                approve_err.1.contains("Design tree nests deeper than 32 levels"),
+                "unexpected approve error: {}",
+                approve_err.1
+            );
+            assert_ne!(approve_err.1, "The drawing has no files yet.");
+        }
     }
 
     async fn post_sessions_mcp(s: &Server, token: &str, body: Value) -> Value {
