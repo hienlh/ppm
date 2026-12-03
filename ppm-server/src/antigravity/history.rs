@@ -9,7 +9,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{LazyLock, Mutex},
 };
 
 /// Upper bound on total bytes read when loading an Antigravity transcript (including full-line
@@ -821,15 +821,119 @@ fn load_summary_entries(brain_dir: &Path) -> Option<HashMap<String, SummaryEntry
     Some(map)
 }
 
+static SUBAGENT_SCAN_CACHE: LazyLock<Mutex<HashMap<(PathBuf, u64, u128), Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Extracts subagent conversation IDs spawned via `invoke_subagent` from an Antigravity
+/// transcript using a single bounded streaming pass (`<= MAX_TRANSCRIPT_BYTES`), mirroring
+/// TS `antigravity-history.ts:extractSubagentIdsFromTranscript`. Results are cached by
+/// `(path, size, mtime)`.
+fn extract_subagent_ids_from_transcript(path: &Path, owner_id: &str) -> Vec<String> {
+    let Ok((file, size)) = open_regular_nofollow(path) else {
+        return Vec::new();
+    };
+    if size == 0 || size > MAX_TRANSCRIPT_BYTES {
+        return Vec::new();
+    }
+    let mtime_nanos = file
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let cache_key = (path.to_path_buf(), size, mtime_nanos);
+    if let Ok(cache) = SUBAGENT_SCAN_CACHE.lock() {
+        if let Some(hit) = cache.get(&cache_key) {
+            return hit.clone();
+        }
+    }
+
+    let owner_lower = owner_id.to_ascii_lowercase();
+    let mut pending_is_subagent: VecDeque<bool> = VecDeque::new();
+    let mut found: Vec<String> = Vec::new();
+    let mut found_lower: HashSet<String> = HashSet::new();
+    let mut reader = BufReader::new(file.take(MAX_TRANSCRIPT_BYTES));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if pending_is_subagent.is_empty() && !line.contains("invoke_subagent") {
+            continue;
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_str::<Value>(t) else {
+            continue;
+        };
+        match step["type"].as_str() {
+            Some("PLANNER_RESPONSE") => {
+                if let Some(calls) = step["tool_calls"].as_array() {
+                    pending_is_subagent.clear();
+                    for c in calls {
+                        pending_is_subagent.push_back(c["name"].as_str() == Some("invoke_subagent"));
+                    }
+                }
+            }
+            Some("GENERIC") => {
+                let src = step["source"].as_str();
+                if matches!(src, None | Some("" | "MODEL" | "SYSTEM")) {
+                    let is_sub = pending_is_subagent.pop_front().unwrap_or(false);
+                    if is_sub {
+                        if let Some(content) = step["content"].as_str() {
+                            if let Some(sub_id) = extract_subagent_id(content, Some(owner_id)) {
+                                let lower = sub_id.to_ascii_lowercase();
+                                if lower != owner_lower && found_lower.insert(lower) {
+                                    found.push(sub_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Ok(mut cache) = SUBAGENT_SCAN_CACHE.lock() {
+        if cache.len() >= 2048 {
+            cache.clear();
+        }
+        cache.insert(cache_key, found.clone());
+    }
+    found
+}
+
 pub fn list_disk_sessions(
     db: &Connection,
     ppm_home: &Path,
     project_path: &str,
 ) -> Vec<(String, String, String, String)> {
+    list_disk_sessions_for_project(db, ppm_home, project_path).0
+}
+
+/// Lists Antigravity disk sessions matching `project_path` AND returns lowercase session IDs
+/// that TS excludes for this project (subagents from `conversation_summaries.db` or parent
+/// `invoke_subagent` transcripts, plus sessions whose `conversation_summaries.db` workspace
+/// attribution belongs to a different project).
+pub fn list_disk_sessions_for_project(
+    db: &Connection,
+    ppm_home: &Path,
+    project_path: &str,
+) -> (Vec<(String, String, String, String)>, HashSet<String>) {
     let dirs = all_brain_dirs(db, ppm_home);
     let norm_project = normalize_path_for_match(project_path);
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut spawned_subagents: HashSet<String> = HashSet::new();
+    let mut excluded_ids: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<(String, TranscriptLocation, Option<bool>)> = Vec::new();
     static CWD_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"(?i)Command Working Directory:\s*((?:[^\r\n"\\]|\\\\)+)"#).unwrap());
 
@@ -838,6 +942,16 @@ pub fn list_disk_sessions(
             continue;
         };
         let summaries = load_summary_entries(&brain_dir);
+        if let Some(ref map) = summaries {
+            for (cid, sum) in map {
+                if sum.is_subagent
+                    || (!sum.workspace_paths.is_empty()
+                        && !sum.workspace_paths.iter().any(|p| p == &norm_project))
+                {
+                    excluded_ids.insert(cid.to_ascii_lowercase());
+                }
+            }
+        }
         for entry in entries.flatten() {
             let sid = entry.file_name().to_string_lossy().into_owned();
             if !is_safe_session_id(&sid) || seen.contains(&sid) {
@@ -853,6 +967,11 @@ pub fn list_disk_sessions(
             let Some(loc) = find_transcript_path(&sid, std::slice::from_ref(&brain_dir)) else {
                 continue;
             };
+            for sub_id in extract_subagent_ids_from_transcript(&loc.transcript_path, &sid) {
+                let lower = sub_id.to_ascii_lowercase();
+                spawned_subagents.insert(lower.clone());
+                excluded_ids.insert(lower);
+            }
             let summary_match: Option<bool> = summaries.as_ref().and_then(|m| m.get(&sid)).map(|sum| {
                 !sum.workspace_paths.is_empty()
                     && sum.workspace_paths.iter().any(|p| p == &norm_project)
@@ -860,87 +979,95 @@ pub fn list_disk_sessions(
             if summary_match == Some(false) {
                 continue;
             }
-            // Single bounded streaming pass (at most LIST_SCAN_BYTES) for workspace match,
-            // created_at (step_index 0), and first USER_INPUT title.
-            let mut matches = summary_match.unwrap_or(false);
-            let mut cwd_decided = summary_match.is_some();
-            let mut title: Option<String> = None;
-            let mut created_at: Option<String> = None;
-            let mut seen_step0 = false;
-            if let Ok((file, _)) = open_regular_nofollow(&loc.transcript_path) {
-                let mut reader = BufReader::new(file.take(LIST_SCAN_BYTES));
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    let Ok(n) = reader.read_line(&mut line) else {
-                        break;
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    if !cwd_decided {
-                        if let Some(cap) = CWD_RE.captures(&line).and_then(|c| c.get(1)) {
-                            let norm_cwd = normalize_path_for_match(
-                                cap.as_str().replace("\\\\", "\\").trim(),
-                            );
-                            matches = norm_cwd == norm_project
-                                || norm_cwd.starts_with(&format!("{norm_project}/"));
-                            cwd_decided = true;
-                            if !matches {
-                                break;
-                            }
-                        } else if line.contains(&norm_project) {
-                            matches = true;
-                        }
-                    }
-                    if title.is_none() || !seen_step0 {
-                        let t = line.trim();
-                        if !t.is_empty() {
-                            if let Ok(step) = serde_json::from_str::<Value>(t) {
-                                if !seen_step0 && step["step_index"].as_i64() == Some(0) {
-                                    seen_step0 = true;
-                                    if let Some(ca) = step["created_at"].as_str() {
-                                        created_at = Some(ca.to_owned());
-                                    }
-                                }
-                                if title.is_none() && step["type"] == "USER_INPUT" {
-                                    if let Some(c) = step["content"].as_str() {
-                                        let cleaned = clean_user_input(c);
-                                        if let Some(first) = cleaned
-                                            .lines()
-                                            .map(str::trim)
-                                            .find(|l| !l.is_empty())
-                                        {
-                                            title = Some(first.chars().take(80).collect());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if matches && title.is_some() && seen_step0 {
-                        break;
-                    }
-                }
-            }
-            if !matches {
-                continue;
-            }
             seen.insert(sid.clone());
-            let title = title.unwrap_or_else(|| crate::chat::sessions::antigravity_default_title(&sid));
-            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let mut updated_at = now.clone();
-            if let Ok(meta) = std::fs::metadata(&loc.transcript_path) {
-                if let Ok(mt) = meta.modified() {
-                    let dt: chrono::DateTime<chrono::Utc> = mt.into();
-                    updated_at = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                }
-            }
-            let created_at = created_at.unwrap_or_else(|| updated_at.clone());
-            out.push((sid, title, created_at, updated_at));
+            candidates.push((sid, loc, summary_match));
         }
     }
-    out
+
+    let mut out = Vec::new();
+    for (sid, loc, summary_match) in candidates {
+        if spawned_subagents.contains(&sid.to_ascii_lowercase()) {
+            continue;
+        }
+        // Single bounded streaming pass (at most LIST_SCAN_BYTES) for workspace match,
+        // created_at (step_index 0), and first USER_INPUT title.
+        let mut matches = summary_match.unwrap_or(false);
+        let mut cwd_decided = summary_match.is_some();
+        let mut title: Option<String> = None;
+        let mut created_at: Option<String> = None;
+        let mut seen_step0 = false;
+        if let Ok((file, _)) = open_regular_nofollow(&loc.transcript_path) {
+            let mut reader = BufReader::new(file.take(LIST_SCAN_BYTES));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                if !cwd_decided {
+                    if let Some(cap) = CWD_RE.captures(&line).and_then(|c| c.get(1)) {
+                        let norm_cwd = normalize_path_for_match(
+                            cap.as_str().replace("\\\\", "\\").trim(),
+                        );
+                        matches = norm_cwd == norm_project
+                            || norm_cwd.starts_with(&format!("{norm_project}/"));
+                        cwd_decided = true;
+                        if !matches {
+                            break;
+                        }
+                    } else if line.contains(&norm_project) {
+                        matches = true;
+                    }
+                }
+                if title.is_none() || !seen_step0 {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        if let Ok(step) = serde_json::from_str::<Value>(t) {
+                            if !seen_step0 && step["step_index"].as_i64() == Some(0) {
+                                seen_step0 = true;
+                                if let Some(ca) = step["created_at"].as_str() {
+                                    created_at = Some(ca.to_owned());
+                                }
+                            }
+                            if title.is_none() && step["type"] == "USER_INPUT" {
+                                if let Some(c) = step["content"].as_str() {
+                                    let cleaned = clean_user_input(c);
+                                    if let Some(first) = cleaned
+                                        .lines()
+                                        .map(str::trim)
+                                        .find(|l| !l.is_empty())
+                                    {
+                                        title = Some(first.chars().take(80).collect());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if matches && title.is_some() && seen_step0 {
+                    break;
+                }
+            }
+        }
+        if !matches {
+            continue;
+        }
+        let title = title.unwrap_or_else(|| crate::chat::sessions::antigravity_default_title(&sid));
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut updated_at = now.clone();
+        if let Ok(meta) = std::fs::metadata(&loc.transcript_path) {
+            if let Ok(mt) = meta.modified() {
+                let dt: chrono::DateTime<chrono::Utc> = mt.into();
+                updated_at = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            }
+        }
+        let created_at = created_at.unwrap_or_else(|| updated_at.clone());
+        out.push((sid, title, created_at, updated_at));
+    }
+    (out, excluded_ids)
 }
 
 /// Extracts the first `USER_INPUT` title from an Antigravity transcript on disk using the same

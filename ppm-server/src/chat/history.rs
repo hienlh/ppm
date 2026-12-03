@@ -340,6 +340,47 @@ pub(crate) fn read_claude_transcript_title(path: &std::path::Path) -> Option<Str
         .or(queue_content)
 }
 
+/// Discovers Claude Code `<uuid>.jsonl` transcripts directly on disk in `dir`, matching TS
+/// `claude-agent-sdk.ts:728-763` + `findMissingSessions`. Returns `(id, title, mtime_iso)`.
+pub(crate) fn list_disk_claude_sessions(dir: &std::path::Path) -> Vec<(String, String, String)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let fname_os = entry.file_name();
+        let Some(fname) = fname_os.to_str() else {
+            continue;
+        };
+        let Some(sid) = fname.strip_suffix(".jsonl") else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(sid).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::storage::platform_win::is_symlink_or_reparse(&meta) || !meta.is_file() {
+            continue;
+        }
+        let title = read_claude_transcript_title(&path).unwrap_or_else(|| "Chat".into());
+        let created_at = meta
+            .modified()
+            .ok()
+            .map(|mt| {
+                let dt: chrono::DateTime<chrono::Utc> = mt.into();
+                dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            })
+            .unwrap_or_else(|| {
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            });
+        out.push((sid.to_owned(), title, created_at));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
