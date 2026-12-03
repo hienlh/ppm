@@ -270,6 +270,11 @@ async fn smart_runs_reads_and_project_edits_asks_the_judge_and_shows_hard_limits
     assert_eq!(deploy[1]["failed"], false);
     assert_eq!(deploy.iter().filter(|r| r["type"] == "approval_request").count(), 1, "the card is not traced twice: {deploy:?}");
     assert!(of("r-env").iter().all(|r| r.get("hardLimits").is_none()));
+
+    // A reload or another device reads the judge's marks back in the greeting.
+    let mut greeting = idle_session_state(&sid, None, None, None);
+    enrich_initial_state(&server, &mut greeting, Provider::Claude, false).await;
+    assert_eq!(greeting["aiApproved"], json!([{"toolUseId":"tu-make","tool":"Bash","reason":"a build inside the project","requestId":"r-make"}]));
 }
 
 #[tokio::test]

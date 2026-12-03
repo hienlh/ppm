@@ -3112,6 +3112,21 @@ impl Drop for DeviceRegistration{
     fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.canonical_of(&self.1),self.2);}
 }
 async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Provider, assistant: bool) {
+    // The session's "AI-approved" marks (`aiApprovedMarks`); none when the trace cannot be read.
+    let session = initial["sessionId"].as_str().unwrap_or_default().to_owned();
+    let home = server.home.clone();
+    let marks = tokio::task::spawn_blocking(move || crate::session_trace::ai_approved_marks(&home, &session).map_err(|e| (session, e))).await;
+    initial["aiApproved"] = match marks {
+        Ok(Ok(marks)) => json!(marks),
+        Ok(Err((session, e))) => {
+            eprintln!("[chat] session={session} could not read its AI-approved marks: {e}");
+            json!([])
+        }
+        Err(e) => {
+            eprintln!("[chat] could not read AI-approved marks: {e}");
+            json!([])
+        }
+    };
     let prov_id = provider.as_str();
     if let Ok((def_model, def_effort)) = api::db(server.clone(), move |db| {
         use rusqlite::OptionalExtension;

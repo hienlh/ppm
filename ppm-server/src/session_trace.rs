@@ -571,6 +571,44 @@ fn event(r: &rusqlite::Row) -> rusqlite::Result<Event> {
 }
 
 /// Recover the top-level turn outcome for a watch whose listener missed the live event.
+/// A long session keeps its newest "AI-approved" marks; an older one simply shows no mark.
+const MAX_AI_APPROVED_MARKS: i64 = 500;
+
+/// `readAiApprovedMarks`: the calls Smart's judge let run, by the tool call each belongs to, with the
+/// judge's reason, oldest first. Nothing else keeps them (the provider's transcript has no record of
+/// how a call was approved), so a reload or another device gets them from here, in the greeting.
+pub(crate) fn ai_approved_marks(home: &FsPath, session: &str) -> rusqlite::Result<Vec<Value>> {
+    use rusqlite::types::Value as Sql;
+    let db = open(home)?;
+    let mut stmt = db.prepare(
+        "SELECT json_extract(payload_json,'$.toolUseId'),json_extract(payload_json,'$.tool'),
+                json_extract(payload_json,'$.reason'),json_extract(payload_json,'$.requestId')
+         FROM session_events
+         WHERE trace_id=coalesce((SELECT trace_id FROM trace_aliases WHERE alias_id=?1),?1) AND type='ai_approved'
+         ORDER BY seq DESC LIMIT ?2",
+    )?;
+    let rows: Vec<[Sql; 4]> = stmt
+        .query_map(rusqlite::params![session, MAX_AI_APPROVED_MARKS], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))?
+        .collect::<Result<_, _>>()?;
+    let text = |v: &Sql| match v {
+        Sql::Text(t) => Some(t.clone()),
+        _ => None,
+    };
+    let mut marks = Vec::new();
+    for [tool_use_id, tool, reason, request_id] in rows.iter().rev() {
+        let (Some(tool_use_id), Some(tool)) = (text(tool_use_id).filter(|t| !t.is_empty()), text(tool)) else {
+            continue;
+        };
+        marks.push(json!({
+            "toolUseId": tool_use_id,
+            "tool": tool,
+            "reason": text(reason).unwrap_or_default(),
+            "requestId": text(request_id).unwrap_or_else(|| tool_use_id.clone()),
+        }));
+    }
+    Ok(marks)
+}
+
 pub(crate) fn turn_end_since(home: &FsPath, session: &str, since: i64) -> rusqlite::Result<Option<crate::assistant::watch::TraceTurnEnd>> {
     let db = open(home)?;
     let mut stmt = db.prepare("SELECT type,ts,json_extract(payload_json,'$.message'),json_extract(payload_json,'$.resultSubtype')
@@ -1912,6 +1950,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("the alias never reached the database");
+    }
+
+    #[test]
+    fn ai_approved_marks_come_back_oldest_first_and_skip_a_row_naming_no_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = recorder(dir.path(), "s-ai");
+        trace.user_message(&json!({"content": "x"}), "ws");
+        trace.server(json!({"type": "ai_approved", "toolUseId": "tu-1", "tool": "Bash", "reason": "a build", "requestId": "q-1"}));
+        trace.server(json!({"type": "ai_approved", "toolUseId": "", "tool": "Bash", "reason": "no call"}));
+        trace.server(json!({"type": "ai_approved", "toolUseId": "tu-2", "tool": "Edit"}));
+        stored(dir.path(), 4);
+        assert_eq!(
+            ai_approved_marks(dir.path(), "s-ai").unwrap(),
+            vec![
+                json!({"toolUseId": "tu-1", "tool": "Bash", "reason": "a build", "requestId": "q-1"}),
+                json!({"toolUseId": "tu-2", "tool": "Edit", "reason": "", "requestId": "tu-2"}),
+            ]
+        );
+        assert!(ai_approved_marks(dir.path(), "other").unwrap().is_empty());
     }
 
     #[test]
