@@ -1,9 +1,10 @@
 use crate::accounts::CliLogin;
 use serde_json::{json, Value};
-use std::{io, path::Path, process::Stdio};
+use std::{collections::HashMap, io, path::Path, process::Stdio, sync::{Arc, Mutex}};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, ChildStdout, Command},
+    sync::oneshot,
 };
 use crate::provider_input::ProviderInput;
 
@@ -15,6 +16,52 @@ pub struct Connection {
     input: ProviderInput,
     output: BufReader<ChildStdout>,
     partial_frame: Vec<u8>,
+    /// Control requests PPM itself sent outside the turn (`/btw`, `/context-usage`), answered by id as frames are read.
+    router: ControlRouter,
+}
+
+type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
+
+/// Who is waiting for which `control_response`. Whoever reads the CLI's output hands each answer over (`receive`).
+#[derive(Clone, Default)]
+pub(crate) struct ControlRouter(Pending);
+
+/// Sends control requests to a live CLI from outside the loop that reads its output: the SDK's `query.request`.
+#[derive(Clone)]
+pub(crate) struct Controller {
+    input: ProviderInput,
+    router: ControlRouter,
+}
+
+impl Controller {
+    /// One control request, answered with its `response` or the CLI's `error`. `cancel_on_drop` sends
+    /// `control_cancel_request` when the caller gives up first (the SDK does so for an aborted request).
+    pub(crate) async fn request(&self, request: Value, cancel_on_drop: bool) -> io::Result<Value> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.router.0.lock().unwrap().insert(id.clone(), tx);
+        struct Waiting<'a> { owner: &'a Controller, id: String, cancel: bool, sent: bool, done: bool }
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                if self.done { return; }
+                self.owner.router.0.lock().unwrap().remove(&self.id);
+                if self.cancel && self.sent {
+                    let write = self.owner.input.send_owned(&json!({"type":"control_cancel_request","request_id":self.id}));
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() { rt.spawn(async move { let _ = write.await; }); }
+                }
+            }
+        }
+        let mut waiting = Waiting { owner: self, id: id.clone(), cancel: cancel_on_drop, sent: false, done: false };
+        self.input.send_owned(&json!({"type":"control_request","request_id":id,"request":request})).await?;
+        waiting.sent = true;
+        let answer = rx.await;
+        waiting.done = true;
+        let response = answer.map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "Claude closed its output"))?;
+        if response["subtype"] == "error" {
+            return Err(io::Error::other(response["error"].as_str().unwrap_or("Claude refused the request").to_owned()));
+        }
+        Ok(response["response"].clone())
+    }
 }
 
 /// Strip host environment variables that alter the Claude CLI's built-in tool set or ripgrep search
@@ -83,6 +130,7 @@ impl Connection {
             input,
             output,
             partial_frame: Vec::new(),
+            router: ControlRouter::default(),
         })
     }
 
@@ -99,7 +147,27 @@ impl Connection {
         self.input.send_owned(frame)
     }
 
+    /// A handle that sends control requests to this CLI while its output is read elsewhere.
+    pub(crate) fn controller(&self) -> Controller {
+        Controller { input: self.input.clone(), router: self.router.clone() }
+    }
+
+    /// The next frame, after handing any answer to a `Controller` request to its waiter.
     pub async fn receive(&mut self) -> io::Result<Value> {
+        loop {
+            let frame = self.receive_frame().await?;
+            if frame["type"] == "control_response" {
+                let waiter = frame["response"]["request_id"].as_str().and_then(|id| self.router.0.lock().unwrap().remove(id));
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(frame["response"].clone());
+                    continue;
+                }
+            }
+            return Ok(frame);
+        }
+    }
+
+    async fn receive_frame(&mut self) -> io::Result<Value> {
         let bytes = &mut self.partial_frame;
         loop {
             let chunk = self.output.fill_buf().await?;
@@ -373,5 +441,70 @@ mod tests {
         let out2 = cmd2.output().await.expect("spawn /bin/sh");
         assert!(out2.status.success());
         assert_eq!(String::from_utf8_lossy(&out2.stdout), "<unset>|/tmp/rg.conf|kept");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn controller_answers_reach_their_waiter_and_never_the_turn_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli.py");
+        std::fs::write(&cli, r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    f = json.loads(line)
+    r = f.get("request", {})
+    if f.get("type") == "control_request" and r.get("subtype") == "side_question":
+        print(json.dumps({"type": "system", "subtype": "status", "seen": r["question"]}), flush=True)
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": f["request_id"], "response": {"response": "because"}}}), flush=True)
+    elif f.get("type") == "control_request" and r.get("subtype") == "get_context_usage":
+        print(json.dumps({"type": "control_response", "response": {"subtype": "error", "request_id": f["request_id"], "error": "no usage yet"}}), flush=True)
+    elif f.get("type") == "control_request" and r.get("subtype") == "hang":
+        pass
+    elif f.get("type") == "control_request":
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": f["request_id"], "response": {}}}), flush=True)
+    elif f.get("type") == "control_cancel_request":
+        print(json.dumps({"type": "system", "subtype": "cancelled", "id": f["request_id"]}), flush=True)
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
+        conn.initialize().await.unwrap();
+        let control = conn.controller();
+        let asking = tokio::spawn({
+            let control = control.clone();
+            async move { control.request(json!({"subtype": "side_question", "question": "why"}), true).await }
+        });
+        // The turn loop reads on; the answer goes to the waiter, the frame before it to the loop.
+        let frame = conn.receive().await.unwrap();
+        assert_eq!(frame["seen"], "why");
+        // The answer is handed over only while someone reads the CLI's output.
+        let mut reading = Box::pin(conn.receive());
+        let answer = tokio::select! {
+            r = asking => r.unwrap().unwrap(),
+            f = &mut reading => panic!("an answer leaked into the turn loop: {f:?}"),
+        };
+        drop(reading);
+        assert_eq!(answer, json!({"response": "because"}));
+        let refused = tokio::spawn({
+            let control = control.clone();
+            async move { control.request(json!({"subtype": "get_context_usage"}), false).await }
+        });
+        let mut reading = Box::pin(conn.receive());
+        let err = tokio::select! {
+            r = refused => r.unwrap().unwrap_err(),
+            f = &mut reading => panic!("an answer leaked into the turn loop: {f:?}"),
+        };
+        assert_eq!(err.to_string(), "no usage yet");
+        drop(reading);
+        // Giving up on a request tells the CLI so.
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            control.request(json!({"subtype": "hang"}), true),
+        );
+        assert!(gave_up.await.is_err());
+        let f = conn.receive().await.unwrap();
+        assert_eq!(f["subtype"], "cancelled");
+        assert!(control.router.0.lock().unwrap().is_empty(), "a waiter that gave up is forgotten");
+        conn.cancel().await.unwrap();
     }
 }

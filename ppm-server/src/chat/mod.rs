@@ -19,5 +19,6 @@ pub mod usage;
 pub mod effort;
 pub mod history;
 pub mod socket;
+pub(crate) mod claude_live;
 pub mod sessions;
 pub mod bookmarks;

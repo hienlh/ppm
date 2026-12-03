@@ -1,0 +1,170 @@
+#!/usr/bin/python3
+"""Fake Claude CLI for the paired p15-warm-cli suite (gap #13, the warm Claude CLI).
+
+- Every process logs its start to /scratch/warm-spawns.jsonl and every turn to
+  /scratch/warm-capture-<session>.jsonl with its pid, so the suite sees which process ran a turn.
+- A message `HOLD:<name>` keeps its turn open until /scratch/warm-release-<name> exists, so the
+  suite can ask the CLI things mid-turn. stdin is read on its own thread meanwhile, as the real
+  CLI answers control requests while a turn runs.
+- `get_context_usage` and `side_question` are answered with fixed data; a question `NULL` gets a
+  null answer, `ERR` an error, `HANG` nothing (its `control_cancel_request` is logged to
+  /scratch/warm-cancels.jsonl).
+"""
+import json
+import os
+import pathlib
+import queue
+import sys
+import threading
+import time
+import uuid
+
+assert os.environ["HOME"] == "/scratch/home"
+
+if sys.argv[1:3] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "authMethod": "api_key", "email": "warm-fixture@example.invalid"}), flush=True)
+    sys.exit(0)
+
+args = sys.argv[1:]
+session = next((args[args.index(k) + 1] for k in ("--session-id", "--resume") if k in args), "")
+pid = os.getpid()
+out_lock = threading.Lock()
+turns = queue.Queue()
+last_uuid = None
+
+
+def log(path, record):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def send(frame):
+    with out_lock:
+        print(json.dumps(frame), flush=True)
+
+
+log("/scratch/warm-spawns.jsonl", {
+    "pid": pid,
+    "session": session,
+    "flag": "--resume" if "--resume" in args else "--session-id" if "--session-id" in args else None,
+    "mode": args[args.index("--permission-mode") + 1] if "--permission-mode" in args else None,
+    "model": args[args.index("--model") + 1] if "--model" in args else None,
+    "at": time.time(),
+})
+
+
+def write_transcript(sid, user_text, assistant_text):
+    global last_uuid
+    base = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR", "/scratch/home/.claude"))
+    assert str(base).startswith("/scratch/")
+    slug = "".join(c if c.isalnum() else "-" for c in os.getcwd())
+    target = base / "projects" / slug / f"{sid}.jsonl"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    u_uuid, a_uuid = str(uuid.uuid4()), str(uuid.uuid4())
+    records = [
+        {"type": "user", "sessionId": sid, "uuid": u_uuid, "parentUuid": last_uuid,
+         "timestamp": "2026-12-04T08:00:00.000Z", "message": {"role": "user", "content": user_text}},
+        {"type": "assistant", "sessionId": sid, "uuid": a_uuid, "parentUuid": u_uuid,
+         "timestamp": "2026-12-04T08:00:01.000Z",
+         "message": {"role": "assistant", "model": "fixture", "type": "message", "id": str(uuid.uuid4()),
+                     "content": [{"type": "text", "text": assistant_text}], "stop_reason": "end_turn",
+                     "usage": {"input_tokens": 1, "output_tokens": 1}}},
+    ]
+    last_uuid = a_uuid
+    with target.open("a", encoding="utf-8") as f:
+        for r in records:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
+CONTEXT_USAGE = {
+    "model": "claude-fixture",
+    "percentage": 12.6,
+    "totalTokens": 25210.4,
+    "maxTokens": 200000,
+    "categories": [
+        {"id": "system_prompt", "name": "System prompt", "tokens": 3100.5, "kind": "used"},
+        {"id": "messages", "name": "Messages", "tokens": 18000},
+        {"name": "MCP tools", "tokens": 9000, "isDeferred": True},
+        {"id": "autocompact", "name": "Autocompact buffer", "tokens": 4110, "kind": "buffer"},
+        {"id": "free_space", "name": "Free space", "tokens": 174790},
+        {"id": "memory", "name": "Memory files", "tokens": 0},
+    ],
+}
+
+
+def answer_control(frame):
+    req = frame.get("request", {})
+    rid = frame["request_id"]
+    sub = req.get("subtype")
+    if sub == "get_context_usage":
+        usage = dict(CONTEXT_USAGE, detail=req.get("detail"))
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": usage}})
+    elif sub == "side_question":
+        q = req.get("question")
+        log("/scratch/warm-questions.jsonl", {"pid": pid, "session": session, "question": q})
+        if q == "HANG":
+            return
+        if q == "ERR":
+            send({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": "side question refused by fixture"}})
+            return
+        answer = None if q == "NULL" else f"btw:{q}"
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"response": answer, "synthetic": False}}})
+    else:
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": rid,
+              "response": {"commands": [], "models": [], "agents": [], "account": {}}}})
+
+
+def run_turns():
+    global session
+    seq = 0
+    while True:
+        frame = turns.get()
+        if frame is None:
+            return
+        seq += 1
+        session = frame.get("session_id") or session
+        content = frame["message"]["content"]
+        typed = content if isinstance(content, str) else "\n".join(
+            b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        log(f"/scratch/warm-capture-{session}.jsonl", {"pid": pid, "seq": seq, "sessionId": session, "content": typed})
+        send({"type": "system", "subtype": "init", "session_id": session, "uuid": str(uuid.uuid4()),
+              "cwd": os.getcwd(), "tools": [], "mcp_servers": [], "model": "claude-fixture",
+              "permissionMode": "default", "slash_commands": [], "apiKeySource": "none"})
+        last = typed.rsplit("\n", 1)[-1]
+        if last.startswith("HOLD:"):
+            name = last[5:]
+            log(f"/scratch/warm-holding-{name}", {"pid": pid})
+            release = pathlib.Path(f"/scratch/warm-release-{name}")
+            while not release.exists():
+                time.sleep(0.02)
+        text = f"answer to {last}"
+        write_transcript(session, typed, text)
+        msg_id = str(uuid.uuid4())
+        send({"type": "assistant", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+              "message": {"id": msg_id, "type": "message", "role": "assistant", "model": "claude-fixture",
+                          "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+                          "usage": {"input_tokens": 3, "output_tokens": 2}}})
+        send({"type": "result", "subtype": "success", "is_error": False, "session_id": session, "num_turns": 1,
+              "result": text, "total_cost_usd": 0.0001, "duration_ms": 5, "duration_api_ms": 4,
+              "usage": {"input_tokens": 3, "output_tokens": 2, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+              "modelUsage": {"claude-fixture": {"inputTokens": 3, "outputTokens": 2, "cacheReadInputTokens": 0,
+                                                "cacheCreationInputTokens": 0, "contextWindow": 200000, "costUSD": 0.0001}},
+              "uuid": str(uuid.uuid4())})
+
+
+worker = threading.Thread(target=run_turns, daemon=True)
+worker.start()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    frame = json.loads(line)
+    kind = frame.get("type")
+    if kind == "control_request":
+        answer_control(frame)
+    elif kind == "control_cancel_request":
+        log("/scratch/warm-cancels.jsonl", {"pid": pid, "session": session, "request_id": frame.get("request_id")})
+    elif kind == "user":
+        turns.put(frame)
+turns.put(None)
+worker.join()

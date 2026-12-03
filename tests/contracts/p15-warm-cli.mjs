@@ -1,0 +1,140 @@
+// Paired contract suite for gap #13, the warm Claude CLI: what a chat's live Claude process
+// answers without a turn — `GET …/context-usage` (Claude's /context) and `POST …/side-question`
+// (/btw) — on both servers, against `warm-cli-fixture-claude.py`.
+import assert from "node:assert/strict";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const TS_PORT = Number(process.env.PPM_TS_PORT || 8305);
+const RS_PORT = Number(process.env.PPM_RS_PORT || 8303);
+
+const sides = [
+  { name: "ts", port: TS_PORT, home: process.env.PPM_HOME, dbFile: "ppm.db",
+    tokenSql: "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'" },
+  { name: "rs", port: RS_PORT, home: process.env.PPM_RS_HOME, dbFile: "ppm-rs.db", tokenSql: "SELECT token FROM auth" },
+].map((s) => {
+  assert(s.home?.startsWith("/scratch/"), `run in scratch namespace: ${s.home}`);
+  const db = new Database(join(s.home, s.dbFile), { readonly: true });
+  const { token } = db.query(s.tokenSql).get();
+  db.close();
+  const api = async (path, method = "GET", body, init = {}) => {
+    const r = await fetch(`http://127.0.0.1:${s.port}${path}`, {
+      method,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      ...init,
+    });
+    const text = await r.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return [r.status, json, text];
+  };
+  return { ...s, token, api };
+});
+const [ts, rs] = sides;
+
+async function both(fn) {
+  const [a, b] = await Promise.all([fn(ts), fn(rs)]);
+  return { ts: a, rs: b };
+}
+
+/** Both servers answered the same status and body. */
+async function same(label, fn) {
+  const got = await both(fn);
+  assert.deepEqual([got.rs[0], got.rs[1]], [got.ts[0], got.ts[1]], `${label}: rs ${got.rs[2]} vs ts ${got.ts[2]}`);
+  console.log(`PASS ${label} -> ${got.ts[0]}`);
+  return got.ts;
+}
+
+const lines = (path) => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+
+async function until(label, check, ms = 15000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = check();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${label}`);
+    await Bun.sleep(25);
+  }
+}
+
+/** One chat's socket, kept open across turns. */
+async function openChat(side, project, sessionId) {
+  const ws = new WebSocket(`ws://127.0.0.1:${side.port}/ws/project/${project}/chat/${sessionId}?providerId=claude&token=${encodeURIComponent(side.token)}`);
+  const events = [];
+  let ready;
+  const opened = new Promise((res, rej) => {
+    ready = res;
+    setTimeout(() => rej(new Error(`${side.name} session_state timeout`)), 20000);
+  });
+  ws.onmessage = (e) => {
+    const f = JSON.parse(e.data);
+    events.push(f);
+    if (f.type === "session_state") ready(f);
+  };
+  await opened;
+  return {
+    send(content) {
+      ws.send(JSON.stringify({ type: "message", content, clientMessageId: crypto.randomUUID() }));
+    },
+    async done(n) {
+      await until(`${side.name} done #${n}`, () => events.filter((e) => e.type === "done").length >= n, 30000);
+      await Bun.sleep(150);
+    },
+    close: () => ws.close(),
+  };
+}
+
+const proj = "/scratch/warm-proj";
+mkdirSync(proj, { recursive: true });
+for (const s of sides) assert.equal((await s.api("/api/projects", "POST", { name: "warm", path: proj }))[0], 201);
+const C = "/api/project/warm/chat/sessions/";
+
+const ids = await both(async (s) => {
+  const [st, body] = await s.api("/api/project/warm/chat/sessions", "POST", { providerId: "claude", title: "Warm" });
+  assert.equal(st, 201, JSON.stringify(body));
+  return body.data.id;
+});
+const chats = await both((s) => openChat(s, "warm", ids[s.name]));
+const at = (s, tail) => C + ids[s.name] + tail;
+
+// 1. No process yet: nothing to ask.
+await same("context usage before the first turn", (s) => s.api(at(s, "/context-usage")));
+await same("side question before the first turn", (s) => s.api(at(s, "/side-question"), "POST", { question: "why" }));
+
+// 2. Mid-turn: the live CLI answers while its turn runs, and nothing reaches the chat.
+for (const s of sides) chats[s.name].send("HOLD:one");
+await until("both turns held", () => existsSync("/scratch/warm-holding-one") && lines("/scratch/warm-holding-one").length >= 2);
+const full = await same("context usage mid-turn (full)", (s) => s.api(at(s, "/context-usage")));
+assert.equal(full[1].data.usage.maxTokens, 200000, JSON.stringify(full[1]));
+assert.deepEqual(full[1].data.usage.rows.map((r) => r.id), ["messages", "system_prompt", "autocompact", "free_space"]);
+await same("context usage mid-turn (summary)", (s) => s.api(at(s, "/context-usage?detail=summary")));
+await same("context usage mid-turn, first detail wins", (s) => s.api(at(s, "/context-usage?detail=summary&detail=full")));
+await same("context usage mid-turn, unknown detail is full", (s) => s.api(at(s, "/context-usage?detail=nope")));
+const asked = lines("/scratch/warm-questions.jsonl").length;
+const answered = await same("side question mid-turn", (s) => s.api(at(s, "/side-question"), "POST", { question: "  why so slow?  " }));
+assert.deepEqual(answered[1], { ok: true, data: { response: "btw:why so slow?" } });
+await same("side question answered with nothing", (s) => s.api(at(s, "/side-question"), "POST", { question: "NULL" }));
+await same("side question the CLI refuses", (s) => s.api(at(s, "/side-question"), "POST", { question: "ERR" }));
+const q = lines("/scratch/warm-questions.jsonl").slice(asked);
+assert.deepEqual(q.map((r) => r.question).sort(), ["ERR", "ERR", "NULL", "NULL", "why so slow?", "why so slow?"]);
+console.log("PASS both servers sent the trimmed question to the live CLI");
+
+// A caller that gives up: the CLI is told to cancel the question.
+const cancelsBefore = lines("/scratch/warm-cancels.jsonl").length;
+await both((s) => s.api(at(s, "/side-question"), "POST", { question: "HANG" }, { signal: AbortSignal.timeout(700) }).catch((e) => e.name));
+await Bun.sleep(500);
+const cancels = lines("/scratch/warm-cancels.jsonl").slice(cancelsBefore);
+assert.deepEqual(cancels.map((c) => (c.session === ids.ts ? "ts" : c.session === ids.rs ? "rs" : "?")).sort(), ["rs", "ts"], JSON.stringify(cancels));
+console.log("PASS an abandoned side question is cancelled at the CLI on both servers");
+
+writeFileSync("/scratch/warm-release-one", "");
+await both((s) => chats[s.name].done(1));
+
+// 3. Routes outside a live chat.
+await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
+await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));
+
+for (const s of sides) chats[s.name].close();
+console.log("p15-warm-cli: all checks passed");
