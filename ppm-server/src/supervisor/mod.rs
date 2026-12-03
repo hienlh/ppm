@@ -8,6 +8,8 @@ pub mod autostart;
 pub mod edge;
 pub mod sd_notify;
 pub mod self_replace;
+pub mod share_host;
+pub mod share_host_gateway;
 pub mod start_reason;
 pub mod state;
 pub mod stopped_page;
@@ -55,6 +57,7 @@ use self::{
         server_shutdown_file, status_written_at, update_status, write_status, CmdAction,
         SupervisorState,
     },
+    share_host::{ReconcileOptions, ShareHostController},
     stopped_page::StoppedPageHandle,
     tunnel::{StartupTunnelPlan, TunnelController},
 };
@@ -253,7 +256,7 @@ impl SupervisorConfig {
 
 // ─── Logging ─────────────────────────────────────────────────────────────────
 
-fn write_log_line(home: &Path, level: &str, msg: &str) {
+pub(super) fn write_log_line(home: &Path, level: &str, msg: &str) {
     let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let line = format!("[{ts}] [{level}] [supervisor] {msg}\n");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_file(home)) {
@@ -337,7 +340,7 @@ pub struct Supervisor {
     pub(super) home: PathBuf,
     pub(super) opts: SupervisorOpts,
     pub(super) cfg: SupervisorConfig,
-    exe_path: PathBuf,
+    pub(super) exe_path: PathBuf,
     original_argv: Vec<String>,
     server_args: Vec<String>,
     pub(super) probe_spawn_gate: tokio::sync::Mutex<()>,
@@ -351,14 +354,15 @@ pub struct Supervisor {
     skip_backoff: Notify,
     memory_guard: Arc<dyn MemoryGuardHook>,
     process_recycle: Arc<dyn ProcessRecycleHook>,
-    tunnel: Arc<TunnelController>,
+    pub(super) tunnel: Arc<TunnelController>,
+    pub(super) share_host: Arc<ShareHostController>,
     tunnel_hook: Arc<dyn TunnelHook>,
     #[cfg(test)]
     test_hooks: TestHooks,
 }
 
 impl Supervisor {
-    fn is_hard_shutdown(&self) -> bool {
+    pub(super) fn is_hard_shutdown(&self) -> bool {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -409,6 +413,11 @@ impl Supervisor {
         }
         drop(inner);
         for p in self.tunnel.protected_pids() {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        for p in self.share_host.protected_pids() {
             if !out.contains(&p) {
                 out.push(p);
             }
@@ -988,6 +997,7 @@ impl Supervisor {
         }
 
         self.tunnel.shutdown(&self);
+        self.share_host.shutdown();
 
         if let Some(epid) = cur_edge {
             self.log("INFO", &format!("Killing edge forwarder (PID: {epid})"));
@@ -1029,6 +1039,7 @@ impl Supervisor {
             }
             CmdAction::Reshare => {
                 self.log("INFO", &format!("{source}: reshare command received"));
+                self.share_host.reload(self.clone());
                 self.tunnel_hook.on_reshare(&self.home);
             }
             CmdAction::Retunnel => {
@@ -1873,6 +1884,7 @@ impl Supervisor {
         self: Arc<Self>,
         is_upgrade: bool,
         uptime_s: Option<f64>,
+        prev_share_host_pid: Option<u32>,
         mut shutdown_done_rx: watch::Receiver<bool>,
     ) -> storage::Result<()> {
         #[cfg(test)]
@@ -1935,6 +1947,20 @@ impl Supervisor {
         } else {
             false
         };
+
+        // Start share host AFTER edge & orphan sweep and BEFORE fresh PPM tunnel spawn so the
+        // worker's loopback port is already known when PPM's ingress connector launches.
+        if !self.is_hard_shutdown() && self.opts.share {
+            self.share_host
+                .init_on_startup(
+                    &self,
+                    prev_share_host_pid,
+                    ReconcileOptions {
+                        ppm_restarting: true,
+                    },
+                )
+                .await;
+        }
 
         if !self.is_hard_shutdown() {
             if tunnel_plan.should_spawn_fresh || dropped_adopted {
@@ -2086,6 +2112,11 @@ pub async fn run_supervisor(
 
     let _ = fs::write(pid_file(&home), std::process::id().to_string());
     let prev_status = read_status(&home);
+    let prev_share_host_pid = prev_status
+        .get("shareHostPid")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&p| p > 0);
     let is_upgrade = prev_status.get("state").and_then(|v| v.as_str()) == Some("upgrading");
     let uptime_s = machine_uptime_s();
     let boot_at = uptime_s.map(|up| now_ms() - (up * 1000.0) as i64);
@@ -2178,6 +2209,7 @@ pub async fn run_supervisor(
         memory_guard: Arc::new(NoopMemoryGuardHook),
         process_recycle: Arc::new(NoopProcessRecycleHook),
         tunnel: Arc::new(TunnelController::from_env()),
+        share_host: Arc::new(ShareHostController::new()),
         tunnel_hook: Arc::new(NoopTunnelHook),
         #[cfg(test)]
         test_hooks: TestHooks::default(),
@@ -2190,7 +2222,10 @@ pub async fn run_supervisor(
         sup.log("WARN", &format!("sd_notify READY=1 failed ({e}) — systemd may time the unit out"));
     }
 
-    if let Err(e) = sup.run_lifecycle(is_upgrade, uptime_s, shutdown_done_rx).await {
+    if let Err(e) = sup
+        .run_lifecycle(is_upgrade, uptime_s, prev_share_host_pid, shutdown_done_rx)
+        .await
+    {
         eprintln!("[supervisor] {e}");
         std::process::exit(1);
     }
@@ -2235,7 +2270,7 @@ async fn probe_local_health(port: u16, timeout: Duration) -> Result<(), String> 
     }
 }
 
-fn configure_windowless(cmd: &mut Command) {
+pub(super) fn configure_windowless(cmd: &mut Command) {
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -3148,6 +3183,7 @@ mod tests {
             memory_guard: Arc::new(NoopMemoryGuardHook),
             process_recycle: Arc::new(NoopProcessRecycleHook),
             tunnel: Arc::new(TunnelController::new(tunnel::TunnelTimingConfig::default())),
+            share_host: Arc::new(ShareHostController::new()),
             tunnel_hook: Arc::new(NoopTunnelHook),
             test_hooks: hooks,
         });
@@ -3169,7 +3205,7 @@ mod tests {
             },
         );
 
-        let lifecycle = tokio::spawn(sup.clone().run_lifecycle(false, None, shutdown_done_rx));
+        let lifecycle = tokio::spawn(sup.clone().run_lifecycle(false, None, None, shutdown_done_rx));
         // Wait until startup is deterministically paused before edge adoption / server_loop.
         let _ = tokio::time::timeout(Duration::from_secs(5), arrived_rx)
             .await
@@ -3207,7 +3243,7 @@ mod tests {
             },
         );
 
-        let lifecycle = tokio::spawn(sup.clone().run_lifecycle(false, None, shutdown_done_rx));
+        let lifecycle = tokio::spawn(sup.clone().run_lifecycle(false, None, None, shutdown_done_rx));
 
         // Wait until the real child is spawned and paused BEFORE publishing `server_pid`.
         let child_pid = tokio::time::timeout(Duration::from_secs(5), arrived_rx)
@@ -3263,7 +3299,7 @@ mod tests {
             },
         );
 
-        let lifecycle = tokio::spawn(sup.clone().run_lifecycle(false, None, shutdown_done_rx));
+        let lifecycle = tokio::spawn(sup.clone().run_lifecycle(false, None, None, shutdown_done_rx));
         let edge_pid = tokio::time::timeout(Duration::from_secs(5), arrived_rx)
             .await
             .expect("post-edge-spawn barrier timed out")

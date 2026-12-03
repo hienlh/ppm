@@ -225,12 +225,17 @@ impl TunnelMode {
     }
 }
 
-/// Placeholder route descriptor matching TS `PpmConnectorRoutes` (extended in Chunk 2 for shared
-/// share-host ingress routing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IngressRule {
+    pub hostname: String,
+    pub port: u16,
+}
+
+/// Route descriptor for PPM's named connector (`share-host-supervision.ts:PpmConnectorRoutes`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PpmConnectorRoutes {
     pub by_hostname: bool,
-    pub share: Option<(String, u16)>,
+    pub share: Option<IngressRule>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -362,11 +367,13 @@ pub fn choose_tunnel_spawn(
 }
 
 /// Ordered attempt list: `[named, quick]` when named is configured, else `[quick]`.
+/// When `routes.by_hostname` is set, the named attempt routes by ingress rules ending in 404
+/// (`ppm_ingress_run_args`) instead of `--url`.
 pub fn build_tunnel_attempts(
     home: &Path,
     config: &ResolvedTunnelConfig,
     port: u16,
-    _routes: &PpmConnectorRoutes,
+    routes: &PpmConnectorRoutes,
 ) -> Result<Vec<TunnelAttempt>, String> {
     let plan = choose_tunnel_spawn(home, config, port)?;
     if plan.mode == TunnelMode::Quick {
@@ -377,11 +384,28 @@ pub fn build_tunnel_attempts(
             url_from: UrlSource::Regex,
         }]);
     }
+    let named_args = if routes.by_hostname {
+        if let (Some(tok), Some(host)) = (config.token.as_deref(), config.hostname.as_deref()) {
+            let mut rules = Vec::new();
+            if let Some(ref share) = routes.share {
+                rules.push(share.clone());
+            }
+            rules.push(IngressRule {
+                hostname: host.to_owned(),
+                port,
+            });
+            super::share_host::ppm_ingress_run_args(home, tok, &rules)?
+        } else {
+            plan.args
+        }
+    } else {
+        plan.args
+    };
     let quick_args = quick_tunnel_args_to(home, &format!("http://127.0.0.1:{port}"))?;
     Ok(vec![
         TunnelAttempt {
             mode: TunnelMode::Named,
-            args: plan.args,
+            args: named_args,
             readiness: ReadinessKind::NamedReady,
             url_from: UrlSource::Hostname,
         },
@@ -910,6 +934,12 @@ impl TunnelController {
         st.shutting_down || st.generation != generation
     }
 
+    /// Current cached PPM tunnel config and whether PPM's public link switch is on.
+    pub fn current_config_and_link_on(&self) -> (Option<ResolvedTunnelConfig>, bool) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.named_tunnel_mode.clone(), st.sharing_enabled)
+    }
+
     /// PIDs owned by the tunnel controller that server-tree kills must never touch.
     pub fn protected_pids(&self) -> Vec<u32> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -975,7 +1005,20 @@ impl TunnelController {
 
         self.start_tunnel_probe(sup);
 
-        let adopted = self.adopt_tunnel(sup).await;
+        let ppm_cfg_snapshot = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.named_tunnel_mode.clone()
+        };
+        let routes_by_hostname = sup
+            .share_host
+            .ppm_connector_routes_by_hostname(sup, ppm_cfg_snapshot.as_ref());
+        if routes_by_hostname {
+            sup.log(
+                "INFO",
+                "Tunnel routes the review address too \u{2014} starting a fresh one with this supervisor's routes",
+            );
+        }
+        let adopted = !routes_by_hostname && self.adopt_tunnel(sup).await;
         let keep_pid = if adopted {
             sup.log(
                 "INFO",
@@ -1104,13 +1147,36 @@ impl TunnelController {
         }
         if sharing_enabled {
             self.start_tunnel_probe(&sup);
-            self.restart_tunnel(sup, public_port);
+            let this = self.clone();
+            tokio::spawn(async move {
+                // Reconcile first so any `shared-own` connector stops and worker port is ready
+                // before PPM's ingress connector spawns on the same tunnel.
+                sup.share_host
+                    .reconcile(
+                        sup.clone(),
+                        super::share_host::ReconcileOptions {
+                            ppm_restarting: true,
+                        },
+                    )
+                    .await;
+                this.restart_tunnel(sup, public_port);
+            });
         } else {
             sup.log(
                 "INFO",
                 "Tunnel switched off \u{2014} tearing down the running tunnel",
             );
             self.stop_tunnel_for_disable(&sup);
+            tokio::spawn(async move {
+                sup.share_host
+                    .reconcile(
+                        sup.clone(),
+                        super::share_host::ReconcileOptions {
+                            ppm_restarting: false,
+                        },
+                    )
+                    .await;
+            });
         }
     }
 
@@ -1816,12 +1882,8 @@ impl TunnelController {
                 }
             };
 
-            let attempts = match build_tunnel_attempts(
-                &sup.home,
-                &config,
-                port,
-                &PpmConnectorRoutes::default(),
-            ) {
+            let routes = sup.share_host.routes_for_ppm_connector(Some(&config));
+            let attempts = match build_tunnel_attempts(&sup.home, &config, port, &routes) {
                 Ok(a) => a,
                 Err(e) => {
                     sup.log("ERROR", &format!("Failed to prepare tunnel arguments: {e}"));
@@ -2089,6 +2151,8 @@ impl TunnelController {
                         if downgraded { ", downgraded from named" } else { "" }
                     ),
                 );
+                sup.share_host
+                    .note_ppm_connector_ready(&sup, child_pid, successful_mode);
                 // Reap detached handle asynchronously; liveness is owned by start_tunnel_probe.
                 tokio::spawn(async move {
                     let _ = child.wait().await;
@@ -2106,6 +2170,8 @@ impl TunnelController {
                         if downgraded { ", downgraded from named" } else { "" }
                     ),
                 );
+                sup.share_host
+                    .note_ppm_connector_ready(&sup, child_pid, successful_mode);
 
                 // Sync tunnel URL to cloud (non-blocking if unlinked / unreachable).
                 sync_url_to_cloud(&sup, &resolved_url).await;

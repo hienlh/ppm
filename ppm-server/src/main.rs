@@ -223,6 +223,9 @@ async fn run() -> storage::Result<()> {
     if let Some(edge_opts) = supervisor::parse_edge_args(&args) {
         return supervisor::edge::run_edge(home, edge_opts.public_port, edge_opts.host).await;
     }
+    if let Some(share_host_port) = supervisor::share_host_gateway::parse_share_host_args(&args) {
+        return supervisor::share_host_gateway::run_share_host_worker(home, share_host_port).await;
+    }
     let serve_opts = supervisor::parse_serve_args(&args);
     let (bind_addr, publish_server_port, minimal_mode) = if let Some(ref so) = serve_opts {
         let ip = supervisor::edge::parse_bind_ip(&so.host);
