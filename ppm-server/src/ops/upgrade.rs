@@ -387,21 +387,35 @@ fn payload_walk_name(is_windows: bool) -> &'static str {
 ///
 /// If a prior upgrade died mid-swap after renaming `web/` or `ppm-walk.exe` to `*.old` (before
 /// moving the staged replacement into place), the missing live path is restored from its `*.old`
-/// backup before removing leftover backups or pruning stale stage directories.
-pub(crate) fn cleanup_stale_binary_upgrade_artifacts(exec_path: &Path, is_windows: bool) {
+/// backup before removing leftover backups or pruning stale stage directories. Any non-`NotFound`
+/// inspection error on either backup or live path (or a failed restore) leaves backups and stage
+/// directories intact.
+fn cleanup_stale_binary_upgrade_artifacts_with<MetaFn, RenameFn, RemoveFn>(
+    exec_path: &Path,
+    is_windows: bool,
+    mut inspect: MetaFn,
+    mut rename_path: RenameFn,
+    mut remove_path: RemoveFn,
+) where
+    MetaFn: FnMut(&Path) -> std::io::Result<()>,
+    RenameFn: FnMut(&Path, &Path) -> std::io::Result<()>,
+    RemoveFn: FnMut(&Path),
+{
     if !is_windows {
         return;
     }
-    let recover_or_remove = |live: &Path, backup: &Path| -> bool {
-        if fs::symlink_metadata(backup).is_err() {
-            return true;
+    let mut recover_or_remove = |live: &Path, backup: &Path| -> bool {
+        match inspect(backup) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
         }
-        match fs::symlink_metadata(live) {
-            Ok(_) => {
-                remove_path_any(backup);
+        match inspect(live) {
+            Ok(()) => {
+                remove_path(backup);
                 true
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::rename(backup, live).is_ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => rename_path(backup, live).is_ok(),
             Err(_) => false,
         }
     };
@@ -425,6 +439,16 @@ pub(crate) fn cleanup_stale_binary_upgrade_artifacts(exec_path: &Path, is_window
             cleanup_stale_stage_dirs(bin_dir, None);
         }
     }
+}
+
+pub(crate) fn cleanup_stale_binary_upgrade_artifacts(exec_path: &Path, is_windows: bool) {
+    cleanup_stale_binary_upgrade_artifacts_with(
+        exec_path,
+        is_windows,
+        |p| fs::symlink_metadata(p).map(|_| ()),
+        |from, to| fs::rename(from, to),
+        remove_path_any,
+    );
 }
 
 pub(crate) fn extract_zip_archive(archive_path: &Path, extract_root: &Path) -> Result<(), String> {
@@ -1674,6 +1698,79 @@ mod tests {
             assert!(!old_web.exists());
             assert!(!stale_stage.exists());
             assert_eq!(fs::read(&live_bin).unwrap(), b"orig-win-bin");
+        }
+
+        // 3. Deterministic inspect-error cases (PermissionDenied on backup, PermissionDenied on
+        //    live path, and failed rename restore): staging dir and backup must survive untouched.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let live_bin = dir.path().join("ppm.exe");
+            let live_web = dir.path().join("web");
+            let old_web = dir.path().join("web.old");
+            let stale_stage = dir.path().join(".ppm-upgrade-stage-keepme01");
+
+            fs::write(&live_bin, b"orig-win-bin").unwrap();
+            fs::create_dir_all(&old_web).unwrap();
+            fs::write(old_web.join("index.html"), b"<html>backup-web</html>").unwrap();
+            fs::create_dir_all(stale_stage.join("web")).unwrap();
+            fs::write(stale_stage.join("web/index.html"), b"<html>staged-web</html>").unwrap();
+
+            // 3a. Non-NotFound error inspecting backup (`web.old` -> PermissionDenied) must NOT
+            //     count as recovered and must preserve `.ppm-upgrade-stage-*`.
+            cleanup_stale_binary_upgrade_artifacts_with(
+                &live_bin,
+                true,
+                |p| {
+                    if p == old_web {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "simulated sharing/ACL error on web.old",
+                        ))
+                    } else {
+                        fs::symlink_metadata(p).map(|_| ())
+                    }
+                },
+                |from, to| fs::rename(from, to),
+                remove_path_any,
+            );
+            assert!(stale_stage.exists(), "stage dir must survive backup inspect error");
+            assert!(old_web.exists(), "backup must survive inspect error");
+
+            // 3b. Non-NotFound error inspecting live path (`web` -> PermissionDenied) preserves both.
+            cleanup_stale_binary_upgrade_artifacts_with(
+                &live_bin,
+                true,
+                |p| {
+                    if p == live_web {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "simulated sharing/ACL error on live web",
+                        ))
+                    } else {
+                        fs::symlink_metadata(p).map(|_| ())
+                    }
+                },
+                |from, to| fs::rename(from, to),
+                remove_path_any,
+            );
+            assert!(stale_stage.exists(), "stage dir must survive live inspect error");
+            assert!(old_web.exists(), "backup must survive live inspect error");
+
+            // 3c. Failed restore rename (`web.old` -> `web`) preserves both backup and stage dir.
+            cleanup_stale_binary_upgrade_artifacts_with(
+                &live_bin,
+                true,
+                |p| fs::symlink_metadata(p).map(|_| ()),
+                |_from, _to| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated sharing error during restore",
+                    ))
+                },
+                remove_path_any,
+            );
+            assert!(stale_stage.exists(), "stage dir must survive failed restore");
+            assert!(old_web.exists(), "backup must survive failed restore");
         }
     }
 
