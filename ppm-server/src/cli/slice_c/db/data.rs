@@ -41,9 +41,10 @@ fn slice_units(s: &str, n: usize) -> String {
 
 /// `String(v)` of a result cell. `blobs` says the cell came from SQLite, where an object can only be a BLOB (a
 /// `Uint8Array`, written as an object keyed by index): its bytes print joined by commas, an empty one as "".
-fn cell_text(v: &Value, blobs: bool) -> String {
-    // A Node `Buffer` (a server's binary column) is printed as the text its bytes decode to.
-    if let (Some("Buffer"), Some(data)) = (v["type"].as_str(), v["data"].as_array()) {
+fn cell_text(v: &Value, blobs: bool, buffer: bool) -> String {
+    // A Node `Buffer` (PostgreSQL `bytea`) is printed as the text its bytes decode to. Only the column's type says so:
+    // JSON that merely looks like one is an ordinary object.
+    if let (true, Some("Buffer"), Some(data)) = (buffer, v["type"].as_str(), v["data"].as_array()) {
         let bytes: Vec<u8> = data.iter().filter_map(|b| b.as_u64().map(|b| b as u8)).collect();
         return String::from_utf8_lossy(&bytes).into_owned();
     }
@@ -59,7 +60,7 @@ fn cell_text(v: &Value, blobs: bool) -> String {
 }
 
 /// `formatRows`: `(no rows)`, or a table cut at `limit` rows with long cells cut at 60 characters.
-fn format_rows(columns: &[String], rows: &[Map<String, Value>], limit: Option<i64>, blobs: bool) {
+fn format_rows(columns: &[String], rows: &[Map<String, Value>], limit: Option<i64>, blobs: bool, buffers: &[String]) {
     if rows.is_empty() {
         return println!("{C_DIM}(no rows){C_RESET}");
     }
@@ -77,7 +78,7 @@ fn format_rows(columns: &[String], rows: &[Map<String, Value>], limit: Option<i6
                 .map(|c| match row.get(c) {
                     None | Some(Value::Null) => format!("{C_DIM}NULL{C_RESET}"),
                     Some(v) => {
-                        let s = cell_text(v, blobs);
+                        let s = cell_text(v, blobs, buffers.contains(c));
                         if utf16_len(&s) > 60 {
                             format!("{}...", slice_units(&s, 57))
                         } else {
@@ -401,19 +402,19 @@ pub(super) async fn data(client: &mut CliClient, m: &Matches) {
     let limit = parse_int(m.value("--limit").unwrap_or("50"));
     let order = m.value("--order");
     let desc = m.flag("--desc");
-    let result = if conn.kind != "sqlite" {
+    let (result, buffers) = if conn.kind != "sqlite" {
         let cfg = open_config(conn).unwrap_or_else(|e| fail(&e));
         let schema = m.value("--schema").map(str::to_owned);
-        let (Some(page), Some(limit)) = (page, limit) else {
-            fail("invalid page or limit: expected a whole number");
-        };
-        access::server_data(&cfg, conn.readonly, table, schema.as_deref(), clamp_i64(page), clamp_i64(limit), order, desc)
+        // NaN goes to the server as the text "NaN" / a double NaN, and the server's refusal is the answer.
+        let (page, limit) = (page.unwrap_or(f64::NAN), limit.unwrap_or(f64::NAN));
+        access::server_data(&cfg, conn.readonly, table, schema.as_deref(), page, limit, order, desc)
             .await
             .unwrap_or_else(|e| fail(&e))
     } else {
-        open_sqlite(client, conn, false)
+        let data = open_sqlite(client, conn, false)
             .and_then(|db| db.table_data(table, page, limit, order, desc))
-            .unwrap_or_else(|e| fail(&e))
+            .unwrap_or_else(|e| fail(&e));
+        (data, Vec::new())
     };
     if json_out {
         return println!("{}", pretty_json(&result));
@@ -422,7 +423,7 @@ pub(super) async fn data(client: &mut CliClient, m: &Matches) {
     let columns: Vec<String> = result["columns"].as_array().map(Vec::as_slice).unwrap_or_default().iter().map(js_value_string).collect();
     let rows: Vec<Map<String, Value>> =
         result["rows"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(|r| r.as_object().cloned()).collect();
-    format_rows(&columns, &rows, limit.map(clamp_i64), conn.kind == "sqlite");
+    format_rows(&columns, &rows, limit.map(clamp_i64), conn.kind == "sqlite", &buffers);
 }
 
 // ---- query / run --------------------------------------------------------------------------------------------------
@@ -526,7 +527,7 @@ pub(super) async fn query(client: &mut CliClient, m: &Matches) {
         return println!("{}", pretty_json(&result.json()));
     }
     if result.select {
-        format_rows(&result.columns, &result.rows, Some(50), conn.kind == "sqlite");
+        format_rows(&result.columns, &result.rows, Some(50), conn.kind == "sqlite", &result.buffers);
     } else {
         println!("{C_GREEN}OK{C_RESET} — {} row(s) affected", result.rows_affected);
     }
@@ -600,15 +601,17 @@ mod tests {
 
     #[test]
     fn a_blob_prints_its_bytes_and_other_objects_do_not() {
-        assert_eq!(cell_text(&json!({"0": 1, "1": 2, "2": 255}), true), "1,2,255");
-        assert_eq!(cell_text(&json!({}), true), "");
-        assert_eq!(cell_text(&json!({"a": 1}), true), "[object Object]");
+        assert_eq!(cell_text(&json!({"0": 1, "1": 2, "2": 255}), true, false), "1,2,255");
+        assert_eq!(cell_text(&json!({}), true, false), "");
+        assert_eq!(cell_text(&json!({"a": 1}), true, false), "[object Object]");
         // On a server an object is a JSON value, never bytes — even one keyed like a blob, or empty.
-        assert_eq!(cell_text(&json!({"0": 1}), false), "[object Object]");
-        assert_eq!(cell_text(&json!({}), false), "[object Object]");
-        assert_eq!(cell_text(&json!({"type": "Buffer", "data": [104, 105]}), false), "hi");
-        assert_eq!(cell_text(&json!(1.5), true), "1.5");
-        assert_eq!(cell_text(&json!(true), true), "true");
+        assert_eq!(cell_text(&json!({"0": 1}), false, false), "[object Object]");
+        assert_eq!(cell_text(&json!({}), false, false), "[object Object]");
+        // A Buffer-shaped value is bytes only in a column the driver typed as bytes.
+        assert_eq!(cell_text(&json!({"type": "Buffer", "data": [104, 105]}), false, true), "hi");
+        assert_eq!(cell_text(&json!({"type": "Buffer", "data": [104, 105]}), false, false), "[object Object]");
+        assert_eq!(cell_text(&json!(1.5), true, false), "1.5");
+        assert_eq!(cell_text(&json!(true), true, false), "true");
     }
 
     #[test]

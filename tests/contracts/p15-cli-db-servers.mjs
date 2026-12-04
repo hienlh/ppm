@@ -100,6 +100,8 @@ CREATE TABLE books (
   uid uuid, big bigint, rating double precision, CONSTRAINT price_positive CHECK (price IS NULL OR price >= 0));
 CREATE TABLE numbers (n integer PRIMARY KEY, label text);
 CREATE TABLE no_key (a integer, b text);
+CREATE TABLE docs (id integer PRIMARY KEY, body jsonb, raw bytea);
+INSERT INTO docs VALUES (1, '{"type":"Buffer","data":[104,105]}', 'hi'), (2, '{"0":1}', ''), (3, '{}', NULL);
 CREATE SCHEMA extra;
 CREATE TABLE extra.notes (id serial PRIMARY KEY, body text);
 INSERT INTO authors (name, born, meta, tags, mood) VALUES
@@ -128,6 +130,8 @@ CREATE TABLE books (
   CONSTRAINT price_positive CHECK (price IS NULL OR price >= 0)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE numbers (n int PRIMARY KEY, label varchar(20)) ENGINE=InnoDB;
 CREATE TABLE no_key (a int, b varchar(10)) ENGINE=InnoDB;
+CREATE TABLE docs (id int PRIMARY KEY, body json, raw blob) ENGINE=InnoDB;
+INSERT INTO docs VALUES (1, '{"type":"Buffer","data":[104,105]}', 'hi'), (2, '{"0":1}', ''), (3, '{}', NULL);
 INSERT INTO authors (name, born, meta, mood, tags) VALUES
   ('Ada Lovelace', '1815-12-10', '{"k":[1,2],"s":"x"}', 'happy', 'a,b'),
   ('Grace Hopper', '1906-12-09', NULL, NULL, NULL),
@@ -196,6 +200,22 @@ await pair("data of a missing table", ["db", "data", "ro", "nope"], { expect: (r
 await pair("data --order of a missing column", ["db", "data", "ro", "numbers", "--order", "nope"], { expect: (r) => r.exitCode === 1 });
 await pair("data: a table with no key", ["db", "data", "ro", "no_key"], { expect: ok });
 await pair("data: a view", ["db", "data", "ro", "book_titles"], { expect: ok });
+// JSON that looks like a Node Buffer is an ordinary object (`[object Object]`); only a real bytea / blob is bytes.
+await pair("data docs (JSON shaped like a Buffer vs real bytes)", ["db", "data", "ro", "docs"], { expect: ok });
+await pair("data docs --json", ["db", "data", "ro", "docs", "--json"], { expect: ok });
+await pair("query docs", ["db", "query", "ro", "select * from docs order by id"], { expect: ok });
+await pair("query docs --json", ["db", "query", "ro", "select * from docs order by id", "--json"], { expect: ok });
+// page and limit are JavaScript doubles all the way to the SQL: a value outside 64 bits reaches the server as the
+// text JavaScript writes, and the server's own refusal is the answer.
+await pair("data: offset beyond 64 bits", ["db", "data", "ro", "numbers", "-p", "4611686018427387905", "-l", "4"], { expect: (r) => r.exitCode === 1 });
+await pair("data: limit beyond 64 bits", ["db", "data", "ro", "numbers", "-l", "99999999999999999999"], { expect: (r) => r.exitCode === 1 });
+await pair("data: page 1e19 with limit 0, echoed as JS writes it", ["db", "data", "ro", "numbers", "-p", "10000000000000000000", "-l", "0", "--json"], { expect: ok });
+await pair("data: page 1e19 with limit 0, text", ["db", "data", "ro", "numbers", "-p", "10000000000000000000", "-l", "0"], { expect: ok });
+await pair("data: offset 2^62 (PostgreSQL reads it as a bigint; mysql2 sends a double the server refuses)", ["db", "data", "ro", "numbers", "-p", "4611686018427387905", "-l", "1", "--json"], { expect: (r) => ok(r) === (ENGINE === "postgres") });
+await pair("data: page 2^53+1", ["db", "data", "ro", "numbers", "-p", "9007199254740993", "-l", "1", "--json"], { expect: ok });
+await pair("data: limit that is not a number", ["db", "data", "ro", "numbers", "-l", "abc"], { expect: (r) => r.exitCode === 1 });
+await pair("data: negative limit", ["db", "data", "ro", "numbers", "-l", "-1"], { expect: (r) => r.exitCode === 1 });
+await pair("data: page 0 (PostgreSQL refuses a negative offset; MySQL clamps it to 0)", ["db", "data", "ro", "numbers", "-p", "0", "-l", "3"], { expect: (r) => ok(r) === (ENGINE === "mysql") });
 
 // ---- query -----------------------------------------------------------------------------------------------------------
 

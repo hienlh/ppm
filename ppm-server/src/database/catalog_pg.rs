@@ -389,11 +389,26 @@ pub(crate) async fn table_data(c: &Client, table: &str, schema: &str, page: i64,
 
 pub(crate) async fn table_page(c: &Client, table: &str, schema: &str, page: i64, limit: i64, order_by: Option<&str>, desc: bool, decode: fn(&tokio_postgres::types::Type, &str) -> Value) -> R<(Value, Vec<super::rows::Col>)> {
     let offset = (page - 1) * limit;
+    page_core(c, table, schema, order_by, desc, decode, limit.to_string(), offset.to_string(), json!(page), json!(limit)).await
+}
+
+/// `table_page` for `ppm db data`, whose page and limit are JavaScript doubles: the offset is `(page - 1) * limit` on
+/// doubles, and each reaches the server as the text JavaScript writes (postgres.js sends a number as text of an
+/// unspecified type, which the server reads as a bigint), so a value outside 64 bits is the server's refusal to give.
+pub(crate) async fn table_page_js(c: &Client, table: &str, schema: &str, page: f64, limit: f64, order_by: Option<&str>, desc: bool, decode: fn(&tokio_postgres::types::Type, &str) -> Value) -> R<(Value, Vec<super::rows::Col>)> {
+    let offset = (page - 1.0) * limit;
+    let bigint = |n: f64| format!("'{}'::bigint", crate::cli::slice_d::js_number_string(n));
+    let echo = super::cli_access::number;
+    page_core(c, table, schema, order_by, desc, decode, bigint(limit), bigint(offset), echo(page), echo(limit)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn page_core(c: &Client, table: &str, schema: &str, order_by: Option<&str>, desc: bool, decode: fn(&tokio_postgres::types::Type, &str) -> Value, limit_sql: String, offset_sql: String, page: Value, limit: Value) -> R<(Value, Vec<super::rows::Col>)> {
     let full = pg_ident_path(&format!("{schema}.{table}"));
     let count = pg_read(c, &format!("SELECT COUNT(*)::int as cnt FROM {full}")).await?;
     let total = count.rows.first().and_then(|r| r[0].as_i64()).unwrap_or(0);
     let order = order_by.map(|o| format!(" ORDER BY {} {}", pg_ident_path(o), if desc { "DESC" } else { "ASC" })).unwrap_or_default();
-    let data: Table = super::rows::pg_read_with(c, &format!("SELECT * FROM {full}{order} LIMIT {limit} OFFSET {offset}"), decode).await?;
+    let data: Table = super::rows::pg_read_with(c, &format!("SELECT * FROM {full}{order} LIMIT {limit_sql} OFFSET {offset_sql}"), decode).await?;
     // postgres.js reads the column names from the first row: with none there are none.
     let columns: Vec<Value> = if data.rows.is_empty() { vec![] } else { unique_keys(&data) };
     let rows: Vec<Value> = data.objects().into_iter().map(Value::Object).collect();

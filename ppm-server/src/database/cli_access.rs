@@ -242,14 +242,19 @@ pub(crate) fn log_query(
 // ---- SQLite (`sqlite.service.ts`) ---------------------------------------------------------------------------------
 
 /// A JSON number as JavaScript would write it: a whole value without a fraction.
-fn number(n: f64) -> Value {
+pub(super) fn number(n: f64) -> Value {
     if !n.is_finite() {
         return Value::Null;
     }
-    if n.fract() == 0.0 && n.abs() < 9223372036854775808.0 {
+    if n.fract() == 0.0 && n.abs() < 18446744073709551616.0 {
         // JavaScript writes the shortest digits that read back as the double, then zeros (2^62 is 4611686018427388000).
         let text = crate::cli::slice_d::js_number_string(n);
-        return Value::from(text.parse::<i64>().unwrap_or(n as i64));
+        if let Ok(i) = text.parse::<i64>() {
+            return Value::from(i);
+        }
+        if let Ok(u) = text.parse::<u64>() {
+            return Value::from(u);
+        }
     }
     serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number)
 }
@@ -303,6 +308,9 @@ pub(crate) struct QueryResult {
     pub rows_affected: i64,
     pub select: bool,
     pub execution_time_ms: u64,
+    /// The columns whose cells are a Node `Buffer` (PostgreSQL `bytea`): only the driver's type tells one from JSON
+    /// that merely looks like it, so the text output asks here.
+    pub buffers: Vec<String>,
 }
 
 impl QueryResult {
@@ -480,6 +488,7 @@ impl Sqlite {
                 .map_err(|e| QueryFailure::from_sqlite(e))?;
             let columns = rows.first().map(|r| r.keys().cloned().collect()).unwrap_or_default();
             return Ok(QueryResult {
+                buffers: Vec::new(),
                 columns,
                 rows,
                 rows_affected: 0,
@@ -491,6 +500,7 @@ impl Sqlite {
         let before = self.db.total_changes();
         self.db.execute_batch(sql).map_err(QueryFailure::from_sqlite)?;
         Ok(QueryResult {
+            buffers: Vec::new(),
             columns: vec![],
             rows: vec![],
             rows_affected: (self.db.total_changes() - before) as i64,
@@ -571,27 +581,31 @@ pub(crate) async fn server_schema(cfg: &Cfg, readonly: bool, table: &str, schema
     }
 }
 
+/// `getTableData` on a server, with the columns whose cells are a Node `Buffer` (see `QueryResult::buffers`).
 pub(crate) async fn server_data(
     cfg: &Cfg,
     readonly: bool,
     table: &str,
     schema: Option<&str>,
-    page: i64,
-    limit: i64,
+    page: f64,
+    limit: f64,
     order_by: Option<&str>,
     desc: bool,
-) -> Result<Value, String> {
+) -> Result<(Value, Vec<String>), String> {
     let address = address_of(cfg);
     match driver::connect(cfg, readonly).await.map_err(|e| e.message)? {
-        Session::Pg(client) => catalog_pg::table_data(&client, table, schema.unwrap_or("public"), page, limit, order_by, desc)
-            .await
-            .map_err(|e| driver::pg_error(&e, &address).message),
+        Session::Pg(client) => {
+            let (data, cols) = catalog_pg::table_page_js(&client, table, schema.unwrap_or("public"), page, limit, order_by, desc, super::rows::pg_scalar)
+                .await
+                .map_err(|e| driver::pg_error(&e, &address).message)?;
+            Ok((data, cols.into_iter().filter(|c| c.type_name == "bytea").map(|c| c.name).collect()))
+        }
         Session::My(mut conn) => {
-            let out = catalog_my::table_data(&mut conn, table, schema, page, limit, order_by, desc)
+            let out = catalog_my::table_data_js(&mut conn, table, schema, page, limit, order_by, desc)
                 .await
                 .map_err(|e| driver::my_error(&e, &address).message);
             let _ = conn.disconnect().await;
-            out
+            out.map(|data| (data, Vec::new()))
         }
     }
 }
@@ -633,7 +647,9 @@ pub(crate) async fn server_query(cfg: &Cfg, readonly: bool, sql: &str) -> Result
             } else {
                 rows.first().map(|r| r.keys().cloned().collect()).unwrap_or_default()
             };
+            let buffers = if mysql { Vec::new() } else { names.iter().zip(&r.cols).filter(|(_, c)| c.type_name == "bytea").map(|(n, _)| n.clone()).collect() };
             Ok(QueryResult {
+                buffers,
                 columns,
                 rows,
                 rows_affected: if r.select { 0 } else { r.rows_affected as i64 },
