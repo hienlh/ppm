@@ -6,7 +6,9 @@
 //     Bypass `never`, or `untrusted` while "Always-ask limits also in Bypass" is on);
 //   - which requests Smart answers without a card (a read, a project edit, a Bypass call with no limit),
 //     which show a card and with what hard limits (`uncheckable` included), and what Codex was answered;
-//   - the trace's `approval_resolved` reasons (`smart:<source>`, or the person's answer).
+//   - the trace's `approval_resolved` reasons (`smart:<source>`, or the person's answer);
+//   - what every reader gets as the request's input (`approvalInput`: each field redacted and capped
+//     at 8192 UTF-16 units on its own), on the card and in the trace's `approval_request`.
 // No model is asked: a call that reaches Smart's judge finds no Claude CLI on either side, so the judge
 // fails and the card is shown, the same on both.
 
@@ -136,6 +138,17 @@ function traceAnswers(home, skip) {
   }
 }
 
+/** The inputs of the trace's `approval_request` rows, oldest first, after the first `skip`. */
+function traceRequests(home, skip) {
+  const db = new Database(`${home}/session-trace.db`, { readonly: true });
+  try {
+    return db.query("SELECT payload_json FROM session_events WHERE type = 'approval_request' ORDER BY ts, seq").all()
+      .slice(skip).map((r) => JSON.parse(r.payload_json).input ?? null);
+  } finally {
+    db.close();
+  }
+}
+
 const sides = {};
 let ts, rs;
 try {
@@ -149,7 +162,7 @@ try {
     const token = readToken(home, isRust);
     const reg = await api(port, token, "POST", "/api/projects", { path: proj, name: "alpha" });
     check(`${side} register project alpha`, reg.status === 200 || reg.status === 201, `status=${reg.status}`);
-    sides[side] = { port, home, token, proj, traced: 0 };
+    sides[side] = { port, home, token, proj, traced: 0, requested: 0 };
   }
 
   // Each scenario: a mode, whether the always-ask limits are on in Bypass, the fixture's steps, and the card answers.
@@ -176,6 +189,25 @@ try {
         { name: "edit", kind: "file", itemId: "a-3", path: `${p}/src/a.rs` },
       ],
       answer: (card) => card.tool !== "Edit",
+    },
+    {
+      // A real request frame carrying credentials and a reason one unit past the cap.
+      name: "Redaction",
+      mode: "acceptEdits",
+      limits: false,
+      steps: () => [
+        {
+          name: "rm", kind: "cmd", itemId: "r-1", command: "/bin/bash -lc 'rm -rf / --token=abcdefghijklmnopqrst'",
+          commandActions: [{ type: "unknown", command: `rm -rf / --token=abcdefghijklmnopqrst sk-${"A".repeat(24)}` }],
+          reason: `api_key: ${"k".repeat(20)} ${"a".repeat(8193)}`,
+        },
+        {
+          name: "edit", kind: "cmd", itemId: "r-2", command: "/bin/bash -lc 'touch made'",
+          commandActions: [{ type: "unknown", command: `touch made-ghp_${"b".repeat(24)}` }],
+          reason: "é".repeat(8193),
+        },
+      ],
+      answer: () => false,
     },
     {
       name: "Bypass, limits off",
@@ -210,18 +242,27 @@ try {
       await Bun.sleep(400);
       const answers = traceAnswers(s.home, s.traced);
       s.traced += answers.length;
+      const requested = traceRequests(s.home, s.requested);
+      s.requested += requested.length;
       seen[side] = {
         policy: turn.summary?.threadPolicy,
         decisions: turn.summary?.decisions,
         cards: turn.cards.map((c) => ({ tool: c.tool, command: c.input?.command ?? null, hardLimits: c.hardLimits ?? null })),
+        inputs: turn.cards.map((c) => c.input),
+        requested,
         auto: turn.auto.map((a) => ({ tool: a.tool, source: a.source })),
         reasons: answers.map((a) => ({ approved: a.approved, reason: a.reason ?? null })),
       };
     }
-    for (const key of ["policy", "decisions", "cards", "auto", "reasons"]) {
+    for (const key of ["policy", "decisions", "cards", "inputs", "requested", "auto", "reasons"]) {
       check(`${sc.name}: ${key} TS == RS`, deepEq(seen.ts[key], seen.rs[key]), `ts=${JSON.stringify(seen.ts[key])} rs=${JSON.stringify(seen.rs[key])}`);
     }
-    console.log(`${sc.name}: ${JSON.stringify(seen.ts)}`);
+    if (sc.name === "Redaction") {
+      const text = JSON.stringify(seen.ts.inputs) + JSON.stringify(seen.ts.requested);
+      check("Redaction: TS masked every credential", !/sk-A{8}|ghp_b{8}|k{20}|abcdefghijklmnopqrst/.test(text), text.slice(0, 300));
+      check("Redaction: TS capped the reason", seen.ts.inputs[0]?.reason?.endsWith(" chars]"), String(seen.ts.inputs[0]?.reason).slice(-60));
+    }
+    console.log(`${sc.name}: ${JSON.stringify(seen.ts).slice(0, 2000)}`);
   }
 } catch (err) {
   failed++;
