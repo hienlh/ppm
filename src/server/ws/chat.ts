@@ -104,7 +104,7 @@ import type { TurnReference } from "../../shared/chat-turn-ref.ts";
 import type { ReplyReference } from "../../shared/chat-reply.ts";
 import { CHAT_CLIENT_ID_PARAM, CHAT_NON_VIEWER_PARAM, chatClientIdFrom } from "../../shared/chat-client-id.ts";
 import {
-  CHAT_BUSY, UNATTENDED_TURN_REFUSAL, setChatControl, type ApprovalAnswer, type ChatMessageOrigin, type DeliverResult,
+  CHAT_BUSY, UNATTENDED_TURN_REFUSAL, isUnattendedTurn, setChatControl, type ApprovalAnswer, type ChatMessageOrigin, type DeliverResult,
   type LiveApprovalCard, type LiveChatState, type MessageServerOrigin,
 } from "../../services/chat-control/chat-control.ts";
 import {
@@ -2379,10 +2379,11 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
         // shown — e.g. an Assistant endpoint request — and shown once that one is answered.
         // Never anything the provider says: the card's `origin` is the endpoint's alone.
         const { origin: _origin, summary: _summary, questions: rawQuestions, remember: _remember, hardLimits: _hardLimits, ...providerEvent } = ev;
-        // A turn PPM started to report on a watched chat asks the user nothing: it carries that
-        // chat's words, and a card here would be one tap away from acting on them. The provider
-        // hears a plain denial; the turn's context already told the model why.
-        if (entry.turnOrigin === "watch") {
+        // A turn PPM started on its own asks the user nothing: a watch report carries another
+        // chat's words, a card here would be one tap away from acting on them, and nobody may be
+        // there for the turn a deferred card's outcome opens either (`isUnattendedTurn`). The
+        // provider hears a plain denial; the turn's context already told the model why.
+        if (entry.turnOrigin === "watch" || isUnattendedTurn(sessionId)) {
           chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, false, undefined, { reason: "watch_turn", origin: "watch" });
           log.info(`session=${sessionId} approval for ${String(ev.tool).slice(0, 60)} refused without asking: ${UNATTENDED_TURN_REFUSAL}`);
           continue;

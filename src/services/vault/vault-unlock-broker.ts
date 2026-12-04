@@ -5,6 +5,7 @@ import {
 } from "../../shared/vault.ts";
 import { createLogger } from "../logger.ts";
 import { ppmCardEnd, type PpmCardEnd } from "../../shared/ppm-card-end.ts";
+import { isUnattendedTurn, UNATTENDED_TURN_REFUSAL } from "../chat-control/chat-control.ts";
 import { vaultGrants, type VaultGrants } from "./vault-grants.ts";
 import { vaultService, VaultError, type VaultItemValue, type VaultService, type UnlockFailure } from "./vault.service.ts";
 
@@ -78,6 +79,8 @@ export function createVaultUnlockBroker(opts: {
   grants?: VaultGrants;
   now?: () => number;
   onShown?: (sessionId: string, requestId: string, input: VaultCardInput) => void;
+  /** Whether PPM started the chat's running turn with nobody in it: such a turn asks nobody. */
+  unattended?: (sessionId: string) => boolean;
 }) {
   const canonical = opts.canonical ?? ((id: string) => id);
   const service = opts.service ?? vaultService;
@@ -109,6 +112,7 @@ export function createVaultUnlockBroker(opts: {
   ): Promise<T> {
     const sessionId = canonical(asked);
     if (signal?.aborted) return Promise.resolve({ ok: false, reason: "cancelled", message: "The call was cancelled before the user was asked." } as T);
+    if (opts.unattended?.(sessionId)) return Promise.resolve({ ok: false, reason: "refused", message: UNATTENDED_TURN_REFUSAL } as T);
     if (pendingOf(sessionId)) {
       return Promise.resolve({ ok: false, reason: "busy", message: "Another vault card is already waiting in this chat; wait for its answer, then call again." } as T);
     }
@@ -355,5 +359,6 @@ export function onVaultCardShown(listener: VaultCardShownListener): () => void {
 export const vaultUnlockBroker = createVaultUnlockBroker({
   chat: () => chat,
   canonical: (id) => resolveSession(id),
+  unattended: isUnattendedTurn,
   onShown: (sessionId, requestId, input) => { for (const l of [...shownListeners]) { try { l(sessionId, requestId, input); } catch { /* notice only */ } } },
 });

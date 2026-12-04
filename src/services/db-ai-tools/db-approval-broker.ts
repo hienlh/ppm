@@ -4,6 +4,7 @@ import { checkPpmPassword, ppmPasswordLockSeconds, ppmPasswordRequired } from ".
 import { ppmPasswordLockedText } from "../../shared/ppm-password-limit.ts";
 import { dbAttentionEvents, type DbAttentionBus } from "./db-attention-events.ts";
 import { ppmCardEnd, type PpmCardEnd } from "../../shared/ppm-card-end.ts";
+import { isUnattendedTurn, UNATTENDED_TURN_REFUSAL } from "../chat-control/chat-control.ts";
 
 /**
  * The server half of `db_execute`'s approval. The call waits here while the chat shows the user
@@ -33,7 +34,7 @@ export interface DbApprovalChat {
 
 export type DbApprovalOutcome =
   | { approved: true }
-  | { approved: false; reason: "declined" | "timeout" | "cancelled" | "no-chat" | "busy"; message: string };
+  | { approved: false; reason: "declined" | "timeout" | "cancelled" | "no-chat" | "busy" | "unattended"; message: string };
 
 export type DbApprovalAnswerResult =
   | { ok: true; approved: boolean }
@@ -63,6 +64,8 @@ export function createDbApprovalBroker(opts: {
   events?: Pick<DbAttentionBus, "emit">;
   now?: () => number;
   reminderBeforeMs?: number;
+  /** Whether PPM started the chat's running turn with nobody in it: such a turn asks nobody. */
+  unattended?: (sessionId: string) => boolean;
 }) {
   const canonical = opts.canonical ?? ((sessionId: string) => sessionId);
   const passwordRequired = opts.passwordRequired ?? ppmPasswordRequired;
@@ -85,6 +88,7 @@ export function createDbApprovalBroker(opts: {
   function request(asked: string, input: Omit<DbExecuteApprovalInput, "passwordRequired">, waitMs = DB_APPROVAL_WAIT_MS, signal?: AbortSignal): Promise<DbApprovalOutcome> {
     const sessionId = canonical(asked);
     if (signal?.aborted) return Promise.resolve({ approved: false, reason: "cancelled", message: "The call was cancelled before the user was asked, so nothing ran." });
+    if (opts.unattended?.(sessionId)) return Promise.resolve({ approved: false, reason: "unattended", message: UNATTENDED_TURN_REFUSAL });
     if (pendingOf(sessionId)) {
       return Promise.resolve({ approved: false, reason: "busy", message: "Another change is already waiting for the user's approval in this chat; wait for its answer, then call again." });
     }
@@ -188,4 +192,5 @@ export function setDbApprovalChat(fn: DbApprovalChat | null, canonical?: (sessio
 export const dbApprovalBroker = createDbApprovalBroker({
   chat: () => chat,
   canonical: (sessionId) => resolveSession(sessionId),
+  unattended: isUnattendedTurn,
 });
