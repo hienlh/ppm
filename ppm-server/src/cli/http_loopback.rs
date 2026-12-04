@@ -271,6 +271,240 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, LoopbackError> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// A response read as it arrives (server-sent events)
+// ---------------------------------------------------------------------------
+
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// What a streamed answer said before its body: the status and the headers.
+#[derive(Debug)]
+pub struct StreamHead {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+}
+
+enum ChunkState {
+    Size,
+    Data(usize),
+    DataEnd,
+    Trailers,
+}
+
+/// `Transfer-Encoding: chunked`, decoded incrementally as bytes arrive.
+pub struct ChunkDecoder {
+    pending: Vec<u8>,
+    state: ChunkState,
+    pub finished: bool,
+}
+
+impl Default for ChunkDecoder {
+    fn default() -> Self {
+        Self { pending: Vec::new(), state: ChunkState::Size, finished: false }
+    }
+}
+
+impl ChunkDecoder {
+    /// Adds `data` and returns every body byte it completes.
+    pub fn feed(&mut self, data: &[u8]) -> Result<Vec<u8>, LoopbackError> {
+        self.pending.extend_from_slice(data);
+        let mut out = Vec::new();
+        loop {
+            match self.state {
+                ChunkState::Size => {
+                    let Some(crlf) = self.pending.windows(2).position(|w| w == b"\r\n") else { break };
+                    let size_str = std::str::from_utf8(&self.pending[..crlf])
+                        .map_err(|_| LoopbackError::Other("invalid chunk size".into()))?
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let size = usize::from_str_radix(&size_str, 16)
+                        .map_err(|_| LoopbackError::Other("invalid hex chunk size".into()))?;
+                    self.pending.drain(..crlf + 2);
+                    self.state = if size == 0 { ChunkState::Trailers } else { ChunkState::Data(size) };
+                }
+                ChunkState::Data(left) => {
+                    if self.pending.is_empty() {
+                        break;
+                    }
+                    let take = left.min(self.pending.len());
+                    out.extend(self.pending.drain(..take));
+                    self.state = if left == take { ChunkState::DataEnd } else { ChunkState::Data(left - take) };
+                }
+                ChunkState::DataEnd => {
+                    if self.pending.len() < 2 {
+                        break;
+                    }
+                    if &self.pending[..2] != b"\r\n" {
+                        return Err(LoopbackError::Other("malformed chunk end".into()));
+                    }
+                    self.pending.drain(..2);
+                    self.state = ChunkState::Size;
+                }
+                ChunkState::Trailers => {
+                    let Some(crlf) = self.pending.windows(2).position(|w| w == b"\r\n") else { break };
+                    let blank = crlf == 0;
+                    self.pending.drain(..crlf + 2);
+                    if blank {
+                        self.finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// An answer whose body is read piece by piece. Dropping it closes the connection.
+pub struct LoopbackStream {
+    stream: TcpStream,
+    decoder: Option<ChunkDecoder>,
+    pending: Vec<u8>,
+    ended: bool,
+}
+
+impl LoopbackStream {
+    /// The next piece of the body, or `None` when the server ended it.
+    pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, LoopbackError> {
+        let mut buf = [0u8; 8192];
+        loop {
+            if self.ended {
+                return Ok(None);
+            }
+            if !self.pending.is_empty() {
+                let data = std::mem::take(&mut self.pending);
+                let out = match &mut self.decoder {
+                    Some(d) => {
+                        let o = d.feed(&data)?;
+                        if d.finished {
+                            self.ended = true;
+                        }
+                        o
+                    }
+                    None => data,
+                };
+                if !out.is_empty() {
+                    return Ok(Some(out));
+                }
+                continue;
+            }
+            let n = self
+                .stream
+                .read(&mut buf)
+                .await
+                .map_err(|e| LoopbackError::Other(e.to_string()))?;
+            if n == 0 {
+                self.ended = true;
+                return Ok(None);
+            }
+            self.pending.extend_from_slice(&buf[..n]);
+        }
+    }
+}
+
+/// `GET path` on `target`, answered as soon as the head arrives: the body is read afterwards from
+/// the returned stream. `limit` bounds connecting and receiving the head, not the body.
+pub async fn open_stream(
+    target: &LoopbackTarget,
+    path_and_query: &str,
+    headers: &[(&str, &str)],
+    limit: Duration,
+) -> Result<(StreamHead, LoopbackStream), LoopbackError> {
+    if path_and_query.contains(['\r', '\n', '\0']) {
+        return Err(LoopbackError::Other("invalid request path".into()));
+    }
+    let run = async {
+        let addr = if target.connect_host.contains(':') {
+            format!("[{}]:{}", target.connect_host, target.port)
+        } else {
+            format!("{}:{}", target.connect_host, target.port)
+        };
+        let mut stream = TcpStream::connect(&addr).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                LoopbackError::ConnectionRefused(e.to_string())
+            } else {
+                LoopbackError::Other(e.to_string())
+            }
+        })?;
+        let mut req = format!(
+            "GET {path_and_query} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
+            target.url_host, target.port
+        );
+        for (k, v) in headers {
+            if k.contains(['\r', '\n', '\0', ':']) || v.contains(['\r', '\n', '\0']) {
+                return Err(LoopbackError::Other("invalid header".into()));
+            }
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| LoopbackError::Other(e.to_string()))?;
+        stream.flush().await.map_err(|e| LoopbackError::Other(e.to_string()))?;
+
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        let head_end = loop {
+            if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i;
+            }
+            if raw.len() > MAX_HEAD_BYTES {
+                return Err(LoopbackError::Other("response head exceeded size limit".into()));
+            }
+            let n = stream
+                .read(&mut buf)
+                .await
+                .map_err(|e| LoopbackError::Other(e.to_string()))?;
+            if n == 0 {
+                return Err(LoopbackError::Other("malformed HTTP response".into()));
+            }
+            raw.extend_from_slice(&buf[..n]);
+        };
+        let head = parse_head(&raw[..head_end])?;
+        let chunked = head
+            .headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let pending = raw[head_end + 4..].to_vec();
+        Ok((
+            head,
+            LoopbackStream {
+                stream,
+                decoder: chunked.then(ChunkDecoder::default),
+                pending,
+                ended: false,
+            },
+        ))
+    };
+    timeout(limit, run)
+        .await
+        .map_err(|_| LoopbackError::Timeout(format!("timed out after {}ms", limit.as_millis())))?
+}
+
+fn parse_head(raw: &[u8]) -> Result<StreamHead, LoopbackError> {
+    let head_str = std::str::from_utf8(raw).map_err(|_| LoopbackError::Other("non-UTF-8 HTTP headers".into()))?;
+    let mut lines = head_str.split("\r\n");
+    let status: u16 = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| LoopbackError::Other("invalid HTTP status code".into()))?;
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Err(LoopbackError::Redirect(status));
+    }
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    Ok(StreamHead { status, headers })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +527,20 @@ mod tests {
         assert!(parse_loopback_url("http://127.0.0.1:8080/sub").is_none());
         assert!(parse_loopback_url("http://127.0.0.1:8080/?a=1").is_none());
         assert!(parse_loopback_url("http://127.0.0.1").is_none());
+    }
+
+    #[test]
+    fn the_chunk_decoder_gives_bytes_as_they_complete_and_knows_the_end() {
+        let mut d = ChunkDecoder::default();
+        assert_eq!(d.feed(b"5\r\nhel").unwrap(), b"hel");
+        assert!(!d.finished);
+        assert_eq!(d.feed(b"lo\r\n6;ext=1\r\n wor").unwrap(), b"lo wor");
+        assert_eq!(d.feed(b"ld\r\n0\r").unwrap(), b"ld");
+        assert!(!d.finished);
+        assert_eq!(d.feed(b"\n\r\n").unwrap(), b"");
+        assert!(d.finished);
+        assert!(ChunkDecoder::default().feed(b"zz\r\n").is_err());
+        assert!(ChunkDecoder::default().feed(b"1\r\naXY").is_err());
     }
 
     #[test]

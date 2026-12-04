@@ -50,6 +50,7 @@ const GROUPS = {
   jira: ["config", "watch", "results", "track"],
   cloud: ["login", "logout", "status", "devices", "link", "unlink", "alias"],
   forward: ["list", "start", "stop"],
+  system: ["processes", "process", "kill", "signal", "resources", "services", "service"],
 };
 const NESTED = [
   ["proxy", "key", "generate"],
@@ -253,6 +254,21 @@ cases.push(
   ["forward", "start"], ["forward", "start", "1", "2"], ["forward", "start", "1", "--via"], ["forward", "start", "1", "--vi", "x"],
   ["forward", "start", "--"], ["forward", "stop"], ["forward", "stop", "1", "2"], ["forward", "stop", "--"],
   ["forward", "list", "a"], ["forward", "list", "--json=1"],
+);
+
+// Family 6b: system. Operands are checked before any request; a complete command with no server
+// says the Task Manager lives in the running PPM (the paired family6b suite covers the live side).
+cases.push(
+  ["system", "processes", "x"], ["system", "processes", "--sort"], ["system", "processes", "-n"], ["system", "processes", "--limit"],
+  ["system", "processes", "--filter"], ["system", "processes", "--srt", "cpu"], ["system", "processes", "-n", "5", "--json", "extra"],
+  ["system", "process"], ["system", "process", "1", "2"], ["system", "process", "--json"],
+  ["system", "kill"], ["system", "kill", "1", "2"], ["system", "kill", "1", "--expect-name"], ["system", "kill", "1", "--forse"],
+  ["system", "signal"], ["system", "signal", "1"], ["system", "signal", "1", "TERM", "extra"], ["system", "signal", "1", "TERM", "--expect-name"],
+  ["system", "resources", "x"], ["system", "resources", "--jsno"],
+  ["system", "services", "x"], ["system", "services", "--filter"], ["system", "services", "--usr"],
+  ["system", "service"], ["system", "service", "a", "b", "c"], ["system", "service", "--log"],
+  ["system", "help", "kill"], ["system", "help", "service"], ["system", "kill", "--help", "1"],
+  ["system", "kill", "--"], ["system", "signal", "--"], ["system", "process", "--"],
 );
 
 for (const args of cases) {
