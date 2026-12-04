@@ -5,6 +5,7 @@ pub(crate) mod client;
 pub(crate) mod direct;
 pub(crate) mod discovery;
 mod export;
+mod leaf_help;
 pub(crate) mod http_loopback;
 mod lifecycle;
 mod logs;
@@ -15,6 +16,7 @@ mod skills;
 mod slice_c;
 pub(crate) mod slice_d;
 mod strict_args;
+pub(crate) mod unknown_command;
 
 use crate::{
     basic::{settings_config, system_procs::redact_secrets},
@@ -162,6 +164,10 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             .unwrap_or_default()
     };
     let cmd_args = &parsed.argv[1..];
+    if let Some(page) = leaf_help::page_for(cmd_args) {
+        println!("{page}");
+        return Ok(());
+    }
     let Some(cmd) = cmd_args.first().map(String::as_str) else {
         print_root_help(&alias_help());
         return Ok(());

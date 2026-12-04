@@ -23,7 +23,7 @@ function publicPath(url){return new URL(url).pathname.replace(/[0-9a-f]{8}-[0-9a
 if(process.env.PPM_UI_NEW_CHAT){
  try{
    const base="http://127.0.0.1:8303";
-   const token=execFileSync("ppm-server",["token"],{encoding:"utf8"}).trim();
+   const token=execFileSync("ppm-server",["token"],{encoding:"utf8",env:{...process.env,PPM_RS_DEV_DOORS:"1"}}).trim();
    const headers={Authorization:"Bearer "+token,"Content-Type":"application/json"};
    assert.equal((await fetch(base+"/api/projects",{method:"POST",headers,body:JSON.stringify({name:"chat-browser",path:"/scratch/project"})})).status,201);
    for(const provider of ["claude","codex"]){
@@ -71,7 +71,7 @@ if(process.env.PPM_UI_NEW_CHAT){
  page.on("response",r=>{if(r.status()>=500)failures.add(r.status()+" "+publicPath(r.url()));});
  const base="http://127.0.0.1:8303";
  await page.goto(base);
- const token=execFileSync("ppm-server",["token"],{encoding:"utf8"}).trim();
+ const token=execFileSync("ppm-server",["token"],{encoding:"utf8",env:{...process.env,PPM_RS_DEV_DOORS:"1"}}).trim();
  const registry=await fetch(base+"/api/projects",{headers:{Authorization:"Bearer "+token}});
  assert.equal(registry.status,200);
  for(const project of (await registry.json()).data){

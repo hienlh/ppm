@@ -321,6 +321,16 @@ pub(crate) fn names_alias(ctx: &CliContext, name: &str) -> bool {
     !name.starts_with('-') && find(ctx, name).is_some()
 }
 
+/// The alias names in force, in registration order (what Commander would suggest from).
+pub(crate) fn alias_names(ctx: &CliContext) -> Vec<String> {
+    snapshot(ctx)
+        .aliases
+        .iter()
+        .filter(|a| name_shape(&a.name) && !is_builtin(&a.name))
+        .map(|a| a.name.clone())
+        .collect()
+}
+
 /// `ppm <alias> [tokens…]`: runs the extension's command and exits with its code. Returns when
 /// `name` is no alias after all, so the caller reports an unknown command.
 pub(crate) async fn run_alias(ctx: CliContext, name: &str, tokens: &[String]) {
