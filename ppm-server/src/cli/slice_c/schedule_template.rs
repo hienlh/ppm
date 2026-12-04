@@ -308,6 +308,8 @@ mod tests {
         assert_eq!(coerce_input_value(&decl("n", "number"), "2.5"), Ok(json!(2.5)));
         assert_eq!(coerce_input_value(&decl("n", "number"), ""), Err("\"n\" must be a number".into()));
         assert_eq!(coerce_input_value(&decl("n", "number"), "Infinity"), Err("\"n\" must be a number".into()));
+        let max = format!("0x{}8{}", "f".repeat(13), "0".repeat(242));
+        assert_eq!(coerce_input_value(&decl("n", "number"), &max), Ok(json!(f64::MAX)));
         assert_eq!(coerce_input_value(&decl("b", "boolean"), " YES "), Ok(json!(true)));
         assert_eq!(coerce_input_value(&decl("b", "boolean"), "off"), Ok(json!(false)));
         assert_eq!(coerce_input_value(&decl("b", "boolean"), "maybe"), Err("\"b\" must be true or false".into()));

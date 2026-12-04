@@ -91,8 +91,10 @@ pub(super) fn js_num(text: &str) -> f64 {
 }
 
 /// `0x…`, `0o…` and `0b…` (no sign, at least one digit) as the nearest double, whatever the number
-/// of digits: JavaScript rounds a literal past 53 bits to nearest-even and answers Infinity only
-/// once it reaches 2^1024. `None` when `t` is not such a prefix; NaN when the digits are wrong.
+/// of digits (past 53 bits the rest rounds to nearest, ties to even), Infinity once that reaches
+/// 2^1024. Bun agrees except just under the tie at 2^1024 − 2^970, where it answers Infinity for
+/// `0x` + (2^1024 − 2^970 − 1) and this answers `f64::MAX` (docs/deviations.md). `None` when `t` is
+/// not such a prefix; NaN when the digits are wrong.
 fn radix_literal(t: &str) -> Option<f64> {
     let (digits, bits_per_digit) = match t.get(..2)? {
         "0x" | "0X" => (&t[2..], 4u32),
@@ -116,14 +118,14 @@ fn radix_literal(t: &str) -> Option<f64> {
     // Past 64 bits: keep the top 53, round to nearest on the rest (ties to even), scale by 2^k.
     let mut mantissa = bits[..53].iter().fold(0u64, |n, b| (n << 1) | u64::from(*b));
     let (round, sticky) = (bits[53], bits[54..].iter().any(|b| *b));
+    let exponent = bits.len() - 53;
+    if exponent > 971 {
+        return Some(f64::INFINITY);
+    }
     if round && (sticky || mantissa & 1 == 1) {
         mantissa += 1;
     }
-    let exponent = bits.len() - 53;
-    if exponent > 1023 {
-        return Some(f64::INFINITY);
-    }
-    // 2^exponent, exactly; 2^1023 times a mantissa that carried to 2^53 is 2^1024, which is infinite.
+    // 2^exponent, exactly; a mantissa that carried to 2^53 at exponent 971 is 2^1024, infinite.
     Some(mantissa as f64 * f64::from_bits((1023 + exponent as u64) << 52))
 }
 
@@ -519,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn js_num_reads_a_long_radix_literal_as_the_nearest_double() {
+    fn js_num_reads_a_long_radix_literal_as_the_nearest_double_and_infinity_above_f64_max() {
         let two64 = 18_446_744_073_709_551_616.0_f64;
         assert_eq!(js_num("0x10000000000000000"), two64);
         assert_eq!(js_num("0o2000000000000000000000"), two64);
@@ -530,10 +532,19 @@ mod tests {
         assert_eq!(js_num("0x10000000000001800"), two64 + 8192.0);
         assert_eq!(js_num("0X00000000000000000000000000000000000000000000ff"), 255.0);
         assert_eq!(js_num("0b0"), 0.0);
-        assert_eq!(js_num(&format!("0x{}", "f".repeat(256))), f64::INFINITY);
         assert_eq!(js_num(&format!("0x1{}", "0".repeat(255))), 2f64.powi(1020));
         assert_eq!(js_num(&format!("0x{}", "f".repeat(255))), 2f64.powi(1020));
         assert_eq!(js_num(&format!("0x7{}", "f".repeat(255))), 2f64.powi(1023));
+        // f64::MAX is 53 ones then 971 zeros; the tie to 2^1024 is 2^969 further on and goes to
+        // infinity. Pinned: the integer one below the tie is f64::MAX here (Bun says Infinity).
+        let max = format!("{}{}", "1".repeat(53), "0".repeat(971));
+        assert_eq!(js_num(&format!("0b{max}")), f64::MAX);
+        assert_eq!(js_num(&format!("0x{}8{}", "f".repeat(13), "0".repeat(242))), f64::MAX);
+        let below_tie = format!("{}0{}", "1".repeat(53), "1".repeat(970));
+        assert_eq!(js_num(&format!("0b{below_tie}")), f64::MAX);
+        let tie = format!("{}1{}", "1".repeat(53), "0".repeat(970));
+        assert_eq!(js_num(&format!("0b{tie}")), f64::INFINITY);
+        assert_eq!(js_num(&format!("0x{}", "f".repeat(256))), f64::INFINITY);
         assert_eq!(js_num(&format!("0x1{}", "0".repeat(256))), f64::INFINITY);
     }
 

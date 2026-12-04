@@ -461,6 +461,46 @@ try {
     const want = value === "1e21" ? "1e+21" : value === "0x10000000000000801" ? "18446744073709556000" : value === "0x10000000000001800" ? "18446744073709560000" : "18446744073709552000";
     check("the export holds " + want + " for " + value, bigOut.rs.stdout.includes('"default": ' + want), bigOut.rs);
   }
+  // Bun reads a literal past 2^53 by adding digits from the back, each addition rounded, which is not
+  // the nearest double of the whole number: one below the tie that would round up to 2^1024 is
+  // Infinity there (hex, octal and binary alike), so the template refuses it. A battery of long
+  // literals of every radix pins the rest of that arithmetic against the real thing.
+  {
+    const x = (1n << 1024n) - (1n << 970n) - 1n;
+    const literals = [];
+    // f64::MAX itself is a number, the tie to 2^1024 is not, and the integers in between that Bun
+    // reads as MAX (2^969 above it) agree. Just under the tie Bun says Infinity and Rust f64::MAX:
+    // pinned apart below, a documented deviation.
+    const max = ((1n << 53n) - 1n) << 971n;
+    for (const above of [0n, 1n, 1n << 969n, 1n << 970n]) {
+      for (const [prefix, radix] of [["0x", 16], ["0o", 8], ["0b", 2]]) literals.push(prefix + (max + above).toString(radix));
+    }
+    let seed = 12345n;
+    const next = () => (seed = (seed * 6364136223846793005n + 1442695040888963407n) & ((1n << 64n) - 1n));
+    for (const [prefix, radix, digitCounts] of [["0x", 16, [14, 17, 20, 40]], ["0o", 8, [19, 22, 30, 60]], ["0b", 2, [54, 60, 70, 130]]]) {
+      for (const count of digitCounts) {
+        let text = "1";
+        while (text.length < count) text += (next() >> 20n).toString(radix).slice(0, count - text.length);
+        literals.push(prefix + text);
+      }
+    }
+    for (const literal of literals) {
+      const r = await same("import --set interval=" + literal.slice(0, 40) + " (" + literal.length + " chars)", [
+        "schedule", "import", "t.ppm-schedule.json", "--project", "app", "--trust",
+        "--set", "interval=" + literal, "--set", "loud=yes", "--secret", "token=@secret.txt",
+      ]);
+      const id = /#(\d+)/.exec(r.rs.stdout)?.[1];
+      if (id) await same("export of interval=" + literal.slice(0, 40) + " (" + literal.length + " chars)", ["schedule", "export", id]);
+    }
+    for (const [prefix, radix] of [["0x", 16], ["0o", 8], ["0b", 2]]) {
+      const xImport = await both(["schedule", "import", "t.ppm-schedule.json", "--project", "app", "--set", "interval=" + prefix + x.toString(radix)]);
+      check(
+        "DEVIATION: Bun reads " + prefix + " 2^1024 - 2^970 - 1 as Infinity and refuses it, Rust reads f64::MAX and accepts it",
+        xImport.ts.exitCode === 1 && xImport.ts.stderr.includes('"interval" must be a number') && xImport.rs.exitCode === 0,
+        xImport,
+      );
+    }
+  }
   await same("import --set interval=0x" + "f".repeat(256) + " is not finite", [
     "schedule", "import", "t.ppm-schedule.json", "--project", "app", "--set", "interval=0x" + "f".repeat(256),
   ]);
