@@ -503,6 +503,14 @@ async fn drive_codex(
         .map_err(|e| e.to_string())?;
         let rpc = rpc.insert(client);
 
+        // The scheduled prompt reaches the provider's ordinary MCP plan in the reference
+        // (scheduler-runner.ts → chatService; a schedule's chat is never the Assistant's): the user's
+        // own servers ask, so each call reaches the decline below, and a config Codex cannot report
+        // refuses the run before any thread opens.
+        crate::chat::codex_mcp_approval::plan_prompts(rpc, cwd, &mut params)
+            .await
+            .map_err(|refused| refused.refusal())?;
+
         params["cwd"] = json!(cwd);
         if let Some(ref model) = codex_model {
             params["model"] = json!(model);
@@ -577,6 +585,15 @@ async fn drive_codex(
                     }
                     "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                         rpc.send(&json!({"id": f["id"], "result": {"decision": "decline"}}))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    "mcpServer/elicitation/request" | "item/tool/requestUserInput"
+                        if crate::chat::codex_mcp_approval::codex_mcp_approval(req_method, p).is_some() =>
+                    {
+                        let approval = crate::chat::codex_mcp_approval::codex_mcp_approval(req_method, p)
+                            .expect("checked by the guard");
+                        rpc.send(&json!({"id": f["id"], "result": approval.response(false, false)}))
                             .await
                             .map_err(|e| e.to_string())?;
                     }
@@ -947,6 +964,175 @@ for line in sys.stdin:
         let (status6, _, _, err6, _, _) = fetch_run(run6);
         assert_eq!(status6, "error");
         assert_eq!(err6.as_deref(), Some("Provider \"no-such-provider\" not found"));
+    }
+
+    /// A scheduled Codex prompt gets the ordinary chat's MCP plan (scheduler-runner.ts sends it through
+    /// chatService): the user's own servers are set to ask and each tool approval is declined once in
+    /// its own shape; a config Codex cannot report stops the run before any thread opens.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_prompt_schedule_sets_user_mcp_servers_to_ask_and_declines_their_calls() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let server = crate::test_server(&home);
+        let sched_id: i64 = {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('mcp-proj',?,0)", [proj.to_str().unwrap()])
+                .unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind)
+                 VALUES('MCP Codex','0 9 * * *','codex',?,'GO','default',10000,1,'prompt')",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+
+        // The fake logs every frame PPM sends (answers included) beside itself, answers config/read
+        // from config.json there, and asks two tool approvals and one ordinary form before it ends.
+        let fake_codex = bin.join("fake-codex-mcp.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+log_path = os.path.join(here, "log.jsonl")
+config_path = os.path.join(here, "config.json")
+def out(frame):
+    print(json.dumps(frame), flush=True)
+waiting = set()
+tid = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method is None:
+        waiting.discard(mid)
+        if not waiting:
+            out({"method": "turn/completed", "params": {"threadId": tid, "turn": {"status": "completed"}}})
+        continue
+    if method == "initialize":
+        out({"id": mid, "result": {}})
+    elif method == "config/read":
+        spec = json.load(open(config_path))
+        if "error" in spec:
+            out({"id": mid, "error": {"code": -32603, "message": spec["error"]}})
+        else:
+            out({"id": mid, "result": {"config": spec["config"]}})
+    elif method in ("thread/start", "thread/resume"):
+        tid = msg["params"].get("threadId", "codex-mcp-thr")
+        out({"id": mid, "result": {"thread": {"id": tid}}})
+    elif method == "turn/start":
+        out({"id": mid, "result": {"turn": {"id": "turn-1"}}})
+        waiting = {"ask-elicit", "ask-question", "ask-form"}
+        out({"id": "ask-elicit", "method": "mcpServer/elicitation/request", "params": {"threadId": tid, "turnId": "turn-1",
+            "serverName": "github", "mode": "form", "message": "Allow the github MCP server to run tool \"create_issue\"?",
+            "requestedSchema": {"type": "object", "properties": {}},
+            "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "create_issue", "tool_params": {"title": "x"}}}})
+        out({"id": "ask-question", "method": "item/tool/requestUserInput", "params": {"threadId": tid, "turnId": "turn-1", "itemId": "q-1",
+            "questions": [{"id": "mcp_tool_call_approval_1", "question": "The github MCP server wants to run tool \"close_issue\".",
+                "options": [{"label": "Allow"}, {"label": "Allow for this session"}, {"label": "Cancel"}]}]}})
+        out({"id": "ask-form", "method": "mcpServer/elicitation/request", "params": {"threadId": tid, "turnId": "turn-1",
+            "serverName": "github", "mode": "form", "message": "Your name?",
+            "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}}}})
+"#;
+        std::fs::write(&fake_codex, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_codex).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_codex, perms).unwrap();
+        let log = bin.join("log.jsonl");
+        let config = bin.join("config.json");
+
+        let run_once = || {
+            let db = server._db_anchor.lock().unwrap();
+            let sched = super::super::store::get(&db, sched_id).unwrap().unwrap();
+            db.execute(
+                "INSERT INTO schedule_runs(schedule_id, status, session_id, started_at) VALUES(?1, 'running', ?2, ?3)",
+                rusqlite::params![sched_id, sched["session_id"].as_str(), super::super::store::iso_now()],
+            )
+            .unwrap();
+            (sched, db.last_insert_rowid())
+        };
+        let fetch_run = |run_id: i64| -> (String, Option<String>) {
+            let db = server._db_anchor.lock().unwrap();
+            db.query_row("SELECT status, error FROM schedule_runs WHERE id=?", [run_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        let frames = || -> Vec<Value> {
+            std::fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        };
+
+        // 1. A user server and one of PPM's own: only the user's is set to ask, and each approval is
+        //    declined once in its own shape, never "for the session"; the ordinary form is refused.
+        std::fs::write(
+            &config,
+            json!({"config": {"mcp_servers": {"github": {"command": "gh-mcp"}, "ppm_tabs": {"url": "http://127.0.0.1:1/x"}}}})
+                .to_string(),
+        )
+        .unwrap();
+        let (sched1, run1) = run_once();
+        execute_with_clis(&server, &sched1, run1, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let (status1, err1) = fetch_run(run1);
+        assert_eq!(status1, "done", "err={err1:?}");
+        let f1 = frames();
+        let read = f1.iter().find(|f| f["method"] == "config/read").expect("config/read");
+        assert_eq!(read["params"], json!({"cwd": proj, "includeLayers": false}));
+        let start = f1.iter().find(|f| f["method"] == "thread/start").expect("thread/start");
+        let prompts: serde_json::Map<String, Value> = start["params"]["config"]
+            .as_object()
+            .map(|c| c.iter().filter(|(k, _)| k.ends_with(".default_tools_approval_mode")).map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        assert_eq!(Value::Object(prompts), json!({"mcp_servers.github.default_tools_approval_mode": "prompt"}));
+        let answer = |id: &str| f1.iter().find(|f| f["id"] == id && f["method"].is_null()).cloned().unwrap_or_else(|| panic!("no answer to {id}: {f1:?}"));
+        assert_eq!(answer("ask-elicit")["result"], json!({"action": "decline", "content": null, "_meta": null}));
+        assert_eq!(answer("ask-question")["result"], json!({"answers": {"mcp_tool_call_approval_1": {"answers": ["Cancel"]}}}));
+        assert_eq!(answer("ask-form")["error"]["code"], -32601);
+
+        // 2. A config Codex cannot report: the run fails with the reference's refusal and no thread opens.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::write(&config, json!({"error": "unknown method config/read"}).to_string()).unwrap();
+        {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("UPDATE schedules SET session_id=NULL WHERE id=?", [sched_id]).unwrap();
+        }
+        let (sched2, run2) = run_once();
+        execute_with_clis(&server, &sched2, run2, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let (status2, err2) = fetch_run(run2);
+        assert_eq!(status2, "error");
+        assert_eq!(
+            err2.as_deref(),
+            Some(
+                "Codex could not report its MCP configuration (unknown method config/read), so PPM cannot make your own MCP \
+                 servers ask before they act, and will not start this chat. Update Codex (npm i -g @openai/codex) and try again."
+            )
+        );
+        let f2 = frames();
+        assert!(f2.iter().any(|f| f["method"] == "config/read"));
+        assert!(!f2.iter().any(|f| f["method"] == "thread/start" || f["method"] == "thread/resume" || f["method"] == "turn/start"), "{f2:?}");
+
+        // 3. Bypass with its always-ask limits off asks nothing, so the config is never read (as before).
+        std::fs::remove_file(&log).unwrap();
+        {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("UPDATE schedules SET permission_mode='bypassPermissions', session_id=NULL WHERE id=?", [sched_id]).unwrap();
+        }
+        let (sched3, run3) = run_once();
+        execute_with_clis(&server, &sched3, run3, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let f3 = frames();
+        assert!(!f3.iter().any(|f| f["method"] == "config/read"), "{f3:?}");
+        let start3 = f3.iter().find(|f| f["method"] == "thread/start").expect("thread/start");
+        assert_eq!(start3["params"]["approvalPolicy"], "never");
     }
 
     #[cfg(unix)]

@@ -9,6 +9,7 @@ pub mod headless;
 pub mod prepare;
 pub(crate) mod codex_usage;
 mod codex_events;
+pub(crate) mod codex_mcp_approval;
 pub(crate) mod rollout;
 pub mod codex_catalog;
 mod recovery;
