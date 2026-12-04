@@ -30,7 +30,10 @@ def send_next():
     step = pending_steps.pop(0)
     req_id = step["id"]
     if step["kind"] == "cmd":
-        notice("item/started", {"item": {"type": "commandExecution", "id": step["itemId"], "command": step["command"], "status": "inProgress"}, "turnId": turn})
+        item = {"type": "commandExecution", "id": step["itemId"], "command": step["command"], "status": "inProgress"}
+        if "commandActions" in step:
+            item["commandActions"] = step["commandActions"]
+        notice("item/started", {"item": item, "turnId": turn})
         req_params = {"threadId": thread, "turnId": turn, "itemId": step["itemId"], "command": step["command"]}
         if "commandActions" in step:
             req_params["commandActions"] = step["commandActions"]
@@ -59,7 +62,10 @@ for line in sys.stdin:
             decisions[meta["name"]] = dec
             if meta["kind"] == "cmd":
                 status = "completed" if dec in ("accept", "approved") else "declined"
-                notice("item/completed", {"item": {"type": "commandExecution", "id": meta["itemId"], "command": meta["command"], "status": status, "aggregatedOutput": "ok" if status == "completed" else ""}, "turnId": turn})
+                item = {"type": "commandExecution", "id": meta["itemId"], "command": meta["command"], "status": status, "aggregatedOutput": "ok" if status == "completed" else ""}
+                if "commandActions" in meta:
+                    item["commandActions"] = meta["commandActions"]
+                notice("item/completed", {"item": item, "turnId": turn})
             send_next()
         continue
     if i is None:

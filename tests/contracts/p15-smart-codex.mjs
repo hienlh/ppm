@@ -101,6 +101,7 @@ function openSocket(url) {
 async function runTurn(ws, content, permissionMode, answer, label) {
   const cards = [];
   const auto = [];
+  const tools = [];
   let text = "";
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${label}: turn timeout; cards=${cards.length} text=${text.slice(0, 160)}`)), 30000);
@@ -109,6 +110,7 @@ async function runTurn(ws, content, permissionMode, answer, label) {
       try { f = JSON.parse(String(e.data)); } catch { return; }
       if (f.type === "text" && typeof f.content === "string") text += f.content;
       if (f.type === "auto_approved") auto.push(f);
+      if (f.type === "tool_use") tools.push({ tool: f.tool, input: f.input });
       if (f.type === "approval_request") {
         cards.push(f);
         ws.send(JSON.stringify({ type: "approval_response", requestId: f.requestId, approved: answer(f) }));
@@ -124,7 +126,7 @@ async function runTurn(ws, content, permissionMode, answer, label) {
   });
   let summary = null;
   try { summary = JSON.parse(text); } catch {}
-  return { cards, auto, summary, text };
+  return { cards, auto, tools, summary, text };
 }
 
 /** The trace's answers, oldest first, after the first `skip` rows. */
@@ -187,6 +189,11 @@ try {
         { name: "read", kind: "cmd", itemId: "a-1", command: "/bin/bash -lc 'ls -la'", commandActions: [{ type: "unknown", command: "ls -la" }] },
         { name: "touch", kind: "cmd", itemId: "a-2", command: "/bin/bash -lc 'touch made'", commandActions: [{ type: "unknown", command: "touch made" }] },
         { name: "edit", kind: "file", itemId: "a-3", path: `${p}/src/a.rs` },
+        // Several actions: the live tool card shows every non-blank one, a line each (`commandDisplayText`).
+        {
+          name: "two", kind: "cmd", itemId: "a-4", command: "/bin/bash -lc 'git status && git diff'",
+          commandActions: [{ type: "unknown", command: "git status" }, { type: "unknown", command: "  " }, { type: "unknown", command: "git diff" }],
+        },
       ],
       answer: (card) => card.tool !== "Edit",
     },
@@ -254,11 +261,20 @@ try {
         inputs: turn.cards.map((c) => c.input),
         requested,
         auto: turn.auto.map((a) => ({ tool: a.tool, source: a.source })),
+        tools: turn.tools,
         reasons: answers.map((a) => ({ approved: a.approved, reason: a.reason ?? null })),
       };
     }
-    for (const key of ["policy", "decisions", "cards", "inputs", "requested", "auto", "reasons"]) {
+    for (const key of ["policy", "decisions", "cards", "inputs", "requested", "auto", "tools", "reasons"]) {
       check(`${sc.name}: ${key} TS == RS`, deepEq(seen.ts[key], seen.rs[key]), `ts=${JSON.stringify(seen.ts[key])} rs=${JSON.stringify(seen.rs[key])}`);
+    }
+    if (sc.name === "Ask") {
+      const shown = seen.ts.tools.map((t) => t.input?.command);
+      check("Ask: TS's tool card joins every non-blank action", shown.includes("git status\ngit diff"), JSON.stringify(shown));
+    }
+    if (sc.name === "Redaction") {
+      const shown = seen.ts.tools.map((t) => t.input?.command);
+      check("Redaction: TS's tool card falls back to the raw command for a BOM-only action", shown.includes("/bin/bash -lc 'touch bom'"), JSON.stringify(shown).slice(0, 300));
     }
     if (sc.name === "Redaction") {
       const text = JSON.stringify(seen.ts.inputs) + JSON.stringify(seen.ts.requested);

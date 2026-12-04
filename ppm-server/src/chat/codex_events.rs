@@ -44,11 +44,16 @@ pub fn item_event(method: &str, item: &Value) -> Option<Value> {
             } else {
                 "Bash"
             };
-            let cmd = item["commandActions"]
+            // `commandDisplayText`: every unwrapped action JavaScript's trim() finds non-blank, one
+            // per line; none leaves the wrapped command, which beats an empty card.
+            let actions: Vec<&str> = item["commandActions"]
                 .as_array()
-                .and_then(|a| a.first())
-                .and_then(|a| a["command"].as_str())
-                .unwrap_or(raw);
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["command"].as_str())
+                .filter(|c| !crate::basic::appearance::js_trim(c).is_empty())
+                .collect();
+            let cmd = if actions.is_empty() { raw.to_owned() } else { actions.join("\n") };
             let mut input = json!({"command":cmd});
             if item["cwd"].is_string() {
                 input["cwd"] = item["cwd"].clone();
@@ -88,4 +93,29 @@ pub fn item_event(method: &str, item: &Value) -> Option<Value> {
         result["exitCode"] = item["exitCode"].clone();
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(item: Value) -> Value {
+        item_event("item/started", &item).unwrap()["input"]["command"].clone()
+    }
+
+    #[test]
+    fn a_command_card_shows_every_non_blank_action_one_per_line() {
+        let raw = "/bin/bash -lc 'git status && git diff'";
+        let item = |actions: Value| json!({"type":"commandExecution","id":"c","command":raw,"commandActions":actions});
+        assert_eq!(
+            shown(item(json!([{"type":"unknown","command":"git status"},{"type":"unknown","command":"  "},{"command":7},{"type":"unknown","command":"git diff"}]))),
+            "git status\ngit diff"
+        );
+        // Blank to JavaScript's trim() (a BOM) falls back to the wrapped command; U+0085 is not blank to it.
+        assert_eq!(shown(item(json!([{"type":"unknown","command":"\u{FEFF}"}]))), raw);
+        assert_eq!(shown(item(json!([{"type":"unknown","command":"\u{85}"}]))), "\u{85}");
+        assert_eq!(shown(item(json!([]))), raw);
+        assert_eq!(shown(item(json!({"command":"x"}))), raw);
+        assert_eq!(shown(json!({"type":"commandExecution","id":"c","command":raw})), raw);
+    }
 }
