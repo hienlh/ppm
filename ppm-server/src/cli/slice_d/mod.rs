@@ -428,6 +428,24 @@ mod tests {
         assert_eq!(n(json!("  ")), 0.0);
         assert_eq!(n(json!(" 12 ")), 12.0);
         assert_eq!(n(json!("0x10")), 16.0);
+        assert_eq!(n(json!("0o17")), 15.0);
+        assert_eq!(n(json!("0B101")), 5.0);
+        assert!(n(json!("0x+10")).is_nan());
+        assert!(n(json!("0x")).is_nan());
+        assert!(n(json!("0xg")).is_nan());
+        assert!(n(json!("-0x10")).is_nan());
+        // Past 64 bits a literal is the nearest double (ties to even); only 2^1024 is infinite.
+        let two64 = 18_446_744_073_709_551_616.0_f64;
+        assert_eq!(n(json!("0x10000000000000000")), two64);
+        assert_eq!(n(json!("0x10000000000000800")), two64);
+        assert_eq!(n(json!("0x10000000000000801")), two64 + 4096.0);
+        assert_eq!(n(json!(format!("0x{}", "f".repeat(256)))), f64::INFINITY);
+        assert_eq!(n(json!(format!("0x7{}", "f".repeat(255)))), 2f64.powi(1023));
+        // Bun sums a long literal digit by digit from the back: just below the 2^1024 tie that is
+        // Infinity where a single rounding would say f64::MAX.
+        let max = format!("{}{}", "1".repeat(53), "0".repeat(971));
+        assert_eq!(n(json!(format!("0b{max}"))), f64::MAX);
+        assert_eq!(n(json!(format!("0b{}0{}", "1".repeat(53), "1".repeat(970)))), f64::INFINITY);
         assert_eq!(n(json!("1e3")), 1000.0);
         assert_eq!(n(json!("Infinity")), f64::INFINITY);
         assert_eq!(n(json!("-Infinity")), f64::NEG_INFINITY);
@@ -468,23 +486,67 @@ mod tests {
 }
 
 /// `Number(text)` for any string: blank is 0, `Infinity` spells as itself, decimal text may
-/// overflow to infinity, and anything unreadable is NaN.
+/// overflow to infinity, a radix literal reads the way Bun does, and anything unreadable is NaN.
+/// (`radix_literal` and `decimal_overflow` are the same code as `js_num` in `slice_c/schedule.rs`
+/// on `p15-cli-c`; once that is on main, call it instead of keeping two.)
 pub(crate) fn js_str_to_number(text: &str) -> f64 {
     let t = js_trim(text);
     match t {
         "" => 0.0,
         "Infinity" | "+Infinity" => f64::INFINITY,
         "-Infinity" => f64::NEG_INFINITY,
-        _ => js_number(t).unwrap_or_else(|| {
-            // `js_number` refuses an overflowing literal such as `1e999`; JS reads it as Infinity.
-            let body = t.strip_prefix(['+', '-']).unwrap_or(t);
-            let decimal = body.starts_with(|c: char| c.is_ascii_digit() || c == '.')
-                && body.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'));
-            match t.parse::<f64>() {
-                Ok(f) if decimal && f.is_infinite() => f,
-                _ => f64::NAN,
+        _ => match radix_literal(t) {
+            Some(n) => n,
+            None => js_number(t).unwrap_or_else(|| decimal_overflow(t)),
+        },
+    }
+}
+
+/// `0x…`, `0o…` and `0b…` (no sign, at least one digit) the way Bun's JavaScriptCore reads them
+/// (`jsHexIntegerLiteral` and its octal and binary twins): digits folded into a double from the
+/// front, and once that reaches 2^53, `parseIntOverflow` — digits added from the back, each times
+/// the radix to the power of its place, every addition rounded. That is not always the nearest
+/// double of the whole number: `0x` + (2^1024 − 2^970 − 1) is Infinity in Bun, `f64::MAX` if
+/// rounded once. `None` when `t` is not such a prefix; NaN when the digits are wrong.
+fn radix_literal(t: &str) -> Option<f64> {
+    let (digits, radix) = match t.get(..2)? {
+        "0x" | "0X" => (&t[2..], 16u32),
+        "0o" | "0O" => (&t[2..], 8),
+        "0b" | "0B" => (&t[2..], 2),
+        _ => return None,
+    };
+    if digits.is_empty() {
+        return Some(f64::NAN);
+    }
+    let values: Option<Vec<u32>> = digits.chars().map(|c| c.to_digit(radix)).collect();
+    let Some(values) = values else { return Some(f64::NAN) };
+    let forward = values.iter().fold(0.0_f64, |n, d| n * f64::from(radix) + f64::from(*d));
+    if forward < 9_007_199_254_740_992.0 {
+        return Some(forward);
+    }
+    let (mut number, mut place) = (0.0_f64, 1.0_f64);
+    for d in values.iter().rev() {
+        if place == f64::INFINITY {
+            if *d != 0 {
+                return Some(f64::INFINITY);
             }
-        }),
+        } else {
+            number += f64::from(*d) * place;
+            place *= f64::from(radix);
+        }
+    }
+    Some(number)
+}
+
+/// `js_number` answers `None` both for NaN and for a decimal past what an f64 holds; the second is
+/// ±Infinity in JavaScript (`Number("1e999")`).
+fn decimal_overflow(t: &str) -> f64 {
+    let body = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let shaped = body.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        && !body.contains(|c: char| c == '_' || c.is_alphabetic() && c != 'e' && c != 'E');
+    match t.parse::<f64>() {
+        Ok(f) if shaped && f.is_infinite() => f,
+        _ => f64::NAN,
     }
 }
 

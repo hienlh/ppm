@@ -604,6 +604,9 @@ mod tests {
         assert_eq!(job(json!("lots")), "download NaN MB / 1 MB");
         assert_eq!(job(json!(true)), "download 0 MB / 1 MB");
         assert_eq!(job(json!([1_048_576])), "download 1 MB / 1 MB");
+        // A radix literal takes no inner sign and may run past 64 bits (2^64 / 2^20 MB).
+        assert_eq!(job(json!("0x+10")), "download NaN MB / 1 MB");
+        assert_eq!(job(json!("0x10000000000000000")), "download 17592186044416 MB / 1 MB");
         // The total decides whether sizes show at all: text that reads as a positive number does.
         assert_eq!(describe_job(&json!({"phase": "p", "totalBytes": "2097152", "receivedBytes": 0})), "p 0 MB / 2 MB");
         assert_eq!(describe_job(&json!({"phase": "p", "totalBytes": null})), "p");
