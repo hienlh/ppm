@@ -43,6 +43,7 @@ export interface DeferredApprovalRecord {
 
 export interface DeferredApprovalsStore {
   load(): DeferredApprovalRecord[];
+  /** Throws when the records could not be written: a caller that must not go on unsaved stops. */
   save(records: readonly DeferredApprovalRecord[]): void;
 }
 
@@ -81,14 +82,10 @@ export function fileDeferredApprovalsStore(file: string): DeferredApprovalsStore
       }
     },
     save(records) {
-      try {
-        mkdirSync(dirname(file), { recursive: true });
-        const tmp = `${file}.${process.pid}.tmp`;
-        writeFileSync(tmp, JSON.stringify({ version: 1, records }), { mode: 0o600 });
-        renameSync(tmp, file);
-      } catch (e) {
-        log.warn(`${file} not written: ${(e as Error).message}`);
-      }
+      mkdirSync(dirname(file), { recursive: true });
+      const tmp = `${file}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ version: 1, records }), { mode: 0o600 });
+      renameSync(tmp, file);
     },
   };
 }

@@ -53,7 +53,7 @@ export type ProposeResult =
 
 export type DeferredAnswerResult =
   | { ok: true; status: DeferredApprovalRecord["status"]; message: string }
-  | { ok: false; status: 404 | 409; error: string };
+  | { ok: false; status: 404 | 409 | 503; error: string };
 
 /** What the user is shown and what runs, as one hash: the card's kind, its summary and its payload. */
 export function deferredContentHash(r: Pick<DeferredApprovalRecord, "kind" | "input" | "payload">): string {
@@ -78,10 +78,19 @@ export function createDeferredApprovals(env: DeferredApprovalsEnv) {
     records = env.store.load();
   }
 
-  function persist(): void {
+  /**
+   * Writes the records. A failure is logged and the in-memory list goes on, except with `strict`,
+   * where it is thrown: a card is never carried out before PPM has recorded that it is.
+   */
+  function persist(strict = false): void {
     const now = env.now();
     records = records.filter((r) => r.status === "waiting" || now - (r.decidedAt ?? r.createdAt) < KEEP_DECIDED_MS);
-    env.store.save(records);
+    try {
+      env.store.save(records);
+    } catch (e) {
+      if (strict) throw e;
+      log.warn(`deferred cards not saved: ${(e as Error).message}`);
+    }
   }
 
   function find(id: string): DeferredApprovalRecord | undefined {
@@ -208,9 +217,17 @@ export function createDeferredApprovals(env: DeferredApprovalsEnv) {
         return { ok: false, status: 409, error: outcome };
       }
       inFlight.add(id);
-      // Saved before it runs: a server dying half-way must not leave a card that can be allowed again.
+      // Saved before it runs: a server dying half-way must not leave a card that can be allowed
+      // again. If that cannot be saved (a full disk, a rename refused), it does not run at all.
       r.status = "executing";
-      persist();
+      try {
+        persist(true);
+      } catch (e) {
+        r.status = "waiting";
+        inFlight.delete(id);
+        log.warn(`card ${id} (${r.kind}) not run: could not record that it is being carried out: ${(e as Error).message}`);
+        return { ok: false, status: 503, error: "PPM could not record that it is carrying this card out, so it did not run it. Try again in a moment." };
+      }
       let done: DeferredExecution;
       try {
         done = await env.execute(r);

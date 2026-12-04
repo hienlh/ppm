@@ -147,6 +147,33 @@ describe("a card read back from its file after a restart", () => {
   });
 });
 
+describe("a card whose run cannot be recorded first", () => {
+  it("is not run at all, and can be allowed again once saving works", async () => {
+    let failExecuting = true;
+    const kept = memoryDeferredApprovalsStore();
+    const store: DeferredApprovalsStore = {
+      load: () => kept.load(),
+      save: (records) => {
+        if (failExecuting && records.some((r) => r.status === "executing")) throw new Error("disk full");
+        kept.save(records);
+      },
+    };
+    let ran = 0;
+    const service = createDeferredApprovals({
+      store, now: () => Date.now(), setTimer: () => () => {}, newId: () => `deferred-${crypto.randomUUID()}`,
+      canonical: (id) => id, shown: () => {}, resolved: () => {}, tell: async () => {},
+      execute: async () => { ran++; return { status: "allowed", message: "done" }; },
+    });
+    const id = (service.propose(proposal) as { id: string }).id;
+    expect(await service.answer(id, true)).toMatchObject({ ok: false, status: 503 });
+    expect(ran).toBe(0);
+    expect(service.waiting(id)).not.toBeNull();
+    failExecuting = false;
+    expect(await service.answer(id, true)).toMatchObject({ ok: true, status: "allowed" });
+    expect(ran).toBe(1);
+  });
+});
+
 describe("a press after the card's deadline", () => {
   it("expires the card and runs nothing, even when the expiry timer has not fired yet", async () => {
     let now = Date.UTC(2026, 11, 4, 8, 0, 0);
