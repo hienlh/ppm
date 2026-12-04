@@ -333,6 +333,24 @@ pub(crate) fn is_truthy(v: &Value) -> bool {
     }
 }
 
+fn ordered_of(v: &Value) -> Ordered {
+    match v {
+        Value::Null => Ordered::Null,
+        Value::Bool(b) => Ordered::Bool(*b),
+        Value::Number(n) => Ordered::Num(n.clone()),
+        Value::String(t) => Ordered::Str(t.clone()),
+        Value::Array(items) => Ordered::Arr(items.iter().map(ordered_of).collect()),
+        Value::Object(map) => Ordered::Obj(map.iter().map(|(k, v)| (k.clone(), ordered_of(v))).collect()),
+    }
+}
+
+/// `parseSessionMessage` over one message as the SDK's `getSessionMessages` shapes it
+/// (`chat::claude_messages`): the record's own key order is the `Value`'s.
+pub(crate) fn parse_sdk_message(message: &Value) -> Msg {
+    let ordered = message["message"]["content"].is_array().then(|| ordered_of(&message["message"]));
+    parse_message(message, ordered.as_ref())
+}
+
 /// Parse one JSONL record line into a `Msg` (preserving key order for `tool_result` blocks).
 pub(crate) fn parse_entry_line(trimmed: &str, entry: &Value) -> Msg {
     let ordered: Option<Ordered> = if trimmed.contains("tool_result") {
@@ -345,7 +363,7 @@ pub(crate) fn parse_entry_line(trimmed: &str, entry: &Value) -> Msg {
 
 // ---- folding results into their calls, and subagent events into their cards
 
-fn merge_tool_results(parsed: Vec<Msg>) -> Vec<Msg> {
+pub(crate) fn merge_tool_results(parsed: Vec<Msg>) -> Vec<Msg> {
     let mut merged: Vec<Msg> = Vec::new();
     let mut callers: HashMap<String, usize> = HashMap::new();
     for msg in parsed {
@@ -372,7 +390,7 @@ fn merge_tool_results(parsed: Vec<Msg>) -> Vec<Msg> {
     merged
 }
 
-fn nest_across_messages(messages: &mut [Msg]) {
+pub(crate) fn nest_across_messages(messages: &mut [Msg]) {
     // Every event gets a slot, so a card that is itself nested can still collect its own children.
     let mut slots: Vec<Option<Value>> = Vec::new();
     let mut place: Vec<Vec<usize>> = Vec::new();
@@ -476,28 +494,33 @@ fn boundary(line: &str) -> Option<(String, Value)> {
     Some((uuid, Value::Object(info)))
 }
 
-fn compactions(lines: &[String]) -> HashMap<String, Value> {
-    let mut found = HashMap::new();
-    let mut pending: Option<(String, Value)> = None;
-    for line in lines {
+/// `readCompactions` one line at a time: a boundary waits until a record names it as parent.
+#[derive(Default)]
+pub(crate) struct Compactions {
+    pub found: HashMap<String, Value>,
+    pending: Option<(String, Value)>,
+}
+
+impl Compactions {
+    pub fn feed(&mut self, line: &str) {
         if line.contains("\"compact_boundary\"") {
-            pending = boundary(line);
-            continue;
+            self.pending = boundary(line);
+            return;
         }
-        let Some((uuid, info)) = &pending else { continue };
+        let Some((uuid, info)) = &self.pending else { return };
         if !line.contains(uuid.as_str()) {
-            continue;
+            return;
         }
-        let Ok(child) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(child) = serde_json::from_str::<Value>(line) else { return };
         if let (Some(own), Some(parent)) = (child["uuid"].as_str(), child["parentUuid"].as_str()) {
             if parent == uuid {
-                found.insert(own.to_string(), info.clone());
-                pending = None;
+                self.found.insert(own.to_string(), info.clone());
+                self.pending = None;
             }
         }
     }
-    found
 }
+
 
 // ---- the whole parse
 
@@ -512,15 +535,62 @@ pub(crate) struct Options<'a> {
 }
 
 pub(crate) fn parse(lines: &[String], opts: &Options) -> Vec<Msg> {
+    parse_lines(lines.iter().map(String::as_str), opts)
+}
+
+/// `readLines(file, fromByte, toByte)`: the lines of a byte window, each decoded with replacement.
+/// A window starting inside a record drops what is left of it, by position (a record's tail can be a
+/// smaller document that parses), and a last line with no newline yet is still yielded.
+pub(crate) fn window_lines(mut file: std::fs::File, from: u64, to: Option<u64>) -> std::io::Result<impl Iterator<Item = String>> {
+    use std::io::{BufRead, Read, Seek, SeekFrom};
+    // One byte before the offset, so the first piece is always the partial record (empty when the
+    // offset is a line start) and dropping it is unconditional.
+    let start = from.saturating_sub(1);
+    file.seek(SeekFrom::Start(start))?;
+    let limit = to.map_or(u64::MAX, |t| t.saturating_sub(start));
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file.take(limit));
+    let mut partial = from > 0;
+    let mut raw = Vec::new();
+    Ok(std::iter::from_fn(move || loop {
+        raw.clear();
+        if !matches!(reader.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+            return None;
+        }
+        let complete = raw.last() == Some(&b'\n');
+        if complete {
+            raw.pop();
+        }
+        if std::mem::take(&mut partial) {
+            if complete {
+                continue;
+            }
+            return None;
+        }
+        return Some(String::from_utf8_lossy(&raw).into_owned());
+    }))
+}
+
+/// `parseJsonlTranscript` over lines as they are read: one line held at a time, so what it costs is
+/// the messages it keeps, not the transcript. Every line of the window still reaches the compaction
+/// scan, the ones after `before_uuid` included, as `readCompactions` reads the whole window.
+pub(crate) fn parse_lines<S: AsRef<str>>(lines: impl IntoIterator<Item = S>, opts: &Options) -> Vec<Msg> {
     let mut parsed: Vec<Msg> = Vec::new();
+    let mut found = Compactions::default();
+    let mut stopped = false;
     for line in lines {
+        let line = line.as_ref();
+        found.feed(line);
+        if stopped {
+            continue;
+        }
         let trimmed = js_trim(line);
         if trimmed.is_empty() {
             continue;
         }
         let Ok(entry) = serde_json::from_str::<Value>(trimmed) else { continue };
         if opts.before_uuid.is_some_and(|b| entry["uuid"].as_str() == Some(b)) {
-            break;
+            stopped = true;
+            continue;
         }
         if opts.one_segment && entry["isCompactSummary"] == true {
             parsed.clear();
@@ -538,7 +608,7 @@ pub(crate) fn parse(lines: &[String], opts: &Options) -> Vec<Msg> {
     if let Some(dir) = opts.session_dir {
         super::subagent_merge::merge_subagent_children_msgs(dir, &mut merged);
     }
-    let found = compactions(lines);
+    let found = found.found;
     if !found.is_empty() {
         for msg in merged.iter_mut() {
             if let Some(info) = found.get(&msg.id) {
@@ -548,4 +618,67 @@ pub(crate) fn parse(lines: &[String], opts: &Options) -> Vec<Msg> {
     }
     merged.retain(|m| !js_trim(&m.content).is_empty() || m.events.as_ref().is_some_and(|e| !e.is_empty()));
     merged
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn file(text: &str) -> std::fs::File {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+        f
+    }
+
+    fn lines(text: &str, from: u64, to: Option<u64>) -> Vec<String> {
+        window_lines(file(text), from, to).unwrap().collect()
+    }
+
+    #[test]
+    fn a_window_drops_the_record_it_starts_inside_by_position() {
+        let text = "{\"a\":1}\n{\"b\":{\"c\":2}}\n{\"d\":3}\n";
+        assert_eq!(lines(text, 0, None), ["{\"a\":1}", "{\"b\":{\"c\":2}}", "{\"d\":3}"]);
+        // Inside the second record: its tail `{"c":2}}` parses as a document, and is still dropped.
+        assert_eq!(lines(text, 13, None), ["{\"d\":3}"]);
+        // Exactly on a line start: nothing is lost.
+        assert_eq!(lines(text, 8, None), ["{\"b\":{\"c\":2}}", "{\"d\":3}"]);
+        // Ending at a line start leaves that record out.
+        assert_eq!(lines(text, 0, Some(8)), ["{\"a\":1}"]);
+        assert_eq!(lines(text, 8, Some(22)), ["{\"b\":{\"c\":2}}"]);
+        // An end inside a record keeps its head, as the reference's reader does (callers end on line starts).
+        assert_eq!(lines(text, 8, Some(24)), ["{\"b\":{\"c\":2}}", "{\""]);
+    }
+
+    #[test]
+    fn a_last_line_with_no_newline_is_read_unless_the_window_started_inside_it() {
+        assert_eq!(lines("{\"a\":1}\n{\"b\":2}", 0, None), ["{\"a\":1}", "{\"b\":2}"]);
+        assert!(lines("{\"a\":1}{\"b\":2}", 3, None).is_empty());
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(b"a\n\xff\n").unwrap();
+        assert_eq!(window_lines(f, 0, None).unwrap().collect::<Vec<_>>(), ["a", "\u{fffd}"]);
+    }
+
+    #[test]
+    fn the_whole_parse_over_a_window_matches_the_parse_over_its_lines() {
+        let mut text = String::new();
+        for n in 0..50 {
+            text += &serde_json::json!({"type": "user", "uuid": format!("u{n}"), "timestamp": "2026-11-01T08:00:00.000Z", "message": {"role": "user", "content": format!("question {n}")}}).to_string();
+            text.push('\n');
+            if n == 20 {
+                text += &serde_json::json!({"type": "system", "subtype": "compact_boundary", "uuid": "b", "compactMetadata": {"trigger": "auto", "preTokens": 5}}).to_string();
+                text.push('\n');
+                text += &serde_json::json!({"type": "user", "uuid": "s", "parentUuid": "b", "timestamp": "2026-11-01T08:00:01.000Z", "isCompactSummary": true, "message": {"role": "user", "content": "Summary."}}).to_string();
+                text.push('\n');
+            }
+        }
+        let all: Vec<String> = text.lines().map(str::to_owned).collect();
+        let options = Options { before_uuid: Some("u40"), one_segment: true, session_dir: None };
+        let streamed: Vec<Value> = parse_lines(window_lines(file(&text), 0, None).unwrap(), &options).iter().map(Msg::to_value).collect();
+        let held: Vec<Value> = parse(&all, &options).iter().map(Msg::to_value).collect();
+        assert_eq!(streamed, held);
+        assert_eq!(streamed.first().unwrap()["id"], "s");
+        assert!(streamed.first().unwrap()["compaction"].is_object(), "the boundary's figures reach its summary");
+        assert_eq!(streamed.last().unwrap()["id"], "u39");
+    }
 }

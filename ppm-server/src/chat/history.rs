@@ -7,7 +7,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader, Read},
+    io::Read,
     path::PathBuf,
 };
 
@@ -46,106 +46,125 @@ pub(crate) fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>,
         return Ok(Vec::new());
     }
     let path=transcript_path(path,id)?;
-    let Some((history,_)) = parse_transcript(s,&path,id)? else {return Ok(Vec::new())};
-    Ok(history)
+    claude_history(s, &path, id)
 }
 
-pub(crate) fn parse_transcript(s:&Server,path:&std::path::Path,id:&str)->Result<Option<(Vec<Value>,Value)>,api::Failure>{
+/// A Claude chat's history as the reference's `getMessages` answers it: the SDK's
+/// `getSessionMessages` over the end of the transcript it needs (`claude_messages`), each message
+/// parsed, tool results folded into their calls, subagent events into their cards, compaction
+/// figures from the same range, background agents' outcomes, and empty messages dropped. A
+/// transcript of any size: the read stops at the newest compaction it needs.
+pub(crate) fn claude_history(s: &Server, path: &std::path::Path, id: &str) -> Result<Vec<Value>, api::Failure> {
+    use crate::basic::jsonl_parse::{merge_tool_results, nest_across_messages, parse_sdk_message, Msg};
     let file = match crate::platform::open_regular_nofollow(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(api::bad(e.to_string())),
     };
     let meta = file.metadata().map_err(|e| api::bad(e.to_string()))?;
-    if !meta.is_file()
-        || s.protected
-            .refuses(&meta)
-            .map_err(|e| api::bad(e.to_string()))?
-    {
-        return Err(api::Failure(
-            axum::http::StatusCode::FORBIDDEN,
-            "Protected file".into(),
-        ));
+    if !meta.is_file() || s.protected.refuses(&meta).map_err(|e| api::bad(e.to_string()))? {
+        return Err(api::Failure(axum::http::StatusCode::FORBIDDEN, "Protected file".into()));
     }
-    let limit = 50 * 1024 * 1024;
-    if meta.len() > limit {
-        return Err(api::Failure(
-            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "Transcript exceeds 50 MiB".into(),
-        ));
-    }
-    let mut history = Vec::<Value>::new();
-    let mut turn = Value::Null;
-    let mut ordinal = 0;
-    let mut config=json!({});
-    for line in BufReader::new(file.take(meta.len())).lines() {
-        let line = line.map_err(|e| api::bad(e.to_string()))?;
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        for key in ["cwd","gitBranch","version","permissionMode"] {
-            if config[key].is_null() && record[key].is_string() {config[key]=record[key].clone();}
+    // The reference logs a failed read and answers an empty chat.
+    let Ok((messages, from_byte)) = super::claude_messages::read_session_messages(&file, meta.len(), id) else { return Ok(Vec::new()) };
+    let parsed: Vec<Msg> = messages.iter().map(parse_sdk_message).collect();
+    drop(messages);
+    let mut merged = merge_tool_results(parsed);
+    nest_across_messages(&mut merged);
+    crate::basic::subagent_merge::merge_subagent_children_msgs(&path.with_extension(""), &mut merged);
+    let found = super::claude_messages::compactions_from(&file, from_byte);
+    for msg in merged.iter_mut() {
+        if let Some(info) = found.get(&msg.id) {
+            msg.compaction = Some(info.clone());
         }
-        if config["model"].is_null(){
-            if let Some(model)=record["message"]["model"].as_str().or(record["model"].as_str()).filter(|s|*s!="<synthetic>"){
-                config["model"]=json!(model);
+    }
+    let mut history: Vec<Value> = merged.iter().map(Msg::to_value).collect();
+    crate::basic::subagent_merge::apply_background_agent_status(&mut history);
+    history.retain(|m| !crate::basic::appearance::js_trim(m["content"].as_str().unwrap_or("")).is_empty() || m["events"].as_array().is_some_and(|e| !e.is_empty()));
+    Ok(history)
+}
+
+/// `stampClaudeMessages`: each message takes the turn of its record in the session's turn index,
+/// and a message with no record there the turn before it, unless it is a prompt of its own.
+pub(crate) fn stamp_claude_turns(transcript: &std::path::Path, messages: &mut [Value]) {
+    let _ = crate::basic::turns::with_cached_scan(transcript, |scan| {
+        let mut last: Option<(String, usize)> = None;
+        for m in messages.iter_mut() {
+            let own = m["sdkUuid"].as_str().filter(|u| !u.is_empty()).and_then(|u| scan.of_uuid.get(u)).map(|&i| (scan.turns[i].id.clone(), i + 1));
+            if own.is_some() {
+                last = own;
+            } else if crate::basic::chat_reads::is_real_prompt_message(m) {
+                last = None;
+            }
+            if let Some((turn, n)) = &last {
+                m["turnId"] = json!(turn);
+                m["turnN"] = json!(n);
             }
         }
-        if record["sessionId"] != id || record["isSidechain"] == true || record["isMeta"] == true {
-            continue;
-        }
-        let role = record["type"].as_str().unwrap_or("");
-        if !matches!(role, "user" | "assistant") {
-            continue;
-        }
-        let Some(uuid) = record["uuid"].as_str() else {
-            continue;
-        };
-        let blocks = &record["message"]["content"];
-        let mut content = String::new();
-        let mut events = vec![];
-        if let Some(text) = blocks.as_str() {
-            content.push_str(text);
-        }
-        for block in blocks.as_array().into_iter().flatten() {
-            match block["type"].as_str(){
-                Some("text")=>{if let Some(t)=block["text"].as_str(){content.push_str(t);events.push(json!({"type":"text","content":t}));}},
-                Some("tool_use")=>events.push(json!({"type":"tool_use","tool":block["name"],"toolUseId":block["id"],"input":block["input"]})),
-                Some("tool_result")=>if let Some(last)=history.last_mut().filter(|v|v["role"]=="assistant"){
-                    if let Some(list)=last["events"].as_array_mut(){list.push(json!({"type":"tool_result","toolUseId":block["tool_use_id"],"output":block["content"]}))}
-                },
-                _=>{}
-            }
-        }
-        if content.trim().is_empty() && events.is_empty() {
-            continue;
-        }
-        if role == "user" {
-            ordinal += 1;
-            turn = record
-                .get("promptId")
-                .filter(|v| v.is_string())
-                .cloned()
-                .unwrap_or_else(|| json!(format!("u:{uuid}")));
-        }
-        // The shared-context block (a wake turn's news, the Assistant's card notes) is transport, not the user's words:
-        // the reference takes it off every user message it reads back (`parseSessionMessage`, `chatService.getMessages`).
-        let content = if role == "user" { crate::basic::turns::strip_shared_context(&content) } else { content };
-        let mut m = json!({"id":uuid,"sdkUuid":uuid,"role":role,"content":content,"timestamp":record["timestamp"]});
-        if ordinal > 0 {
-            m["turnN"] = json!(ordinal);
-            m["turnId"] = turn.clone();
-        }
-        if role == "assistant" {
-            m["events"] = json!(events);
-        }
-        history.push(m)
+    });
+}
+
+/// How many bytes a whole-history parse reads (`FULL_PARSE_MAX_BYTES`): past it, the newest this
+/// many, and the older segments stay out of what it answers.
+pub(crate) const FULL_PARSE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// `getFullMessages`: every segment of a Claude chat, read linearly from the file (the search index
+/// asks for this, not the conversation the chat view shows), from `FULL_PARSE_MAX_BYTES` before the
+/// end of a bigger transcript. The conversation when that parse finds nothing.
+pub(crate) fn claude_full_messages(s: &Server, path: &std::path::Path, id: &str) -> Result<Vec<Value>, api::Failure> {
+    let file = match crate::platform::open_regular_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(api::bad(e.to_string())),
+    };
+    let meta = file.metadata().map_err(|e| api::bad(e.to_string()))?;
+    if !meta.is_file() || s.protected.refuses(&meta).map_err(|e| api::bad(e.to_string()))? {
+        return Err(api::Failure(axum::http::StatusCode::FORBIDDEN, "Protected file".into()));
+    }
+    let from = meta.len().saturating_sub(FULL_PARSE_MAX_BYTES);
+    if from > 0 {
+        eprintln!("[WARN] getFullMessages: {id} transcript is over the full-parse bound — indexing from byte {from} on, older segments stay out of the index");
     }
     let session_dir = path.with_extension("");
-    crate::basic::subagent_merge::merge_subagent_children_values(&session_dir, &mut history);
-    crate::basic::subagent_merge::apply_background_agent_status(&mut history);
-    if config==json!({}) {config=Value::Null;}
-    Ok(Some((history, config)))
+    let options = crate::basic::jsonl_parse::Options { before_uuid: None, one_segment: false, session_dir: Some(&session_dir) };
+    if let Ok(lines) = crate::basic::jsonl_parse::window_lines(file, from, None) {
+        let parsed = crate::basic::jsonl_parse::parse_lines(lines, &options);
+        if !parsed.is_empty() {
+            return Ok(parsed.iter().map(crate::basic::jsonl_parse::Msg::to_value).collect());
+        }
+    }
+    claude_history(s, path, id)
+}
+
+/// `parseTranscriptConfig`: the first value of each input setting the transcript's records carry,
+/// read until all five are found; null when none is.
+pub(crate) fn transcript_config(path: &std::path::Path) -> Value {
+    let Ok(file) = crate::platform::open_regular_nofollow(path) else { return Value::Null };
+    let Ok(lines) = crate::basic::jsonl_parse::window_lines(file, 0, None) else { return Value::Null };
+    let mut config = serde_json::Map::new();
+    for line in lines {
+        let trimmed = crate::basic::appearance::js_trim(&line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(trimmed) else { continue };
+        for key in ["cwd", "gitBranch", "version", "permissionMode"] {
+            if !config.contains_key(key) && record[key].is_string() {
+                config.insert(key.into(), record[key].clone());
+            }
+        }
+        if !config.contains_key("model") {
+            // `e.message?.model ?? e.model`
+            let model = if record["message"]["model"].is_null() { &record["model"] } else { &record["message"]["model"] };
+            if model.as_str().is_some_and(|m| m != "<synthetic>") {
+                config.insert("model".into(), model.clone());
+            }
+        }
+        if ["model", "cwd", "gitBranch", "version", "permissionMode"].iter().all(|k| config.get(*k).and_then(Value::as_str).is_some_and(|v| !v.is_empty())) {
+            break;
+        }
+    }
+    if config.is_empty() { Value::Null } else { Value::Object(config) }
 }
 pub(crate) fn load_project_messages(s: &Server, path: &str, id: &str, provider_id: &str) -> Result<Vec<Value>, api::Failure> {
     if provider_id == "codex" {
@@ -197,7 +216,11 @@ async fn read(
         } else if is_cur {
             let target = cur_cli.flatten().unwrap_or_else(|| id.clone());
             crate::cursor::load_history(&target, Some(&path))?
-        } else if thread.is_some() || assistant_codex || q.get("providerId").is_some_and(|v|v=="codex"){super::rollout::read(&s,&path,thread.as_deref().unwrap_or(&id))?}else{transcript(&s,&path,&id)?};let total=all.len();
+        } else if thread.is_some() || assistant_codex || q.get("providerId").is_some_and(|v|v=="codex"){super::rollout::read_stamped(&s,&path,thread.as_deref().unwrap_or(&id))?}else{
+            let mut all=transcript(&s,&path,&id)?;
+            if let Ok(file)=transcript_path(&path,&id){stamp_claude_turns(&file,&mut all);}
+            all
+        };let total=all.len();
         let index=|name:&str|q.get(name)?.parse::<f64>().ok().filter(|n|n.is_finite()).map(|n|n.max(0.0) as usize);
         let (mut start,mut end)=(0,total);
         if let Some(from)=index("from").filter(|n|*n<total||total==0){start=from.min(total);}
@@ -205,7 +228,12 @@ async fn read(
             end=index("before").unwrap_or(total).min(total);start=end.saturating_sub(limit);
             if start>0{start=(start.saturating_sub(limit)..=start).rev().find(|n|all[*n]["role"]=="user").unwrap_or(start);}
         }
-        Ok(api::ok(json!({"messages":all[start..end],"start":start,"total":total,"predecessorId":start.checked_sub(1).map(|n|&all[n]["id"]),"userOrdinalOffset":all[..start].iter().filter(|m|m["role"]=="user").count(),"versionMap":super::branches::resolve_version_map(db,&id)?})))
+        let text=|m:&Value|!crate::basic::appearance::js_trim(m["content"].as_str().unwrap_or("")).is_empty();
+        // `isVisibleUser` / `isRendered`: what the client draws, which the ordinal and the fork anchor count.
+        let visible_user=|m:&Value|m["role"]=="user"&&text(m);
+        let rendered=|m:&Value|if m["role"]=="user"{visible_user(m)}else{text(m)||m["events"].as_array().is_some_and(|e|!e.is_empty())};
+        let predecessor=all[..start].iter().rev().find(|m|rendered(m)).map(|m|if m["sdkUuid"].is_null(){m["id"].clone()}else{m["sdkUuid"].clone()});
+        Ok(api::ok(json!({"messages":all[start..end],"start":start,"total":total,"predecessorId":predecessor,"userOrdinalOffset":all[..start].iter().filter(|m|visible_user(m)).count(),"versionMap":super::branches::resolve_version_map(db,&id)?})))
     }).await
 }
 
@@ -520,6 +548,28 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use std::path::Path;
+
+    #[test]
+    fn transcript_config_keeps_what_some_records_name_and_null_for_none() {
+        // `parseTranscriptConfig`: each field from the first record naming it, the model from
+        // `message.model ?? model` but never `<synthetic>`, null when no record names any.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"user\",\"cwd\":\"/p\"}\n",
+                "\n",
+                "not json\n",
+                "{\"type\":\"assistant\",\"message\":{\"model\":\"<synthetic>\"},\"version\":\"2.1\"}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\"},\"model\":\"m1\",\"cwd\":\"/q\"}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(transcript_config(&path), json!({"cwd": "/p", "version": "2.1", "model": "m1"}));
+        std::fs::write(&path, "{\"type\":\"user\"}\n").unwrap();
+        assert_eq!(transcript_config(&path), Value::Null);
+    }
 
     #[test]
     fn project_slug_strips_windows_verbatim_and_unc_prefixes() {

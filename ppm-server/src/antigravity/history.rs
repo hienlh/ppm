@@ -1,6 +1,5 @@
 use super::connection::resolve_paths;
 use crate::api;
-use axum::http::StatusCode;
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
@@ -12,9 +11,6 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
-/// Upper bound on total bytes read when loading an Antigravity transcript (including full-line
-/// expansions and subagent children), matching Claude transcripts (`chat/history.rs`).
-pub const MAX_TRANSCRIPT_BYTES: u64 = 50 * 1024 * 1024;
 /// Upper bound per transcript scanned during session listing (title + workspace match).
 const LIST_SCAN_BYTES: u64 = 256 * 1024;
 
@@ -602,16 +598,16 @@ pub fn load_history(
 ) -> Result<Vec<Value>, api::Failure> {
     let dirs = all_brain_dirs(db, ppm_home);
     let mut seen = HashSet::new();
-    let mut budget = MAX_TRANSCRIPT_BYTES;
-    load_history_inner(session_id, &dirs, 0, &mut seen, &mut budget)
+    load_history_inner(session_id, &dirs, 0, &mut seen)
 }
 
+/// The reference reads the transcript and the full transcript whole (`readFileSync`), with no
+/// bound: here both are read a line at a time, so what a read holds is the steps it keeps.
 fn load_history_inner(
     session_id: &str,
     brain_dirs: &[PathBuf],
     depth: usize,
     seen: &mut HashSet<String>,
-    budget: &mut u64,
 ) -> Result<Vec<Value>, api::Failure> {
     if depth > 2 || !seen.insert(session_id.to_owned()) {
         return Ok(vec![]);
@@ -619,22 +615,13 @@ fn load_history_inner(
     let Some(loc) = find_transcript_path(session_id, brain_dirs) else {
         return Ok(vec![]);
     };
-    let Ok((file, file_len)) = open_regular_nofollow(&loc.transcript_path) else {
+    let Ok((file, _)) = open_regular_nofollow(&loc.transcript_path) else {
         return Ok(vec![]);
     };
-    if file_len > MAX_TRANSCRIPT_BYTES || file_len > *budget {
-        if depth == 0 {
-            return Err(api::Failure(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Transcript exceeds 50 MiB".into(),
-            ));
-        }
-        return Ok(vec![]);
-    }
 
     let mut steps: Vec<Value> = Vec::new();
     let mut wanted_full: HashSet<i64> = HashSet::new();
-    let mut reader = BufReader::new(file.take(*budget));
+    let mut reader = BufReader::new(file);
     let mut line = String::new();
     loop {
         line.clear();
@@ -644,7 +631,6 @@ fn load_history_inner(
         if n == 0 {
             break;
         }
-        *budget = budget.saturating_sub(n as u64);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -664,12 +650,11 @@ fn load_history_inner(
     }
 
     let mut full_by_index: HashMap<i64, Value> = HashMap::new();
-    if !wanted_full.is_empty() && *budget > 0 {
+    if !wanted_full.is_empty() {
         if let Some(full_path) = loc.full_transcript_path.as_ref() {
-            if let Ok((full_file, full_len)) = open_regular_nofollow(full_path) {
-                if full_len <= MAX_TRANSCRIPT_BYTES && full_len <= *budget {
-                    let mut full_reader = BufReader::new(full_file.take(*budget));
-                    line.clear();
+            if let Ok((full_file, _)) = open_regular_nofollow(full_path) {
+                {
+                    let mut full_reader = BufReader::new(full_file);
                     loop {
                         line.clear();
                         let Ok(n) = full_reader.read_line(&mut line) else {
@@ -678,7 +663,6 @@ fn load_history_inner(
                         if n == 0 {
                             break;
                         }
-                        *budget = budget.saturating_sub(n as u64);
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -694,11 +678,6 @@ fn load_history_inner(
                             }
                         }
                     }
-                } else if depth == 0 && full_len > MAX_TRANSCRIPT_BYTES {
-                    return Err(api::Failure(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "Transcript exceeds 50 MiB".into(),
-                    ));
                 }
             }
         }
@@ -706,13 +685,10 @@ fn load_history_inner(
 
     let mut messages = parse_transcript_steps(steps, full_by_index, Some(session_id));
 
-    if depth < 2 && *budget > 0 {
+    if depth < 2 {
         for msg in &mut messages {
             if let Some(events) = msg.get_mut("events").and_then(Value::as_array_mut) {
                 for ev in events {
-                    if *budget == 0 {
-                        break;
-                    }
                     if ev["type"] == "tool_use" && ev["tool"] == "Agent" {
                         if let Some(sub_id) = ev["toolUseId"]
                             .as_str()
@@ -720,7 +696,7 @@ fn load_history_inner(
                             .map(str::to_owned)
                         {
                             if let Ok(sub_msgs) =
-                                load_history_inner(&sub_id, brain_dirs, depth + 1, seen, budget)
+                                load_history_inner(&sub_id, brain_dirs, depth + 1, seen)
                             {
                                 let child_events: Vec<Value> = sub_msgs
                                     .into_iter()
@@ -1607,7 +1583,7 @@ fn parse_oversized_step_streaming<R: BufRead>(
 /// transcript by streaming line-by-line in strictly bounded memory (fast `serde_json` path for
 /// lines `<= 256 KiB` and a property-order-independent O(1)-memory streaming JSON parser for
 /// oversized lines), mirroring TS `antigravity-history.ts:extractSubagentIdsFromTranscript` even
-/// when the parent transcript or individual lines exceed `MAX_TRANSCRIPT_BYTES`.
+/// when the parent transcript runs to hundreds of MiB or individual lines are oversized.
 /// Results are cached by `(path, size, mtime)`.
 fn extract_subagent_ids_from_transcript(path: &Path, owner_id: &str) -> Vec<String> {
     let Ok((file, size)) = open_regular_nofollow(path) else {
@@ -1939,37 +1915,35 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn large_transcript_listing_is_bounded_and_history_returns_413() {
+    fn a_transcript_past_50_mib_and_its_full_transcript_are_read_whole() {
+        // The reference reads both files whole: a chat whose transcript (or full transcript) is past
+        // the bound ppm-rs once had must open, the truncated step taking its full copy.
         let dir = tempfile::tempdir().unwrap();
         let brain = dir.path().join("brain");
         let sid = "aaaaaaaa-1111-2222-3333-444444444444";
         let logs = brain.join(sid).join(".system_generated").join("logs");
         std::fs::create_dir_all(&logs).unwrap();
-        let path = logs.join("transcript.jsonl");
+        let mut f = File::create(logs.join("transcript.jsonl")).unwrap();
+        let mut full = File::create(logs.join("transcript_full.jsonl")).unwrap();
+        let first = json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T00:00:00.000Z","content":"Command Working Directory: /scratch/huge-proj\n<USER_REQUEST>\nHuge transcript title\n</USER_REQUEST>"});
+        writeln!(f, "{first}").unwrap();
+        writeln!(full, "{first}").unwrap();
+        let pad = "p".repeat(1024 * 1024);
+        for i in 1..=52 {
+            let step = json!({"step_index":i,"type":"GENERIC","source":"SYSTEM","content":format!("filler {i} {pad}")});
+            writeln!(f, "{step}").unwrap();
+            writeln!(full, "{step}").unwrap();
+        }
+        writeln!(f, "{}", json!({"step_index":53,"type":"USER_INPUT","created_at":"2026-12-01T00:01:00.000Z","content":"<USER_REQUEST>\nlast question\n</USER_REQUEST>","truncated_fields":["content"]})).unwrap();
+        writeln!(full, "{}", json!({"step_index":53,"type":"USER_INPUT","created_at":"2026-12-01T00:01:00.000Z","content":"<USER_REQUEST>\nlast question, in full\n</USER_REQUEST>"})).unwrap();
+        drop((f, full));
+        assert!(std::fs::metadata(logs.join("transcript.jsonl")).unwrap().len() > 52 * 1024 * 1024);
 
-        // Write valid header lines followed by 200 MiB sparse tail.
-        let mut f = File::create(&path).unwrap();
-        writeln!(
-            f,
-            "{}",
-            json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T00:00:00.000Z","content":"Command Working Directory: /scratch/huge-proj\n<USER_REQUEST>\nHuge transcript title\n</USER_REQUEST>"})
-        )
-        .unwrap();
-        f.set_len(200 * 1024 * 1024).unwrap();
-        drop(f);
-
-        // The bound is on what the call allocates on this thread (every byte, frees ignored), never
-        // the process's RSS: cargo test runs tests on parallel threads of one process, and another
-        // test's allocation landing in the window (48 MiB from a second thread lifted RSS by 49 MiB
-        // here) is not this call's.
         let mut seen = HashSet::new();
-        let mut budget = MAX_TRANSCRIPT_BYTES;
-        let (res, allocated) = crate::test_alloc::allocated_bytes(|| {
-            load_history_inner(sid, std::slice::from_ref(&brain), 0, &mut seen, &mut budget)
-        });
-        let err = res.expect_err("200 MiB transcript must be rejected with 413");
-        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(allocated < 32 * 1024 * 1024, "the 200 MiB transcript allocated {allocated} bytes");
+        let messages = load_history_inner(sid, std::slice::from_ref(&brain), 0, &mut seen).expect("the history opens");
+        let users: Vec<&str> = messages.iter().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str()).collect();
+        assert!(users.first().is_some_and(|c| c.contains("Huge transcript title")), "{users:?}");
+        assert!(users.last().is_some_and(|c| c.contains("last question, in full")), "{users:?}");
     }
 
     #[test]
@@ -2083,7 +2057,7 @@ mod tests {
         .unwrap();
 
         // Pad parent transcript past 50 MiB (55 MiB total).
-        f.set_len(MAX_TRANSCRIPT_BYTES + 5 * 1024 * 1024).unwrap();
+        f.set_len(55 * 1024 * 1024).unwrap();
         drop(f);
 
         let found = extract_subagent_ids_from_transcript(&path, parent_id);

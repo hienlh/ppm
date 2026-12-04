@@ -1,7 +1,8 @@
 //! A Claude chat's turns: the list, one turn, the Markdown export and the window the chat jumps to.
 //!
 //! A turn starts at a real prompt (see `prompt_text_of`), takes that record's `promptId` (`u:<uuid>` otherwise), and every other
-//! record belongs to the newest turn by file position. The scan is made again on every request; the reference caches it.
+//! record belongs to the newest turn by file position. The scan is made again on every request here; the history read uses
+//! `with_cached_scan`, which keeps a scan while its file is only appended to, as the reference's index cache does.
 use super::appearance::js_trim;
 use crate::api::{chat_project_path, db, Failure};
 use crate::Server;
@@ -339,6 +340,10 @@ pub(crate) struct Scan {
     pub indexed_to: u64,
     /// The file as the scan found it, so a reader can tell whether it is still that file.
     pub file: Stamp,
+    /// Turn ids taken so far, and the reply id the newest turn ended on: what a later scan of the
+    /// same file's new lines carries on from.
+    used: HashSet<String>,
+    last_reply: Option<String>,
 }
 
 /// What a scan knew of its file: the stat taken before it read, and a hash of the bytes just before where it stopped.
@@ -380,11 +385,20 @@ pub(crate) fn scan(path: &std::path::Path) -> std::io::Result<Scan> {
     let file = File::open(path)?;
     let meta = file.metadata()?;
     let stamp = Stamp { size: meta.len(), modified: meta.modified().ok(), fingerprint: String::new() };
+    let mut scan = Scan { turns: vec![], of_uuid: HashMap::new(), failed: HashMap::new(), summaries: HashSet::new(), indexed_to: 0, file: stamp, used: HashSet::new(), last_reply: None };
+    advance(&mut scan, file)?;
+    scan.file.fingerprint = fingerprint_at(path, scan.indexed_to).unwrap_or_default();
+    Ok(scan)
+}
+
+/// Reads on from where the scan stopped (`indexed_to`), carrying its state.
+fn advance(scan: &mut Scan, mut file: File) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(scan.indexed_to))?;
     let mut reader = BufReader::new(file);
-    let mut scan = Scan { turns: vec![], of_uuid: HashMap::new(), failed: HashMap::new(), summaries: HashSet::new(), indexed_to: 0, file: stamp };
-    let mut used: HashSet<String> = HashSet::new();
-    let mut last_reply: Option<String> = None;
-    let mut offset = 0u64;
+    let mut used = std::mem::take(&mut scan.used);
+    let mut last_reply = scan.last_reply.take();
+    let mut offset = scan.indexed_to;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -411,7 +425,7 @@ pub(crate) fn scan(path: &std::path::Path) -> std::io::Result<Scan> {
             if reply.is_some() && !same && !scan.turns.is_empty() {
                 last_reply = reply;
             }
-            attach(&mut scan, uuid, !same);
+            attach(scan, uuid, !same);
             continue;
         }
         if record["type"] != "user" {
@@ -444,11 +458,50 @@ pub(crate) fn scan(path: &std::path::Path) -> std::io::Result<Scan> {
         }
         let content = &record["message"]["content"];
         let tool_result_only = content.as_array().is_some_and(|blocks| blocks.iter().all(|b| b["type"] == "tool_result"));
-        attach(&mut scan, uuid, !tool_result_only && record["isMeta"] != true);
+        attach(scan, uuid, !tool_result_only && record["isMeta"] != true);
     }
-    let _ = scan.turns.iter().map(|t| &t.anchor).count();
-    scan.file.fingerprint = fingerprint_at(path, scan.indexed_to).unwrap_or_default();
-    Ok(scan)
+    scan.used = used;
+    scan.last_reply = last_reply;
+    Ok(())
+}
+
+/// The newest scans, by transcript, kept while their file is unchanged or only appended to (the
+/// reference's turn index cache): a 1.8 GB transcript is scanned once, then only its new lines.
+const CACHED_SCANS: usize = 8;
+type ScanSlot = std::sync::Arc<std::sync::Mutex<Option<Scan>>>;
+static SCANS: OnceLock<std::sync::Mutex<Vec<(PathBuf, ScanSlot)>>> = OnceLock::new();
+
+pub(crate) fn with_cached_scan<R>(path: &std::path::Path, f: impl FnOnce(&Scan) -> R) -> std::io::Result<R> {
+    let slot = {
+        let mut list = SCANS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let slot = match list.iter().position(|(p, _)| p == path) {
+            Some(i) => list.remove(i).1,
+            None => ScanSlot::default(),
+        };
+        list.push((path.to_path_buf(), slot.clone()));
+        if list.len() > CACHED_SCANS {
+            list.remove(0);
+        }
+        slot
+    };
+    let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    let fresh = match held.as_mut() {
+        Some(scan) if meta.len() == scan.file.size && meta.modified().ok() == scan.file.modified => false,
+        Some(scan) if meta.len() >= scan.indexed_to && fingerprint_at(path, scan.indexed_to).is_ok_and(|f| f == scan.file.fingerprint) => {
+            scan.file.size = meta.len();
+            scan.file.modified = meta.modified().ok();
+            advance(scan, file)?;
+            scan.file.fingerprint = fingerprint_at(path, scan.indexed_to).unwrap_or_default();
+            false
+        }
+        _ => true,
+    };
+    if fresh {
+        *held = Some(scan(path)?);
+    }
+    Ok(f(held.as_ref().expect("scanned")))
 }
 
 fn attach(scan: &mut Scan, uuid: &str, counts: bool) {
@@ -959,4 +1012,32 @@ async fn window(State(s): State<Server>, Path((name, id)): Path<(String, String)
         "hasNewer": to < scanned.turns.len(),
         "latestTurnId": scanned.turns.last().map(|t| t.id.clone()),
     })))
+}
+
+#[cfg(test)]
+mod cached_scan_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn prompt(n: usize) -> String {
+        serde_json::json!({"type": "user", "uuid": format!("c0000000-0000-4000-8000-{n:012}"), "promptId": format!("p0000000-0000-4000-8000-{n:012}"), "timestamp": "2026-11-01T08:00:00.000Z", "message": {"role": "user", "content": format!("question {n}")}}).to_string() + "\n"
+    }
+
+    #[test]
+    fn an_appended_transcript_is_scanned_on_from_where_it_ended_and_a_rewritten_one_again() {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all((prompt(1) + &prompt(2)).as_bytes()).unwrap();
+        tmp.flush().unwrap();
+        let path = tmp.path().to_path_buf();
+        let ids = |p: &std::path::Path| with_cached_scan(p, |s| s.turns.iter().map(|t| t.id.clone()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(ids(&path).len(), 2);
+        tmp.write_all(prompt(3).as_bytes()).unwrap();
+        tmp.flush().unwrap();
+        let appended = ids(&path);
+        assert_eq!(appended, scan(&path).unwrap().turns.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
+        assert_eq!(appended.len(), 3);
+        // Rewritten from the start: the cached scan no longer matches what it ended on.
+        std::fs::write(&path, prompt(7)).unwrap();
+        assert_eq!(ids(&path), vec!["p0000000-0000-4000-8000-000000000007".to_string()]);
+    }
 }

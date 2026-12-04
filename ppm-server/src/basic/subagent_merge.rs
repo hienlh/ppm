@@ -473,6 +473,9 @@ pub(crate) fn merge_subagent_children_msgs(session_dir: &Path, messages: &mut [M
 }
 
 /// Attach `<session_dir>/subagents/*.jsonl` children to matching Agent/Task `tool_use` events on JSON messages.
+/// Only the tests use this form now; every history path merges parsed messages through
+/// `merge_subagent_children_msgs`, which shares `merge_events_with_groups` with it.
+#[cfg(test)]
 pub(crate) fn merge_subagent_children_values(session_dir: &Path, messages: &mut [Value]) {
     let groups = group_subagents_by_card(&session_dir.join("subagents"));
     if groups.is_empty() {
@@ -1390,7 +1393,7 @@ mod tests {
                 .collect();
             assert_eq!(live_events, expected_live, "case {label}: live drain must match normal parser identically");
 
-            // 2. History reload path: `merge_subagent_children_values` on the exact same transcript.
+            // 2. History reload path (`merge_events_with_groups`, through the JSON form) on the exact same transcript.
             let mut msgs = vec![json!({
                 "role": "assistant",
                 "content": "",

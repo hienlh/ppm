@@ -362,10 +362,16 @@ async fn turns(State(server): State<Server>, Path((name, id)): Path<(String, Str
             let query = super::query_first(raw.as_deref());
             let provider = query.get("providerId").filter(|p| !p.is_empty()).cloned().unwrap_or_else(|| (if s.codex { "codex" } else { "claude" }).to_string());
             let messages=match provider.as_str() {
-                "claude"=>super::turns::session_file(&s.project_path,&s.id).ok()
-                    .map(|p|crate::chat::history::parse_transcript(&shared,&p,&s.id)).transpose()?
-                    .flatten().map(|(messages,_)|messages).unwrap_or_default(),
-                "codex"=>crate::chat::rollout::read(&shared,&name,&s.id)?,
+                // As the chat tab reads its history: the conversation, stamped with the server's turns.
+                "claude"=>match super::turns::session_file(&s.project_path,&s.id) {
+                    Ok(p)=>{
+                        let mut messages=crate::chat::history::claude_history(&shared,&p,&s.id)?;
+                        crate::chat::history::stamp_claude_turns(&p,&mut messages);
+                        messages
+                    }
+                    Err(_)=>Vec::new(),
+                },
+                "codex"=>crate::chat::rollout::read_stamped(&shared,&s.project_path,&s.id)?,
                 _=>Vec::new(),
             };
             let limit=query.get("limit").and_then(|s|s.trim().parse::<f64>().ok())

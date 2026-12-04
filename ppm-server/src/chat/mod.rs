@@ -25,6 +25,7 @@ pub mod effort;
 pub mod history;
 pub mod socket;
 pub(crate) mod claude_live;
+pub(crate) mod claude_messages;
 pub(crate) mod claude_spare;
 pub(crate) mod claude_spawn;
 pub(crate) mod claude_warm;

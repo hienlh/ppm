@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, openSync, closeSync, ftruncateSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, closeSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { call, compare, compareIds, finish, HOMES, maskPaths, PORTS, tokens } from "/contracts/basic-lib.mjs";
 
@@ -653,33 +653,37 @@ const withoutTabs = (names) => names.filter((n) => n !== "ppm-tabs");
   );
 }
 
-// 8. Large scratch transcript (200 MiB): bounded listing succeeds + history read returns 413 without allocating 200 MiB
+// 8. A transcript past 50 MiB (real chats reach 75 MiB in transcript_full.jsonl): listed by its head,
+// and its history read whole on both servers, a truncated step taking its copy from the full transcript.
 {
   const bigSid = "bbbbbbbb-1111-2222-3333-444444444444";
   const bigDir = join("/scratch/home/.gemini/antigravity-cli/brain", bigSid);
   const bigLogs = join(bigDir, ".system_generated", "logs");
   mkdirSync(bigLogs, { recursive: true });
-  const bigPath = join(bigLogs, "transcript.jsonl");
-  const header = JSON.stringify({
+  const fds = [openSync(join(bigLogs, "transcript.jsonl"), "w"), openSync(join(bigLogs, "transcript_full.jsonl"), "w")];
+  const both = (step) => { for (const fd of fds) writeSync(fd, JSON.stringify(step) + "\n"); };
+  both({
     step_index: 0,
     type: "USER_INPUT",
     created_at: "2026-12-01T12:00:00.000Z",
-    content: "Command Working Directory: /scratch/ag-chat-proj\n<USER_REQUEST>\nBig 200MiB Chat\n</USER_REQUEST>",
-  }) + "\n";
-  writeFileSync(bigPath, header);
-  const fd = openSync(bigPath, "r+");
-  ftruncateSync(fd, 200 * 1024 * 1024);
-  closeSync(fd);
+    content: "Command Working Directory: /scratch/ag-chat-proj\n<USER_REQUEST>\nBig 52MiB Chat\n</USER_REQUEST>",
+  });
+  const pad = "p".repeat(1024 * 1024);
+  for (let i = 1; i <= 52; i++) both({ step_index: i, type: "GENERIC", source: "SYSTEM", created_at: "2026-12-01T12:00:01.000Z", content: `filler ${i} ${pad}` });
+  writeSync(fds[0], JSON.stringify({ step_index: 53, type: "USER_INPUT", created_at: "2026-12-01T12:01:00.000Z", content: "<USER_REQUEST>\nlast question\n</USER_REQUEST>", truncated_fields: ["content"] }) + "\n");
+  writeSync(fds[1], JSON.stringify({ step_index: 53, type: "USER_INPUT", created_at: "2026-12-01T12:01:00.000Z", content: "<USER_REQUEST>\nlast question, in full\n</USER_REQUEST>" }) + "\n");
+  for (const fd of fds) closeSync(fd);
   try {
     const rsList = await call("rs", "/api/project/ag-chat/chat/sessions?providerId=antigravity", "GET");
     assert.equal(rsList.status, 200);
     const found = (rsList.body?.data?.sessions ?? []).find((s) => s.id === bigSid);
-    assert.ok(found, `rs failed to list 200 MiB transcript session`);
-    assert.equal(found.title, "Big 200MiB Chat");
+    assert.ok(found, `rs failed to list the 52 MiB transcript session`);
+    assert.equal(found.title, "Big 52MiB Chat");
 
-    const rsHist = await call("rs", `/api/project/ag-chat/chat/sessions/${bigSid}/messages?providerId=antigravity`, "GET");
-    assert.equal(rsHist.status, 413, `rs must reject 200 MiB transcript with 413, got ${rsHist.status}`);
-    console.log(`PASS rs bounded 200 MiB transcript (listed cleanly + 413 on history read)`);
+    const [tsHist] = await compare("antigravity history past 50 MiB", `/api/project/ag-chat/chat/sessions/${bigSid}/messages?providerId=antigravity`, "GET");
+    assert.equal(tsHist.status, 200, `the reference opens it, got ${tsHist.status}`);
+    const users = (tsHist.body?.data?.messages ?? []).filter((m) => m.role === "user").map((m) => m.content);
+    assert.ok(users.at(-1)?.includes("last question, in full"), JSON.stringify(users));
   } finally {
     rmSync(bigDir, { recursive: true, force: true });
   }

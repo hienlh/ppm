@@ -1,8 +1,8 @@
 //! Chat reads that rebuild state from a transcript: the Task* list, one compaction segment, the context meter.
 use super::chat_misc::transcript_of;
-use super::jsonl_parse::{parse, Msg, Options};
+use super::jsonl_parse::{parse_lines, window_lines, Msg, Options};
 use super::settings_config::{js_number, js_string};
-use super::turns::{prompt_text_of, scan, session_file};
+use super::turns::{prompt_text_of, session_file};
 use super::{query_first, resolve};
 use crate::api::{chat_project_path, db, ok, Failure, Reply};
 use crate::Server;
@@ -28,7 +28,17 @@ pub fn routes() -> Router<Server> {
 
 // ---- `validateJsonlPath`
 
-fn validate_jsonl(input: &str) -> Result<PathBuf, String> {
+/// The reference's bound on a transcript it reads whole (`MAX_FILE_SIZE`), refused by its wording.
+const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// How many bytes one expand may parse (`MAX_SEGMENT_BYTES`): the segment, not the file it is in.
+const MAX_SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// JavaScript's `Math.round(bytes / 1024 / 1024)`.
+fn js_mib(bytes: u64) -> u64 {
+    (bytes as f64 / 1024.0 / 1024.0 + 0.5).floor() as u64
+}
+
+fn validate_jsonl(input: &str, max_bytes: u64) -> Result<PathBuf, String> {
     if input.is_empty() {
         return Err("jsonlPath is required".into());
     }
@@ -56,8 +66,9 @@ fn validate_jsonl(input: &str) -> Result<PathBuf, String> {
     if !(norm(&real) + "/").starts_with(&claude) {
         return Err("Access denied: path traversal detected".into());
     }
-    if !std::fs::metadata(&real).map(|m| m.is_file()).unwrap_or(false) {
-        return Err("Not a regular file".into());
+    let meta = std::fs::metadata(&real).ok().filter(|m| m.is_file()).ok_or_else(|| "Not a regular file".to_string())?;
+    if meta.len() > max_bytes {
+        return Err(format!("File too large: {}MB exceeds {}MB limit", js_mib(meta.len()), js_mib(max_bytes)));
     }
     Ok(real)
 }
@@ -74,9 +85,9 @@ fn status_of(message: &str) -> StatusCode {
     }
 }
 
-fn lines_of(path: &FsPath) -> std::io::Result<Vec<String>> {
-    let bytes = std::fs::read(path)?;
-    Ok(bytes.split(|&b| b == b'\n').map(|l| String::from_utf8_lossy(l).into_owned()).collect())
+/// A transcript's lines from `from` to `to` (the end when absent), read as they are parsed.
+fn lines_of(path: &FsPath, from: u64, to: Option<u64>) -> std::io::Result<impl Iterator<Item = String>> {
+    window_lines(std::fs::File::open(path)?, from, to)
 }
 
 // ---- GET sessions/:id/tasks
@@ -214,10 +225,10 @@ async fn tasks(State(s): State<Server>, Path((name, id)): Path<(String, String)>
     let (transcript, _, _) = found;
     let Some(file) = transcript.file.filter(|_| transcript.exists) else { return Ok(ok(json!([]))) };
     let outcome = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
-        let real = validate_jsonl(&file.to_string_lossy())?;
-        let lines = lines_of(&real).map_err(|e| e.to_string())?;
+        let real = validate_jsonl(&file.to_string_lossy(), MAX_FILE_BYTES)?;
+        let lines = lines_of(&real, 0, None).map_err(|e| e.to_string())?;
         let session_dir = real.with_extension("");
-        Ok(aggregate(&parse(&lines, &Options { before_uuid: None, one_segment: false, session_dir: Some(&session_dir) })))
+        Ok(aggregate(&parse_lines(lines, &Options { before_uuid: None, one_segment: false, session_dir: Some(&session_dir) })))
     })
     .await
     .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -229,30 +240,43 @@ async fn tasks(State(s): State<Server>, Path((name, id)): Path<(String, String)>
 
 // ---- GET pre-compact-messages
 
-/// `compactSegmentWindow` over lines: from the summary before the last one, up to the record asked for.
-fn segment(lines: &[String], before: Option<&str>) -> (usize, usize) {
-    let (mut last, mut previous): (Option<usize>, Option<usize>) = (None, None);
-    let mut stop = lines.len();
-    for (i, line) in lines.iter().enumerate() {
-        if let Some(b) = before {
-            if line.contains(&format!("\"uuid\":{}", serde_json::to_string(b).unwrap_or_default())) && serde_json::from_str::<Value>(line).ok().is_some_and(|r| r["uuid"].as_str() == Some(b)) {
-                stop = i;
-                break;
+/// `compactSegmentWindow`: the byte range of the segment that ends at `before` — from the summary
+/// before the last one (whose boundary carries the last one's figures) to the start of the record
+/// asked for, or to the end of the file when no record has it. The file is scanned a line at a time
+/// and never held; a marker found as bytes counts only once its record parses to say so.
+fn segment_window(path: &FsPath, before: Option<&str>) -> std::io::Result<(u64, Option<u64>)> {
+    use std::io::BufRead;
+    let marker = before.map(|b| format!("\"uuid\":{}", serde_json::to_string(b).unwrap_or_default()));
+    let record = |line: &[u8]| serde_json::from_str::<Value>(&String::from_utf8_lossy(line)).ok();
+    let has = |line: &[u8], needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    let (mut last, mut previous): (Option<u64>, Option<u64>) = (None, None);
+    let (mut at, mut raw) = (0u64, Vec::new());
+    loop {
+        raw.clear();
+        let n = reader.read_until(b'\n', &mut raw)?;
+        if n == 0 {
+            return Ok((previous.unwrap_or(0), None));
+        }
+        let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
+        if let (Some(m), Some(b)) = (&marker, before) {
+            if has(line, m.as_bytes()) && record(line).is_some_and(|r| r["uuid"].as_str() == Some(b)) {
+                return Ok((previous.unwrap_or(0), Some(at)));
             }
         }
-        if line.contains("\"isCompactSummary\":true") && serde_json::from_str::<Value>(line).ok().is_some_and(|r| r["isCompactSummary"] == true) {
+        if has(line, b"\"isCompactSummary\":true") && record(line).is_some_and(|r| r["isCompactSummary"] == true) {
             previous = last;
-            last = Some(i);
+            last = Some(at);
         }
+        at += n as u64;
     }
-    (previous.unwrap_or(0), stop)
 }
 
 fn is_session_id(id: &str) -> bool {
     (8..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn is_real_prompt_message(m: &Value) -> bool {
+pub(crate) fn is_real_prompt_message(m: &Value) -> bool {
     m["role"] == "user" && m.get("compaction").is_none() && m["synthetic"] != true && m["notPrompt"] != true && prompt_text_of(m["content"].as_str().unwrap_or("")).is_some()
 }
 
@@ -279,31 +303,22 @@ async fn pre_compact(State(s): State<Server>, Path(name): Path<String>, RawQuery
                 }
             }
         }
-        let real = validate_jsonl(&named)?;
-        let lines = lines_of(&real).map_err(|e| e.to_string())?;
-        let (from, to) = segment(&lines, before.as_deref());
-        let window = &lines[from..to.max(from)];
+        // No bound on the file: only the segment found in it is parsed, and that is what is bounded.
+        let real = validate_jsonl(&named, u64::MAX)?;
+        let (from, to) = segment_window(&real, before.as_deref()).map_err(|e| e.to_string())?;
+        let size = std::fs::metadata(&real).map_err(|e| e.to_string())?.len();
+        let bytes = to.unwrap_or(size).saturating_sub(from);
+        if bytes > MAX_SEGMENT_BYTES {
+            return Err(format!("Segment too large: {}MB exceeds {}MB limit", js_mib(bytes), js_mib(MAX_SEGMENT_BYTES)));
+        }
+        let lines = lines_of(&real, from, to).map_err(|e| e.to_string())?;
         let session_dir = real.with_extension("");
-        let parsed = parse(window, &Options { before_uuid: before.as_deref(), one_segment: true, session_dir: Some(&session_dir) });
+        let parsed = parse_lines(lines, &Options { before_uuid: before.as_deref(), one_segment: true, session_dir: Some(&session_dir) });
         let mut messages: Vec<Value> = parsed.iter().map(Msg::to_value).collect();
         // Stamp each message with its turn, by record uuid, the way the history paths do.
         let id = real.file_stem().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         if let Ok(path) = session_file(&project, &id) {
-            if let Ok(scanned) = scan(&path) {
-                let mut last: Option<usize> = None;
-                for m in messages.iter_mut() {
-                    let own = m["sdkUuid"].as_str().and_then(|u| scanned.of_uuid.get(u)).copied();
-                    if own.is_some() {
-                        last = own;
-                    } else if is_real_prompt_message(m) {
-                        last = None;
-                    }
-                    if let Some(at) = last {
-                        m["turnId"] = json!(scanned.turns[at].id);
-                        m["turnN"] = json!(at + 1);
-                    }
-                }
-            }
+            crate::chat::history::stamp_claude_turns(&path, &mut messages);
         }
         Ok(messages)
     })
@@ -334,4 +349,43 @@ async fn context_usage(
         None => Value::Null,
     };
     Ok(ok(json!({"usage": usage})))
+}
+
+#[cfg(test)]
+mod segment_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn a_segment_runs_from_the_summary_before_the_last_to_the_record_asked_for() {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut at = Vec::new();
+        let mut put = |tmp: &mut tempfile::NamedTempFile, record: Value| {
+            at.push(tmp.as_file().metadata().unwrap().len());
+            writeln!(tmp, "{record}").unwrap();
+        };
+        put(&mut tmp, json!({"type": "user", "uuid": "a"}));
+        put(&mut tmp, json!({"type": "user", "uuid": "s1", "isCompactSummary": true}));
+        // Quotes both markers without being either record.
+        put(&mut tmp, json!({"type": "user", "uuid": "q", "text": "\"isCompactSummary\":true \"uuid\":\"s3\""}));
+        put(&mut tmp, json!({"type": "user", "uuid": "s2", "isCompactSummary": true}));
+        put(&mut tmp, json!({"type": "user", "uuid": "b"}));
+        put(&mut tmp, json!({"type": "user", "uuid": "s3", "isCompactSummary": true}));
+        put(&mut tmp, json!({"type": "user", "uuid": "c"}));
+        tmp.flush().unwrap();
+        let path = tmp.path();
+        assert_eq!(segment_window(path, Some("s3")).unwrap(), (at[1], Some(at[5])));
+        assert_eq!(segment_window(path, Some("s2")).unwrap(), (0, Some(at[3])));
+        assert_eq!(segment_window(path, Some("s1")).unwrap(), (0, Some(at[1])));
+        assert_eq!(segment_window(path, None).unwrap(), (at[3], None));
+        assert_eq!(segment_window(path, Some("missing")).unwrap(), (at[3], None));
+    }
+
+    #[test]
+    fn sizes_are_named_as_the_reference_rounds_them() {
+        assert_eq!(js_mib(256 * 1024 * 1024), 256);
+        assert_eq!(js_mib(1024 * 1024 + 512 * 1024), 2);
+        assert_eq!(js_mib(1024 * 1024 + 512 * 1024 - 1), 1);
+        assert_eq!(status_of(&format!("Segment too large: {}MB exceeds {}MB limit", 300, 256)), StatusCode::FORBIDDEN);
+    }
 }

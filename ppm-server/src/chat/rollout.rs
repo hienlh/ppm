@@ -89,6 +89,45 @@ fn text(v: &Value) -> String {
     })
 }
 pub fn read(server: &Server, project: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
+    read_located(server, project, id).map(|(messages, _)| messages)
+}
+
+/// The history as the chat tab reads it (`readSessionHistory`): each message given the turn a person
+/// sees, by its native turn id in the rollout's turn index (`stampCodexMessages`).
+pub(crate) fn read_stamped(server: &Server, project: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
+    use crate::tab_tools::codex_turns;
+    let (mut messages, path) = read_located(server, project, id)?;
+    if path.is_none() {
+        return Ok(messages);
+    }
+    // `loadTurnLookup` → `resolveSessionTranscript`: the index answers only for a rollout this project
+    // owns (`assertSessionInProject`), looked up in the accounts' homes and `homedir()/.codex/sessions`
+    // (`codexSessionsDirs`, which does not read `CODEX_HOME`); any other history is left as the
+    // parser shaped it.
+    let home_sessions = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .and_then(|h| PathBuf::from(h).join(".codex").join("sessions").canonicalize().ok());
+    let Some(owned) = codex_turns::owned_rollout(&server.home, home_sessions, project, id) else { return Ok(messages) };
+    let Ok(stamps) = codex_turns::turn_stamps(&owned) else { return Ok(messages) };
+    for m in messages.iter_mut() {
+        if m["synthetic"] == true {
+            if let Some(o) = m.as_object_mut() {
+                o.remove("turnId");
+                o.remove("turnN");
+            }
+            continue;
+        }
+        if let Some((turn, n)) = m["turnId"].as_str().and_then(|t| stamps.get(t)).cloned() {
+            m["turnId"] = json!(turn);
+            m["turnN"] = json!(n);
+        }
+    }
+    Ok(messages)
+}
+
+/// The messages and the rollout they were read from: the first account home, in order, then the
+/// Codex home, whose rollout answers any.
+fn read_located(server: &Server, project: &str, id: &str) -> Result<(Vec<Value>, Option<PathBuf>), api::Failure> {
     if let Ok(pool) = server.home.join("codex-accounts").canonicalize() {
         if let Ok(entries) = fs::read_dir(&pool) {
             let mut dirs: Vec<PathBuf> = entries
@@ -103,15 +142,17 @@ pub fn read(server: &Server, project: &str, id: &str) -> Result<Vec<Value>, api:
                 }
                 let msgs = parse(server, &root, project, id, None, 0)?;
                 if !msgs.is_empty() {
-                    return Ok(msgs);
+                    return Ok((msgs, locate(&root, id)));
                 }
             }
         }
     }
     let Some(root) = sessions_root() else {
-        return Ok(vec![]);
+        return Ok((vec![], None));
     };
-    parse(server, &root, project, id, None, 0)
+    let msgs = parse(server, &root, project, id, None, 0)?;
+    let path = (!msgs.is_empty()).then(|| locate(&root, id)).flatten();
+    Ok((msgs, path))
 }
 fn parse(
     server: &Server,
@@ -136,12 +177,8 @@ fn parse(
             "Protected file".into(),
         ));
     }
-    if meta.len() > 50 * 1024 * 1024 {
-        return Err(api::Failure(
-            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "Transcript exceeds 50 MiB".into(),
-        ));
-    }
+    // No bound on the file, as in the reference: it is read a line at a time, and the messages kept
+    // restart at every compaction, so memory follows the newest segment rather than the file.
     let mut out = vec![];
     let mut events = vec![];
     let mut checked = false;
@@ -149,21 +186,30 @@ fn parse(
     let mut turns = Vec::<String>::new();
     let mut explicit = false;
     let mut ordinal = 0;
-    let mut buf = String::new();
+    let mut raw = Vec::new();
     let mut lines = BufReader::new(f.take(meta.len()));
     let mut n = 0;
     loop {
-        buf.clear();
+        raw.clear();
+        // Bytes, decoded with replacement like the reference's `readFile(…, "utf8")`: one bad byte
+        // in a long rollout must not fail the whole read.
         if lines
-            .read_line(&mut buf)
+            .read_until(b'\n', &mut raw)
             .map_err(|e| api::bad(e.to_string()))?
             == 0
-            || !buf.ends_with('\n')
+            || raw.last() != Some(&b'\n')
         {
             break;
         }
+        let decoded = String::from_utf8_lossy(&raw);
+        // The reference numbers the non-blank lines from 0 (`completeLines`), and an implicit
+        // turn is named by its prompt's number (`u:L…`).
+        if crate::basic::appearance::js_trim(&decoded).is_empty() {
+            continue;
+        }
+        let line_no = n;
         n += 1;
-        let Ok(v) = serde_json::from_str::<Value>(&buf) else {
+        let Ok(v) = serde_json::from_str::<Value>(&decoded) else {
             continue;
         };
         let p = &v["payload"];
@@ -270,7 +316,7 @@ fn parse(
                     .unwrap_or_default();
             }
             if !explicit {
-                turn = format!("u:L{n:07}");
+                turn = format!("u:L{line_no:07}");
                 turns.push(turn.clone());
             }
         }

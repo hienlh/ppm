@@ -249,17 +249,18 @@ fn stamp_turns(info: &SessionInfo, messages: &[Value]) -> Vec<Option<(String, i6
     if info.provider != "claude" {
         return out;
     }
-    let Ok(scanned) = super::turns::scan(path) else { return out };
-    let mut last: Option<usize> = None;
-    for (at, m) in messages.iter().enumerate() {
-        let own = m["sdkUuid"].as_str().and_then(|u| scanned.of_uuid.get(u)).copied();
-        if own.is_some() {
-            last = own;
-        } else if real_prompt_message(m).is_some() {
-            last = None;
+    let _ = super::turns::with_cached_scan(path, |scanned| {
+        let mut last: Option<usize> = None;
+        for (at, m) in messages.iter().enumerate() {
+            let own = m["sdkUuid"].as_str().and_then(|u| scanned.of_uuid.get(u)).copied();
+            if own.is_some() {
+                last = own;
+            } else if real_prompt_message(m).is_some() {
+                last = None;
+            }
+            out[at] = last.map(|t| (scanned.turns[t].id.clone(), t as i64 + 1));
         }
-        out[at] = last.map(|t| (scanned.turns[t].id.clone(), t as i64 + 1));
-    }
+    });
     out
 }
 
@@ -278,10 +279,7 @@ fn codex_messages(path: &std::path::Path) -> Vec<Value> {
 fn index_session(s: &Server, c: &Connection, project_path: &str, info: &SessionInfo, mtime: i64) -> rusqlite::Result<()> {
     // Each provider's own history path, as the chat's history route reads it (`getFullMessages` of the reference).
     let messages: Vec<Value> = match (info.provider.as_str(), &info.path) {
-        ("claude", Some(path)) => match crate::chat::history::parse_transcript(s, path, &info.id) {
-            Ok(Some((history, _))) => history,
-            _ => vec![],
-        },
+        ("claude", Some(path)) => crate::chat::history::claude_full_messages(s, path, &info.id).unwrap_or_default(),
         ("codex", Some(path)) => codex_messages(path),
         ("antigravity", _) => crate::storage::open_known(&s.home, Some(s.db_id))
             .ok()
