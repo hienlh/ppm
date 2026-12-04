@@ -11,6 +11,7 @@ mod accounts;
 pub(crate) mod cmdr;
 mod ext;
 mod ext_alias;
+mod group_chat;
 mod jsc_json;
 mod lsp;
 mod mcp;
@@ -18,6 +19,8 @@ mod notify;
 mod secret;
 mod settings;
 mod speech;
+mod table;
+mod teams;
 mod vault;
 
 use super::{
@@ -76,7 +79,7 @@ fn is_notify_family(cmd: &str) -> bool {
 pub(crate) use ext_alias::{names_alias as names_extension_alias, root_help_lines as extension_alias_help_lines, run_alias as run_extension_alias};
 
 pub(crate) fn owns_command(cmd: &str) -> bool {
-    is_settings_family(cmd) || is_notify_family(cmd) || matches!(cmd, "mcp" | "accounts" | "ext" | "lsp" | "speech" | "vault")
+    is_settings_family(cmd) || is_notify_family(cmd) || matches!(cmd, "mcp" | "accounts" | "ext" | "lsp" | "speech" | "vault" | "teams" | "group-chat")
 }
 
 fn family_tree(cmd: &str) -> cmdr::Cmd {
@@ -89,6 +92,8 @@ fn family_tree(cmd: &str) -> cmdr::Cmd {
         "lsp" => lsp::family(),
         "speech" => speech::family(),
         "vault" => vault::family(),
+        "teams" => teams::family(),
+        "group-chat" => group_chat::family(),
         other => unreachable!("not a slice (d) command: {other}"),
     }
 }
@@ -116,6 +121,8 @@ pub(crate) async fn dispatch(ctx: CliContext, cmd: &str, args: &[String]) {
         "lsp" => lsp::run(&mut CliClient::new(ctx), matched).await,
         "speech" => speech::run(&mut CliClient::new(ctx), matched).await,
         "vault" => vault::run(&mut CliClient::new(ctx), matched).await,
+        "teams" => teams::run(&mut CliClient::new(ctx), matched).await,
+        "group-chat" => group_chat::run(&mut CliClient::new(ctx), matched).await,
         _ => accounts::run(&mut CliClient::new(ctx), matched).await,
     }
 }

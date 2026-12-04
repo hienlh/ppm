@@ -5,7 +5,9 @@
 use super::{
     cmdr::{Cmd, Matches},
     ext::{js_stringify, request},
-    js_field, js_truthy, js_value_string, ReqOpts, C_DIM, C_GREEN, C_RESET, LONG_REQUEST_TIMEOUT,
+    js_field, js_truthy, js_value_string,
+    table::print_table,
+    ReqOpts, C_DIM, C_GREEN, C_RESET, LONG_REQUEST_TIMEOUT,
 };
 use crate::cli::{client::CliClient, slice_c::project_ctx};
 use serde_json::{json, Value};
@@ -79,7 +81,7 @@ async fn list(client: &mut CliClient, json_out: bool) {
     if json_out {
         return println!("{}", js_stringify(&answer, Some(2)));
     }
-    project_ctx::print_table(&["ID", "Server", "Languages", "State"], &list_rows(&answer));
+    print_table(&["ID", "Server", "Languages", "State"], &list_rows(&answer));
     println!("{C_DIM}Installs go to {}{C_RESET}", js_field(&answer, "installDir"));
 }
 
