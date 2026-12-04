@@ -246,8 +246,10 @@ fn number(n: f64) -> Value {
     if !n.is_finite() {
         return Value::Null;
     }
-    if n.fract() == 0.0 && n.abs() < 9.0e18 {
-        return Value::from(n as i64);
+    if n.fract() == 0.0 && n.abs() < 9223372036854775808.0 {
+        // JavaScript writes the shortest digits that read back as the double, then zeros (2^62 is 4611686018427388000).
+        let text = crate::cli::slice_d::js_number_string(n);
+        return Value::from(text.parse::<i64>().unwrap_or(n as i64));
     }
     serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number)
 }
@@ -420,8 +422,8 @@ impl Sqlite {
     pub(crate) fn table_data(
         &self,
         table: &str,
-        page: Option<i64>,
-        limit: Option<i64>,
+        page: Option<f64>,
+        limit: Option<f64>,
         order_by: Option<&str>,
         desc: bool,
     ) -> Result<Value, String> {
@@ -430,12 +432,20 @@ impl Sqlite {
             .db
             .query_row(&format!("SELECT COUNT(*) as cnt FROM {from}"), [], |r| r.get(0))
             .map_err(db_message)?;
-        let offset = page.zip(limit).map(|(p, l)| (p - 1).saturating_mul(l));
+        // JavaScript arithmetic on doubles, as the reference does it.
+        let offset = page.zip(limit).map(|(p, l)| (p - 1.0) * l);
         let order = order_by
             .filter(|o| !o.is_empty())
             .map(|o| format!("ORDER BY {} {}", double_quote(o), if desc { "DESC" } else { "ASC" }))
             .unwrap_or_default();
-        let bind = |v: Option<i64>| v.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Integer);
+        // bun:sqlite binds a whole number that fits 64 bits as an integer and any other double as a REAL, which LIMIT and
+        // OFFSET refuse ("datatype mismatch"); NaN is stored as NULL.
+        let bind = |v: Option<f64>| match v {
+            Some(n) if n.is_nan() => rusqlite::types::Value::Null,
+            Some(n) if n.fract() == 0.0 && n.abs() < 9223372036854775808.0 => rusqlite::types::Value::Integer(n as i64),
+            Some(n) => rusqlite::types::Value::Real(n),
+            None => rusqlite::types::Value::Null,
+        };
         let rows = rows_of(
             &self.db,
             &format!("SELECT rowid, * FROM {from} {order} LIMIT ?1 OFFSET ?2"),
@@ -449,8 +459,8 @@ impl Sqlite {
             "columns": columns,
             "rows": rows,
             "total": total,
-            "page": page.map_or(Value::Null, |p| json!(p)),
-            "limit": limit.map_or(Value::Null, |l| json!(l)),
+            "page": page.map_or(Value::Null, number),
+            "limit": limit.map_or(Value::Null, number),
         }))
     }
 

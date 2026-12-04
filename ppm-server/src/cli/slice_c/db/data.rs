@@ -39,18 +39,19 @@ fn slice_units(s: &str, n: usize) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// `String(v)` of a result cell: a BLOB (a `Uint8Array`) prints its bytes joined by commas.
-fn cell_text(v: &Value) -> String {
+/// `String(v)` of a result cell. `blobs` says the cell came from SQLite, where an object can only be a BLOB (a
+/// `Uint8Array`, written as an object keyed by index): its bytes print joined by commas, an empty one as "".
+fn cell_text(v: &Value, blobs: bool) -> String {
     // A Node `Buffer` (a server's binary column) is printed as the text its bytes decode to.
     if let (Some("Buffer"), Some(data)) = (v["type"].as_str(), v["data"].as_array()) {
         let bytes: Vec<u8> = data.iter().filter_map(|b| b.as_u64().map(|b| b as u8)).collect();
         return String::from_utf8_lossy(&bytes).into_owned();
     }
-    if let Value::Object(o) = v {
+    if let (true, Value::Object(o)) = (blobs, v) {
         let bytes: Option<Vec<String>> = (0..o.len())
             .map(|i| o.get(&i.to_string()).and_then(Value::as_u64).filter(|b| *b <= 255).map(|b| b.to_string()))
             .collect();
-        if let Some(bytes) = bytes.filter(|b| !b.is_empty()) {
+        if let Some(bytes) = bytes {
             return bytes.join(",");
         }
     }
@@ -58,7 +59,7 @@ fn cell_text(v: &Value) -> String {
 }
 
 /// `formatRows`: `(no rows)`, or a table cut at `limit` rows with long cells cut at 60 characters.
-fn format_rows(columns: &[String], rows: &[Map<String, Value>], limit: Option<i64>) {
+fn format_rows(columns: &[String], rows: &[Map<String, Value>], limit: Option<i64>, blobs: bool) {
     if rows.is_empty() {
         return println!("{C_DIM}(no rows){C_RESET}");
     }
@@ -76,7 +77,7 @@ fn format_rows(columns: &[String], rows: &[Map<String, Value>], limit: Option<i6
                 .map(|c| match row.get(c) {
                     None | Some(Value::Null) => format!("{C_DIM}NULL{C_RESET}"),
                     Some(v) => {
-                        let s = cell_text(v);
+                        let s = cell_text(v, blobs);
                         if utf16_len(&s) > 60 {
                             format!("{}...", slice_units(&s, 57))
                         } else {
@@ -94,16 +95,24 @@ fn format_rows(columns: &[String], rows: &[Map<String, Value>], limit: Option<i6
     }
 }
 
-/// `parseInt(text, 10)`: the digits it starts with, or NaN (`None`).
-fn parse_int(text: &str) -> Option<i64> {
+/// `parseInt(text, 10)`: the digits it starts with as a JavaScript number (a double), or NaN (`None`).
+fn parse_int(text: &str) -> Option<f64> {
     let t = js_trim(text);
     let (negative, digits) = match t.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, t.strip_prefix('+').unwrap_or(t)),
     };
     let end = digits.bytes().take_while(u8::is_ascii_digit).count();
-    let n: i64 = digits[..end].parse().ok()?;
+    if end == 0 {
+        return None;
+    }
+    let n: f64 = digits[..end].parse().ok()?;
     Some(if negative { -n } else { n })
+}
+
+/// A double used as a count or a `slice` bound: whole, and clamped to what an `i64` holds.
+fn clamp_i64(n: f64) -> i64 {
+    n as i64
 }
 
 fn load_or_fail(client: &CliClient) -> Vec<Conn> {
@@ -398,7 +407,7 @@ pub(super) async fn data(client: &mut CliClient, m: &Matches) {
         let (Some(page), Some(limit)) = (page, limit) else {
             fail("invalid page or limit: expected a whole number");
         };
-        access::server_data(&cfg, conn.readonly, table, schema.as_deref(), page, limit, order, desc)
+        access::server_data(&cfg, conn.readonly, table, schema.as_deref(), clamp_i64(page), clamp_i64(limit), order, desc)
             .await
             .unwrap_or_else(|e| fail(&e))
     } else {
@@ -413,7 +422,7 @@ pub(super) async fn data(client: &mut CliClient, m: &Matches) {
     let columns: Vec<String> = result["columns"].as_array().map(Vec::as_slice).unwrap_or_default().iter().map(js_value_string).collect();
     let rows: Vec<Map<String, Value>> =
         result["rows"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(|r| r.as_object().cloned()).collect();
-    format_rows(&columns, &rows, limit);
+    format_rows(&columns, &rows, limit.map(clamp_i64), conn.kind == "sqlite");
 }
 
 // ---- query / run --------------------------------------------------------------------------------------------------
@@ -517,7 +526,7 @@ pub(super) async fn query(client: &mut CliClient, m: &Matches) {
         return println!("{}", pretty_json(&result.json()));
     }
     if result.select {
-        format_rows(&result.columns, &result.rows, Some(50));
+        format_rows(&result.columns, &result.rows, Some(50), conn.kind == "sqlite");
     } else {
         println!("{C_GREEN}OK{C_RESET} — {} row(s) affected", result.rows_affected);
     }
@@ -577,21 +586,29 @@ mod tests {
 
     #[test]
     fn parse_int_reads_the_leading_digits_or_gives_nan() {
-        assert_eq!(parse_int("25"), Some(25));
-        assert_eq!(parse_int(" -3x"), Some(-3));
-        assert_eq!(parse_int("+7"), Some(7));
+        assert_eq!(parse_int("25"), Some(25.0));
+        assert_eq!(parse_int(" -3x"), Some(-3.0));
+        assert_eq!(parse_int("+7"), Some(7.0));
         assert_eq!(parse_int("abc"), None);
         assert_eq!(parse_int(""), None);
-        assert_eq!(parse_int("1e3"), Some(1));
+        assert_eq!(parse_int("1e3"), Some(1.0));
+        // A double, as in JavaScript: 2^53 + 1 is 2^53, and a long digit string is not an error.
+        assert_eq!(parse_int("9007199254740993"), Some(9007199254740992.0));
+        assert_eq!(parse_int("4611686018427387905"), Some(4611686018427387904.0));
+        assert_eq!(parse_int(&"9".repeat(400)), Some(f64::INFINITY));
     }
 
     #[test]
     fn a_blob_prints_its_bytes_and_other_objects_do_not() {
-        assert_eq!(cell_text(&json!({"0": 1, "1": 2, "2": 255})), "1,2,255");
-        assert_eq!(cell_text(&json!({"a": 1})), "[object Object]");
-        assert_eq!(cell_text(&json!({"type": "Buffer", "data": [104, 105]})), "hi");
-        assert_eq!(cell_text(&json!(1.5)), "1.5");
-        assert_eq!(cell_text(&json!(true)), "true");
+        assert_eq!(cell_text(&json!({"0": 1, "1": 2, "2": 255}), true), "1,2,255");
+        assert_eq!(cell_text(&json!({}), true), "");
+        assert_eq!(cell_text(&json!({"a": 1}), true), "[object Object]");
+        // On a server an object is a JSON value, never bytes — even one keyed like a blob, or empty.
+        assert_eq!(cell_text(&json!({"0": 1}), false), "[object Object]");
+        assert_eq!(cell_text(&json!({}), false), "[object Object]");
+        assert_eq!(cell_text(&json!({"type": "Buffer", "data": [104, 105]}), false), "hi");
+        assert_eq!(cell_text(&json!(1.5), true), "1.5");
+        assert_eq!(cell_text(&json!(true), true), "true");
     }
 
     #[test]

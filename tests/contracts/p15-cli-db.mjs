@@ -220,6 +220,13 @@ await pair("data: negative limit", ["db", "data", "ro", "big", "-l", "-1"], { ex
 await pair("data: limit that is not a number", ["db", "data", "ro", "big", "-l", "abc"], { expect: (r) => r.exitCode === 1 });
 await pair("data: empty table", ["db", "data", "ro", "pairs"], { expect: (r) => ok(r) && r.stdout.includes("(no rows)") });
 await pair("data: odd table name", ["db", "data", "odd", 'we ird"name'], { expect: ok });
+// page and limit are JavaScript doubles: parseInt rounds, the offset is computed on doubles, and a result that is
+// not a 64-bit whole number reaches SQLite as a REAL, which OFFSET refuses.
+await pair("data: offset beyond 64 bits (a REAL reaches OFFSET)", ["db", "data", "ro", "big", "-p", "4611686018427387905", "-l", "4"], { expect: (r) => r.exitCode === 1 });
+await pair("data: page 2^53+1 echoes the double", ["db", "data", "ro", "big", "-p", "9007199254740993", "-l", "1", "--json"], { expect: ok });
+await pair("data: page 2^53+1, text", ["db", "data", "ro", "big", "-p", "9007199254740993", "-l", "1"], { expect: ok });
+await pair("data: limit beyond 64 bits (a REAL reaches LIMIT)", ["db", "data", "ro", "big", "-l", "99999999999999999999"], { expect: (r) => r.exitCode === 1 });
+await pair("data: limit 0", ["db", "data", "ro", "big", "-p", "1e19", "-l", "0", "--json"], { expect: ok });
 await pair("data: a view has no rowid", ["db", "data", "ro", "v1", "--json"], { expect: fails("no such column: rowid") });
 
 // ---- 3. query ----------------------------------------------------------------------------------------------------------
@@ -230,6 +237,8 @@ await pair("query: no rows", ["db", "query", "ro", "select * from users where id
 await pair("query --json: no rows", ["db", "query", "ro", "select * from users where id < 0", "--json"], { expect: ok });
 await pair("query: more than 50 rows", ["db", "query", "ro", "select * from big"], { expect: (r) => ok(r) && r.stdout.includes("more rows") });
 await pair("query: numbers and text", ["db", "query", "ro", "select 1 as a, 2.0 as b, 'x' as c, null as d, 1.5e10 as e, 9007199254740993 as f"], { expect: ok });
+await pair("query: empty blob prints as nothing, not [object Object]", ["db", "query", "ro", "select zeroblob(0) as z, x'' as e, x'0102' as b, 1 as n"], { expect: (r) => ok(r) && !r.stdout.includes("[object Object]") });
+await pair("query --json: empty blob", ["db", "query", "ro", "select zeroblob(0) as z, x'0102' as b", "--json"], { expect: ok });
 await pair("query: repeated column name", ["db", "query", "ro", "select 1 as a, 2 as a, 3 as b"], { expect: ok });
 await pair("query: only the first statement answers", ["db", "query", "ro", "select 1 as one; select 2 as two"], { expect: ok });
 await pair("query: pragma", ["db", "query", "ro", "pragma table_info(orders)"], { expect: ok });
