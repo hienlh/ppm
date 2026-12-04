@@ -533,7 +533,6 @@ async fn browser_login(home: &Path, cloud_url: &str) -> Result<(CloudAuth, tokio
             let (result_tx, stop_tx, home, cloud) = (result_tx.clone(), stop_tx.clone(), home_buf.clone(), cloud.clone());
             async move {
                 let method = req.method().to_string();
-                let target = req.uri().path_and_query().map_or_else(|| req.uri().path().to_owned(), |pq| pq.as_str().to_owned());
                 if req.uri().path() != "/callback" {
                     return (axum::http::StatusCode::NOT_FOUND, "Not found").into_response();
                 }
@@ -566,9 +565,11 @@ async fn browser_login(home: &Path, cloud_url: &str) -> Result<(CloudAuth, tokio
                 };
                 // `saveCloudAuth` throws inside Bun.serve's `fetch`: Bun reports the error, answers 500
                 // and the sign-in is not resolved, so the CLI waits out its timeout and falls back.
+                // Deliberately unlike Bun, the request line names the path only: Bun prints the whole
+                // URL, whose query is the access token, the refresh token and the email.
                 if let Err(e) = svc::save_cloud_auth(&home, &auth) {
                     eprint!("{}", bun_handler_error(&e, &svc::auth_file(&home)));
-                    eprintln!("{method} - {target} failed");
+                    eprintln!("{method} - {} failed", req.uri().path());
                     return (
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                         [(axum::http::header::CONTENT_TYPE, "text/html;charset=utf-8")],

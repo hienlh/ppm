@@ -97,12 +97,13 @@ function spawnCli(side, args, extraEnv = {}) {
   });
 }
 
-async function collect(proc) {
+async function collect(proc, raw = null) {
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
+  if (raw) raw.stderr = stderr;
   return { exitCode, stdout: normalize(strip(stdout)), stderr: quiet(stderr) };
 }
 
@@ -246,7 +247,8 @@ async function browserLogin(side, args, extraEnv, callbackQuery, { failing = fal
     // A callback whose save threw is Bun's own 500 page: only its status is compared.
     answers.push(failing ? `${back.status}` : `${back.status} ${back.headers.get("content-type")} ${await back.text()}`);
   }
-  const r = await collect(proc);
+  const raw = { stderr: "" };
+  const r = await collect(proc, raw);
   const mask = (s) => s.replaceAll(`cli_port=${port}`, "cli_port=<port>");
   // Bun prints a source excerpt and a stack around a handler's error (they name the TS sources):
   // keep the error, its properties and the request line, which both report.
@@ -254,9 +256,11 @@ async function browserLogin(side, args, extraEnv, callbackQuery, { failing = fal
     ? r.stderr
         .split("\n")
         .filter((l) => /^(error: |E[A-Z]+: )|^ *(path|syscall|errno|code): |^[A-Z]+ - \/callback\S* failed$|Login failed|Browser login failed/.test(l))
+        // Bun's request line carries the callback's query (the tokens); the port prints the path only.
+        .map((l) => l.replace(/^([A-Z]+ - \/callback)\?\S* failed$/, "$1 failed"))
         .join("\n")
     : r.stderr;
-  return { ...r, stdout: mask(r.stdout), stderr, opened: mask(opened || ""), answers };
+  return { ...r, stdout: mask(r.stdout), stderr, opened: mask(opened || ""), answers, rawStderr: raw.stderr };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -372,7 +376,16 @@ async function cloudOffline(side) {
     await run("loginCodeUnwritable", [...LOGIN, "--device-code"], {}, { deviceCode: "short" });
     await run("statusUnwritable", ["cloud", "status", "--json"]);
     cloud.polls = 0;
-    const u = await browserLogin(side, LOGIN, {}, "access_token=tok-u&email=u%40example.com", { failing: true });
+    const u = await browserLogin(side, LOGIN, {}, "access_token=tok-unwritable-access&refresh_token=tok-unwritable-refresh&email=u%40example.com", { failing: true });
+    // The callback's tokens never reach the Rust side's stderr (Bun's request line prints them).
+    if (side === "rs") {
+      check(
+        "rs: the failed callback's log names neither token",
+        !u.rawStderr.includes("tok-unwritable-access") && !u.rawStderr.includes("tok-unwritable-refresh") && /GET - \/callback failed/.test(u.rawStderr),
+        u.rawStderr,
+      );
+    }
+    delete u.rawStderr;
     cloud.modes = {};
     out.push(["loginBrowserUnwritable", u]);
     await run("statusAfterBrowserUnwritable", ["cloud", "status", "--json"]);
