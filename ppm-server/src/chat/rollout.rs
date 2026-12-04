@@ -79,15 +79,6 @@ pub(crate) fn localize(server:&Server, home:&Path, cwd:&Path, id:&str)->std::io:
     }
     Err(io::Error::other(format!("Cannot resume Codex session {id}: its transcript was not found in the available account homes for this project. Restore the original account/transcript and retry, or explicitly open a new chat.")))
 }
-fn text(v: &Value) -> String {
-    v.as_str().map(str::to_owned).unwrap_or_else(|| {
-        v.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| p["text"].as_str())
-            .collect()
-    })
-}
 pub fn read(server: &Server, project: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
     read_located(server, project, id).map(|(messages, _)| messages)
 }
@@ -95,11 +86,17 @@ pub fn read(server: &Server, project: &str, id: &str) -> Result<Vec<Value>, api:
 /// The history as the chat tab reads it (`readSessionHistory`): each message given the turn a person
 /// sees, by its native turn id in the rollout's turn index (`stampCodexMessages`).
 pub(crate) fn read_stamped(server: &Server, project: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
-    use crate::tab_tools::codex_turns;
     let (mut messages, path) = read_located(server, project, id)?;
-    if path.is_none() {
-        return Ok(messages);
+    if path.is_some() {
+        stamp_codex(server, project, id, &mut messages);
     }
+    Ok(messages)
+}
+
+/// `stampSessionTurns` for a Codex thread: each message given the turn a person sees, by its native turn id in the rollout's turn
+/// index; synthetic messages belong to no turn.
+pub(crate) fn stamp_codex(server: &Server, project: &str, id: &str, messages: &mut [Value]) {
+    use crate::tab_tools::codex_turns;
     // `loadTurnLookup` → `resolveSessionTranscript`: the index answers only for a rollout this project
     // owns (`assertSessionInProject`), looked up in the accounts' homes and `homedir()/.codex/sessions`
     // (`codexSessionsDirs`, which does not read `CODEX_HOME`); any other history is left as the
@@ -107,13 +104,13 @@ pub(crate) fn read_stamped(server: &Server, project: &str, id: &str) -> Result<V
     let home_sessions = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .and_then(|h| PathBuf::from(h).join(".codex").join("sessions").canonicalize().ok());
-    let Some(owned) = codex_turns::owned_rollout(&server.home, home_sessions, project, id) else { return Ok(messages) };
-    let Ok(stamps) = codex_turns::turn_stamps(&owned) else { return Ok(messages) };
+    let Some(owned) = codex_turns::owned_rollout(&server.home, home_sessions, project, id) else { return };
+    let Ok(stamps) = codex_turns::turn_stamps(&owned) else { return };
     for m in messages.iter_mut() {
         if m["synthetic"] == true {
             if let Some(o) = m.as_object_mut() {
-                o.remove("turnId");
-                o.remove("turnN");
+                o.shift_remove("turnId");
+                o.shift_remove("turnN");
             }
             continue;
         }
@@ -122,216 +119,16 @@ pub(crate) fn read_stamped(server: &Server, project: &str, id: &str) -> Result<V
             m["turnN"] = json!(n);
         }
     }
-    Ok(messages)
 }
 
-/// The messages and the rollout they were read from: the first account home, in order, then the
-/// Codex home, whose rollout answers any.
+/// The messages and the rollout they were read from (`getMessages`): the first sessions folder, in `codexSessionsDirs` order, that
+/// has a rollout of the thread run in this project.
 fn read_located(server: &Server, project: &str, id: &str) -> Result<(Vec<Value>, Option<PathBuf>), api::Failure> {
-    if let Ok(pool) = server.home.join("codex-accounts").canonicalize() {
-        if let Ok(entries) = fs::read_dir(&pool) {
-            let mut dirs: Vec<PathBuf> = entries
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .map(|e| e.path().join("sessions"))
-                .collect();
-            dirs.sort();
-            for root in dirs {
-                if root.canonicalize().ok().as_ref() != Some(&root) {
-                    continue;
-                }
-                let msgs = parse(server, &root, project, id, None, 0)?;
-                if !msgs.is_empty() {
-                    return Ok((msgs, locate(&root, id)));
-                }
-            }
-        }
-    }
-    let Some(root) = sessions_root() else {
-        return Ok((vec![], None));
+    let dirs = match crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)) {
+        Ok(db) => super::codex_history::history_dirs(&db, id),
+        Err(e) => return Err(api::bad(e.to_string())),
     };
-    let msgs = parse(server, &root, project, id, None, 0)?;
-    let path = (!msgs.is_empty()).then(|| locate(&root, id)).flatten();
-    Ok((msgs, path))
-}
-fn parse(
-    server: &Server,
-    root: &Path,
-    project: &str,
-    id: &str,
-    parent: Option<&str>,
-    depth: usize,
-) -> Result<Vec<Value>, api::Failure> {
-    if depth > 4 {
-        return Ok(vec![]);
-    }
-    let Some(path) = locate(root, id) else {
-        return Ok(vec![]);
-    };
-    let f = crate::platform::open_regular_nofollow(&path)
-        .map_err(|e| api::bad(e.to_string()))?;
-    let meta = f.metadata().map_err(|e| api::bad(e.to_string()))?;
-    if !meta.is_file() || server.protected.refuses(&meta).unwrap_or(true) {
-        return Err(api::Failure(
-            axum::http::StatusCode::FORBIDDEN,
-            "Protected file".into(),
-        ));
-    }
-    // No bound on the file, as in the reference: it is read a line at a time, and the messages kept
-    // restart at every compaction, so memory follows the newest segment rather than the file.
-    let mut out = vec![];
-    let mut events = vec![];
-    let mut checked = false;
-    let mut turn = String::new();
-    let mut turns = Vec::<String>::new();
-    let mut explicit = false;
-    let mut ordinal = 0;
-    let mut raw = Vec::new();
-    let mut lines = BufReader::new(f.take(meta.len()));
-    let mut n = 0;
-    loop {
-        raw.clear();
-        // Bytes, decoded with replacement like the reference's `readFile(…, "utf8")`: one bad byte
-        // in a long rollout must not fail the whole read.
-        if lines
-            .read_until(b'\n', &mut raw)
-            .map_err(|e| api::bad(e.to_string()))?
-            == 0
-            || raw.last() != Some(&b'\n')
-        {
-            break;
-        }
-        let decoded = String::from_utf8_lossy(&raw);
-        // The reference numbers the non-blank lines from 0 (`completeLines`), and an implicit
-        // turn is named by its prompt's number (`u:L…`).
-        if crate::basic::appearance::js_trim(&decoded).is_empty() {
-            continue;
-        }
-        let line_no = n;
-        n += 1;
-        let Ok(v) = serde_json::from_str::<Value>(&decoded) else {
-            continue;
-        };
-        let p = &v["payload"];
-        if !checked {
-            if v["type"] != "session_meta" {
-                continue;
-            }
-            if p["id"] != id
-                || p["cwd"].as_str() != Some(project)
-                || p["parent_thread_id"].as_str() != parent
-            {
-                return Ok(vec![]);
-            }
-            checked = true;
-            continue;
-        }
-        if v["type"] == "compacted" {
-            out.clear();
-            events.clear();
-            continue;
-        }
-        if v["type"] != "event_msg" {
-            continue;
-        }
-        let (role, mut content) = match p["type"].as_str() {
-            Some("task_started") => {
-                turn = p["turn_id"].as_str().unwrap_or("").to_owned();
-                turns.push(turn.clone());
-                explicit = true;
-                continue;
-            }
-            Some("task_complete" | "turn_aborted") => {
-                explicit = false;
-                continue;
-            }
-            Some("thread_rolled_back") => {
-                let count = p["num_turns"].as_u64().unwrap_or(0) as usize;
-                turns.truncate(turns.len().saturating_sub(count));
-                out.retain(|m: &Value| {
-                    m["turnId"]
-                        .as_str()
-                        .is_none_or(|id| turns.iter().any(|s| s == id))
-                });
-                turn = turns.last().cloned().unwrap_or_default();
-                events.clear();
-                explicit = false;
-                continue;
-            }
-            Some("user_message") => ("user", text(&p["message"])),
-            Some("agent_message") => ("assistant", text(&p["message"])),
-            Some("item_completed") => {
-                let item = &p["item"];
-                match item["type"].as_str() {
-                    Some("UserMessage") => ("user", text(&item["content"])),
-                    Some("AgentMessage") => ("assistant", text(&item["content"])),
-                    Some("SubAgentActivity") => {
-                        if let Some(child) = item["agent_thread_id"].as_str() {
-                            let nested = parse(server, root, project, child, Some(id), depth + 1)?;
-                            let label = item["agent_path"].as_str().unwrap_or("subagent");
-                            let card = format!("subagent-{child}");
-                            if matches!(item["kind"].as_str(), Some("completed" | "failed")) {
-                                let report = nested
-                                    .iter()
-                                    .rev()
-                                    .find(|m| m["role"] == "assistant")
-                                    .and_then(|m| m["content"].as_str())
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| format!("{label} finished"));
-                                events.push(
-                                    json!({"type":"tool_result","toolUseId":card,"output":report}),
-                                );
-                            } else {
-                                let mut call = json!({"type":"tool_use","tool":"Agent","input":{"description":label},"toolUseId":card});
-                                if !nested.is_empty() {
-                                    call["transcriptAvailable"] = json!(true);
-                                    call["children"] = json!(nested
-                                        .iter()
-                                        .flat_map(|m| m["events"]
-                                            .as_array()
-                                            .cloned()
-                                            .unwrap_or_else(|| vec![
-                                                json!({"type":"text","content":m["content"]})
-                                            ]))
-                                        .collect::<Vec<_>>());
-                                }
-                                events.push(call);
-                            }
-                        }
-                        continue;
-                    }
-                    _ => continue,
-                }
-            }
-            _ => continue,
-        };
-        if content.is_empty() {
-            continue;
-        }
-        if role == "user" {
-            if let Some(body) = content.strip_prefix("<ppm-shared-context>\n") {
-                content = body
-                    .split_once("</ppm-shared-context>\n\n")
-                    .map(|(_, s)| s.to_owned())
-                    .unwrap_or_default();
-            }
-            if !explicit {
-                turn = format!("u:L{line_no:07}");
-                turns.push(turn.clone());
-            }
-        }
-        let mut msg = json!({"id":format!("rollout-{ordinal}"),"role":role,"content":content,"timestamp":v["timestamp"]});
-        if !turn.is_empty() {
-            msg["turnId"] = json!(turn);
-        }
-        if role == "assistant" && !events.is_empty() {
-            events.push(json!({"type":"text","content":content}));
-            msg["events"] = json!(std::mem::take(&mut events));
-        }
-        out.push(msg);
-        ordinal += 1;
-    }
-    Ok(out)
+    Ok(super::codex_history::thread_messages(&dirs, id, project, false, &server.protected))
 }
 
 fn strip_trailing_tagged_block<'a>(content: &'a str, start: &str, end: &str) -> (&'a str, bool) {
@@ -660,6 +457,16 @@ fn format_rollout_title(raw: &str) -> Option<String> {
         return None;
     }
     Some(truncate_utf16_ellipsis(&flat, 80))
+}
+
+fn text(v: &Value) -> String {
+    v.as_str().map(str::to_owned).unwrap_or_else(|| {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["text"].as_str())
+            .collect()
+    })
 }
 
 fn rollout_user_item_text(item: &Value) -> Option<String> {

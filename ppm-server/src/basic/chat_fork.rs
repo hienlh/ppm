@@ -476,6 +476,9 @@ for line in sys.stdin:
         let cwd = crate::api::chat_project_path(&c, &home, name).unwrap();
         let sessions = home.join("codex-accounts/acct1/sessions/2026");
         std::fs::create_dir_all(&sessions).unwrap();
+        // The account's home is searched because the account is registered (`codexSessionsDirs` lists the accounts PPM knows).
+        let account = json!({"id": "acct1", "home": home.join("codex-accounts/acct1")});
+        c.execute("INSERT INTO managed_accounts(provider,id,metadata,credentials) VALUES('codex','acct1',?1,'')", [account.to_string()]).unwrap();
         let event = |kind: &str, extra: Value| {
             let mut payload = json!({ "type": kind });
             payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());

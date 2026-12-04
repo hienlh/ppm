@@ -223,17 +223,34 @@ async fn read(
             )?;
         let is_ag=ag_acp.is_some() || q.get("providerId").is_some_and(|v|v=="antigravity");
         let is_cur=cur_cli.is_some() || q.get("providerId").is_some_and(|v|v=="cursor");
-        let all=if is_ag {
-            let target = ag_acp.flatten().unwrap_or_else(|| id.clone());
-            crate::antigravity::history::load_history(db, &s.home, &target)?
-        } else if is_cur {
-            let target = cur_cli.flatten().unwrap_or_else(|| id.clone());
-            crate::cursor::load_history(&target, Some(&path))?
-        } else if thread.is_some() || assistant_codex || q.get("providerId").is_some_and(|v|v=="codex"){super::rollout::read_stamped(&s,&path,thread.as_deref().unwrap_or(&id))?}else{
+        let is_codex=!is_ag && !is_cur && (thread.is_some() || assistant_codex || q.get("providerId").is_some_and(|v|v=="codex"));
+        // The id the provider knows the session by, which is also the one its fork tree is keyed by.
+        let key=if is_ag {ag_acp.flatten().unwrap_or_else(|| id.clone())} else if is_cur {cur_cli.flatten().unwrap_or_else(|| id.clone())} else if is_codex {thread.clone().unwrap_or_else(|| id.clone())} else {id.clone()};
+        let load=|db:&rusqlite::Connection,target:&str|->Result<Vec<Value>,api::Failure>{
+            if is_ag {crate::antigravity::history::load_history(db, &s.home, target)}
+            else if is_cur {crate::cursor::load_history(target, Some(&path))}
+            else if is_codex {super::rollout::read(&s,&path,target)}
+            else {transcript(&s,&path,target)}
+        };
+        let mut all=if is_codex {super::rollout::read_stamped(&s,&path,&key)?} else if is_ag || is_cur {load(db,&key)?} else {
             let mut all=transcript(&s,&path,&id)?;
             if let Ok(file)=transcript_path(&path,&id){stamp_claude_turns(&file,&mut all);}
             all
-        };let total=all.len();
+        };
+        // `parseFullHistory`: forking re-timestamps the copied prefix, so the branch root's own times are laid over the
+        // messages the two still share, up to the first that differs.
+        if let Some(root)=super::branches::root_id(db,&key)?.filter(|r|*r!=key){
+            let root_messages=load(db,&root).unwrap_or_default();
+            for (m,r) in all.iter_mut().zip(root_messages.iter()){
+                if r["role"]!=m["role"] || r["content"]!=m["content"] {break}
+                match (m.as_object_mut(),r.get("timestamp")) {
+                    (Some(o),Some(t))=>{o.insert("timestamp".into(),t.clone());}
+                    (Some(o),None)=>{o.shift_remove("timestamp");}
+                    _=>{}
+                }
+            }
+        }
+        let total=all.len();
         let index=|name:&str|q.get(name)?.parse::<f64>().ok().filter(|n|n.is_finite()).map(|n|n.max(0.0) as usize);
         let (mut start,mut end)=(0,total);
         if let Some(from)=index("from").filter(|n|*n<total||total==0){start=from.min(total);}

@@ -51,7 +51,7 @@ case "$suite" in p15-warm-cli|p2-chat-mode|sweep-fallback|p15-system-hardware|p1
 # a Codex account switch setting the next account's MCP servers to ask);
 # those read 76b70b9d1. PPM_TS_REF overrides both.
 case "$suite" in
-    basic-big-transcripts|p8-assistant-tools-schedules|p8-assistant-tools-hub-org|p8-tab-tools|p8-assistant|p10-antigravity-chat|p8-shared-context|p10-settings|p6-controls|p10-account-switch|p8-assistant-tools-chat-mode|p2-chat-mode|p8-remembered-approvals|p8-schedules) default_ts_ref=76b70b9d182749e427455d8c2b9d07eeff3a5d11 ;;
+    basic-big-transcripts|basic-codex-history|basic-codex-turns|p8-assistant-tools-schedules|p8-assistant-tools-hub-org|p8-tab-tools|p8-assistant|p10-antigravity-chat|p8-shared-context|p10-settings|p6-controls|p10-account-switch|p8-assistant-tools-chat-mode|p2-chat-mode|p8-remembered-approvals|p8-schedules) default_ts_ref=76b70b9d182749e427455d8c2b9d07eeff3a5d11 ;;
     *) default_ts_ref=b22b8718a85105537545ea20077409a2586a75a9 ;;
 esac
 ts_ref=${PPM_TS_REF:-$default_ts_ref}
@@ -272,10 +272,15 @@ if [ "$suite" = p7-http ] || [ "$suite" = p1-ui-new ] || [ "$suite" = p6-chat ] 
     if [ "$suite" = p6-controls ] || [ "$suite" = p8-assistant ] || [ "$suite" = p8-telegram ] || [ "$suite" = p8-tab-tools ] || [ "$suite" = p8-valid-requests ]; then codex_binary="$repo/tests/e2e/fixtures/replay-codex.py"; fi
     set -- --ro-bind "$codex_binary" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
 fi
-if [ "$suite" = p8-tab-browser ] || [ "$suite" = basic-sessions-parity ] || [ "$suite" = basic-big-transcripts ]; then
+if [ "$suite" = p8-tab-browser ] || [ "$suite" = basic-sessions-parity ] || [ "$suite" = basic-big-transcripts ] || [ "$suite" = basic-codex-history ] || [ "$suite" = basic-codex-turns ]; then
     mkdir -p "$scratch/bin" "$scratch/codex" "$scratch/project"
     ln -s /tools/codex "$scratch/bin/codex"
     set -- "$@" --ro-bind "$repo/tests/e2e/fixtures/replay-codex.py" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
+fi
+if [ "$suite" = basic-codex-history ] && [ -n "${PPM_CODEX_REAL_ROLLOUTS:-}" ]; then
+    # Copies of real rollouts (their session_meta cwd set to /scratch/codex-history/real), read where both servers look.
+    mkdir -p "$scratch/home/.codex/sessions/2026/real"
+    set -- "$@" --ro-bind "$PPM_CODEX_REAL_ROLLOUTS" /scratch/home/.codex/sessions/2026/real
 fi
 if [ "$suite" = p8-tab-tools ]; then
     # Both servers register Cursor only when `cursor-agent` is on PATH (the p10 fixture: it answers a turn and writes the chat's store.db),

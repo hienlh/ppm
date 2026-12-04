@@ -285,12 +285,29 @@ pub(crate) fn is_real_prompt_message(m: &Value) -> bool {
 async fn pre_compact(State(s): State<Server>, Path(name): Path<String>, RawQuery(raw): RawQuery) -> Reply {
     let q = query_first(raw.as_deref());
     let home = s.home.clone();
-    let project = db(s, move |c| chat_project_path(c, &home, &name)).await?;
+    let project = db(s.clone(), move |c| chat_project_path(c, &home, &name)).await?;
     let jsonl = q.get("jsonlPath").cloned().unwrap_or_default();
     if jsonl.is_empty() {
         return Err(Failure(StatusCode::BAD_REQUEST, "jsonlPath query param required".into()));
     }
     let before = q.get("before").cloned().filter(|b| !b.is_empty());
+    // Codex rollouts live under the Codex sessions folders, read in their own format behind their own jail.
+    if crate::chat::codex_history::within_codex_sessions(&jsonl, false, &s.home) {
+        let outcome = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
+            let mut messages = crate::chat::codex_history::pre_compact(&jsonl, Some(&project), before.as_deref(), &s.home, &s.protected)?;
+            // Turns are numbered from the session's start, so an older segment's carry their real numbers.
+            if let Some(thread) = crate::chat::codex_history::thread_id_of_name(FsPath::new(&jsonl)) {
+                crate::chat::rollout::stamp_codex(&s, &project, &thread, &mut messages);
+            }
+            Ok(messages)
+        })
+        .await
+        .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        return match outcome {
+            Ok(messages) => Ok(ok(json!(messages))),
+            Err(message) => Err(Failure(status_of(&message), message)),
+        };
+    }
     let outcome = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
         // A transcript named by a path that is not there is looked for in this project's own folder.
         let mut named = jsonl.clone();
