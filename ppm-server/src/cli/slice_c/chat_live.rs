@@ -278,14 +278,24 @@ impl StdinLines {
 /// What one turn's events print. `ask` answers a tool's question (`resume`); `send` has none.
 struct Printer {
     out: Box<dyn std::io::Write + Send>,
+    err: Box<dyn std::io::Write + Send>,
 }
 
 impl Printer {
     fn stdout() -> Printer {
-        Printer { out: Box::new(std::io::stdout()) }
+        Printer { out: Box::new(std::io::stdout()), err: Box::new(std::io::stderr()) }
+    }
+
+    /// An `error` event: the server's reason, once, on stderr.
+    fn error(&mut self, event: &Value) {
+        use std::io::Write;
+        let message = event["message"].as_str().map(str::to_owned).unwrap_or_else(|| js_value_string(&event["message"]));
+        let _ = write!(self.err, "\n{C_RED}Error: {message}{C_RESET}\n");
+        let _ = self.err.flush();
     }
 
     fn write(&mut self, s: &str) {
+        use std::io::Write;
         let _ = self.out.write_all(s.as_bytes());
         let _ = self.out.flush();
     }
@@ -294,9 +304,11 @@ impl Printer {
 /// How a streamed turn ended.
 #[derive(Debug, PartialEq)]
 enum TurnEnd {
-    /// The turn was done (or the server refused the message and said why on stderr, as the
-    /// reference's event printer does: it prints the error and returns).
+    /// The turn was done.
     Finished,
+    /// The server turned the message away and said why on stderr (the chat was deleted): no turn
+    /// ran for it.
+    Refused,
     /// The socket closed or a write failed before the message was accepted.
     LostBeforeAccepted,
     /// The socket closed after the message was accepted, before its turn was done.
@@ -306,7 +318,7 @@ enum TurnEnd {
 impl TurnEnd {
     fn failure(&self) -> Option<&'static str> {
         match self {
-            TurnEnd::Finished => None,
+            TurnEnd::Finished | TurnEnd::Refused => None,
             TurnEnd::LostBeforeAccepted => Some("The chat socket closed before the server accepted the message"),
             TurnEnd::LostBeforeDone => Some("The chat socket closed before the turn finished"),
         }
@@ -339,9 +351,9 @@ async fn stream_turn(
         }
         if !accepted {
             if kind == "error" {
-                print_error(&event);
+                printer.error(&event);
                 // A refusal before the message was taken has no turn behind it to wait for.
-                return TurnEnd::Finished;
+                return TurnEnd::Refused;
             }
             continue;
         }
@@ -358,10 +370,10 @@ async fn stream_turn(
                 }
             }
             "error" => {
-                print_error(&event);
-                // Not queued: the server turned the message away after accepting it (a deleted chat).
+                printer.error(&event);
+                // Not queued: the server turned the message away after accepting it.
                 if !queued && !running {
-                    return TurnEnd::Finished;
+                    return TurnEnd::Refused;
                 }
             }
             _ if !running => {}
@@ -403,16 +415,21 @@ async fn stream_turn(
     }
 }
 
-fn print_error(event: &Value) {
-    let message = event["message"].as_str().map(str::to_owned).unwrap_or_else(|| js_value_string(&event["message"]));
-    eprint!("\n{C_RED}Error: {message}{C_RESET}\n");
+/// Why `send` fails (stderr, exit 1).
+#[derive(Debug, PartialEq)]
+enum SendFailure {
+    /// The server's reason was already printed once; the message never ran.
+    Refused,
+    /// The socket was lost; the text is what `send` prints.
+    Lost(&'static str),
 }
 
-/// What `send` does once the socket is open: `Err` is the message `send` fails with (stderr, exit 1).
-async fn send_over(socket: &mut ChatSocket, message: &str, printer: &mut Printer) -> Result<(), &'static str> {
-    match stream_turn(socket, message, &mut None, printer).await.failure() {
-        None => Ok(()),
-        Some(why) => Err(why),
+/// What `send` does once the socket is open.
+async fn send_over(socket: &mut ChatSocket, message: &str, printer: &mut Printer) -> Result<(), SendFailure> {
+    match stream_turn(socket, message, &mut None, printer).await {
+        TurnEnd::Finished => Ok(()),
+        TurnEnd::Refused => Err(SendFailure::Refused),
+        lost => Err(SendFailure::Lost(lost.failure().unwrap_or("The chat socket closed"))),
     }
 }
 
@@ -427,8 +444,10 @@ pub(super) async fn send(ctx: CliContext, m: &Matches) {
     let mut printer = Printer::stdout();
     let result = send_over(&mut socket, m.arg(1).unwrap_or_default(), &mut printer).await;
     socket.close().await;
-    if let Err(why) = result {
-        fail(why);
+    match result {
+        Ok(()) => {}
+        Err(SendFailure::Refused) => std::process::exit(1),
+        Err(SendFailure::Lost(why)) => fail(why),
     }
 }
 
@@ -531,7 +550,7 @@ mod tests {
 
     fn printer() -> (Printer, Capture) {
         let cap = Capture::default();
-        (Printer { out: Box::new(cap.clone()) }, cap)
+        (Printer { out: Box::new(cap.clone()), err: Box::new(cap.clone()) }, cap)
     }
 
     async fn emit(server: &mut TcpStream, events: &[Value]) {
@@ -576,7 +595,7 @@ mod tests {
         });
         assert_eq!(stream_turn(&mut socket, "hi \u{e9}", &mut None, &mut p).await, TurnEnd::Finished);
         let _ = fake.await.unwrap();
-        assert_eq!(cap.text(), format!("Hello\n{C_DIM}[Tool: Bash]{C_RESET}\n\n"));
+        assert_eq!(cap.text(), format!("Hello\n{C_DIM}[Tool: Bash]{C_RESET}\n{}\n", red_error("boom")));
     }
 
     /// Another message (A) is running when this one (B) arrives: the server accepts B at once and
@@ -620,32 +639,31 @@ mod tests {
         assert!(out.contains("ls") && out.ends_with("\n"), "{out:?}");
     }
 
-    #[tokio::test]
-    async fn a_message_the_server_turns_away_ends_the_turn() {
-        let (mut socket, mut server) = pair().await;
-        let (mut p, cap) = printer();
-        let fake = tokio::spawn(async move {
-            let sent = read_client_json(&mut server).await;
-            let id = sent["clientMessageId"].clone();
-            // Not accepted yet, and then accepted but never queued.
-            emit(&mut server, &[json!({"type": "error", "message": "busy"})]).await;
-            drop(id);
-            server
-        });
-        assert_eq!(stream_turn(&mut socket, "x", &mut None, &mut p).await, TurnEnd::Finished);
-        let _ = fake.await.unwrap();
-        assert_eq!(cap.text(), "");
+    fn red_error(message: &str) -> String {
+        format!("\n{C_RED}Error: {message}{C_RESET}\n")
+    }
 
-        let (mut socket, mut server) = pair().await;
-        let (mut p, _cap) = printer();
-        let fake = tokio::spawn(async move {
-            let sent = read_client_json(&mut server).await;
-            let id = sent["clientMessageId"].clone();
-            emit(&mut server, &[accepted(&id), json!({"type": "error", "message": "Session was deleted"})]).await;
-            server
-        });
-        assert_eq!(stream_turn(&mut socket, "x", &mut None, &mut p).await, TurnEnd::Finished);
-        let _ = fake.await.unwrap();
+    /// The server turns the message away: before any receipt (a chat deleted under the socket), or
+    /// after one but before it ever reached the queue. No turn runs, so `send` fails and the
+    /// server's reason is printed once.
+    #[tokio::test]
+    async fn a_message_the_server_turns_away_is_a_refusal_and_send_fails() {
+        for (receipt, reason) in [(false, "Session was deleted"), (true, "busy")] {
+            let (mut socket, mut server) = pair().await;
+            let (mut p, cap) = printer();
+            let fake = tokio::spawn(async move {
+                let sent = read_client_json(&mut server).await;
+                let id = sent["clientMessageId"].clone();
+                if receipt {
+                    emit(&mut server, &[accepted(&id)]).await;
+                }
+                emit(&mut server, &[json!({"type": "error", "message": reason})]).await;
+                server
+            });
+            assert_eq!(send_over(&mut socket, "x", &mut p).await, Err(SendFailure::Refused), "receipt={receipt}");
+            let _ = fake.await.unwrap();
+            assert_eq!(cap.text(), red_error(reason), "the reason is printed exactly once");
+        }
     }
 
     #[tokio::test]
@@ -665,9 +683,9 @@ mod tests {
             ]).await;
             server
         });
-        assert_eq!(stream_turn(&mut socket, "x", &mut None, &mut p).await, TurnEnd::Finished);
+        assert_eq!(send_over(&mut socket, "x", &mut p).await, Ok(()));
         let _ = fake.await.unwrap();
-        assert_eq!(cap.text(), "mine\n");
+        assert_eq!(cap.text(), format!("{}mine\n", red_error("A failed")));
     }
 
     /// `send` fails (stderr, exit 1) on `Err`; the socket closing is one, before and after the receipt.
@@ -681,7 +699,7 @@ mod tests {
         });
         let result = send_over(&mut socket, "x", &mut p).await;
         fake.await.unwrap();
-        assert_eq!(result, Err("The chat socket closed before the server accepted the message"));
+        assert_eq!(result, Err(SendFailure::Lost("The chat socket closed before the server accepted the message")));
 
         let (mut socket, mut server) = pair().await;
         let (mut p, _cap) = printer();
@@ -692,7 +710,7 @@ mod tests {
         });
         let result = send_over(&mut socket, "x", &mut p).await;
         fake.await.unwrap();
-        assert_eq!(result, Err("The chat socket closed before the turn finished"));
+        assert_eq!(result, Err(SendFailure::Lost("The chat socket closed before the turn finished")));
 
         // A write that cannot leave is a failure before the receipt too.
         let (mut socket, server) = pair().await;
