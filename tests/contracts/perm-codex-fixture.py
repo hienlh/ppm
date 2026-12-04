@@ -10,6 +10,7 @@ turn = None
 pending_steps = []
 decisions = {}
 policy_seen = None
+thread_policy = None
 
 def emit(frame):
     print(json.dumps(frame), flush=True)
@@ -22,7 +23,7 @@ def done():
 
 def send_next():
     if not pending_steps:
-        summary = {"policy": policy_seen, "decisions": decisions}
+        summary = {"policy": policy_seen, "decisions": decisions, "threadPolicy": thread_policy}
         notice("item/agentMessage/delta", {"delta": json.dumps(summary), "itemId": "summary", "turnId": turn})
         done()
         return
@@ -69,6 +70,7 @@ for line in sys.stdin:
         reply({"userAgent": "ppm-perm-codex", "platformFamily": "unix", "platformOs": "linux"})
     elif method in ("thread/start", "thread/resume"):
         thread = p.get("threadId", str(uuid.uuid4()))
+        thread_policy = {"approvalPolicy": p.get("approvalPolicy"), "sandbox": p.get("sandbox")}
         reply({"thread": {"id": thread, "turns": [], "cwd": str(Path.cwd())}, "model": "fixture", "reasoningEffort": "low"})
     elif method == "turn/start":
         turn = str(uuid.uuid4())
@@ -80,7 +82,7 @@ for line in sys.stdin:
         step_meta = {}
         text = "\n".join(part.get("text", "") for part in p.get("input", []))
         spec = {"steps": []}
-        for ln in text.splitlines():
+        for ln in text.split("\n"):  # not splitlines(): it also breaks at U+0085, U+2028 and U+2029
             if ln.startswith("PERM_CODEX: "):
                 spec = json.loads(ln[len("PERM_CODEX: "):])
                 break

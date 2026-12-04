@@ -20,7 +20,16 @@ const H=process.env.HOME;
 const root=H+"/tabtools";
 
 await runPaired("AI tab tools",async kit=>{
-  const {call,rec,label,port}=kit;
+  const {call:kitCall,rec,label,port}=kit;
+  // Every chat this scenario creates, deleted once its last step is recorded: each keeps its Claude CLI between turns, and the
+  // first server's CLIs would otherwise sit beside the second server's for its whole run (an OOM kill at 8G).
+  const madeChats=[];
+  const call=async(method,path,body)=>{
+    const answer=await kitCall(method,path,body);
+    const made=method==="POST"&&/^\/api\/project\/([^/]+)\/chat\/sessions$/.exec(path);
+    if(made&&answer[1]?.data?.id)madeChats.push("/api/project/"+made[1]+"/chat/sessions/"+answer[1].data.id);
+    return answer;
+  };
   const home=label==="rust"?process.env.PPM_RS_HOME:process.env.PPM_HOME;
   const db=new Database(home+"/"+(label==="rust"?"ppm-rs.db":"ppm.db"),{readonly:true});
   const {token}=db.query(label==="rust"?"SELECT token FROM auth":"SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'").get();
@@ -988,5 +997,7 @@ await runPaired("AI tab tools",async kit=>{
   const after=[(await mcp(secret,list))[0],(await mcp(secret1,list))[0]];
   if(label==="rust")assert.deepEqual(after,[401,401]);
   rec("codex: the token after the chat is deleted",{same:secret===secret1});
+  // Nothing is recorded past this point: the deletes only end the chats' CLIs before the next server runs.
+  for(const path of madeChats)await kitCall("DELETE",path);
   return kit.log;
 });
