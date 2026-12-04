@@ -490,7 +490,7 @@ fi
       mkdir -p /scratch/upgrade-stage/web
       cp /tools/ppm-server /scratch/upgrade-stage/ppm-server
       chmod 755 /scratch/upgrade-stage/ppm-server
-      printf "<html>original</html>" > /scratch/upgrade-stage/web/index.html
+      cp -a /oracle/dist/web/. /scratch/upgrade-stage/web/  # a real UI: the server serves the web/ beside its binary
     fi
     if [ "$PPM_CONTRACT" = p10-web-browser ] || [ "$PPM_CONTRACT" = p8-tab-browser ]; then
       mkdir -p /scratch/chrome-bin

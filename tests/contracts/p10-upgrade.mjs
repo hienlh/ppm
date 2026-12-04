@@ -217,6 +217,13 @@ check("valid binary upgrade without supervisorPid swaps staged files (0755) and 
     && !hasLeftovers(),
   noSup);
 
+// 4b. The server reads the web/ beside its binary (app_files.rs), so the swapped UI is the one served.
+{
+  const shell = await call("rs", "/");
+  check("after the swap the server serves the new web/ beside its binary",
+    shell.status === 200 && String(shell.body).includes(`<html>upgraded-${ver(1, "100")}</html>`), shell);
+}
+
 // 5. Out-of-range supervisorPid (e.g. u32::MAX that would narrow to -1) rejected before any signal
 for (const [label, rawJson] of [
   ["negative -1", '{"supervisorPid": -1}'],
