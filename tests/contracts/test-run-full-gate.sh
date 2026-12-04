@@ -13,9 +13,11 @@ bash -n "$runner"
 list_file="$tmp/suites.txt"
 "$runner" --list > "$list_file"
 for required in \
-    p7-http p1-ui-new p8-telegram-tasks p8-telegram-connect p8-org-tools \
+    p7-http p1-ui-new p8-telegram-tasks p8-telegram-connect \
     p8-ppm-task-tools p8-design-screenshot p8-schedule-providers \
-    p8-assistant-tools-manager-specs p8-allowed-tools p8-notifications p9-comments-notify; do
+    p8-assistant-tools-manager-specs p8-allowed-tools p8-notifications p9-comments-notify \
+    p15-assistant-delta-rules p15-assistant-delta-org p15-assistant-delta-cards \
+    p15-assistant-delta-cli p15-assistant-delta-instructions; do
     grep -qxF "$required" "$list_file" || { echo "FAIL: --list missing $required" >&2; exit 1; }
 done
 for excluded in basic-lib p8-assistant-tools-lib account-retry; do

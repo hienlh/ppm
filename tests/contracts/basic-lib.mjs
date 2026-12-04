@@ -93,7 +93,7 @@ export async function comparePaths(label, paths, method = "GET", body, opts = {}
 
 /** Per-side ids: `mk(id)` builds the path for each side; ids are masked as ID in what is compared. */
 export async function compareIds(label, ids, mk, method = "GET", body, opts = {}) {
-  const { normalize = (x) => x, headers: keep = [], ...rest } = opts;
+  const { normalize = (x) => x, headers: keep = [], expectStatus, ...rest } = opts;
   const mask = (side) => (r) => {
     let text = JSON.stringify({ status: r.status, type: r.type, body: r.body, ...Object.fromEntries(keep.map((k) => [k, r.headers[k]])) });
     for (const m of masks[side]) text = text.split(m).join("@P");
@@ -102,7 +102,12 @@ export async function compareIds(label, ids, mk, method = "GET", body, opts = {}
   const bodyFor = (side) => (typeof body === "function" ? body(ids[side], side) : body);
   const [a, b] = [await call("ts", mk(ids.ts), method, bodyFor("ts"), rest), await call("rs", mk(ids.rs), method, bodyFor("rs"), rest)];
   const [va, vb] = [mask("ts")(a), mask("rs")(b)];
-  try { assert.deepEqual(vb, va); ok(method + " " + mk("ID") + " " + label + " -> " + a.status); } catch { fail(method + " " + mk("ID") + " " + label, va, vb); }
+  try {
+    assert.deepEqual(vb, va);
+    // With `expectStatus` both sides must also answer exactly that, so two equal wrong answers (404s, 500s) cannot pass.
+    if (expectStatus !== undefined) { assert.equal(a.status, expectStatus, "reference status"); assert.equal(b.status, expectStatus, "ppm-rs status"); }
+    ok(method + " " + mk("ID") + " " + label + " -> " + a.status);
+  } catch { fail(method + " " + mk("ID") + " " + label, va, vb); }
   return [a, b];
 }
 
