@@ -6,6 +6,7 @@
 mod chat;
 mod chat_list;
 mod chat_live;
+mod chat_mode;
 mod chat_review;
 mod design;
 mod git;

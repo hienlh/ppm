@@ -44,6 +44,7 @@ function norm(side, s, keepAnsi = false) {
     .replaceAll(HOMES[side], "<HOME>")
     .replaceAll(work(side), "<WORK>")
     .replaceAll(out(side), "<OUT>")
+    .replace(/PPM v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?/g, "PPM v<VERSION>")
     .replace(/ppm-rs\.db|ppm\.db/g, "<DB>")
     .replace(/127\.0\.0\.1:\d+/g, "127.0.0.1:<PORT>")
     .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<TIME>")
@@ -182,14 +183,14 @@ const createdId = (r) => /Created session: (\S+)/.exec(r.rawStdout.replace(ANSI_
 // =========================================================================
 const LEAVES = [
   ["list"], ["create"], ["send"], ["resume"], ["rename"], ["pin"], ["unpin"], ["tag"], ["untag"], ["read"], ["unread"], ["stop"], ["delete"], ["fork"],
-  ["account"], ["cleanup"], ["changes"], ["changes", "list"], ["changes", "diff"], ["changes", "keep"], ["changes", "reopen"], ["changes", "revert"],
+  ["account"], ["cleanup"], ["mode"], ["changes"], ["changes", "list"], ["changes", "diff"], ["changes", "keep"], ["changes", "reopen"], ["changes", "revert"],
   ["changes", "undo"], ["turns"], ["revert-turn"],
 ];
 for (const argv of [
   ["chat", "--help"], ["chat", "-h"], ["chat"], ["chat", "bogus"], ["chat", "lst"], ["chat", "changes", "bogus"],
   ...LEAVES.map((l) => ["chat", ...l, "--help"]),
   ["chat", "send"], ["chat", "send", "x"], ["chat", "resume"], ["chat", "rename"], ["chat", "rename", "x"], ["chat", "pin"], ["chat", "tag", "x"],
-  ["chat", "account", "x"], ["chat", "cleanup"], ["chat", "cleanup", "--older-than"], ["chat", "changes", "diff", "x"], ["chat", "changes", "undo", "x"],
+  ["chat", "account", "x"], ["chat", "mode"], ["chat", "mode", "x"], ["chat", "mode", "x", "plan", "--reason"], ["chat", "cleanup"], ["chat", "cleanup", "--older-than"], ["chat", "changes", "diff", "x"], ["chat", "changes", "undo", "x"],
   ["chat", "changes", "revert", "x"], ["chat", "revert-turn", "x"], ["chat", "turns", "--limit"], ["chat", "list", "--nope"],
 ]) {
   await same(`\`ppm ${argv.join(" ")}\``, argv, { cwd: "/oracle" });
@@ -268,6 +269,15 @@ for (const side of SIDES) {
 await same("rename", withId("rename", "A new title"));
 await same("rename by a prefix of its id", (side) => ["chat", "rename", sid[side].slice(0, 8), "By prefix"]);
 await same("rename by a prefix with trailing dots (as list prints it)", (side) => ["chat", "rename", sid[side].slice(0, 8) + "...", "By dotted prefix"]);
+// mode: a bad mode and an unknown chat are refused before anything is sent; with no PPM running a lowered mode is stored.
+await same("mode with an unknown chat", ["chat", "mode", "ffffffff", "plan"]);
+await same("mode that is not a mode", withId("mode", "nonsense"));
+// Not paired: TS looks "constructor" up in a plain object and accepts it as a mode; Rust refuses it (docs/deviations.md).
+check("RS: mode that is an Object.prototype key is not a mode", (await runCli("rs", ["chat", "mode", sid.rs, "constructor"], { cwd: app("rs") })).stderr.includes('"constructor" is not a mode'));
+await same("mode raise with no PPM running", withId("mode", "bypass"));
+await same("mode raise from an AI chat", withId("mode", "bypass"), { env: { PPM_AI_CHAT: "1" } });
+await same("mode lower with no PPM running", withId("mode", "plan"));
+await same("mode lower by an alias and a prefix", (side) => ["chat", "mode", sid[side].slice(0, 8), "ask", "--reason", "why"]);
 await same("pin", withId("pin"));
 await same("pin again", withId("pin"));
 await same("unpin", withId("unpin"));
@@ -366,6 +376,15 @@ try {
     const ready = await waitFor(async () => (await fetch(`http://127.0.0.1:${PORTS[side]}/api/health`)).ok);
     check(`${side}: live server started on ${PORTS[side]}`, Boolean(ready));
   }
+  // The route names the chat by its title; the reference's falls back to the id for this chat, Rust's has the stored title.
+  const untitled = async (label, args) => {
+    const r = await both(args);
+    const mask = (t) => t.replace(/"[^"\n]*" (changed from|already runs)/, '"<TITLE>" $1');
+    check("TS == RS (title masked): " + label,r.ts.exitCode === r.rs.exitCode && mask(r.ts.stdout) === mask(r.rs.stdout) && r.ts.stderr === r.rs.stderr, r);
+  };
+  await untitled("mode lower (live)", withId("mode", "plan"));
+  await untitled("mode to the mode it is in (live)", withId("mode", "plan"));
+  await same("mode with a bad mode (live)", withId("mode", "nonsense"));
   await same("turns (live)", withId("turns"));
   await same("changes list (live)", withId("changes", "list"));
   await same("stop with no turn running (live)", withId("stop"));
