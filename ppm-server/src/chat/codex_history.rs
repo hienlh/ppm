@@ -608,7 +608,6 @@ impl Lines for FileLines {
 }
 
 /// Lines already split (a turn read of a byte range): every non-blank one.
-#[allow(dead_code)] // the Codex turn routes (p15-codex-turns) read their byte ranges through it
 pub(crate) struct SliceLines<'a>(pub &'a [String]);
 
 impl Lines for SliceLines<'_> {

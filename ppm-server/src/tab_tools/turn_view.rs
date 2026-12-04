@@ -8,7 +8,7 @@ pub(crate) struct ViewTurn {
     pub id: String,
     pub started_at: String,
     pub prompt: String,
-    #[cfg(test)]
+    /// What the turn holds, as the index counts it (`messageCount`).
     pub messages: usize,
     pub closed: bool,
     /// `(from, to)` byte ranges; an absent `to` means "to where the index has read".
@@ -44,7 +44,6 @@ impl View {
                 id: t.id.clone(),
                 started_at: t.started_at.clone(),
                 prompt: t.prompt.clone(),
-                #[cfg(test)]
                 messages: t.messages,
                 closed: false,
                 ranges: vec![(t.start, t.end)],
