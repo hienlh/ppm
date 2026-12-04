@@ -483,6 +483,8 @@ fi
       export CURL_CA_BUNDLE=/scratch/upgrade-peer.pem NODE_EXTRA_CA_CERTS=/scratch/upgrade-peer.pem
       export HTTPS_PROXY=http://127.0.0.1:18454 https_proxy=http://127.0.0.1:18454 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
       # ppm-rs reads no package while NPM_PACKAGE_OWNED is false; opt in to the fake registry.
+      # Only a build with --features contract-tests reads this variable.
+      grep -aqF PPM_RS_TEST_NPM_PACKAGE /tools/ppm-server || { echo "p10-upgrade needs a ppm-server built with --features contract-tests" >&2; exit 1; }
       export PPM_RS_TEST_NPM_PACKAGE=ppm-rs
       bun /contracts/upgrade-fake-peer.mjs &
       fake=$!

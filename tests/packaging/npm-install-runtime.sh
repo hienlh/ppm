@@ -3,7 +3,9 @@
 # packed, installed into a scratch npm prefix, and the installed `ppm` is started from a directory that has nothing
 # to do with PPM. It must serve the web UI it shipped and activate the Git Graph extension it shipped, from beside
 # its binary (ppm-server/src/app_files.rs). Never publishes, never logs in, never reaches the registry: the whole
-# run is in a network namespace of its own with loopback only.
+# run is in a network namespace of its own with loopback only. It is also the check that a released (ordinary) build
+# has updates off whatever its environment says: the server runs with PPM_RS_TEST_NPM_PACKAGE set and a recording
+# proxy, and must ask nothing and refuse the upgrade. Give it a binary built without `--features contract-tests`.
 #
 #   PPM_RS_BINARY=target/debug/ppm-server PPM_WEB_DIST=dist/web bash tests/packaging/npm-install-runtime.sh
 set -euo pipefail
@@ -33,6 +35,9 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --setenv HOME /scratch/home --setenv PPM_RS_HOME /scratch/home/ppm-rs \
     --setenv NPM_CONFIG_USERCONFIG /dev/null --setenv npm_config_cache /scratch/npm-cache \
     --setenv PPM_PORT "$port" \
+    --setenv PPM_RS_TEST_NPM_PACKAGE ppm-rs --setenv PROXY_PORT "$((port + 1))" \
+    --setenv HTTPS_PROXY "http://127.0.0.1:$((port + 1))" --setenv https_proxy "http://127.0.0.1:$((port + 1))" \
+    --setenv NO_PROXY localhost,127.0.0.1 --setenv no_proxy localhost,127.0.0.1 \
     /bin/bash -c '
       set -euo pipefail
       fail() { echo "FAIL: $*" >&2; exit 1; }

@@ -15,6 +15,8 @@ binary=${PPM_RS_BINARY:-"$repo/target/debug/ppm-server"}
 rust_port=${PPM_RS_PORT:-8487}
 ts_port=${PPM_TS_PORT:-8489}
 [ -x "$binary" ] || { echo "no binary: $binary" >&2; exit 1; }
+# `upgrade` reads the fake registry through PPM_RS_TEST_NPM_PACKAGE, which only a contract-test build reads.
+grep -aqF PPM_RS_TEST_NPM_PACKAGE "$binary" || { echo "needs a ppm-server built with --features contract-tests: $binary" >&2; exit 1; }
 for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done

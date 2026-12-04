@@ -40,8 +40,10 @@ pub const NPM_PACKAGE: &str = "ppm-rs";
 /// false the name is a placeholder anyone could publish under: the update check asks the registry nothing and an
 /// upgrade is refused. Set it to true in the same change that sets the chosen name.
 pub const NPM_PACKAGE_OWNED: bool = false;
-/// Test-only: the package to read while `NPM_PACKAGE_OWNED` is false (the paired suites' fake registry). Ignored once
-/// the name is owned, so it can never redirect a real install.
+/// Contract-test builds only (`--features contract-tests`): the package to read while `NPM_PACKAGE_OWNED` is false
+/// (the paired suites' fake registry). An ordinary build does not contain this name, so no environment can make it ask
+/// a registry; `scripts/npm-packages.ts` refuses to package a binary that does. Ignored once the name is owned.
+#[cfg(feature = "contract-tests")]
 const TEST_PACKAGE_ENV: &str = "PPM_RS_TEST_NPM_PACKAGE";
 const UPDATES_OFF: &str = "Updates are off until PPM's npm package name is chosen";
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
@@ -460,7 +462,17 @@ fn npm_install_refusal(package: &str, version: &str) -> String {
 
 /// The package updates come from, or none while the name is not the project's (`NPM_PACKAGE_OWNED`).
 fn update_package() -> Option<String> {
-    update_package_from(NPM_PACKAGE_OWNED, std::env::var(TEST_PACKAGE_ENV).ok())
+    update_package_from(NPM_PACKAGE_OWNED, test_package())
+}
+
+#[cfg(feature = "contract-tests")]
+fn test_package() -> Option<String> {
+    std::env::var(TEST_PACKAGE_ENV).ok()
+}
+
+#[cfg(not(feature = "contract-tests"))]
+fn test_package() -> Option<String> {
+    None
 }
 
 fn update_package_from(owned: bool, test_package: Option<String>) -> Option<String> {
@@ -1689,7 +1701,7 @@ mod tests {
         // Once the name is owned, the test override can no longer redirect an install.
         assert_eq!(update_package_from(true, Some("fake".into())).as_deref(), Some(NPM_PACKAGE));
         assert_eq!(update_package_from(true, None).as_deref(), Some(NPM_PACKAGE));
-        if std::env::var(TEST_PACKAGE_ENV).is_err() {
+        if test_package().is_none() {
             // No registry is reachable from a unit test, so an answer here proves nothing was asked.
             for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
                 let check = check_for_update(channel).await;

@@ -64,3 +64,23 @@ if (hosts.length !== 1 || !hosts[0].some((a) => a === `${platformDir}/app/script
   fail("the extension host did not run from the installed app/", hosts);
 }
 console.log("PASS Git Graph activates from the installed app/ and opens its view");
+
+// 3. A released build has updates off however it is started: PPM_RS_TEST_NPM_PACKAGE is set and every HTTPS request
+// goes through this recorder, yet the check asks nothing and the upgrade is refused before any download.
+let proxied = 0;
+const recorder = Bun.listen({
+  hostname: "127.0.0.1",
+  port: Number(process.env.PROXY_PORT),
+  socket: { open(s) { proxied++; s.end(); }, data() {} },
+});
+const check = await fetch(`${base}/api/upgrade?refresh=1`, { headers: auth });
+const status = await check.json();
+const answer = status.data ?? status;
+if (check.status !== 200 || answer.availableVersion !== null) fail("the update check found something", status);
+const applied = await fetch(`${base}/api/upgrade/apply`, { method: "POST", headers: auth });
+const refusal = await applied.json();
+if (applied.status === 200 || !String(refusal.error).startsWith("Updates are off")) fail("the upgrade was not refused as off", refusal);
+await Bun.sleep(200);
+recorder.stop(true);
+if (proxied !== 0) fail(`the server made ${proxied} outbound HTTPS connection(s)`);
+console.log("PASS updates stay off in a released build even with PPM_RS_TEST_NPM_PACKAGE set");

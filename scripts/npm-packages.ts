@@ -81,12 +81,24 @@ function parseArgs(argv: string[]) {
   }
   if (bins.size === 0) throw new Error("no --bin given");
   for (const p of walks.keys()) if (!bins.has(p)) throw new Error(`--walk ${p} without --bin ${p}`);
+  for (const [p, bin] of bins) requireReleasableBinary(bin, `--bin ${p}`);
   if (!out && !dryRun) throw new Error("--out is required unless --dry-run (which packs into a scratch folder)");
   return { bins, walks, web, out, dryRun };
 }
 
 function requireFile(path: string, what: string) {
   if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`${what} is not a file: ${path}`);
+}
+
+// A `--features contract-tests` build reads PPM_RS_TEST_NPM_PACKAGE, which points its updater at any package: only
+// an ordinary build may be released (`upgrade.rs`).
+const CONTRACT_TEST_MARK = "PPM_RS_TEST_NPM_PACKAGE";
+
+function requireReleasableBinary(path: string, what: string) {
+  requireFile(path, what);
+  if (readFileSync(path).includes(CONTRACT_TEST_MARK)) {
+    throw new Error(`${what} is a contract-test build (it reads ${CONTRACT_TEST_MARK}); build it without --features contract-tests: ${path}`);
+  }
 }
 
 function shim(name: string, platforms: Platform[]): string {
@@ -196,7 +208,6 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
     const dir = join(root, stem(`${name}-${p}`));
     mkdirSync(dir, { recursive: true });
     const bin = opts.bins.get(p)!;
-    requireFile(bin, `--bin ${p}`);
     copyFileSync(bin, join(dir, `ppm${exe}`));
     chmodSync(join(dir, `ppm${exe}`), 0o755);
     const files = [`ppm${exe}`, "web", "app", "LICENSE", "THIRD-PARTY-NOTICES.md"];

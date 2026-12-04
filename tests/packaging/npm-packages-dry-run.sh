@@ -98,6 +98,14 @@ bun "$repo/scripts/npm-packages.ts" --bin "$here=$scratch/bin/ppm" --web "$scrat
 [ -f "$scratch/rerun2/packages/$stem-$here/web/new.js" ] || fail "new.js missing"
 [ ! -e "$scratch/rerun2/packages/$stem-$here/web/old.js" ] || fail "stale old.js shipped"
 
+# A contract-test build (it carries the name of the env that redirects its updater) is never packaged.
+printf '#!/bin/sh\n# PPM_RS_TEST_NPM_PACKAGE\n' >"$scratch/bin/ppm-contract"
+if bun "$repo/scripts/npm-packages.ts" --bin "$here=$scratch/bin/ppm-contract" --web "$scratch/web" --out "$scratch/contract" >"$scratch/contract.log" 2>&1; then
+  fail "a contract-test binary was packaged"
+fi
+grep -q "contract-test build" "$scratch/contract.log" || { cat "$scratch/contract.log"; fail "contract-test refusal message"; }
+[ ! -e "$scratch/contract" ] || fail "a refused contract-test binary left output behind"
+
 if grep -nE "npm\", \"publish|'publish'|npm publish|\"adduser\"|\"login\"" "$repo/scripts/npm-packages.ts" | grep -v '^[0-9]*: *//' ; then
   fail "the packaging script mentions a publish or login command"
 fi
