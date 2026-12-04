@@ -608,6 +608,7 @@ impl Lines for FileLines {
 }
 
 /// Lines already split (a turn read of a byte range): every non-blank one.
+#[allow(dead_code)] // the Codex turn routes (p15-codex-turns) read their byte ranges through it
 pub(crate) struct SliceLines<'a>(pub &'a [String]);
 
 impl Lines for SliceLines<'_> {
@@ -1087,8 +1088,15 @@ pub(crate) fn sessions_dirs(db: &rusqlite::Connection, session: &str) -> Vec<Pat
         .chain(accounts.iter().filter(|a| !is_bound(a)))
         .filter_map(|a| a["home"].as_str().filter(|h| !h.is_empty()).map(|h| Path::new(h).join("sessions")))
         .collect();
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+    if let Some(home) = crate::platform::user_home_dir() {
         dirs.push(PathBuf::from(home).join(".codex").join("sessions"));
+    }
+    // Last, `$CODEX_HOME/sessions`, where the Codex PPM runs writes a live thread: the reference answers a live thread from memory,
+    // which ppm-rs does not keep, so it reads the rollout that thread is writing (docs/deviations.md).
+    if let Some(live) = super::rollout::sessions_root() {
+        if !dirs.iter().any(|d| d.canonicalize().ok().as_ref() == Some(&live)) {
+            dirs.push(live);
+        }
     }
     dirs
 }
@@ -1128,6 +1136,85 @@ pub(crate) fn pre_compact_segment(resolved: &Path, file: File, before: Option<&s
     let mut out = vec![compact_card(&surveyed.summaries[index - 2], thread_id, index - 1, resolved)];
     out.extend(segment);
     Ok(out)
+}
+
+/// `normPath` as `withinCodexSessions` normalizes it: `path.resolve`, and on Windows lower case with forward slashes.
+fn norm_path(p: &str) -> String {
+    let resolved = crate::basic::resolve(p).to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        crate::platform::strip_windows_verbatim(&resolved).replace('\\', "/").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+/// `withinCodexSessions`: under `~/.codex/sessions` (the home folder's, `$HOME`'s or `$CODEX_HOME`'s) or under a managed account's
+/// `<ppm dir>/codex-accounts/<id>/sessions/`. `canonical` compares against the roots' real paths.
+pub(crate) fn within_codex_sessions(p: &str, canonical: bool, ppm_dir: &Path) -> bool {
+    let n = norm_path(p);
+    if !n.ends_with(".jsonl") {
+        return false;
+    }
+    let root_path = |value: &Path| -> Option<String> {
+        let s = value.to_string_lossy();
+        if canonical {
+            let real = std::fs::canonicalize(value).ok()?;
+            Some(norm_path(&crate::platform::strip_windows_verbatim(&real.to_string_lossy())))
+        } else {
+            Some(norm_path(&s))
+        }
+    };
+    let mut ambient: Vec<PathBuf> = vec![];
+    if let Some(home) = crate::platform::user_home_dir() {
+        ambient.push(home.join(".codex").join("sessions"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        ambient.push(PathBuf::from(home).join(".codex").join("sessions"));
+    }
+    if let Some(codex) = std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()) {
+        ambient.push(PathBuf::from(codex).join("sessions"));
+    }
+    if ambient.iter().any(|r| root_path(r).is_some_and(|root| n.starts_with(&format!("{root}/")))) {
+        return true;
+    }
+    static MANAGED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^/]+/sessions/.+").unwrap());
+    root_path(&ppm_dir.join("codex-accounts")).is_some_and(|managed| n.strip_prefix(&format!("{managed}/")).is_some_and(|rest| MANAGED.is_match(rest)))
+}
+
+/// `getCodexPreCompactMessages`: one pre-compact segment of the rollout at `file`, jailed to the Codex sessions folders by real path
+/// and to the project's `cwd`. Errors carry the reference's wording, which the route maps to a status.
+pub(crate) fn pre_compact(file: &str, requested_cwd: Option<&str>, before: Option<&str>, ppm_dir: &Path, protected: &crate::protected::Protected) -> Result<Vec<Value>, String> {
+    if !within_codex_sessions(file, false, ppm_dir) {
+        return Err("Access denied: not a codex rollout".into());
+    }
+    let real = std::fs::canonicalize(crate::basic::resolve(file)).map_err(|_| "File not found".to_string())?;
+    let resolved = PathBuf::from(crate::platform::strip_windows_verbatim(&real.to_string_lossy()));
+    if !within_codex_sessions(&resolved.to_string_lossy(), true, ppm_dir) {
+        return Err("Access denied: transcript outside Codex sessions".into());
+    }
+    let info = std::fs::metadata(&resolved).map_err(|e| e.to_string())?;
+    if !info.is_file() {
+        return Err("Not a regular file".into());
+    }
+    if info.len() > PRE_COMPACT_MAX_BYTES {
+        return Err("Transcript too large".into());
+    }
+    let file = File::open(&resolved).map_err(|_| "File not found".to_string())?;
+    let meta = file.metadata().map_err(|_| "File not found".to_string())?;
+    if !meta.is_file() || protected.refuses(&meta).unwrap_or(true) {
+        return Err("Access denied: protected file".into());
+    }
+    let header = read_header(&resolved);
+    if let Some(target) = requested_cwd {
+        if !header.as_ref().and_then(|h| h.cwd.as_deref()).is_some_and(|c| norm_path(c) == norm_path(target)) {
+            return Ok(vec![]);
+        }
+    }
+    let thread_id = header.and_then(|h| h.id).or_else(|| thread_id_of_name(&resolved)).unwrap_or_default();
+    pre_compact_segment(&resolved, file, before, &thread_id).map_err(|_| "File not found".to_string())
 }
 
 #[cfg(test)]

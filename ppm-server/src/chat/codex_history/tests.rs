@@ -203,3 +203,33 @@ fn pre_compact_walks_back_one_boundary_at_a_time() {
     let first = pre_compact_segment(&path, File::open(&path).unwrap(), Some(&format!("codex-compact-{thread}#1")), thread).unwrap();
     assert_eq!(first.iter().map(|m| m["content"].clone()).collect::<Vec<_>>(), [json!("a")]);
 }
+
+#[test]
+fn pre_compact_is_jailed_to_codex_sessions_and_the_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ppm = tmp.path().join("ppm");
+    let thread = "44444444-4444-4444-8444-444444444444";
+    let records = [
+        json!({"type": "session_meta", "payload": {"id": thread, "cwd": "/w"}}),
+        ev("t1", json!({"type": "user_message", "message": "a"})),
+        json!({"timestamp": "t2", "type": "compacted", "payload": {"message": "S1"}}),
+    ];
+    let inside = write_rollout(&ppm.join("codex-accounts/a/sessions/2026"), &format!("rollout-x-{thread}.jsonl"), &records, "");
+    let outside = write_rollout(&tmp.path().join("elsewhere"), &format!("rollout-x-{thread}.jsonl"), &records, "");
+    let protected = protected_for(tmp.path());
+    let inside_s = inside.to_string_lossy().into_owned();
+    assert!(within_codex_sessions(&inside_s, false, &ppm));
+    assert!(!within_codex_sessions(&outside.to_string_lossy(), false, &ppm));
+    assert!(!within_codex_sessions(&ppm.join("codex-accounts/a/x.jsonl").to_string_lossy(), false, &ppm));
+    let got = pre_compact(&inside_s, Some("/w"), None, &ppm, &protected).unwrap();
+    assert_eq!(got.iter().map(|m| m["content"].clone()).collect::<Vec<_>>(), [json!("a")]);
+    assert!(pre_compact(&inside_s, Some("/other"), None, &ppm, &protected).unwrap().is_empty());
+    assert_eq!(pre_compact(&outside.to_string_lossy(), Some("/w"), None, &ppm, &protected).unwrap_err(), "Access denied: not a codex rollout");
+    // A link inside the jail to a file outside it is judged by where it leads.
+    #[cfg(unix)]
+    {
+        let link = ppm.join(format!("codex-accounts/a/sessions/2026/rollout-y-{thread}.jsonl"));
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert_eq!(pre_compact(&link.to_string_lossy(), Some("/w"), None, &ppm, &protected).unwrap_err(), "Access denied: transcript outside Codex sessions");
+    }
+}

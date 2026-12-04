@@ -86,11 +86,17 @@ pub fn read(server: &Server, project: &str, id: &str) -> Result<Vec<Value>, api:
 /// The history as the chat tab reads it (`readSessionHistory`): each message given the turn a person
 /// sees, by its native turn id in the rollout's turn index (`stampCodexMessages`).
 pub(crate) fn read_stamped(server: &Server, project: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
-    use crate::tab_tools::codex_turns;
     let (mut messages, path) = read_located(server, project, id)?;
-    if path.is_none() {
-        return Ok(messages);
+    if path.is_some() {
+        stamp_codex(server, project, id, &mut messages);
     }
+    Ok(messages)
+}
+
+/// `stampSessionTurns` for a Codex thread: each message given the turn a person sees, by its native turn id in the rollout's turn
+/// index; synthetic messages belong to no turn.
+pub(crate) fn stamp_codex(server: &Server, project: &str, id: &str, messages: &mut [Value]) {
+    use crate::tab_tools::codex_turns;
     // `loadTurnLookup` → `resolveSessionTranscript`: the index answers only for a rollout this project
     // owns (`assertSessionInProject`), looked up in the accounts' homes and `homedir()/.codex/sessions`
     // (`codexSessionsDirs`, which does not read `CODEX_HOME`); any other history is left as the
@@ -98,13 +104,13 @@ pub(crate) fn read_stamped(server: &Server, project: &str, id: &str) -> Result<V
     let home_sessions = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .and_then(|h| PathBuf::from(h).join(".codex").join("sessions").canonicalize().ok());
-    let Some(owned) = codex_turns::owned_rollout(&server.home, home_sessions, project, id) else { return Ok(messages) };
-    let Ok(stamps) = codex_turns::turn_stamps(&owned) else { return Ok(messages) };
+    let Some(owned) = codex_turns::owned_rollout(&server.home, home_sessions, project, id) else { return };
+    let Ok(stamps) = codex_turns::turn_stamps(&owned) else { return };
     for m in messages.iter_mut() {
         if m["synthetic"] == true {
             if let Some(o) = m.as_object_mut() {
-                o.remove("turnId");
-                o.remove("turnN");
+                o.shift_remove("turnId");
+                o.shift_remove("turnN");
             }
             continue;
         }
@@ -113,7 +119,6 @@ pub(crate) fn read_stamped(server: &Server, project: &str, id: &str) -> Result<V
             m["turnN"] = json!(n);
         }
     }
-    Ok(messages)
 }
 
 /// The messages and the rollout they were read from (`getMessages`): the first sessions folder, in `codexSessionsDirs` order, that

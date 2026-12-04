@@ -237,6 +237,10 @@ const codexId = "c1000000-0000-4000-8000-000000000001";
 const tsDb = new Database(HOMES.ts + "/ppm.db");
 tsDb.query("INSERT INTO session_metadata(session_id, project_name, project_path, provider_id) VALUES(?, 'proj', ?, 'codex')").run(codexId, roots.ts);
 tsDb.close();
+// ppm-rs searches a managed account's sessions only for an account it knows, as the reference does (`codexSessionsDirs`).
+const rsDb = new Database(HOMES.rs + "/ppm-rs.db");
+rsDb.query("INSERT INTO managed_accounts(provider, id, metadata, credentials) VALUES('codex', 'big', ?, '')").run(JSON.stringify({ id: "big", label: "big", type: "chatgpt", home: HOMES.rs + "/codex-accounts/big", status: "active" }));
+rsDb.close();
 for (const side of ["ts", "rs"]) {
   const id = codexId;
   const dirs = side === "ts"
