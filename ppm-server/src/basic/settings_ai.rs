@@ -546,7 +546,7 @@ fn merge_json(base: &mut Value, patch: &Value) {
 /// Persist `ai.providers.codex` once Codex registers, only if absent (`ensureCodexConfigEntry`).
 /// Preserves TS `bootstrapProviders` key order (`claude`, `cursor`, `antigravity`, `codex`) so
 /// `GET /api/settings/ai` keeps `providers` in the exact registration order.
-fn ensure_codex_config_entry_db(
+pub(crate) fn ensure_codex_config_entry_db(
     c: &mut rusqlite::Connection,
     has_cursor: bool,
     has_antigravity: bool,
@@ -563,7 +563,7 @@ fn ensure_codex_config_entry_db(
                 "model": "claude-opus-5-5",
                 "effort": "high",
                 "max_turns": 1000,
-                "permission_mode": "bypassPermissions",
+                "permission_mode": "acceptEdits",
                 "inherit_claude_mcp": true
             }
         },

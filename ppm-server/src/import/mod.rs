@@ -1295,6 +1295,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(strategy, json!("round-robin"));
+        // The source never answered either question, so the import keeps them unanswered rather than
+        // leaving the new-install defaults its fresh destination was opened with.
+        for key in ["smart_approvals", "remembered_approvals"] {
+            assert_eq!(crate::basic::settings_store::get(&db, key).unwrap(), None, "{key}");
+        }
         let ai: Value = crate::basic::settings_store::get(&db, "ai").unwrap().unwrap();
         assert_eq!(ai["journal"]["daily_summary"], json!(true));
         let proxy_en: String = db
@@ -2135,5 +2140,57 @@ mod tests {
             stored_parent, cl_live,
             "child spawned_by=orig must resolve to imported parent live ID"
         );
+    }
+
+    /// A TS database never holds a `smart_approvals` or `remembered_approvals` row unless the user changed the switch:
+    /// TS turns both on for a new install in memory only (`createDefault`, absent from `CONFIG_TABLE_KEYS`) and forgets
+    /// them at its first restart. The imported install must read as TS reads that database — both off — and ask
+    /// again only what TS still asks: nothing once the question was answered, both when it never was.
+    #[test]
+    fn an_imported_ts_database_without_the_switch_rows_reads_both_off_and_asks_only_what_ts_asks() {
+        const IDS: [&str; 2] = ["smart-approvals-2026-11", "remembered-approvals-2026-11"];
+        // TS records both questions as answered "on" at its first `/api/feature-intros` read on a new install.
+        let answered = json!({
+            "smart-approvals-2026-11": {"skips": 0, "via": "settings", "answeredAt": "2026-12-01T00:00:00.000Z", "answer": "on"},
+            "remembered-approvals-2026-11": {"skips": 0, "via": "settings", "answeredAt": "2026-12-01T00:00:00.000Z", "answer": "on"},
+        });
+        for (label, intros, asked) in [("answered", Some(answered), vec![]), ("never asked", None, IDS.to_vec())] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (src_db, src_home, dest_home) = (tmp.path().join("src.db"), tmp.path().join("src-home"), tmp.path().join("dest-home"));
+            make_full_source(&src_db, &src_home);
+            {
+                let conn = Connection::open(&src_db).unwrap();
+                let rows: i64 = conn
+                    .query_row("SELECT count(*) FROM config WHERE key IN ('smart_approvals','remembered_approvals')", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(rows, 0, "{label}: the source holds neither switch row");
+                if let Some(intros) = &intros {
+                    conn.execute("INSERT INTO config VALUES('feature_intros', ?1)", [intros.to_string()]).unwrap();
+                }
+            }
+            let opts = ImportOptions { source_db: src_db, source_home: Some(src_home), dest_home: dest_home.clone(), json: false, include_large_dbs: false };
+            run_import(&opts).expect("import succeeds");
+
+            let mut db = storage::open(&dest_home).unwrap();
+            for key in ["smart_approvals", "remembered_approvals"] {
+                assert_eq!(crate::basic::settings_store::get(&db, key).unwrap(), None, "{label}: {key} reads off");
+            }
+            let view = crate::bootstrap::choices::view_in(&mut db).unwrap();
+            let mut pending: Vec<&str> = view["pending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|i| i["id"].as_str())
+                .filter(|id| IDS.contains(id))
+                .collect();
+            pending.sort();
+            let mut asked = asked;
+            asked.sort();
+            assert_eq!(pending, asked, "{label}: the questions still asked");
+            // Reading the view settles nothing for a switch with no row: both stay off.
+            for key in ["smart_approvals", "remembered_approvals"] {
+                assert_eq!(crate::basic::settings_store::get(&db, key).unwrap(), None, "{label}: {key} still off");
+            }
+        }
     }
 }

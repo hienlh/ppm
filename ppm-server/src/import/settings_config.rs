@@ -90,6 +90,10 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
             let normalized = normalize_to_json_text(&raw);
             put_setting_raw(ctx.tx, key, &normalized)?;
             settings_count += 1;
+        } else if matches!(key, "smart_approvals" | "remembered_approvals") {
+            // The destination was opened as a new install, which turns both on; an install that existed
+            // before keeps what it had, so one that never answered is asked as TS asks it.
+            ctx.tx.execute("DELETE FROM settings WHERE key=?1", [key])?;
         }
     }
     report.add_count("settings", settings_count);

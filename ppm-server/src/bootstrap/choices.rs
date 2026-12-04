@@ -123,51 +123,50 @@ pub fn routes() -> Router<Server> {
         .route("/api/feature-intros/{id}/{action}", post(change))
 }
 async fn view(State(s): State<Server>) -> api::Reply {
-    api::db(s, |db| {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut states = read(&tx, "feature_intros")?;
-        let mut changed = false;
-        let mut pending = vec![];
-        let mut marked = vec![];
-        for item in catalog() {
-            let id = item["id"].as_str().unwrap();
-            if states[id]["answer"].is_null() {
-                if let Some(on) = effective(&tx, &item)? {
-                    let state = states
-                        .as_object_mut()
-                        .unwrap()
-                        .entry(id)
-                        .or_insert_with(|| json!({"skips":0}));
-                    state["via"] = json!("settings");
-                    state["answeredAt"] = json!(format!("{:.3}", jiff::Timestamp::now()));
-                    state["answer"] = json!(if on { "on" } else { "off" });
-                    changed = true;
-                }
-            }
-            let st = &states[id];
-            if st["via"] == "skips" && st["seenInSettings"] != true {
-                marked.push(id.to_owned());
-            }
-            if st["answer"].is_null()
-                && (item["setting"] != "voice_self_learning"
-                    || read(&tx, "voice_message")?["enabled"] == true)
-            {
-                pending.push(item);
+    api::db(s, |db| Ok(api::ok(view_in(db)?))).await
+}
+/// `featureIntrosView`: settles the features decided in Settings, then lists the questions still open.
+pub(crate) fn view_in(db: &mut rusqlite::Connection) -> Result<Value, api::Failure> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut states = read(&tx, "feature_intros")?;
+    let mut changed = false;
+    let mut pending = vec![];
+    let mut marked = vec![];
+    for item in catalog() {
+        let id = item["id"].as_str().unwrap();
+        if states[id]["answer"].is_null() {
+            if let Some(on) = effective(&tx, &item)? {
+                let state = states
+                    .as_object_mut()
+                    .unwrap()
+                    .entry(id)
+                    .or_insert_with(|| json!({"skips":0}));
+                state["via"] = json!("settings");
+                state["answeredAt"] = json!(format!("{:.3}", jiff::Timestamp::now()));
+                state["answer"] = json!(if on { "on" } else { "off" });
+                changed = true;
             }
         }
-        if changed {
-            save(&tx, "feature_intros", &states)?;
+        let st = &states[id];
+        if st["via"] == "skips" && st["seenInSettings"] != true {
+            marked.push(id.to_owned());
         }
-        tx.commit()?;
-        let existing: bool =
-            db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions)", [], |r| {
-                r.get(0)
-            })?;
-        Ok(api::ok(
-            json!({"pending":pending,"newInSettings":marked,"isExistingUser":existing}),
-        ))
-    })
-    .await
+        if st["answer"].is_null()
+            && (item["setting"] != "voice_self_learning"
+                || read(&tx, "voice_message")?["enabled"] == true)
+        {
+            pending.push(item);
+        }
+    }
+    if changed {
+        save(&tx, "feature_intros", &states)?;
+    }
+    tx.commit()?;
+    let existing: bool =
+        db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions)", [], |r| {
+            r.get(0)
+        })?;
+    Ok(json!({"pending":pending,"newInSettings":marked,"isExistingUser":existing}))
 }
 async fn change(
     State(s): State<Server>,

@@ -340,6 +340,7 @@ async fn run() -> storage::Result<()> {
         println!("{token}");
         return Ok(());
     }
+    chat::prepare::repair_default_provider(&db).map_err(|f| f.1)?;
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let port = listener.local_addr()?.port();
     let public_port = std::env::var("PPM_PUBLIC_PORT")
