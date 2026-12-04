@@ -206,6 +206,9 @@ try {
           commandActions: [{ type: "unknown", command: `touch made-ghp_${"b".repeat(24)}` }],
           reason: "é".repeat(8193),
         },
+        // An action JavaScript's trim() finds blank (a BOM) leaves the raw command; U+0085 is not blank to it.
+        { name: "bom", kind: "cmd", itemId: "r-3", command: "/bin/bash -lc 'touch bom'", commandActions: [{ type: "unknown", command: "\uFEFF" }] },
+        { name: "nel", kind: "cmd", itemId: "r-4", command: "/bin/bash -lc 'touch nel'", commandActions: [{ type: "unknown", command: "\u0085" }] },
       ],
       answer: () => false,
     },
@@ -260,6 +263,9 @@ try {
     if (sc.name === "Redaction") {
       const text = JSON.stringify(seen.ts.inputs) + JSON.stringify(seen.ts.requested);
       check("Redaction: TS masked every credential", !/sk-A{8}|ghp_b{8}|k{20}|abcdefghijklmnopqrst/.test(text), text.slice(0, 300));
+      const commands = seen.ts.requested.map((i) => i?.command);
+      check("Redaction: TS fell back to the raw command for a BOM-only action", commands.includes("/bin/bash -lc 'touch bom'"), JSON.stringify(commands).slice(0, 300));
+      check("Redaction: TS kept a U+0085 action", commands.includes("\u0085"), JSON.stringify(commands).slice(0, 300));
       check("Redaction: TS capped the reason", seen.ts.inputs[0]?.reason?.endsWith(" chars]"), String(seen.ts.inputs[0]?.reason).slice(-60));
     }
     console.log(`${sc.name}: ${JSON.stringify(seen.ts).slice(0, 2000)}`);
