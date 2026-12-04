@@ -2,13 +2,16 @@
  * A deferred cards file that cannot be read whole is set aside, never overwritten, and the chat
  * whose card it held is told at start that the card is gone — it was promised a message about it.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import "../../test-setup.ts";
+// The chat socket layer registers the process-wide chat control when it loads: loaded first, the
+// control this file swaps out and puts back is the real one, whatever order the files run in.
+import "../../../src/server/ws/chat.ts";
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileDeferredApprovalsStore } from "../../../src/services/deferred-approvals/deferred-approvals-store.ts";
-import { LOST_CARD_NOTICE, startDeferredApprovals } from "../../../src/services/deferred-approvals/deferred-approvals-live.ts";
+import { deferredApprovals, LOST_CARD_NOTICE, startDeferredApprovals } from "../../../src/services/deferred-approvals/deferred-approvals-live.ts";
 import { assistantCards } from "../../../src/services/assistant-cards/assistant-cards.service.ts";
 import { chatControl, setChatControl, type ChatControl } from "../../../src/services/chat-control/chat-control.ts";
 
@@ -45,8 +48,13 @@ describe("an unreadable deferred cards file", () => {
 });
 
 describe("a card whose record is gone at start", () => {
-  const before = chatControl();
-  afterEach(() => setChatControl(before));
+  let before: ChatControl | null = null;
+  beforeEach(() => { before = chatControl(); });
+  afterEach(() => {
+    setChatControl(before);
+    // startDeferredApprovals armed the live store's timers: none may outlive this file.
+    deferredApprovals.stop();
+  });
 
   it("closes the Assistant's mirror and tells the chat that proposed it", async () => {
     const sent: Array<{ sessionId: string; text: string; origin: string }> = [];

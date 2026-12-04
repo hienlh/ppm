@@ -145,7 +145,9 @@ allowed a card. Code in `src/services/schedule-proposals/`.
   proposal the chat can make again. At start each card the Assistant still mirrors but the file no
   longer knows is closed, and the chat that proposed it is told (`startDeferredApprovals`). Before a
   card runs: its deadline is checked again (a late timer runs nothing), a hash of the card shown and
-  its payload taken at creation must still match (an edited file runs nothing), and its
+  its payload taken at creation must still match (a damaged file or a careless edit runs nothing;
+  the hash has no key, so it is no guard against someone who writes a matching hash on purpose,
+  who could as well write PPM's database), and its
   `executing` status must be saved first (a failed save runs nothing, 503). The Assistant's own
   `schedule_propose_script` defers the same way, and its cards wait in its own window (desktop) or
   tab (phone).

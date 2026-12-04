@@ -29,8 +29,10 @@ export interface DeferredApprovalRecord {
   /** Same request asked again while this one waits: answered with this card, not a new one. */
   dedupeKey: string;
   /**
-   * SHA-256 of the card as shown and the request it runs, taken when the card was made. Checked
-   * again before it runs, so an edit to the file in between runs nothing.
+   * SHA-256 of the card as shown and the request it runs, taken when the card was made and checked
+   * again before it runs. It has no key, so it catches a damaged file or a careless edit of one
+   * field, not someone who edits the request on purpose and writes a matching hash beside it (they
+   * could as well write PPM's database: same user, same rights).
    */
   contentHash?: string;
   status: DeferredApprovalStatus;
