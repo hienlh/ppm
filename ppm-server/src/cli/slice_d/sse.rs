@@ -17,6 +17,12 @@ pub(super) struct SseFrame {
 
 /// `new TextDecoder().decode(chunk, { stream: true })`: a character split between two chunks is
 /// completed by the next one, and bytes that are no UTF-8 become U+FFFD.
+///
+/// BOM rule, measured against Bun 1.3.11 (`new TextDecoder().decode(chunk, { stream: true })`, which
+/// is what the TS reference reads with): Bun drops `EF BB BF` when the chunk it is handed *begins*
+/// with them, in every chunk and before the bytes carried over from the last one are joined on — not
+/// once per stream like the spec (and Node), and not a BOM that only forms across two chunks, which
+/// stays a U+FEFF in the text. In practice that is the stream's first chunk.
 #[derive(Default)]
 pub(super) struct Utf8Stream {
     carry: Vec<u8>,
@@ -24,6 +30,7 @@ pub(super) struct Utf8Stream {
 
 impl Utf8Stream {
     pub(super) fn push(&mut self, bytes: &[u8]) -> String {
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
         let mut data = std::mem::take(&mut self.carry);
         data.extend_from_slice(bytes);
         let mut out = String::new();
@@ -188,6 +195,40 @@ mod tests {
         assert_eq!(d.push(b"a\xFFb"), "a\u{FFFD}b");
         assert_eq!(d.push(&[0xC3]), "");
         assert_eq!(d.push(&[0xA9]), "é");
+    }
+
+    /// Every row is a stream of chunks and what Bun 1.3.11's streaming `TextDecoder` gave for it
+    /// (`/tmp`-style probe, one `decode(chunk, { stream: true })` per chunk).
+    #[test]
+    fn a_chunk_that_begins_with_a_bom_loses_it_and_a_bom_split_across_chunks_stays() {
+        const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+        let run = |chunks: &[&[u8]]| -> Vec<String> {
+            let mut d = Utf8Stream::default();
+            chunks.iter().map(|c| d.push(c).replace('\u{FEFF}', "<BOM>")).collect()
+        };
+        let cat = |a: &[u8], b: &[u8]| [a, b].concat();
+        assert_eq!(run(&[&cat(&BOM, b"a")]), ["a"]);
+        assert_eq!(run(&[b"a", &cat(&BOM, b"c")]), ["a", "c"]);
+        assert_eq!(run(&[&BOM, &BOM]), ["", ""]);
+        assert_eq!(run(&[&BOM, b"a"]), ["", "a"]);
+        assert_eq!(run(&[&[0xEF], &[0xBB, 0xBF, b'a']]), ["", "<BOM>a"]);
+        assert_eq!(run(&[&[0xEF, 0xBB], &[0xBF, b'a']]), ["", "<BOM>a"]);
+        assert_eq!(run(&[&[0xEF, 0xBB], &[0xBF, b'a'], &cat(&BOM, b"b")]), ["", "<BOM>a", "b"]);
+        assert_eq!(run(&[&[0xC3], &cat(&[0xA9], &BOM)]), ["", "\u{e9}<BOM>"]);
+        assert_eq!(run(&[&[b'a', 0xEF, 0xBB, 0xBF, b'b']]), ["a<BOM>b"]);
+        assert_eq!(run(&[&[0xEF], &cat(&BOM, b"a")]), ["", "\u{FFFD}a"]);
+        assert_eq!(run(&[&[], &cat(&BOM, b"a")]), ["", "a"]);
+        assert_eq!(run(&[&[0xFF], &cat(&BOM, b"a")]), ["\u{FFFD}", "a"]);
+        assert_eq!(run(&[&[b'a'], &[0xEF, 0xBB], &[0xBF, b'c']]), ["a", "", "<BOM>c"]);
+        assert_eq!(run(&[&[b'a'], &[0xEF], &[0xBB, 0xBF, b'c']]), ["a", "", "<BOM>c"]);
+        assert_eq!(run(&[&cat(&BOM, &BOM), b"a"]), ["<BOM>", "a"]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_event_name() {
+        let mut s = FrameSplitter::default();
+        let frames = s.feed("\u{FEFF}event: session\ndata: {\"sid\":\"s\"}\n\n".as_bytes());
+        assert_eq!(frames, vec![SseFrame { event: "session".into(), data: "{\"sid\":\"s\"}".into() }]);
     }
 
     #[test]

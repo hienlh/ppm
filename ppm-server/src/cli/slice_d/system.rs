@@ -19,7 +19,10 @@ use super::{
     table::print_table,
     ReqOpts, C_DIM, C_GREEN, C_RESET, C_YELLOW,
 };
-use crate::cli::client::{in_ai_chat, CliClient, ClientError};
+use crate::cli::{
+    client::{in_ai_chat, CliClient, ClientError},
+    http_loopback::LoopbackStream,
+};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
@@ -488,20 +491,35 @@ async fn fresh_snapshot(client: &mut CliClient, full: bool, n: usize) -> Value {
         });
         fail(&error.unwrap_or_else(|| format!("HTTP {}", head.status)));
     }
+    let result = snapshot_and_release(stream, n, cached_ts, |sid| async move {
+        // The server only notices a dropped connection when the lease runs out: end it now.
+        let path = format!("/system/resources/stream/{}", super::encode_uri_component(&sid));
+        let _ = client.request_raw("DELETE", &path, None, None, Duration::from_secs(30)).await;
+    })
+    .await;
+    match result {
+        Ok(snapshot) => snapshot,
+        Err(message) => fail(&message),
+    }
+}
+
+/// The `n`-th snapshot frame newer than `cached_ts`; the stream is let go of and its session
+/// released (`release(sid)`, when the stream named one) before this answers, whatever the answer is
+/// (`readSseEvent`'s `finally`).
+async fn snapshot_and_release<F, Fut>(mut stream: LoopbackStream, n: usize, cached_ts: f64, release: F) -> Result<Value, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let read = read_sse_event(&mut stream, "snapshot", n, SNAPSHOT_TIMEOUT, |s| {
         s.get("ts").map(|t| js_to_number(Some(t))).is_some_and(|ts| ts > cached_ts)
     })
     .await;
     drop(stream);
     if let Some(sid) = read.sid {
-        // The server only notices a dropped connection when the lease runs out: end it now.
-        let path = format!("/system/resources/stream/{}", super::encode_uri_component(&sid));
-        let _ = client.request_raw("DELETE", &path, None, None, Duration::from_secs(30)).await;
+        release(sid).await;
     }
-    match read.result {
-        Ok(snapshot) => snapshot,
-        Err(message) => fail(&message),
-    }
+    read.result
 }
 
 /// The body the routes check: the pid, the start time just seen for it, and the caller's claims.
@@ -837,5 +855,92 @@ mod tests {
     #[test]
     fn service_paths_encode_the_unit() {
         assert_eq!(service_path("user", "a b@x.service", Some("stop")), "/services/user/a%20b%40x.service/stop");
+    }
+
+    /// A fake PPM: the stream connection sends `chunks` and then stays open; every other connection
+    /// is a request whose first line is recorded and answered `{}`.
+    async fn fake_stream_server(chunks: Vec<Vec<u8>>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut conn, _)) = listener.accept().await else { return };
+                let (log, chunks) = (log.clone(), chunks.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = conn.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let line = head.lines().next().unwrap_or_default().to_owned();
+                    log.lock().unwrap().push(line.clone());
+                    if line.starts_with("GET ") {
+                        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await;
+                        for c in chunks {
+                            let _ = conn.write_all(format!("{:x}\r\n", c.len()).as_bytes()).await;
+                            let _ = conn.write_all(&c).await;
+                            let _ = conn.write_all(b"\r\n").await;
+                            let _ = conn.flush().await;
+                        }
+                        // Never ends: the reader must not depend on the stream closing.
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    } else {
+                        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+                    }
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// The release the command makes: a DELETE of the stream's session on the fake.
+    async fn release_on(port: u16, sid: String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let path = format!("/api/system/resources/stream/{}", super::super::encode_uri_component(&sid));
+        c.write_all(format!("DELETE {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut sink = Vec::new();
+        let _ = c.read_to_end(&mut sink).await;
+    }
+
+    async fn open_fake(port: u16) -> LoopbackStream {
+        let target = crate::cli::http_loopback::parse_loopback_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let (head, stream) = crate::cli::http_loopback::open_stream(&target, "/api/system/resources/stream", &[], Duration::from_secs(5)).await.unwrap();
+        assert_eq!(head.status, 200);
+        stream
+    }
+
+    #[tokio::test]
+    async fn the_session_is_released_before_the_snapshot_is_answered_even_behind_a_bom() {
+        for (label, first) in [
+            ("plain", "event: session\ndata: {\"sid\":\"s 1\"}\n\n".as_bytes().to_vec()),
+            ("bom", [&[0xEF, 0xBB, 0xBF][..], "event: session\ndata: {\"sid\":\"s 1\"}\n\n".as_bytes()].concat()),
+        ] {
+            let (port, seen) = fake_stream_server(vec![
+                first,
+                b"event: snapshot\ndata: {\"ts\":1}\n\nevent: snapshot\ndata: {\"ts\":7}\n\n".to_vec(),
+            ])
+            .await;
+            let stream = open_fake(port).await;
+            let log = seen.clone();
+            let got = snapshot_and_release(stream, 1, 5.0, |sid| async move { release_on(port, sid).await }).await;
+            assert_eq!(got, Ok(json!({"ts": 7})), "{label}");
+            // The DELETE has already reached the server: it is not racing the answer.
+            let lines = log.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.starts_with("DELETE /api/system/resources/stream/s%201 ")), "{label}: {lines:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_frame_still_releases_the_session() {
+        let (port, seen) = fake_stream_server(vec![
+            "event: session\ndata: {\"sid\":\"e1\"}\n\nevent: error\ndata: {\"error\":\"boom\"}\n\n".as_bytes().to_vec(),
+        ])
+        .await;
+        let stream = open_fake(port).await;
+        let got = snapshot_and_release(stream, 1, 0.0, |sid| async move { release_on(port, sid).await }).await;
+        assert_eq!(got, Err("boom".to_owned()));
+        assert!(seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE /api/system/resources/stream/e1 ")));
     }
 }
