@@ -171,11 +171,13 @@ await compare("strip in an unknown project", "/api/project/nope/chat/sessions/x/
   // route (it locates the transcript) answers 404 on whichever side is slower. Wait for each side to be able to read it; the compare
   // below still demands equal answers, so a side that never gets there fails it.
   for (const side of ["ts", "rs"]) {
-    let polls = 0;
-    while (polls < 100 && (await call(side, c + "/sessions/" + two[side] + "/images")).status === 404) { polls++; await Bun.sleep(50); }
+    let r = await call(side, c + "/sessions/" + two[side] + "/images");
+    for (let polls = 0; polls < 100 && r.status === 404; polls++) { await Bun.sleep(50); r = await call(side, c + "/sessions/" + two[side] + "/images"); }
+    check("the running chat's transcript becomes readable on " + side + " (not 404 for 5 s, not a 500)", r.status === 200, r.status);
   }
-  await compareIds("strip a running chat is refused", two, (id) => c + "/sessions/" + id + "/images/strip", "POST", {});
-  await compareIds("images of a running chat are still read", two, (id) => c + "/sessions/" + id + "/images", "GET", undefined, { normalize: statusOnly });
+  // 409 on both: the strip is refused only while the turn runs, so a wait that outlasted the answer fails here instead of passing unnoticed.
+  await compareIds("strip a running chat is refused", two, (id) => c + "/sessions/" + id + "/images/strip", "POST", {}, { expectStatus: 409 });
+  await compareIds("images of a running chat are still read", two, (id) => c + "/sessions/" + id + "/images", "GET", undefined, { normalize: statusOnly, expectStatus: 200 });
   await compareIds("stop it", two, (id) => c + "/sessions/" + id + "/cancel", "POST");
   await Promise.allSettled(Object.values(live));
 }
