@@ -450,8 +450,7 @@ pub(super) async fn drive_antigravity(
     if let Some(project) = target.project_name.as_deref().filter(|_| !s.minimal_mode) {
         let specs_on = crate::specs::mcp::any_spec_enabled(&ai);
         let sessions_on = crate::collab::any_enabled(&ai)
-            || crate::collab::schedules::any_enabled(&ai)
-            || crate::memory_guard::config::memory_wait_tool_on(&ai);
+            || crate::collab::schedules::any_enabled(&ai);
         if specs_on || sessions_on {
             if let Ok(sa) = crate::specs::mcp::Access::new_scoped(
                 s,

@@ -4178,8 +4178,7 @@ impl Turn {
                 || crate::collab::any_enabled(&ai)
                 || (project != "__assistant__" && crate::collab::schedules::any_enabled(&ai))
                 || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound)
-                || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, ext_bound)
-                || crate::memory_guard::config::memory_wait_tool_on(&ai);
+                || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, ext_bound);
             let assistant_cfg = if project == "__assistant__" {
                 crate::assistant::settings::current(db)?
             } else {
@@ -6040,8 +6039,7 @@ impl Turn {
                     || crate::collab::any_enabled(&ai)
                     || (project != "__assistant__" && crate::collab::schedules::any_enabled(&ai))
                     || crate::vault::tools::any_enabled(&ai, project=="__assistant__", extension)
-                    || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, extension)
-                    || crate::memory_guard::config::memory_wait_tool_on(&ai),
+                    || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, extension),
                 crate::tab_tools::any_on(&ai),
                 assistant_cfg,
             ))
@@ -6707,8 +6705,7 @@ impl Turn {
                 && (org_on
                     || crate::collab::any_enabled(&ai)
                     || crate::collab::schedules::any_enabled(&ai)
-                    || task_attach
-                    || crate::memory_guard::config::memory_wait_tool_on(&ai));
+                    || task_attach);
             let mut spec_access = if specs_on || sessions_on {
                 Some(crate::specs::mcp::Access::new_scoped(
                     &self.server,

@@ -36,13 +36,6 @@ for(const [port,home,file,sql] of [
           if(f.type==="approval_request" && f.tool==="ppm:session_collab"){
             if(i)return;
             try {
-              if(f.input.kind==="org"){
-                assert.equal(f.input.action,"create_agent");
-                assert.equal(f.input.summary.body.text,"paired role child\n\n--- Rules for this agent ---\nCheck fixtures.");
-                assert(f.input.summary.facts.some(x=>x.label==="Reports to" && x.value==="Team lead"));
-                await post("/api/sessions-collab/approvals/"+f.requestId,{answer:"allow_once"});
-                return;
-              }
               if(f.input.kind==="create"){
                 assert.equal(f.input.title,"Fixture child");
                 const setting=await fetch("http://127.0.0.1:"+port+"/api/org/settings",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({enabled:true})});
@@ -200,14 +193,6 @@ for(const [port,home,file,sql] of [
               await post("/api/sessions-collab/approvals/"+f.requestId,{answer:"allow_once"});
               return;
             }
-            if(f.input.kind==="org" && f.input.action==="create_agent"){
-              const facts=Object.fromEntries(f.input.summary.facts.map(x=>[x.label,x.value]));
-              assert.equal(facts["Project"],"other-controls");
-              assert.equal(facts["Asked by"],"PPM Assistant");
-              assert.equal(facts["Reports to"],"The project's manager chat");
-              await post("/api/sessions-collab/approvals/"+f.requestId,{answer:"allow_once"});
-              return;
-            }
             throw Error("Unexpected assistant collab approval card: "+JSON.stringify(f.input));
           }catch(err){clearTimeout(timer);reject(err);}
           return;
@@ -216,7 +201,7 @@ for(const [port,home,file,sql] of [
       };
     }).finally(()=>ws.close());
     assert.ok(frames.some(f=>f.type==="text" && f.content==="assistant collab verified"),JSON.stringify(frames.filter(f=>f.type==="text").map(f=>f.content)));
-    assert.equal(cards.length,6,"expected 6 cards (secret manager deny, deny ordinary, allow ordinary, create ordinary, create manager, create role); plain manager send took 0 cards");
+    assert.equal(cards.length,5,"expected 5 cards (secret manager deny, deny ordinary, allow ordinary, create ordinary, create manager); plain manager send and create-with-role took 0 cards (an agent made by an AI needs no card since 76b70b9d1: the user gets a note after); got "+JSON.stringify(cards.map(c=>[c.kind,c.action,c.manager,c.message])));
     assert.ok(thread,"Assistant Codex session migrated");
     const delivery=JSON.parse(readFileSync(root+"/assistant-delivery.json","utf8"));
     assert.deepEqual(delivery,{kind:"assistant",projectName:"__assistant__",sessionId:thread});
