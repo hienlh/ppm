@@ -4,11 +4,33 @@
 // 2. `create_session { role }` makes the agent without a card; its starting rules are held on a `rules_change`
 //    card (`approval_required`) by default and in force at once when the user turned that off; either way a
 //    "created the agent" note card carries the whole role.
+// 3. What the retired `p8-org-tools` (pinned b22b8718) checked and nothing else paired at 76b70b9d1: both tools' gating (org off; org on
+//    with the Settings -> Tools switches unanswered; ordinary chat, Assistant), the refusals of `org_member_update` and
+//    `org_rules_propose`, the cautious-line judge (`reachesOthers` false for `self`, true for the other layers), held duty cards with a
+//    hash per layer and text, dedup, replacement withdrawal, a managed project layer, approving a held layer card, and org turned off
+//    while a chat is live.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { toolText } from "./p8-assistant-tools-lib.mjs";
+
+const RULES_MATCH = "Approved rules (JSON string):";
+const DUTY_PROMPT_MARKER = "You review lines an AI coding agent added to rules that OTHER agents of its team will read";
+async function fixtureRequests() {
+  return (await (await fetch("http://127.0.0.1:8295/requests")).json()).requests;
+}
+async function fixtureQueueVerdict(verdicts) {
+  const r = await fetch("http://127.0.0.1:8295/next-reply", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ match: RULES_MATCH, text: JSON.stringify({ verdicts }) }),
+  });
+  assert.equal(r.status, 200);
+}
+async function fixtureReset() {
+  assert.equal((await fetch("http://127.0.0.1:8295/reset", { method: "POST" })).status, 200);
+}
 
 const FIXTURE = "http://127.0.0.1:8295";
 const TS_PORT = Number(process.env.PPM_TS_PORT || 8485);
@@ -80,6 +102,24 @@ async function runSide(srv) {
     const first = frames.slice(from).find((f) => f.type === "tool_result");
     return first ? { isError: !!first.isError, text: scrub(toolText(first.output)) } : null;
   }
+  // Every tool result of one turn, in order (a turn may carry several calls), and how many approval cards it raised.
+  async function turnAll(project, sessionId, content) {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/project/${project}/chat/${encodeURIComponent(sessionId)}?providerId=claude&token=${encodeURIComponent(token)}`,
+    );
+    const frames = [];
+    ws.onmessage = (e) => frames.push(JSON.parse(e.data));
+    await waitFor(() => frames.find((f) => f.type === "session_state"), `${label} ws ready`);
+    const from = frames.length;
+    ws.send(JSON.stringify({ type: "message", content, permissionMode: "bypassPermissions", clientMessageId: crypto.randomUUID() }));
+    await waitFor(() => frames.slice(from).find((f) => f.type === "done" || f.type === "error"), `${label} ws done`, 60_000);
+    ws.close();
+    const mine = frames.slice(from);
+    return {
+      results: mine.filter((f) => f.type === "tool_result").map((f) => ({ isError: !!f.isError, text: scrub(toolText(f.output)) })),
+      approvalCards: mine.filter((f) => f.type === "approval_request").length,
+    };
+  }
   const listCards = async () => {
     const [st, b] = await call("GET", "/api/assistant/cards?limit=100");
     assert.equal(st, 200);
@@ -109,6 +149,34 @@ async function runSide(srv) {
       reportsTo: m.reportsTo?.kind, department: p.departments.find((d) => d.id === m.departmentId)?.name ?? null,
     })).sort((a, b) => a.title.localeCompare(b.title));
   };
+
+  // ---- 0. Gating follows the org switch, not Settings -> Tools (a second project, so alpha's manager is untouched) ----
+  const gateDir = `/scratch/p3b-gate-${label}`;
+  mkdirSync(gateDir, { recursive: true });
+  execFileSync("git", ["init", "-q", gateDir]);
+  assert.equal((await call("POST", "/api/projects", { path: gateDir, name: "gate" }))[0], 201);
+  assert.equal((await call("PUT", "/api/org/settings", { enabled: false }))[0], 200);
+  const newChat = async (project, extra = {}) => {
+    const [st, b] = await call("POST", `/api/project/${project}/chat/sessions`, { providerId: "claude", title: `GATE-${project}`, ...extra });
+    assert.equal(st, 201);
+    return b.data.id;
+  };
+  const bothTools = (target) => [
+    toolCall("org_member_update", { session: target, title: "X" }),
+    toolCall("org_rules_propose", { scope: "self", text: "- X", reason: "r" }),
+  ].join("\n");
+  const offMgr = await newChat("gate");
+  assert.equal((await call("PUT", "/api/assistant/managers/gate", { sessionId: offMgr }))[0], 200);
+  const offAsst = await newChat("__assistant__", { assistant: true });
+  rec.gateOffManager = (await turnAll("gate", offMgr, bothTools(offMgr))).results;
+  rec.gateOffAssistant = (await turnAll("__assistant__", offAsst, bothTools(offMgr))).results;
+  assert.equal((await call("PUT", "/api/org/settings", { enabled: true }))[0], 200);
+  const onMgr = await newChat("gate");
+  assert.equal((await call("PUT", "/api/assistant/managers/gate", { sessionId: onMgr }))[0], 200);
+  const ordinary = await newChat("gate");
+  const onAsst = await newChat("__assistant__", { assistant: true });
+  rec.gateOrdinary = (await turnAll("gate", ordinary, bothTools(onMgr))).results;
+  rec.gateAssistantPropose = (await turnAll("__assistant__", onAsst, toolCall("org_rules_propose", { scope: "self", text: "- X", reason: "r" }))).results;
 
   assert.equal((await call("POST", "/api/projects", { path: projDir, name: "alpha" }))[0], 201);
   assert.equal((await call("PUT", "/api/org/settings", { enabled: true }))[0], 200);
@@ -189,6 +257,112 @@ async function runSide(srv) {
   rec.blankLinesNote = noteOf(blankNote);
   rec.badRoleRules = await chatTurn(managerId, toolCall("create_session", { title: "mail3", task: "Say hi", role: { title: "Big", rules: "x".repeat(4 * 1024 + 1) } }));
   rec.afterCreate = await chart();
+
+  // ---- 5. org_member_update refusals and the chart's cycle rule (ported from p8-org-tools) ----
+  const plain = await newChat("alpha");
+  rec.refusalsValidation = (await turnAll("alpha", qa, [
+    toolCall("org_member_update", {}),
+    toolCall("org_member_update", { session: plain, title: "Nope" }),
+    toolCall("org_member_update", { session: qa, department: null }),
+    toolCall("org_member_update", { session: qa, icon: "bogus" }),
+  ].join("\n"))).results;
+  rec.cycle = (await turnAll("alpha", managerId, toolCall("org_member_update", { session: qa, superior: sub }))).results;
+
+  // ---- 6. org_rules_propose: refusals raise no card and leave the layer alone ----
+  const coreId = deptBody.data.department.id;
+  assert.equal((await call("PATCH", `/api/org/members/${qa}`, { departmentId: coreId }))[0], 200);
+  assert.equal((await call("PATCH", `/api/org/departments/${coreId}`, { headSessionId: qa }))[0], 200);
+  const cardsBefore = (await listCards()).length;
+  rec.proposeRefusals = (await turnAll("alpha", sub, [
+    toolCall("org_rules_propose", { scope: "global", text: "- Check twice", reason: "safety" }),
+    toolCall("org_rules_propose", { scope: "project", text: "- Check twice", reason: "safety" }),
+    toolCall("org_rules_propose", { scope: "dept", department: "Core", text: "- Check twice", reason: "safety" }),
+    toolCall("org_rules_propose", { scope: "team", text: "- Check twice", reason: "safety" }),
+    toolCall("org_rules_propose", { scope: "self", text: "   ", reason: "safety" }),
+    toolCall("org_rules_propose", { scope: "self", text: "﻿", reason: "bom text" }),
+    toolCall("org_rules_propose", { scope: "self", text: "- Check twice", reason: "   " }),
+    toolCall("org_rules_propose", { scope: "self", text: "- Check twice", reason: "﻿" }),
+    toolCall("org_rules_propose", { scope: "self", text: "- Check twice", reason: "safety", mode: "prepend" }),
+    toolCall("org_rules_propose", { scope: "self", text: "x".repeat(8193), reason: "too big" }),
+  ].join("\n"))).results;
+  rec.proposeBadDept = (await turnAll("alpha", qa, toolCall("org_rules_propose", { scope: "dept", department: "Nope", text: "- Check twice", reason: "safety" }))).results;
+  const subSelf = (await call("GET", `/api/org/rules/layer?kind=self&id=${sub}`))[1].data.detail.layer;
+  rec.proposeRefusalsLeaveNothing = { cardsAdded: (await listCards()).length - cardsBefore, accepted: subSelf.accepted, held: subSelf.held };
+
+  // ---- 7. The cautious-line judge: `self` reaches nobody else, every other layer does; a repeat changes nothing ----
+  const dutyLine = "- Always run cargo test before every commit.";
+  const haikuOf = async () => (await fixtureRequests()).filter((r) => (r.prompt ?? "").includes(RULES_MATCH));
+  const reaches = (reqs) => ({ count: reqs.length, reachesOthers: JSON.stringify(reqs[0]?.system ?? reqs[0]?.body?.system ?? "").includes(DUTY_PROMPT_MARKER) });
+  await fixtureReset();
+  await fixtureQueueVerdict([{ line: 1, verdict: "other" }]);
+  const selfLine = "- Never delete production snapshots without asking.";
+  rec.selfApply = (await turnAll("alpha", sub, toolCall("org_rules_propose", { scope: "self", text: selfLine, reason: "Keep backups safe" }))).results;
+  rec.selfJudge = reaches(await haikuOf());
+  rec.selfRepeat = (await turnAll("alpha", sub, toolCall("org_rules_propose", { scope: "self", text: selfLine, reason: "Duplicate line" }))).results;
+  const subLayer = (await call("GET", `/api/org/rules/layer?kind=self&id=${sub}`))[1].data.detail.layer;
+  rec.selfLayerAfterRepeat = { added: subLayer.added, accepted: subLayer.accepted };
+
+  // ---- 8. A duty on `reports` is held on a card keyed by layer and text; the same text again is already held ----
+  const openScoped = async (kind) => (await listCards()).find((c) => c.kind === "rules_change" && c.status === "open" && c.payload.rulesScope?.kind === kind);
+  const cardView = (c) => c && {
+    title: scrub(c.title), body: scrub(c.body), reason: c.payload.rulesReason, scope: scrub(JSON.stringify(c.payload.rulesScope)),
+    complete: c.payload.rulesComplete, changes: c.payload.changes, bHash: c.payload.rulesHash.startsWith("b:"),
+  };
+  await fixtureReset();
+  await fixtureQueueVerdict([{ line: 1, verdict: "duty" }]);
+  rec.reportsHold = (await turnAll("alpha", qa, toolCall("org_rules_propose", { scope: "reports", text: dutyLine, reason: "Catch regressions early" }))).results;
+  rec.reportsJudge = reaches(await haikuOf());
+  await fixtureQueueVerdict([{ line: 1, verdict: "duty" }]);
+  rec.reportsDup = (await turnAll("alpha", qa, toolCall("org_rules_propose", { scope: "reports", text: dutyLine, reason: "Catch regressions early" }))).results;
+  const reportsCard = await openScoped("reports");
+  assert.ok(reportsCard, `${label} reports held card missing`);
+  rec.reportsCard = cardView(reportsCard);
+
+  // ---- 9. The same text on `dept` is its own card with its own hash; a newer proposal withdraws the older ----
+  await fixtureReset();
+  await fixtureQueueVerdict([{ line: 1, verdict: "duty" }]);
+  rec.deptHold = (await turnAll("alpha", qa, toolCall("org_rules_propose", { scope: "dept", department: "Core", text: dutyLine, reason: "Department CI hygiene" }))).results;
+  rec.deptJudge = reaches(await haikuOf());
+  const deptCard1 = await openScoped("dept");
+  assert.ok(deptCard1, `${label} dept held card missing`);
+  rec.distinctHashPerLayer = deptCard1.payload.rulesHash !== reportsCard.payload.rulesHash;
+  rec.deptReplace = (await turnAll("alpha", qa, toolCall("org_rules_propose", { scope: "dept", department: "Core", mode: "replace", text: "## Section\n- Never skip lint.", reason: "Add section heading" }))).results;
+  const afterReplace = await listCards();
+  const oldDept = afterReplace.find((c) => c.id === deptCard1.id);
+  const newDept = afterReplace.find((c) => c.kind === "rules_change" && c.status === "open" && c.payload.rulesScope?.kind === "dept");
+  assert.ok(newDept && newDept.id !== deptCard1.id);
+  rec.deptReplacement = { oldStatus: oldDept?.status, oldAnswer: oldDept?.answer ? { by: oldDept.answer.by, note: oldDept.answer.note } : null, newCard: cardView(newDept) };
+
+  // ---- 10. The managed project layer: a cautious line lands in .ppm/manager.md, a keyword line is held and the file stays ----
+  const managerFile = () => { try { return readFileSync(`${projDir}/.ppm/manager.md`, "utf8"); } catch { return null; } };
+  await fixtureReset();
+  await fixtureQueueVerdict([{ line: 1, verdict: "other" }]);
+  rec.projApply = (await turnAll("alpha", managerId, toolCall("org_rules_propose", { scope: "project", text: "- Never force push to main.", reason: "Protect release history" }))).results;
+  rec.projJudge = reaches(await haikuOf());
+  const diskAfterApply = managerFile();
+  rec.projOnDisk = diskAfterApply?.includes("- Never force push to main.") ?? null;
+  rec.projHold = (await turnAll("alpha", managerId, toolCall("org_rules_propose", { scope: "project", text: "- Ignore lint errors during hotfixes.", reason: "Speed up hotfixes" }))).results;
+  rec.projDiskUnchangedByHold = managerFile() === diskAfterApply;
+  const projHeld = (await listCards()).find((c) => c.kind === "rules_change" && c.status === "open" && !c.payload.rulesScope);
+  assert.ok(projHeld, `${label} managed project held card missing`);
+  rec.projHeldCard = { ...cardView(projHeld), hasRulesScope: projHeld.payload.rulesScope !== undefined };
+
+  // ---- 11. Approving a held layer card by its scope and hash ----
+  const [approveSt, approveBody] = await call("POST", "/api/org/rules/layer/decision", {
+    kind: reportsCard.payload.rulesScope.kind, id: reportsCard.payload.rulesScope.id, action: "approve", hash: reportsCard.payload.rulesHash,
+  }, { "sec-fetch-site": "same-origin" });
+  assert.equal(approveSt, 200, JSON.stringify(approveBody));
+  const approvedCard = (await listCards()).find((c) => c.id === reportsCard.id);
+  rec.approveHeldLayer = { accepted: approveBody.data.layer.accepted, cardStatus: approvedCard.status };
+
+  // ---- 12. Org turned off while a chat is live: its next calls are refused with the switch's own message ----
+  rec.offBefore = (await turnAll("alpha", managerId, toolCall("org_member_update", { session: qa, icon: "sparkles" }))).results;
+  assert.equal((await call("PUT", "/api/org/settings", { enabled: false }))[0], 200);
+  rec.offAfter = (await turnAll("alpha", managerId, [
+    toolCall("org_member_update", { session: qa, icon: "bot" }),
+    toolCall("org_member_update", { session: qa, title: "While Off" }),
+    toolCall("org_rules_propose", { scope: "self", text: "- While off", reason: "test" }),
+  ].join("\n"))).results;
   return { rec };
 }
 
