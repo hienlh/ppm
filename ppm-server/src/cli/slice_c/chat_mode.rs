@@ -31,17 +31,18 @@ fn stored_mode(ctx: &CliContext, id: &str) -> Option<String> {
     open_db_readonly_if_present(ctx).ok().flatten().and_then(|db| stored_any_alias(&db, id))
 }
 
-/// The mode a chat is in, when `mode` lowers or keeps it: what a CLI with no server may store.
-/// None when the chat has no stored mode or `mode` would give it more rights.
-fn lowered_from(ctx: &CliContext, id: &str, mode: &str) -> Option<String> {
-    stored_mode(ctx, id).filter(|current| !is_mode_raise(Some(current), mode))
-}
-
-/// Writes `mode` under every id the chat has had, in one transaction, as the route's
-/// `applyChatPermissionMode` does.
-fn write_mode(ctx: &CliContext, id: &str, mode: &str) -> Result<(), String> {
+/// Stores `mode` with no server running, only if it lowers or keeps the chat's stored mode. The read
+/// of that mode, the decision and the writes under every id the chat has had (as the route's
+/// `applyChatPermissionMode` does) are one `BEGIN IMMEDIATE` transaction: a second CLI that read the
+/// same mode waits for the first to commit and then judges against what it wrote, so a stale read can
+/// never turn Plan into Ask unapproved. `Ok(None)`: nothing stored (no mode of its own, or a raise);
+/// `Ok(Some(from))`: stored, `from` being the mode read inside the transaction.
+fn store_lowered(ctx: &CliContext, id: &str, mode: &str) -> Result<Option<String>, String> {
     let mut db = crate::storage::open_db_file(&ctx.home, &ctx.db_file, None).map_err(|e| e.to_string())?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let Some(current) = stored_any_alias(&tx, id).filter(|current| !is_mode_raise(Some(current), mode)) else {
+        return Ok(None);
+    };
     for alias in crate::chat::permission_mode::mode_ids(&tx, id).map_err(|e| e.to_string())? {
         tx.execute(
             "INSERT INTO chat_permission_modes(id,mode) SELECT id,?2 FROM chat_sessions WHERE id=?1
@@ -50,19 +51,21 @@ fn write_mode(ctx: &CliContext, id: &str, mode: &str) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Some(current))
 }
 
-/// Stores a lowered mode with no server running: no subprocess exists to restart.
+/// With no server running: a lowered mode is stored, a raise is refused (nobody can approve it).
 fn store_directly(ctx: &CliContext, t: &ChatTarget, mode: &str) {
-    let Some(current) = lowered_from(ctx, &t.id, mode) else {
-        fail("No PPM is running, so nobody can approve giving this chat more rights. Start PPM and run this again.");
-    };
-    eprintln!("{C_DIM}No PPM is running: storing the mode directly.{C_RESET}");
-    if let Err(e) = write_mode(ctx, &t.id, mode) {
-        fail(&e);
+    match store_lowered(ctx, &t.id, mode) {
+        Ok(Some(current)) => {
+            // Said once the decision is made (in the transaction), so a refusal never claims to store.
+            eprintln!("{C_DIM}No PPM is running: storing the mode directly.{C_RESET}");
+            println!("{C_GREEN}Mode:{C_RESET} {} {} → {}. Its next message starts in it.", t.id, label(&current), label(mode));
+        }
+        Ok(None) => fail("No PPM is running, so nobody can approve giving this chat more rights. Start PPM and run this again."),
+        Err(e) => fail(&e),
     }
-    println!("{C_GREEN}Mode:{C_RESET} {} {} → {}. Its next message starts in it.", t.id, label(&current), label(mode));
 }
 
 /// What the route answered, as the reference prints it: one line per `console.log`.
@@ -148,21 +151,40 @@ mod tests {
     fn only_a_lowered_or_kept_mode_may_be_stored_with_no_server() {
         let dir = tempfile::tempdir().unwrap();
         let c = seed(dir.path());
-        assert_eq!(lowered_from(&c, "c1", "plan").as_deref(), Some("acceptEdits"));
-        assert_eq!(lowered_from(&c, "c1", "acceptEdits").as_deref(), Some("acceptEdits"));
-        assert_eq!(lowered_from(&c, "c1", "bypassPermissions"), None, "a raise needs somebody to approve it");
-        assert_eq!(lowered_from(&c, "thread-1", "plan"), None, "a chat with no stored mode is refused");
+        assert_eq!(store_lowered(&c, "c1", "bypassPermissions"), Ok(None), "a raise needs somebody to approve it");
+        assert_eq!(stored_mode(&c, "c1").as_deref(), Some("acceptEdits"), "and writes nothing");
+        assert_eq!(store_lowered(&c, "thread-1", "plan"), Ok(None), "a chat with no stored mode is refused");
+        assert_eq!(store_lowered(&c, "c1", "acceptEdits"), Ok(Some("acceptEdits".into())), "keeping it is allowed");
+        assert_eq!(store_lowered(&c, "c1", "plan"), Ok(Some("acceptEdits".into())));
+        assert_eq!(stored_mode(&c, "c1").as_deref(), Some("plan"));
+        // Plan to Ask is a raise now: the second call judges against what the first wrote.
+        assert_eq!(store_lowered(&c, "c1", "default"), Ok(None));
+        assert_eq!(stored_mode(&c, "c1").as_deref(), Some("plan"));
+        // An id with no row of its own in `chat_sessions` is left alone.
+        assert_eq!(store_lowered(&c, "nobody", "plan"), Ok(None));
     }
 
+    /// Two CLIs both read Smart; one commits Plan; the other, asking for Ask, must see Plan and be
+    /// refused rather than commit Ask over it from its stale read.
     #[test]
-    fn a_stored_mode_is_written_under_the_id_it_is_kept_under() {
+    fn a_second_writer_judges_against_the_mode_the_first_committed() {
         let dir = tempfile::tempdir().unwrap();
         let c = seed(dir.path());
-        write_mode(&c, "c1", "plan").unwrap();
+        // The first writer holds the write lock with Plan uncommitted.
+        let mut first = crate::storage::open_db_file(dir.path(), "ppm-rs.db", None).unwrap();
+        let tx = first.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        assert_eq!(stored_any_alias(&tx, "c1").as_deref(), Some("acceptEdits"));
+        tx.execute("UPDATE chat_permission_modes SET mode='plan' WHERE id='c1'", []).unwrap();
+        let second = {
+            let c = ctx(dir.path());
+            std::thread::spawn(move || store_lowered(&c, "c1", "default"))
+        };
+        // The second call has read nothing yet: it is waiting for the lock, not deciding on Smart.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!second.is_finished(), "the second writer must wait for the first transaction");
+        tx.commit().unwrap();
+        assert_eq!(second.join().unwrap(), Ok(None), "Plan to Ask is a raise");
         assert_eq!(stored_mode(&c, "c1").as_deref(), Some("plan"));
-        // A chat with a row of its own in `chat_sessions` gets one; an id with none is left alone.
-        write_mode(&c, "nobody", "plan").unwrap();
-        assert_eq!(stored_mode(&c, "nobody"), None);
     }
 
     #[test]
