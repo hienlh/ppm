@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDeferredApprovals, type DeferredApprovalsEnv } from "../../../src/services/deferred-approvals/deferred-approvals.service.ts";
 import {
-  deferredApprovalsFileFor, fileDeferredApprovalsStore, type DeferredApprovalsStore,
+  deferredApprovalsFileFor, fileDeferredApprovalsStore, memoryDeferredApprovalsStore, type DeferredApprovalsStore,
 } from "../../../src/services/deferred-approvals/deferred-approvals-store.ts";
 import { chatControl, isUnattendedTurn, markTurnUnattended, setChatControl, type ChatControl } from "../../../src/services/chat-control/chat-control.ts";
 import { DEFERRED_APPROVAL_TTL_MS, isDeferredApprovalId } from "../../../src/shared/deferred-approvals.ts";
@@ -98,6 +98,24 @@ describe("deferred cards across a restart", () => {
     expect(await slow.answer(id, false)).toMatchObject({ ok: false, status: 409 });
     release();
     expect(await first).toMatchObject({ ok: true, status: "allowed" });
+  });
+});
+
+describe("a press after the card's deadline", () => {
+  it("expires the card and runs nothing, even when the expiry timer has not fired yet", async () => {
+    let now = Date.UTC(2026, 11, 4, 8, 0, 0);
+    let ran = 0;
+    const told: string[] = [];
+    const service = createDeferredApprovals({
+      store: memoryDeferredApprovalsStore(), now: () => now, setTimer: () => () => {}, newId: () => `deferred-${crypto.randomUUID()}`,
+      canonical: (id) => id, shown: () => {}, resolved: () => {}, tell: async (_r, t) => { told.push(t); },
+      execute: async () => { ran++; return { status: "allowed", message: "done" }; },
+    });
+    const id = (service.propose(proposal) as { id: string }).id;
+    now += DEFERRED_APPROVAL_TTL_MS;
+    expect(await service.answer(id, true)).toMatchObject({ ok: false, status: 409, error: expect.stringContaining("expired") });
+    expect(ran).toBe(0);
+    expect(told).toEqual([expect.stringContaining("Nobody answered")]);
   });
 });
 

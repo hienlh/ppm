@@ -177,6 +177,12 @@ export function createDeferredApprovals(env: DeferredApprovalsEnv) {
       if (r.status !== "waiting" || inFlight.has(id)) {
         return { ok: false, status: 409, error: `This card was already ${r.status === "waiting" ? "being carried out" : r.status}.` };
       }
+      // Past its deadline but not yet expired (the timer is late after a sleep or a stalled event
+      // loop): it expires now, and the press runs nothing.
+      if (env.now() >= r.expiresAt) {
+        await expire(id);
+        return { ok: false, status: 409, error: "This card expired before it was answered, so nothing was done." };
+      }
       if (!approved) {
         const outcome = "The user denied it, so nothing was done. Do not propose it again unless they ask for it.";
         settle(r, "denied", outcome);
