@@ -521,10 +521,13 @@ async fn post_pull_all(State(s): State<Server>) -> Response {
 
 async fn get_results(State(s): State<Server>, RawQuery(raw): RawQuery) -> Response {
     let q = crate::basic::query_first(raw.as_deref());
-    let watcher_id = q
-        .get("watcherId")
-        .filter(|v| !v.is_empty())
-        .and_then(|v| parse_js_int(v));
+    let watcher_raw = q.get("watcherId").filter(|v| !v.is_empty());
+    let watcher_id = watcher_raw.and_then(|v| parse_js_int(v));
+    // TS: `watcherId ? parseInt(watcherId, 10) : undefined`. A text that is not a number is NaN,
+    // which still filters: `watcher_id = NaN` is never true, so the list is empty.
+    if watcher_raw.is_some() && watcher_id.is_none() {
+        return ok_resp(Value::Array(Vec::new()));
+    }
     let status = q.get("status").filter(|v| !v.is_empty()).cloned();
     let limit = q
         .get("limit")

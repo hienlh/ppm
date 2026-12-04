@@ -49,6 +49,8 @@ pub struct Opt {
     collect: bool,
     /// The JSON of the default, as help prints it: `(default: "50")`, `(default: [])`.
     default_json: Option<String>,
+    /// `new Option(...).hideHelp()`: parsed like any option, never listed or suggested.
+    hidden: bool,
 }
 
 impl Opt {
@@ -72,6 +74,7 @@ impl Opt {
             mandatory: false,
             collect: false,
             default_json: None,
+            hidden: false,
         }
     }
 
@@ -142,6 +145,8 @@ pub struct Cmd {
     allow_unknown: bool,
     /// `.allowExcessArguments()`: more operands than declared are not an error.
     allow_excess: bool,
+    /// Has an action of its own as well as sub-commands (`results` runs by itself and has `delete`).
+    action: bool,
 }
 
 impl Cmd {
@@ -172,6 +177,7 @@ impl Cmd {
             version: None,
             allow_unknown: false,
             allow_excess: false,
+            action: false,
         }
     }
 
@@ -232,6 +238,20 @@ impl Cmd {
         self
     }
 
+    /// `.action(...)` on a command that also has sub-commands: with no sub-command named it runs.
+    pub fn runs(mut self) -> Cmd {
+        self.action = true;
+        self
+    }
+
+    /// `.addOption(new Option(flags, desc).hideHelp())`.
+    pub fn hidden_opt(mut self, flags: &str, desc: &str) -> Cmd {
+        let mut o = Opt::new(flags, desc);
+        o.hidden = true;
+        self.opts.push(o);
+        self
+    }
+
     pub fn sub(mut self, sub: Cmd) -> Cmd {
         self.subs.push(sub);
         self
@@ -259,9 +279,10 @@ impl Cmd {
         self.opts.iter().find(|o| o.is(arg))
     }
 
-    /// Commander adds an implicit `help [command]` to every command with sub-commands.
+    /// Commander adds an implicit `help [command]` to every command with sub-commands, unless the
+    /// command has an action handler of its own (`_getHelpCommand`).
     fn has_help_command(&self) -> bool {
-        !self.subs.is_empty() && self.find_sub("help").is_none()
+        !self.subs.is_empty() && !self.action && self.find_sub("help").is_none()
     }
 
     /// `subcommandTerm`: `name [options] <args>`; `[options]` when it declares any option.
@@ -552,7 +573,7 @@ fn parse_command(chain: &[&Cmd], operands: Vec<String>, unknown: Vec<String>) ->
     if cmd.has_help_command() && operands.first().map(String::as_str) == Some("help") {
         return Err(dispatch_help(chain, operands.get(1).map(String::as_str)));
     }
-    if !cmd.subs.is_empty() && args.is_empty() {
+    if !cmd.subs.is_empty() && args.is_empty() && !cmd.action {
         return Err(help_exit(chain, true));
     }
     if unknown.iter().any(|a| a == "-h" || a == "--help") {
@@ -575,7 +596,7 @@ fn parse_command(chain: &[&Cmd], operands: Vec<String>, unknown: Vec<String>) ->
         }
     };
 
-    if cmd.is_leaf() {
+    if cmd.is_leaf() || cmd.action {
         check_unknown()?;
         process_arguments(chain, &args)?;
         return Ok(Matches {
@@ -636,7 +657,7 @@ fn unknown_option(chain: &[&Cmd], flag: &str) -> Exit {
     if flag.starts_with("--") {
         let mut candidates: Vec<String> = Vec::new();
         for c in chain.iter().rev() {
-            candidates.extend(c.opts.iter().map(|o| o.long.clone()));
+            candidates.extend(c.opts.iter().filter(|o| !o.hidden).map(|o| o.long.clone()));
             candidates.push("--help".to_owned());
         }
         suggestion = suggest_similar(flag, &candidates);
@@ -891,6 +912,7 @@ pub fn help_text(chain: &[&Cmd], width: i64) -> String {
     let mut options: Vec<(String, String)> = cmd
         .opts
         .iter()
+        .filter(|o| !o.hidden)
         .map(|o| (o.flags.clone(), option_description(o)))
         .collect();
     options.push((help_opt.flags.clone(), help_opt.desc.clone()));
@@ -1006,6 +1028,28 @@ mod tests {
         let golden = "Usage: ppm ai get [options] [key]\n\nShow the AI settings, or one of them (e.g. default_provider,\nproviders.claude.model); secrets are never shown\n\nOptions:\n  --json      Print JSON\n  -h, --help  display help for command\n";
         assert_eq!(err_of(&["ai", "get", "--help"]).stdout, golden);
         assert_eq!(err_of(&["ai", "help", "get"]).stdout, golden);
+    }
+
+    #[test]
+    fn a_command_with_an_action_and_sub_commands_has_no_help_command_and_hides_hidden_options() {
+        let root = Cmd::program("ppm", "x", "9.9.9").sub(
+            Cmd::new("results", "View results")
+                .runs()
+                .opt("--watcher <id>", "Filter by watcher ID")
+                .hidden_opt("--token <token>", "Refused")
+                .sub(Cmd::new("delete <id>", "Soft-delete result")),
+        );
+        let help = parse(&root, &argv(&["results", "--help"])).expect_err("help exits");
+        assert_eq!(
+            help.stdout,
+            "Usage: ppm results [options] [command]\n\nView results\n\nOptions:\n  --watcher <id>  Filter by watcher ID\n  -h, --help      display help for command\n\nCommands:\n  delete <id>     Soft-delete result\n"
+        );
+        assert_eq!(
+            parse(&root, &argv(&["results", "help"])).expect_err("an operand").stderr,
+            "error: too many arguments for 'results'. Expected 0 arguments but got 1.\n"
+        );
+        assert!(parse(&root, &argv(&["results", "--token", "x"])).is_ok());
+        assert!(parse(&root, &argv(&["results"])).is_ok());
     }
 
     #[test]
