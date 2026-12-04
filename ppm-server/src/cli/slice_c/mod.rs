@@ -6,7 +6,7 @@
 mod design;
 mod manager;
 pub(crate) mod project_ctx;
-mod schedule;
+pub(crate) mod schedule;
 mod schedule_template;
 mod schedule_write;
 mod spec;
