@@ -82,7 +82,7 @@ for line in sys.stdin:
         step_meta = {}
         text = "\n".join(part.get("text", "") for part in p.get("input", []))
         spec = {"steps": []}
-        for ln in text.splitlines():
+        for ln in text.split("\n"):  # not splitlines(): it also breaks at U+0085, U+2028 and U+2029
             if ln.startswith("PERM_CODEX: "):
                 spec = json.loads(ln[len("PERM_CODEX: "):])
                 break
