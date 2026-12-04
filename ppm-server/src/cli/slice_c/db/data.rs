@@ -41,6 +41,11 @@ fn slice_units(s: &str, n: usize) -> String {
 
 /// `String(v)` of a result cell: a BLOB (a `Uint8Array`) prints its bytes joined by commas.
 fn cell_text(v: &Value) -> String {
+    // A Node `Buffer` (a server's binary column) is printed as the text its bytes decode to.
+    if let (Some("Buffer"), Some(data)) = (v["type"].as_str(), v["data"].as_array()) {
+        let bytes: Vec<u8> = data.iter().filter_map(|b| b.as_u64().map(|b| b as u8)).collect();
+        return String::from_utf8_lossy(&bytes).into_owned();
+    }
     if let Value::Object(o) = v {
         let bytes: Option<Vec<String>> = (0..o.len())
             .map(|i| o.get(&i.to_string()).and_then(Value::as_u64).filter(|b| *b <= 255).map(|b| b.to_string()))
@@ -281,7 +286,17 @@ pub(super) async fn tables(client: &mut CliClient, m: &Matches) {
             return println!("{C_DIM}No tables found.{C_RESET}");
         }
         if json_out {
-            let data: Vec<Value> = tables.iter().map(|t| json!({ "name": t.name, "schema": t.schema, "rowCount": t.row_count })).collect();
+            // PostgreSQL's service builds `{name, schema, rowCount}`, MySQL's `{schema, name, rowCount}`.
+            let data: Vec<Value> = tables
+                .iter()
+                .map(|t| {
+                    if conn.kind == "postgres" {
+                        json!({ "name": t.name, "schema": t.schema, "rowCount": t.row_count })
+                    } else {
+                        json!({ "schema": t.schema, "name": t.name, "rowCount": t.row_count })
+                    }
+                })
+                .collect();
             return println!("{}", pretty_json(&Value::Array(data)));
         }
         let rows: Vec<Vec<String>> = tables.iter().map(|t| vec![t.schema.clone(), t.name.clone(), t.row_count.to_string()]).collect();
@@ -574,6 +589,7 @@ mod tests {
     fn a_blob_prints_its_bytes_and_other_objects_do_not() {
         assert_eq!(cell_text(&json!({"0": 1, "1": 2, "2": 255})), "1,2,255");
         assert_eq!(cell_text(&json!({"a": 1})), "[object Object]");
+        assert_eq!(cell_text(&json!({"type": "Buffer", "data": [104, 105]})), "hi");
         assert_eq!(cell_text(&json!(1.5)), "1.5");
         assert_eq!(cell_text(&json!(true)), "true");
     }

@@ -586,23 +586,43 @@ pub(crate) async fn server_data(
     }
 }
 
+/// The Query tab hands a binary value over as `{"$binary", "size"}`; the older `executeQuery` returned a
+/// Node `Buffer`, which JSON writes as `{"type": "Buffer", "data": [...]}`.
+fn buffer_of(value: &Value, mysql: bool) -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    match value.get("$binary").and_then(Value::as_str).and_then(|b| STANDARD.decode(b).ok()) {
+        // mysql2 hands the driver's own marker through untouched: `{"$binary": <base64>, "size": <bytes>}`.
+        Some(bytes) if mysql => json!({ "$binary": value["$binary"], "size": bytes.len() }),
+        Some(bytes) => json!({ "type": "Buffer", "data": bytes }),
+        None => value.clone(),
+    }
+}
+
 /// `executeQuery` on a server: the last result that had columns, with rows as objects.
 pub(crate) async fn server_query(cfg: &Cfg, readonly: bool, sql: &str) -> Result<QueryResult, QueryFailure> {
     match query_session::run_query(cfg, readonly, sql).await {
         Ok(r) => {
             let names: Vec<String> = r.cols.iter().map(|c| c.name.clone()).collect();
+            // mysql2 answers the column list itself, with a repeated name made unique (`a (2)`); postgres.js
+            // answers rows only, so its list is the first row's keys and a repeated name collapses.
+            let mysql = cfg.kind() != "postgres";
+            let names = if mysql { audit::unique_column_keys(&names) } else { names };
             let rows: Vec<Map<String, Value>> = r
                 .rows
                 .iter()
                 .map(|row| {
                     let mut object = Map::new();
                     for (name, value) in names.iter().zip(row) {
-                        object.insert(name.clone(), value.clone());
+                        object.insert(name.clone(), buffer_of(value, mysql));
                     }
                     object
                 })
                 .collect();
-            let columns = rows.first().map(|r| r.keys().cloned().collect()).unwrap_or_default();
+            let columns = if mysql && r.select {
+                names.clone()
+            } else {
+                rows.first().map(|r| r.keys().cloned().collect()).unwrap_or_default()
+            };
             Ok(QueryResult {
                 columns,
                 rows,
