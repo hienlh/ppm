@@ -1181,7 +1181,27 @@ function readAuthToken(db, side) {
   return null;
 }
 
-function readPreBootSnapshot(db, side) {
+/**
+ * What `GET /api/org/rules/layer` shows of a stored layer, hashed (`76b70b9d1:src/services/org-rules/
+ * org-rules.service.ts` `layerView` over `org-rules-compose.ts` `layerInput` and `org-rules-merge.ts`
+ * `splitLayer`): `approved` is the stored text TRIMMED, `accepted` is the stored text as it is (the approved
+ * text when none is stored), and a layer with no row at all reads as empty text, not as absent. The layer
+ * has no `proposed` field (a held change travels in `held`), so `proposedSha` is always null, and the held
+ * change's presence is `pendingHash`. Hashing the raw rows instead made every project layer, and a global
+ * layer nobody ever wrote, read as "moved" although the importer copies those rows byte for byte.
+ */
+export function hashOrgRuleRow(r) {
+  const approved = typeof r?.approved === "string" ? r.approved : "";
+  const accepted = typeof r?.accepted === "string" ? r.accepted : approved;
+  return {
+    approvedSha: sha16(approved.trim()),
+    acceptedSha: sha16(accepted),
+    proposedSha: null,
+    pendingHash: r?.pending_hash ?? null,
+  };
+}
+
+export function readPreBootSnapshot(db, side) {
   const kv = kvTable(db, side);
   const schedulesEnabled = tableExists(db, "schedules")
     ? db
@@ -1263,12 +1283,7 @@ function readPreBootSnapshot(db, side) {
   };
 
   const agentOrg = obj(readKvJson(db, kv, "agent_org"));
-  const hashRuleRow = (r) => ({
-    approvedSha: r?.approved != null ? sha16(r.approved) : null,
-    acceptedSha: r?.accepted != null ? sha16(r.accepted) : null,
-    proposedSha: r?.proposed != null ? sha16(r.proposed) : null,
-    pendingHash: r?.pending_hash ?? null,
-  });
+  const hashRuleRow = (r) => hashOrgRuleRow(r);
   const globalRuleRow = tableExists(db, "org_rules")
     ? db
         .query("SELECT approved, accepted, proposed, pending_hash FROM org_rules WHERE scope_kind = 'global' AND scope_id = '*' LIMIT 1")

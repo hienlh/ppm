@@ -20,8 +20,11 @@ import {
   compareRequired,
   fetchAllSessions,
   formatErrorCategory,
+  hashOrgRuleRow,
   makeMaskers,
+  readPreBootSnapshot,
   scrubString,
+  sha16,
 } from "./cutover-compare.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1000,6 +1003,37 @@ register("compareChatSessions reports every per-project mismatch even when aggre
   assert.match(res.sessionsRow.details, /proj-c\(ts=1 rs=1 miss=0 extra=0 title=1 pin=0\)/);
   assert.match(res.sessionsRow.details, /proj-d\(ts=1 rs=1 miss=0 extra=0 title=0 pin=1\)/);
   assert.equal(res.sessionsRow.details.includes("proj-ok"), false);
+});
+
+register("pre-boot org layer hashes are what /api/org/rules/layer shows (approved trimmed, a missing layer empty), so a byte-identical import is not reported as moved", () => {
+  const db = new Database(":memory:");
+  db.exec(`
+    CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE projects(name TEXT PRIMARY KEY, path TEXT NOT NULL);
+    CREATE TABLE org_rules(scope_kind TEXT, scope_id TEXT, approved TEXT, accepted TEXT, proposed TEXT, pending_hash TEXT, approved_at INTEGER, updated_at INTEGER);
+  `);
+  db.query("INSERT INTO config VALUES('agent_org', ?)").run(JSON.stringify({ enabled: true }));
+  db.query("INSERT INTO projects VALUES('p1', '/work/p1')").run();
+  const stored = "# Manager rules\n\nKeep plans in files.\n";
+  db.query("INSERT INTO org_rules VALUES('project', '/work/p1', ?, ?, NULL, NULL, 1, 2)").run(stored, stored);
+  const org = readPreBootSnapshot(db, "ts").org;
+  // What the layer route sends for that row: approved trimmed, accepted as stored.
+  const shown = ex.orgLayer(okObj({ detail: { layer: { lines: 2, pendingHash: null, approved: stored.trim(), accepted: stored } } })).value;
+  assert.equal(org.projectLayers.p1.approvedSha, shown.approvedSha);
+  assert.equal(org.projectLayers.p1.acceptedSha, shown.acceptedSha);
+  assert.notEqual(org.projectLayers.p1.approvedSha, sha16(stored), "the raw row is not what the route shows");
+  // A global layer nobody wrote reads as empty text, as `layerInput` makes it, not as absent.
+  const none = ex.orgLayer(okObj({ detail: { layer: { lines: 0, pendingHash: null, approved: "", accepted: "" } } })).value;
+  assert.equal(org.globalLayer.approvedSha, none.approvedSha);
+  assert.equal(org.globalLayer.acceptedSha, none.acceptedSha);
+  assert.equal(org.globalLayer.proposedSha, null);
+  // The layer has no `proposed` field (a held change travels in `held`), so only pendingHash stands for it.
+  assert.deepEqual(hashOrgRuleRow({ approved: "a", accepted: "a", proposed: "b", pending_hash: "h" }), {
+    approvedSha: sha16("a"), acceptedSha: sha16("a"), proposedSha: null, pendingHash: "h",
+  });
+  // Accepted falls back to approved when only that is stored.
+  assert.equal(hashOrgRuleRow({ approved: " x\n", accepted: null }).acceptedSha, sha16(" x\n"));
+  db.close();
 });
 
 if (!bunTest) {
