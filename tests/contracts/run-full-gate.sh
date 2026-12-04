@@ -159,6 +159,14 @@ for sh_path in sorted(glob.glob(os.path.join(contracts_dir, "run-*.sh"))):
         name = m.group(1)
         if name not in suites and os.path.isfile(os.path.join(contracts_dir, f"{name}.mjs")):
             suites[name] = ("standalone", base)
+    # A runner that takes the suite as its first argument (`--setenv PPM_CONTRACT "$suite"`) lists
+    # the suites it accepts in a `case "$suite" in a|b|c) ;;`; each runs as `<runner> <suite>`.
+    elif re.search(r'--setenv\s+PPM_CONTRACT\s+"\$suite"', text):
+        accepted = re.search(r'case\s+"\$suite"\s+in\s+([^\n)]+)\)\s*;;', text)
+        if accepted:
+            for name in (n.strip() for n in accepted.group(1).split("|")):
+                if name and name not in suites and os.path.isfile(os.path.join(contracts_dir, f"{name}.mjs")):
+                    suites[name] = ("standalone", f"{base} {name}")
 
 # 5. Standalone p8-telegram-*.mjs suites not handled by run-p1.sh (driven by run-p8-telegram.sh).
 for name in mjs_names:
@@ -705,6 +713,10 @@ for s in "${selected_suites[@]}"; do
         standalone)
             (
                 cd "$repo"
+                # A detail is a runner file, plus the suite name it takes when it runs several.
+                runner_file=${detail%% *}
+                runner_arg=${detail#"$runner_file"}
+                runner_arg=${runner_arg# }
                 PPM_REFERENCE="$reference" \
                 PPM_WEB_DIST="$web_dist" \
                 PPM_RS_BINARY="$binary" \
@@ -712,7 +724,7 @@ for s in "${selected_suites[@]}"; do
                 PORT_REFERENCE="$ts_port" \
                 PPM_RS_PORT="$rust_port" \
                 PPM_TS_PORT="$ts_port" \
-                "$heavy_bin" timeout --kill-after=30 "$suite_timeout" sh "tests/contracts/$detail"
+                "$heavy_bin" timeout --kill-after=30 "$suite_timeout" sh "tests/contracts/$runner_file" ${runner_arg:+"$runner_arg"}
             ) > "$log" 2>&1 || rc=$?
             ;;
         *)
