@@ -162,17 +162,55 @@ async fn run(
 ) {
     let session = spawned.session.as_str();
     let mut deadline = tokio::time::Instant::now() + spares.limits.idle;
-    let mut parked = match process.await {
-        Ok(parked) => parked,
-        Err(e) => {
-            // A CLI that cannot start (a broken MCP entry, a missing binary) is dropped before a turn can adopt it.
-            eprintln!("[sdk] warm CLI session={session} for {} failed to start: {e}", spawned.key);
-            spares.forget(&spawned);
-            return;
+    let mut claimed = false;
+    // A turn that adopted the spare before its CLI finished starting: it gets the CLI once started, or a cold start.
+    let mut adopter: Option<oneshot::Sender<Parked>> = None;
+    // The handshake is waited on beside the spare's commands and deadline: a CLI that never answers `initialize` still
+    // expires, is replaced or evicted, and never holds the turn that adopted it. Dropping the start future drops the
+    // child with it (`kill_on_drop`), and a waiting adopter's reply, which sends that turn to a cold start.
+    let start = process;
+    tokio::pin!(start);
+    let mut parked = loop {
+        tokio::select! {
+            started = &mut start => match started {
+                Ok(parked) => break parked,
+                Err(e) => {
+                    // A CLI that cannot start (a broken MCP entry, a missing binary) is dropped before a turn can adopt it.
+                    eprintln!("[sdk] warm CLI session={session} for {} failed to start: {e}", spawned.key);
+                    spares.forget(&spawned);
+                    return;
+                }
+            },
+            // An adopted spare is out of the book: nothing else can ask it anything.
+            ask = inbox.recv(), if adopter.is_none() => match ask {
+                Some(Ask::Offered) => deadline = tokio::time::Instant::now() + spares.limits.idle,
+                Some(Ask::Claimed) => {
+                    claimed = true;
+                    deadline = tokio::time::Instant::now() + spares.limits.claimed;
+                }
+                Some(Ask::Adopt(reply)) => adopter = Some(reply),
+                Some(Ask::Close(why)) => {
+                    eprintln!("[sdk] session={session} warm CLI closed while starting ({why})");
+                    spares.forget(&spawned);
+                    return;
+                }
+                None => return,
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                let why = if adopter.is_some() { "adopt_timeout" } else if claimed { "claimed_unused" } else { "expired" };
+                eprintln!("[sdk] session={session} warm CLI never finished starting ({why})");
+                spares.forget(&spawned);
+                return;
+            }
         }
     };
     eprintln!("[sdk] session={session} warm CLI started for {}", spawned.key);
-    let mut claimed = false;
+    if let Some(reply) = adopter {
+        if let Err(parked) = reply.send(parked) {
+            parked.close(session, "adopt_abandoned");
+        }
+        return;
+    }
     loop {
         let ask = tokio::select! {
             step = idle_wait(&mut parked, inbox.recv()) => match step {
@@ -364,6 +402,7 @@ mod tests {
         std::fs::write(&cli, r#"#!/usr/bin/env python3
 import json, os, sys, time
 open(os.path.join(os.path.dirname(sys.argv[0]), "starts"), "a").write(sys.argv[-1] + "\n")
+open(os.path.join(os.path.dirname(sys.argv[0]), "pid-" + sys.argv[-1]), "w").write(str(os.getpid()))
 if "--die-soon" in sys.argv:
     time.sleep(0.3)
     sys.exit(0)
@@ -390,6 +429,25 @@ for line in sys.stdin:
                 let conn = Connection::spawn(&cli, &cwd, &CliLogin::default(), &args)?;
                 Ok(Parked::new(conn, super::super::claude_warm::Keep::new(), owned, Vec::new(), Instant::now(), 1000))
             })
+        }
+        /// Offers a spare whose CLI starts but never answers `initialize` (it reads stdin and stays up).
+        fn offer_stalled(&self, spares: &Spares, key: &str, print: &str) -> String {
+            let (cli, cwd, owned) = (self.cli.clone(), self.dir.path().to_owned(), print.to_owned());
+            let session = uuid::Uuid::new_v4().to_string();
+            let id = session.clone();
+            spares.offer(key, print, id, async move {
+                let mut conn = Connection::spawn(&cli, &cwd, &CliLogin::default(), &[session.as_str()])?;
+                conn.initialize_with(serde_json::json!({})).await?;
+                Ok(Parked::new(conn, super::super::claude_warm::Keep::new(), owned, Vec::new(), Instant::now(), 1000))
+            })
+        }
+        /// Whether the CLI started under `session` has gone (exited or reaped; a zombie counts as gone).
+        fn gone(&self, session: &str) -> bool {
+            let Ok(pid) = std::fs::read_to_string(self.dir.path().join(format!("pid-{session}"))) else { return false };
+            match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
+                Err(_) => true,
+                Ok(stat) => stat.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z')),
+            }
         }
         fn starts(&self) -> Vec<String> {
             std::fs::read_to_string(self.dir.path().join("starts")).unwrap_or_default().lines().map(str::to_owned).collect()
@@ -438,6 +496,34 @@ for line in sys.stdin:
         assert!(spares.adopt(&b, "C").await.is_none(), "a turn with other options starts cold");
         assert!(!spares.holds(&b), "and the spare it refused is gone");
         assert!(spares.adopt(&b, "B").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_spare_stuck_in_its_handshake_expires_is_evicted_and_never_holds_its_adopter() {
+        let f = fake();
+        let short = Limits { idle: Duration::from_millis(400), claimed: Duration::from_millis(400), max: 2 };
+        // Expiry: nobody claims it, and its CLI never answers `initialize`.
+        let spares = Spares::new(short);
+        let a = f.offer_stalled(&spares, "/p", "A");
+        until("A started", || f.starts().contains(&a)).await;
+        until("A expired and its CLI killed", || !spares.holds(&a) && f.gone(&a)).await;
+        // Adoption while starting is bounded by the claimed wait, then the turn starts cold and the CLI goes.
+        let b = f.offer_stalled(&spares, "/q", "B");
+        assert_eq!(spares.claim("/q").as_deref(), Some(b.as_str()));
+        until("B started", || f.starts().contains(&b)).await;
+        let adopted = tokio::time::timeout(Duration::from_secs(3), spares.adopt(&b, "B")).await;
+        assert!(matches!(adopted, Ok(None)), "the adopter must get a cold start within the claimed wait, not wait on the handshake");
+        until("B's CLI killed", || f.gone(&b)).await;
+        // Eviction and replacement act on a starting spare at once, long before its own deadline.
+        let long = Spares::new(Limits { idle: Duration::from_secs(600), claimed: Duration::from_secs(600), max: 1 });
+        let c = f.offer_stalled(&long, "/r", "C");
+        until("C started", || f.starts().contains(&c)).await;
+        let d = f.offer_stalled(&long, "/s", "D");
+        until("C evicted and its CLI killed", || !long.holds(&c) && f.gone(&c)).await;
+        until("D started", || f.starts().contains(&d)).await;
+        let e = f.offer_stalled(&long, "/s", "E");
+        until("D replaced and its CLI killed", || !long.holds(&d) && f.gone(&d)).await;
+        assert!(long.holds(&e));
     }
 
     #[tokio::test]
