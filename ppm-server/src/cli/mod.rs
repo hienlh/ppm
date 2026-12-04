@@ -548,7 +548,24 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
                 println!("Usage: ppm status [options]\n\nShow PPM daemon status\n\nOptions:\n  -a, --all   Show all PPM and cloudflared processes\n  --json      Output as JSON\n  -h, --help  display help for command");
                 return;
             }
-            other => fail(&format!("unknown option '{other}'")),
+            // Commander expands a short cluster flag by flag: the first unknown flag and everything
+            // after it is the unknown option (`-ahx` names `-hx`), refused as `error: …` on stderr.
+            other if other.starts_with('-') && !other.starts_with("--") && other.len() > 2 => {
+                let flags: Vec<char> = other[1..].chars().collect();
+                for (k, c) in flags.iter().enumerate() {
+                    if *c == 'a' {
+                        show_all = true;
+                    } else {
+                        let rest: String = flags[k..].iter().collect();
+                        eprintln!("error: unknown option '-{rest}'");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            other => {
+                eprintln!("error: unknown option '{other}'");
+                std::process::exit(1);
+            }
         }
     }
     if !as_json {

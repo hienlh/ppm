@@ -283,6 +283,14 @@ console.log("# phase 8b: --help as the value of an option is a value, not a help
   await same(["projects", "add", dir, "--name", "x", "--help"]);
   await same(["projects", "add", dir, "--name=x", "--help"]);
   await same(["projects", "add", "--help", dir]);
+  // A short cluster is help only when what remains is exactly `-h` (`-ah`); otherwise it is an unknown option.
+  const cluster = await same(["status", "-ah"]);
+  check("status -ah shows the page, exit 0", cluster.rs.exitCode === 0 && cluster.rs.stdout.includes("Usage: ppm status"), cluster.rs);
+  const bad1 = await same(["status", "-hxyz"]);
+  check("status -hxyz: unknown option '-hxyz', exit 1", bad1.rs.exitCode === 1 && bad1.rs.stderr.includes("error: unknown option '-hxyz'"), bad1.rs);
+  const bad2 = await same(["status", "-ahx"]);
+  check("status -ahx: unknown option '-hx', exit 1", bad2.rs.exitCode === 1 && bad2.rs.stderr.includes("error: unknown option '-hx'"), bad2.rs);
+  await same(["status", "-ax"]);
   const added = await same(["projects", "add", dir, "--name", "--help"]);
   check("--help as the name added a project (no page printed)", added.rs.exitCode === 0 && !added.rs.stdout.includes("Usage:"), added.rs);
   // The skills listing names this side's skill roots (a path in TS, `embedded:` in Rust), so only the

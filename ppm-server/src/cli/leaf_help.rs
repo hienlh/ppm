@@ -110,7 +110,11 @@ fn asks_for_help(args: &[String], options: &[(String, Arity)]) -> bool {
             let flags: Vec<char> = arg[1..].chars().collect();
             for (k, c) in flags.iter().enumerate() {
                 if *c == 'h' {
-                    return true;
+                    // Help only as the whole remaining token (`-ah`); `-hxyz` / `-ahx` are unknown options.
+                    if k + 1 == flags.len() {
+                        return true;
+                    }
+                    break;
                 }
                 match arity(&format!("-{c}")) {
                     Some(Arity::Flag) => continue,
@@ -199,6 +203,8 @@ mod tests {
         assert!(page_for(&args(&["start", "-p9000", "-h"])).is_some());
         assert!(page_for(&args(&["start", "-ph"])).is_none());
         assert!(page_for(&args(&["status", "-ah"])).is_some());
+        assert!(page_for(&args(&["status", "-hxyz"])).is_none());
+        assert!(page_for(&args(&["status", "-ahx"])).is_none());
     }
 
     #[test]
