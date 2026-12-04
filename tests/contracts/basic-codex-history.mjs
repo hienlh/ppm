@@ -251,9 +251,13 @@ for (const [name, id] of Object.entries(ids)) {
 // A chat asked for by the id it had before Codex named its thread: the thread's history, and the id it goes by now.
 {
   const old = "c2000000-0000-4000-8000-0000000000aa";
-  tsDb.query("INSERT INTO session_metadata(session_id, project_name, project_path, provider_id, migrated_to) VALUES(?, 'proj', ?, 'codex', ?)").run(old, roots.ts, ids.items);
-  rsDb.query("INSERT INTO chat_sessions(id, project, title, created) VALUES(?, 'proj', 'old', '2026-11-02T08:00:00.000Z')").run(old);
-  rsDb.query("INSERT INTO codex_sessions(id, thread_id) VALUES(?, ?)").run(old, ids.items);
+  const ts = new Database(HOMES.ts + "/ppm.db");
+  ts.query("INSERT INTO session_metadata(session_id, project_name, project_path, provider_id, migrated_to) VALUES(?, 'proj', ?, 'codex', ?)").run(old, roots.ts, ids.items);
+  ts.close();
+  const rs = new Database(HOMES.rs + "/ppm-rs.db");
+  rs.query("INSERT INTO chat_sessions(id, project, title, created) VALUES(?, 'proj', 'old', '2026-11-02T08:00:00.000Z')").run(old);
+  rs.query("INSERT INTO codex_sessions(id, thread_id) VALUES(?, ?)").run(old, ids.items);
+  rs.close();
   const migrated = await compare("an older id: the thread's history", base(old), "GET", undefined, { normalize: undated });
   sameShape("an older id", migrated);
   check("an older id: the answer names the id the chat goes by", migrated[0].body?.data?.canonicalSessionId === ids.items, migrated[0].body?.data?.canonicalSessionId);
