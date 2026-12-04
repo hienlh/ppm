@@ -5,7 +5,7 @@
 // stderr (minus the per-binary "→ …" / "[config]" notices and the database's file name). Phase 1
 // has no server, phase 2 runs both CLIs against a live server of their own side with a real
 // extension host, so `ext run` and the aliases execute a fixture extension.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 
 const PORTS = {
   ts: Number(process.env.PPM_TS_PORT || 8485),
@@ -188,6 +188,93 @@ await same(["ext", "run", "--timeout", "5000", "x"]);
 await same(["ext", "run", "--timeout=99999999999999999999", "x"]);
 await same(["ext", "run", "x", "--", "--json", "--timeout", "1"]);
 await same(["ext", "run", "x", "--unknown", "-z"]);
+
+// =========================================================================
+// Phase 1b — aliases discovered from disk, with no server and no catalog row
+// =========================================================================
+// Both CLIs read `<home>/extensions/node_modules`: a dev-link is an extension whether or not a
+// server ever recorded it, and one with no row in the database counts as enabled.
+console.log("# phase 1b: aliases on disk");
+const DB_FILES = { ts: `${HOMES.ts}/ppm.db`, rs: `${HOMES.rs}/ppm-rs.db` };
+const linkDir = (side) => `${HOMES[side]}/extensions/node_modules`;
+function linkFixtures(side) {
+  mkdirSync(linkDir(side), { recursive: true });
+  symlinkSync(MIDDAY, `${linkDir(side)}/midday.demo`);
+  symlinkSync(AAA, `${linkDir(side)}/aaa.demo`);
+}
+function unlinkFixtures(side) {
+  // The home is this run's scratch directory.
+  if (!HOMES[side].startsWith("/scratch/")) throw new Error(`refusing to clean ${HOMES[side]}`);
+  rmSync(`${HOMES[side]}/extensions`, { recursive: true, force: true });
+}
+const rootHelp = async (side, env = {}) => runCli(side, ["--help"], env);
+const aliasLine = (help, name) => help.split("\n").find((l) => l.startsWith(`  ${name} [args...]`));
+for (const side of SIDES) linkFixtures(side);
+{
+  // Root help: the on-disk aliases are listed (`aaa.demo` sorts first and keeps `midday`), the
+  // refused ones are not.
+  for (const side of SIDES) {
+    const help = (await rootHelp(side)).stdout;
+    check(
+      `${side}: on-disk aliases are listed`,
+      /^ {2}midday \[args\.\.\.\] +From aaa$/m.test(help) &&
+        aliasLine(help, "only-aaa") !== undefined &&
+        aliasLine(help, "plain") !== undefined &&
+        !/^ {2}(Bad|ghost|start) \[args/m.test(help),
+      help,
+    );
+  }
+  // With no server running the alias reaches the same refusal as `ext run`.
+  await same(["midday", "x"]);
+  await same(["midday", "x", "--json"]);
+  await same(["only-aaa"]);
+  // PPM_DEBUG names every refusal, in the same order, and only then.
+  const debug = { ts: await rootHelp("ts", { PPM_DEBUG: "1" }), rs: await rootHelp("rs", { PPM_DEBUG: "1" }) };
+  const refusals = (r) => r.stderr.split("\n").filter((l) => l.startsWith("extension CLI alias"));
+  check("PPM_DEBUG: refusals match", refusals(debug.ts).join("\n") === refusals(debug.rs).join("\n"), debug);
+  for (const line of [
+    'extension CLI alias "start" from midday.demo refused: builtin',
+    'extension CLI alias "Bad" from midday.demo refused: invalid-name',
+    'extension CLI alias "ghost" from midday.demo refused: undeclared-command',
+    'extension CLI alias "midday" from midday.demo refused: duplicate',
+  ]) {
+    for (const side of SIDES) check(`${side}: PPM_DEBUG says ${line}`, refusals(debug[side]).includes(line), debug[side].stderr);
+  }
+  const quiet0 = { ts: await rootHelp("ts"), rs: await rootHelp("rs") };
+  for (const side of SIDES) check(`${side}: no PPM_DEBUG, no refusal lines`, !quiet0[side].stderr.includes("refused:"), quiet0[side].stderr);
+}
+// A catalog row that says disabled switches the alias off, on the side's own table.
+{
+  const { Database } = await import("bun:sqlite");
+  const manifest = (name) => JSON.stringify({ id: name, version: "1.2.3", main: "index.js" });
+  const ts = new Database(DB_FILES.ts);
+  ts.exec(
+    "CREATE TABLE IF NOT EXISTS extensions (id TEXT PRIMARY KEY, version TEXT NOT NULL, display_name TEXT, description TEXT, icon TEXT, enabled INTEGER DEFAULT 1, manifest TEXT NOT NULL, installed_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now')))",
+  );
+  ts.query("INSERT OR REPLACE INTO extensions (id, version, display_name, enabled, manifest) VALUES (?, '1.2.3', ?, 0, ?)").run("aaa.demo", "aaa.demo", manifest("aaa.demo"));
+  ts.close();
+  const rs = new Database(DB_FILES.rs);
+  rs.exec("CREATE TABLE IF NOT EXISTS extension_catalog(id TEXT PRIMARY KEY, folder TEXT NOT NULL, manifest TEXT NOT NULL, enabled INTEGER NOT NULL)");
+  rs.query("INSERT OR REPLACE INTO extension_catalog (id, folder, manifest, enabled) VALUES (?, ?, ?, 0)").run("aaa.demo", AAA, manifest("aaa.demo"));
+  rs.close();
+  for (const side of SIDES) {
+    const help = (await rootHelp(side)).stdout;
+    // `aaa.demo` is off, so `midday` is `midday.demo`'s and `only-aaa` is gone.
+    check(
+      `${side}: a disabled row switches its aliases off`,
+      aliasLine(help, "only-aaa") === undefined && /^ {2}midday \[args\.\.\.\] +Say hello from midday$/m.test(help),
+      help,
+    );
+  }
+  await same(["midday", "x"], {}, "disabled aaa");
+  const cleanTs = new Database(DB_FILES.ts);
+  cleanTs.query("DELETE FROM extensions WHERE id = 'aaa.demo'").run();
+  cleanTs.close();
+  const cleanRs = new Database(DB_FILES.rs);
+  cleanRs.query("DELETE FROM extension_catalog WHERE id = 'aaa.demo'").run();
+  cleanRs.close();
+}
+for (const side of SIDES) unlinkFixtures(side);
 
 // =========================================================================
 // Phase 2 — against a running server of each side
