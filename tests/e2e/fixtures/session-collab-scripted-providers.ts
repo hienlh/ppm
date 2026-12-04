@@ -177,8 +177,10 @@ async function* runTurn(input: {
       holds.add(hold);
       try {
         while (!stream.ended && !hold.released) {
-          // A scheduled message is sent `later`: the real providers keep it for a turn of its own.
-          const at = stream.queue.findIndex((p) => !decodeMessageBlocks(p.message).scheduleRun);
+          // A scheduled message is sent `later`, and so is PPM's own (a deferred card's outcome): the
+          // real providers keep a `later` message for a turn of its own.
+          const at = stream.queue.findIndex((p) => !decodeMessageBlocks(p.message).scheduleRun
+            && (p.opts as { priority?: string } | undefined)?.priority !== "later");
           const read = at === -1 ? undefined : stream.queue.splice(at, 1)[0];
           if (read) {
             // Read inside the running turn, the way each provider reads a message sent mid-turn.

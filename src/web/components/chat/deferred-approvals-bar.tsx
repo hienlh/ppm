@@ -22,6 +22,8 @@ async function fetchDeferred(sessionId: string): Promise<DeferredApprovalView[]>
 
 /** "21:09": when a card was asked for, as the person reads a clock. */
 const clockTime = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+/** "Thu 21:09": a card waits a day, so its deadline is the same clock time on another day and names the day. */
+const dayTime = (ms: number): string => new Date(ms).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
 
 export function DeferredApprovalsBar({ sessionId }: { sessionId: string | null }) {
   const [cards, setCards] = useState<DeferredApprovalView[]>([]);
@@ -47,7 +49,7 @@ export function DeferredApprovalsBar({ sessionId }: { sessionId: string | null }
         <div key={card.id} className="overflow-hidden rounded-xl border border-border shadow-sm">
           <p className="flex items-center gap-1.5 border-b border-border px-3 py-1.5 text-xs text-text-subtle">
             <Clock className="size-3.5 shrink-0" />
-            Asked at {clockTime(card.createdAt)}, waits until {clockTime(card.expiresAt)}. The chat goes on meanwhile; PPM tells it your answer.
+            Asked at {clockTime(card.createdAt)}, waits until {dayTime(card.expiresAt)}. The chat goes on meanwhile; PPM tells it your answer.
           </p>
           <CollabApprovalCard requestId={card.id} input={card.input} />
         </div>
