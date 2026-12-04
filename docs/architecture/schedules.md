@@ -135,14 +135,20 @@ allowed a card. Code in `src/services/schedule-proposals/`.
   `review_in_ppm`). Allowing re-checks the file, the default provider and that the folder is still
   a registered project, then saves exactly what was shown. Allowed, denied, stale or expired, the
   chat is told in a `ppm_ui` message, whose turn counts as unattended (`markTurnUnattended`), so
-  nothing in it may ask for anything. Kept in `deferred-approvals[.<profile>].json` beside the
-  database rather than a table, so it takes no migration number; written whole to a temp file and
-  renamed, so a server dying mid-write leaves the previous file. The file is **not** in `ppm
-  backup` snapshots (those hold the database and the vault files): a lost or restored file loses
-  the cards waiting in it, accepted because each is one proposal the chat can make again; at start
-  the Assistant's mirror of a card no longer known is closed, saying so
-  (`startDeferredApprovals`). The Assistant's own `schedule_propose_script` defers the same way, and
-  its cards wait in its own window (desktop) or tab (phone).
+  nothing in it may ask for anything, not even a provider's own approval, a `db_execute` change or
+  a vault unlock. Kept in `deferred-approvals[.<profile>].json` beside the database rather than a
+  table, so it takes no migration number; written whole to a temp file that is fsynced before it
+  is renamed over the old one, so a crash or a power cut leaves the previous file or the new one.
+  An unreadable file is set aside as `<file>.corrupt-<ms>` (never overwritten) and read as empty.
+  The file is **not** in `ppm backup` snapshots (those hold the database and the vault files): a
+  lost, restored or unreadable file loses the cards waiting in it, accepted because each is one
+  proposal the chat can make again. At start each card the Assistant still mirrors but the file no
+  longer knows is closed, and the chat that proposed it is told (`startDeferredApprovals`). Before a
+  card runs: its deadline is checked again (a late timer runs nothing), a hash of the card shown and
+  its payload taken at creation must still match (an edited file runs nothing), and its
+  `executing` status must be saved first (a failed save runs nothing, 503). The Assistant's own
+  `schedule_propose_script` defers the same way, and its cards wait in its own window (desktop) or
+  tab (phone).
 - **What is created is what was shown.** The schedule is saved from the same frozen proposal the
   card was built from (`proposalRouteBody`, created on). After the answer, a `file` hashing
   differently, or a default provider that changed, creates nothing (`stale`); after the save the

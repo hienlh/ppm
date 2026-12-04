@@ -104,44 +104,67 @@ export const deferredApprovals = createDeferredApprovals({
     });
   },
   async tell(r, text) {
-    const control = chatControl();
-    if (!control) throw new Error("no chat control yet");
-    await listenForResultTurns();
-    const clientMessageId = `${RESULT_ID_PREFIX}${randomUUID()}`;
-    resultMessages.add(clientMessageId);
-    while (resultMessages.size > 200) resultMessages.delete(resultMessages.values().next().value!);
-    const message = `PPM, about ${what(r)} (its card was shown at ${new Date(r.createdAt).toISOString()}): ${text}`;
-    const sent = await control.sendUserMessage(r.sessionId, message, {
-      origin: "ppm_ui", projectName: r.projectName, providerId: r.providerId, clientMessageId,
-    });
-    if (!sent.ok) {
-      resultMessages.delete(clientMessageId);
-      throw new Error(sent.error);
-    }
+    await sendPpmNotice(r.sessionId, r.projectName, r.providerId,
+      `PPM, about ${what(r)} (its card was shown at ${new Date(r.createdAt).toISOString()}): ${text}`);
   },
 });
 
 /**
+ * Tells a chat, as a message from PPM, how one of its deferred cards ended. The turn it opens is
+ * PPM's, with nobody in it (`markTurnUnattended`). Throws when the message could not be delivered.
+ */
+async function sendPpmNotice(sessionId: string, projectName: string, providerId: string, message: string): Promise<void> {
+  const control = chatControl();
+  if (!control) throw new Error("no chat control yet");
+  await listenForResultTurns();
+  const clientMessageId = `${RESULT_ID_PREFIX}${randomUUID()}`;
+  resultMessages.add(clientMessageId);
+  while (resultMessages.size > 200) resultMessages.delete(resultMessages.values().next().value!);
+  const sent = await control.sendUserMessage(sessionId, message, { origin: "ppm_ui", projectName, providerId, clientMessageId });
+  if (!sent.ok) {
+    resultMessages.delete(clientMessageId);
+    throw new Error(sent.error);
+  }
+}
+
+/** What a chat is told when the record of its deferred card is gone (the file lost, restored or unreadable). */
+export const LOST_CARD_NOTICE = "its record was lost (PPM could not read it back), so it no longer waits and nothing "
+  + "will be created from it. Propose it again if it is still wanted.";
+
+/**
  * Server start: deferred cards are armed again (overdue ones expire, and their chats are told).
- * The file is not in `ppm backup` (it lives beside the database, not in it), so a restored or lost
- * file loses its cards; the Assistant's mirror of a card no longer known is then closed, saying so,
- * rather than waiting forever on the phone's pinned desk.
+ * The file is not in `ppm backup` (it lives beside the database, not in it), and an unreadable
+ * one is set aside, so its cards can be lost. Each card the Assistant still mirrors but the file
+ * no longer knows is then closed, and the chat that proposed it is told, since it was promised a
+ * message about it. A card the file knows as decided was told already; its mirror just closes.
  */
 export async function startDeferredApprovals(): Promise<void> {
   deferredApprovals.start();
   try {
-    const [{ listOpenCardRows }, { assistantCards }] = await Promise.all([
+    const [{ listOpenCardRows }, { assistantCards }, { getSessionProvider }] = await Promise.all([
       import("../assistant-cards/assistant-cards-db.ts"),
       import("../assistant-cards/assistant-cards.service.ts"),
+      import("../db.service.ts"),
     ]);
     for (const row of listOpenCardRows(["approval"])) {
       const requestId = row.payload.requestId;
       if (row.payload.answerInPpm !== "review_in_ppm" || !requestId || deferredApprovals.waiting(requestId)) continue;
+      const lost = !deferredApprovals.has(requestId);
       assistantCards.transition(row.id, "resolved", {
         by: "ppm", channel: "ppm", at: assistantClock.now(),
-        note: "This card no longer waits: its record was lost or it ended while PPM was down. Nothing more will be created from it.",
+        note: lost
+          ? "This card's record was lost, so it no longer waits and nothing will be created from it."
+          : "This card ended while PPM was down.",
       });
-      log.info(`card ${row.id}: mirror of lost deferred card ${requestId} closed`);
+      log.info(`card ${row.id}: mirror of ${lost ? "lost" : "ended"} deferred card ${requestId} closed`);
+      if (!lost || !row.sessionId) continue;
+      const card = assistantCards.toCard(row);
+      const providerId = row.payload.chat?.providerId ?? getSessionProvider(row.sessionId) ?? "claude";
+      try {
+        await sendPpmNotice(row.sessionId, card.projectName ?? "", providerId, `PPM, about the card you proposed earlier ("${card.title}"): ${LOST_CARD_NOTICE}`);
+      } catch (e) {
+        log.warn(`card ${row.id}: the chat of lost deferred card ${requestId} could not be told: ${(e as Error).message}`);
+      }
     }
   } catch (e) {
     log.warn(`mirrors of lost deferred cards not checked: ${(e as Error).message}`);
