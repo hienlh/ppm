@@ -240,6 +240,12 @@ await scenario("Codex refusal returned by turn/start", "codex", "fixture-codex-s
   assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry").map((e) => e[2]), ["next"]);
   assert.equal(t.rejected.answer, "next");
 }, { next: true, unnamedTurns: true }));
+// The switch's new app-server reads the next account's MCP config again: its own servers are set
+// to ask, the refused account's are not carried over, and PPM's own server never asks.
+await scenario("Codex switch sets the next account's MCP servers to ask", "codex", "fixture-codex-switch-mcp", Object.assign((t) => {
+  assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry").map((e) => e[2]), ["next"]);
+  assert.equal(t.rejected.answer, 'next {"mcp_servers.next_tools.default_tools_approval_mode": "prompt"}');
+}, { mode: "default" }));
 await scenario("Codex steered follow-up replayed on account 2", "codex", "fixture-codex-switch-steer", Object.assign((t) => {
   assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry").map((e) => e[2]), ["next"]);
   assert.equal(t.rejected.answer, "next-steered");
