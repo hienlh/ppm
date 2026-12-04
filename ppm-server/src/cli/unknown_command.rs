@@ -175,7 +175,10 @@ mod tests {
 
     #[test]
     fn aliases_join_the_suggestions_only_after_a_word() {
-        assert_eq!(err(&["helo"], &["hello"]), "error: unknown command 'helo'\n(Did you mean hello?)\n");
+        assert_eq!(
+            err(&["guardhelo"], &["guardhello"]),
+            "error: unknown command 'guardhelo'\n(Did you mean guardhello?)\n"
+        );
         assert_eq!(err(&["--versio"], &["hello"]), "error: unknown option '--versio'\n(Did you mean --version?)\n");
     }
 

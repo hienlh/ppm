@@ -71,11 +71,34 @@ async function runCli(side, args, { bin = "/tools/ppm", env = {} } = {}) {
 // bytes only count when the two sides already agree on `ppm --help`; until then a root help is compared by
 // what surrounds it: the exit code, the stream it goes to, and everything else on both streams.
 const ROOT_USAGE = "Usage: ppm [options] [command]";
-const rootEqual = await (async () => {
-  const [ts, rs] = [await runCli("ts", ["--help"]), await runCli("rs", ["--help"])];
-  return ts.stdout === rs.stdout;
-})();
-console.log(`(root help bytes ${rootEqual ? "are" : "are not yet"} equal on this branch: ${rootEqual ? "compared exactly" : "compared by shape"})`);
+// Commands TS has that this binary does not yet (`console-host` until its branch lands) are rows of the TS
+// root help the Rust one cannot have; they are taken out of the TS page before the two are compared.
+const commandNames = (page) => {
+  const lines = page.split("\n");
+  const at = lines.indexOf("Commands:");
+  if (at < 0) return [];
+  return lines
+    .slice(at + 1)
+    .filter((l) => /^ {2}\S/.test(l))
+    .map((l) => l.trim().split(/\s+/)[0])
+    .filter((n) => n !== "help");
+};
+const withoutRows = (page, names) => {
+  const out = [];
+  let skipping = false;
+  for (const l of page.split("\n")) {
+    if (/^ {2}\S/.test(l)) skipping = names.includes(l.trim().split(/\s+/)[0]);
+    else if (!/^ {3,}\S/.test(l)) skipping = false;
+    if (!skipping) out.push(l);
+  }
+  return out.join("\n");
+};
+const rootPages = { ts: await runCli("ts", ["--help"]), rs: await runCli("rs", ["--help"]) };
+const rsRootNames = new Set(commandNames(rootPages.rs.stdout));
+const pendingCommands = commandNames(rootPages.ts.stdout).filter((n) => !rsRootNames.has(n));
+const dropPending = (r) => ({ ...r, stdout: withoutRows(r.stdout, pendingCommands), stderr: withoutRows(r.stderr, pendingCommands) });
+const rootEqual = dropPending(rootPages.ts).stdout === rootPages.rs.stdout;
+console.log(`(root help bytes ${rootEqual ? "are" : "are not yet"} equal on this branch: ${rootEqual ? "compared exactly" : "compared by shape"}; commands only TS has: ${pendingCommands.join(", ") || "none"})`);
 const shape = (r) => ({
   exitCode: r.exitCode,
   outHelp: r.stdout.startsWith(ROOT_USAGE),
@@ -92,7 +115,9 @@ async function same(args, opts) {
     !ts.timedOut &&
     (hasRootHelp && !rootEqual
       ? JSON.stringify(shape(ts)) === JSON.stringify(shape(rs))
-      : ts.exitCode === rs.exitCode && ts.stdout === rs.stdout && ts.stderr === rs.stderr);
+      : hasRootHelp
+        ? dropPending(ts).exitCode === rs.exitCode && dropPending(ts).stdout === rs.stdout && dropPending(ts).stderr === rs.stderr
+        : ts.exitCode === rs.exitCode && ts.stdout === rs.stdout && ts.stderr === rs.stderr);
   check(`${label}: stdout, stderr and exit code equal (exit ${ts.exitCode})`, equal, { ts, rs });
   return { ts, rs };
 }

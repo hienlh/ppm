@@ -49,6 +49,7 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --setenv PATH /tools:/usr/bin \
     --setenv HOME /scratch/home \
     --setenv PPM_RS_PORT "${PPM_RS_PORT:-8483}" \
+    --setenv PPM_GUARD_STRICT "${PPM_GUARD_STRICT:-0}" \
     --setenv PPM_HOME /scratch/reference \
     --setenv PPM_RS_HOME /scratch/rust \
     /tools/bun "/contracts/${suite}.mjs"
