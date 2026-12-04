@@ -320,6 +320,15 @@ await pair("duplicate", ["db", "duplicate", "ro"], { expect: (r) => ok(r) && r.s
 await pair("list after edits", ["db", "list"], { expect: ok });
 await pair("test: SQLite", ["db", "test", "ro"], { expect: (r) => ok(r) && r.stdout.includes("Connection successful") });
 await pair("test: unknown", ["db", "test", "ghost"], { expect: (r) => r.exitCode === 1 });
+{
+  // Known difference (docs/deviations.md): the reference's test counts rows with an unescaped table name, so a
+  // quote in one fails the whole test; Rust quotes the name and succeeds.
+  const ts = await runCli("ts", ["db", "test", "odd"], {});
+  const rs = await runCli("rs", ["db", "test", "odd"], {});
+  check("test: SQLite with a quote in a table name — TS fails on it, Rust succeeds (deviation)",
+    ts.exitCode === 1 && /unrecognized token/.test(ts.stdout + ts.stderr) && rs.exitCode === 0 && rs.stdout.includes("Connection successful"),
+    JSON.stringify({ ts, rs }, null, 1));
+}
 await pair("test: PostgreSQL that refuses the connection", ["db", "test", "pg"], { expect: (r) => r.exitCode === 1 });
 await pair("test: asks for a password, no terminal", ["db", "test", "my"], { expect: (r) => r.exitCode === 1 && r.stderr.includes("no terminal") });
 await pair("import: no file", ["db", "import", "{FX}/gone.json"], { expect: fails("File not found:") });
@@ -338,17 +347,48 @@ await pair("edit: bad password mode", ["db", "edit", "pg", "--password-mode", "n
 await pair("edit: a path in PPM's own folder", ["db", "edit", "aion", "-f", "{DB}"], { expect: fails("protected location") });
 await pair("remove: unknown", ["db", "remove", "ghost"], { expect: fails("Connection not found:") });
 await pair("remove", ["db", "remove", "blank"], { expect: (r) => ok(r) && r.stdout.includes("Removed connection:") });
-await pair("driver list (the Rust MySQL driver is built in)", ["db", "driver", "list"], {
-  expect: (r) => ok(r) && r.stdout.includes("not installed"),
-  loose: (r) => r.stdout.includes("| mysql") && r.stdout.includes("| ssh") && r.stdout.includes("installed"),
+// The Status cell of one driver's row in the `driver list` table.
+const driverStatus = (stdout, id) => {
+  const line = stdout.split("\n").find((l) => l.startsWith("| " + id + " "));
+  return line ? line.split("|").map((c) => c.trim()).filter(Boolean).pop() : undefined;
+};
+await pair("driver list (the Rust MySQL driver is built in; SSH is missing until installed, as in TS)", ["db", "driver", "list"], {
+  expect: (r) => ok(r) && driverStatus(r.stdout, "mysql") === "not installed" && driverStatus(r.stdout, "ssh") === "not installed",
+  loose: (r) => driverStatus(r.stdout, "mysql") === "installed" && driverStatus(r.stdout, "ssh") === "not installed",
 });
 await pair("driver list --json", ["db", "driver", "list", "--json"], {
-  expect: ok,
-  loose: (r) => JSON.parse(r.stdout).map((d) => d.id).join() === "mysql,ssh",
+  expect: (r) => ok(r) && JSON.parse(r.stdout).every((d) => d.state === "missing"),
+  loose: (r) => {
+    const drivers = JSON.parse(r.stdout);
+    const [mysql, ssh] = drivers;
+    return drivers.map((d) => d.id).join() === "mysql,ssh" && mysql.state === "installed" && mysql.installed?.builtIn === true && ssh.state === "missing" && ssh.installed === null;
+  },
 });
 await pair("driver remove: unknown id", ["db", "driver", "remove", "nope"], { expect: (r) => r.exitCode === 1 });
 await pair("driver install: unknown id", ["db", "driver", "install", "nope"], { expect: (r) => r.exitCode === 1 });
 await pair("db --help", ["db", "--help"], { expect: ok });
+// Help pages: the group, every subcommand (read from TS's own list), the nested `driver` group, and the `help` forms.
+{
+  const names = (page) => {
+    const lines = page.split("\n");
+    return lines.slice(lines.indexOf("Commands:") + 1).filter((l) => /^  \S/.test(l)).map((l) => l.trim().split(/\s+/)[0]).filter((n) => n !== "help");
+  };
+  const group = await pair("db -h", ["db", "-h"], { expect: ok });
+  await pair("db (no subcommand)", ["db"], {});
+  await pair("db help", ["db", "help"], { expect: ok });
+  const subs = names(group.ts.stdout);
+  check("the TS db help lists the subcommands", subs.length >= 12, group.ts.stdout);
+  for (const sub of subs) {
+    await pair(`db ${sub} --help`, ["db", sub, "--help"], { expect: ok });
+    await pair(`db help ${sub}`, ["db", "help", sub], { expect: ok });
+  }
+  await pair("db driver (no subcommand)", ["db", "driver"], {});
+  const driver = await pair("db driver --help", ["db", "driver", "--help"], { expect: ok });
+  for (const sub of names(driver.ts.stdout)) {
+    await pair(`db driver ${sub} --help`, ["db", "driver", sub, "--help"], { expect: ok });
+    await pair(`db driver help ${sub}`, ["db", "driver", "help", sub], { expect: ok });
+  }
+}
 await pair("db: an unknown subcommand", ["db", "nope"], { expect: (r) => r.exitCode === 1 });
 await pair("db query: missing sql", ["db", "query", "ro"], { expect: (r) => r.exitCode === 1 });
 await pair("db data --help", ["db", "data", "--help"], { expect: ok });
