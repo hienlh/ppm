@@ -196,7 +196,7 @@ async fn dev(client: &mut CliClient, local_path: &str) {
 }
 
 /// `ppmApiRequest` for a command that ends in `run()`'s `Error: …` line when the call fails.
-async fn request(
+pub(super) async fn request(
     client: &mut CliClient,
     method: &str,
     path: &str,
