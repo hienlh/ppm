@@ -1,5 +1,6 @@
-// Paired TS (76b70b9d1) == Rust contract for the CLI's help: `ppm`, `ppm help`, `ppm --help`, `ppm -h`, and
-// `ppm <family> --help` / `ppm help <family>` for every command the TS root help lists. Stdout, stderr (less the
+// Paired TS (76b70b9d1) == Rust contract for the CLI's help: `ppm`, `ppm help`, `ppm --help`, `ppm -h`,
+// `ppm help <unknown>` / `help help` / `help --help` / `help -V`, and `ppm <family> --help` / `ppm help <family>`
+// for every command the TS root help lists. Stdout, stderr (less the
 // TS `[db] ` lines) and the exit code must be byte-identical.
 //
 // A family is pending while ppm-rs does not dispatch it yet; its row is then missing from the Rust root help, which
@@ -80,7 +81,7 @@ const extra = [...rsNames].filter((n) => !tsNames.includes(n));
 check("the Rust root help lists no command TS lacks", extra.length === 0, "  extra: " + extra.join(", "));
 
 const strip = (r) => ({ ...r, stdout: withoutRows(r.stdout, pending), stderr: withoutRows(r.stderr, pending) });
-for (const args of [[], ["help"], ["--help"], ["-h"]]) {
+for (const args of [[], ["help"], ["--help"], ["-h"], ["help", "no-such-command"], ["help", "help"], ["help", "--help"], ["help", "-V"]]) {
   const label = `ppm ${args.join(" ")}`.trim();
   const ts = run("ts", args);
   const rs = run("rs", args);

@@ -954,9 +954,12 @@ pub(crate) fn page(
         out.extend(arguments.iter().map(|(t, d)| format_item(t, term_width, d, width)));
         out.push(String::new());
     }
-    out.push("Options:".to_owned());
-    out.extend(options.iter().map(|(t, d)| format_item(t, term_width, d, width)));
-    out.push(String::new());
+    // Commander leaves out an empty section (an alias command has `helpOption(false)`).
+    if !options.is_empty() {
+        out.push("Options:".to_owned());
+        out.extend(options.iter().map(|(t, d)| format_item(t, term_width, d, width)));
+        out.push(String::new());
+    }
     if !commands.is_empty() {
         out.push("Commands:".to_owned());
         out.extend(commands.iter().map(|(t, d)| format_item(t, term_width, d, width)));

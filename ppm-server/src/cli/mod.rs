@@ -122,23 +122,46 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
         }
     };
 
-    // Commander's `help <command>`: that command's own help.
-    let mut parsed = parsed;
-    if parsed.argv.get(1).map(String::as_str) == Some("help") && parsed.argv.len() > 2 {
-        let command = parsed.argv[2].clone();
-        parsed.argv.truncate(1);
-        parsed.argv.extend([command, "--help".to_owned()]);
-    }
     // The root help also lists the `ppm <alias>` commands extensions contribute.
-    let alias_rows = || -> Vec<(String, String)> {
+    let alias_rows = |parsed: &ProfileArgv| -> Vec<(String, String)> {
         CliContext::from_profile(profile.clone(), parsed.instance.clone())
             .map(|ctx| slice_d::extension_alias_help_rows(&ctx))
             .unwrap_or_default()
     };
+    // Commander's `help <command>`: a built-in command's own help (as `<command> --help`), an
+    // extension alias's page without running its handler, and for any other name (`help` itself
+    // included) the root help on stderr with exit 1. An option (`help -V`) is read as typed.
+    let mut parsed = parsed;
+    if parsed.argv.get(1).map(String::as_str) == Some("help") && parsed.argv.len() > 2 {
+        let command = parsed.argv[2].clone();
+        if !command.starts_with('-') && command != "help" {
+            if is_cli_subcommand(&["ppm".to_owned(), command.clone()]) {
+                parsed.argv.truncate(1);
+                parsed.argv.extend([command, "--help".to_owned()]);
+            } else {
+                let alias_page = CliContext::from_profile(profile.clone(), parsed.instance.clone())
+                    .ok()
+                    .and_then(|ctx| slice_d::extension_alias_help_page(&ctx, &command));
+                match alias_page {
+                    Some(page) => print!("{page}"),
+                    None => {
+                        eprint!("{}", root_help_text(&alias_rows(&parsed), true));
+                        std::process::exit(1);
+                    }
+                }
+                return Ok(());
+            }
+        } else if command == "help" {
+            eprint!("{}", root_help_text(&alias_rows(&parsed), true));
+            std::process::exit(1);
+        } else {
+            parsed.argv.remove(1);
+        }
+    }
     let cmd_args = &parsed.argv[1..];
     let Some(cmd) = cmd_args.first().map(String::as_str) else {
         // No command: Commander shows the help on stderr and exits 1.
-        eprint!("{}", root_help_text(&alias_rows(), true));
+        eprint!("{}", root_help_text(&alias_rows(&parsed), true));
         std::process::exit(1);
     };
     match cmd {
@@ -147,7 +170,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "-h" | "--help" | "help" => {
-            print!("{}", root_help_text(&alias_rows(), false));
+            print!("{}", root_help_text(&alias_rows(&parsed), false));
             return Ok(());
         }
         "autostart" => {

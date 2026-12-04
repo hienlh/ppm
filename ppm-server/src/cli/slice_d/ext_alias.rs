@@ -339,6 +339,24 @@ pub(crate) async fn run_alias(ctx: CliContext, name: &str, tokens: &[String]) {
 
 /// The root help's rows for the aliases, one per alias in the order the CLI registers them
 /// (extension id, then declaration order): `name [args...]` and its description.
+/// Commander's `ppm help <alias>`: the alias command's own page (`helpOption(false)`, so no
+/// `[options]` and no Options section; its one argument described). Its handler never runs.
+pub(crate) fn help_page(ctx: &CliContext, name: &str) -> Option<String> {
+    let alias = find(ctx, name)?;
+    let description = alias
+        .description
+        .clone()
+        .unwrap_or_else(|| format!("{}: {}", alias.extension_id, alias.command));
+    Some(super::cmdr::page(
+        &format!("ppm {} [args...]", alias.name),
+        &description,
+        &[("args".to_owned(), format!("passed to {}; try --help", alias.command))],
+        &[],
+        &[],
+        super::cmdr::stream_help_width(false),
+    ))
+}
+
 pub(crate) fn root_help_rows(ctx: &CliContext) -> Vec<(String, String)> {
     snapshot(ctx)
         .aliases
