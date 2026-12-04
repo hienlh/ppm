@@ -77,7 +77,7 @@ fn open_schedules_db(ctx: &CliContext) -> Option<Connection> {
 }
 
 /// `Number(text)`: blank is 0, what is not a number is NaN.
-pub(super) fn js_num(text: &str) -> f64 {
+pub(crate) fn js_num(text: &str) -> f64 {
     let t = js_trim(text);
     match t {
         "" => 0.0,
