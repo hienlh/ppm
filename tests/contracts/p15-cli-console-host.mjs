@@ -78,6 +78,7 @@ const ok = (r) => r.exitCode === 0;
 const fails = (r) => r.exitCode === 1;
 
 const statsFile = (side) => join(HOMES[side], "console-host-paths.json");
+/** `text` is a string or raw bytes (a Buffer), written as it is to each side's file. */
 function writeStats(text) {
   for (const side of SIDES) {
     mkdirSync(HOMES[side], { recursive: true });
@@ -118,6 +119,48 @@ writeStats(JSON.stringify({ counts: { relay: 1 }, last: { path: "legacy", at: "2
 await pair("status --json: no PPM, a partial file and a last without a reason", ["console-host", "status", "--json"], { expect: ok });
 writeStats("{not json");
 await pair("status: no PPM, a file that is not JSON", ["console-host", "status"], { expect: ok });
+// Raw file fixtures: what `readFileSync(file, "utf8")` and the engine's `JSON.parse` make of the bytes.
+const counts = (c) => JSON.stringify({ counts: c });
+writeStats('{"counts":{"direct":1e1,"direct-window":1.0,"relay":-0,"legacy":2.5,"blocked":1E+1},"fallbacks":1e0}');
+await pair("status --json: whole numbers written as 1e1, 1.0, -0 and 1E+1", ["console-host", "status", "--json"], {
+  expect: (r) => ok(r) && JSON.parse(r.stdout).paths.counts.direct === 10 && JSON.parse(r.stdout).paths.counts["direct-window"] === 1 && JSON.parse(r.stdout).paths.counts.blocked === 10,
+});
+writeStats('{"counts":{"direct":1e400,"relay":3},"fallbacks":2}');
+await pair("status --json: a count of 1e400 (Infinity) drops that count, not the file", ["console-host", "status", "--json"], {
+  expect: (r) => ok(r) && JSON.parse(r.stdout).paths.counts.relay === 3 && JSON.parse(r.stdout).paths.fallbacks === 2,
+});
+writeStats(JSON.stringify({ counts: { direct: 2 }, last: { path: "relay", at: "x", reason: "\u{1F600}".repeat(50) } }));
+await pair("status --json: a reason of 50 emoji is cut to 40 (80 UTF-16 units)", ["console-host", "status", "--json"], {
+  expect: (r) => ok(r) && [...JSON.parse(r.stdout).paths.last.reason].length === 40,
+});
+writeStats(JSON.stringify({ counts: { direct: 2 }, last: { path: "relay", at: "x", reason: "a".repeat(79) + "\u{1F600}" } }));
+{
+  // One-sided (docs/deviations.md): JS keeps the lone high surrogate and `JSON.stringify` escapes it as `\\ud83d`;
+  // a Rust string cannot hold one, so ppm-rs prints U+FFFD in its place. Everything else is identical.
+  const raw = { ts: await runCli("ts", ["console-host", "status", "--json"]), rs: await runCli("rs", ["console-host", "status", "--json"]) };
+  const ts = { ...raw.ts, stdout: norm("ts", raw.ts.stdout) }, rs = { ...raw.rs, stdout: norm("rs", raw.rs.stdout) };
+  const head = '"' + "a".repeat(79);
+  check("status --json: a reason cut inside a surrogate pair (known one-sided difference)",
+    ts.exitCode === 0 && rs.exitCode === 0 &&
+      ts.stdout.includes(head + "\\ud83d\"") && rs.stdout.includes(head + "\uFFFD\"") &&
+      ts.stdout.replace("\\ud83d", "\uFFFD") === rs.stdout,
+    { ts: ts.stdout, rs: rs.stdout });
+}
+writeStats(Buffer.concat([Buffer.from('{"note":"'), Buffer.from([0xff, 0xfe]), Buffer.from('","counts":{"direct":7},"fallbacks":3}')]));
+await pair("status --json: bytes that are not UTF-8 in an unrelated string keep the counts", ["console-host", "status", "--json"], {
+  expect: (r) => ok(r) && JSON.parse(r.stdout).paths.counts.direct === 7,
+});
+writeStats(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(counts({ direct: 5 }))]));
+await pair("status --json: a file that starts with a byte order mark", ["console-host", "status", "--json"], { expect: ok });
+writeStats(Buffer.concat([Buffer.from('{"counts":{"direct":4},"last":{"path":"relay","at":"'), Buffer.from([0xc3]), Buffer.from('"}}')]));
+await pair("status --json: a truncated UTF-8 sequence inside a kept string", ["console-host", "status", "--json"], { expect: ok });
+writeStats('{"counts":{"direct":3},"counts":{"relay":4}}');
+await pair("status --json: a repeated key, the last one wins", ["console-host", "status", "--json"], { expect: ok });
+writeStats('{"counts":{"direct":9007199254740991,"relay":9007199254740992,"legacy":9007199254740993,"blocked":18446744073709551616}}');
+await pair("status --json: the largest safe integer is kept, the next ones are not", ["console-host", "status", "--json"], {
+  expect: (r) => ok(r) && JSON.parse(r.stdout).paths.counts.direct === 9007199254740991 && JSON.parse(r.stdout).paths.counts.relay === 0,
+});
+writeStats(null);
 writeStats(stats);
 
 // Inside an AI chat (`PPM_AI_CHAT=1`) a read still works and the emergency off is refused only by the server's rules.
