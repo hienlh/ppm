@@ -1938,16 +1938,6 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn rss_kib() -> Option<u64> {
-        let s = std::fs::read_to_string("/proc/self/status").ok()?;
-        for line in s.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                return rest.split_whitespace().next()?.parse().ok();
-            }
-        }
-        None
-    }
-
     #[test]
     fn large_transcript_listing_is_bounded_and_history_returns_413() {
         let dir = tempfile::tempdir().unwrap();
@@ -1968,17 +1958,17 @@ mod tests {
         f.set_len(200 * 1024 * 1024).unwrap();
         drop(f);
 
-        let before = rss_kib().unwrap_or(0);
+        // The bound is on what the call holds on this thread, never the process's RSS: cargo test
+        // runs tests on parallel threads of one process, and another test's allocation landing in
+        // the window (48 MiB from a second thread lifted RSS by 49 MiB here) is not this call's.
         let mut seen = HashSet::new();
         let mut budget = MAX_TRANSCRIPT_BYTES;
-        let err = load_history_inner(sid, std::slice::from_ref(&brain), 0, &mut seen, &mut budget)
-            .expect_err("200 MiB transcript must be rejected with 413");
+        let (res, peak) = crate::test_alloc::peak_heap_bytes(|| {
+            load_history_inner(sid, std::slice::from_ref(&brain), 0, &mut seen, &mut budget)
+        });
+        let err = res.expect_err("200 MiB transcript must be rejected with 413");
         assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
-        let after = rss_kib().unwrap_or(0);
-        assert!(
-            after.saturating_sub(before) < 32 * 1024,
-            "RSS grew too much on 200 MiB transcript: before={before}KiB after={after}KiB"
-        );
+        assert!(peak < 32 * 1024 * 1024, "the 200 MiB transcript held {peak} bytes of heap at once");
     }
 
     #[test]
