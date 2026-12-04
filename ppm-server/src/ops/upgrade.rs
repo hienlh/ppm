@@ -1614,10 +1614,10 @@ mod tests {
         // 3. PUT /api/upgrade/channel validates, persists, and resolves per channel.
         let tmp = tempfile::tempdir().unwrap();
         let server = crate::test_server(tmp.path());
-        // Seed a stale beta in status.json to verify stable filters it out.
+        // Seed a beta (newer than the rc) in status.json to verify stable filters it out.
         fs::write(
             server.home.join("status.json"),
-            r#"{"availableVersion":"0.27.0-beta.9"}"#,
+            r#"{"availableVersion":"0.29.0-beta.9"}"#,
         )
         .unwrap();
 
@@ -1637,7 +1637,7 @@ mod tests {
         let ok_beta = set_channel_with(
             server.clone(),
             Bytes::from_static(br#"{"channel":"beta"}"#),
-            |_| async { Some("0.27.0-beta.4".into()) },
+            |_| async { Some("0.29.0-beta.4".into()) },
         )
         .await;
         assert_eq!(ok_beta.status(), StatusCode::OK);
@@ -1646,13 +1646,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok_beta_json["data"]["channel"], "beta");
-        assert_eq!(ok_beta_json["data"]["availableVersion"], "0.27.0-beta.9");
+        assert_eq!(ok_beta_json["data"]["availableVersion"], "0.29.0-beta.9");
         assert_eq!(read_update_channel_for_home(&server.home), UpdateChannel::Beta);
 
         let ok_stable = set_channel_with(
             server.clone(),
             Bytes::from_static(br#"{"channel":"stable"}"#),
-            |_| async { Some("0.26.52".into()) },
+            |_| async { Some("0.28.1".into()) },
         )
         .await;
         assert_eq!(ok_stable.status(), StatusCode::OK);
@@ -1661,7 +1661,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok_stable_json["data"]["channel"], "stable");
-        assert_eq!(ok_stable_json["data"]["availableVersion"], "0.26.52");
+        assert_eq!(ok_stable_json["data"]["availableVersion"], "0.28.1");
         assert_eq!(read_update_channel_for_home(&server.home), UpdateChannel::Stable);
     }
 
