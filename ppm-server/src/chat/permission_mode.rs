@@ -110,9 +110,31 @@ pub(crate) fn record_project_bypass_approval(db: &Connection, project: &str) -> 
     Ok(())
 }
 
+/// Every id a chat's mode may be kept or asked under: `chat_ids` (itself, a Codex chat's id and thread id) plus the stored
+/// id behind an Antigravity `acp_id` or a Cursor `cli_id` the session list names it by, and those public ids of a stored id.
+pub(crate) fn mode_ids(db: &Connection, session: &str) -> rusqlite::Result<Vec<String>> {
+    let mut ids = crate::schedules::view::chat_ids(db, session)?;
+    for sql in ["SELECT id FROM antigravity_sessions WHERE acp_id=?1", "SELECT id FROM cursor_sessions WHERE cli_id=?1"] {
+        if let Some(stored) = db.query_row(sql, [session], |r| r.get::<_, String>(0)).optional()? {
+            ids.push(stored);
+        }
+    }
+    let stored = ids.clone();
+    for id in &stored {
+        for sql in ["SELECT acp_id FROM antigravity_sessions WHERE id=?1", "SELECT cli_id FROM cursor_sessions WHERE id=?1"] {
+            if let Some(public) = db.query_row(sql, [id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten() {
+                ids.push(public);
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
 /// `projectDefaultModeForSession`: the project default of the project a chat belongs to, under any id it has had.
 pub(crate) fn project_default_mode_for_session(db: &Connection, session: &str) -> Option<String> {
-    for id in crate::schedules::view::chat_ids(db, session).ok()? {
+    for id in mode_ids(db, session).ok()? {
         let project: Option<String> =
             db.query_row("SELECT project FROM chat_sessions WHERE id=?1", [&id], |r| r.get(0)).optional().ok().flatten();
         if let Some(project) = project {
@@ -124,7 +146,7 @@ pub(crate) fn project_default_mode_for_session(db: &Connection, session: &str) -
 
 /// `getStoredPermissionModeAnyAlias`.
 pub(crate) fn stored_any_alias(db: &Connection, session: &str) -> Option<String> {
-    crate::schedules::view::chat_ids(db, session).ok()?.into_iter().find_map(|id| {
+    mode_ids(db, session).ok()?.into_iter().find_map(|id| {
         db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?1", [&id], |r| r.get::<_, String>(0))
             .optional()
             .ok()
@@ -159,7 +181,7 @@ pub(crate) fn target_mode(
     session: &str,
     provider: &str,
 ) -> (String, &'static str) {
-    let entry = crate::schedules::view::chat_ids(db, session).unwrap_or_default().into_iter().find_map(|id| chats.get(&id));
+    let entry = mode_ids(db, session).unwrap_or_default().into_iter().find_map(|id| chats.get(&id));
     let provider = entry.map_or(provider, |e| e.provider.as_str());
     if let Some(live) = entry.filter(|e| e.running).and_then(|e| e.live_mode.clone()) {
         return (live, "running");

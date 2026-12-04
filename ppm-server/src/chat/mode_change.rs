@@ -258,7 +258,10 @@ fn known(db: &rusqlite::Connection, project: &str, id: &str) -> rusqlite::Result
     )?;
     let row: Option<(String, Option<String>)> = db
         .query_row(
-            "SELECT s.id,s.project FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1 LIMIT 1",
+            // The id the session list names a chat by: a Codex thread id, an Antigravity `acp_id` or a Cursor `cli_id`.
+            "SELECT s.id,s.project FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id
+             LEFT JOIN antigravity_sessions ag ON ag.id=s.id LEFT JOIN cursor_sessions cur ON cur.id=s.id
+             WHERE s.id=?1 OR c.thread_id=?1 OR ag.acp_id=?1 OR cur.cli_id=?1 LIMIT 1",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

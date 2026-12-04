@@ -1179,9 +1179,10 @@ impl Chats {
     ) -> Result<(String, &'static str), api::Failure> {
         let id = self.canonical_of(session);
         let (store_id, chosen) = (id.clone(), mode.to_owned());
-        api::db(server.clone(), move |db| {
+        let aliases = api::db(server.clone(), move |db| {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            for alias in crate::schedules::view::chat_ids(&tx, &store_id)? {
+            let aliases = super::permission_mode::mode_ids(&tx, &store_id)?;
+            for alias in &aliases {
                 tx.execute(
                     "INSERT INTO chat_permission_modes(id,mode) SELECT id,?2 FROM chat_sessions WHERE id=?1
                      ON CONFLICT(id) DO UPDATE SET mode=excluded.mode",
@@ -1189,10 +1190,14 @@ impl Chats {
                 )?;
             }
             tx.commit()?;
-            Ok(())
+            Ok(aliases)
         })
         .await?;
-        let restart = self.put_mode_in_force(server, session, &id, mode);
+        // An open chat is kept under its stored id, which an Antigravity or Cursor chat's listed id is not.
+        let open: Vec<String> =
+            self.entries().into_iter().filter_map(|(key, _)| key.rsplit_once('/').map(|(_, raw)| raw.to_owned())).collect();
+        let live = aliases.iter().find(|a| open.contains(a)).map_or(session, String::as_str);
+        let restart = self.put_mode_in_force(server, live, &id, mode);
         Ok((id, restart))
     }
     /// The live half of `applyChatPermissionMode`, for a mode already stored: the open chat adopts it and tells its tabs,
@@ -12671,6 +12676,104 @@ async fn the_schedule_route_answers_a_running_chats_mode_and_the_stored_one_once
     state.lock().unwrap()["phase"] = json!("idle");
     assert_eq!(mode("/api/schedules").await, json!("bypassPermissions"));
     assert_eq!(mode("/api/schedules/1").await, json!("bypassPermissions"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn the_mode_route_takes_the_listed_id_of_an_antigravity_or_cursor_chat() {
+    use axum::{body::Body, http::Request};
+    use rusqlite::OptionalExtension;
+    use tower::ServiceExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path());
+    let path = tmp.path().to_string_lossy().into_owned();
+    std::fs::create_dir_all(tmp.path().join("other")).unwrap();
+    api::db(server.clone(), move |db| {
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0),('other',?1||'/other',1)", [&path])?;
+        for (row, provider, table, column, public) in [
+            ("ag-row", "antigravity", "antigravity_sessions", "acp_id", "ag-listed"),
+            ("cur-row", "cursor", "cursor_sessions", "cli_id", "cur-listed"),
+        ] {
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Chat','2026-12-04T00:00:00.000Z')", [row])?;
+            db.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?1,?2)", [row, provider])?;
+            db.execute(&format!("INSERT INTO {table}(id,{column}) VALUES(?1,?2)"), [row, public])?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    // The Antigravity chat is open (under its stored id) with a warm CLI started in Smart.
+    let (tx, _rx) = mpsc::channel(8);
+    let events = broadcast::channel(8).0;
+    let mut seen = events.subscribe();
+    let handle = Handle {
+        server: server.weak.clone(),
+        project: "demo".into(),
+        project_path: tmp.path().to_path_buf(),
+        provider: Provider::Antigravity,
+        wakes: mpsc::channel(1).0,
+        cards: Arc::default(),
+        tab_results: broadcast::channel(4).0,
+        preview: Arc::default(),
+        commands: tx,
+        events,
+        state: Arc::new(Mutex::new(json!({"sessionId": "ag-row", "phase": "idle", "pendingApproval": null, "permissionMode": "acceptEdits"}))),
+        deleted: Arc::default(),
+        delete_scope: server.chats.begin_scope(),
+        deleted_signal: tokio::sync::watch::channel(false).0,
+        acks: Default::default(),
+        ack_timeout: std::time::Duration::from_secs(10),
+    };
+    {
+        let mut preview = handle.preview.lock().unwrap();
+        preview.warm = true;
+        preview.live_mode = Some("acceptEdits".into());
+    }
+    let state = handle.state.clone();
+    server.chats.0.lock().unwrap().insert("demo/ag-row".into(), handle);
+
+    let app = crate::chat::mode_change::routes().with_state(server.clone());
+    let post = |uri: String, mode: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = Request::post(uri).header("content-type", "application/json").body(Body::from(json!({"mode": mode}).to_string())).unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status().as_u16();
+            let body: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+            (status, body)
+        }
+    };
+    for (row, public) in [("ag-row", "ag-listed"), ("cur-row", "cur-listed")] {
+        // Another project never reaches the chat, by either id.
+        for id in [row, public] {
+            let (status, _) = post(format!("/api/project/other/chat/sessions/{id}/permission-mode"), "plan").await;
+            assert_eq!(status, 404, "{id} from another project");
+        }
+        // The id the session list names the chat by lowers it, stored under the chat's own id.
+        let (status, body) = post(format!("/api/project/demo/chat/sessions/{public}/permission-mode"), "plan").await;
+        assert_eq!(status, 200, "{public}: {body}");
+        assert_eq!((body["data"]["changed"].clone(), body["data"]["to"].clone()), (json!(true), json!("plan")), "{public}");
+        let (row_id, public_id) = (row.to_owned(), public.to_owned());
+        let (stored, read) = api::db(server.clone(), move |db| {
+            let stored: Option<String> =
+                db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?1", [&row_id], |r| r.get(0)).optional()?;
+            Ok((stored, crate::chat::permission_mode::stored_any_alias(db, &public_id)))
+        })
+        .await
+        .unwrap();
+        // What the chat's next turn reads (`chat_permission_modes` by the stored id the socket resolves the listed id to).
+        assert_eq!(stored.as_deref(), Some("plan"), "{row}");
+        assert_eq!(read.as_deref(), Some("plan"), "{public}");
+        // Asked again under either id, the chat already runs in Plan.
+        for id in [public, row] {
+            let (status, body) = post(format!("/api/project/demo/chat/sessions/{id}/permission-mode"), "plan").await;
+            assert_eq!((status, body["data"]["changed"].clone()), (200, json!(false)), "{id}: {body}");
+        }
+    }
+    // The open Antigravity chat adopted the mode, told its tabs, and its idle CLI in Smart restarted.
+    assert_eq!(state.lock().unwrap()["permissionMode"], json!("plan"));
+    let event = seen.try_recv().expect("permission_mode_changed");
+    assert_eq!((event["type"].clone(), event["mode"].clone()), (json!("permission_mode_changed"), json!("plan")));
 }
 
 #[cfg(all(test, unix))]
