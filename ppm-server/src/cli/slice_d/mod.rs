@@ -24,6 +24,8 @@ mod secret;
 pub(crate) use secret::{ask_on_terminal, can_ask_on_terminal};
 mod settings;
 mod speech;
+mod sse;
+mod system;
 mod table;
 pub(crate) use table::{format_table, print_table};
 mod teams;
@@ -88,7 +90,7 @@ pub(crate) use ext_alias::{
 };
 
 pub(crate) fn owns_command(cmd: &str) -> bool {
-    is_settings_family(cmd) || is_notify_family(cmd) || matches!(cmd, "mcp" | "accounts" | "ext" | "lsp" | "speech" | "vault" | "teams" | "group-chat" | "jira" | "cloud" | "forward")
+    is_settings_family(cmd) || is_notify_family(cmd) || matches!(cmd, "mcp" | "accounts" | "ext" | "lsp" | "speech" | "vault" | "teams" | "group-chat" | "jira" | "cloud" | "forward" | "system")
 }
 
 fn family_tree(cmd: &str) -> cmdr::Cmd {
@@ -106,6 +108,7 @@ fn family_tree(cmd: &str) -> cmdr::Cmd {
         "jira" => jira::family(),
         "cloud" => cloud::family(),
         "forward" => forward::family(),
+        "system" => system::family(),
         other => unreachable!("not a slice (d) command: {other}"),
     }
 }
@@ -138,6 +141,7 @@ pub(crate) async fn dispatch(ctx: CliContext, cmd: &str, args: &[String]) {
         "jira" => jira::run(&mut CliClient::new(ctx), matched).await,
         "cloud" => cloud::run(ctx, matched).await,
         "forward" => forward::run(&mut CliClient::new(ctx), matched).await,
+        "system" => system::run(&mut CliClient::new(ctx), matched).await,
         _ => accounts::run(&mut CliClient::new(ctx), matched).await,
     }
 }

@@ -448,6 +448,57 @@ impl CliClient {
             .and_then(|mut v| v.get_mut("data").map(Value::take))
             .unwrap_or(Value::Null))
     }
+    /// `serverStream`: `GET /api<path>` on the verified running PPM, answered as soon as its head
+    /// arrives so the caller reads the body (server-sent events) itself. Never writes, so an AI
+    /// chat bound to another database is not refused here; never falls back to this process.
+    pub async fn open_stream(
+        &mut self,
+        path: &str,
+        head_timeout: Duration,
+    ) -> Result<(http_loopback::StreamHead, http_loopback::LoopbackStream), ClientError> {
+        let db_file = self.ctx.db_file.clone();
+        let (ep, token, auth_enabled) = {
+            let target = self.resolve().await?;
+            match &target.discovery {
+                Discovery::None => {
+                    return Err(ClientError::ServerDown(format!(
+                        "No PPM is running on {db_file} — start it with 'ppm start'"
+                    )));
+                }
+                Discovery::Refused(reason) => return Err(ClientError::ServerRefused(reason.clone())),
+                Discovery::Server(ep) => (ep.clone(), target.token.clone(), target.auth_enabled),
+            }
+        };
+        self.print_target(&ep);
+        let Some(lb) = parse_loopback_url(&ep.base_url) else {
+            return Err(ClientError::ServerRefused(format!(
+                "The PPM on {db_file} (pid {}) is not on a loopback address ({})",
+                ep.pid, ep.base_url
+            )));
+        };
+        let ua = format!("ppm-cli/{VERSION}");
+        let auth_hdr = format!("Bearer {token}");
+        let mut headers: Vec<(&str, &str)> = vec![("X-PPM-Request", "1"), ("User-Agent", &ua)];
+        if auth_enabled {
+            headers.push(("Authorization", &auth_hdr));
+        }
+        if in_ai_chat() {
+            headers.push(("X-PPM-AI-Chat", "1"));
+        }
+        http_loopback::open_stream(&lb, &format!("/api{path}"), &headers, head_timeout)
+            .await
+            .map_err(|e| match e {
+                LoopbackError::Timeout(_) => ClientError::ServerTimeout(format!(
+                    "The PPM at {} did not answer within {}s",
+                    ep.base_url,
+                    head_timeout.as_secs().max(1)
+                )),
+                other => ClientError::ServerRefused(format!(
+                    "The PPM at {} did not answer ({other})",
+                    ep.base_url
+                )),
+            })
+    }
 }
 
 /// Builds a `multipart/form-data` body holding a single uploaded file part.
