@@ -1,5 +1,6 @@
 // Paired fixture: GET /api/upgrade and POST /api/upgrade/apply using a synthetic HTTPS registry
-// + GitHub release peer and a disposable staged Rust binary (never touches real binaries or services).
+// release peer (ppm-rs: its own npm platform packages) and a disposable staged Rust binary (never touches real
+// binaries or services).
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { HOMES, call, check, compare, finish } from "/contracts/basic-lib.mjs";
 
@@ -87,6 +88,21 @@ writeStatus({ availableVersion: ver(1, "50") });
 await compare("newer registry beats older status.json", "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
 writeStatus(null);
 
+// ---- which npm package each side reads: TS `@hienlh/ppm`, ppm-rs its own (deviations: npm package)
+{
+  await setPeer({ npmPackagesAsked: [] });
+  await call("rs", "/api/upgrade?refresh=1");
+  const rsAsked = (await setPeer({})).npmPackagesAsked;
+  // Both servers share the peer, so a side's own background check could land in the other's window:
+  // each side is checked for the package it asked for, and the Rust unit tests pin NPM_PACKAGE itself.
+  check("ppm-rs reads its own npm package, not @hienlh/ppm or ppm",
+    rsAsked.some((n) => n !== "@hienlh/ppm" && n !== "ppm"), rsAsked);
+  await setPeer({ npmPackagesAsked: [] });
+  await call("ts", "/api/upgrade?refresh=1");
+  const tsAsked = (await setPeer({})).npmPackagesAsked;
+  check("the TS reference reads @hienlh/ppm", tsAsked.includes("@hienlh/ppm"), tsAsked);
+}
+
 // ---- update channel (76b70b9d1; ppm-rs only, the paired reference b22b8718 has none)
 {
   const rsGet = async (path = "/api/upgrade") => (await call("rs", path)).body.data;
@@ -120,7 +136,7 @@ writeStatus(null);
   check("the channel is stable again", (await channelOf()) === "stable", await rsGet());
 }
 
-// ---- binary upgrade apply (staged disposable copy in /scratch/upgrade-stage, fake GitHub + fake supervisor)
+// ---- binary upgrade apply (staged disposable copy in /scratch/upgrade-stage, fake npm platform package + fake supervisor)
 const stageDir = "/scratch/upgrade-stage";
 const stageBin = `${stageDir}/ppm-server`;
 const stageWeb = `${stageDir}/web/index.html`;
@@ -131,21 +147,24 @@ const origWeb = readFileSync(stageWeb, "utf8");
 const hasLeftovers = () =>
   readdirSync(stageDir).some((n) => n.endsWith(".old") || n.startsWith(".ppm-upgrade-stage-"));
 
-// 1. Missing GitHub asset (404 HEAD)
-await setPeer({ npmStatus: 200, npmVersion: ver(1, "100"), ghAssetPresent: false, ghBadChecksum: false, ghBadWalkDir: false });
+// 1. The platform package has no such version yet (npm metadata 404)
+await setPeer({ npmStatus: 200, npmVersion: ver(1, "100"), releasePresent: false, releaseBadIntegrity: false, releaseBadWalkDir: false });
 const missingAsset = await call("rs", "/api/upgrade/apply", "POST", {});
-check("missing GitHub asset returns 500 with TS message and leaves binary untouched",
+check("a release not on npm yet returns 500 naming the platform package and leaves binary untouched",
   missingAsset.status === 500
-    && missingAsset.body.error === "Release asset not yet available on GitHub — try again shortly"
+    && typeof missingAsset.body.error === "string"
+    && /^Release \S+-(linux|darwin|win32)-(x64|arm64)@/.test(missingAsset.body.error)
+    && missingAsset.body.error.endsWith(`@${ver(1, "100")} not yet available on npm — try again shortly`)
+    && !missingAsset.body.error.startsWith("Release @hienlh/ppm-")
     && Buffer.compare(readFileSync(stageBin).subarray(0, 16), origBinHead) === 0
     && readFileSync(stageWeb, "utf8") === origWeb
     && !hasLeftovers(),
   missingAsset);
 
-// 2. Bad SHA256SUMS refuses before extracting and leaves binary untouched
-await setPeer({ ghAssetPresent: true, ghBadChecksum: true, ghBadWalkDir: false, ghPayloadVersion: ver(1, "100") });
+// 2. A tarball that does not match its dist.integrity refuses before extracting and leaves binary untouched
+await setPeer({ releasePresent: true, releaseBadIntegrity: true, releaseBadWalkDir: false, releaseVersion: ver(1, "100") });
 const badSum = await call("rs", "/api/upgrade/apply", "POST", {});
-check("bad SHA256SUMS returns 500 checksum mismatch and leaves binary untouched",
+check("bad npm integrity returns 500 checksum mismatch and leaves binary untouched",
   badSum.status === 500
     && typeof badSum.body.error === "string" && badSum.body.error.includes("checksum mismatch")
     && Buffer.compare(readFileSync(stageBin).subarray(0, 16), origBinHead) === 0
@@ -154,7 +173,7 @@ check("bad SHA256SUMS returns 500 checksum mismatch and leaves binary untouched"
   badSum);
 
 // 3. Invalid payload (ppm-walk is a directory) refuses during staging before touching live files
-await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: true, ghEmptyWebDir: false, ghPayloadVersion: ver(1, "100") });
+await setPeer({ releasePresent: true, releaseBadIntegrity: false, releaseBadWalkDir: true, releaseEmptyWebDir: false, releaseVersion: ver(1, "100") });
 const badPayload = await call("rs", "/api/upgrade/apply", "POST", {});
 check("invalid payload ppm-walk dir returns 500 and preserves original files, modes, and no leftovers",
   badPayload.status === 500
@@ -167,7 +186,7 @@ check("invalid payload ppm-walk dir returns 500 and preserves original files, mo
   badPayload);
 
 // 3b. Empty web/ directory (missing web/index.html) refuses during staging before retiring live web tree
-await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: false, ghEmptyWebDir: true, ghPayloadVersion: ver(1, "100") });
+await setPeer({ releasePresent: true, releaseBadIntegrity: false, releaseBadWalkDir: false, releaseEmptyWebDir: true, releaseVersion: ver(1, "100") });
 const emptyWeb = await call("rs", "/api/upgrade/apply", "POST", {});
 check("empty web dir (missing web/index.html) returns 500 and preserves original web, binary, and modes",
   emptyWeb.status === 500
@@ -180,7 +199,7 @@ check("empty web dir (missing web/index.html) returns 500 and preserves original
   emptyWeb);
 
 // 4. Valid release retry after failed attempts, no supervisorPid -> swaps staged binary + web + ppm-walk, restart=false
-await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: false, ghEmptyWebDir: false, ghPayloadVersion: ver(1, "100") });
+await setPeer({ releasePresent: true, releaseBadIntegrity: false, releaseBadWalkDir: false, releaseEmptyWebDir: false, releaseVersion: ver(1, "100") });
 writeFileSync(`${HOMES.rs}/status.json`, JSON.stringify({ availableVersion: ver(1, "100") }));
 const noSup = await call("rs", "/api/upgrade/apply", "POST", {});
 check("valid binary upgrade without supervisorPid swaps staged files (0755) and returns restart=false",
@@ -225,7 +244,7 @@ const fakeSup = Bun.spawn(
 );
 await Bun.sleep(150);
 try {
-  await setPeer({ npmVersion: ver(1, "101"), ghPayloadVersion: ver(1, "101") });
+  await setPeer({ npmVersion: ver(1, "101"), releaseVersion: ver(1, "101") });
   writeFileSync(`${HOMES.rs}/status.json`, JSON.stringify({ supervisorPid: fakeSup.pid }));
   const withSup = await call("rs", "/api/upgrade/apply", "POST", {});
   let signalled = false;

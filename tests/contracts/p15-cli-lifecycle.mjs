@@ -903,7 +903,7 @@ for (const side of SIDES) {
 //    strictly against loopback upgrade-fake-peer.mjs + /scratch/upgrade-stage
 // =========================================================================
 {
-  await setFakePeerState({ npmStatus: 200, npmVersion: VERSION, ghAssetPresent: false });
+  await setFakePeerState({ npmStatus: 200, npmVersion: VERSION, releasePresent: false });
   for (const side of SIDES) {
     const upSame = await runCli(side, ["upgrade", "--check"]);
     check(
@@ -919,7 +919,7 @@ for (const side of SIDES) {
     );
   }
 
-  await setFakePeerState({ npmStatus: 200, npmVersion: ver(1, "100"), ghAssetPresent: true, ghPayloadVersion: ver(1, "100") });
+  await setFakePeerState({ npmStatus: 200, npmVersion: ver(1, "100"), releasePresent: true, releaseVersion: ver(1, "100") });
   for (const side of SIDES) {
     const upAvail = await runCli(side, ["upgrade", "--check"]);
     check(
