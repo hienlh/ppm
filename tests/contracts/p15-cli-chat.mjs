@@ -376,14 +376,10 @@ try {
     const ready = await waitFor(async () => (await fetch(`http://127.0.0.1:${PORTS[side]}/api/health`)).ok);
     check(`${side}: live server started on ${PORTS[side]}`, Boolean(ready));
   }
-  // The route names the chat by its title; the reference's falls back to the id for this chat, Rust's has the stored title.
-  const untitled = async (label, args) => {
-    const r = await both(args);
-    const mask = (t) => t.replace(/"[^"\n]*" (changed from|already runs)/, '"<TITLE>" $1');
-    check("TS == RS (title masked): " + label,r.ts.exitCode === r.rs.exitCode && mask(r.ts.stdout) === mask(r.rs.stdout) && r.ts.stderr === r.rs.stderr, r);
-  };
-  await untitled("mode lower (live)", withId("mode", "plan"));
-  await untitled("mode to the mode it is in (live)", withId("mode", "plan"));
+  // The route names the chat by its persisted title, else its id: a fresh chat answers the id, a renamed one the title.
+  await same("mode lower (live), a chat never renamed", withId("mode", "plan"));
+  await same("rename (live)", withId("rename", "Live title"));
+  await same("mode to the mode it is in (live), a renamed chat", withId("mode", "plan"));
   await same("mode with a bad mode (live)", withId("mode", "nonsense"));
   await same("turns (live)", withId("turns"));
   await same("changes list (live)", withId("changes", "list"));
