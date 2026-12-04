@@ -193,8 +193,10 @@ async function runSide(name, base, wsBase, home) {
     // ── 1. Legacy `rule` on approval_request + deny message + chat scope + project scope ──
     const initialRules = await api(base, token, "/api/approval-rules");
     assert.equal(initialRules.status, 200);
-    assert.equal(initialRules.body.data.enabled, false, `${name}: remembered approvals starts OFF`);
+    // A new install starts with remembered approvals on (TS 76b70b9d1); scenario 1 runs with the switch off.
+    assert.equal(initialRules.body.data.enabled, true, `${name}: remembered approvals starts ON on a new install`);
     assert.deepEqual(initialRules.body.data.rules, []);
+    assert.equal((await api(base, token, "/api/approval-rules/enabled", "PUT", { enabled: false })).status, 200);
 
     const c1 = await createClaudeChat("legacy-1");
     await fetch(`${fixture}/reset`);

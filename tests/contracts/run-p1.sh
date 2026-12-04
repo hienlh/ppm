@@ -50,7 +50,7 @@ case "$suite" in p15-warm-cli|p2-chat-mode|sweep-fallback|p15-system-hardware|p1
 # (the mode label "Smart"; rules changes held for approval by default; open_branch_review's wording for a branch with no changes);
 # those read 76b70b9d1. PPM_TS_REF overrides both.
 case "$suite" in
-    p8-assistant-tools-schedules|p8-assistant-tools-hub-org|p8-tab-tools|p8-assistant|p10-antigravity-chat|p8-shared-context|p10-settings|p6-controls|p8-assistant-tools-chat-mode|p2-chat-mode) default_ts_ref=76b70b9d182749e427455d8c2b9d07eeff3a5d11 ;;
+    p8-assistant-tools-schedules|p8-assistant-tools-hub-org|p8-tab-tools|p8-assistant|p10-antigravity-chat|p8-shared-context|p10-settings|p6-controls|p8-assistant-tools-chat-mode|p2-chat-mode|p8-remembered-approvals|p8-schedules) default_ts_ref=76b70b9d182749e427455d8c2b9d07eeff3a5d11 ;;
     *) default_ts_ref=b22b8718a85105537545ea20077409a2586a75a9 ;;
 esac
 ts_ref=${PPM_TS_REF:-$default_ts_ref}
