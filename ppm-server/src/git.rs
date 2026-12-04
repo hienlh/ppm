@@ -205,6 +205,76 @@ pub(crate) async fn git(repo: &std::path::Path, args: &[&str]) -> Result<String,
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Runs `git` the way simple-git does: stdout, stderr and whether it exited zero.
+pub(crate) async fn git_streams(
+    repo: &std::path::Path,
+    args: &[&str],
+) -> Result<(String, String, bool), Failure> {
+    let cwd = subprocess_cwd(repo)?;
+    let output = tokio::process::Command::new("git")
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .current_dir(&cwd)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status.success(),
+    ))
+}
+
+/// simple-git's error for a plain command (fetch, pull, push): stdout then stderr when it exited
+/// non-zero with something on stderr, so `fetch --all` keeps its "Fetching <remote>" lines.
+/// A non-zero exit with an empty stderr counts as having worked, as it does there.
+pub(crate) async fn git_simple(repo: &std::path::Path, args: &[&str]) -> Result<String, Failure> {
+    let (out, err, ok) = git_streams(repo, args).await?;
+    if !ok && !err.is_empty() {
+        return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("{out}{err}")));
+    }
+    Ok(out)
+}
+
+/// `git merge` as simple-git reports it: conflicts read from stdout, first matching rule per
+/// line, become `CONFLICTS: <file>:<reason>, ...` whatever the exit status; otherwise the plain
+/// command rule.
+pub(crate) async fn git_merge(repo: &std::path::Path, args: &[&str]) -> Result<String, Failure> {
+    use std::sync::OnceLock;
+    static RULES: OnceLock<[regex::Regex; 3]> = OnceLock::new();
+    let [with_file, delete, bare] = RULES.get_or_init(|| {
+        [
+            regex::Regex::new(r"^CONFLICT\s+\((.+)\): Merge conflict in (.+)$").expect("regex"),
+            regex::Regex::new(r"^CONFLICT\s+\((.+/delete)\): (.+) deleted in (.+) and").expect("regex"),
+            regex::Regex::new(r"^CONFLICT\s+\((.+)\):").expect("regex"),
+        ]
+    });
+    let (out, err, ok) = git_streams(repo, args).await?;
+    let mut conflicts: Vec<String> = Vec::new();
+    for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(c) = with_file.captures(line) {
+            conflicts.push(format!("{}:{}", &c[2], &c[1]));
+        } else if let Some(c) = delete.captures(line) {
+            conflicts.push(format!("{}:{}", &c[2], &c[1]));
+        } else if let Some(c) = bare.captures(line) {
+            conflicts.push(format!("null:{}", &c[1]));
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("CONFLICTS: {}", conflicts.join(", ")),
+        ));
+    }
+    if !ok && !err.is_empty() {
+        return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("{out}{err}")));
+    }
+    Ok(out)
+}
+
 async fn diff(
     State(s): State<Server>,
     Path(name): Path<String>,

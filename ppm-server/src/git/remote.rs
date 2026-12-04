@@ -41,7 +41,7 @@ async fn execute(path: &std::path::Path, action: &str, body: &Value) -> Result<V
                     }
                 }
             }
-            git(path, &args).await?;
+            git_simple(path, &args).await?;
             Ok(json!({"fetched":true}))
         }
         "pull" => {
@@ -67,11 +67,13 @@ async fn execute(path: &std::path::Path, action: &str, body: &Value) -> Result<V
                     args.push("--no-rebase")
                 }
             }
-            git(path, &args).await?;
+            git_simple(path, &args).await?;
             Ok(json!({"pulled":true}))
         }
         "push" => {
-            let mut args = vec!["push"];
+            // simple-git appends --verbose --porcelain, which is why its push errors open with
+            // "Pushing to <url>".
+            let mut args = vec!["push", "--verbose", "--porcelain"];
             if let Some(v) = body.get("remote") {
                 let remotes = git(path, &["remote"]).await?;
                 let known = remotes.lines().collect::<Vec<_>>();
@@ -113,7 +115,7 @@ async fn execute(path: &std::path::Path, action: &str, body: &Value) -> Result<V
                 }
                 args.push(branch);
             }
-            git(path, &args).await?;
+            git_simple(path, &args).await?;
             Ok(json!({"pushed":true}))
         }
         "publish" => {

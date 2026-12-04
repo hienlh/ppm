@@ -394,14 +394,13 @@ pub(super) async fn side(
         let minus = h.lines.iter().filter(|l| l.kind == b'-').count();
         added += plus;
         removed += minus;
-        let mut block = if detail {
-            h.display()
-        } else {
-            json!({"id":h.id(),"oldStart":h.old,"newStart":h.new,"oldLines":h.old_count,"newLines":h.new_count})
-        };
-        block["added"] = json!(plus);
-        block["removed"] = json!(minus);
-        block["index"] = json!(i);
+        // TS builds the block as id, index, the four counts, added, removed (then heading, lines).
+        let mut block = json!({"id":h.id(),"index":i,"oldStart":h.old,"oldLines":h.old_count,"newStart":h.new,"newLines":h.new_count,"added":plus,"removed":minus});
+        if detail {
+            let shown = h.display();
+            block["heading"] = shown["heading"].clone();
+            block["lines"] = shown["lines"].clone();
+        }
         rows.push(block)
     }
     let why = if diff.binary {
