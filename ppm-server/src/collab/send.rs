@@ -21,31 +21,35 @@ async fn assistant_send_check(
     to: &Session,
     message: &str,
 ) -> Result<Option<Value>, Failure> {
+    // `chatTargetMode`: the mode the message would run in now in that chat, and where that came from.
+    let mode_now = |s: &Server| {
+        let chats = s.chats.chat_target_states();
+        let (target, provider) = (to.original.clone(), to.provider);
+        api::db(s.clone(), move |db| {
+            let ai = crate::chat::prepare::config(db)?;
+            Ok(crate::chat::permission_mode::target_mode(db, &ai, &chats, &target, provider))
+        })
+    };
+    let (before, source) = mode_now(s).await?;
     let card = json!({
         "kind": "message",
         "targetSessionId": to.id,
         "targetTitle": to.title,
         "projectName": to.project,
         "providerId": to.provider,
-        "permissionMode": to.mode,
-        "modeSource": to.mode_source,
+        "permissionMode": before,
+        "modeSource": source,
         "message": message,
     });
     if let Err(reason) = approvals::ask(s, project, &from.original, card, false).await {
         return Ok(Some(text_result(&format!("The message was not sent. {reason}"), true)));
     }
-    let check_scope = project.to_owned();
-    let check_target = to.original.clone();
-    let now_mode = api::db(s.clone(), move |db| {
-        let ai = crate::chat::prepare::config(db)?;
-        Ok(session(db, &check_scope, &check_target, &ai)?.mode)
-    })
-    .await?;
-    if now_mode != to.mode {
+    let (now_mode, _) = mode_now(s).await?;
+    if now_mode != before {
         return Ok(Some(text_result(
             &format!(
                 "\"{}\" would now run the message in \"{}\" rather than \"{}\", the mode the user approved, so nothing was sent. Ask again.",
-                to.title, now_mode, to.mode
+                to.title, now_mode, before
             ),
             true,
         )));
@@ -61,7 +65,6 @@ pub(super) struct Session {
     pub(super) mode: String,
     pub(super) project: String,
     pub(super) project_path: String,
-    pub(super) mode_source: &'static str,
     pub(super) design: bool,
 }
 
@@ -95,7 +98,6 @@ pub(super) fn resolve_caller(db: &Connection, project: &str, id: &str, ai: &Valu
             mode: "default".into(),
             project: project.to_owned(),
             project_path: String::new(),
-            mode_source: "session",
             design: false,
         });
     }
@@ -153,13 +155,15 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
     let provider = if codex { "codex" } else { "claude" };
     let title =
         title.unwrap_or_else(|| format!("Session {}", id.chars().take(8).collect::<String>()));
-    let mode_source = if stored_mode.is_some() { "session" } else { "provider-default" };
-    let mode = stored_mode.unwrap_or_else(|| {
-        ai["providers"][provider]["permission_mode"]
-            .as_str()
-            .unwrap_or("bypassPermissions")
-            .into()
-    });
+    // `effectivePermissionMode`: the chat's own mode, else its project's mode for new chats, else the provider's.
+    let mode = stored_mode
+        .or_else(|| crate::chat::permission_mode::project_default_mode(db, &owner))
+        .unwrap_or_else(|| {
+            ai["providers"][provider]["permission_mode"]
+                .as_str()
+                .unwrap_or("bypassPermissions")
+                .into()
+        });
     Ok(Session {
         original,
         id,
@@ -168,7 +172,6 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
         mode,
         project: owner,
         project_path,
-        mode_source,
         design,
     })
 }

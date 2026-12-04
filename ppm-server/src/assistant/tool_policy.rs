@@ -137,6 +137,8 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         "mcp__ppm-sessions__org_member_update",
         // MEMORY_WAIT_TOOLS
         "mcp__ppm-sessions__memory_wait",
+        // CHAT_MODE_TOOLS: TS pre-approves it with every SESSION_SERVER_TOOLS name, and a raise asks on its own card
+        "mcp__ppm-sessions__session_set_mode",
     ])
 });
 

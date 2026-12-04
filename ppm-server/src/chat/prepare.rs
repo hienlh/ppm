@@ -78,6 +78,51 @@ fn is_codex_available() -> bool {
     is_cli_on_path("codex", "PPM_RS_CODEX_CLI", &path_env)
 }
 
+/// TS `sanitizeConfig`'s default-provider repair, run as the server loads its config: a default provider
+/// that is neither a known one nor configured goes back to Claude, and a default provider with no entry gets
+/// one, in Smart (`acceptEdits`). It runs before Codex's own registration entry (`ensure_codex_config_entry_db`),
+/// which then finds the entry and leaves it. Saved only when something changed.
+pub(crate) fn repair_default_provider(db: &rusqlite::Connection) -> Result<(), api::Failure> {
+    let Some(raw) = db
+        .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get::<_, String>(0))
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mut ai: Value = serde_json::from_str(&raw)?;
+    if !ai.is_object() {
+        return Ok(());
+    }
+    let configured = |ai: &Value, id: &str| !ai["providers"][id].is_null() || id == "claude";
+    let mut dirty = false;
+    let mut provider = ai["default_provider"].as_str().unwrap_or("claude").to_owned();
+    if !matches!(provider.as_str(), "claude" | "cursor" | "codex" | "antigravity") && !configured(&ai, &provider) {
+        provider = "claude".into();
+        ai["default_provider"] = json!("claude");
+        dirty = true;
+    }
+    if !configured(&ai, &provider) {
+        let entry = match provider.as_str() {
+            "codex" => json!({"type": "cli", "cli_command": "codex", "permission_mode": "acceptEdits"}),
+            "antigravity" => json!({"type": "cli", "cli_command": "agy", "permission_mode": "acceptEdits"}),
+            "cursor" => json!({"type": "cli", "cli_command": "cursor-agent", "permission_mode": "acceptEdits"}),
+            _ => unreachable!("only a known provider id can lack an entry here"),
+        };
+        if !ai["providers"].is_object() {
+            ai["providers"] = json!({});
+        }
+        ai["providers"][provider.as_str()] = entry;
+        dirty = true;
+    }
+    if dirty {
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES('ai',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [ai.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn config(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
     config_with_availability(
         db,
@@ -94,7 +139,7 @@ fn config_with_availability(
     has_codex: bool,
 ) -> Result<Value, api::Failure> {
     let mut result = json!({"default_provider":"claude","new_chat_provider_mode":"follow-focus","share_provider_context":true,
-        "providers":{"claude":{"type":"agent-sdk","model":"claude-opus-5-5","effort":"high","max_turns":1000,"permission_mode":"bypassPermissions","inherit_claude_mcp":true}},
+        "providers":{"claude":{"type":"agent-sdk","model":"claude-opus-5-5","effort":"high","max_turns":1000,"permission_mode":"acceptEdits","inherit_claude_mcp":true}},
         "session_collab":{"askBeforeCreate":true,"maxDepth":3,"maxAutoMessagesPerPair":20,"maxRunningSpawned":5,"waitTimeoutMinutes":10}});
     if let Some(raw) = db
         .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {
@@ -489,6 +534,14 @@ async fn prepare(State(s): State<Server>, Path(name): Path<String>, body: Bytes)
         }
         settings["providers"][id] = row;
     }
+    let mode_project = name.clone();
+    if let Some(mode) = api::db(s.clone(), move |db| {
+        Ok(super::permission_mode::project_default_mode(db, &mode_project))
+    })
+    .await?
+    {
+        settings["project_permission_mode"] = json!(mode);
+    }
     let focused = input["focusedProvider"].as_str().filter(|v| {
         !v.is_empty() && *v != "default" && ai["new_chat_provider_mode"] == "follow-focus"
     });
@@ -538,6 +591,51 @@ fn config_for_prepare(db: &mut rusqlite::Connection) -> Result<Value, api::Failu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_default_provider_with_no_entry_gets_one_in_smart_and_bootstrap_entries_stay_bypass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        let put = |ai: Value| {
+            db.execute("INSERT INTO settings(key,value) VALUES('ai',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [ai.to_string()]).unwrap();
+        };
+        let stored = || -> Value {
+            serde_json::from_str(&db.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get::<_, String>(0)).unwrap()).unwrap()
+        };
+        // Nothing saved: nothing to repair, nothing written.
+        repair_default_provider(&db).unwrap();
+        assert!(db.query_row("SELECT 1 FROM settings WHERE key='ai'", [], |_| Ok(())).optional().unwrap().is_none());
+
+        put(json!({"default_provider": "codex"}));
+        repair_default_provider(&db).unwrap();
+        assert_eq!(stored()["providers"]["codex"], json!({"type": "cli", "cli_command": "codex", "permission_mode": "acceptEdits"}));
+        // Codex's registration entry then finds it and leaves it.
+        let mut conn = crate::storage::open(tmp.path()).unwrap();
+        assert!(!crate::basic::settings_ai::ensure_codex_config_entry_db(&mut conn, false, false).unwrap());
+        assert_eq!(config_with_availability(&db, false, false, true).unwrap()["providers"]["codex"]["permission_mode"], "acceptEdits");
+
+        put(json!({"default_provider": "antigravity", "providers": {"cursor": {"type": "cli"}}}));
+        repair_default_provider(&db).unwrap();
+        assert_eq!(stored()["providers"]["antigravity"]["permission_mode"], "acceptEdits");
+        assert_eq!(stored()["providers"]["antigravity"]["cli_command"], "agy");
+        assert_eq!(stored()["providers"]["cursor"], json!({"type": "cli"}));
+
+        // An unknown, unconfigured default goes back to Claude; a configured custom one stays.
+        put(json!({"default_provider": "mystery"}));
+        repair_default_provider(&db).unwrap();
+        assert_eq!(stored(), json!({"default_provider": "claude"}));
+        put(json!({"default_provider": "mine", "providers": {"mine": {"type": "cli"}}}));
+        repair_default_provider(&db).unwrap();
+        assert_eq!(stored()["default_provider"], "mine");
+
+        // Detected CLIs with no entry still read as Bypass, as TS `bootstrapProviders` writes them.
+        put(json!({}));
+        let read = config_with_availability(&db, true, true, true).unwrap();
+        assert_eq!(read["providers"]["claude"]["permission_mode"], "acceptEdits");
+        for id in ["cursor", "antigravity", "codex"] {
+            assert_eq!(read["providers"][id]["permission_mode"], "bypassPermissions", "{id}");
+        }
+    }
 
     #[test]
     fn available_orders_providers_like_ts_bootstrap_and_config_auto_populates_detected_clis() {

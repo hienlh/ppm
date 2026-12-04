@@ -76,18 +76,6 @@ pub fn chat_schedules(db: &Connection, session: &str) -> rusqlite::Result<Vec<Va
     Ok(by_id.into_values().collect())
 }
 
-/// `projectDefaultModeForSession`: the mode its project gives new chats, for the chat under any id it has had.
-fn project_default_mode(db: &Connection, session: &str) -> Option<String> {
-    for id in chat_ids(db, session).ok()? {
-        let name: Option<String> = db.query_row("SELECT project FROM chat_sessions WHERE id=?", [&id], |r| r.get(0)).optional().ok().flatten();
-        let Some(name) = name else { continue };
-        let extra: Option<String> = db.query_row("SELECT extra FROM project_settings WHERE name=?", [name], |r| r.get(0)).optional().ok().flatten();
-        let settings: Value = extra.and_then(|e| serde_json::from_str(&e).ok()).unwrap_or(Value::Null);
-        return settings.get(crate::smart_approval::project_settings::PROJECT_DEFAULT_MODE_KEY).filter(|m| crate::smart_approval::project_settings::is_chat_permission_mode(m)).and_then(Value::as_str).map(str::to_owned);
-    }
-    None
-}
-
 /// What decides a chat's mode for one response: the database, the live chats (where the route has them) and the AI
 /// configuration with its defaults filled in, read once and only when a schedule needs it.
 struct Modes<'a> {
@@ -107,19 +95,11 @@ impl<'a> Modes<'a> {
         config["providers"][provider]["permission_mode"].as_str().map(str::to_owned)
     }
 
-    /// `getStoredPermissionModeAnyAlias`.
-    fn stored(&self, session: &str) -> Option<String> {
-        chat_ids(self.db, session).unwrap_or_default().into_iter().find_map(|id| {
-            let mode: Option<String> = self.db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?", [&id], |r| r.get(0)).optional().ok().flatten();
-            mode.filter(|m| !m.is_empty())
-        })
-    }
-
     /// `storedOrDefaultMode`: the stored mode, else the chat's project's mode for new chats, else the provider's
     /// configured default, else Bypass.
     fn stored_or_default(&self, session: &str, provider: &str) -> String {
         if !session.is_empty() {
-            if let Some(mode) = self.stored(session).or_else(|| project_default_mode(self.db, session)) {
+            if let Some(mode) = crate::chat::permission_mode::stored_any_alias(self.db, session).or_else(|| crate::chat::permission_mode::project_default_mode_for_session(self.db, session)) {
                 return mode;
             }
         }
@@ -130,20 +110,8 @@ impl<'a> Modes<'a> {
     /// latest message asked for, else the project's mode for new chats, else the provider's default (`providerDefaultMode`:
     /// a configured value that is no mode does not count).
     fn target(&self, chats: &HashMap<String, ChatTargetState>, session: &str, provider: &str) -> String {
-        let entry = chat_ids(self.db, session).unwrap_or_default().into_iter().find_map(|id| chats.get(&id));
-        let provider = entry.map(|e| e.provider.as_str()).unwrap_or(provider);
-        if let Some(live) = entry.filter(|e| e.running).and_then(|e| e.live_mode.clone()) {
-            return live;
-        }
-        if let Some(stored) = self.stored(session) {
-            return stored;
-        }
-        if let Some(asked) = entry.and_then(|e| e.entry_mode.clone()) {
-            return asked;
-        }
-        project_default_mode(self.db, session)
-            .or_else(|| self.configured(provider).filter(|m| crate::smart_approval::project_settings::CHAT_PERMISSION_MODES.contains(&m.as_str())))
-            .unwrap_or_else(|| "bypassPermissions".into())
+        let config = self.config.get_or_init(|| crate::chat::prepare::config(self.db).unwrap_or(Value::Null));
+        crate::chat::permission_mode::target_mode(self.db, config, chats, session, provider).0
     }
 
     /// `effectivePermissionMode`: a session schedule's turn is an ordinary turn of its chat, so the chat's mode decides,

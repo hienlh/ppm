@@ -252,10 +252,20 @@ pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS journal_history_page ON journal_history(project,day,id);
         CREATE TABLE IF NOT EXISTS auth(token TEXT NOT NULL);")?;
     if !db.prepare("SELECT 1 FROM auth")?.exists([])? {
-        db.execute(
+        let tx = db.unchecked_transaction()?;
+        let created = tx.execute(
             "INSERT INTO auth SELECT lower(hex(randomblob(32))) WHERE NOT EXISTS(SELECT 1 FROM auth)",
             [],
         )?;
+        if created == 1 {
+            // A new install (TS `createDefault`) starts with Smart approvals and remembered approvals on, so
+            // neither question is asked; an install that existed before is asked once (`FEATURE_INTROS`).
+            tx.execute_batch(
+                r#"INSERT OR IGNORE INTO settings(key,value) VALUES('remembered_approvals','{"enabled":true}');
+                   INSERT OR IGNORE INTO settings(key,value) VALUES('smart_approvals','{"enabled":true}');"#,
+            )?;
+        }
+        tx.commit()?;
     }
     if !db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='color'")?.exists([])? {
         db.execute_batch("ALTER TABLE projects ADD COLUMN color TEXT;")?;
@@ -316,6 +326,24 @@ mod tests {
         assert_eq!(timeout, 5000);
         assert_eq!(journal.to_ascii_lowercase(), "wal");
         assert_eq!(fk, 1);
+    }
+
+    #[test]
+    fn a_new_install_starts_with_smart_and_remembered_approvals_on_and_an_old_one_keeps_its_choice() {
+        use rusqlite::OptionalExtension;
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).unwrap();
+        let read = |db: &Connection, key: &str| -> Option<String> {
+            db.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).optional().unwrap()
+        };
+        assert_eq!(read(&db, "smart_approvals").as_deref(), Some(r#"{"enabled":true}"#));
+        assert_eq!(read(&db, "remembered_approvals").as_deref(), Some(r#"{"enabled":true}"#));
+        // An install that exists (it has its token) is never given them again.
+        db.execute("DELETE FROM settings WHERE key IN ('smart_approvals','remembered_approvals')", []).unwrap();
+        drop(db);
+        let again = open(dir.path()).unwrap();
+        assert_eq!(read(&again, "smart_approvals"), None);
+        assert_eq!(read(&again, "remembered_approvals"), None);
     }
 
     #[test]

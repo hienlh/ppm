@@ -27,8 +27,16 @@ if sys.argv[1:3] == ["auth", "status"]:
 
 # The SDK passes some flags as `--flag=value` (a TS spare does, for every flag): read both forms.
 args = [part for a in sys.argv[1:] for part in (a.split("=", 1) if a.startswith("--") and "=" in a else [a])]
+def opt(name):
+    """An option's value (`--name=value` is split into two parts above)."""
+    return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
+
+
 session = next((args[args.index(k) + 1] for k in ("--session-id", "--resume") if k in args), "")
 pid = os.getpid()
+# The mode the process runs turns in: its `--permission-mode`, then whatever `set_permission_mode` last said (a warm
+# spare is started before its chat is known and told its mode afterwards).
+current_mode = opt("--permission-mode")
 out_lock = threading.Lock()
 turns = queue.Queue()
 last_uuid = None
@@ -48,8 +56,8 @@ log("/scratch/warm-spawns.jsonl", {
     "pid": pid,
     "session": session,
     "flag": "--resume" if "--resume" in args else "--session-id" if "--session-id" in args else None,
-    "mode": args[args.index("--permission-mode") + 1] if "--permission-mode" in args else None,
-    "model": args[args.index("--model") + 1] if "--model" in args else None,
+    "mode": opt("--permission-mode"),
+    "model": opt("--model"),
     "at": time.time(),
 })
 
@@ -94,10 +102,15 @@ CONTEXT_USAGE = {
 
 
 def answer_control(frame):
+    global current_mode
     req = frame.get("request", {})
     rid = frame["request_id"]
     sub = req.get("subtype")
-    if sub == "get_context_usage":
+    log("/scratch/warm-controls.jsonl", {"pid": pid, "subtype": sub, "mode": req.get("mode")})
+    if sub == "set_permission_mode":
+        current_mode = req.get("mode")
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}})
+    elif sub == "get_context_usage":
         usage = dict(CONTEXT_USAGE, detail=req.get("detail"))
         send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": usage}})
     elif sub == "side_question":
@@ -127,7 +140,7 @@ def run_turns():
         content = frame["message"]["content"]
         typed = content if isinstance(content, str) else "\n".join(
             b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
-        log(f"/scratch/warm-capture-{session}.jsonl", {"pid": pid, "seq": seq, "sessionId": session, "content": typed})
+        log(f"/scratch/warm-capture-{session}.jsonl", {"pid": pid, "seq": seq, "sessionId": session, "content": typed, "mode": current_mode})
         send({"type": "system", "subtype": "init", "session_id": session, "uuid": str(uuid.uuid4()),
               "cwd": os.getcwd(), "tools": [], "mcp_servers": [], "model": "claude-fixture",
               "permissionMode": "default", "slash_commands": [], "apiKeySource": "none"})

@@ -504,9 +504,6 @@ fn is_ppm_tool(name: &str) -> bool {
         })
         .iter()
         .any(|n| n == name)
-        // `76b70b9d1` adds `memory_wait` and `session_set_mode` (MEMORY_WAIT_TOOLS, CHAT_MODE_TOOLS);
-        // the Rust list gains them with their own work, and a switch named here is accepted either way.
-        || matches!(name, "memory_wait" | "session_set_mode")
 }
 
 pub(crate) fn ai_key(raw: &str) -> &str {

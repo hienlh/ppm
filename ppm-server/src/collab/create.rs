@@ -411,7 +411,7 @@ where
     let reserved = child.clone();
     let requested_role = args.get("role").cloned();
     let requested_design = args.get("design").cloned();
-    let (parent,target_project,provider,perm_mode,depth,ask,minutes,design,role,mut slot)=api::db(s.clone(),move|db|{
+    let (parent,target_project,provider,perm_mode,mode_source,more_rights,bypass_unallowed,depth,ask,minutes,design,role,mut slot)=api::db(s.clone(),move|db|{
         let ai=crate::chat::prepare::config(db)?;
         let parent=super::send::resolve_caller(db,&scope,&caller,&ai)?;
         let (target_project, target_path) = resolve_target_project(db, &scope, req_project.as_ref())?;
@@ -425,15 +425,40 @@ where
             db.query_row("WITH RECURSIVE parents(id,d) AS (SELECT ?1,1 UNION ALL SELECT p.parent,d+1 FROM chat_spawns p JOIN parents ON p.child=parents.id WHERE d<=64) SELECT max(d) FROM parents",[&parent.original],|r|r.get::<_,i64>(0))?
         };
         if depth>max{return Err(api::bad(format!("Sessions created by sessions may go {max} levels deep, and yours is already at that depth. Do the work yourself, or report back to the session that created yours.")))}
+        // The Assistant's chat gets the mode a chat the user opens there gets; a session's, its own as the project's mode
+        // for new chats allows (`childPermissionMode`). A project whose chats the user allowed into Bypass once is a
+        // Bypass project for the Assistant and the project's manager chat, unless the project names a mode for new chats.
+        use crate::chat::permission_mode as pm;
+        let project_default = pm::project_default_mode(db, &target_project);
+        if !is_assistant && !pm::is_chat_permission_mode(&parent.mode) {
+            return Err(api::bad("PPM cannot tell which permission mode your session runs under, so it will not create a session that might get more rights than yours. The user can pick a mode for this chat and ask again."));
+        }
+        let caller_is_manager = !is_assistant
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?1 AND session_id IN (?2,?3))",
+                params![target_path, parent.original, parent.id],
+                |r| r.get::<_, bool>(0),
+            )?;
+        let bypass_project = (is_assistant || caller_is_manager) && pm::project_bypass_allowed(db, &target_project);
+        let new_chat_mode = project_default.or_else(|| bypass_project.then(|| "bypassPermissions".to_owned()));
         let perm_mode = if is_assistant {
-            ai["providers"][&provider]["permission_mode"]
-                .as_str()
-                .filter(|m| matches!(*m, "default" | "acceptEdits" | "plan" | "bypassPermissions"))
-                .unwrap_or("bypassPermissions")
-                .to_owned()
+            new_chat_mode.clone().unwrap_or_else(|| {
+                ai["providers"][&provider]["permission_mode"]
+                    .as_str()
+                    .filter(|m| pm::is_chat_permission_mode(m))
+                    .unwrap_or("bypassPermissions")
+                    .to_owned()
+            })
         } else {
-            parent.mode.clone()
+            pm::child_permission_mode(&parent.mode, new_chat_mode.as_deref()).to_owned()
         };
+        let mode_source = if new_chat_mode.is_some() { "project-default" } else { "provider-default" };
+        // The project's mode can give the child more than its creator has; a card shown says so. A child it puts in
+        // Bypass above its creator asks whatever the create settings say until the user allows Bypass once.
+        let more_rights = (!is_assistant && pm::is_mode_raise(Some(&parent.mode), &perm_mode)).then(|| parent.mode.clone());
+        let bypass_unallowed = more_rights.is_some()
+            && perm_mode == "bypassPermissions"
+            && !pm::project_bypass_allowed(db, &target_project);
         let ask=is_assistant || (settings["askBeforeCreate"]!=false && !db.query_row("SELECT EXISTS(SELECT 1 FROM collab_create_grants WHERE session=?)",[&parent.original],|r|r.get::<_,bool>(0))?);
         let max=settings["maxRunningSpawned"].as_u64().unwrap_or(5) as usize;
         let mut q=db.prepare("SELECT child FROM chat_spawns JOIN chat_sessions s ON s.id=child WHERE s.project=?")?;
@@ -444,7 +469,7 @@ where
         if active.len()>=max{return Err(api::bad(format!("{max} AI-created sessions of this project are already running, the most the user allows at once. Wait for one to finish (session_status shows which), or do the work yourself.")))}
         pending.insert(reserved.clone());drop(slots);
         let slot=Reservation{slots:state.spawn_slots.clone(),project:target_project.clone(),id:reserved,handed_off:false};
-        Ok((parent,target_project,provider,perm_mode,depth,ask,settings["waitTimeoutMinutes"].as_u64().unwrap_or(10),design,role,slot))
+        Ok((parent,target_project,provider,perm_mode,mode_source,more_rights,bypass_unallowed,depth,ask,settings["waitTimeoutMinutes"].as_u64().unwrap_or(10),design,role,slot))
     }).await?;
     let inherited = if is_assistant { json!({}) } else { s.chats.collab_status(&project, &parent.original) };
     let model = args["model"].as_str().map(str::trim).or_else(|| {
@@ -455,9 +480,9 @@ where
         }
     });
     // An agent (`role`) is made without asking, whatever Settings say: the user is told after, on a note card.
-    let grant = if role.is_none() && ask {
+    let grant = if (role.is_none() && ask) || bypass_unallowed {
         let mut card = if is_assistant {
-            json!({"kind":"create","title":title,"providerId":provider,"model":model,"task":task,"depth":0,"askedBy":"assistant","projectName":target_project,"permissionMode":perm_mode,"modeSource":"provider-default"})
+            json!({"kind":"create","title":title,"providerId":provider,"model":model,"task":task,"depth":0,"askedBy":"assistant","projectName":target_project,"permissionMode":perm_mode,"modeSource":mode_source})
         } else {
             json!({"kind":"create","title":title,"providerId":provider,"model":model,"task":task,"depth":depth})
         };
@@ -467,7 +492,12 @@ where
                 card["permissionMode"] = json!(perm_mode);
             }
         }
-        match approvals::ask(&s, &project, &parent.original, card, !is_assistant).await {
+        if let Some(creator_mode) = &more_rights {
+            card["permissionMode"] = json!(perm_mode);
+            card["modeSource"] = json!("project-default");
+            card["moreRightsThanCreator"] = json!({"creatorMode": creator_mode});
+        }
+        let granted = match approvals::ask(&s, &project, &parent.original, card, !is_assistant).await {
             Ok(a) => !is_assistant && a == "allow_session",
             Err(e) => {
                 return Ok(text_result(
@@ -475,7 +505,12 @@ where
                     true,
                 ))
             }
+        };
+        if bypass_unallowed {
+            let scope = target_project.clone();
+            api::db(s.clone(), move |db| Ok(crate::chat::permission_mode::record_project_bypass_approval(db, &scope)?)).await?;
         }
+        granted
     } else {
         false
     };
@@ -735,7 +770,6 @@ mod tests {
             mode: "acceptEdits".into(),
             project: "demo".into(),
             project_path: "/tmp/demo".into(),
-            mode_source: "session",
             design: false,
         };
         let env = super::super::send::envelope_for("demo", &sender, "Draw the login page", true);
