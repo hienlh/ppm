@@ -362,7 +362,7 @@ struct SnapshotRow {
     recorded_at: String,
 }
 
-fn ensure_snapshots_table(db: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn ensure_snapshots_table(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS claude_limit_snapshots (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

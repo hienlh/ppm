@@ -569,16 +569,29 @@ fn validate_paths(
     Ok((parent.to_path_buf(), name))
 }
 
-fn record_intentionally_skipped(source: &Connection, report: &mut ImportReport) -> rusqlite::Result<()> {
-    for table in ["turn_usage", "claude_limit_snapshots"] {
-        if table_exists(source, table)? {
-            let count: i64 =
-                source.query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |r| r.get(0))?;
-            if count > 0 {
-                report.add_skipped(table, count as usize);
-            }
-        }
-    }
+/// What TS reads back and shows from `turn_usage` (`work_stats`, the per-chat usage list) and from
+/// `claude_limit_snapshots` (the usage meters' latest reading per account), copied row for row with their ids so the
+/// `AUTOINCREMENT` counters carry on. A TS database from before a column was added falls back to the Rust default.
+const TURN_USAGE_COLS: &[&str] = &[
+    "id", "session_id", "model", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+    "context_window", "cost_usd", "cold_start", "cold_reason", "account_id", "account_label", "context_tokens",
+    "cache_ttl_ms", "compacted_at", "recorded_at",
+];
+
+const LIMIT_SNAPSHOT_COLS: &[&str] = &[
+    "id", "provider", "account_id", "five_hour_util", "five_hour_resets_at", "weekly_util", "weekly_resets_at",
+    "weekly_opus_util", "weekly_opus_resets_at", "weekly_sonnet_util", "weekly_sonnet_resets_at", "extra_json",
+    "recorded_at",
+];
+
+fn import_usage_history(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> {
+    let turns = crate::import_ext::copy_table(ctx.source, ctx.tx, "turn_usage", TURN_USAGE_COLS)?;
+    report.add_count("turn_usage", turns);
+    // Created on first use by the usage meters, so the importer makes it the way they do.
+    crate::antigravity::usage::ensure_snapshots_table(ctx.tx)?;
+    let snapshots =
+        crate::import_ext::copy_table(ctx.source, ctx.tx, "claude_limit_snapshots", LIMIT_SNAPSHOT_COLS)?;
+    report.add_count("claude_limit_snapshots", snapshots);
     Ok(())
 }
 
@@ -1018,7 +1031,7 @@ where
             accounts::run(&ctx, &mut report)?;
             connections_mcp::run(&ctx, &mut report)?;
             crate::import_ext::run(&ctx, &mut report)?;
-            record_intentionally_skipped(ctx.source, &mut report)?;
+            import_usage_history(&ctx, &mut report)?;
 
             let fk_errors: i64 =
                 tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
@@ -1119,8 +1132,8 @@ mod tests {
              CREATE TABLE connections(id INTEGER PRIMARY KEY, type TEXT, name TEXT, connection_config TEXT, group_name TEXT, color TEXT, sort_order INTEGER, created_at TEXT, updated_at TEXT, readonly INTEGER, ai_access INTEGER);
              CREATE TABLE connection_table_cache(id INTEGER PRIMARY KEY, connection_id INTEGER, table_name TEXT, schema_name TEXT, row_count INTEGER, cached_at TEXT);
              CREATE TABLE mcp_servers(name TEXT PRIMARY KEY, transport TEXT, config TEXT, created_at TEXT, updated_at TEXT);
-             CREATE TABLE turn_usage(id INTEGER PRIMARY KEY);
-             CREATE TABLE claude_limit_snapshots(id INTEGER PRIMARY KEY);",
+             CREATE TABLE turn_usage(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, model TEXT, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, context_window INTEGER, cost_usd REAL, cold_start INTEGER NOT NULL DEFAULT 0, cold_reason TEXT, recorded_at TEXT DEFAULT (datetime('now')), account_id TEXT, account_label TEXT, context_tokens INTEGER, cache_ttl_ms INTEGER, compacted_at INTEGER);
+             CREATE TABLE claude_limit_snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, five_hour_util REAL, five_hour_resets_at TEXT, weekly_util REAL, weekly_resets_at TEXT, weekly_opus_util REAL, weekly_opus_resets_at TEXT, weekly_sonnet_util REAL, weekly_sonnet_resets_at TEXT, recorded_at TEXT DEFAULT (datetime('now')), account_id TEXT, provider TEXT NOT NULL DEFAULT 'claude', extra_json TEXT);",
         )
         .unwrap();
 
@@ -1245,8 +1258,16 @@ mod tests {
             [],
         )
         .unwrap();
-        conn.execute("INSERT INTO turn_usage VALUES(1), (2)", []).unwrap();
-        conn.execute("INSERT INTO claude_limit_snapshots VALUES(1)", []).unwrap();
+        conn.execute(
+            "INSERT INTO turn_usage(id, session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_window, cost_usd, cold_start, cold_reason, recorded_at, account_id, account_label, context_tokens, cache_ttl_ms, compacted_at) VALUES(7, 'sess-a', 'claude-opus', 10, 20, 30, 40, 200000, 0.5, 1, 'resume', '2026-12-01 10:00:00', 'acct-1', 'Main', 55, 300000, 1796100000000), (9, 'sess-a', NULL, 1, 2, 3, 4, NULL, NULL, 0, NULL, '2026-12-01 10:05:00', NULL, NULL, NULL, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO claude_limit_snapshots(id, five_hour_util, five_hour_resets_at, weekly_util, weekly_resets_at, recorded_at, account_id, provider, extra_json) VALUES(4, 0.25, '2026-12-01T15:00:00Z', 0.5, '2026-12-05T00:00:00Z', '2026-12-01 10:00:00', 'acct-1', 'codex', '{\"x\":1}')",
+            [],
+        )
+        .unwrap();
     }
 
     fn importing_leftovers(parent: &Path) -> Vec<String> {
@@ -1399,8 +1420,33 @@ mod tests {
         assert!(dest_home.join("query-audit.db").is_file());
         let qdb = Connection::open(dest_home.join("query-audit.db")).unwrap();
         assert_eq!(qdb.query_row::<i64, _, _>("SELECT count(*) FROM query_log", [], |r| r.get(0)).unwrap(), 1);
-        assert_eq!(report.skipped.get("turn_usage"), Some(&2));
-        assert_eq!(report.skipped.get("claude_limit_snapshots"), Some(&1));
+        // The usage history comes across row for row, ids and all, and the counters carry on after the last one.
+        assert_eq!(report.counts.get("turn_usage"), Some(&2));
+        assert_eq!(report.counts.get("claude_limit_snapshots"), Some(&1));
+        assert!(!report.skipped.contains_key("turn_usage") && !report.skipped.contains_key("claude_limit_snapshots"));
+        let ddb = Connection::open(dest_home.join("ppm-rs.db")).unwrap();
+        let row: String = ddb
+            .query_row(
+                "SELECT json_array(id, session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_window, cost_usd, cold_start, cold_reason, recorded_at, account_id, account_label, context_tokens, cache_ttl_ms, compacted_at) FROM turn_usage WHERE id=7",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            r#"[7,"sess-a","claude-opus",10,20,30,40,200000,0.5,1,"resume","2026-12-01 10:00:00","acct-1","Main",55,300000,1796100000000]"#
+        );
+        ddb.execute("INSERT INTO turn_usage(session_id) VALUES('later')", []).unwrap();
+        let next: i64 = ddb.query_row("SELECT max(id) FROM turn_usage", [], |r| r.get(0)).unwrap();
+        assert_eq!(next, 10, "the AUTOINCREMENT counter continues after the highest imported id");
+        let snap: (i64, String, Option<String>, f64, Option<String>, String) = ddb
+            .query_row(
+                "SELECT id, provider, account_id, weekly_util, extra_json, recorded_at FROM claude_limit_snapshots",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(snap, (4, "codex".into(), Some("acct-1".into()), 0.5, Some("{\"x\":1}".into()), "2026-12-01 10:00:00".into()));
 
         // Second run against the now-existing dest_home MUST be refused cleanly
         let err = run_import(&opts).unwrap_err().to_string();
