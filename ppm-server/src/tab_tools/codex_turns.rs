@@ -48,17 +48,17 @@ impl Tracker {
     }
 
     /// The open turn, else the newest one: where a tool call outside any turn is shown.
-    fn latest_id(&self) -> Option<&str> {
+    pub(crate) fn latest_id(&self) -> Option<&str> {
         self.current_id().or_else(|| self.turns.last().map(String::as_str))
     }
 
-    fn task_started(&mut self, raw: &str) {
+    pub(crate) fn task_started(&mut self, raw: &str) {
         self.finish();
         self.open(raw.to_owned(), true);
     }
 
     /// `task_complete` / `turn_aborted`: closes the open turn when it is the one named.
-    fn task_ended(&mut self, raw: Option<&str>) {
+    pub(crate) fn task_ended(&mut self, raw: Option<&str>) {
         let raw = raw.filter(|r| !r.is_empty());
         if self.current.as_ref().is_some_and(|c| raw.is_none_or(|r| c.raw == r)) {
             self.finish();
@@ -66,7 +66,7 @@ impl Tracker {
     }
 
     /// A user message on `line_no`; returns the turn it belongs to.
-    fn user_message(&mut self, line_no: usize) -> String {
+    pub(crate) fn user_message(&mut self, line_no: usize) -> String {
         if self.current.as_ref().is_some_and(|t| !t.explicit && !(t.saw_compaction && t.items == 0)) {
             self.finish();
         }
@@ -74,13 +74,13 @@ impl Tracker {
     }
 
     /// An answer; returns its turn. Tool calls are not counted.
-    fn item(&mut self, line_no: usize) -> String {
+    pub(crate) fn item(&mut self, line_no: usize) -> String {
         let turn = self.ensure(line_no);
         turn.items += 1;
         turn.raw.clone()
     }
 
-    fn compacted(&mut self, line_no: usize) -> String {
+    pub(crate) fn compacted(&mut self, line_no: usize) -> String {
         let turn = self.ensure(line_no);
         turn.saw_compaction = true;
         turn.raw.clone()
@@ -94,6 +94,16 @@ impl Tracker {
         }
         let keep = self.turns.len().saturating_sub(n as usize);
         self.turns.split_off(keep)
+    }
+
+    /// `rollback(n)` for any number a rollout may hold: the reference splices from `max(0, length - n)`, which a fraction truncates.
+    pub(crate) fn rollback_by(&mut self, n: f64) -> Vec<String> {
+        self.finish();
+        if n.is_nan() || n <= 0.0 {
+            return vec![];
+        }
+        let start = (self.turns.len() as f64 - n).max(0.0).trunc() as usize;
+        self.turns.split_off(start.min(self.turns.len()))
     }
 
     fn ensure(&mut self, line_no: usize) -> &mut Open {
@@ -130,7 +140,7 @@ fn text_from(content: &Value) -> String {
 }
 
 /// `file:///C:/Users/...` → a path a person recognises.
-fn plain_codex_path(cwd: &Value) -> Option<String> {
+pub(crate) fn plain_codex_path(cwd: &Value) -> Option<String> {
     let cwd = cwd.as_str().filter(|c| !c.is_empty())?;
     let Some(rest) = cwd.strip_prefix("file://") else { return Some(cwd.to_owned()) };
     let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
@@ -889,7 +899,7 @@ fn resolved(p: &str) -> PathBuf {
     out
 }
 
-fn same_dir(a: &str, b: &str) -> bool {
+pub(crate) fn same_dir(a: &str, b: &str) -> bool {
     resolved(a) == resolved(b)
 }
 

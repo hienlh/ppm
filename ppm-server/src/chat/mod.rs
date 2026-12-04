@@ -13,6 +13,7 @@ pub(crate) mod codex_usage;
 mod codex_events;
 pub(crate) mod codex_mcp_approval;
 pub(crate) mod rollout;
+pub(crate) mod codex_history;
 pub mod codex_catalog;
 mod recovery;
 pub(crate) mod definitions;
