@@ -943,18 +943,7 @@ fn is_help_flag(args: &[String]) -> bool {
 }
 
 fn print_skills_help() {
-    println!(
-        "Usage: ppm skills [options] [command]\n\n\
-         Manage and inspect discovered skills & commands\n\n\
-         Options:\n\
-         \x20 --project <path>  Project path\n\
-         \x20 -h, --help        display help for command\n\n\
-         Commands:\n\
-         \x20 list [options]              List all discovered skills and commands\n\
-         \x20 search [options] <query>    Fuzzy search skills and commands\n\
-         \x20 info [options] <name>       Show detailed info for a specific skill\n\
-         \x20 help [command]              display help for command"
-    );
+    print!("{}", super::family_help::skills());
 }
 
 fn print_skills_list_help() {

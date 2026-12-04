@@ -359,16 +359,7 @@ pub(crate) async fn cmd_start(ctx: &CliContext, args: &[String]) {
         Err(e) => fail(&e),
     };
     if parsed.help {
-        println!(
-            "Usage: ppm start [options]\n\n\
-             Start the PPM server (background by default)\n\n\
-             Options:\n\
-             \x20 --minimal           Minimal workspace: chat, files, editor and settings\n\
-             \x20 -p, --port <port>   Port to listen on\n\
-             \x20 -s, --share         (deprecated) Tunnel is now always enabled\n\
-             \x20 --profile <name>    DB profile name (e.g. 'dev' -> ppm.dev.db)\n\
-             \x20 -h, --help          display help for command"
-        );
+        print!("{}", super::family_help::start());
         return;
     }
 
@@ -922,14 +913,7 @@ pub(crate) async fn cmd_restart(ctx: &CliContext, args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!(
-                    "Usage: ppm restart [options]\n\n\
-                     Restart the server (keeps tunnel alive)\n\n\
-                     Options:\n\
-                     \x20 --force          Force resume from paused state\n\
-                     \x20 --reason <text>  Why PPM is restarted (watchdog, recycle, or free text)\n\
-                     \x20 -h, --help       display help for command"
-                );
+                print!("{}", super::family_help::restart());
                 return;
             }
             "--force" => force = true,
@@ -1716,20 +1700,7 @@ async fn run_init_with_io<R: BufRead, W: Write>(
 ) -> Result<(), String> {
     let parsed = parse_init_args(args)?;
     if parsed.help {
-        let _ = writeln!(
-            writer,
-            "Usage: ppm init [options]\n\n\
-             Initialize PPM configuration (interactive or via flags)\n\n\
-             Options:\n\
-             \x20 -p, --port <port>      Port to listen on (default: 3210)\n\
-             \x20 -s, --scan <dir>       Directory to scan for git repos\n\
-             \x20 --auth                 Enable authentication\n\
-             \x20 --no-auth              Disable authentication\n\
-             \x20 --password <password>  Set access password\n\
-             \x20 --share                Pre-install cloudflared for sharing\n\
-             \x20 -y, --yes              Non-interactive mode (use defaults + flags)\n\
-             \x20 -h, --help             display help for command"
-        );
+        let _ = write!(writer, "{}", super::family_help::init());
         return Ok(());
     }
 
@@ -2202,7 +2173,7 @@ pub(crate) fn cmd_report(ctx: &CliContext, args: &[String]) {
     for a in args {
         match a.as_str() {
             "-h" | "--help" => {
-                println!("Usage: ppm report [options]\n\nOpen GitHub issue form pre-filled with system info and recent logs\n\nOptions:\n  -h, --help  display help for command");
+                print!("{}", super::family_help::report());
                 return;
             }
             other => fail(&format!("unknown option '{other}'")),

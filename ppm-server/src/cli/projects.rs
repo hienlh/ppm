@@ -352,24 +352,7 @@ async fn project_name_for(client: &mut CliClient, name_or_path: &str) -> Result<
 }
 
 fn print_projects_help() {
-    println!(
-        "Usage: ppm projects [options] [command]\n\n\
-         Manage registered projects\n\n\
-         Options:\n\
-         \x20 -h, --help                    display help for command\n\n\
-         Commands:\n\
-         \x20 list [options]                List all registered projects\n\
-         \x20 add [options] <path>          Add a project to the registry\n\
-         \x20 remove <name>                 Remove a project from the registry (by name or folder)\n\
-         \x20 rename <name> <newName>       Rename a project\n\
-         \x20 move <name> <path>            Point a project at another folder\n\
-         \x20 color <name> <color>          Set a project's colour (#rrggbb), or `none` to clear it\n\
-         \x20 icon [options] <name> [file]  Set a project's icon (PNG/JPEG/GIF/WebP, <=2 MB) or --clear\n\
-         \x20 reorder <names...>            Put projects in this order\n\
-         \x20 clone [options] <url> <dir>   Clone a git repo into <dir>/<name> and register it\n\
-         \x20 settings                      Per-project settings (file filters)\n\
-         \x20 help [command]                display help for command"
-    );
+    print!("{}", super::family_help::projects());
 }
 
 fn print_settings_help() {

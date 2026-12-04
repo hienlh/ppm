@@ -32,15 +32,7 @@ fn is_help_flag(args: &[String]) -> bool {
 }
 
 fn print_export_help() {
-    println!(
-        "Usage: ppm export [options] [command]\n\n\
-         Export PPM metadata for external tools (AI agents, editors)\n\n\
-         Options:\n\
-         \x20 -h, --help      display help for command\n\n\
-         Commands:\n\
-         \x20 skill [options] Export skill for controlling PPM from AI agents (Claude Code, Codex, Antigravity)\n\
-         \x20 help [command]  display help for command"
-    );
+    print!("{}", super::family_help::export());
 }
 
 fn print_export_skill_help() {

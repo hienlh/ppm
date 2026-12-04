@@ -13,7 +13,7 @@
 //! The result is read once per process: the check that a name is an alias and the run of it use
 //! the same snapshot, so a change on disk between the two cannot panic or run something else.
 
-use super::{cmdr::help_item, ext};
+use super::ext;
 use crate::cli::{
     client::{CliClient, CliContext},
     slice_c::project_ctx::{open_db_readonly_if_present, table_exists},
@@ -30,9 +30,6 @@ const BUILTIN: [&str; 47] = [
     "restore", "jira", "system", "design", "group-chat", "teams", "schedule", "export", "spec",
     "help",
 ];
-
-/// The width Commander gives the term column of the root help (the longest term there).
-const ROOT_TERM_WIDTH: usize = 21;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CliAlias {
@@ -340,9 +337,9 @@ pub(crate) async fn run_alias(ctx: CliContext, name: &str, tokens: &[String]) {
     std::process::exit(code);
 }
 
-/// The root help's lines for the aliases, one per alias in the order the CLI registers them
-/// (extension id, then declaration order), each `name [args...]` and its description.
-pub(crate) fn root_help_lines(ctx: &CliContext) -> String {
+/// The root help's rows for the aliases, one per alias in the order the CLI registers them
+/// (extension id, then declaration order): `name [args...]` and its description.
+pub(crate) fn root_help_rows(ctx: &CliContext) -> Vec<(String, String)> {
     snapshot(ctx)
         .aliases
         .iter()
@@ -351,7 +348,7 @@ pub(crate) fn root_help_lines(ctx: &CliContext) -> String {
                 .description
                 .clone()
                 .unwrap_or_else(|| format!("{}: {}", a.extension_id, a.command));
-            format!("{}\n", help_item(&format!("{} [args...]", a.name), ROOT_TERM_WIDTH, &description))
+            (format!("{} [args...]", a.name), description)
         })
         .collect()
 }
@@ -440,12 +437,6 @@ mod tests {
         assert!(aliases.is_empty());
         // Non-string names refuse as invalid, with the name shown empty.
         assert!(refused.iter().any(|r| r.name.is_empty() && r.reason == "invalid-name"));
-    }
-
-    #[test]
-    fn the_root_help_lists_an_alias_in_the_root_column() {
-        let line = help_item("midday [args...]", ROOT_TERM_WIDTH, "Midday");
-        assert_eq!(line, "  midday [args...]       Midday");
     }
 
     fn write_pkg(dir: &Path, pkg: Value) {
