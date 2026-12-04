@@ -291,38 +291,80 @@ impl Printer {
     }
 }
 
-/// Streams one turn: waits for the server to accept the message, then prints its events until the
-/// turn is done. Returns false when the socket closed before that.
+/// How a streamed turn ended.
+#[derive(Debug, PartialEq)]
+enum TurnEnd {
+    /// The turn was done (or the server refused the message and said why on stderr, as the
+    /// reference's event printer does: it prints the error and returns).
+    Finished,
+    /// The socket closed or a write failed before the message was accepted.
+    LostBeforeAccepted,
+    /// The socket closed after the message was accepted, before its turn was done.
+    LostBeforeDone,
+}
+
+impl TurnEnd {
+    fn failure(&self) -> Option<&'static str> {
+        match self {
+            TurnEnd::Finished => None,
+            TurnEnd::LostBeforeAccepted => Some("The chat socket closed before the server accepted the message"),
+            TurnEnd::LostBeforeDone => Some("The chat socket closed before the turn finished"),
+        }
+    }
+}
+
+/// Streams one turn of this message. A chat can be running another message's turn when this one
+/// arrives, and the server accepts (and queues) it at once, so a receipt does not mean the events
+/// that follow are its own: they are printed only from the `turn_started` that names this message's
+/// `clientMessageId` until the `done` that ends that turn.
 async fn stream_turn(
     socket: &mut ChatSocket,
     message: &str,
     approvals: &mut Option<&mut StdinLines>,
     printer: &mut Printer,
-) -> bool {
+) -> TurnEnd {
     let client_id = uuid::Uuid::new_v4().to_string();
     if socket.send_json(&json!({ "type": "message", "content": message, "clientMessageId": client_id })).await.is_err() {
-        return false;
+        return TurnEnd::LostBeforeAccepted;
     }
     let mut accepted = false;
+    // The message has been seen in the server's queue: from then on it is not refused, only waiting.
+    let mut queued = false;
+    let mut running = false;
     while let Some(event) = socket.next_json().await {
         let kind = event["type"].as_str().unwrap_or("");
         if kind == "message_accepted" && event["clientMessageId"].as_str() == Some(client_id.as_str()) {
             accepted = true;
             continue;
         }
-        if kind == "error" {
-            let message = event["message"].as_str().map(str::to_owned).unwrap_or_else(|| js_value_string(&event["message"]));
-            eprint!("\n{C_RED}Error: {message}{C_RESET}\n");
-            if !accepted {
+        if !accepted {
+            if kind == "error" {
+                print_error(&event);
                 // A refusal before the message was taken has no turn behind it to wait for.
-                return true;
+                return TurnEnd::Finished;
             }
             continue;
         }
-        if !accepted {
-            continue;
-        }
         match kind {
+            "queue_state" => {
+                queued |= event["queue"].as_array().is_some_and(|q| q.iter().any(|e| e["clientMessageId"].as_str() == Some(client_id.as_str())));
+            }
+            "turn_started" => {
+                if event["clientMessageId"].as_str() == Some(client_id.as_str()) {
+                    running = true;
+                } else if running {
+                    // Another message's turn began without this one's `done`: this turn is over.
+                    return TurnEnd::Finished;
+                }
+            }
+            "error" => {
+                print_error(&event);
+                // Not queued: the server turned the message away after accepting it (a deleted chat).
+                if !queued && !running {
+                    return TurnEnd::Finished;
+                }
+            }
+            _ if !running => {}
             "text" => printer.write(event["content"].as_str().unwrap_or("")),
             "tool_use" => printer.write(&format!("\n{C_DIM}[Tool: {}]{C_RESET}\n", js_value_string(&event["tool"]))),
             "approval_request" => {
@@ -339,7 +381,9 @@ async fn stream_turn(
                     ));
                     let answer = lines.next_line().await.unwrap_or_default().to_lowercase();
                     let approved = answer == "y" || answer == "yes";
-                    let _ = socket.send_json(&json!({ "type": "approval_response", "requestId": request_id, "approved": approved })).await;
+                    if socket.send_json(&json!({ "type": "approval_response", "requestId": request_id, "approved": approved })).await.is_err() {
+                        return TurnEnd::LostBeforeDone;
+                    }
                     if !approved {
                         printer.write(&format!("{C_YELLOW}[Tool denied]{C_RESET}\n"));
                     }
@@ -347,12 +391,29 @@ async fn stream_turn(
             }
             "done" => {
                 printer.write("\n");
-                return true;
+                return TurnEnd::Finished;
             }
             _ => {}
         }
     }
-    false
+    if accepted {
+        TurnEnd::LostBeforeDone
+    } else {
+        TurnEnd::LostBeforeAccepted
+    }
+}
+
+fn print_error(event: &Value) {
+    let message = event["message"].as_str().map(str::to_owned).unwrap_or_else(|| js_value_string(&event["message"]));
+    eprint!("\n{C_RED}Error: {message}{C_RESET}\n");
+}
+
+/// What `send` does once the socket is open: `Err` is the message `send` fails with (stderr, exit 1).
+async fn send_over(socket: &mut ChatSocket, message: &str, printer: &mut Printer) -> Result<(), &'static str> {
+    match stream_turn(socket, message, &mut None, printer).await.failure() {
+        None => Ok(()),
+        Some(why) => Err(why),
+    }
 }
 
 pub(super) async fn send(ctx: CliContext, m: &Matches) {
@@ -364,8 +425,11 @@ pub(super) async fn send(ctx: CliContext, m: &Matches) {
         Err(e) => fail(&e.to_string()),
     };
     let mut printer = Printer::stdout();
-    stream_turn(&mut socket, m.arg(1).unwrap_or_default(), &mut None, &mut printer).await;
+    let result = send_over(&mut socket, m.arg(1).unwrap_or_default(), &mut printer).await;
     socket.close().await;
+    if let Err(why) = result {
+        fail(why);
+    }
 }
 
 pub(super) async fn resume(ctx: CliContext, m: &Matches) {
@@ -389,9 +453,9 @@ pub(super) async fn resume(ctx: CliContext, m: &Matches) {
         }
         printer.write(&format!("{C_BOLD}{C_MAGENTA}Claude:{C_RESET} "));
         let mut approvals = Some(&mut lines);
-        if !stream_turn(&mut socket, text, &mut approvals, &mut printer).await {
-            eprintln!("\n{C_RED}Error:{C_RESET} The chat socket closed");
-            break;
+        if let Some(why) = stream_turn(&mut socket, text, &mut approvals, &mut printer).await.failure() {
+            println!();
+            fail(why);
         }
     }
     println!("\n{C_DIM}Session ended.{C_RESET}");
@@ -470,6 +534,24 @@ mod tests {
         (Printer { out: Box::new(cap.clone()) }, cap)
     }
 
+    async fn emit(server: &mut TcpStream, events: &[Value]) {
+        for e in events {
+            server.write_all(&server_frame(e)).await.unwrap();
+        }
+    }
+
+    fn accepted(id: &Value) -> Value {
+        json!({"type": "message_accepted", "clientMessageId": id})
+    }
+
+    fn queued(id: &Value) -> Value {
+        json!({"type": "queue_state", "queue": [{"id": "q1", "clientMessageId": id}]})
+    }
+
+    fn started(id: &Value) -> Value {
+        json!({"type": "turn_started", "turnId": "t-mine", "clientMessageId": id})
+    }
+
     #[tokio::test]
     async fn a_turn_prints_text_tools_and_errors_in_order() {
         let (mut socket, mut server) = pair().await;
@@ -479,51 +561,151 @@ mod tests {
             assert_eq!(sent["type"], "message");
             assert_eq!(sent["content"], "hi \u{e9}");
             let id = sent["clientMessageId"].clone();
-            // Events before the acceptance belong to another client's message and print nothing.
-            for e in [
+            emit(&mut server, &[
                 json!({"type": "text", "content": "ignored"}),
-                json!({"type": "message_accepted", "clientMessageId": id}),
+                accepted(&id),
+                queued(&id),
+                started(&id),
                 json!({"type": "text", "content": "Hel"}),
                 json!({"type": "text", "content": "lo"}),
                 json!({"type": "tool_use", "tool": "Bash", "input": {}}),
                 json!({"type": "error", "message": "boom"}),
                 json!({"type": "done"}),
-            ] {
-                server.write_all(&server_frame(&e)).await.unwrap();
-            }
+            ]).await;
             server
         });
-        assert!(stream_turn(&mut socket, "hi \u{e9}", &mut None, &mut p).await);
+        assert_eq!(stream_turn(&mut socket, "hi \u{e9}", &mut None, &mut p).await, TurnEnd::Finished);
         let _ = fake.await.unwrap();
         assert_eq!(cap.text(), format!("Hello\n{C_DIM}[Tool: Bash]{C_RESET}\n\n"));
     }
 
+    /// Another message (A) is running when this one (B) arrives: the server accepts B at once and
+    /// queues it, then A's text, card and done go by before B's turn starts.
     #[tokio::test]
-    async fn an_error_before_acceptance_ends_the_turn() {
+    async fn another_messages_turn_is_neither_printed_nor_answered() {
         let (mut socket, mut server) = pair().await;
         let (mut p, cap) = printer();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send("y".to_owned()).unwrap();
+        let mut lines = StdinLines { rx };
         let fake = tokio::spawn(async move {
-            read_client_json(&mut server).await;
-            server.write_all(&server_frame(&json!({"type": "error", "message": "busy"}))).await.unwrap();
+            let sent = read_client_json(&mut server).await;
+            let id = sent["clientMessageId"].clone();
+            let a = json!("client-a");
+            emit(&mut server, &[
+                accepted(&id),
+                queued(&id),
+                json!({"type": "text", "content": "A says this"}),
+                json!({"type": "tool_use", "tool": "Bash", "input": {}}),
+                json!({"type": "approval_request", "requestId": "card-a", "tool": "Bash", "input": {"command": "rm a"}}),
+                json!({"type": "done"}),
+                json!({"type": "queue_state", "queue": []}),
+                started(&id),
+                json!({"type": "text", "content": "B says this"}),
+                json!({"type": "approval_request", "requestId": "card-b", "tool": "Bash", "input": {"command": "ls"}}),
+            ]).await;
+            // Only B's card is answered, and A's `done` did not end the stream.
+            let reply = read_client_json(&mut server).await;
+            assert_eq!(reply, json!({"type": "approval_response", "requestId": "card-b", "approved": true}));
+            emit(&mut server, &[json!({"type": "done"})]).await;
+            drop(a);
             server
         });
-        assert!(stream_turn(&mut socket, "x", &mut None, &mut p).await);
+        let mut approvals = Some(&mut lines);
+        assert_eq!(stream_turn(&mut socket, "b", &mut approvals, &mut p).await, TurnEnd::Finished);
         let _ = fake.await.unwrap();
-        assert_eq!(cap.text(), "");
+        let out = cap.text();
+        assert!(!out.contains("A says this") && !out.contains("rm a") && !out.contains("[Tool: Bash]\u{1b}[0m\n\u{1b}[2m"), "{out:?}");
+        assert!(out.starts_with("B says this"), "{out:?}");
+        assert!(out.contains("ls") && out.ends_with("\n"), "{out:?}");
     }
 
     #[tokio::test]
-    async fn a_closed_socket_before_done_is_reported() {
+    async fn a_message_the_server_turns_away_ends_the_turn() {
+        let (mut socket, mut server) = pair().await;
+        let (mut p, cap) = printer();
+        let fake = tokio::spawn(async move {
+            let sent = read_client_json(&mut server).await;
+            let id = sent["clientMessageId"].clone();
+            // Not accepted yet, and then accepted but never queued.
+            emit(&mut server, &[json!({"type": "error", "message": "busy"})]).await;
+            drop(id);
+            server
+        });
+        assert_eq!(stream_turn(&mut socket, "x", &mut None, &mut p).await, TurnEnd::Finished);
+        let _ = fake.await.unwrap();
+        assert_eq!(cap.text(), "");
+
         let (mut socket, mut server) = pair().await;
         let (mut p, _cap) = printer();
         let fake = tokio::spawn(async move {
             let sent = read_client_json(&mut server).await;
             let id = sent["clientMessageId"].clone();
-            server.write_all(&server_frame(&json!({"type": "message_accepted", "clientMessageId": id}))).await.unwrap();
-            // dropped: the socket closes with no done
+            emit(&mut server, &[accepted(&id), json!({"type": "error", "message": "Session was deleted"})]).await;
+            server
         });
-        assert!(!stream_turn(&mut socket, "x", &mut None, &mut p).await);
+        assert_eq!(stream_turn(&mut socket, "x", &mut None, &mut p).await, TurnEnd::Finished);
+        let _ = fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_error_while_queued_does_not_end_the_wait() {
+        let (mut socket, mut server) = pair().await;
+        let (mut p, cap) = printer();
+        let fake = tokio::spawn(async move {
+            let sent = read_client_json(&mut server).await;
+            let id = sent["clientMessageId"].clone();
+            emit(&mut server, &[
+                accepted(&id),
+                queued(&id),
+                json!({"type": "error", "message": "A failed"}),
+                started(&id),
+                json!({"type": "text", "content": "mine"}),
+                json!({"type": "done"}),
+            ]).await;
+            server
+        });
+        assert_eq!(stream_turn(&mut socket, "x", &mut None, &mut p).await, TurnEnd::Finished);
+        let _ = fake.await.unwrap();
+        assert_eq!(cap.text(), "mine\n");
+    }
+
+    /// `send` fails (stderr, exit 1) on `Err`; the socket closing is one, before and after the receipt.
+    #[tokio::test]
+    async fn send_fails_when_the_socket_closes_before_accepted_or_before_done() {
+        let (mut socket, mut server) = pair().await;
+        let (mut p, _cap) = printer();
+        let fake = tokio::spawn(async move {
+            read_client_json(&mut server).await;
+            // dropped: closed with no receipt
+        });
+        let result = send_over(&mut socket, "x", &mut p).await;
         fake.await.unwrap();
+        assert_eq!(result, Err("The chat socket closed before the server accepted the message"));
+
+        let (mut socket, mut server) = pair().await;
+        let (mut p, _cap) = printer();
+        let fake = tokio::spawn(async move {
+            let sent = read_client_json(&mut server).await;
+            let id = sent["clientMessageId"].clone();
+            emit(&mut server, &[accepted(&id), queued(&id), started(&id), json!({"type": "text", "content": "partial"})]).await;
+        });
+        let result = send_over(&mut socket, "x", &mut p).await;
+        fake.await.unwrap();
+        assert_eq!(result, Err("The chat socket closed before the turn finished"));
+
+        // A write that cannot leave is a failure before the receipt too.
+        let (mut socket, server) = pair().await;
+        drop(server);
+        let (mut p, _cap) = printer();
+        let mut last = Ok(());
+        for _ in 0..50 {
+            last = send_over(&mut socket, "x", &mut p).await;
+            if last.is_err() {
+                break;
+            }
+        }
+        assert!(last.is_err());
     }
 
     #[tokio::test]
@@ -538,18 +720,18 @@ mod tests {
                 let sent = read_client_json(&mut server).await;
                 let id = sent["clientMessageId"].clone();
                 let long = "x".repeat(100);
-                for e in [
-                    json!({"type": "message_accepted", "clientMessageId": id}),
+                emit(&mut server, &[
+                    accepted(&id),
+                    queued(&id),
+                    started(&id),
                     json!({"type": "approval_request", "requestId": "r1", "tool": "Bash", "input": {"command": long}}),
-                ] {
-                    server.write_all(&server_frame(&e)).await.unwrap();
-                }
+                ]).await;
                 let reply = read_client_json(&mut server).await;
-                server.write_all(&server_frame(&json!({"type": "done"}))).await.unwrap();
+                emit(&mut server, &[json!({"type": "done"})]).await;
                 (reply, server)
             });
             let mut approvals = Some(&mut lines);
-            assert!(stream_turn(&mut socket, "x", &mut approvals, &mut p).await);
+            assert_eq!(stream_turn(&mut socket, "x", &mut approvals, &mut p).await, TurnEnd::Finished);
             let (reply, _server) = fake.await.unwrap();
             assert_eq!(reply, json!({"type": "approval_response", "requestId": "r1", "approved": approved}));
             let out = cap.text();
