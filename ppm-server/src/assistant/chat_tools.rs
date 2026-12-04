@@ -522,7 +522,7 @@ fn review_revert_summary(project: &str, title: Option<&str>, session_id: &str, f
     })
 }
 
-fn describe_turn_revert_file(f: &Value) -> String {
+pub(crate) fn describe_turn_revert_file(f: &Value) -> String {
     let skipped = f["skipped"].as_array().map(Vec::len).unwrap_or(0);
     let left = if skipped > 0 {
         format!("; {} left as they are (changed since)", plural(skipped, "change"))
@@ -1563,7 +1563,7 @@ async fn revert_files(ctx: &Ctx<'_>, chat: &ChatTarget, args: &Value) -> Result<
     send_review_answer(ctx, chat, "revert", &picked, "reverted").await
 }
 
-fn find_turn<'a>(turns: &'a [Value], n: u64) -> Result<&'a Value, String> {
+pub(crate) fn find_turn<'a>(turns: &'a [Value], n: u64) -> Result<&'a Value, String> {
     if let Some(t) = turns.iter().find(|t| t["n"].as_u64() == Some(n) && t["unnumbered"] != true) {
         return Ok(t);
     }
