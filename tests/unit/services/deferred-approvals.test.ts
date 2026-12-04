@@ -11,7 +11,7 @@ import { createDeferredApprovals, type DeferredApprovalsEnv } from "../../../src
 import {
   deferredApprovalsFileFor, fileDeferredApprovalsStore, type DeferredApprovalsStore,
 } from "../../../src/services/deferred-approvals/deferred-approvals-store.ts";
-import { isUnattendedTurn, markTurnUnattended, setChatControl, type ChatControl } from "../../../src/services/chat-control/chat-control.ts";
+import { chatControl, isUnattendedTurn, markTurnUnattended, setChatControl, type ChatControl } from "../../../src/services/chat-control/chat-control.ts";
 import { DEFERRED_APPROVAL_TTL_MS, isDeferredApprovalId } from "../../../src/shared/deferred-approvals.ts";
 import type { SessionCollabScheduleApproval } from "../../../src/shared/session-collab.ts";
 
@@ -102,7 +102,9 @@ describe("deferred cards across a restart", () => {
 });
 
 describe("the turn a deferred card's outcome opens", () => {
-  afterEach(() => setChatControl(null));
+  // The chat socket layer registers the process-wide control on import; put it back for the files after this one.
+  const before = chatControl();
+  afterEach(() => setChatControl(before));
 
   it("is unattended while it is PPM's, and not once the user writes in it or a later turn starts", () => {
     let state: { turnOrigin: string; turnId: string } = { turnOrigin: "ppm_ui", turnId: "turn-1" };
