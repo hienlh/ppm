@@ -34,6 +34,7 @@ pub fn routes() -> Router<Server> {
 
 // ---- errors, in the reference's words and statuses
 
+#[derive(Debug)]
 pub(crate) struct TurnError(pub &'static str, pub String);
 impl TurnError {
     fn status(&self) -> StatusCode {
@@ -376,7 +377,7 @@ pub(crate) fn unchanged(path: &std::path::Path, file: &Stamp, indexed_to: u64) -
     now.len() >= indexed_to && fingerprint_at(path, indexed_to).is_ok_and(|f| f == file.fingerprint)
 }
 
-fn turn_id_ok(id: &str) -> bool {
+pub(super) fn turn_id_ok(id: &str) -> bool {
     static CELL: OnceLock<Regex> = OnceLock::new();
     re(&CELL, r"^(u:)?[A-Za-z0-9-]{8,64}$").is_match(id)
 }
@@ -533,19 +534,25 @@ fn resolve(project: &str, project_path: &str, query: &HashMap<String, String>, i
     if provider != "claude" && provider != "codex" {
         return Err(invalid(&format!("Unknown provider: {provider}")));
     }
-    static ID: OnceLock<Regex> = OnceLock::new();
-    if !re(&ID, r"^[A-Za-z0-9_-]{8,64}$").is_match(id) {
+    if !session_id_ok(id) {
         return Err(invalid("Invalid session id"));
     }
     let missing = || TurnError("session_missing", "Session not found in this project".into());
-    if provider == "codex" {
-        return Err(missing());
-    }
     let path = session_file(project_path, id)?;
     if !path.is_file() {
         return Err(missing());
     }
     Ok(Session { id: id.to_string(), path, project: project.to_string() })
+}
+
+pub(super) fn session_id_ok(id: &str) -> bool {
+    static ID: OnceLock<Regex> = OnceLock::new();
+    re(&ID, r"^[A-Za-z0-9_-]{8,64}$").is_match(id)
+}
+
+/// A Codex chat goes to `turns_codex`, once the provider is known to be one the index reads.
+fn is_codex(raw: Option<&str>) -> bool {
+    super::query_first(raw).get("providerId").is_some_and(|p| p == "codex")
 }
 
 pub(crate) fn title_of(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<String>> {
@@ -582,6 +589,9 @@ async fn prepare(s: &Server, name: String, id: String, raw: Option<String>) -> R
 // ---- GET turns, GET turns/:id
 
 async fn list(State(s): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Result<Json<Value>, TurnError> {
+    if is_codex(raw.as_deref()) {
+        return super::turns_codex::list(&s, name, id, &super::query_first(raw.as_deref())).await;
+    }
     let (session, scanned, query) = prepare(&s, name, id, raw).await?;
     let mut answer = json!({"sessionId": session.id, "providerId": "claude", "turns": summaries(&s, &session, &scanned)});
     if let Some(key) = query.get("resolve").filter(|k| !k.is_empty() && k.chars().count() <= 128) {
@@ -596,6 +606,9 @@ async fn list(State(s): State<Server>, Path((name, id)): Path<(String, String)>,
 async fn one(State(s): State<Server>, Path((name, id, turn)): Path<(String, String, String)>, RawQuery(raw): RawQuery) -> Result<Json<Value>, TurnError> {
     if !turn_id_ok(&turn) {
         return Err(invalid("Invalid turn id"));
+    }
+    if is_codex(raw.as_deref()) {
+        return super::turns_codex::one(&s, name, id, turn).await;
     }
     let (session, scanned, _) = prepare(&s, name, id.clone(), raw).await?;
     let all = summaries(&s, &session, &scanned);
@@ -778,7 +791,7 @@ fn turn_records(session: &Session, scan: &Scan, index: usize) -> std::io::Result
     records_in(&session.path, turn.start, turn.end)
 }
 
-fn export_file_name(title: &str, id: &str) -> String {
+pub(super) fn export_file_name(title: &str, id: &str) -> String {
     let mut slug = String::new();
     let mut gap = false;
     for ch in title.to_lowercase().chars() {
@@ -800,6 +813,9 @@ fn export_file_name(title: &str, id: &str) -> String {
 }
 
 async fn export(State(s): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Result<Response, TurnError> {
+    if is_codex(raw.as_deref()) {
+        return super::turns_codex::export(&s, name, id).await;
+    }
     let (session, scanned, _) = prepare(&s, name, id.clone(), raw).await?;
     let all = summaries(&s, &session, &scanned);
     let session_id = session.id.clone();
@@ -827,26 +843,26 @@ async fn export(State(s): State<Server>, Path((name, id)): Path<(String, String)
 }
 
 /// What `encodeURIComponent` leaves alone.
-const JS_URI_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'*').remove(b'\'').remove(b'(').remove(b')');
+pub(super) const JS_URI_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'*').remove(b'\'').remove(b'(').remove(b')');
 
 // ---- the window
 
 const MAX_TURNS: usize = 10;
 const MAX_MESSAGES: i64 = 400;
 
-fn count(raw: Option<&String>, fallback: i64, min: i64) -> Result<i64, TurnError> {
+pub(super) fn count(raw: Option<&String>, fallback: i64, min: i64) -> Result<i64, TurnError> {
     let Some(text) = raw.filter(|t| !t.is_empty()) else { return Ok(fallback) };
     let n = if js_trim(text).is_empty() { Some(0.0) } else { super::settings_config::js_number(text) }.ok_or_else(|| invalid("Invalid turn count"))?;
     Ok((n.floor() as i64).max(min).min(MAX_TURNS as i64))
 }
 
-enum Which {
+pub(super) enum Which {
     Around { before: i64, after: i64 },
     After(i64),
     Before(i64),
 }
 
-fn window_range(counts: &[usize], index: usize, which: &Which) -> (usize, usize) {
+pub(super) fn window_range(counts: &[usize], index: usize, which: &Which) -> (usize, usize) {
     let mut budget = MAX_MESSAGES;
     let mut room = MAX_TURNS as i64;
     let fits = |i: usize, room: i64, budget: i64| room > 0 && counts[i] as i64 <= budget;
@@ -976,6 +992,9 @@ async fn window(State(s): State<Server>, Path((name, id)): Path<(String, String)
     } else {
         (checked(before.unwrap())?, Which::Before(count(q.get("count"), 3, 1)?))
     };
+    if is_codex(raw.as_deref()) {
+        return super::turns_codex::window(&s, name, id, wanted, which).await;
+    }
     let (session, scanned, _) = prepare(&s, name, id, raw).await?;
     let all = summaries(&s, &session, &scanned);
     let Some(index) = scanned.turns.iter().position(|t| t.id == wanted) else {

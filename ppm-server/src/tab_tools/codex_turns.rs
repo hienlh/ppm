@@ -414,7 +414,6 @@ struct Info {
     end: Option<u64>,
     started_at: String,
     prompt: Option<String>,
-    #[cfg(test)]
     messages: usize,
     closed: bool,
     compacted: bool,
@@ -450,7 +449,6 @@ impl State {
                     end: None,
                     started_at: at.to_owned(),
                     prompt: None,
-                    #[cfg(test)]
                     messages: 0,
                     closed: false,
                     compacted: false,
@@ -501,10 +499,7 @@ impl State {
         } else if let Some(text) = user_text(p) {
             let raw = self.tracker.user_message(line_no);
             let info = self.enter(&raw, start, at);
-            #[cfg(test)]
-            {
-                info.messages += 1;
-            }
+            info.messages += 1;
             let prompt = if info.prompt.is_none() { prompt_text_of(&text) } else { None };
             if let Some(prompt) = prompt {
                 info.prompt = Some(first_line(&prompt, 200));
@@ -514,11 +509,7 @@ impl State {
             }
         } else if is_answer(p) {
             let raw = self.tracker.item(line_no);
-            let _info = self.enter(&raw, start, at);
-            #[cfg(test)]
-            {
-                _info.messages += 1;
-            }
+            self.enter(&raw, start, at).messages += 1;
         }
     }
 }
@@ -602,17 +593,13 @@ fn into_view(state: State, indexed_to: u64, file: Stamp) -> View {
                 id: raw.clone(),
                 started_at: info.started_at.clone(),
                 prompt: prompt.clone(),
-                #[cfg(test)]
                 messages: info.messages,
                 closed: info.closed,
                 ranges: vec![range],
             });
         } else if let Some(owner) = turns.last_mut() {
             owner.ranges.push(range);
-            #[cfg(test)]
-            {
-                owner.messages += info.messages;
-            }
+            owner.messages += info.messages;
             owner.closed = info.closed;
         }
     }
