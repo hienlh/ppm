@@ -7,7 +7,7 @@ const {chromium}=await import(process.env.PLAYWRIGHT_MODULE);
 const root=await mkdtemp("/tmp/hidden-pty-"), artifacts=root+"/artifacts";
 await mkdir(artifacts);
 const origin="http://127.0.0.1:8303",serverPid=Number(process.env.PPM_TEST_SERVER_PID);
-const token=execFileSync("ppm-server",["token"],{encoding:"utf8"}).trim();
+const token=execFileSync("ppm-server",["token"],{encoding:"utf8",env:{...process.env,PPM_RS_DEV_DOORS:"1"}}).trim();
 async function until(label, fn, timeout = 30000) { const end = Date.now() + timeout; while (Date.now() < end) { try { const value = await fn(); if (value) return value; } catch {} await new Promise((r) => setTimeout(r, 100)); } throw Error("Timeout: " + label); }
 async function api(path, opts={}) {const r=await fetch(origin+path,{...opts,headers:{"Content-Type":"application/json",Authorization:"Bearer "+token}});const j=await r.json();assert(r.ok&&j.ok,JSON.stringify(j));return j.data;}
 /** The size of the PTY the server gave the shell it started in `dir`, from that shell's tty. */

@@ -274,7 +274,7 @@ async fn run() -> storage::Result<()> {
     };
     let args = parsed_argv.argv.clone();
     let global_profile = parsed_argv.profile.clone();
-    if args.get(1).map(String::as_str) == Some("check-claude") {
+    if args.get(1).map(String::as_str) == Some("check-claude") && cli::unknown_command::dev_doors_on() {
         let cli = args.get(2).ok_or("expected Claude CLI path")?;
         claude::check(std::path::Path::new(cli), &std::env::current_dir()?).await?;
         println!("Claude initialization succeeded");
@@ -302,6 +302,12 @@ async fn run() -> storage::Result<()> {
         return supervisor::share_host_gateway::run_share_host_worker(home, share_host_port).await;
     }
     let serve_opts = supervisor::parse_serve_args(&args);
+    if serve_opts.is_none() {
+        // A first word no command, alias or internal mode took must not start a server.
+        if let Some(root_form) = cli::unknown_command::guard(&parsed_argv) {
+            return cli::run_parsed(root_form).await;
+        }
+    }
     let serve_profile = serve_opts.as_ref().and_then(|so| so.profile.as_deref());
     if global_profile.is_some() || serve_profile.is_some() {
         let env_val = storage::env_profile_raw();
@@ -338,7 +344,7 @@ async fn run() -> storage::Result<()> {
     let db_file = storage::db_file_name(effective_profile.as_deref())?;
     let db = storage::open_db_file(&home, &db_file, None)?;
     let token: String = db.query_row("SELECT token FROM auth", [], |r| r.get(0))?;
-    if args.get(1).map(String::as_str) == Some("token") {
+    if args.get(1).map(String::as_str) == Some("token") && cli::unknown_command::dev_doors_on() {
         println!("{token}");
         return Ok(());
     }

@@ -7,7 +7,7 @@ const ai=configService.get("ai");
 ai.providers.claude.max_turns=1;
 configService.set("ai",ai);
 configService.save();
-const init=Bun.spawnSync(["ppm-server","token"],{stdout:"ignore",stderr:"inherit"});
+const init=Bun.spawnSync(["ppm-server","token"],{stdout:"ignore",stderr:"inherit",env:{...process.env,PPM_RS_DEV_DOORS:"1"}});
 if(init.exitCode!==0)throw Error("Rust fixture initialization failed");
 const db=new Database("/scratch/rust/ppm-rs.db");
 db.run("INSERT OR REPLACE INTO settings VALUES ('ai',?)",[JSON.stringify({providers:{claude:{max_turns:1}}})]);

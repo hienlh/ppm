@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as home:
     assert replies[0]["subtype"] == "success"
     print("PASS SDK 0.3.322 / Claude CLI 2.1.322 initializes over offline stdio")
     server = Path(os.environ.get("PPM_RS_BINARY", root / "target/debug/ppm-server")).resolve()
-    check = command[:-1] + ["--ro-bind", str(server), "/server", "--setenv",
+    check = command[:-1] + ["--ro-bind", str(server), "/server", "--setenv", "PPM_RS_DEV_DOORS", "1", "--setenv",
                             "CLAUDE_CONFIG_DIR", "/scratch/selected-account",
                             "/server", "check-claude", "/cli"]
     subprocess.run(check, timeout=20, check=True)

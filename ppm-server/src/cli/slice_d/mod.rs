@@ -79,6 +79,8 @@ fn is_settings_family(cmd: &str) -> bool {
     )
 }
 
+pub(crate) use ext_alias::alias_names as extension_alias_names;
+
 /// Family 2: notify, telegram-bot, ppmbot (`notify.rs`), mcp, accounts.
 fn is_notify_family(cmd: &str) -> bool {
     matches!(cmd, "notify" | "telegram-bot" | "ppmbot")

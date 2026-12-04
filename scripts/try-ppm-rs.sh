@@ -23,6 +23,6 @@ mkdir -m 700 -- "$PPM_RS_HOME"
 "${limits[@]}" "$binary" import-snapshot
 unset CODEX_HOME CLAUDE_CONFIG_DIR PPM_RS_CLAUDE_CLI PPM_RS_CODEX_CLI
 echo 'Open http://127.0.0.1:8291 and paste this trial token at Unlock:'
-"$binary" token
+PPM_RS_DEV_DOORS=1 "$binary" token
 echo 'Stop with Ctrl-C here or systemctl --user stop ppm-rs-try.scope from another terminal.'
 exec systemd-run --quiet --user --scope --unit=ppm-rs-try --slice=app.slice -p CPUQuota=800% -p MemoryMax=8G -p MemorySwapMax=0 -- "$binary"

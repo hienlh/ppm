@@ -49,10 +49,6 @@ fn project_sub(name: &str, suffix: &str) -> String {
     format!("/{}{suffix}", utf8_percent_encode(name, ENCODE_URI_COMPONENT))
 }
 
-fn is_help_flag(args: &[String]) -> bool {
-    args.iter().any(|a| a == "-h" || a == "--help")
-}
-
 fn has_json_flag(args: &[String]) -> bool {
     args.iter().any(|a| a == "--json")
 }
@@ -396,7 +392,7 @@ pub(crate) async fn cmd_projects(ctx: CliContext, args: &[String]) {
             return;
         }
         "list" => {
-            if is_help_flag(rest) {
+            if super::leaf_help::help_requested("projects list", rest) {
                 println!(
                     "Usage: ppm projects list [options]\n\n\
                      List all registered projects\n\n\
@@ -445,7 +441,7 @@ pub(crate) async fn cmd_projects(ctx: CliContext, args: &[String]) {
             print_table(&["Name", "Path", "Branch", "Status"], &rows);
         }
         "add" => {
-            if is_help_flag(rest) {
+            if super::leaf_help::help_requested("projects add", rest) {
                 println!(
                     "Usage: ppm projects add [options] <path>\n\n\
                      Add a project to the registry, through the running PPM when one holds the database\n\n\
@@ -514,7 +510,7 @@ pub(crate) async fn cmd_projects(ctx: CliContext, args: &[String]) {
             }
         }
         "remove" => {
-            if is_help_flag(rest) {
+            if super::leaf_help::help_requested("projects remove", rest) {
                 println!(
                     "Usage: ppm projects remove <name>\n\n\
                      Remove a project from the registry (by name or folder); its files stay on disk\n\n\
@@ -550,7 +546,7 @@ pub(crate) async fn cmd_projects(ctx: CliContext, args: &[String]) {
             }
         }
         "rename" => {
-            if is_help_flag(rest) {
+            if super::leaf_help::help_requested("projects rename", rest) {
                 println!(
                     "Usage: ppm projects rename <name> <newName>\n\n\
                      Rename a project; its chats and settings stay with it\n\n\
@@ -586,7 +582,7 @@ pub(crate) async fn cmd_projects(ctx: CliContext, args: &[String]) {
             }
         }
         "move" => {
-            if is_help_flag(rest) {
+            if super::leaf_help::help_requested("projects move", rest) {
                 println!(
                     "Usage: ppm projects move <name> <path>\n\n\
                      Point a project at another folder; the old folder is left as it is\n\n\
@@ -627,7 +623,7 @@ pub(crate) async fn cmd_projects(ctx: CliContext, args: &[String]) {
             }
         }
         "color" => {
-            if is_help_flag(rest) {
+            if super::leaf_help::help_requested("projects color", rest) {
                 println!(
                     "Usage: ppm projects color <name> <color>\n\n\
                      Set a project's colour (#rrggbb), or `none` to clear it\n\n\
@@ -668,7 +664,7 @@ pub(crate) async fn cmd_projects(ctx: CliContext, args: &[String]) {
             }
         }
         "icon" => {
-            if is_help_flag(rest) {
+            if super::leaf_help::help_requested("projects icon", rest) {
                 println!(
                     "Usage: ppm projects icon [options] <name> [file]\n\n\
                      Set a project's icon from a PNG, JPEG, GIF or WebP file (2 MB at most), or --clear it\n\n\
@@ -756,7 +752,7 @@ pub(crate) async fn cmd_projects(ctx: CliContext, args: &[String]) {
             }
         }
         "reorder" => {
-            if is_help_flag(rest) {
+            if super::leaf_help::help_requested("projects reorder", rest) {
                 println!(
                     "Usage: ppm projects reorder <names...>\n\n\
                      Put projects in this order; projects not named keep their order after them\n\n\
@@ -787,7 +783,7 @@ pub(crate) async fn cmd_projects(ctx: CliContext, args: &[String]) {
             }
         }
         "clone" => {
-            if is_help_flag(rest) {
+            if super::leaf_help::help_requested("projects clone", rest) {
                 println!(
                     "Usage: ppm projects clone [options] <url> <dir>\n\n\
                      Clone a git repository into <dir>/<name> and register it as a project\n\n\
@@ -888,7 +884,7 @@ async fn cmd_projects_settings(ctx: CliContext, args: &[String]) {
             print_settings_help();
         }
         "get" => {
-            if is_help_flag(rest) {
+            if super::leaf_help::help_requested("projects settings get", rest) {
                 println!(
                     "Usage: ppm projects settings get [options] <name>\n\n\
                      Print a project's settings as JSON\n\n\
@@ -936,7 +932,7 @@ async fn cmd_projects_settings(ctx: CliContext, args: &[String]) {
             );
         }
         "set" => {
-            if is_help_flag(rest) {
+            if super::leaf_help::help_requested("projects settings set", rest) {
                 println!(
                     "Usage: ppm projects settings set <name> <key> <value>\n\n\
                      Set one setting by its dotted key (e.g. files.useIgnoreFiles false, files.filesExclude '[\"dist\"]')\n\n\

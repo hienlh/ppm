@@ -3,7 +3,7 @@ import {execFileSync} from "node:child_process";
 import {mkdirSync,readFileSync,writeFileSync,symlinkSync} from "node:fs";
 
 assert.equal(process.env.PPM_RS_HOME,"/scratch/rust");
-const token=execFileSync("ppm-server",["token"],{encoding:"utf8"}).trim();
+const token=execFileSync("ppm-server",["token"],{encoding:"utf8",env:{...process.env,PPM_RS_DEV_DOORS:"1"}}).trim();
 mkdirSync("/scratch/graph");
 writeFileSync("/scratch/graph/test.ts","const point = {alpha: 1};\nconst broken: string = 1;\npoint.\n");
 writeFileSync("/scratch/graph/tsconfig.json",'{"compilerOptions":{"strict":true}}');
