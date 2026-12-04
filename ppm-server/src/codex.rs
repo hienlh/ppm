@@ -1,12 +1,16 @@
 use crate::api;
 use serde_json::{json, Value};
 
-/// Translate a validated PPM mode into the policy for a Codex thread.
+/// Translate a validated PPM mode into the policy for a Codex thread (`permissionModeToCodex`).
+/// Smart and Ask are `untrusted`: every command outside codex's trusted read-only set comes to PPM,
+/// which runs it, asks the judge or shows a card (`on-request` would let the model run anything inside
+/// the sandbox unasked, hard limits included). `limits_in_bypass`: the user's "Always-ask limits also
+/// in Bypass" switch, which brings Bypass's commands to PPM for the limits.
 pub(crate) fn permission(
     mode: Option<&Value>,
     configured: Option<&str>,
-    design: bool,
     assistant: bool,
+    limits_in_bypass: bool,
 ) -> Result<Value, api::Failure> {
     let raw = match mode {
         None => configured.unwrap_or("bypassPermissions"),
@@ -15,13 +19,10 @@ pub(crate) fn permission(
             .ok_or_else(|| api::bad("Invalid permission mode"))?,
     };
     let (sandbox, approval) = match raw {
-        "default" => ("read-only", "on-request"),
-        "acceptEdits" => (
-            "workspace-write",
-            if design { "untrusted" } else { "on-request" },
-        ),
+        "default" => ("read-only", "untrusted"),
+        "acceptEdits" => ("workspace-write", "untrusted"),
         "plan" => ("read-only", "never"),
-        "bypassPermissions" => ("danger-full-access", "never"),
+        "bypassPermissions" => ("danger-full-access", if limits_in_bypass { "untrusted" } else { "never" }),
         _ => return Err(api::bad("Invalid permission mode")),
     };
     Ok(if assistant {
@@ -267,4 +268,25 @@ pub(crate) async fn extension_completion_with_cli(
         Ok(json!({"text":message.unwrap_or(delta),"provider":"codex","model":model.unwrap_or(""),
             "inputTokens":tokens["inputTokens"].as_u64().unwrap_or(0),"outputTokens":tokens["outputTokens"].as_u64().unwrap_or(0)}))
     }).await.map_err(|_| io::Error::other("Codex took too long to answer"))?
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    fn policy(mode: &str, assistant: bool, limits: bool) -> Value {
+        permission(Some(&json!(mode)), None, assistant, limits).unwrap()
+    }
+
+    #[test]
+    fn smart_and_ask_bring_every_untrusted_command_to_ppm() {
+        assert_eq!(policy("default", false, false), json!({"sandbox":"read-only","approvalPolicy":"untrusted"}));
+        assert_eq!(policy("acceptEdits", false, false), json!({"sandbox":"workspace-write","approvalPolicy":"untrusted"}));
+        assert_eq!(policy("plan", false, true), json!({"sandbox":"read-only","approvalPolicy":"never"}));
+        assert_eq!(policy("bypassPermissions", false, false), json!({"sandbox":"danger-full-access","approvalPolicy":"never"}));
+        assert_eq!(policy("bypassPermissions", false, true), json!({"sandbox":"danger-full-access","approvalPolicy":"untrusted"}));
+        assert_eq!(policy("bypassPermissions", true, true), json!({"sandbox":"read-only","approvalPolicy":"untrusted"}));
+        assert_eq!(permission(None, None, false, true).unwrap()["approvalPolicy"], "untrusted", "unset is Bypass");
+        assert!(permission(Some(&json!("x")), None, false, false).is_err());
+    }
 }

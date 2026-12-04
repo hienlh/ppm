@@ -6066,7 +6066,9 @@ impl Turn {
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=active_mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
         self.preview.lock().unwrap().live_mode=Some(live_mode_of(&self.project,active_mode));
-        let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),design,self.project=="__assistant__"){
+        // Bypass brings its commands to PPM for the hard limits only while the switch is on when the thread starts.
+        let codex_limits_in_bypass = super::smart::limits_in_bypass(&self.server);
+        let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),self.project=="__assistant__",codex_limits_in_bypass){
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
         let client=msg["clientMessageId"].as_str().unwrap_or("");
@@ -6164,10 +6166,28 @@ impl Turn {
             legacy: bool,
             tool: String,
             input: Value,
+            /// The Smart hard limits the card showed.
+            hard_limits: Vec<crate::smart_approval::types::HardLimitHit>,
         }
         let mut pending: HashMap<String, PendingCodexApproval> = HashMap::new();
         let cwd_str = self.cwd.to_string_lossy().into_owned();
         let is_extension_turn = msg["_extension"].is_string();
+        // Smart approvals on this thread: the mode it started in, the requests waiting on the wider
+        // read check or the judge (dropped when the turn is cancelled or the app-server replaced), and
+        // the turn's tool calls, which the judge's marks name.
+        let smart_project = self.project.clone();
+        let smart_mode = active_mode.to_owned();
+        let smart_chat = super::smart::SmartChat {
+            provider: "codex",
+            project_path: &cwd_str,
+            project_name: &smart_project,
+            mode: Some(&smart_mode),
+            design,
+            bound_by_extension: extension,
+        };
+        let (smart_tx, mut smart_rx) = mpsc::unbounded_channel::<(Value, super::smart::SmartOutcome)>();
+        let mut smart_waiting: HashMap<String, (Value, bool)> = HashMap::new();
+        let mut turn_tool_uses = super::smart::TurnToolUses::default();
         let mut auto_approved_items = std::collections::HashSet::<String>::new();
         let mut usage=None;
         // Follow-ups steered into this turn, which a replay on another account is steered again, and
@@ -6188,7 +6208,7 @@ impl Turn {
                             rpc.close().await;
                             rpc=crate::codex::Client::open_scoped_with_env(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
                             account=Some((next,dir));
-                            pending.clear();steer_calls.clear();
+                            pending.clear();steer_calls.clear();smart_waiting.clear();
                             params["threadId"]=json!(canonical);
                             rpc.request("thread/resume",params.clone()).await?;
                             let mut turn_params = json!({"threadId":canonical,"input":initial_input.clone()});
@@ -6245,6 +6265,7 @@ impl Turn {
                         self.cancel_origin=Some(by.to_owned());
                         {let mut state=self.state.lock().unwrap();self.cards.lock().unwrap().clear_all(&mut state,&self.events,"cancelled",true);}
                         pending.clear();
+                        smart_waiting.clear();
                         rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
                     }
                     Some("message"|"queue_send_now")=>{
@@ -6252,7 +6273,7 @@ impl Turn {
                         let explicit_now = cmd["type"] == "message" && cmd["priority"] == "now";
                         let prio = if cmd["type"] == "message" { MessagePriority::of_message(&cmd) } else { Some(MessagePriority::Now) };
                         if cmd["type"]=="message" {
-                            if let Err(error) = crate::codex::permission(cmd.get("permissionMode"), mode.as_deref(), design, self.project=="__assistant__") {
+                            if let Err(error) = crate::codex::permission(cmd.get("permissionMode"), mode.as_deref(), self.project=="__assistant__", false) {
                                 self.emit(json!({"type":"error","message":error.1}));
                                 continue;
                             }
@@ -6307,15 +6328,26 @@ impl Turn {
                                     .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
                                     .or_else(|| is_extension_turn.then(|| "extension".into()));
                                 let remember = (cmd["_recordRemember"] != false && !is_assistant)
-                                    .then(|| RememberAnswer::new(
-                                        &entry.tool,
-                                        &entry.input,
-                                        &cwd_str,
-                                        &self.project,
-                                        approved,
-                                        cmd["_allowRemember"] == true,
-                                        by.as_deref().unwrap_or("extension"),
-                                    ));
+                                    .then(|| {
+                                        // Remembered only as a waiver of exactly the limits the card showed,
+                                        // else the fixed rules' own (`rememberRequest`).
+                                        let hard_limits = if entry.hard_limits.is_empty() {
+                                            let smart = super::smart::smart_decision_for(&self.server, &smart_chat, &entry.tool, &entry.input);
+                                            super::smart::asked_limits(smart.as_ref())
+                                        } else {
+                                            entry.hard_limits.clone()
+                                        };
+                                        RememberAnswer::new(
+                                            &entry.tool,
+                                            &entry.input,
+                                            &cwd_str,
+                                            &self.project,
+                                            approved,
+                                            cmd["_allowRemember"] == true,
+                                            by.as_deref().unwrap_or("extension"),
+                                        )
+                                        .with_hard_limits(super::smart::categories(&hard_limits))
+                                    });
                                 let (trace, handoff, req, answered, data) =
                                     (self.trace.clone(), self.live_card(), req_id.to_owned(), cmd.clone(), cmd.get("data").cloned());
                                 let frame = json!({"id":entry.rpc_id,"result":{"decision":decision}});
@@ -6346,6 +6378,52 @@ impl Turn {
                         }
                     },_=>{}
                 }},
+                Some((mut request, outcome))=smart_rx.recv()=>{
+                    let key = request["requestId"].as_str().unwrap_or("").to_owned();
+                    // The turn that asked is gone (cancelled, or its app-server replaced): nothing to answer.
+                    let Some((rpc_id, legacy)) = smart_waiting.remove(&key) else { continue; };
+                    let tool_name = request["tool"].as_str().unwrap_or("").to_owned();
+                    if let Some(row) = outcome.judgement {
+                        self.trace.lock().unwrap().server(row);
+                    }
+                    let accept = json!({"id":rpc_id,"result":{"decision":if legacy { "approved" } else { "accept" }}});
+                    match outcome.answer {
+                        super::smart::SmartAnswer::Allow { source, reason } => {
+                            rpc.send(&accept).await?;
+                            self.trace_auto_answer(&key, &format!("smart:{source}"));
+                            super::smart::log_smart_approved(&self.id, &tool_name, source, &reason);
+                            if source == "judge" {
+                                let call = turn_tool_uses.mark(&tool_name);
+                                let (event, trace) = super::smart::judge_marks(&key, &tool_name, &reason, call.as_deref());
+                                self.emit(event);
+                                if let Some(row) = trace {
+                                    self.trace.lock().unwrap().server(row);
+                                }
+                            }
+                        }
+                        super::smart::SmartAnswer::Rule(matched) => {
+                            rpc.send(&accept).await?;
+                            self.trace_auto_answer(&key, &format!("remembered_rule:{}", matched.id));
+                            self.emit(json!({"type":"auto_approved","requestId":key,"tool":tool_name,"source":"rule","ruleId":matched.id,"label":matched.label}));
+                        }
+                        super::smart::SmartAnswer::Card { hard_limits, remember } => {
+                            if let Some(rem) = remember {
+                                request["remember"] = rem;
+                            }
+                            if !hard_limits.is_empty() {
+                                request["hardLimits"] = json!(hard_limits);
+                            }
+                            pending.insert(key.clone(), PendingCodexApproval {
+                                rpc_id,
+                                legacy,
+                                tool: tool_name,
+                                input: request["input"].clone(),
+                                hard_limits,
+                            });
+                            self.approval_with(request, is_extension_turn, false);
+                        }
+                    }
+                },
                 frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
                     if let Some(foreign)=p["threadId"].as_str(){if foreign!=canonical{if method=="item/agentMessage/delta"{self.emit(json!({"type":"text","content":p["delta"],"parentToolUseId":format!("subagent-{foreign}")}));}if f.get("id").is_some(){rpc.send(&json!({"id":f["id"],"error":{"code":-32602,"message":"Unknown thread"}})).await?;}continue;}}
                     if f.get("id").is_some() && !method.is_empty(){
@@ -6397,30 +6475,81 @@ impl Turn {
                                 }
                                 let card_input = super::remembered_approvals::codex_approval_input(method, p);
                                 let key=uuid::Uuid::new_v4().to_string();
+                                let mut ev = json!({"type":"approval_request","requestId":key,"tool":tool_label,"input":card_input,"origin":"ppm"});
+                                let accept = if legacy { "approved" } else { "accept" };
+                                // PPM's approval pipeline (`ws/chat.ts`), as for Claude: Smart first, then a
+                                // remembered rule, then the wider read check or the judge, then the card. A
+                                // watch turn and an extension's turn nobody watches are refused before Smart in
+                                // the reference, so Smart never runs a call for them.
+                                let smart = if is_assistant {
+                                    None
+                                } else {
+                                    super::smart::smart_decision_for(&self.server, &smart_chat, tool_label, &card_input)
+                                };
+                                let acting = codex_turn_origin != crate::assistant::full_mode::TurnOrigin::Watch
+                                    && !(is_extension_turn && self.events.receiver_count() == 0);
+                                if acting {
+                                    if let Some(crate::smart_approval::decision::SmartDecision::Allow { source, reason }) = &smart {
+                                        rpc.send(&json!({"id":f["id"],"result":{"decision":accept}})).await?;
+                                        self.trace_approval_request(&ev);
+                                        self.trace_auto_answer(&key, &format!("smart:{}", source.as_str()));
+                                        super::smart::log_smart_approved(&self.id, tool_label, source.as_str(), reason);
+                                        continue;
+                                    }
+                                }
+                                let asked = super::smart::asked_limits(smart.as_ref());
                                 if !is_assistant {
-                                    if let Some(matched) = super::remembered_approvals::rule_for(
+                                    if let Some(matched) = super::remembered_approvals::rule_for_limits(
                                         &self.server,
                                         tool_label,
                                         &card_input,
                                         &cwd_str,
                                         &self.project,
                                         is_extension_turn,
+                                        &super::smart::categories(&asked),
                                     )
                                     .await
                                     {
-                                        let decision = if legacy { "approved" } else { "accept" };
-                                        rpc.send(&json!({"id":f["id"],"result":{"decision":decision}})).await?;
-                                        self.emit(json!({"type":"auto_approved","requestId":key,"tool":tool_label,"ruleId":matched.id,"label":matched.label}));
+                                        rpc.send(&json!({"id":f["id"],"result":{"decision":accept}})).await?;
+                                        self.trace_approval_request(&ev);
+                                        self.trace_auto_answer(&key, &format!("remembered_rule:{}", matched.id));
+                                        self.emit(json!({"type":"auto_approved","requestId":key,"tool":tool_label,"source":"rule","ruleId":matched.id,"label":matched.label}));
                                         continue;
                                     }
                                 }
+                                let judge = matches!(smart, Some(crate::smart_approval::decision::SmartDecision::Judge { .. }));
+                                let shell_ask = matches!(&smart, Some(crate::smart_approval::decision::SmartDecision::Ask { hard_limits, .. }) if hard_limits.is_empty())
+                                    && crate::memory_guard::heavy_gate::is_shell_tool(tool_label);
+                                if acting && (judge || shell_ask) {
+                                    self.trace_approval_request(&ev);
+                                    let job = super::smart::SmartJob {
+                                        server: self.server.clone(),
+                                        session_id: self.id.clone(),
+                                        request_id: key.clone(),
+                                        tool: tool_label.to_owned(),
+                                        input: card_input.clone(),
+                                        project_path: cwd_str.clone(),
+                                        project_name: self.project.clone(),
+                                        judge,
+                                        request: self.preview.lock().unwrap().requests.for_judge(),
+                                        extension_turn: is_extension_turn,
+                                    };
+                                    smart_waiting.insert(key.clone(), (f["id"].clone(), legacy));
+                                    let tx = smart_tx.clone();
+                                    tokio::spawn(async move {
+                                        let outcome = super::smart::shell_check_then_answer(job).await;
+                                        let _ = tx.send((ev, outcome));
+                                    });
+                                    continue;
+                                }
                                 let remember = if !is_assistant {
-                                    super::remembered_approvals::offer_for(
+                                    super::remembered_approvals::offer_for_limits(
                                         &self.server,
                                         tool_label,
                                         &card_input,
                                         &cwd_str,
                                         &self.project,
+                                        &super::smart::categories(&asked),
                                     )
                                     .await
                                 } else {
@@ -6431,10 +6560,13 @@ impl Turn {
                                     legacy,
                                     tool: tool_label.to_owned(),
                                     input: card_input.clone(),
+                                    hard_limits: asked.clone(),
                                 });
-                                let mut ev = json!({"type":"approval_request","requestId":key,"tool":tool_label,"input":card_input,"origin":"ppm"});
                                 if let Some(rem) = remember {
                                     ev["remember"] = rem;
+                                }
+                                if !asked.is_empty() {
+                                    ev["hardLimits"] = json!(asked);
                                 }
                                 self.approval(ev, is_extension_turn);
                             },_=>rpc.send(&json!({"id":f["id"],"error":{"code":-32601,"message":"Unsupported approval request"}})).await?
@@ -6448,6 +6580,9 @@ impl Turn {
                         "item/started"|"item/completed"=>if let Some(mut ev)=super::codex_events::item_event(method,&p["item"]){
                             if ev["type"]=="tool_result" && ev["toolUseId"].as_str().is_some_and(|uid| auto_approved_items.remove(uid)) {
                                 ev["autoApproved"] = json!("readonly");
+                            }
+                            if ev["type"]=="tool_use" {
+                                turn_tool_uses.called(ev["tool"].as_str().unwrap_or(""), ev["toolUseId"].as_str().unwrap_or(""));
                             }
                             self.emit(ev);
                         },
