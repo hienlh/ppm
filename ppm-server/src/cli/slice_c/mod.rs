@@ -3,6 +3,10 @@
 //! emulation in `slice_d::cmdr`, so usage errors, help pages and "Did you mean" hints come from
 //! one place and match `commander@14`.
 
+mod chat;
+mod chat_list;
+mod chat_live;
+mod chat_review;
 mod design;
 mod git;
 mod git_ops;
@@ -20,7 +24,7 @@ use super::{
 };
 use crate::ops::upgrade::VERSION;
 
-pub(super) const COMMANDS: &[&str] = &["tags", "manager", "design", "schedule", "git", "spec"];
+pub(super) const COMMANDS: &[&str] = &["tags", "manager", "design", "schedule", "git", "chat", "spec"];
 
 pub(super) const HELP_LINES: &str = "\
 \x20 tags ...               Manage a project's chat tags\n\
@@ -28,6 +32,7 @@ pub(super) const HELP_LINES: &str = "\
 \x20 design ...             A project's designs: list, create, rename, delete, history, restore, export\n\
 \x20 schedule ...           Scheduled Claude agents (cron) and script schedules\n\
 \x20 git ...                Git operations for a project, through the running PPM\n\
+\x20 chat ...               Manage AI chat sessions\n\
 \x20 spec ...               Spec mode: requirements → design → tasks, approved step by step\n";
 
 fn family(cmd: &str) -> Cmd {
@@ -37,6 +42,7 @@ fn family(cmd: &str) -> Cmd {
         "design" => design::family(),
         "schedule" => schedule::family(),
         "git" => git::family(),
+        "chat" => chat::family(),
         "spec" => spec::family(),
         other => unreachable!("not a slice (c) command: {other}"),
     }
@@ -58,6 +64,7 @@ pub(super) async fn dispatch(cmd: &str, ctx: CliContext, args: &[String]) {
         "design" => design::run(ctx, &matched).await,
         "schedule" => schedule::run(ctx, &matched).await,
         "git" => git::run(ctx, &matched).await,
+        "chat" => chat::run(ctx, &matched).await,
         "spec" => spec::run(ctx, &matched).await,
         other => unreachable!("not a slice (c) command: {other}"),
     }

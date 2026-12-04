@@ -204,6 +204,14 @@ struct ResolvedTarget {
     auth_enabled: bool,
 }
 
+/// See [`CliClient::socket_endpoint`].
+pub struct SocketEndpoint {
+    pub connect_host: String,
+    pub url_host: String,
+    pub port: u16,
+    pub token: Option<String>,
+}
+
 pub struct CliClient {
     ctx: CliContext,
     resolved: Option<ResolvedTarget>,
@@ -257,6 +265,41 @@ impl CliClient {
             let addr = ep.base_url.strip_prefix("http://").unwrap_or(&ep.base_url);
             eprintln!("→ PPM {prof} ({}) at {addr}", self.ctx.db_file);
         }
+    }
+
+    /// Where a chat socket opens (`serverSocketUrl`): the verified server's loopback address and,
+    /// when sign-in is on, the token its sockets are signed with. The same checks as a write: an AI
+    /// chat bound to another database is refused, no server is `ServerDown`, an unproven one refused.
+    pub async fn socket_endpoint(&mut self) -> Result<SocketEndpoint, ClientError> {
+        if let Some(why) = ai_chat_write_refusal(&self.ctx.db_path) {
+            return Err(ClientError::ServerRefused(why));
+        }
+        let db_file = self.ctx.db_file.clone();
+        let (ep, token, auth_enabled) = {
+            let target = self.resolve().await?;
+            match &target.discovery {
+                Discovery::None => {
+                    return Err(ClientError::ServerDown(format!(
+                        "No PPM is running on {db_file} — start it with 'ppm start'"
+                    )));
+                }
+                Discovery::Refused(reason) => return Err(ClientError::ServerRefused(reason.clone())),
+                Discovery::Server(ep) => (ep.clone(), target.token.clone(), target.auth_enabled),
+            }
+        };
+        self.print_target(&ep);
+        let Some(lb) = parse_loopback_url(&ep.base_url) else {
+            return Err(ClientError::ServerRefused(format!(
+                "The PPM on {db_file} (pid {}) is not on a loopback address ({})",
+                ep.pid, ep.base_url
+            )));
+        };
+        Ok(SocketEndpoint {
+            connect_host: lb.connect_host,
+            url_host: lb.url_host,
+            port: lb.port,
+            token: auth_enabled.then_some(token),
+        })
     }
 
     /// Calls `/api<path>` on the verified running PPM server (`serverRequest`).

@@ -103,5 +103,6 @@ pub(super) fn summarize(messages: &[Value], limit: usize) -> Value {
         }
     }
     let total = turns.len();
-    json!({"total":total,"turns":&turns[total.saturating_sub(limit)..],"paths":paths})
+    // Key order is the reference's (`turns`, `total`, `paths`): `ppm chat turns --json` prints it as is.
+    json!({"turns":&turns[total.saturating_sub(limit)..],"total":total,"paths":paths})
 }
