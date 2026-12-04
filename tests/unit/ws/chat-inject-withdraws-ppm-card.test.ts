@@ -98,6 +98,23 @@ it("a message from the Assistant withdraws the card the chat waits on and goes s
   expect(chat.of("approval_resolved")[0]).toMatchObject({ requestId, approved: false });
 });
 
+it("never withdraws for a message PPM itself started (the morning digest), and says what the message waits behind", async () => {
+  const chat = await runningChat();
+  const outcome = collabApprovalBroker.request(chat.id, CARD);
+  await until(() => chat.of("approval_request").length === 1);
+  const res = await deliverToSession({
+    targetSessionId: chat.id, providerId: "mock", projectName: "web", projectPath: root, body: "Morning: anything I should ask the user?",
+    fromSession: { ...ASSISTANT, sentAt: new Date().toISOString() },
+    provenance: { startedBy: "ppm", untrusted: false, reason: "morning_digest" },
+  });
+  // The card still waits: the digest is not a message anyone wrote.
+  expect(collabApprovalBroker.pendingEvent(chat.id)).not.toBeNull();
+  expect(res.delivered).toBe("queued");
+  expect(res.waitingBehindCard).toContain("waits on the user's answer");
+  collabApprovalBroker.cancelSession(chat.id, "test over");
+  await outcome;
+});
+
 it("keeps the card the third time the same request is withdrawn in ten minutes, and says why the message waits", async () => {
   const chat = await runningChat();
   for (let i = 0; i < 2; i++) {

@@ -243,8 +243,13 @@ export async function deliverToSession(input: DeliverToSessionInput): Promise<De
     });
     // A card of PPM's own holds the chat's tool call, so it would read this only once the user
     // answered: the card is withdrawn (nothing done) and the chat asks again if it must. Never a
-    // provider's own card, and never a card the loop guard keeps (said back to the sender).
-    const withdrawal = withdrawPpmCardsForMessage(target, fromSession.kind === "assistant" ? "assistant" : "session", queuedForNextTurn);
+    // provider's own card, and never a card the loop guard keeps (said back to the sender). Never
+    // for a message PPM itself started either (the morning digest, restart news): only a real
+    // message may withdraw, or a card could be taken away from a user about to answer it.
+    const startedByPpm = input.provenance?.startedBy === "ppm";
+    const withdrawal = startedByPpm
+      ? { withdrawn: [] as string[], kept: [] as Array<{ requestId: string; tool: string; reason: string }> }
+      : withdrawPpmCardsForMessage(target, fromSession.kind === "assistant" ? "assistant" : "session", queuedForNextTurn);
     const kept = withdrawal.kept[0];
     // Queued behind a card nothing withdraws (the provider's own: a Bash approval, a question):
     // the sender is told which, and where the user can answer it.
