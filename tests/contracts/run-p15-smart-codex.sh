@@ -23,6 +23,7 @@ trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=Tr
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" \
     "$scratch/home" "$scratch/reference" "$scratch/rust" "$scratch/web" "$scratch/bin" "$scratch/codex"
 git -C "$reference" archive 76b70b9d1 src packages package.json | tar -x -C "$scratch/source"
+"$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 install -m 700 "$repo/tests/contracts/perm-codex-fixture.py" "$scratch/perm-codex"
 ln -s /tools/codex "$scratch/bin/codex"

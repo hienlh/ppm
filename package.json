@@ -1,6 +1,6 @@
 {
   "name": "@hienlh/ppm",
-  "version": "0.26.48",
+  "version": "0.28.0-rc.1",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
   "workspaces": [

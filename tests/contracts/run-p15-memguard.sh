@@ -24,6 +24,7 @@ trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=Tr
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" \
     "$scratch/home" "$scratch/reference" "$scratch/rust" "$scratch/web"
 git -C "$reference" archive 76b70b9d1 src packages package.json | tar -x -C "$scratch/source"
+"$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 
 # Allow the watchdog tick interval to run fast on the scratch TS copy (defaults unchanged: 60s / 15s).

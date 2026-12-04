@@ -3,6 +3,13 @@
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { HOMES, call, check, compare, finish } from "/contracts/basic-lib.mjs";
 
+// The current version is whatever the Rust binary reports: the runner writes it into the reference's
+// package.json (reference-version.sh), so both sides report it. Other versions are placed relative to it.
+const VERSION = JSON.parse(readFileSync("/oracle/package.json", "utf8")).version;
+const [VERSION_MAJOR, VERSION_MINOR] = VERSION.split(".").map(Number);
+const ver = (minorStep, rest) => `${VERSION_MAJOR}.${VERSION_MINOR + minorStep}.${rest}`;
+const BASE = VERSION.replace(/[-+].*/, "");
+
 const CONTROL = "http://127.0.0.1:18455/state";
 const setPeer = async (patch) => {
   const r = await fetch(CONTROL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) });
@@ -50,10 +57,10 @@ check("installMethod is bun on source TS and binary on compiled Rust",
 
 for (const [label, data] of [
   ["corrupt status.json", "{not json"],
-  ["older recorded version", { availableVersion: "0.26.47" }],
-  ["same recorded version", { availableVersion: "0.26.48" }],
-  ["same version prerelease", { availableVersion: "0.26.48-beta.1" }],
-  ["newer recorded version", { availableVersion: "0.26.99" }],
+  ["older recorded version", { availableVersion: ver(-1, "47") }],
+  ["same recorded version", { availableVersion: VERSION }],
+  ["same version prerelease", { availableVersion: `${BASE}-beta.1` }],
+  ["newer recorded version", { availableVersion: ver(1, "99") }],
 ]) {
   writeStatus(data);
   await compare(`status.json: ${label}`, "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
@@ -61,22 +68,22 @@ for (const [label, data] of [
 
 // ---- live fake npm registry + caching + refresh=1 + newerOf
 writeStatus(null);
-await setPeer({ npmStatus: 200, npmVersion: "0.26.48", npmHits: 0 });
+await setPeer({ npmStatus: 200, npmVersion: VERSION, npmHits: 0 });
 await compare("registry says current version (refresh=1)", "/api/upgrade?refresh=1", "GET", undefined, { normalize: normalizeUpgrade });
 await compare("POST /api/upgrade/apply refuses when already on latest", "/api/upgrade/apply", "POST", {});
 
-await setPeer({ npmStatus: 200, npmVersion: "0.26.99" });
+await setPeer({ npmStatus: 200, npmVersion: ver(1, "99") });
 await compare("cached read still sees previous registry check without refresh=1", "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
-await compare("refresh=1 sees new version 0.26.99", "/api/upgrade?refresh=1", "GET", undefined, { normalize: normalizeUpgrade });
+await compare(`refresh=1 sees new version ${ver(1, "99")}`, "/api/upgrade?refresh=1", "GET", undefined, { normalize: normalizeUpgrade });
 
-await setPeer({ npmStatus: 200, npmVersion: "0.26.100" });
-await compare("cached read holds 0.26.99 without refresh=1", "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
-await compare("refresh=1 updates to 0.26.100", "/api/upgrade?refresh=1", "GET", undefined, { normalize: normalizeUpgrade });
+await setPeer({ npmStatus: 200, npmVersion: ver(1, "100") });
+await compare(`cached read holds ${ver(1, "99")} without refresh=1`, "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
+await compare(`refresh=1 updates to ${ver(1, "100")}`, "/api/upgrade?refresh=1", "GET", undefined, { normalize: normalizeUpgrade });
 
 // status.json newer than registry wins via newerOf
-writeStatus({ availableVersion: "0.27.5" });
+writeStatus({ availableVersion: ver(2, "5") });
 await compare("newer status.json beats older registry", "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
-writeStatus({ availableVersion: "0.26.50" });
+writeStatus({ availableVersion: ver(1, "50") });
 await compare("newer registry beats older status.json", "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
 writeStatus(null);
 
@@ -85,10 +92,10 @@ writeStatus(null);
   const rsGet = async (path = "/api/upgrade") => (await call("rs", path)).body.data;
   const channelOf = async () => (await rsGet()).channel;
   check("a fresh machine is on the stable channel", (await channelOf()) === "stable", await rsGet());
-  writeStatus({ availableVersion: "0.27.0-beta.1" });
-  check("stable never offers a recorded prerelease", (await rsGet()).availableVersion === "0.26.100", await rsGet());
-  await setPeer({ npmNext: "0.27.0-beta.2" });
-  check("stable ignores the next dist-tag on refresh", (await rsGet("/api/upgrade?refresh=1")).availableVersion === "0.26.100", await rsGet());
+  writeStatus({ availableVersion: ver(2, "0-beta.1") });
+  check("stable never offers a recorded prerelease", (await rsGet()).availableVersion === ver(1, "100"), await rsGet());
+  await setPeer({ npmNext: ver(2, "0-beta.2") });
+  check("stable ignores the next dist-tag on refresh", (await rsGet("/api/upgrade?refresh=1")).availableVersion === ver(1, "100"), await rsGet());
   const bad = await call("rs", "/api/upgrade/channel", "PUT", { channel: "canary" });
   check("PUT /api/upgrade/channel refuses an unknown channel",
     bad.status === 400 && bad.body.error === "channel must be one of: stable, beta", bad);
@@ -96,19 +103,19 @@ writeStatus(null);
   check("PUT /api/upgrade/channel refuses a body with no channel", none.status === 400, none);
   const beta = await call("rs", "/api/upgrade/channel", "PUT", { channel: "beta" });
   check("PUT /api/upgrade/channel beta answers with the newest beta now",
-    beta.status === 200 && beta.body.data.channel === "beta" && beta.body.data.availableVersion === "0.27.0-beta.2",
+    beta.status === 200 && beta.body.data.channel === "beta" && beta.body.data.availableVersion === ver(2, "0-beta.2"),
     beta);
   writeStatus(null);
   const betaNext = await rsGet("/api/upgrade?refresh=1");
   check("beta follows next while it is newer than latest",
-    betaNext.channel === "beta" && betaNext.availableVersion === "0.27.0-beta.2", betaNext);
-  await setPeer({ npmVersion: "0.27.0", npmNext: "0.27.0-beta.4" });
+    betaNext.channel === "beta" && betaNext.availableVersion === ver(2, "0-beta.2"), betaNext);
+  await setPeer({ npmVersion: ver(2, "0"), npmNext: ver(2, "0-beta.4") });
   check("beta takes a stable that has caught up with the beta line",
-    (await rsGet("/api/upgrade?refresh=1")).availableVersion === "0.27.0", await rsGet());
+    (await rsGet("/api/upgrade?refresh=1")).availableVersion === ver(2, "0"), await rsGet());
   const back = await call("rs", "/api/upgrade/channel", "PUT", { channel: "stable" });
   check("switching back to stable drops the beta record",
     back.status === 200 && back.body.data.channel === "stable", back);
-  await setPeer({ npmVersion: "0.26.100", npmNext: null });
+  await setPeer({ npmVersion: ver(1, "100"), npmNext: null });
   writeStatus(null);
   check("the channel is stable again", (await channelOf()) === "stable", await rsGet());
 }
@@ -125,7 +132,7 @@ const hasLeftovers = () =>
   readdirSync(stageDir).some((n) => n.endsWith(".old") || n.startsWith(".ppm-upgrade-stage-"));
 
 // 1. Missing GitHub asset (404 HEAD)
-await setPeer({ npmStatus: 200, npmVersion: "0.26.100", ghAssetPresent: false, ghBadChecksum: false, ghBadWalkDir: false });
+await setPeer({ npmStatus: 200, npmVersion: ver(1, "100"), ghAssetPresent: false, ghBadChecksum: false, ghBadWalkDir: false });
 const missingAsset = await call("rs", "/api/upgrade/apply", "POST", {});
 check("missing GitHub asset returns 500 with TS message and leaves binary untouched",
   missingAsset.status === 500
@@ -136,7 +143,7 @@ check("missing GitHub asset returns 500 with TS message and leaves binary untouc
   missingAsset);
 
 // 2. Bad SHA256SUMS refuses before extracting and leaves binary untouched
-await setPeer({ ghAssetPresent: true, ghBadChecksum: true, ghBadWalkDir: false, ghPayloadVersion: "0.26.100" });
+await setPeer({ ghAssetPresent: true, ghBadChecksum: true, ghBadWalkDir: false, ghPayloadVersion: ver(1, "100") });
 const badSum = await call("rs", "/api/upgrade/apply", "POST", {});
 check("bad SHA256SUMS returns 500 checksum mismatch and leaves binary untouched",
   badSum.status === 500
@@ -147,7 +154,7 @@ check("bad SHA256SUMS returns 500 checksum mismatch and leaves binary untouched"
   badSum);
 
 // 3. Invalid payload (ppm-walk is a directory) refuses during staging before touching live files
-await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: true, ghEmptyWebDir: false, ghPayloadVersion: "0.26.100" });
+await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: true, ghEmptyWebDir: false, ghPayloadVersion: ver(1, "100") });
 const badPayload = await call("rs", "/api/upgrade/apply", "POST", {});
 check("invalid payload ppm-walk dir returns 500 and preserves original files, modes, and no leftovers",
   badPayload.status === 500
@@ -160,7 +167,7 @@ check("invalid payload ppm-walk dir returns 500 and preserves original files, mo
   badPayload);
 
 // 3b. Empty web/ directory (missing web/index.html) refuses during staging before retiring live web tree
-await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: false, ghEmptyWebDir: true, ghPayloadVersion: "0.26.100" });
+await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: false, ghEmptyWebDir: true, ghPayloadVersion: ver(1, "100") });
 const emptyWeb = await call("rs", "/api/upgrade/apply", "POST", {});
 check("empty web dir (missing web/index.html) returns 500 and preserves original web, binary, and modes",
   emptyWeb.status === 500
@@ -173,20 +180,20 @@ check("empty web dir (missing web/index.html) returns 500 and preserves original
   emptyWeb);
 
 // 4. Valid release retry after failed attempts, no supervisorPid -> swaps staged binary + web + ppm-walk, restart=false
-await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: false, ghEmptyWebDir: false, ghPayloadVersion: "0.26.100" });
-writeFileSync(`${HOMES.rs}/status.json`, JSON.stringify({ availableVersion: "0.26.100" }));
+await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: false, ghEmptyWebDir: false, ghPayloadVersion: ver(1, "100") });
+writeFileSync(`${HOMES.rs}/status.json`, JSON.stringify({ availableVersion: ver(1, "100") }));
 const noSup = await call("rs", "/api/upgrade/apply", "POST", {});
 check("valid binary upgrade without supervisorPid swaps staged files (0755) and returns restart=false",
   noSup.status === 200
     && noSup.body.ok === true
     && noSup.body.data.success === true
-    && noSup.body.data.newVersion === "0.26.100"
+    && noSup.body.data.newVersion === ver(1, "100")
     && noSup.body.data.restart === false
-    && noSup.body.data.message === "Upgraded to v0.26.100. Restart manually: ppm restart (signal failed: No supervisor PID)"
-    && readFileSync(stageBin, "utf8").includes("fake-upgraded-ppm-0.26.100")
+    && noSup.body.data.message === `Upgraded to v${ver(1, "100")}. Restart manually: ppm restart (signal failed: No supervisor PID)`
+    && readFileSync(stageBin, "utf8").includes(`fake-upgraded-ppm-${ver(1, "100")}`)
     && (statSync(stageBin).mode & 0o777) === 0o755
-    && readFileSync(stageWeb, "utf8") === "<html>upgraded-0.26.100</html>"
-    && readFileSync(stageWalk, "utf8").includes("fake-upgraded-walk-0.26.100")
+    && readFileSync(stageWeb, "utf8") === `<html>upgraded-${ver(1, "100")}</html>`
+    && readFileSync(stageWalk, "utf8").includes(`fake-upgraded-walk-${ver(1, "100")}`)
     && (statSync(stageWalk).mode & 0o777) === 0o755
     && !hasLeftovers(),
   noSup);
@@ -205,7 +212,7 @@ for (const [label, rawJson] of [
       && badPid.body.ok === true
       && badPid.body.data.success === true
       && badPid.body.data.restart === false
-      && badPid.body.data.message === "Upgraded to v0.26.100. Restart manually: ppm restart (signal failed: Invalid supervisor PID)"
+      && badPid.body.data.message === `Upgraded to v${ver(1, "100")}. Restart manually: ppm restart (signal failed: Invalid supervisor PID)`
       && !hasLeftovers(),
     badPid);
 }
@@ -218,7 +225,7 @@ const fakeSup = Bun.spawn(
 );
 await Bun.sleep(150);
 try {
-  await setPeer({ npmVersion: "0.26.101", ghPayloadVersion: "0.26.101" });
+  await setPeer({ npmVersion: ver(1, "101"), ghPayloadVersion: ver(1, "101") });
   writeFileSync(`${HOMES.rs}/status.json`, JSON.stringify({ supervisorPid: fakeSup.pid }));
   const withSup = await call("rs", "/api/upgrade/apply", "POST", {});
   let signalled = false;
@@ -230,10 +237,10 @@ try {
     withSup.status === 200
       && withSup.body.ok === true
       && withSup.body.data.success === true
-      && withSup.body.data.newVersion === "0.26.101"
+      && withSup.body.data.newVersion === ver(1, "101")
       && withSup.body.data.restart === true
       && signalled
-      && readFileSync(stageBin, "utf8").includes("fake-upgraded-ppm-0.26.101"),
+      && readFileSync(stageBin, "utf8").includes(`fake-upgraded-ppm-${ver(1, "101")}`),
     { withSup, signalled });
 } finally {
   if (fakeSup.exitCode === null) fakeSup.kill();

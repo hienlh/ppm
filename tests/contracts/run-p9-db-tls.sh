@@ -45,6 +45,7 @@ python3 "$here/tls-relay.py" "$scratch/sock/plain.sock" "$port_plain" "$scratch/
 TLS_PUBLIC_DIR="$scratch/tls-public" python3 "$here/tls-control.py" serve "$scratch/state" "$priv" "$engine" "$scratch/sock/ctl.sock" & pids="$pids $!"
 for s in tls plain ctl; do for i in $(seq 1 50); do [ -S "$scratch/sock/$s.sock" ] && break; sleep 0.1; done; done
 git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages package.json | tar -x -C "$scratch/source"
+"$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web"
 echo '<!doctype html>' > "$scratch/web/index.html"
 if [ "$engine" = mysql ]; then

@@ -24,7 +24,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const VERSION: &str = "0.26.48";
+/// The one version this build reports everywhere (`--version`, the banner, `/api/info`, the upgrade check, cloud,
+/// bug reports): the crate version in `ppm-server/Cargo.toml`. The release candidate is `0.28.0-rc.1`, above every
+/// TS release on npm, so neither channel offers it a TS build to "upgrade" to (see `docs/deviations.md`).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const NPM_DIST_TAGS_URL: &str = "https://registry.npmjs.org/-/package/@hienlh/ppm/dist-tags";
 const GH_RELEASE_BASE: &str = "https://github.com/hienlh/ppm/releases/download";
 const LATEST_VERSION_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -1433,6 +1436,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_version_is_the_crate_version_and_package_json_says_the_same() {
+        let package: Value =
+            serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../package.json"))).unwrap();
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(package["version"], VERSION);
+    }
+
+    /// npm's dist-tags when the rc was cut (latest 0.26.52, next 0.27.0-beta.2), and the TS releases still to come
+    /// on those lines: neither channel may offer the rc a TS build, while a real 0.28.0 is offered.
+    #[test]
+    fn neither_channel_offers_the_rc_a_ts_release() {
+        for (latest, next) in [("0.26.52", "0.27.0-beta.2"), ("0.26.99", "0.27.0-beta.9"), ("0.27.0", "0.28.0-beta.3")] {
+            for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
+                let target = channel_target(channel, Some(latest), Some(next)).unwrap();
+                assert!(compare_semver(&target, VERSION) < 0, "{channel:?} offered {target} over {VERSION}");
+            }
+        }
+        let target = channel_target(UpdateChannel::Beta, Some("0.28.0"), Some("0.28.0-beta.3")).unwrap();
+        assert!(compare_semver(&target, VERSION) > 0);
+    }
+
+    #[test]
     fn semver_prerelease_precedence_and_channel_rules_match_ts_76b70b9d1() {
         assert_eq!(compare_semver("0.26.48", "0.26.48"), 0);
         assert_eq!(compare_semver("v0.26.48+build.9", "0.26.48"), 0);
@@ -1579,11 +1604,11 @@ mod tests {
         let st_check = check_for_update_at(UpdateChannel::Stable, &url).await;
         assert_eq!(st_check.channel, UpdateChannel::Stable);
         assert_eq!(st_check.latest.as_deref(), Some("0.26.52"));
-        assert!(st_check.available);
+        assert!(!st_check.available, "the rc ({VERSION}) sorts above npm's dist-tags: {st_check:?}");
         let beta_check = check_for_update_at(UpdateChannel::Beta, &url).await;
         assert_eq!(beta_check.channel, UpdateChannel::Beta);
         assert_eq!(beta_check.latest.as_deref(), Some("0.27.0-beta.3"));
-        assert!(beta_check.available);
+        assert!(!beta_check.available, "the rc ({VERSION}) sorts above npm's dist-tags: {beta_check:?}");
         srv.await.unwrap();
 
         // 3. PUT /api/upgrade/channel validates, persists, and resolves per channel.

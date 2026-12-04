@@ -29,7 +29,7 @@ use std::{
 };
 
 /// What `/api/info` reports and a run of the server is recorded under.
-pub const VERSION: &str = "0.26.48";
+pub const VERSION: &str = crate::ops::upgrade::VERSION;
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)

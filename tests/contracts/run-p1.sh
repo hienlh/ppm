@@ -62,6 +62,7 @@ scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" "$scratch/home" "$scratch/reference"
 git -C "$reference" archive "$ts_ref" src packages package.json | tar -x -C "$scratch/source"
+"$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 if [ "$suite" = p8-permission-policy ]; then
     git -C "$reference" archive "$ts_ref" tests/unit/services/readonly-shell | tar -x -C "$scratch/source"
 fi

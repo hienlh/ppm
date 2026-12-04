@@ -812,7 +812,7 @@ pub(crate) fn build_app(state: Server, instance: String, minimal_mode: bool) -> 
                 .await
                 .ok()
                 .flatten();
-                api::ok(json!({"version": "0.26.48", "minimal_mode": s.minimal_mode, "device_name": device_name, "tunnel_active": active}))
+                api::ok(json!({"version": ops::upgrade::VERSION, "minimal_mode": s.minimal_mode, "device_name": device_name, "tunnel_active": active}))
             })
             .fallback(api_unmatched_with_auth),
         )

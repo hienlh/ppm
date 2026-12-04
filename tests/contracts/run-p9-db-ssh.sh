@@ -94,6 +94,7 @@ python3 "$here/relay.py" unix2tcp "$scratch/sock/ssh-ts.sock" "$SSH_PORT" "$scra
 python3 "$here/relay.py" unix2tcp "$scratch/sock/ssh-rs.sock" "$SSH_PORT" "$scratch/ssh-rs.count" & relay_pids="$relay_pids $!"
 for i in $(seq 1 50); do [ -S "$scratch/sock/db.sock" ] && [ -S "$scratch/sock/ssh-ts.sock" ] && [ -S "$scratch/sock/ssh-rs.sock" ] && break; sleep 0.1; done
 git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages package.json | tar -x -C "$scratch/source"
+"$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web"
 echo '<!doctype html>' > "$scratch/web/index.html"
 # The drivers are installed the way PPM would, from the pinned packages, but without the network: bundled once here. MySQL's is

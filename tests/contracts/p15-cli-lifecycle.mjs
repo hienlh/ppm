@@ -8,6 +8,12 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+// The current version is whatever the Rust binary reports: the runner writes it into the reference's
+// package.json (reference-version.sh), so both sides report it. Other versions are placed relative to it.
+const VERSION = JSON.parse(readFileSync("/oracle/package.json", "utf8")).version;
+const [VERSION_MAJOR, VERSION_MINOR] = VERSION.split(".").map(Number);
+const ver = (minorStep, rest) => `${VERSION_MAJOR}.${VERSION_MINOR + minorStep}.${rest}`;
+
 const PORTS = {
   ts: Number(process.env.PPM_TS_PORT || 8489),
   rs: Number(process.env.PPM_RS_PORT || 8487),
@@ -897,32 +903,32 @@ for (const side of SIDES) {
 //    strictly against loopback upgrade-fake-peer.mjs + /scratch/upgrade-stage
 // =========================================================================
 {
-  await setFakePeerState({ npmStatus: 200, npmVersion: "0.26.48", ghAssetPresent: false });
+  await setFakePeerState({ npmStatus: 200, npmVersion: VERSION, ghAssetPresent: false });
   for (const side of SIDES) {
     const upSame = await runCli(side, ["upgrade", "--check"]);
     check(
-      `${side}: upgrade --check reports already on latest for 0.26.48`,
+      `${side}: upgrade --check reports already on latest for ${VERSION}`,
       upSame.exitCode === 0 &&
         // TS b22b8718 has no update channel; Rust follows local/test (76b70b9d1), which names it.
         upSame.stdout.includes(
           side === "ts"
-            ? "Already on latest version (v0.26.48)"
-            : "Already on the newest stable version (v0.26.48)",
+            ? `Already on latest version (v${VERSION})`
+            : `Already on the newest stable version (v${VERSION})`,
         ),
       upSame,
     );
   }
 
-  await setFakePeerState({ npmStatus: 200, npmVersion: "0.26.100", ghAssetPresent: true, ghPayloadVersion: "0.26.100" });
+  await setFakePeerState({ npmStatus: 200, npmVersion: ver(1, "100"), ghAssetPresent: true, ghPayloadVersion: ver(1, "100") });
   for (const side of SIDES) {
     const upAvail = await runCli(side, ["upgrade", "--check"]);
     check(
-      `${side}: upgrade --check reports available update 0.26.48 -> 0.26.100`,
+      `${side}: upgrade --check reports available update ${VERSION} -> ${ver(1, "100")}`,
       upAvail.exitCode === 0 &&
         upAvail.stdout.includes(
           side === "ts"
-            ? "Update available: v0.26.48 → v0.26.100"
-            : "Update available on the stable channel: v0.26.48 → v0.26.100",
+            ? `Update available: v${VERSION} → v${ver(1, "100")}`
+            : `Update available on the stable channel: v${VERSION} → v${ver(1, "100")}`,
         ),
       upAvail,
     );
@@ -937,9 +943,9 @@ for (const side of SIDES) {
   check(
     "rs: upgrade --check names the channel of the command's own database",
     upBeta.exitCode === 0 &&
-      upBeta.stdout.includes("Update available on the beta channel: v0.26.48 → v0.26.100") &&
+      upBeta.stdout.includes(`Update available on the beta channel: v${VERSION} → v${ver(1, "100")}`) &&
       upBetaDev.exitCode === 0 &&
-      upBetaDev.stdout.includes("Update available on the stable channel: v0.26.48 → v0.26.100"),
+      upBetaDev.stdout.includes(`Update available on the stable channel: v${VERSION} → v${ver(1, "100")}`),
     { upBeta, upBetaDev },
   );
 
@@ -950,9 +956,9 @@ for (const side of SIDES) {
   check(
     "rs: upgrade swaps scratch binary + web atomically against fake loopback release peer",
     upApply.exitCode === 0 &&
-      upApply.stdout.includes("Upgraded to v0.26.100") &&
-      swappedBin.includes("fake-upgraded-ppm-0.26.100") &&
-      swappedWeb.includes("upgraded-0.26.100"),
+      upApply.stdout.includes(`Upgraded to v${ver(1, "100")}`) &&
+      swappedBin.includes(`fake-upgraded-ppm-${ver(1, "100")}`) &&
+      swappedWeb.includes(`upgraded-${ver(1, "100")}`),
     { exitCode: upApply.exitCode, stdout: upApply.stdout, stderr: upApply.stderr, swappedWeb },
   );
 }

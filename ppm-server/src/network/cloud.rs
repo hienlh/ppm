@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 pub const DEFAULT_CLOUD_URL: &str = "https://cloud.ppm.sh";
 const HEARTBEAT_INTERVAL_SECS: u64 = 5 * 60;
-const PPM_VERSION: &str = "0.26.48";
+const PPM_VERSION: &str = crate::ops::upgrade::VERSION;
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static MACHINE_ID_LOCK: Mutex<()> = Mutex::new(());

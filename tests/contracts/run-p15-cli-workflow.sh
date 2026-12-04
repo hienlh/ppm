@@ -23,6 +23,7 @@ mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$s
     "$scratch/home" "$scratch/reference" "$scratch/rust" "$scratch/web" \
     "$scratch/work/outside" "$scratch/out"
 git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages assets package.json | tar -x -C "$scratch/source"
+"$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
