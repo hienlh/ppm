@@ -42,6 +42,11 @@ const GROUPS = {
   mcp: ["list", "add", "edit", "remove", "import"],
   accounts: ["list", "add", "pick", "verify", "rename", "enable", "disable", "remove", "settings"],
   ext: ["install", "remove", "list", "enable", "disable", "run", "dev"],
+  lsp: ["list", "install", "remove"],
+  speech: ["status", "install", "remove", "learned"],
+  vault: ["status", "lock"],
+  teams: ["list", "delete"],
+  "group-chat": ["list", "show", "create", "set", "members", "message", "stop", "resume", "delete"],
 };
 const NESTED = [
   ["proxy", "key", "generate"],
@@ -57,6 +62,12 @@ const NESTED = [
   ["notify", "telegram", "chats"],
   ["notify", "telegram", "connect"],
   ["notify", "push", "test"],
+  ["speech", "learned", "list"],
+  ["speech", "learned", "remove"],
+  ["speech", "learned", "restore"],
+  ["group-chat", "members", "add"],
+  ["group-chat", "members", "edit"],
+  ["group-chat", "members", "remove"],
 ];
 
 const cases = [];
@@ -74,7 +85,9 @@ cases.push(["theme", "set", "--"], ["theme", "remove", "--"], ["ai", "set", "--"
   ["keybindings", "set", "--"], ["proxy", "set", "--"], ["device-name", "--"]);
 cases.push(["proxy", "key"], ["proxy", "key", "--help"], ["proxy", "key", "help"]);
 for (const path of NESTED) {
-  cases.push([...path, "--help"], [...path, "--nope"], [...path, "extra"], [...path, "--help", "extra"]);
+  cases.push([...path, "--help"], [...path, "--nope"], [...path, "--help", "extra"]);
+  // `extra` is a valid operand of `speech learned remove|restore <word>`: it would reach a server.
+  if (!(path[0] === "speech" && path[1] === "learned" && path[2] !== "list")) cases.push([...path, "extra"]);
 }
 cases.push(["device-name"], ["device-name", "--help"], ["device-name", "a", "b"], ["device-name", "--bad"]);
 // Missing and surplus operands, operand-less options, option values that look like options.
@@ -137,6 +150,48 @@ cases.push(
   ["ext", "run", "--timeout=5", "--help"], ["ext", "run", "-x", "--help"],
   ["ext", "help", "run"], ["ext", "help", "install"],
   ["ext", "bogus"], ["ext", "runn"], ["ext", "-V"], ["ext", "--versoin"],
+);
+
+// Family 4: operands and options of lsp, speech and vault, and the group below `speech`.
+cases.push(
+  ["lsp", "install"], ["lsp", "install", "a", "b"], ["lsp", "install", "a", "-p"], ["lsp", "install", "a", "--project"],
+  ["lsp", "install", "a", "--projct", "x"], ["lsp", "install", "--help", "a"], ["lsp", "remove"], ["lsp", "remove", "a", "b"],
+  ["lsp", "list", "x"], ["lsp", "list", "--jsno"],
+  ["speech", "status", "x"], ["speech", "status", "--jsno"], ["speech", "install", "x"], ["speech", "install", "--model"],
+  ["speech", "install", "--modle", "x"], ["speech", "remove", "x"], ["speech", "remove", "--force"],
+  ["speech", "learned"], ["speech", "learned", "help"], ["speech", "learned", "help", "list"], ["speech", "learned", "lst"],
+  ["speech", "learned", "list", "x"], ["speech", "learned", "list", "--project"], ["speech", "learned", "list", "--projet", "x"],
+  ["speech", "learned", "remove"], ["speech", "learned", "remove", "a", "b"], ["speech", "learned", "remove", "a", "--project"],
+  ["speech", "learned", "restore"], ["speech", "learned", "restore", "a", "b"], ["speech", "learned", "restore", "--"],
+  ["speech", "learned", "--help", "x"], ["speech", "learned", "-V"],
+  ["vault", "status", "x"], ["vault", "status", "--jsno"], ["vault", "lock", "x"], ["vault", "lock", "--now"],
+  ["lsp", "install", "--"], ["lsp", "remove", "--"],
+);
+
+// Family 5: operands and options of teams and group-chat, and the group below `group-chat`.
+cases.push(
+  ["teams", "list", "x"], ["teams", "list", "--jsno"], ["teams", "delete"], ["teams", "delete", "a", "b"],
+  ["teams", "delete", "--"],
+  ["group-chat", "list", "x"], ["group-chat", "list", "-p"], ["group-chat", "list", "--projct", "x"],
+  ["group-chat", "show"], ["group-chat", "show", "a", "b"], ["group-chat", "show", "--jsno", "a"],
+  ["group-chat", "create"], ["group-chat", "create", "a"], ["group-chat", "create", "--leader", "x"],
+  ["group-chat", "create", "a", "b", "--leader", "x"], ["group-chat", "create", "a", "--leader"],
+  ["group-chat", "create", "a", "--leadr", "x"], ["group-chat", "create", "a", "--leader", "x", "--member"],
+  ["group-chat", "create", "a", "--leader", "x", "--max-turns"], ["group-chat", "create", "--help", "a"],
+  ["group-chat", "set"], ["group-chat", "set", "a"], ["group-chat", "set", "a", "b"], ["group-chat", "set", "a", "--max-turns"],
+  ["group-chat", "set", "a", "--max-turn", "5"],
+  ["group-chat", "members"], ["group-chat", "members", "help"], ["group-chat", "members", "help", "add"],
+  ["group-chat", "members", "bogus"], ["group-chat", "members", "-V"],
+  ["group-chat", "members", "add"], ["group-chat", "members", "add", "a"], ["group-chat", "members", "add", "a", "b", "c"],
+  ["group-chat", "members", "add", "a", "b", "--persona"], ["group-chat", "members", "add", "a", "b", "--leder"],
+  ["group-chat", "members", "add", "a", "b", "--color"], ["group-chat", "members", "add", "a", "b", "--model"],
+  ["group-chat", "members", "edit", "a"], ["group-chat", "members", "edit", "a", "b", "c"],
+  ["group-chat", "members", "edit", "a", "b", "--name"], ["group-chat", "members", "edit", "a", "b", "--nme", "x"],
+  ["group-chat", "members", "remove"], ["group-chat", "members", "remove", "a"], ["group-chat", "members", "remove", "a", "b", "c"],
+  ["group-chat", "message"], ["group-chat", "message", "a"], ["group-chat", "message", "a", "b", "c"],
+  ["group-chat", "stop"], ["group-chat", "stop", "a", "b"], ["group-chat", "resume"], ["group-chat", "resume", "a", "b"],
+  ["group-chat", "delete"], ["group-chat", "delete", "a", "b"],
+  ["group-chat", "create", "--"], ["group-chat", "message", "--"], ["group-chat", "members", "add", "--"],
 );
 
 for (const args of cases) {

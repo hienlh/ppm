@@ -190,7 +190,7 @@ for (const side of ["ts", "rs"]) {
   );
   assert.ok(seenApproveReq, `${side}: expected approval_request`);
   assert.equal(seenApproveReq.tool, "Bash", `${side}: run_command maps to Bash`);
-  assert.equal(seenApproveReq.input?.command, "echo hi");
+  assert.equal(seenApproveReq.input?.command, "touch ask-perm-marker");
   assert.equal(allowFrames.filter((f) => f.type === "text").map((f) => f.content).join(""), "PERM:opt-allow");
   console.log(`PASS ${side} default mode permission approve`);
 

@@ -87,7 +87,11 @@ async fn apply(repo: &std::path::Path, action: &str, b: &Value) -> Result<Value,
         }
         _ => unreachable!(),
     };
-    git(repo, &args).await?;
+    if args[0] == "merge" {
+        git_merge(repo, &args).await?;
+    } else {
+        git(repo, &args).await?;
+    }
     Ok(result)
 }
 

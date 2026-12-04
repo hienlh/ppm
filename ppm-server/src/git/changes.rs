@@ -78,7 +78,10 @@ async fn review(
             args.push(old)
         }
     }
-    let raw = git(&path, &args).await?;
+    // TS reports git's stderr trimmed here (it spawns git itself, not through simple-git).
+    let raw = git(&path, &args)
+        .await
+        .map_err(|Failure(code, message)| Failure(code, message.trim().to_owned()))?;
     let mut branch = json!({"head":null,"oid":null,"upstream":null,"upstreamGone":false,"ahead":0,"behind":0,"hasRemote":false});
     let mut compared = false;
     let mut entries = Vec::new();

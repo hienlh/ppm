@@ -46,13 +46,20 @@ for (const [method, path] of [
 }
 
 // ---- 2. PUT /api/settings/device-name + GET /api/info round-trip ----
-await compare("GET /api/info initial device_name is null", "/api/info", "GET", undefined, { login: false, expectStatus: 200 });
+// The reference is the TS build the suite pins (0.27.0-beta.2 for 76b70b9d1); the Rust build reports its own version constant,
+// so the version is the one field of /api/info that is not compared.
+const normInfo = (r) => {
+  const b = structuredClone(r.body);
+  if (b?.data && typeof b.data.version === "string") b.data.version = "<version>";
+  return { ...r, body: b };
+};
+await compare("GET /api/info initial device_name is null", "/api/info", "GET", undefined, { login: false, expectStatus: 200, normalize: normInfo });
 await compare("PUT /api/settings/device-name non-string -> 400", "/api/settings/device-name", "PUT", { device_name: 123 }, { expectStatus: 400 });
 await compare("PUT /api/settings/device-name >100 chars -> 400", "/api/settings/device-name", "PUT", { device_name: "a".repeat(101) }, { expectStatus: 400 });
 await compare("PUT /api/settings/device-name trims and saves", "/api/settings/device-name", "PUT", { device_name: "  Workstation 9950X  " }, { expectStatus: 200 });
-await compare("GET /api/info reflects saved device_name", "/api/info", "GET", undefined, { login: false, expectStatus: 200 });
+await compare("GET /api/info reflects saved device_name", "/api/info", "GET", undefined, { login: false, expectStatus: 200, normalize: normInfo });
 await compare("PUT /api/settings/device-name empty clears", "/api/settings/device-name", "PUT", { device_name: "   " }, { expectStatus: 200 });
-await compare("GET /api/info returns null after clearing device_name", "/api/info", "GET", undefined, { login: false, expectStatus: 200 });
+await compare("GET /api/info returns null after clearing device_name", "/api/info", "GET", undefined, { login: false, expectStatus: 200, normalize: normInfo });
 
 // ---- 3. GET/PUT /api/settings/ui-prefs validators, recentOpen merge & feature-intro settle ----
 await compare("GET /api/settings/ui-prefs initially empty", "/api/settings/ui-prefs", "GET", undefined, { expectStatus: 200 });

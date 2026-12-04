@@ -25,18 +25,14 @@ if sys.argv[1:3] == ["auth", "status"]:
     print(json.dumps({"loggedIn": True, "authMethod": "api_key", "email": "warm-fixture@example.invalid"}), flush=True)
     sys.exit(0)
 
-args = sys.argv[1:]
+# The SDK passes some flags as `--flag=value` (a TS spare does, for every flag): read both forms.
+args = [part for a in sys.argv[1:] for part in (a.split("=", 1) if a.startswith("--") and "=" in a else [a])]
 def opt(name):
-    """An option's value, written `--name value` (the Rust server) or `--name=value` (the TypeScript SDK)."""
-    for i, a in enumerate(args):
-        if a == name and i + 1 < len(args):
-            return args[i + 1]
-        if a.startswith(name + "="):
-            return a[len(name) + 1:]
-    return None
+    """An option's value (`--name=value` is split into two parts above)."""
+    return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
 
 
-session = next((v for v in (opt("--session-id"), opt("--resume")) if v), "")
+session = next((args[args.index(k) + 1] for k in ("--session-id", "--resume") if k in args), "")
 pid = os.getpid()
 # The mode the process runs turns in: its `--permission-mode`, then whatever `set_permission_mode` last said (a warm
 # spare is started before its chat is known and told its mode afterwards).

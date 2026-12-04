@@ -4,8 +4,13 @@
 //! one place and match `commander@14`.
 
 mod design;
+mod git;
+mod git_ops;
 mod manager;
 pub(crate) mod project_ctx;
+pub(crate) mod schedule;
+mod schedule_template;
+mod schedule_write;
 mod spec;
 mod tags;
 
@@ -15,12 +20,14 @@ use super::{
 };
 use crate::ops::upgrade::VERSION;
 
-pub(super) const COMMANDS: &[&str] = &["tags", "manager", "design", "spec"];
+pub(super) const COMMANDS: &[&str] = &["tags", "manager", "design", "schedule", "git", "spec"];
 
 pub(super) const HELP_LINES: &str = "\
 \x20 tags ...               Manage a project's chat tags\n\
 \x20 manager ...            Each project's manager chat: the chat PPM Assistant messages without asking\n\
 \x20 design ...             A project's designs: list, create, rename, delete, history, restore, export\n\
+\x20 schedule ...           Scheduled Claude agents (cron) and script schedules\n\
+\x20 git ...                Git operations for a project, through the running PPM\n\
 \x20 spec ...               Spec mode: requirements → design → tasks, approved step by step\n";
 
 fn family(cmd: &str) -> Cmd {
@@ -28,6 +35,8 @@ fn family(cmd: &str) -> Cmd {
         "tags" => tags::family(),
         "manager" => manager::family(),
         "design" => design::family(),
+        "schedule" => schedule::family(),
+        "git" => git::family(),
         "spec" => spec::family(),
         other => unreachable!("not a slice (c) command: {other}"),
     }
@@ -47,6 +56,8 @@ pub(super) async fn dispatch(cmd: &str, ctx: CliContext, args: &[String]) {
         "tags" => tags::run(ctx, &matched).await,
         "manager" => manager::run(ctx, &matched).await,
         "design" => design::run(ctx, &matched).await,
+        "schedule" => schedule::run(ctx, &matched).await,
+        "git" => git::run(ctx, &matched).await,
         "spec" => spec::run(ctx, &matched).await,
         other => unreachable!("not a slice (c) command: {other}"),
     }

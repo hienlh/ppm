@@ -202,7 +202,7 @@ if argv and argv[0] == "acp":
                         "toolCall": {
                             "toolCallId": f"perm-{perm_rpc_id}",
                             "name": "run_command",
-                            "args": {"CommandLine": "echo hi", "toolSummary": "Echo test"},
+                            "args": {"CommandLine": "touch ask-perm-marker", "toolSummary": "Echo test"},
                         },
                         "options": [
                             {"optionId": "opt-allow", "kind": "allow_once"},

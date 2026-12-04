@@ -320,7 +320,7 @@ const INPUT_ORDER: [&str; 6] = ["key", "label", "type", "required", "default", "
 
 /// The known fields of `data` in the written order, inputs included; absent fields stay absent.
 /// Serialised in that order by `ordered_json`; as a `Value` the order is the map's.
-fn ordered(data: &Map<String, Value>) -> Value {
+pub(crate) fn ordered(data: &Map<String, Value>) -> Value {
     let mut out = Map::new();
     for field in FIELDS {
         let Some(v) = data.get(field) else { continue };

@@ -53,9 +53,15 @@ for (const [port, home, file, sql] of [
             if(cards.size===2){
               if(mode==="default" && !approved){
                 (async()=>{
-                  const [,st1]=await request("/api/chat/sessions/status?project=review");
-                  const row1=st1.data.sessions.find(s=>s.sessionId===body.data.id);
-                  assert(row1?.pending,"global status must expose pending approval while held");
+                  // The status list is built from trace rows, which both servers write a moment after the card goes out: poll briefly instead of racing it.
+                  let st1,row1;
+                  for(let tries=0;tries<50;tries++){
+                    [,st1]=await request("/api/chat/sessions/status?project=review");
+                    row1=st1.data.sessions.find(s=>s.sessionId===body.data.id);
+                    if(row1?.pending)break;
+                    await Bun.sleep(100);
+                  }
+                  assert(row1?.pending,"global status must expose pending approval while held; chat "+body.data.id+" sessions "+JSON.stringify(st1.data.sessions.map(s=>({id:s.sessionId,waiting:s.waitingFor,pending:s.pending,phase:s.phase}))));
                   assert.equal(row1.pending.kind,"approval");
                   assert.equal(row1.pending.tool,"Bash");
                   assert.equal(row1.pending.requestId,requestId);

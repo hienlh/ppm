@@ -11,11 +11,17 @@ mod accounts;
 pub(crate) mod cmdr;
 mod ext;
 mod ext_alias;
+mod group_chat;
 mod jsc_json;
+mod lsp;
 mod mcp;
 mod notify;
 mod secret;
 mod settings;
+mod speech;
+mod table;
+mod teams;
+mod vault;
 
 use super::{
     client::{in_ai_chat, CliClient, CliContext, ClientError},
@@ -73,7 +79,7 @@ fn is_notify_family(cmd: &str) -> bool {
 pub(crate) use ext_alias::{names_alias as names_extension_alias, root_help_lines as extension_alias_help_lines, run_alias as run_extension_alias};
 
 pub(crate) fn owns_command(cmd: &str) -> bool {
-    is_settings_family(cmd) || is_notify_family(cmd) || matches!(cmd, "mcp" | "accounts" | "ext")
+    is_settings_family(cmd) || is_notify_family(cmd) || matches!(cmd, "mcp" | "accounts" | "ext" | "lsp" | "speech" | "vault" | "teams" | "group-chat")
 }
 
 fn family_tree(cmd: &str) -> cmdr::Cmd {
@@ -83,6 +89,11 @@ fn family_tree(cmd: &str) -> cmdr::Cmd {
         "mcp" => mcp::family(),
         "accounts" => accounts::family(),
         "ext" => ext::family(),
+        "lsp" => lsp::family(),
+        "speech" => speech::family(),
+        "vault" => vault::family(),
+        "teams" => teams::family(),
+        "group-chat" => group_chat::family(),
         other => unreachable!("not a slice (d) command: {other}"),
     }
 }
@@ -107,6 +118,11 @@ pub(crate) async fn dispatch(ctx: CliContext, cmd: &str, args: &[String]) {
         c if is_notify_family(c) => notify::run(&mut CliClient::new(ctx), matched).await,
         "mcp" => mcp::run(&mut CliClient::new(ctx), matched).await,
         "ext" => ext::run(&mut CliClient::new(ctx), matched, &argv).await,
+        "lsp" => lsp::run(&mut CliClient::new(ctx), matched).await,
+        "speech" => speech::run(&mut CliClient::new(ctx), matched).await,
+        "vault" => vault::run(&mut CliClient::new(ctx), matched).await,
+        "teams" => teams::run(&mut CliClient::new(ctx), matched).await,
+        "group-chat" => group_chat::run(&mut CliClient::new(ctx), matched).await,
         _ => accounts::run(&mut CliClient::new(ctx), matched).await,
     }
 }
@@ -408,6 +424,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_field_converts_the_way_javascript_arithmetic_does() {
+        let n = |v: Value| js_to_number(Some(&v));
+        assert!(js_to_number(None).is_nan());
+        assert_eq!(n(json!(null)), 0.0);
+        assert_eq!(n(json!(true)), 1.0);
+        assert_eq!(n(json!(false)), 0.0);
+        assert_eq!(n(json!(2.5)), 2.5);
+        assert_eq!(n(json!("")), 0.0);
+        assert_eq!(n(json!("  ")), 0.0);
+        assert_eq!(n(json!(" 12 ")), 12.0);
+        assert_eq!(n(json!("0x10")), 16.0);
+        assert_eq!(n(json!("0o17")), 15.0);
+        assert_eq!(n(json!("0B101")), 5.0);
+        assert!(n(json!("0x+10")).is_nan());
+        assert!(n(json!("0x")).is_nan());
+        assert!(n(json!("0xg")).is_nan());
+        assert!(n(json!("-0x10")).is_nan());
+        // Past 64 bits a literal is the nearest double (ties to even); only 2^1024 is infinite.
+        let two64 = 18_446_744_073_709_551_616.0_f64;
+        assert_eq!(n(json!("0x10000000000000000")), two64);
+        assert_eq!(n(json!("0x10000000000000800")), two64);
+        assert_eq!(n(json!("0x10000000000000801")), two64 + 4096.0);
+        assert_eq!(n(json!(format!("0x{}", "f".repeat(256)))), f64::INFINITY);
+        assert_eq!(n(json!(format!("0x7{}", "f".repeat(255)))), 2f64.powi(1023));
+        // Bun sums a long literal digit by digit from the back: just below the 2^1024 tie that is
+        // Infinity where a single rounding would say f64::MAX.
+        let max = format!("{}{}", "1".repeat(53), "0".repeat(971));
+        assert_eq!(n(json!(format!("0b{max}"))), f64::MAX);
+        assert_eq!(n(json!(format!("0b{}0{}", "1".repeat(53), "1".repeat(970)))), f64::INFINITY);
+        assert_eq!(n(json!("1e3")), 1000.0);
+        assert_eq!(n(json!("Infinity")), f64::INFINITY);
+        assert_eq!(n(json!("-Infinity")), f64::NEG_INFINITY);
+        assert_eq!(n(json!("1e999")), f64::INFINITY);
+        assert!(n(json!("12px")).is_nan());
+        assert!(n(json!("1_0")).is_nan());
+        assert_eq!(n(json!([])), 0.0);
+        assert_eq!(n(json!([7])), 7.0);
+        assert!(n(json!([1, 2])).is_nan());
+        assert!(n(json!({})).is_nan());
+    }
+
+    #[test]
     fn numbers_print_the_way_javascript_prints_them() {
         for (f, want) in [
             (0.0, "0"),
@@ -431,6 +489,25 @@ mod tests {
             assert_eq!(js_number_string(f), want, "for {f:e}");
         }
         assert_eq!(js_value_string(&json!([1, null, 1e20, "x"])), "1,,100000000000000000000,x");
+    }
+}
+
+/// `Number(text)` for any string: slice (c)'s one reading of it (blank is 0, `Infinity` spells as
+/// itself, a radix literal follows Bun, decimal text may overflow to infinity, anything else NaN).
+pub(crate) use super::slice_c::schedule::js_num as js_str_to_number;
+
+/// The number JS arithmetic and `>` make of a field (`undefined` is NaN, `null` 0, `true` 1, text
+/// is read as `Number(text)`, an array through its comma-joined text, an object is NaN). Pass
+/// `v.get(key)` so a missing key stays apart from an explicit `null`.
+pub(crate) fn js_to_number(v: Option<&Value>) -> f64 {
+    match v {
+        None => f64::NAN,
+        Some(Value::Null) => 0.0,
+        Some(Value::Bool(b)) => f64::from(u8::from(*b)),
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(f64::NAN),
+        Some(Value::String(s)) => js_str_to_number(s),
+        Some(array @ Value::Array(_)) => js_str_to_number(&js_value_string(array)),
+        Some(Value::Object(_)) => f64::NAN,
     }
 }
 

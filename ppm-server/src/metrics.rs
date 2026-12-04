@@ -786,6 +786,11 @@ fn host_uptime_sec() -> Option<u64> {
     }
 }
 
+/// The host's physical memory in KiB (`os.totalmem`), None where the platform does not say.
+pub(crate) fn total_memory_kb() -> Option<u64> {
+    memory_snapshot().ok().map(|(total, _, _)| total).filter(|kb| *kb > 0)
+}
+
 fn memory_snapshot() -> io::Result<(u64, u64, MemoryExtras)> {
     #[cfg(target_os = "linux")]
     {

@@ -557,7 +557,7 @@ async fn edit(s: Server, id: String, bytes: Bytes, action: Action) -> Reply {
         }
         let session=if start_chat {
             let title=task["title"].as_str().unwrap_or("").chars().take(120).collect::<String>();
-            Some(crate::chat::sessions::insert_session(&tx,task["project"].as_str().unwrap(),&title,false)?.0)
+            Some(crate::chat::sessions::insert_claude_session(&tx,task["project"].as_str().unwrap(),&title)?.0)
         }else{None};
         let result=match action {
             Action::StartChat=>patch_row(&tx,&chats,&id,&json!({"workingSessionId":session}),&task),
