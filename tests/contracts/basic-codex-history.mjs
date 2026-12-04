@@ -9,7 +9,7 @@
 // so each server takes its own and passes over the other's.
 import { mkdirSync, openSync, writeSync, closeSync, statSync, existsSync, readdirSync } from "node:fs";
 import { Database } from "bun:sqlite";
-import { compare, compareSides, comparePaths, check, finish, maskPaths, HOMES } from "/contracts/basic-lib.mjs";
+import { compare, compareSides, comparePaths, check, finish, maskPaths, masks, HOMES } from "/contracts/basic-lib.mjs";
 
 const roots = { ts: "/scratch/codex-history/ts/proj", rs: "/scratch/codex-history/rs/proj" };
 for (const p of Object.values(roots)) mkdirSync(p, { recursive: true });
@@ -234,13 +234,30 @@ const undated = (view) => {
   return view;
 };
 const base = (id) => "/api/project/proj/chat/sessions/" + id + "/messages?providerId=codex";
+/** Every object's keys, in order, without values: the comparison ignores key order, the answer's bytes do not. */
+const shape = (v) => (Array.isArray(v) ? v.map(shape) : v && typeof v === "object" ? Object.entries(v).map(([k, x]) => [k, shape(x)]) : 0);
+const sameShape = (label, [ts, rs]) =>
+  check(`${label}: keys in the reference's order`, JSON.stringify(shape(ts.body)) === JSON.stringify(shape(rs.body)), { ts: Object.keys(ts.body?.data ?? {}), rs: Object.keys(rs.body?.data ?? {}) });
 for (const [name, id] of Object.entries(ids)) {
   if (name === "child" || name === "grandchild" || name === "other") continue;
-  const [ts] = await compare(`${name}: the whole history`, base(id), "GET", undefined, { normalize: undated });
+  const whole = await compare(`${name}: the whole history`, base(id), "GET", undefined, { normalize: undated });
+  sameShape(`${name}: the whole history`, whole);
+  const [ts] = whole;
   const total = ts.body?.data?.total ?? 0;
   check(`${name}: the reference answers messages`, ts.status === 200 && total > 0, { status: ts.status, total });
-  await compare(`${name}: the newest page`, base(id) + "&limit=2", "GET", undefined, { normalize: undated });
-  await compare(`${name}: an older page`, base(id) + "&limit=2&before=" + Math.max(0, total - 2), "GET", undefined, { normalize: undated });
+  sameShape(`${name}: the newest page`, await compare(`${name}: the newest page`, base(id) + "&limit=2", "GET", undefined, { normalize: undated }));
+  sameShape(`${name}: an older page`, await compare(`${name}: an older page`, base(id) + "&limit=2&before=" + Math.max(0, total - 2), "GET", undefined, { normalize: undated }));
+}
+// A chat asked for by the id it had before Codex named its thread: the thread's history, and the id it goes by now.
+{
+  const old = "c2000000-0000-4000-8000-0000000000aa";
+  tsDb.query("INSERT INTO session_metadata(session_id, project_name, project_path, provider_id, migrated_to) VALUES(?, 'proj', ?, 'codex', ?)").run(old, roots.ts, ids.items);
+  rsDb.query("INSERT INTO chat_sessions(id, project, title, created) VALUES(?, 'proj', 'old', '2026-11-02T08:00:00.000Z')").run(old);
+  rsDb.query("INSERT INTO codex_sessions(id, thread_id) VALUES(?, ?)").run(old, ids.items);
+  const migrated = await compare("an older id: the thread's history", base(old), "GET", undefined, { normalize: undated });
+  sameShape("an older id", migrated);
+  check("an older id: the answer names the id the chat goes by", migrated[0].body?.data?.canonicalSessionId === ids.items, migrated[0].body?.data?.canonicalSessionId);
+  sameShape("an older id: a page", await compare("an older id: a page", base(old) + "&limit=2", "GET", undefined, { normalize: undated }));
 }
 await compare("a thread with no rollout answers nothing", base(ids.other));
 
@@ -262,7 +279,9 @@ const preCompact = (id, before) => Object.fromEntries(["ts", "rs"].map((side) =>
 const segments = [];
 for (const [id, count] of [[ids.compacted, 3], [ids.big, 1], [ids.responses, 0]]) {
   for (const before of [undefined, `codex-compact-${id}`, ...Array.from({ length: count + 1 }, (_, i) => `codex-compact-${id}#${i + 1}`), `codex-compact-${id}#0`]) {
-    const [ts] = await comparePaths(`pre-compact ${id.slice(-1)} before ${before ?? "nothing"}`, preCompact(id, before), "GET", undefined, { normalize: undated });
+    const pair = await comparePaths(`pre-compact ${id.slice(-1)} before ${before ?? "nothing"}`, preCompact(id, before), "GET", undefined, { normalize: undated });
+    sameShape(`pre-compact ${id.slice(-1)} before ${before ?? "nothing"}`, pair);
+    const [ts] = pair;
     segments.push({ id: id.slice(-1), before, status: ts.status, count: ts.body?.data?.length });
   }
 }
@@ -278,6 +297,10 @@ await comparePaths("pre-compact: another project's rollout answers nothing", { t
 const realDir = "/scratch/home/.codex/sessions/2026/real/";
 const realFiles = existsSync(realDir) ? readdirSync(realDir).filter((f) => /^rollout-.*\.jsonl$/.test(f)) : [];
 if (realFiles.length) {
+  // A real chat may quote this suite and its per-side folders (a chat that read this file does), and both sides read the one
+  // shared project and folder here: masking each side's own folder would make the same text differ.
+  masks.ts.length = 0;
+  masks.rs.length = 0;
   const realRoot = "/scratch/codex-history/real";
   mkdirSync(realRoot, { recursive: true });
   await compareSides("add the real rollouts' project", "/api/projects", "POST", { ts: { path: realRoot, name: "real" }, rs: { path: realRoot, name: "real" } }, { normalize: statusOnly });
@@ -290,15 +313,20 @@ if (realFiles.length) {
   for (const f of realFiles) {
     const id = f.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/)[1];
     const url = "/api/project/real/chat/sessions/" + id + "/messages?providerId=codex";
-    const [ts] = await compare(`real ${id.slice(0, 8)} (${(statSync(realDir + f).size / MiB).toFixed(0)} MiB): the whole history`, url, "GET", undefined, { normalize: undated });
+    const whole = await compare(`real ${id.slice(0, 8)} (${(statSync(realDir + f).size / MiB).toFixed(0)} MiB): the whole history`, url, "GET", undefined, { normalize: undated });
+    sameShape(`real ${id.slice(0, 8)}: the whole history`, whole);
+    const [ts] = whole;
     const total = ts.body?.data?.total ?? 0;
     check(`real ${id.slice(0, 8)}: the reference answers messages`, ts.status === 200 && total > 0, { status: ts.status, total });
-    await compare(`real ${id.slice(0, 8)}: the newest page`, url + "&limit=20", "GET", undefined, { normalize: undated });
+    sameShape(`real ${id.slice(0, 8)}: the newest page`, await compare(`real ${id.slice(0, 8)}: the newest page`, url + "&limit=20", "GET", undefined, { normalize: undated }));
+    sameShape(`real ${id.slice(0, 8)}: an older page`, await compare(`real ${id.slice(0, 8)}: an older page`, url + "&limit=2&before=" + Math.max(0, total - 2), "GET", undefined, { normalize: undated }));
     const card = ts.body?.data?.messages?.[0]?.id ?? "";
     const boundaries = Number(card.match(/#(\d+)$/)?.[1] ?? 0);
     const path = "/api/project/real/chat/pre-compact-messages?jsonlPath=" + encodeURIComponent(realDir + f);
     for (let i = boundaries; i >= 1; i--) {
-      const [seg] = await compare(`real ${id.slice(0, 8)}: the segment before boundary ${i}`, path + "&before=" + encodeURIComponent(`codex-compact-${id}#${i}`), "GET", undefined, { normalize: undated });
+      const segPair = await compare(`real ${id.slice(0, 8)}: the segment before boundary ${i}`, path + "&before=" + encodeURIComponent(`codex-compact-${id}#${i}`), "GET", undefined, { normalize: undated });
+      sameShape(`real ${id.slice(0, 8)}: the segment before boundary ${i}`, segPair);
+      const [seg] = segPair;
       check(`real ${id.slice(0, 8)}: segment ${i} answers`, seg.status === 200, { status: seg.status, count: seg.body?.data?.length });
     }
   }

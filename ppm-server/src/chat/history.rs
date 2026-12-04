@@ -263,7 +263,12 @@ async fn read(
         let visible_user=|m:&Value|m["role"]=="user"&&text(m);
         let rendered=|m:&Value|if m["role"]=="user"{visible_user(m)}else{text(m)||m["events"].as_array().is_some_and(|e|!e.is_empty())};
         let predecessor=all[..start].iter().rev().find(|m|rendered(m)).map(|m|if m["sdkUuid"].is_null(){m["id"].clone()}else{m["sdkUuid"].clone()});
-        Ok(api::ok(json!({"messages":all[start..end],"start":start,"total":total,"predecessorId":predecessor,"userOrdinalOffset":all[..start].iter().filter(|m|visible_user(m)).count(),"versionMap":super::branches::resolve_version_map(db,&id)?})))
+        // `readSessionHistory`: the version map of the id the chat goes by now, and that id named when it was asked for by an
+        // older one, in the reference's key order.
+        let live=crate::basic::sessions::live_id(db,&id);
+        let mut out=json!({"messages":all[start..end],"start":start,"total":total,"userOrdinalOffset":all[..start].iter().filter(|m|visible_user(m)).count(),"predecessorId":predecessor,"versionMap":super::branches::resolve_version_map(db,&live)?});
+        if live!=id{out["canonicalSessionId"]=json!(live);}
+        Ok(api::ok(out))
     }).await
 }
 
