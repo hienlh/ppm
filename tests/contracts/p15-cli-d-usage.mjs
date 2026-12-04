@@ -45,6 +45,8 @@ const GROUPS = {
   lsp: ["list", "install", "remove"],
   speech: ["status", "install", "remove", "learned"],
   vault: ["status", "lock"],
+  teams: ["list", "delete"],
+  "group-chat": ["list", "show", "create", "set", "members", "message", "stop", "resume", "delete"],
 };
 const NESTED = [
   ["proxy", "key", "generate"],
@@ -63,6 +65,9 @@ const NESTED = [
   ["speech", "learned", "list"],
   ["speech", "learned", "remove"],
   ["speech", "learned", "restore"],
+  ["group-chat", "members", "add"],
+  ["group-chat", "members", "edit"],
+  ["group-chat", "members", "remove"],
 ];
 
 const cases = [];
@@ -161,6 +166,32 @@ cases.push(
   ["speech", "learned", "--help", "x"], ["speech", "learned", "-V"],
   ["vault", "status", "x"], ["vault", "status", "--jsno"], ["vault", "lock", "x"], ["vault", "lock", "--now"],
   ["lsp", "install", "--"], ["lsp", "remove", "--"],
+);
+
+// Family 5: operands and options of teams and group-chat, and the group below `group-chat`.
+cases.push(
+  ["teams", "list", "x"], ["teams", "list", "--jsno"], ["teams", "delete"], ["teams", "delete", "a", "b"],
+  ["teams", "delete", "--"],
+  ["group-chat", "list", "x"], ["group-chat", "list", "-p"], ["group-chat", "list", "--projct", "x"],
+  ["group-chat", "show"], ["group-chat", "show", "a", "b"], ["group-chat", "show", "--jsno", "a"],
+  ["group-chat", "create"], ["group-chat", "create", "a"], ["group-chat", "create", "--leader", "x"],
+  ["group-chat", "create", "a", "b", "--leader", "x"], ["group-chat", "create", "a", "--leader"],
+  ["group-chat", "create", "a", "--leadr", "x"], ["group-chat", "create", "a", "--leader", "x", "--member"],
+  ["group-chat", "create", "a", "--leader", "x", "--max-turns"], ["group-chat", "create", "--help", "a"],
+  ["group-chat", "set"], ["group-chat", "set", "a"], ["group-chat", "set", "a", "b"], ["group-chat", "set", "a", "--max-turns"],
+  ["group-chat", "set", "a", "--max-turn", "5"],
+  ["group-chat", "members"], ["group-chat", "members", "help"], ["group-chat", "members", "help", "add"],
+  ["group-chat", "members", "bogus"], ["group-chat", "members", "-V"],
+  ["group-chat", "members", "add"], ["group-chat", "members", "add", "a"], ["group-chat", "members", "add", "a", "b", "c"],
+  ["group-chat", "members", "add", "a", "b", "--persona"], ["group-chat", "members", "add", "a", "b", "--leder"],
+  ["group-chat", "members", "add", "a", "b", "--color"], ["group-chat", "members", "add", "a", "b", "--model"],
+  ["group-chat", "members", "edit", "a"], ["group-chat", "members", "edit", "a", "b", "c"],
+  ["group-chat", "members", "edit", "a", "b", "--name"], ["group-chat", "members", "edit", "a", "b", "--nme", "x"],
+  ["group-chat", "members", "remove"], ["group-chat", "members", "remove", "a"], ["group-chat", "members", "remove", "a", "b", "c"],
+  ["group-chat", "message"], ["group-chat", "message", "a"], ["group-chat", "message", "a", "b", "c"],
+  ["group-chat", "stop"], ["group-chat", "stop", "a", "b"], ["group-chat", "resume"], ["group-chat", "resume", "a", "b"],
+  ["group-chat", "delete"], ["group-chat", "delete", "a", "b"],
+  ["group-chat", "create", "--"], ["group-chat", "message", "--"], ["group-chat", "members", "add", "--"],
 );
 
 for (const args of cases) {
