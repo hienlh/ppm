@@ -6,7 +6,7 @@
 //! index's (`codex_turns::scan`); a turn's messages are its byte ranges, each checked against the scan at both ends, parsed as the
 //! whole thread (`rolloutMessageSteps` with `full`), every compaction shown as one marker.
 use super::appearance::js_trim;
-use super::turns::{self, export_file_name, one_line, short_tool_arg, title_of, window_range, TurnError, Which};
+use super::turns::{self, content_disposition, one_line, short_tool_arg, title_of, window_range, TurnError, Which};
 use crate::api::{chat_project_path, db};
 use crate::chat::codex_history::{self, Folder, Lines, Mode, SliceLines, COMPACTED_MARKER};
 use crate::tab_tools::codex_turns;
@@ -206,14 +206,15 @@ pub(super) async fn one(s: &Server, name: String, id: String, turn: String) -> R
 
 // ---- reading turns
 
-/// The line starting at `offset` (`lineAt`): empty when there is none.
+/// The record starting at `offset` (`lineAt ?? ""`): `readTranscriptLines` yields only records ended by a newline, so one the file
+/// ends in the middle of, like no record at all, is the empty string.
 fn line_at(file: &mut std::fs::File, offset: u64) -> std::io::Result<String> {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset))?;
     let mut raw = Vec::new();
     BufReader::new(file).read_until(b'\n', &mut raw)?;
-    if raw.last() == Some(&b'\n') {
-        raw.pop();
+    if raw.pop() != Some(b'\n') {
+        return Ok(String::new());
     }
     Ok(String::from_utf8_lossy(&raw).into_owned())
 }
@@ -562,15 +563,10 @@ pub(super) async fn export(s: &Server, name: String, id: String) -> Result<Respo
     .join("\n\n");
     let sections = read.iter().map(|(t, m)| turn_markdown(t, m));
     let body = format!("{}\n", std::iter::once(head).chain(sections).collect::<Vec<_>>().join("\n\n---\n\n"));
-    let file = export_file_name(&title, &session.id);
-    let ascii: String = file.chars().map(|c| if (' '..='~').contains(&c) { c } else { '_' }).collect();
-    let encoded = percent_encoding::utf8_percent_encode(&file, turns::JS_URI_COMPONENT).to_string();
+    let disposition = content_disposition(&title, &session.id)?;
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/markdown; charset=utf-8"));
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")).unwrap_or_else(|_| HeaderValue::from_static("attachment")),
-    );
+    headers.insert(header::CONTENT_DISPOSITION, disposition);
     Ok((StatusCode::OK, headers, body).into_response())
 }
 
@@ -598,6 +594,26 @@ mod tests {
     }
     fn two_turns() -> Vec<String> {
         vec![started("turn-0001"), said("first"), answered("one"), done("turn-0001"), started("turn-0002"), said("second"), answered("two"), done("turn-0002")]
+    }
+
+    #[test]
+    fn a_record_the_file_ends_inside_is_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let lines = two_turns();
+        write(&path, &lines);
+        let view = codex_turns::scan(&path).unwrap();
+        let to = view.turns[0].ranges[0].1.expect("the first turn ends where the second opens");
+        let mut file = std::fs::File::open(&path).unwrap();
+        assert!(codex_turns::opens(&line_at(&mut file, to).unwrap(), view.boundary_at(to)));
+        // The same bytes up to the end of the record that opens the second turn, with no newline after it.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let cut = to as usize + text[to as usize..].find('\n').unwrap();
+        std::fs::write(&path, &text[..cut]).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        assert_eq!(line_at(&mut file, to).unwrap(), "");
+        assert!(!codex_turns::opens(&line_at(&mut file, to).unwrap(), view.boundary_at(to)));
+        assert_eq!(line_at(&mut file, cut as u64).unwrap(), "");
     }
 
     #[test]

@@ -791,25 +791,34 @@ fn turn_records(session: &Session, scan: &Scan, index: usize) -> std::io::Result
     records_in(&session.path, turn.start, turn.end)
 }
 
-pub(super) fn export_file_name(title: &str, id: &str) -> String {
-    let mut slug = String::new();
-    let mut gap = false;
-    for ch in title.to_lowercase().chars() {
-        if ch.is_alphanumeric() {
-            if gap && !slug.is_empty() {
-                slug.push('-');
+/// `exportFileName`: the title in lower case, every run of what is not a letter or a number (`[^\p{L}\p{N}]+`) one dash, cut at 60
+/// UTF-16 units. `Err` when that cut splits a surrogate pair: the name then ends in a lone surrogate, which the reference's
+/// `encodeURIComponent` refuses with a URIError, answered as its plain 500.
+fn export_file_name(title: &str, id: &str) -> Result<String, TurnError> {
+    static GAPS: OnceLock<Regex> = OnceLock::new();
+    let slug = re(&GAPS, r"[^\p{L}\p{N}]+").replace_all(&title.to_lowercase(), "-").trim_matches('-').to_string();
+    let (mut cut, mut units) = (String::new(), 0);
+    for ch in slug.chars() {
+        let width = ch.len_utf16();
+        if units + width > 60 {
+            if units < 60 {
+                return Err(TurnError("plain_500", "Could not read the session's turns".into()));
             }
-            gap = false;
-            slug.push(ch);
-        } else {
-            gap = true;
+            break;
         }
+        units += width;
+        cut.push(ch);
     }
-    let mut slug: String = slug.chars().take(60).collect();
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-    if slug.is_empty() { format!("chat-{}.md", &id[..8.min(id.len())]) } else { format!("{slug}.md") }
+    let cut = cut.trim_end_matches('-');
+    Ok(if cut.is_empty() { format!("chat-{}.md", &id[..8.min(id.len())]) } else { format!("{cut}.md") })
+}
+
+/// The download's `Content-Disposition`: the name with every UTF-16 unit outside printable ASCII as `_`, then `encodeURIComponent` of it.
+pub(super) fn content_disposition(title: &str, id: &str) -> Result<HeaderValue, TurnError> {
+    let file = export_file_name(title, id)?;
+    let ascii: String = file.chars().map(|c| if (' '..='~').contains(&c) { c.to_string() } else { "_".repeat(c.len_utf16()) }).collect();
+    let encoded = percent_encoding::utf8_percent_encode(&file, JS_URI_COMPONENT).to_string();
+    Ok(HeaderValue::from_str(&format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")).unwrap_or_else(|_| HeaderValue::from_static("attachment")))
 }
 
 async fn export(State(s): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Result<Response, TurnError> {
@@ -833,17 +842,15 @@ async fn export(State(s): State<Server>, Path((name, id)): Path<(String, String)
     ]
     .join("\n\n");
     let body = format!("{}\n", std::iter::once(head).chain(sections).collect::<Vec<_>>().join("\n\n---\n\n"));
-    let file = export_file_name(&title, &session.id);
-    let ascii: String = file.chars().map(|c| if (' '..='~').contains(&c) { c } else { '_' }).collect();
-    let encoded = percent_encoding::utf8_percent_encode(&file, JS_URI_COMPONENT).to_string();
+    let disposition = content_disposition(&title, &session.id)?;
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/markdown; charset=utf-8"));
-    headers.insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")).unwrap_or_else(|_| HeaderValue::from_static("attachment")));
+    headers.insert(header::CONTENT_DISPOSITION, disposition);
     Ok((StatusCode::OK, headers, body).into_response())
 }
 
 /// What `encodeURIComponent` leaves alone.
-pub(super) const JS_URI_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'*').remove(b'\'').remove(b'(').remove(b')');
+const JS_URI_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'*').remove(b'\'').remove(b'(').remove(b')');
 
 // ---- the window
 
@@ -1058,5 +1065,28 @@ mod cached_scan_tests {
         // Rewritten from the start: the cached scan no longer matches what it ended on.
         std::fs::write(&path, prompt(7)).unwrap();
         assert_eq!(ids(&path), vec!["p0000000-0000-4000-8000-000000000007".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod export_name_tests {
+    use super::*;
+
+    #[test]
+    fn the_name_counts_utf16_units_keeps_letters_and_numbers_and_refuses_a_split_pair() {
+        let id = "c2000000-0000";
+        assert_eq!(export_file_name("Hello, World!", id).unwrap(), "hello-world.md");
+        assert_eq!(export_file_name(&"a".repeat(70), id).unwrap(), format!("{}.md", "a".repeat(60)));
+        assert_eq!(export_file_name(&format!("{}\u{20000}b", "a".repeat(58)), id).unwrap(), format!("{}\u{20000}.md", "a".repeat(58)));
+        assert_eq!(export_file_name(&format!("{}\u{20000}", "a".repeat(59)), id).err().map(|e| e.0), Some("plain_500"));
+        assert_eq!(export_file_name("\u{0915}\u{093F} \u{0916}", id).unwrap(), "\u{0915}-\u{0916}.md");
+        assert_eq!(export_file_name("\u{1F389} !!", id).unwrap(), "chat-c2000000.md");
+        assert_eq!(export_file_name(&format!("{} -- y", "x".repeat(59)), id).unwrap(), format!("{}.md", "x".repeat(59)));
+    }
+
+    #[test]
+    fn the_ascii_fallback_writes_one_underscore_per_utf16_unit() {
+        let value = content_disposition("\u{20000}", "c2000000").unwrap();
+        assert_eq!(value.to_str().unwrap(), "attachment; filename=\"__.md\"; filename*=UTF-8''%F0%A0%80%80.md");
     }
 }

@@ -167,4 +167,26 @@ for (const [home, file] of [[HOMES.ts, "ppm.db"], [HOMES.rs, "ppm-rs.db"]]) {
 await compare("one turn with a stored title", base(ids.items) + "/turns/turn-00a2?" + q);
 await compare("the export with a stored title", base(ids.items) + "/export.md?" + q, "GET", undefined, { normalize: exported, headers: ["content-disposition"] });
 
+// The download's name from a stored title: the ASCII fallback replaces each UTF-16 unit, the slug keeps letters and numbers
+// (`\p{L}\p{N}`, not combining marks), and the cut is at 60 UTF-16 units — one that splits a surrogate pair is a URIError, a 500.
+const titles = [
+  ["a letter outside the BMP", "\u{20000}"],
+  ["past 60 units", "a".repeat(70)],
+  ["a pair ending at unit 60", "a".repeat(58) + "\u{20000}b"],
+  ["a pair split by the cut", "a".repeat(59) + "\u{20000}"],
+  ["a combining vowel sign", "\u0915\u093F \u0916"],
+  ["no letter at all", "\u{1F389} !!"],
+  ["dashes around the cut", "x".repeat(59) + " -- y"],
+];
+for (const [label, title] of titles) {
+  for (const [home, file] of [[HOMES.ts, "ppm.db"], [HOMES.rs, "ppm-rs.db"]]) {
+    const db = new Database(home + "/" + file);
+    db.query("INSERT OR REPLACE INTO session_titles(session_id, title) VALUES(?, ?)").run(ids.items, title);
+    db.close();
+  }
+  const [r] = await compare("export named from " + label, base(ids.items) + "/export.md?" + q, "GET", undefined, { normalize: exported, headers: ["content-disposition"] });
+  if (label === "a letter outside the BMP") check("the reference writes one _ per UTF-16 unit", (r.headers["content-disposition"] ?? "").includes('filename="__.md"'), r.headers["content-disposition"]);
+  if (label === "a pair split by the cut") check("the reference answers 500 for a name cut inside a pair", r.status === 500, r.body);
+}
+
 finish("basic-codex-turns");
