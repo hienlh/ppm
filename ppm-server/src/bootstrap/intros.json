@@ -101,6 +101,15 @@
     "since": "2026-11"
   },
   {
+    "id": "chat-mode-tool-2026-11",
+    "title": "The Assistant and manager chats can change a chat's mode",
+    "body": "PPM Assistant, and a project's manager chat for that project, can switch one chat to another permission mode. Making a chat stricter happens at once; giving it more rights waits for you to allow a card in PPM or on Telegram, and Bypass is asked once per project. It stays off until you choose.",
+    "tools": [
+      "session_set_mode"
+    ],
+    "since": "2026-11"
+  },
+  {
     "id": "smart-approvals-2026-11",
     "title": "Smart mode: fewer approval cards",
     "body": "Edit automatically becomes Smart: reads and edits in the project run on their own, and a small AI on your account decides the rest. Messages to other people, production, hard-to-undo deletes, money, secrets and permission changes always ask in Smart and Ask; Bypass still runs everything with no card unless you turn that on in Settings → Approvals. Turn on moves your Ask chats to Smart, makes Smart the default for new chats and turns on Allow & remember.",

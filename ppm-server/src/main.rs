@@ -738,6 +738,7 @@ pub(crate) fn build_app(state: Server, instance: String, minimal_mode: bool) -> 
         .merge(chat::prepare::routes())
         .merge(chat::bookmarks::routes())
         .merge(chat::sessions::routes())
+        .merge(chat::mode_change::routes())
         .merge(chat::codex_catalog::routes())
         .merge(chat::slash::routes())
         .merge(chat::drafts::routes())

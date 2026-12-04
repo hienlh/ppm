@@ -275,6 +275,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     crate::vault::tools::tool_enabled(&ai, name, is_assistant, bound)
                 } else if name == crate::memory_guard::config::MEMORY_WAIT_TOOL {
                     crate::memory_guard::config::memory_wait_tool_on(&ai)
+                } else if name == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
+                    crate::collab::set_mode::tool_on(&ai, is_assistant, is_manager)
                 } else {
                     crate::collab::enabled(&ai,name)
                 }
@@ -311,6 +313,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                                 .unwrap_or("This task tool is not available in this chat."),
                             true,
                         )
+                    } else if sessions && tool == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
+                        text_result(&crate::collab::set_mode::off_message(&ai, is_assistant, is_manager), true)
                     } else {
                         text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."),true)
                     }
@@ -338,6 +342,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::tasks::mcp_tools::call(s, project, session, tool, args).await
                         } else if tool == crate::memory_guard::config::MEMORY_WAIT_TOOL {
                             crate::memory_guard::waits::call_memory_wait_tool(s, project, session, args).await
+                        } else if tool == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
+                            crate::collab::set_mode::call(s, project, session, args).await
                         } else {
                             crate::collab::call(s,project,session,tool,args).await
                         }

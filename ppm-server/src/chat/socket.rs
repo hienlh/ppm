@@ -422,8 +422,8 @@ impl Chats {
         }
         id.to_owned()
     }
-    /// What `chatTargetMode` reads of each live chat: its provider, whether a turn runs, the mode that turn started in and the
-    /// mode the latest message asked for. Keyed by the id the chat is open under and by its canonical id.
+    /// What `chatTargetMode` reads of each live chat: its provider, whether its provider session is alive, the mode that
+    /// session started in and the mode the latest message asked for. Keyed by the id the chat is open under and by its canonical id.
     pub(crate) fn chat_target_states(&self) -> HashMap<String, crate::schedules::scheduler::ChatTargetState> {
         let mut out = HashMap::new();
         for (key, handle) in self.entries() {
@@ -432,10 +432,13 @@ impl Chats {
                 let state = handle.state.lock().unwrap();
                 (state["phase"] != "idle", state["permissionMode"].as_str().map(str::to_owned))
             };
-            let (canonical, live_mode) = {
+            // TS `isStreamingActive`: the chat's provider session is alive — a turn runs, or its subprocess is kept
+            // between turns — so a message would run in the mode that session started in.
+            let (canonical, live_mode, warm) = {
                 let preview = handle.preview.lock().unwrap();
-                (preview.canonical.clone(), preview.live_mode.clone())
+                (preview.canonical.clone(), preview.live_mode.clone(), preview.warm)
             };
+            let running = running || warm;
             let chat = crate::schedules::scheduler::ChatTargetState { provider: handle.provider.as_str().to_owned(), running, live_mode, entry_mode };
             if let Some(canon) = canonical.filter(|c| c != raw_id) {
                 out.insert(canon, chat.clone());
@@ -1163,6 +1166,70 @@ impl Chats {
                 );
             }
         }
+    }
+    /// `applyChatPermissionMode`: stores a chat's new mode under every id it has had, tells the open chat (its tabs adopt it,
+    /// `permission_mode_changed`), and restarts a live subprocess still in another mode at its first idle moment, so a turn
+    /// already running finishes in the mode it started in. Answers the chat's id and whether the subprocess restarted now,
+    /// will after its turn, or needs nothing.
+    pub(crate) async fn apply_permission_mode(
+        &self,
+        server: &Server,
+        session: &str,
+        mode: &str,
+    ) -> Result<(String, &'static str), api::Failure> {
+        let id = self.canonical_of(session);
+        let (store_id, chosen) = (id.clone(), mode.to_owned());
+        api::db(server.clone(), move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for alias in crate::schedules::view::chat_ids(&tx, &store_id)? {
+                tx.execute(
+                    "INSERT INTO chat_permission_modes(id,mode) SELECT id,?2 FROM chat_sessions WHERE id=?1
+                     ON CONFLICT(id) DO UPDATE SET mode=excluded.mode",
+                    rusqlite::params![alias, chosen],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+        let restart = self.put_mode_in_force(server, session, &id, mode);
+        Ok((id, restart))
+    }
+    /// The live half of `applyChatPermissionMode`, for a mode already stored: the open chat adopts it and tells its tabs,
+    /// and a live subprocess in another mode restarts at its first idle moment.
+    pub(crate) fn put_mode_in_force(&self, server: &Server, session: &str, id: &str, mode: &str) -> &'static str {
+        let found = self.entries().into_iter().find(|(key, handle)| {
+            let Some((_, raw)) = key.rsplit_once('/') else { return false };
+            raw == session || raw == id || handle.preview.lock().unwrap().canonical.as_deref() == Some(id)
+        });
+        let Some((key, handle)) = found else { return "none" };
+        let raw = key.rsplit_once('/').map_or(key.as_str(), |(_, raw)| raw).to_owned();
+        handle.state.lock().unwrap()["permissionMode"] = json!(mode);
+        let _ = handle.events.send(json!({"type": "permission_mode_changed", "sessionId": id, "mode": mode}));
+        let (aborted, restart) = {
+            let state = handle.state.lock().unwrap();
+            let mut preview = handle.preview.lock().unwrap();
+            if !preview.warm || preview.live_mode.as_deref() == Some(mode) {
+                return "none";
+            }
+            preview.binding_restart_pending = true;
+            preview.restart_why = Some("permission_mode".into());
+            let aborted = consume_idle_restart(&state, &mut preview, handle.provider.as_str(), &raw);
+            (aborted, if preview.binding_restart_pending { "after-turn" } else { "now" })
+        };
+        if let Some((trace_id, provider_id, reason)) = aborted {
+            crate::session_trace::record_server_event(
+                server,
+                &trace_id,
+                None,
+                "server",
+                "ws",
+                Some(provider_id),
+                "turn_aborted",
+                &json!({"type": "turn_aborted", "reason": reason}),
+            );
+        }
+        restart
     }
     /// Completes a deferred restart once `project/id` is idle with no pending approval or queued messages.
     pub(crate) fn restart_if_idle(&self, server: &Server, project: &str, id: &str) {
@@ -3158,7 +3225,8 @@ async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Pr
         }
     };
     let prov_id = provider.as_str();
-    if let Ok((def_model, def_effort)) = api::db(server.clone(), move |db| {
+    let mode_session = initial["sessionId"].as_str().unwrap_or_default().to_owned();
+    if let Ok((def_model, def_effort, default_mode)) = api::db(server.clone(), move |db| {
         use rusqlite::OptionalExtension;
         let ai_raw: Option<String> = db
             .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
@@ -3180,10 +3248,13 @@ async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Pr
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        Ok((a_model.or(p_model), a_effort.or(p_effort)))
+        // `greetingPermission`: what a message carrying no mode runs in when nothing is stored — shown, never sent.
+        let default_mode = super::permission_mode::chat_default_mode(db, &super::prepare::config(db)?, &mode_session, prov_id).0;
+        Ok((a_model.or(p_model), a_effort.or(p_effort), default_mode))
     })
     .await
     {
+        initial["defaultPermissionMode"] = json!(default_mode);
         if initial.get("model").is_none_or(Value::is_null) {
             if let Some(m) = def_model {
                 initial["model"] = json!(m);
@@ -4167,7 +4238,14 @@ impl Turn {
             if blocked{return Err(api::bad("Extension binding is unavailable for this turn"));}
             db.execute("DELETE FROM chat_turn_stops WHERE id=?",[&id])?;
             let raw:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
-            let ai:Value=serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
+            let mut ai:Value=serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
+            // A chat with no mode of its own runs in its project's mode for new chats, else the provider's configured
+            // default with a new install's defaults filled in (`chatService.sendMessage`, `configService.get("ai")`):
+            // it stands in for the provider's setting in this turn's copy only.
+            ai["providers"]["claude"]["permission_mode"]=match super::permission_mode::project_default_mode_for_session(db,&id){
+                Some(mode)=>json!(mode),
+                None=>super::prepare::config(db)?["providers"]["claude"]["permission_mode"].clone(),
+            };
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let raw:Option<String>=db.query_row("SELECT binding FROM extension_sessions WHERE id=? AND bindable AND NOT closed",[&id],|r|r.get(0)).optional()?;
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
@@ -6029,7 +6107,11 @@ impl Turn {
                 Value::Null
             };
             Ok((
-                ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),
+                // The project's mode for new chats comes before the provider's default (`chatService.sendMessage`).
+                match super::permission_mode::project_default_mode_for_session(db,&id){
+                    Some(mode)=>Some(mode),
+                    None=>super::prepare::config(db)?["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),
+                },
                 ai["providers"]["codex"]["model"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
                 ai["providers"]["codex"]["effort"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
                 thread,
@@ -6711,7 +6793,11 @@ impl Turn {
             let task_attach = crate::tasks::mcp_tools::attach_for(db, &ai, &project, design, extension);
             let dirs = all_brain_dirs(db, &ppm_home);
             let stored = stored_agy_models(db);
-            let cfg = ai["providers"]["antigravity"].clone();
+            let mut cfg = ai["providers"]["antigravity"].clone();
+            // The project's mode for new chats comes before the provider's default (`chatService.sendMessage`).
+            if let Some(mode) = super::permission_mode::project_default_mode_for_session(db, &id) {
+                cfg["permission_mode"] = json!(mode);
+            }
             Ok((ai, cfg, acp_id, dirs, stored, design, extension, org_on, task_attach))
         })
         .await
@@ -7783,7 +7869,11 @@ impl Turn {
                 [&id],
                 |r| r.get::<_, bool>(0),
             )?;
-            let cfg = ai["providers"]["cursor"].clone();
+            let mut cfg = ai["providers"]["cursor"].clone();
+            // The project's mode for new chats comes before the provider's default (`chatService.sendMessage`).
+            if let Some(mode) = super::permission_mode::project_default_mode_for_session(db, &id) {
+                cfg["permission_mode"] = json!(mode);
+            }
             Ok((ai, cfg, cli_id, design, extension))
         })
         .await

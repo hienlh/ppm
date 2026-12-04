@@ -1232,6 +1232,38 @@
     }
   },
   {
+    "name": "session_set_mode",
+    "description": "Change one chat's permission mode. Only the PPM Assistant (any project) and a project's manager chat (its own project) may call it. Modes, least to most permissive: plan, default (ask before edits), acceptEdits (edit without asking), bypassPermissions (run every tool without asking). Making a chat stricter happens at once. Giving it more rights shows the user a card and waits for their answer; you cannot allow it yourself, so say why in `reason`. Bypass is asked once per project: after the user allows it, other chats of that project move to Bypass without a card. A turn already running finishes in its old mode; the new one applies from the chat's next turn.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "The chat to change (a manager may also name its own id)."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "plan",
+            "default",
+            "acceptEdits",
+            "bypassPermissions"
+          ],
+          "description": "The mode the chat should run in."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why, in one or two sentences the user reads on the card (at most 500 characters). Needed when giving more rights."
+        }
+      },
+      "required": [
+        "session_id",
+        "mode"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "memory_wait",
     "description": "Wait for free memory without holding this chat's process. Call it when a heavy job (tests, a type check, a build, an e2e or release run) needs more free memory than the machine has now, or when PPM held a heavy command for low memory. Then END YOUR TURN: PPM sends you a message once at least `free_gb` GB is free (or when the wait runs out), and meanwhile frees this chat's Claude process and MCP servers (~1.2 GB). Never wait for memory with a sleep loop, a background watcher or Monitor: a chat with background work keeps its process, and that memory is often exactly what you are waiting for. Calling it again replaces your wait; `free_gb: 0` cancels it. Chats are woken one at a time, oldest wait first.",
     "inputSchema": {

@@ -534,6 +534,14 @@ async fn prepare(State(s): State<Server>, Path(name): Path<String>, body: Bytes)
         }
         settings["providers"][id] = row;
     }
+    let mode_project = name.clone();
+    if let Some(mode) = api::db(s.clone(), move |db| {
+        Ok(super::permission_mode::project_default_mode(db, &mode_project))
+    })
+    .await?
+    {
+        settings["project_permission_mode"] = json!(mode);
+    }
     let focused = input["focusedProvider"].as_str().filter(|v| {
         !v.is_empty() && *v != "default" && ai["new_chat_provider_mode"] == "follow-focus"
     });

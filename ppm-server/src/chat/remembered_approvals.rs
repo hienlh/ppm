@@ -321,7 +321,14 @@ fn collab_pattern(input: &Value) -> Option<ApprovalPattern> {
         return None;
     }
     if obj.get("kind").and_then(Value::as_str) == Some("create")
-        && obj.get("moreRightsThanCreator").and_then(Value::as_bool) == Some(true)
+        && obj.get("moreRightsThanCreator").is_some_and(|v| match v {
+            // JavaScript truthiness: the card carries `{ creatorMode }`.
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(_) | Value::Object(_) => true,
+        })
     {
         return None;
     }
@@ -1214,6 +1221,12 @@ mod tests {
             pat(SESSION_COLLAB_TOOL, json!({"kind": "pair_limit"})).unwrap().kind,
             "collab:pair_limit"
         );
+        // A create card that gives the child more than its creator carries `{ creatorMode }`: never remembered.
+        assert_eq!(
+            pat(SESSION_COLLAB_TOOL, json!({"kind": "create", "moreRightsThanCreator": {"creatorMode": "default"}})),
+            None
+        );
+        assert_eq!(pat(SESSION_COLLAB_TOOL, json!({"kind": "mode", "toMode": "acceptEdits"})), None);
         assert_eq!(
             pat(SESSION_COLLAB_TOOL, json!({"kind": "create", "askedBy": "assistant"})),
             None

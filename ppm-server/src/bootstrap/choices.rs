@@ -61,10 +61,11 @@ fn effective(db: &rusqlite::Connection, item: &Value) -> Result<Option<bool>, ap
         .filter_map(|t| ai["ppm_tools"][t.as_str()?].as_bool());
     Ok(choices.next().map(|first| first || choices.any(|b| b)))
 }
-fn set(db: &rusqlite::Connection, item: &Value, on: bool) -> Result<(), api::Failure> {
+/// Writes the feature's switches; answers the chats Smart approvals' upgrade moved from Ask to Smart, for the caller to
+/// put in force once the write is committed.
+fn set(db: &rusqlite::Connection, item: &Value, on: bool) -> Result<Vec<String>, api::Failure> {
     if item["setting"] == "smart_approvals" && on {
-        let _ = crate::smart_approval::upgrade::apply_smart_approvals_upgrade(db)?;
-        return Ok(());
+        return crate::smart_approval::upgrade::apply_smart_approvals_upgrade(db);
     }
     if let Some((k, f)) = key(item) {
         let mut value = read(db, k)?;
@@ -73,7 +74,8 @@ fn set(db: &rusqlite::Connection, item: &Value, on: bool) -> Result<(), api::Fai
         } else {
             json!(on)
         };
-        return save(db, k, &value);
+        save(db, k, &value)?;
+        return Ok(vec![]);
     }
     let mut value = read(db, "ai")?;
     for t in item["tools"]
@@ -84,7 +86,8 @@ fn set(db: &rusqlite::Connection, item: &Value, on: bool) -> Result<(), api::Fai
     {
         value["ppm_tools"][t] = json!(on);
     }
-    save(db, "ai", &value)
+    save(db, "ai", &value)?;
+    Ok(vec![])
 }
 /// Records "decided in Settings" inside a caller-owned `BEGIN IMMEDIATE` transaction so a settings write
 /// and its feature-intro settlement commit or roll back atomically. True when anything was written.
@@ -190,7 +193,7 @@ async fn change(
         let mut states=read(&tx,"feature_intros")?;
         let mut state=states.get(&id).cloned().unwrap_or(json!({"answer":null,"skips":0}));
         let before=state.clone();let now=jiff::Timestamp::now();let stamp=format!("{now:.3}");
-        let mut saved=None::<(Value,Value)>;
+        let mut saved=None::<(Value,Value)>;let mut moved=vec![];
         if action=="seen-in-settings"{state["seenInSettings"]=json!(true);}
         else if action!="skip" && action!="answer"{return Err(api::Failure(axum::http::StatusCode::NOT_FOUND,"Not found".into()));}
         else if state["answer"].is_null(){
@@ -199,7 +202,7 @@ async fn change(
                 let chosen=previously.unwrap_or(on);
                 if previously.is_none(){
                     let before=crate::assistant::current_settings(&tx)?;
-                    set(&tx,&item,on)?;
+                    moved=set(&tx,&item,on)?;
                     saved=Some((before,crate::assistant::current_settings(&tx)?));
                 }
                 state["answer"]=json!(if chosen{"on"}else{"off"});state["via"]=json!(if previously.is_some(){"settings"}else{"tour"});state["answeredAt"]=json!(stamp);
@@ -215,6 +218,8 @@ async fn change(
             if item["setting"]=="telegram_card_desk"{
                 crate::assistant::telegram::bridge::refresh_card_desk(&s);
             }
+            // `applyChatPermissionMode` for every chat moved from Ask to Smart: its open tab is told, a live subprocess restarts.
+            for id in &moved { let canonical=s.chats.canonical_of(id); s.chats.put_mode_in_force(&s, id, &canonical, "acceptEdits"); }
             if item["setting"]=="smart_approvals" && state["answer"]=="on" {
                 let _ = s.events.send(json!({"type":"approvals:rules_changed"}).to_string());
                 let _ = s.events.send(json!({"type":"settings:changed","section":"ai"}).to_string());
