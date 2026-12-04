@@ -163,6 +163,7 @@ async function scenario(label, port, token, peer, home, file) {
 
   // Departments on alpha: create Ops first, API second -> alphabetical sort puts API before Ops, none last.
   const [, opsDept] = await call("POST", "/api/org/departments", { project: "alpha", name: "Ops" });
+  await Bun.sleep(5); // departments list by created_at in ms, then random id: a tie comes back in either order
   const [, apiDept] = await call("POST", "/api/org/departments", { project: "alpha", name: "API" });
   const opsId = opsDept.data.department.id;
   const apiId = apiDept.data.department.id;

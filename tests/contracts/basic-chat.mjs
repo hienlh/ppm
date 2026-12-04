@@ -167,6 +167,13 @@ await compare("strip in an unknown project", "/api/project/nope/chat/sessions/x/
   const live = {};
   for (const side of ["ts", "rs"]) live[side] = turn(side, "proj", two[side], "slow fixture answer", { onFrame: (f) => { if (f.type === "text") slow[side] = true; } });
   for (let i = 0; i < 100 && !(slow.ts && slow.rs); i++) await Bun.sleep(50);
+  // The first streamed text does not mean the transcript is on disk yet: the CLI appends it a moment later, and until then the images
+  // route (it locates the transcript) answers 404 on whichever side is slower. Wait for each side to be able to read it; the compare
+  // below still demands equal answers, so a side that never gets there fails it.
+  for (const side of ["ts", "rs"]) {
+    let polls = 0;
+    while (polls < 100 && (await call(side, c + "/sessions/" + two[side] + "/images")).status === 404) { polls++; await Bun.sleep(50); }
+  }
   await compareIds("strip a running chat is refused", two, (id) => c + "/sessions/" + id + "/images/strip", "POST", {});
   await compareIds("images of a running chat are still read", two, (id) => c + "/sessions/" + id + "/images", "GET", undefined, { normalize: statusOnly });
   await compareIds("stop it", two, (id) => c + "/sessions/" + id + "/cancel", "POST");

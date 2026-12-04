@@ -119,6 +119,8 @@ async function runSide(srv) {
   const managerId = mgrBody.data.sessionId;
   const [deptSt, deptBody] = await call("POST", "/api/org/departments", { project: "alpha", name: "Core" });
   assert.equal(deptSt, 201);
+  // Departments list in creation order (created_at in ms, then the random id): two created in one millisecond come back in either order on either side.
+  await Bun.sleep(5);
   const [, d2] = await call("POST", "/api/org/departments", { project: "alpha", name: "Ops" });
   assert.ok(d2.data.department.id);
   async function addAgent(title, superior) {
