@@ -81,9 +81,9 @@ impl Parked {
 }
 
 /// What woke an idle chat that holds a parked CLI.
-pub(crate) enum Idle {
-    /// The chat's next command (None when its inbox closed).
-    Command(Option<Value>),
+pub(crate) enum Idle<T = Value> {
+    /// The owner's next command (None when its inbox closed).
+    Command(Option<T>),
     /// A second passed, or the CLI said something harmless: time to look at the cache and the tabs again.
     Tick,
     /// The CLI cannot be handed to another turn; the reason is its teardown reason.
@@ -93,7 +93,7 @@ pub(crate) enum Idle {
 /// Waits for the chat's next command while reading the parked CLI, which is what delivers the answers to `/btw` and
 /// `/context-usage` asked between turns. A CLI that exits is `stream_ended`; one that starts work of its own with no turn
 /// to show it in (a message, a result, a permission request nobody can answer) is closed as `idle_output`.
-pub(crate) async fn idle_wait(parked: &mut Parked, command: impl Future<Output = Option<Value>>) -> Idle {
+pub(crate) async fn idle_wait<T>(parked: &mut Parked, command: impl Future<Output = Option<T>>) -> Idle<T> {
     tokio::select! {
         cmd = command => Idle::Command(cmd),
         frame = parked.conn.receive() => match frame {
@@ -355,7 +355,7 @@ for line in sys.stdin:
         /// Waits through ticks for the first thing that is not one.
         async fn settle(parked: &mut Parked, done: impl Fn() -> bool) -> Option<&'static str> {
             for _ in 0..50 {
-                match idle_wait(parked, std::future::pending()).await {
+                match idle_wait(parked, std::future::pending::<Option<Value>>()).await {
                     Idle::Tick if done() => return None,
                     Idle::Tick => {}
                     Idle::Gone(why) => return Some(why),
@@ -381,7 +381,7 @@ for line in sys.stdin:
             async move { control.request(json!({"subtype": "emit_status"}), false).await }
         });
         let started = Instant::now();
-        assert!(matches!(idle_wait(&mut parked, std::future::pending()).await, Idle::Tick));
+        assert!(matches!(idle_wait(&mut parked, std::future::pending::<Option<Value>>()).await, Idle::Tick));
         assert!(started.elapsed() < Duration::from_millis(900), "the status frame woke it, not the timer");
         status.abort();
         tokio::spawn(async move { control.request(json!({"subtype": "emit_assistant"}), false).await });

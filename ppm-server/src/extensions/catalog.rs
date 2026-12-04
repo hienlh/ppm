@@ -59,6 +59,12 @@ fn manifest(pkg: &Value) -> Option<Value> {
     }
     Some(m)
 }
+/// The manifests of the extensions that ship inside the binary, for the CLI's alias discovery.
+pub fn bundled_manifests() -> Vec<Value> {
+    let pkg: Value =
+        serde_json::from_str(include_str!("../../../packages/ext-git-graph/package.json")).unwrap();
+    manifest(&pkg).into_iter().collect()
+}
 pub fn seed(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     let pkg: Value =
         serde_json::from_str(include_str!("../../../packages/ext-git-graph/package.json")).unwrap();

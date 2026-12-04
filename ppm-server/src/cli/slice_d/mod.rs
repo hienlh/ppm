@@ -9,6 +9,8 @@
 
 mod accounts;
 pub(crate) mod cmdr;
+mod ext;
+mod ext_alias;
 mod jsc_json;
 mod mcp;
 mod notify;
@@ -68,8 +70,10 @@ fn is_notify_family(cmd: &str) -> bool {
     matches!(cmd, "notify" | "telegram-bot" | "ppmbot")
 }
 
+pub(crate) use ext_alias::{names_alias as names_extension_alias, root_help_lines as extension_alias_help_lines, run_alias as run_extension_alias};
+
 pub(crate) fn owns_command(cmd: &str) -> bool {
-    is_settings_family(cmd) || is_notify_family(cmd) || matches!(cmd, "mcp" | "accounts")
+    is_settings_family(cmd) || is_notify_family(cmd) || matches!(cmd, "mcp" | "accounts" | "ext")
 }
 
 fn family_tree(cmd: &str) -> cmdr::Cmd {
@@ -78,6 +82,7 @@ fn family_tree(cmd: &str) -> cmdr::Cmd {
         c if is_notify_family(c) => notify::family(c),
         "mcp" => mcp::family(),
         "accounts" => accounts::family(),
+        "ext" => ext::family(),
         other => unreachable!("not a slice (d) command: {other}"),
     }
 }
@@ -93,13 +98,15 @@ pub(crate) async fn dispatch(ctx: CliContext, cmd: &str, args: &[String]) {
     argv.extend(args.iter().cloned());
     let matched = cmdr::parse(&root, &argv).unwrap_or_else(|exit| exit.emit());
     // The root `preAction` hook: the banner, unless the command's own `--json` is set.
-    if !matched.flag("--json") {
+    // (`ext run` is machine-facing: its stdout is data, so no banner.)
+    if !matched.flag("--json") && !(cmd == "ext" && ext::is_machine_facing(&matched)) {
         print_banner();
     }
     match cmd {
         c if is_settings_family(c) => settings::run(ctx, matched).await,
         c if is_notify_family(c) => notify::run(&mut CliClient::new(ctx), matched).await,
         "mcp" => mcp::run(&mut CliClient::new(ctx), matched).await,
+        "ext" => ext::run(&mut CliClient::new(ctx), matched, &argv).await,
         _ => accounts::run(&mut CliClient::new(ctx), matched).await,
     }
 }
@@ -125,6 +132,38 @@ pub(crate) fn refuse_in_ai_chat(what: &str, where_str: &str) {
     }
 }
 
+/// How a request may differ from the plain call (`PpmRequestOptions` in `settings-request.ts`):
+/// a request that can take minutes (an extension, language server or model install) says so with
+/// `progress`, and `timeout_hint` is added to the error when its time runs out.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReqOpts<'a> {
+    pub server_only: Option<&'a str>,
+    pub progress: bool,
+    pub timeout_hint: Option<&'a str>,
+}
+
+/// `request-progress.ts`'s ceiling for work that runs for minutes.
+pub(crate) const LONG_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+const PROGRESS_EVERY: Duration = Duration::from_secs(15);
+
+/// `withProgress`: a `… still working (Ns)` line on stderr every 15 s while `work` runs.
+pub(crate) async fn with_progress<F: std::future::Future>(work: F, enabled: bool) -> F::Output {
+    if !enabled {
+        return work.await;
+    }
+    let started = std::time::Instant::now();
+    tokio::pin!(work);
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY);
+    loop {
+        tokio::select! {
+            out = &mut work => return out,
+            _ = ticker.tick() => {
+                eprintln!("… still working ({}s)", (started.elapsed().as_millis() as f64 / 1000.0).round() as u64);
+            }
+        }
+    }
+}
+
 /// Calls `/api<path>` through the running PPM server, falling back to the in-process Axum router
 /// ONLY on [`ClientError::ServerDown`] when `server_only` is `None`.
 pub(crate) async fn ppm_api_request(
@@ -134,6 +173,26 @@ pub(crate) async fn ppm_api_request(
     body: Option<Value>,
     timeout: Duration,
     server_only: Option<&str>,
+) -> Result<Value, String> {
+    ppm_api_request_with(
+        client,
+        method,
+        path,
+        body,
+        timeout,
+        ReqOpts { server_only, ..ReqOpts::default() },
+    )
+    .await
+}
+
+/// `ppm_api_request` with [`ReqOpts`].
+pub(crate) async fn ppm_api_request_with(
+    client: &mut CliClient,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    timeout: Duration,
+    opts: ReqOpts<'_>,
 ) -> Result<Value, String> {
     let send_body = method != "GET" && !(method == "DELETE" && body.is_none());
     let payload = if send_body {
@@ -147,22 +206,34 @@ pub(crate) async fn ppm_api_request(
     } else {
         None
     };
+    // A timed-out request names what to do about it (`timeoutHint`), after the message.
+    let hinted = |e: ClientError| -> String {
+        match (&e, opts.timeout_hint) {
+            (ClientError::ServerTimeout(m), Some(hint)) => format!("{m}. {hint}"),
+            _ => e.to_string(),
+        }
+    };
 
-    if let Some(reason) = server_only {
-        match client
-            .request_raw(method, path, ct, payload.as_deref(), timeout)
-            .await
+    if let Some(reason) = opts.server_only {
+        match with_progress(
+            client.request_raw(method, path, ct, payload.as_deref(), timeout),
+            opts.progress,
+        )
+        .await
         {
             Ok(v) => Ok(v),
             Err(ClientError::ServerDown(_)) => Err(format!(
                 "{reason} Start PPM (`ppm start`) and run this again."
             )),
-            Err(other) => Err(other.to_string()),
+            Err(other) => Err(hinted(other)),
         }
     } else {
-        direct::request_raw_with_fallback(client, method, path, ct, payload.as_deref(), timeout)
-            .await
-            .map_err(|e| e.to_string())
+        with_progress(
+            direct::request_raw_with_fallback(client, method, path, ct, payload.as_deref(), timeout),
+            opts.progress,
+        )
+        .await
+        .map_err(hinted)
     }
 }
 

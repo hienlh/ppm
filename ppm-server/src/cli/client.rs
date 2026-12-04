@@ -45,6 +45,15 @@ impl std::fmt::Display for ClientError {
     }
 }
 
+/// What an error answer carried besides its message (`ServerHttpError.status` / `.code`), for the
+/// callers that act on it (`ppm ext run`'s exit codes). Plain `request_raw` drops it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpErrorDetail {
+    pub status: u16,
+    /// The route's own `code` field, when it sent a string.
+    pub code: Option<String>,
+}
+
 pub fn in_ai_chat() -> bool {
     env::var("PPM_AI_CHAT").ok().as_deref() == Some("1")
 }
@@ -283,22 +292,51 @@ impl CliClient {
         body: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<Value, ClientError> {
+        self.request_raw_detailed(method, path, content_type, body, timeout)
+            .await
+            .map_err(|(e, _)| e)
+    }
+
+    /// `request_raw`, and for a [`ClientError::ServerHttp`] the answer's status and `code`.
+    pub async fn request_raw_detailed(
+        &mut self,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<Value, (ClientError, Option<HttpErrorDetail>)> {
+        self.request_raw_inner(method, path, content_type, body, timeout)
+            .await
+    }
+
+    async fn request_raw_inner(
+        &mut self,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<Value, (ClientError, Option<HttpErrorDetail>)> {
         if method != "GET" {
             if let Some(why) = ai_chat_write_refusal(&self.ctx.db_path) {
-                return Err(ClientError::ServerRefused(why));
+                return Err((ClientError::ServerRefused(why), None));
             }
         }
         let db_file = self.ctx.db_file.clone();
         let (ep, token, auth_enabled) = {
-            let target = self.resolve().await?;
+            let target = self.resolve().await.map_err(|e| (e, None))?;
             match &target.discovery {
                 Discovery::None => {
-                    return Err(ClientError::ServerDown(format!(
-                        "No PPM is running on {db_file} — start it with 'ppm start'"
-                    )));
+                    return Err((
+                        ClientError::ServerDown(format!(
+                            "No PPM is running on {db_file} — start it with 'ppm start'"
+                        )),
+                        None,
+                    ));
                 }
                 Discovery::Refused(reason) => {
-                    return Err(ClientError::ServerRefused(reason.clone()));
+                    return Err((ClientError::ServerRefused(reason.clone()), None));
                 }
                 Discovery::Server(ep) => (ep.clone(), target.token.clone(), target.auth_enabled),
             }
@@ -306,10 +344,13 @@ impl CliClient {
 
         self.print_target(&ep);
         let Some(lb) = parse_loopback_url(&ep.base_url) else {
-            return Err(ClientError::ServerRefused(format!(
-                "The PPM on {db_file} (pid {}) is not on a loopback address ({})",
-                ep.pid, ep.base_url
-            )));
+            return Err((
+                ClientError::ServerRefused(format!(
+                    "The PPM on {db_file} (pid {}) is not on a loopback address ({})",
+                    ep.pid, ep.base_url
+                )),
+                None,
+            ));
         };
 
         let ua = format!("ppm-cli/{VERSION}");
@@ -328,16 +369,19 @@ impl CliClient {
         let full_path = format!("/api{path}");
         let reply = http_loopback::request(&lb, method, &full_path, &headers, body, timeout)
             .await
-            .map_err(|e| match e {
-                LoopbackError::Timeout(_) => ClientError::ServerTimeout(format!(
-                    "The PPM at {} did not answer within {}s",
-                    ep.base_url,
-                    timeout.as_secs().max(1)
-                )),
-                other => ClientError::ServerRefused(format!(
-                    "The PPM at {} did not answer ({other})",
-                    ep.base_url
-                )),
+            .map_err(|e| {
+                let err = match e {
+                    LoopbackError::Timeout(_) => ClientError::ServerTimeout(format!(
+                        "The PPM at {} did not answer within {}s",
+                        ep.base_url,
+                        timeout.as_secs().max(1)
+                    )),
+                    other => ClientError::ServerRefused(format!(
+                        "The PPM at {} did not answer ({other})",
+                        ep.base_url
+                    )),
+                };
+                (err, None)
             })?;
 
         let parsed: Option<Value> = serde_json::from_slice(&reply.body).ok();
@@ -348,7 +392,14 @@ impl CliClient {
                 .and_then(|v| v["error"].as_str())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("HTTP {}", reply.status));
-            return Err(ClientError::ServerHttp(msg));
+            let code = parsed
+                .as_ref()
+                .and_then(|v| v["code"].as_str())
+                .map(str::to_owned);
+            return Err((
+                ClientError::ServerHttp(msg),
+                Some(HttpErrorDetail { status: reply.status, code }),
+            ));
         }
         Ok(parsed
             .and_then(|mut v| v.get_mut("data").map(Value::take))

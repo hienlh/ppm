@@ -33,6 +33,8 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$scratch/web" /oracle/dist/web \
     --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
     --ro-bind "$repo/tests/contracts" /contracts \
+    --ro-bind "$repo/scripts" /app/scripts --ro-bind "$repo/src" /app/src --ro-bind "$repo/packages" /app/packages \
+    --ro-bind "${PPM_RS_NODE_MODULES:-$reference/node_modules}" /app/node_modules \
     --chdir /oracle \
     --setenv SHELL /bin/bash \
     --setenv PPM_CONTRACT "$suite" \
