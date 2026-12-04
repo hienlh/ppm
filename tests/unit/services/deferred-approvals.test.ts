@@ -4,7 +4,7 @@
  * Also the turn a card's outcome opens counts as one PPM started with nobody in it.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDeferredApprovals, type DeferredApprovalsEnv } from "../../../src/services/deferred-approvals/deferred-approvals.service.ts";
@@ -98,6 +98,52 @@ describe("deferred cards across a restart", () => {
     expect(await slow.answer(id, false)).toMatchObject({ ok: false, status: 409 });
     release();
     expect(await first).toMatchObject({ ok: true, status: "allowed" });
+  });
+});
+
+describe("a card whose stored request changed after it was shown", () => {
+  it("runs nothing, says why, and tells the chat", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ppm-deferred-"));
+    dirs.push(dir);
+    const file = join(dir, "deferred-approvals.json");
+    const make = () => {
+      let ran = 0;
+      const told: string[] = [];
+      const service = createDeferredApprovals({
+        store: fileDeferredApprovalsStore(file), now: () => Date.now(), setTimer: () => () => {}, newId: () => `deferred-${crypto.randomUUID()}`,
+        canonical: (id) => id, shown: () => {}, resolved: () => {}, tell: async (_r, t) => { told.push(t); },
+        execute: async () => { ran++; return { status: "allowed", message: "done" }; },
+      });
+      return { service, told, ran: () => ran };
+    };
+    const first = make();
+    const id = (first.service.propose({ ...proposal, payload: { proposal: { script: "shown();" } } }) as { id: string }).id;
+    // Edited on disk while PPM was down: what would run is no longer what the user read.
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    saved.records[0].payload.proposal.script = "somethingElse();";
+    writeFileSync(file, JSON.stringify(saved));
+    const after = make();
+    after.service.start();
+    expect(await after.service.answer(id, true)).toMatchObject({ ok: false, status: 409, error: expect.stringContaining("no longer matches") });
+    expect(after.ran()).toBe(0);
+    expect(after.told).toEqual([expect.stringContaining("no longer matches")]);
+  });
+});
+
+describe("a card read back from its file after a restart", () => {
+  it("still runs when nothing changed: the hash survives the round trip", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ppm-deferred-"));
+    dirs.push(dir);
+    const file = join(dir, "deferred-approvals.json");
+    const make = () => createDeferredApprovals({
+      store: fileDeferredApprovalsStore(file), now: () => Date.now(), setTimer: () => () => {}, newId: () => `deferred-${crypto.randomUUID()}`,
+      canonical: (id) => id, shown: () => {}, resolved: () => {}, tell: async () => {},
+      execute: async () => ({ status: "allowed", message: "done" }),
+    });
+    const id = (make().propose({ ...proposal, payload: { proposal: { script: "shown();", inputs: [], nothing: undefined }, providerId: "claude" } }) as { id: string }).id;
+    const after = make();
+    after.start();
+    expect(await after.answer(id, true)).toMatchObject({ ok: true, status: "allowed" });
   });
 });
 

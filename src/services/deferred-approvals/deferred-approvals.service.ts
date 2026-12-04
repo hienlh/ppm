@@ -6,6 +6,7 @@
  * Every outside effect goes through {@link DeferredApprovalsEnv}, so the rules are tested without a
  * server. The live wiring is `deferred-approvals-live.ts`.
  */
+import { createHash } from "node:crypto";
 import { createLogger } from "../logger.ts";
 import { DEFERRED_APPROVAL_TTL_MS, MAX_DEFERRED_PER_CHAT, type DeferredApprovalKind, type DeferredApprovalView } from "../../shared/deferred-approvals.ts";
 import type { SessionCollabApprovalInput } from "../../shared/session-collab.ts";
@@ -53,6 +54,11 @@ export type ProposeResult =
 export type DeferredAnswerResult =
   | { ok: true; status: DeferredApprovalRecord["status"]; message: string }
   | { ok: false; status: 404 | 409; error: string };
+
+/** What the user is shown and what runs, as one hash: the card's kind, its summary and its payload. */
+export function deferredContentHash(r: Pick<DeferredApprovalRecord, "kind" | "input" | "payload">): string {
+  return createHash("sha256").update(JSON.stringify({ kind: r.kind, input: r.input, payload: r.payload })).digest("hex");
+}
 
 const view = (r: DeferredApprovalRecord): DeferredApprovalView => ({
   id: r.id, sessionId: r.sessionId, projectName: r.projectName, kind: r.kind, input: r.input,
@@ -157,6 +163,7 @@ export function createDeferredApprovals(env: DeferredApprovalsEnv) {
       const r: DeferredApprovalRecord = {
         id: env.newId(), sessionId, projectName: input.projectName, projectPath: input.projectPath, providerId: input.providerId,
         kind: input.kind, input: input.input, payload: input.payload, dedupeKey: input.dedupeKey,
+        contentHash: deferredContentHash(input),
         status: "waiting", createdAt: now, expiresAt: now + DEFERRED_APPROVAL_TTL_MS,
       };
       records.push(r);
@@ -189,6 +196,16 @@ export function createDeferredApprovals(env: DeferredApprovalsEnv) {
         log.info(`card ${id} (${r.kind}) of session ${r.sessionId} denied`);
         await tell(r, outcome);
         return { ok: true, status: "denied", message: outcome };
+      }
+      // What runs must be what was shown: a card whose stored request changed since it was made
+      // (the file edited by hand or by another process) runs nothing.
+      if (!r.contentHash || r.contentHash !== deferredContentHash(r)) {
+        const outcome = "The stored card no longer matches what was shown when it was made, so nothing was done. "
+          + "Propose it again if it is still wanted.";
+        settle(r, "failed", outcome);
+        log.warn(`card ${id} (${r.kind}) of session ${r.sessionId} not run: its stored content changed after it was shown`);
+        await tell(r, outcome);
+        return { ok: false, status: 409, error: outcome };
       }
       inFlight.add(id);
       // Saved before it runs: a server dying half-way must not leave a card that can be allowed again.

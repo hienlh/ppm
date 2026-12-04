@@ -28,6 +28,11 @@ export interface DeferredApprovalRecord {
   payload: unknown;
   /** Same request asked again while this one waits: answered with this card, not a new one. */
   dedupeKey: string;
+  /**
+   * SHA-256 of the card as shown and the request it runs, taken when the card was made. Checked
+   * again before it runs, so an edit to the file in between runs nothing.
+   */
+  contentHash?: string;
   status: DeferredApprovalStatus;
   createdAt: number;
   expiresAt: number;
