@@ -90,7 +90,7 @@ impl CloudState {
     }
 }
 
-fn auth_file(home: &Path) -> PathBuf {
+pub(crate) fn auth_file(home: &Path) -> PathBuf {
     home.join("cloud-auth.json")
 }
 
@@ -178,7 +178,20 @@ pub fn get_cloud_auth(home: &Path) -> Option<CloudAuth> {
 
 pub fn save_cloud_auth(home: &Path, auth: &CloudAuth) -> Result<(), String> {
     let body = serde_json::to_string_pretty(auth).map_err(|e| e.to_string())?;
-    atomic_write_private(&auth_file(home), body.as_bytes()).map_err(|e| e.to_string())
+    let path = auth_file(home);
+    atomic_write_private(&path, body.as_bytes()).map_err(|e| node_write_error(&e, &path))
+}
+
+/// `fs.writeFileSync`'s error text for the failures a write of the auth file can meet.
+fn node_write_error(e: &std::io::Error, path: &Path) -> String {
+    let path = path.display();
+    match e.raw_os_error() {
+        Some(2) => format!("ENOENT: no such file or directory, open '{path}'"),
+        Some(13) => format!("EACCES: permission denied, open '{path}'"),
+        Some(20) => format!("ENOTDIR: not a directory, open '{path}'"),
+        Some(21) => format!("EISDIR: illegal operation on a directory, open '{path}'"),
+        _ => e.to_string(),
+    }
 }
 
 pub fn remove_cloud_auth(home: &Path) {
@@ -573,7 +586,7 @@ pub(crate) async fn get_alias_slug(home: &Path) -> Result<Value, String> {
 
 /// `await res.json()` on a `fetch` answer as Bun 1.3 gives it: `null` for an empty body, the parsed
 /// body, or the `SyntaxError` message it throws for anything else that is not JSON.
-fn bun_json(body: &[u8]) -> Result<Value, String> {
+pub(crate) fn bun_json(body: &[u8]) -> Result<Value, String> {
     if body.is_empty() {
         return Ok(Value::Null);
     }
@@ -582,7 +595,7 @@ fn bun_json(body: &[u8]) -> Result<Value, String> {
 
 /// A property read on what `res.json()` gave: the `TypeError` JavaScriptCore throws on `null`
 /// (naming the expression as Bun compiled it), `undefined` on any other value that is no object.
-fn js_prop<'a>(data: &'a Value, key: &str, expr: &str) -> Result<Option<&'a Value>, String> {
+pub(crate) fn js_prop<'a>(data: &'a Value, key: &str, expr: &str) -> Result<Option<&'a Value>, String> {
     match data {
         Value::Null => Err(format!("null is not an object (evaluating '{expr}')")),
         Value::Object(map) => Ok(map.get(key)),
@@ -678,6 +691,27 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn an_unwritable_auth_file_fails_with_node_write_text() {
+        let dir = std::env::temp_dir().join(format!("ppm-cloud-unwritable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(auth_file(&dir)).unwrap();
+        let auth = CloudAuth {
+            access_token: "t".into(),
+            refresh_token: String::new(),
+            email: "e@x".into(),
+            cloud_url: "http://c".into(),
+            saved_at: "2026-12-04T00:00:00.000Z".into(),
+        };
+        let path = auth_file(&dir);
+        assert_eq!(
+            save_cloud_auth(&dir, &auth),
+            Err(format!("EISDIR: illegal operation on a directory, open '{}'", path.display()))
+        );
+        assert!(get_cloud_auth(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn cloud_answers_read_as_bun_reads_them() {

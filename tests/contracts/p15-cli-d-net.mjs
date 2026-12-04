@@ -168,11 +168,18 @@ const peer = Bun.serve({
     const path = url.pathname;
     if (path === "/auth/device-code" && req.method === "POST") {
       if (m.deviceCode === "fail") return new Response("nope", { status: 500 });
-      return json({ device_code: "dc-1", user_code: "WXYZ-1234", verification_uri: `${peerUrl}/verify`, expires_in: 30, interval: 1 });
+      if (m.deviceCode === "garbled") return new Response("not-json", { status: 200 });
+      if (m.deviceCode === "null") return new Response("null", { status: 200 });
+      return json({ device_code: "dc-1", user_code: "WXYZ-1234", verification_uri: `${peerUrl}/verify`, expires_in: m.deviceCode === "short" ? 3.5 : 30, interval: 1 });
     }
     if (path === "/auth/device-code/poll" && req.method === "POST") {
       cloud.polls++;
       if (m.deviceCode === "expired") return new Response("gone", { status: 410 });
+      // A poll answered with `null` or with text that is no JSON is skipped without a dot.
+      if (m.deviceCode === "oddpolls" && cloud.polls === 1) return new Response("null", { status: 200 });
+      if (m.deviceCode === "oddpolls" && cloud.polls === 2) return new Response("{oops", { status: 200 });
+      if (m.deviceCode === "oddpolls" && cloud.polls === 3) return json({ status: "pending" });
+      if (m.deviceCode === "oddpolls") return json({ status: "approved", access_token: "tok-odd", email: "odd@example.com" });
       if (cloud.polls === 1) return new Response("busy", { status: 503 });
       if (cloud.polls === 2) return json({ status: "pending" });
       return json({ status: "approved", access_token: "tok-device", email: "dev@example.com" });
@@ -226,7 +233,7 @@ const peerUrl = `http://127.0.0.1:${peer.port}`;
 
 // The browser sign-in: wait for xdg-open to be handed the login address, then call the CLI's
 // callback server the way PPM Cloud's redirect would (after a wrong path first).
-async function browserLogin(side, args, extraEnv, callbackQuery) {
+async function browserLogin(side, args, extraEnv, callbackQuery, { failing = false } = {}) {
   try { unlinkSync(XDG_LOGS[side]); } catch {}
   const proc = spawnCli(side, args, { DISPLAY: ":1", ...extraEnv });
   const opened = await waitFor(() => existsSync(XDG_LOGS[side]) && readFileSync(XDG_LOGS[side], "utf8").trim(), 15_000);
@@ -236,11 +243,20 @@ async function browserLogin(side, args, extraEnv, callbackQuery) {
     const stray = await fetch(`http://127.0.0.1:${port}/elsewhere`).catch((e) => ({ status: "error", text: async () => String(e) }));
     answers.push(`${stray.status} ${await stray.text()}`);
     const back = await fetch(`http://127.0.0.1:${port}/callback?${callbackQuery}`).catch((e) => ({ status: "error", headers: new Headers(), text: async () => String(e) }));
-    answers.push(`${back.status} ${back.headers.get("content-type")} ${await back.text()}`);
+    // A callback whose save threw is Bun's own 500 page: only its status is compared.
+    answers.push(failing ? `${back.status}` : `${back.status} ${back.headers.get("content-type")} ${await back.text()}`);
   }
   const r = await collect(proc);
   const mask = (s) => s.replaceAll(`cli_port=${port}`, "cli_port=<port>");
-  return { ...r, stdout: mask(r.stdout), opened: mask(opened || ""), answers };
+  // Bun prints a source excerpt and a stack around a handler's error (they name the TS sources):
+  // keep the error, its properties and the request line, which both report.
+  const stderr = failing
+    ? r.stderr
+        .split("\n")
+        .filter((l) => /^(error: |E[A-Z]+: )|^ *(path|syscall|errno|code): |^[A-Z]+ - \/callback\S* failed$|Login failed|Browser login failed/.test(l))
+        .join("\n")
+    : r.stderr;
+  return { ...r, stdout: mask(r.stdout), stderr, opened: mask(opened || ""), answers };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -272,6 +288,11 @@ async function cloudOffline(side) {
   await run("unlinkOut", ["cloud", "unlink"]);
   await run("loginCodeFail", [...LOGIN, "--device-code"], {}, { deviceCode: "fail" });
   await run("loginCodeExpired", [...LOGIN, "--device-code"], {}, { deviceCode: "expired" });
+  await run("loginCodeGarbled", [...LOGIN, "--device-code"], {}, { deviceCode: "garbled" });
+  await run("loginCodeNull", [...LOGIN, "--device-code"], {}, { deviceCode: "null" });
+  cloud.polls = 0;
+  await run("loginCodeOddPolls", [...LOGIN, "--device-code"], {}, { deviceCode: "oddpolls" });
+  await run("logoutOddPolls", ["cloud", "logout"], {}, {});
   cloud.polls = 0;
   await run("loginCodeLinkFails", [...LOGIN, "--device-code"], {}, { register: "fail" });
   await run("statusIn", ["cloud", "status"]);
@@ -339,6 +360,25 @@ async function cloudOffline(side) {
   cloud.polls = 0;
   await run("loginPpmTerminal", LOGIN, { DISPLAY: ":1", PPM_TERMINAL: "1" }, { register: "fail" });
   await run("logoutPpmTerminal", ["cloud", "logout"], {}, {});
+
+  // The auth file cannot be written (a directory stands in its place): no sign-in succeeds. A
+  // device code says why at once; the browser callback answers 500 and leaves the sign-in open, so
+  // the CLI waits out its 120 s, falls back to a device code, and that save fails the same way.
+  const authPath = join(HOMES[side], "cloud-auth.json");
+  mkdirSync(authPath);
+  try {
+    cloud.polls = 0;
+    // The code lives 3.5 s: polls at 1, 2, 3 and 4 s, each half a second from the deadline.
+    await run("loginCodeUnwritable", [...LOGIN, "--device-code"], {}, { deviceCode: "short" });
+    await run("statusUnwritable", ["cloud", "status", "--json"]);
+    cloud.polls = 0;
+    const u = await browserLogin(side, LOGIN, {}, "access_token=tok-u&email=u%40example.com", { failing: true });
+    cloud.modes = {};
+    out.push(["loginBrowserUnwritable", u]);
+    await run("statusAfterBrowserUnwritable", ["cloud", "status", "--json"]);
+  } finally {
+    rmSync(authPath, { recursive: true, force: true });
+  }
   return { out, log: cloud.log };
 }
 

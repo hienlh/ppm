@@ -381,9 +381,11 @@ async fn device_code_login(home: &Path, cloud_url: &str) -> Result<CloudAuth, St
     if !(200..300).contains(&start.status) {
         return Err(format!("Failed to initiate device code: {}", start.status));
     }
-    let data: Value = serde_json::from_slice(&start.body).map_err(|e| e.to_string())?;
+    let data = svc::bun_json(&start.body)?;
 
+    // The box's first line is out before `data.verification_uri` can throw (a TypeError on `null`).
     println!("\n  ┌──────────────────────────────────────────┐");
+    svc::js_prop(&data, "verification_uri", "data.verification_uri")?;
     println!("  │  Visit: {}", js_field(&data, "verification_uri"));
     println!("  │  Enter code: {}", js_field(&data, "user_code"));
     println!("  └──────────────────────────────────────────┘\n");
@@ -414,9 +416,13 @@ async fn device_code_login(home: &Path, cloud_url: &str) -> Result<CloudAuth, St
             }
             continue;
         }
-        let Ok(result) = serde_json::from_slice::<Value>(&poll.body) else {
+        // A body that is not JSON, or `null` (`result.status` throws), is caught: keep polling.
+        let Ok(result) = svc::bun_json(&poll.body) else {
             continue;
         };
+        if result.is_null() {
+            continue;
+        }
         if result.get("status").and_then(Value::as_str) == Some("approved")
             && js_truthy(&result["access_token"])
             && js_truthy(&result["email"])
@@ -428,8 +434,13 @@ async fn device_code_login(home: &Path, cloud_url: &str) -> Result<CloudAuth, St
                 cloud_url: cloud_url.to_owned(),
                 saved_at: now_iso(),
             };
-            svc::save_cloud_auth(home, &auth)?;
-            return Ok(auth);
+            // A save that throws is caught by the poll's own `catch`: only an "expired" error
+            // ends the loop, anything else keeps polling until the code runs out.
+            match svc::save_cloud_auth(home, &auth) {
+                Ok(()) => return Ok(auth),
+                Err(e) if e.contains("expired") => return Err(e),
+                Err(_) => continue,
+            }
         }
         // Still pending: a dot.
         print!(".");
@@ -486,6 +497,25 @@ type LoginResult = Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<CloudAut
 /// `startLoginServer`: a callback server on a free port (every interface, as `Bun.serve` binds by
 /// default) that PPM Cloud's Google sign-in redirects to. Answers the sign-in and the server task,
 /// which stops half a second after the callback (at once on a callback missing its parameters).
+/// What Bun prints for an error a `Bun.serve` handler threw, less the source excerpt and the stack
+/// (which name the TS sources): an `fs` error is its message and its properties, then a blank line.
+fn bun_handler_error(message: &str, path: &Path) -> String {
+    let errno = match message.split(':').next() {
+        Some("ENOENT") => Some(("ENOENT", -2)),
+        Some("EACCES") => Some(("EACCES", -13)),
+        Some("ENOTDIR") => Some(("ENOTDIR", -20)),
+        Some("EISDIR") => Some(("EISDIR", -21)),
+        _ => None,
+    };
+    match errno {
+        Some((code, n)) => format!(
+            "{message}\n    path: {},\n syscall: \"open\",\n   errno: {n},\n    code: \"{code}\"\n\n",
+            serde_json::to_string(&path.display().to_string()).unwrap_or_default()
+        ),
+        None => format!("error: {message}\n\n"),
+    }
+}
+
 async fn browser_login(home: &Path, cloud_url: &str) -> Result<(CloudAuth, tokio::task::JoinHandle<()>), String> {
     use axum::{extract::Request, response::IntoResponse};
 
@@ -502,6 +532,8 @@ async fn browser_login(home: &Path, cloud_url: &str) -> Result<(CloudAuth, tokio
         move |req: Request| {
             let (result_tx, stop_tx, home, cloud) = (result_tx.clone(), stop_tx.clone(), home_buf.clone(), cloud.clone());
             async move {
+                let method = req.method().to_string();
+                let target = req.uri().path_and_query().map_or_else(|| req.uri().path().to_owned(), |pq| pq.as_str().to_owned());
                 if req.uri().path() != "/callback" {
                     return (axum::http::StatusCode::NOT_FOUND, "Not found").into_response();
                 }
@@ -532,7 +564,18 @@ async fn browser_login(home: &Path, cloud_url: &str) -> Result<(CloudAuth, tokio
                     cloud_url: cloud,
                     saved_at: now_iso(),
                 };
-                let _ = svc::save_cloud_auth(&home, &auth);
+                // `saveCloudAuth` throws inside Bun.serve's `fetch`: Bun reports the error, answers 500
+                // and the sign-in is not resolved, so the CLI waits out its timeout and falls back.
+                if let Err(e) = svc::save_cloud_auth(&home, &auth) {
+                    eprint!("{}", bun_handler_error(&e, &svc::auth_file(&home)));
+                    eprintln!("{method} - {target} failed");
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        [(axum::http::header::CONTENT_TYPE, "text/html;charset=utf-8")],
+                        "<!doctype html>\n<html><body>Internal Server Error</body></html>",
+                    )
+                        .into_response();
+                }
                 // The response goes out first; the server stops half a second later.
                 let later = stop_tx.clone();
                 tokio::spawn(async move {
@@ -580,6 +623,16 @@ async fn browser_login(home: &Path, cloud_url: &str) -> Result<(CloudAuth, tokio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_handler_fs_error_prints_as_bun_does() {
+        let path = Path::new("/h/cloud-auth.json");
+        assert_eq!(
+            bun_handler_error("EISDIR: illegal operation on a directory, open '/h/cloud-auth.json'", path),
+            "EISDIR: illegal operation on a directory, open '/h/cloud-auth.json'\n    path: \"/h/cloud-auth.json\",\n syscall: \"open\",\n   errno: -21,\n    code: \"EISDIR\"\n\n"
+        );
+        assert_eq!(bun_handler_error("boom", path), "error: boom\n\n");
+    }
 
     #[test]
     fn a_device_prints_the_way_the_reference_does() {
