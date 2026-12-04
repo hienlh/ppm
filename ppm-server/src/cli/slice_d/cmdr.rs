@@ -30,6 +30,8 @@ enum OptKind {
     Flag,
     /// `<value>`
     Required,
+    /// `[value]`: takes the next token as its value unless that looks like an option.
+    Optional,
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +57,7 @@ impl Opt {
         let (short, long, rest) = split_option_flags(flags);
         let (kind, variadic) = match rest {
             Some(r) if r.starts_with('<') => (OptKind::Required, r.ends_with("...>")),
+            Some(r) if r.starts_with('[') => (OptKind::Optional, false),
             Some(r) => panic!("unsupported option value spec '{r}' in '{flags}'"),
             None => (OptKind::Flag, false),
         };
@@ -112,6 +115,8 @@ struct Arg {
     name: String,
     required: bool,
     variadic: bool,
+    /// `.argument(spec, description)`: when any operand has one, help lists them all.
+    desc: String,
 }
 
 impl Arg {
@@ -133,6 +138,10 @@ pub struct Cmd {
     opts: Vec<Opt>,
     subs: Vec<Cmd>,
     version: Option<String>,
+    /// `.allowUnknownOption()`: an option the command does not declare is not an error.
+    allow_unknown: bool,
+    /// `.allowExcessArguments()`: more operands than declared are not an error.
+    allow_excess: bool,
 }
 
 impl Cmd {
@@ -151,7 +160,7 @@ impl Cmd {
                     Some(n) => (n, true),
                     None => (inner, false),
                 };
-                Arg { name: name.to_owned(), required, variadic }
+                Arg { name: name.to_owned(), required, variadic, desc: String::new() }
             })
             .collect();
         Cmd {
@@ -161,7 +170,32 @@ impl Cmd {
             opts: Vec::new(),
             subs: Vec::new(),
             version: None,
+            allow_unknown: false,
+            allow_excess: false,
         }
+    }
+
+    /// The description of an operand declared in the name (`.argument("[command]", "…")`).
+    pub fn arg_desc(mut self, name: &str, desc: &str) -> Cmd {
+        let arg = self
+            .args
+            .iter_mut()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("no operand named '{name}'"));
+        arg.desc = desc.to_owned();
+        self
+    }
+
+    /// Commander's `.allowUnknownOption()`.
+    pub fn allow_unknown_option(mut self) -> Cmd {
+        self.allow_unknown = true;
+        self
+    }
+
+    /// Commander's `.allowExcessArguments()`.
+    pub fn allow_excess_arguments(mut self) -> Cmd {
+        self.allow_excess = true;
+        self
     }
 
     pub fn opt(mut self, flags: &str, desc: &str) -> Cmd {
@@ -365,6 +399,9 @@ fn store(vals: &mut Vec<(String, OptVal)>, opt: &Opt, value: Option<String>) {
         }
         (OptKind::Required, Some(v)) => OptVal::Value(v),
         (OptKind::Required, None) => unreachable!("a required option always has a value here"),
+        (OptKind::Optional, Some(v)) => OptVal::Value(v),
+        // Commander stores `true` for an optional-value option given with no value.
+        (OptKind::Optional, None) => OptVal::Flag,
     };
     match vals.iter_mut().find(|(k, _)| *k == opt.long) {
         Some(slot) => slot.1 = new,
@@ -426,6 +463,13 @@ fn parse_options(
                     };
                     i += 1;
                     store(vals, opt, Some(value));
+                } else if opt.kind == OptKind::Optional {
+                    // The historical rule: the next token is the value unless it is an option.
+                    let value = args.get(i).filter(|a| !maybe_option(a)).cloned();
+                    if value.is_some() {
+                        i += 1;
+                    }
+                    store(vals, opt, value);
                 } else {
                     store(vals, opt, None);
                 }
@@ -443,7 +487,7 @@ fn parse_options(
                         return Err(version_exit(cmd));
                     }
                     let tail: String = arg.chars().skip(2).collect();
-                    if opt.kind == OptKind::Required {
+                    if opt.kind != OptKind::Flag {
                         store(vals, opt, Some(tail));
                     } else {
                         store(vals, opt, None);
@@ -458,7 +502,7 @@ fn parse_options(
         if arg.starts_with("--") {
             if let Some(eq) = arg[2..].find('=').filter(|e| *e > 0).map(|e| e + 2) {
                 if let Some(opt) = cmd.find_opt(&arg[..eq]) {
-                    if opt.kind == OptKind::Required {
+                    if opt.kind != OptKind::Flag {
                         store(vals, opt, Some(arg[eq + 1..].to_owned()));
                         continue;
                     }
@@ -526,8 +570,8 @@ fn parse_command(chain: &[&Cmd], operands: Vec<String>, unknown: Vec<String>) ->
     }
     let check_unknown = || -> Result<(), Exit> {
         match unknown.first() {
-            Some(first) => Err(unknown_option(chain, first)),
-            None => Ok(()),
+            Some(first) if !cmd.allow_unknown => Err(unknown_option(chain, first)),
+            _ => Ok(()),
         }
     };
 
@@ -572,7 +616,7 @@ fn process_arguments(chain: &[&Cmd], args: &[String]) -> Result<(), Exit> {
             )));
         }
     }
-    if cmd.args.last().is_some_and(|a| a.variadic) {
+    if cmd.args.last().is_some_and(|a| a.variadic) || cmd.allow_excess {
         return Ok(());
     }
     if args.len() > cmd.args.len() {
@@ -834,6 +878,12 @@ fn option_description(o: &Opt) -> String {
     }
 }
 
+/// One entry of a help listing laid out as Commander does (wrapped to the terminal), for pages
+/// the program prints without a `Cmd` behind them.
+pub(crate) fn help_item(term: &str, term_width: usize, description: &str) -> String {
+    format_item(term, term_width, description, help_width(false))
+}
+
 /// The help page of the last command in `chain`.
 pub fn help_text(chain: &[&Cmd], width: i64) -> String {
     let cmd = *chain.last().unwrap();
@@ -849,9 +899,16 @@ pub fn help_text(chain: &[&Cmd], width: i64) -> String {
     if cmd.has_help_command() {
         commands.push(("help [command]".to_owned(), "display help for command".to_owned()));
     }
+    // `Arguments:` is listed only when some operand carries a description.
+    let arguments: Vec<(String, String)> = if cmd.args.iter().any(|a| !a.desc.is_empty()) {
+        cmd.args.iter().map(|a| (a.name.clone(), a.desc.clone())).collect()
+    } else {
+        Vec::new()
+    };
     let term_width = options
         .iter()
         .chain(commands.iter())
+        .chain(arguments.iter())
         .map(|(t, _)| utf16_len(t))
         .max()
         .unwrap_or(0);
@@ -867,6 +924,11 @@ pub fn help_text(chain: &[&Cmd], width: i64) -> String {
     let mut out: Vec<String> = vec![format!("Usage: {usage}"), String::new()];
     if !cmd.desc.is_empty() {
         out.push(box_wrap(&cmd.desc, width));
+        out.push(String::new());
+    }
+    if !arguments.is_empty() {
+        out.push("Arguments:".to_owned());
+        out.extend(arguments.iter().map(|(t, d)| format_item(t, term_width, d, width)));
         out.push(String::new());
     }
     out.push("Options:".to_owned());

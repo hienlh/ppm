@@ -68,7 +68,24 @@ pub fn is_cli_subcommand(stripped_argv: &[String]) -> bool {
         || slice_d::owns_command(first)
 }
 
-fn print_root_help() {
+/// Whether the first token names a `ppm <alias>` that an enabled extension contributes
+/// (`contributes.cli`). Asked only for a token that is no built-in command, after the built-in
+/// check; any trouble reading the extensions answers "no".
+pub fn is_extension_alias(parsed: &ProfileArgv) -> bool {
+    let Some(first) = parsed.argv.get(1) else {
+        return false;
+    };
+    let env_profile = env::var(PROFILE_ENV).ok();
+    let Ok(profile) = resolve_cli_profile(parsed.profile.as_deref(), env_profile.as_deref()) else {
+        return false;
+    };
+    match CliContext::from_profile(profile, parsed.instance.clone()) {
+        Ok(ctx) => slice_d::names_extension_alias(&ctx, first),
+        Err(_) => false,
+    }
+}
+
+fn print_root_help(extension_aliases: &str) {
     println!(
         "Usage: ppm [options] [command]\n\n\
          Personal Project Manager — mobile-first web IDE\n\n\
@@ -107,6 +124,7 @@ fn print_root_help() {
          \x20 export ...             Export PPM metadata for external tools (AI agents, editors)\n\
          {slice_c_help}\
          \x20 autostart ...          Manage auto-start on boot (enable/disable/status)\n\
+         {extension_aliases}\
          \x20 help [command]         display help for command",
         slice_c_help = slice_c::HELP_LINES
     );
@@ -137,9 +155,15 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
         }
     };
 
+    // The root help also lists the `ppm <alias>` commands extensions contribute.
+    let alias_help = || -> String {
+        CliContext::from_profile(profile.clone(), parsed.instance.clone())
+            .map(|ctx| slice_d::extension_alias_help_lines(&ctx))
+            .unwrap_or_default()
+    };
     let cmd_args = &parsed.argv[1..];
     let Some(cmd) = cmd_args.first().map(String::as_str) else {
-        print_root_help();
+        print_root_help(&alias_help());
         return Ok(());
     };
     match cmd {
@@ -148,7 +172,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "-h" | "--help" | "help" => {
-            print_root_help();
+            print_root_help(&alias_help());
             return Ok(());
         }
         "autostart" => {
@@ -295,6 +319,11 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         other => {
+            if let Ok(ctx) = CliContext::from_profile(profile, parsed.instance.clone()) {
+                if slice_d::names_extension_alias(&ctx, other) {
+                    slice_d::run_extension_alias(ctx, other, &cmd_args[1..]).await;
+                }
+            }
             eprintln!("error: unknown command '{other}'");
             std::process::exit(1);
         }

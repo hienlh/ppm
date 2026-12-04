@@ -41,6 +41,7 @@ const GROUPS = {
   ppmbot: ["get", "set", "token", "chats", "revoke", "connect"],
   mcp: ["list", "add", "edit", "remove", "import"],
   accounts: ["list", "add", "pick", "verify", "rename", "enable", "disable", "remove", "settings"],
+  ext: ["install", "remove", "list", "enable", "disable", "run", "dev"],
 };
 const NESTED = [
   ["proxy", "key", "generate"],
@@ -64,7 +65,8 @@ for (const [group, subs] of Object.entries(GROUPS)) {
   cases.push([group, "help"], [group, "help", "bogus"]);
   for (const sub of subs) {
     cases.push([group, sub, "--help"], [group, "help", sub], [group, sub, "-h", "--json"]);
-    cases.push([group, sub, "--jsno"], [group, sub, "-x"]);
+    // `ext run` takes any option and runs: those cases would reach a server.
+    if (!(group === "ext" && sub === "run")) cases.push([group, sub, "--jsno"], [group, sub, "-x"]);
   }
 }
 // `--` ends the options; with operands still missing, Commander refuses before any work.
@@ -123,6 +125,18 @@ cases.push(
   ["accounts", "settings", "--strategy"], ["accounts", "settings", "--max-retry"], ["accounts", "settings", "--cooldown"],
   ["accounts", "settings", "--max-retries", "1"], ["accounts", "settings", "x"],
   ["notify", "set", "--"], ["ppmbot", "set", "--"], ["mcp", "add", "--"], ["accounts", "verify", "--"],
+);
+
+// Family 3: operands of the extension commands, and the only `ext run` cases Commander answers.
+cases.push(
+  ["ext", "install"], ["ext", "install", "a", "b"], ["ext", "remove"], ["ext", "remove", "a", "b"],
+  ["ext", "enable"], ["ext", "enable", "a", "b"], ["ext", "disable"], ["ext", "disable", "a", "b"],
+  ["ext", "dev"], ["ext", "dev", "a", "b"], ["ext", "list", "x"], ["ext", "list", "--jsno"],
+  ["ext", "run", "--help"], ["ext", "run", "-h"], ["ext", "run", "x", "--help"], ["ext", "run", "x", "-h"],
+  ["ext", "run", "--json", "--help"], ["ext", "run", "--timeout", "5", "-h"], ["ext", "run", "--timeout", "--help"],
+  ["ext", "run", "--timeout=5", "--help"], ["ext", "run", "-x", "--help"],
+  ["ext", "help", "run"], ["ext", "help", "install"],
+  ["ext", "bogus"], ["ext", "runn"], ["ext", "-V"], ["ext", "--versoin"],
 );
 
 for (const args of cases) {

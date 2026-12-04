@@ -286,7 +286,7 @@ async fn run() -> storage::Result<()> {
         import::run_cli(&args[2..], &home)?;
         return Ok(());
     }
-    if cli::is_cli_subcommand(&parsed_argv.argv) {
+    if cli::is_cli_subcommand(&parsed_argv.argv) || cli::is_extension_alias(&parsed_argv) {
         return cli::run_parsed(parsed_argv).await;
     }
     let home = storage::data_home()?;
