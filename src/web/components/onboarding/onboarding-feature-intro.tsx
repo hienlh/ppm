@@ -1,25 +1,29 @@
 /**
- * The tour's "PPM has new features" part: one step per feature, each answered with Turn on or
- * Turn off. It sits in the tour's own panel on desktop and in a bottom sheet below `md`. Closing
- * it without answering counts as "Later" for whatever is still unanswered (see
- * `feature-intros-store.ts` for the once-per-app-open rule).
+ * The "PPM has new features" screen: every feature this install has not decided, on one screen,
+ * each with a switch that starts at its recommended answer. "Turn on recommended" (or "Save
+ * choices", once a switch was moved) answers them all; "Later" puts them all off once. It sits in
+ * the tour's own panel on desktop and in a bottom sheet below `md`. A new install never sees it:
+ * the server gives it the recommended answers (`settleNewInstall`).
  */
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Sparkles, X } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { openSettings } from "@/components/settings/open-settings";
-import { useAssistantSettingsTab } from "@/components/settings/assistant-settings-tab-store";
-import { featureIntroSteps, useFeatureIntrosStore } from "@/stores/feature-intros-store";
-import { featureIntroSettingsLink, featurePartAllowed } from "@/lib/onboarding/feature-intros-client";
+import { ICON_CONTROL_SIZE, TEXT_BUTTON } from "@/lib/control-size";
+import { remainingFeatureIntros, useFeatureIntrosStore } from "@/stores/feature-intros-store";
+import { featurePartAllowed } from "@/lib/onboarding/feature-intros-client";
 import type { OnboardingStatus } from "@/lib/onboarding/onboarding-types";
-import { FEATURE_INTROS_CHANGED_EVENT, type FeatureIntro, type FeatureIntrosChangedEvent } from "../../../shared/feature-intros";
+import {
+  FEATURE_INTROS_CHANGED_EVENT, type FeatureIntro, type FeatureIntroAnswers, type FeatureIntrosChangedEvent,
+} from "../../../shared/feature-intros";
 import { OnboardingHint } from "./onboarding-hint";
-import { OnboardingStepTransition } from "./onboarding-step-transition";
+import { answersToSave, switchesStartAt } from "./feature-intro-answers";
 
 /**
  * Loads the pending features once per app open, and again whenever any device changes them. A
- * question put off on another tab or device is put off here too, with no skip of this one's own.
+ * screen put off on another tab or device is put off here too, with no skip of this one's own.
  */
 export function useFeatureIntrosSync(enabled = true): void {
   useEffect(() => {
@@ -27,7 +31,10 @@ export function useFeatureIntrosSync(enabled = true): void {
     const store = useFeatureIntrosStore.getState;
     const changed = (event: Event) => {
       const detail = (event as CustomEvent<Partial<FeatureIntrosChangedEvent> | undefined>).detail;
-      if (detail?.change === "skip" && typeof detail.id === "string") store().skippedElsewhere(detail.id);
+      if (detail?.change === "skip") {
+        const ids = Array.isArray(detail.ids) ? detail.ids : typeof detail.id === "string" ? [detail.id] : [];
+        store().skippedElsewhere(ids.filter((id): id is string => typeof id === "string"));
+      }
       void store().load();
     };
     void store().load();
@@ -46,59 +53,90 @@ export function useTourOfferHidden(): boolean {
   return useFeatureIntrosStore((s) => !s.settled || s.view?.isExistingUser === true);
 }
 
-/** Whether the part shows now, given this browser's basic-tour status. */
+/** Whether the screen shows now, given this browser's basic-tour status. */
 export function useFeaturePartVisible(tourStatus: OnboardingStatus): boolean {
   const state = useFeatureIntrosStore();
   if (!state.view) return false;
   return featurePartAllowed({
-    remaining: featureIntroSteps(state).remaining.length, isExistingUser: state.view.isExistingUser, tourStatus, closed: state.closed,
+    remaining: remainingFeatureIntros(state).length, isExistingUser: state.view.isExistingUser, tourStatus, closed: state.closed,
   });
 }
 
-function FeatureIntroStep({ intro, position, total }: { intro: FeatureIntro; position: number; total: number }) {
-  const { busy, error, answer, later, close, hide } = useFeatureIntrosStore();
+function FeatureRow({ intro, on, disabled, note, onChange }: {
+  intro: FeatureIntro; on: boolean; disabled: boolean; note?: string; onChange: (on: boolean) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const titleId = `feature-intro-${intro.id}`;
+  return <li data-feature-intro-row={intro.id} className="flex gap-3 py-3">
+    <div className="min-w-0 flex-1">
+      <p id={titleId} className="text-sm font-medium leading-snug">{intro.title}</p>
+      <p className={`mt-1 text-xs leading-relaxed text-text-secondary ${expanded ? "" : "line-clamp-2"}`}>{intro.body}</p>
+      {note && <p className="mt-1 text-xs text-text-secondary italic">{note}</p>}
+      <button type="button" className="mt-1 text-xs text-primary hover:underline" aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}>{expanded ? "Less" : "More"}</button>
+    </div>
+    <Switch className="mt-0.5" checked={on} disabled={disabled} aria-labelledby={titleId} onCheckedChange={onChange} />
+  </li>;
+}
+
+function FeatureIntroList({ intros }: { intros: FeatureIntro[] }) {
+  const { busy, error, save, later, hide, draft, setDraft } = useFeatureIntrosStore();
   const panel = useRef<HTMLDivElement>(null);
-  useEffect(() => { panel.current?.focus(); }, [intro.id]);
-  const headingId = `feature-intro-${intro.id}`;
-  const settingsLink = featureIntroSettingsLink(intro);
-  return <div ref={panel} role="dialog" aria-labelledby={headingId} tabIndex={-1} className="p-4 outline-none"
-    onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); void close(); } }}>
-    <div className="flex items-center gap-2">
-      <p className="flex-1 min-w-0 flex items-center gap-2 text-[11px] uppercase tracking-widest text-primary font-medium">
-        <Sparkles className="size-4 shrink-0" />PPM has new features{total > 1 ? ` · ${position} of ${total}` : ""}
+  useEffect(() => { panel.current?.focus(); }, []);
+  // Every switch starts at its recommendation; the ones the user moved come from the store's draft,
+  // so they survive the screen being hidden for a moment (palette, tunnel question).
+  const current = useMemo<FeatureIntroAnswers>(() => ({ ...switchesStartAt(intros), ...draft }), [intros, draft]);
+  const plan = answersToSave(intros, current);
+  const touched = intros.some((intro) => current[intro.id] !== intro.recommended);
+  const anyRecommendedOn = intros.some((intro) => intro.recommended === "on");
+  return <div ref={panel} role="dialog" aria-labelledby="feature-intros-heading" tabIndex={-1} data-feature-intros-screen=""
+    className="flex min-h-0 flex-1 flex-col outline-none"
+    onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); void later(); } }}>
+    <div className="px-4 pt-4">
+      <div className="flex items-center gap-2">
+        <p className="flex-1 min-w-0 flex items-center gap-2 text-[11px] uppercase tracking-widest text-primary font-medium">
+          <Sparkles className="size-4 shrink-0" />PPM has new features
+        </p>
+        <Button variant="ghost" className={`${ICON_CONTROL_SIZE} p-0`} aria-label="Close, ask me later" onClick={() => void later()}><X className="size-3.5" /></Button>
+      </div>
+      <h2 id="feature-intros-heading" className="mt-1 text-base font-semibold">Choose what to turn on</h2>
+      <p className="mt-1 text-xs leading-relaxed text-text-secondary">
+        Each switch starts where we recommend. Anything that spends your account on its own, sends your data somewhere
+        new, runs code or acts without asking starts off. You can change any of them later in Settings.
       </p>
-      <Button variant="ghost" className="min-h-11 min-w-11" aria-label="Close, ask me later" onClick={() => void close()}><X /></Button>
     </div>
-    <h2 id={headingId} className="font-semibold text-base mt-1">{intro.title}</h2>
-    <p className="text-sm text-text-secondary leading-relaxed mt-2">{intro.body}</p>
-    {error && <p role="alert" className="text-sm text-destructive mt-2">{error}</p>}
-    <div className="grid grid-cols-2 gap-2 mt-4">
-      <Button className="min-h-11" disabled={busy} onClick={() => void answer(intro.id, "on")}>Turn on</Button>
-      <Button variant="outline" className="min-h-11" disabled={busy} onClick={() => void answer(intro.id, "off")}>Turn off</Button>
+    <ul className="min-h-0 flex-1 divide-y divide-border overflow-y-auto px-4">
+      {intros.map((intro) => <FeatureRow key={intro.id} intro={intro} on={current[intro.id] === "on"}
+        disabled={busy || plan.blocked.has(intro.id)} note={plan.blocked.has(intro.id) ? "Needs voice messages on." : undefined}
+        onChange={(on) => setDraft(intro.id, on ? "on" : "off")} />)}
+    </ul>
+    <div className="sticky bottom-0 border-t border-border bg-background px-4 pt-3 pb-3 max-md:bg-popover">
+      {error && <p role="alert" className="mb-2 text-xs text-destructive">{error}</p>}
+      <div className="flex items-center gap-2">
+        <Button className={`${TEXT_BUTTON} flex-1`} disabled={busy} onClick={() => void save(plan.answers)}>
+          {touched || !anyRecommendedOn ? "Save choices" : "Turn on recommended"}
+        </Button>
+        <Button variant="outline" className={TEXT_BUTTON} disabled={busy} onClick={() => void later()}>Later</Button>
+      </div>
+      {/* Deciding there is answering, so this hides the screen without counting a skip. */}
+      <button type="button" className="mt-2 w-full text-center text-xs text-primary hover:underline"
+        onClick={() => { hide(); openSettings("tools"); }}>
+        Change single tools in Settings → Tools
+      </button>
     </div>
-    <Button variant="ghost" className="w-full min-h-11 mt-1" disabled={busy} onClick={() => void later(intro.id)}>Later</Button>
-    {/* Deciding there is answering, so this hides the part without counting a skip. A feature that
-        is one setting is changed where that setting lives, not among the tools. */}
-    {settingsLink && <Button variant="link" className="w-full min-h-11 text-xs" onClick={() => {
-      hide();
-      if (settingsLink.assistantTab) useAssistantSettingsTab.getState().setTab(settingsLink.assistantTab);
-      openSettings(settingsLink.category);
-    }}>
-      {settingsLink.label}
-    </Button>}
   </div>;
 }
 
-/** The part itself; render only while {@link useFeaturePartVisible} says so. */
+/** The screen itself; render only while {@link useFeaturePartVisible} says so. */
 export function OnboardingFeatureIntro({ mobile }: { mobile: boolean }) {
   const state = useFeatureIntrosStore();
-  const { steps, current } = featureIntroSteps(state);
+  const intros = remainingFeatureIntros(state);
   const restoreFocus = useRef<Element | null>(typeof document === "undefined" ? null : document.activeElement);
   useEffect(() => () => { (restoreFocus.current as HTMLElement | null)?.focus?.(); }, []);
-  if (!current) return null;
-  const step = <FeatureIntroStep intro={current} position={steps.indexOf(current.id) + 1} total={steps.length} />;
-  if (mobile) return <BottomSheet open onClose={() => void state.close()} zIndex={60}>{step}</BottomSheet>;
-  return <OnboardingHint collapsed={false}>
-    <OnboardingStepTransition stepKey={current.id} order={steps.indexOf(current.id) + 1}>{step}</OnboardingStepTransition>
-  </OnboardingHint>;
+  if (intros.length === 0) return null;
+  const list = <FeatureIntroList intros={intros} />;
+  if (mobile) {
+    return <BottomSheet open onClose={() => void state.later()} zIndex={60} className="flex max-h-[85dvh] flex-col">{list}</BottomSheet>;
+  }
+  return <OnboardingHint collapsed={false}>{list}</OnboardingHint>;
 }

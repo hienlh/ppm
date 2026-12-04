@@ -9,7 +9,8 @@ import { useSettingsChanged } from "@/hooks/use-settings-changed";
 import { DB_TOOLS } from "../../../shared/db-ai-tools";
 import { patchPpmToolSwitches, ppmToolOn, TERMINAL_TOOLS, type PpmTool } from "../../../shared/ppm-tools";
 import { FEATURE_INTROS_CHANGED_EVENT } from "../../../shared/feature-intros";
-import { useNewFeatureTools } from "./use-new-feature-tools";
+import { useNewFeatures } from "./use-new-features";
+import { NewFeaturesSettingsBlock } from "./new-features-settings-block";
 import { SESSION_HISTORY_TOOLS } from "../../../shared/session-history-tools";
 import { SESSION_COLLAB_TOOLS } from "../../../shared/session-collab";
 import { SESSION_SCHEDULE_CREATE_TOOL, SESSION_SCHEDULE_TOOLS } from "../../../shared/session-schedule-tools";
@@ -238,7 +239,8 @@ export function ToolsSettingsSection() {
     }
   }, []);
 
-  const newTools = useNewFeatureTools();
+  const newFeatures = useNewFeatures();
+  const newTools = newFeatures.tools;
 
   useEffect(() => {
     void load();
@@ -291,6 +293,7 @@ export function ToolsSettingsSection() {
         PPM's own tools for the AI chat, with Claude, Codex and Antigravity alike. New chats get the tools that are
         on; turning one off also stops it in chats already open.
       </p>
+      <NewFeaturesSettingsBlock features={newFeatures.settings} />
       {GROUPS.map((group) => (
         <section key={group.title} className="space-y-3">
           <SectionHeader title={group.title}>{group.intro}</SectionHeader>

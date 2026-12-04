@@ -1,7 +1,9 @@
 /**
- * Answers every "PPM has new features" question at fixture startup, so the step never takes the
- * tour's panel over what a suite clicks. A browser with the basic tour dismissed (most suites'
- * page init) would otherwise get it on its first load, new install or not.
+ * Answers every "PPM has new features" question at fixture startup, so the suite decides what each
+ * feature is rather than the app. Left unanswered, an install with no chat yet gives every feature
+ * its recommended answer on its first app open (some of them "on", which changes the tools and
+ * settings a suite sees), and an install with a chat gets the one new-features screen over what
+ * the suite clicks.
  *
  * "off" by default: it writes the switches at the state an unanswered feature already has (its
  * tools off), so a suite's chats see exactly the tools they saw before the question existed.
@@ -11,8 +13,9 @@
 export async function answerFeatureIntrosAtStartup(answer: "on" | "off" = "off"): Promise<void> {
   const { answerFeatureIntro } = await import("../../../src/services/feature-intros.service");
   const { FEATURE_INTROS } = await import("../../../src/shared/feature-intros");
-  // PPM_FIXTURE_LEAVE_INTROS (comma-separated ids) keeps those questions unanswered, so a
-  // screenshot run can show the "PPM has new features" step the install has not yet answered.
+  // PPM_FIXTURE_LEAVE_INTROS (comma-separated ids) keeps those questions unanswered, so a run can
+  // show them on the "PPM has new features" screen. Only an install with a chat is asked: record
+  // one before the app's first read, or that read gives them their recommended answers instead.
   const leave = new Set((process.env.PPM_FIXTURE_LEAVE_INTROS ?? "").split(",").map((s) => s.trim()).filter(Boolean));
   for (const intro of FEATURE_INTROS) {
     if (leave.has(intro.id)) continue;

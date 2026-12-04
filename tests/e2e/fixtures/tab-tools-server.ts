@@ -40,6 +40,10 @@ configService.set("ai", {
 const { answerFeatureIntro } = await import("../../../src/services/feature-intros.service");
 const { FEATURE_INTROS } = await import("../../../src/shared/feature-intros");
 answerFeatureIntro(FEATURE_INTROS[0]!.id, "on");
+// The rest are answered "off" as they were while unanswered: left open, this install (no chat yet)
+// would give them their recommended answers on its first app open, and some are recommended on.
+const { answerFeatureIntrosAtStartup } = await import("./answer-feature-intros");
+await answerFeatureIntrosAtStartup("off");
 
 const { MockProvider } = await import("../../../src/providers/mock-provider");
 const { stringifyToolResultContent } = await import("../../../src/shared/tool-result-content");

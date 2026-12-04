@@ -1,22 +1,20 @@
 /**
  * The install-wide record of which new features the tour has asked about (config key
  * `feature_intros`, see `src/shared/feature-intros.ts`). Answered on one device, no other device
- * asks. The answer itself lives in `ai.ppm_tools` as explicit switches, or for a feature that is
+ * asks. A new install (no chat yet) is never asked: {@link settleNewInstall} gives every feature
+ * its recommended answer. The answer itself lives in `ai.ppm_tools` as explicit switches, or for a feature that is
  * one setting in that setting (the Assistant's permission mode, `voice_message.enabled`); this record only says whether,
  * how and when the question ended, and how many times it was put off.
  */
 import { configService } from "./config.service.ts";
-import { getDb } from "./db.service.ts";
-import { parseWebBrowserSettings } from "../shared/web-browser-settings.ts";
 import { createLogger } from "./logger.ts";
-import type { PPMBotConfig } from "../types/config.ts";
-import { getAssistantSettings, writeAssistantPermissionMode, writeAssistantSettingsTools } from "./assistant/assistant-settings.service.ts";
-import { readVoiceSettings, updateVoiceSettings, voiceMessagesEnabled } from "./voice-message/voice-settings.ts";
-import { rememberedApprovals } from "./remembered-approvals/remembered-approvals.service.ts";
-import { orgEnabledChoice, setOrgEnabled } from "./org/org-settings.ts";
+import { chatHistory, installUse } from "./install-use-state.ts";
+import { voiceMessagesEnabled } from "./voice-message/voice-settings.ts";
+import { answerFromSetting, writeSettingAnswer } from "./feature-intro-setting-values.ts";
 import {
   answerFromSwitches, FEATURE_INTRO_SKIP_WINDOW_MS, FEATURE_INTROS, featureIntroById, MAX_FEATURE_INTRO_SKIPS, switchesForAnswer,
-  type FeatureIntro, type FeatureIntroAnswer, type FeatureIntroSetting, type FeatureIntroState, type FeatureIntroStates, type FeatureIntrosView,
+  type FeatureIntro, type FeatureIntroAnswer, type FeatureIntroAnswers, type FeatureIntroSetting, type FeatureIntroState, type FeatureIntroStates,
+  type FeatureIntrosView,
 } from "../shared/feature-intros.ts";
 
 const log = createLogger("feature-intros");
@@ -31,7 +29,7 @@ function parseState(raw: unknown): FeatureIntroState | null {
   const skips = typeof value.skips === "number" && Number.isInteger(value.skips) && value.skips >= 0 ? value.skips : 0;
   const state: FeatureIntroState = { answer, skips };
   if (typeof value.answeredAt === "string") state.answeredAt = value.answeredAt;
-  if (value.via === "tour" || value.via === "skips" || value.via === "settings") state.via = value.via;
+  if (value.via === "tour" || value.via === "skips" || value.via === "settings" || value.via === "install") state.via = value.via;
   if (value.seenInSettings === true) state.seenInSettings = true;
   if (typeof value.lastSkipAt === "string" && !Number.isNaN(Date.parse(value.lastSkipAt))) state.lastSkipAt = value.lastSkipAt;
   return state;
@@ -57,11 +55,10 @@ const stateOf = (states: FeatureIntroStates, id: string): FeatureIntroState => s
  */
 export function settleFeaturesDecidedInSettings(now = new Date()): boolean {
   const states = readFeatureIntroStates();
-  const switches = configService.get("ai").ppm_tools;
   let changed = false;
   for (const intro of FEATURE_INTROS) {
     const state = stateOf(states, intro.id);
-    const fromSwitches = intro.setting ? answerFromSetting(intro.setting) : answerFromSwitches(switches, intro);
+    const fromSwitches = answerAlreadySet(intro);
     if (state.answer || !fromSwitches) continue;
     states[intro.id] = { ...state, answer: fromSwitches, answeredAt: now.toISOString(), via: "settings" };
     changed = true;
@@ -70,121 +67,96 @@ export function settleFeaturesDecidedInSettings(now = new Date()): boolean {
   return changed;
 }
 
-/** What a setting already chosen says for its feature; null while it is not chosen. */
-function answerFromSetting(setting: FeatureIntroSetting): FeatureIntroAnswer | null {
-  switch (setting) {
-    case "assistant_permission_mode": {
-      const mode = getAssistantSettings().permission_mode;
-      return mode === "full" ? "on" : mode === "ask" ? "off" : null;
-    }
-    case "voice_messages": {
-      const enabled = readVoiceSettings().enabled;
-      return enabled === true ? "on" : enabled === false ? "off" : null;
-    }
-    case "voice_self_learning": {
-      const on = readVoiceSettings().self_learning;
-      return on === true ? "on" : on === false ? "off" : null;
-    }
-    case "assistant_settings_tools": {
-      const on = getAssistantSettings().settings_tools;
-      return on === true ? "on" : on === false ? "off" : null;
-    }
-    case "remembered_approvals": {
-      const on = configService.get("remembered_approvals")?.enabled;
-      return on === true ? "on" : on === false ? "off" : null;
-    }
-    case "web_browser": {
-      const enabled = parseWebBrowserSettings(configService.get("web_browser")).enabled;
-      return enabled === true ? "on" : enabled === false ? "off" : null;
-    }
-    case "telegram_card_desk": {
-      const on = (configService.get("clawbot") as Partial<PPMBotConfig> | undefined)?.card_desk;
-      return on === true ? "on" : on === false ? "off" : null;
-    }
-    case "agent_org": {
-      const enabled = orgEnabledChoice();
-      return enabled === true ? "on" : enabled === false ? "off" : null;
-    }
-    case "smart_approvals": {
-      const enabled = configService.get("smart_approvals")?.enabled;
-      return enabled === true ? "on" : enabled === false ? "off" : null;
-    }
-  }
+/** What the feature's switches or its setting already say; null while nothing is set. */
+function answerAlreadySet(intro: FeatureIntro): FeatureIntroAnswer | null {
+  return intro.setting ? answerFromSetting(intro.setting) : answerFromSwitches(configService.get("ai").ppm_tools, intro);
 }
 
-/** A question that would mean nothing yet is not asked: self-learning waits for voice messages. */
-function introAskable(intro: FeatureIntro): boolean {
-  return intro.setting !== "voice_self_learning" || voiceMessagesEnabled();
+const VOICE_MESSAGES_INTRO = FEATURE_INTROS.find((intro) => intro.setting === "voice_messages");
+
+/** Not answered and skipped fewer than the allowed times. */
+const stillOpen = (state: FeatureIntroState): boolean => !state.answer && state.skips < MAX_FEATURE_INTRO_SKIPS;
+
+/**
+ * A question that would mean nothing yet is not asked: self-learning waits for voice messages,
+ * unless voice messages are on the same screen, where its switch follows theirs.
+ */
+function introAskable(intro: FeatureIntro, states: FeatureIntroStates): boolean {
+  if (intro.setting !== "voice_self_learning") return true;
+  return voiceMessagesEnabled() || (!!VOICE_MESSAGES_INTRO && stillOpen(stateOf(states, VOICE_MESSAGES_INTRO.id)));
 }
 
-/** Writes a setting-backed feature's answer; nothing else in the setting's group moves. */
-function writeSettingAnswer(setting: FeatureIntroSetting, answer: FeatureIntroAnswer): void {
-  switch (setting) {
-    case "assistant_permission_mode":
-      writeAssistantPermissionMode(answer === "on" ? "full" : "ask");
-      return;
-    case "voice_messages":
-      updateVoiceSettings({ enabled: answer === "on" });
-      return;
-    case "voice_self_learning":
-      updateVoiceSettings({ selfLearning: answer === "on" });
-      return;
-    case "assistant_settings_tools":
-      writeAssistantSettingsTools(answer === "on");
-      return;
-    case "remembered_approvals":
-      rememberedApprovals.setEnabled(answer === "on");
-      return;
-    case "web_browser":
-      configService.set("web_browser", { ...parseWebBrowserSettings(configService.get("web_browser")), enabled: answer === "on" });
-      return;
-    case "telegram_card_desk":
-      configService.set("clawbot", { ...((configService.get("clawbot") as Partial<PPMBotConfig> | undefined) ?? {}), card_desk: answer === "on" } as PPMBotConfig);
-      // A running bridge puts the desk up (or takes it down) now rather than at its next change.
-      void import("./assistant-telegram/assistant-telegram.service.ts")
-        .then(({ assistantTelegramBridge }) => assistantTelegramBridge.refreshCardDesk())
-        .catch((e) => log.warn(`card desk not refreshed: ${(e as Error).message}`));
-      return;
-    case "agent_org":
-      setOrgEnabled(answer === "on");
-      return;
-    case "smart_approvals":
-      if (answer === "on") {
-        void import("./smart-approval/smart-approvals-upgrade.ts")
-          .then(({ applySmartApprovalsUpgrade }) => applySmartApprovalsUpgrade())
-          .catch((e) => log.warn(`Smart approvals were not applied: ${(e as Error).message}`));
-      }
-      configService.set("smart_approvals", { enabled: answer === "on" });
-      return;
+/** Writes `answer` where the feature lives: its tool switches, or its one setting. */
+function applyAnswer(intro: FeatureIntro, answer: FeatureIntroAnswer): void {
+  if (intro.setting) {
+    writeSettingAnswer(intro.setting, answer);
+    return;
   }
+  const ai = configService.get("ai");
+  configService.set("ai", { ...ai, ppm_tools: { ...ai.ppm_tools, ...switchesForAnswer(intro, answer) } });
 }
 
 /**
- * An install somebody has used: a chat session was ever recorded. Projects do not count, because
- * `ppm init` adds every git repository under the home directory and the basic tour's first step
- * picks one, so a brand-new install usually has projects before anyone has used it.
+ * An install somebody has used: a chat session was ever recorded, even if every chat has since
+ * been deleted (`install-use-state.ts`). Projects do not count, because `ppm init` adds every git
+ * repository under the home directory and the basic tour's first step picks one, so a brand-new
+ * install usually has projects before anyone has used it. Decides only whether the basic tour is
+ * offered, so a failed read counts as new there, as it always has: the settle below never writes
+ * on that answer.
  */
 export function isExistingUser(): boolean {
-  try {
-    return getDb().query("SELECT 1 FROM session_metadata LIMIT 1").get() !== null;
-  } catch (e) {
-    log.warn(`Could not read session metadata, treating the install as new: ${(e as Error).message}`);
+  return chatHistory() === "chatted";
+}
+
+/**
+ * A new install — no chat ever recorded, and nothing about features ever asked or set
+ * ({@link installUse}) — is asked nothing: every feature not yet decided takes its recommended
+ * answer, recorded as `via: "install"`, which Settings marks NEW for one visit. No tool switch can
+ * be set here (any switch in `ai.ppm_tools` makes the install count as in use), but a setting can:
+ * a new config is created with Smart and remembered approvals on. Such a feature keeps that value
+ * and is recorded the same way, since it came from the defaults rather than a choice the user
+ * made, so it is NEW to them like the rest. Returns whether anything was written.
+ * An install in use is left alone: its features are new to it, and it answers them on one screen.
+ * So is one whose database cannot be read: not knowing is never a reason to turn a feature on.
+ * Run it before {@link settleFeaturesDecidedInSettings}, which would record those values as the
+ * user's own choice.
+ */
+export function settleNewInstall(now = new Date()): boolean {
+  const use = installUse();
+  if (use !== "new") {
+    if (use === "unknown") log.warn("Could not tell whether this install is new; its new features are left as they are");
     return false;
   }
+  const states = readFeatureIntroStates();
+  let changed = false;
+  for (const intro of FEATURE_INTROS) {
+    const current = stateOf(states, intro.id);
+    if (current.answer) continue;
+    const already = answerAlreadySet(intro);
+    if (!already) applyAnswer(intro, intro.recommended);
+    states[intro.id] = { ...current, answer: already ?? intro.recommended, answeredAt: now.toISOString(), via: "install" };
+    changed = true;
+  }
+  if (changed) {
+    configService.set("feature_intros", states);
+    log.info("New install: every feature took its recommended answer, nothing asked");
+  }
+  return changed;
 }
+
+/** Decided without the user and not yet seen in Settings → Tools, which marks it NEW. */
+const markedNew = (state: FeatureIntroState | undefined): boolean =>
+  !!state && !state.seenInSettings && !!state.answer && (state.via === "install" || (state.via === "skips" && state.answer === "off"));
 
 export function featureIntrosView(): FeatureIntrosView {
   settleFeaturesDecidedInSettings();
   const states = readFeatureIntroStates();
+  const newInSettings = FEATURE_INTROS.filter((intro) => markedNew(states[intro.id])).map((intro) => intro.id);
   return {
-    pending: FEATURE_INTROS.filter((intro) => {
-      const state = stateOf(states, intro.id);
-      return !state.answer && state.skips < MAX_FEATURE_INTRO_SKIPS && introAskable(intro);
-    }),
+    pending: FEATURE_INTROS.filter((intro) => stillOpen(stateOf(states, intro.id)) && introAskable(intro, states)),
     isExistingUser: isExistingUser(),
-    newInSettings: FEATURE_INTROS
-      .filter((intro) => { const s = states[intro.id]; return s?.via === "skips" && s.answer === "off" && !s.seenInSettings; })
-      .map((intro) => intro.id),
+    newInSettings,
+    newInSettingsAnswers: Object.fromEntries(newInSettings.map((id) => [id, states[id]!.answer!])),
   };
 }
 
@@ -213,11 +185,7 @@ export function answerFeatureIntro(id: string, answer: FeatureIntroAnswer, now =
     log.info(`Feature "${id}" already ${current.answer} (via ${current.via ?? "unknown"}); ignoring a late "${answer}"`);
     return { ok: true, state: current, changed: false };
   }
-  if (intro.setting) writeSettingAnswer(intro.setting, answer);
-  else {
-    const ai = configService.get("ai");
-    configService.set("ai", { ...ai, ppm_tools: { ...ai.ppm_tools, ...switchesForAnswer(intro, answer) } });
-  }
+  applyAnswer(intro, answer);
   const state: FeatureIntroState = { ...current, answer, answeredAt: now.toISOString(), via: "tour" };
   delete state.seenInSettings;
   configService.set("feature_intros", { ...states, [id]: state });
@@ -258,4 +226,48 @@ export function markFeatureIntroSeenInSettings(id: string): FeatureIntroChange {
   const state: FeatureIntroState = { ...current, seenInSettings: true };
   configService.set("feature_intros", { ...states, [id]: state });
   return { ok: true, state, changed: true };
+}
+
+/** `changed` lists the features this call decided; the others were decided already. */
+export type FeatureIntroBatchChange =
+  | { ok: true; changed: string[]; states: FeatureIntroStates }
+  | { ok: false; status: 404; error: string };
+
+const unknownIds = (ids: readonly string[]): FeatureIntroBatchChange | null => {
+  const unknown = ids.find((id) => !featureIntroById(id));
+  return unknown ? { ok: false, status: 404, error: `No feature introduction named "${unknown}"` } : null;
+};
+
+/**
+ * The one screen's Save: every switch on it, applied in registry order, so voice messages are on
+ * before their self-learning is written. Each goes through {@link answerFeatureIntro}, so a
+ * feature another device decided meanwhile keeps that decision. Nothing is written when any id is
+ * unknown.
+ */
+export function answerFeatureIntros(answers: FeatureIntroAnswers, now = new Date()): FeatureIntroBatchChange {
+  const invalid = unknownIds(Object.keys(answers));
+  if (invalid) return invalid;
+  const changed: string[] = [];
+  for (const intro of FEATURE_INTROS) {
+    const answer = answers[intro.id];
+    if (!answer) continue;
+    const result = answerFeatureIntro(intro.id, answer, now);
+    if (result.ok && result.changed) changed.push(intro.id);
+  }
+  return { ok: true, changed, states: readFeatureIntroStates() };
+}
+
+/**
+ * The one screen's "Later": one skip for each feature on it, under the same rules as a single
+ * skip (one per feature per window, the last allowed one settles it as off).
+ */
+export function skipFeatureIntros(ids: readonly string[], now = new Date()): FeatureIntroBatchChange {
+  const invalid = unknownIds(ids);
+  if (invalid) return invalid;
+  const changed: string[] = [];
+  for (const id of ids) {
+    const result = skipFeatureIntro(id, now);
+    if (result.ok && result.changed) changed.push(id);
+  }
+  return { ok: true, changed, states: readFeatureIntroStates() };
 }

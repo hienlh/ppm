@@ -44,7 +44,6 @@ try {
     await page.screenshot({ path: join(harness.artifacts, `${name}-utilities.png`), fullPage: true, animations: "disabled" });
     await page.getByRole("button", { name: "Back to what I was doing", exact: true }).click();
     await tour.getByRole("button", { name: "Start guided tour", exact: true }).click();
-    await page.getByRole("button", { name: "I'm just getting started", exact: false }).click();
     await page.getByRole("button", { name: "Explore a project", exact: false }).click();
     await tour.getByRole("heading", { name: "Choose a project", exact: true }).waitFor();
     const before = await page.evaluate(() => localStorage.getItem("ppm-onboarding-v1"));

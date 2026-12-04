@@ -50,6 +50,8 @@ namedTunnelRoutes.get("/status", (c) => {
   const live = readStatus();
   const liveMode = live.tunnelMode === "named" || live.tunnelMode === "quick" ? live.tunnelMode : null;
   const tunnelWarning = typeof live.tunnelWarning === "string" ? live.tunnelWarning : null;
+  // `tunnelMode` outlives a stopped tunnel; `shareUrl` is cleared whenever the tunnel stops.
+  const tunnelRunning = typeof live.shareUrl === "string" && live.shareUrl.length > 0;
   return c.json(ok({
     mode: resolved.mode,
     liveMode,
@@ -64,6 +66,8 @@ namedTunnelRoutes.get("/status", (c) => {
     // this to hide the first-run popup entirely on an auth-disabled install
     // rather than walking the user into a 403 on `POST /login`.
     authEnabled: configService.get("auth").enabled,
+    // The first-run popup asks about a Cloudflare domain only while a public link exists.
+    tunnelRunning,
   }));
 });
 

@@ -34,7 +34,6 @@ async function setup(width = 1366) {
 }
 async function choose(page, goal = "Explore a project") {
   await page.getByRole("button", { name: "Start guided tour", exact: true }).click();
-  await page.getByRole("button", { name: "I'm just getting started", exact: false }).click();
   await page.getByRole("button", { name: goal, exact: false }).click();
 }
 async function action(page, name) {

@@ -15,8 +15,10 @@ origin cannot report their URL and retain the last known address.
 
 ## Adaptive guided tour
 
-The optional welcome card and Settings → General → Learn PPM open a two-screen chooser:
-experience (beginner/familiar/advanced), then goal (AI/explore/developer). Shared step IDs
+The optional welcome card and Settings → General → Learn PPM open a one-screen chooser: the
+goal (AI/explore/developer). It used to ask the user's experience first (beginner/familiar/
+advanced), but that only picked between three wordings of the same steps, so the steps now use
+the fullest one unless an older tour in the browser already chose another. Shared step IDs
 and level-specific copy live in `src/web/lib/onboarding/`; `onboarding-store.ts` owns
 versioned browser-local progress. Active guidance restores paused after reload. This is
 per browser/origin, not an account profile; changing devices or tunnel origins does not
@@ -34,7 +36,11 @@ slide, reversed for Back. It animates the existing DOM node without delaying sta
 duplicating controls. Rapid navigation cancels the previous animation; reduced-motion
 preferences skip animation and cancel any running transition when changed live.
 
-`OnboardingRoot` mounts only inside the authenticated app. Nonmodal hints preserve real
+`OnboardingRoot` mounts only inside the authenticated app. It renders nothing while the
+named-tunnel question is open (`first-run-popup-store.ts`): both appear on their own at load, and
+on a phone the tour's card covered the tunnel sheet's buttons. That question itself is asked only
+while a tunnel is running (`tunnelRunning` on `GET /api/tunnel/named/status`, from status.json's
+`shareUrl`): with no public link there is nothing to make permanent. Nonmodal hints preserve real
 workspace interactions; mobile navigation reuses the project sheet and drawer, including
 the shared SearchPanel. Collapsed guidance moves above content controls to keep Send reachable.
 Typed `ppm:onboarding-evidence` events report actual text-editor, search, terminal and Git
@@ -70,49 +76,78 @@ Verification uses `tests/e2e/onboarding-tour.mjs` and its isolated fixtures: fre
 scratch project, local ports, allowlisted test provider and real HTTP/WebSocket routes.
 Playwright captures desktop/mobile screenshots and videos without live AI credentials.
 
-### "PPM has new features" — introducing a feature inside the tour
+### "PPM has new features" — deciding new features once per install
 
-When a release adds a feature that should stay off until the user says otherwise, the tour asks
-once per install: one step per feature, with **Turn on**, **Turn off**, **Later** and a link to
-Settings → Tools. The first entry is the six session tools.
+When a release adds a feature that should stay off until the user says otherwise, each install
+decides it once. An install in use is asked on **one screen** listing every feature it has not
+decided, each with a switch that starts at the feature's recommendation, a **Turn on recommended**
+button (**Save choices** once a switch was moved), **Later**, and a link to Settings → Tools. A
+new install is asked nothing.
 
 - **Registry:** `FEATURE_INTROS` in `src/shared/feature-intros.ts`. Each entry has a stable `id`
   (the answer is stored under it for the life of the install), a `title`, a short `body`, the
-  Settings → Tools switches it controls (`tools`) and `since`.
+  Settings → Tools switches it controls (`tools`) or the one setting it stands for (`setting`), a
+  `recommended` answer and `since`. `recommended` is "off" for anything that spends the user's
+  account with nobody watching, sends their data somewhere new, runs code on the machine or acts
+  without a card; each entry's trailing comment says why.
 - **State is install-wide, not per browser:** config key `feature_intros`, read and written only by
-  `src/services/feature-intros.service.ts`, behind `/api/feature-intros` (`GET /`, `POST /:id/answer`,
-  `/:id/skip`, `/:id/seen-in-settings`; `src/server/routes/feature-intros.ts`). Every change is
-  announced as `feature-intros:changed` on `/ws/global`, with a `change` of `answer`, `skip`,
-  `seen` or `settings`. Answered on one device, the step closes on every other one.
-- **The answer is the switches.** Turn on / Turn off writes every tool of the feature as an explicit
-  boolean in `ai.ppm_tools`. The record only says whether, how (`tour`, `skips`, `settings`) and when
-  the question ended. A late answer from a device that missed the change (its socket was down) is
-  ignored: the first decision, or the per-tool choices made in Settings since, stand.
-- **Who sees it when** (`featurePartAllowed`, `useTourOfferHidden` in
+  `src/services/feature-intros.service.ts` (the setting-backed values in
+  `feature-intro-setting-values.ts`), behind `/api/feature-intros` (`GET /`, `POST /answers` and
+  `POST /skip` for the one screen, `POST /:id/answer`, `/:id/skip`, `/:id/seen-in-settings`;
+  `src/server/routes/feature-intros.ts`). Every change is announced as `feature-intros:changed` on
+  `/ws/global`, with a `change` of `answer`, `skip`, `seen`, `settings` or `install`, and the `ids`
+  the screen answered or put off together. Answered on one device, the screen closes on every
+  other one.
+- **The answer is the switches.** An answer writes every tool of the feature as an explicit boolean
+  in `ai.ppm_tools`, or the feature's setting. The record only says whether, how (`tour`, `skips`,
+  `settings`, `install`) and when the question ended. A late answer from a device that missed the
+  change (its socket was down) is ignored: the first decision, or the per-tool choices made in
+  Settings since, stand.
+- **A new install is asked nothing** (`settleNewInstall`, run by `GET /api/feature-intros`): while
+  the install is new, its first app open gives every feature not yet decided its recommended
+  answer (`via: "install"`); one whose value the new config already set (Smart and remembered
+  approvals start on, `configService.createDefault`) keeps it, recorded the same way. It runs
+  before the "decided in Settings" settle, which would otherwise call those defaults the user's
+  own choice. To that install none of the features is new, and asking each one in
+  turn was 12 questions before anyone had used PPM. Settings → Tools marks them **NEW** for one
+  visit: a tool feature's switches carry the marker, and a setting feature is listed at the top
+  (`new-features-settings-block.tsx`) with its answer and a link to where it lives.
+  "New" is decided by `installUse()` (`src/services/install-use-state.ts`), and every doubt answers
+  "not new", because a wrong "new" turns features on that the user was promised stay off until
+  they choose. An install is not new once a chat was ever recorded: a `session_metadata` row, or
+  the `first_chat` milestone a trigger writes into `install_milestones` on the first such row
+  (migration 89, `install-milestones-schema.ts`), which deleting chats never removes, since
+  deleting a chat deletes its `session_metadata` row. Nor once the install was asked or decided
+  anything: any entry in the `feature_intros` record, or any switch set in `ai.ppm_tools`. A failed
+  read of the database is "unknown", and the settle then writes nothing.
+- **Who sees the screen when** (`featurePartAllowed`, `useTourOfferHidden` in
   `src/web/components/onboarding/onboarding-feature-intro.tsx`):
   - An install is **in use** once it has a chat session (`session_metadata`). Projects do not
     count: `ppm init` adds every git repository under the home directory, and the tour's first
     step picks one.
-  - An install in use gets the step at once and is not offered the basic tour ("Get started with
+  - An install in use gets the screen at once and is not offered the basic tour ("Get started with
     PPM" stays hidden while this browser's tour is `unseen`). The tour still opens from its entry
     in the UI (`OnboardingEntry`).
-  - A new install sees the basic tour first; the step comes once that is finished or dismissed.
   - A basic tour under way in this browser (`choosing`, `active`, or `paused` — a reload turns
     `active` into `paused`) always goes first, whatever the server says. The new user's own tour
-    chat makes the install count as in use, so without this a reload mid-tour put the step on top
-    of the running tour.
-- **Putting it off:** Later, the X, Escape, or swiping the phone's sheet away is one skip. At most
-  one skip counts per feature per 12 hours (`FEATURE_INTRO_SKIP_WINDOW_MS`), and the other tabs and
-  devices showing the step close it on the `skip` event without a skip of their own, so a sitting
-  with several screens open is one "later". A reload records nothing. After the third skip the
-  feature counts as off and Settings → Tools marks its switches **NEW** for one visit.
+    chat makes the install count as in use, so without this a reload mid-tour put the screen on
+    top of the running tour.
+  - Voice self-learning is on the screen beside voice messages; its switch is disabled while
+    voice messages are switched off, and then it is left undecided and asked once they are on.
+- **Putting it off:** Later, the X, Escape, or swiping the phone's sheet away is one skip for every
+  feature on the screen, in one request. At most one skip counts per feature per 12 hours
+  (`FEATURE_INTRO_SKIP_WINDOW_MS`), and the other tabs and devices showing the screen close it on
+  the `skip` event without a skip of their own, so a sitting with several screens open is one
+  "later". A reload records nothing. After the third skip the features count as off and Settings →
+  Tools marks them **NEW** for one visit.
 - **Decided in Settings:** any of the feature's switches set explicitly counts as the answer and the
-  step never shows. `PUT /api/settings/ai` settles it and announces it; `GET /api/feature-intros`
+  feature is not on the screen. `PUT /api/settings/ai` settles it and announces it; `GET /api/feature-intros`
   does the same for a switch written by any other route (`ppm config set`).
 - **Browser state** is `src/web/stores/feature-intros-store.ts`, not persisted: what this page load
   already answered or put off, and a sequence guard so an older list never replaces a newer one.
 
-**Adding a feature later:** add one entry to `FEATURE_INTROS` with a new `id`. If the feature is a
+**Adding a feature later:** add one entry to `FEATURE_INTROS` with a new `id` and a `recommended`
+answer (a new install takes it without being asked). If the feature is a
 set of `ai.ppm_tools` switches, nothing else is needed: `ppmToolOn` already keeps an introduced
 feature's tools off until the install answers, every server path reads it, and Settings → Tools
 shows the NEW marker. Do not reuse or rename an `id`, or every install is asked again. A feature

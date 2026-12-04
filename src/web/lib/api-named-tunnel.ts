@@ -27,6 +27,12 @@ export interface NamedTunnelStatus {
    * behaviour: the reducer treats a missing value as `true`.
    */
   authEnabled?: boolean;
+  /**
+   * A tunnel is running now and has a public link (status.json's `shareUrl`). The first-run
+   * question about a Cloudflare domain is only asked then: an install with no public link has no
+   * link to make permanent. Optional for older servers; a missing value asks as before.
+   */
+  tunnelRunning?: boolean;
 }
 
 export interface ZoneInfo {

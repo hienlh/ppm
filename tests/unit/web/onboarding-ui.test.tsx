@@ -26,32 +26,35 @@ function SetupHarness() {
   const status = useOnboardingStore((s) => s.status);
   return status === "choosing" ? <OnboardingSetup projectName="tour" /> : <OnboardingEntry />;
 }
-const levels = [
-  ["beginner", "I'm just getting started"],
-  ["familiar", "I've used similar tools"],
-  ["advanced", "I'm a developer / advanced user"],
-] as const;
 const goals = [
   ["ai", "Work with AI", "chat"],
   ["explore", "Explore a project", "file"],
   ["developer", "Use development tools", "terminal"],
 ] as const;
 
-for (const [level, levelLabel] of levels) {
-  for (const [goal, goalLabel, firstStep] of goals) {
-    it(`${level} can choose ${goal} through both setup screens`, async () => {
-      view = await mount(<SetupHarness />);
-      await click(button("Get started with PPM"));
-      expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Make PPM feel familiar");
-      await click(button(levelLabel));
-      for (const [, label] of goals) expect(button(label)).not.toBeNull();
-      await click(button(goalLabel));
-      expect(document.querySelector('[role="dialog"]')).toBeNull();
-      expect(useOnboardingStore.getState()).toMatchObject({ status: "active", familiarity: level, goal,
-        currentStep: firstStep, completed: ["project"], projectName: "tour" });
-    });
-  }
+for (const [goal, goalLabel, firstStep] of goals) {
+  it(`can choose ${goal} on the one setup screen, with the fullest wording`, async () => {
+    view = await mount(<SetupHarness />);
+    await click(button("Get started with PPM"));
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain("What would you like to do first?");
+    // The familiarity question is gone: it only picked a wording of the same steps.
+    expect(dialog?.textContent).not.toContain("Make PPM feel familiar");
+    for (const [, label] of goals) expect(button(label)).not.toBeNull();
+    await click(button(goalLabel));
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(useOnboardingStore.getState()).toMatchObject({ status: "active", familiarity: "beginner", goal,
+      currentStep: firstStep, completed: ["project"], projectName: "tour" });
+  });
 }
+
+it("keeps a wording an older tour in this browser already chose", async () => {
+  useOnboardingStore.setState({ familiarity: "advanced" });
+  view = await mount(<SetupHarness />);
+  await click(button("Get started with PPM"));
+  await click(button("Explore a project"));
+  expect(useOnboardingStore.getState()).toMatchObject({ status: "active", familiarity: "advanced", goal: "explore" });
+});
 
 for (const status of ["paused", "dismissed"] as const) {
   it(`${status} entry resumes earned progress instead of replaying setup`, async () => {

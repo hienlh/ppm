@@ -41,8 +41,10 @@ export const useOnboardingStore = create<OnboardingState & OnboardingActions>((s
     ...readState(),
     begin: () => set({ status: "choosing" }),
     chooseFamiliarity: (familiarity) => set({ familiarity }),
-    chooseGoal: (goal) => set((state) => state.goal === goal ? { goal } : {
-      goal, currentStep: "project", completed: state.completed.includes("project") && state.projectName ? ["project"] : [],
+    // The tour no longer asks how familiar the user is: the steps use the fullest wording unless an
+    // older tour in this browser already chose one.
+    chooseGoal: (goal) => set((state) => state.goal === goal ? { goal, familiarity: state.familiarity ?? "beginner" } : {
+      goal, familiarity: state.familiarity ?? "beginner", currentStep: "project", completed: state.completed.includes("project") && state.projectName ? ["project"] : [],
       skipped: [], sessionId: null, attempt: null, runDocumentReady: false,
     }),
     start: activate,

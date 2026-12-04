@@ -13,13 +13,14 @@ import { backfillScheduleCreators } from "./schedule-creator-backfill.ts";
 import { applyPpmTasksSchema, applyPpmTasksSnoozeSchema } from "./ppm-tasks/ppm-tasks-schema.ts";
 import { applyPeerConnectionsSchema } from "./peer-connections/peer-connections-schema.ts";
 import { applyOrgSchema } from "./org/org-schema.ts";
+import { applyInstallMilestonesSchema } from "./install-milestones-schema.ts";
 import { copyManagerRulesToOrgRules } from "./org-rules/org-rules-manager-import.ts";
 
 const log = createLogger("db");
 const proxyLog = createLogger("proxy");
 // Must equal the last `PRAGMA user_version` below: the pre-migration snapshot is skipped for
 // any database already at this version, so a stale value silently drops that backup.
-export const CURRENT_SCHEMA_VERSION = 88;
+export const CURRENT_SCHEMA_VERSION = 89;
 
 let db: Database | null = null;
 let dbProfile: string | null = null;
@@ -1760,6 +1761,14 @@ export function runMigrations(database: Database): void {
     // the whole copy back, the database stays at 87 and the old columns are never touched.
     database.transaction(() => { copyManagerRulesToOrgRules(database, Date.now(), (m) => log.warn(m)); })();
     database.exec(`PRAGMA user_version = 88;`);
+  }
+
+  if (current < 89) {
+    // A durable "this install has had a chat" (`install-milestones-schema.ts`): deleting every
+    // chat must not make an install that was already asked about new features look new again.
+    // Adds a table and a trigger, and records the milestone for an install that has a chat now.
+    applyInstallMilestonesSchema(database);
+    database.exec(`PRAGMA user_version = 89;`);
   }
 }
 

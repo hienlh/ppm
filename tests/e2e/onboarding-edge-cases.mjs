@@ -33,7 +33,6 @@ async function setup(width = 1366) {
 }
 async function choose(page, goal = "Explore a project") {
   await page.getByRole("button", { name: "Start guided tour", exact: true }).click();
-  await page.getByRole("button", { name: "I'm just getting started", exact: false }).click();
   await page.getByRole("button", { name: goal, exact: false }).click();
 }
 async function action(page, name) {
@@ -150,7 +149,6 @@ try {
     assert.equal(await page.evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches), true);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await capture(page, "320px-chooser-reduced-motion");
-    await page.getByRole("button", { name: "I've used similar tools", exact: false }).click();
     await page.getByRole("button", { name: "Explore a project", exact: false }).click();
     await waitStep(page, "Read a project file");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
