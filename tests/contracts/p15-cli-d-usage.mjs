@@ -47,6 +47,7 @@ const GROUPS = {
   vault: ["status", "lock"],
   teams: ["list", "delete"],
   "group-chat": ["list", "show", "create", "set", "members", "message", "stop", "resume", "delete"],
+  jira: ["config", "watch", "results", "track"],
 };
 const NESTED = [
   ["proxy", "key", "generate"],
@@ -68,6 +69,18 @@ const NESTED = [
   ["group-chat", "members", "add"],
   ["group-chat", "members", "edit"],
   ["group-chat", "members", "remove"],
+  ["jira", "config", "set"],
+  ["jira", "config", "show"],
+  ["jira", "config", "remove"],
+  ["jira", "config", "test"],
+  ["jira", "watch", "add"],
+  ["jira", "watch", "list"],
+  ["jira", "watch", "enable"],
+  ["jira", "watch", "disable"],
+  ["jira", "watch", "remove"],
+  ["jira", "watch", "test"],
+  ["jira", "watch", "pull"],
+  ["jira", "results", "delete"],
 ];
 
 const cases = [];
@@ -87,7 +100,12 @@ cases.push(["proxy", "key"], ["proxy", "key", "--help"], ["proxy", "key", "help"
 for (const path of NESTED) {
   cases.push([...path, "--help"], [...path, "--nope"], [...path, "--help", "extra"]);
   // `extra` is a valid operand of `speech learned remove|restore <word>`: it would reach a server.
-  if (!(path[0] === "speech" && path[1] === "learned" && path[2] !== "list")) cases.push([...path, "extra"]);
+  // The same for jira's leaves that take one optional or required operand: `extra` runs the command
+  // (the paired family6 suite covers those).
+  const runsOnExtra =
+    (path[0] === "speech" && path[1] === "learned" && path[2] !== "list") ||
+    (path[0] === "jira" && !["add", "list"].includes(path[2]) && !(path[1] === "config" && path[2] === "set"));
+  if (!runsOnExtra) cases.push([...path, "extra"]);
 }
 cases.push(["device-name"], ["device-name", "--help"], ["device-name", "a", "b"], ["device-name", "--bad"]);
 // Missing and surplus operands, operand-less options, option values that look like options.
@@ -192,6 +210,30 @@ cases.push(
   ["group-chat", "stop"], ["group-chat", "stop", "a", "b"], ["group-chat", "resume"], ["group-chat", "resume", "a", "b"],
   ["group-chat", "delete"], ["group-chat", "delete", "a", "b"],
   ["group-chat", "create", "--"], ["group-chat", "message", "--"], ["group-chat", "members", "add", "--"],
+);
+
+// Family 6: jira. `results` has an action of its own and a sub-command; `--token` is hidden.
+cases.push(
+  ["jira", "config"], ["jira", "config", "bogus"], ["jira", "config", "help", "set"],
+  ["jira", "config", "set"], ["jira", "config", "set", "a"], ["jira", "config", "set", "a", "--url", "u"],
+  ["jira", "config", "set", "a", "--url", "u", "--email"], ["jira", "config", "set", "a", "--url", "u", "--email", "e", "--tokn"],
+  ["jira", "config", "set", "a", "--url", "u", "--email", "e", "--token-promt"], ["jira", "config", "set", "a", "b", "--url", "u", "--email", "e"],
+  ["jira", "config", "set", "--help"], ["jira", "config", "show"], ["jira", "config", "show", "a", "b"],
+  ["jira", "config", "remove"], ["jira", "config", "test"], ["jira", "config", "test", "a", "b"],
+  ["jira", "watch"], ["jira", "watch", "bogus"], ["jira", "watch", "add"], ["jira", "watch", "add", "--config", "1"],
+  ["jira", "watch", "add", "--config", "1", "--name", "n"], ["jira", "watch", "add", "--config", "1", "--name", "n", "--jql"],
+  ["jira", "watch", "add", "--config", "1", "--name", "n", "--jql", "j", "--interval"],
+  ["jira", "watch", "add", "--config", "1", "--name", "n", "--jql", "j", "--mod", "notify"],
+  ["jira", "watch", "add", "x", "--config", "1", "--name", "n", "--jql", "j"], ["jira", "watch", "add", "--help"],
+  ["jira", "watch", "list", "x"], ["jira", "watch", "list", "--config"], ["jira", "watch", "list", "--jsno"],
+  ["jira", "watch", "enable"], ["jira", "watch", "enable", "1", "2"], ["jira", "watch", "disable"], ["jira", "watch", "remove"],
+  ["jira", "watch", "test"], ["jira", "watch", "test", "1", "2"], ["jira", "watch", "pull", "1", "2"],
+  ["jira", "results", "bogus", "x"], ["jira", "results", "--help"], ["jira", "results", "--watcher"], ["jira", "results", "--status"],
+  ["jira", "results", "--wacher", "1"], ["jira", "results", "help"], ["jira", "results", "help", "delete"],
+  ["jira", "results", "delete"], ["jira", "results", "delete", "1", "2"], ["jira", "results", "delete", "--"],
+  ["jira", "track"], ["jira", "track", "NX-1"], ["jira", "track", "NX-1", "--config"], ["jira", "track", "a", "b", "--config", "1"],
+  ["jira", "track", "NX-1", "--confg", "1"],
+  ["jira", "config", "set", "--"], ["jira", "watch", "add", "--"], ["jira", "track", "--"],
 );
 
 for (const args of cases) {
