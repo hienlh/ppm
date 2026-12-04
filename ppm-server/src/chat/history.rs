@@ -213,12 +213,11 @@ async fn read(
         let path=api::chat_project_path(db,&s.home,&project)?;
         use rusqlite::OptionalExtension;
         // `readSessionHistory` resolves the id once (`resolveMigratedSession`, every rename followed) and reads, stamps and
-        // versions the chat by what it resolved to. The row that gave that id comes first, as a loop of renames also has a
-        // row whose own id it is.
+        // versions the chat by what it resolved to; the provider rows below only say which provider reads it.
         let live=crate::basic::sessions::resolve_live_id(db,&id)?;
-        let thread:Option<String>=db.query_row("SELECT c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (c.id=?2 OR c.thread_id=?2) ORDER BY c.thread_id IS ?2 DESC LIMIT 1",rusqlite::params![project,live],|r|r.get(0)).optional()?.flatten();
-        let ag_acp:Option<Option<String>>=db.query_row("SELECT a.acp_id FROM antigravity_sessions a JOIN chat_sessions s ON s.id=a.id WHERE coalesce(s.project,'__assistant__')=?1 AND (a.id=?2 OR a.acp_id=?2) ORDER BY a.acp_id IS ?2 DESC LIMIT 1",rusqlite::params![project,live],|r|r.get(0)).optional()?;
-        let cur_cli:Option<Option<String>>=db.query_row("SELECT c.cli_id FROM cursor_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (c.id=?2 OR c.cli_id=?2) ORDER BY c.cli_id IS ?2 DESC LIMIT 1",rusqlite::params![project,live],|r|r.get(0)).optional()?;
+        let thread:Option<String>=db.query_row("SELECT c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (c.id=?2 OR c.thread_id=?2)",rusqlite::params![project,live],|r|r.get(0)).optional()?.flatten();
+        let ag_acp:Option<Option<String>>=db.query_row("SELECT a.acp_id FROM antigravity_sessions a JOIN chat_sessions s ON s.id=a.id WHERE coalesce(s.project,'__assistant__')=?1 AND (a.id=?2 OR a.acp_id=?2)",rusqlite::params![project,live],|r|r.get(0)).optional()?;
+        let cur_cli:Option<Option<String>>=db.query_row("SELECT c.cli_id FROM cursor_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (c.id=?2 OR c.cli_id=?2)",rusqlite::params![project,live],|r|r.get(0)).optional()?;
         let assistant_codex = project == crate::assistant::sessions::PROJECT
             && db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE id IN (?1,?2) AND provider='codex')",
@@ -228,8 +227,9 @@ async fn read(
         let is_ag=ag_acp.is_some() || q.get("providerId").is_some_and(|v|v=="antigravity");
         let is_cur=cur_cli.is_some() || q.get("providerId").is_some_and(|v|v=="cursor");
         let is_codex=!is_ag && !is_cur && (thread.is_some() || assistant_codex || q.get("providerId").is_some_and(|v|v=="codex"));
-        // The id the provider knows the session by, which is also the one its fork tree is keyed by.
-        let key=if is_ag {ag_acp.flatten().unwrap_or_else(|| live.clone())} else if is_cur {cur_cli.flatten().unwrap_or_else(|| live.clone())} else if is_codex {thread.clone().unwrap_or_else(|| live.clone())} else {live.clone()};
+        // The id the provider knows the session by, which is also the one its fork tree is keyed by: the resolved id, never a
+        // row's empty provider id, where the reference stops.
+        let key=live.clone();
         let load=|db:&rusqlite::Connection,target:&str|->Result<Vec<Value>,api::Failure>{
             if is_ag {crate::antigravity::history::load_history(db, &s.home, target)}
             else if is_cur {crate::cursor::load_history(target, Some(&path))}

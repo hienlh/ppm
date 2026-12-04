@@ -197,6 +197,15 @@ const ids = {
   rsDb.query("INSERT INTO chat_branches(child, parent, fork_msg_id, fork_ordinal, root_id, kind) VALUES(?, ?, 'rollout-3', 3, ?, 'fork')").run(ids.fork, ids.root, ids.root);
 }
 
+// A chat whose recorded rename is empty, with its own rollout: read under its own id (rows written with the renames below).
+const emptyRename = "c2000000-0000-4000-8000-0000000000ee";
+{
+  register(emptyRename);
+  const r = rollout(emptyRename);
+  r.turn(1, () => { r.ev({ type: "user_message", message: "empty rename question" }); r.ev({ type: "agent_message", message: "empty rename answer" }); });
+  r.close();
+}
+
 // Past 50 MiB: tool calls with large outputs, a compaction with `replacement_history` half way.
 {
   register(ids.big);
@@ -313,6 +322,11 @@ check("fork: the shared prefix carries the root's times and the rest its own", f
   rename(ids.root, hop(9));
   await resolvesTo("a loop of renames", hop(9), ids.root);
   await compare("a loop of renames, asked for by the other id", base(ids.root), "GET", undefined, { normalize: undated });
+  // An empty rename is no rename: the chat is read under its own id.
+  rename(emptyRename, "");
+  const empty = await compare("an empty rename", base(emptyRename), "GET", undefined, { normalize: undated });
+  sameShape("an empty rename", empty);
+  check("an empty rename: its own history, under its own id", empty.every((side) => (side.body?.data?.messages ?? []).some((m) => m.content === "empty rename answer") && side.body?.data?.canonicalSessionId === undefined), empty.map((side) => side.body?.data?.total));
   ts.close();
   rs.close();
 }

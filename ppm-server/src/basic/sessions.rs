@@ -962,6 +962,9 @@ mod tests {
         rename("z", "x");
         assert_eq!(live_id(&db, "x"), "z");
         assert_eq!(live_id(&db, "y"), "x");
+        // An empty rename is none.
+        rename("e", "");
+        assert_eq!(live_id(&db, "e"), "e");
     }
 
     #[test]
