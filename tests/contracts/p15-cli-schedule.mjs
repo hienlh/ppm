@@ -468,11 +468,10 @@ try {
   {
     const x = (1n << 1024n) - (1n << 970n) - 1n;
     const literals = [];
-    // f64::MAX itself is a number, the tie to 2^1024 is not, and the integers in between that Bun
-    // reads as MAX (2^969 above it) agree. Just under the tie Bun says Infinity and Rust f64::MAX:
-    // pinned apart below, a documented deviation.
+    // f64::MAX itself is a number, one above it too, and the integer just below the tie to 2^1024 is
+    // not (Bun adds the digits up from the back and lands on the tie): the same in every radix.
     const max = ((1n << 53n) - 1n) << 971n;
-    for (const above of [0n, 1n, 1n << 969n, 1n << 970n]) {
+    for (const above of [0n, 1n, 1n << 969n, x - max, 1n << 970n]) {
       for (const [prefix, radix] of [["0x", 16], ["0o", 8], ["0b", 2]]) literals.push(prefix + (max + above).toString(radix));
     }
     let seed = 12345n;
@@ -492,14 +491,7 @@ try {
       const id = /#(\d+)/.exec(r.rs.stdout)?.[1];
       if (id) await same("export of interval=" + literal.slice(0, 40) + " (" + literal.length + " chars)", ["schedule", "export", id]);
     }
-    for (const [prefix, radix] of [["0x", 16], ["0o", 8], ["0b", 2]]) {
-      const xImport = await both(["schedule", "import", "t.ppm-schedule.json", "--project", "app", "--set", "interval=" + prefix + x.toString(radix)]);
-      check(
-        "DEVIATION: Bun reads " + prefix + " 2^1024 - 2^970 - 1 as Infinity and refuses it, Rust reads f64::MAX and accepts it",
-        xImport.ts.exitCode === 1 && xImport.ts.stderr.includes('"interval" must be a number') && xImport.rs.exitCode === 0,
-        xImport,
-      );
-    }
+    check("the cases above include the integer just below the tie", literals.some((l) => l.startsWith("0x" + x.toString(16).slice(0, 20))), literals.length);
   }
   await same("import --set interval=0x" + "f".repeat(256) + " is not finite", [
     "schedule", "import", "t.ppm-schedule.json", "--project", "app", "--set", "interval=0x" + "f".repeat(256),
