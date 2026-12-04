@@ -1737,6 +1737,40 @@ pub fn list_disk_sessions_for_project(
     list_disk_sessions_in_dirs(&dirs, project_path)
 }
 
+/// `isAntigravitySessionInProject`'s last resort for a transcript that names no working directory
+/// (`antigravity-history.ts`): the project path counts only when `/`, `\`, `"`, a line break or the end of the text
+/// follows it, so a sibling folder that merely starts with it (`<project>-bakeoff`) is not the project. On Windows
+/// TS reads the text with backslash runs as `/` and lowercased, and so does this.
+fn mentions_project(line: &str, norm_project: &str) -> bool {
+    if norm_project.is_empty() {
+        return false;
+    }
+    let (hay, needle): (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>) = if cfg!(windows) {
+        let mut folded = String::with_capacity(line.len());
+        let mut prev_backslash = false;
+        for c in line.chars() {
+            if c == '\\' {
+                if !prev_backslash {
+                    folded.push('/');
+                }
+                prev_backslash = true;
+            } else {
+                prev_backslash = false;
+                folded.push(c);
+            }
+        }
+        (folded.to_lowercase().into(), norm_project.to_lowercase().into())
+    } else {
+        (line.into(), norm_project.into())
+    };
+    hay.match_indices(needle.as_ref()).any(|(at, m)| {
+        matches!(
+            hay.as_bytes().get(at + m.len()),
+            None | Some(b'/' | b'\\' | b'"' | b'\r' | b'\n')
+        )
+    })
+}
+
 fn list_disk_sessions_in_dirs(
     dirs: &[PathBuf],
     project_path: &str,
@@ -1830,7 +1864,7 @@ fn list_disk_sessions_in_dirs(
                         if !matches {
                             break;
                         }
-                    } else if line.contains(&norm_project) {
+                    } else if mentions_project(&line, &norm_project) {
                         matches = true;
                     }
                 }
@@ -1920,6 +1954,50 @@ pub fn extract_session_title_from_dirs(brain_dirs: &[PathBuf], session_id: &str)
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A transcript that names no working directory belongs to the project only when its path is followed by a
+    /// boundary: the cutover rehearsal listed two chats of `ppm-bakeoff-agy` / `ppm-android-agy` under `ppm`.
+    #[test]
+    fn project_mention_needs_a_boundary_so_a_sibling_with_the_same_prefix_is_not_the_project() {
+        let project = "/home/u/Projects/ppm";
+        for text in [
+            "open /home/u/Projects/ppm/src/main.rs",
+            "cd \"/home/u/Projects/ppm\"",
+            "cwd is /home/u/Projects/ppm\n",
+            "cwd is /home/u/Projects/ppm",
+            "x /home/u/Projects/ppm-bakeoff-agy and /home/u/Projects/ppm/src",
+        ] {
+            assert!(mentions_project(text, project), "{text:?} names the project");
+        }
+        for text in [
+            "open /home/u/Projects/ppm-bakeoff-agy/src",
+            "{\"p\":\"/home/u/Projects/ppm-android-agy\"}",
+            "/home/u/Projects/ppmx",
+            "/home/u/Projects/pp",
+            "",
+        ] {
+            assert!(!mentions_project(text, project), "{text:?} does not name the project");
+        }
+    }
+
+    #[test]
+    fn disk_listing_leaves_out_a_chat_that_only_names_a_sibling_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain = dir.path().join("brain");
+        let mk = |sid: &str, body: &str| {
+            let logs = brain.join(sid).join(".system_generated").join("logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            let line = json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T00:00:00.000Z","content": body});
+            std::fs::write(logs.join("transcript.jsonl"), format!("{line}\n")).unwrap();
+        };
+        let own = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1";
+        let sibling = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbb2";
+        mk(own, "<USER_REQUEST>\nwork in /scratch/ppm/src\n</USER_REQUEST>");
+        mk(sibling, "<USER_REQUEST>\nwork in /scratch/ppm-bakeoff-agy/src\n</USER_REQUEST>");
+        let (listed, _) = list_disk_sessions_in_dirs(std::slice::from_ref(&brain), "/scratch/ppm");
+        let ids: Vec<&str> = listed.iter().map(|(id, _, _, _)| id.as_str()).collect();
+        assert_eq!(ids, vec![own]);
+    }
 
     #[test]
     fn a_step_with_bytes_that_are_not_utf8_does_not_cut_the_history_short() {
