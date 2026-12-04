@@ -117,7 +117,11 @@ try {
   });
 
   await kit.scenario("S settings before install: the license comes before Install", async () => {
-    const install = await startFixture({ sandbox, artifacts: shots, webDir, name: "fresh", mode: "web", feature: "on", kit, env: { PPM_VOICE_TRANSCRIPT_FIX: "hints" } });
+    // No archives for this install (the run's own env names them): the engine stays uninstalled.
+    const install = await startFixture({
+      sandbox, artifacts: shots, webDir, name: "fresh", mode: "web", feature: "on", kit,
+      env: { PPM_VOICE_TRANSCRIPT_FIX: "hints", PPM_VOICE_REPLY_ARCHIVES: "" },
+    });
     try {
       for (const [device, phone] of [[DESKTOP, false], [PHONE, true]]) {
         const { page, context } = await openChat({ browser, web: install.web, install, device, title: "Settings" });
