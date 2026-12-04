@@ -8,7 +8,7 @@
 //    final page, and fails closed as DIFF (incomplete) on truncation or no progress.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -731,179 +731,123 @@ register("actual CLI --phase compare never leaks JSON password or multiline PEM 
   }
 });
 
-register("compareOrgRules accepts documented TS b22b8718 cold-start 409 only when RS matches backup layers & managers and fails closed otherwise", () => {
-  const rsGlobalLayer = ex.orgLayer(
-    okObj({ detail: { layer: { lines: 1, pendingHash: null, approved: "global rule", accepted: "global rule", proposed: null } } }),
-  );
-  const rsProjLayer = ex.orgLayer(
-    okObj({ detail: { layer: { lines: 1, pendingHash: null, approved: "project p1 rule", accepted: "project p1 rule", proposed: null } } }),
-  );
-  const rsProjLayerLost = ex.orgLayer(
-    okObj({ detail: { layer: { lines: 0, pendingHash: null, approved: null, accepted: null, proposed: null } } }),
-  );
-  const preBootOrg = {
+register("compareOrgRules: a stored agent_org that TS drops on start passes only when Rust stays off too and the stored managers and layers crossed identically", () => {
+  const layer = (approved, held = undefined) =>
+    ex.orgLayer(okObj({ detail: { layer: { lines: 1, approved, accepted: approved, held } } }));
+  const shaOf = (l) => ({
+    approvedSha: l.value.approvedSha,
+    acceptedSha: l.value.acceptedSha,
+    proposedSha: l.value.proposedSha,
+    pendingHash: l.value.pendingHash,
+  });
+  const gl = layer("global rule");
+  const p1 = layer("project p1 rule");
+  const p1Held = layer("project p1 rule", { hash: "h1", proposed: "project p1 rule\nmore", added: 1, removed: 0 });
+  const orgOf = (over = {}) => ({
     enabled: true,
-    globalLayer: {
-      approvedSha: rsGlobalLayer.value.approvedSha,
-      acceptedSha: rsGlobalLayer.value.acceptedSha,
-      proposedSha: null,
-      pendingHash: null,
-    },
+    globalLayer: shaOf(gl),
     managers: [
       { projectName: "p1", sessionId: "m1" },
       { projectName: "p2", sessionId: "m2" },
     ],
-    projectLayers: {
-      p1: {
-        approvedSha: rsProjLayer.value.approvedSha,
-        acceptedSha: rsProjLayer.value.acceptedSha,
-        proposedSha: null,
-        pendingHash: null,
-      },
-    },
-  };
+    projectLayers: { p1: shaOf(p1) },
+    ...over,
+  });
   const tsOff = ex.org(okObj({ enabled: false, projects: [] }));
-  const rsOn = ex.org(
-    okObj({
-      enabled: true,
-      projects: [
-        { name: "p1", manager: { sessionId: "m1" }, departments: [], members: [] },
-        { name: "p2", manager: { sessionId: "m2" }, departments: [], members: [] },
-      ],
-    }),
-  );
+  const rsOff = tsOff;
+  const rsOn = ex.org(okObj({ enabled: true, projects: [] }));
   const http409 = { status: 409, ok: false, json: { ok: false, error: "The agent org chart is turned off" } };
-  // Merged still has bytes > 0 from the surviving global layer even if p1's layer is dropped!
-  const rsMergedGlobalOnly = ex.orgMerged(okObj({ view: { lines: 1, bytes: 11, text: "global rule" } }));
+  const run = (over = {}) =>
+    compareOrgRules({
+      preBootTsOrg: orgOf(),
+      preBootRsOrg: orgOf({ enabled: false }),
+      aOrg: tsOff,
+      bOrg: rsOff,
+      tsRules: {},
+      rsRules: {},
+      tsRuleHttpStatuses: [409],
+      rsRuleHttpStatuses: [409],
+      ...over,
+    });
 
-  const okRes = compareOrgRules({
-    preBootTsOrg: preBootOrg,
-    preBootRsOrg: preBootOrg,
-    aOrg: tsOff,
-    bOrg: rsOn,
-    tsRules: {
-      globalLayer: ex.orgLayer(http409),
-      "merged:p1": ex.orgMerged(http409),
-      "projectLayer:p1": ex.orgLayer(http409),
-    },
-    rsRules: {
-      globalLayer: rsGlobalLayer,
-      "merged:p1": rsMergedGlobalOnly,
-      "projectLayer:p1": rsProjLayer,
-    },
-    tsRuleHttpStatuses: [409, 409, 409],
-  });
-  assert.equal(okRes.pass, true, `expected PASS, got ${JSON.stringify(okRes)}`);
+  const ok = run();
+  assert.equal(ok.pass, true, "expected PASS, got " + JSON.stringify(ok));
 
-  // Negative fixture 1: global-only merged output (bytes > 0) when p1 lost its approved layer -> MUST FAIL!
-  const badLostProjectLayer = compareOrgRules({
-    preBootTsOrg: preBootOrg,
-    preBootRsOrg: preBootOrg,
-    aOrg: tsOff,
-    bOrg: rsOn,
-    tsRules: {
-      globalLayer: ex.orgLayer(http409),
-      "merged:p1": ex.orgMerged(http409),
-      "projectLayer:p1": ex.orgLayer(http409),
-    },
-    rsRules: {
-      globalLayer: rsGlobalLayer,
-      "merged:p1": rsMergedGlobalOnly,
-      "projectLayer:p1": rsProjLayerLost,
-    },
-    tsRuleHttpStatuses: [409, 409, 409],
-  });
-  assert.equal(badLostProjectLayer.pass, false, "must fail when project layer is lost despite non-empty global merged output");
+  // The importer must not turn the chart on: Rust answering on, or storing it on, is a failure.
+  assert.equal(run({ bOrg: rsOn }).pass, false, "rust on");
+  assert.equal(run({ preBootRsOrg: orgOf({ enabled: true }) }).pass, false, "imported home has agent_org on");
+  // Both sides' rule routes must refuse (409); a 200 or 500 from Rust fails.
+  assert.equal(run({ rsRuleHttpStatuses: [200] }).pass, false, "rust rule route open");
+  assert.equal(run({ rsRuleHttpStatuses: [500] }).pass, false, "rust rule route error");
+  assert.equal(run({ rsRuleHttpStatuses: [] }).pass, false, "rust rule route not probed");
+  assert.match(run({ rsRuleHttpStatuses: [200] }).details, /expected only 409/);
 
-  // Negative fixture 2: swapped manager assignments (same count = 2, p1->m2, p2->m1) -> MUST FAIL!
-  const rsSwappedMgrs = ex.org(
-    okObj({
-      enabled: true,
-      projects: [
-        { name: "p1", manager: { sessionId: "m2" }, departments: [], members: [] },
-        { name: "p2", manager: { sessionId: "m1" }, departments: [], members: [] },
-      ],
-    }),
+  // A layer that moved, went missing or appeared on one side fails, named.
+  const lost = run({ preBootRsOrg: orgOf({ enabled: false, projectLayers: {} }) });
+  assert.equal(lost.pass, false);
+  assert.match(lost.details, /projectLayer:p1 missing from the imported home/);
+  const moved = run({ preBootRsOrg: orgOf({ enabled: false, projectLayers: { p1: shaOf(layer("changed")) } }) });
+  assert.equal(moved.pass, false);
+  assert.match(moved.details, /projectLayer:p1\.approvedSha/);
+  const extra = run({ preBootRsOrg: orgOf({ enabled: false, projectLayers: { p1: shaOf(p1), p9: shaOf(p1) } }) });
+  assert.equal(extra.pass, false);
+  assert.match(extra.details, /projectLayer:p9 exists only in the imported home/);
+  const noGlobal = run({ preBootRsOrg: orgOf({ enabled: false, globalLayer: undefined }) });
+  assert.equal(noGlobal.pass, false, "global layer missing");
+
+  // Same count of managers, swapped assignment.
+  assert.equal(
+    run({
+      preBootRsOrg: orgOf({
+        enabled: false,
+        managers: [
+          { projectName: "p1", sessionId: "m2" },
+          { projectName: "p2", sessionId: "m1" },
+        ],
+      }),
+    }).pass,
+    false,
+    "swapped managers",
   );
-  const badSwappedMgrs = compareOrgRules({
-    preBootTsOrg: preBootOrg,
-    preBootRsOrg: preBootOrg,
-    aOrg: tsOff,
-    bOrg: rsSwappedMgrs,
-    tsRules: {
-      globalLayer: ex.orgLayer(http409),
-      "merged:p1": ex.orgMerged(http409),
-      "projectLayer:p1": ex.orgLayer(http409),
-    },
-    rsRules: {
-      globalLayer: rsGlobalLayer,
-      "merged:p1": rsMergedGlobalOnly,
-      "projectLayer:p1": rsProjLayer,
-    },
-    tsRuleHttpStatuses: [409, 409, 409],
-  });
-  assert.equal(badSwappedMgrs.pass, false, "must fail when manager assignments are swapped with identical count");
-
-  // Positive fixture: mixed-case project names ("Zoo" vs "alpha") where SQLite ORDER BY p.name
-  // yields ["Zoo", "alpha"] while API/localeCompare order yields ["alpha", "Zoo"] -> MUST PASS!
-  const mixedPreBootOrg = {
-    ...preBootOrg,
-    managers: [
-      { projectName: "Zoo", sessionId: "m-zoo" },
-      { projectName: "alpha", sessionId: "m-alpha" },
-    ],
-  };
-  const rsMixedCase = ex.org(
-    okObj({
-      enabled: true,
-      projects: [
-        { name: "alpha", manager: { sessionId: "m-alpha" }, departments: [], members: [] },
-        { name: "Zoo", manager: { sessionId: "m-zoo" }, departments: [], members: [] },
-      ],
-    }),
+  // SQLite orders "Zoo" before "alpha"; the sides need not list them the same way.
+  const mixed = [
+    { projectName: "Zoo", sessionId: "m-zoo" },
+    { projectName: "alpha", sessionId: "m-alpha" },
+  ];
+  assert.equal(
+    run({
+      preBootTsOrg: orgOf({ managers: mixed }),
+      preBootRsOrg: orgOf({ enabled: false, managers: [...mixed].reverse() }),
+    }).pass,
+    true,
   );
-  const okMixedCase = compareOrgRules({
-    preBootTsOrg: mixedPreBootOrg,
-    preBootRsOrg: mixedPreBootOrg,
-    aOrg: tsOff,
-    bOrg: rsMixedCase,
-    tsRules: {
-      globalLayer: ex.orgLayer(http409),
-      "merged:p1": ex.orgMerged(http409),
-      "projectLayer:p1": ex.orgLayer(http409),
-    },
-    rsRules: {
-      globalLayer: rsGlobalLayer,
-      "merged:p1": rsMergedGlobalOnly,
-      "projectLayer:p1": rsProjLayer,
-    },
-    tsRuleHttpStatuses: [409, 409, 409],
-  });
-  assert.equal(okMixedCase.pass, true, `mixed-case project names must not false-DIFF, got ${JSON.stringify(okMixedCase)}`);
 
-  // Fail closed when TS errored 500 instead of 409
-  const badTs500 = compareOrgRules({
-    preBootTsOrg: preBootOrg,
-    preBootRsOrg: preBootOrg,
-    aOrg: tsOff,
-    bOrg: rsOn,
-    tsRules: { globalLayer: ex.orgLayer(http500), "projectLayer:p1": ex.orgLayer(http409) },
-    rsRules: { globalLayer: rsGlobalLayer, "projectLayer:p1": rsProjLayer },
-    tsRuleHttpStatuses: [500, 409],
+  // A pending proposal: intact passes; a changed proposal or a lost hold fails.
+  const heldTs = orgOf({ projectLayers: { p1: shaOf(p1Held) } });
+  assert.equal(run({ preBootTsOrg: heldTs, preBootRsOrg: { ...heldTs, enabled: false } }).pass, true, "intact held");
+  assert.notEqual(shaOf(p1Held).proposedSha, null);
+  assert.equal(shaOf(p1Held).pendingHash, "h1");
+  const changedHeld = layer("project p1 rule", { hash: "h1", proposed: "something else", added: 1, removed: 0 });
+  const changed = run({
+    preBootTsOrg: heldTs,
+    preBootRsOrg: { ...heldTs, enabled: false, projectLayers: { p1: shaOf(changedHeld) } },
   });
-  assert.equal(badTs500.pass, false);
+  assert.equal(changed.pass, false, "changed held.proposed must not escape");
+  assert.match(changed.details, /projectLayer:p1\.proposedSha/);
+  const lostHeld = run({
+    preBootTsOrg: heldTs,
+    preBootRsOrg: { ...heldTs, enabled: false, projectLayers: { p1: shaOf(p1) } },
+  });
+  assert.equal(lostHeld.pass, false, "a held change that did not cross");
+  assert.match(lostHeld.details, /pendingHash/);
 
-  // Fail closed when persisted DB actually had org disabled
-  const badDisabled = compareOrgRules({
-    preBootTsOrg: { ...preBootOrg, enabled: false },
-    preBootRsOrg: { ...preBootOrg, enabled: false },
-    aOrg: tsOff,
-    bOrg: rsOn,
-    tsRules: { globalLayer: ex.orgLayer(http409), "projectLayer:p1": ex.orgLayer(http409) },
-    rsRules: { globalLayer: rsGlobalLayer, "projectLayer:p1": rsProjLayer },
-    tsRuleHttpStatuses: [409, 409],
-  });
-  assert.equal(badDisabled.pass, false);
+  // Not the dropped case: TS 500, or the backup never had it on, goes through the ordinary comparison.
+  assert.equal(
+    run({ tsRules: { globalLayer: ex.orgLayer(http500) }, tsRuleHttpStatuses: [500, 409] }).pass,
+    false,
+    "ts 500",
+  );
+  assert.equal(run({ preBootTsOrg: orgOf({ enabled: false }), bOrg: rsOn }).pass, false, "stored off, rust on");
 });
 
 register("assistantCardsBundle normalizes boot-swept timestamps only for pre-boot open request cards swept to gone", () => {
@@ -1027,13 +971,98 @@ register("pre-boot org layer hashes are what /api/org/rules/layer shows (approve
   assert.equal(org.globalLayer.approvedSha, none.approvedSha);
   assert.equal(org.globalLayer.acceptedSha, none.acceptedSha);
   assert.equal(org.globalLayer.proposedSha, null);
-  // The layer has no `proposed` field (a held change travels in `held`), so only pendingHash stands for it.
+  // A held change is shown (`layerView`) only as `held: { hash, proposed }`, and only when both are set.
   assert.deepEqual(hashOrgRuleRow({ approved: "a", accepted: "a", proposed: "b", pending_hash: "h" }), {
-    approvedSha: sha16("a"), acceptedSha: sha16("a"), proposedSha: null, pendingHash: "h",
+    approvedSha: sha16("a"), acceptedSha: sha16("a"), proposedSha: sha16("b"), pendingHash: "h",
   });
+  for (const row of [
+    { approved: "a", proposed: "b", pending_hash: null },
+    { approved: "a", proposed: "b", pending_hash: "" },
+    { approved: "a", proposed: null, pending_hash: "h" },
+  ]) {
+    const h = hashOrgRuleRow(row);
+    assert.equal(h.proposedSha, null);
+    assert.equal(h.pendingHash, null);
+  }
+  // The route's side of the same: intact, changed and missing held payloads.
+  const viaRoute = (held) => ex.orgLayer(okObj({ detail: { layer: { lines: 1, approved: "a", accepted: "a", held } } })).value;
+  const intact = viaRoute({ hash: "h", proposed: "b", added: 1, removed: 0 });
+  assert.equal(intact.pendingHash, "h");
+  assert.equal(intact.proposedSha, sha16("b"));
+  assert.equal(intact.proposedSha, hashOrgRuleRow({ approved: "a", accepted: "a", proposed: "b", pending_hash: "h" }).proposedSha);
+  assert.notEqual(viaRoute({ hash: "h", proposed: "c" }).proposedSha, intact.proposedSha, "a changed held.proposed is seen");
+  for (const missing of [undefined, null, {}]) {
+    const v = viaRoute(missing);
+    assert.equal(v.pendingHash, null);
+    assert.equal(v.proposedSha, null);
+  }
+  // Top-level pendingHash/proposed are not what a layer carries; they must not stand in for `held`.
+  const stray = ex.orgLayer(okObj({ detail: { layer: { lines: 1, approved: "a", accepted: "a", pendingHash: "x", proposed: "y" } } })).value;
+  assert.equal(stray.pendingHash, null);
+  assert.equal(stray.proposedSha, null);
   // Accepted falls back to approved when only that is stored.
   assert.equal(hashOrgRuleRow({ approved: " x\n", accepted: null }).acceptedSha, sha16(" x\n"));
+  // And the pre-boot read of a held row is the intact route payload.
+  db.query("UPDATE org_rules SET proposed = 'next', pending_hash = 'hh' WHERE scope_id = '/work/p1'").run();
+  const heldOrg = readPreBootSnapshot(db, "ts").org;
+  assert.equal(heldOrg.projectLayers.p1.pendingHash, "hh");
+  assert.equal(heldOrg.projectLayers.p1.proposedSha, sha16("next"));
   db.close();
+});
+
+register("pre-boot project layers: a manager project with no approved text reads the template (the user's own, newline ensured), from org_rules, TS manager_project_settings or Rust manager_chats", () => {
+  const DEFAULT = readFileSync(new URL("../../ppm-server/src/assistant/manager-template.md", import.meta.url), "utf8");
+  const make = (side, assistant) => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE " + (side === "ts" ? "config" : "settings") + "(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    db.exec("CREATE TABLE projects(name TEXT PRIMARY KEY, path TEXT NOT NULL)");
+    db.exec(
+      "CREATE TABLE org_rules(scope_kind TEXT, scope_id TEXT, approved TEXT, accepted TEXT, proposed TEXT, pending_hash TEXT, approved_at INTEGER, updated_at INTEGER)",
+    );
+    const mgrCols = side === "rs" ? ", rules_approved TEXT, rules_accepted TEXT, rules_proposed TEXT, rules_pending_hash TEXT" : "";
+    db.exec("CREATE TABLE manager_chats(project_key TEXT PRIMARY KEY, session_id TEXT" + mgrCols + ")");
+    if (side === "ts") {
+      db.exec(
+        "CREATE TABLE manager_project_settings(project_key TEXT PRIMARY KEY, rules_approved TEXT, rules_accepted TEXT, rules_proposed TEXT, rules_pending_hash TEXT)",
+      );
+    }
+    const kv = side === "ts" ? "config" : "settings";
+    db.query("INSERT INTO " + kv + " VALUES('agent_org', ?)").run(JSON.stringify({ enabled: true }));
+    if (assistant) db.query("INSERT INTO " + kv + " VALUES('assistant', ?)").run(JSON.stringify(assistant));
+    for (const n of ["bare", "mgr", "stored", "plain"]) db.query("INSERT INTO projects VALUES(?, ?)").run(n, "/w/" + n);
+    db.query("INSERT INTO manager_chats(project_key, session_id) VALUES('/w/mgr', 's-mgr')").run();
+    db.query("INSERT INTO manager_chats(project_key, session_id) VALUES('/w/stored', 's-stored')").run();
+    return db;
+  };
+  for (const side of ["ts", "rs"]) {
+    const db = make(side, null);
+    // `stored`: a manager whose old columns hold an approved text and a different accepted one.
+    if (side === "ts") {
+      db.query("INSERT INTO manager_project_settings VALUES('/w/stored', 'mine\n', 'older\n', NULL, NULL)").run();
+    } else {
+      db.query("UPDATE manager_chats SET rules_approved='mine\n', rules_accepted='older\n' WHERE project_key='/w/stored'").run();
+    }
+    // `plain`: no manager, only a project row.
+    db.query("INSERT INTO org_rules VALUES('project', '/w/plain', 'p\n', NULL, NULL, NULL, 1, 1)").run();
+    const layers = readPreBootSnapshot(db, side).org.projectLayers;
+    assert.equal("bare" in layers, false, side + ": no row, no manager: nothing to compare");
+    assert.equal(layers.mgr.approvedSha, sha16(DEFAULT.trim()), side + ": template, trimmed");
+    assert.equal(layers.mgr.acceptedSha, sha16(DEFAULT), side + ": template, as is");
+    assert.equal(layers.stored.approvedSha, sha16("mine"), side + ": old columns win over the template");
+    assert.equal(layers.stored.acceptedSha, sha16("older\n"));
+    assert.equal(layers.plain.approvedSha, sha16("p"));
+    db.close();
+
+    // The user's own template, newline ensured, replaces the built-in one.
+    const own = make(side, { manager_template: "Be brief." });
+    const ownLayers = readPreBootSnapshot(own, side).org.projectLayers;
+    assert.equal(ownLayers.mgr.acceptedSha, sha16("Be brief.\n"), side + ": own template gets its newline");
+    assert.equal(ownLayers.mgr.approvedSha, sha16("Be brief."));
+    own.close();
+    const blank = make(side, { manager_template: "  \n" });
+    assert.equal(readPreBootSnapshot(blank, side).org.projectLayers.mgr.acceptedSha, sha16(DEFAULT), side + ": a blank one is the built-in");
+    blank.close();
+  }
 });
 
 if (!bunTest) {

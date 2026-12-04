@@ -103,7 +103,14 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
     report.add_count("org_members", summary.org.members);
     report.add_count("org_rules", summary.org.rules);
     report.add_count("org_rules_history", summary.org.rules_history);
-    report.add_count("org_settings", summary.org.settings);
+    if let Some(stored) = &summary.org.unapplied_switch {
+        // TS drops this row at every start (`assembleConfig`), so the chart has been off; the import keeps it off.
+        report.add_skipped("agent_org", 1);
+        report.warn(format!(
+            "agent_org not applied ({stored}): the agent org chart stays off, as it has been running in TS; \
+             its rules, members and history were imported unchanged, turn the chart on in Settings"
+        ));
+    }
 
     report.add_count("manager_chats", summary.manager.chats);
     report.add_count("manager_approvals", summary.manager.approvals);

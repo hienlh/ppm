@@ -541,14 +541,17 @@ export function buildExtractors({ maskPathStr, maskPathsDeep }) {
         if (!isPlainObject(data)) return { ok: false, reason: "expected layer object" };
         const l = data.detail?.layer ?? data.layer ?? data;
         if (!isPlainObject(l)) return { ok: false, reason: "expected layer payload" };
+        // A held change travels in `held: { hash, proposed, added, removed }` (`layerView`), never as
+        // `pendingHash` / `proposed` on the layer; both are null when nothing is held.
+        const held = isPlainObject(l.held) ? l.held : null;
         return {
           ok: true,
           value: {
             lines: l.lines ?? null,
-            pendingHash: l.pendingHash ?? null,
+            pendingHash: held?.hash ?? null,
             approvedSha: l.approved != null ? sha16(l.approved) : null,
             acceptedSha: l.accepted != null ? sha16(l.accepted) : null,
-            proposedSha: l.proposed != null ? sha16(l.proposed) : null,
+            proposedSha: held?.proposed != null ? sha16(held.proposed) : null,
           },
         };
       }),
@@ -1019,11 +1022,14 @@ export async function compareChatSessions({ targets, fetchPage, limit = 200, max
 }
 
 /**
- * Compares `/api/org` and `/api/org/rules/*` with explicit handling for the documented
- * TS b22b8718 cold-start bug (`config.service.ts:285` `assembleConfig` checks `key in DEFAULT_CONFIG`,
- * which omits `agent_org`, dropping persisted `agent_org.enabled=true` -> HTTP 409 on cold start).
- * When that exact bug fires on TS while persisted DB `agent_org.enabled === true`, Rust MUST still
- * return valid HTTP 200 responses matching the pre-boot backup's `org_rules` and manager count.
+ * Compares `/api/org` and `/api/org/rules/*`, with explicit handling for the TS cold-start drop
+ * (`config.service.ts` `assembleConfig` loads a stored row only when `key in DEFAULT_CONFIG`, and `agent_org` is not
+ * in it, so `isOrgEnabled()` is false after every start and the rule routes answer 409 although the row says on).
+ * The cutover decision is that Rust does not turn the chart on either: the importer leaves `agent_org` out and
+ * names the row it did not apply. In that case both sides must read the chart as off with every rule route 409,
+ * and what is stored must have crossed byte for byte: the managers, the global layer and every project layer,
+ * hashed as the route would show them (`hashOrgRuleRow`) from the backup and from the imported Rust home before
+ * either server started.
  */
 export function compareOrgRules({
   preBootTsOrg,
@@ -1033,28 +1039,30 @@ export function compareOrgRules({
   tsRules = {},
   rsRules = {},
   tsRuleHttpStatuses = [],
+  rsRuleHttpStatuses = [],
 }) {
   const fmtOrg = (v) =>
     `${v.org.enabled ? "on" : "off"}(${Array.isArray(v.org.projects) ? v.org.projects.filter((p) => p.managerId).length : 0}mgr)`;
   const tsCombined = combineChecks({ org: aOrg, ...tsRules });
   const rsCombined = combineChecks({ org: bOrg, ...rsRules });
+  const all409 = (list) => list.length > 0 && list.every((st) => st === 409);
 
   const tsDroppedPersistedOrg =
-    preBootTsOrg?.enabled === true &&
-    preBootRsOrg?.enabled === true &&
-    aOrg.valid &&
-    aOrg.value.enabled === false &&
-    tsRuleHttpStatuses.length > 0 &&
-    tsRuleHttpStatuses.every((st) => st === 409);
+    preBootTsOrg?.enabled === true && aOrg.valid && aOrg.value.enabled === false && all409(tsRuleHttpStatuses);
 
   if (tsDroppedPersistedOrg) {
-    if (!rsCombined.valid) {
-      return {
-        pass: false,
-        ts: "off(409)",
-        rs: rsCombined.reason,
-        details: `TS b22b8718 dropped persisted agent_org on cold start, and Rust failed: ${rsCombined.reason}`,
-      };
+    const fail = (why) => ({
+      pass: false,
+      ts: "off(409)",
+      rs: rsCombined.valid ? fmtOrg(rsCombined.value) : rsCombined.reason,
+      details: "TS dropped the stored agent_org on start; Rust must stay off with the same stored rules: " + why,
+    });
+    if (!rsCombined.valid) return fail(rsCombined.reason);
+    const mismatch = [];
+    if (bOrg.value.enabled !== false) mismatch.push("rs.org.enabled!=false (the importer must not turn the chart on)");
+    if (preBootRsOrg?.enabled === true) mismatch.push("imported rs home has agent_org on before boot");
+    if (!all409(rsRuleHttpStatuses)) {
+      mismatch.push("rs rule routes answered " + JSON.stringify(rsRuleHttpStatuses) + ", expected only 409");
     }
     const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
     const canonicalizeManagers = (list) =>
@@ -1065,43 +1073,30 @@ export function compareOrgRules({
             cmpStr(String(a.projectName ?? ""), String(b.projectName ?? "")) ||
             cmpStr(String(a.sessionId ?? ""), String(b.sessionId ?? "")),
         );
-    const rsManagers = canonicalizeManagers(
-      Array.isArray(bOrg.value.projects)
-        ? bOrg.value.projects
-            .filter((p) => p.managerId)
-            .map((p) => ({ projectName: p.projectName ?? null, sessionId: p.managerId }))
-        : [],
-    );
     const expectedManagers = canonicalizeManagers(preBootTsOrg.managers);
-    const gl = rsRules.globalLayer?.value;
-    const expectedGlobal = preBootTsOrg.globalLayer ?? {
-      approvedSha: null,
-      acceptedSha: null,
-      proposedSha: null,
-      pendingHash: null,
-    };
-    const mismatch = [];
-    if (bOrg.value.enabled !== true) mismatch.push("rs.org.enabled!=true");
+    const rsManagers = canonicalizeManagers(preBootRsOrg?.managers);
     if (stableJson(rsManagers) !== stableJson(expectedManagers)) {
-      mismatch.push(`managers ${firstDiff(expectedManagers, rsManagers) ?? "mismatch"}`);
+      mismatch.push("managers " + (firstDiff(expectedManagers, rsManagers) ?? "mismatch"));
     }
-    for (const f of ["approvedSha", "acceptedSha", "proposedSha", "pendingHash"]) {
-      if (!gl || (gl[f] ?? null) !== (expectedGlobal[f] ?? null)) {
-        mismatch.push(`global.${f} rs=${gl?.[f] ?? "missing"} backup=${expectedGlobal[f] ?? null}`);
-      }
-    }
-    const expectedProjectLayers = isPlainObject(preBootTsOrg.projectLayers) ? preBootTsOrg.projectLayers : {};
-    for (const [pName, expectedLayer] of Object.entries(expectedProjectLayers).sort(([a], [b]) => a.localeCompare(b))) {
-      const actual = rsRules[`projectLayer:${pName}`]?.value;
+    const FIELDS = ["approvedSha", "acceptedSha", "proposedSha", "pendingHash"];
+    const nullLayer = { approvedSha: null, acceptedSha: null, proposedSha: null, pendingHash: null };
+    const diffLayer = (label, expected, actual) => {
       if (!actual) {
-        mismatch.push(`projectLayer:${pName} missing`);
-        continue;
+        mismatch.push(label + " missing from the imported home");
+        return;
       }
-      for (const f of ["approvedSha", "acceptedSha", "proposedSha", "pendingHash"]) {
-        if ((actual[f] ?? null) !== (expectedLayer[f] ?? null)) {
-          mismatch.push(`projectLayer:${pName}.${f} rs=${actual[f] ?? null} backup=${expectedLayer[f] ?? null}`);
+      for (const f of FIELDS) {
+        if ((actual[f] ?? null) !== (expected[f] ?? null)) {
+          mismatch.push(label + "." + f + " rs=" + (actual[f] ?? null) + " backup=" + (expected[f] ?? null));
         }
       }
+    };
+    diffLayer("global", preBootTsOrg.globalLayer ?? nullLayer, preBootRsOrg?.globalLayer);
+    const expectedLayers = isPlainObject(preBootTsOrg.projectLayers) ? preBootTsOrg.projectLayers : {};
+    const actualLayers = isPlainObject(preBootRsOrg?.projectLayers) ? preBootRsOrg.projectLayers : {};
+    for (const name of Object.keys(expectedLayers).sort()) diffLayer("projectLayer:" + name, expectedLayers[name], actualLayers[name]);
+    for (const name of Object.keys(actualLayers).sort()) {
+      if (!(name in expectedLayers)) mismatch.push("projectLayer:" + name + " exists only in the imported home");
     }
     if (mismatch.length === 0) {
       return {
@@ -1109,15 +1104,10 @@ export function compareOrgRules({
         ts: "off(409)",
         rs: fmtOrg(rsCombined.value),
         details:
-          "RS honors persisted agent_org.enabled=true & matches backup org_rules/managers (TS b22b8718 assembleConfig drops agent_org on cold start -> 409)",
+          "agent_org stored on but dropped by TS on start; Rust stays off too (409) and the stored managers and rule layers are identical to the backup",
       };
     }
-    return {
-      pass: false,
-      ts: "off(409)",
-      rs: fmtOrg(rsCombined.value),
-      details: `RS org-rules diverged from backup: ${mismatch.join("; ")}`,
-    };
+    return fail(mismatch.join("; "));
   }
 
   return compareRequired(
@@ -1184,21 +1174,34 @@ function readAuthToken(db, side) {
 /**
  * What `GET /api/org/rules/layer` shows of a stored layer, hashed (`76b70b9d1:src/services/org-rules/
  * org-rules.service.ts` `layerView` over `org-rules-compose.ts` `layerInput` and `org-rules-merge.ts`
- * `splitLayer`): `approved` is the stored text TRIMMED, `accepted` is the stored text as it is (the approved
- * text when none is stored), and a layer with no row at all reads as empty text, not as absent. The layer
- * has no `proposed` field (a held change travels in `held`), so `proposedSha` is always null, and the held
- * change's presence is `pendingHash`. Hashing the raw rows instead made every project layer, and a global
- * layer nobody ever wrote, read as "moved" although the importer copies those rows byte for byte.
+ * `splitLayer`). `values` is what the layer's reader sees (`{ approved, accepted, proposed, pending_hash }`, or
+ * null when nothing is stored). `approved` is that text TRIMMED, `accepted` is the stored text as it is (the
+ * approved text when none is stored), and a layer with no row reads as empty text, not as absent. A project
+ * with a manager and no approved text is told the manager template instead (`layerInput`; pass it as
+ * `managerTemplate`). A held change is shown only when `proposed !== null && pendingHash` (`layerView`): then
+ * `pendingHash` is its hash and `proposedSha` hashes its text, else both are null.
  */
-export function hashOrgRuleRow(r) {
-  const approved = typeof r?.approved === "string" ? r.approved : "";
-  const accepted = typeof r?.accepted === "string" ? r.accepted : approved;
+export function hashOrgRuleRow(values, managerTemplate = null) {
+  let approved = typeof values?.approved === "string" ? values.approved : "";
+  let accepted = typeof values?.accepted === "string" ? values.accepted : approved;
+  if (managerTemplate !== null && typeof values?.approved !== "string") {
+    approved = managerTemplate;
+    accepted = typeof values?.accepted === "string" ? values.accepted : managerTemplate;
+  }
+  const held = typeof values?.proposed === "string" && values.pending_hash ? values : null;
   return {
     approvedSha: sha16(approved.trim()),
     acceptedSha: sha16(accepted),
-    proposedSha: null,
-    pendingHash: r?.pending_hash ?? null,
+    proposedSha: held ? sha16(held.proposed) : null,
+    pendingHash: held ? held.pending_hash : null,
   };
+}
+
+/** `managerRulesTemplate()`: the user's own template (with a final newline) or PPM's built-in one. */
+function managerRulesTemplate(assistantSettings) {
+  const own = typeof assistantSettings?.manager_template === "string" ? assistantSettings.manager_template : "";
+  if (own.trim()) return own.endsWith("\n") ? own : own + "\n";
+  return readFileSync(new URL("../../ppm-server/src/assistant/manager-template.md", import.meta.url), "utf8");
 }
 
 export function readPreBootSnapshot(db, side) {
@@ -1329,17 +1332,39 @@ export function readPreBootSnapshot(db, side) {
         .map((r) => ({ projectName: String(r.projectName), sessionId: String(r.sessionId) }));
     }
   }
+  // A project's layer as its reader sees it while the chart is on (`readProjectRules`): its org_rules row, else the
+  // manager's old columns (TS: manager_project_settings, Rust: manager_chats), else nothing, which a project with a
+  // manager reads as the template (`layerInput`). Projects with none of the three have no layer to compare.
   const projectLayers = {};
-  if (tableExists(db, "org_rules") && tableExists(db, "projects")) {
-    const rows = db
-      .query(
-        "SELECT p.name AS name, r.approved, r.accepted, r.proposed, r.pending_hash \
-         FROM org_rules r JOIN projects p ON p.path = r.scope_id \
-         WHERE r.scope_kind = 'project' ORDER BY p.name",
-      )
-      .all();
-    for (const r of rows) {
-      projectLayers[String(r.name)] = hashRuleRow(r);
+  if (tableExists(db, "projects")) {
+    const columnsTable = side === "ts" ? "manager_project_settings" : "manager_chats";
+    const hasColumns = tableExists(db, columnsTable);
+    const managerKeys = new Set(
+      tableExists(db, "manager_chats")
+        ? db.query("SELECT project_key FROM manager_chats WHERE session_id IS NOT NULL").all().map((r) => String(r.project_key))
+        : [],
+    );
+    const template = managerRulesTemplate(obj(assistant));
+    for (const p of db.query("SELECT name, path FROM projects ORDER BY name").all()) {
+      const row = tableExists(db, "org_rules")
+        ? db
+            .query("SELECT approved, accepted, proposed, pending_hash FROM org_rules WHERE scope_kind = 'project' AND scope_id = ?")
+            .get(p.path)
+        : null;
+      const columns =
+        !row && hasColumns
+          ? db
+              .query(
+                "SELECT rules_approved AS approved, rules_accepted AS accepted, rules_proposed AS proposed, rules_pending_hash AS pending_hash FROM " +
+                  columnsTable +
+                  " WHERE project_key = ?",
+              )
+              .get(p.path)
+          : null;
+      const values = row ?? columns;
+      const hasManager = managerKeys.has(String(p.path));
+      if (!values && !hasManager) continue;
+      projectLayers[String(p.name)] = hashOrgRuleRow(values ?? null, hasManager ? template : null);
     }
   }
   const org = {
@@ -1726,6 +1751,7 @@ async function runCli() {
     const extraTs = {};
     const extraRs = {};
     const tsRuleHttpStatuses = [];
+    const rsRuleHttpStatuses = [];
     const rawRsProjects = Array.isArray(projectsResp.rs?.json?.data) ? projectsResp.rs.json.data : [];
     const projectPathByName = new Map(
       rawRsProjects
@@ -1735,11 +1761,13 @@ async function runCli() {
     if ((aOrg.valid && aOrg.value.enabled) || (bOrg.valid && bOrg.value.enabled)) {
       const glob = await getBoth("/api/org/rules/layer?kind=global&id=*");
       tsRuleHttpStatuses.push(glob.ts.status);
+      rsRuleHttpStatuses.push(glob.rs.status);
       extraTs.globalLayer = ex.orgLayer(glob.ts);
       extraRs.globalLayer = ex.orgLayer(glob.rs);
       for (const p of projectNames) {
         const m = await getBoth(`/api/org/rules/merged?project=${encodeURIComponent(p)}`);
         tsRuleHttpStatuses.push(m.ts.status);
+        rsRuleHttpStatuses.push(m.rs.status);
         extraTs[`merged:${p}`] = ex.orgMerged(m.ts);
         extraRs[`merged:${p}`] = ex.orgMerged(m.rs);
       }
@@ -1748,9 +1776,15 @@ async function runCli() {
         if (!pPath) continue;
         const pl = await getBoth(`/api/org/rules/layer?kind=project&id=${encodeURIComponent(pPath)}`);
         tsRuleHttpStatuses.push(pl.ts.status);
+        rsRuleHttpStatuses.push(pl.rs.status);
         extraTs[`projectLayer:${pName}`] = ex.orgLayer(pl.ts);
         extraRs[`projectLayer:${pName}`] = ex.orgLayer(pl.rs);
       }
+    } else if (preBoot?.ts?.org?.enabled === true) {
+      // Stored on, read as off by both: the rule routes must say so on both sides (409), not 200 or 500.
+      const glob = await getBoth("/api/org/rules/layer?kind=global&id=*");
+      tsRuleHttpStatuses.push(glob.ts.status);
+      rsRuleHttpStatuses.push(glob.rs.status);
     }
     pushCmp(
       "org-rules",
@@ -1762,6 +1796,7 @@ async function runCli() {
         tsRules: extraTs,
         rsRules: extraRs,
         tsRuleHttpStatuses,
+        rsRuleHttpStatuses,
       }),
     );
   }
