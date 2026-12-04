@@ -98,16 +98,26 @@ fn empty_stats() -> Value {
     })
 }
 
+/// `typeof n === "number" && Number.isSafeInteger(n) && n >= 0`: `1e1` and `1.0` are whole numbers, `-0` is 0.
 fn non_neg_safe_int(v: &Value) -> Option<u64> {
-    v.as_u64().filter(|&n| n <= 9_007_199_254_740_991)
+    let n = v.as_f64()?;
+    (n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&n)).then_some(n as u64)
+}
+
+/// `reason.slice(0, 80)`: the first 80 UTF-16 code units (a pair cut in two cannot be a Rust string and becomes U+FFFD).
+fn cap_reason(reason: &str) -> String {
+    let units: Vec<u16> = reason.encode_utf16().take(MAX_REASON_CHARS).collect();
+    String::from_utf16_lossy(&units)
 }
 
 pub(crate) fn read_path_stats(home: &Path) -> Value {
     let file = stats_path(home);
-    let Ok(text) = fs::read_to_string(&file) else {
+    // `readFileSync(file, "utf8")` replaces what is not UTF-8 instead of failing, and `JSON.parse` is the engine's own.
+    let Ok(bytes) = fs::read(&file) else {
         return empty_stats();
     };
-    let Ok(raw) = serde_json::from_str::<Value>(&text) else {
+    let text = String::from_utf8_lossy(&bytes);
+    let Ok((raw, _)) = crate::cli::slice_d::jsc_json::parse_exact(&text) else {
         return empty_stats();
     };
     let mut out = empty_stats();
@@ -126,8 +136,7 @@ pub(crate) fn read_path_stats(home: &Path) -> Value {
         ) {
             let mut obj = json!({ "path": path, "at": at });
             if let Some(reason) = last.get("reason").and_then(Value::as_str) {
-                let capped: String = reason.chars().take(MAX_REASON_CHARS).collect();
-                obj["reason"] = json!(capped);
+                obj["reason"] = json!(cap_reason(reason));
             }
             out["last"] = obj;
         }
@@ -157,8 +166,7 @@ pub(crate) fn record_path_used(
     }
     let mut last = json!({ "path": path, "at": now_iso });
     if let Some(r) = reason.filter(|r| !r.is_empty()) {
-        let capped: String = r.chars().take(MAX_REASON_CHARS).collect();
-        last["reason"] = json!(capped);
+        last["reason"] = json!(cap_reason(r));
     }
     stats["last"] = last;
 

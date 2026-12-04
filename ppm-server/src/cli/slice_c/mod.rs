@@ -8,6 +8,7 @@ mod chat_list;
 mod chat_live;
 mod chat_mode;
 mod chat_review;
+mod console_host;
 mod db;
 mod design;
 mod git;
@@ -26,7 +27,7 @@ use super::{
 };
 use crate::ops::upgrade::VERSION;
 
-pub(super) const COMMANDS: &[&str] = &["tags", "manager", "design", "schedule", "git", "chat", "spec", "db"];
+pub(super) const COMMANDS: &[&str] = &["tags", "manager", "design", "schedule", "git", "chat", "spec", "db", "console-host"];
 
 fn family(cmd: &str) -> Cmd {
     match cmd {
@@ -38,6 +39,7 @@ fn family(cmd: &str) -> Cmd {
         "chat" => chat::family(),
         "spec" => spec::family(),
         "db" => db::family(),
+        "console-host" => console_host::family(),
         other => unreachable!("not a slice (c) command: {other}"),
     }
 }
@@ -61,6 +63,7 @@ pub(super) async fn dispatch(cmd: &str, ctx: CliContext, args: &[String]) {
         "chat" => chat::run(ctx, &matched).await,
         "spec" => spec::run(ctx, &matched).await,
         "db" => db::run(ctx, &matched).await,
+        "console-host" => console_host::run(ctx, &matched).await,
         other => unreachable!("not a slice (c) command: {other}"),
     }
 }

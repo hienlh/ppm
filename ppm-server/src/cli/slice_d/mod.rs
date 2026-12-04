@@ -16,7 +16,7 @@ mod ext_alias;
 mod forward;
 mod group_chat;
 mod jira;
-mod jsc_json;
+pub(crate) mod jsc_json;
 mod lsp;
 mod mcp;
 mod notify;

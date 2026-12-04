@@ -399,7 +399,7 @@ pub(super) fn parse(text: &str) -> Result<Value, String> {
 /// `parse`, and the first lone surrogate (as its code unit) that an escape put into a string, if
 /// any. The value then holds U+FFFD there, so a caller that must not change what the file says
 /// (two names that differ only in such a unit) has to refuse rather than use it.
-pub(super) fn parse_exact(text: &str) -> Result<(Value, Option<u16>), String> {
+pub(crate) fn parse_exact(text: &str) -> Result<(Value, Option<u16>), String> {
     let mut p = Parser {
         s: text.encode_utf16().collect(),
         i: 0,
