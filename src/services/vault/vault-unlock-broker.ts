@@ -323,6 +323,8 @@ export function createVaultUnlockBroker(opts: {
     prefill: (requestId: string): string | null => pending.get(requestId)?.prefill ?? null,
     has: (requestId: string) => pending.has(requestId),
     pendingEvent: (sessionId: string): VaultCardEvent | null => pendingOf(sessionId)?.[1].event ?? null,
+    /** Whether the user's answer to this card is being checked right now (its password). */
+    isAnswering: (requestId: string): boolean => pending.get(requestId)?.answering === true,
     pendingCount: () => pending.size,
   };
 }

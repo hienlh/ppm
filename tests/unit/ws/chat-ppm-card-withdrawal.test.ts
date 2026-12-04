@@ -4,7 +4,7 @@
  * request withdrawn twice within ten minutes is kept the third time. A late press on a withdrawn
  * card does nothing and names the card asking the same thing again.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import "../../test-setup.ts";
 import {
   collabApprovalBroker, setCollabApprovalChat, type CollabApprovalOutcome,
@@ -13,6 +13,7 @@ import {
   interruptedMessage, resetCardWithdrawals, withdrawnCardNote, withdrawPpmCardsForMessage, WITHDRAW_WINDOW_MS,
 } from "../../../src/server/ws/chat-ppm-card-withdrawal.ts";
 import type { SessionCollabApprovalInput } from "../../../src/shared/session-collab.ts";
+import { vaultUnlockBroker } from "../../../src/services/vault/vault-unlock-broker.ts";
 
 const CHAT = "chat-withdraw-1";
 const input = { kind: "pair_limit", grant: 5, sessionTitle: "Other chat" } as unknown as SessionCollabApprovalInput;
@@ -87,6 +88,20 @@ describe("withdrawing PPM's own card when a message arrives", () => {
     expect(withdrawnCardNote(first.requestId)).toMatchObject({ replacedBy: again.requestId, message: expect.stringContaining("see the new card") });
     // A card that was never withdrawn has no such note.
     expect(withdrawnCardNote(again.requestId)).toBeNull();
+  });
+
+  it("keeps a card whose answer is being checked right now (a vault password), and says why", () => {
+    const pending = spyOn(vaultUnlockBroker, "pendingEvent").mockReturnValue({ type: "approval_request", requestId: "vault-1", tool: "ppm:vault", input: {} } as never);
+    const answering = spyOn(vaultUnlockBroker, "isAnswering").mockReturnValue(true);
+    const cancel = spyOn(vaultUnlockBroker, "cancelSession");
+    try {
+      const result = withdrawPpmCardsForMessage(CHAT, "user", false, t0);
+      expect(result.withdrawn).toEqual([]);
+      expect(result.kept).toEqual([{ requestId: "vault-1", tool: "ppm:vault", reason: expect.stringContaining("answering it right now") }]);
+      expect(cancel).not.toHaveBeenCalled();
+    } finally {
+      pending.mockRestore(); answering.mockRestore(); cancel.mockRestore();
+    }
   });
 
   it("withdraws nothing from a chat with no PPM card", () => {

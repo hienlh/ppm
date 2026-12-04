@@ -101,8 +101,14 @@ export interface WithdrawResult {
  */
 export function withdrawPpmCardsForMessage(sessionId: string, by: WithdrawBy, queued: boolean, now = Date.now()): WithdrawResult {
   const result: WithdrawResult = { withdrawn: [], kept: [] };
-  for (const { event, cancel } of ppmApprovals.pendingCards(sessionId)) {
+  for (const { event, answering, cancel } of ppmApprovals.pendingCards(sessionId)) {
     const key = requestKey(sessionId, event);
+    // The user is answering it this moment (a vault password being checked): withdrawing it would
+    // throw away an answer they already gave. It settles in a moment either way.
+    if (answering) {
+      result.kept.push({ requestId: event.requestId, tool: event.tool, reason: "the user is answering it right now, so it settles in a moment" });
+      continue;
+    }
     const recent = (withdrawals.get(key) ?? []).filter((t) => now - t < WITHDRAW_WINDOW_MS);
     if (by !== "user" && recent.length >= WITHDRAW_LIMIT) {
       withdrawals.set(key, recent);

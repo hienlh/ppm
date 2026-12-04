@@ -29,7 +29,8 @@ beforeAll(() => {
 });
 afterAll(() => {
   configService.set("projects", savedProjects as never);
-  rmSync(root, { recursive: true, force: true });
+  // On Windows the project folder can still be held open (a watcher, the chat's cwd) as the file ends.
+  try { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* left in the temp folder */ }
 });
 
 const cleanups: Array<() => void> = [];
