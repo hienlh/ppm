@@ -48,13 +48,31 @@ pub(crate) const ALIASES_OF_P1: &str = "(?1,(SELECT id FROM codex_sessions WHERE
 
 /// The id a chat goes by now (`resolveMigratedSession`): the id its provider gave it, else the id given.
 pub(crate) fn live_id(c: &Connection, id: &str) -> String {
-    for (table, column) in PROVIDER_ID_MAPS {
-        let mapped = c.query_row(&format!("SELECT {column} FROM {table} WHERE id=?1 AND {column} IS NOT NULL"), [id], |r| r.get::<_, String>(0));
-        if let Ok(mapped) = mapped {
-            return mapped;
+    resolve_live_id(c, id).unwrap_or_else(|_| id.to_owned())
+}
+
+/// `resolveMigratedSession`: each move to the id a provider gave followed, at most eight, stopping before an id already
+/// seen, so a chat renamed twice resolves to its last id and a loop cannot spin.
+pub(crate) fn resolve_live_id(c: &Connection, id: &str) -> rusqlite::Result<String> {
+    let mut seen = vec![id.to_owned()];
+    let mut current = id.to_owned();
+    for _ in 0..8 {
+        let mut next = None;
+        for (table, column) in PROVIDER_ID_MAPS {
+            next = c.query_row(&format!("SELECT {column} FROM {table} WHERE id=?1 AND {column} IS NOT NULL"), [&current], |r| r.get::<_, String>(0)).optional()?;
+            if next.is_some() {
+                break;
+            }
+        }
+        match next {
+            Some(next) if !next.is_empty() && !seen.contains(&next) => {
+                seen.push(next.clone());
+                current = next;
+            }
+            _ => break,
         }
     }
-    id.to_owned()
+    Ok(current)
 }
 
 /// The row id behind a provider's id, when `id` is one.
@@ -916,6 +934,35 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
 mod tests {
     use super::*;
     use crate::vault::{redactor::TranscriptRedactor, scrubber::TurnSecretScrubber};
+
+    #[test]
+    fn live_id_follows_renames_like_resolve_migrated_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [dir.path().to_string_lossy()]).unwrap();
+        let rename = |from: &str, to: &str| {
+            db.execute("INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Chat','2026-12-04T00:00:00.000Z')", [from]).unwrap();
+            db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES(?1,?2)", [from, to]).unwrap();
+        };
+        // a → b → c, across providers: c.
+        rename("a", "b");
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('b','demo','Chat','2026-12-04T00:00:00.000Z')", []).unwrap();
+        db.execute("INSERT INTO antigravity_sessions(id,acp_id) VALUES('b','c')", []).unwrap();
+        assert_eq!(resolve_live_id(&db, "a").unwrap(), "c");
+        assert_eq!(live_id(&db, "b"), "c");
+        assert_eq!(live_id(&db, "c"), "c");
+        // Ten in a row: eight followed.
+        for n in 0..9 {
+            rename(&format!("h{n}"), &format!("h{}", n + 1));
+        }
+        assert_eq!(live_id(&db, "h0"), "h8");
+        // A loop stops before the id it started from.
+        rename("x", "y");
+        rename("y", "z");
+        rename("z", "x");
+        assert_eq!(live_id(&db, "x"), "z");
+        assert_eq!(live_id(&db, "y"), "x");
+    }
 
     #[test]
     fn migrated_session_single_and_bulk_delete_release_only_deleted_vault_secrets() {

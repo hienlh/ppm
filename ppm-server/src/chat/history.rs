@@ -212,29 +212,42 @@ async fn read(
     api::db(s.clone(),move|db|{
         let path=api::chat_project_path(db,&s.home,&project)?;
         use rusqlite::OptionalExtension;
-        let thread:Option<String>=db.query_row("SELECT c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (c.id=?2 OR c.thread_id=?2)",rusqlite::params![project,id],|r|r.get(0)).optional()?.flatten();
-        let ag_acp:Option<Option<String>>=db.query_row("SELECT a.acp_id FROM antigravity_sessions a JOIN chat_sessions s ON s.id=a.id WHERE coalesce(s.project,'__assistant__')=?1 AND (a.id=?2 OR a.acp_id=?2)",rusqlite::params![project,id],|r|r.get(0)).optional()?;
-        let cur_cli:Option<Option<String>>=db.query_row("SELECT c.cli_id FROM cursor_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (c.id=?2 OR c.cli_id=?2)",rusqlite::params![project,id],|r|r.get(0)).optional()?;
+        // `readSessionHistory` resolves the id once (`resolveMigratedSession`, every rename followed) and reads, stamps and
+        // versions the chat by what it resolved to. The row that gave that id comes first, as a loop of renames also has a
+        // row whose own id it is.
+        let live=crate::basic::sessions::resolve_live_id(db,&id)?;
+        let thread:Option<String>=db.query_row("SELECT c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (c.id=?2 OR c.thread_id=?2) ORDER BY c.thread_id IS ?2 DESC LIMIT 1",rusqlite::params![project,live],|r|r.get(0)).optional()?.flatten();
+        let ag_acp:Option<Option<String>>=db.query_row("SELECT a.acp_id FROM antigravity_sessions a JOIN chat_sessions s ON s.id=a.id WHERE coalesce(s.project,'__assistant__')=?1 AND (a.id=?2 OR a.acp_id=?2) ORDER BY a.acp_id IS ?2 DESC LIMIT 1",rusqlite::params![project,live],|r|r.get(0)).optional()?;
+        let cur_cli:Option<Option<String>>=db.query_row("SELECT c.cli_id FROM cursor_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (c.id=?2 OR c.cli_id=?2) ORDER BY c.cli_id IS ?2 DESC LIMIT 1",rusqlite::params![project,live],|r|r.get(0)).optional()?;
         let assistant_codex = project == crate::assistant::sessions::PROJECT
             && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE id=?1 AND provider='codex')",
-                [&id],
+                "SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE id IN (?1,?2) AND provider='codex')",
+                [&id, &live],
                 |r| r.get::<_, bool>(0),
             )?;
         let is_ag=ag_acp.is_some() || q.get("providerId").is_some_and(|v|v=="antigravity");
         let is_cur=cur_cli.is_some() || q.get("providerId").is_some_and(|v|v=="cursor");
         let is_codex=!is_ag && !is_cur && (thread.is_some() || assistant_codex || q.get("providerId").is_some_and(|v|v=="codex"));
         // The id the provider knows the session by, which is also the one its fork tree is keyed by.
-        let key=if is_ag {ag_acp.flatten().unwrap_or_else(|| id.clone())} else if is_cur {cur_cli.flatten().unwrap_or_else(|| id.clone())} else if is_codex {thread.clone().unwrap_or_else(|| id.clone())} else {id.clone()};
+        let key=if is_ag {ag_acp.flatten().unwrap_or_else(|| live.clone())} else if is_cur {cur_cli.flatten().unwrap_or_else(|| live.clone())} else if is_codex {thread.clone().unwrap_or_else(|| live.clone())} else {live.clone()};
         let load=|db:&rusqlite::Connection,target:&str|->Result<Vec<Value>,api::Failure>{
             if is_ag {crate::antigravity::history::load_history(db, &s.home, target)}
             else if is_cur {crate::cursor::load_history(target, Some(&path))}
             else if is_codex {super::rollout::read(&s,&path,target)}
             else {transcript(&s,&path,target)}
         };
-        let mut all=if is_codex {super::rollout::read_stamped(&s,&path,&key)?} else if is_ag || is_cur {load(db,&key)?} else {
-            let mut all=transcript(&s,&path,&id)?;
-            if let Ok(file)=transcript_path(&path,&id){stamp_claude_turns(&file,&mut all);}
+        let mut all=if is_codex {
+            // `loadTurnLookup` → `resolveSessionTranscript` resolves the id once more: the same id, unless the first pass
+            // stopped at its eighth rename or before a loop, when the turns are looked up under the id that follows.
+            let turns=crate::basic::sessions::resolve_live_id(db,&key)?;
+            if turns==key {super::rollout::read_stamped(&s,&path,&key)?} else {
+                let mut all=super::rollout::read(&s,&path,&key)?;
+                super::rollout::stamp_codex(&s,&path,&turns,&mut all);
+                all
+            }
+        } else if is_ag || is_cur {load(db,&key)?} else {
+            let mut all=transcript(&s,&path,&live)?;
+            if let Ok(file)=transcript_path(&path,&live){stamp_claude_turns(&file,&mut all);}
             all
         };
         // `parseFullHistory`: forking re-timestamps the copied prefix, so the branch root's own times are laid over the
@@ -263,9 +276,8 @@ async fn read(
         let visible_user=|m:&Value|m["role"]=="user"&&text(m);
         let rendered=|m:&Value|if m["role"]=="user"{visible_user(m)}else{text(m)||m["events"].as_array().is_some_and(|e|!e.is_empty())};
         let predecessor=all[..start].iter().rev().find(|m|rendered(m)).map(|m|if m["sdkUuid"].is_null(){m["id"].clone()}else{m["sdkUuid"].clone()});
-        // `readSessionHistory`: the version map of the id the chat goes by now, and that id named when it was asked for by an
-        // older one, in the reference's key order.
-        let live=crate::basic::sessions::live_id(db,&id);
+        // The version map of the id the chat goes by now, and that id named when it was asked for by an older one, in the
+        // reference's key order.
         let mut out=json!({"messages":all[start..end],"start":start,"total":total,"userOrdinalOffset":all[..start].iter().filter(|m|visible_user(m)).count(),"predecessorId":predecessor,"versionMap":super::branches::resolve_version_map(db,&live)?});
         if live!=id{out["canonicalSessionId"]=json!(live);}
         Ok(api::ok(out))

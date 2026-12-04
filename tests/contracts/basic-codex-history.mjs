@@ -277,6 +277,46 @@ const [fork] = await compare("fork: the history again", base(ids.fork));
 const forkTimes = (fork.body?.data?.messages ?? []).map((m) => m.timestamp);
 check("fork: the shared prefix carries the root's times and the rest its own", forkTimes.slice(0, 4).every((t) => t?.startsWith("2026-11-01")) && forkTimes.slice(4).every((t) => t?.startsWith("2026-11-02")), forkTimes);
 
+// A chat renamed more than once (`resolveMigratedSession`): every rename followed, at most eight, stopping before an id already
+// seen. The history and its versions are those of the id it resolves to (here a fork, whose version map is not empty), and the
+// answer names that id.
+{
+  const hop = (n) => "c2000000-0000-4000-8000-0000000001" + String(n).padStart(2, "0");
+  const ts = new Database(HOMES.ts + "/ppm.db");
+  const rs = new Database(HOMES.rs + "/ppm-rs.db");
+  const rename = (from, to) => {
+    ts.query("INSERT INTO session_metadata(session_id, project_name, project_path, provider_id, migrated_to) VALUES(?, 'proj', ?, 'codex', ?) ON CONFLICT(session_id) DO UPDATE SET migrated_to = excluded.migrated_to").run(from, roots.ts, to);
+    rs.query("INSERT OR IGNORE INTO chat_sessions(id, project, title, created) VALUES(?, 'proj', 'renamed', '2026-11-02T08:00:00.000Z')").run(from);
+    rs.query("INSERT INTO codex_sessions(id, thread_id) VALUES(?, ?)").run(from, to);
+  };
+  const resolvesTo = async (label, id, target) => {
+    const pair = await compare(label, base(id), "GET", undefined, { normalize: undated });
+    sameShape(label, pair);
+    const data = pair[0].body?.data;
+    check(label + ": the answer names " + target.slice(-3), data?.canonicalSessionId === target, data?.canonicalSessionId);
+    check(label + ": the history and the versions of " + target.slice(-3), (data?.messages?.length ?? 0) > 0 && Object.keys(data?.versionMap ?? {}).length > 0, { total: data?.total, versionMap: data?.versionMap });
+    return pair;
+  };
+  // Two renames: A → B → the fork.
+  rename(hop(0), hop(1));
+  rename(hop(1), ids.fork);
+  await resolvesTo("renamed twice, asked for by the first id", hop(0), ids.fork);
+  await resolvesTo("renamed twice, asked for by the second id", hop(1), ids.fork);
+  sameShape("renamed twice: a page", await compare("renamed twice: a page", base(hop(0)) + "&limit=2", "GET", undefined, { normalize: undated }));
+  // Eight renames reach the fork, which was renamed once more: the ninth is not followed.
+  for (let n = 2; n < 7; n++) rename(hop(n), hop(n + 1));
+  rename(hop(7), hop(0));
+  rename(ids.fork, hop(8));
+  await resolvesTo("renamed nine times: the eighth id", hop(2), ids.fork);
+  // A loop of renames stops before the id it started from.
+  rename(hop(9), ids.root);
+  rename(ids.root, hop(9));
+  await resolvesTo("a loop of renames", hop(9), ids.root);
+  await compare("a loop of renames, asked for by the other id", base(ids.root), "GET", undefined, { normalize: undated });
+  ts.close();
+  rs.close();
+}
+
 // Scrolling to the top: one segment per request, each headed by the boundary before it.
 const preCompact = (id, before) => Object.fromEntries(["ts", "rs"].map((side) => [side,
   "/api/project/proj/chat/pre-compact-messages?jsonlPath=" + encodeURIComponent(fileOf(side, id)) + (before ? "&before=" + encodeURIComponent(before) : "")]));
