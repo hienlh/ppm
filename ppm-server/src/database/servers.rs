@@ -422,9 +422,12 @@ pub(super) fn import_rows(s: &Server, db: &mut Connection, body: &Value) -> Resu
         }
         let cfg=imported::properties(&raw);
         let path=cfg.text("path").unwrap_or("");
-        if !path.trim().is_empty() && saved::checked_path(s,&json!({"path":path})).is_err() {
-            errors.push(format!("Skipped \"{name0}\": Refusing to open a protected file"));
-            continue;
+        if !path.trim().is_empty() {
+            // The reference words it as `sqlitePathRefusal` does, which `ppm db import` prints as it stands.
+            if let Some(why) = super::sqlite_target::refusal(&s.home, &s.protected, path) {
+                errors.push(format!("Skipped \"{name0}\": {why}"));
+                continue;
+            }
         }
         let ciphertext=secret_box::seal(&key,&serde_json::to_string(&raw)?).map_err(fail500)?;
         if kind == "sqlite" {

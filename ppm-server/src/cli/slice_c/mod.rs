@@ -7,6 +7,7 @@ mod chat;
 mod chat_list;
 mod chat_live;
 mod chat_review;
+mod db;
 mod design;
 mod git;
 mod git_ops;
@@ -24,7 +25,7 @@ use super::{
 };
 use crate::ops::upgrade::VERSION;
 
-pub(super) const COMMANDS: &[&str] = &["tags", "manager", "design", "schedule", "git", "chat", "spec"];
+pub(super) const COMMANDS: &[&str] = &["tags", "manager", "design", "schedule", "git", "chat", "spec", "db"];
 
 pub(super) const HELP_LINES: &str = "\
 \x20 tags ...               Manage a project's chat tags\n\
@@ -33,7 +34,8 @@ pub(super) const HELP_LINES: &str = "\
 \x20 schedule ...           Scheduled Claude agents (cron) and script schedules\n\
 \x20 git ...                Git operations for a project, through the running PPM\n\
 \x20 chat ...               Manage AI chat sessions\n\
-\x20 spec ...               Spec mode: requirements → design → tasks, approved step by step\n";
+\x20 spec ...               Spec mode: requirements → design → tasks, approved step by step\n\
+\x20 db ...                 Manage database connections and execute queries\n";
 
 fn family(cmd: &str) -> Cmd {
     match cmd {
@@ -44,6 +46,7 @@ fn family(cmd: &str) -> Cmd {
         "git" => git::family(),
         "chat" => chat::family(),
         "spec" => spec::family(),
+        "db" => db::family(),
         other => unreachable!("not a slice (c) command: {other}"),
     }
 }
@@ -66,6 +69,7 @@ pub(super) async fn dispatch(cmd: &str, ctx: CliContext, args: &[String]) {
         "git" => git::run(ctx, &matched).await,
         "chat" => chat::run(ctx, &matched).await,
         "spec" => spec::run(ctx, &matched).await,
+        "db" => db::run(ctx, &matched).await,
         other => unreachable!("not a slice (c) command: {other}"),
     }
 }

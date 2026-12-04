@@ -10,7 +10,7 @@ use crate::{basic::appearance::js_trim, cli::client::in_ai_chat};
 use std::io::{IsTerminal, Read, Write};
 
 /// A terminal on both ends: someone is there to answer.
-fn can_ask_on_terminal() -> bool {
+pub(crate) fn can_ask_on_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
@@ -112,7 +112,7 @@ pub(super) struct RawModeUnavailable;
 
 /// `askOnTerminal`: ask `question` and return what was typed, or `None` when it was cancelled
 /// with Ctrl+C or Ctrl+D (or the input ended). `hidden` shows nothing of what is typed.
-pub(super) fn ask_on_terminal(question: &str, hidden: bool) -> Option<String> {
+pub(crate) fn ask_on_terminal(question: &str, hidden: bool) -> Option<String> {
     let mut stdout = std::io::stdout();
     let mut stdin = std::io::stdin().lock();
     match ask_with(question, hidden, raw::enter, &mut stdin, &mut stdout) {

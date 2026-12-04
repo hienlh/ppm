@@ -35,6 +35,11 @@ impl Caller {
         }
     }
 
+    /// `ppm db`: no HTTP identity, so no address and no user agent.
+    pub(super) fn cli() -> Self {
+        Self { actor: "cli", ip: None, ua: None }
+    }
+
     pub(super) fn agent(ua: impl Into<String>) -> Self {
         Self { actor: "agent", ip: None, ua: Some(ua.into()) }
     }
