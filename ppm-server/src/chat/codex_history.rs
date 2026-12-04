@@ -14,9 +14,10 @@ use crate::tab_tools::codex_turns::{plain_codex_path, same_dir, Tracker};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
-    io::{BufRead, BufReader},
+    hash::{DefaultHasher, Hasher},
+    io::{self, BufRead, BufReader, Read, Seek},
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -582,13 +583,13 @@ pub(crate) trait Lines {
     fn each(&mut self, f: &mut dyn FnMut(&str) -> bool) -> std::io::Result<()>;
 }
 
-/// A rollout file, read a line at a time; a last line with no newline is not a record yet. Bytes are decoded as UTF-8 with
+/// A rollout's bytes, read a line at a time; a last line with no newline is not a record yet. Bytes are decoded as UTF-8 with
 /// replacement, like the reference's `readFile(…, "utf8")`.
-pub(crate) struct FileLines(pub File);
+pub(crate) struct FileLines<R: BufRead>(pub R);
 
-impl Lines for FileLines {
+impl<R: BufRead> Lines for FileLines<R> {
     fn each(&mut self, f: &mut dyn FnMut(&str) -> bool) -> std::io::Result<()> {
-        let mut reader = BufReader::new(&self.0);
+        let reader = &mut self.0;
         let mut raw = Vec::new();
         loop {
             raw.clear();
@@ -847,6 +848,8 @@ pub(crate) struct Survey {
     pub has_item_events: bool,
     pub summaries: Vec<String>,
     terminal_error: String,
+    /// The rollout's `session_meta`, as `read_header` reads it.
+    header: Option<Header>,
 }
 
 fn unwrap_error_json(message: &str) -> String {
@@ -859,12 +862,11 @@ fn unwrap_error_json(message: &str) -> String {
         .unwrap_or_else(|| message.to_owned())
 }
 
-/// Reads `file` once: `"item_completed"` anywhere in it, the trailing partial line included, as the reference's `includes` over the
-/// whole text sees it; every `compacted` record's message; the last error a `task_complete` or `error` event carried.
-pub(crate) fn survey(file: &File) -> std::io::Result<Survey> {
-    let mut reader = BufReader::new(file);
+/// Reads a rollout once: `"item_completed"` anywhere in it, the trailing partial line included, as the reference's `includes` over
+/// the whole text sees it; every `compacted` record's message; the last error a `task_complete` or `error` event carried; its header.
+fn survey(reader: &mut impl BufRead) -> std::io::Result<Survey> {
     let mut raw = Vec::new();
-    let mut out = Survey { has_item_events: false, summaries: vec![], terminal_error: String::new() };
+    let mut out = Survey { has_item_events: false, summaries: vec![], terminal_error: String::new(), header: None };
     loop {
         raw.clear();
         if reader.read_until(b'\n', &mut raw)? == 0 {
@@ -880,6 +882,9 @@ pub(crate) fn survey(file: &File) -> std::io::Result<Survey> {
         }
         if !complete || js_trim(&line).is_empty() {
             continue;
+        }
+        if out.header.is_none() {
+            out.header = header_of(&line);
         }
         let maybe_compacted = line.contains("compacted");
         let maybe_error = line.contains("task_complete") || line.contains("error");
@@ -925,27 +930,152 @@ fn same_folder(a: &str, b: &str) -> bool {
 }
 
 /// The `session_meta` of a rollout: the first record of that type among its complete lines, read only as far as it.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Debug)]
 pub(crate) struct Header {
     pub id: Option<String>,
     pub cwd: Option<String>,
 }
 
+/// The header one complete line holds, when it is the `session_meta` record.
+fn header_of(line: &str) -> Option<Header> {
+    let rec = serde_json::from_str::<Value>(line).ok()?;
+    if field(&rec, "type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    let p = field(&rec, "payload").cloned().unwrap_or(Value::Null);
+    Some(Header { id: field(&p, "id").and_then(Value::as_str).map(str::to_owned), cwd: field(&p, "cwd").and_then(Value::as_str).map(str::to_owned) })
+}
+
 pub(crate) fn read_header(path: &Path) -> Option<Header> {
-    let file = File::open(path).ok()?;
-    let mut found = None;
-    FileLines(file)
-        .each(&mut |line| {
-            let Ok(rec) = serde_json::from_str::<Value>(line) else { return true };
-            if field(&rec, "type").and_then(Value::as_str) != Some("session_meta") {
-                return true;
-            }
-            let p = field(&rec, "payload").cloned().unwrap_or(Value::Null);
-            found = Some(Header { id: field(&p, "id").and_then(Value::as_str).map(str::to_owned), cwd: field(&p, "cwd").and_then(Value::as_str).map(str::to_owned) });
-            false
-        })
-        .ok()?;
-    found
+    Snapshot::open(path).ok()?.header()
+}
+
+// ---- one consistent read of a rollout
+
+/// The bytes one pass read and their hash: two passes over a snapshot agree unless the file was rewritten in place under them.
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct Digest {
+    len: u64,
+    hash: u64,
+}
+
+/// The snapshot's bytes, hashed as they are read.
+struct Hashing<'a> {
+    inner: io::Take<&'a File>,
+    hasher: DefaultHasher,
+    read: u64,
+}
+
+impl Read for Hashing<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.write(&buf[..n]);
+        self.read += n as u64;
+        Ok(n)
+    }
+}
+
+/// One pass over a snapshot, from its first byte to the length it was opened with.
+struct Pass<'a>(BufReader<Hashing<'a>>);
+
+impl Read for Pass<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl BufRead for Pass<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.0.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        self.0.consume(n)
+    }
+}
+
+impl Pass<'_> {
+    /// Reads what the walk left and answers what the whole pass saw.
+    fn finish(mut self) -> io::Result<Digest> {
+        io::copy(&mut self.0, &mut io::sink())?;
+        let h = self.0.get_ref();
+        Ok(Digest { len: h.read, hash: h.hasher.finish() })
+    }
+}
+
+/// A rollout opened once. Every check and every pass goes through this handle and reads only the bytes it had when opened: a
+/// replaced path is not seen, nor is an append. The reference reads one text with `readFile`; this reads that text twice (a survey,
+/// then the parse) without holding it, and a rewrite in place between the two shows as passes that disagree.
+pub(crate) struct Snapshot {
+    file: File,
+    meta: std::fs::Metadata,
+}
+
+impl Snapshot {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        Ok(Snapshot { file, meta })
+    }
+
+    fn len(&self) -> u64 {
+        self.meta.len()
+    }
+
+    fn readable(&self, protected: &crate::protected::Protected) -> bool {
+        self.meta.is_file() && !protected.refuses(&self.meta).unwrap_or(true)
+    }
+
+    fn pass(&self) -> io::Result<Pass<'_>> {
+        (&self.file).rewind()?;
+        Ok(Pass(BufReader::new(Hashing { inner: (&self.file).take(self.len()), hasher: DefaultHasher::new(), read: 0 })))
+    }
+
+    /// The first complete line that is a `session_meta` record, read only as far as it.
+    fn header(&self) -> Option<Header> {
+        let mut pass = self.pass().ok()?;
+        let mut found = None;
+        FileLines(&mut pass)
+            .each(&mut |line| {
+                found = header_of(line);
+                found.is_none()
+            })
+            .ok()?;
+        found
+    }
+}
+
+/// How often a read starts over after its passes disagreed.
+const READ_ATTEMPTS: usize = 3;
+
+// Lets a test change the file at a named point of a read.
+#[cfg(test)]
+thread_local! {
+    static CHECKPOINT: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn checkpoint(_stage: &str) {
+    #[cfg(test)]
+    CHECKPOINT.with(|hook| {
+        if let Some(f) = hook.borrow_mut().as_mut() {
+            f(_stage)
+        }
+    });
+}
+
+/// Surveys `snap`, then parses it in the mode `mode_of` picks from the survey (none: no parse), both passes over the same bytes.
+/// `Ok(None)` when they saw different bytes; the messages are `None` where the reference would have thrown, or when not parsed.
+fn read_snapshot(snap: &Snapshot, mode_of: impl FnOnce(&Survey) -> Option<Mode>, load: &mut Loader<'_>) -> io::Result<Option<(Survey, Option<Vec<Value>>)>> {
+    let mut first = snap.pass()?;
+    let surveyed = survey(&mut first)?;
+    let seen = first.finish()?;
+    if seen.len != snap.len() {
+        return Ok(None);
+    }
+    let Some(mode) = mode_of(&surveyed) else { return Ok(Some((surveyed, None))) };
+    checkpoint("surveyed");
+    let mut second = snap.pass()?;
+    let parsed = parse(&mut FileLines(&mut second), surveyed.has_item_events, mode, load)?;
+    Ok((second.finish()? == seen).then_some((surveyed, parsed)))
 }
 
 /// The thread id a rollout's file name carries.
@@ -1003,36 +1133,87 @@ impl Folder {
         }
         None
     }
+
+    fn matches(&self, header: Option<&Header>, id: &str, by_name: bool) -> bool {
+        (by_name || header.and_then(|h| h.id.as_deref()) == Some(id)) && self.cwd.as_ref().is_none_or(|target| header.and_then(|h| h.cwd.as_deref()).is_some_and(|c| same_folder(c, target)))
+    }
+
+    /// `find`, opening each candidate it judges: the header that chose a rollout is read from the handle it answers, so what is read
+    /// is the file that matched, whatever its path names by then.
+    fn find_open(&mut self, id: &str) -> Option<Found> {
+        let named = |f: &PathBuf| thread_id_of_name(f).as_deref() == Some(id);
+        let order: Vec<PathBuf> = self.files.iter().filter(|f| named(f)).chain(self.files.iter().filter(|f| !named(f))).cloned().collect();
+        for path in order {
+            let by_name = named(&path);
+            if by_name && self.cwd.is_none() {
+                return Some(Found { snap: Snapshot::open(&path).ok(), path, header: None });
+            }
+            if self.headers.get(&path).is_some_and(|cached| !self.matches(cached.as_ref(), id, by_name)) {
+                continue;
+            }
+            let snap = Snapshot::open(&path).ok();
+            let header = snap.as_ref().and_then(Snapshot::header);
+            self.headers.insert(path.clone(), header.clone());
+            if self.matches(header.as_ref(), id, by_name) {
+                return Some(Found { path, snap, header });
+            }
+        }
+        None
+    }
 }
 
-fn open_rollout(path: &Path, protected: &crate::protected::Protected) -> Option<File> {
-    let file = File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    (meta.is_file() && !protected.refuses(&meta).unwrap_or(true)).then_some(file)
+/// A rollout `find_open` chose: its handle, `None` when it cannot be opened, and the header it was chosen by, when one was read.
+struct Found {
+    path: PathBuf,
+    snap: Option<Snapshot>,
+    header: Option<Header>,
+}
+
+impl Found {
+    /// The handle, when it is a regular file PPM may read.
+    fn readable(&self, protected: &crate::protected::Protected) -> Option<&Snapshot> {
+        self.snap.as_ref().filter(|s| s.readable(protected))
+    }
+
+    /// Whether the survey read the header the rollout was chosen by (a rewrite in place between the two can change it).
+    fn still_chosen(&self, surveyed: &Survey) -> bool {
+        self.header.is_none() || surveyed.header == self.header
+    }
 }
 
 /// A spawned thread's transcript for its card: parsed with its own children `depth` levels down, its closing message or the error it
 /// died on as the report.
-fn load_subagent(folder: &mut Folder, seen: &mut std::collections::HashSet<String>, protected: &crate::protected::Protected, id: &str, depth: usize) -> Option<SubagentTranscript> {
+fn load_subagent(folder: &mut Folder, seen: &mut HashSet<String>, protected: &crate::protected::Protected, id: &str, depth: usize) -> Option<SubagentTranscript> {
     if depth == 0 || seen.contains(id) {
         return None;
     }
     seen.insert(id.to_owned());
-    let path = folder.find(id)?;
-    let file = open_rollout(&path, protected)?;
-    let surveyed = survey(&file).ok()?;
-    let reopened = open_rollout(&path, protected)?;
-    let mut nested = |child: &str| load_subagent(folder, seen, protected, child, depth - 1);
-    let messages = parse(&mut FileLines(reopened), surveyed.has_item_events, Mode::default(), &mut nested).ok()??;
-    let mut final_text = final_assistant_text(&messages);
-    if final_text.is_empty() {
-        final_text = surveyed.terminal_error;
+    for _ in 0..READ_ATTEMPTS {
+        let found = folder.find_open(id)?;
+        let snap = found.readable(protected)?;
+        checkpoint("opened");
+        let before = seen.clone();
+        let mut nested = |child: &str| load_subagent(folder, seen, protected, child, depth - 1);
+        match read_snapshot(snap, |_| Some(Mode::default()), &mut nested).ok()? {
+            Some((surveyed, parsed)) if found.still_chosen(&surveyed) => {
+                let messages = parsed?;
+                let mut final_text = final_assistant_text(&messages);
+                if final_text.is_empty() {
+                    final_text = surveyed.terminal_error;
+                }
+                let mut events = transcript_to_events(&messages);
+                if events.is_empty() && !final_text.is_empty() {
+                    events.push(json!({"type": "text", "content": final_text}));
+                }
+                return Some(SubagentTranscript { events, final_text });
+            }
+            _ => {
+                *seen = before;
+                folder.headers.remove(&found.path);
+            }
+        }
     }
-    let mut events = transcript_to_events(&messages);
-    if events.is_empty() && !final_text.is_empty() {
-        events.push(json!({"type": "text", "content": final_text}));
-    }
-    Some(SubagentTranscript { events, final_text })
+    None
 }
 
 /// The "earlier conversation was compacted" card that heads a compacted view; `#<index>` names the boundary to walk back from.
@@ -1051,19 +1232,29 @@ pub(crate) fn compact_card(summary: &str, thread_id: &str, index: usize, file: &
 /// the thread that ran in `cwd`, or it cannot be read.
 pub(crate) fn folder_messages(dir: &Path, thread_id: &str, cwd: Option<&str>, full: bool, protected: &crate::protected::Protected) -> (Vec<Value>, Option<PathBuf>) {
     let mut folder = Folder::new(dir, cwd);
-    let Some(path) = folder.find(thread_id) else { return (vec![], None) };
-    let Some(file) = open_rollout(&path, protected) else { return (vec![], None) };
-    let Ok(surveyed) = survey(&file) else { return (vec![], None) };
-    let Some(again) = open_rollout(&path, protected) else { return (vec![], None) };
-    let mut seen = std::collections::HashSet::from([thread_id.to_owned()]);
-    let mut load = |id: &str| load_subagent(&mut folder, &mut seen, protected, id, SUBAGENT_DEPTH);
-    let Ok(Some(mut messages)) = parse(&mut FileLines(again), surveyed.has_item_events, Mode { full, pre_compact_index: None }, &mut load) else { return (vec![], None) };
-    if !full {
-        if let Some(last) = surveyed.summaries.last() {
-            messages.insert(0, compact_card(last, thread_id, surveyed.summaries.len(), &path));
+    for _ in 0..READ_ATTEMPTS {
+        let Some(found) = folder.find_open(thread_id) else { return (vec![], None) };
+        let Some(snap) = found.readable(protected) else { return (vec![], None) };
+        checkpoint("opened");
+        let mut seen = HashSet::from([thread_id.to_owned()]);
+        let mut load = |id: &str| load_subagent(&mut folder, &mut seen, protected, id, SUBAGENT_DEPTH);
+        let Ok(read) = read_snapshot(snap, |_| Some(Mode { full, pre_compact_index: None }), &mut load) else { return (vec![], None) };
+        match read {
+            Some((surveyed, parsed)) if found.still_chosen(&surveyed) => {
+                let Some(mut messages) = parsed else { return (vec![], None) };
+                if !full {
+                    if let Some(last) = surveyed.summaries.last() {
+                        messages.insert(0, compact_card(last, thread_id, surveyed.summaries.len(), &found.path));
+                    }
+                }
+                return (messages, Some(found.path));
+            }
+            _ => {
+                folder.headers.remove(&found.path);
+            }
         }
     }
-    (messages, Some(path))
+    (vec![], None)
 }
 
 /// Where a thread's rollouts may be, in the order they are searched (`codexSessionsDirs`): every Codex account's `sessions`, the
@@ -1121,26 +1312,29 @@ pub(crate) fn thread_messages(dirs: &[PathBuf], thread_id: &str, cwd: &str, full
 }
 
 /// One pre-compact segment (`getCodexPreCompactMessages` after its checks): the stretch that ends at the boundary `before` names (the
-/// newest when it names none), headed by the previous boundary's card when there is one. `resolved` is the rollout's real path.
-pub(crate) fn pre_compact_segment(resolved: &Path, file: File, before: Option<&str>, thread_id: &str) -> std::io::Result<Vec<Value>> {
-    let surveyed = survey(&file)?;
-    if surveyed.summaries.is_empty() {
-        return Ok(vec![]);
-    }
+/// newest when it names none), headed by the previous boundary's card when there is one; nothing when the rollout did not run in
+/// `requested_cwd`. `resolved` is the rollout's real path. `Ok(None)` when the file changed between the passes.
+fn pre_compact_segment(resolved: &Path, snap: &Snapshot, requested_cwd: Option<&str>, before: Option<&str>) -> io::Result<Option<Vec<Value>>> {
     static INDEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#([0-9]+)$").unwrap());
     let asked = before.and_then(|b| INDEX.captures(b)).and_then(|c| c[1].parse::<f64>().ok()).unwrap_or(f64::NAN);
-    let count = surveyed.summaries.len();
-    let index = if asked >= 1.0 && asked <= count as f64 { asked as usize } else { count };
-    let mut again = file;
-    use std::io::Seek;
-    again.rewind()?;
-    let segment = parse(&mut FileLines(again), surveyed.has_item_events, Mode { full: false, pre_compact_index: Some(index) }, &mut no_subagents)?.unwrap_or_default();
-    if index < 2 {
-        return Ok(segment);
+    let index_of = |s: &Survey| if asked >= 1.0 && asked <= s.summaries.len() as f64 { asked as usize } else { s.summaries.len() };
+    let wanted = |s: &Survey| {
+        !s.summaries.is_empty() && requested_cwd.is_none_or(|target| s.header.as_ref().and_then(|h| h.cwd.as_deref()).is_some_and(|c| norm_path(c) == norm_path(target)))
+    };
+    let mode_of = |s: &Survey| wanted(s).then(|| Mode { full: false, pre_compact_index: Some(index_of(s)) });
+    let Some((surveyed, segment)) = read_snapshot(snap, mode_of, &mut no_subagents)? else { return Ok(None) };
+    if !wanted(&surveyed) {
+        return Ok(Some(vec![]));
     }
-    let mut out = vec![compact_card(&surveyed.summaries[index - 2], thread_id, index - 1, resolved)];
+    let segment = segment.unwrap_or_default();
+    let index = index_of(&surveyed);
+    if index < 2 {
+        return Ok(Some(segment));
+    }
+    let thread_id = surveyed.header.as_ref().and_then(|h| h.id.clone()).or_else(|| thread_id_of_name(resolved)).unwrap_or_default();
+    let mut out = vec![compact_card(&surveyed.summaries[index - 2], &thread_id, index - 1, resolved)];
     out.extend(segment);
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// `normPath` as `withinCodexSessions` normalizes it: `path.resolve`, and on Windows lower case with forward slashes.
@@ -1207,19 +1401,25 @@ pub(crate) fn pre_compact(file: &str, requested_cwd: Option<&str>, before: Optio
     if info.len() > PRE_COMPACT_MAX_BYTES {
         return Err("Transcript too large".into());
     }
-    let file = File::open(&resolved).map_err(|_| "File not found".to_string())?;
-    let meta = file.metadata().map_err(|_| "File not found".to_string())?;
-    if !meta.is_file() || protected.refuses(&meta).unwrap_or(true) {
-        return Err("Access denied: protected file".into());
-    }
-    let header = read_header(&resolved);
-    if let Some(target) = requested_cwd {
-        if !header.as_ref().and_then(|h| h.cwd.as_deref()).is_some_and(|c| norm_path(c) == norm_path(target)) {
-            return Ok(vec![]);
+    // Every check from here on, and the read, is of the file opened: its size then is all that is read. A read whose passes
+    // disagree opens the file again, which takes whatever length a rewrite left.
+    for _ in 0..READ_ATTEMPTS {
+        let snap = Snapshot::open(&resolved).map_err(|_| "File not found".to_string())?;
+        if !snap.meta.is_file() {
+            return Err("Not a regular file".into());
+        }
+        if snap.len() > PRE_COMPACT_MAX_BYTES {
+            return Err("Transcript too large".into());
+        }
+        if protected.refuses(&snap.meta).unwrap_or(true) {
+            return Err("Access denied: protected file".into());
+        }
+        checkpoint("opened");
+        if let Some(out) = pre_compact_segment(&resolved, &snap, requested_cwd, before).map_err(|_| "File not found".to_string())? {
+            return Ok(out);
         }
     }
-    let thread_id = header.and_then(|h| h.id).or_else(|| thread_id_of_name(&resolved)).unwrap_or_default();
-    pre_compact_segment(&resolved, file, before, &thread_id).map_err(|_| "File not found".to_string())
+    Err("Transcript changed while it was read".into())
 }
 
 #[cfg(test)]
