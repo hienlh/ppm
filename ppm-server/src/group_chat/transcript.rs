@@ -14,7 +14,6 @@ fn missing() -> api::Failure {
 /// `parseJsonlTranscript(path)` and `parseTranscriptConfig(path)`: the whole transcript, read as it
 /// is parsed, so no size refuses it. None when there is no file.
 fn transcript(s: &Server, path: &std::path::Path) -> Result<Option<serde_json::Value>, api::Failure> {
-    use crate::basic::jsonl_parse::{parse_lines, window_lines, Msg, Options};
     let file = match crate::platform::open_regular_nofollow(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -24,10 +23,22 @@ fn transcript(s: &Server, path: &std::path::Path) -> Result<Option<serde_json::V
     if !meta.is_file() || s.protected.refuses(&meta).map_err(|e| api::bad(e.to_string()))? {
         return Err(api::Failure(StatusCode::FORBIDDEN, "Protected file".into()));
     }
-    let session_dir = path.with_extension("");
-    let lines = window_lines(file, 0, None).map_err(|e| api::bad(e.to_string()))?;
-    let messages: Vec<serde_json::Value> = parse_lines(lines, &Options { before_uuid: None, one_segment: false, session_dir: Some(&session_dir) }).iter().map(Msg::to_value).collect();
-    Ok(Some(json!({"messages": messages, "config": history::transcript_config(path)})))
+    // A read that fails part way escapes the reference's route, a 500, never a shorter transcript.
+    read_transcript(file, &path.with_extension(""))
+        .map(Some)
+        .map_err(|e| api::Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// The messages and the input settings in one pass over the file that was checked: the pathname is
+/// never opened again, so a transcript replaced mid-read cannot lend the answer its settings.
+fn read_transcript<R: std::io::Read + std::io::Seek>(file: R, session_dir: &std::path::Path) -> std::io::Result<serde_json::Value> {
+    use crate::basic::jsonl_parse::{parse_lines, Msg, Options, WindowLines};
+    let mut lines = WindowLines::new(file, 0, None)?;
+    let mut config = history::TranscriptConfig::default();
+    let parsed = parse_lines((&mut lines).inspect(|line| config.feed(line)), &Options { before_uuid: None, one_segment: false, session_dir: Some(session_dir) });
+    lines.finish()?;
+    let messages: Vec<serde_json::Value> = parsed.iter().map(Msg::to_value).collect();
+    Ok(json!({"messages": messages, "config": config.into_value()}))
 }
 
 pub(super) async fn read(
@@ -60,4 +71,67 @@ pub(super) async fn read(
         let archive=state.home.join("teams").join(name).join("transcripts").join(filename);
         Ok(api::ok(transcript(&state,&archive)?.ok_or_else(missing)?))
     }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(cwd: &str, text: &str) -> String {
+        json!({"type":"user","uuid":format!("u-{text}"),"parentUuid":null,"cwd":cwd,"version":"2.1","timestamp":"2026-12-04T00:00:00.000Z","message":{"role":"user","content":text}}).to_string() + "\n"
+    }
+
+    fn contents(answer: &serde_json::Value) -> Vec<String> {
+        answer["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_str().map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn a_transcript_replaced_after_it_was_opened_answers_wholly_from_the_opened_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, record("/from-a", "message from A")).unwrap();
+        let opened = crate::platform::open_regular_nofollow(&path).unwrap();
+        // Another transcript takes the pathname before the read: a second open would see it.
+        let other = dir.path().join("other.jsonl");
+        std::fs::write(&other, record("/from-b", "message from B")).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let replaced = read_transcript(crate::platform::open_regular_nofollow(&path).unwrap(), &dir.path().join("s")).unwrap();
+        assert_eq!((replaced["config"]["cwd"].as_str(), contents(&replaced)), (Some("/from-b"), vec!["message from B".to_string()]));
+
+        let answer = read_transcript(opened, &dir.path().join("s")).unwrap();
+        assert_eq!(answer["config"], json!({"cwd": "/from-a", "version": "2.1"}));
+        assert_eq!(contents(&answer), ["message from A"]);
+    }
+
+    /// Hands out `good` bytes, then fails every read.
+    struct FailsAfter {
+        data: std::io::Cursor<Vec<u8>>,
+        good: u64,
+    }
+
+    impl std::io::Read for FailsAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let left = self.good.saturating_sub(self.data.position());
+            if left == 0 {
+                return Err(std::io::Error::other("disk went away"));
+            }
+            let n = buf.len().min(left as usize);
+            std::io::Read::read(&mut self.data, &mut buf[..n])
+        }
+    }
+
+    impl std::io::Seek for FailsAfter {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            std::io::Seek::seek(&mut self.data, to)
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_after_one_line_is_an_error_not_a_shorter_transcript() {
+        let first = record("/p", "first");
+        let data = (first.clone() + &record("/p", "second")).into_bytes();
+        let reader = FailsAfter { data: std::io::Cursor::new(data), good: first.len() as u64 };
+        let err = read_transcript(reader, std::path::Path::new("/nonexistent/s")).unwrap_err();
+        assert_eq!(err.to_string(), "disk went away");
+    }
 }

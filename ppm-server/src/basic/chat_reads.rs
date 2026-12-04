@@ -1,6 +1,6 @@
 //! Chat reads that rebuild state from a transcript: the Task* list, one compaction segment, the context meter.
 use super::chat_misc::transcript_of;
-use super::jsonl_parse::{parse_lines, window_lines, Msg, Options};
+use super::jsonl_parse::{parse_lines, window_lines, Msg, Options, WindowLines};
 use super::settings_config::{js_number, js_string};
 use super::turns::{prompt_text_of, session_file};
 use super::{query_first, resolve};
@@ -86,7 +86,7 @@ fn status_of(message: &str) -> StatusCode {
 }
 
 /// A transcript's lines from `from` to `to` (the end when absent), read as they are parsed.
-fn lines_of(path: &FsPath, from: u64, to: Option<u64>) -> std::io::Result<impl Iterator<Item = String>> {
+fn lines_of(path: &FsPath, from: u64, to: Option<u64>) -> std::io::Result<WindowLines<std::fs::File>> {
     window_lines(std::fs::File::open(path)?, from, to)
 }
 
@@ -226,9 +226,11 @@ async fn tasks(State(s): State<Server>, Path((name, id)): Path<(String, String)>
     let Some(file) = transcript.file.filter(|_| transcript.exists) else { return Ok(ok(json!([]))) };
     let outcome = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
         let real = validate_jsonl(&file.to_string_lossy(), MAX_FILE_BYTES)?;
-        let lines = lines_of(&real, 0, None).map_err(|e| e.to_string())?;
+        let mut lines = lines_of(&real, 0, None).map_err(|e| e.to_string())?;
         let session_dir = real.with_extension("");
-        Ok(aggregate(&parse_lines(lines, &Options { before_uuid: None, one_segment: false, session_dir: Some(&session_dir) })))
+        let parsed = parse_lines(&mut lines, &Options { before_uuid: None, one_segment: false, session_dir: Some(&session_dir) });
+        lines.finish().map_err(|e| e.to_string())?;
+        Ok(aggregate(&parsed))
     })
     .await
     .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -311,9 +313,10 @@ async fn pre_compact(State(s): State<Server>, Path(name): Path<String>, RawQuery
         if bytes > MAX_SEGMENT_BYTES {
             return Err(format!("Segment too large: {}MB exceeds {}MB limit", js_mib(bytes), js_mib(MAX_SEGMENT_BYTES)));
         }
-        let lines = lines_of(&real, from, to).map_err(|e| e.to_string())?;
+        let mut lines = lines_of(&real, from, to).map_err(|e| e.to_string())?;
         let session_dir = real.with_extension("");
-        let parsed = parse_lines(lines, &Options { before_uuid: before.as_deref(), one_segment: true, session_dir: Some(&session_dir) });
+        let parsed = parse_lines(&mut lines, &Options { before_uuid: before.as_deref(), one_segment: true, session_dir: Some(&session_dir) });
+        lines.finish().map_err(|e| e.to_string())?;
         let mut messages: Vec<Value> = parsed.iter().map(Msg::to_value).collect();
         // Stamp each message with its turn, by record uuid, the way the history paths do.
         let id = real.file_stem().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();

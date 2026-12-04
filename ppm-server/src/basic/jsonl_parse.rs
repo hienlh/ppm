@@ -541,33 +541,68 @@ pub(crate) fn parse(lines: &[String], opts: &Options) -> Vec<Msg> {
 /// `readLines(file, fromByte, toByte)`: the lines of a byte window, each decoded with replacement.
 /// A window starting inside a record drops what is left of it, by position (a record's tail can be a
 /// smaller document that parses), and a last line with no newline yet is still yielded.
-pub(crate) fn window_lines(mut file: std::fs::File, from: u64, to: Option<u64>) -> std::io::Result<impl Iterator<Item = String>> {
-    use std::io::{BufRead, Read, Seek, SeekFrom};
-    // One byte before the offset, so the first piece is always the partial record (empty when the
-    // offset is a line start) and dropping it is unconditional.
-    let start = from.saturating_sub(1);
-    file.seek(SeekFrom::Start(start))?;
-    let limit = to.map_or(u64::MAX, |t| t.saturating_sub(start));
-    let mut reader = std::io::BufReader::with_capacity(1 << 20, file.take(limit));
-    let mut partial = from > 0;
-    let mut raw = Vec::new();
-    Ok(std::iter::from_fn(move || loop {
-        raw.clear();
-        if !matches!(reader.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+pub(crate) fn window_lines(file: std::fs::File, from: u64, to: Option<u64>) -> std::io::Result<WindowLines<std::fs::File>> {
+    WindowLines::new(file, from, to)
+}
+
+/// The lines of a byte window. A read that fails ends the lines and is kept: `finish` hands it back,
+/// so a history cut short by an I/O error is an error, not a shorter history (`readLines` throws).
+pub(crate) struct WindowLines<R> {
+    reader: std::io::BufReader<std::io::Take<R>>,
+    partial: bool,
+    raw: Vec<u8>,
+    error: Option<std::io::Error>,
+}
+
+impl<R: std::io::Read + std::io::Seek> WindowLines<R> {
+    pub(crate) fn new(mut file: R, from: u64, to: Option<u64>) -> std::io::Result<Self> {
+        use std::io::SeekFrom;
+        // One byte before the offset, so the first piece is always the partial record (empty when the
+        // offset is a line start) and dropping it is unconditional.
+        let start = from.saturating_sub(1);
+        file.seek(SeekFrom::Start(start))?;
+        let limit = to.map_or(u64::MAX, |t| t.saturating_sub(start));
+        Ok(WindowLines { reader: std::io::BufReader::with_capacity(1 << 20, file.take(limit)), partial: from > 0, raw: Vec::new(), error: None })
+    }
+
+    /// The read error that ended the lines, if one did.
+    pub(crate) fn finish(self) -> std::io::Result<()> {
+        self.error.map_or(Ok(()), Err)
+    }
+}
+
+impl<R: std::io::Read> Iterator for WindowLines<R> {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        use std::io::BufRead;
+        if self.error.is_some() {
             return None;
         }
-        let complete = raw.last() == Some(&b'\n');
-        if complete {
-            raw.pop();
-        }
-        if std::mem::take(&mut partial) {
-            if complete {
-                continue;
+        loop {
+            self.raw.clear();
+            match self.reader.read_until(b'\n', &mut self.raw) {
+                Ok(0) => return None,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.error = Some(e);
+                    return None;
+                }
             }
-            return None;
+            let complete = self.raw.last() == Some(&b'\n');
+            if complete {
+                self.raw.pop();
+            }
+            if std::mem::take(&mut self.partial) {
+                if complete {
+                    continue;
+                }
+                return None;
+            }
+            return Some(String::from_utf8_lossy(&self.raw).into_owned());
         }
-        return Some(String::from_utf8_lossy(&raw).into_owned());
-    }))
+    }
 }
 
 /// `parseJsonlTranscript` over lines as they are read: one line held at a time, so what it costs is
@@ -623,6 +658,44 @@ pub(crate) fn parse_lines<S: AsRef<str>>(lines: impl IntoIterator<Item = S>, opt
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    /// Hands out `good` bytes, then fails every read.
+    struct FailsAfter {
+        data: std::io::Cursor<Vec<u8>>,
+        good: u64,
+    }
+
+    impl std::io::Read for FailsAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let left = self.good.saturating_sub(self.data.position());
+            if left == 0 {
+                return Err(std::io::Error::other("disk went away"));
+            }
+            let n = buf.len().min(left as usize);
+            std::io::Read::read(&mut self.data, &mut buf[..n])
+        }
+    }
+
+    impl std::io::Seek for FailsAfter {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            std::io::Seek::seek(&mut self.data, to)
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_after_one_line_ends_the_lines_and_finish_reports_it() {
+        let data = b"{\"a\":1}\n{\"b\":2}\n".to_vec();
+        let mut lines = WindowLines::new(FailsAfter { data: std::io::Cursor::new(data), good: 8 }, 0, None).unwrap();
+        assert_eq!(lines.next().as_deref(), Some("{\"a\":1}"));
+        assert_eq!(lines.next(), None);
+        assert_eq!(lines.next(), None, "nothing is read after the error");
+        assert_eq!(lines.finish().unwrap_err().to_string(), "disk went away");
+
+        // A read that reaches the end is no error.
+        let mut whole = WindowLines::new(std::io::Cursor::new(b"x\ny".to_vec()), 0, None).unwrap();
+        assert_eq!((&mut whole).collect::<Vec<_>>(), ["x", "y"]);
+        assert!(whole.finish().is_ok());
+    }
     use std::io::Write;
 
     fn file(text: &str) -> std::fs::File {

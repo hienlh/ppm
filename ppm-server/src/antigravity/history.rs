@@ -622,15 +622,17 @@ fn load_history_inner(
     let mut steps: Vec<Value> = Vec::new();
     let mut wanted_full: HashSet<i64> = HashSet::new();
     let mut reader = BufReader::new(file);
-    let mut line = String::new();
+    let mut raw = Vec::new();
     loop {
-        line.clear();
-        let Ok(n) = reader.read_line(&mut line) else {
-            break;
-        };
-        if n == 0 {
-            break;
+        raw.clear();
+        // `readFileSync(path, "utf-8")` inside the reference's `try`: bytes that are not UTF-8 are
+        // replaced, and a read that fails part way answers no history at all, never a shorter one.
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return Ok(vec![]),
         }
+        let line = String::from_utf8_lossy(&raw);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -656,13 +658,18 @@ fn load_history_inner(
                 {
                     let mut full_reader = BufReader::new(full_file);
                     loop {
-                        line.clear();
-                        let Ok(n) = full_reader.read_line(&mut line) else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
+                        raw.clear();
+                        // A full transcript that fails part way is not used at all: the reference
+                        // falls back to the compact lines.
+                        match full_reader.read_until(b'\n', &mut raw) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(_) => {
+                                full_by_index.clear();
+                                break;
+                            }
                         }
+                        let line = String::from_utf8_lossy(&raw);
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -1913,6 +1920,27 @@ pub fn extract_session_title_from_dirs(brain_dirs: &[PathBuf], session_id: &str)
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_step_with_bytes_that_are_not_utf8_does_not_cut_the_history_short() {
+        // `readFileSync(path, "utf-8")` replaces such bytes and reads on.
+        let dir = tempfile::tempdir().unwrap();
+        let brain = dir.path().join("brain");
+        let sid = "aaaaaaaa-1111-2222-3333-555555555555";
+        let logs = brain.join(sid).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T00:00:00.000Z","content":"<USER_REQUEST>\nfirst question\n</USER_REQUEST>"}).to_string().as_bytes());
+        bytes.extend_from_slice(b"\n{\"step_index\":1,\"type\":\"GENERIC\",\"source\":\"SYSTEM\",\"content\":\"bad \xff\xfe bytes\"}\n");
+        bytes.extend_from_slice(json!({"step_index":2,"type":"USER_INPUT","created_at":"2026-12-01T00:01:00.000Z","content":"<USER_REQUEST>\nsecond question\n</USER_REQUEST>"}).to_string().as_bytes());
+        bytes.push(b'\n');
+        std::fs::write(logs.join("transcript.jsonl"), bytes).unwrap();
+
+        let mut seen = HashSet::new();
+        let messages = load_history_inner(sid, std::slice::from_ref(&brain), 0, &mut seen).expect("the history opens");
+        let users: Vec<&str> = messages.iter().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str()).collect();
+        assert!(users.last().is_some_and(|c| c.contains("second question")), "{users:?}");
+    }
 
     #[test]
     fn a_transcript_past_50_mib_and_its_full_transcript_are_read_whole() {

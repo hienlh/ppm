@@ -127,27 +127,39 @@ pub(crate) fn claude_full_messages(s: &Server, path: &std::path::Path, id: &str)
     }
     let session_dir = path.with_extension("");
     let options = crate::basic::jsonl_parse::Options { before_uuid: None, one_segment: false, session_dir: Some(&session_dir) };
-    if let Ok(lines) = crate::basic::jsonl_parse::window_lines(file, from, None) {
-        let parsed = crate::basic::jsonl_parse::parse_lines(lines, &options);
-        if !parsed.is_empty() {
-            return Ok(parsed.iter().map(crate::basic::jsonl_parse::Msg::to_value).collect());
-        }
+    // A read that fails part way falls back to the conversation, as the reference's `catch` does: a
+    // cut-short parse is never answered as the whole history.
+    let parsed = crate::basic::jsonl_parse::window_lines(file, from, None).ok().and_then(|mut lines| {
+        let parsed = crate::basic::jsonl_parse::parse_lines(&mut lines, &options);
+        lines.finish().ok().map(|()| parsed)
+    });
+    if let Some(parsed) = parsed.filter(|p| !p.is_empty()) {
+        return Ok(parsed.iter().map(crate::basic::jsonl_parse::Msg::to_value).collect());
     }
     claude_history(s, path, id)
 }
 
 /// `parseTranscriptConfig`: the first value of each input setting the transcript's records carry,
 /// read until all five are found; null when none is.
-pub(crate) fn transcript_config(path: &std::path::Path) -> Value {
-    let Ok(file) = crate::platform::open_regular_nofollow(path) else { return Value::Null };
-    let Ok(lines) = crate::basic::jsonl_parse::window_lines(file, 0, None) else { return Value::Null };
-    let mut config = serde_json::Map::new();
-    for line in lines {
-        let trimmed = crate::basic::appearance::js_trim(&line);
-        if trimmed.is_empty() {
-            continue;
+/// Fed the lines of the same pass that parses the messages, so the settings and the messages come
+/// from one opened file.
+#[derive(Default)]
+pub(crate) struct TranscriptConfig {
+    config: serde_json::Map<String, Value>,
+    done: bool,
+}
+
+impl TranscriptConfig {
+    pub(crate) fn feed(&mut self, line: &str) {
+        if self.done {
+            return;
         }
-        let Ok(record) = serde_json::from_str::<Value>(trimmed) else { continue };
+        let config = &mut self.config;
+        let trimmed = crate::basic::appearance::js_trim(line);
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(trimmed) else { return };
         for key in ["cwd", "gitBranch", "version", "permissionMode"] {
             if !config.contains_key(key) && record[key].is_string() {
                 config.insert(key.into(), record[key].clone());
@@ -160,11 +172,12 @@ pub(crate) fn transcript_config(path: &std::path::Path) -> Value {
                 config.insert("model".into(), model.clone());
             }
         }
-        if ["model", "cwd", "gitBranch", "version", "permissionMode"].iter().all(|k| config.get(*k).and_then(Value::as_str).is_some_and(|v| !v.is_empty())) {
-            break;
-        }
+        self.done = ["model", "cwd", "gitBranch", "version", "permissionMode"].iter().all(|k| config.get(*k).and_then(Value::as_str).is_some_and(|v| !v.is_empty()));
     }
-    if config.is_empty() { Value::Null } else { Value::Object(config) }
+
+    pub(crate) fn into_value(self) -> Value {
+        if self.config.is_empty() { Value::Null } else { Value::Object(self.config) }
+    }
 }
 pub(crate) fn load_project_messages(s: &Server, path: &str, id: &str, provider_id: &str) -> Result<Vec<Value>, api::Failure> {
     if provider_id == "codex" {
@@ -566,9 +579,14 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(transcript_config(&path), json!({"cwd": "/p", "version": "2.1", "model": "m1"}));
+        let config_of = |path: &Path| {
+            let mut config = TranscriptConfig::default();
+            std::fs::read_to_string(path).unwrap().split('\n').for_each(|l| config.feed(l));
+            config.into_value()
+        };
+        assert_eq!(config_of(&path), json!({"cwd": "/p", "version": "2.1", "model": "m1"}));
         std::fs::write(&path, "{\"type\":\"user\"}\n").unwrap();
-        assert_eq!(transcript_config(&path), Value::Null);
+        assert_eq!(config_of(&path), Value::Null);
     }
 
     #[test]
