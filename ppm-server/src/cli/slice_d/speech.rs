@@ -7,7 +7,7 @@ use super::{
     cmdr::{Cmd, Matches},
     encode_uri_component,
     ext::{js_stringify, request},
-    js_field, js_number_string, js_truthy, js_value_string, ReqOpts, C_CYAN, C_DIM, C_GREEN,
+    js_field, js_number_string, js_to_number, js_truthy, js_value_string, ReqOpts, C_CYAN, C_DIM, C_GREEN,
     C_RESET, C_YELLOW, LONG_REQUEST_TIMEOUT,
 };
 use crate::{basic::appearance::js_trim, cli::client::CliClient};
@@ -72,15 +72,6 @@ pub(super) fn family() -> Cmd {
 // status and install
 // =========================================================================
 
-/// A JSON value as the number JS reads in arithmetic: `null` is 0, a number itself, else NaN.
-fn num(v: &Value) -> f64 {
-    match v {
-        Value::Null => 0.0,
-        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
-        _ => f64::NAN,
-    }
-}
-
 /// `Number.prototype.toFixed(0)`: a half rounds away from zero, a magnitude from 1e21 up prints as
 /// `String(x)`, and zero (either sign) prints `0`.
 fn to_fixed0(x: f64) -> String {
@@ -93,15 +84,16 @@ fn to_fixed0(x: f64) -> String {
     format!("{}", x.round())
 }
 
-/// `mb`: `${(bytes / 1024 / 1024).toFixed(0)} MB`.
-fn mb(bytes: &Value) -> String {
-    format!("{} MB", to_fixed0(num(bytes) / 1024.0 / 1024.0))
+/// `mb`: the size in megabytes with `toFixed(0)`; `bytes` is the field as JS arithmetic reads it.
+fn mb(bytes: f64) -> String {
+    format!("{} MB", to_fixed0(bytes / 1024.0 / 1024.0))
 }
 
 /// `describeJob`: the phase, and the bytes received of the total once the total is known.
 fn describe_job(job: &Value) -> String {
-    let size = if num(&job["totalBytes"]) > 0.0 {
-        format!(" {} / {}", mb(&job["receivedBytes"]), mb(&job["totalBytes"]))
+    let total = js_to_number(job.get("totalBytes"));
+    let size = if total > 0.0 {
+        format!(" {} / {}", mb(js_to_number(job.get("receivedBytes"))), mb(total))
     } else {
         String::new()
     };
@@ -459,11 +451,9 @@ mod tests {
 
     #[test]
     fn sizes_print_in_megabytes_and_a_job_names_its_phase() {
-        assert_eq!(mb(&json!(1_572_864)), "2 MB"); // 1.5 MB: a half rounds up
-        assert_eq!(mb(&json!(524_288)), "1 MB"); // 0.5 MB
-        assert_eq!(mb(&json!(null)), "0 MB");
-        assert_eq!(mb(&Value::Null), "0 MB");
-        assert_eq!(mb(&json!("x")), "NaN MB");
+        assert_eq!(mb(1_572_864.0), "2 MB"); // 1.5 MB: a half rounds up
+        assert_eq!(mb(524_288.0), "1 MB"); // 0.5 MB
+        assert_eq!(mb(f64::NAN), "NaN MB");
         assert_eq!(describe_job(&json!({"phase": "download", "receivedBytes": 3_145_728, "totalBytes": 10_485_760})), "download 3 MB / 10 MB");
         assert_eq!(describe_job(&json!({"phase": "build", "receivedBytes": 5, "totalBytes": 0})), "build");
         assert_eq!(describe_job(&json!({})), "undefined");
@@ -598,5 +588,26 @@ mod tests {
         assert_eq!(date_part(&Value::Null), "");
         // Nine ASCII units then an astral character: only its first surrogate fits.
         assert_eq!(date_part(&json!("123456789😀")), "123456789\u{fffd}");
+    }
+
+    #[test]
+    fn a_job_reads_its_byte_counts_the_way_javascript_arithmetic_does() {
+        let job = |received: Value| {
+            describe_job(&json!({"phase": "download", "totalBytes": 1_048_576, "receivedBytes": received}))
+        };
+        // A missing count is `undefined` (NaN), an explicit null is 0, text and booleans coerce.
+        assert_eq!(describe_job(&json!({"phase": "download", "totalBytes": 1_048_576})), "download NaN MB / 1 MB");
+        assert_eq!(describe_job(&json!({"phase": "download", "totalBytes": 1_048_576, "receivedBytes": null})), "download 0 MB / 1 MB");
+        assert_eq!(job(json!("1048576")), "download 1 MB / 1 MB");
+        assert_eq!(job(json!(" 0x100000 ")), "download 1 MB / 1 MB");
+        assert_eq!(job(json!("")), "download 0 MB / 1 MB");
+        assert_eq!(job(json!("lots")), "download NaN MB / 1 MB");
+        assert_eq!(job(json!(true)), "download 0 MB / 1 MB");
+        assert_eq!(job(json!([1_048_576])), "download 1 MB / 1 MB");
+        // The total decides whether sizes show at all: text that reads as a positive number does.
+        assert_eq!(describe_job(&json!({"phase": "p", "totalBytes": "2097152", "receivedBytes": 0})), "p 0 MB / 2 MB");
+        assert_eq!(describe_job(&json!({"phase": "p", "totalBytes": null})), "p");
+        assert_eq!(describe_job(&json!({"phase": "p"})), "p");
+        assert_eq!(describe_job(&json!({"phase": "p", "totalBytes": "x"})), "p");
     }
 }

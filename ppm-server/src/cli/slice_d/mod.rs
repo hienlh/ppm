@@ -417,6 +417,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_field_converts_the_way_javascript_arithmetic_does() {
+        let n = |v: Value| js_to_number(Some(&v));
+        assert!(js_to_number(None).is_nan());
+        assert_eq!(n(json!(null)), 0.0);
+        assert_eq!(n(json!(true)), 1.0);
+        assert_eq!(n(json!(false)), 0.0);
+        assert_eq!(n(json!(2.5)), 2.5);
+        assert_eq!(n(json!("")), 0.0);
+        assert_eq!(n(json!("  ")), 0.0);
+        assert_eq!(n(json!(" 12 ")), 12.0);
+        assert_eq!(n(json!("0x10")), 16.0);
+        assert_eq!(n(json!("1e3")), 1000.0);
+        assert_eq!(n(json!("Infinity")), f64::INFINITY);
+        assert_eq!(n(json!("-Infinity")), f64::NEG_INFINITY);
+        assert_eq!(n(json!("1e999")), f64::INFINITY);
+        assert!(n(json!("12px")).is_nan());
+        assert!(n(json!("1_0")).is_nan());
+        assert_eq!(n(json!([])), 0.0);
+        assert_eq!(n(json!([7])), 7.0);
+        assert!(n(json!([1, 2])).is_nan());
+        assert!(n(json!({})).is_nan());
+    }
+
+    #[test]
     fn numbers_print_the_way_javascript_prints_them() {
         for (f, want) in [
             (0.0, "0"),
@@ -440,6 +464,42 @@ mod tests {
             assert_eq!(js_number_string(f), want, "for {f:e}");
         }
         assert_eq!(js_value_string(&json!([1, null, 1e20, "x"])), "1,,100000000000000000000,x");
+    }
+}
+
+/// `Number(text)` for any string: blank is 0, `Infinity` spells as itself, decimal text may
+/// overflow to infinity, and anything unreadable is NaN.
+pub(crate) fn js_str_to_number(text: &str) -> f64 {
+    let t = js_trim(text);
+    match t {
+        "" => 0.0,
+        "Infinity" | "+Infinity" => f64::INFINITY,
+        "-Infinity" => f64::NEG_INFINITY,
+        _ => js_number(t).unwrap_or_else(|| {
+            // `js_number` refuses an overflowing literal such as `1e999`; JS reads it as Infinity.
+            let body = t.strip_prefix(['+', '-']).unwrap_or(t);
+            let decimal = body.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+                && body.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'));
+            match t.parse::<f64>() {
+                Ok(f) if decimal && f.is_infinite() => f,
+                _ => f64::NAN,
+            }
+        }),
+    }
+}
+
+/// The number JS arithmetic and `>` make of a field (`undefined` is NaN, `null` 0, `true` 1, text
+/// is read as `Number(text)`, an array through its comma-joined text, an object is NaN). Pass
+/// `v.get(key)` so a missing key stays apart from an explicit `null`.
+pub(crate) fn js_to_number(v: Option<&Value>) -> f64 {
+    match v {
+        None => f64::NAN,
+        Some(Value::Null) => 0.0,
+        Some(Value::Bool(b)) => f64::from(u8::from(*b)),
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(f64::NAN),
+        Some(Value::String(s)) => js_str_to_number(s),
+        Some(array @ Value::Array(_)) => js_str_to_number(&js_value_string(array)),
+        Some(Value::Object(_)) => f64::NAN,
     }
 }
 

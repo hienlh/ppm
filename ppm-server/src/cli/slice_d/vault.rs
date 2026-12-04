@@ -5,7 +5,8 @@
 use super::{
     cmdr::{Cmd, Matches},
     ext::{js_stringify, request},
-    js_field, js_number_string, js_truthy, js_value_string, ReqOpts, C_GREEN, C_RESET, C_YELLOW,
+    js_field, js_number_string, js_to_number, js_truthy, js_value_string, ReqOpts, C_GREEN, C_RESET,
+    C_YELLOW,
 };
 use crate::cli::client::CliClient;
 use serde_json::{json, Value};
@@ -28,19 +29,10 @@ pub(super) fn family() -> Cmd {
         ))
 }
 
-/// A JSON value as the number JS would read it in arithmetic: `null` is 0, a number itself,
-/// anything else (absent, text, …) NaN.
-fn num(v: &Value) -> f64 {
-    match v {
-        Value::Null => 0.0,
-        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
-        _ => f64::NAN,
-    }
-}
-
-/// `left`: `${Math.max(0, Math.round((until - Date.now()) / 1000))}s`.
-fn left(until: &Value, now_ms: f64) -> String {
-    let seconds = (num(until) - now_ms) / 1000.0;
+/// `left`: the seconds until `until`, rounded and floored at 0, then `s`. `until` is the field as
+/// JS arithmetic reads it: a missing one is `undefined` (NaN), text that reads as a number is one.
+fn left(until: Option<&Value>, now_ms: f64) -> String {
+    let seconds = (js_to_number(until) - now_ms) / 1000.0;
     // `Math.round` rounds a half up (toward +Infinity); `Math.max(0, …)` keeps NaN.
     let rounded = (seconds + 0.5).floor();
     let clamped = if rounded.is_nan() { rounded } else { rounded.max(0.0) };
@@ -58,8 +50,8 @@ fn status_lines(s: &Value, now_ms: f64) -> Vec<String> {
             continue;
         }
         let open: Vec<&Value> = grants.iter().filter(|g| g["tier"].as_str() == Some(tier)).collect();
-        let lock = if num(&t["lockedUntil"]) > now_ms {
-            format!(" {C_YELLOW}locked out for {}{C_RESET}", left(&t["lockedUntil"], now_ms))
+        let lock = if js_to_number(t.get("lockedUntil")) > now_ms {
+            format!(" {C_YELLOW}locked out for {}{C_RESET}", left(t.get("lockedUntil"), now_ms))
         } else {
             String::new()
         };
@@ -70,7 +62,7 @@ fn status_lines(s: &Value, now_ms: f64) -> Vec<String> {
                 .iter()
                 .map(|g| {
                     let who = if js_truthy(&g["settings"]) { "Settings" } else { "a chat" };
-                    format!("{who}, {}", left(&g["expiresAt"], now_ms))
+                    format!("{who}, {}", left(g.get("expiresAt"), now_ms))
                 })
                 .collect();
             format!("{} unlock(s) open ({})", open.len(), each.join("; "))
@@ -156,13 +148,19 @@ mod tests {
 
     #[test]
     fn seconds_left_round_a_half_up_never_go_below_zero_and_keep_nan() {
-        assert_eq!(left(&json!(NOW + 1_500.0), NOW), "2s");
-        assert_eq!(left(&json!(NOW + 1_499.0), NOW), "1s");
-        assert_eq!(left(&json!(NOW - 5_000.0), NOW), "0s");
-        assert_eq!(left(&json!(NOW - 500.0), NOW), "0s");
-        assert_eq!(left(&Value::Null, NOW), "0s");
-        assert_eq!(left(&json!("soon"), NOW), "NaNs");
-        assert_eq!(left(&json!(null), 0.0), "0s");
+        let at = |v: Value| left(Some(&v), NOW);
+        assert_eq!(at(json!(NOW + 1_500.0)), "2s");
+        assert_eq!(at(json!(NOW + 1_499.0)), "1s");
+        assert_eq!(at(json!(NOW - 5_000.0)), "0s");
+        assert_eq!(at(json!(NOW - 500.0)), "0s");
+        assert_eq!(at(Value::Null), "0s");
+        assert_eq!(at(json!("soon")), "NaNs");
+        assert_eq!(left(Some(&json!(null)), 0.0), "0s");
+        // A missing field is `undefined`, which makes NaN; text that reads as a number is a number.
+        assert_eq!(left(None, NOW), "NaNs");
+        assert_eq!(at(json!("1001500")), "2s");
+        assert_eq!(at(json!([1_001_500])), "2s");
+        assert_eq!(at(json!(true)), "0s");
     }
 
     #[test]
@@ -171,5 +169,25 @@ mod tests {
         assert_eq!(lines[0], "Public:  undefined item(s)");
         assert_eq!(lines[1], "Secure:  undefined item(s), locked");
         assert_eq!(lines[2], "Sealed:  off");
+    }
+
+    #[test]
+    fn a_grant_with_no_expiry_shows_nan_and_a_missing_lock_time_is_not_a_lock() {
+        let s = json!({
+            "publicCount": 0,
+            "tiers": {"secure": {"enabled": true, "itemCount": 1}, "sealed": {"enabled": false}},
+            "grants": [{"tier": "secure", "settings": true}],
+        });
+        assert_eq!(status_lines(&s, NOW)[1], "Secure:  1 item(s), 1 unlock(s) open (Settings, NaNs)");
+        // `lockedUntil` and `expiresAt` given as text count as numbers.
+        let text = json!({
+            "publicCount": 0,
+            "tiers": {"secure": {"enabled": true, "itemCount": 0, "lockedUntil": "1030000"}, "sealed": {"enabled": false}},
+            "grants": [{"tier": "secure", "expiresAt": "1090400"}],
+        });
+        assert_eq!(
+            status_lines(&text, NOW)[1],
+            "Secure:  0 item(s), 1 unlock(s) open (a chat, 90s) \x1b[33mlocked out for 30s\x1b[0m"
+        );
     }
 }
