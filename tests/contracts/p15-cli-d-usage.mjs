@@ -48,6 +48,8 @@ const GROUPS = {
   teams: ["list", "delete"],
   "group-chat": ["list", "show", "create", "set", "members", "message", "stop", "resume", "delete"],
   jira: ["config", "watch", "results", "track"],
+  cloud: ["login", "logout", "status", "devices", "link", "unlink", "alias"],
+  forward: ["list", "start", "stop"],
 };
 const NESTED = [
   ["proxy", "key", "generate"],
@@ -81,6 +83,9 @@ const NESTED = [
   ["jira", "watch", "test"],
   ["jira", "watch", "pull"],
   ["jira", "results", "delete"],
+  ["cloud", "alias", "set"],
+  ["cloud", "alias", "get"],
+  ["cloud", "alias", "remove"],
 ];
 
 const cases = [];
@@ -104,7 +109,8 @@ for (const path of NESTED) {
   // (the paired family6 suite covers those).
   const runsOnExtra =
     (path[0] === "speech" && path[1] === "learned" && path[2] !== "list") ||
-    (path[0] === "jira" && !["add", "list"].includes(path[2]) && !(path[1] === "config" && path[2] === "set"));
+    (path[0] === "jira" && !["add", "list"].includes(path[2]) && !(path[1] === "config" && path[2] === "set")) ||
+    (path[0] === "cloud" && path[2] === "set");
   if (!runsOnExtra) cases.push([...path, "extra"]);
 }
 cases.push(["device-name"], ["device-name", "--help"], ["device-name", "a", "b"], ["device-name", "--bad"]);
@@ -234,6 +240,19 @@ cases.push(
   ["jira", "track"], ["jira", "track", "NX-1"], ["jira", "track", "NX-1", "--config"], ["jira", "track", "a", "b", "--config", "1"],
   ["jira", "track", "NX-1", "--confg", "1"],
   ["jira", "config", "set", "--"], ["jira", "watch", "add", "--"], ["jira", "track", "--"],
+);
+
+// cloud and forward: missing and surplus operands, option values that look like options. Nothing
+// here gets as far as a request (the paired p15-cli-d-net suite covers those).
+cases.push(
+  ["cloud", "alias"], ["cloud", "alias", "bogus"], ["cloud", "alias", "help"], ["cloud", "alias", "help", "set"],
+  ["cloud", "alias", "-V"], ["cloud", "alias", "set"], ["cloud", "alias", "set", "a", "b"], ["cloud", "alias", "set", "--"],
+  ["cloud", "login", "--url"], ["cloud", "login", "x"], ["cloud", "login", "--device-code=1"], ["cloud", "login", "--devicecode"],
+  ["cloud", "link", "--name"], ["cloud", "link", "a"], ["cloud", "link", "--nam", "x"], ["cloud", "status", "a"],
+  ["cloud", "devices", "a"], ["cloud", "logout", "a"], ["cloud", "unlink", "a"], ["cloud", "status", "--json=1"],
+  ["forward", "start"], ["forward", "start", "1", "2"], ["forward", "start", "1", "--via"], ["forward", "start", "1", "--vi", "x"],
+  ["forward", "start", "--"], ["forward", "stop"], ["forward", "stop", "1", "2"], ["forward", "stop", "--"],
+  ["forward", "list", "a"], ["forward", "list", "--json=1"],
 );
 
 for (const args of cases) {

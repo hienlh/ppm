@@ -92,6 +92,34 @@ pub(crate) fn shareable_tailnet_name(tailnet: Option<&str>, dns_suffix: Option<&
         .map(str::to_owned)
 }
 
+/// `ownForwardsInList`: the forwards a server started, read from its `GET /api/tunnels?force=1`
+/// answer by a process that is not that server (the `ppm forward` CLI). A row is one only when the
+/// answering server marked it `ppm` and not `protected` (PPM's public link), with a pid and a port.
+pub(crate) fn own_forwards_in_list(rows: &[Value]) -> Vec<OwnForward> {
+    rows.iter()
+        .filter(|r| r.get("source").and_then(Value::as_str) == Some("ppm") && r.get("protected") != Some(&Value::Bool(true)))
+        .filter_map(|r| {
+            let pid = r
+                .get("pid")
+                .and_then(Value::as_f64)
+                .filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < 9_223_372_036_854_775_807.0)?;
+            Some(OwnForward {
+                pid: pid as i64,
+                port: is_port(r.get("port"))?,
+                url: r.get("url").and_then(Value::as_str).map(str::to_owned),
+                via: if r.get("via").and_then(Value::as_str) == Some("tailscale") { "tailscale" } else { "cloudflare" },
+            })
+        })
+        .collect()
+}
+
+/// Why `pid` (as JavaScript prints it) names no forward this PPM may stop.
+pub(crate) fn not_own_pid(pid: &str) -> String {
+    format!(
+        "PID {pid} is not a forward this PPM started. PPM's own public link, other PPMs' forwards and other programs' cloudflared are never stopped from here; stop it where it was started."
+    )
+}
+
 /// Picks the single forward this PPM started matching `port` or `pid`, or explains why it cannot.
 pub(crate) fn pick_own_forward(own: &[OwnForward], args: &Value) -> Result<OwnForward, String> {
     let has_port = args.get("port").is_some_and(|v| !v.is_null());
@@ -106,11 +134,7 @@ pub(crate) fn pick_own_forward(own: &[OwnForward], args: &Value) -> Result<OwnFo
             .filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n <= 9_007_199_254_740_991.0)
             .map(|n| n as i64)
             .ok_or_else(|| "`pid` must be a positive whole number.".to_owned())?;
-        return own.iter().find(|f| f.pid == pid).cloned().ok_or_else(|| {
-            format!(
-                "PID {pid} is not a forward this PPM started. PPM's own public link, other PPMs' forwards and other programs' cloudflared are never stopped from here; stop it where it was started."
-            )
-        });
+        return own.iter().find(|f| f.pid == pid).cloned().ok_or_else(|| not_own_pid(&pid.to_string()));
     }
     let port = is_port(args.get("port"))
         .ok_or_else(|| "`port` must be a whole number from 1 to 65535.".to_owned())?;
