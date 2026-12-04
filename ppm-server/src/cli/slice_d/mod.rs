@@ -79,12 +79,14 @@ fn is_settings_family(cmd: &str) -> bool {
     )
 }
 
+pub(crate) use ext_alias::alias_names as extension_alias_names;
+
 /// Family 2: notify, telegram-bot, ppmbot (`notify.rs`), mcp, accounts.
 fn is_notify_family(cmd: &str) -> bool {
     matches!(cmd, "notify" | "telegram-bot" | "ppmbot")
 }
 
-pub(crate) use ext_alias::{alias_names as extension_alias_names, names_alias as names_extension_alias, root_help_lines as extension_alias_help_lines, run_alias as run_extension_alias};
+pub(crate) use ext_alias::{names_alias as names_extension_alias, root_help_lines as extension_alias_help_lines, run_alias as run_extension_alias};
 
 pub(crate) fn owns_command(cmd: &str) -> bool {
     is_settings_family(cmd) || is_notify_family(cmd) || matches!(cmd, "mcp" | "accounts" | "ext" | "lsp" | "speech" | "vault" | "teams" | "group-chat" | "jira" | "cloud" | "forward" | "system")
