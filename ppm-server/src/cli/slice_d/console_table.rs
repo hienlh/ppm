@@ -9,7 +9,8 @@
 //! the one place the table width and `stringWidth` disagree (the table counts it as 0).
 //! `table_width_corpus.json` holds strings with the width Bun's own table gave them.
 //!
-//! Not reproduced: an escape sequence that is cut short inside a cell, and the line breaking
+//! Not reproduced: an OSC sequence that is cut short inside a cell (a CSI that is, is: Bun hides the
+//! parameters it had), and the line breaking
 //! `util.inspect` applies to a long nested value (an object or array cell prints on one line).
 
 use serde_json::Value;
@@ -43,21 +44,21 @@ fn char_width(c: char) -> usize {
 }
 
 /// The length of the ANSI sequence that starts `rest` (which begins with ESC), or 0 when what
-/// follows is not a complete CSI (`ESC [ params intermediates final`) or OSC (`ESC ] text BEL|ESC \`).
+/// follows is not a CSI (`ESC [ params intermediates final?`) or a complete OSC (`ESC ] text BEL|ESC \`).
 fn escape_len(rest: &[char]) -> usize {
     match rest.get(1) {
         Some('[') => {
+            // Bun takes every parameter and intermediate byte (0x20..=0x3f, so `:` and `<=>` too)
+            // and then one final byte (0x40..=0x7e) when there is one: a sequence cut short by
+            // something else still hides what it had (measured, see the corpus).
             let mut i = 2;
-            while rest.get(i).is_some_and(|c| c.is_ascii_digit() || matches!(c, ';' | '?')) {
+            while rest.get(i).is_some_and(|c| (' '..='?').contains(c)) {
                 i += 1;
             }
-            while rest.get(i).is_some_and(|c| (' '..='/').contains(c)) {
+            if rest.get(i).is_some_and(|c| ('@'..='~').contains(c)) {
                 i += 1;
             }
-            match rest.get(i) {
-                Some(c) if ('@'..='~').contains(c) => i + 1,
-                _ => 0,
-            }
+            i
         }
         Some(']') => {
             let mut i = 2;
@@ -269,6 +270,23 @@ mod tests {
              │ 0 │ 1  │ 2      │ a 'q' b │ project = X │ debug  │ 120000     │ true    │\n\
              │ 1 │ 22 │ 2      │ é😀日本 │             │ notify │ 5          │ false   │\n\
              └───┴────┴────────┴─────────┴─────────────┴────────┴────────────┴─────────┘"
+        );
+    }
+
+    #[test]
+    fn a_colon_separated_colour_sequence_takes_no_columns() {
+        // Captured from Bun 1.3.11: a watcher named with a truecolor SGR (`38:2:r:g:b`) and a reset.
+        let rows = vec![row(vec![
+            ("id", json!(1)), ("config", json!(2)), ("name", json!("\u{1b}[38:2:1:2:3mX\u{1b}[0m")), ("jql", json!("p")),
+            ("mode", json!("notify")), ("intervalMs", json!(5)), ("enabled", json!(true)),
+        ])];
+        assert_eq!(
+            format_table(&rows).join("\n"),
+            "┌───┬────┬────────┬──────┬─────┬────────┬────────────┬─────────┐\n\
+             │   │ id │ config │ name │ jql │ mode   │ intervalMs │ enabled │\n\
+             ├───┼────┼────────┼──────┼─────┼────────┼────────────┼─────────┤\n\
+             │ 0 │ 1  │ 2      │ \u{1b}[38:2:1:2:3mX\u{1b}[0m    │ p   │ notify │ 5          │ true    │\n\
+             └───┴────┴────────┴──────┴─────┴────────┴────────────┴─────────┘"
         );
     }
 
