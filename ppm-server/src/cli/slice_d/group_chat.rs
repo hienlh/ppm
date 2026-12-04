@@ -115,7 +115,8 @@ async fn group_request(
     request(client, method, &format!("/group-chat{sub}"), body, TIMEOUT, opts).await
 }
 
-/// `new Date(ms).toISOString().replace("T", " ").slice(0, 16)`: `YYYY-MM-DD HH:MM` in UTC. A value
+/// `new Date(ms).toISOString().replace("T", " ").slice(0, 16)`: `YYYY-MM-DD HH:MM` in UTC (the first
+/// 16 characters, so `+YYYYYY-MM-DD HH` for an extended year). A value
 /// outside what a Date holds is a RangeError, which `run()` prints. (The group routes answer a
 /// number; a string would go through Date's text parser, which is not reproduced.)
 fn when(ms: Option<&Value>) -> Result<String, String> {
@@ -138,7 +139,10 @@ fn when(ms: Option<&Value>) -> Result<String, String> {
     } else {
         format!("{}{:06}", if year < 0 { '-' } else { '+' }, year.abs())
     };
-    Ok(format!("{year}-{month:02}-{day:02} {:02}:{:02}", minute_of_day / 60, minute_of_day % 60))
+    // `.slice(0, 16)` cuts the rendered text, so an extended year ("+010000-…") loses its last
+    // minute digit. Everything here is ASCII, so bytes are characters.
+    let text = format!("{year}-{month:02}-{day:02} {:02}:{:02}", minute_of_day / 60, minute_of_day % 60);
+    Ok(text[..16.min(text.len())].to_owned())
 }
 
 /// The proleptic Gregorian date of a day count from 1970-01-01.
@@ -350,10 +354,10 @@ mod tests {
         assert_eq!(at(json!(-1)).unwrap(), "1969-12-31 23:59");
         assert_eq!(at(json!(1_700_000_000_999.9)).unwrap(), "2023-11-14 22:13");
         assert_eq!(at(json!(-62_167_219_200_000_i64)).unwrap(), "0000-01-01 00:00");
-        assert_eq!(at(json!(253_402_300_800_000_i64)).unwrap(), "+010000-01-01 00:00");
-        assert_eq!(at(json!(-62_198_755_200_000_i64)).unwrap(), "-000001-01-01 00:00");
-        assert_eq!(at(json!(8.64e15)).unwrap(), "+275760-09-13 00:00");
-        assert_eq!(at(json!(-8.64e15)).unwrap(), "-271821-04-20 00:00");
+        assert_eq!(at(json!(253_402_300_800_000_i64)).unwrap(), "+010000-01-01 00");
+        assert_eq!(at(json!(-62_198_755_200_000_i64)).unwrap(), "-000001-01-01 00");
+        assert_eq!(at(json!(8.64e15)).unwrap(), "+275760-09-13 00");
+        assert_eq!(at(json!(-8.64e15)).unwrap(), "-271821-04-20 00");
         assert_eq!(at(Value::Null).unwrap(), "1970-01-01 00:00");
         assert_eq!(at(json!(8.64e15 + 1.0)), Err("Invalid time value".to_owned()));
         assert_eq!(when(None), Err("Invalid time value".to_owned()));
