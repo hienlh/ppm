@@ -11,11 +11,11 @@ import { mkdirSync, writeFileSync } from "node:fs";
 
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const strip = (s) => String(s ?? "").replace(ANSI_RE, "");
-// `[db]`/`[config]` first-run notices and `→ ` server lines are logger output, not CLI output.
+// `[db]`/`[config]`/`[project]` logger lines and `→ ` server lines are not CLI output.
 const quiet = (s) =>
   strip(s)
     .split("\n")
-    .filter((l) => !/^\[(db|config)\]/.test(l) && !l.startsWith("→ "))
+    .filter((l) => !/^\[(db|config|project)\]/.test(l) && !l.startsWith("→ "))
     .join("\n")
     .replaceAll("ppm-rs.db", "ppm.db"); // the one database name the two sides spell differently
 
@@ -270,6 +270,32 @@ for (const args of [
   ["autostart", "status", "--json", "-h"],
 ]) {
   await same(args);
+}
+
+console.log("# phase 8b: --help as the value of an option is a value, not a help flag");
+{
+  // Commander reads `--name --help` as name = "--help" and runs the command: here it adds a project of that
+  // name (to each side's own scratch registry), while a genuine trailing `--help` still shows the page.
+  const dir = "/scratch/guard-proj";
+  mkdirSync(dir, { recursive: true });
+  const init = Bun.spawnSync(["git", "init", "-q", dir], { env: { PATH: "/usr/bin", HOME: "/scratch/home" } });
+  check("the scratch project is a git repository", init.exitCode === 0, init.stderr.toString());
+  await same(["projects", "add", dir, "--name", "x", "--help"]);
+  await same(["projects", "add", dir, "--name=x", "--help"]);
+  await same(["projects", "add", "--help", dir]);
+  const added = await same(["projects", "add", dir, "--name", "--help"]);
+  check("--help as the name added a project (no page printed)", added.rs.exitCode === 0 && !added.rs.stdout.includes("Usage:"), added.rs);
+  // The skills listing names this side's skill roots (a path in TS, `embedded:` in Rust), so only the
+  // outcome is paired: both list, neither shows the page.
+  const [tsSkills, rsSkills] = [
+    await runCli("ts", ["skills", "list", "--project", "--help"]),
+    await runCli("rs", ["skills", "list", "--project", "--help"]),
+  ];
+  check(
+    "skills list --project --help: both run the listing (exit equal, no page)",
+    !rsSkills.timedOut && tsSkills.exitCode === rsSkills.exitCode && !tsSkills.stdout.includes("Usage:") && !rsSkills.stdout.includes("Usage:"),
+    { ts: tsSkills, rs: rsSkills },
+  );
 }
 
 console.log("# phase 9: every leaf page, and every group below the first level");

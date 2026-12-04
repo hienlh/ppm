@@ -938,10 +938,6 @@ pub(crate) fn search_slash_items(items: Vec<SlashItem>, query: &str, limit: usiz
     scored.into_iter().take(limit).map(|(_, _, i)| i).collect()
 }
 
-fn is_help_flag(args: &[String]) -> bool {
-    args.iter().any(|a| a == "-h" || a == "--help")
-}
-
 fn print_skills_help() {
     println!(
         "Usage: ppm skills [options] [command]\n\n\
@@ -1149,7 +1145,7 @@ pub(super) fn cmd_skills(args: &[String]) {
             _ => print_skills_help(),
         },
         "list" => {
-            if is_help_flag(sub_args) {
+            if super::leaf_help::help_requested("skills list", sub_args) {
                 print_skills_list_help();
                 return;
             }
@@ -1186,7 +1182,7 @@ pub(super) fn cmd_skills(args: &[String]) {
             run_list_action(&project, json_mode);
         }
         "search" => {
-            if is_help_flag(sub_args) {
+            if super::leaf_help::help_requested("skills search", sub_args) {
                 print_skills_search_help();
                 return;
             }
@@ -1256,7 +1252,7 @@ pub(super) fn cmd_skills(args: &[String]) {
             println!();
         }
         "info" => {
-            if is_help_flag(sub_args) {
+            if super::leaf_help::help_requested("skills info", sub_args) {
                 print_skills_info_help();
                 return;
             }

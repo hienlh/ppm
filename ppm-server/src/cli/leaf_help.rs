@@ -40,9 +40,110 @@ const PAGES: &[(&str, &str)] = &[
     ("autostart status", "Usage: ppm autostart status [options]\n\nShow auto-start status\n\nOptions:\n  --json      Output as JSON\n  -h, --help  display help for command"),
 ];
 
-/// Commander answers `-h`/`--help` anywhere before a `--` terminator, ahead of every other check.
-fn asks_for_help(args: &[String]) -> bool {
-    args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "-h" || a == "--help")
+/// What an option does with the argument after it (Commander: `<v>` takes it whatever it looks like,
+/// `[v]` only when it does not start with `-`).
+#[derive(Clone, Copy, PartialEq)]
+enum Arity {
+    Flag,
+    Required,
+    Optional,
+}
+
+/// The options a page lists, read from its `Options:` rows (`  -p, --port <port>  Port to listen on`).
+fn page_options(page: &str) -> Vec<(String, Arity)> {
+    let mut out = Vec::new();
+    let mut in_options = false;
+    for line in page.lines() {
+        if line == "Options:" {
+            in_options = true;
+            continue;
+        }
+        if in_options && !line.starts_with("  -") && !line.starts_with("   ") {
+            in_options = false;
+        }
+        if !in_options || !line.starts_with("  -") {
+            continue;
+        }
+        let flags = line.trim_start().split("  ").next().unwrap_or("");
+        let arity = if flags.contains(" <") {
+            Arity::Required
+        } else if flags.contains(" [") {
+            Arity::Optional
+        } else {
+            Arity::Flag
+        };
+        for token in flags.split(", ") {
+            if let Some(name) = token.split(' ').next().filter(|n| n.starts_with('-')) {
+                out.push((name.to_owned(), arity));
+            }
+        }
+    }
+    out
+}
+
+/// Commander answers `-h`/`--help` ahead of every other check, but only where it is an option: after
+/// `--` it is an operand, and as the argument of an option that takes one (`--name --help`) it is that
+/// argument's value.
+fn asks_for_help(args: &[String], options: &[(String, Arity)]) -> bool {
+    let arity = |name: &str| options.iter().find(|(n, _)| n == name).map(|(_, a)| *a);
+    let takes_next = |a: Arity, next: Option<&String>| match a {
+        Arity::Required => true,
+        Arity::Optional => next.is_some_and(|n| !n.starts_with('-')),
+        Arity::Flag => false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        if arg == "--" {
+            return false;
+        }
+        if arg == "--help" || arg == "-h" {
+            return true;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && arity(arg).is_some_and(|a| takes_next(a, args.get(i))) {
+                i += 1;
+            }
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            // `-abc`: a value-taking flag swallows the rest (`-p9000`) or the next argument (`-p`).
+            let flags: Vec<char> = arg[1..].chars().collect();
+            for (k, c) in flags.iter().enumerate() {
+                if *c == 'h' {
+                    return true;
+                }
+                match arity(&format!("-{c}")) {
+                    Some(Arity::Flag) => continue,
+                    Some(a) => {
+                        if k + 1 == flags.len() && takes_next(a, args.get(i)) {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `rest` (what follows the command words `path`, e.g. `projects add`) asks for help, reading
+/// the command's options from its page so `--name --help` is a value. The commands' own help branches use
+/// this, so they cannot disagree with `page_for`. A command with no page here is read with no options.
+pub(crate) fn help_requested(path: &str, rest: &[String]) -> bool {
+    let mut options = Vec::new();
+    let mut prefix = path;
+    loop {
+        if let Some((_, page)) = PAGES.iter().find(|(p, _)| *p == prefix) {
+            options.extend(page_options(page));
+        }
+        match prefix.rsplit_once(' ') {
+            Some((cut, _)) => prefix = cut,
+            None => break,
+        }
+    }
+    asks_for_help(rest, &options)
 }
 
 /// The page for the leading command words of `args` (the words after `ppm`), when `args` asks for help
@@ -50,11 +151,8 @@ fn asks_for_help(args: &[String]) -> bool {
 /// issues`); an option or `--` ends the words. A page that lists sub-commands matches only when the
 /// words end there: `logs issues analyze` is that sub-command's, not `logs issues`'s.
 pub(crate) fn page_for(args: &[String]) -> Option<String> {
-    if !asks_for_help(args) {
-        return None;
-    }
     let words: Vec<&str> = args.iter().map(String::as_str).take_while(|a| !a.starts_with('-')).collect();
-    let (_, page) = (1..=words.len())
+    let (path, page) = (1..=words.len())
         .rev()
         .find_map(|n| {
             let path = words[..n].join(" ");
@@ -63,6 +161,18 @@ pub(crate) fn page_for(args: &[String]) -> Option<String> {
                 .find(|(p, page)| *p == path && (n == words.len() || !page.contains("\nCommands:\n")))
         })
         .copied()?;
+    // A parent's options count too (`logs` before `issues`), so every page along the path is read.
+    let mut options = page_options(page);
+    let mut prefix = path;
+    while let Some((cut, _)) = prefix.rsplit_once(' ') {
+        prefix = cut;
+        if let Some((_, parent)) = PAGES.iter().find(|(p, _)| *p == prefix) {
+            options.extend(page_options(parent));
+        }
+    }
+    if !asks_for_help(&args[words.len()..], &options) {
+        return None;
+    }
     let cwd = std::env::current_dir().ok()?;
     let shown = serde_json::to_string(&cwd.to_string_lossy()).ok()?;
     Some(page.replace(CWD, &shown))
@@ -74,6 +184,28 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn help_as_an_options_value_is_no_help_flag() {
+        // Commander reads `--name --help` as name = "--help" and then runs the command.
+        assert!(page_for(&args(&["projects", "add", ".", "--name", "--help"])).is_none());
+        assert!(page_for(&args(&["projects", "add", ".", "--name", "x", "--help"])).is_some());
+        assert!(page_for(&args(&["projects", "add", ".", "--name=x", "--help"])).is_some());
+        assert!(page_for(&args(&["projects", "add", "--help", "."])).is_some());
+        assert!(page_for(&args(&["skills", "list", "--project", "--help"])).is_none());
+        // a short value option swallows what is attached or what follows; a flag does not
+        assert!(page_for(&args(&["start", "-p", "-h"])).is_none());
+        assert!(page_for(&args(&["start", "-p9000", "-h"])).is_some());
+        assert!(page_for(&args(&["start", "-ph"])).is_none());
+        assert!(page_for(&args(&["status", "-ah"])).is_some());
+    }
+
+    #[test]
+    fn options_are_read_from_the_page_rows() {
+        let opts = page_options(PAGES.iter().find(|(p, _)| *p == "projects add").unwrap().1);
+        assert!(opts.iter().any(|(n, a)| n == "--name" && *a == Arity::Required));
+        assert!(opts.iter().any(|(n, a)| n == "-h" && *a == Arity::Flag));
     }
 
     #[test]
