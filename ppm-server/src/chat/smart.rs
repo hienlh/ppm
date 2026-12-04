@@ -131,6 +131,12 @@ pub(crate) fn smart_decision_for(server: &Server, chat: &SmartChat<'_>, tool: &s
     Some(decide_smart(&facts, chat.mode, chat.provider == "codex"))
 }
 
+/// `hardLimitsInBypass()` with the server's database: unreadable settings are Bypass as the user
+/// chose it, with no card.
+pub(crate) fn limits_in_bypass(server: &Server) -> bool {
+    crate::storage::open_known(&server.home, Some(server.db_id)).is_ok_and(|db| hard_limits_in_bypass(&db))
+}
+
 /// `claudeHardLimits` with the server's database: a call that cannot be checked is a hard limit, never
 /// a call let through unasked.
 pub(crate) fn fixed_hard_limits(server: &Server, tool: &str, input: &Value, project_path: &str, cwd: Option<&str>) -> Vec<HardLimitHit> {

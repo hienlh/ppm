@@ -5,7 +5,8 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 /// The fake CLI: after the handshake and the prompt, each step optionally streams a `tool_use`, then
-/// asks PreToolUse through `approve-write`; every answer is appended to `answers.jsonl`.
+/// asks PreToolUse through its `callback` (`approve-write` unless named); every answer is appended to
+/// `answers.jsonl`, and the initialize request is kept in `init.json`.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 here = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +22,7 @@ def recv():
     return json.loads(line) if line else None
 
 init = recv()
+json.dump(init, open(os.path.join(here, "init.json"), "w"))
 send({"type": "control_response", "response": {"subtype": "success", "request_id": init["request_id"], "response": {}}})
 user = recv()
 sid = user["session_id"]
@@ -29,7 +31,7 @@ for step in steps:
         send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "a-" + step["id"],
               "message": {"role": "assistant", "content": [{"type": "tool_use", "id": step["toolUseId"], "name": step["tool"], "input": step["input"]}]}})
     send({"type": "control_request", "request_id": step["id"], "request": {
-        "subtype": "hook_callback", "callback_id": "approve-write",
+        "subtype": "hook_callback", "callback_id": step.get("callback", "approve-write"),
         "input": {"hook_event_name": "PreToolUse", "tool_name": step["tool"], "tool_input": step["input"]}}})
     answer = recv()
     out.write(json.dumps(answer["response"]) + "\n")
@@ -44,6 +46,10 @@ struct Run {
     answers: HashMap<String, Value>,
     /// The mode the turn recorded as the one its subprocess started in (what the schedule routes answer while it runs).
     live_mode: Option<String>,
+    /// The whole response the CLI was given, by request id.
+    responses: HashMap<String, Value>,
+    /// The hooks the CLI was initialized with.
+    init: Value,
 }
 
 async fn run_turn(server: &Server, proj: &std::path::Path, dir: &std::path::Path, sid: &str, mode: &str, steps: Value, deny: &[&str], flags: Value) -> Run {
@@ -146,7 +152,7 @@ async fn run_turn_in(project: &str, server: &Server, proj: &std::path::Path, dir
                 };
                 let approved = !deny.contains(&req_id.as_str());
                 cmd_tx
-                    .send(json!({"type":"approval_response","requestId":req_id,"_claimToken":token,"approved":approved,"_fromUserSocket":true,"_answerBy":"ws"}))
+                    .send(json!({"type":"approval_response","requestId":req_id,"_claimToken":token,"approved":approved,"answers":{"message":"try the other way"},"_fromUserSocket":true,"_answerBy":"ws"}))
                     .await
                     .unwrap();
             }
@@ -156,17 +162,19 @@ async fn run_turn_in(project: &str, server: &Server, proj: &std::path::Path, dir
         }
     }
     exec.await.unwrap().expect("execute_with_cli");
-    let answers = std::fs::read_to_string(dir.join("answers.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|l| {
-            let v: Value = serde_json::from_str(l).unwrap();
+    let lines: Vec<Value> = std::fs::read_to_string(dir.join("answers.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let id = |v: &Value| v["request_id"].as_str().unwrap().to_owned();
+    let answers = lines
+        .iter()
+        .map(|v| {
             let decision = v["response"]["hookSpecificOutput"]["permissionDecision"].clone();
-            (v["request_id"].as_str().unwrap().to_owned(), if decision.is_null() { json!({}) } else { decision })
+            (id(v), if decision.is_null() { json!({}) } else { decision })
         })
         .collect();
     let live_mode = preview.lock().unwrap().live_mode.clone();
-    Run { cards: cards_seen, auto, answers, live_mode }
+    let responses = lines.iter().map(|v| (id(v), v["response"].clone())).collect();
+    let init = serde_json::from_str(&std::fs::read_to_string(dir.join("init.json")).unwrap()).unwrap();
+    Run { cards: cards_seen, auto, answers, live_mode, responses, init }
 }
 
 /// The server rows of the trace that name one of these requests, oldest first, once they are written.
@@ -273,6 +281,11 @@ async fn smart_runs_reads_and_project_edits_asks_the_judge_and_shows_hard_limits
     assert_eq!(deploy[1]["failed"], false);
     assert_eq!(deploy.iter().filter(|r| r["type"] == "approval_request").count(), 1, "the card is not traced twice: {deploy:?}");
     assert!(of("r-env").iter().all(|r| r.get("hardLimits").is_none()));
+
+    // A reload or another device reads the judge's marks back in the greeting.
+    let mut greeting = idle_session_state(&sid, None, None, None);
+    enrich_initial_state(&server, &mut greeting, Provider::Claude, false).await;
+    assert_eq!(greeting["aiApproved"], json!([{"toolUseId":"tu-make","tool":"Bash","reason":"a build inside the project","requestId":"r-make"}]));
 }
 
 #[tokio::test]
@@ -320,4 +333,61 @@ async fn a_turn_records_the_mode_its_subprocess_started_in_and_the_assistants_is
     assert_eq!(assistant.live_mode.as_deref(), Some("default"));
     let asked = run_turn_in("__assistant__", &server, &proj, &tmp.path().join("cli-assistant-2"), &uuid::Uuid::new_v4().to_string(), "bypassPermissions", steps.clone(), &[], json!({})).await;
     assert_eq!(asked.live_mode.as_deref(), Some("default"));
+}
+
+fn set_limits_in_bypass(server: &Server, on: bool) {
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    crate::smart_approval::hard_limits_in_bypass::set_hard_limits_in_bypass(&db, on).unwrap();
+}
+
+#[tokio::test]
+async fn bypass_asks_only_about_hard_limits_through_a_hook_installed_last() {
+    let (tmp, server, proj) = setup();
+    set_limits_in_bypass(&server, true);
+    let p = proj.to_string_lossy().into_owned();
+    let steps = json!([
+        {"id":"r-ls","callback":"hard-limit","tool":"Bash","input":{"command":"ls -la"}},
+        {"id":"r-make","callback":"hard-limit","tool":"Bash","input":{"command":"make build"}},
+        {"id":"r-rm","callback":"hard-limit","tool":"Bash","input":{"command":"rm -rf /"}},
+        {"id":"r-env","callback":"hard-limit","tool":"Read","input":{"file_path":format!("{p}/.env")}},
+        {"id":"r-ask","callback":"hard-limit","tool":"AskUserQuestion","input":{"questions":[]}},
+        {"id":"r-write","tool":"Bash","input":{"command":"rm -rf /"}},
+    ]);
+    let sid = uuid::Uuid::new_v4().to_string();
+    let run = run_turn(&server, &proj, &tmp.path().join("bypass"), &sid, "bypassPermissions", steps, &["r-rm"], json!({})).await;
+
+    let pre = run.init["request"]["hooks"]["PreToolUse"].as_array().unwrap().clone();
+    assert_eq!(pre.last().unwrap(), &json!({"matcher":".*","hookCallbackIds":["hard-limit"],"timeout":2147483}), "{pre:?}");
+    assert_eq!(pre.len(), 3, "file capture, the heavy gate, then the hard limits: {pre:?}");
+
+    assert_eq!(run.answers["r-ls"], json!({}), "a call with no hard limit runs as Bypass always has");
+    assert_eq!(run.answers["r-make"], json!({}), "Bypass never asks the judge");
+    assert_eq!(run.answers["r-ask"], json!({}));
+    assert_eq!(run.answers["r-write"], json!({}), "approve-write stands aside in Bypass");
+    // `preToolUseDecision`: a refusal carries no message, an allow no reason.
+    assert_eq!(
+        run.responses["r-rm"],
+        json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"User denied tool execution"}})
+    );
+    assert_eq!(run.responses["r-env"], json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}));
+    assert_eq!(run.responses["r-ls"], json!({}));
+
+    let ids: Vec<&str> = run.cards.iter().filter_map(|c| c["requestId"].as_str()).collect();
+    assert_eq!(ids, vec!["r-rm", "r-env"]);
+    assert_eq!(run.cards[0]["hardLimits"][0]["category"], "destructive");
+    assert_eq!(run.cards[1]["hardLimits"], json!([{"category":"secrets","reason":"it reads a file that holds secrets"}]));
+    assert!(run.cards.iter().all(|c| c.get("rule").is_none()), "the hook offers no saved rule: {:?}", run.cards);
+    assert!(run.auto.is_empty());
+}
+
+#[tokio::test]
+async fn bypass_with_the_switch_off_installs_no_hook_and_one_left_running_stands_aside() {
+    let (tmp, server, proj) = setup();
+    let steps = json!([{"id":"r-rm","callback":"hard-limit","tool":"Bash","input":{"command":"rm -rf /"}}]);
+    let sid = uuid::Uuid::new_v4().to_string();
+    let run = run_turn(&server, &proj, &tmp.path().join("bypass-off"), &sid, "bypassPermissions", steps, &[], json!({})).await;
+    let pre = run.init["request"]["hooks"]["PreToolUse"].as_array().unwrap().clone();
+    assert!(pre.iter().all(|h| h["hookCallbackIds"][0] != "hard-limit"), "{pre:?}");
+    assert_eq!(run.answers["r-rm"], json!({}), "turned off mid-chat, the hook asks for nothing");
+    assert!(run.cards.is_empty());
 }
