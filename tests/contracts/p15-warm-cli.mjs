@@ -76,8 +76,8 @@ async function openChat(side, project, sessionId) {
   };
   await opened;
   return {
-    send(content) {
-      ws.send(JSON.stringify({ type: "message", content, clientMessageId: crypto.randomUUID() }));
+    send(content, extra = {}) {
+      ws.send(JSON.stringify({ type: "message", content, clientMessageId: crypto.randomUUID(), ...extra }));
     },
     async done(n) {
       await until(`${side.name} done #${n}`, () => events.filter((e) => e.type === "done").length >= n, 30000);
@@ -167,7 +167,52 @@ assert.deepEqual(cold.rs, cold.ts, `cold reasons: rs ${JSON.stringify(cold.rs)} 
 assert.deepEqual(cold.ts, [null, null, "ws_cancel"]);
 console.log("PASS a stop between turns starts the next turn cold with reason ws_cancel on both servers");
 
-// 5. Routes outside a live chat.
+// 5. A new-chat composer prewarms a CLI; the next chat created in the project takes its id, and its first message runs
+// in that process when nothing differs. A first message with another model starts cold instead.
+const spawned = (id) => lines("/scratch/warm-spawns.jsonl").find((r) => r.session === id);
+async function prewarmed(label, extra) {
+  const before = lines("/scratch/warm-spawns.jsonl").length;
+  await same(`prewarm (${label})`, (s) => s.api("/api/project/warm/chat/prewarm", "POST", { providerId: "claude", permissionMode: "bypassPermissions", ...extra }));
+  await until(`${label}: both spares spawned`, () => lines("/scratch/warm-spawns.jsonl").slice(before).filter((r) => r.flag === "--session-id").length >= 2, 20000);
+  const made = await both(async (s) => {
+    const [st, body] = await s.api("/api/project/warm/chat/sessions", "POST", { providerId: "claude", title: label });
+    assert.equal(st, 201, JSON.stringify(body));
+    return body.data.id;
+  });
+  for (const s of sides) {
+    const spare = spawned(made[s.name]);
+    assert(spare, `${s.name}: the new chat ${made[s.name]} did not get the prewarmed CLI's id; spawned since the prewarm: ${JSON.stringify(lines("/scratch/warm-spawns.jsonl").slice(before))}`);
+    assert.equal(spare.flag, "--session-id", `${s.name}: a spare starts the conversation, it does not resume one`);
+  }
+  return made;
+}
+const warmIds = await prewarmed("warm start", { model: "claude-fixture-a" });
+console.log("PASS both servers handed the prewarmed CLI's id to the next chat created in the project");
+const warmChats = await both((s) => openChat(s, "warm", warmIds[s.name]));
+for (const s of sides) warmChats[s.name].send("first", { permissionMode: "bypassPermissions", model: "claude-fixture-a" });
+await both((s) => warmChats[s.name].done(1));
+for (const s of sides) {
+  const ran = lines(`/scratch/warm-capture-${warmIds[s.name]}.jsonl`);
+  assert.equal(ran.length, 1, `${s.name}: ${JSON.stringify(ran)}`);
+  assert.equal(ran[0].pid, spawned(warmIds[s.name]).pid, `${s.name}: the first message did not run in the prewarmed process`);
+}
+console.log("PASS both servers ran a new chat's first message in its prewarmed CLI");
+
+const coldIds = await prewarmed("other model", { model: "claude-fixture-a" });
+const coldChats = await both((s) => openChat(s, "warm", coldIds[s.name]));
+for (const s of sides) coldChats[s.name].send("first", { permissionMode: "bypassPermissions", model: "claude-fixture-b" });
+await both((s) => coldChats[s.name].done(1));
+for (const s of sides) {
+  const ran = lines(`/scratch/warm-capture-${coldIds[s.name]}.jsonl`);
+  assert.equal(ran.length, 1, `${s.name}: ${JSON.stringify(ran)}`);
+  assert.notEqual(ran[0].pid, spawned(coldIds[s.name]).pid, `${s.name}: a first message with another model ran in the spare`);
+  const all = lines("/scratch/warm-spawns.jsonl").filter((r) => r.session === coldIds[s.name]);
+  assert.equal(all.at(-1).model, "claude-fixture-b", `${s.name}: ${JSON.stringify(all)}`);
+}
+console.log("PASS a first message with another model starts cold on both servers");
+for (const s of sides) { warmChats[s.name].close(); coldChats[s.name].close(); }
+
+// 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));
 

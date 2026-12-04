@@ -72,10 +72,13 @@ async fn create(
         .chars().take(120).collect::<String>();
     let spec_options = json!({"kind":spec["kind"],"checks":spec["checks"],"workflow":spec["workflow"]});
     let title = body["title"].as_str().unwrap_or("New Chat").to_owned();
+    let claude = provider=="claude";
     api::db(s.clone(),move|db|{
         let path=api::project_path(db,&name)?;
         let tx=db.transaction()?;
-        let (id, created)=insert_session(&tx,&name,&title,codex)?;
+        // A new Claude chat (not a design one) takes the CLI prewarmed for its project, if one waits (`adoptWarmSpare`).
+        let warm=(claude && design.is_none()).then(||crate::chat::claude_spare::spares().claim(&path)).flatten();
+        let (id, created)=insert_session_as(&tx,&name,&title,codex,warm.unwrap_or_else(||uuid::Uuid::new_v4().to_string()))?;
         if let Some(slug)=design{tx.execute("INSERT INTO session_designs(session_id,design_slug) VALUES(?,?)",rusqlite::params![id,slug])?;}
         let provider=if codex{"codex"}else if mock{"mock"}else if cursor{"cursor"}else if antigravity{"antigravity"}else{"claude"};
         if mock || cursor || antigravity {tx.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?,?)",rusqlite::params![id,provider])?;}
@@ -613,7 +616,19 @@ async fn list(
 }
 
 pub(crate) fn insert_session(db:&rusqlite::Connection,name:&str,title:&str,codex:bool)->rusqlite::Result<(String,String)> {
-    let id=uuid::Uuid::new_v4().to_string();
+    insert_session_as(db,name,title,codex,uuid::Uuid::new_v4().to_string())
+}
+
+/// A Claude chat the server opens on its own (a task's chat, a script's chat): it takes the CLI prewarmed for its
+/// project, if one waits (`adoptWarmSpare` in TS `ppm-tasks` start-chat and the schedule-script chat bridge).
+pub(crate) fn insert_claude_session(db:&rusqlite::Connection,name:&str,title:&str)->rusqlite::Result<(String,String)> {
+    let path:Option<String>=db.query_row("SELECT path FROM projects WHERE name=?1",[name],|r|r.get(0)).optional()?;
+    let warm=path.and_then(|p|crate::chat::claude_spare::spares().claim(&p));
+    insert_session_as(db,name,title,false,warm.unwrap_or_else(||uuid::Uuid::new_v4().to_string()))
+}
+
+/// `insert_session` under a chosen id: a prewarmed Claude CLI's (`claude_spare::Spares::claim`).
+pub(crate) fn insert_session_as(db:&rusqlite::Connection,name:&str,title:&str,codex:bool,id:String)->rusqlite::Result<(String,String)> {
     let created:String=db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",[],|r|r.get(0))?;
     db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,?,?)",rusqlite::params![id,name,title,created])?;
     if codex {db.execute("INSERT INTO codex_sessions(id) VALUES (?)",[&id])?;}

@@ -68,9 +68,15 @@ async fn models(State(s): State<Server>, Path((name, provider)): Path<(String, S
     Ok(ok(json!([])))
 }
 
-async fn prewarm(State(s): State<Server>, Path(name): Path<String>) -> Result<(StatusCode, Json<Value>), Failure> {
-    // Accepted and ignored: a chat's process is started by its first message.
-    project_exists(&s, name).await?;
+/// A new-chat tab is open here: start the Claude CLI its first message will run on (`chat::claude_spare::prewarm`).
+/// Answered at once; a request nothing can be started for (another provider, a small host, no claimed account) starts
+/// nothing. The body is read leniently, as TS does.
+async fn prewarm(State(s): State<Server>, Path(name): Path<String>, body: Bytes) -> Result<(StatusCode, Json<Value>), Failure> {
+    let path = project_exists(&s, name.clone()).await?;
+    let body: Value = serde_json::from_slice(&body).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if body["providerId"].as_str().is_none_or(|p| p == "claude") {
+        tokio::spawn(crate::chat::claude_spare::prewarm(s, name, PathBuf::from(path), body));
+    }
     Ok((StatusCode::ACCEPTED, ok(json!({"accepted":true}))))
 }
 
