@@ -22,6 +22,12 @@ def complete():
     send({"method":"account/login/completed","params":{"success":True}})
 server = None
 steer_turn = None
+# The MCP servers this app-server's account reports, and which of them the last thread/start or
+# thread/resume set to ask: a switch's new app-server must read its own account's config again.
+prompt_keys = {}
+def account_label():
+    label=json.loads(auth.read_text()).get("fixture","") if auth.is_file() else ""
+    return {"fixture-next":"next","fixture-full":"full","fixture-room":"room","fixture-reset":"reset"}.get(label,"unbound")
 for line in sys.stdin:
     request = json.loads(line)
     if "id" not in request:
@@ -38,6 +44,7 @@ for line in sys.stdin:
         if method=="thread/resume" and not rollout.is_file():
             send({"id":request["id"],"error":{"code":-1,"message":"No rollout in chosen account home"}})
             continue
+        prompt_keys={k:v for k,v in sorted((params.get("config") or {}).items()) if k.endswith(".default_tools_approval_mode")}
         rollout.write_text(json.dumps({"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{"id":thread,"cwd":cwd,"timestamp":"2026-01-01T00:00:00Z"}})+"\n")
         # Where the thread's PPM session tools answer, for a fixture that calls them as the model would.
         sessions=(params.get("config") or {}).get("mcp_servers.ppm_sessions")
@@ -52,8 +59,7 @@ for line in sys.stdin:
                 time.sleep(.02)
             else: raise TimeoutError("fixture never released the turn")
         turn=str(uuid.uuid4())
-        label=json.loads(auth.read_text()).get("fixture","") if auth.is_file() else ""
-        label={"fixture-next":"next","fixture-full":"full","fixture-room":"room","fixture-reset":"reset"}.get(label,"unbound")
+        label=account_label()
         prompt=json.dumps(params.get("input",[]))
         # A refusal returned by turn/start itself rather than as an error notification.
         if "fixture-codex-switch-start" in prompt and label!="next":
@@ -66,7 +72,7 @@ for line in sys.stdin:
             steer_turn={"thread":thread,"turn":turn,"label":label}
             continue
         # Only the "next" account gets through a switch scenario.
-        switch=next((kind for kind in ("auth","limit") if "fixture-codex-switch-"+kind in prompt),None)
+        switch=next((kind for kind in ("auth","limit","mcp") if "fixture-codex-switch-"+kind in prompt),None)
         if "fixture-codex-auth" in prompt or "fixture-codex-limit" in prompt or (switch and label!="next"):
             auth_error="fixture-codex-auth" in prompt or switch=="auth"
             error={"message":"Reconnecting...","additionalDetails":"401 Unauthorized"} if auth_error else {"message":"You have hit your usage limit. Try again in 3 minutes"}
@@ -91,6 +97,8 @@ for line in sys.stdin:
         echo=pathlib.Path("/scratch/vault-echo-"+thread)
         if "trace-codex-echo" in prompt and echo.is_file():
             label=echo.read_text()
+        if "fixture-codex-switch-mcp" in prompt:
+            label=label+" "+json.dumps(prompt_keys)
         for event,fields in [("turn/started",{"turn":{"id":turn,"status":"inProgress","items":[]}}),("item/agentMessage/delta",{"delta":label,"itemId":"answer","turnId":turn}),("turn/completed",{"turn":{"id":turn,"status":"completed","items":[],"error":None}})]:
             send({"method":event,"params":{"threadId":thread,**fields}})
         continue
@@ -125,6 +133,9 @@ for line in sys.stdin:
             server=http.server.ThreadingHTTPServer(("127.0.0.1",1455),Callback)
             threading.Thread(target=server.serve_forever,daemon=True).start()
             result={"authUrl":"https://auth.openai.com/authorize?"+urlencode({"redirect_uri":"http://localhost:1455/auth/callback","state":"fixture-state"})}
+    elif method == "config/read":
+        label=account_label()
+        result={"config":{"mcp_servers":{label+"_tools":{"command":label+"-mcp"},"ppm_tabs":{"url":"http://127.0.0.1:1/x"}}}}
     elif method == "account/read":
         info=json.loads(auth.read_text()) if auth.is_file() else {}
         result={"account":({"type":"chatgpt","email":"demo@example.invalid","planType":"plus"} if info.get("fixture")=="chatgpt" else {"type":"apiKey"}) if info else None}

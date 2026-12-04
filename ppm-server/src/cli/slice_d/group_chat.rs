@@ -139,8 +139,8 @@ fn when(ms: Option<&Value>) -> Result<String, String> {
     } else {
         format!("{}{:06}", if year < 0 { '-' } else { '+' }, year.abs())
     };
-    // `.slice(0, 16)` cuts the rendered text, so an extended year ("+010000-…") loses its last
-    // minute digit. Everything here is ASCII, so bytes are characters.
+    // `.slice(0, 16)` cuts the rendered text, so an extended year ("+010000-…") is two characters
+    // longer and loses the whole ":MM" suffix. Everything here is ASCII, so bytes are characters.
     let text = format!("{year}-{month:02}-{day:02} {:02}:{:02}", minute_of_day / 60, minute_of_day % 60);
     Ok(text[..16.min(text.len())].to_owned())
 }
