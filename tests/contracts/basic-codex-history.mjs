@@ -206,6 +206,15 @@ const emptyRename = "c2000000-0000-4000-8000-0000000000ee";
   r.close();
 }
 
+// A chat renamed to a thread whose own row has no thread id yet, asked for with no provider named: the recorded provider reads it.
+const unnamed = { from: "c2000000-0000-4000-8000-0000000000f0", to: "c2000000-0000-4000-8000-0000000000f1" };
+{
+  register(unnamed.to);
+  const r = rollout(unnamed.to);
+  r.turn(1, () => { r.ev({ type: "user_message", message: "unnamed provider question" }); r.ev({ type: "agent_message", message: "unnamed provider answer" }); });
+  r.close();
+}
+
 // Past 50 MiB: tool calls with large outputs, a compaction with `replacement_history` half way.
 {
   register(ids.big);
@@ -327,6 +336,15 @@ check("fork: the shared prefix carries the root's times and the rest its own", f
   const empty = await compare("an empty rename", base(emptyRename), "GET", undefined, { normalize: undated });
   sameShape("an empty rename", empty);
   check("an empty rename: its own history, under its own id", empty.every((side) => (side.body?.data?.messages ?? []).some((m) => m.content === "empty rename answer") && side.body?.data?.canonicalSessionId === undefined), empty.map((side) => side.body?.data?.total));
+  // No provider named: rows (from → to) and (to, no thread id) both name the chat, and either makes it Codex.
+  rename(unnamed.from, unnamed.to);
+  rs.query("INSERT INTO chat_sessions(id, project, title, created) VALUES(?, 'proj', 'unnamed', '2026-11-02T08:00:00.000Z')").run(unnamed.to);
+  rs.query("INSERT INTO codex_sessions(id, thread_id) VALUES(?, NULL)").run(unnamed.to);
+  for (const [label, id] of [["no provider named, asked for by the old id", unnamed.from], ["no provider named, asked for by the thread", unnamed.to]]) {
+    const pair = await compare(label, "/api/project/proj/chat/sessions/" + id + "/messages", "GET", undefined, { normalize: undated });
+    sameShape(label, pair);
+    check(label + ": Codex reads the thread's history", pair.every((side) => (side.body?.data?.messages ?? []).some((m) => m.content === "unnamed provider answer")), pair.map((side) => side.body?.data?.total));
+  }
   ts.close();
   rs.close();
 }
