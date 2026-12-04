@@ -209,8 +209,34 @@ function unlinkFixtures(side) {
 }
 const rootHelp = async (side, env = {}) => runCli(side, ["--help"], env);
 const aliasLine = (help, name) => help.split("\n").find((l) => l.startsWith(`  ${name} [args...]`));
-for (const side of SIDES) linkFixtures(side);
+// A real folder that only `dependencies` names, in files holding an invalid UTF-8 byte (decoded
+// lossily by TS's readFileSync) and a numeric `version`: both must still give the alias.
+function lossyFixture(side) {
+  const dir = linkDir(side) + "/lossy.demo";
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    dir + "/package.json",
+    Buffer.concat([
+      Buffer.from('{"name":"lossy.demo","version":1,"main":"index.js","description":"x'),
+      Buffer.from([0xff]),
+      Buffer.from('y","contributes":{"cli":[{"name":"lossy-cmd","command":"lossy.run","description":"Lossy"}],"commands":[{"command":"lossy.run"}]}}'),
+    ]),
+  );
+  writeFileSync(
+    HOMES[side] + "/extensions/package.json",
+    Buffer.concat([Buffer.from('{"note":"a'), Buffer.from([0xff]), Buffer.from('b","dependencies":{"lossy.demo":"1"}}')]),
+  );
+}
+for (const side of SIDES) {
+  linkFixtures(side);
+  lossyFixture(side);
+}
 {
+  for (const side of SIDES) {
+    const help = (await rootHelp(side)).stdout;
+    check(side + `: an alias survives invalid UTF-8 and a numeric version`, /^ {2}lossy-cmd \[args\.\.\.\] +Lossy$/m.test(help), help);
+  }
+  await same(["lossy-cmd", "x"]);
   // Root help: the on-disk aliases are listed (`aaa.demo` sorts first and keeps `midday`), the
   // refused ones are not.
   for (const side of SIDES) {

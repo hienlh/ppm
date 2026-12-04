@@ -132,11 +132,18 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
+/// `readFileSync(path, "utf-8")`: invalid bytes become U+FFFD instead of failing the read.
+fn read_lossy(path: &Path) -> Option<String> {
+    fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
 /// `parseManifest` for what aliases need: the package needs a `name`, `version` and `main`.
 fn parse_manifest(pkg: &Value) -> Option<Value> {
     let name = pkg["name"].as_str().filter(|n| !n.is_empty())?;
-    pkg["version"].as_str().filter(|v| !v.is_empty())?;
-    pkg["main"].as_str().filter(|m| !m.is_empty())?;
+    // Presence tests only, as in TS: `!version || !main` rejects by JS falsiness, not by type.
+    if !truthy(&pkg["version"]) || !truthy(&pkg["main"]) {
+        return None;
+    }
     let mut manifest = serde_json::json!({ "id": name });
     for key in ["contributes", "ppm", "engines"] {
         if let Some(v) = pkg.get(key) {
@@ -154,7 +161,7 @@ fn has_ppm_marker(manifest: &Value) -> bool {
 /// `readManifestAt`: a missing or unreadable `package.json`, or one that is not an extension
 /// manifest, drops the package out of discovery.
 fn read_manifest_at(dir: &Path) -> Option<Value> {
-    let text = fs::read_to_string(dir.join("package.json")).ok()?;
+    let text = read_lossy(&dir.join("package.json"))?;
     parse_manifest(&serde_json::from_str::<Value>(&text).ok()?)
 }
 
@@ -173,8 +180,7 @@ fn discover_user_manifests(extensions_dir: &Path) -> Result<Vec<Value>, String> 
             ids.push(id);
         }
     }
-    if let Some(pkg) = fs::read_to_string(extensions_dir.join("package.json"))
-        .ok()
+    if let Some(pkg) = read_lossy(&extensions_dir.join("package.json"))
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
     {
         if let Some(deps) = pkg["dependencies"].as_object() {
@@ -505,6 +511,11 @@ mod tests {
     #[test]
     fn a_manifest_needs_a_name_version_and_main() {
         assert!(parse_manifest(&json!({"name": "a", "version": "1", "main": "m"})).is_some());
+        // Only presence counts: a number, an object or `true` passes; 0, null and "" do not.
+        assert!(parse_manifest(&json!({"name": "a", "version": 1, "main": {}})).is_some());
+        assert!(parse_manifest(&json!({"name": "a", "version": true, "main": 2})).is_some());
+        assert!(parse_manifest(&json!({"name": "a", "version": 0, "main": "m"})).is_none());
+        assert!(parse_manifest(&json!({"name": "a", "version": "1", "main": null})).is_none());
         for bad in [json!({"version": "1", "main": "m"}), json!({"name": "a", "main": "m"}), json!({"name": "a", "version": "1"}), json!({"name": "", "version": "1", "main": "m"})] {
             assert!(parse_manifest(&bad).is_none(), "{bad}");
         }
@@ -565,5 +576,26 @@ mod tests {
         fs::create_dir_all(home.path().join("extensions")).unwrap();
         fs::write(home.path().join("extensions/node_modules"), "x").unwrap();
         assert!(discover(&ctx).failure.is_some());
+    }
+
+    #[test]
+    fn invalid_utf8_in_either_file_does_not_hide_a_valid_extension() {
+        let root = tempfile::tempdir().unwrap();
+        let ext = root.path().join("extensions");
+        let dir = ext.join("node_modules/lossy.demo");
+        fs::create_dir_all(&dir).unwrap();
+        let mut manifest = br#"{"name":"lossy.demo","version":1,"main":"i.js","description":"x"#.to_vec();
+        manifest.extend_from_slice(b"\xff");
+        manifest.extend_from_slice(
+            br#"y","contributes":{"cli":[{"name":"lossy-cmd","command":"l.run"}],"commands":[{"command":"l.run"}]}}"#,
+        );
+        fs::write(dir.join("package.json"), manifest).unwrap();
+        let mut deps = br#"{"note":"a"#.to_vec();
+        deps.push(0xff);
+        deps.extend_from_slice(br#"b","dependencies":{"lossy.demo":"1"}}"#);
+        fs::write(ext.join("package.json"), deps).unwrap();
+        let found = discover_user_manifests(&ext).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["id"], "lossy.demo");
     }
 }
