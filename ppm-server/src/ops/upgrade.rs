@@ -35,6 +35,15 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `@hienlh/ppm` is never read (`docs/deviations.md`). `scripts/npm-packages.ts` reads the name from this line.
 /// The name is a placeholder until anh picks one.
 pub const NPM_PACKAGE: &str = "ppm-rs";
+/// Whether the project controls `NPM_PACKAGE` and every `<NPM_PACKAGE>-<platform>` on npm. A registry's metadata and
+/// `dist.integrity` only prove a tarball is what its publisher uploaded, not who that publisher is, so while this is
+/// false the name is a placeholder anyone could publish under: the update check asks the registry nothing and an
+/// upgrade is refused. Set it to true in the same change that sets the chosen name.
+pub const NPM_PACKAGE_OWNED: bool = false;
+/// Test-only: the package to read while `NPM_PACKAGE_OWNED` is false (the paired suites' fake registry). Ignored once
+/// the name is owned, so it can never redirect a real install.
+const TEST_PACKAGE_ENV: &str = "PPM_RS_TEST_NPM_PACKAGE";
+const UPDATES_OFF: &str = "Updates are off until PPM's npm package name is chosen";
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
 const LATEST_VERSION_CACHE_TTL: Duration = Duration::from_secs(300);
 const FETCH_TIMEOUT_SECS: u64 = 10;
@@ -445,8 +454,32 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
     }
 }
 
+fn npm_install_refusal(package: &str, version: &str) -> String {
+    format!("This PPM was installed with npm: update it with `npm install -g {package}@{version}`")
+}
+
+/// The package updates come from, or none while the name is not the project's (`NPM_PACKAGE_OWNED`).
+fn update_package() -> Option<String> {
+    update_package_from(NPM_PACKAGE_OWNED, std::env::var(TEST_PACKAGE_ENV).ok())
+}
+
+fn update_package_from(owned: bool, test_package: Option<String>) -> Option<String> {
+    if owned {
+        return Some(NPM_PACKAGE.to_owned());
+    }
+    test_package.filter(|name| !name.is_empty())
+}
+
 pub async fn check_for_update(channel: UpdateChannel) -> UpdateCheck {
-    check_for_update_at(channel, &format!("{NPM_REGISTRY}/-/package/{NPM_PACKAGE}/dist-tags")).await
+    let Some(package) = update_package() else {
+        return UpdateCheck {
+            available: false,
+            current: VERSION,
+            latest: None,
+            channel,
+        };
+    };
+    check_for_update_at(channel, &format!("{NPM_REGISTRY}/-/package/{package}/dist-tags")).await
 }
 
 async fn get_latest_published_version(force: bool, channel: UpdateChannel) -> Option<String> {
@@ -1190,12 +1223,20 @@ impl Drop for RemoveDir {
 }
 
 pub(crate) async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) -> Result<String, String> {
+    let Some(package) = update_package() else {
+        return Err(UPDATES_OFF.into());
+    };
     let check = check_for_update(channel).await;
     let Some(new_version) = check.latest.filter(|_| check.available) else {
         return Err("Already on latest version".into());
     };
+    // npm owns an npm install: swapping the binary and web/ here would leave its app/ (the extension host and the
+    // converters) on the old version.
+    if crate::app_files::installed_app_dir().is_some() {
+        return Err(npm_install_refusal(&package, &new_version));
+    }
     // The platform package's metadata names its tarball and the tarball's integrity.
-    let platform_package = format!("{NPM_PACKAGE}-{}", npm_platform()?);
+    let platform_package = format!("{package}-{}", npm_platform()?);
     let meta_url = format!("{NPM_REGISTRY}/{}/{new_version}", platform_package.replace('/', "%2f"));
     let meta_reply = http::send("GET", &meta_url, &[], None, FETCH_TIMEOUT_SECS, true).await?;
     if meta_reply.status == 404 {
@@ -1637,6 +1678,37 @@ mod tests {
             assert_eq!(check.current, VERSION);
         }
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn updates_are_off_while_the_package_name_is_a_placeholder() {
+        assert!(!NPM_PACKAGE_OWNED, "the placeholder name must not be a live update source");
+        assert_eq!(update_package_from(false, None), None);
+        assert_eq!(update_package_from(false, Some(String::new())), None);
+        assert_eq!(update_package_from(false, Some("fake".into())).as_deref(), Some("fake"));
+        // Once the name is owned, the test override can no longer redirect an install.
+        assert_eq!(update_package_from(true, Some("fake".into())).as_deref(), Some(NPM_PACKAGE));
+        assert_eq!(update_package_from(true, None).as_deref(), Some(NPM_PACKAGE));
+        if std::env::var(TEST_PACKAGE_ENV).is_err() {
+            // No registry is reachable from a unit test, so an answer here proves nothing was asked.
+            for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
+                let check = check_for_update(channel).await;
+                assert_eq!((check.available, check.latest), (false, None));
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            assert_eq!(apply_binary_upgrade(tmp.path(), UpdateChannel::Stable).await.unwrap_err(), UPDATES_OFF);
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0, "a refused upgrade writes nothing");
+        }
+    }
+
+    #[test]
+    fn an_npm_install_is_updated_by_npm() {
+        assert_eq!(
+            npm_install_refusal("ppm-rs", "0.28.1"),
+            "This PPM was installed with npm: update it with `npm install -g ppm-rs@0.28.1`"
+        );
+        // The test binary has no app/ beside it, so the in-place upgrade stays available to a release folder.
+        assert!(crate::app_files::installed_app_dir().is_none());
     }
 
     #[test]

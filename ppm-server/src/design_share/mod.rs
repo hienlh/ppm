@@ -53,6 +53,7 @@ async fn page(
     if let Some(r) = read_limit(&state, limits::Read::Api, &headers) {
         return r;
     }
+    let page_file = state.web_dist.join("design-share-page/index.html");
     if links::resolve(state, code).await.is_none() {
         return invalid_page().await;
     }
@@ -60,7 +61,7 @@ async fn page(
     const LIMIT: u64 = 1024 * 1024;
     let mut html = Vec::new();
     let loaded = async {
-        let f = tokio::fs::File::open("dist/web/design-share-page/index.html").await?;
+        let f = tokio::fs::File::open(&page_file).await?;
         let meta = f.metadata().await?;
         if !meta.is_file() || meta.len() > LIMIT {
             return Ok(false);

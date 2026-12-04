@@ -46,7 +46,8 @@ async fn save(
     };
     let output = timeout(Duration::from_secs(5), async {
         let mut child = Command::new("bun")
-            .args(["--no-install", "scripts/converters/draft.ts"])
+            .arg("--no-install")
+            .arg(crate::app_files::script("scripts/converters/draft.ts"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

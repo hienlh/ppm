@@ -482,6 +482,8 @@ fi
       openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=registry.npmjs.org -addext subjectAltName=DNS:registry.npmjs.org,DNS:github.com -keyout /scratch/upgrade-peer.key -out /scratch/upgrade-peer.pem 2>/dev/null
       export CURL_CA_BUNDLE=/scratch/upgrade-peer.pem NODE_EXTRA_CA_CERTS=/scratch/upgrade-peer.pem
       export HTTPS_PROXY=http://127.0.0.1:18454 https_proxy=http://127.0.0.1:18454 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+      # ppm-rs reads no package until its npm name is the project's (NPM_PACKAGE_OWNED); opt in to the fake registry.
+      export PPM_RS_TEST_NPM_PACKAGE=ppm-rs
       bun /contracts/upgrade-fake-peer.mjs &
       fake=$!
       for i in $(seq 1 100); do curl -fs https://registry.npmjs.org/health >/dev/null && break; sleep .05; done

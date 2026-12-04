@@ -4,7 +4,12 @@
 //   <NPM_PACKAGE>             bin/ppm.js, a shim that runs the binary of this machine's platform package;
 //                             one optionalDependency per platform built, so npm installs only the matching one
 //   <NPM_PACKAGE>-<platform>  `os`/`cpu` set; ppm[.exe], ppm-walk[.exe] and web/ — the layout the updater
-//                             (`ops/upgrade.rs` `apply_binary_upgrade`) unpacks and swaps
+//                             (`ops/upgrade.rs` `apply_binary_upgrade`) unpacks and swaps — and app/: the
+//                             extension host, its worker and the converters bundled to `.js`, and the extensions
+//                             PPM ships (`packages/ext-git-graph`), which the server finds beside its binary
+//                             (`ppm-server/src/app_files.rs`) whatever directory it is started from
+//
+// Bundling needs the checkout's dependencies installed (`bun install`), as building the web UI does.
 //
 // The name is read from `NPM_PACKAGE` in ppm-server/src/ops/upgrade.rs and the version from ppm-server/Cargo.toml,
 // so the packages and the updater can never disagree.
@@ -114,6 +119,58 @@ process.exit(result.status === null ? 1 : result.status);
 `;
 }
 
+/** The scripts the server runs with bun, bundled with everything they import (`app_files::script` finds them). */
+const APP_ENTRIES = [
+  "scripts/extension-host/main.ts",
+  "src/services/extension-host-worker.ts",
+  "scripts/converters/docx.mjs",
+  "scripts/converters/draft.ts",
+  "scripts/converters/spec-view.ts",
+];
+/** The extensions PPM ships, by the relative folder the catalog stores (`extensions/catalog.rs` `seed`). */
+const SHIPPED_EXTENSIONS = ["packages/ext-git-graph"];
+
+/** Builds app/ once into `dir`; every platform package gets a copy. */
+export function buildApp(dir: string) {
+  if (!existsSync(join(repo, "node_modules"))) {
+    throw new Error("the checkout has no node_modules: run `bun install` first (the app/ bundles need its dependencies)");
+  }
+  const r = Bun.spawnSync(
+    ["bun", "build", ...APP_ENTRIES, "--target", "bun", "--root", ".", "--outdir", dir],
+    { cwd: repo, stdout: "pipe", stderr: "pipe" },
+  );
+  if (r.exitCode !== 0) throw new Error(`bun build of app/ failed:\n${r.stderr.toString()}${r.stdout.toString()}`);
+  for (const entry of APP_ENTRIES) {
+    const out = join(dir, entry.replace(/\.(ts|mjs)$/, ".js"));
+    if (!existsSync(out)) throw new Error(`bun build did not write ${out}`);
+  }
+  for (const ext of SHIPPED_EXTENSIONS) {
+    // An extension runs from its TypeScript source under bun; its tests and test harness stay behind.
+    cpSync(join(repo, ext, "package.json"), join(dir, ext, "package.json"));
+    cpSync(join(repo, ext, "src"), join(dir, ext, "src"), {
+      recursive: true,
+      filter: (src) => !/(\.test\.ts|test-harness\.ts)$/.test(src),
+    });
+  }
+}
+
+const README = (name: string) => `# ${name}
+
+PPM (Project & Process Manager), the Rust build: a web IDE and project manager with AI chat.
+
+## Install
+
+This build replaces the TypeScript one and installs the same \`ppm\` command, so remove that first:
+
+    npm uninstall -g @hienlh/ppm
+    npm install -g ${name}
+
+npm installs the main package and the one \`${name}-<platform>\` package that matches this machine.
+Extensions, DOCX previews, chat drafts and spec views run under [Bun](https://bun.sh), which must be on \`PATH\`.
+
+Then \`ppm init\` and \`ppm start\`.
+`;
+
 function copyLegal(dir: string) {
   for (const f of ["LICENSE", "THIRD-PARTY-NOTICES.md"]) {
     if (existsSync(join(repo, f))) copyFileSync(join(repo, f), join(dir, f));
@@ -126,6 +183,8 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
   requireFile(join(opts.web, "index.html"), "web/index.html");
   const platforms = [...opts.bins.keys()];
   const dirs: string[] = [];
+  const app = join(root, "..", "app-build");
+  buildApp(app);
   const common = {
     version,
     license: "SEE LICENSE IN LICENSE",
@@ -140,7 +199,7 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
     requireFile(bin, `--bin ${p}`);
     copyFileSync(bin, join(dir, `ppm${exe}`));
     chmodSync(join(dir, `ppm${exe}`), 0o755);
-    const files = [`ppm${exe}`, "web", "LICENSE", "THIRD-PARTY-NOTICES.md"];
+    const files = [`ppm${exe}`, "web", "app", "LICENSE", "THIRD-PARTY-NOTICES.md"];
     const walk = opts.walks.get(p);
     if (walk) {
       requireFile(walk, `--walk ${p}`);
@@ -149,6 +208,7 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
       files.splice(1, 0, `ppm-walk${exe}`);
     }
     cpSync(opts.web, join(dir, "web"), { recursive: true });
+    cpSync(app, join(dir, "app"), { recursive: true });
     copyLegal(dir);
     writeFileSync(join(dir, "package.json"), `${JSON.stringify({
       name: `${name}-${p}`,
@@ -167,12 +227,13 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
   writeFileSync(join(main, "bin/ppm.js"), shim(name, platforms));
   chmodSync(join(main, "bin/ppm.js"), 0o755);
   copyLegal(main);
+  writeFileSync(join(main, "README.md"), README(name));
   writeFileSync(join(main, "package.json"), `${JSON.stringify({
     name,
     ...common,
     description: "PPM (Project & Process Manager), the Rust build.",
     bin: { [BIN_NAME]: "bin/ppm.js" },
-    files: ["bin", "LICENSE", "THIRD-PARTY-NOTICES.md"],
+    files: ["bin", "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md"],
     optionalDependencies: Object.fromEntries(platforms.map((p) => [`${name}-${p}`, version])),
     engines: { node: ">=18" },
   }, null, 2)}\n`);
@@ -202,6 +263,11 @@ function pack(dirs: string[], dest: string) {
 if (import.meta.main) {
   try {
     const opts = parseArgs(process.argv.slice(2));
+    // Always a fresh folder: laying out over an earlier run would ship whatever it left (a renamed web asset, a
+    // binary of a platform not built this time).
+    if (opts.out && existsSync(opts.out) && readdirSync(opts.out).length > 0) {
+      throw new Error(`--out ${opts.out} is not empty; give a new folder (an earlier run's files would be packed)`);
+    }
     const root = opts.out ?? mkdtempSync(join(tmpdir(), "ppm-npm-packages-"));
     const laid = layOut(opts, join(root, "packages"));
     console.log(`${laid.name}@${laid.version}: ${laid.dirs.map((d) => basename(d)).join(", ")} in ${join(root, "packages")}`);

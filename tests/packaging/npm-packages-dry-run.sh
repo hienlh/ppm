@@ -37,12 +37,21 @@ win_tgz="$tb/$stem-win32-x64-$version.tgz"
 for f in "$main_tgz" "$here_tgz" "$win_tgz"; do [ -f "$f" ] || { ls "$tb"; fail "missing $f"; }; done
 
 tar -tzf "$here_tgz" | sort >"$scratch/here.list"
-for e in package/package.json package/ppm package/ppm-walk package/web/index.html package/web/assets/a.js package/LICENSE; do
+tar -tzf "$win_tgz" | sort >"$scratch/win.list"
+tar -tzf "$main_tgz" | sort >"$scratch/main.list"
+for e in package/package.json package/ppm package/ppm-walk package/web/index.html package/web/assets/a.js package/LICENSE \
+  package/app/scripts/extension-host/main.js package/app/src/services/extension-host-worker.js \
+  package/app/scripts/converters/docx.js package/app/scripts/converters/draft.js package/app/scripts/converters/spec-view.js \
+  package/app/packages/ext-git-graph/package.json package/app/packages/ext-git-graph/src/extension.ts; do
   grep -qx "$e" "$scratch/here.list" || fail "$e not in $here_tgz"
 done
-tar -tzf "$win_tgz" | grep -qx package/ppm.exe || fail "ppm.exe not in the win32 package"
-tar -tzf "$win_tgz" | grep -q '^package/ppm-walk' && fail "win32 package has a ppm-walk it was not given"
-tar -tzf "$main_tgz" | grep -qx package/bin/ppm.js || fail "shim not in the main package"
+grep -q 'test-harness' "$scratch/here.list" && fail "the extension's test harness was packed"
+grep -qx package/ppm.exe "$scratch/win.list" || fail "ppm.exe not in the win32 package"
+grep -qx package/app/scripts/extension-host/main.js "$scratch/win.list" || fail "app/ not in the win32 package"
+grep -q '^package/ppm-walk' "$scratch/win.list" && fail "win32 package has a ppm-walk it was not given"
+grep -qx package/bin/ppm.js "$scratch/main.list" || fail "shim not in the main package"
+grep -qx package/README.md "$scratch/main.list" || fail "README not in the main package"
+grep -q "npm uninstall -g @hienlh/ppm" <(tar -xzOf "$main_tgz" package/README.md) || fail "README does not say to remove @hienlh/ppm first"
 
 mkdir -p "$scratch/inst/node_modules/$name" "$scratch/inst/node_modules/$name-$here"
 tar -xzf "$main_tgz" -C "$scratch/inst/node_modules/$name" --strip-components=1
@@ -71,6 +80,23 @@ set -e
 # (`verify_integrity`): the dry run prints npm's, compared here with one computed independently.
 ours="sha512-$(openssl dgst -sha512 -binary "$here_tgz" | base64 -w0)"
 grep -F "$(basename "$here_tgz") " "$scratch/log" | grep -qF " $ours" || { cat "$scratch/log"; fail "npm integrity is not $ours"; }
+
+# A rerun into the same --out is refused and leaves the earlier output as it was; a fresh --out has only this
+# run's files (web/old.js renamed to web/new.js between the runs must not ship both).
+printf 'old' >"$scratch/web/old.js"
+bun "$repo/scripts/npm-packages.ts" --bin "$here=$scratch/bin/ppm" --web "$scratch/web" --out "$scratch/rerun" >/dev/null 2>&1 \
+  || fail "first run into rerun/ failed"
+mv "$scratch/web/old.js" "$scratch/web/new.js"
+before=$(find "$scratch/rerun" -type f | sort | xargs sha256sum)
+if bun "$repo/scripts/npm-packages.ts" --bin "$here=$scratch/bin/ppm" --web "$scratch/web" --out "$scratch/rerun" >"$scratch/rerun.log" 2>&1; then
+  fail "a second run into a used --out was not refused"
+fi
+grep -q "is not empty" "$scratch/rerun.log" || { cat "$scratch/rerun.log"; fail "refusal message"; }
+[ "$(find "$scratch/rerun" -type f | sort | xargs sha256sum)" = "$before" ] || fail "a refused rerun changed the earlier output"
+bun "$repo/scripts/npm-packages.ts" --bin "$here=$scratch/bin/ppm" --web "$scratch/web" --out "$scratch/rerun2" >/dev/null 2>&1 \
+  || fail "run into a fresh --out failed"
+[ -f "$scratch/rerun2/packages/$stem-$here/web/new.js" ] || fail "new.js missing"
+[ ! -e "$scratch/rerun2/packages/$stem-$here/web/old.js" ] || fail "stale old.js shipped"
 
 if grep -nE "npm\", \"publish|'publish'|npm publish|\"adduser\"|\"login\"" "$repo/scripts/npm-packages.ts" | grep -v '^[0-9]*: *//' ; then
   fail "the packaging script mentions a publish or login command"

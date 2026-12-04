@@ -9,7 +9,9 @@ import {validateBindingInput} from "../../src/shared/extension-session-binding.t
 import {Completions} from "./completions.ts";
 
 const maxBytes = 64 * 1024 * 1024;
-const worker = new Worker(new URL("../../src/services/extension-host-worker.ts", import.meta.url).href);
+// An install ships this file and the worker bundled to `.js` (scripts/npm-packages.ts), at the same relative place.
+const workerFile = import.meta.url.endsWith(".js") ? "extension-host-worker.js" : "extension-host-worker.ts";
+const worker = new Worker(new URL(`../../src/services/${workerFile}`, import.meta.url).href);
 worker.onerror = () => process.exit(1);
 worker.onclose = () => process.exit(1);
 

@@ -83,7 +83,7 @@ pub(crate) async fn ready(s: &Server) -> io::Result<host::Host> {
     if let Some(host) = slot.as_ref().filter(|h| !h.stopped()) {
         return Ok(host.clone());
     }
-    let root = std::env::current_dir()?;
+    let root = crate::app_files::root()?;
     let host = host::Host::spawn(&root, s.into())?;
     for entry in catalog::entries(s).await.map_err(|e|io::Error::other(e.1))?.iter().filter(|e|e.enabled) {
         catalog::activate(s,&host,entry).await?;
@@ -101,10 +101,10 @@ pub(crate) async fn startup(s: Server) {
         return;
     }
     let _ = tokio::fs::create_dir_all(s.home.join("extensions")).await;
-    let Ok(root) = std::env::current_dir() else {
+    let Ok(root) = crate::app_files::root() else {
         return;
     };
-    if !root.join("scripts/extension-host/main.ts").is_file() {
+    if !root.join(crate::app_files::script("scripts/extension-host/main.ts")).is_file() {
         return;
     }
     let entries = match catalog::entries(&s).await {

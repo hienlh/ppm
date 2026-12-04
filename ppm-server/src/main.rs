@@ -62,6 +62,7 @@ mod android;
 mod speech;
 mod remote_desktop;
 mod static_files;
+mod app_files;
 mod supervisor;
 pub(crate) mod memory_guard;
 mod smart_approval;
@@ -456,7 +457,7 @@ async fn run() -> storage::Result<()> {
         speech: Default::default(),
         remote_desktop: Default::default(),
         home: home.into(),
-        web_dist: std::path::PathBuf::from("dist/web").into(),
+        web_dist: app_files::web_dir().into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
         minimal_mode,
