@@ -228,20 +228,29 @@ pub(crate) async fn git_streams(
     ))
 }
 
-/// simple-git's error for a plain command (fetch, pull, push): stdout then stderr when it exited
-/// non-zero with something on stderr, so `fetch --all` keeps its "Fetching <remote>" lines.
-/// A non-zero exit with an empty stderr counts as having worked, as it does there.
+/// What a command that exited non-zero reports: git's stdout then stderr, as simple-git words
+/// it, so `fetch --all` keeps its "Fetching <remote>" lines. Unlike simple-git, which treats a
+/// non-zero exit with an empty stderr as success (`isTaskError` needs stderr), every unsuccessful
+/// exit is a failure here: a push or merge that was killed, or that only wrote to stdout, must not
+/// answer `pushed: true`. With nothing printed at all the message says so.
+fn unsuccessful(out: &str, err: &str) -> Failure {
+    let text = format!("{out}{err}");
+    let text = if text.trim().is_empty() { "git exited without success and printed nothing".to_owned() } else { text };
+    Failure(StatusCode::INTERNAL_SERVER_ERROR, text)
+}
+
+/// A plain command (fetch, pull, push) with simple-git's error text; see [`unsuccessful`].
 pub(crate) async fn git_simple(repo: &std::path::Path, args: &[&str]) -> Result<String, Failure> {
     let (out, err, ok) = git_streams(repo, args).await?;
-    if !ok && !err.is_empty() {
-        return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("{out}{err}")));
+    if !ok {
+        return Err(unsuccessful(&out, &err));
     }
     Ok(out)
 }
 
 /// `git merge` as simple-git reports it: conflicts read from stdout, first matching rule per
-/// line, become `CONFLICTS: <file>:<reason>, ...` whatever the exit status; otherwise the plain
-/// command rule.
+/// line, become `CONFLICTS: <file>:<reason>, ...` whatever the exit status; any other
+/// unsuccessful exit fails as [`unsuccessful`] says.
 pub(crate) async fn git_merge(repo: &std::path::Path, args: &[&str]) -> Result<String, Failure> {
     use std::sync::OnceLock;
     static RULES: OnceLock<[regex::Regex; 3]> = OnceLock::new();
@@ -269,8 +278,8 @@ pub(crate) async fn git_merge(repo: &std::path::Path, args: &[&str]) -> Result<S
             format!("CONFLICTS: {}", conflicts.join(", ")),
         ));
     }
-    if !ok && !err.is_empty() {
-        return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("{out}{err}")));
+    if !ok {
+        return Err(unsuccessful(&out, &err));
     }
     Ok(out)
 }
@@ -544,6 +553,50 @@ async fn worktree_run(s: Server, name: String, q: Params, uri: axum::http::Uri, 
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn changed_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "first"]);
+        std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn an_unsuccessful_exit_with_stdout_only_is_a_failure_carrying_that_output() {
+        let dir = changed_repo();
+        // `git diff --exit-code` exits 1 with the diff on stdout and nothing on stderr.
+        let args = ["diff", "--exit-code"];
+        let Err(Failure(_, text)) = git_simple(dir.path(), &args).await else { panic!("a failed exit must be a failure") };
+        assert!(text.contains("-one") && text.contains("+two"), "{text}");
+        let Err(Failure(_, text)) = git_merge(dir.path(), &args).await else { panic!("a failed exit must be a failure") };
+        assert!(text.contains("+two"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_unsuccessful_exit_that_printed_nothing_is_still_a_failure() {
+        let dir = changed_repo();
+        // `git diff --quiet` exits 1 and prints nothing at all.
+        let args = ["diff", "--quiet"];
+        let Err(Failure(_, text)) = git_simple(dir.path(), &args).await else { panic!("a failed exit must be a failure") };
+        assert_eq!(text, "git exited without success and printed nothing");
+        assert!(git_merge(dir.path(), &args).await.is_err());
+        // And a command that worked stays Ok.
+        assert!(git_simple(dir.path(), &["status", "--short"]).await.is_ok());
+    }
 
     #[test]
     fn windows_repo_keys_and_subprocess_cwd_keep_trailing_dot_repos_distinct_and_fail_closed() {
