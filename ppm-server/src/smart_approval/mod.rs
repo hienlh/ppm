@@ -13,7 +13,7 @@ pub(crate) mod judge;
 pub(crate) mod judge_cache;
 mod judge_check;
 pub(crate) mod judge_service;
-mod js_re;
+pub(crate) mod js_re;
 mod node_path;
 pub(crate) mod pr_discussion;
 pub(crate) mod project_settings;

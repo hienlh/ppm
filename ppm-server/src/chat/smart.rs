@@ -99,6 +99,28 @@ pub(crate) struct SmartChat<'a> {
     pub bound_by_extension: bool,
 }
 
+/// Codex cuts each field of a card's input at 8 KB and marks the cut: the rest was never checked.
+const CUT_MARK: &str = "… [truncated ";
+
+/// Why PPM cannot check a Codex request whole (`uncheckable`), or `None` when it can.
+fn uncheckable(tool: &str, input: &Value) -> Option<&'static str> {
+    // An MCP approval whose server or tool Codex named only in its wording, and PPM could not read.
+    if tool == "MCP tool" || (tool.starts_with("mcp__") && !names_server_and_tool(&tool[5..])) {
+        return Some("PPM could not tell which tool this is");
+    }
+    input.to_string().contains(CUT_MARK).then_some("it is too long for PPM to check in full")
+}
+
+/// `/^mcp__.+?__.+$/` past its prefix: something, `__`, something, and no line break (JS `.`).
+fn names_server_and_tool(rest: &str) -> bool {
+    if rest.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        return false;
+    }
+    // Every `__`, overlapping ones too (`___`): `_` is ASCII, so a byte match is a whole character.
+    let b = rest.as_bytes();
+    (1..b.len().saturating_sub(2)).any(|i| b[i] == b'_' && b[i + 1] == b'_')
+}
+
 /// `smartDecisionFor`: `None` when Smart does not apply and the card flow stays as it was (the PPM
 /// Assistant's chats, an extension-bound chat, a Design chat outside Bypass, questions, and Bypass
 /// with the always-ask limits off).
@@ -123,6 +145,11 @@ pub(crate) fn smart_decision_for(server: &Server, chat: &SmartChat<'_>, tool: &s
     }
     if chat.design && !bypass {
         return None;
+    }
+    if chat.provider == "codex" {
+        if let Some(reason) = uncheckable(tool, input) {
+            return Some(SmartDecision::Ask { hard_limits: Vec::new(), reason: reason.into() });
+        }
     }
     let settings = project_approval_settings(&db, Some(chat.project_path));
     let call = claude_smart_call(tool, input, None);
@@ -388,6 +415,20 @@ mod tests {
         r.note(&json!({"type": "approval_response", "content": "x"}));
         r.note(&json!({"type": "message", "content": "go on", "_providerContinue": true}));
         assert_eq!(r.last, Some(("nightly".into(), "a schedule".into())));
+    }
+
+    #[test]
+    fn codex_requests_ppm_cannot_read_whole_are_uncheckable() {
+        assert_eq!(uncheckable("MCP tool", &json!({})), Some("PPM could not tell which tool this is"));
+        for bad in ["mcp__", "mcp__x", "mcp____x", "mcp__x__", "mcp__a\n__b"] {
+            assert_eq!(uncheckable(bad, &json!({})), Some("PPM could not tell which tool this is"), "{bad:?}");
+        }
+        for good in ["mcp__a__b", "mcp__a___b", "mcp_____b", "mcp__a__b__c"] {
+            assert_eq!(uncheckable(good, &json!({})), None, "{good:?}");
+        }
+        let cut = json!({"command": "echo hi… [truncated 1200 bytes]"});
+        assert_eq!(uncheckable("Bash", &cut), Some("it is too long for PPM to check in full"));
+        assert_eq!(uncheckable("Bash", &json!({"command": "echo … truncated"})), None);
     }
 
     #[test]

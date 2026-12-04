@@ -372,19 +372,20 @@ async function runSide(name, base, wsBase, home) {
     cNv.sock.close();
 
     // ── 5. Codex /bin/bash -lc unwrapping + remembered approval + auto_approved + denylist ──
+    // Commands that write: Smart approvals (TS 76b70b9d1) run a Codex read with no card.
     const codexCreate = await api(base, token, "/api/project/remapp/chat/sessions", "POST", { providerId: "codex", title: "rem-codex" });
     assert.ok(codexCreate.status === 200 || codexCreate.status === 201);
     const codexSock = await openSocket(`${wsBase}/ws/project/remapp/chat/${encodeURIComponent(codexCreate.body.data.id)}?providerId=codex&token=${encodeURIComponent(token)}`);
     await codexSock.waitFor((e) => e.type === "session_state", 10000, `${name} codex session_state`);
     const tCodex = await runTurn(codexSock, `${name}:codex-rem`, "PERM_CODEX: " + JSON.stringify({
       steps: [
-        { name: "ls1", kind: "cmd", itemId: "cx-1", command: "/bin/bash -lc 'ls -la'", commandActions: [{ type: "unknown", command: "ls -la" }] },
-        { name: "ls2", kind: "cmd", itemId: "cx-2", command: "/bin/bash -lc 'ls src'", commandActions: [{ type: "unknown", command: "ls src" }] },
-        { name: "lsBad", kind: "cmd", itemId: "cx-3", command: "/bin/bash -lc 'ls; rm -rf /tmp/x'", commandActions: [{ type: "unknown", command: "ls; rm -rf /tmp/x" }] },
+        { name: "ls1", kind: "cmd", itemId: "cx-1", command: "/bin/bash -lc 'mkdir cx-a'", commandActions: [{ type: "unknown", command: "mkdir cx-a" }] },
+        { name: "ls2", kind: "cmd", itemId: "cx-2", command: "/bin/bash -lc 'mkdir cx-b'", commandActions: [{ type: "unknown", command: "mkdir cx-b" }] },
+        { name: "lsBad", kind: "cmd", itemId: "cx-3", command: "/bin/bash -lc 'mkdir cx-c; rm -rf /tmp/x'", commandActions: [{ type: "unknown", command: "mkdir cx-c; rm -rf /tmp/x" }] },
       ],
     }), {
       onApproval: (f, s) => {
-        if (f.input?.command === "ls -la") {
+        if (f.input?.command === "mkdir cx-a") {
           s.send({ type: "approval_response", requestId: f.requestId, approved: true, remember: true });
         } else {
           s.send({ type: "approval_response", requestId: f.requestId, approved: false });
@@ -393,12 +394,12 @@ async function runSide(name, base, wsBase, home) {
     });
     const codexSummary = JSON.parse(tCodex.text);
     assert.equal(tCodex.approvals.length, 2, `${name}: Codex ls1 asks, ls2 auto-approves, lsBad asks`);
-    assert.equal(tCodex.approvals[0].input.command, "ls -la", `${name}: Codex card unwraps commandActions`);
-    assert.deepEqual(tCodex.approvals[0].remember, { label: "Run `ls`", suggest: false });
+    assert.equal(tCodex.approvals[0].input.command, "mkdir cx-a", `${name}: Codex card unwraps commandActions`);
+    assert.deepEqual(tCodex.approvals[0].remember, { label: "Run `mkdir`", suggest: false });
     assert.equal(tCodex.autoApproved.length, 1, `${name}: Codex ls2 emits auto_approved`);
     assert.equal(tCodex.autoApproved[0].tool, "Bash");
-    assert.equal(tCodex.autoApproved[0].label, "Run `ls`");
-    assert.equal(tCodex.approvals[1].input.command, "ls; rm -rf /tmp/x");
+    assert.equal(tCodex.autoApproved[0].label, "Run `mkdir`");
+    assert.equal(tCodex.approvals[1].input.command, "mkdir cx-c; rm -rf /tmp/x");
     assert.equal(tCodex.approvals[1].remember, undefined, `${name}: Codex compound denied no remember`);
     assert.deepEqual(codexSummary.decisions, { ls1: "accept", ls2: "accept", lsBad: "decline" });
     codexSock.close();

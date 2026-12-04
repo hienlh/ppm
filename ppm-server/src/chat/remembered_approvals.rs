@@ -343,9 +343,10 @@ fn collab_pattern(input: &Value) -> Option<ApprovalPattern> {
 /// Splits a plain command into words, keeping quoted words whole; `None` when not one plain command.
 pub(crate) fn command_words(command: Option<&Value>) -> Option<Vec<String>> {
     static WORD_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'|(\S+)"#).unwrap());
+        LazyLock::new(|| Regex::new(&format!(r#""([^"]*)"|'([^']*)'|({}+)"#, crate::smart_approval::js_re::NOT_WS)).unwrap());
     let raw = command?.as_str()?;
-    let text = raw.trim();
+    // JavaScript's `trim()` and `\S`: U+FEFF is space to it, U+0085 is not.
+    let text = crate::basic::appearance::js_trim(raw);
     if text.is_empty() || text.encode_utf16().count() > 2000 || COMMAND_JOINERS.is_match(text) {
         return None;
     }
@@ -661,7 +662,14 @@ pub(crate) struct RememberRequest<'a> {
 /// approval RPC params into the card input object that users decide on and `approval_pattern_for`
 /// matches against (unwrapping `commandActions[].command` / `parsedCmd[].cmd` so `/bin/bash -lc`
 /// wrapper does not mask the actual command, and extracting `fileChanges` keys for patch approvals).
+/// Every string is then redacted and capped on its own (`redactFields`), before Smart, its judge,
+/// the trace, the card or a remembered rule reads any of it.
 pub(crate) fn codex_approval_input(method: &str, params: &Value) -> Value {
+    super::codex_redact::redact_fields(&codex_approval_fields(method, params))
+}
+
+/// The fields a person decides on, before redaction.
+fn codex_approval_fields(method: &str, params: &Value) -> Value {
     let is_cmd = matches!(
         method,
         "item/commandExecution/requestApproval" | "execCommandApproval"
@@ -673,15 +681,15 @@ pub(crate) fn codex_approval_input(method: &str, params: &Value) -> Value {
     let mut out = serde_json::Map::new();
     if is_cmd {
         let mut parts: Vec<String> = Vec::new();
-        if let Some(actions) = params["commandActions"].as_array() {
-            for a in actions {
-                if let Some(cmd) = a["command"].as_str().filter(|s| !s.trim().is_empty()) {
+        if !params["commandActions"].is_null() {
+            for a in params["commandActions"].as_array().into_iter().flatten() {
+                if let Some(cmd) = a["command"].as_str().filter(|s| !crate::basic::appearance::js_trim(s).is_empty()) {
                     parts.push(cmd.to_owned());
                 }
             }
         } else if let Some(parsed) = params["parsedCmd"].as_array() {
             for a in parsed {
-                if let Some(cmd) = a["cmd"].as_str().filter(|s| !s.trim().is_empty()) {
+                if let Some(cmd) = a["cmd"].as_str().filter(|s| !crate::basic::appearance::js_trim(s).is_empty()) {
                     parts.push(cmd.to_owned());
                 }
             }
@@ -1291,6 +1299,47 @@ mod tests {
         set_enabled(&db, false);
         assert_eq!(rule_for_db(&db, &req, false, 302), None);
         assert_eq!(offer_for_db(&db, &req), None);
+    }
+
+    #[test]
+    fn codex_approval_input_redacts_and_caps_each_field_before_any_reader() {
+        let sk = format!("sk-{}", "A".repeat(24));
+        let raw = json!({
+            "command": "/bin/bash -lc 'rm -rf /'",
+            "commandActions": [{"type": "unknown", "command": format!("rm -rf / --token=abcdefghijklmnopqrst {sk}")}],
+            "reason": format!("api_key: {} {}", "k".repeat(20), "a".repeat(8193)),
+            "itemId": "i-1",
+        });
+        let norm = codex_approval_input("item/commandExecution/requestApproval", &raw);
+        assert_eq!(norm["command"], json!("rm -rf / --token=*** sk-***"));
+        let reason = norm["reason"].as_str().unwrap();
+        assert!(reason.starts_with("api_key: *** aaaa"), "{reason:.40}");
+        // "api_key: *** " is 13 units, so 8192 - 13 a's are kept and 14 units are cut.
+        assert!(reason.ends_with(&format!("{}… [truncated 14 chars]", "a".repeat(20))), "{}", reason.chars().rev().take(60).collect::<String>());
+        // `commandActions` present but not a list: the raw command, never the legacy `parsedCmd`.
+        let odd = json!({"command": "ls", "commandActions": {"x": 1}, "parsedCmd": [{"cmd": "other"}]});
+        assert_eq!(codex_approval_input("execCommandApproval", &odd), json!({"command": "ls"}));
+        // Any other request is redacted whole, keeping its shape.
+        assert_eq!(codex_approval_input("other", &json!({"password": "abcdefghijklmnop", "n": 1})), json!({"password": "***", "n": 1}));
+    }
+
+    #[test]
+    fn codex_approval_input_skips_actions_javascript_trim_finds_empty() {
+        let cmd = "item/commandExecution/requestApproval";
+        // A BOM-only action is blank to JavaScript's trim(): the raw command stands.
+        let bom = json!({"command": "make", "commandActions": [{"type": "unknown", "command": "\u{FEFF}"}]});
+        assert_eq!(codex_approval_input(cmd, &bom), json!({"command": "make"}));
+        // U+0085 is not space to JavaScript: the action is kept, byte for byte.
+        let nel = json!({"command": "make", "commandActions": [{"type": "unknown", "command": "\u{85}"}]});
+        assert_eq!(codex_approval_input(cmd, &nel), json!({"command": "\u{85}"}));
+        // The legacy frame: argv beside `parsedCmd`.
+        let legacy_bom = json!({"command": ["make", "all"], "parsedCmd": [{"cmd": "\u{FEFF} "}]});
+        assert_eq!(codex_approval_input("execCommandApproval", &legacy_bom), json!({"command": "make all"}));
+        let legacy_nel = json!({"command": ["make"], "parsedCmd": [{"cmd": " \u{85}"}, {"cmd": "ls"}]});
+        assert_eq!(codex_approval_input("execCommandApproval", &legacy_nel), json!({"command": " \u{85}\nls"}));
+        // Words split as JavaScript's trim() and `\S` split them.
+        assert_eq!(command_words(Some(&json!("\u{FEFF}git status\u{FEFF}"))), Some(vec!["git".into(), "status".into()]));
+        assert_eq!(command_words(Some(&json!("git\u{85}status"))), Some(vec!["git\u{85}status".into()]));
     }
 
     #[test]
