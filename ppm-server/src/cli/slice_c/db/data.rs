@@ -9,7 +9,7 @@ use crate::{
         client::{in_ai_chat, CliClient},
         slice_c::project_ctx::{fail, path_resolve, C_CYAN, C_DIM, C_GREEN, C_RED, C_RESET, C_YELLOW},
         slice_d::{
-            ask_on_terminal, can_ask_on_terminal, cmdr::Matches, format_table, js_value_string, pretty_json,
+            ask_on_terminal, can_ask_on_terminal, cmdr::Matches, format_table, js_number_string, js_value_string,
         },
     },
     database::cli_access::{self as access, Audit, Conn, QueryFailure, QueryResult, Sqlite, Target},
@@ -37,6 +37,43 @@ fn print_table(headers: &[&str], rows: &[Vec<String>]) {
 fn slice_units(s: &str, n: usize) -> String {
     let units: Vec<u16> = s.encode_utf16().take(n).collect();
     String::from_utf16_lossy(&units)
+}
+
+/// `JSON.stringify(v, null, 2)`: serde's layout, with a double written as JavaScript writes it (`100000000000000000000`
+/// where serde says `1e20`, `1e+21` where it says `1e21`).
+pub(super) fn pretty_json(v: &Value) -> String {
+    fn write(out: &mut String, v: &Value, depth: usize) {
+        let pad = |out: &mut String, depth: usize| out.push_str(&"  ".repeat(depth));
+        match v {
+            Value::Number(n) if n.is_f64() => out.push_str(&js_number_string(n.as_f64().unwrap_or(f64::NAN))),
+            Value::Array(items) if !items.is_empty() => {
+                out.push_str("[\n");
+                for (i, item) in items.iter().enumerate() {
+                    pad(out, depth + 1);
+                    write(out, item, depth + 1);
+                    out.push_str(if i + 1 < items.len() { ",\n" } else { "\n" });
+                }
+                pad(out, depth);
+                out.push(']');
+            }
+            Value::Object(map) if !map.is_empty() => {
+                out.push_str("{\n");
+                for (i, (key, item)) in map.iter().enumerate() {
+                    pad(out, depth + 1);
+                    out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                    out.push_str(": ");
+                    write(out, item, depth + 1);
+                    out.push_str(if i + 1 < map.len() { ",\n" } else { "\n" });
+                }
+                pad(out, depth);
+                out.push('}');
+            }
+            other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
+        }
+    }
+    let mut out = String::new();
+    write(&mut out, v, 0);
+    out
 }
 
 /// `String(v)` of a result cell. `blobs` says the cell came from SQLite, where an object can only be a BLOB (a
@@ -612,6 +649,16 @@ mod tests {
         assert_eq!(cell_text(&json!({"type": "Buffer", "data": [104, 105]}), false, false), "[object Object]");
         assert_eq!(cell_text(&json!(1.5), true, false), "1.5");
         assert_eq!(cell_text(&json!(true), true, false), "true");
+    }
+
+    #[test]
+    fn pretty_json_writes_a_double_as_javascript_does() {
+        let big = serde_json::Number::from_f64(1e20).unwrap();
+        let v = json!({"a": [1, Value::Number(big), Value::Number(serde_json::Number::from_f64(1e21).unwrap()), 4.25], "b": {}, "c": [], "d": "x\n"});
+        assert_eq!(
+            pretty_json(&v),
+            "{\n  \"a\": [\n    1,\n    100000000000000000000,\n    1e+21,\n    4.25\n  ],\n  \"b\": {},\n  \"c\": [],\n  \"d\": \"x\\n\"\n}"
+        );
     }
 
     #[test]

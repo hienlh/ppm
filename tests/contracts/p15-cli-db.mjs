@@ -223,6 +223,8 @@ await pair("data: odd table name", ["db", "data", "odd", 'we ird"name'], { expec
 // page and limit are JavaScript doubles: parseInt rounds, the offset is computed on doubles, and a result that is
 // not a 64-bit whole number reaches SQLite as a REAL, which OFFSET refuses.
 await pair("data: offset beyond 64 bits (a REAL reaches OFFSET)", ["db", "data", "ro", "big", "-p", "4611686018427387905", "-l", "4"], { expect: (r) => r.exitCode === 1 });
+await pair("data: page 1e20 with limit 0, exact stdout (21 digits, no exponent)", ["db", "data", "ro", "big", "-p", "100000000000000000000", "-l", "0", "--json"], { expect: (r) => ok(r) && r.stdout.includes('"page": 100000000000000000000,') });
+await pair("data: page 1e21 with limit 0, exact stdout (JS exponent form)", ["db", "data", "ro", "big", "-p", "1000000000000000000000", "-l", "0", "--json"], { expect: (r) => ok(r) && r.stdout.includes('"page": 1e+21,') });
 await pair("data: page 2^53+1 echoes the double", ["db", "data", "ro", "big", "-p", "9007199254740993", "-l", "1", "--json"], { expect: ok });
 await pair("data: page 2^53+1, text", ["db", "data", "ro", "big", "-p", "9007199254740993", "-l", "1"], { expect: ok });
 await pair("data: limit beyond 64 bits (a REAL reaches LIMIT)", ["db", "data", "ro", "big", "-l", "99999999999999999999"], { expect: (r) => r.exitCode === 1 });

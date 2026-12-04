@@ -212,12 +212,25 @@ await pair("data: limit beyond 64 bits", ["db", "data", "ro", "numbers", "-l", "
 await pair("data: page 1e19 with limit 0, echoed as JS writes it", ["db", "data", "ro", "numbers", "-p", "10000000000000000000", "-l", "0", "--json"], { expect: ok });
 await pair("data: page 1e19 with limit 0, text", ["db", "data", "ro", "numbers", "-p", "10000000000000000000", "-l", "0"], { expect: ok });
 await pair("data: offset 2^62 (PostgreSQL reads it as a bigint; mysql2 sends a double the server refuses)", ["db", "data", "ro", "numbers", "-p", "4611686018427387905", "-l", "1", "--json"], { expect: (r) => ok(r) === (ENGINE === "postgres") });
+await pair("data: page 1e20 with limit 0, exact stdout (21 digits, no exponent)", ["db", "data", "ro", "numbers", "-p", "100000000000000000000", "-l", "0", "--json"], { expect: (r) => ok(r) && r.stdout.includes('"page": 100000000000000000000,') });
+await pair("data: page 1e21 with limit 0, exact stdout (JS exponent form)", ["db", "data", "ro", "numbers", "-p", "1000000000000000000000", "-l", "0", "--json"], { expect: (r) => ok(r) && r.stdout.includes('"page": 1e+21,') });
 await pair("data: page 2^53+1", ["db", "data", "ro", "numbers", "-p", "9007199254740993", "-l", "1", "--json"], { expect: ok });
 await pair("data: limit that is not a number", ["db", "data", "ro", "numbers", "-l", "abc"], { expect: (r) => r.exitCode === 1 });
 await pair("data: negative limit", ["db", "data", "ro", "numbers", "-l", "-1"], { expect: (r) => r.exitCode === 1 });
 await pair("data: page 0 (PostgreSQL refuses a negative offset; MySQL clamps it to 0)", ["db", "data", "ro", "numbers", "-p", "0", "-l", "3"], { expect: (r) => ok(r) === (ENGINE === "mysql") });
 
 // ---- query -----------------------------------------------------------------------------------------------------------
+if (ENGINE === "postgres") {
+  // A repeated column name keeps the last column's value, and the last column's type decides how it prints.
+  const buf = "decode('6869','hex')";
+  const json = `'{"type":"Buffer","data":[65]}'::jsonb`;
+  const bytesFirst = "select " + buf + " as x, " + json + " as x";
+  const jsonFirst = "select " + json + " as x, " + buf + " as x";
+  await pair("query: repeated name, bytea then JSON look-alike", ["db", "query", "ro", bytesFirst], { expect: (r) => ok(r) && r.stdout.includes("[object Object]") });
+  await pair("query: repeated name, JSON look-alike then bytea", ["db", "query", "ro", jsonFirst], { expect: (r) => ok(r) && r.stdout.includes("hi") });
+  await pair("query --json: repeated name, bytea then JSON", ["db", "query", "ro", bytesFirst, "--json"], { expect: ok });
+  await pair("query --json: repeated name, JSON then bytea", ["db", "query", "ro", jsonFirst, "--json"], { expect: ok });
+}
 
 await pair("query select", ["db", "query", "ro", "select * from authors order by id"], { expect: ok });
 await pair("query select --json", ["db", "query", "ro", "select * from authors order by id", "--json"], { expect: ok });

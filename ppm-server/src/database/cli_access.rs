@@ -647,7 +647,19 @@ pub(crate) async fn server_query(cfg: &Cfg, readonly: bool, sql: &str) -> Result
             } else {
                 rows.first().map(|r| r.keys().cloned().collect()).unwrap_or_default()
             };
-            let buffers = if mysql { Vec::new() } else { names.iter().zip(&r.cols).filter(|(_, c)| c.type_name == "bytea").map(|(n, _)| n.clone()).collect() };
+            // A repeated name keeps the last column's value, so it keeps the last column's type too.
+            let buffers: Vec<String> = if mysql {
+                Vec::new()
+            } else {
+                let mut last: Vec<(&String, bool)> = Vec::new();
+                for (name, col) in names.iter().zip(&r.cols) {
+                    match last.iter_mut().find(|(n, _)| *n == name) {
+                        Some(entry) => entry.1 = col.type_name == "bytea",
+                        None => last.push((name, col.type_name == "bytea")),
+                    }
+                }
+                last.into_iter().filter(|(_, bytes)| *bytes).map(|(n, _)| n.clone()).collect()
+            };
             Ok(QueryResult {
                 buffers,
                 columns,
