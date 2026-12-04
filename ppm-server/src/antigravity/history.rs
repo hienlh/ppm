@@ -1958,17 +1958,18 @@ mod tests {
         f.set_len(200 * 1024 * 1024).unwrap();
         drop(f);
 
-        // The bound is on what the call holds on this thread, never the process's RSS: cargo test
-        // runs tests on parallel threads of one process, and another test's allocation landing in
-        // the window (48 MiB from a second thread lifted RSS by 49 MiB here) is not this call's.
+        // The bound is on what the call allocates on this thread (every byte, frees ignored), never
+        // the process's RSS: cargo test runs tests on parallel threads of one process, and another
+        // test's allocation landing in the window (48 MiB from a second thread lifted RSS by 49 MiB
+        // here) is not this call's.
         let mut seen = HashSet::new();
         let mut budget = MAX_TRANSCRIPT_BYTES;
-        let (res, peak) = crate::test_alloc::peak_heap_bytes(|| {
+        let (res, allocated) = crate::test_alloc::allocated_bytes(|| {
             load_history_inner(sid, std::slice::from_ref(&brain), 0, &mut seen, &mut budget)
         });
         let err = res.expect_err("200 MiB transcript must be rejected with 413");
         assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(peak < 32 * 1024 * 1024, "the 200 MiB transcript held {peak} bytes of heap at once");
+        assert!(allocated < 32 * 1024 * 1024, "the 200 MiB transcript allocated {allocated} bytes");
     }
 
     #[test]
