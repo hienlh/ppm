@@ -125,7 +125,7 @@ pub(crate) fn stamp_codex(server: &Server, project: &str, id: &str, messages: &m
 /// has a rollout of the thread run in this project.
 fn read_located(server: &Server, project: &str, id: &str) -> Result<(Vec<Value>, Option<PathBuf>), api::Failure> {
     let dirs = match crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)) {
-        Ok(db) => super::codex_history::sessions_dirs(&db, id),
+        Ok(db) => super::codex_history::history_dirs(&db, id),
         Err(e) => return Err(api::bad(e.to_string())),
     };
     Ok(super::codex_history::thread_messages(&dirs, id, project, false, &server.protected))

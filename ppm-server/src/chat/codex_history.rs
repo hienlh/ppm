@@ -1091,8 +1091,14 @@ pub(crate) fn sessions_dirs(db: &rusqlite::Connection, session: &str) -> Vec<Pat
     if let Some(home) = crate::platform::user_home_dir() {
         dirs.push(PathBuf::from(home).join(".codex").join("sessions"));
     }
-    // Last, `$CODEX_HOME/sessions`, where the Codex PPM runs writes a live thread: the reference answers a live thread from memory,
-    // which ppm-rs does not keep, so it reads the rollout that thread is writing (docs/deviations.md).
+    dirs
+}
+
+/// The folders the chat history reads (`getMessages`): `sessions_dirs`, then `$CODEX_HOME/sessions`, where the Codex PPM runs writes
+/// a live thread. The reference answers a live thread from memory, which ppm-rs does not keep, so it reads the rollout that thread
+/// is writing (docs/deviations.md). Only the history: every other reader searches what the reference searches on disk.
+pub(crate) fn history_dirs(db: &rusqlite::Connection, session: &str) -> Vec<PathBuf> {
+    let mut dirs = sessions_dirs(db, session);
     if let Some(live) = super::rollout::sessions_root() {
         if !dirs.iter().any(|d| d.canonicalize().ok().as_ref() == Some(&live)) {
             dirs.push(live);
