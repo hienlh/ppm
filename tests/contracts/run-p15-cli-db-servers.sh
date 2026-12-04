@@ -43,6 +43,7 @@ relay_pid=$!
 for i in $(seq 1 50); do [ -S "$scratch/sock/db.sock" ] && break; sleep 0.1; done
 
 git -C "$reference" archive 76b70b9d182749e427455d8c2b9d07eeff3a5d11 src packages assets package.json | tar -x -C "$scratch/source"
+"$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web"
 echo '<!doctype html>' > "$scratch/web/index.html"
 # The MySQL driver is installed the way PPM would, from the pinned package, but without the network: bundled once here.

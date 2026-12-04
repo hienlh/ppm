@@ -154,9 +154,10 @@ extension(
 extension(
   "aaa",
   "aaa.demo",
-  ["aaa.echo"],
+  ["aaa.echo", "aaa.calls"],
   [{ name: "midday", command: "aaa.echo", description: "From aaa" }, { name: "only-aaa", command: "aaa.echo" }],
-  "exports.activate = (context, api) => { context.subscriptions.push(api.commands.registerCommand('aaa.echo', (...args) => ({ from: 'aaa', args }))); };",
+  // `aaa.calls` counts the alias handler's runs, so `help <alias>` can be shown to run none.
+  "let calls = 0; exports.activate = (context, api) => { context.subscriptions.push(api.commands.registerCommand('aaa.echo', (...args) => { calls++; return { from: 'aaa', args }; }), api.commands.registerCommand('aaa.calls', () => calls)); };",
 );
 const MIDDAY = `${FIX}/midday`;
 const AAA = `${FIX}/aaa`;
@@ -254,6 +255,19 @@ for (const side of SIDES) {
   await same(["midday", "x"]);
   await same(["midday", "x", "--json"]);
   await same(["only-aaa"]);
+  // Commander's `help <alias>` shows the alias command's page and never calls its handler (which,
+  // with no server, would be the refusal above); `<alias> --help` passes `--help` to the handler.
+  await same(["help", "midday"]);
+  await same(["help", "only-aaa"]);
+  await same(["midday", "--help"]);
+  for (const side of SIDES) {
+    const r = await runCli(side, ["help", "midday"]);
+    check(
+      `${side}: help <alias> prints the alias page with exit 0`,
+      r.exitCode === 0 && r.stdout === "Usage: ppm midday [args...]\n\nFrom aaa\n\nArguments:\n  args  passed to aaa.echo; try --help\n",
+      r,
+    );
+  }
   // PPM_DEBUG names every refusal, in the same order, and only then.
   const debug = { ts: await rootHelp("ts", { PPM_DEBUG: "1" }), rs: await rootHelp("rs", { PPM_DEBUG: "1" }) };
   const refusals = (r) => r.stderr.split("\n").filter((l) => l.startsWith("extension CLI alias"));
@@ -375,6 +389,10 @@ for (const side of SIDES) {
     await keep("alias", ["midday", "x", "--json"]);
     await keep("aliasNone", ["midday"]);
     await keep("aliasHelp", ["midday", "--help"]);
+    await keep("aliasCallsBeforeHelp", ["ext", "run", "aaa.calls"]);
+    await keep("aliasHelpCommand", ["help", "midday"]);
+    await keep("aliasHelpCommandOther", ["help", "only-aaa"]);
+    await keep("aliasCallsAfterHelp", ["ext", "run", "aaa.calls"]);
     await keep("aliasDash", ["midday", "--", "x"]);
     await keep("aliasOther", ["only-aaa", "-h", "--version", "y"]);
     await keep("aliasPlainRefused", ["plain"]);
@@ -436,6 +454,19 @@ for (const name of Object.keys(results.ts)) {
     `live ${name}: ts == rs`,
     rs !== undefined && ts.exitCode === rs.exitCode && ts.stdout === rs.stdout && ts.stderr === rs.stderr,
     { ts, rs },
+  );
+}
+// `help <alias>`: the page, exit 0, and the handler's call count unchanged on each side.
+for (const side of SIDES) {
+  const r = results[side];
+  check(
+    `${side}: live help <alias> shows the page and runs no handler`,
+    r.aliasHelpCommand?.exitCode === 0 &&
+      r.aliasHelpCommand.stdout.startsWith("Usage: ppm midday [args...]\n") &&
+      r.aliasCallsBeforeHelp?.exitCode === 0 &&
+      r.aliasCallsBeforeHelp.stdout.trim() !== "" &&
+      r.aliasCallsAfterHelp?.stdout === r.aliasCallsBeforeHelp.stdout,
+    { help: r.aliasHelpCommand, before: r.aliasCallsBeforeHelp, after: r.aliasCallsAfterHelp },
   );
 }
 // The root help: both list the valid alias (and neither a refused one) with its description.

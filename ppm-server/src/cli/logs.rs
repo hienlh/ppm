@@ -350,20 +350,7 @@ async fn logs_api(
 }
 
 fn print_logs_help() {
-    println!(
-        "Usage: ppm logs [options] [command]\n\n\
-         View PPM daemon logs\n\n\
-         Options:\n\
-         \x20 -n, --tail <lines>   Number of lines to show (default: \"50\")\n\
-         \x20 -f, --follow         Follow log output\n\
-         \x20 -l, --level <level>  Only this level and above: debug, info, warn, error, fatal\n\
-         \x20 --clear              Clear log file\n\
-         \x20 -h, --help           display help for command\n\n\
-         Commands:\n\
-         \x20 issues [options]     The errors and warnings of the last 24 hours, sorted into issues by AI\n\
-         \x20 report               Draft a bug report from issues\n\
-         \x20 help [command]       display help for command"
-    );
+    print!("{}", super::family_help::logs());
 }
 
 fn print_issues_help() {

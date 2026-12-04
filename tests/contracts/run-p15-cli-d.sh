@@ -30,6 +30,7 @@ case "$suite" in
     *) default_ts_ref=b22b8718a85105537545ea20077409a2586a75a9 ;;
 esac
 git -C "$reference" archive "${PPM_TS_REF:-$default_ts_ref}" src packages assets package.json | tar -x -C "$scratch/source"
+"$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \

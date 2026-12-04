@@ -275,7 +275,7 @@ pub async fn environment(home: &Path, tunnel_config: Option<&Value>, tunnel_runn
         let status = if tunnel_running { mode.to_string() } else { format!("{mode}, not running") };
         [binary, Some(status)].into_iter().flatten().collect::<Vec<_>>().join(", ")
     };
-    json!([["PPM", "v0.26.48"], ["Host", host_line()], ["Claude Agent SDK", SDK_VERSION], ["Tunnel", tunnel]])
+    json!([["PPM", format!("v{}", crate::ops::upgrade::VERSION)], ["Host", host_line()], ["Claude Agent SDK", SDK_VERSION], ["Tunnel", tunnel]])
 }
 
 #[cfg(test)]

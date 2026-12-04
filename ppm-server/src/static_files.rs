@@ -16,7 +16,6 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
-const DIST_DIR: &str = "dist/web";
 const ASSET_ROOTS: [&str; 2] = ["/assets/", "/monacoeditorwork/"];
 const GUEST_PAGE_DIR: &str = "design-share-page";
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -400,7 +399,7 @@ pub(crate) async fn serve_from_dir(
 /// Shared fallback for middleware without `State<Server>` (GET/HEAD -> static/app shell,
 /// every other non-OPTIONS method -> plain `404 Not Found`).
 pub(crate) async fn unmatched_default(method: Method, uri: Uri, headers: HeaderMap) -> Response {
-    serve_from_dir(Path::new(DIST_DIR), &method, &uri, &headers).await
+    serve_from_dir(&crate::app_files::web_dir(), &method, &uri, &headers).await
 }
 
 /// Axum handler preserving `OriginalUri` when called from nested/merged fallback hooks,

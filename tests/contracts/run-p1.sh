@@ -62,6 +62,7 @@ scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" "$scratch/home" "$scratch/reference"
 git -C "$reference" archive "$ts_ref" src packages package.json | tar -x -C "$scratch/source"
+"$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 if [ "$suite" = p8-permission-policy ]; then
     git -C "$reference" archive "$ts_ref" tests/unit/services/readonly-shell | tar -x -C "$scratch/source"
 fi
@@ -481,13 +482,17 @@ fi
       openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=registry.npmjs.org -addext subjectAltName=DNS:registry.npmjs.org,DNS:github.com -keyout /scratch/upgrade-peer.key -out /scratch/upgrade-peer.pem 2>/dev/null
       export CURL_CA_BUNDLE=/scratch/upgrade-peer.pem NODE_EXTRA_CA_CERTS=/scratch/upgrade-peer.pem
       export HTTPS_PROXY=http://127.0.0.1:18454 https_proxy=http://127.0.0.1:18454 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+      # ppm-rs reads no package while NPM_PACKAGE_OWNED is false; opt in to the fake registry.
+      # Only a build with --features contract-tests reads this variable.
+      grep -aqF PPM_RS_TEST_NPM_PACKAGE /tools/ppm-server || { echo "p10-upgrade needs a ppm-server built with --features contract-tests" >&2; exit 1; }
+      export PPM_RS_TEST_NPM_PACKAGE=ppm-rs
       bun /contracts/upgrade-fake-peer.mjs &
       fake=$!
       for i in $(seq 1 100); do curl -fs https://registry.npmjs.org/health >/dev/null && break; sleep .05; done
       mkdir -p /scratch/upgrade-stage/web
       cp /tools/ppm-server /scratch/upgrade-stage/ppm-server
       chmod 755 /scratch/upgrade-stage/ppm-server
-      printf "<html>original</html>" > /scratch/upgrade-stage/web/index.html
+      cp -a /oracle/dist/web/. /scratch/upgrade-stage/web/  # a real UI: the server serves the web/ beside its binary
     fi
     if [ "$PPM_CONTRACT" = p10-web-browser ] || [ "$PPM_CONTRACT" = p8-tab-browser ]; then
       mkdir -p /scratch/chrome-bin

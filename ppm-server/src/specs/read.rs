@@ -255,7 +255,8 @@ pub(super) async fn view(input: Value) -> Result<Value, Failure> {
     let bytes = serde_json::to_vec(&input).map_err(internal)?;
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let mut child = tokio::process::Command::new("bun")
-            .args(["--no-install", "scripts/converters/spec-view.ts"])
+            .arg("--no-install")
+            .arg(crate::app_files::script("scripts/converters/spec-view.ts"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

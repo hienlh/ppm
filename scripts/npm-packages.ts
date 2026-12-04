@@ -1,0 +1,296 @@
+#!/usr/bin/env bun
+// Lays out the npm packages the Rust build is released as (anh, card 7cc8d315), esbuild-style:
+//
+//   <NPM_PACKAGE>             bin/ppm.js, a shim that runs the binary of this machine's platform package;
+//                             one optionalDependency per platform built, so npm installs only the matching one
+//   <NPM_PACKAGE>-<platform>  `os`/`cpu` set; ppm[.exe], ppm-walk[.exe] and web/ — the layout the updater
+//                             (`ops/upgrade.rs` `apply_binary_upgrade`) unpacks and swaps — and app/: the
+//                             extension host, its worker and the converters bundled to `.js`, and the extensions
+//                             PPM ships (`packages/ext-git-graph`), which the server finds beside its binary
+//                             (`ppm-server/src/app_files.rs`) whatever directory it is started from
+//
+// Bundling needs the checkout's dependencies installed (`bun install`), as building the web UI does.
+//
+// The name is read from `NPM_PACKAGE` in ppm-server/src/ops/upgrade.rs and the version from ppm-server/Cargo.toml,
+// so the packages and the updater can never disagree.
+//
+// This script never publishes, logs in, or talks to the npm registry. `--dry-run` runs `npm pack --offline` into a
+// scratch folder with an empty npm user config. Publishing waits for anh's OK on a card.
+//
+//   bun scripts/npm-packages.ts --bin linux-x64=target/release/ppm-server \
+//       [--walk linux-x64=target/release/ppm-walk] [--bin win32-x64=…] [--web dist/web] [--out DIR] [--dry-run]
+
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
+
+const repo = resolve(import.meta.dir, "..");
+
+/** npm's `process.platform`-`process.arch` names, the suffix of each platform package (`npm_platform_for` in upgrade.rs). */
+export const PLATFORMS = {
+  "linux-x64": { os: "linux", cpu: "x64", exe: "" },
+  "linux-arm64": { os: "linux", cpu: "arm64", exe: "" },
+  "darwin-arm64": { os: "darwin", cpu: "arm64", exe: "" },
+  "darwin-x64": { os: "darwin", cpu: "x64", exe: "" },
+  "win32-x64": { os: "win32", cpu: "x64", exe: ".exe" },
+} as const;
+type Platform = keyof typeof PLATFORMS;
+
+/** The command the main package installs. */
+const BIN_NAME = "ppm";
+
+export function readPackageName(): string {
+  const src = readFileSync(join(repo, "ppm-server/src/ops/upgrade.rs"), "utf8");
+  const m = src.match(/^pub const NPM_PACKAGE: &str = "([^"]+)";$/m);
+  if (!m) throw new Error("NPM_PACKAGE not found in ppm-server/src/ops/upgrade.rs");
+  return m[1];
+}
+
+export function readVersion(): string {
+  const toml = readFileSync(join(repo, "ppm-server/Cargo.toml"), "utf8");
+  const pkg = toml.split(/^\[/m).find((s) => s.startsWith("package]"));
+  const m = pkg?.match(/^version\s*=\s*"([^"]+)"$/m);
+  if (!m) throw new Error("version not found in ppm-server/Cargo.toml [package]");
+  return m[1];
+}
+
+/** `@scope/name` → `name`, the folder and tarball stem npm uses. */
+const stem = (name: string) => name.replace(/^@[^/]+\//, "").replace(/\//g, "-");
+
+function parseArgs(argv: string[]) {
+  const bins = new Map<Platform, string>();
+  const walks = new Map<Platform, string>();
+  let web = join(repo, "dist/web");
+  let out: string | null = null;
+  let dryRun = false;
+  const pair = (flag: string, value: string | undefined): [Platform, string] => {
+    const m = value?.match(/^([a-z0-9]+-[a-z0-9]+)=(.+)$/);
+    if (!m || !(m[1] in PLATFORMS)) {
+      throw new Error(`${flag} wants <platform>=<path>, platform one of ${Object.keys(PLATFORMS).join(", ")}; got ${value}`);
+    }
+    return [m[1] as Platform, resolve(m[2])];
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--bin") bins.set(...pair(a, argv[++i]));
+    else if (a === "--walk") walks.set(...pair(a, argv[++i]));
+    else if (a === "--web") web = resolve(argv[++i]);
+    else if (a === "--out") out = resolve(argv[++i]);
+    else if (a === "--dry-run") dryRun = true;
+    else throw new Error(`unknown argument ${a}`);
+  }
+  if (bins.size === 0) throw new Error("no --bin given");
+  for (const p of walks.keys()) if (!bins.has(p)) throw new Error(`--walk ${p} without --bin ${p}`);
+  for (const [p, bin] of bins) requireReleasableBinary(bin, `--bin ${p}`);
+  if (!out && !dryRun) throw new Error("--out is required unless --dry-run (which packs into a scratch folder)");
+  return { bins, walks, web, out, dryRun };
+}
+
+function requireFile(path: string, what: string) {
+  if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`${what} is not a file: ${path}`);
+}
+
+// A `--features contract-tests` build reads PPM_RS_TEST_NPM_PACKAGE, which points its updater at any package: only
+// an ordinary build may be released (`upgrade.rs`).
+const CONTRACT_TEST_MARK = "PPM_RS_TEST_NPM_PACKAGE";
+
+function requireReleasableBinary(path: string, what: string) {
+  requireFile(path, what);
+  if (readFileSync(path).includes(CONTRACT_TEST_MARK)) {
+    throw new Error(`${what} is a contract-test build (it reads ${CONTRACT_TEST_MARK}); build it without --features contract-tests: ${path}`);
+  }
+}
+
+function shim(name: string, platforms: Platform[]): string {
+  const table = Object.fromEntries(platforms.map((p) => [`${PLATFORMS[p].os} ${PLATFORMS[p].cpu}`, [`${name}-${p}`, `ppm${PLATFORMS[p].exe}`]]));
+  return `#!/usr/bin/env node
+"use strict";
+// Runs the ppm binary from this machine's platform package (an optionalDependency of ${name}).
+const { spawnSync } = require("node:child_process");
+const PLATFORMS = ${JSON.stringify(table, null, 2)};
+const key = process.platform + " " + process.arch;
+const entry = PLATFORMS[key];
+if (!entry) {
+  console.error("ppm: ${name} has no prebuilt binary for " + key + " (built: " + Object.keys(PLATFORMS).join(", ") + ")");
+  process.exit(1);
+}
+let bin;
+try {
+  bin = require.resolve(entry[0] + "/" + entry[1]);
+} catch {
+  console.error("ppm: " + entry[0] + " is not installed (npm skips optional dependencies with --omit=optional). Reinstall: npm install -g ${name}");
+  process.exit(1);
+}
+const result = spawnSync(bin, process.argv.slice(2), { stdio: "inherit", windowsHide: false });
+if (result.error) {
+  console.error("ppm: could not start " + bin + ": " + result.error.message);
+  process.exit(1);
+}
+if (result.signal) process.kill(process.pid, result.signal);
+process.exit(result.status === null ? 1 : result.status);
+`;
+}
+
+/** The scripts the server runs with bun, bundled with everything they import (`app_files::script` finds them). */
+const APP_ENTRIES = [
+  "scripts/extension-host/main.ts",
+  "src/services/extension-host-worker.ts",
+  "scripts/converters/docx.mjs",
+  "scripts/converters/draft.ts",
+  "scripts/converters/spec-view.ts",
+];
+/** The extensions PPM ships, by the relative folder the catalog stores (`extensions/catalog.rs` `seed`). */
+const SHIPPED_EXTENSIONS = ["packages/ext-git-graph"];
+
+/** Builds app/ once into `dir`; every platform package gets a copy. */
+export function buildApp(dir: string) {
+  if (!existsSync(join(repo, "node_modules"))) {
+    throw new Error("the checkout has no node_modules: run `bun install` first (the app/ bundles need its dependencies)");
+  }
+  const r = Bun.spawnSync(
+    ["bun", "build", ...APP_ENTRIES, "--target", "bun", "--root", ".", "--outdir", dir],
+    { cwd: repo, stdout: "pipe", stderr: "pipe" },
+  );
+  if (r.exitCode !== 0) throw new Error(`bun build of app/ failed:\n${r.stderr.toString()}${r.stdout.toString()}`);
+  for (const entry of APP_ENTRIES) {
+    const out = join(dir, entry.replace(/\.(ts|mjs)$/, ".js"));
+    if (!existsSync(out)) throw new Error(`bun build did not write ${out}`);
+  }
+  for (const ext of SHIPPED_EXTENSIONS) {
+    // An extension runs from its TypeScript source under bun; its tests and test harness stay behind.
+    cpSync(join(repo, ext, "package.json"), join(dir, ext, "package.json"));
+    cpSync(join(repo, ext, "src"), join(dir, ext, "src"), {
+      recursive: true,
+      filter: (src) => !/(\.test\.ts|test-harness\.ts)$/.test(src),
+    });
+  }
+}
+
+const README = (name: string) => `# ${name}
+
+PPM (Project & Process Manager), the Rust build: a web IDE and project manager with AI chat.
+
+## Install
+
+This build replaces the TypeScript one and installs the same \`ppm\` command, so remove that first:
+
+    npm uninstall -g @hienlh/ppm
+    npm install -g ${name}
+
+npm installs the main package and the one \`${name}-<platform>\` package that matches this machine.
+Extensions, DOCX previews, chat drafts and spec views run under [Bun](https://bun.sh), which must be on \`PATH\`.
+
+Then \`ppm init\` and \`ppm start\`.
+`;
+
+function copyLegal(dir: string) {
+  for (const f of ["LICENSE", "THIRD-PARTY-NOTICES.md"]) {
+    if (existsSync(join(repo, f))) copyFileSync(join(repo, f), join(dir, f));
+  }
+}
+
+export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
+  const name = readPackageName();
+  const version = readVersion();
+  requireFile(join(opts.web, "index.html"), "web/index.html");
+  const platforms = [...opts.bins.keys()];
+  const dirs: string[] = [];
+  const app = join(root, "..", "app-build");
+  buildApp(app);
+  const common = {
+    version,
+    license: "SEE LICENSE IN LICENSE",
+    homepage: "https://github.com/hienlh/ppm",
+  };
+
+  for (const p of platforms) {
+    const { os, cpu, exe } = PLATFORMS[p];
+    const dir = join(root, stem(`${name}-${p}`));
+    mkdirSync(dir, { recursive: true });
+    const bin = opts.bins.get(p)!;
+    copyFileSync(bin, join(dir, `ppm${exe}`));
+    chmodSync(join(dir, `ppm${exe}`), 0o755);
+    const files = [`ppm${exe}`, "web", "app", "LICENSE", "THIRD-PARTY-NOTICES.md"];
+    const walk = opts.walks.get(p);
+    if (walk) {
+      requireFile(walk, `--walk ${p}`);
+      copyFileSync(walk, join(dir, `ppm-walk${exe}`));
+      chmodSync(join(dir, `ppm-walk${exe}`), 0o755);
+      files.splice(1, 0, `ppm-walk${exe}`);
+    }
+    cpSync(opts.web, join(dir, "web"), { recursive: true });
+    cpSync(app, join(dir, "app"), { recursive: true });
+    copyLegal(dir);
+    writeFileSync(join(dir, "package.json"), `${JSON.stringify({
+      name: `${name}-${p}`,
+      ...common,
+      description: `The ${p} binary of ${name}.`,
+      os: [os],
+      cpu: [cpu],
+      files,
+      preferUnplugged: true,
+    }, null, 2)}\n`);
+    dirs.push(dir);
+  }
+
+  const main = join(root, stem(name));
+  mkdirSync(join(main, "bin"), { recursive: true });
+  writeFileSync(join(main, "bin/ppm.js"), shim(name, platforms));
+  chmodSync(join(main, "bin/ppm.js"), 0o755);
+  copyLegal(main);
+  writeFileSync(join(main, "README.md"), README(name));
+  writeFileSync(join(main, "package.json"), `${JSON.stringify({
+    name,
+    ...common,
+    description: "PPM (Project & Process Manager), the Rust build.",
+    bin: { [BIN_NAME]: "bin/ppm.js" },
+    files: ["bin", "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md"],
+    optionalDependencies: Object.fromEntries(platforms.map((p) => [`${name}-${p}`, version])),
+    engines: { node: ">=18" },
+  }, null, 2)}\n`);
+  dirs.unshift(main);
+
+  const missing = (Object.keys(PLATFORMS) as Platform[]).filter((p) => !opts.bins.has(p));
+  const noWalk = platforms.filter((p) => !opts.walks.has(p));
+  return { name, version, dirs, missing, noWalk };
+}
+
+function pack(dirs: string[], dest: string) {
+  mkdirSync(dest, { recursive: true });
+  // An empty user config: no token from ~/.npmrc is read, and --offline keeps npm off the network.
+  const userconfig = join(dest, ".npmrc-empty");
+  writeFileSync(userconfig, "");
+  for (const dir of dirs) {
+    const r = Bun.spawnSync(
+      ["npm", "pack", "--offline", "--ignore-scripts", "--json", "--pack-destination", dest],
+      { cwd: dir, env: { ...process.env, NPM_CONFIG_USERCONFIG: userconfig }, stdout: "pipe", stderr: "pipe" },
+    );
+    if (r.exitCode !== 0) throw new Error(`npm pack failed in ${dir}:\n${r.stderr.toString()}`);
+    const [info] = JSON.parse(r.stdout.toString());
+    console.log(`  ${info.filename}  ${(info.size / 1024 / 1024).toFixed(1)} MiB packed, ${info.entryCount} files, ${info.integrity}`);
+  }
+}
+
+if (import.meta.main) {
+  try {
+    const opts = parseArgs(process.argv.slice(2));
+    // Always a fresh folder: laying out over an earlier run would ship whatever it left (a renamed web asset, a
+    // binary of a platform not built this time).
+    if (opts.out && existsSync(opts.out) && readdirSync(opts.out).length > 0) {
+      throw new Error(`--out ${opts.out} is not empty; give a new folder (an earlier run's files would be packed)`);
+    }
+    const root = opts.out ?? mkdtempSync(join(tmpdir(), "ppm-npm-packages-"));
+    const laid = layOut(opts, join(root, "packages"));
+    console.log(`${laid.name}@${laid.version}: ${laid.dirs.map((d) => basename(d)).join(", ")} in ${join(root, "packages")}`);
+    if (laid.missing.length) console.log(`not built (left out of optionalDependencies): ${laid.missing.join(", ")}`);
+    if (laid.noWalk.length) console.log(`no ppm-walk given for: ${laid.noWalk.join(", ")}`);
+    if (opts.dryRun) {
+      pack(laid.dirs, join(root, "tarballs"));
+      console.log(`dry run: tarballs in ${join(root, "tarballs")}: ${readdirSync(join(root, "tarballs")).filter((f) => f.endsWith(".tgz")).join(", ")}`);
+    }
+    console.log("Nothing was published. Publishing waits for anh's OK.");
+  } catch (e) {
+    console.error(`npm-packages: ${(e as Error).message}`);
+    process.exit(1);
+  }
+}

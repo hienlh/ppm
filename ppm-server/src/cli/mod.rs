@@ -5,6 +5,7 @@ pub(crate) mod client;
 pub(crate) mod direct;
 pub(crate) mod discovery;
 mod export;
+mod family_help;
 pub(crate) mod http_loopback;
 mod lifecycle;
 mod leaf_help;
@@ -12,6 +13,7 @@ mod logs;
 pub(crate) mod profile_argv;
 mod projects;
 pub(crate) mod qr;
+mod root_help;
 mod skills;
 mod slice_c;
 pub(crate) mod slice_d;
@@ -87,49 +89,14 @@ pub fn is_extension_alias(parsed: &ProfileArgv) -> bool {
     }
 }
 
-fn print_root_help(extension_aliases: &str) {
-    println!(
-        "Usage: ppm [options] [command]\n\n\
-         Personal Project Manager — mobile-first web IDE\n\n\
-         Options:\n\
-         \x20 -V, --version          output the version number\n\
-         \x20 --profile <name>       DB profile name before subcommand (e.g. 'dev' -> ppm.dev.db)\n\
-         \x20 --instance <pid|id>    select a specific running PPM server sharing the database\n\
-         \x20 -h, --help             display help for command\n\n\
-         Commands:\n\
-         \x20 start [options]        Start the PPM server (background by default)\n\
-         \x20 stop [options]         Stop the PPM server (supervisor stays alive)\n\
-         \x20 down                   Fully shut down PPM (supervisor + server + tunnel)\n\
-         \x20 restart [options]      Restart the server (keeps tunnel alive)\n\
-         \x20 status [options]       Show PPM daemon status\n\
-         \x20 open                   Open PPM in browser\n\
-         \x20 init [options]         Interactive setup wizard for PPM\n\
-         \x20 upgrade [options]      Check for and install PPM updates\n\
-         \x20 report                 Open GitHub issue form pre-filled with system info\n\
-         \x20 logs [options]         View PPM daemon logs, AI-sorted issues, and report drafts\n\
-         \x20 config <get|set> ...   Get or set PPM configuration\n\
-         \x20 projects ...           Manage registered projects\n\
-         \x20 theme ...              Show, pick, import or remove PPM's themes\n\
-         \x20 ai ...                 Show or change the AI provider settings\n\
-         \x20 keybindings ...        List or change PPM's keyboard shortcuts\n\
-         \x20 proxy ...              Show or change the API proxy that lends your accounts to other tools\n\
-         \x20 device-name <name>     Name this machine, as PPM's title and PPM Cloud show it (\"\" clears it)\n\
-         \x20 settings ...           PPM's file filters and how long it keeps its logs\n\
-         \x20 notify ...             What PPM notifies you about, and through which channels\n\
-         \x20 telegram-bot ...       The Telegram bot notifications are sent through\n\
-         \x20 ppmbot ...             PPM Assistant on Telegram: its switch, bot and connected chats\n\
-         \x20 mcp ...                The MCP servers every chat starts with\n\
-         \x20 accounts ...           The Claude and Codex accounts chats rotate across\n\
-         \x20 backup [options]       Snapshot the PPM config database now\n\
-         \x20 restore [options]      Restore the PPM config database from a snapshot\n\
-         \x20 skills ...             Manage and inspect discovered skills & commands\n\
-         \x20 export ...             Export PPM metadata for external tools (AI agents, editors)\n\
-         {slice_c_help}\
-         \x20 autostart ...          Manage auto-start on boot (enable/disable/status)\n\
-         {extension_aliases}\
-         \x20 help [command]         display help for command",
-        slice_c_help = slice_c::HELP_LINES
-    );
+/// The root help (`root_help.rs`) with the aliases enabled extensions contribute, at the width of the stream it
+/// goes to.
+fn root_help_text(aliases: &[(String, String)], to_stderr: bool) -> String {
+    root_help::root_help(
+        |name| is_cli_subcommand(&["ppm".to_owned(), name.to_owned()]),
+        aliases,
+        slice_d::cmdr::stream_help_width(to_stderr),
+    )
 }
 
 fn print_banner() {
@@ -158,19 +125,50 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
     };
 
     // The root help also lists the `ppm <alias>` commands extensions contribute.
-    let alias_help = || -> String {
+    let alias_rows = |parsed: &ProfileArgv| -> Vec<(String, String)> {
         CliContext::from_profile(profile.clone(), parsed.instance.clone())
-            .map(|ctx| slice_d::extension_alias_help_lines(&ctx))
+            .map(|ctx| slice_d::extension_alias_help_rows(&ctx))
             .unwrap_or_default()
     };
+    // Commander's `help <command>`: a built-in command's own help (as `<command> --help`), an
+    // extension alias's page without running its handler, and for any other name (`help` itself
+    // included) the root help on stderr with exit 1. An option (`help -V`) is read as typed.
+    let mut parsed = parsed;
+    if parsed.argv.get(1).map(String::as_str) == Some("help") && parsed.argv.len() > 2 {
+        let command = parsed.argv[2].clone();
+        if !command.starts_with('-') && command != "help" {
+            if is_cli_subcommand(&["ppm".to_owned(), command.clone()]) {
+                parsed.argv.truncate(1);
+                parsed.argv.extend([command, "--help".to_owned()]);
+            } else {
+                let alias_page = CliContext::from_profile(profile.clone(), parsed.instance.clone())
+                    .ok()
+                    .and_then(|ctx| slice_d::extension_alias_help_page(&ctx, &command));
+                match alias_page {
+                    Some(page) => print!("{page}"),
+                    None => {
+                        eprint!("{}", root_help_text(&alias_rows(&parsed), true));
+                        std::process::exit(1);
+                    }
+                }
+                return Ok(());
+            }
+        } else if command == "help" {
+            eprint!("{}", root_help_text(&alias_rows(&parsed), true));
+            std::process::exit(1);
+        } else {
+            parsed.argv.remove(1);
+        }
+    }
     let cmd_args = &parsed.argv[1..];
     if let Some(page) = leaf_help::page_for(cmd_args) {
         println!("{page}");
         return Ok(());
     }
     let Some(cmd) = cmd_args.first().map(String::as_str) else {
-        print_root_help(&alias_help());
-        return Ok(());
+        // No command: Commander shows the help on stderr and exits 1.
+        eprint!("{}", root_help_text(&alias_rows(&parsed), true));
+        std::process::exit(1);
     };
     match cmd {
         "-V" | "--version" => {
@@ -178,11 +176,20 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "-h" | "--help" | "help" => {
-            print_root_help(&alias_help());
+            print!("{}", root_help_text(&alias_rows(&parsed), false));
             return Ok(());
         }
         "autostart" => {
-            return crate::supervisor::autostart::run_autostart_cli(&parsed.argv, profile.as_deref());
+            match cmd_args.get(1).map(String::as_str) {
+                Some("-h" | "--help") => print!("{}", family_help::autostart()),
+                // A group with no sub-command: Commander shows its help on stderr and exits 1.
+                None => {
+                    eprint!("{}", family_help::autostart());
+                    std::process::exit(1);
+                }
+                Some(_) => return crate::supervisor::autostart::run_autostart_cli(&parsed.argv, profile.as_deref()),
+            }
+            return Ok(());
         }
         "status" => {
             let ctx = match CliContext::from_profile(profile, parsed.instance) {
@@ -408,15 +415,7 @@ fn cmd_restore(profile: Option<&str>, args: &[String]) {
     let Some(parsed) = strict_args_or_exit(
         &RESTORE_SPEC,
         args,
-        "Usage: ppm restore [options] [backup]\n\n\
-         Restore the PPM config database from a snapshot (refused from an AI chat; --list is not)\n\n\
-         Arguments:\n\
-         \x20 backup      Snapshot filename or path (default: the newest one)\n\n\
-         Options:\n\
-         \x20 --list      List available snapshots and exit\n\
-         \x20 --force     Restore even while PPM is running (stop it first when you can)\n\
-         \x20 --json      Output as JSON\n\
-         \x20 -h, --help  display help for command",
+        family_help::restore().trim_end_matches('\n'),
     ) else {
         return;
     };
@@ -545,7 +544,7 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
             "--json" => as_json = true,
             "-a" | "--all" => show_all = true,
             "-h" | "--help" => {
-                println!("Usage: ppm status [options]\n\nShow PPM daemon status\n\nOptions:\n  -a, --all   Show all PPM and cloudflared processes\n  --json      Output as JSON\n  -h, --help  display help for command");
+                print!("{}", family_help::status());
                 return;
             }
             // Commander expands a short cluster flag by flag: the first unknown flag and everything
@@ -767,12 +766,12 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
 
 async fn cmd_config(ctx: CliContext, args: &[String]) {
     let Some(sub) = args.first().map(String::as_str) else {
-        println!("Usage: ppm config <get|set> ...\n\nGet or set PPM configuration\n\nCommands:\n  get <key>          Get a config value\n  set <key> <value>  Set a config value");
+        print!("{}", family_help::config());
         return;
     };
     match sub {
         "-h" | "--help" | "help" => {
-            println!("Usage: ppm config <get|set> ...\n\nGet or set PPM configuration\n\nCommands:\n  get <key>          Get a config value\n  set <key> <value>  Set a config value");
+            print!("{}", family_help::config());
         }
         "get" => {
             let Some(key) = args.get(1).map(String::as_str) else {

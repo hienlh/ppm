@@ -29,17 +29,6 @@ use crate::ops::upgrade::VERSION;
 
 pub(super) const COMMANDS: &[&str] = &["tags", "manager", "design", "schedule", "git", "chat", "spec", "db", "console-host"];
 
-pub(super) const HELP_LINES: &str = "\
-\x20 tags ...               Manage a project's chat tags\n\
-\x20 manager ...            Each project's manager chat: the chat PPM Assistant messages without asking\n\
-\x20 design ...             A project's designs: list, create, rename, delete, history, restore, export\n\
-\x20 schedule ...           Scheduled Claude agents (cron) and script schedules\n\
-\x20 git ...                Git operations for a project, through the running PPM\n\
-\x20 chat ...               Manage AI chat sessions\n\
-\x20 spec ...               Spec mode: requirements → design → tasks, approved step by step\n\
-\x20 db ...                 Manage database connections and execute queries\n\
-\x20 console-host ...       Remote Desktop service (sign-in, lock and UAC screens): status and emergency off\n";
-
 fn family(cmd: &str) -> Cmd {
     match cmd {
         "tags" => tags::family(),

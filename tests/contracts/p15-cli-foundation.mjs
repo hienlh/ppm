@@ -12,6 +12,10 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { createServer } from "node:net";
 import { join } from "node:path";
 
+// The current version is whatever the Rust binary reports: the runner writes it into the reference's
+// package.json (reference-version.sh), so both sides report it. Other versions are placed relative to it.
+const VERSION = JSON.parse(readFileSync("/oracle/package.json", "utf8")).version;
+
 const PORTS = {
   ts: Number(process.env.PPM_TS_PORT || 8485),
   rs: Number(process.env.PPM_RS_PORT || 8483),
@@ -169,7 +173,7 @@ function startFakeHelloServer(badInstanceId = "fake-inst") {
           data: {
             instanceId: badInstanceId,
             dbFile: "ppm.db",
-            version: "0.26.48",
+            version: VERSION,
             proof: "0".repeat(64),
           },
         });
@@ -213,7 +217,7 @@ async function rawHttp(port, path, headers = {}) {
   const stJson = {};
   for (const side of SIDES) {
     ver[side] = await runCli(side, ["--version"]);
-    check(`${side}: --version exits 0 and prints 0.26.48`, ver[side].exitCode === 0 && ver[side].stdout.trim() === "0.26.48", ver[side]);
+    check(`${side}: --version exits 0 and prints ${VERSION}`, ver[side].exitCode === 0 && ver[side].stdout.trim() === VERSION, ver[side]);
     check(`${side}: --version does not create DB file`, !existsSync(join(HOMES[side], dbFileFor(side))));
 
     help[side] = await runCli(side, ["--help"]);
@@ -464,7 +468,7 @@ for (const side of SIDES) {
       baseUrl: `http://127.0.0.1:${port}`,
       instanceId: "dead-inst",
       dbFile,
-      version: "0.26.48",
+      version: VERSION,
       startedAt: "2026-01-01T00:00:00.000Z",
     }),
   );
@@ -492,7 +496,7 @@ for (const side of SIDES) {
         ep.dbFile === dbFile &&
         typeof ep.instanceId === "string" &&
         ep.instanceId.length > 0 &&
-        ep.version === "0.26.48" &&
+        ep.version === VERSION &&
         typeof ep.startedAt === "string" &&
         ep.helloPort === undefined,
       ep,
@@ -509,7 +513,7 @@ for (const side of SIDES) {
         okHello.json?.ok === true &&
         okHello.json?.data?.instanceId === ep.instanceId &&
         okHello.json?.data?.dbFile === dbFile &&
-        okHello.json?.data?.version === "0.26.48" &&
+        okHello.json?.data?.version === VERSION &&
         okHello.json?.data?.proof === expectedProof,
       { status: okHello.status, acao: okHello.acao, ok: okHello.json?.ok, dbFile: okHello.json?.data?.dbFile },
     );
@@ -651,7 +655,7 @@ for (const side of SIDES) {
           baseUrl: `http://127.0.0.1:${fakeSrv.port}`,
           instanceId: "fake-inst-1",
           dbFile,
-          version: "0.26.48",
+          version: VERSION,
           startedAt: new Date().toISOString(),
         }),
       );

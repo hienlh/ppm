@@ -24,6 +24,7 @@ mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$s
     "$scratch/work/repo-a" "$scratch/work/repo-b" "$scratch/work/plain-dir" \
     "$scratch/work/moved-dir" "$scratch/work/live-dir" "$scratch/icons"
 git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages assets package.json | tar -x -C "$scratch/source"
+"$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 
 # Seed clean git repo-a, dirty git repo-b, and local bare repo for `projects clone` (zero network).

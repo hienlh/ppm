@@ -64,7 +64,8 @@ async fn convert(file: File) -> Reply {
         return Err(oversized());
     }
     let mut child = tokio::process::Command::new("bun")
-        .args(["--no-install", "scripts/converters/docx.mjs"])
+        .arg("--no-install")
+        .arg(crate::app_files::script("scripts/converters/docx.mjs"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

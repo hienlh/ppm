@@ -506,6 +506,11 @@ verify_binary_record() {
         echo "binary was built from a different source tree than the one on disk" >&2
         exit 1
     fi
+    # p10-upgrade and p15-cli-lifecycle need the contract-test build; a record from before it is rebuilt, not reused.
+    if ! grep -qx 'features=contract-tests' "$record"; then
+        echo "binary was not built with --features contract-tests (rebuild with scripts/locked-cargo.sh build)" >&2
+        exit 1
+    fi
     rec_head=$(awk -F= '/^head=/ && !f {print $2; f=1}' "$record")
     cur_head=$(git -C "$repo" rev-parse HEAD)
     if [ "$rec_head" != "$cur_head" ]; then
@@ -526,7 +531,7 @@ if [ "${#selected_suites[@]}" -gt 0 ]; then
     else
         echo "[gate] building private binary via scripts/locked-cargo.sh build -> $out_dir/bin"
         build_log="$out_dir/logs/locked-build.log"
-        if ! CARGO_PROFILE_DEV_CODEGEN_UNITS=64 CARGO_PROFILE_DEV_DEBUG=1 \
+        if ! CARGO_PROFILE_DEV_CODEGEN_UNITS="${CARGO_PROFILE_DEV_CODEGEN_UNITS:-64}" CARGO_PROFILE_DEV_DEBUG=1 \
             "$heavy_bin" sh "$repo/scripts/locked-cargo.sh" build "$out_dir/bin" > "$build_log" 2>&1; then
             echo "[gate] locked-cargo.sh build failed (log: $build_log):" >&2
             tail -30 "$build_log" >&2 || true

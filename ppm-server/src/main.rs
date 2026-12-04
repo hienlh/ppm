@@ -62,6 +62,7 @@ mod android;
 mod speech;
 mod remote_desktop;
 mod static_files;
+mod app_files;
 mod supervisor;
 pub(crate) mod memory_guard;
 mod smart_approval;
@@ -462,7 +463,7 @@ async fn run() -> storage::Result<()> {
         speech: Default::default(),
         remote_desktop: Default::default(),
         home: home.into(),
-        web_dist: std::path::PathBuf::from("dist/web").into(),
+        web_dist: app_files::web_dir().into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
         minimal_mode,
@@ -820,7 +821,7 @@ pub(crate) fn build_app(state: Server, instance: String, minimal_mode: bool) -> 
                 .await
                 .ok()
                 .flatten();
-                api::ok(json!({"version": "0.26.48", "minimal_mode": s.minimal_mode, "device_name": device_name, "tunnel_active": active}))
+                api::ok(json!({"version": ops::upgrade::VERSION, "minimal_mode": s.minimal_mode, "device_name": device_name, "tunnel_active": active}))
             })
             .fallback(api_unmatched_with_auth),
         )

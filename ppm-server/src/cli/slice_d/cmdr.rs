@@ -899,12 +899,6 @@ fn option_description(o: &Opt) -> String {
     }
 }
 
-/// One entry of a help listing laid out as Commander does (wrapped to the terminal), for pages
-/// the program prints without a `Cmd` behind them.
-pub(crate) fn help_item(term: &str, term_width: usize, description: &str) -> String {
-    format_item(term, term_width, description, help_width(false))
-}
-
 /// The help page of the last command in `chain`.
 pub fn help_text(chain: &[&Cmd], width: i64) -> String {
     let cmd = *chain.last().unwrap();
@@ -927,14 +921,6 @@ pub fn help_text(chain: &[&Cmd], width: i64) -> String {
     } else {
         Vec::new()
     };
-    let term_width = options
-        .iter()
-        .chain(commands.iter())
-        .chain(arguments.iter())
-        .map(|(t, _)| utf16_len(t))
-        .max()
-        .unwrap_or(0);
-
     let mut usage_names: Vec<&str> = chain.iter().map(|c| c.name.as_str()).collect();
     let own = usage_names.pop().unwrap();
     let usage = format!(
@@ -943,9 +929,24 @@ pub fn help_text(chain: &[&Cmd], width: i64) -> String {
         if usage_names.is_empty() { "" } else { " " },
         cmd.usage()
     );
+    page(&usage, &cmd.desc, &arguments, &options, &commands, width)
+}
+
+/// `formatHelp`'s layout: usage, the wrapped description, then the `Arguments:`, `Options:` and
+/// `Commands:` lists with every term padded to the longest one of the page.
+pub(crate) fn page(
+    usage: &str,
+    description: &str,
+    arguments: &[(String, String)],
+    options: &[(String, String)],
+    commands: &[(String, String)],
+    width: i64,
+) -> String {
+    let term_width =
+        arguments.iter().chain(options).chain(commands).map(|(t, _)| utf16_len(t)).max().unwrap_or(0);
     let mut out: Vec<String> = vec![format!("Usage: {usage}"), String::new()];
-    if !cmd.desc.is_empty() {
-        out.push(box_wrap(&cmd.desc, width));
+    if !description.is_empty() {
+        out.push(box_wrap(description, width));
         out.push(String::new());
     }
     if !arguments.is_empty() {
@@ -953,15 +954,23 @@ pub fn help_text(chain: &[&Cmd], width: i64) -> String {
         out.extend(arguments.iter().map(|(t, d)| format_item(t, term_width, d, width)));
         out.push(String::new());
     }
-    out.push("Options:".to_owned());
-    out.extend(options.iter().map(|(t, d)| format_item(t, term_width, d, width)));
-    out.push(String::new());
+    // Commander leaves out an empty section (an alias command has `helpOption(false)`).
+    if !options.is_empty() {
+        out.push("Options:".to_owned());
+        out.extend(options.iter().map(|(t, d)| format_item(t, term_width, d, width)));
+        out.push(String::new());
+    }
     if !commands.is_empty() {
         out.push("Commands:".to_owned());
         out.extend(commands.iter().map(|(t, d)| format_item(t, term_width, d, width)));
         out.push(String::new());
     }
     out.join("\n")
+}
+
+/// The width Commander wraps a help page at on stdout (`false`) or stderr (`true`).
+pub(crate) fn stream_help_width(to_stderr: bool) -> i64 {
+    help_width(to_stderr)
 }
 
 fn help_exit(chain: &[&Cmd], error: bool) -> Exit {

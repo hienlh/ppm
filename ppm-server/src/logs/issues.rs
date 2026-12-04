@@ -419,7 +419,7 @@ where
     let known: Vec<StoredIssue> = if full { vec![] } else { with_state(home, |s| s.issues.iter().filter(|i| i.fingerprints.iter().any(|fp| view.at.contains_key(fp))).cloned().collect()) };
     let restarts = restart_times(home, window_from as f64);
     let prompt = [
-        format!("PPM v0.26.48 on linux {}. Times are UTC; the lines are from the last 24 hours.", os_release()),
+        format!("PPM v{} on linux {}. Times are UTC; the lines are from the last 24 hours.", crate::ops::upgrade::VERSION, os_release()),
         if restarts.is_empty() { "PPM did not restart in this window.".to_string() } else { format!("PPM restarted at {}.", restarts.iter().map(|t| hhmmss(*t)).collect::<Vec<_>>().join(", ")) },
         String::new(),
         if known.is_empty() {

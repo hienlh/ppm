@@ -1,7 +1,12 @@
 [package]
 name = "ppm-server"
-version = "0.1.0"
+version = "0.28.0-rc.1"
 edition = "2021"
+
+[features]
+# Builds the paired suites run (p10-upgrade, p15-cli-lifecycle): reads PPM_RS_TEST_NPM_PACKAGE so the updater can be
+# pointed at their fake registry. Never in a release; scripts/npm-packages.ts refuses such a binary.
+contract-tests = []
 
 [dependencies]
 axum = { version = "0.8", features = ["ws","multipart"] }

@@ -1,4 +1,4 @@
-// Synthetic HTTPS proxy + upstream peer for p10-upgrade (registry.npmjs.org + github.com).
+// Synthetic HTTPS proxy + upstream peer for p10-upgrade and p15-cli-lifecycle (registry.npmjs.org; github.com for cloudflared).
 // Zero real network access; mutable state controlled over localhost:18455.
 import assert from "node:assert/strict";
 import net from "node:net";
@@ -15,23 +15,28 @@ const state = {
   npmStatus: 503,
   npmVersion: null,
   npmNext: null,
-  ghAssetPresent: false,
-  ghBadChecksum: false,
-  ghBadWalkDir: false,
-  ghEmptyWebDir: false,
-  ghPayloadVersion: "0.26.100",
+  // ppm-rs's release: its platform package at `releaseVersion` (npm, `<NPM_PACKAGE>-<platform>`).
+  releasePresent: false,
+  releaseBadIntegrity: false,
+  releaseBadWalkDir: false,
+  releaseEmptyWebDir: false,
+  releaseVersion: "0.26.100",
   npmHits: 0,
-  ghHeadHits: 0,
-  ghDownloadHits: 0,
+  npmPackagesAsked: [],
+  releaseMetaHits: 0,
+  releaseDownloadHits: 0,
   cloudflaredStatus: 404,
   cloudflaredHits: 0,
   cloudflaredPayload: "#!/bin/sh\necho fake-cloudflared-ok\n",
 };
 
+// A platform package's tarball, laid out as npm publishes it: everything under `package/`.
 function buildFakeTarball(version, badWalkDir, emptyWebDir) {
-  const dir = "/scratch/fake-release-build";
-  rmSync(dir, { recursive: true, force: true });
+  const root = "/scratch/fake-release-build";
+  const dir = `${root}/package`;
+  rmSync(root, { recursive: true, force: true });
   mkdirSync(`${dir}/web`, { recursive: true });
+  writeFileSync(`${dir}/package.json`, JSON.stringify({ name: "fake-platform-package", version }));
   writeFileSync(`${dir}/ppm`, `#!/bin/sh\necho fake-upgraded-ppm-${version}\n`, { mode: 0o755 });
   if (badWalkDir) {
     mkdirSync(`${dir}/ppm-walk`, { recursive: true });
@@ -41,30 +46,32 @@ function buildFakeTarball(version, badWalkDir, emptyWebDir) {
   if (!emptyWebDir) {
     writeFileSync(`${dir}/web/index.html`, `<html>upgraded-${version}</html>`);
   }
-  const tarPath = "/scratch/fake-release.tar.gz";
-  execFileSync("tar", ["-czf", tarPath, "-C", dir, "ppm", "ppm-walk", "web"]);
+  const tarPath = "/scratch/fake-release.tgz";
+  execFileSync("tar", ["-czf", tarPath, "-C", root, "package"]);
   const bytes = readFileSync(tarPath);
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  return { bytes, sha256 };
+  const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+  return { bytes, integrity };
 }
 
 let cachedArtifact = null;
 function currentArtifact() {
   if (
     !cachedArtifact
-    || cachedArtifact.version !== state.ghPayloadVersion
-    || cachedArtifact.badWalkDir !== state.ghBadWalkDir
-    || cachedArtifact.emptyWebDir !== state.ghEmptyWebDir
+    || cachedArtifact.version !== state.releaseVersion
+    || cachedArtifact.badWalkDir !== state.releaseBadWalkDir
+    || cachedArtifact.emptyWebDir !== state.releaseEmptyWebDir
   ) {
     cachedArtifact = {
-      version: state.ghPayloadVersion,
-      badWalkDir: state.ghBadWalkDir,
-      emptyWebDir: state.ghEmptyWebDir,
-      ...buildFakeTarball(state.ghPayloadVersion, state.ghBadWalkDir, state.ghEmptyWebDir),
+      version: state.releaseVersion,
+      badWalkDir: state.releaseBadWalkDir,
+      emptyWebDir: state.releaseEmptyWebDir,
+      ...buildFakeTarball(state.releaseVersion, state.releaseBadWalkDir, state.releaseEmptyWebDir),
     };
   }
   return cachedArtifact;
 }
+
+const PLATFORM_PACKAGE = /^\/(.+)-((?:linux|darwin|win32)-(?:x64|arm64))\/([^/]+)$/;
 
 const proxy = http.createServer();
 proxy.on("connect", (req, socket, head) => {
@@ -91,32 +98,47 @@ Bun.serve({
     if (url.pathname === "/health") return new Response("ok");
     if (url.pathname === "/@hienlh/ppm/latest") {
       state.npmHits++;
+      state.npmPackagesAsked.push("@hienlh/ppm");
       if (state.npmStatus !== 200 || !state.npmVersion) {
         return Response.json({ error: "unavailable" }, { status: state.npmStatus });
       }
       return Response.json({ version: state.npmVersion });
     }
-    // The reference at 76b70b9d1 and ppm-rs read every dist-tag in one request; b22b8718 asks for /latest above.
-    if (url.pathname === "/-/package/@hienlh/ppm/dist-tags") {
+    // The reference at 76b70b9d1 reads `@hienlh/ppm`'s dist-tags in one request; b22b8718 asks for /latest above.
+    // ppm-rs reads its own package (`NPM_PACKAGE`), whatever it is called: every name answers with the same
+    // dist-tags, and the names asked for are recorded so a suite can tell which package each side read.
+    const distTags = url.pathname.match(/^\/-\/package\/(.+)\/dist-tags$/);
+    if (distTags) {
       state.npmHits++;
+      state.npmPackagesAsked.push(decodeURIComponent(distTags[1]));
       if (state.npmStatus !== 200 || !state.npmVersion) {
         return Response.json({ error: "unavailable" }, { status: state.npmStatus });
       }
       return Response.json({ latest: state.npmVersion, ...(state.npmNext ? { next: state.npmNext } : {}) });
     }
-    if (url.pathname.startsWith("/hienlh/ppm/releases/download/")) {
-      if (url.pathname.endsWith("/SHA256SUMS")) {
-        const art = currentArtifact();
-        const hash = state.ghBadChecksum ? "0".repeat(64) : art.sha256;
-        const arch = process.arch === "arm64" ? "arm64" : "x64";
-        return new Response(`${hash}  ppm-linux-${arch}.tar.gz\n`, { status: 200 });
+    // A platform package's metadata for one version (`<name>-<platform>/<version>`), naming its tarball.
+    const meta = decodeURIComponent(url.pathname).match(PLATFORM_PACKAGE);
+    if (meta && !meta[3].endsWith(".tgz")) {
+      state.releaseMetaHits++;
+      const [, base, platform, version] = meta;
+      if (!state.releasePresent || version !== state.releaseVersion) {
+        return Response.json({ error: "Not found" }, { status: 404 });
       }
-      if (request.method === "HEAD") {
-        state.ghHeadHits++;
-        return new Response(null, { status: state.ghAssetPresent ? 200 : 404 });
-      }
-      state.ghDownloadHits++;
-      if (!state.ghAssetPresent) return new Response("not found", { status: 404 });
+      const art = currentArtifact();
+      const name = `${base}-${platform}`;
+      const file = `${name.split("/").pop()}-${version}.tgz`;
+      return Response.json({
+        name,
+        version,
+        dist: {
+          tarball: `https://registry.npmjs.org/${name}/-/${file}`,
+          integrity: state.releaseBadIntegrity ? `sha512-${Buffer.alloc(64).toString("base64")}` : art.integrity,
+        },
+      });
+    }
+    if (url.pathname.includes("/-/") && url.pathname.endsWith(".tgz")) {
+      state.releaseDownloadHits++;
+      if (!state.releasePresent) return new Response("not found", { status: 404 });
       return new Response(currentArtifact().bytes, { status: 200 });
     }
     if (url.pathname.startsWith("/cloudflare/cloudflared/releases/latest/download/")) {

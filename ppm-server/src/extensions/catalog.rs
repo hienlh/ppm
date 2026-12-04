@@ -89,7 +89,7 @@ pub async fn entries(s: &Server) -> Result<Vec<Entry>, api::Failure> {
     .await
 }
 pub async fn activate(s: &Server, h: &Host, e: &Entry) -> io::Result<()> {
-    let folder = std::path::absolute(&e.folder)?;
+    let folder = crate::app_files::extension_folder(&e.folder)?;
     let id = e.manifest["id"].as_str().unwrap();
     let port = s.loopback_port();
     let key=id.to_owned();

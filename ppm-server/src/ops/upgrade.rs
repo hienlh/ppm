@@ -11,7 +11,7 @@ use axum::{
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha512};
 use std::{
     collections::HashMap,
     fs,
@@ -24,15 +24,33 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const VERSION: &str = "0.26.48";
-const NPM_DIST_TAGS_URL: &str = "https://registry.npmjs.org/-/package/@hienlh/ppm/dist-tags";
-const GH_RELEASE_BASE: &str = "https://github.com/hienlh/ppm/releases/download";
+/// The one version this build reports everywhere (`--version`, the banner, `/api/info`, the upgrade check, cloud,
+/// bug reports): the crate version in `ppm-server/Cargo.toml`. The release candidate is `0.28.0-rc.1`, above every
+/// TS release on npm, so neither channel offers it a TS build to "upgrade" to (see `docs/deviations.md`).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The npm package this build is released as (anh, card 7cc8d315), esbuild-style: a main package whose
+/// `optionalDependencies` name one package per platform, `<NPM_PACKAGE>-<platform>` (`linux-x64`, `win32-x64`, …),
+/// each holding the binary as `ppm[.exe]`, `ppm-walk[.exe]` and `web/`. The update check reads this package's
+/// dist-tags (stable → `latest`, beta → `next`) and an upgrade installs its platform package; the TS build's
+/// `@hienlh/ppm` is never read (`docs/deviations.md`). `scripts/npm-packages.ts` reads the name from this line.
+/// The name is a placeholder until anh picks one.
+pub const NPM_PACKAGE: &str = "ppm-rs";
+/// Whether the project controls `NPM_PACKAGE` and every `<NPM_PACKAGE>-<platform>` on npm. A registry's metadata and
+/// `dist.integrity` only prove a tarball is what its publisher uploaded, not who that publisher is, so while this is
+/// false the name is a placeholder anyone could publish under: the update check asks the registry nothing and an
+/// upgrade is refused. Set it to true in the same change that sets the chosen name.
+pub const NPM_PACKAGE_OWNED: bool = false;
+/// Contract-test builds only (`--features contract-tests`): the package to read while `NPM_PACKAGE_OWNED` is false
+/// (the paired suites' fake registry). An ordinary build does not contain this name, so no environment can make it ask
+/// a registry; `scripts/npm-packages.ts` refuses to package a binary that does. Ignored once the name is owned.
+#[cfg(feature = "contract-tests")]
+const TEST_PACKAGE_ENV: &str = "PPM_RS_TEST_NPM_PACKAGE";
+const UPDATES_OFF: &str = "Updates are off until PPM's npm package name is chosen";
+const NPM_REGISTRY: &str = "https://registry.npmjs.org";
 const LATEST_VERSION_CACHE_TTL: Duration = Duration::from_secs(300);
 const FETCH_TIMEOUT_SECS: u64 = 10;
 const ARCHIVE_TIMEOUT_SECS: u64 = 120;
 const ARCHIVE_MAX_BYTES: u64 = 256 * 1024 * 1024;
-const ZIP_MAX_ENTRIES: usize = 10_000;
-const ZIP_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const OLD_SUFFIX: &str = ".old";
 
 pub const UPDATE_CHANNELS: &[&str] = &["stable", "beta"];
@@ -386,6 +404,16 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
             };
         }
     };
+    // The registry answers 404 until the package's first release: no update, and nothing failed.
+    if reply.status == 404 {
+        note_registry_check(None);
+        return UpdateCheck {
+            available: false,
+            current: VERSION,
+            latest: None,
+            channel,
+        };
+    }
     // Like TS `checkForUpdate`: a non-2xx answer is only named by its status when its body does not
     // parse into dist-tags (a 429/5xx page has no version); a body that does is used as it stands.
     let http_status = (!(200..300).contains(&reply.status)).then_some(reply.status);
@@ -428,8 +456,42 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
     }
 }
 
+fn npm_install_refusal(package: &str, version: &str) -> String {
+    format!("This PPM was installed with npm: update it with `npm install -g {package}@{version}`")
+}
+
+/// The package updates come from, or none while the name is not the project's (`NPM_PACKAGE_OWNED`).
+fn update_package() -> Option<String> {
+    update_package_from(NPM_PACKAGE_OWNED, test_package())
+}
+
+#[cfg(feature = "contract-tests")]
+fn test_package() -> Option<String> {
+    std::env::var(TEST_PACKAGE_ENV).ok()
+}
+
+#[cfg(not(feature = "contract-tests"))]
+fn test_package() -> Option<String> {
+    None
+}
+
+fn update_package_from(owned: bool, test_package: Option<String>) -> Option<String> {
+    if owned {
+        return Some(NPM_PACKAGE.to_owned());
+    }
+    test_package.filter(|name| !name.is_empty())
+}
+
 pub async fn check_for_update(channel: UpdateChannel) -> UpdateCheck {
-    check_for_update_at(channel, NPM_DIST_TAGS_URL).await
+    let Some(package) = update_package() else {
+        return UpdateCheck {
+            available: false,
+            current: VERSION,
+            latest: None,
+            channel,
+        };
+    };
+    check_for_update_at(channel, &format!("{NPM_REGISTRY}/-/package/{package}/dist-tags")).await
 }
 
 async fn get_latest_published_version(force: bool, channel: UpdateChannel) -> Option<String> {
@@ -509,59 +571,33 @@ async fn set_channel(State(s): State<Server>, raw: Bytes) -> Response {
     set_channel_with(s, raw, |ch| get_latest_published_version(true, ch)).await
 }
 
-pub(crate) fn binary_artifact() -> Result<(&'static str, &'static str), String> {
-    let os = match std::env::consts::OS {
-        "linux" => "linux",
-        "macos" => "darwin",
-        "windows" => "windows",
-        other => return Err(format!("Unsupported platform for binary upgrade: {other}")),
-    };
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "x64",
-        "aarch64" => "arm64",
-        other => return Err(format!("Unsupported arch for binary upgrade: {os}/{other}")),
-    };
-    let name = match (os, arch) {
-        ("linux", "x64") => "ppm-linux-x64",
-        ("linux", "arm64") => "ppm-linux-arm64",
-        ("darwin", "arm64") => "ppm-darwin-arm64",
-        ("darwin", "x64") => "ppm-darwin-x64",
-        ("windows", "x64") => "ppm-windows-x64",
-        _ => return Err(format!("Unsupported arch for binary upgrade: {os}/{arch}")),
-    };
-    let ext = if os == "windows" { "zip" } else { "tar.gz" };
-    Ok((name, ext))
+/// npm's name for this machine (`process.platform`-`process.arch`), the suffix of its platform package.
+pub(crate) fn npm_platform() -> Result<&'static str, String> {
+    npm_platform_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-pub(crate) fn parse_sha256_sums(text: &str, filename: &str) -> Option<String> {
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.splitn(2, |c: char| c.is_ascii_whitespace());
-        let hash = parts.next()?;
-        let rest = parts.next()?.trim_start();
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let name = rest.strip_prefix('*').unwrap_or(rest).trim();
-        if name == filename {
-            return Some(hash.to_ascii_lowercase());
-        }
+fn npm_platform_for(os: &str, arch: &str) -> Result<&'static str, String> {
+    match (os, arch) {
+        ("linux", "x86_64") => Ok("linux-x64"),
+        ("linux", "aarch64") => Ok("linux-arm64"),
+        ("macos", "aarch64") => Ok("darwin-arm64"),
+        ("macos", "x86_64") => Ok("darwin-x64"),
+        ("windows", "x86_64") => Ok("win32-x64"),
+        _ => Err(format!("Unsupported platform for binary upgrade: {os}/{arch}")),
     }
-    None
 }
 
-pub(crate) fn verify_checksum(file_path: &Path, expected: Option<&str>) -> Result<(), String> {
-    let Some(expected) = expected.filter(|s| !s.is_empty()) else {
-        return Err("SHA256SUMS missing entry for artifact — refusing to upgrade".into());
+/// Checks a downloaded tarball against the registry's `dist.integrity` (Subresource Integrity, `sha512-<base64>`;
+/// npm may list several hashes, separated by spaces, and the sha512 one must be there).
+pub(crate) fn verify_integrity(file_path: &Path, integrity: &str) -> Result<(), String> {
+    use base64::Engine;
+    let Some(expected) = integrity.split_whitespace().find_map(|h| h.strip_prefix("sha512-")) else {
+        return Err("npm metadata has no sha512 integrity for the release — refusing to upgrade".into());
     };
     let bytes = fs::read(file_path).map_err(|e| e.to_string())?;
-    let digest = Sha256::digest(&bytes);
-    let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    if actual != expected.to_ascii_lowercase() {
-        return Err(format!("checksum mismatch: expected {expected}, got {actual}"));
+    let actual = base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&bytes));
+    if actual != expected {
+        return Err(format!("checksum mismatch: expected sha512-{expected}, got sha512-{actual}"));
     }
     Ok(())
 }
@@ -796,89 +832,8 @@ pub(crate) fn cleanup_stale_binary_upgrade_artifacts(exec_path: &Path, is_window
     );
 }
 
-pub(crate) fn extract_zip_archive(archive_path: &Path, extract_root: &Path) -> Result<(), String> {
-    use std::io::Read;
-    use std::path::Component;
-
-    let file =
-        fs::File::open(archive_path).map_err(|e| format!("extract failed (zip): {e}"))?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("extract failed (zip): {e}"))?;
-    if archive.len() > ZIP_MAX_ENTRIES {
-        return Err(format!(
-            "extract failed (zip): too many entries ({} > {ZIP_MAX_ENTRIES})",
-            archive.len()
-        ));
-    }
-
-    let mut total_written: u64 = 0;
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| format!("extract failed (zip): {e}"))?;
-        if entry.is_symlink()
-            || entry
-                .unix_mode()
-                .is_some_and(|m| (m & 0o170000) == 0o120000)
-        {
-            return Err("extract failed (zip): archive must not contain symlinks".into());
-        }
-        let Some(rel) = entry.enclosed_name() else {
-            return Err("extract failed (zip): unsafe path in archive".into());
-        };
-        for comp in rel.components() {
-            match comp {
-                Component::Normal(seg) => {
-                    if crate::platform::is_windows_reserved_device_name(&seg.to_string_lossy()) {
-                        return Err(format!(
-                            "extract failed (zip): reserved device name in path {}",
-                            rel.display()
-                        ));
-                    }
-                }
-                _ => {
-                    return Err("extract failed (zip): unsafe path component in archive".into());
-                }
-            }
-        }
-        let out_path = extract_root.join(&rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path)
-                .map_err(|e| format!("extract failed (zip): {e}"))?;
-        } else {
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("extract failed (zip): {e}"))?;
-            }
-            let mut out_file = fs::File::create(&out_path)
-                .map_err(|e| format!("extract failed (zip): {e}"))?;
-            let remaining = ZIP_MAX_TOTAL_BYTES.saturating_sub(total_written);
-            let mut limited = (&mut entry).take(remaining.saturating_add(1));
-            let copied = std::io::copy(&mut limited, &mut out_file)
-                .map_err(|e| format!("extract failed (zip): {e}"))?;
-            if copied > remaining {
-                return Err(
-                    "extract failed (zip): uncompressed payload exceeds size limit".into(),
-                );
-            }
-            total_written = total_written.saturating_add(copied);
-        }
-    }
-    Ok(())
-}
-
-async fn extract_archive(
-    archive_path: &Path,
-    ext: &str,
-    extract_root: &Path,
-) -> Result<(), String> {
-    if ext == "zip" {
-        let archive = archive_path.to_path_buf();
-        let dest = extract_root.to_path_buf();
-        return tokio::task::spawn_blocking(move || extract_zip_archive(&archive, &dest))
-            .await
-            .map_err(|e| format!("extract failed (zip task): {e}"))?;
-    }
+/// Unpacks an npm tarball (`.tgz`) with the system `tar` (bsdtar on Windows 10 and later).
+async fn extract_archive(archive_path: &Path, extract_root: &Path) -> Result<(), String> {
     let mut cmd = tokio::process::Command::new("tar");
     cmd.args(["-xzf"])
         .arg(archive_path)
@@ -1280,38 +1235,51 @@ impl Drop for RemoveDir {
 }
 
 pub(crate) async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) -> Result<String, String> {
+    let Some(package) = update_package() else {
+        return Err(UPDATES_OFF.into());
+    };
     let check = check_for_update(channel).await;
     let Some(new_version) = check.latest.filter(|_| check.available) else {
         return Err("Already on latest version".into());
     };
-    let (artifact, ext) = binary_artifact()?;
-    let artifact_filename = format!("{artifact}.{ext}");
-    let asset_url = format!("{GH_RELEASE_BASE}/v{new_version}/{artifact_filename}");
-    let sums_url = format!("{GH_RELEASE_BASE}/v{new_version}/SHA256SUMS");
-
-    let head_ok = http::send_capped(
-        "HEAD",
-        &asset_url,
-        &[],
-        None,
-        FETCH_TIMEOUT_SECS,
-        true,
-        ARCHIVE_MAX_BYTES,
-    )
-    .await
-    .is_ok_and(|r| (200..300).contains(&r.status));
-    if !head_ok {
-        return Err("Release asset not yet available on GitHub — try again shortly".into());
+    // npm owns an npm install: swapping the binary and web/ here would leave its app/ (the extension host and the
+    // converters) on the old version.
+    if crate::app_files::installed_app_dir().is_some() {
+        return Err(npm_install_refusal(&package, &new_version));
     }
+    // The platform package's metadata names its tarball and the tarball's integrity.
+    let platform_package = format!("{package}-{}", npm_platform()?);
+    let meta_url = format!("{NPM_REGISTRY}/{}/{new_version}", platform_package.replace('/', "%2f"));
+    let meta_reply = http::send("GET", &meta_url, &[], None, FETCH_TIMEOUT_SECS, true).await?;
+    if meta_reply.status == 404 {
+        return Err(format!(
+            "Release {platform_package}@{new_version} not yet available on npm — try again shortly"
+        ));
+    }
+    if !(200..300).contains(&meta_reply.status) {
+        return Err(format!("npm metadata for {platform_package}@{new_version}: HTTP {}", meta_reply.status));
+    }
+    let meta: Value = serde_json::from_slice(&meta_reply.body)
+        .map_err(|e| format!("npm metadata for {platform_package}@{new_version}: {e}"))?;
+    if meta["name"].as_str() != Some(platform_package.as_str()) || meta["version"].as_str() != Some(new_version.as_str()) {
+        return Err(format!("npm metadata does not describe {platform_package}@{new_version} — refusing to upgrade"));
+    }
+    let Some(tarball_url) = meta["dist"]["tarball"].as_str() else {
+        return Err("npm metadata has no tarball for the release — refusing to upgrade".into());
+    };
+    if !tarball_url.starts_with(&format!("{NPM_REGISTRY}/")) {
+        return Err(format!("npm tarball is outside {NPM_REGISTRY} — refusing to upgrade"));
+    }
+    let integrity = meta["dist"]["integrity"].as_str().unwrap_or_default().to_owned();
 
     let tmp_dir = home.join(format!(".upgrade-tmp-{}", &uuid::Uuid::new_v4().to_string()[..8]));
     fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
     let _cleanup = RemoveDir(tmp_dir.clone());
 
-    let archive_path = tmp_dir.join(format!("archive.{ext}"));
+    let archive_path = tmp_dir.join("package.tgz");
     let archive_reply = http::send_capped(
         "GET",
-        &asset_url,
+        tarball_url,
         &[],
         None,
         ARCHIVE_TIMEOUT_SECS,
@@ -1323,19 +1291,13 @@ pub(crate) async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) ->
         return Err(format!("download failed: HTTP {}", archive_reply.status));
     }
     fs::write(&archive_path, &archive_reply.body).map_err(|e| e.to_string())?;
-
-    let sums_reply = http::send("GET", &sums_url, &[], None, FETCH_TIMEOUT_SECS, true).await?;
-    if !(200..300).contains(&sums_reply.status) {
-        return Err(format!("SHA256SUMS download failed: HTTP {}", sums_reply.status));
-    }
-    let sums_text = String::from_utf8_lossy(&sums_reply.body);
-    let expected = parse_sha256_sums(&sums_text, &artifact_filename);
-    verify_checksum(&archive_path, expected.as_deref())?;
+    verify_integrity(&archive_path, &integrity)?;
 
     let extract_root = tmp_dir.join("x");
     fs::create_dir_all(&extract_root).map_err(|e| e.to_string())?;
-    extract_archive(&archive_path, ext, &extract_root).await?;
+    extract_archive(&archive_path, &extract_root).await?;
 
+    // An npm tarball holds everything under `package/`, which `locate_payload_root` looks into.
     let payload_root = locate_payload_root(&extract_root, payload_bin_name(cfg!(windows)))?;
     if !payload_root.join("web").exists() {
         return Err("incomplete extract: web/ missing from payload".into());
@@ -1431,6 +1393,28 @@ async fn apply(State(s): State<Server>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_is_the_crate_version_and_package_json_says_the_same() {
+        let package: Value =
+            serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../package.json"))).unwrap();
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(package["version"], VERSION);
+    }
+
+    /// npm's dist-tags when the rc was cut (latest 0.26.52, next 0.27.0-beta.2), and the TS releases still to come
+    /// on those lines: neither channel may offer the rc a TS build, while a real 0.28.0 is offered.
+    #[test]
+    fn neither_channel_offers_the_rc_a_ts_release() {
+        for (latest, next) in [("0.26.52", "0.27.0-beta.2"), ("0.26.99", "0.27.0-beta.9"), ("0.27.0", "0.28.0-beta.3")] {
+            for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
+                let target = channel_target(channel, Some(latest), Some(next)).unwrap();
+                assert!(compare_semver(&target, VERSION) < 0, "{channel:?} offered {target} over {VERSION}");
+            }
+        }
+        let target = channel_target(UpdateChannel::Beta, Some("0.28.0"), Some("0.28.0-beta.3")).unwrap();
+        assert!(compare_semver(&target, VERSION) > 0);
+    }
 
     #[test]
     fn semver_prerelease_precedence_and_channel_rules_match_ts_76b70b9d1() {
@@ -1579,20 +1563,20 @@ mod tests {
         let st_check = check_for_update_at(UpdateChannel::Stable, &url).await;
         assert_eq!(st_check.channel, UpdateChannel::Stable);
         assert_eq!(st_check.latest.as_deref(), Some("0.26.52"));
-        assert!(st_check.available);
+        assert!(!st_check.available, "the rc ({VERSION}) sorts above npm's dist-tags: {st_check:?}");
         let beta_check = check_for_update_at(UpdateChannel::Beta, &url).await;
         assert_eq!(beta_check.channel, UpdateChannel::Beta);
         assert_eq!(beta_check.latest.as_deref(), Some("0.27.0-beta.3"));
-        assert!(beta_check.available);
+        assert!(!beta_check.available, "the rc ({VERSION}) sorts above npm's dist-tags: {beta_check:?}");
         srv.await.unwrap();
 
         // 3. PUT /api/upgrade/channel validates, persists, and resolves per channel.
         let tmp = tempfile::tempdir().unwrap();
         let server = crate::test_server(tmp.path());
-        // Seed a stale beta in status.json to verify stable filters it out.
+        // Seed a beta (newer than the rc) in status.json to verify stable filters it out.
         fs::write(
             server.home.join("status.json"),
-            r#"{"availableVersion":"0.27.0-beta.9"}"#,
+            r#"{"availableVersion":"0.29.0-beta.9"}"#,
         )
         .unwrap();
 
@@ -1612,7 +1596,7 @@ mod tests {
         let ok_beta = set_channel_with(
             server.clone(),
             Bytes::from_static(br#"{"channel":"beta"}"#),
-            |_| async { Some("0.27.0-beta.4".into()) },
+            |_| async { Some("0.29.0-beta.4".into()) },
         )
         .await;
         assert_eq!(ok_beta.status(), StatusCode::OK);
@@ -1621,13 +1605,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok_beta_json["data"]["channel"], "beta");
-        assert_eq!(ok_beta_json["data"]["availableVersion"], "0.27.0-beta.9");
+        assert_eq!(ok_beta_json["data"]["availableVersion"], "0.29.0-beta.9");
         assert_eq!(read_update_channel_for_home(&server.home), UpdateChannel::Beta);
 
         let ok_stable = set_channel_with(
             server.clone(),
             Bytes::from_static(br#"{"channel":"stable"}"#),
-            |_| async { Some("0.26.52".into()) },
+            |_| async { Some("0.28.1".into()) },
         )
         .await;
         assert_eq!(ok_stable.status(), StatusCode::OK);
@@ -1636,32 +1620,154 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok_stable_json["data"]["channel"], "stable");
-        assert_eq!(ok_stable_json["data"]["availableVersion"], "0.26.52");
+        assert_eq!(ok_stable_json["data"]["availableVersion"], "0.28.1");
         assert_eq!(read_update_channel_for_home(&server.home), UpdateChannel::Stable);
     }
 
     #[test]
-    fn sha256_manifest_parsing_and_verification() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("ppm-linux-x64.tar.gz");
-        fs::write(&f, b"hello archive").unwrap();
-        let digest = Sha256::digest(b"hello archive");
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        let sums = format!(
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other.tar.gz\n{hex} *ppm-linux-x64.tar.gz\n"
-        );
-        assert_eq!(
-            parse_sha256_sums(&sums, "ppm-linux-x64.tar.gz").as_deref(),
-            Some(hex.as_str())
-        );
-        assert_eq!(parse_sha256_sums(&sums, "missing.tar.gz"), None);
-        assert!(verify_checksum(&f, Some(&hex)).is_ok());
-        assert!(verify_checksum(&f, None)
+    fn npm_platform_names_follow_process_platform_and_arch() {
+        assert_eq!(npm_platform_for("linux", "x86_64"), Ok("linux-x64"));
+        assert_eq!(npm_platform_for("linux", "aarch64"), Ok("linux-arm64"));
+        assert_eq!(npm_platform_for("macos", "aarch64"), Ok("darwin-arm64"));
+        assert_eq!(npm_platform_for("macos", "x86_64"), Ok("darwin-x64"));
+        assert_eq!(npm_platform_for("windows", "x86_64"), Ok("win32-x64"));
+        assert!(npm_platform_for("freebsd", "x86_64")
             .unwrap_err()
-            .contains("SHA256SUMS missing entry"));
-        assert!(verify_checksum(&f, Some(&"0".repeat(64)))
+            .contains("Unsupported platform for binary upgrade: freebsd/x86_64"));
+        assert!(npm_platform_for("windows", "aarch64").is_err());
+        assert!(npm_platform().is_ok(), "the platforms this build runs on all have a package");
+    }
+
+    #[test]
+    fn npm_integrity_is_checked_as_sha512_base64() {
+        use base64::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("package.tgz");
+        fs::write(&f, b"hello archive").unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(Sha512::digest(b"hello archive"));
+        let good = format!("sha512-{b64}");
+        assert!(verify_integrity(&f, &good).is_ok());
+        // npm may list more than one hash; the sha512 one is the one checked.
+        assert!(verify_integrity(&f, &format!("sha1-AAAA {good}")).is_ok());
+        assert!(verify_integrity(&f, "sha1-AAAA")
+            .unwrap_err()
+            .contains("no sha512 integrity"));
+        assert!(verify_integrity(&f, "")
+            .unwrap_err()
+            .contains("no sha512 integrity"));
+        let other = base64::engine::general_purpose::STANDARD.encode(Sha512::digest(b"other"));
+        assert!(verify_integrity(&f, &format!("sha512-{other}"))
             .unwrap_err()
             .contains("checksum mismatch"));
+    }
+
+    #[tokio::test]
+    async fn a_package_with_no_release_yet_is_no_update_and_no_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":"Not found"}"#;
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let url = format!("http://{addr}/-/package/{NPM_PACKAGE}/dist-tags");
+        for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
+            let check = check_for_update_at(channel, &url).await;
+            assert_eq!(check.channel, channel);
+            assert_eq!(check.latest, None);
+            assert!(!check.available);
+            assert_eq!(check.current, VERSION);
+        }
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn updates_are_off_while_the_package_name_is_a_placeholder() {
+        assert!(!NPM_PACKAGE_OWNED, "the placeholder name must not be a live update source");
+        assert_eq!(update_package_from(false, None), None);
+        assert_eq!(update_package_from(false, Some(String::new())), None);
+        assert_eq!(update_package_from(false, Some("fake".into())).as_deref(), Some("fake"));
+        // Once the name is owned, the test override can no longer redirect an install.
+        assert_eq!(update_package_from(true, Some("fake".into())).as_deref(), Some(NPM_PACKAGE));
+        assert_eq!(update_package_from(true, None).as_deref(), Some(NPM_PACKAGE));
+        if test_package().is_none() {
+            // No registry is reachable from a unit test, so an answer here proves nothing was asked.
+            for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
+                let check = check_for_update(channel).await;
+                assert_eq!((check.available, check.latest), (false, None));
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            assert_eq!(apply_binary_upgrade(tmp.path(), UpdateChannel::Stable).await.unwrap_err(), UPDATES_OFF);
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0, "a refused upgrade writes nothing");
+        }
+    }
+
+    #[test]
+    fn an_npm_install_is_updated_by_npm() {
+        assert_eq!(
+            npm_install_refusal("ppm-rs", "0.28.1"),
+            "This PPM was installed with npm: update it with `npm install -g ppm-rs@0.28.1`"
+        );
+        // The test binary has no app/ beside it, so the in-place upgrade stays available to a release folder.
+        assert!(crate::app_files::installed_app_dir().is_none());
+    }
+
+    #[test]
+    fn the_updater_reads_only_its_own_package() {
+        assert!(!NPM_PACKAGE.is_empty());
+        assert_ne!(NPM_PACKAGE, "ppm");
+        assert_ne!(NPM_PACKAGE, "@hienlh/ppm");
+        // The packaging script reads the name from the constant's line in this file.
+        let src = include_str!("upgrade.rs");
+        assert!(src.contains(&format!("pub const NPM_PACKAGE: &str = \"{NPM_PACKAGE}\";")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_npm_tarball_unpacks_to_a_payload_under_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(src.join("package/web")).unwrap();
+        fs::write(src.join("package/ppm"), b"new-ppm").unwrap();
+        fs::write(src.join("package/ppm-walk"), b"new-walk").unwrap();
+        fs::write(src.join("package/web/index.html"), b"<html>npm</html>").unwrap();
+        fs::write(src.join("package/package.json"), b"{}").unwrap();
+        let tgz = dir.path().join("package.tgz");
+        let status = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&tgz)
+            .arg("-C")
+            .arg(&src)
+            .arg("package")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let extract_root = dir.path().join("x");
+        fs::create_dir_all(&extract_root).unwrap();
+        extract_archive(&tgz, &extract_root).await.unwrap();
+        let payload_root = locate_payload_root(&extract_root, payload_bin_name(false)).unwrap();
+        assert_eq!(payload_root, extract_root.join("package"));
+        assert_eq!(fs::read(payload_root.join("ppm")).unwrap(), b"new-ppm");
+        assert_eq!(fs::read(payload_root.join("web/index.html")).unwrap(), b"<html>npm</html>");
+
+        let not_tar = dir.path().join("bad.tgz");
+        fs::write(&not_tar, b"not a tarball").unwrap();
+        assert!(extract_archive(&not_tar, &dir.path().join("y-missing"))
+            .await
+            .unwrap_err()
+            .contains("extract failed"));
     }
 
     fn set_test_mode(path: &Path, mode: u32) {
@@ -2326,66 +2432,6 @@ mod tests {
             assert!(stale_stage.exists(), "stage dir must survive failed restore");
             assert!(old_web.exists(), "backup must survive failed restore");
         }
-    }
-
-    #[test]
-    fn windows_zip_extract_locates_nested_payload_and_rejects_unsafe_entries() {
-        use std::io::Write;
-        use zip::write::SimpleFileOptions;
-
-        let dir = tempfile::tempdir().unwrap();
-        let zip_path = dir.path().join("ppm-windows-x64.zip");
-        {
-            let f = fs::File::create(&zip_path).unwrap();
-            let mut w = zip::ZipWriter::new(f);
-            let opts = SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            w.start_file("ppm-windows-x64/ppm.exe", opts).unwrap();
-            w.write_all(b"MZ-new-ppm").unwrap();
-            w.start_file("ppm-windows-x64/ppm-walk.exe", opts).unwrap();
-            w.write_all(b"MZ-new-walk").unwrap();
-            w.start_file("ppm-windows-x64/web/index.html", opts).unwrap();
-            w.write_all(b"<html>win-zip</html>").unwrap();
-            w.finish().unwrap();
-        }
-
-        let extract_root = dir.path().join("x");
-        fs::create_dir_all(&extract_root).unwrap();
-        extract_zip_archive(&zip_path, &extract_root).unwrap();
-        let payload_root = locate_payload_root(&extract_root, payload_bin_name(true)).unwrap();
-        assert_eq!(payload_root, extract_root.join("ppm-windows-x64"));
-        assert_eq!(fs::read(payload_root.join("ppm.exe")).unwrap(), b"MZ-new-ppm");
-        assert_eq!(fs::read(payload_root.join("ppm-walk.exe")).unwrap(), b"MZ-new-walk");
-        assert_eq!(fs::read(payload_root.join("web/index.html")).unwrap(), b"<html>win-zip</html>");
-
-        // Reject zip-slip traversal.
-        let bad_zip = dir.path().join("slip.zip");
-        {
-            let f = fs::File::create(&bad_zip).unwrap();
-            let mut w = zip::ZipWriter::new(f);
-            let opts = SimpleFileOptions::default();
-            w.start_file("../escape.exe", opts).unwrap();
-            w.write_all(b"bad").unwrap();
-            w.finish().unwrap();
-        }
-        let bad_dest = dir.path().join("bad-x");
-        fs::create_dir_all(&bad_dest).unwrap();
-        assert!(extract_zip_archive(&bad_zip, &bad_dest)
-            .unwrap_err()
-            .contains("unsafe path"));
-
-        // Reject symlink entry.
-        let sym_zip = dir.path().join("sym.zip");
-        {
-            let f = fs::File::create(&sym_zip).unwrap();
-            let mut w = zip::ZipWriter::new(f);
-            let opts = SimpleFileOptions::default();
-            w.add_symlink("ppm-windows-x64/link", "/etc/passwd", opts).unwrap();
-            w.finish().unwrap();
-        }
-        assert!(extract_zip_archive(&sym_zip, &bad_dest)
-            .unwrap_err()
-            .contains("symlinks"));
     }
 
     #[test]

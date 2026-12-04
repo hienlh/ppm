@@ -15,6 +15,8 @@ binary=${PPM_RS_BINARY:-"$repo/target/debug/ppm-server"}
 rust_port=${PPM_RS_PORT:-8487}
 ts_port=${PPM_TS_PORT:-8489}
 [ -x "$binary" ] || { echo "no binary: $binary" >&2; exit 1; }
+# `upgrade` reads the fake registry through PPM_RS_TEST_NPM_PACKAGE, which only a contract-test build reads.
+grep -aqF PPM_RS_TEST_NPM_PACKAGE "$binary" || { echo "needs a ppm-server built with --features contract-tests: $binary" >&2; exit 1; }
 for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
@@ -25,6 +27,7 @@ mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$s
     "$scratch/home" "$scratch/reference" "$scratch/rust" "$scratch/web" \
     "$scratch/bin" "$scratch/repos/demo-repo/.git" "$scratch/upgrade-stage/web"
 git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages assets package.json | tar -x -C "$scratch/source"
+"$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 
 # Stub xdg-open: records URLs into /scratch/xdg-open.log and never opens a real browser.
