@@ -1763,12 +1763,21 @@ fn mentions_project(line: &str, norm_project: &str) -> bool {
     } else {
         (line.into(), norm_project.into())
     };
-    hay.match_indices(needle.as_ref()).any(|(at, m)| {
-        matches!(
-            hay.as_bytes().get(at + m.len()),
+    // Every start position counts, overlapping ones too (`/abc/a` is in `/abc/abc/a` at its second `/abc/a`), as a
+    // regex scan would: after a candidate fails its boundary the search resumes one character further on.
+    let step = needle.chars().next().map_or(1, char::len_utf8);
+    let mut from = 0;
+    while let Some(found) = hay[from..].find(needle.as_ref()) {
+        let end = from + found + needle.len();
+        if matches!(
+            hay.as_bytes().get(end),
             None | Some(b'/' | b'\\' | b'"' | b'\r' | b'\n')
-        )
-    })
+        ) {
+            return true;
+        }
+        from += found + step;
+    }
+    false
 }
 
 fn list_disk_sessions_in_dirs(
@@ -1969,6 +1978,10 @@ mod tests {
         ] {
             assert!(mentions_project(text, project), "{text:?} names the project");
         }
+        // An overlapping later occurrence still counts: the first one is followed by `b`, the second ends the text.
+        assert!(mentions_project("/abc/abc/a", "/abc/a"));
+        assert!(mentions_project("/abc/ab/abc/a\n", "/abc/a"));
+        assert!(!mentions_project("/abc/abc/ab", "/abc/a"));
         for text in [
             "open /home/u/Projects/ppm-bakeoff-agy/src",
             "{\"p\":\"/home/u/Projects/ppm-android-agy\"}",
