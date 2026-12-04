@@ -42,9 +42,16 @@ struct Run {
     auto: Vec<Value>,
     /// The CLI's answers by request id: `allow`, `deny` or `{}` (no decision).
     answers: HashMap<String, Value>,
+    /// The mode the turn recorded as the one its subprocess started in (what the schedule routes answer while it runs).
+    live_mode: Option<String>,
 }
 
 async fn run_turn(server: &Server, proj: &std::path::Path, dir: &std::path::Path, sid: &str, mode: &str, steps: Value, deny: &[&str], flags: Value) -> Run {
+    run_turn_in("demo", server, proj, dir, sid, mode, steps, deny, flags).await
+}
+
+/// `mode` empty sends no `permissionMode` at all: the turn runs in what the chat or its provider says.
+async fn run_turn_in(project: &str, server: &Server, proj: &std::path::Path, dir: &std::path::Path, sid: &str, mode: &str, steps: Value, deny: &[&str], flags: Value) -> Run {
     std::fs::create_dir_all(dir).unwrap();
     let cli_path = dir.join("fake-claude.py");
     std::fs::write(&cli_path, FAKE_CLI).unwrap();
@@ -70,7 +77,7 @@ async fn run_turn(server: &Server, proj: &std::path::Path, dir: &std::path::Path
         cards: cards.clone(),
         acks: Default::default(),
         preview: preview.clone(),
-        project: "demo".into(),
+        project: project.into(),
         server: server.clone(),
         id: sid.to_owned(),
         cwd: proj.to_path_buf(),
@@ -91,11 +98,11 @@ async fn run_turn(server: &Server, proj: &std::path::Path, dir: &std::path::Path
         ))),
     };
     server.chats.0.lock().unwrap().insert(
-        format!("demo/{sid}"),
+        format!("{project}/{sid}"),
         Handle {
             server: server.weak.clone(),
             project_path: proj.to_path_buf(),
-            project: "demo".into(),
+            project: project.into(),
             provider: Provider::Claude,
             wakes: wakes_tx,
             deleted_signal: deleted_tx,
@@ -119,6 +126,9 @@ async fn run_turn(server: &Server, proj: &std::path::Path, dir: &std::path::Path
     let mode = mode.to_owned();
     let exec = tokio::spawn(async move {
         let mut msg = json!({"type":"message","content":"go","permissionMode":mode,"clientMessageId":uuid::Uuid::new_v4().to_string(),"_fromUserSocket":true});
+        if mode.is_empty() {
+            msg.as_object_mut().unwrap().remove("permissionMode");
+        }
         for (k, v) in flags.as_object().into_iter().flatten() {
             msg[k] = v.clone();
         }
@@ -155,7 +165,8 @@ async fn run_turn(server: &Server, proj: &std::path::Path, dir: &std::path::Path
             (v["request_id"].as_str().unwrap().to_owned(), if decision.is_null() { json!({}) } else { decision })
         })
         .collect();
-    Run { cards: cards_seen, auto, answers }
+    let live_mode = preview.lock().unwrap().live_mode.clone();
+    Run { cards: cards_seen, auto, answers, live_mode }
 }
 
 /// The server rows of the trace that name one of these requests, oldest first, once they are written.
@@ -292,4 +303,21 @@ async fn a_watch_turn_gets_nothing_from_smart() {
     let flags = json!({"_watchTurn": true, "_fromUserSocket": false});
     let run = run_turn(&server, &proj, &tmp.path().join("watch"), &sid, "acceptEdits", steps, &[], flags).await;
     assert_eq!(run.cards.len(), 1, "{:?}", run.answers);
+}
+
+#[tokio::test]
+async fn a_turn_records_the_mode_its_subprocess_started_in_and_the_assistants_is_always_default() {
+    let (tmp, server, proj) = setup();
+    // The provider is set to acceptEdits, a mode that is neither the default nor Bypass.
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?1)", [json!({"providers":{"claude":{"permission_mode":"acceptEdits"}}}).to_string()]).unwrap();
+    let steps = json!([{"id":"r-ls","tool":"Bash","input":{"command":"ls -la"}}]);
+    // A project chat that names no mode runs in the provider's.
+    let run = run_turn(&server, &proj, &tmp.path().join("cli-chat"), &uuid::Uuid::new_v4().to_string(), "", steps.clone(), &[], json!({})).await;
+    assert_eq!(run.live_mode.as_deref(), Some("acceptEdits"));
+    // The same turn in the Assistant's project is `default`, and so is one that asks for something else.
+    let assistant = run_turn_in("__assistant__", &server, &proj, &tmp.path().join("cli-assistant"), &uuid::Uuid::new_v4().to_string(), "", steps.clone(), &[], json!({})).await;
+    assert_eq!(assistant.live_mode.as_deref(), Some("default"));
+    let asked = run_turn_in("__assistant__", &server, &proj, &tmp.path().join("cli-assistant-2"), &uuid::Uuid::new_v4().to_string(), "bypassPermissions", steps.clone(), &[], json!({})).await;
+    assert_eq!(asked.live_mode.as_deref(), Some("default"));
 }

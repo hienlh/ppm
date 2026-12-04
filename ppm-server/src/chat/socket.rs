@@ -1413,6 +1413,12 @@ pub(crate) struct CardPlace {
     pub(crate) extension_turn: bool,
 }
 
+/// `entry.liveMode = effectivePermissionMode(…)`: the mode a turn's subprocess starts in, which for the PPM Assistant is
+/// always `default`, whatever the provider's setting or the message asked for.
+fn live_mode_of(project: &str, mode: &str) -> String {
+    if project == "__assistant__" { "default".into() } else { mode.to_owned() }
+}
+
 #[derive(Default)]
 struct Preview {
     canonical: Option<String>,
@@ -4180,7 +4186,7 @@ impl Turn {
         self.store_mode(&msg).await?;
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
         let selected_mode=mode;
-        self.preview.lock().unwrap().live_mode=Some(mode.to_owned());
+        self.preview.lock().unwrap().live_mode=Some(live_mode_of(&self.project,mode));
         let restricted = self.project == "__assistant__";
         let (assistant_model, assistant_effort) = if restricted {
             crate::assistant::persona::provider_defaults(&assistant_cfg, "claude")
@@ -6009,7 +6015,7 @@ impl Turn {
         let mode=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned).or(mode);
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=active_mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
-        self.preview.lock().unwrap().live_mode=Some(active_mode.to_owned());
+        self.preview.lock().unwrap().live_mode=Some(live_mode_of(&self.project,active_mode));
         let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),design,self.project=="__assistant__"){
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
@@ -6955,7 +6961,7 @@ impl Turn {
                 .or_else(|| live.permission_mode.clone())
                 .or(stored_perm)
                 .or(cfg_perm);
-            self.preview.lock().unwrap().live_mode = chosen_perm.clone();
+            self.preview.lock().unwrap().live_mode = chosen_perm.as_deref().map(|m| live_mode_of(&self.project, m));
             live.permission_mode = chosen_perm;
 
             let agy_ref = live.agy_models.as_ref().or(stored_models.as_ref());
@@ -7614,7 +7620,7 @@ impl Turn {
             .or(stored_perm.as_deref())
             .or(cfg["permission_mode"].as_str())
             .or(Some("bypassPermissions"));
-        self.preview.lock().unwrap().live_mode = perm.map(str::to_owned);
+        self.preview.lock().unwrap().live_mode = perm.map(|m| live_mode_of(&self.project, m));
         let model = cfg["model"].as_str().filter(|s| !s.is_empty());
         let initial_ctx = self.prepare_shared_context(&msg, design, extension).await;
         let content = msg["content"].as_str().unwrap_or("");
