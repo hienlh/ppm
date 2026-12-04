@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import "../../test-setup.ts";
 import {
-  collabApprovalBroker, setCollabApprovalChat, type CollabApprovalOutcome,
+  collabApprovalBroker, currentCollabApprovalChat, setCollabApprovalChat, type CollabApprovalOutcome,
 } from "../../../src/services/session-collab/collab-approval-broker.ts";
 import {
   interruptedMessage, resetCardWithdrawals, withdrawnCardNote, withdrawPpmCardsForMessage, WITHDRAW_WINDOW_MS,
@@ -26,13 +26,16 @@ function ask(): { requestId: string; outcome: Promise<CollabApprovalOutcome> } {
   return { requestId, outcome };
 }
 
+// Whatever the chat socket layer registered (when another file loaded it first) is put back after.
+let registered: ReturnType<typeof currentCollabApprovalChat>;
 beforeEach(() => {
   resetCardWithdrawals();
+  registered = currentCollabApprovalChat();
   setCollabApprovalChat({ announce: () => true, resolved: () => {} });
 });
 afterEach(() => {
   collabApprovalBroker.cancelSession(CHAT, "test over");
-  setCollabApprovalChat(null);
+  setCollabApprovalChat(registered.chat, registered.canonical);
 });
 
 describe("withdrawing PPM's own card when a message arrives", () => {

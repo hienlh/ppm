@@ -165,6 +165,11 @@ export function setCollabApprovalChat(fn: CollabApprovalChat | null, canonical?:
   resolveSession = canonical ?? ((sessionId) => sessionId);
 }
 
+/** What is registered now, so a test that swaps it can put it back for the files after it. */
+export function currentCollabApprovalChat(): { chat: CollabApprovalChat | null; canonical: (sessionId: string) => string } {
+  return { chat, canonical: resolveSession };
+}
+
 let autoApprove: ((sessionId: string, input: SessionCollabApprovalInput) => boolean) | null = null;
 
 /** `ws/chat.ts` registers how a remembered approval is found for a chat's card (`remembered-approvals/`). */
