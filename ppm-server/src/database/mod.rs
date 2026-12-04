@@ -33,6 +33,7 @@ pub(crate) use sqlsplit::js_trim;
 #[allow(dead_code)]
 pub(crate) mod assistant_proof;
 pub(crate) mod assistant_exec;
+pub(crate) mod cli_access;
 mod ovalue;
 mod cs_build;
 mod changeset_routes;

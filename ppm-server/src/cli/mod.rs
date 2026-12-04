@@ -13,7 +13,7 @@ mod projects;
 pub(crate) mod qr;
 mod skills;
 mod slice_c;
-mod slice_d;
+pub(crate) mod slice_d;
 mod strict_args;
 
 use crate::{

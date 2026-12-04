@@ -19,9 +19,11 @@ mod lsp;
 mod mcp;
 mod notify;
 mod secret;
+pub(crate) use secret::{ask_on_terminal, can_ask_on_terminal};
 mod settings;
 mod speech;
 mod table;
+pub(crate) use table::{format_table, print_table};
 mod teams;
 mod vault;
 
