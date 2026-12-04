@@ -287,16 +287,15 @@ fn known(db: &rusqlite::Connection, project: &str, id: &str) -> rusqlite::Result
         .optional()?
         .unwrap_or_else(|| "claude".into())
     };
-    // `getSessionTitle(id) || id`.
-    let title = [
-        "SELECT title FROM session_titles WHERE session_id=?1",
-        "SELECT title FROM chat_sessions WHERE id=?1",
-        "SELECT title FROM assistant_sessions WHERE id=?1",
-    ]
-    .into_iter()
-    .find_map(|sql| db.query_row(sql, [id], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten())
-    .filter(|t| !t.is_empty())
-    .unwrap_or_else(|| id.to_owned());
+    // `getSessionTitle(id) || id`: only the title PPM persisted (a rename, a first message, a title a tool set). The
+    // title a chat was created with lives in its provider's memory in the reference until one of those happens, so a
+    // fresh chat answers its id here.
+    let title = db
+        .query_row("SELECT title FROM session_titles WHERE session_id=?1", [id], |r| r.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten()
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| id.to_owned());
     let bound = bound_with_tool_policy(db, &row_id)?;
     Ok(Some(Known { held: owner == project, provider, title, assistant, bound }))
 }
@@ -365,4 +364,29 @@ async fn set_mode(
             "allowedBy": allowed_by, "restart": restart, "message": message,
         }),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `getSessionTitle(id) || id`: the title a chat was created with is not one PPM persisted, so a fresh chat is
+    /// named by its id until a rename (or first message) writes `session_titles`.
+    #[test]
+    fn a_chat_is_named_by_its_persisted_title_else_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo','/tmp/demo',0)", []).unwrap();
+        db.execute(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES('c1','demo','Created with','2026-12-04T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        let title = |db: &rusqlite::Connection| known(db, "demo", "c1").unwrap().unwrap().title;
+        assert_eq!(title(&db), "c1", "the creation title is not persisted in the reference");
+        db.execute("INSERT INTO session_titles(session_id,title) VALUES('c1','')", []).unwrap();
+        assert_eq!(title(&db), "c1", "an empty title is no title (`||`)");
+        db.execute("UPDATE session_titles SET title='Renamed'", []).unwrap();
+        assert_eq!(title(&db), "Renamed");
+    }
 }

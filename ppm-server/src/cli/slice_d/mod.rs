@@ -8,10 +8,12 @@
 //! - `src/cli/utils/config-key-path.ts` (`flattenConfig`, `getNestedValue`, `coerceConfigValue`)
 
 mod accounts;
+mod cloud;
 mod console_table;
 pub(crate) mod cmdr;
 mod ext;
 mod ext_alias;
+mod forward;
 mod group_chat;
 mod jira;
 mod jsc_json;
@@ -19,9 +21,11 @@ mod lsp;
 mod mcp;
 mod notify;
 mod secret;
+pub(crate) use secret::{ask_on_terminal, can_ask_on_terminal};
 mod settings;
 mod speech;
 mod table;
+pub(crate) use table::{format_table, print_table};
 mod teams;
 mod vault;
 
@@ -84,7 +88,7 @@ pub(crate) use ext_alias::{
 };
 
 pub(crate) fn owns_command(cmd: &str) -> bool {
-    is_settings_family(cmd) || is_notify_family(cmd) || matches!(cmd, "mcp" | "accounts" | "ext" | "lsp" | "speech" | "vault" | "teams" | "group-chat" | "jira")
+    is_settings_family(cmd) || is_notify_family(cmd) || matches!(cmd, "mcp" | "accounts" | "ext" | "lsp" | "speech" | "vault" | "teams" | "group-chat" | "jira" | "cloud" | "forward")
 }
 
 fn family_tree(cmd: &str) -> cmdr::Cmd {
@@ -100,6 +104,8 @@ fn family_tree(cmd: &str) -> cmdr::Cmd {
         "teams" => teams::family(),
         "group-chat" => group_chat::family(),
         "jira" => jira::family(),
+        "cloud" => cloud::family(),
+        "forward" => forward::family(),
         other => unreachable!("not a slice (d) command: {other}"),
     }
 }
@@ -130,6 +136,8 @@ pub(crate) async fn dispatch(ctx: CliContext, cmd: &str, args: &[String]) {
         "teams" => teams::run(&mut CliClient::new(ctx), matched).await,
         "group-chat" => group_chat::run(&mut CliClient::new(ctx), matched).await,
         "jira" => jira::run(&mut CliClient::new(ctx), matched).await,
+        "cloud" => cloud::run(ctx, matched).await,
+        "forward" => forward::run(&mut CliClient::new(ctx), matched).await,
         _ => accounts::run(&mut CliClient::new(ctx), matched).await,
     }
 }

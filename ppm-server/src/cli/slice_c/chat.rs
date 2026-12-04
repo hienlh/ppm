@@ -6,9 +6,10 @@
 //! This file holds the command tree, `create`, `cleanup` and the commands that change one chat
 //! (rename, pin, tag, read state, delete, fork, account). `chat_list.rs` is `list`, `chat_review.rs`
 //! the Review tab's commands (`changes`, `turns`, `revert-turn`) and `chat_live.rs` the ones that talk
-//! to a running turn (`stop`, `send`, `resume`, `mode`).
+//! to a running turn (`stop`, `send`, `resume`) and `chat_mode.rs` is `mode`.
 
 use super::chat_live;
+use super::chat_mode;
 use super::chat_list;
 use super::chat_review;
 use super::project_ctx::{
@@ -90,6 +91,7 @@ pub(super) fn family() -> Cmd {
             .opt(PROJECT_FLAG, "Project name or path (default: the current folder's project)")
             .opt("--provider <id>", "Only this provider's chats (default: claude)"),
         )
+        .sub(manage("mode <session-id> <mode>", &chat_mode::description()).opt("--reason <text>", "Why, shown on the card when the chat gets more rights"))
         .sub(chat_review::changes_command())
         .sub(chat_review::turns_command())
         .sub(chat_review::revert_turn_command())
@@ -160,6 +162,7 @@ pub(super) async fn run(ctx: CliContext, m: &Matches) {
         ["changes", rest] => chat_review::changes(c, &t, m, rest).await,
         ["turns"] => chat_review::turns(c, &t, m).await,
         ["revert-turn"] => chat_review::revert_turn(c, &t, m).await,
+        ["mode"] => chat_mode::run(c, &t, m).await,
         other => unreachable!("cmdr matched a chat path no handler owns: {other:?}"),
     }
 }

@@ -373,14 +373,30 @@ pub(crate) async fn table_schema(conn: &mut Conn, table: &str, schema: Option<&s
 
 /// The paged read behind `/data`.
 pub(crate) async fn table_data(conn: &mut Conn, table: &str, schema: Option<&str>, page: i64, limit: i64, order_by: Option<&str>, desc: bool) -> R<Value> {
+    let offset = ((page - 1) * limit).max(0);
+    page_core(conn, table, schema, order_by, desc, MyValue::Int(limit), MyValue::Int(offset), json!(page), json!(limit)).await
+}
+
+/// `table_data` for `ppm db data`, whose page and limit are JavaScript doubles: `Math.max(0, (page - 1) * limit)` on
+/// doubles (NaN stays NaN). mysql2's `execute` sends a non-negative whole number up to 2^53 - 1 as an integer and any
+/// other number as a DOUBLE, which the server refuses for LIMIT and OFFSET ("Incorrect arguments to mysqld_stmt_execute").
+pub(crate) async fn table_data_js(conn: &mut Conn, table: &str, schema: Option<&str>, page: f64, limit: f64, order_by: Option<&str>, desc: bool) -> R<Value> {
+    let offset = (page - 1.0) * limit;
+    let offset = if offset.is_nan() || offset > 0.0 { offset } else { 0.0 };
+    let bind = |n: f64| if n.fract() == 0.0 && (0.0..=9007199254740991.0).contains(&n) { MyValue::UInt(n as u64) } else { MyValue::Double(n) };
+    let echo = super::cli_access::number;
+    page_core(conn, table, schema, order_by, desc, bind(limit), bind(offset), echo(page), echo(limit)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn page_core(conn: &mut Conn, table: &str, schema: Option<&str>, order_by: Option<&str>, desc: bool, limit: MyValue, offset: MyValue, page: Value, shown_limit: Value) -> R<Value> {
     let target = my_qualify(table, schema);
     let order = order_by.map(|o| format!(" ORDER BY {} {}", my_quote_ident(o), if desc { "DESC" } else { "ASC" })).unwrap_or_default();
-    let offset = ((page - 1) * limit).max(0);
     let count = my_read(conn, &format!("SELECT COUNT(*) AS count FROM {target}"), vec![]).await?;
     let total = num(count.rows.first().and_then(|r| r.first())).unwrap_or(0.0) as i64;
-    let data: Table = my_read(conn, &format!("SELECT * FROM {target}{order} LIMIT ? OFFSET ?"), vec![MyValue::Int(limit), MyValue::Int(offset)]).await?;
+    let data: Table = my_read(conn, &format!("SELECT * FROM {target}{order} LIMIT ? OFFSET ?"), vec![limit, offset]).await?;
     let (keys, rows) = keyed(&data);
-    Ok(json!({"columns": keys, "rows": rows, "total": total, "page": page, "limit": limit}))
+    Ok(json!({"columns": keys, "rows": rows, "total": total, "page": page, "limit": shown_limit}))
 }
 
 /// Rows as objects keyed by the column names; a repeated name gets a suffix so no value is dropped.

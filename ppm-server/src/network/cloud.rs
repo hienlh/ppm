@@ -1,6 +1,6 @@
 use crate::{
     api,
-    basic::settings_store,
+    basic::{settings_config::js_string, settings_store},
     network::supervisor_state::read_status,
     notifications::http,
     storage::platform_win,
@@ -90,7 +90,7 @@ impl CloudState {
     }
 }
 
-fn auth_file(home: &Path) -> PathBuf {
+pub(crate) fn auth_file(home: &Path) -> PathBuf {
     home.join("cloud-auth.json")
 }
 
@@ -178,7 +178,20 @@ pub fn get_cloud_auth(home: &Path) -> Option<CloudAuth> {
 
 pub fn save_cloud_auth(home: &Path, auth: &CloudAuth) -> Result<(), String> {
     let body = serde_json::to_string_pretty(auth).map_err(|e| e.to_string())?;
-    atomic_write_private(&auth_file(home), body.as_bytes()).map_err(|e| e.to_string())
+    let path = auth_file(home);
+    atomic_write_private(&path, body.as_bytes()).map_err(|e| node_write_error(&e, &path))
+}
+
+/// `fs.writeFileSync`'s error text for the failures a write of the auth file can meet.
+fn node_write_error(e: &std::io::Error, path: &Path) -> String {
+    let path = path.display();
+    match e.raw_os_error() {
+        Some(2) => format!("ENOENT: no such file or directory, open '{path}'"),
+        Some(13) => format!("EACCES: permission denied, open '{path}'"),
+        Some(20) => format!("ENOTDIR: not a directory, open '{path}'"),
+        Some(21) => format!("EISDIR: illegal operation on a directory, open '{path}'"),
+        _ => e.to_string(),
+    }
 }
 
 pub fn remove_cloud_auth(home: &Path) {
@@ -199,7 +212,7 @@ pub fn remove_cloud_device(home: &Path) {
     let _ = fs::remove_file(device_file(home));
 }
 
-fn os_hostname() -> String {
+pub(crate) fn os_hostname() -> String {
     if let Ok(s) = fs::read_to_string("/proc/sys/kernel/hostname") {
         let t = s.trim();
         if !t.is_empty() {
@@ -287,7 +300,7 @@ async fn refresh_access_token(home: &Path, auth: &CloudAuth) -> Option<CloudAuth
     Some(refreshed)
 }
 
-async fn cloud_fetch(
+pub(crate) async fn cloud_fetch(
     home: &Path,
     method: &str,
     path: &str,
@@ -432,26 +445,19 @@ async fn logout(State(s): State<Server>) -> api::Reply {
     Ok(api::ok(json!(true)))
 }
 
-async fn link(State(s): State<Server>, raw: Bytes) -> api::Reply {
-    let body: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
-    let req_name = body
-        .get("name")
-        .and_then(|v| v.as_str())
+/// `linkDevice`: registers (or re-registers) this machine with PPM Cloud and saves the device file.
+/// The name is the one asked for, else the configured device name, else the host name.
+pub(crate) async fn link_device(
+    home: &Path,
+    name: Option<String>,
+    configured_name: Option<String>,
+) -> Result<CloudDevice, String> {
+    let auth = get_cloud_auth(home).ok_or_else(|| "Not logged in. Run 'ppm cloud login' first.".to_owned())?;
+    let machine_id = get_machine_id(home)?;
+    let device_name = name
         .filter(|n| !n.is_empty())
-        .map(ToOwned::to_owned);
-
-    let auth = get_cloud_auth(&s.home).ok_or_else(|| {
-        api::Failure(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Not logged in. Run 'ppm cloud login' first.".to_owned(),
-        )
-    })?;
-    let machine_id = get_machine_id(&s.home)
-        .map_err(|e| api::Failure(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let device_name = match req_name {
-        Some(n) => n,
-        None => config_device_name(&s).await.unwrap_or_else(os_hostname),
-    };
+        .or_else(|| configured_name.filter(|n| !n.is_empty()))
+        .unwrap_or_else(os_hostname);
 
     let payload = json!({
         "machine_id": machine_id,
@@ -460,44 +466,37 @@ async fn link(State(s): State<Server>, raw: Bytes) -> api::Reply {
     })
     .to_string();
 
-    let reply = cloud_fetch(&s.home, "POST", "/api/devices", Some(&payload))
-        .await
-        .map_err(|e| api::Failure(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let reply = cloud_fetch(home, "POST", "/api/devices", Some(&payload)).await?;
 
     if !(200..300).contains(&reply.status) {
         let text = String::from_utf8_lossy(&reply.body).into_owned();
-        return Err(api::Failure(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to register device: {text}"),
-        ));
+        return Err(format!("Failed to register device: {text}"));
     }
 
-    let data: Value = serde_json::from_slice(&reply.body).map_err(|e| {
-        api::Failure(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Invalid cloud response: {e}"),
-        )
-    })?;
-    let device_id = data
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_owned();
-    let secret_key = data
-        .get("secret_key")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_owned();
-
+    let data = bun_json(&reply.body)?;
+    js_prop(&data, "id", "data.id")?;
     let device = CloudDevice {
-        device_id: device_id.clone(),
-        secret_key,
-        name: device_name.clone(),
+        device_id: data.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+        secret_key: data.get("secret_key").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+        name: device_name,
         machine_id,
         cloud_url: auth.cloud_url,
-        linked_at: Utc::now().to_rfc3339(),
+        linked_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     };
-    save_cloud_device(&s.home, &device)
+    save_cloud_device(home, &device)?;
+    Ok(device)
+}
+
+async fn link(State(s): State<Server>, raw: Bytes) -> api::Reply {
+    let body: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+    let req_name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|n| !n.is_empty())
+        .map(ToOwned::to_owned);
+    let configured = config_device_name(&s).await;
+    let device = link_device(&s.home, req_name, configured)
+        .await
         .map_err(|e| api::Failure(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let tunnel_url = s.network.tunnel_service.get_tunnel_url(&s.home);
@@ -509,8 +508,8 @@ async fn link(State(s): State<Server>, raw: Bytes) -> api::Reply {
     };
 
     Ok(api::ok(json!({
-        "device_id": device_id,
-        "name": device_name,
+        "device_id": device.device_id,
+        "name": device.name,
         "synced": synced,
     })))
 }
@@ -543,42 +542,104 @@ pub async fn rename_cloud_device(home: &Path, name: &str) -> Result<Option<Cloud
     Ok(Some(renamed))
 }
 
-async fn unlink(State(s): State<Server>) -> api::Reply {
-    if let Some(device) = get_cloud_device(&s.home) {
-        let _ = cloud_fetch(
-            &s.home,
-            "DELETE",
-            &format!("/api/devices/{}", device.device_id),
-            None,
-        )
-        .await;
+/// `unlinkDevice`: removes this machine from PPM Cloud, and the device file whatever Cloud answers.
+pub(crate) async fn unlink_device(home: &Path) {
+    if let Some(device) = get_cloud_device(home) {
+        let _ = cloud_fetch(home, "DELETE", &format!("/api/devices/{}", device.device_id), None).await;
     }
-    remove_cloud_device(&s.home);
+    remove_cloud_device(home);
+}
+
+async fn unlink(State(s): State<Server>) -> api::Reply {
+    unlink_device(&s.home).await;
     s.network.cloud.stop_heartbeat();
     Ok(api::ok(json!(true)))
 }
 
-async fn get_alias(State(s): State<Server>) -> api::Reply {
-    let device = get_cloud_device(&s.home)
-        .ok_or_else(|| api::bad("Not linked to PPM Cloud. Run: ppm cloud link"))?;
-    let auth = get_cloud_auth(&s.home)
-        .ok_or_else(|| api::bad("Not logged in. Run: ppm cloud login"))?;
+/// `listDevices`: every device of the signed-in account, as Cloud sends them (`devices`, absent
+/// when Cloud sent none).
+pub(crate) async fn list_devices(home: &Path) -> Result<Option<Value>, String> {
+    let reply = cloud_fetch(home, "GET", "/api/devices", None).await?;
+    if !(200..300).contains(&reply.status) {
+        return Err(format!("Failed to list devices: {}", reply.status));
+    }
+    let data = bun_json(&reply.body)?;
+    Ok(js_prop(&data, "devices", "(await res.json()).devices")?.cloned())
+}
+
+/// `getAlias`: this machine's permanent-link slug as Cloud sends it, `null` when it has none.
+pub(crate) async fn get_alias_slug(home: &Path) -> Result<Value, String> {
+    let device = get_cloud_device(home).ok_or_else(|| "Not linked to PPM Cloud. Run: ppm cloud link".to_owned())?;
+    let auth = get_cloud_auth(home).ok_or_else(|| "Not logged in. Run: ppm cloud login".to_owned())?;
     let url = format!("{}/api/devices/{}/slug", device.cloud_url, device.device_id);
     let auth_header = format!("Bearer {}", auth.access_token);
-    let reply = http::request("GET", &url, &[("Authorization", &auth_header)], None, 20)
-        .await
-        .map_err(api::bad)?;
+    let reply = http::request("GET", &url, &[("Authorization", &auth_header)], None, 20).await?;
     if !(200..300).contains(&reply.status) {
         if reply.status == 401 {
-            return Err(api::bad("Session expired. Run: ppm cloud login"));
+            return Err("Session expired. Run: ppm cloud login".to_owned());
         }
-        return Err(api::bad(format!("HTTP {}", reply.status)));
+        return Err(format!("HTTP {}", reply.status));
     }
-    let data: Value = serde_json::from_slice(&reply.body).map_err(|e| api::bad(e.to_string()))?;
-    let slug = data
-        .get("slug")
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned);
+    let data = bun_json(&reply.body)?;
+    Ok(js_prop(&data, "slug", "(await res.json()).slug")?.filter(|v| !v.is_null()).cloned().unwrap_or(Value::Null))
+}
+
+/// `await res.json()` on a `fetch` answer as Bun 1.3 gives it: `null` for an empty body, the parsed
+/// body, or the `SyntaxError` message it throws for anything else that is not JSON.
+pub(crate) fn bun_json(body: &[u8]) -> Result<Value, String> {
+    if body.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(body).map_err(|_| "Failed to parse JSON".to_owned())
+}
+
+/// A property read on what `res.json()` gave: the `TypeError` JavaScriptCore throws on `null`
+/// (naming the expression as Bun compiled it), `undefined` on any other value that is no object.
+pub(crate) fn js_prop<'a>(data: &'a Value, key: &str, expr: &str) -> Result<Option<&'a Value>, String> {
+    match data {
+        Value::Null => Err(format!("null is not an object (evaluating '{expr}')")),
+        Value::Object(map) => Ok(map.get(key)),
+        _ => Ok(None),
+    }
+}
+
+/// `new Error(data.error ?? "HTTP <status>")` for a slug PATCH Cloud refused.
+fn slug_error(status: u16, error: Option<&Value>) -> String {
+    match error {
+        None | Some(Value::Null) => format!("HTTP {status}"),
+        Some(e) => js_string(e),
+    }
+}
+
+/// `setAlias`: claims `slug` with the device key. The slug Cloud answered, absent when it sent none.
+pub(crate) async fn set_alias(home: &Path, slug: &str) -> Result<Option<Value>, String> {
+    let device = get_cloud_device(home).ok_or_else(|| "Not linked to PPM Cloud. Run: ppm cloud link".to_owned())?;
+    let url = format!("{}/api/devices/{}/slug", device.cloud_url, device.device_id);
+    let payload = json!({ "slug": slug, "secret_key": device.secret_key }).to_string();
+    let reply = http::request("PATCH", &url, &[("Content-Type", "application/json")], Some(&payload), 20).await?;
+    // The body is read before the status, as `setAlias` does.
+    let data = bun_json(&reply.body)?;
+    if !(200..300).contains(&reply.status) {
+        return Err(slug_error(reply.status, js_prop(&data, "error", "data.error")?));
+    }
+    Ok(js_prop(&data, "slug", "data.slug")?.cloned())
+}
+
+/// `removeAlias`: clears the slug with the device key.
+pub(crate) async fn remove_alias(home: &Path) -> Result<(), String> {
+    let device = get_cloud_device(home).ok_or_else(|| "Not linked to PPM Cloud. Run: ppm cloud link".to_owned())?;
+    let url = format!("{}/api/devices/{}/slug", device.cloud_url, device.device_id);
+    let payload = json!({ "slug": null, "secret_key": device.secret_key }).to_string();
+    let reply = http::request("PATCH", &url, &[("Content-Type", "application/json")], Some(&payload), 20).await?;
+    if !(200..300).contains(&reply.status) {
+        let data = bun_json(&reply.body)?;
+        return Err(slug_error(reply.status, js_prop(&data, "error", "data.error")?));
+    }
+    Ok(())
+}
+
+async fn get_alias(State(s): State<Server>) -> api::Reply {
+    let slug = get_alias_slug(&s.home).await.map_err(api::bad)?;
     Ok(api::ok(json!({ "slug": slug })))
 }
 
@@ -590,59 +651,19 @@ async fn patch_alias(State(s): State<Server>, raw: Bytes) -> api::Reply {
     if slug_val.as_str() == Some("") {
         return Err(api::bad("slug required — send null to remove the alias"));
     }
-
-    let device = get_cloud_device(&s.home)
-        .ok_or_else(|| api::bad("Not linked to PPM Cloud. Run: ppm cloud link"))?;
-    let url = format!("{}/api/devices/{}/slug", device.cloud_url, device.device_id);
-
     if slug_val.is_null() {
-        let payload = json!({ "slug": null, "secret_key": device.secret_key }).to_string();
-        let reply = http::request(
-            "PATCH",
-            &url,
-            &[("Content-Type", "application/json")],
-            Some(&payload),
-            20,
-        )
-        .await
-        .map_err(api::bad)?;
-        if !(200..300).contains(&reply.status) {
-            let msg = serde_json::from_slice::<Value>(&reply.body)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(ToOwned::to_owned))
-                .unwrap_or_else(|| format!("HTTP {}", reply.status));
-            return Err(api::bad(msg));
-        }
+        remove_alias(&s.home).await.map_err(api::bad)?;
         return Ok(api::ok(json!({ "slug": null })));
     }
-
     let slug_str = slug_val
         .as_str()
         .ok_or_else(|| api::bad("slug required — send null to remove the alias"))?;
-    let payload = json!({ "slug": slug_str, "secret_key": device.secret_key }).to_string();
-    let reply = http::request(
-        "PATCH",
-        &url,
-        &[("Content-Type", "application/json")],
-        Some(&payload),
-        20,
-    )
-    .await
-    .map_err(api::bad)?;
-    let data: Value = serde_json::from_slice(&reply.body).unwrap_or_else(|_| json!({}));
-    if !(200..300).contains(&reply.status) {
-        let msg = data
-            .get("error")
-            .and_then(|e| e.as_str())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("HTTP {}", reply.status));
-        return Err(api::bad(msg));
+    // `ok(await setAlias(slug))`: a slug Cloud did not send is absent from the answer.
+    let mut out = serde_json::Map::new();
+    if let Some(slug) = set_alias(&s.home, slug_str).await.map_err(api::bad)? {
+        out.insert("slug".into(), slug);
     }
-    let out_slug = data
-        .get("slug")
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned);
-    Ok(api::ok(json!({ "slug": out_slug })))
+    Ok(api::ok(Value::Object(out)))
 }
 
 async fn login_url(State(s): State<Server>) -> api::Reply {
@@ -670,6 +691,42 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn an_unwritable_auth_file_fails_with_node_write_text() {
+        let dir = std::env::temp_dir().join(format!("ppm-cloud-unwritable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(auth_file(&dir)).unwrap();
+        let auth = CloudAuth {
+            access_token: "t".into(),
+            refresh_token: String::new(),
+            email: "e@x".into(),
+            cloud_url: "http://c".into(),
+            saved_at: "2026-12-04T00:00:00.000Z".into(),
+        };
+        let path = auth_file(&dir);
+        assert_eq!(
+            save_cloud_auth(&dir, &auth),
+            Err(format!("EISDIR: illegal operation on a directory, open '{}'", path.display()))
+        );
+        assert!(get_cloud_auth(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloud_answers_read_as_bun_reads_them() {
+        assert_eq!(bun_json(b""), Ok(Value::Null));
+        assert_eq!(bun_json(b"teapot"), Err("Failed to parse JSON".to_owned()));
+        assert_eq!(bun_json(br#"{"slug":"a"}"#), Ok(json!({"slug": "a"})));
+        let null = Value::Null;
+        assert_eq!(js_prop(&null, "error", "data.error"), Err("null is not an object (evaluating 'data.error')".to_owned()));
+        assert_eq!(js_prop(&json!([1]), "slug", "x"), Ok(None));
+        assert_eq!(js_prop(&json!({"slug": 1}), "slug", "x"), Ok(Some(&json!(1))));
+        assert_eq!(slug_error(409, Some(&json!("Slug already taken"))), "Slug already taken");
+        assert_eq!(slug_error(400, Some(&json!(5))), "5");
+        assert_eq!(slug_error(418, Some(&Value::Null)), "HTTP 418");
+        assert_eq!(slug_error(418, None), "HTTP 418");
+    }
 
     #[test]
     fn saves_auth_and_device_with_0600_and_persists_machine_id() {

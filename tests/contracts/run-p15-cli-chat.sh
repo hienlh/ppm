@@ -1,5 +1,5 @@
 #!/bin/sh
-# Paired TS (b22b8718) == Rust contract runner for p15-cli Slice (c) chat family.
+# Paired TS (76b70b9d1, for chat mode; the rest unchanged since b22b8718) == Rust contract runner for p15-cli Slice (c) chat family.
 # Strictly isolated inside bwrap (--unshare-all): scratch homes, odd ports, zero host state.
 #   PPM_RS_BINARY=<binary> [PPM_RS_PORT=8527] [PPM_TS_PORT=8529] tests/contracts/run-p15-cli-chat.sh
 set -eu
@@ -22,7 +22,7 @@ trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=Tr
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" \
     "$scratch/home" "$scratch/reference" "$scratch/rust" "$scratch/web" \
     "$scratch/work/outside" "$scratch/out"
-git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages assets package.json | tar -x -C "$scratch/source"
+git -C "$reference" archive "${PPM_ORACLE_REV:-76b70b9d182749e427455d8c2b9d07eeff3a5d11}" src packages assets package.json | tar -x -C "$scratch/source"
 "$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 

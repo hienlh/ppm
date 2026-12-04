@@ -5,7 +5,7 @@
 use crate::basic::appearance::utf16_len;
 use serde_json::Value;
 
-pub(super) fn format_table(headers: &[&str], rows: &[Vec<String>]) -> Vec<String> {
+pub(crate) fn format_table(headers: &[&str], rows: &[Vec<String>]) -> Vec<String> {
     let widths: Vec<usize> = headers
         .iter()
         .enumerate()
@@ -32,7 +32,7 @@ pub(super) fn format_table(headers: &[&str], rows: &[Vec<String>]) -> Vec<String
     out
 }
 
-pub(super) fn print_table(headers: &[&str], rows: &[Vec<String>]) {
+pub(crate) fn print_table(headers: &[&str], rows: &[Vec<String>]) {
     for line in format_table(headers, rows) {
         println!("{line}");
     }
