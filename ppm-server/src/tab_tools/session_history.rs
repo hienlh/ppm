@@ -975,7 +975,7 @@ mod tests {
     fn cross() -> Cross {
         let tmp = tempfile::tempdir().unwrap();
         let server = crate::test_server(tmp.path());
-        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap().detach();
         db.execute("INSERT INTO projects(name,path,sort_order) VALUES('other','/nonexistent/ppm-tt/other',1)", []).unwrap();
         Cross { server, db, _tmp: tmp }
     }

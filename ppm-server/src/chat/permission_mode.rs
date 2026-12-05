@@ -204,7 +204,7 @@ mod tests {
 
     fn db() -> (tempfile::TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::storage::open(dir.path()).unwrap();
+        let db = crate::storage::open(dir.path()).unwrap().detach();
         db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo','/tmp/demo',0)", []).unwrap();
         db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('c1','demo','t','2026-12-04T00:00:00.000Z')", []).unwrap();
         (dir, db)

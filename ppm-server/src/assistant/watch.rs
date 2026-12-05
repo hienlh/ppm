@@ -317,7 +317,7 @@ pub struct TraceTurnEnd {
 }
 
 pub struct Deps {
-    pub db: Arc<dyn Fn() -> Result<Connection, String> + Send + Sync>,
+    pub db: Arc<dyn Fn() -> Result<crate::storage::Db, String> + Send + Sync>,
     pub control: Arc<dyn ChatControl>,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     pub canon: Arc<dyn Fn(&str) -> String + Send + Sync>,
@@ -397,7 +397,7 @@ impl WatchService {
         }
     }
 
-    fn db(&self) -> Result<Connection, String> {
+    fn db(&self) -> Result<crate::storage::Db, String> {
         (self.0.deps.db)()
     }
     fn canon(&self, id: &str) -> String {
@@ -790,7 +790,7 @@ mod tests {
         let clock = wake.clock.clone();
         let (p, e, c, t, ck, tt) = (pushes.clone(), emitted.clone(), chats.clone(), end.clone(), clock.clone(), path.clone());
         let deps = Deps {
-            db: Arc::new(move || Connection::open(&tt).map_err(|e| e.to_string())),
+            db: Arc::new(move || Connection::open(&tt).map(Into::into).map_err(|e| e.to_string())),
             control: wake.control.clone(),
             now: Arc::new(move || ck.load(Ordering::SeqCst)),
             canon: Arc::new(|id| id.to_owned()),

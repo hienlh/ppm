@@ -371,7 +371,7 @@ async fn run() -> storage::Result<()> {
         }
     }
     let _ = jira::db::reset_zombie_results(&db);
-    let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db));
+    let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db.detach()));
     let db_path = storage::db_path(&home)?;
     let user_home = platform::user_home_dir().ok_or("HOME required")?;
     let protected = std::sync::Arc::new(protected::Protected::new_for_db(&home, &user_home, &db_path)?);
@@ -978,7 +978,7 @@ pub(crate) fn open_offline_server(
 ) -> Result<(Server, String), String> {
     storage::platform_win::create_private_dir_all(home).map_err(|e| e.to_string())?;
     let db = storage::open_db_file(home, db_file, None).map_err(|e| e.to_string())?;
-    let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db));
+    let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db.detach()));
     let db_id =
         platform::file_identity_from_path(&home.join(db_file)).map_err(|e| e.to_string())?;
     let user_home = platform::user_home_dir().unwrap_or_else(|| home.to_path_buf());
@@ -1091,7 +1091,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
     let home = home.as_ref().to_path_buf();
     std::fs::create_dir_all(&home).expect("create test home");
     let db = storage::open(&home).expect("open test db");
-    let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db));
+    let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db.detach()));
     let db_id = platform::file_identity_from_path(&home.join("ppm-rs.db")).expect("stat test db");
     let protected = std::sync::Arc::new(protected::Protected::new(&home, &home).expect("protected"));
     let root = std::sync::Arc::new_cyclic(|weak| Server {

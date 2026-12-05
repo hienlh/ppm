@@ -101,7 +101,7 @@ fn values_text(tier: &str, items: &[Value]) -> String {
     format!("{header}\n{}", lines.join("\n"))
 }
 
-fn open_db(s: &Server) -> Result<Connection, VaultError> {
+fn open_db(s: &Server) -> Result<storage::Db, VaultError> {
     storage::open_known(&s.home, Some(s.db_id)).map_err(|_| {
         VaultError::with_status(
             StatusCode::INTERNAL_SERVER_ERROR,

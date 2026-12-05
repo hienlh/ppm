@@ -35,7 +35,7 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-fn open(s: &Server) -> Result<Connection, String> {
+fn open(s: &Server) -> Result<crate::storage::Db, String> {
     crate::storage::open_known(&s.home, Some(s.db_id)).map_err(|e| e.to_string())
 }
 
@@ -236,7 +236,7 @@ impl CardOps for LiveCards {
 }
 
 fn main_session(s: &Server) -> Option<String> {
-    sessions::main_id(&open(s).ok()?).ok().flatten()
+    sessions::main_id(&*open(s).ok()?).ok().flatten()
 }
 
 /// `codex` when a codex thread is behind the id, `claude` for any other chat the database knows, else nothing.
@@ -622,7 +622,7 @@ fn digest_deps(s: &Server, wake_queue: WakeQueue) -> DigestDeps {
             });
             Box::new(move || handle.abort())
         }),
-        existing_card: Arc::new(move |date| digest_cards::existing(&open(&ex)?, date).map_err(|e| e.to_string())),
+        existing_card: Arc::new(move |date| digest_cards::existing(&*open(&ex)?, date).map_err(|e| e.to_string())),
         create_card: Arc::new(move |card| {
             let mut db = open(&cr)?;
             let (id, created) = digest_cards::create(&mut db, &card, now_ms()).map_err(|e| e.to_string())?;

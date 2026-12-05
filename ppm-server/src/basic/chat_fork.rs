@@ -304,7 +304,7 @@ mod tests {
 
     fn db() -> (tempfile::TempDir, rusqlite::Connection) {
         let tmp = tempfile::tempdir().unwrap();
-        let c = crate::storage::open(tmp.path()).unwrap();
+        let c = crate::storage::open(tmp.path()).unwrap().detach();
         c.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo','/tmp/demo',0)", []).unwrap();
         for id in ["src", "fork"] {
             c.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','T','2026-12-03')", [id]).unwrap();
@@ -517,7 +517,7 @@ for line in sys.stdin:
             .await
         }
         fn db(&self) -> rusqlite::Connection {
-            crate::storage::open(&self.home).unwrap()
+            crate::storage::open(&self.home).unwrap().detach()
         }
     }
 

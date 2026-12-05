@@ -118,10 +118,10 @@ pub fn data_home() -> Result<PathBuf> {
     Ok(path)
 }
 
-pub fn open(home: &Path) -> Result<Connection> {
+pub fn open(home: &Path) -> Result<Db> {
     open_known(home, None)
 }
-pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
+pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Db> {
     let path = db_path(home)?;
     open_at(&path, known)
 }
@@ -160,7 +160,7 @@ fn validate_db_path(path: &Path, known: Option<(u64, u64)>) -> Result<bool> {
     Ok(known_match)
 }
 
-fn validate_db_file(home: &Path, db_file: &str, known: Option<(u64, u64)>) -> Result<(PathBuf, bool)> {
+fn db_file_path(home: &Path, db_file: &str) -> Result<PathBuf> {
     if db_file.is_empty()
         || db_file == "."
         || db_file == ".."
@@ -168,7 +168,11 @@ fn validate_db_file(home: &Path, db_file: &str, known: Option<(u64, u64)>) -> Re
     {
         return Err("unsafe database file".into());
     }
-    let path = home.join(db_file);
+    Ok(home.join(db_file))
+}
+
+fn validate_db_file(home: &Path, db_file: &str, known: Option<(u64, u64)>) -> Result<(PathBuf, bool)> {
+    let path = db_file_path(home, db_file)?;
     let known_match = validate_db_path(&path, known)?;
     Ok((path, known_match))
 }
@@ -186,13 +190,106 @@ pub fn open_db_file_readonly(home: &Path, db_file: &str) -> Result<Connection> {
     Ok(db)
 }
 
-pub fn open_db_file(home: &Path, db_file: &str, known: Option<(u64, u64)>) -> Result<Connection> {
-    let (path, _) = validate_db_file(home, db_file, known)?;
-    open_at(&path, known)
+pub fn open_db_file(home: &Path, db_file: &str, known: Option<(u64, u64)>) -> Result<Db> {
+    open_at(&db_file_path(home, db_file)?, known)
 }
 
-pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
+/// Idle connections kept per database file. TS keeps one handle (`getDb()`) on one thread; requests here run on many,
+/// so a few are kept to let reads run beside a write. A checkout never waits: with none idle it opens one, so code that
+/// opens the database while it already holds a handle cannot deadlock, and the extra handle is closed on return.
+const POOL_IDLE_MAX: usize = 8;
+
+type PoolKey = (PathBuf, u64, u64);
+struct Pool {
+    idle: std::sync::Mutex<Vec<Connection>>,
+}
+static POOLS: OnceLock<std::sync::Mutex<std::collections::HashMap<PoolKey, std::sync::Arc<Pool>>>> = OnceLock::new();
+
+/// The pool of the known file at `path`. A new pool first drops every pool whose path no longer names its file (a
+/// test's deleted temp dir, a replaced database), so their idle handles do not outlive it.
+fn pool_for(path: &Path, (dev, ino): (u64, u64)) -> std::sync::Arc<Pool> {
+    let mut pools = POOLS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let key = (path.to_path_buf(), dev, ino);
+    if let Some(pool) = pools.get(&key) {
+        return pool.clone();
+    }
+    pools.retain(|(p, d, i), _| platform_win::file_stat_nofollow(p).is_ok_and(|st| st.dev == *d && st.ino == *i));
+    pools.entry(key).or_insert_with(|| std::sync::Arc::new(Pool { idle: Default::default() })).clone()
+}
+
+#[cfg(test)]
+pub(crate) fn drop_idle_handles(path: &Path) {
+    let pools = POOLS.get_or_init(Default::default).lock().unwrap();
+    for ((p, _, _), pool) in pools.iter() {
+        if p == path {
+            pool.idle.lock().unwrap().clear();
+        }
+    }
+}
+
+/// A connection to a PPM database. Opened for the server's own file (`known`), it goes back to that file's pool when
+/// dropped, unless it is still inside a transaction (closing it rolls that back); any other is closed.
+pub struct Db {
+    conn: Option<Connection>,
+    pool: Option<std::sync::Arc<Pool>>,
+}
+impl Db {
+    /// The connection itself, kept out of the pool (a handle held for the server's life).
+    pub fn detach(mut self) -> Connection {
+        self.pool = None;
+        self.conn.take().expect("connection present until drop")
+    }
+}
+impl From<Connection> for Db {
+    /// A handle opened elsewhere (a test's own file), closed when dropped.
+    fn from(conn: Connection) -> Self {
+        Self { conn: Some(conn), pool: None }
+    }
+}
+impl std::ops::Deref for Db {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("connection present until drop")
+    }
+}
+impl std::ops::DerefMut for Db {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("connection present until drop")
+    }
+}
+impl Drop for Db {
+    fn drop(&mut self) {
+        let (Some(conn), Some(pool)) = (self.conn.take(), self.pool.take()) else { return };
+        if !conn.is_autocommit() {
+            return;
+        }
+        let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.len() < POOL_IDLE_MAX {
+            idle.push(conn);
+        }
+    }
+}
+
+pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Db> {
     let known_match = validate_db_path(path, known)?;
+    let pool = match known {
+        Some(id) if known_match => Some(pool_for(path, id)),
+        _ => None,
+    };
+    if let Some(pool) = &pool {
+        loop {
+            let idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let Some(conn) = idle else { break };
+            // An older schema (another program lowered `user_version`) takes the full open below, as a new handle did.
+            if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).is_ok_and(|v| v >= SCHEMA_VERSION) {
+                return Ok(Db { conn: Some(conn), pool: Some(pool.clone()) });
+            }
+        }
+    }
+    Ok(Db { conn: Some(open_new(path, known_match)?), pool })
+}
+
+fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     let db = Connection::open(path)?;
     // Set busy_timeout before any pragma or statement so concurrent openers never fail in 0 ms.
     db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
@@ -347,6 +444,42 @@ mod tests {
     }
 
     #[test]
+    fn the_known_file_reuses_its_handles_but_never_one_left_in_a_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(open(dir.path()).unwrap());
+        let (dev, ino, _) = platform_win::file_identity_path(&dir.path().join("ppm-rs.db"), true).unwrap();
+        let known = Some((dev, ino));
+        // A temp table lives on one connection only, so seeing it again means the same handle came back.
+        let seen = |db: &Connection| db.prepare("SELECT 1 FROM temp.sqlite_master WHERE name='mark'").unwrap().exists([]).unwrap();
+        let first = open_known(dir.path(), known).unwrap();
+        first.execute_batch("CREATE TEMP TABLE mark(v)").unwrap();
+        drop(first);
+        let again = open_known(dir.path(), known).unwrap();
+        assert!(seen(&again), "an idle handle is reused");
+        // Held while another is asked for: the second is a new handle, not a wait.
+        let other = open_known(dir.path(), known).unwrap();
+        assert!(!seen(&other));
+        let fk: i64 = other.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        let timeout: i64 = other.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!((fk, timeout), (1, 5000));
+        drop(other);
+        // Dropped inside a transaction: closed (rolled back), never handed out again.
+        again.execute_batch("BEGIN; INSERT INTO settings(key,value) VALUES('half','1');").unwrap();
+        drop(again);
+        for _ in 0..POOL_IDLE_MAX + 1 {
+            let db = open_known(dir.path(), known).unwrap();
+            assert!(!seen(&db) && db.is_autocommit());
+            let half: bool = db.prepare("SELECT 1 FROM settings WHERE key='half'").unwrap().exists([]).unwrap();
+            assert!(!half, "the open transaction was rolled back");
+        }
+        // Without the file's identity (the CLI, a first open) nothing is pooled.
+        let plain = open(dir.path()).unwrap();
+        plain.execute_batch("CREATE TEMP TABLE mark(v)").unwrap();
+        drop(plain);
+        assert!(!seen(&open(dir.path()).unwrap()));
+    }
+
+    #[test]
     fn open_known_fast_path_reads_concurrently_without_taking_write_lock() {
         let dir = tempfile::tempdir().unwrap();
         let init = open(dir.path()).unwrap();
@@ -451,6 +584,8 @@ mod tests {
         assert_eq!(busy, 0);
         assert_eq!(checkpointed, log);
 
+        // The writer's handles went back to the file's pool; once those are closed too, the last close removes the WAL.
+        drop_idle_handles(&db_path);
         drop(anchor);
         assert!(!dir.path().join("ppm-rs.db-wal").exists());
     }
