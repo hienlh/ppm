@@ -145,6 +145,36 @@ try {
     }
   });
 
+  await kit.scenario("I the new-features screen of an install in use asks about answers read aloud", async () => {
+    // Voice messages already on, the voice-replies question left open, no engine: an upgraded install.
+    const install = await startFixture({
+      sandbox, artifacts: shots, webDir, name: "intro", mode: "web", feature: "on", kit,
+      env: { PPM_VOICE_TRANSCRIPT_FIX: "hints", PPM_VOICE_REPLY_ARCHIVES: "", PPM_FIXTURE_LEAVE_INTROS: "voice-messages-2026-11,voice-replies-2026-12" },
+    });
+    try {
+      const row = (page) => page.locator('[data-feature-intro-row="voice-replies-2026-12"]');
+      for (const [device, phone] of [[DESKTOP, false], [PHONE, true]]) {
+        // openChat records a chat before the app's first read, which is what makes the install "in use".
+        const { page, context } = await openChat({ browser, web: install.web, install, device, title: "Intro" });
+        await row(page).waitFor({ timeout: 30000 });
+        assert.equal(await row(page).getByRole("switch").isChecked(), false, "the switch starts off, as recommended");
+        assert.ok((await row(page).innerText()).includes("Answers read aloud"));
+        await settle(page, 600);
+        await shot(page, `${phone ? "phone" : "desktop"}-00-new-features-voice-replies`);
+        if (phone) {
+          await row(page).getByRole("switch").click();
+          await page.getByRole("button", { name: "Save choices" }).click();
+          await until("the answer saved", async () => (await install.test("/voice-reply")).settings.enabled === true, 15000);
+          await row(page).waitFor({ state: "detached", timeout: 15000 });
+        }
+        await context.close();
+      }
+      kit.record("I: an install in use is asked on the one screen, switch off by default; turning it on and saving sets voice_reply.enabled");
+    } finally {
+      await install.stop();
+    }
+  });
+
   await kit.scenario("install web: voice replies", async () => {
     const install = await startFixture({
       sandbox, artifacts: shots, webDir, name: "web", mode: "web", feature: "on", kit,
