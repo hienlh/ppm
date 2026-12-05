@@ -88,6 +88,7 @@ export async function runAnswerSteps(ctx) {
       assert(await featureScreen(page).evaluate((el) => el.contains(document.activeElement)), "focus moved into the screen");
       assert.equal(await rowSwitch(page).getAttribute("aria-checked"), "false", "the session tools start at their recommendation, off");
       assert(await rowSwitch(page, "voice-self-learning-2026-11").isDisabled(), "self-learning waits for voice messages");
+      assert(await rowSwitch(page, "voice-replies-2026-12").isDisabled(), "voice replies wait for voice messages too");
       await kit.shot(page, "b1-existing-install-one-screen");
 
       await rowSwitch(page).click();
@@ -101,6 +102,7 @@ export async function runAnswerSteps(ctx) {
       for (const tool of INTRO_TOOLS) assert.equal(state.ppmTools[tool], true, `${tool} written on`);
       assert.deepEqual([(await intro(install)).answer, (await intro(install)).via], ["on", "tour"]);
       assert.equal(state.featureIntros["voice-self-learning-2026-11"], undefined, "self-learning left for when voice messages are on");
+      assert.equal(state.featureIntros["voice-replies-2026-12"], undefined, "voice replies left for when voice messages are on");
       assert.equal((await install.view()).pending.length, 0, "nothing left to ask");
 
       const chat = await newChat(install, "Tool check");
