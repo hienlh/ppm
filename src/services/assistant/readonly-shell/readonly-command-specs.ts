@@ -204,7 +204,8 @@ function judgeSimple(name: string, spec: SimpleSpec, args: readonly string[], ct
   const valueVerdict = judgeReadPaths(parsed.valuePaths, ctx, { recursive: false });
   if (isAsk(valueVerdict)) return valueVerdict;
   if (paths.length === 0) return spec.usesCwd?.(parsed) ? judgeWorkingDirectory(ctx, { recursive }) : readonly();
-  return judgeReadPaths(paths, ctx, { recursive });
+  // `file` runs libmagic over the contents: a file the user sent is not granted to it.
+  return judgeReadPaths(paths, ctx, { recursive, ...(name === "file" ? { parses: true } : {}) });
 }
 
 /** `date` prints the time; a positional other than `+FORMAT`, `-s` or `--set` would set it. */

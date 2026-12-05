@@ -58,8 +58,13 @@ export interface TelegramMessage {
   photo?: TelegramPhotoSize[];
   /** Shared by the messages of one album; each photo of an album arrives as its own update. */
   media_group_id?: string;
+  /**
+   * A file sent "as a file" (a PDF, a DOCX…). The PPM Assistant's bridge fetches it through
+   * `getFile` (`assistant-telegram-documents.ts`); `file_name` and `mime_type` are the sender's
+   * and never trusted for what the file is.
+   */
+  document?: TelegramDocument;
   /** Attachments PPM only names (when the user replies to one); their files are never fetched. */
-  document?: { file_name?: string; mime_type?: string };
   video?: { file_name?: string };
   animation?: { file_name?: string };
   /** A voice note (OGG/Opus). Fetched only when voice messages are on, through `getFile`. */
@@ -97,6 +102,15 @@ export interface TelegramUpdate {
   message?: TelegramMessage;
   edited_message?: TelegramMessage;
   callback_query?: TelegramCallbackQuery;
+}
+
+export interface TelegramDocument {
+  file_id?: string;
+  file_unique_id?: string;
+  file_name?: string;
+  mime_type?: string;
+  /** What Telegram declares; a bot cannot download anything over 20 MB. */
+  file_size?: number;
 }
 
 /** What `getFile` answers; `file_path` is what `botFileUrl` downloads. */

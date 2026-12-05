@@ -49,19 +49,30 @@ export const realForwardEnv: ForwardEnv = {
   now: () => assistantClock.now(),
   managerTarget: managerTargetOf,
   deliverUserWords: async (input) => (await import("../../server/ws/chat-user-words.ts")).deliverUserWords(input),
-  async sendToAssistant(text, card, images) {
+  async sendToAssistant(text, card, images, files) {
     const main = mainSessionId();
     const control = chatControl();
     if (!main || !control) return { ok: false, error: "There is no main Assistant session to send it to." };
     const providerId = getSessionProvider(main) ?? "claude";
     // Loaded on use: the Telegram bridge's modules import the card services.
     const replyTo = card ? (await import("../assistant-telegram/assistant-telegram-reply-quote.ts")).cardReplyReference(card, main, providerId) : undefined;
-    const result = await control.sendUserMessage(main, text, {
-      origin: "telegram", channel: "telegram", projectName: ASSISTANT_PROJECT_NAME, providerId,
-      ...(replyTo ? { replyTo } : {}),
-      ...(images?.length ? { images: images.map((i) => ({ data: i.data, mediaType: i.mediaType })) } : {}),
-    });
-    return result.ok ? { ok: true } : { ok: false, error: result.error };
+    // The main session may read the reply's files without asking (only it, only these); granted
+    // before the send so a Read early in the turn finds it, taken back if the send fails.
+    const paths = (files ?? []).map((f) => f.path);
+    const { sentFileGrants } = await import("../assistant/assistant-sent-file-grants.ts");
+    if (paths.length) sentFileGrants.grant(main, paths);
+    let sent = false;
+    try {
+      const result = await control.sendUserMessage(main, text, {
+        origin: "telegram", channel: "telegram", projectName: ASSISTANT_PROJECT_NAME, providerId,
+        ...(replyTo ? { replyTo } : {}),
+        ...(images?.length ? { images: images.map((i) => ({ data: i.data, mediaType: i.mediaType })) } : {}),
+      });
+      sent = result.ok;
+      return result.ok ? { ok: true } : { ok: false, error: result.error };
+    } finally {
+      if (!sent && paths.length) sentFileGrants.revoke(main, paths);
+    }
   },
   userWrote(sessionId) {
     pairCounter.resetForSession(sessionId);

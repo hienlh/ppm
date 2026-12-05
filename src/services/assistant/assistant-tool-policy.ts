@@ -8,6 +8,7 @@ import { PPM_TASK_TOOLS } from "../../shared/ppm-task-tools.ts";
 import { ORG_SESSION_TOOLS } from "../../shared/org-tools.ts";
 import { assistantPrivateScope, isAssistantPrivatePath, privateRootWithin, type AssistantPrivateScope } from "./assistant-private-paths.ts";
 import { assistantReadRoots } from "./readonly-shell/readonly-path-check.ts";
+import { namesAlternateStream } from "../tool-path-scope.ts";
 
 /**
  * Permission policy for a PPM Assistant session's Claude tools. The Assistant reads content it
@@ -92,6 +93,12 @@ export interface AssistantPolicyContext {
   env?: NodeJS.ProcessEnv;
   /** PPM's install folder: undefined → found from this module's location, null → none (tests). */
   installRoot?: string | null;
+  /**
+   * Real paths of the files the user sent this session from Telegram (`assistant-sent-file-grants.ts`):
+   * a Read of exactly one of them is allowed though it lies in PPM's private folder. Glob and Grep
+   * walk folders and never count.
+   */
+  grantedFiles?: readonly string[];
 }
 
 /** The file tools' input field naming the file they write. */
@@ -120,6 +127,7 @@ export function assistantToolDecision(
   const target = readTarget(toolName, input, ctx);
   if (!target) return "ask";
   const { resolved, roots, scope, recursive } = target;
+  if (isGrantedFileRead(toolName, resolved, ctx)) return "allow";
   if (isAssistantPrivatePath(resolved, scope)) return "ask";
   if (recursive && privateRootWithin(resolved, scope)) return "ask";
   return roots.some((root) => isInside(resolved, root)) ? "allow" : "ask";
@@ -134,7 +142,13 @@ export function assistantToolTouchesPrivate(toolName: string, input: unknown, ct
   const field = WRITE_TOOLS[toolName];
   const target = field ? writeTarget(field, input, ctx) : readTarget(toolName, input, ctx);
   if (!target) return true;
+  if (!field && isGrantedFileRead(toolName, target.resolved, ctx)) return false;
   return isAssistantPrivatePath(target.resolved, target.scope) || (target.recursive && !!privateRootWithin(target.resolved, target.scope));
+}
+
+/** A Read of exactly one file the user sent this session; never a folder search. */
+function isGrantedFileRead(toolName: string, resolved: string, ctx: AssistantPolicyContext): boolean {
+  return toolName === "Read" && !namesAlternateStream(resolved) && !!ctx.grantedFiles?.includes(resolved);
 }
 
 /** Where a Read, Glob or Grep call reads, resolved; null when that cannot be told with certainty. */

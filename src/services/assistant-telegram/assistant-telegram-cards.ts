@@ -496,7 +496,7 @@ ${rememberLine(remember)}`;
     if (!viaOther) {
       if (m.hasPhoto || !text || !this.takesPlainReply(card, q)) return null;
     } else {
-      if (m.hasPhoto) return "Send your answer as text, without a photo.";
+      if (m.hasPhoto) return "Send your answer as text, without a photo or file.";
       if (!text) return "Send your answer as text.";
     }
     if (card.wizard) {

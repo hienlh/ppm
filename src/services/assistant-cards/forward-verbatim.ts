@@ -26,6 +26,7 @@ import type { DeliverUserWordsInput, DeliverUserWordsResult } from "../../server
 import type { FollowupHandle, FollowupOrigin } from "./card-reply-followup-tracker.ts";
 import { writeReplyImages, type ReplyImage, type ValidReplyImage } from "./card-reply-images.ts";
 import { encodeVoicePart } from "../../shared/voice-message.ts";
+import { withSentFiles, type SentFile } from "../../shared/sent-file-message.ts";
 import type { CardAnswerNote, NotedCardAnswer } from "./card-answer-notes.ts";
 import { unlinkSync } from "node:fs";
 
@@ -63,6 +64,8 @@ export interface ForwardHow {
   images?: readonly ValidReplyImage[];
   /** The words were a voice message, the text its transcript (a Telegram reply; see `DeliverUserWordsInput.voice`). */
   voice?: SpokenWords;
+  /** Files sent with a Telegram reply, already saved by the bridge (see `DeliverUserWordsInput.files`). */
+  files?: readonly SentFile[];
 }
 
 /** A voice message the server stored and had read; the words sent are its transcript. */
@@ -76,7 +79,9 @@ export interface ForwardEnv {
    * An ordinary message from the user to the main Assistant session, typed on Telegram; `card` is
    * the card it replies to, quoted after the words.
    */
-  sendToAssistant(text: string, card?: AssistantCard, images?: ReadonlyArray<{ data: string; mediaType: string }>): Promise<{ ok: true } | { ok: false; error: string }>;
+  sendToAssistant(
+    text: string, card?: AssistantCard, images?: ReadonlyArray<{ data: string; mediaType: string }>, files?: readonly SentFile[],
+  ): Promise<{ ok: true } | { ok: false; error: string }>;
   /** The user wrote to this chat: its pair counts start again. */
   userWrote(sessionId: string): void;
   mainSession(): string | null;
@@ -141,7 +146,10 @@ export async function forwardUserWords(card: AssistantCard, text: string, how: F
     const images = how.images?.map(({ data, mediaType }) => ({ data, mediaType }));
     // Spoken, the transcript goes as the voice part a voice message to the Assistant always carries.
     const said = how.voice ? encodeVoicePart({ path: how.voice.path, durationSec: how.voice.durationSec, transcript: text }) : text;
-    const sent = await env.sendToAssistant(`(My reply to the ${kindName(card)} card${project}.)\n\n${said}`, card, images?.length ? images : undefined);
+    // Files lead the message, so the chat draws them as attachments.
+    const sent = await env.sendToAssistant(
+      withSentFiles(`(My reply to the ${kindName(card)} card${project}.)\n\n${said}`, how.files ?? []), card, images?.length ? images : undefined, how.files,
+    );
     return sent.ok ? { ok: true, to: "assistant" } : sent;
   }
   const target = env.managerTarget(card);
@@ -177,6 +185,7 @@ export async function forwardUserWords(card: AssistantCard, text: string, how: F
       projectPath: target.projectPath, text, userWords, supersede: how.supersede, clientMessageId,
       ...(cardContext ? { cardContext } : {}),
       ...(written.length ? { images: written } : {}),
+      ...(how.files?.length ? { files: how.files } : {}),
       ...(how.voice ? { voice: how.voice } : {}),
     });
   } catch (e) {
@@ -196,6 +205,7 @@ export async function forwardUserWords(card: AssistantCard, text: string, how: F
     cardId: card.id, channel: actor.channel, ok: how.ok === true,
     ...(how.choice ? { choice: how.choice.id } : {}),
     ...(written.length ? { imageCount: written.length } : {}),
+    ...(how.files?.length ? { fileCount: how.files.length } : {}),
     ...(how.voice ? { voice: true } : {}),
     ...(actor.deviceId ? { deviceId: actor.deviceId } : {}),
     ...(actor.fetchSite ? { fetchSite: actor.fetchSite } : {}),
@@ -236,6 +246,8 @@ export interface TaskWordsInput {
   followUp?: TaskFollowupContext;
   /** The words were a voice message, `text` its transcript. */
   voice?: SpokenWords;
+  /** Files sent with the words from Telegram, already saved by the bridge. */
+  files?: readonly SentFile[];
 }
 
 export type TaskWordsResult =
@@ -265,6 +277,7 @@ export async function forwardUserWordsAboutTask(input: TaskWordsInput, env: Forw
       targetSessionId: target.sessionId, providerId: target.providerId, projectName: target.projectName,
       projectPath: target.projectPath, text: input.text, userWords, supersede: false, clientMessageId,
       ...(input.chatKind === "manager" ? { taskRefs: [taskRef] } : {}),
+      ...(input.files?.length ? { files: input.files } : {}),
       ...(input.voice ? { voice: input.voice } : {}),
     });
   } catch (e) {
@@ -279,6 +292,7 @@ export async function forwardUserWordsAboutTask(input: TaskWordsInput, env: Forw
   env.userWrote(delivered.sessionId);
   env.trace(delivered.sessionId, target.providerId, {
     taskId: taskRef.taskId, channel: actor.channel,
+    ...(input.files?.length ? { fileCount: input.files.length } : {}),
     ...(input.voice ? { voice: true } : {}),
     ...(actor.telegramChatId ? { telegramChatId: actor.telegramChatId } : {}),
     ...(actor.deviceId ? { deviceId: actor.deviceId } : {}),

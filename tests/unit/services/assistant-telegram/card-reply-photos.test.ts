@@ -202,6 +202,6 @@ describe("the card side of a Telegram reply", () => {
       findCard: (() => ({ id: "c1" })) as never, replyTo: async () => { throw new Error("must not send"); },
     });
     await replies.reply("42", { text: " ", replyToMessageId: CARD_MESSAGE, notTheUsers: false });
-    expect(sent).toEqual(["To answer a card, reply to it with text or a photo."]);
+    expect(sent).toEqual(["To answer a card, reply to it with text, a photo or a file."]);
   });
 });

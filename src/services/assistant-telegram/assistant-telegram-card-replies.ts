@@ -20,6 +20,8 @@ import { chooseCardOption, okCard, replyToCard, type CardReplyResult } from "../
 import { assistantCards } from "../assistant-cards/assistant-cards.service.ts";
 import { cardWithdrawal, type AssistantCard } from "../../shared/assistant-cards.ts";
 import type { CardActor, SpokenWords } from "../assistant-cards/forward-verbatim.ts";
+import type { SentFile } from "../../shared/sent-file-message.ts";
+import { discardStoredFiles } from "./assistant-telegram-documents.ts";
 import { decideManagerRules } from "../assistant-managers/manager-rules.service.ts";
 import type { OrgRuleScope } from "../../shared/org-rules.ts";
 import { escapeTelegramHtml } from "../notification-format.ts";
@@ -88,10 +90,15 @@ export interface CardReplyMessage {
   notTheUsers: boolean;
   /** The reply was a voice message the bridge stored and read; `text` is its transcript. */
   voice?: SpokenWords;
+  /** Files sent with the reply, already saved by the bridge (`assistant-telegram-documents.ts`). */
+  files?: SentFile[];
 }
 
+/** What a reply carries besides its words, kept whole while "Send anyway?" is asked. */
+interface ReplyExtras { images: Image[]; messageId?: number; voice?: SpokenWords; files?: SentFile[] }
+
 export class AssistantTelegramCardReplies {
-  private readonly pending = new Map<string, { chatId: string; cardId: string; text: string; images: Image[]; messageId?: number; voice?: SpokenWords }>();
+  private readonly pending = new Map<string, { chatId: string; cardId: string; text: string } & ReplyExtras>();
 
   constructor(private readonly deps: CardRepliesDeps) {}
 
@@ -120,17 +127,19 @@ export class AssistantTelegramCardReplies {
       return true;
     }
     const images = m.images ?? [];
-    if (!m.text.trim() && !images.length) {
-      this.deps.reply(chatId, "To answer a card, reply to it with text or a photo.");
+    const files = m.files ?? [];
+    if (!m.text.trim() && !images.length && !files.length) {
+      this.deps.reply(chatId, "To answer a card, reply to it with text, a photo or a file.");
       return true;
     }
+    const extras: ReplyExtras = { images, ...(m.messageId ? { messageId: m.messageId } : {}), ...(m.voice ? { voice: m.voice } : {}), ...(files.length ? { files } : {}) };
     this.answer(
       chatId, row.id,
       await (this.deps.replyTo ?? replyToCard)(
-        row.id, { text: m.text, ...(images.length ? { images } : {}), ...(m.voice ? { voice: m.voice } : {}) },
+        row.id, { text: m.text, ...replyBody(extras) },
         this.actor(chatId, m.replyToMessageId, m.messageId),
       ),
-      m.text, images, m.messageId, m.voice,
+      m.text, extras,
     );
     return true;
   }
@@ -139,11 +148,16 @@ export class AssistantTelegramCardReplies {
   private makeRoom(incomingChars: number): void {
     const held = () => [...this.pending.values()].reduce((n, p) => n + p.images.reduce((m, i) => m + i.data.length, 0), 0);
     while (this.pending.size && (this.pending.size >= MAX_PENDING || held() + incomingChars > MAX_PENDING_IMAGE_CHARS)) {
-      this.pending.delete(this.pending.keys().next().value!);
+      const oldest = this.pending.keys().next().value!;
+      // Its "Send anyway" can no longer be pressed: its files are named by nothing.
+      discardStoredFiles(this.pending.get(oldest)?.files);
+      this.pending.delete(oldest);
     }
   }
 
-  private answer(chatId: string, cardId: string, result: CardReplyResult, text: string, images: Image[], messageId?: number, voice?: SpokenWords): void {
+  private answer(chatId: string, cardId: string, result: CardReplyResult, text: string, extras: ReplyExtras): void {
+    // Only a reply sent, or one held for "Send anyway", keeps its files.
+    if (!result.ok && !(result.error === "confirm" && result.question && !(result.card && cardDecided(result.card)))) discardStoredFiles(extras.files);
     if (result.ok) {
       this.deps.reply(chatId, result.to === "manager"
         ? `Sent to the <b>${escapeTelegramHtml(result.projectName ?? "project")}</b> manager, word for word. ${ANSWER_FOLLOWS}`
@@ -156,10 +170,10 @@ export class AssistantTelegramCardReplies {
       return;
     }
     if (result.error === "confirm" && result.question) {
-      this.makeRoom(images.reduce((n, i) => n + i.data.length, 0));
+      this.makeRoom(extras.images.reduce((n, i) => n + i.data.length, 0));
       const pendingId = crypto.randomUUID();
-      // The photos are kept with the words: "Send anyway" sends the reply as it was written.
-      this.pending.set(pendingId, { chatId, cardId, text, images, ...(messageId ? { messageId } : {}), ...(voice ? { voice } : {}) });
+      // The photos and files are kept with the words: "Send anyway" sends the reply as it was written.
+      this.pending.set(pendingId, { chatId, cardId, text, ...extras });
       const code = this.deps.codes.mint(chatId, `anyway:${pendingId}`, { kind: "mcard", cardId, op: "send_anyway", pendingId });
       this.deps.reply(chatId, escapeTelegramHtml(result.question), { inline_keyboard: [[{ text: "Send anyway", callback_data: code }]] });
       return;
@@ -189,7 +203,7 @@ export class AssistantTelegramCardReplies {
       // Looked at as it is now, not as it was when the question was asked.
       const now = (this.deps.getCard ?? ((id) => assistantCards.get(id)))(press.cardId);
       if (now && cardDecided(now)) {
-        this.answer(chatId, press.cardId, { ok: false, status: 409, error: "already_answered", card: now }, waiting.text, waiting.images, waiting.messageId, waiting.voice);
+        this.answer(chatId, press.cardId, { ok: false, status: 409, error: "already_answered", card: now }, waiting.text, waiting);
         return "Not sent.";
       }
       // A card still waiting: the same confirmation as PPM's set of decisions, its age only, so a
@@ -197,10 +211,10 @@ export class AssistantTelegramCardReplies {
       // the conversation goes on, which only `force` sends.
       const confirm = now && now.status !== "open" ? { force: true } : { confirmAge: true };
       const result = await (this.deps.replyTo ?? replyToCard)(
-        press.cardId, { text: waiting.text, ...confirm, ...(waiting.images.length ? { images: waiting.images } : {}), ...(waiting.voice ? { voice: waiting.voice } : {}) },
+        press.cardId, { text: waiting.text, ...confirm, ...replyBody(waiting) },
         this.actor(chatId, undefined, waiting.messageId),
       );
-      this.answer(chatId, press.cardId, result, waiting.text, waiting.images, waiting.messageId, waiting.voice);
+      this.answer(chatId, press.cardId, result, waiting.text, waiting);
       return result.ok ? "Sent." : "Not sent.";
     }
     if (!press.rulesHash || (!press.projectName && !press.rulesScope)) return "This button is no longer valid.";
@@ -212,6 +226,15 @@ export class AssistantTelegramCardReplies {
       return ((e as Error).message || "Could not decide the change.").slice(0, 180);
     }
   }
+}
+
+/** The parts of a reply's body besides its words. */
+function replyBody(extras: ReplyExtras): Record<string, unknown> {
+  return {
+    ...(extras.images.length ? { images: extras.images } : {}),
+    ...(extras.voice ? { voice: extras.voice } : {}),
+    ...(extras.files?.length ? { files: extras.files } : {}),
+  };
 }
 
 /** Telegram cuts a button's toast at 200 characters. */

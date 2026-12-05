@@ -27,6 +27,12 @@ export interface ReadPathContext {
   platform?: string;
   /** PPM's install folder: undefined → found from this module's location, null → none. */
   installRoot?: string | null;
+  /**
+   * Real paths of single files the user handed this session from Telegram
+   * (`assistant-sent-file-grants.ts`): each may be read unasked though it lies in PPM's private
+   * folder. A file only, by its exact real path: a read that walks a folder never counts.
+   */
+  grantedFiles?: readonly string[];
 }
 
 /** What a shell command is judged against: the path rule's context plus the shell's working directory. */
@@ -152,12 +158,19 @@ function windowsTextRefusal(raw: string, target: string): string | null {
 }
 
 /**
+ * How a program reads a path. `recursive`: it walks the folder (`find`, `grep -r`, `du`, `git`).
+ * `parses`: it interprets the file's contents rather than only printing them (`sqlite3` runs a
+ * database's own views and triggers through SQLite's parser, `file` runs libmagic over it) — never
+ * granted for a file the user sent, which may be someone else's and built to attack that parser.
+ */
+export interface ReadPathOpts { recursive: boolean; parses?: boolean }
+
+/**
  * Whether `raw` — a path exactly as the program will receive it — may be read unasked. A leading
  * `~` or `~/` is the home folder and, on Windows, `/c/…` is drive C: (Git Bash's spelling).
  * Surrounding whitespace asks: a shell passes it on and the program then reads another name.
- * `recursive` is for a program that walks the folder (`find`, `grep -r`, `du`, `git`).
  */
-export function judgeReadPath(raw: string, ctx: ReadPathContext, opts: { recursive: boolean }): ShellVerdict {
+export function judgeReadPath(raw: string, ctx: ReadPathContext, opts: ReadPathOpts): ShellVerdict {
   if (typeof raw !== "string" || !raw || raw !== raw.trim()) return ask("a path is blank or has surrounding whitespace");
   const platform = ctx.platform ?? process.platform;
   const target = expandPath(raw, ctx.home, platform);
@@ -168,6 +181,7 @@ export function judgeReadPath(raw: string, ctx: ReadPathContext, opts: { recursi
   if (!isAbsolute(target)) return ask(`${raw} is a relative path, judged against a working directory PPM cannot vouch for`);
   const resolved = canonicalPath(target);
   if (!resolved) return ask(`${raw} cannot be resolved`);
+  if (!opts.recursive && !opts.parses && ctx.grantedFiles?.includes(resolved)) return readonly(`${raw} is a file the user sent to this conversation`);
   const { roots, scope } = readScope(ctx);
   if (isAssistantPrivatePath(resolved, scope)) return ask(`${raw} is private to the user`);
   if (!roots.some((root) => isInside(resolved, root))) return ask(`${raw} is outside every registered project and PPM's install folder`);
@@ -176,7 +190,7 @@ export function judgeReadPath(raw: string, ctx: ReadPathContext, opts: { recursi
 }
 
 /** Every path judged in turn; the first that asks decides. */
-export function judgeReadPaths(paths: readonly string[], ctx: ReadPathContext, opts: { recursive: boolean }): ShellVerdict {
+export function judgeReadPaths(paths: readonly string[], ctx: ReadPathContext, opts: ReadPathOpts): ShellVerdict {
   for (const path of paths) {
     const verdict = judgeReadPath(path, ctx, opts);
     if (verdict.verdict === "ask") return verdict;

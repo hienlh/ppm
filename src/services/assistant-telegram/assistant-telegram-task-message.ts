@@ -23,6 +23,8 @@ import type { TaskView } from "../../shared/ppm-tasks.ts";
 import { formatTaskRef } from "../../shared/ppm-tasks-refs.ts";
 import { assistantClock, type AssistantClock } from "../assistant-wake/assistant-clock.ts";
 import { forwardUserWordsAboutTask, type ForwardTarget, type SpokenWords, type TaskWordsInput, type TaskWordsResult } from "../assistant-cards/forward-verbatim.ts";
+import type { SentFile } from "../../shared/sent-file-message.ts";
+import { discardStoredFiles } from "./assistant-telegram-documents.ts";
 import { readSessionState, workingSessionFor } from "../ppm-tasks/link-state/session-link-state-reader.ts";
 import { getTaskProject } from "../ppm-tasks/ppm-tasks-projects.service.ts";
 import { isHandedOff, managerSessionFor } from "../ppm-tasks/ppm-tasks-write.ts";
@@ -148,6 +150,8 @@ export interface TaskWordsMessage {
   hasPhoto: boolean;
   /** A voice message the bridge stored and read; `text` is its transcript. */
   voice?: SpokenWords;
+  /** Files sent with the words, already saved by the bridge (`assistant-telegram-documents.ts`). */
+  files?: SentFile[];
 }
 
 interface Armed {
@@ -212,13 +216,15 @@ export class AssistantTelegramTaskMessages {
       this.say(chatId, "A forwarded message is someone else's words, so it was not sent to the task's chat. Type your own message.");
       return;
     }
-    if (!m.text.trim()) {
-      this.say(chatId, "Only text goes to a task's chat. Write your message as text.");
+    if (!m.text.trim() && !m.files?.length) {
+      this.say(chatId, "Only text and files go to a task's chat. Write your message as text.");
       return;
     }
     // A reply to another task's card leaves the chat armed for its own task.
     if (live) this.disarm(chatId);
     const result = await this.send(chatId, aim, m);
+    // A file that did not reach the task's chat is named by nothing.
+    if (!result.ok) discardStoredFiles(m.files);
     if (m.hasPhoto && result.ok) this.say(chatId, "The photo was not sent: only text goes to a task's chat.");
     if (live?.promptMessageId != null) editCard(this.deps.queue, chatId, live.promptMessageId, result.html, []);
     else this.say(chatId, result.html, true);
@@ -328,6 +334,7 @@ export class AssistantTelegramTaskMessages {
       if (!ref.ok) return { ok: false, html: notSentHtml(chat, ref.error) };
       const result = await (this.deps.forward ?? realForward)({
         text: m.text, target: chat.target, taskRef: ref.ref, chatKind: chat.kind, ...(m.voice ? { voice: m.voice } : {}),
+        ...(m.files?.length ? { files: m.files } : {}),
         actor: { channel: "telegram", telegramChatId: chatId, telegramMessageId: m.messageId },
         // The chat's answer comes back here, under the user's own message.
         followUp: {

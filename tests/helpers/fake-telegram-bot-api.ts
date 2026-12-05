@@ -77,6 +77,15 @@ export interface FakeTelegram {
   pushPhoto(chatId: number, userId: number, options?: { bytes?: Uint8Array; caption?: string; chatType?: TelegramMessage["chat"]["type"]; extra?: Record<string, unknown> }): TelegramUpdate;
   /** A voice note; its bytes can be fetched with `getFile` + the file URL, as a photo's can. `extra` as for `pushText`. */
   pushVoice(chatId: number, userId: number, options?: { bytes?: Uint8Array; duration?: number; mime?: string; chatType?: TelegramMessage["chat"]["type"]; extra?: Record<string, unknown> }): TelegramUpdate;
+  /**
+   * A file sent "as a file" (`message.document`): a PDF, a DOCX, anything. `declaredSize` is what
+   * Telegram declares instead of the bytes' length, for a file over the bot limit without sending
+   * 20 MB: `getFile` then refuses it as Telegram does ("file is too big"). `extra` as for `pushText`.
+   */
+  pushDocument(chatId: number, userId: number, options: {
+    bytes: Uint8Array; fileName?: string; mime?: string; caption?: string; declaredSize?: number;
+    chatType?: TelegramMessage["chat"]["type"]; extra?: Record<string, unknown>;
+  }): TelegramUpdate;
   /** An audio file (`message.audio`, an mp3 or m4a sent as a file) rather than a voice note. */
   pushAudio(chatId: number, userId: number, options?: { bytes?: Uint8Array; duration?: number; mime?: string; fileName?: string }): TelegramUpdate;
   /**
@@ -184,7 +193,7 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
   const delays = new Map<string, number[]>();
   const messages = new Map<number, FakeSentMessage[]>();
   const nextMessageId = new Map<number, number>();
-  const files = new Map<string, { path: string; bytes: Uint8Array }>();
+  const files = new Map<string, { path: string; bytes: Uint8Array; declaredSize?: number }>();
   const openQueries = new Set<string>();
   /** Every `callback_data` each message has shown, by `<chat>:<message id>`, for a stale press. */
   const everShown = new Map<string, Set<string>>();
@@ -450,6 +459,8 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
       case "getFile": {
         const file = files.get(String(body.file_id ?? ""));
         if (!file) return refuse(400, "Bad Request: invalid file_id");
+        // The Bot API's own limit on what a bot may download.
+        if ((file.declaredSize ?? file.bytes.byteLength) > 20 * 1024 * 1024) return refuse(400, "Bad Request: file is too big");
         return ok({ file_id: body.file_id, file_unique_id: `u-${body.file_id}`, file_size: file.bytes.byteLength, file_path: file.path });
       }
       default:
@@ -559,6 +570,24 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
         chat: chatOf(chatId, chatType),
         date: Math.floor(Date.now() / 1000),
         voice: { duration, file_id: fileId, file_unique_id: `u-${fileId}`, mime_type: mime, file_size: bytes.byteLength },
+        ...extra,
+      } as TelegramMessage;
+      return enqueue({ message });
+    },
+    pushDocument(chatId, userId, { bytes, fileName, mime, caption, declaredSize, chatType = "private", extra = {} }) {
+      const n = nextFile++;
+      const fileId = `document-${n}`;
+      files.set(fileId, { path: `documents/file_${n}.bin`, bytes, ...(declaredSize !== undefined ? { declaredSize } : {}) });
+      const message: TelegramMessage = {
+        message_id: messageId(chatId),
+        from: userOf(userId),
+        chat: chatOf(chatId, chatType),
+        date: Math.floor(Date.now() / 1000),
+        document: {
+          file_id: fileId, file_unique_id: `u-${fileId}`, file_size: declaredSize ?? bytes.byteLength,
+          ...(fileName !== undefined ? { file_name: fileName } : {}), ...(mime ? { mime_type: mime } : {}),
+        },
+        ...(caption ? { caption } : {}),
         ...extra,
       } as TelegramMessage;
       return enqueue({ message });

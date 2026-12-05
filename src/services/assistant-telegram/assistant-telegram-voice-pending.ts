@@ -10,6 +10,7 @@
 import { rmSync } from "node:fs";
 import type { InlineKeyboardMarkup } from "../telegram/telegram-types.ts";
 import type { TelegramQuote } from "./assistant-telegram-reply-quote.ts";
+import type { SentFile } from "../../shared/sent-file-message.ts";
 import { CODE_TTL_MS } from "./assistant-telegram-button-codes.ts";
 import { createLogger } from "../logger.ts";
 
@@ -27,6 +28,8 @@ export interface VoiceBundle {
   updateIds: number[];
   parts: string[];
   images: BundleImage[];
+  /** Files sent in the burst, already saved by the bridge (`assistant-telegram-documents.ts`). */
+  files?: SentFile[];
   quote: TelegramQuote | null;
   voice?: string;
   words?: VoiceWordsAim;
