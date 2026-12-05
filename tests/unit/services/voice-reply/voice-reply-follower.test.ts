@@ -95,3 +95,64 @@ describe("voice reply follower", () => {
     expect(synthCalls).toBe(0);
   });
 });
+
+describe("voice reply follower: which answer a reply belongs to", () => {
+  it("names the turn and the Telegram answer as the turn ends, not once the audio exists", async () => {
+    const lc = createChatLifecycle();
+    let newestTurn = "turn-A";
+    let releaseSynth!: () => void;
+    const synthGate = new Promise<void>((r) => { releaseSynth = r; });
+    const got: VoiceReplyReadyEvent[] = [];
+    const keys: string[] = [];
+    startVoiceReplyFollower({
+      lifecycle: lc,
+      settings: () => ({ enabled: true, when: "voice", sid: 0, speed: 1, quality: "high" }),
+      installed: () => true,
+      build: async () => ({ lang: "vi", text: "Dạ.", via: "direct" }),
+      synth: async () => { await synthGate; return { path: "/u/uploads/11-voice-reply.ogg", mime: "audio/ogg", durationSec: 1, synthMs: 1 }; },
+      steps: () => 8,
+      spokenLanguage: () => undefined,
+      resolveTurnId: async () => newestTurn,
+      captureAnchor: (sessionId) => `anchor-of-${sessionId}-${newestTurn}`,
+      record: (_s, key) => { keys.push(key); },
+      emit: (e) => { got.push(e); },
+      defer: (work) => work(),
+    });
+    lc.emit("user_message", { sessionId: SESSION, text: voiceMessage(), origin: "telegram", imageCount: 0, projectName: "p", providerId: "claude" });
+    lc.emit("stream", { sessionId: SESSION, event: { type: "text", content: "Dạ anh." } });
+    lc.emit("turn_ended", { sessionId: SESSION, outcome: "done", projectName: "p", providerId: "claude" });
+    // The user's next message has a turn of its own before the first reply is read aloud.
+    newestTurn = "turn-B";
+    releaseSynth();
+    await Bun.sleep(5);
+    expect(keys).toEqual([`voice:${VOICE_PATH}`, "turn:turn-A"]);
+    expect(got[0]!.anchor).toBe(`anchor-of-${SESSION}-turn-A`);
+  });
+
+  it("a message that never got a turn going stops blocking the next one after a while", async () => {
+    const lc = createChatLifecycle();
+    let clock = Date.parse("2026-12-03T03:00:00Z");
+    let calls = 0;
+    startVoiceReplyFollower({
+      lifecycle: lc,
+      settings: () => ({ enabled: true, when: "voice", sid: 0, speed: 1, quality: "high" }),
+      installed: () => true,
+      build: async () => ({ lang: "vi", text: "Dạ.", via: "direct" }),
+      synth: async () => { calls++; return { path: "/u/uploads/12-voice-reply.ogg", mime: "audio/ogg", durationSec: 1, synthMs: 1 }; },
+      steps: () => 8,
+      spokenLanguage: () => undefined,
+      record: () => {},
+      emit: () => {},
+      defer: (work) => work(),
+      now: () => new Date(clock),
+    });
+    // Refused: no stream, no turn end.
+    lc.emit("user_message", { sessionId: SESSION, text: "refused", origin: "ws", imageCount: 0, projectName: "p", providerId: "claude" });
+    clock += 3 * 60 * 1000;
+    lc.emit("user_message", { sessionId: SESSION, text: voiceMessage(), origin: "telegram", imageCount: 0, projectName: "p", providerId: "claude" });
+    lc.emit("stream", { sessionId: SESSION, event: { type: "text", content: "Dạ anh." } });
+    lc.emit("turn_ended", { sessionId: SESSION, outcome: "done", projectName: "p", providerId: "claude" });
+    await Bun.sleep(5);
+    expect(calls).toBe(1);
+  });
+});

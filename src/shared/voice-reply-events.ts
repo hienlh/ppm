@@ -1,6 +1,6 @@
 /**
  * A voice reply as the server stores it and announces it (`voice-reply:ready` on `/ws/global`),
- * and as the chat reads it back (`GET /api/chat/sessions/:id/voice-replies`).
+ * and as the chat reads it back (`GET /api/speech/voice-replies?session=`).
  */
 
 export interface VoiceReplyEntry {
@@ -33,6 +33,11 @@ export interface VoiceReplyReadyEvent extends VoiceReplyEntry {
   source: "ws" | "telegram";
   /** The Ogg/Opus file Telegram can show as a voice note; absent when only a WAV could be made. */
   telegramReady: boolean;
+  /**
+   * Names the Telegram answer this reply belongs to, taken when its turn ended: by the time the
+   * audio exists the user may have sent another message, whose answer is then the newest one.
+   */
+  anchor?: string;
 }
 
 export const VOICE_REPLY_READY_EVENT = "voice-reply:ready";

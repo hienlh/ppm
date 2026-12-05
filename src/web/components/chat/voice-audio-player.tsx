@@ -24,6 +24,8 @@ interface VoiceAudioPlayerProps {
   className?: string;
   /** Start playing once mounted (a voice reply in the tab that just spoke); a blocked autoplay leaves the button. */
   autoPlay?: boolean;
+  /** With `autoPlay`: plays by itself only the first time this key is mounted on the page. */
+  autoPlayOnce?: string;
 }
 
 /** Bar heights between 0.3 and 1, from a seed: a stand-in waveform that is stable per message. */
@@ -38,7 +40,10 @@ export function voiceBarHeights(count: number, seed: string): number[] {
   return out;
 }
 
-export function VoiceAudioPlayer({ src, durationSec, bars = 24, size = "md", seed = "voice", className, autoPlay }: VoiceAudioPlayerProps) {
+/** Every `autoPlayOnce` key that has already started playing by itself on this page. */
+const autoPlayedKeys = new Set<string>();
+
+export function VoiceAudioPlayer({ src, durationSec, bars = 24, size = "md", seed = "voice", className, autoPlay, autoPlayOnce }: VoiceAudioPlayerProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [url, setUrl] = useState<string | null>(typeof src === "string" ? src : null);
   const [playing, setPlaying] = useState(false);
@@ -84,10 +89,16 @@ export function VoiceAudioPlayer({ src, durationSec, bars = 24, size = "md", see
     }
   }
 
-  // Once per mount: a browser that refuses autoplay just leaves the play button, unpressed.
+  // Once per mount, and with `autoPlayOnce` once per page: a row rebuilt after a history refetch, or
+  // a second row showing the same reply, must not start it again. A browser that refuses autoplay
+  // just leaves the play button, unpressed.
   const autoPlayed = useRef(false);
   useEffect(() => {
     if (!autoPlay || autoPlayed.current) return;
+    if (autoPlayOnce !== undefined) {
+      if (autoPlayedKeys.has(autoPlayOnce)) return;
+      autoPlayedKeys.add(autoPlayOnce);
+    }
     autoPlayed.current = true;
     void toggle().catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps

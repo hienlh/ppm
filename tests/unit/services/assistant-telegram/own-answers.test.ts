@@ -38,7 +38,7 @@ describe("the Assistant's own answers on Telegram", () => {
       await t.queue.whenIdle();
       const ids = fake.sent(Number(t.chat)).map((m) => m.message_id);
       expect(ids.length).toBeGreaterThan(0);
-      for (const id of ids) expect(answerMessage(t.chat, id)).toEqual({ sessionId: t.sessionId, trusted: true });
+      for (const id of ids) expect(answerMessage(t.chat, id)).toMatchObject({ sessionId: t.sessionId, trusted: true });
     } finally {
       t.mirror.detach();
     }

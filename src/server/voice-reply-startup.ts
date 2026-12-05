@@ -9,7 +9,9 @@ import { synthesizeVoiceReply } from "../services/voice-reply/voice-reply-audio.
 import { readVoiceReplySettings, voiceReplySteps } from "../services/voice-reply/voice-reply-settings.ts";
 import { recordVoiceReply } from "../services/voice-reply/voice-reply-index.ts";
 import { emitVoiceReplyReady, onVoiceReplyReady } from "../services/voice-reply/voice-reply-bus.ts";
-import { spokenLanguageOf } from "../services/voice-reply/spoken-language-memo.ts";
+import { renameSpokenLanguage, spokenLanguageOf } from "../services/voice-reply/spoken-language-memo.ts";
+import { anchorAnswerTurn } from "../services/assistant-telegram/assistant-telegram-own-answers.ts";
+import { chatLifecycle } from "../services/chat-control/chat-lifecycle.ts";
 import { getTtsStatus } from "../services/text-to-speech/tts-install.service.ts";
 import { listSessionTurns } from "../services/session-turns/session-turn-index.service.ts";
 import { resolveChatProjectPath } from "./helpers/resolve-chat-project.ts";
@@ -24,7 +26,11 @@ async function newestTurnId(ref: { sessionId: string; providerId: string; projec
 }
 
 export function startVoiceReplies(opts: { broadcast: (event: unknown) => void; deps?: Partial<VoiceReplyFollowerDeps> }): () => void {
-  const offBroadcast = onVoiceReplyReady((e) => opts.broadcast({ type: VOICE_REPLY_READY_EVENT, ...e }));
+  // The anchor only means something to the Telegram bridge in this process: browsers are not sent it.
+  const offBroadcast = onVoiceReplyReady(({ anchor: _anchor, ...e }) => opts.broadcast({ type: VOICE_REPLY_READY_EVENT, ...e }));
+  const offRename = (opts.deps?.lifecycle ?? chatLifecycle).on("migrated", ({ oldSessionId, newSessionId }) => {
+    renameSpokenLanguage(oldSessionId, newSessionId);
+  });
   const stopFollower = startVoiceReplyFollower({
     settings: readVoiceReplySettings,
     installed: () => getTtsStatus().installed,
@@ -33,9 +39,10 @@ export function startVoiceReplies(opts: { broadcast: (event: unknown) => void; d
     steps: voiceReplySteps,
     spokenLanguage: (id) => spokenLanguageOf(id),
     resolveTurnId: newestTurnId,
+    captureAnchor: anchorAnswerTurn,
     record: recordVoiceReply,
     emit: emitVoiceReplyReady,
     ...opts.deps,
   });
-  return () => { stopFollower(); offBroadcast(); };
+  return () => { stopFollower(); offBroadcast(); offRename(); };
 }

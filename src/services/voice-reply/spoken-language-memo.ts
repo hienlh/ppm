@@ -27,6 +27,14 @@ export function spokenLanguageOf(sessionId: string, now = Date.now()): string | 
   return e.lang;
 }
 
+/** A session moved to a new id (a new Codex chat during its first turn): its hint moves with it. */
+export function renameSpokenLanguage(from: string, to: string): void {
+  const e = memo.get(from);
+  if (!e) return;
+  memo.delete(from);
+  memo.set(to, e);
+}
+
 /** Test seam. */
 export function _clearSpokenLanguages(): void {
   memo.clear();

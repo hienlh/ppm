@@ -41,6 +41,7 @@ export function MessageVoiceReply({ entry, projectName, autoPlay }: { entry: Voi
         size="sm"
         seed={entry.path}
         autoPlay={autoPlay}
+        autoPlayOnce={entry.path}
         className="min-w-0 flex-1"
       />
     </div>

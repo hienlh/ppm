@@ -32,6 +32,17 @@ const log = createLogger("voice-reply");
 const MAX_ANSWER_CHARS = 12_000;
 /** A follow nobody ended (the message was refused, the turn never closed) is dropped after this. */
 const FOLLOW_TTL_MS = 30 * 60 * 1000;
+/**
+ * A message that never got a turn going (refused, or failed before the provider said anything)
+ * stops counting as a running turn after this, so the next message opens one again.
+ */
+const UNSTARTED_TTL_MS = 2 * 60 * 1000;
+
+interface Running {
+  at: number;
+  /** The provider has said something top-level: the turn is really under way. */
+  streamed: boolean;
+}
 
 interface Followed {
   sessionId: string;
@@ -54,8 +65,16 @@ export interface VoiceReplyFollowerDeps {
   steps: (config: VoiceReplyConfig) => number;
   /** The language the user's last voice message in this session was spoken in. */
   spokenLanguage: (sessionId: string) => string | undefined;
-  /** The id of the session's newest turn in its turn index, when it has one. */
+  /**
+   * The id of the session's newest turn in its turn index, when it has one. Asked the moment the
+   * turn ends: by the time the audio exists the newest turn may be the user's next one.
+   */
   resolveTurnId?: (ref: { sessionId: string; providerId: string; projectName: string }) => Promise<string | undefined>;
+  /**
+   * Called as the turn ends: names that turn's Telegram answer (`VoiceReplyReadyEvent.anchor`).
+   * `since` is when the message that opened the turn arrived.
+   */
+  captureAnchor?: (sessionId: string, since: number) => string | undefined;
   record: (sessionId: string, key: string, entry: VoiceReplyEntry) => void;
   emit: (e: VoiceReplyReadyEvent) => void;
   now?: () => Date;
@@ -68,12 +87,20 @@ export function startVoiceReplyFollower(deps: VoiceReplyFollowerDeps): () => voi
   const now = deps.now ?? (() => new Date());
   const defer = deps.defer ?? ((work: () => void) => { setTimeout(work, 0); });
   const followed = new Map<string, Followed>();
-  const running = new Set<string>();
+  const running = new Map<string, Running>();
+  const isRunning = (sessionId: string): boolean => {
+    const r = running.get(sessionId);
+    if (!r) return false;
+    const age = now().getTime() - r.at;
+    if (age < (r.streamed ? FOLLOW_TTL_MS : UNSTARTED_TTL_MS)) return true;
+    running.delete(sessionId);
+    return false;
+  };
 
   const offs = [
     lifecycle.on("user_message", (m) => {
-      if (running.has(m.sessionId)) return;
-      running.add(m.sessionId);
+      if (isRunning(m.sessionId)) return;
+      running.set(m.sessionId, { at: now().getTime(), streamed: false });
       followed.delete(m.sessionId);
       if ((m.origin !== "ws" && m.origin !== "telegram") || m.traceOrigin) return;
       let config: VoiceReplyConfig;
@@ -95,13 +122,18 @@ export function startVoiceReplyFollower(deps: VoiceReplyFollowerDeps): () => voi
     }),
     lifecycle.on("stream", ({ sessionId, event }) => {
       const e = event as { type?: string; content?: unknown; parentToolUseId?: string };
-      if (!e.parentToolUseId && (e.type === "text" || e.type === "thinking" || e.type === "tool_use")) running.add(sessionId);
+      if (!e.parentToolUseId && (e.type === "text" || e.type === "thinking" || e.type === "tool_use")) {
+        const r = running.get(sessionId);
+        if (r) r.streamed = true;
+        else running.set(sessionId, { at: now().getTime(), streamed: true });
+      }
       const f = followed.get(sessionId);
       if (!f || e.parentToolUseId || e.type !== "text" || typeof e.content !== "string") return;
       if (f.text.length < MAX_ANSWER_CHARS) f.text = (f.text + e.content).slice(0, MAX_ANSWER_CHARS);
     }),
     lifecycle.on("migrated", ({ oldSessionId, newSessionId }) => {
-      if (running.delete(oldSessionId)) running.add(newSessionId);
+      const r = running.get(oldSessionId);
+      if (r) { running.delete(oldSessionId); running.set(newSessionId, r); }
       const f = followed.get(oldSessionId);
       if (!f) return;
       followed.delete(oldSessionId);
@@ -116,11 +148,16 @@ export function startVoiceReplyFollower(deps: VoiceReplyFollowerDeps): () => voi
       if (now().getTime() - f.startedAt > FOLLOW_TTL_MS) return;
       const answer = f.text.trim() || t.finalText?.trim() || "";
       if (!answer) return;
-      defer(() => { void speak(f, answer); });
+      // Which turn and which Telegram answer this is, taken now rather than once the audio exists.
+      let anchor: string | undefined;
+      try { anchor = deps.captureAnchor?.(f.sessionId, f.startedAt); } catch { /* no anchor: sent unthreaded */ }
+      const turnId = (deps.resolveTurnId?.({ sessionId: f.sessionId, providerId: f.providerId, projectName: f.projectName }) ?? Promise.resolve(undefined))
+        .catch(() => undefined);
+      defer(() => { void speak(f, answer, turnId, anchor); });
     }),
   ];
 
-  async function speak(f: Followed, answer: string): Promise<void> {
+  async function speak(f: Followed, answer: string, turnIdAtEnd: Promise<string | undefined>, anchor: string | undefined): Promise<void> {
     const started = Date.now();
     try {
       const config = deps.settings();
@@ -135,7 +172,7 @@ export function startVoiceReplyFollower(deps: VoiceReplyFollowerDeps): () => voi
       };
       const keys: string[] = [];
       if (f.voicePath) keys.push(voiceReplyKeyForVoice(f.voicePath));
-      const turnId = await deps.resolveTurnId?.({ sessionId: f.sessionId, providerId: f.providerId, projectName: f.projectName }).catch(() => undefined);
+      const turnId = await turnIdAtEnd;
       if (turnId) keys.push(voiceReplyKeyForTurn(turnId));
       if (!keys.length) {
         log.info("voice reply made but nothing to attach it to (no voice message, no turn index)");
@@ -144,7 +181,7 @@ export function startVoiceReplyFollower(deps: VoiceReplyFollowerDeps): () => voi
       for (const key of keys) deps.record(f.sessionId, key, entry);
       // Times and the route only: what was said never goes into the log.
       log.info(`voice reply ready in ${Date.now() - started} ms (text ${builtMs} ms via ${spoken.via}, speech ${audio.synthMs} ms, ${entry.durationSec} s, ${spoken.lang})`);
-      deps.emit({ ...entry, sessionId: f.sessionId, keys, source: f.source, telegramReady: audio.mime === "audio/ogg" });
+      deps.emit({ ...entry, sessionId: f.sessionId, keys, source: f.source, telegramReady: audio.mime === "audio/ogg", ...(anchor ? { anchor } : {}) });
     } catch (e) {
       log.warn(`voice reply failed: ${(e as Error)?.message ?? e}`);
     }
