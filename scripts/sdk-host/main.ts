@@ -3,8 +3,8 @@
 // env, and they talk JSON Lines over stdin/stdout (frames.ts). Every decision stays in Rust; this process moves
 // frames and callbacks.
 //
-// Step 1 (this build): hello, ping, shutdown, fragments, the session Worker's plumbing and the callback binding.
-// `query.*` arrives with step 4, `session.*` with steps 2–3; both answer `unsupported` until then.
+// Step 1: hello, ping, shutdown, fragments, the session Worker's plumbing and the callback binding. Steps 2–3:
+// `session.*` in the Worker. Step 4: `query.*`, the chat turns (queries.ts).
 import { readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ChildProcess } from "node:child_process";
@@ -12,6 +12,7 @@ import type { ChildProcess } from "node:child_process";
 import { Callbacks, type Reply } from "./callbacks.ts";
 import { endProcessGroup, GROUP_KILL_GRACE_MS, spawnInOwnGroup, startTime } from "./cli-group.ts";
 import { FrameWriter, LineReader, ProtocolError, Reassembler, streamKey } from "./frames.ts";
+import { Queries, QueryError } from "./queries.ts";
 
 const PROTOCOL = 1;
 const GEN = Number(process.env.PPM_SDK_HOST_GEN ?? "0");
@@ -41,6 +42,8 @@ function send(frame: Record<string, unknown>): void {
 }
 
 const callbacks = new Callbacks(GEN, send, log);
+let sdkModule: Promise<any> | null = null;
+const queries = new Queries(send, callbacks, log, HOME, () => (sdkModule ??= import(Bun.resolveSync("@anthropic-ai/claude-agent-sdk", import.meta.dir))));
 
 // ---- session Worker --------------------------------------------------------------------------------------------
 
@@ -64,11 +67,11 @@ worker.onmessage = (event: MessageEvent<{ id: number; bytes: ArrayBuffer }>) => 
 // ---- queries (test-only stand-ins until step 4) ----------------------------------------------------------------
 
 type Query = { child: ChildProcess; timer?: ReturnType<typeof setInterval>; exited: Promise<{ code: number | null; signal: string | null }> };
-const queries = new Map<string, Query>();
+const fakes = new Map<string, Query>();
 
 async function closeQuery(q: string, graceMs: number): Promise<{ exited: boolean; code: number | null; signal: string | null }> {
   callbacks.closeQuery(q);
-  const query = queries.get(q);
+  const query = fakes.get(q);
   if (!query) return { exited: true, code: null, signal: null };
   clearInterval(query.timer);
   const pid = query.child.pid;
@@ -87,12 +90,12 @@ async function closeQuery(q: string, graceMs: number): Promise<{ exited: boolean
 }
 
 async function closeAll(graceMs: number): Promise<void> {
-  await Promise.all([...queries.keys()].map((q) => closeQuery(q, graceMs)));
+  await Promise.all([...[...fakes.keys()].map((q) => closeQuery(q, graceMs)), queries.closeAll(graceMs)]);
 }
 
 async function fakeQuery(args: { q: string; ignoreTerm?: boolean; intervalMs?: number }): Promise<Record<string, unknown>> {
   const q = String(args.q);
-  if (queries.has(q)) throw new OpError("exists", `query ${q} is open`);
+  if (fakes.has(q) || queries.has(q)) throw new OpError("exists", `query ${q} is open`);
   // The child says `ready` once its trap is set, so a SIGTERM sent right after `spawned` cannot beat it.
   const script = args.ignoreTerm ? 'trap "" TERM; echo ready; while :; do sleep 1; done' : "echo ready; exec sleep 3600";
   const child = spawnInOwnGroup("sh", ["-c", script], { PATH: process.env.PATH ?? "/usr/bin:/bin" });
@@ -100,14 +103,14 @@ async function fakeQuery(args: { q: string; ignoreTerm?: boolean; intervalMs?: n
     child.once("exit", (code, signal) => done({ code, signal })),
   );
   const query: Query = { child, exited };
-  queries.set(q, query);
+  fakes.set(q, query);
   await new Promise((ready) => child.stdout!.once("data", ready));
   send({ t: "ev", q, kind: "spawned", pid: child.pid, startTime: startTime(child.pid!) });
   let n = 0;
   query.timer = setInterval(() => send({ t: "ev", q, kind: "message", msg: { type: "ppm_test", n: ++n } }), Math.max(10, args.intervalMs ?? 100));
   exited.then(({ code, signal }) => {
     clearInterval(query.timer);
-    queries.delete(q);
+    fakes.delete(q);
     send({ t: "ev", q, kind: "end", error: null });
     send({ t: "ev", q, kind: "exit", code, signal });
   });
@@ -130,13 +133,26 @@ async function op(id: number, name: string, args: any): Promise<unknown> {
   switch (name) {
     case "host.ping": {
       const memory = process.memoryUsage();
-      return { rss: memory.rss, heapUsed: memory.heapUsed, queries: queries.size };
+      return { rss: memory.rss, heapUsed: memory.heapUsed, queries: fakes.size + queries.size };
     }
     case "host.shutdown":
       setTimeout(() => void stop(0, Math.max(0, Number(args?.graceMs ?? 5000))), 0);
       return {};
   }
-  if (name.startsWith("query.")) throw new OpError("unsupported", `${name} is not in this build yet`);
+  switch (name) {
+    case "query.open":
+      return await queries.openQuery(args);
+    case "query.send":
+      return queries.sendMessage(args);
+    case "query.endInput":
+      return queries.endInput(args);
+    case "query.interrupt":
+      return await queries.interrupt(args);
+    case "query.close":
+      return await queries.closeQuery(args);
+    case "query.control":
+      return await queries.control(args);
+  }
   if (!TEST_OPS) throw new OpError("unknown_op", `unknown op ${name}`);
   switch (name) {
     case "test.env": {
@@ -193,7 +209,7 @@ async function request(frame: { id?: unknown; op?: unknown; args?: unknown }): P
     const result = await op(id, name, frame.args ?? {});
     if (result !== NO_ANSWER) send({ t: "res", id, ok: true, result: result ?? {} });
   } catch (error) {
-    const code = error instanceof OpError ? error.code : "error";
+    const code = error instanceof OpError || error instanceof QueryError ? error.code : "error";
     send({ t: "res", id, ok: false, error: { code, message: (error as Error)?.message ?? String(error) } });
   }
 }

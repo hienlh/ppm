@@ -1,0 +1,82 @@
+// A stand-in for the Claude CLI behind the SDK (step 4 tests, query_ops.rs): it speaks the stream-json control
+// protocol the SDK drives, writes what it was started with to FAKE_CLI_LOG, and on a user message asks the SDK's
+// canUseTool and the PreToolUse hook the SDK registered, then answers with both replies.
+import { appendFileSync, readFileSync } from "node:fs";
+
+const logPath = process.env.FAKE_CLI_LOG ?? "";
+const record = (entry: unknown) => {
+  if (logPath) appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
+};
+const at = process.argv.indexOf("--mcp-config");
+const mcpPath = at >= 0 ? process.argv[at + 1] : null;
+let mcpConfig: unknown = null;
+try {
+  if (mcpPath) mcpConfig = JSON.parse(readFileSync(mcpPath, "utf8"));
+} catch {}
+record({ argv: process.argv.slice(2), env: process.env, mcpConfig, pid: process.pid });
+
+if (process.env.FAKE_CLI_IGNORE_TERM === "1") process.on("SIGTERM", () => {});
+
+const write = (frame: unknown) => process.stdout.write(`${JSON.stringify(frame)}\n`);
+const sessionAt = Math.max(process.argv.indexOf("--session-id"), process.argv.indexOf("--resume"));
+const sessionId = sessionAt >= 0 ? process.argv[sessionAt + 1] : "no-session";
+
+let hookIds: Record<string, string[]> = {};
+const waiting = new Map<string, (response: any) => void>();
+let n = 0;
+function ask(request: Record<string, unknown>): Promise<any> {
+  const request_id = `cli-${++n}`;
+  return new Promise((resolve) => {
+    waiting.set(request_id, resolve);
+    write({ type: "control_request", request_id, request });
+  });
+}
+
+async function turn(text: string) {
+  write({ type: "system", subtype: "init", session_id: sessionId, cwd: process.cwd(), tools: [] });
+  const replies: unknown[] = [];
+  if (text === "tool") {
+    const input = { command: "ls" };
+    replies.push(await ask({ subtype: "can_use_tool", tool_name: "Bash", input, tool_use_id: "tu1", permission_suggestions: [] }));
+    for (const id of hookIds.PreToolUse ?? []) {
+      replies.push(await ask({ subtype: "hook_callback", callback_id: id, input: { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: input }, tool_use_id: "tu1" }));
+    }
+  }
+  write({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: JSON.stringify({ text, replies }) }] } });
+  write({ type: "result", subtype: "success", session_id: sessionId, num_turns: 1, total_cost_usd: 0, is_error: false, result: "ok" });
+}
+
+let buffer = "";
+process.stdin.on("data", (chunk) => {
+  buffer += chunk.toString("utf8");
+  let i: number;
+  while ((i = buffer.indexOf("\n")) >= 0) {
+    const line = buffer.slice(0, i);
+    buffer = buffer.slice(i + 1);
+    if (!line.trim()) continue;
+    const frame = JSON.parse(line);
+    if (frame.type === "control_response") {
+      const id = frame.response?.request_id;
+      waiting.get(id)?.(frame.response);
+      waiting.delete(id);
+    } else if (frame.type === "control_request") {
+      const req = frame.request ?? {};
+      const ok = (response: unknown) => write({ type: "control_response", response: { subtype: "success", request_id: frame.request_id, response } });
+      if (req.subtype === "initialize") {
+        hookIds = {};
+        for (const [event, matchers] of Object.entries((req.hooks ?? {}) as Record<string, any[]>)) {
+          hookIds[event] = matchers.flatMap((m) => m.hookCallbackIds ?? []);
+        }
+        record({ initialize: req });
+        ok({ commands: [], models: [], account: {}, fake: true });
+      } else if (req.subtype === "get_context_usage") ok({ categories: [], fake: true });
+      else if (req.subtype === "interrupt") ok({});
+      else write({ type: "control_response", response: { subtype: "error", request_id: frame.request_id, error: `fake CLI: ${req.subtype}` } });
+    } else if (frame.type === "user") {
+      record({ user: frame });
+      const content = frame.message?.content;
+      void turn(typeof content === "string" ? content : "");
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));

@@ -1,0 +1,262 @@
+//! Step 4 (docs/design/sdk-host.md §2 "Ops"): `query.open/send/endInput/interrupt/close/control` through the real
+//! host and the pinned SDK, against a fake CLI (`fake-claude-cli.ts`) that speaks the CLI's control protocol.
+#![cfg(unix)]
+
+mod common;
+
+use common::{alive, config, gone_within, ready};
+use ppm_sdk_host::{QueryEvent, SdkHost};
+use serde_json::{json, Value};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+/// A launcher for the fake CLI in `dir`: the SDK spawns it as it would a native `claude`.
+fn fake_cli(dir: &Path) -> PathBuf {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-claude-cli.ts");
+    let bun = which_bun();
+    let launcher = dir.join("claude");
+    std::fs::write(&launcher, format!("#!/bin/sh\nexec '{}' '{}' \"$@\"\n", bun.display(), script.display())).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    launcher
+}
+
+fn which_bun() -> PathBuf {
+    for dir in std::env::var("PATH").unwrap_or_default().split(':') {
+        let candidate = Path::new(dir).join("bun");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("bun is not on PATH");
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    project: PathBuf,
+    cli: PathBuf,
+    log: PathBuf,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("ppm");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let cli = fake_cli(dir.path());
+    let log = dir.path().join("cli.log");
+    Fixture { home, project, cli, log, _dir: dir }
+}
+
+impl Fixture {
+    /// The options a chat sends (TS `buildQueryOptions`, trimmed to what the fake reads), with the env complete.
+    fn options(&self, session: &str, extra_env: &[(&str, &str)]) -> Value {
+        let mut env = json!({"PATH": std::env::var("PATH").unwrap(), "HOME": self.home, "FAKE_CLI_LOG": self.log,
+            "ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_BASE_URL": "", "ANTHROPIC_AUTH_TOKEN": ""});
+        for (k, v) in extra_env {
+            env[*k] = json!(v);
+        }
+        json!({"pathToClaudeCodeExecutable": self.cli, "sessionId": session, "cwd": self.project, "env": env,
+            "settingSources": ["user", "project"], "settings": {"permissions": {"allow": [], "deny": []}},
+            "allowedTools": [], "permissionMode": "default", "allowDangerouslySkipPermissions": false,
+            "includePartialMessages": true, "promptSuggestions": true,
+            "mcpServers": {"ppm-tabs": {"type": "http", "url": "http://127.0.0.1:9/mcp", "headers": {"Authorization": "Bearer SECRET-TOKEN"}}}})
+    }
+
+    fn records(&self) -> Vec<Value> {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
+async fn next(rx: &mut UnboundedReceiver<QueryEvent>, what: &str) -> QueryEvent {
+    tokio::time::timeout(Duration::from_secs(30), rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("no event while waiting for {what}"))
+        .unwrap_or_else(|| panic!("watcher closed while waiting for {what}"))
+}
+
+/// The next event that is not a message, stderr or spawn.
+async fn next_message(rx: &mut UnboundedReceiver<QueryEvent>, what: &str) -> Value {
+    loop {
+        match next(rx, what).await {
+            QueryEvent::Message(m) => return m,
+            QueryEvent::Stderr(_) | QueryEvent::Spawned { .. } => continue,
+            other => panic!("{what}: unexpected {other:?}"),
+        }
+    }
+}
+
+async fn next_call(rx: &mut UnboundedReceiver<QueryEvent>, what: &str) -> (u64, String, Value) {
+    loop {
+        match next(rx, what).await {
+            QueryEvent::Call { gen, id, call } => return (gen, id, call),
+            QueryEvent::Stderr(_) | QueryEvent::Spawned { .. } | QueryEvent::Message(_) => continue,
+            other => panic!("{what}: unexpected {other:?}"),
+        }
+    }
+}
+
+fn hooks() -> Value {
+    json!({"PreToolUse": [{"callbacks": ["approve-write"]}]})
+}
+
+#[tokio::test]
+async fn a_turn_asks_can_use_tool_and_the_hook_through_calls_and_ends_when_closed() {
+    let f = fixture();
+    let (config, _logs) = config(&f.home);
+    let host = SdkHost::start(config);
+    ready(&host, 1).await;
+    let session = "11111111-1111-4111-8111-111111111111";
+    let mut rx = host.watch_query("q1", Some(session));
+    let opened = host
+        .request("query.open", json!({"q": "q1", "options": f.options(session, &[]), "hooks": hooks(), "canUseTool": true, "stderr": true}))
+        .await
+        .unwrap();
+    let pid = opened["pid"].as_u64().expect("query.open answers the CLI's pid") as u32;
+    assert!(alive(pid));
+    assert_eq!(host.clis().session(session).map(|r| r.pid), Some(pid), "the spawn is recorded under its session");
+
+    let init = host.request("query.control", json!({"q": "q1", "method": "initializationResult"})).await.unwrap();
+    assert_eq!(init["value"]["fake"], true, "the CLI's initialize answer: {init}");
+    // The MCP servers went through a 0600 file named on argv and deleted once the CLI answered.
+    let started = f.records().into_iter().find(|r| r.get("argv").is_some()).unwrap();
+    let argv: Vec<String> = serde_json::from_value(started["argv"].clone()).unwrap();
+    assert!(!argv.iter().any(|a| a.contains("SECRET-TOKEN")), "no token on argv: {argv:?}");
+    let at = argv.iter().position(|a| a == "--mcp-config").expect("--mcp-config");
+    assert!(argv[at + 1].starts_with(f.home.join("claude-mcp-config").to_str().unwrap()), "{argv:?}");
+    assert_eq!(started["mcpConfig"]["mcpServers"]["ppm-tabs"]["headers"]["Authorization"], "Bearer SECRET-TOKEN");
+    for _ in 0..50 {
+        if !Path::new(&argv[at + 1]).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!Path::new(&argv[at + 1]).exists(), "the MCP config file is deleted after initialize");
+    // The CLI's env is the options' env, nothing of the host's own.
+    let env = started["env"].as_object().unwrap();
+    assert_eq!(env.get("ANTHROPIC_API_KEY"), Some(&json!("")));
+    assert!(env.get("PPM_SDK_HOST_GEN").is_none(), "the host's own env never reaches the CLI");
+
+    host.request("query.send", json!({"q": "q1", "message": {"type": "user", "session_id": session, "parent_tool_use_id": null,
+        "message": {"role": "user", "content": "tool"}}}))
+        .await
+        .unwrap();
+    let (gen, id, call) = next_call(&mut rx, "canUseTool").await;
+    assert_eq!(call["kind"], "canUseTool");
+    assert_eq!(call["tool"], "Bash");
+    assert_eq!(call["input"], json!({"command": "ls"}));
+    assert_eq!(call["ctx"]["toolUseID"], "tu1");
+    host.reply(gen, "q1", &id, Ok(json!({"behavior": "allow", "updatedInput": {"command": "ls -la"}}))).unwrap();
+    let (gen, id, call) = next_call(&mut rx, "hook").await;
+    assert_eq!((call["kind"].as_str(), call["event"].as_str(), call["name"].as_str()), (Some("hook"), Some("PreToolUse"), Some("approve-write")));
+    assert_eq!(call["input"]["tool_name"], "Bash");
+    assert_eq!(call["toolUseID"], "tu1");
+    host.reply(gen, "q1", &id, Ok(json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}))).unwrap();
+    let answer = loop {
+        let m = next_message(&mut rx, "assistant").await;
+        if m["type"] == "assistant" {
+            break m;
+        }
+    };
+    let said: Value = serde_json::from_str(answer["message"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    // The CLI got Rust's replies, as the SDK hands a callback's result back (canUseTool with its toolUseID).
+    assert_eq!(said["replies"][0]["response"]["behavior"], "allow");
+    assert_eq!(said["replies"][0]["response"]["updatedInput"], json!({"command": "ls -la"}));
+    assert_eq!(said["replies"][0]["response"]["toolUseID"], "tu1");
+    assert_eq!(said["replies"][1]["response"]["hookSpecificOutput"]["permissionDecision"], "allow");
+    loop {
+        let m = next_message(&mut rx, "result").await;
+        if m["type"] == "result" {
+            break;
+        }
+    }
+
+    let usage = host.request("query.control", json!({"q": "q1", "method": "getContextUsage", "args": [{"detail": "full"}]})).await.unwrap();
+    assert_eq!(usage["value"]["fake"], true);
+    let refused = host.request("query.control", json!({"q": "q1", "method": "close"})).await.unwrap_err();
+    assert!(refused.to_string().contains("not_allowed"), "{refused}");
+
+    let closed = host.request("query.close", json!({"q": "q1"})).await.unwrap();
+    assert_eq!(closed["exited"], true, "{closed}");
+    assert!(!alive(pid));
+    assert!(host.clis().session(session).is_none(), "the exit clears the record");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn close_waits_for_a_cli_that_ignores_sigterm_and_kills_its_group() {
+    let f = fixture();
+    let (config, _logs) = config(&f.home);
+    let host = SdkHost::start(config);
+    ready(&host, 1).await;
+    let session = "22222222-2222-4222-8222-222222222222";
+    let _rx = host.watch_query("q2", Some(session));
+    let opened = host
+        .request("query.open", json!({"q": "q2", "options": f.options(session, &[("FAKE_CLI_IGNORE_TERM", "1")]), "canUseTool": true}))
+        .await
+        .unwrap();
+    let pid = opened["pid"].as_u64().unwrap() as u32;
+    host.request("query.control", json!({"q": "q2", "method": "initializationResult"})).await.unwrap();
+    let started = std::time::Instant::now();
+    let closed = host.request("query.close", json!({"q": "q2", "groupGraceMs": 500})).await.unwrap();
+    assert_eq!(closed["exited"], true, "{closed}");
+    assert!(!alive(pid));
+    assert!(started.elapsed() >= Duration::from_millis(400), "answered only after the grace and the kill");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_resume_kills_the_session_s_previous_cli_first() {
+    let f = fixture();
+    let (config, _logs) = config(&f.home);
+    let host = SdkHost::start(config);
+    ready(&host, 1).await;
+    let session = "33333333-3333-4333-8333-333333333333";
+    let _rx = host.watch_query("q3", Some(session));
+    let opened = host
+        .request("query.open", json!({"q": "q3", "options": f.options(session, &[("FAKE_CLI_IGNORE_TERM", "1")]), "canUseTool": true}))
+        .await
+        .unwrap();
+    let pid = opened["pid"].as_u64().unwrap() as u32;
+    host.request("query.control", json!({"q": "q3", "method": "initializationResult"})).await.unwrap();
+    // The old CLI is still alive when a turn would resume the same session.
+    host.ensure_session_free(session).await.unwrap();
+    assert!(gone_within(pid, 100).await, "SIGKILLed and waited for");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupt_end_input_and_unknown_queries() {
+    let f = fixture();
+    let (config, _logs) = config(&f.home);
+    let host = SdkHost::start(config);
+    ready(&host, 1).await;
+    let session = "44444444-4444-4444-8444-444444444444";
+    let mut rx = host.watch_query("q4", Some(session));
+    let opened = host.request("query.open", json!({"q": "q4", "options": f.options(session, &[])})).await.unwrap();
+    let pid = opened["pid"].as_u64().unwrap() as u32;
+    host.request("query.interrupt", json!({"q": "q4"})).await.unwrap();
+    let missing = host.request("query.send", json!({"q": "nope", "message": {"type": "user"}})).await.unwrap_err();
+    assert!(missing.to_string().contains("no_query"), "{missing}");
+    let twice = host.request("query.open", json!({"q": "q4", "options": f.options(session, &[])})).await.unwrap_err();
+    assert!(twice.to_string().contains("exists"), "{twice}");
+    // Closing the input ends the CLI (it exits on stdin EOF), which ends the stream.
+    host.request("query.endInput", json!({"q": "q4"})).await.unwrap();
+    let mut saw_exit = false;
+    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await {
+        if let QueryEvent::Exit { .. } = event {
+            saw_exit = true;
+            break;
+        }
+    }
+    assert!(saw_exit);
+    assert!(gone_within(pid, 2000).await);
+    host.shutdown().await;
+}
