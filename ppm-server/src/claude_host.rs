@@ -39,7 +39,8 @@ const PIPE_BYTES: usize = 1 << 20;
 const CANCEL_GRACE_MS: u64 = 7000;
 
 /// How long an open waits for its session's previous CLI to finish closing before the no-overlap rule kills it.
-/// Just past the grace: only a CLI the grace kill ends makes the open wait this long; most exit within a few hundred ms.
+/// Just past the grace: only a CLI the grace kill ends makes the open wait this long. Measured (real CLI 2.1.322): an
+/// idle CLI exits within 15 ms of its input closing, one stopped mid-turn ~10 ms after the SDK's SIGTERM at 2 s.
 const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_millis(CANCEL_GRACE_MS + 1000);
 
 /// Sessions whose CLI was sent `query.close` and has not been seen to exit yet: true once the close is answered.
@@ -82,8 +83,10 @@ pub(crate) struct Open {
     pub(crate) session: String,
     /// TS `buildQueryOptions`' object (`claude_spawn::host_options`).
     pub(crate) options: Value,
-    /// The `initialize` request `capture::hooks` builds; its `hooks` become `query.open`'s.
-    pub(crate) hooks_init: Value,
+    /// A chat's: the `initialize` request `capture::hooks` builds, whose `hooks` become `query.open`'s, with
+    /// `canUseTool`. `None` for a prompt-less query (TS `openMcpControlQuery`, `supportedCommands`), which TS starts
+    /// with neither hooks nor `canUseTool`.
+    pub(crate) hooks_init: Option<Value>,
 }
 
 /// How the query ended: `None` while it runs.
@@ -223,6 +226,19 @@ fn side_answer(v: Value) -> Value {
     }
 }
 
+/// `mcpServerStatus()` answers the CLI's `response.mcpServers`; Rust reads the CLI's `{mcpServers}`.
+fn mcp_servers(v: Value) -> Value {
+    json!({"mcpServers": v["value"]})
+}
+/// `supportedCommands()` answers the commands; Rust reads them as the `initialize` answer's `commands`.
+fn commands(v: Value) -> Value {
+    json!({"commands": v["value"]})
+}
+/// `reconnectMcpServer()` answers nothing; the CLI answered an empty success.
+fn nothing(_: Value) -> Value {
+    json!({})
+}
+
 /// A control request Rust sends the CLI, as the host op TS's `Query` method makes, and how its answer reads back.
 fn control_op(q: &str, request: &Value) -> Option<(&'static str, Value, ReadBack)> {
     Some(match request["subtype"].as_str()? {
@@ -245,6 +261,25 @@ fn control_op(q: &str, request: &Value) -> Option<(&'static str, Value, ReadBack
             json!({"q": q, "method": "askSideQuestion", "args": [request["question"], {"history": request.get("history").cloned().unwrap_or(json!([]))}]}),
             side_answer as ReadBack,
         ),
+        // Step 6, slash discovery (`sdk-commands.ts`): `supportedCommands()`, which no CLI request names; Rust sends this
+        // made-up subtype only to a query on the host.
+        "supported_commands" => ("query.control", json!({"q": q, "method": "supportedCommands"}), commands as ReadBack),
+        // Step 6, `mcp-control-query.ts`: the MCP sign-in and status calls TS makes on a prompt-less query.
+        "mcp_status" => ("query.control", json!({"q": q, "method": "mcpServerStatus"}), mcp_servers as ReadBack),
+        "mcp_reconnect" => ("query.control", json!({"q": q, "method": "reconnectMcpServer", "args": [request["serverName"]]}), nothing as ReadBack),
+        "mcp_authenticate" => {
+            // `mcpAuthenticate(serverName, redirectUri)`: TS passes `undefined` when there is no custom redirect.
+            let mut args = vec![request["serverName"].clone()];
+            if let Some(redirect) = request.get("redirectUri").filter(|v| !v.is_null()) {
+                args.push(redirect.clone());
+            }
+            ("query.control", json!({"q": q, "method": "mcpAuthenticate", "args": args}), value as ReadBack)
+        }
+        "mcp_oauth_callback_url" => (
+            "query.control",
+            json!({"q": q, "method": "mcpSubmitOAuthCallbackUrl", "args": [request["serverName"], request["callbackUrl"]]}),
+            value as ReadBack,
+        ),
         _ => return None,
     })
 }
@@ -259,9 +294,12 @@ pub(crate) async fn open(open: Open) -> io::Result<(HostLink, DuplexStream, Dupl
     host.ensure_session_free(&session).await.map_err(|e| io::Error::other(e.to_string()))?;
     let q = uuid::Uuid::new_v4().to_string();
     let events = host.watch_query(&q, Some(&session));
-    let opened = host
-        .request("query.open", json!({"q": q, "options": options, "hooks": host_hooks(&hooks_init), "canUseTool": true, "stderr": true}))
-        .await;
+    let mut ask = json!({"q": q, "options": options, "stderr": true});
+    if let Some(init) = &hooks_init {
+        ask["hooks"] = host_hooks(init);
+        ask["canUseTool"] = json!(true);
+    }
+    let opened = host.request("query.open", ask).await;
     let opened = match opened {
         Ok(v) => v,
         Err(e) => {
@@ -496,6 +534,23 @@ mod tests {
         assert_eq!(args["method"], "initializationResult");
         assert_eq!(read(json!({"value": {"commands": []}})), json!({"commands": []}));
         assert!(control_op("q", &json!({"subtype": "get_usage"})).is_none(), "step 7 decides get_usage");
+        let (_, args, read) = control_op("q", &json!({"subtype": "supported_commands"})).unwrap();
+        assert_eq!(args, json!({"q": "q", "method": "supportedCommands"}));
+        assert_eq!(read(json!({"value": [{"name": "compact"}]})), json!({"commands": [{"name": "compact"}]}));
+        // Step 6: MCP sign-in and status, as `mcp-control-query.ts` calls them.
+        let (_, args, read) = control_op("q", &json!({"subtype": "mcp_status"})).unwrap();
+        assert_eq!(args, json!({"q": "q", "method": "mcpServerStatus"}));
+        assert_eq!(read(json!({"value": [{"name": "a", "status": "connected"}]})), json!({"mcpServers": [{"name": "a", "status": "connected"}]}));
+        let (_, args, read) = control_op("q", &json!({"subtype": "mcp_reconnect", "serverName": "a"})).unwrap();
+        assert_eq!(args["args"], json!(["a"]));
+        assert_eq!(read(json!({"value": null})), json!({}));
+        let (_, args, read) = control_op("q", &json!({"subtype": "mcp_authenticate", "serverName": "a"})).unwrap();
+        assert_eq!(args["args"], json!(["a"]), "no redirect: TS passes undefined");
+        assert_eq!(read(json!({"value": {"requiresUserAction": false}})), json!({"requiresUserAction": false}));
+        let (_, args, _) = control_op("q", &json!({"subtype": "mcp_authenticate", "serverName": "a", "redirectUri": "https://x/cb"})).unwrap();
+        assert_eq!(args["args"], json!(["a", "https://x/cb"]));
+        let (_, args, _) = control_op("q", &json!({"subtype": "mcp_oauth_callback_url", "serverName": "a", "callbackUrl": "https://x/cb?code=1"})).unwrap();
+        assert_eq!(args, json!({"q": "q", "method": "mcpSubmitOAuthCallbackUrl", "args": ["a", "https://x/cb?code=1"]}));
     }
 
     /// The real host and pinned SDK over `ppm-sdk-host`'s fake CLI (bun on PATH), in a temp folder.
@@ -547,10 +602,53 @@ mod tests {
                 "env": env, "settingSources": [], "permissionMode": "default"});
             options[if resume { "resume" } else { "sessionId" }] = json!(session);
             let (link, _input, _output) =
-                open(Open { host: self.host.clone(), session: session.into(), options, hooks_init: json!({}) }).await.unwrap();
+                open(Open { host: self.host.clone(), session: session.into(), options, hooks_init: Some(json!({})) }).await.unwrap();
             self.host.request("query.control", json!({"q": link.q, "method": "initializationResult"})).await.unwrap();
             link
         }
+    }
+
+    /// Step 6: a prompt-less query (TS `openMcpControlQuery`, `supportedCommands`) is opened with no hooks and no
+    /// `canUseTool`, and the MCP requests `mcp_auth.rs` writes reach the CLI as the SDK sends them and read back as the
+    /// CLI answered.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prompt_less_query_carries_mcp_sign_in_and_slash_commands() {
+        let fake = FakeCli::start().await;
+        let env = json!({"PATH": std::env::var("PATH").unwrap(), "HOME": fake.dir.path().join("ppm"), "FAKE_CLI_LOG": fake.log()});
+        let options = json!({"pathToClaudeCodeExecutable": fake.dir.path().join("claude"), "cwd": fake.dir.path().join("project"),
+            "env": env, "settingSources": ["user", "project"], "settings": {"permissions": {"allow": [], "deny": []}}});
+        let open = Open { host: fake.host.clone(), session: "prompt-less:test".into(), options, hooks_init: None };
+        let mut conn = crate::claude::Connection::open_host(open).await.unwrap();
+        let status = conn.initialize_with(json!({"subtype": "mcp_status"})).await.unwrap();
+        assert_eq!(status["mcpServers"][0]["status"], "needs-auth", "{status}");
+        let auth = conn.initialize_with(json!({"subtype": "mcp_authenticate", "serverName": "fake-mcp"})).await.unwrap();
+        assert_eq!((auth["redirectScheme"].as_str(), auth["state"].as_str()), (Some("localhost"), Some("fake-state")), "{auth}");
+        let custom = conn.initialize_with(json!({"subtype": "mcp_authenticate", "serverName": "fake-mcp", "redirectUri": "https://ppm.example/cb"})).await.unwrap();
+        assert_eq!(custom["redirectScheme"], "custom");
+        conn.initialize_with(json!({"subtype": "mcp_oauth_callback_url", "serverName": "fake-mcp", "callbackUrl": "https://ppm.example/cb?code=c&state=fake-state"})).await.unwrap();
+        conn.initialize_with(json!({"subtype": "mcp_reconnect", "serverName": "fake-mcp"})).await.unwrap();
+        let commands = conn.initialize_with(json!({"subtype": "supported_commands"})).await.unwrap();
+        assert_eq!(commands["commands"][0]["name"], "fake-command", "{commands}");
+        conn.finish().await.unwrap();
+
+        let records: Vec<Value> = fake.records().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let argv: Vec<String> = serde_json::from_value(records.iter().find_map(|r| r.get("argv").cloned()).unwrap()).unwrap();
+        assert!(!argv.iter().any(|a| a.starts_with("--permission-prompt-tool")), "no canUseTool: {argv:?}");
+        let init = records.iter().find_map(|r| r.get("initialize")).unwrap();
+        assert!(init.get("hooks").is_none_or(|h| h.as_object().is_none_or(|m| m.is_empty())), "no hooks: {init}");
+        let mcp: Vec<&Value> = records.iter().filter_map(|r| r.get("mcp")).collect();
+        let shape = |v: &Value| {
+            let mut v = v.clone();
+            v.as_object_mut().unwrap().retain(|_, x| !x.is_null());
+            v
+        };
+        assert_eq!(shape(mcp[0]), json!({"subtype": "mcp_status"}));
+        assert_eq!(shape(mcp[1]), json!({"subtype": "mcp_authenticate", "serverName": "fake-mcp"}));
+        assert_eq!(shape(mcp[2]), json!({"subtype": "mcp_authenticate", "serverName": "fake-mcp", "redirectUri": "https://ppm.example/cb"}));
+        assert_eq!(shape(mcp[3]), json!({"subtype": "mcp_oauth_callback_url", "serverName": "fake-mcp", "callbackUrl": "https://ppm.example/cb?code=c&state=fake-state"}));
+        assert_eq!(shape(mcp[4]), json!({"subtype": "mcp_reconnect", "serverName": "fake-mcp"}));
+        fake.host.shutdown().await;
     }
 
     /// A Stop returns at once, as TS `abortQuery` does, and a CLI that ignores SIGTERM is gone at the SDK's 7 s (its

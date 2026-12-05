@@ -281,6 +281,61 @@ pub(crate) fn is_lower_uuid(s: &str) -> bool {
         })
 }
 
+/// `pathToClaudeCodeExecutable`, and `executable: "node"` for a `.js` CLI on Windows (`needsNodeInterpreter`).
+fn cli_options(cli: &std::ffi::OsStr) -> serde_json::Map<String, Value> {
+    let cli = cli.to_string_lossy();
+    let mut o = serde_json::Map::new();
+    if cfg!(windows) && [".js", ".cjs", ".mjs"].iter().any(|e| cli.to_ascii_lowercase().ends_with(e)) {
+        o.insert("executable".into(), Value::from("node"));
+    }
+    o.insert("pathToClaudeCodeExecutable".into(), Value::from(cli.into_owned()));
+    o
+}
+
+/// TS `openMcpControlQuery(cwd)` (`claude-agent-sdk.ts:3142`): the user and project settings, `buildQueryEnv(cwd,
+/// null)` (no account: MCP sign-ins live in the CLI's own credential store), empty permissions, and the chat's MCP
+/// servers when there are any. No hooks, no `canUseTool`, no prompt.
+pub(crate) fn mcp_control_options(server: &crate::Server, ai: &Value, cli: &std::ffi::OsStr, cwd: &str, servers: &Value) -> Value {
+    let env = super::claude_env::query_env(super::claude_env::EnvInputs {
+        server,
+        project: "",
+        assistant: false,
+        token: None,
+        ai,
+        config_dir: None,
+        session_id: None,
+    });
+    let mut o = cli_options(cli);
+    o.insert("cwd".into(), Value::from(cwd));
+    o.insert("settingSources".into(), serde_json::json!(["user", "project"]));
+    o.insert("env".into(), serde_json::json!(env));
+    o.insert("settings".into(), serde_json::json!({"permissions": {"allow": [], "deny": []}}));
+    if servers.as_object().is_some_and(|m| !m.is_empty()) {
+        o.insert("mcpServers".into(), servers.clone());
+    }
+    Value::Object(o)
+}
+
+/// TS `fetchFromSdk` (`slash-discovery/sdk-commands.ts:65`): user and project settings, one turn at most, and no
+/// `env`, so the CLI gets the server's own environment through the spawn wrapper (`chatSessionCliEnv`).
+pub(crate) fn supported_commands_options(cli: &std::ffi::OsStr, cwd: &Path) -> Value {
+    let env = crate::chat_session_processes::cli_env_map(std::env::vars().collect(), None);
+    let mut o = cli_options(cli);
+    o.insert("cwd".into(), Value::from(cwd.to_string_lossy().into_owned()));
+    o.insert("settingSources".into(), serde_json::json!(["user", "project"]));
+    o.insert("maxTurns".into(), Value::from(1));
+    o.insert("env".into(), serde_json::json!(env));
+    Value::Object(o)
+}
+
+/// A prompt-less query on the host, carried as a CLI `Connection` (`open_host`): no hooks, no `canUseTool`, and a
+/// no-overlap key of its own, since it runs no session.
+pub(crate) async fn open_prompt_less(options: Value) -> std::io::Result<crate::claude::Connection> {
+    let host = host().map_err(std::io::Error::other)?;
+    let session = format!("prompt-less:{}", uuid::Uuid::new_v4());
+    crate::claude::Connection::open_host(crate::claude_host::Open { host, session, options, hooks_init: None }).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,4 +389,39 @@ mod tests {
         assert_eq!(*start_once(&CELL, &LOCK, || Ok(7)).unwrap(), 7);
         assert_eq!(*start_once(&CELL, &LOCK, || Ok(9)).unwrap(), 7);
     }
+
+    /// TS `openMcpControlQuery`'s options: exactly these keys, no account in the env, the servers only when there are any.
+    #[test]
+    fn mcp_control_options_are_ts_open_mcp_control_query_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let ai = serde_json::json!({"providers": {"claude": {}}});
+        let none = mcp_control_options(&server, &ai, std::ffi::OsStr::new("/opt/claude"), "/work", &serde_json::json!({}));
+        let mut keys: Vec<&str> = none.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["cwd", "env", "pathToClaudeCodeExecutable", "settingSources", "settings"]);
+        assert_eq!(none["settingSources"], serde_json::json!(["user", "project"]));
+        assert_eq!(none["settings"], serde_json::json!({"permissions": {"allow": [], "deny": []}}));
+        assert_eq!(none["env"]["CLAUDE_CODE_ENTRYPOINT"], "ppm");
+        for key in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"] {
+            assert!(none["env"].get(key).is_some(), "buildQueryEnv sets {key}");
+        }
+        let servers = serde_json::json!({"a": {"type": "http", "url": "http://127.0.0.1:9/mcp"}});
+        let some = mcp_control_options(&server, &ai, std::ffi::OsStr::new("/opt/claude"), "/work", &servers);
+        assert_eq!(some["mcpServers"], servers);
+    }
+
+    /// TS `fetchFromSdk`'s options: settings sources, one turn, and the server's own environment.
+    #[test]
+    fn supported_commands_options_are_ts_fetch_from_sdk_s() {
+        let o = supported_commands_options(std::ffi::OsStr::new("/opt/claude"), Path::new("/work"));
+        let mut keys: Vec<&str> = o.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["cwd", "env", "maxTurns", "pathToClaudeCodeExecutable", "settingSources"]);
+        assert_eq!((o["maxTurns"].as_u64(), o["cwd"].as_str()), (Some(1), Some("/work")));
+        // `chatSessionCliEnv(undefined, process.env)`: the server's own env through the spawn wrapper, nothing of PPM's.
+        let expected = crate::chat_session_processes::cli_env_map(std::env::vars().collect(), None);
+        assert_eq!(o["env"], serde_json::json!(expected));
+    }
 }
+

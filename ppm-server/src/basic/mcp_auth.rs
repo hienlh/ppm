@@ -177,6 +177,23 @@ pub(crate) async fn servers_for(s: &Server, cwd: &str) -> Value {
 
 async fn open_control(s: &Server, cwd: &str) -> Result<Control, String> {
     let servers = servers_for(s, cwd).await;
+    if crate::chat::sdk_host::enabled() {
+        // TS `openMcpControlQuery`: the SDK writes the servers to a file of its own (the host, §5).
+        let ai = db(s.clone(), |c| {
+            use rusqlite::OptionalExtension;
+            let raw: Option<String> = c.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0)).optional()?;
+            Ok(raw.and_then(|r| serde_json::from_str::<Value>(&r).ok()).unwrap_or_else(|| json!({})))
+        })
+        .await
+        .unwrap_or_else(|_| json!({}));
+        let options = crate::chat::sdk_host::mcp_control_options(s, &ai, &cli(), cwd, &servers);
+        let mut conn = crate::chat::sdk_host::open_prompt_less(options).await.map_err(|e| e.to_string())?;
+        return match tokio::time::timeout(Duration::from_secs(30), conn.initialize()).await {
+            Ok(Ok(_)) => Ok(Arc::new(tokio::sync::Mutex::new(Some(conn)))),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("Claude did not start".into()),
+        };
+    }
     let mut file = tempfile::NamedTempFile::new_in(&*s.home).map_err(|e| e.to_string())?;
     serde_json::to_writer(&mut file, &json!({"mcpServers": servers})).map_err(|e| e.to_string())?;
     let path = file.path().to_string_lossy().into_owned();

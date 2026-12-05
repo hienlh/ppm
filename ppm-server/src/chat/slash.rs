@@ -15,6 +15,16 @@ pub fn routes() -> Router<Server> {
 
 async fn cli_commands(cwd: &FsPath) -> std::io::Result<Value> {
     let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    if crate::chat::sdk_host::enabled() {
+        // TS `fetchFromSdk`: `supportedCommands()` on a prompt-less query, then its input ends.
+        let options = crate::chat::sdk_host::supported_commands_options(&cli, cwd);
+        let mut conn = crate::chat::sdk_host::open_prompt_less(options).await?;
+        // One control request answered by id, within the handshake's limit (`supported_commands` exists only on the
+        // host path: `claude_host::control_op`).
+        let answer = conn.initialize_with(serde_json::json!({"subtype": "supported_commands"})).await;
+        conn.finish().await?;
+        return Ok(answer?["commands"].clone());
+    }
     let mut conn = Connection::spawn(
         cli.as_ref(),
         cwd,
