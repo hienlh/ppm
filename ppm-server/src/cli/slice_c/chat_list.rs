@@ -48,7 +48,7 @@ fn locale_string(iso: &str) -> String {
 
 /// Every Claude transcript under the config directory's `projects/`, newest first, one per id.
 pub(super) fn claude_sessions(ctx: &CliContext) -> Vec<Listed> {
-    crate::chat::sdk_host::init_cli(open_db_readonly_if_present(ctx).ok().flatten().as_ref());
+    crate::chat::sdk_host::init_cli(open_db_readonly_if_present(ctx).ok().flatten().as_ref(), &ctx.home);
     let all = if crate::chat::sdk_host::enabled() { sdk_listed() } else { disk_listed() };
     with_ppm_titles(ctx, all)
 }

@@ -47,15 +47,21 @@ pub(crate) fn init(on: bool, home: PathBuf) {
     let _ = SETUP.set(Setup { on, home });
 }
 
-/// For a CLI command: the switch from its database when it has one, else the environment's.
-pub(crate) fn init_cli(db: Option<&rusqlite::Connection>) {
+/// For a CLI command: the switch from its database when it has one, else the environment's. `ppm_dir` is the
+/// command's PPM directory.
+pub(crate) fn init_cli(db: Option<&rusqlite::Connection>, ppm_dir: &Path) {
     let on = match db {
         Some(db) => switch_in(db),
         None => env_override().unwrap_or(false),
     };
-    // One folder for every CLI command: a CLI host never writes MCP configs, so a sweep there can only meet its own.
-    let home = std::env::temp_dir().join("ppm-rs-cli-sdk-host");
-    init(on, home);
+    init(on, cli_home(ppm_dir));
+}
+
+/// A CLI host's working folder: inside the user's own PPM directory, never a fixed path in a shared temporary folder
+/// that another account could create first (and then own the host's `bunfig.toml` folder). Apart from the server's
+/// host home (the PPM directory itself), so a CLI host's sweep never meets the server's MCP configs.
+fn cli_home(ppm_dir: &Path) -> PathBuf {
+    ppm_dir.join("sdk-host-cli")
 }
 
 pub(crate) fn enabled() -> bool {
@@ -68,14 +74,31 @@ struct Running {
 }
 
 static RUNNING: OnceLock<Running> = OnceLock::new();
+static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `cell`'s value, made by `make` at most once however many threads ask at the same time: the first caller makes it
+/// while the others wait. A failed `make` leaves the cell empty, so a later call tries again.
+fn start_once<'a, T>(cell: &'a OnceLock<T>, lock: &std::sync::Mutex<()>, make: impl FnOnce() -> Result<T, String>) -> Result<&'a T, String> {
+    if let Some(v) = cell.get() {
+        return Ok(v);
+    }
+    let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(v) = cell.get() {
+        return Ok(v);
+    }
+    let v = make()?;
+    Ok(cell.get_or_init(|| v))
+}
 
 /// The host, started on first use on a runtime of its own, so a blocking reader can wait on it from any thread
-/// (a request handler's blocking closure, the CLI) without holding up the server's runtime.
+/// (a request handler's blocking closure, the CLI) without holding up the server's runtime. Started once: two hosts on
+/// one home would each sweep the other's MCP configs when one of them stops (`after_death`).
 fn running() -> Result<&'static Running, String> {
     let setup = SETUP.get().filter(|s| s.on).ok_or("the SDK host is off")?;
-    if let Some(r) = RUNNING.get() {
-        return Ok(r);
-    }
+    start_once(&RUNNING, &STARTING, || start(setup))
+}
+
+fn start(setup: &Setup) -> Result<Running, String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("sdk-host")
@@ -91,11 +114,7 @@ fn running() -> Result<&'static Running, String> {
         let _entered = rt.enter();
         SdkHost::start(config)
     };
-    // Two first uses at once: the loser's host is shut down and dropped with its runtime.
-    if let Err(Running { host, rt }) = RUNNING.set(Running { host, rt }) {
-        rt.block_on(host.shutdown());
-    }
-    RUNNING.get().ok_or_else(|| "the SDK host did not start".to_owned())
+    Ok(Running { host, rt })
 }
 
 /// Starts the host in the background when the switch is on (server start, §3), so the first read does not wait.
@@ -238,4 +257,59 @@ pub(crate) fn is_lower_uuid(s: &str) -> bool {
             8 | 13 | 18 | 23 => *c == b'-',
             _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    #[test]
+    fn a_cli_host_lives_in_the_ppm_dir_apart_from_the_server_s_host() {
+        let ppm = Path::new("/home/someone/.ppm-rs");
+        let cli = cli_home(ppm);
+        assert!(cli.starts_with(ppm), "{}", cli.display());
+        // Not a fixed name in the shared temporary folder another account could create first.
+        assert!(!cli.starts_with(std::env::temp_dir()), "{}", cli.display());
+        // The server's host home is the PPM dir itself: its `sdk-host/` and `claude-mcp-config/` are not the CLI's.
+        assert_ne!(cli, ppm);
+        assert_ne!(cli.join("claude-mcp-config"), ppm.join("claude-mcp-config"));
+        assert_ne!(cli.join("sdk-host"), ppm.join("sdk-host"));
+    }
+
+    #[test]
+    fn racing_first_uses_start_the_host_once() {
+        static CELL: OnceLock<usize> = OnceLock::new();
+        static LOCK: Mutex<()> = Mutex::new(());
+        let made = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Barrier::new(16));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let (made, gate) = (made.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    gate.wait();
+                    let got = start_once(&CELL, &LOCK, || {
+                        let n = made.fetch_add(1, Ordering::SeqCst);
+                        // Slow, as a real start is, so every other thread arrives while it runs.
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        Ok(n)
+                    });
+                    *got.unwrap() as *const usize as usize
+                })
+            })
+            .collect();
+        let seen: std::collections::HashSet<usize> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(made.load(Ordering::SeqCst), 1, "the host was started more than once");
+        assert_eq!(seen.len(), 1, "every caller got the same host");
+    }
+
+    #[test]
+    fn a_failed_start_is_tried_again_by_the_next_use() {
+        static CELL: OnceLock<u8> = OnceLock::new();
+        static LOCK: Mutex<()> = Mutex::new(());
+        assert_eq!(start_once(&CELL, &LOCK, || Err("no bun".into())).unwrap_err(), "no bun");
+        assert_eq!(*start_once(&CELL, &LOCK, || Ok(7)).unwrap(), 7);
+        assert_eq!(*start_once(&CELL, &LOCK, || Ok(9)).unwrap(), 7);
+    }
 }
