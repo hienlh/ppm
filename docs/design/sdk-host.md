@@ -2,7 +2,8 @@
 
 Status: **design, for anh's review. Nothing is implemented.** Branch `design/sdk-host`, base main c2ec5ca7.
 TS reference: `~/Projects/ppm` d9655127, `@anthropic-ai/claude-agent-sdk` 0.3.322.
-Revision 2 addresses review a35c4c05 (approve with changes): six blockers fixed, open questions cut to three.
+Revision 2 addresses review a35c4c05 (six blockers). Revision 3 addresses its re-check (fragment encoding,
+interleaving, `fileId` on rename and Windows) and records anh's packaging decision (card c4d91d5d).
 
 ## TL;DR
 
@@ -17,9 +18,9 @@ Revision 2 addresses review a35c4c05 (approve with changes): six blockers fixed,
 - The host replaces Rust's own Claude protocol code and its SDK ports (`claude_messages.rs`, the title reader
   `history.rs:316-552`, `chat_fork.rs`'s fork writer). Every place Rust starts `claude` moves to it, the proxy and
   the one-shots included.
-- **Packaging, recommended:** use the `bun` on PATH, as ppm-rs's extension host already does. Without Bun,
-  **Claude stops working entirely**, where today only extensions fail. The alternative is a compiled host
-  (+~100 MB per platform). This is open question 1.
+- **Packaging, decided (anh, card c4d91d5d, 2026-12-05): option C, the `bun` on PATH**, as ppm-rs's extension
+  host already uses. The SDK comes from npm. Without Bun, **Claude stops working entirely**, where today only
+  extensions fail.
 - **Cost:** about +52 MB RSS (reviewer's measurement; mine was +38–41 MB on Bun 1.3.11) and ~70 ms once at host
   start. Each frame costs one extra pipe hop.
 
@@ -69,15 +70,33 @@ decision, a database row, a card or a file guard lives in Rust. The host holds o
 ## 2. Protocol (Rust ↔ host)
 
 **Framing.** One JSON object per line, UTF-8, `\n`-terminated, on the host's stdin (Rust → host) and stdout
-(host → Rust). Each side has a single writer task, so frames never interleave. stderr carries the host's log lines,
-which go to `ppm.log` with a `[sdk-host]` prefix. The host never logs a frame body (bodies carry tokens).
+(host → Rust). Each side has a single writer task that writes whole lines, so no line is ever cut by another.
+stderr carries the host's log lines, which go to `ppm.log` with a `[sdk-host]` prefix. The host never logs a frame
+body (bodies carry tokens).
 
-**Fragments (no size limit per message).** Any frame whose JSON text exceeds 4 MiB is sent as consecutive pieces:
-`{"t":"frag","f":<n>,"data":"<≤4 MiB of the JSON text>","last":false}` … `"last":true`. The receiver concatenates
-the pieces and parses the result as the original frame. Fragments of one frame are never interleaved with other
-frames from the same writer. The only cap is 1 GiB per reassembled frame, a memory bound well above any transcript
-tail Rust reads today. Over it, the request fails with `too_large` (never an empty chat). This replaces the 64 MiB
-`MAX_FRAME` idea: a never-compacted chat's history (`history.rs:57-69`) has no size limit of its own.
+**Fragments (no size limit per message).** A frame whose UTF-8 JSON is over 3 MiB is sent as fragments:
+`{"t":"frag","f":<n>,"k":"<stream key>","data":"<base64>","last":false}` … `"last":true`.
+- **Encoding.** The writer encodes the whole frame to UTF-8 **bytes** (`Buffer.from(json, "utf8")` in the host,
+  `serde_json::to_vec` in Rust) and cuts the bytes into 3 MiB pieces. Each piece is base64 in `data`. The receiver
+  decodes each `data` and appends the **bytes**. It parses the frame (`serde_json::from_slice` / `JSON.parse` of
+  `buf.toString("utf8")`) only after the `last` piece arrives.
+  - A cut can fall inside a multi-byte character, or between the two halves of a surrogate pair. That is harmless,
+    because nothing is decoded as text before the bytes are joined. Never slice the JSON *string* (UTF-16 units in
+    JS): a lone `\ud83d` in a piece is refused by serde_json.
+  - Base64 keeps each line's size fixed, at 4/3 of the piece. Re-escaped JSON text could grow several times.
+- **Line limit.** A fragment line is ≤ 4 MiB + ~200 bytes of envelope. A frame that is not fragmented is ≤ 3 MiB of
+  JSON. The reader therefore refuses any line over **8 MiB**. That is a protocol error: the host is restarted (§3).
+  Neither side ever needs a longer line.
+- **Total limit.** 1 GiB per reassembled frame, a memory bound well above any transcript tail Rust reads today. Over
+  it, the request fails with `too_large` (never an empty chat). This replaces the 64 MiB `MAX_FRAME` idea: a
+  never-compacted chat's history (`history.rs:57-69`) has no size limit of its own.
+- **Interleaving.** Fragments of different frames **interleave**, one fragment per write. The writer keeps one queue
+  per *stream key* `k`: `q:<queryId>` for `ev`/`call`/`cancel`, `id:<n>` for a `res`, `ctl` for everything else.
+  - It takes turns between keys. A small frame (an approval `call`, an `ev` of a running chat) therefore waits
+    behind at most one 4 MiB fragment line (~1–3 ms), never behind a whole 100 MB–1 GiB `session.messages` answer.
+  - **Order within a key is kept:** a key's next frame starts only after its current frame's last fragment, so one
+    query's messages are never reordered.
+  - The receiver keeps one buffer per `f` and drops it if the host restarts.
 
 **Frame kinds.**
 
@@ -156,13 +175,31 @@ Rust's `Access::path()` contents are merged into that one object.
 **`session.*` and files (blocker 6, guard half).** The SDK opens transcripts by path and follows symlinks. Rust's
 guard stays in front of it:
 1. Rust resolves the transcript path, opens it with `open_regular_nofollow`, rejects `protected.refuses` and any
-   path outside the Claude projects root, and sends `path` plus `fileId` (dev+inode on Unix, volume serial + file
-   index on Windows) with the request. A refused path never reaches the host.
-2. For the tail read (file > 5 MB with a bounding boundary), the host opens `path` itself with `O_NOFOLLOW`,
-   compares the `fileId`, and hands the SDK the records through `sessionStore`. The SDK never opens the file.
+   path outside the Claude projects root, and sends `path` plus `fileId` with the request. A refused path never
+   reaches the host.
+   - `fileId` = `{dev, ino}` as **decimal strings**, read the same way on both sides:
+     - Unix: Rust `MetadataExt::dev()/ino()`; host `fs.fstatSync(fd, {bigint: true})`.
+     - Windows: Rust `GetFileInformationByHandle` → `dwVolumeSerialNumber` and
+       `nFileIndexHigh << 32 | nFileIndexLow`; host `fstat` with `{bigint: true}`, whose `dev`/`ino` libuv fills
+       from that same call.
+   - Never a JS `number`: a 64-bit file index above 2^53 would round and mismatch.
+2. For the tail read (file > 5 MB with a bounding boundary), the host opens `path` itself, compares the `fileId`,
+   and hands the SDK the records through `sessionStore`. The SDK never opens the file.
+   - Unix: `O_NOFOLLOW`.
+   - Windows: Node has no `O_NOFOLLOW`, so the host first `lstat`s the path (refusing a symlink or junction), then
+     opens it and compares the open handle's `fileId`. A swap between the two shows as a mismatch.
 3. For the cases where TS lets the SDK read by path (≤ 5 MB, or no bounding boundary), the host re-checks with
    `lstat` + `fileId` just before the call. A same-user process swapping the file in that window is the residual
-   risk; TS has no guard at all here. Whether to close it fully is open question 3.
+   risk; TS has no guard at all here. Whether to close it fully is the open question in §8.
+4. **A mismatch is not an attack by default.** After every turn, the vault redactor replaces the transcript by
+   rename (`vault/redactor.rs:305`), which gives it a new inode. A read that lands between Rust's open and the
+   host's therefore mismatches innocently.
+   - The host answers `{"code":"file_changed"}`. Rust then reopens, re-runs the whole guard on the new file, and
+     retries **once**.
+   - If that mismatches too, Rust waits until the redactor's `working` set no longer holds the session (bounded at
+     2 s), then retries one last time.
+   - A `file_changed` never becomes an error or an empty chat in the UI. Only a real guard refusal (symlink,
+     protected file, outside the root) is an error, as today.
 
 `session.fork` and `session.rename` get the same check of the source path. `session.list` lists a directory Rust
 has checked (the project's folder under the Claude projects root).
@@ -244,11 +281,14 @@ has checked (the project's folder under the Claude projects root).
 | **B. Ship a Bun runtime** next to the binary + host `.js` | +~100 MB | Like A, but two files; nothing gained over A. |
 | **C. Use `bun` on PATH** + host `.js` in `app/` | +~50 KB | Bun is already required for extensions. The SDK comes from npm, as an exact-pinned dependency of the main package (`0.3.322`), so npm also installs its optional platform CLI (~320 MB), as TS's npm package does. The host is bundled with `--external @anthropic-ai/claude-agent-sdk` and resolves it from `node_modules` up the tree. The cutover folder already carries `node_modules/` and a `package.json` pinning the SDK (`docs/cutover.md:62`). |
 
-**Proposal: C, with a Bun version floor.** The host refuses to start on Bun < 1.3.11 on Linux/macOS or < 1.4.4 on
-Windows. A missing or old Bun shows as a Claude chat error that names the fix (install or upgrade Bun) and as a
-WARN at server start. A is the fallback, if anh wants installs that need no Bun; only packaging changes, not the
-protocol. In both cases the CLI that runs is the one Rust resolves today (PATH `claude` / `PPM_RS_CLAUDE_CLI`),
-passed as `pathToClaudeCodeExecutable`, as TS's compiled build does.
+**Decision: C, with a Bun version floor** (anh, card c4d91d5d, 2026-12-05).
+- The host refuses to start on Bun < 1.3.11 on Linux/macOS or < 1.4.4 on Windows.
+- A missing or old Bun shows as a Claude chat error that names the fix (install or upgrade Bun), and as a WARN at
+  server start.
+- The CLI that runs is the one Rust resolves today (PATH `claude` / `PPM_RS_CLAUDE_CLI`), passed as
+  `pathToClaudeCodeExecutable`, as TS's compiled build does.
+- *If ever needed later:* A (a compiled host) changes packaging only, not the protocol. It would bring back the
+  redistribution question, because the SDK would then sit inside our packages.
 
 ## 5. RAM, latency, security, Windows
 
@@ -259,8 +299,9 @@ passed as `pathToClaudeCodeExecutable`, as TS's compiled build does.
 - **Latency.** One extra hop per frame, plus a JSON parse and stringify on each side: tens of µs for an ordinary
   frame, roughly 1–3 ms per MB for a big tool result (estimate; step 1 measures p50/p99 on `p5-chat`). CLI boot
   (~1.4 s) is unchanged. Host start is paid once per server.
-- **Event loop.** `session.*` ops run in one Bun Worker inside the host, so a large history read never delays live
-  streams.
+- **Event loop and pipe.** `session.*` ops run in one Bun Worker inside the host, so reading a large history does
+  not stop the host's loop. Its answer is fragmented and interleaved per stream key (§2), so sending it delays a
+  live chat's frames by at most one fragment line (~1–3 ms), approvals included.
 - **Secrets.** Tokens and MCP tokens never appear on any argv: options travel on the pipe and MCP servers go into a
   0600 file (§2). The host logs op names and ids only. The CLI's env carries `CLAUDE_CODE_OAUTH_TOKEN`, as in TS
   and ppm-rs today (readable only by the same user).
@@ -307,8 +348,8 @@ Every step is checked with paired suites against TS d9655127, run through `ppm-r
 | # | Step | Proof | Rust removed after |
 |---|---|---|---|
 | 0 | Inventory: each Rust spawner's TS counterpart, final op and option list. Doc only. | Review | none |
-| 1 | Host skeleton (`scripts/sdk-host/`): hello/gen, fragments, ping, shutdown, Worker for `session.*`, bunfig/dotenv off. Rust `sdk_host` module: spawn, framing, health, restart, crash loop, sweep, Job object. Windows inheritance measured on the VM. | Unit tests with a fake host (fragments over 1 GiB-1, a stale `reply` of an old gen or closed `q` dropped); new `p16-sdk-host-life.mjs` (kill -9 the host mid-turn → turn error, sweep, restart, resume); bunfig/`.env` test; RSS/latency numbers | none |
-| 2 | `session.messages`, `session.info`, `session.list`, with the Rust path guard | `basic-big-transcripts`, `basic-chat-reads`, `basic-chat`, `basic-chat-search`, `basic-turns`, `p15-cli-chat`; a symlinked/protected transcript refused; a > 64 MiB never-compacted chat read whole; corpus diff of `/messages` and titles over `~/.claude/projects` (read-only copies), old Rust vs host | `claude_messages.rs` (but `compactions_from`), `history.rs:316-552` |
+| 1 | Host skeleton (`scripts/sdk-host/`): hello/gen, fragments, ping, shutdown, Worker for `session.*`, bunfig/dotenv off. Rust `sdk_host` module: spawn, framing, health, restart, crash loop, sweep, Job object. Windows inheritance measured on the VM. | Unit tests with a fake host: fragments up to 1 GiB−1 and `too_large` above; a frame whose 3 MiB cut falls inside a surrogate pair (emoji) and inside a 3-byte UTF-8 character, parsed intact; a line over 8 MiB refused; a 200 MB `res` interleaved with a running query's `ev`/`call` frames, the `call` arriving within one fragment and each key's order kept; a stale `reply` of an old gen or closed `q` dropped; new `p16-sdk-host-life.mjs` (kill -9 the host mid-turn → turn error, sweep, restart, resume); bunfig/`.env` test; RSS/latency numbers | none |
+| 2 | `session.messages`, `session.info`, `session.list`, with the Rust path guard | `basic-big-transcripts`, `basic-chat-reads`, `basic-chat`, `basic-chat-search`, `basic-turns`, `p15-cli-chat`; a symlinked/protected transcript refused; the transcript renamed (redactor-style) between Rust's open and the host's → `file_changed`, retried, full history answered, never empty; a `fileId` above 2^53 (unit test on the decimal-string compare, plus a Windows NTFS file with a large index on the VM); a > 64 MiB never-compacted chat read whole; corpus diff of `/messages` and titles over `~/.claude/projects` (read-only copies), old Rust vs host | `claude_messages.rs` (but `compactions_from`), `history.rs:316-552` |
 | 3 | `session.fork`, `session.rename` | `basic-chat-fork`, `p15-cli-chat` (rename; `docs/deviations.md:128` re-checked) | `chat_fork.rs` `fork_prefix` |
 | 4 | **Chat turns, in one piece:** `buildQueryEnv` port; `claude_spawn.rs` builds options; `query.open/send/endInput/interrupt/close`; PreToolUse/PostToolUse/PostToolUseFailure callbacks; the parked CLI, warm and spare CLIs, adoption by a turn; `query.control` for `/context`, `/btw`, background tasks, effort `getSettings`; the no-overlap rule | `p5-claude-initialize.py`, `p5-chat`, `p6-chat`, `p6-controls`, `p15-warm-cli`, `basic-chat-send`, `basic-chat-status`, `p5-approval`, `basic-approvals`, `p8-allowed-tools`, `p15-smart-approval-core`, `p8-remembered-approvals`, `basic-file-changes`, `basic-provider-file-capture`, `p2-chat-mode`, `p8-shared-context`, `p15-memguard`, `p8-tab-tools`, `p8-spec-mcp`, `p9-db-mcp`, `p9-design-mcp`; env test (§5); resume-while-old-CLI-alive test | `Connection` chat path, the control plumbing in `socket.rs`, `claude_live.rs`, the Controller |
 | 5 | `UserPromptSubmit` hook (new to Rust): the prompt-turn binding TS does in `claude-prompt-turn-binder.ts` | The suites that read turn ids (`basic-turns`, `p8-assistant-task-restart`, card-reply flows in `p8-assistant*`) | none |
@@ -330,15 +371,14 @@ Removed in total: ~700 lines of `claude.rs` protocol/handshake code (and its tes
 - **Windows handle inheritance** (was Q7): measured in step 1. FFI only if the measurement shows a leak.
 - **SDK and CLI versions** (was Q4): follow TS. The SDK is pinned to the same version as the TS reference, and the
   CLI is the `claude` on PATH. An SDK bump is a version change plus the paired suites, as in TS.
+- **Packaging** (was the first open question; anh, card c4d91d5d, 2026-12-05): option C, the `bun` on PATH, with
+  the version floor of §4. A compiled host (A) stays only as a later option (§4).
+- **Redistribution** (was the second open question): closed by that decision. Under C, ppm-rs's packages do not
+  contain the SDK; npm fetches it from Anthropic's registry, as for TS's npm package. It would come back only with A.
 
-## 8. Open questions for anh
+## 8. Open question for anh
 
-1. **Bun required, or a compiled host?** C (recommended) needs Bun ≥ 1.3.11 (≥ 1.4.4 on Windows) on every install.
-   Without it **Claude stops working**, where today only extensions fail. A ships a compiled host, about +100 MB
-   per platform, and Claude works with no Bun.
-2. **Redistribution (with hienlh).** Under A, ppm-rs's npm packages contain the SDK's code, as TS's binary archives
-   already do. Under C, npm fetches it from Anthropic's registry. This is a fact to decide on, not legal advice.
-3. **Keep ppm-rs's own fixes around the host calls?** Rust keeps the nofollow + protected-file guard before every
+1. **Keep ppm-rs's own fixes around the host calls?** Rust keeps the nofollow + protected-file guard before every
    `session.*` call (§2); TS has none. The SDK-reads-by-path cases keep a small swap window. Should we close it fully,
    by always feeding the SDK from the host's own `O_NOFOLLOW` read through `sessionStore`? That may differ from TS
    on files over 5 MB with no bounding compaction. The same question applies to the other places where ppm-rs
