@@ -30,12 +30,22 @@ pub(crate) struct Resolved {
 /// skipped. Nothing found is an error: the caller refuses to start Codex rather than spawn a bare name, which the OS
 /// would look up again from the project's directory.
 pub(crate) fn resolve(override_cli: Option<OsString>, path_env: Option<&OsStr>, cwd: Option<&Path>) -> Result<Resolved, String> {
+    resolve_for(override_cli, path_env, cwd, cfg!(windows))
+}
+
+/// [`resolve`] with the platform's file-name rule as an argument, so the Windows rule is tested on every platform.
+fn resolve_for(override_cli: Option<OsString>, path_env: Option<&OsStr>, cwd: Option<&Path>, windows: bool) -> Result<Resolved, String> {
+    // Joined with the server's directory, a path must come out absolute. On Windows a drive-relative one (`D:tools\codex`)
+    // does not: joining replaces the directory with it, and the OS would read it against that drive's current folder.
     let absolute = |p: &Path| -> Result<PathBuf, String> {
         if p.is_absolute() {
             return Ok(p.to_path_buf());
         }
-        cwd.map(|cwd| cwd.join(p)).ok_or_else(|| {
+        let cwd = cwd.ok_or_else(|| {
             format!("Codex CLI not resolved: {} is relative and this server's working directory cannot be read", p.display())
+        })?;
+        Some(cwd.join(p)).filter(|joined| joined.is_absolute()).ok_or_else(|| {
+            format!("Codex CLI not resolved: {} is not an absolute path once taken from this server's directory", p.display())
         })
     };
     if let Some(given) = override_cli {
@@ -43,29 +53,39 @@ pub(crate) fn resolve(override_cli: Option<OsString>, path_env: Option<&OsStr>, 
         let found = if given.is_empty() {
             None
         } else if named.components().count() > 1 {
-            Some(absolute(named)?).filter(|file| runnable(file))
+            Some(os_file(&absolute(named)?, windows)).filter(|file| runnable(file))
         } else {
-            on_path(&given, path_env, &absolute)?
+            on_path(&given, path_env, &absolute, windows)?
         };
         return found.map(|path| Resolved { path, source: "PPM_RS_CODEX_CLI" }).ok_or_else(|| {
             format!("Codex CLI not found: PPM_RS_CODEX_CLI names {}, which is not a file this server may run", named.display())
         });
     }
-    on_path(OsStr::new("codex"), path_env, &absolute)?
+    on_path(OsStr::new("codex"), path_env, &absolute, windows)?
         .map(|path| Resolved { path, source: "PATH" })
         .ok_or_else(|| "Codex CLI not found: no `codex` on this server's PATH that it may run".to_owned())
 }
 
-/// The first `PATH` entry holding `name` as a file this process may execute (Windows: with `.exe`, which is all
-/// `Command` appends), as an absolute path.
-fn on_path(name: &OsStr, path_env: Option<&OsStr>, absolute: &dyn Fn(&Path) -> Result<PathBuf, String>) -> Result<Option<PathBuf>, String> {
-    let name = if cfg!(windows) && Path::new(name).extension().is_none() {
-        let mut n = name.to_owned();
-        n.push(".exe");
-        n
+/// The file the OS runs for `path`: on Windows a name with no extension is its `.exe`, which is what `Command` appends,
+/// for a name looked up on `PATH` and for a path with a directory alike.
+fn os_file(path: &Path, windows: bool) -> PathBuf {
+    if windows && path.extension().is_none() {
+        let mut file = path.as_os_str().to_owned();
+        file.push(".exe");
+        file.into()
     } else {
-        name.to_owned()
-    };
+        path.to_path_buf()
+    }
+}
+
+/// The first `PATH` entry holding `name` (by [`os_file`]'s rule) as a file this process may execute, as an absolute path.
+fn on_path(
+    name: &OsStr,
+    path_env: Option<&OsStr>,
+    absolute: &dyn Fn(&Path) -> Result<PathBuf, String>,
+    windows: bool,
+) -> Result<Option<PathBuf>, String> {
+    let name = os_file(Path::new(name), windows);
     for dir in std::env::split_paths(path_env.unwrap_or_default()).filter(|dir| !dir.as_os_str().is_empty()) {
         let candidate = absolute(&dir)?.join(&name);
         if runnable(&candidate) {
@@ -245,6 +265,29 @@ mod tests {
         assert!(!project.join("bin/ran-project").exists(), "the project's codex ran");
     }
 
+    /// Windows' rule, checked here with `windows: true`: a name with no extension runs as its `.exe`, whether it comes with a
+    /// directory or from `PATH`. And a path that joining with the server's directory leaves relative is refused.
+    #[test]
+    fn the_windows_exe_rule_holds_for_a_path_and_a_name_and_a_join_must_come_out_absolute() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools = tmp.path().join("tools");
+        let exe_file = exe(&tools, "codex.exe", "win", 0o755);
+        let cwd = Some(tmp.path());
+        let pinned = Ok(Resolved { path: exe_file.clone(), source: "PPM_RS_CODEX_CLI" });
+        assert_eq!(resolve_for(Some(tools.join("codex").into()), None, cwd, true), pinned);
+        assert_eq!(resolve_for(Some("./tools/codex".into()), None, cwd, true), pinned);
+        assert_eq!(resolve_for(Some(tools.join("codex.exe").into()), None, cwd, true), pinned);
+        assert_eq!(resolve_for(None, Some(tools.as_os_str()), cwd, true), Ok(Resolved { path: exe_file, source: "PATH" }));
+        // Without the Windows rule only the name as given counts: there is no `codex` in `tools`.
+        assert!(resolve_for(Some(tools.join("codex").into()), None, cwd, false).is_err());
+        assert!(resolve_for(None, Some(tools.as_os_str()), cwd, false).is_err());
+
+        // A server directory that is itself relative stands in for a join that stays relative (Windows' `D:tools`).
+        let relative = resolve_for(Some("./tools/codex".into()), None, Some(Path::new("server")), true).unwrap_err();
+        assert!(relative.contains("not an absolute path"), "{relative}");
+        assert!(resolve_for(None, Some(OsStr::new("tools")), Some(Path::new("server")), false).is_err());
+    }
+
     #[test]
     fn the_version_is_the_first_line_codex_prints() {
         let tmp = tempfile::tempdir().unwrap();
@@ -255,5 +298,27 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&quiet, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(version(&quiet), "--version printed nothing");
+    }
+}
+
+// The two Windows forms on Windows itself: `C:\tools\codex` with only `codex.exe` on disk, and a drive-relative path.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_override_without_exe_runs_its_exe_and_a_drive_relative_path_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("codex.exe");
+        std::fs::write(&file, b"MZ").unwrap();
+        let cwd = Some(tmp.path());
+        assert_eq!(resolve(Some(tmp.path().join("codex").into()), None, cwd), Ok(Resolved { path: file.clone(), source: "PPM_RS_CODEX_CLI" }));
+        assert_eq!(resolve(None, Some(tmp.path().as_os_str()), cwd), Ok(Resolved { path: file, source: "PATH" }));
+        for drive_relative in [r"D:tools\codex.exe", r"D:tools\codex"] {
+            let refused = resolve(Some(drive_relative.into()), None, cwd).unwrap_err();
+            assert!(refused.contains("not an absolute path"), "{drive_relative}: {refused}");
+        }
+        let refused = resolve(None, Some(OsStr::new("D:tools")), cwd).unwrap_err();
+        assert!(refused.contains("not an absolute path"), "{refused}");
     }
 }
