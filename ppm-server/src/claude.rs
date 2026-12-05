@@ -1,6 +1,6 @@
 use crate::accounts::CliLogin;
 use serde_json::{json, Value};
-use std::{collections::HashMap, io, path::Path, process::Stdio, sync::{Arc, Mutex}};
+use std::{collections::{HashMap, VecDeque}, io, path::Path, process::Stdio, sync::{Arc, Mutex}};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, ChildStdout, Command},
@@ -16,6 +16,8 @@ pub struct Connection {
     input: ProviderInput,
     output: BufReader<ChildStdout>,
     partial_frame: Vec<u8>,
+    /// Frames the CLI wrote before it answered a handshake, handed to the next `receive` calls in order.
+    early: VecDeque<Value>,
     /// Control requests PPM itself sent outside the turn (`/btw`, `/context-usage`), answered by id as frames are read.
     /// Closed, failing every waiter, when the output ends or the connection is dropped.
     router: RouterCloser,
@@ -228,6 +230,7 @@ impl Connection {
             input,
             output,
             partial_frame: Vec::new(),
+            early: VecDeque::new(),
             router: RouterCloser::default(),
         })
     }
@@ -252,6 +255,14 @@ impl Connection {
 
     /// The next frame, after handing any answer to a `Controller` request to its waiter.
     pub async fn receive(&mut self) -> io::Result<Value> {
+        if let Some(frame) = self.early.pop_front() {
+            return Ok(frame);
+        }
+        self.receive_routed().await
+    }
+
+    /// The next frame read from the CLI, after handing any answer to a `Controller` request to its waiter.
+    async fn receive_routed(&mut self) -> io::Result<Value> {
         loop {
             let frame = match self.receive_frame().await {
                 Ok(frame) => frame,
@@ -313,17 +324,28 @@ impl Connection {
             &json!({"type":"control_request","request_id":id,"request":request}),
         )
         .await?;
-        let frame = self.receive().await?;
-        let response = &frame["response"];
-        if frame["type"] != "control_response"
-            || response["request_id"] != id
-            || response["subtype"] != "success"
-        {
-            return Err(io::Error::other(
-                "Claude rejected the initialization handshake",
-            ));
+        // The answer is matched by its request id, as the SDK does (`pendingControlResponses`): a CLI resuming a chat
+        // may first write a title change or orphaned tasks' notices, which the turn loop still gets, in order.
+        loop {
+            let frame = self.receive_routed().await?;
+            let response = &frame["response"];
+            if frame["type"] != "control_response" {
+                self.early.push_back(frame);
+                continue;
+            }
+            if response["request_id"] != id {
+                // An answer nobody waits for never reaches the turn loop (the SDK keeps it aside).
+                continue;
+            }
+            if response["subtype"] == "success" {
+                return Ok(response["response"].clone());
+            }
+            let reason = response["error"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            return Err(io::Error::other(match reason {
+                Some(reason) => format!("Claude rejected the initialization handshake: {reason}"),
+                None => "Claude rejected the initialization handshake".to_owned(),
+            }));
         }
-        Ok(response["response"].clone())
     }
 
     pub async fn cancel(mut self) -> io::Result<()> {
@@ -549,6 +571,56 @@ mod tests {
         let out2 = cmd2.output().await.expect("spawn /bin/sh");
         assert!(out2.status.success());
         assert_eq!(String::from_utf8_lossy(&out2.stdout), "<unset>|/tmp/rg.conf|kept");
+    }
+
+    /// CLI 2.1.332 resuming a chat writes `session_title_changed` (a renamed chat) or `task_notification`s
+    /// (background tasks orphaned by the last exit) before it answers `initialize`. The SDK matches the answer by
+    /// request id and streams the rest; so does the handshake here, and a refusal carries the CLI's own words.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initialize_hands_on_frames_written_before_its_answer_and_reports_the_clis_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli.py");
+        std::fs::write(&cli, r#"#!/usr/bin/env python3
+import json, sys
+def send(obj):
+    print(json.dumps(obj), flush=True)
+for line in sys.stdin:
+    f = json.loads(line)
+    r = f.get("request", {})
+    if f.get("type") != "control_request":
+        continue
+    if r.get("subtype") == "initialize" and r.get("refuse"):
+        send({"type": "control_response", "response": {"subtype": "error", "request_id": f["request_id"], "error": "Unknown hook callback: capture-write"}})
+    elif r.get("subtype") == "initialize":
+        send({"type": "system", "subtype": "session_title_changed", "title": "PPM web", "session_id": "s"})
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": "nobody-asked", "response": {}}})
+        send({"type": "system", "subtype": "task_notification", "task_id": "t1", "status": "stopped", "session_id": "s"})
+        send({"type": "system", "subtype": "task_notification", "task_id": "t2", "status": "stopped", "session_id": "s"})
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": f["request_id"], "response": {"commands": []}}})
+    else:
+        send({"type": "system", "subtype": "after", "seen": r.get("subtype")})
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let quick = std::time::Duration::from_secs(10);
+
+        let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
+        let answer = tokio::time::timeout(quick, conn.initialize()).await.unwrap().expect("the answer follows the early frames");
+        assert_eq!(answer, json!({"commands": []}));
+        // The frames written before the answer reach the turn loop in order; an answer nobody waits for does not.
+        let early: Vec<Value> = vec![conn.receive().await.unwrap(), conn.receive().await.unwrap(), conn.receive().await.unwrap()];
+        assert_eq!(early[0]["subtype"], "session_title_changed");
+        assert_eq!((early[1]["task_id"].clone(), early[2]["task_id"].clone()), (json!("t1"), json!("t2")));
+        conn.send(&json!({"type":"control_request","request_id":"r2","request":{"subtype":"ping"}})).await.unwrap();
+        let next = tokio::time::timeout(quick, conn.receive()).await.unwrap().unwrap();
+        assert_eq!((next["subtype"].clone(), next["seen"].clone()), (json!("after"), json!("ping")));
+        conn.cancel().await.unwrap();
+
+        let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
+        let err = tokio::time::timeout(quick, conn.initialize_with(json!({"subtype":"initialize","refuse":true}))).await.unwrap().unwrap_err();
+        assert_eq!(err.to_string(), "Claude rejected the initialization handshake: Unknown hook callback: capture-write");
+        conn.cancel().await.unwrap();
     }
 
     #[cfg(unix)]
