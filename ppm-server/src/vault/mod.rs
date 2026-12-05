@@ -115,7 +115,7 @@ fn unlock_failure_resp(f: UnlockFailure) -> Response {
     }
 }
 
-fn open_db_for(s: &Server) -> Result<rusqlite::Connection, VaultError> {
+fn open_db_for(s: &Server) -> Result<storage::Db, VaultError> {
     storage::open_known(&s.home, Some(s.db_id)).map_err(|_| {
         VaultError::with_status(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -890,7 +890,7 @@ async fn post_answer_card(
             b,
             &s.vault.kdf_lock,
             &s.vault.grants,
-            move || open_db_for(&s2),
+            move || open_db_for(&s2).map(storage::Db::detach),
         )
         .await;
     match outcome {
@@ -948,7 +948,7 @@ mod tests {
 
     fn scratch_db() -> (tempfile::TempDir, rusqlite::Connection) {
         let dir = tempfile::tempdir().unwrap();
-        let db = storage::open(dir.path()).unwrap();
+        let db = storage::open(dir.path()).unwrap().detach();
         (dir, db)
     }
 
@@ -1208,7 +1208,7 @@ mod tests {
                 serde_json::from_value(json!({ "approved": true })).ok(),
                 &kdf_lock,
                 &grants,
-                move || Ok(storage::open(&h1).unwrap()),
+                move || Ok(storage::open(&h1).unwrap().detach()),
             )
             .await;
         assert!(matches!(out, AnswerOutcome::Ok(_)));
@@ -1236,7 +1236,7 @@ mod tests {
                 serde_json::from_value(json!({ "approved": true, "giveToAi": true, "password": seal_pw })).ok(),
                 &kdf_lock,
                 &grants,
-                move || Ok(storage::open(&h2).unwrap()),
+                move || Ok(storage::open(&h2).unwrap().detach()),
             )
             .await;
         assert!(matches!(
@@ -1253,7 +1253,7 @@ mod tests {
                 serde_json::from_value(json!({ "approved": true, "password": seal_pw })).ok(),
                 &kdf_lock,
                 &grants,
-                move || Ok(storage::open(&h3).unwrap()),
+                move || Ok(storage::open(&h3).unwrap().detach()),
             )
             .await;
         let AnswerOutcome::Ok(v) = ok_shown else {

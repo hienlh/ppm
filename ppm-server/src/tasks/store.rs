@@ -78,7 +78,7 @@ pub enum TelegramUpdateOutcome {
     Error(String),
 }
 
-pub fn open_db(s: &Server) -> Result<Connection, String> {
+pub fn open_db(s: &Server) -> Result<crate::storage::Db, String> {
     crate::storage::open_known(&s.home, Some(s.db_id)).map_err(|e| e.to_string())
 }
 

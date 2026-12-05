@@ -71,7 +71,7 @@ pub trait Backend: Send + Sync {
 pub struct ServerBackend(pub Server, pub Option<std::sync::Arc<super::client::Client>>);
 
 impl ServerBackend {
-    fn db(&self) -> Result<Connection, String> {
+    fn db(&self) -> Result<crate::storage::Db, String> {
         crate::storage::open_known(&self.0.home, Some(self.0.db_id)).map_err(|e| e.to_string())
     }
     fn with<T>(&self, default: T, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> T {

@@ -1048,7 +1048,7 @@ impl Clock for SystemClock {
     }
 }
 
-fn open(s: &Server) -> Result<Connection, String> {
+fn open(s: &Server) -> Result<crate::storage::Db, String> {
     crate::storage::open_known(&s.home, Some(s.db_id)).map_err(|e| e.to_string())
 }
 

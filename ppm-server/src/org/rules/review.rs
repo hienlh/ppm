@@ -281,7 +281,7 @@ mod tests {
 
     fn scratch() -> (tempfile::TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::storage::open(dir.path()).unwrap();
+        let db = crate::storage::open(dir.path()).unwrap().detach();
         (dir, db)
     }
 
