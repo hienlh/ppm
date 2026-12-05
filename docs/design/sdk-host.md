@@ -338,8 +338,10 @@ rename must never produce an error or an empty chat:
   SIGTERMs it 2 s later and SIGKILLs it 5 s after that (`sdk.mjs`, `jXe=2000`); that is all TS gives a closed CLI.
   Rust sends `groupGraceMs: 7000`, so the host SIGKILLs the group at the SDK's own 7 s and never earlier: a CLI still
   writing the stopped turn into its transcript is not cut short. The session's next open waits for that close to be
-  answered, at most 8 s, before the no-overlap rule (§3) may kill anything; a CLI usually exits within a few hundred
-  ms of its input closing, so only a stuck one makes the next message wait.
+  answered, at most 8 s, before the no-overlap rule (§3) may kill anything. Measured with the real CLI (2.1.322)
+  against a fake API, 5 runs each: an idle CLI exits 4-14 ms after its input closes; one mid-turn does not exit on
+  its input closing at all, and exits ~10 ms after the SDK's SIGTERM, i.e. ~2.01 s after the close. So the message
+  after a Stop mid-turn waits ~2 s; only a CLI ignoring SIGTERM makes it wait the full grace.
 - **Windows.**
   - The host runs in a Job object with `KILL_ON_JOB_CLOSE`, so the host and its CLIs end with Rust.
   - **Measure before writing any FFI (step 1).** Does a CLI spawned by the host inherit the host's stdin/stdout pipe
