@@ -90,3 +90,14 @@ Remeasured through the real host (`stop_measure.rs`, real CLI, 3 runs per scenar
 | tool, `sigtermAfterMs: 100` | 223–225 | 396–405 |
 
 All twelve host runs and the twelve SDK-level (i)/(ii) runs above group into one transcript per scenario (`norm.py`).
+
+Suites, binary built from this change, switch off then on: p5-chat (29 s / 29 s), basic-chat-send, all 26 p10 suites
+and p15-memguard (10 s / 10 s) pass both ways. Three failures, none from this change:
+
+- p2-chat-mode fails at "raise … the card" both ways, and the same on the step 7 binary. This is the suite's own race
+  with TS's teardown, fixed in the suite on another branch.
+- p10-vault fails "PUT /api/settings/ai enable vault tools" both ways, and the same on the step 7 binary.
+- p10-speech failed once with the switch on, on a download progress count (`receivedBytes` 20480 vs 32768). It
+  passed when run again in both positions.
+
+`cargo test -p ppm-server`: 2253 passed, 0 failed. `ppm-sdk-host` `query_ops`: 10 passed.
