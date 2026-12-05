@@ -472,3 +472,38 @@ async fn a_close_is_answered_as_soon_as_the_cli_has_exited() {
     }
     host.shutdown().await;
 }
+
+/// A Stop's close (`sigtermAfterMs: 100`, ppm-server's `STOP_SIGTERM_MS`) SIGTERMs a CLI stuck in its turn at 100 ms,
+/// where a plain close leaves it to the SDK's SIGTERM at 2 s (`sdk.mjs`, `jXe = 2000`). Either way the CLI exits on
+/// its own SIGTERM, inside the group grace. The fake exits 1 ms after SIGTERM and not on its input closing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_s_close_sigterms_the_cli_at_100_ms_where_the_sdk_waits_2_s() {
+    let f = fixture();
+    let (config, _logs) = config(&f.home);
+    let host = SdkHost::start(config);
+    ready(&host, 1).await;
+    let mut took = vec![];
+    for (q, session, args) in [
+        ("q9a", "99999999-9999-4999-8999-99999999999a", json!({"groupGraceMs": 7000, "sigtermAfterMs": 100})),
+        ("q9b", "99999999-9999-4999-8999-99999999999b", json!({"groupGraceMs": 7000})),
+    ] {
+        let _rx = host.watch_query(q, Some(session));
+        let opened = host
+            .request("query.open", json!({"q": q, "options": f.options(session, &[("FAKE_CLI_TERM_DELAY_MS", "1")]), "canUseTool": true}))
+            .await
+            .unwrap();
+        let pid = opened["pid"].as_u64().unwrap();
+        host.request("query.control", json!({"q": q, "method": "initializationResult"})).await.unwrap();
+        let mut close = args.clone();
+        close["q"] = json!(q);
+        let asked = std::time::Instant::now();
+        let closed = host.request("query.close", close).await.unwrap();
+        took.push(asked.elapsed());
+        assert_eq!(closed["exited"], true, "{closed}");
+        assert!(f.records().contains(&json!({"exitedOnTerm": pid})), "{q}: the CLI exited on its own SIGTERM");
+    }
+    assert!(took[0] >= Duration::from_millis(90) && took[0] < Duration::from_millis(1000), "SIGTERM at 100 ms: {:?}", took[0]);
+    assert!(took[1] >= Duration::from_millis(1900) && took[1] < Duration::from_millis(3000), "the SDK's own SIGTERM at 2 s: {:?}", took[1]);
+    host.shutdown().await;
+}
