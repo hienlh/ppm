@@ -321,9 +321,13 @@ rename must never produce an error or an empty chat:
     the two cannot disagree. It uses that one function too.
   - The host passes `env` untouched and never merges its own `process.env`. It is started with a cleared env (§3),
     so nothing of the server's env reaches the CLI unless Rust put it in `env`.
-  - **Test:** start a chat with no account, with a poisoned `ANTHROPIC_API_KEY` in the server env and in the
-    project's `.env`, and assert the CLI sees `""` (fake CLI prints its env). The same test with a poisoned `.env`
-    in `$HOME` and a `~/.bunfig.toml` that sets `env` checks that the host itself does not load them.
+  - **Test:** as TS (`claude-agent-sdk.ts:565`), a key in the server's own env with no setting or account is the
+    shell's and reaches the CLI; what is kept out is the project's `.env`. Start the CLI in a project whose `.env`
+    sets the auth keys, with no key in the server env, and assert the CLI sees `""` for each, while a variable only
+    that `.env` sets does reach it (fake CLI prints its env), so the trap is live (`query_ops.rs`). The paired suites,
+    which run with a key in the server's env and reach the fake API with the switch on, check the shell precedence.
+    The same test with a poisoned `.env` in `$HOME` and a `~/.bunfig.toml` that sets `env` checks that the host
+    itself does not load them (`host_life.rs`).
 - **PATH.** Rust passes the env and the CLI path explicitly. The host's own PATH matters only for finding `node`
   when `executable: "node"` is set (a `.js` CLI on Windows, `needsNodeInterpreter`).
 - **Process groups (Unix).** The host's spawn is a port of `claude-cli-process-group.ts`: `detached: true`, then on
