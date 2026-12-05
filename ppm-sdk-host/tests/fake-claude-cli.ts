@@ -109,7 +109,9 @@ process.stdin.on("data", (chunk) => {
     } else if (frame.type === "user") {
       record({ user: frame });
       const content = frame.message?.content;
-      void turn(typeof content === "string" ? content : "");
+      // A string prompt reaches the CLI as text blocks (the SDK's `query({prompt: string})`).
+      const text = typeof content === "string" ? content : Array.isArray(content) ? content.filter((b: any) => b?.type === "text").map((b: any) => b.text).join("") : "";
+      void turn(text);
     }
   }
 });

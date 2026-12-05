@@ -35,6 +35,7 @@ pub(crate) mod claude_messages;
 pub(crate) mod claude_spare;
 pub(crate) mod claude_spawn;
 pub(crate) mod claude_warm;
+pub(crate) mod one_shot_spare;
 pub mod sessions;
 pub mod branches;
 pub mod bookmarks;

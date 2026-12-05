@@ -115,6 +115,81 @@ fn proxy_workspace(home: &Path) -> PathBuf {
     dir
 }
 
+/// A proxy turn's Claude: its own CLI, or (the OAuth bridges, `ai.claude_sdk_host` on) a query on the SDK host.
+/// Both are read as the CLI's stream-json lines.
+enum ClaudeRun {
+    Cli(tokio::process::Child, BufReader<tokio::process::ChildStdout>),
+    Host(Option<crate::claude::Connection>),
+}
+
+impl ClaudeRun {
+    /// One line, as `read_line`: 0 at the end of the output.
+    async fn read_line(&mut self, line: &mut String) -> std::io::Result<usize> {
+        match self {
+            ClaudeRun::Cli(_, reader) => reader.read_line(line).await,
+            ClaudeRun::Host(conn) => {
+                let Some(conn) = conn.as_mut() else { return Ok(0) };
+                match conn.receive().await {
+                    Ok(frame) => {
+                        let text = format!("{frame}\n");
+                        line.push_str(&text);
+                        Ok(text.len())
+                    }
+                    // The output closed: the query ended.
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+    }
+
+    async fn kill(&mut self) {
+        match self {
+            ClaudeRun::Cli(child, _) => {
+                let _ = child.kill().await;
+            }
+            ClaudeRun::Host(conn) => {
+                if let Some(conn) = conn.take() {
+                    let _ = conn.cancel().await;
+                }
+            }
+        }
+    }
+
+    /// Waits for the CLI to exit: `Err` with how, when it did not succeed.
+    async fn wait(&mut self) -> Result<(), String> {
+        match self {
+            ClaudeRun::Cli(child, _) => {
+                let status = child.wait().await.map_err(|e| e.to_string())?;
+                if status.success() { Ok(()) } else { Err(status.to_string()) }
+            }
+            ClaudeRun::Host(conn) => match conn.take() {
+                Some(conn) => conn.finish().await.map_err(|e| e.to_string()),
+                None => Ok(()),
+            },
+        }
+    }
+}
+
+/// TS `forwardViaSdk` / `forwardOpenAiViaSdk` (`proxy-sdk-bridge.ts`, `proxy-openai-bridge.ts`):
+/// `query({prompt, options: {maxTurns: 1, model, env, systemPrompt?, includePartialMessages?}})`, with
+/// `buildSdkEnv`'s env (the server's, the account's OAuth token, no API key, no base URL). No `cwd` and no CLI path:
+/// TS passes neither, so the SDK finds its own CLI and runs it in the host's folder.
+pub(crate) fn sdk_bridge_options(prompt_model: &str, system_prompt: Option<&str>, token: &str, include_partials: bool) -> Value {
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    env.insert("ANTHROPIC_API_KEY".into(), String::new());
+    env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), token.to_owned());
+    env.insert("ANTHROPIC_BASE_URL".into(), String::new());
+    let env = crate::chat_session_processes::cli_env_map(env, None);
+    let mut o = json!({"maxTurns": 1, "model": prompt_model, "env": env});
+    if let Some(system) = system_prompt.filter(|s| !s.is_empty()) {
+        o["systemPrompt"] = Value::from(system);
+    }
+    if include_partials {
+        o["includePartialMessages"] = Value::from(true);
+    }
+    o
+}
+
 /// Spawn a single-turn read-only Claude CLI process (`--permission-mode plan`) and return
 /// its stdout lines + child handle.
 async fn spawn_claude_cli(
@@ -126,7 +201,27 @@ async fn spawn_claude_cli(
     clear_base_url: bool,
     include_partials: bool,
     max_turns: Option<u32>,
-) -> Result<(tokio::process::Child, BufReader<tokio::process::ChildStdout>), String> {
+) -> Result<ClaudeRun, String> {
+    // Only the OAuth bridges (`forward_via_sdk`, `forward_openai_via_sdk`) clear the base URL and ask for one turn;
+    // the agent proxy turns (`forward_agent_*`) stay on their own CLI with the switch either way: TS runs them as chat
+    // turns (docs/design/sdk-host-step7.md).
+    if let (true, Some(1), Some(token), Some(model)) = (clear_base_url, max_turns, token, model) {
+        if crate::chat::sdk_host::enabled() {
+            let host = crate::chat::sdk_host::host()?;
+            let options = sdk_bridge_options(model, system_prompt, token, include_partials);
+            let session = format!("proxy:{}", uuid::Uuid::new_v4());
+            let conn = crate::claude::Connection::open_host(crate::claude_host::Open {
+                host,
+                session,
+                options,
+                hooks_init: None,
+                prompt: Some(prompt.to_owned()),
+            })
+            .await
+            .map_err(|e| format!("Failed to start claude: {e}"))?;
+            return Ok(ClaudeRun::Host(Some(conn)));
+        }
+    }
     let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
     let mut cmd = Command::new(cli);
     crate::claude::strip_claude_child_env(&mut cmd, false);
@@ -193,7 +288,7 @@ async fn spawn_claude_cli(
     let _ = stdin.write_all(line.as_bytes()).await;
     drop(stdin);
     let stdout = child.stdout.take().unwrap();
-    Ok((child, BufReader::new(stdout)))
+    Ok(ClaudeRun::Cli(child, BufReader::new(stdout)))
 }
 
 async fn run_claude_turn_collect(
@@ -205,7 +300,7 @@ async fn run_claude_turn_collect(
     clear_base_url: bool,
     max_turns: Option<u32>,
 ) -> Result<(String, i64, i64), String> {
-    let (mut child, mut reader) = spawn_claude_cli(
+    let mut run = spawn_claude_cli(
         cwd,
         prompt,
         system_prompt,
@@ -227,7 +322,7 @@ async fn run_claude_turn_collect(
         } else {
             FIRST_EVENT_TIMEOUT_SECS
         };
-        let read = tokio::time::timeout(Duration::from_secs(timeout_s), reader.read_line(&mut line))
+        let read = tokio::time::timeout(Duration::from_secs(timeout_s), run.read_line(&mut line))
             .await
             .map_err(|_| {
                 if started {
@@ -260,7 +355,7 @@ async fn run_claude_turn_collect(
                         .as_str()
                         .unwrap_or("Claude execution failed")
                         .to_string();
-                    let _ = child.kill().await;
+                    run.kill().await;
                     return Err(msg);
                 }
                 if let Some(u) = v.get("usage") {
@@ -274,9 +369,10 @@ async fn run_claude_turn_collect(
             _ => {}
         }
     }
-    let status = child.wait().await.map_err(|e| e.to_string())?;
-    if !status.success() && full_text.is_empty() {
-        return Err(format!("claude exited with status {status}"));
+    if let Err(status) = run.wait().await {
+        if full_text.is_empty() {
+            return Err(format!("claude exited with status {status}"));
+        }
     }
     Ok((full_text, input_tokens, output_tokens))
 }
@@ -400,7 +496,7 @@ async fn stream_anthropic_from_claude(
     max_turns: Option<u32>,
     slot: Option<TurnSlot>,
 ) -> Response {
-    let (mut child, mut reader) = match spawn_claude_cli(
+    let mut run = match spawn_claude_cli(
         &cwd,
         &prompt,
         system_prompt.as_deref(),
@@ -471,7 +567,7 @@ async fn stream_anthropic_from_claude(
 
         loop {
             let mut line = String::new();
-            match tokio::time::timeout(Duration::from_secs(IDLE_TIMEOUT_SECS), reader.read_line(&mut line)).await {
+            match tokio::time::timeout(Duration::from_secs(IDLE_TIMEOUT_SECS), run.read_line(&mut line)).await {
                 Ok(Ok(0)) => break,
                 Ok(Ok(_)) => {
                     let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
@@ -510,7 +606,7 @@ async fn stream_anthropic_from_claude(
                                         )
                                         .await
                                         {
-                                            let _ = child.kill().await;
+                                            run.kill().await;
                                             return;
                                         }
                                     }
@@ -527,7 +623,7 @@ async fn stream_anthropic_from_claude(
                                     ev.clone()
                                 };
                                 if !send_str(&tx, anthropic_sse(ev_type, data)).await {
-                                    let _ = child.kill().await;
+                                    run.kill().await;
                                     return;
                                 }
                             }
@@ -595,7 +691,7 @@ async fn stream_anthropic_from_claude(
                     }
                 }
                 _ => {
-                    let _ = child.kill().await;
+                    run.kill().await;
                     break;
                 }
             }
@@ -650,7 +746,7 @@ async fn stream_anthropic_from_claude(
             .await;
             let _ = send_str(&tx, anthropic_sse("message_stop", json!({ "type": "message_stop" }))).await;
         }
-        let _ = child.wait().await;
+        let _ = run.wait().await;
         if let Some(a) = &account {
             on_success(&s, &a.id).await;
         }
@@ -675,7 +771,7 @@ async fn stream_openai_from_claude(
     max_turns: Option<u32>,
     slot: Option<TurnSlot>,
 ) -> Response {
-    let (mut child, mut reader) = match spawn_claude_cli(
+    let mut run = match spawn_claude_cli(
         &cwd,
         &prompt,
         system_prompt.as_deref(),
@@ -719,7 +815,7 @@ async fn stream_openai_from_claude(
         let mut sent_stop = false;
         loop {
             let mut line = String::new();
-            match tokio::time::timeout(Duration::from_secs(IDLE_TIMEOUT_SECS), reader.read_line(&mut line)).await {
+            match tokio::time::timeout(Duration::from_secs(IDLE_TIMEOUT_SECS), run.read_line(&mut line)).await {
                 Ok(Ok(0)) => break,
                 Ok(Ok(_)) => {
                     let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
@@ -755,7 +851,7 @@ async fn stream_openai_from_claude(
                                         .await
                                         .is_err()
                                     {
-                                        let _ = child.kill().await;
+                                        run.kill().await;
                                         return;
                                     }
                                 }
@@ -799,7 +895,7 @@ async fn stream_openai_from_claude(
                     }
                 }
                 _ => {
-                    let _ = child.kill().await;
+                    run.kill().await;
                     break;
                 }
             }
@@ -816,7 +912,7 @@ async fn stream_openai_from_claude(
                 .await;
         }
         let _ = tx.send(Ok(Bytes::from("data: [DONE]\n\n"))).await;
-        let _ = child.wait().await;
+        let _ = run.wait().await;
         if let Some(a) = &account {
             on_success(&s, &a.id).await;
         }
@@ -1586,5 +1682,25 @@ pub async fn forward_image_edit(s: &Server, provider_id: &str, body: &Value) -> 
     match res {
         Ok(paths) => images_response(&paths[..paths.len().min(count)]),
         Err(resp) => resp,
+    }
+}
+
+#[cfg(test)]
+mod sdk_bridge_tests {
+    use super::*;
+
+    /// TS `buildSdkEnv` + the bridge's `query()` options (`proxy-sdk-bridge.ts`): one turn, the mapped model, the
+    /// system prompt only when there is one, partial messages only when streaming, no cwd and no CLI path.
+    #[test]
+    fn sdk_bridge_options_are_ts_forward_via_sdk_s() {
+        let o = sdk_bridge_options("haiku", Some(""), "sk-ant-oat01-x", false);
+        let mut keys: Vec<&str> = o.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["env", "maxTurns", "model"]);
+        assert_eq!((o["maxTurns"].clone(), o["model"].clone()), (json!(1), json!("haiku")));
+        assert_eq!(o["env"]["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-x");
+        assert_eq!((o["env"]["ANTHROPIC_API_KEY"].clone(), o["env"]["ANTHROPIC_BASE_URL"].clone()), (json!(""), json!("")));
+        let s = sdk_bridge_options("opus", Some("Be terse."), "t", true);
+        assert_eq!((s["systemPrompt"].clone(), s["includePartialMessages"].clone()), (json!("Be terse."), json!(true)));
     }
 }

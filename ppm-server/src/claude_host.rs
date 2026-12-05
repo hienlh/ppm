@@ -87,6 +87,9 @@ pub(crate) struct Open {
     /// `canUseTool`. `None` for a prompt-less query (TS `openMcpControlQuery`, `supportedCommands`), which TS starts
     /// with neither hooks nor `canUseTool`.
     pub(crate) hooks_init: Option<Value>,
+    /// A one-shot's or a proxy turn's prompt as a string (`query({prompt: string})`, `claude-complete-once.ts`,
+    /// `proxy-sdk-bridge.ts`): the SDK writes it as the one user message itself. `None` for a streaming-input query.
+    pub(crate) prompt: Option<String>,
 }
 
 /// How the query ended: `None` while it runs.
@@ -106,6 +109,11 @@ pub(crate) struct HostLink {
 impl HostLink {
     pub(crate) fn pid(&self) -> Option<u32> {
         self.pid
+    }
+
+    /// The query has ended (its CLI exited, or the host died).
+    pub(crate) fn has_ended(&self) -> bool {
+        self.ended.borrow().is_some()
     }
 
     /// A Stop: TS `abortQuery` (`controller.done()`, `query.close()`) returns at once, so this sends `query.close`
@@ -287,7 +295,7 @@ fn control_op(q: &str, request: &Value) -> Option<(&'static str, Value, ReadBack
 /// Opens the query and starts the pump between Rust's frames and the host. Returns the link, the writer Rust sends
 /// CLI frames into and the reader it reads CLI frames from.
 pub(crate) async fn open(open: Open) -> io::Result<(HostLink, DuplexStream, DuplexStream)> {
-    let Open { host, session, options, hooks_init } = open;
+    let Open { host, session, options, hooks_init, prompt } = open;
     // A Stop or a dropped link left its CLI exiting on SIGTERM: let it finish before the no-overlap rule below.
     wait_for_close(&session).await;
     // §3, "No two CLIs on one session": the session's last CLI must be gone before another opens it.
@@ -295,6 +303,9 @@ pub(crate) async fn open(open: Open) -> io::Result<(HostLink, DuplexStream, Dupl
     let q = uuid::Uuid::new_v4().to_string();
     let events = host.watch_query(&q, Some(&session));
     let mut ask = json!({"q": q, "options": options, "stderr": true});
+    if let Some(prompt) = prompt {
+        ask["prompt"] = Value::from(prompt);
+    }
     if let Some(init) = &hooks_init {
         ask["hooks"] = host_hooks(init);
         ask["canUseTool"] = json!(true);
@@ -602,7 +613,7 @@ mod tests {
                 "env": env, "settingSources": [], "permissionMode": "default"});
             options[if resume { "resume" } else { "sessionId" }] = json!(session);
             let (link, _input, _output) =
-                open(Open { host: self.host.clone(), session: session.into(), options, hooks_init: Some(json!({})) }).await.unwrap();
+                open(Open { host: self.host.clone(), session: session.into(), options, hooks_init: Some(json!({})), prompt: None }).await.unwrap();
             self.host.request("query.control", json!({"q": link.q, "method": "initializationResult"})).await.unwrap();
             link
         }
@@ -618,7 +629,7 @@ mod tests {
         let env = json!({"PATH": std::env::var("PATH").unwrap(), "HOME": fake.dir.path().join("ppm"), "FAKE_CLI_LOG": fake.log()});
         let options = json!({"pathToClaudeCodeExecutable": fake.dir.path().join("claude"), "cwd": fake.dir.path().join("project"),
             "env": env, "settingSources": ["user", "project"], "settings": {"permissions": {"allow": [], "deny": []}}});
-        let open = Open { host: fake.host.clone(), session: "prompt-less:test".into(), options, hooks_init: None };
+        let open = Open { host: fake.host.clone(), session: "prompt-less:test".into(), options, hooks_init: None, prompt: None };
         let mut conn = crate::claude::Connection::open_host(open).await.unwrap();
         let status = conn.initialize_with(json!({"subtype": "mcp_status"})).await.unwrap();
         assert_eq!(status["mcpServers"][0]["status"], "needs-auth", "{status}");
@@ -648,6 +659,55 @@ mod tests {
         assert_eq!(shape(mcp[2]), json!({"subtype": "mcp_authenticate", "serverName": "fake-mcp", "redirectUri": "https://ppm.example/cb"}));
         assert_eq!(shape(mcp[3]), json!({"subtype": "mcp_oauth_callback_url", "serverName": "fake-mcp", "callbackUrl": "https://ppm.example/cb?code=c&state=fake-state"}));
         assert_eq!(shape(mcp[4]), json!({"subtype": "mcp_reconnect", "serverName": "fake-mcp"}));
+        fake.host.shutdown().await;
+    }
+
+    /// Step 7, TS `claudeCompleteOnce`: the prompt goes to `query()` as a string, which the SDK writes as the one user
+    /// message, with the one-shot options (`sdk_host::one_shot_options`) reaching the CLI as Rust's old argv did; the
+    /// answer is read as before. Then the warm spare's shape (`claude-one-shot-spare.ts`): opened on the streaming
+    /// input, the prompt sent and the input ended when it is taken.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_one_shot_passes_its_prompt_as_a_string_and_a_warm_one_its_prompt_when_taken() {
+        use std::time::{Duration, Instant};
+        let fake = FakeCli::start().await;
+        let options = || {
+            let env = json!({"PATH": std::env::var("PATH").unwrap(), "HOME": fake.dir.path().join("ppm"), "FAKE_CLI_LOG": fake.log(),
+                "ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_BASE_URL": ""});
+            json!({"pathToClaudeCodeExecutable": fake.dir.path().join("claude"), "cwd": fake.dir.path().join("project"), "env": env,
+                "model": "claude-haiku-4-5", "systemPrompt": "Be brief.", "thinking": {"type": "disabled"}, "tools": [], "mcpServers": {},
+                "strictMcpConfig": true, "settingSources": [], "persistSession": false, "maxTurns": 1})
+        };
+        let open_one = |prompt: Option<&str>| Open { host: fake.host.clone(), session: format!("one-shot:{}", uuid::Uuid::new_v4()), options: options(), hooks_init: None, prompt: prompt.map(str::to_owned) };
+
+        let began = Instant::now();
+        let conn = crate::claude::Connection::open_host(open_one(Some("cold prompt"))).await.unwrap();
+        // Without the string prompt the CLI would wait for input that never comes.
+        let answer = tokio::time::timeout(Duration::from_secs(10), crate::claude::read_one_shot(conn, "claude-haiku-4-5")).await.expect("answered").map_err(|e| e.0).unwrap();
+        assert_eq!((answer["text"].as_str(), answer["provider"].as_str()), (Some("ok"), Some("claude")), "{answer}");
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+
+        let mut warm = crate::claude::Connection::open_host(open_one(None)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!warm.has_ended(), "a spare waits for its prompt");
+        warm.send(&json!({"type": "user", "message": {"role": "user", "content": "warm prompt"}, "parent_tool_use_id": null, "session_id": ""})).await.unwrap();
+        warm.end_input().await;
+        let answer = crate::claude::read_one_shot(warm, "claude-haiku-4-5").await.map_err(|e| e.0).unwrap();
+        assert_eq!(answer["text"], "ok", "{answer}");
+
+        let records: Vec<Value> = fake.records().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let users: Vec<&Value> = records.iter().filter_map(|r| r.get("user")).collect();
+        assert_eq!(users[0]["message"]["content"], json!([{"type": "text", "text": "cold prompt"}]), "the SDK wrote the string prompt");
+        assert_eq!(users[1]["message"]["content"], "warm prompt");
+        let argv: Vec<String> = serde_json::from_value(records.iter().find_map(|r| r.get("argv").cloned()).unwrap()).unwrap();
+        // The flags Rust's own spawn passed, as the SDK writes them.
+        for flag in ["--max-turns=1", "--setting-sources=", "--model=claude-haiku-4-5", "--tools=", "--thinking=disabled", "--no-session-persistence", "--strict-mcp-config"] {
+            assert!(argv.iter().any(|a| a == flag), "{flag}: {argv:?}");
+        }
+        assert!(!argv.iter().any(|a| a.starts_with("--permission-prompt-tool")), "no canUseTool: {argv:?}");
+        // The SDK hands the system prompt over in `initialize`.
+        let init = records.iter().find_map(|r| r.get("initialize")).unwrap();
+        assert_eq!(init["systemPrompt"], json!(["Be brief."]), "{init}");
         fake.host.shutdown().await;
     }
 

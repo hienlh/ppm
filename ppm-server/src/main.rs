@@ -278,6 +278,8 @@ async fn run() -> storage::Result<()> {
     let global_profile = parsed_argv.profile.clone();
     if args.get(1).map(String::as_str) == Some("check-claude") && cli::unknown_command::dev_doors_on() {
         let cli = args.get(2).ok_or("expected Claude CLI path")?;
+        // The switch from the environment (`PPM_RS_CLAUDE_SDK_HOST`): this door opens no database.
+        chat::sdk_host::init_cli(None, &storage::data_home_path()?);
         claude::check(std::path::Path::new(cli), &std::env::current_dir()?).await?;
         println!("Claude initialization succeeded");
         return Ok(());
@@ -518,6 +520,7 @@ async fn run() -> storage::Result<()> {
         });
     }
     assistant::chat_control::install((*root).clone());
+    chat::sdk_host::install_server((*root).clone());
     let devices=root.devices.clone();
     let chats=root.chats.clone();
     assistant::device_broker::assistant_ui_broker().set_delivery(

@@ -412,6 +412,20 @@ impl Connection {
         self.input.send(frame).await
     }
 
+    /// Ends the input and keeps reading: a warm one-shot's prompt is its only message (`claude-one-shot-spare.ts`,
+    /// whose generator returns after it).
+    pub(crate) async fn end_input(&mut self) {
+        self.input.close().await;
+    }
+
+    /// The CLI behind this connection is known to have ended. Only a query on the host reports it before a read.
+    pub(crate) fn has_ended(&self) -> bool {
+        match &self.proc {
+            Proc::Host(link) => link.has_ended(),
+            Proc::Cli { .. } => false,
+        }
+    }
+
     /// `send` as an owned future: a task that runs it finishes the write and the flush whoever started it.
     pub(crate) fn send_owned(&self, frame: &Value) -> impl std::future::Future<Output = io::Result<()>> + Send + 'static {
         self.input.send_owned(frame)
@@ -621,7 +635,13 @@ pub async fn check(cli: &Path, cwd: &Path) -> io::Result<()> {
         config_dir: std::env::var_os("CLAUDE_CONFIG_DIR").map(Into::into),
         token: None,
     };
-    let mut connection = Connection::spawn(cli, cwd, &login, &[])?;
+    // No TS counterpart (`docs/deviations.md`). With the switch on it starts the CLI the way the host starts any:
+    // a prompt-less query with the server's environment, `initializationResult`, then the input ends.
+    let mut connection = if crate::chat::sdk_host::enabled() {
+        crate::chat::sdk_host::open_prompt_less(crate::chat::sdk_host::supported_commands_options(cli.as_os_str(), cwd)).await?
+    } else {
+        Connection::spawn(cli, cwd, &login, &[])?
+    };
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         connection.initialize().await?;
         connection.finish().await
@@ -646,15 +666,7 @@ pub async fn complete_once(
 pub async fn extension_completion(
     cli: &Path, cwd: &Path, login: &CliLogin, request: &Value,
 ) -> io::Result<Value> {
-    one_shot_completion(cli, cwd, login, request)
-        .await
-        .map_err(|(msg, _)| {
-            if msg == "Claude took too long to answer" {
-                io::Error::new(io::ErrorKind::TimedOut, msg)
-            } else {
-                io::Error::other(msg)
-            }
-        })
+    one_shot_completion(cli, cwd, login, request).await.map_err(one_shot_io_error)
 }
 
 pub(crate) async fn one_shot_completion(
@@ -662,6 +674,31 @@ pub(crate) async fn one_shot_completion(
     cwd: &Path,
     login: &CliLogin,
     request: &Value,
+) -> Result<Value, (String, Option<crate::accounts::retry::Failure>)> {
+    one_shot_completion_on(cli, cwd, login, request, true).await
+}
+
+/// The group chat's next-speaker router: TS runs it as a chat turn (`responder-router.ts:112`), not a one-shot, so
+/// it stays on its own CLI spawn with the switch either way until it moves to the chat turn (docs/design/
+/// sdk-host-step7.md).
+pub(crate) async fn extension_completion_spawned(cli: &Path, cwd: &Path, login: &CliLogin, request: &Value) -> io::Result<Value> {
+    one_shot_completion_on(cli, cwd, login, request, false).await.map_err(one_shot_io_error)
+}
+
+fn one_shot_io_error((msg, _): (String, Option<crate::accounts::retry::Failure>)) -> io::Error {
+    if msg == "Claude took too long to answer" {
+        io::Error::new(io::ErrorKind::TimedOut, msg)
+    } else {
+        io::Error::other(msg)
+    }
+}
+
+async fn one_shot_completion_on(
+    cli: &Path,
+    cwd: &Path,
+    login: &CliLogin,
+    request: &Value,
+    allow_host: bool,
 ) -> Result<Value, (String, Option<crate::accounts::retry::Failure>)> {
     let required = |key: &str| {
         request[key]
@@ -687,47 +724,66 @@ pub(crate) async fn one_shot_completion(
             .as_u64()
             .ok_or_else(|| ("Missing timeout".to_string(), None))?,
     );
+    // `ai.claude_sdk_host` on: TS `claudeCompleteOnce`, `query({prompt, options})` on the host, which writes the
+    // prompt and answers the CLI's requests itself.
+    let host = crate::chat::sdk_host::one_shot_server().filter(|_| allow_host);
     tokio::time::timeout(deadline, async {
-        let mut conn = Connection::spawn(cli, cwd, login, &args).map_err(|e| (e.to_string(), None))?;
-        conn.initialize().await.map_err(|e| (e.to_string(), None))?;
-        conn.send(&json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":prompt}}))
-            .await
-            .map_err(|e| (e.to_string(), None))?;
-        let mut problem: Option<crate::accounts::retry::Failure> = None;
-        loop {
-            let frame = conn.receive().await.map_err(|e| (e.to_string(), problem.take()))?;
-            match frame["type"].as_str() {
-                Some("assistant") => {
-                    if problem.is_none() {
-                        problem = crate::accounts::retry::classify(&frame);
-                    }
-                }
-                Some("control_request") => {
-                    conn.send(&json!({"type":"control_response","response":{"request_id":frame["request_id"],"subtype":"error","error":"Tools are disabled for this request"}}))
-                        .await
-                        .map_err(|e| (e.to_string(), None))?;
-                }
-                Some("result") => {
-                    if frame["subtype"] != "success" || frame["is_error"] == true {
-                        let problem = problem.or_else(|| crate::accounts::retry::classify(&frame));
-                        return Err(("Claude did not complete the request".to_string(), problem));
-                    }
-                    let usage = &frame["usage"];
-                    let input: u64 = ["input_tokens","cache_creation_input_tokens","cache_read_input_tokens"]
-                        .iter().filter_map(|key| usage[*key].as_u64()).sum();
-                    let cost_usd = frame["total_cost_usd"].as_f64().unwrap_or(0.0);
-                    let mut result = json!({"text":frame["result"].as_str().unwrap_or(""),"model":model,
-                        "provider":"claude","inputTokens":input,"outputTokens":usage["output_tokens"].as_u64().unwrap_or(0),"costUsd":cost_usd});
-                    if let Some(value) = frame.get("structured_output") { result["json"] = value.clone(); }
-                    conn.finish().await.map_err(|e| (e.to_string(), None))?;
-                    return Ok(result);
-                }
-                _ => {}
+        let conn = match host {
+            Some(server) => crate::chat::sdk_host::open_one_shot(server, cli.as_os_str(), login, request, Some(prompt))
+                .await
+                .map_err(|e| (e.to_string(), None))?,
+            None => {
+                let mut conn = Connection::spawn(cli, cwd, login, &args).map_err(|e| (e.to_string(), None))?;
+                conn.initialize().await.map_err(|e| (e.to_string(), None))?;
+                conn.send(&json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":prompt}}))
+                    .await
+                    .map_err(|e| (e.to_string(), None))?;
+                conn
             }
-        }
+        };
+        read_one_shot(conn, model).await
     })
     .await
     .map_err(|_| ("Claude took too long to answer".to_string(), None))?
+}
+
+/// Reads a one-shot to its answer (TS `readOneShotRun`): the result, or the account problem a failed one carries.
+pub(crate) async fn read_one_shot(
+    mut conn: Connection,
+    model: &str,
+) -> Result<Value, (String, Option<crate::accounts::retry::Failure>)> {
+    let mut problem: Option<crate::accounts::retry::Failure> = None;
+    loop {
+        let frame = conn.receive().await.map_err(|e| (e.to_string(), problem.take()))?;
+        match frame["type"].as_str() {
+            Some("assistant") => {
+                if problem.is_none() {
+                    problem = crate::accounts::retry::classify(&frame);
+                }
+            }
+            Some("control_request") => {
+                conn.send(&json!({"type":"control_response","response":{"request_id":frame["request_id"],"subtype":"error","error":"Tools are disabled for this request"}}))
+                    .await
+                    .map_err(|e| (e.to_string(), None))?;
+            }
+            Some("result") => {
+                if frame["subtype"] != "success" || frame["is_error"] == true {
+                    let problem = problem.or_else(|| crate::accounts::retry::classify(&frame));
+                    return Err(("Claude did not complete the request".to_string(), problem));
+                }
+                let usage = &frame["usage"];
+                let input: u64 = ["input_tokens","cache_creation_input_tokens","cache_read_input_tokens"]
+                    .iter().filter_map(|key| usage[*key].as_u64()).sum();
+                let cost_usd = frame["total_cost_usd"].as_f64().unwrap_or(0.0);
+                let mut result = json!({"text":frame["result"].as_str().unwrap_or(""),"model":model,
+                    "provider":"claude","inputTokens":input,"outputTokens":usage["output_tokens"].as_u64().unwrap_or(0),"costUsd":cost_usd});
+                if let Some(value) = frame.get("structured_output") { result["json"] = value.clone(); }
+                conn.finish().await.map_err(|e| (e.to_string(), None))?;
+                return Ok(result);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

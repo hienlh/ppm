@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 mod backup;
 mod claude_accounts;
 mod claude_usage;
-pub(crate) use claude_usage::{latest as claude_usage_latest, sample as claude_usage_sample};
+pub(crate) use claude_usage::{fetch_for_token as claude_usage_for_token, latest as claude_usage_latest, legacy_access_token as claude_legacy_access_token, sample as claude_usage_sample};
 pub(crate) mod codex_accounts;
 pub(crate) mod oauth;
 pub(crate) mod store;

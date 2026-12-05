@@ -333,7 +333,89 @@ pub(crate) fn supported_commands_options(cli: &std::ffi::OsStr, cwd: &Path) -> V
 pub(crate) async fn open_prompt_less(options: Value) -> std::io::Result<crate::claude::Connection> {
     let host = host().map_err(std::io::Error::other)?;
     let session = format!("prompt-less:{}", uuid::Uuid::new_v4());
-    crate::claude::Connection::open_host(crate::claude_host::Open { host, session, options, hooks_init: None }).await
+    crate::claude::Connection::open_host(crate::claude_host::Open { host, session, options, hooks_init: None, prompt: None }).await
+}
+
+/// The server, for what builds a one-shot's env (`buildQueryEnv` needs its instance env and settings) from callers
+/// that are handed no `Server` (an extension's `ai:complete`, a script's `ctx.ai`). Set once at server start.
+static SERVER: OnceLock<crate::Server> = OnceLock::new();
+
+pub(crate) fn install_server(server: crate::Server) {
+    let _ = SERVER.set(server);
+}
+
+/// The server a one-shot through the host builds its options with: `None` with the switch off, or in a process that
+/// is no server (a CLI command), where one-shots keep spawning the CLI.
+pub(crate) fn one_shot_server() -> Option<&'static crate::Server> {
+    SERVER.get().filter(|_| enabled())
+}
+
+/// TS `buildClaudeOneShotOptions` (`claude-complete-once.ts:53-79`) for a Rust one-shot request (`claude::
+/// one_shot_completion`'s keys: `model`, `system`, `effort`, `noThinking`, `webSearch`, `jsonSchema`), with
+/// `oneShotContext`'s env, `buildQueryEnv(undefined, account)`. The cwd is TS's, `<ppm dir>/one-shot`, whatever the
+/// caller's; the abort controller is the caller's timeout, which drops the query.
+pub(crate) fn one_shot_options(server: &crate::Server, ai: &Value, cli: &std::ffi::OsStr, login: &crate::accounts::CliLogin, request: &Value) -> Value {
+    let web = request["webSearch"] == true;
+    let schema = request.get("jsonSchema").filter(|v| !v.is_null());
+    let tools: Vec<&str> = if web { vec!["WebSearch"] } else { vec![] };
+    let mut o = cli_options(cli);
+    o.insert("cwd".into(), Value::from(server.home.join("one-shot").to_string_lossy().into_owned()));
+    o.insert("model".into(), request["model"].clone());
+    if let Some(system) = request.get("system").filter(|v| v.is_string()) {
+        o.insert("systemPrompt".into(), system.clone());
+    }
+    if let Some(effort) = request["effort"].as_str().filter(|e| !e.is_empty()) {
+        o.insert("effort".into(), Value::from(effort));
+    }
+    if request["noThinking"] == true {
+        o.insert("thinking".into(), json!({"type": "disabled"}));
+    }
+    o.insert("tools".into(), json!(tools));
+    o.insert("mcpServers".into(), json!({}));
+    o.insert("strictMcpConfig".into(), Value::from(true));
+    if web {
+        o.insert("allowedTools".into(), json!(tools));
+    }
+    if let Some(schema) = schema {
+        o.insert("outputFormat".into(), json!({"type": "json_schema", "schema": schema}));
+    }
+    o.insert("settingSources".into(), json!([]));
+    o.insert("persistSession".into(), Value::from(false));
+    o.insert("maxTurns".into(), Value::from(if web { 12 } else if schema.is_some() { 3 } else { 1 }));
+    let env = super::claude_env::query_env(super::claude_env::EnvInputs {
+        server,
+        project: "",
+        assistant: false,
+        token: login.token.as_deref(),
+        ai,
+        config_dir: login.config_dir.as_deref(),
+        session_id: None,
+    });
+    o.insert("env".into(), json!(env));
+    Value::Object(o)
+}
+
+/// `settings.ai`, as the chat paths read it (`{}` when unset or unreadable).
+pub(crate) async fn ai_settings(server: &crate::Server) -> Value {
+    crate::api::db(server.clone(), |c| {
+        use rusqlite::OptionalExtension;
+        let raw: Option<String> = c.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0)).optional()?;
+        Ok(raw.and_then(|r| serde_json::from_str::<Value>(&r).ok()).unwrap_or_else(|| json!({})))
+    })
+    .await
+    .unwrap_or_else(|_| json!({}))
+}
+
+/// TS `claudeCompleteOnce`'s `query({prompt: input.prompt, options})`: the prompt as a string, no hooks, no
+/// `canUseTool`, and a no-overlap key of its own, since it runs no session. `prompt: None` opens it on the
+/// streaming input instead, for the warm spare (`claude-one-shot-spare.ts`), whose prompt is sent when it is taken.
+pub(crate) async fn open_one_shot(server: &crate::Server, cli: &std::ffi::OsStr, login: &crate::accounts::CliLogin, request: &Value, prompt: Option<&str>) -> std::io::Result<crate::claude::Connection> {
+    let host = host().map_err(std::io::Error::other)?;
+    let ai = ai_settings(server).await;
+    let options = one_shot_options(server, &ai, cli, login, request);
+    let _ = std::fs::create_dir_all(server.home.join("one-shot"));
+    let session = format!("one-shot:{}", uuid::Uuid::new_v4());
+    crate::claude::Connection::open_host(crate::claude_host::Open { host, session, options, hooks_init: None, prompt: prompt.map(str::to_owned) }).await
 }
 
 #[cfg(test)]
@@ -409,6 +491,58 @@ mod tests {
         let servers = serde_json::json!({"a": {"type": "http", "url": "http://127.0.0.1:9/mcp"}});
         let some = mcp_control_options(&server, &ai, std::ffi::OsStr::new("/opt/claude"), "/work", &servers);
         assert_eq!(some["mcpServers"], servers);
+    }
+
+    /// TS `buildClaudeOneShotOptions`, key for key: a plain call, then one with every option a caller can set.
+    #[test]
+    fn one_shot_options_are_ts_build_claude_one_shot_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let ai = serde_json::json!({"providers": {"claude": {}}});
+        let cli = std::ffi::OsStr::new("/opt/claude");
+        let keys = |o: &Value| {
+            let mut k: Vec<String> = o.as_object().unwrap().keys().cloned().collect();
+            k.sort_unstable();
+            k
+        };
+        let login = crate::accounts::CliLogin { token: Some("sk-ant-oat01-test".into()), config_dir: None };
+        let plain = one_shot_options(&server, &ai, cli, &login, &serde_json::json!({"model": "claude-haiku-4-5", "system": "Be brief.", "prompt": "hi", "timeoutMs": 1000}));
+        assert_eq!(
+            keys(&plain),
+            ["cwd", "env", "maxTurns", "mcpServers", "model", "pathToClaudeCodeExecutable", "persistSession", "settingSources", "strictMcpConfig", "systemPrompt", "tools"]
+        );
+        assert_eq!(plain["cwd"], server.home.join("one-shot").to_string_lossy().as_ref());
+        assert_eq!(plain["model"], "claude-haiku-4-5");
+        assert_eq!(plain["systemPrompt"], "Be brief.");
+        assert_eq!(plain["tools"], serde_json::json!([]));
+        assert_eq!(plain["mcpServers"], serde_json::json!({}));
+        assert_eq!(plain["strictMcpConfig"], true);
+        assert_eq!(plain["settingSources"], serde_json::json!([]));
+        assert_eq!(plain["persistSession"], false);
+        assert_eq!(plain["maxTurns"], 1);
+        // `buildQueryEnv(undefined, account)`: the account's OAuth token, no API key.
+        assert_eq!(plain["env"]["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-test");
+        assert_eq!(plain["env"]["ANTHROPIC_API_KEY"], "");
+        assert_eq!(plain["env"]["CLAUDE_CODE_ENTRYPOINT"], "ppm");
+
+        let schema = serde_json::json!({"type": "object"});
+        let all = one_shot_options(
+            &server,
+            &ai,
+            cli,
+            &crate::accounts::CliLogin::default(),
+            &serde_json::json!({"model": "m", "system": "s", "effort": "low", "noThinking": true, "jsonSchema": schema}),
+        );
+        assert_eq!(all["effort"], "low");
+        assert_eq!(all["thinking"], serde_json::json!({"type": "disabled"}));
+        assert_eq!(all["outputFormat"], serde_json::json!({"type": "json_schema", "schema": schema}));
+        assert_eq!(all["maxTurns"], 3, "a schema gets three turns");
+        assert!(all.get("allowedTools").is_none());
+        let web = one_shot_options(&server, &ai, cli, &crate::accounts::CliLogin::default(), &serde_json::json!({"model": "m", "system": "s", "webSearch": true, "effort": ""}));
+        assert_eq!((web["tools"].clone(), web["allowedTools"].clone()), (serde_json::json!(["WebSearch"]), serde_json::json!(["WebSearch"])));
+        assert_eq!(web["maxTurns"], 12);
+        assert!(web.get("effort").is_none(), "an empty effort is left out, as `input.effort &&`");
+        assert!(web.get("thinking").is_none());
     }
 
     /// TS `fetchFromSdk`'s options: settings sources, one turn, and the server's own environment.

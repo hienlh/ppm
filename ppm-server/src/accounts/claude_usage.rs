@@ -236,6 +236,18 @@ pub(crate) async fn sample(s: Server, id: String) -> Result<Value, api::Failure>
     if !token.starts_with("sk-ant-oat") {
         return Ok(json!({}));
     }
+    let (usage, now) = fetch_for_token(token).await?;
+    let result = usage.clone();
+    api::db(s,move|db|{
+        let mut stored=usage;
+        stored["lastFetchedAt"]=json!(now.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        db.execute("INSERT INTO managed_usage(account_id,usage) SELECT ?,? WHERE EXISTS (SELECT 1 FROM managed_accounts WHERE provider='claude' AND id=?)",rusqlite::params![id,stored.to_string(),id])?;Ok(())
+    }).await?;
+    Ok(result)
+}
+
+/// One usage read for a token (TS `fetchUsageForToken`, without its 403 fallback): the answer and when it was read.
+pub(crate) async fn fetch_for_token(token: &str) -> Result<(Value, chrono::DateTime<chrono::Utc>), api::Failure> {
     let headers = usage_headers(token);
     let r = http::send(
         "GET",
@@ -271,13 +283,34 @@ pub(crate) async fn sample(s: Server, id: String) -> Result<Value, api::Failure>
     if let Some(v) = grants(&raw) {
         usage["limitResets"] = v
     }
-    let result = usage.clone();
-    api::db(s,move|db|{
-        let mut stored=usage;
-        stored["lastFetchedAt"]=json!(now.format("%Y-%m-%dT%H:%M:%SZ").to_string());
-        db.execute("INSERT INTO managed_usage(account_id,usage) SELECT ?,? WHERE EXISTS (SELECT 1 FROM managed_accounts WHERE provider='claude' AND id=?)",rusqlite::params![id,stored.to_string(),id])?;Ok(())
-    }).await?;
-    Ok(result)
+    Ok((usage, now))
+}
+
+/// TS `getLegacyAccessToken`: the Claude CLI's own login, from the macOS Keychain or
+/// `~/.claude/.credentials.json` under the real home, for an install with no managed Claude account.
+pub(crate) fn legacy_access_token() -> Option<String> {
+    let mut creds: Option<Value> = None;
+    if cfg!(target_os = "macos") {
+        if let Ok(out) = std::process::Command::new("security").args(["find-generic-password", "-s", "Claude Code-credentials", "-w"]).output() {
+            if out.status.success() {
+                creds = serde_json::from_slice(String::from_utf8_lossy(&out.stdout).trim().as_bytes()).ok();
+            }
+        }
+    }
+    if creds.is_none() {
+        creds = credentials_file(&crate::platform::user_home_dir()?);
+    }
+    oauth_token(&creds?)
+}
+
+fn credentials_file(home: &std::path::Path) -> Option<Value> {
+    let raw = std::fs::read(home.join(".claude").join(".credentials.json")).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+/// `creds?.claudeAiOauth?.accessToken`.
+fn oauth_token(creds: &Value) -> Option<String> {
+    creds["claudeAiOauth"]["accessToken"].as_str().filter(|t| !t.is_empty()).map(str::to_owned)
 }
 pub(super) async fn usage(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
     api::db(s, move |db| Ok(api::ok(latest(db, &id)?))).await
@@ -459,5 +492,23 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(CLAUDE_CLI_VERSION, format!("2.1.{patch}"));
+    }
+}
+
+#[cfg(test)]
+mod legacy_login_tests {
+    use super::*;
+
+    /// TS `getLegacyAccessToken`'s file: `<home>/.claude/.credentials.json`, `claudeAiOauth.accessToken`.
+    #[test]
+    fn the_cli_s_own_login_is_read_from_its_credentials_file() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(credentials_file(home.path()).is_none());
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        std::fs::write(home.path().join(".claude/.credentials.json"), r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-x","refreshToken":"r"}}"#).unwrap();
+        let creds = credentials_file(home.path()).unwrap();
+        assert_eq!(oauth_token(&creds).as_deref(), Some("sk-ant-oat01-x"));
+        assert_eq!(oauth_token(&json!({"claudeAiOauth": {"accessToken": ""}})), None);
+        assert_eq!(oauth_token(&json!({})), None);
     }
 }
