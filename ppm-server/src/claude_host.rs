@@ -135,8 +135,14 @@ pub(crate) fn host_hooks(hooks_init: &Value) -> Value {
             .collect();
         out.insert(event.clone(), Value::Array(list));
     }
+    // TS `buildToolHooks`' `UserPromptSubmit: [{ hooks: [userPromptSubmit] }]`: the CLI names each turn it starts
+    // (design step 5, `chat/prompt_turn_binder.rs`).
+    out.insert("UserPromptSubmit".into(), json!([{"callbacks": [PROMPT_TURN_HOOK]}]));
     Value::Object(out)
 }
+
+/// The callback name the `UserPromptSubmit` hook comes back to Rust under (`socket.rs`).
+pub(crate) const PROMPT_TURN_HOOK: &str = "prompt-turn";
 
 /// A `call` as the control request the CLI writes for it (the SDK's mapping, read backwards).
 fn call_frame(id: &str, call: &Value) -> Value {
@@ -420,6 +426,7 @@ mod tests {
         assert!(hooks["PreToolUse"][1]["timeout"].is_u64());
         assert_eq!(hooks["PreToolUse"][2]["callbacks"], json!(["hard-limit"]));
         assert_eq!(hooks["PostToolUse"][0]["callbacks"], json!(["capture-write"]));
+        assert_eq!(hooks["UserPromptSubmit"], json!([{"callbacks": ["prompt-turn"]}]), "TS buildToolHooks: no matcher");
         let init = crate::basic::file_changes::capture::hooks(false, false);
         assert_eq!(host_hooks(&init)["PreToolUse"][1], json!({"callbacks": ["approve-write"]}));
     }

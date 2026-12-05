@@ -402,6 +402,12 @@ impl Connection {
         }
     }
 
+    /// The CLI runs through the SDK host (`ai.claude_sdk_host` on): its turns are named by the `UserPromptSubmit`
+    /// hook, as TS names them (`chat/prompt_turn_binder.rs`).
+    pub fn through_host(&self) -> bool {
+        matches!(self.proc, Proc::Host(_))
+    }
+
     pub async fn send(&mut self, frame: &Value) -> io::Result<()> {
         self.input.send(frame).await
     }
