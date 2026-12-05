@@ -144,7 +144,7 @@ fn merge_mcp_servers(
 /// The servers a chat in `cwd` would be given: those Claude Code keeps in `~/.claude.json` (when
 /// `ai.providers.claude.inherit_claude_mcp !== false`, user scope + matching project), and over
 /// them PPM's own (Settings → MCP), which win on a name. The CLI sees them all as `dynamic`.
-async fn servers_for(s: &Server, cwd: &str) -> Value {
+pub(crate) async fn servers_for(s: &Server, cwd: &str) -> Value {
     let (inherit, rows) = db(s.clone(), |c| {
         use rusqlite::OptionalExtension;
         let ai_raw: Option<String> = c

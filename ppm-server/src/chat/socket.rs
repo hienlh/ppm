@@ -4346,8 +4346,6 @@ impl Turn {
             mode,model:&effective_model,effort:effective_effort.as_deref(),binding:&binding,extension_turn:msg["_extension"].is_string(),
             restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit}).await?;
         let warm_paths:Vec<String>=spawn_plan.config_paths().into_iter().map(str::to_owned).collect();
-        let super::claude_spawn::Plan{args:spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_policy,design_check_tool}=spawn_plan;
-        let args:Vec<&str>=spawn_args.iter().map(String::as_str).collect();
         let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
         if let Some((account_id,_))=account.as_ref().filter(|_|opened_run){
             // A new stream picks its account as the reference's does, and its trace says so: routing, the token check, the account.
@@ -4360,6 +4358,15 @@ impl Turn {
             trace.observe(&json!({"type":"account_info","accountId":account_id,"accountLabel":label}));
         }
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
+        // `ai.claude_sdk_host`: the CLI is a query on the SDK host, started with TS's options (`buildQueryOptions`).
+        let host_options=if super::sdk_host::enabled(){
+            let model=msg["model"].as_str().filter(|s|!s.is_empty()).or(assistant_model.as_deref()).or(provider["model"].as_str().filter(|s|!s.is_empty()));
+            Some(super::claude_spawn::turn_host_options(&spawn_plan,super::claude_spawn::TurnHost{server:&self.server,project:&self.project,cwd:&self.cwd,id:&self.id,
+                cli:&cli,started:self.started,mode,model,effort:effective_effort.as_deref(),ai:&ai,restricted,extension_policy:policy.is_some(),
+                token:login.token.as_deref(),limit:&limit}).await?)
+        }else{None};
+        let super::claude_spawn::Plan{args:spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_policy,design_check_tool,..}=spawn_plan;
+        let args:Vec<&str>=spawn_args.iter().map(String::as_str).collect();
         let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
         let claude_env = super::claude_spawn::child_env(&self.server, &self.project);
         // What else the CLI is started with: its environment, what its MCP config files hold and its handshake.
@@ -4384,7 +4391,10 @@ impl Turn {
         let mut warm_window=adopted.as_ref().map_or_else(super::claude_warm::WarmWindow::new,|p|super::claude_warm::WarmWindow::of(p.started(),Some(p.cache_ttl_ms)));
         let (mut conn,mut warm_keep)=match adopted {
             Some(parked)=>(parked.conn,Some(parked.keep)),
-            None=>(Connection::spawn_with_env(cli.as_ref(), &self.cwd, &login, &args, restricted, &claude_env)?,None),
+            None=>(match &host_options{
+                Some(options)=>super::claude_spawn::open_turn_host(&self.server,&self.project,&self.id,&ai,restricted,login.token.as_deref(),options,&hooks_init,None).await?,
+                None=>Connection::spawn_with_env(cli.as_ref(), &self.cwd, &login, &args, restricted, &claude_env)?,
+            },None),
         };
         let mut _spawn_guard = (!reused).then(|| self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
         struct LiveStream(Arc<Mutex<Preview>>);
@@ -4609,7 +4619,11 @@ impl Turn {
                     gate_cancel = GateCancelOnDrop(next_cancel_tx);
                     gate_cancel_rx = next_cancel_rx;
                     gate_gen = gate_gen.wrapping_add(1);
-                    conn=Connection::spawn_with_env(cli.as_ref(),&self.cwd,&login,&args,restricted,&claude_env)?;
+                    conn=match &host_options{
+                        Some(options)=>super::claude_spawn::open_turn_host(&self.server,&self.project,&self.id,&ai,restricted,login.token.as_deref(),
+                            options,&hooks_init,Some(args.contains(&"--resume"))).await?,
+                        None=>Connection::spawn_with_env(cli.as_ref(),&self.cwd,&login,&args,restricted,&claude_env)?,
+                    };
                     warm_keep=None;
                     warm_window.respawned();
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));

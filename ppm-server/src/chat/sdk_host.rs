@@ -128,6 +128,12 @@ pub(crate) fn start_if_on() {
     }
 }
 
+/// The host itself, for a chat turn's query (`claude::Connection::open_host`): its requests and query events are
+/// awaited on the caller's runtime, while the host's own tasks stay on the host's.
+pub(crate) fn host() -> Result<SdkHost, String> {
+    Ok(running()?.host.clone())
+}
+
 /// One op, waited for on the calling thread.
 pub(crate) fn request(op: &str, args: Value) -> Result<Value, String> {
     let r = running()?;

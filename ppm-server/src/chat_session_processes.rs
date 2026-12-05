@@ -1236,6 +1236,20 @@ pub(crate) fn apply_cli_env(cmd: &mut tokio::process::Command, session_id: Optio
     }
 }
 
+/// TS `chatSessionCliEnv(sessionId, env)` on a whole environment: the SDK host's `options.env`, which the host passes
+/// to the CLI untouched (`claude-cli-process-group.ts` `query`).
+pub(crate) fn cli_env_map(env: HashMap<String, String>, session_id: Option<&str>) -> HashMap<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::chat_session_cli_env(session_id, &env)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = session_id;
+        env
+    }
+}
+
 pub(crate) fn stop_chat_session_processes(session_id: &str) {
     #[cfg(target_os = "linux")]
     linux::stop_chat_session_processes(session_id);
