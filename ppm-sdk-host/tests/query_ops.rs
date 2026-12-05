@@ -390,3 +390,85 @@ async fn interrupt_end_input_and_unknown_queries() {
     assert!(gone_within(pid, 2000).await);
     host.shutdown().await;
 }
+
+/// A turn's start through the host, timed (docs/design/sdk-host-perf.md): the CLI asks its UserPromptSubmit hook, the
+/// host calls Rust, Rust answers at once, and the answer reaches the CLI. Every leg must be prompt, on every turn: a
+/// frame the host queued in the microtasks after its writer drained waited for the next frame (often Rust's 10 s ping).
+#[tokio::test]
+async fn a_prompt_hook_goes_round_the_host_at_once_on_every_turn() {
+    let f = fixture();
+    let (config, _logs) = config(&f.home);
+    let host = SdkHost::start(config);
+    ready(&host, 1).await;
+    let session = "77777777-7777-4777-8777-777777777777";
+    let mut rx = host.watch_query("q7", Some(session));
+    host.request(
+        "query.open",
+        json!({"q": "q7", "options": f.options(session, &[]), "hooks": {"UserPromptSubmit": [{"callbacks": ["prompt-turn"]}]}, "canUseTool": true}),
+    )
+    .await
+    .unwrap();
+    for turn in 0..10 {
+        let sent = std::time::Instant::now();
+        host.request("query.send", json!({"q": "q7", "message": {"type": "user", "session_id": session, "parent_tool_use_id": null,
+            "message": {"role": "user", "content": format!("turn {turn}")}}}))
+            .await
+            .unwrap();
+        let (gen, id, call) = next_call(&mut rx, "the prompt hook").await;
+        assert_eq!((call["event"].as_str(), call["name"].as_str()), (Some("UserPromptSubmit"), Some("prompt-turn")));
+        let called = sent.elapsed();
+        host.reply(gen, "q7", &id, Ok(json!({}))).unwrap();
+        let answer = loop {
+            let m = next_message(&mut rx, "assistant").await;
+            if m["type"] == "assistant" {
+                break m;
+            }
+        };
+        loop {
+            if next_message(&mut rx, "result").await["type"] == "result" {
+                break;
+            }
+        }
+        let said: Value = serde_json::from_str(answer["message"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let hook_ms = said["hookMs"][0].as_u64().expect("the CLI timed its hook");
+        let whole = sent.elapsed();
+        assert!(
+            called < Duration::from_millis(1000) && hook_ms < 1000 && whole < Duration::from_millis(2000),
+            "turn {turn}: hook called after {called:?}, answered to the CLI in {hook_ms} ms, turn over after {whole:?}"
+        );
+    }
+    host.request("query.close", json!({"q": "q7"})).await.unwrap();
+    host.shutdown().await;
+}
+
+/// The answer to `query.close` goes out as soon as the CLI has exited: the reopen that waits for it (a Stop, then the
+/// next message) must not wait on anything else. It is sent right after the CLI's `exit` event, which is where the
+/// host's writer once left it queued until the next frame.
+#[tokio::test]
+async fn a_close_is_answered_as_soon_as_the_cli_has_exited() {
+    let f = fixture();
+    let (config, _logs) = config(&f.home);
+    let host = SdkHost::start(config);
+    ready(&host, 1).await;
+    let session = "88888888-8888-4888-8888-888888888888";
+    for round in 0..10 {
+        let q = format!("q8-{round}");
+        let mut rx = host.watch_query(&q, Some(session));
+        host.request("query.open", json!({"q": q, "options": f.options(session, &[])})).await.unwrap();
+        host.request("query.send", json!({"q": q, "message": {"type": "user", "session_id": session, "parent_tool_use_id": null,
+            "message": {"role": "user", "content": "hi"}}}))
+            .await
+            .unwrap();
+        loop {
+            if next_message(&mut rx, "result").await["type"] == "result" {
+                break;
+            }
+        }
+        let asked = std::time::Instant::now();
+        let closed = host.request("query.close", json!({"q": q, "groupGraceMs": 7000})).await.unwrap();
+        let took = asked.elapsed();
+        assert_eq!(closed["exited"], true, "{closed}");
+        assert!(took < Duration::from_millis(1000), "round {round}: the CLI exits on its input closing, but the close was answered after {took:?}");
+    }
+    host.shutdown().await;
+}

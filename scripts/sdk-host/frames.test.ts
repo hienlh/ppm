@@ -210,3 +210,33 @@ describe("callbacks", () => {
     expect(sent[0].id).toMatch(/^[0-9a-f-]{36}$/);
   });
 });
+
+describe("pump restart", () => {
+  // The host answered `query.close` right after the CLI's `exit` event, in the microtasks between the pump's last
+  // write and the moment it counted as stopped; that answer sat queued until the next frame (Rust's 10 s ping) woke
+  // the pump, and every reopen of a stopped chat waited for it (docs/design/sdk-host-perf.md).
+  test("a frame sent in the microtasks after the last write is still written", async () => {
+    for (let hops = 0; hops <= 12; hops++) {
+      const lines: Buffer[] = [];
+      let writer!: FrameWriter;
+      let first = true;
+      writer = new FrameWriter(
+        (line) =>
+          new Promise<void>((done) =>
+            setTimeout(() => {
+              lines.push(line);
+              done();
+              if (!first) return;
+              first = false;
+              let p = Promise.resolve();
+              for (let i = 0; i < hops; i++) p = p.then(() => {});
+              void p.then(() => writer.send({ t: "res", id: 2 }, "id:2"));
+            }, 0),
+          ),
+      );
+      writer.send({ t: "ev", q: "a", kind: "exit" }, "q:a");
+      await Bun.sleep(50);
+      expect({ hops, frames: readBack(lines).map((f) => f.t) }).toEqual({ hops, frames: ["ev", "res"] });
+    }
+  });
+});
