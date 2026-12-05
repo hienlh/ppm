@@ -3,7 +3,9 @@
 Status: **design, for anh's review. Nothing is implemented.** Branch `design/sdk-host`, base main c2ec5ca7.
 TS reference: `~/Projects/ppm` d9655127, `@anthropic-ai/claude-agent-sdk` 0.3.322.
 Revision 2 addresses review a35c4c05 (six blockers). Revision 3 addresses its re-check (fragment encoding,
-interleaving, `fileId` on rename and Windows) and records anh's packaging decision (card c4d91d5d).
+interleaving) and records anh's packaging decision (card c4d91d5d). Revision 4 records anh's decision to match TS
+around the host calls (card 996503c4): no file guard or `fileId` before `session.*`, and the deviations that touch
+the host calls follow TS (§1, Deviations removed).
 
 ## TL;DR
 
@@ -11,8 +13,8 @@ interleaving, `fileId` on rename and Windows) and records anh's packaging decisi
   `@anthropic-ai/claude-agent-sdk` 0.3.322 (pinned exactly, as TS does) and a few PPM TS helpers ported next to it.
 - Rust and the host talk over **JSON Lines on the host's stdin/stdout**, with transport-level fragments, so a
   message of any size gets through (§2). The host calls the SDK the way `src/providers/claude-agent-sdk.ts` does.
-  Every decision (permissions, Smart approvals, hard limits, accounts, env, options, MCP endpoints, trace, file
-  guards) stays in Rust. The host moves frames and callbacks.
+  Every decision (permissions, Smart approvals, hard limits, accounts, env, options, MCP endpoints, trace) stays
+  in Rust. The host moves frames and callbacks. The SDK reads transcripts by path, exactly as in TS.
 - Callbacks are bound to a host generation and a query. A late answer can never approve another call (§2).
 - A session is resumed only once its previous CLI is gone. Two CLIs never write one transcript (§3).
 - The host replaces Rust's own Claude protocol code and its SDK ports (`claude_messages.rs`, the title reader
@@ -54,8 +56,6 @@ interleaving, `fileId` on rename and Windows) and records anh's packaging decisi
 - **Building the options and the env:** `chat/claude_spawn.rs` stops producing argv and produces the TS
   `buildQueryOptions` object (`claude-agent-sdk.ts:1069-1131`), with `env` built exactly as `buildQueryEnv`
   (`:541-620`) builds it (§5, Env). The warm/spare fingerprint (`spawnFingerprint`) is computed over that object.
-- **File guards:** every transcript path is checked in Rust (`open_regular_nofollow` + `protected.refuses`,
-  `history.rs:58-66`) before any `session.*` call (§2, `session.*` and files).
 - Accounts, token rotation, the MCP endpoints and their tokens, CLI path resolution (`PPM_RS_CLAUDE_CLI` / PATH
   `claude`, passed as `pathToClaudeCodeExecutable`), the chat socket, session trace, turn stop, notifications, the
   warm/spare *pool policy* (the host only holds the `Query`), memory guard, leftover-process slices
@@ -64,8 +64,23 @@ interleaving, `fileId` on rename and Windows) and records anh's packaging decisi
   `compactions_from`, search indexing.
 - Codex, Antigravity and Cursor are untouched.
 
+### Deviations removed (follow TS, anh, card 996503c4)
+
+Where a ppm-rs deviation touches a host call, the host plan follows TS. Step 9 updates `docs/deviations.md`:
+
+| `docs/deviations.md` | ppm-rs today | After the host plan |
+|---|---|---|
+| `:129` `ppm chat rename` / `PATCH …/chat/sessions/:id` on a chat with no transcript yet (anh's note said `:128`; the row is `:129`) | Accepts the rename, prints `Renamed: …` | SDK `renameSession` fails: `Session <id> not found …`, exit 1, as TS. Row removed. |
+| `:62` (tab-tools row) `PATCH …/chat/sessions/:id` title on a Cursor chat | Answers 200 | Stores the title, then answers 500 (no transcript for the SDK to rename), as TS. That sentence removed. |
+| `:40` "fork is not compaction-aware" | `fork_prefix` copies records | SDK `forkSession`, compaction-aware as TS. That clause removed; edit-group / extension-binding carry and Codex at-message fork stay (PPM-side, not host calls). |
+| `:32` chat list, `:132` `ppm chat list` | Claude titles and listing read by Rust | Read through `session.list` / `session.info`. The Claude part already matched TS and now comes from the same SDK code; the other-provider parts are unchanged. |
+
+Not a `deviations.md` row, also removed: the transcript `open_regular_nofollow` + `protected.refuses` check before
+reads (`history.rs:58-66`) and `open_claude_transcript_safe`'s symlink rule inside the projects root
+(`history.rs:342-371`). The SDK opens transcripts by path and follows symlinks, as in TS.
+
 Why the line is drawn here: the host must be replaceable and restartable at any time. Anything that holds a
-decision, a database row, a card or a file guard lives in Rust. The host holds only `Query` objects and their CLIs.
+decision, a database row or a card lives in Rust. The host holds only `Query` objects and their CLIs.
 
 ## 2. Protocol (Rust ↔ host)
 
@@ -138,7 +153,7 @@ body (bodies carry tokens).
 | `query.interrupt` | `{q}` | `q.interrupt()` | `:974` |
 | `query.close` | `{q}` → `{exited:true, code, signal}` | `q.close()`, **answered only after the CLI process has exited** | provider dispose paths |
 | `query.control` | `{q, method, args}` → result | allowlist: `initializationResult`, `getSettings`, `getContextUsage`, `askSideQuestion`, `supportedCommands`, `mcpServerStatus`, `reconnectMcpServer`, `mcpAuthenticate`, `mcpSubmitOAuthCallbackUrl`, `backgroundTasks`, `stopTask` | `:173`, `:3212-3213`, `:3255`, `:3281`, `src/services/slash-discovery/sdk-commands.ts:79`, `:3193`, `:3188`, `src/services/mcp-oauth/mcp-oauth-flows.ts:100,144`, `:969`, `:3298` |
-| `session.messages` | `{dir, sessionId, path, fileId}` → `{messages, tailStart}` | `readSessionMessages` (port of `claude-transcript-tail.ts`) → `getSessionMessages` | `claude-transcript-tail.ts:167-178` |
+| `session.messages` | `{dir, sessionId}` → `{messages, tailStart}` | `readSessionMessages` (port of `claude-transcript-tail.ts`) → `getSessionMessages` | `claude-transcript-tail.ts:167-178` |
 | `session.list` | `{dir, limit, offset}` → `SDKSessionInfo[]` | `listSessions` | `:737`, `ws/chat.ts:2344` |
 | `session.info` | `{dir, sessionId}` → info or null | `getSessionInfo` | `:683`, `:793` |
 | `session.fork` | `{dir, sessionId, upToMessageId?, title?}` → `{sessionId}` | `forkSession` | `:865-874` |
@@ -172,37 +187,22 @@ host does what `moveMcpServersToConfigFile` does: it writes `<ppm dir>/claude-mc
 0700 folder), passes the path, and deletes the file once `initializationResult()` settles, or after 10 minutes.
 Rust's `Access::path()` contents are merged into that one object.
 
-**`session.*` and files (blocker 6, guard half).** The SDK opens transcripts by path and follows symlinks. Rust's
-guard stays in front of it:
-1. Rust resolves the transcript path, opens it with `open_regular_nofollow`, rejects `protected.refuses` and any
-   path outside the Claude projects root, and sends `path` plus `fileId` with the request. A refused path never
-   reaches the host.
-   - `fileId` = `{dev, ino}` as **decimal strings**, read the same way on both sides:
-     - Unix: Rust `MetadataExt::dev()/ino()`; host `fs.fstatSync(fd, {bigint: true})`.
-     - Windows: Rust `GetFileInformationByHandle` → `dwVolumeSerialNumber` and
-       `nFileIndexHigh << 32 | nFileIndexLow`; host `fstat` with `{bigint: true}`, whose `dev`/`ino` libuv fills
-       from that same call.
-   - Never a JS `number`: a 64-bit file index above 2^53 would round and mismatch.
-2. For the tail read (file > 5 MB with a bounding boundary), the host opens `path` itself, compares the `fileId`,
-   and hands the SDK the records through `sessionStore`. The SDK never opens the file.
-   - Unix: `O_NOFOLLOW`.
-   - Windows: Node has no `O_NOFOLLOW`, so the host first `lstat`s the path (refusing a symlink or junction), then
-     opens it and compares the open handle's `fileId`. A swap between the two shows as a mismatch.
-3. For the cases where TS lets the SDK read by path (≤ 5 MB, or no bounding boundary), the host re-checks with
-   `lstat` + `fileId` just before the call. A same-user process swapping the file in that window is the residual
-   risk; TS has no guard at all here. Whether to close it fully is the open question in §8.
-4. **A mismatch is not an attack by default.** After every turn, the vault redactor replaces the transcript by
-   rename (`vault/redactor.rs:305`), which gives it a new inode. A read that lands between Rust's open and the
-   host's therefore mismatches innocently.
-   - The host answers `{"code":"file_changed"}`. Rust then reopens, re-runs the whole guard on the new file, and
-     retries **once**.
-   - If that mismatches too, Rust waits until the redactor's `working` set no longer holds the session (bounded at
-     2 s), then retries one last time.
-   - A `file_changed` never becomes an error or an empty chat in the UI. Only a real guard refusal (symlink,
-     protected file, outside the root) is an error, as today.
+**`session.*` and files (anh, card 996503c4: match TS).** No guard and no `fileId` in front of the SDK: Rust sends
+`{dir, sessionId}` and the SDK reads the transcript by path, following symlinks, exactly as TS does.
+`session.fork`, `session.rename` and `session.list` take the same arguments as their TS calls.
 
-`session.fork` and `session.rename` get the same check of the source path. `session.list` lists a directory Rust
-has checked (the project's folder under the Claude projects root).
+**A transcript replaced by rename.** The vault redactor replaces a transcript by rename after each turn
+(`vault/redactor.rs:305`, as `transcript-redactor.ts` does in TS). Where ppm-rs still does work TS does not, that
+rename must never produce an error or an empty chat:
+1. The host's `readSessionMessages` port (`claude-transcript-tail.ts`) gives the same answer as TS, but opens the
+   transcript once and runs the size check, the backward scan for the boundary and the record read on that one
+   descriptor. A rename in between leaves the descriptor on the old, complete file; it never mixes offsets from one
+   file with bytes of the other. The cases where TS hands the path to the SDK stay exactly as in TS.
+2. Rust's `compactions_from(tailStart)` reads the file again with the offset the host answered. If the file was
+   replaced in between, the offset can land mid-line: the partial line is skipped and reading goes on. The worst
+   case is one missing compaction figure, never an error and never an empty history.
+3. An SDK read that fails because the file vanished for an instant (never seen with rename on one filesystem, but
+   cheap to cover) is retried once before the error reaches the UI.
 
 **Ordering rules.**
 - Callbacks are separate frames, so an approval reaches Rust's select loop immediately. The TS trap "an approval
@@ -349,8 +349,8 @@ Every step is checked with paired suites against TS d9655127, run through `ppm-r
 |---|---|---|---|
 | 0 | Inventory: each Rust spawner's TS counterpart, final op and option list. Doc only. | Review | none |
 | 1 | Host skeleton (`scripts/sdk-host/`): hello/gen, fragments, ping, shutdown, Worker for `session.*`, bunfig/dotenv off. Rust `sdk_host` module: spawn, framing, health, restart, crash loop, sweep, Job object. Windows inheritance measured on the VM. | Unit tests with a fake host: fragments up to 1 GiB−1 and `too_large` above; a frame whose 3 MiB cut falls inside a surrogate pair (emoji) and inside a 3-byte UTF-8 character, parsed intact; a line over 8 MiB refused; a 200 MB `res` interleaved with a running query's `ev`/`call` frames, the `call` arriving within one fragment and each key's order kept; a stale `reply` of an old gen or closed `q` dropped; new `p16-sdk-host-life.mjs` (kill -9 the host mid-turn → turn error, sweep, restart, resume); bunfig/`.env` test; RSS/latency numbers | none |
-| 2 | `session.messages`, `session.info`, `session.list`, with the Rust path guard | `basic-big-transcripts`, `basic-chat-reads`, `basic-chat`, `basic-chat-search`, `basic-turns`, `p15-cli-chat`; a symlinked/protected transcript refused; the transcript renamed (redactor-style) between Rust's open and the host's → `file_changed`, retried, full history answered, never empty; a `fileId` above 2^53 (unit test on the decimal-string compare, plus a Windows NTFS file with a large index on the VM); a > 64 MiB never-compacted chat read whole; corpus diff of `/messages` and titles over `~/.claude/projects` (read-only copies), old Rust vs host | `claude_messages.rs` (but `compactions_from`), `history.rs:316-552` |
-| 3 | `session.fork`, `session.rename` | `basic-chat-fork`, `p15-cli-chat` (rename; `docs/deviations.md:128` re-checked) | `chat_fork.rs` `fork_prefix` |
+| 2 | `session.messages`, `session.info`, `session.list`, by path as in TS | `basic-big-transcripts`, `basic-chat-reads`, `basic-chat`, `basic-chat-search`, `basic-turns`, `p15-cli-chat`; the transcript renamed (redactor-style) during the tail read and between the host's answer and `compactions_from` → full history, never an error or empty; a > 64 MiB never-compacted chat read whole; corpus diff of `/messages` and titles over `~/.claude/projects` (read-only copies), old Rust vs host | `claude_messages.rs` (but `compactions_from`), `history.rs:316-552` |
+| 3 | `session.fork`, `session.rename` | `basic-chat-fork`, `p15-cli-chat` (rename of a chat with no transcript now exits 1 as TS; `basic-chat-fork` also checks a fork across a compaction) | `chat_fork.rs` `fork_prefix` |
 | 4 | **Chat turns, in one piece:** `buildQueryEnv` port; `claude_spawn.rs` builds options; `query.open/send/endInput/interrupt/close`; PreToolUse/PostToolUse/PostToolUseFailure callbacks; the parked CLI, warm and spare CLIs, adoption by a turn; `query.control` for `/context`, `/btw`, background tasks, effort `getSettings`; the no-overlap rule | `p5-claude-initialize.py`, `p5-chat`, `p6-chat`, `p6-controls`, `p15-warm-cli`, `basic-chat-send`, `basic-chat-status`, `p5-approval`, `basic-approvals`, `p8-allowed-tools`, `p15-smart-approval-core`, `p8-remembered-approvals`, `basic-file-changes`, `basic-provider-file-capture`, `p2-chat-mode`, `p8-shared-context`, `p15-memguard`, `p8-tab-tools`, `p8-spec-mcp`, `p9-db-mcp`, `p9-design-mcp`; env test (§5); resume-while-old-CLI-alive test | `Connection` chat path, the control plumbing in `socket.rs`, `claude_live.rs`, the Controller |
 | 5 | `UserPromptSubmit` hook (new to Rust): the prompt-turn binding TS does in `claude-prompt-turn-binder.ts` | The suites that read turn ids (`basic-turns`, `p8-assistant-task-restart`, card-reply flows in `p8-assistant*`) | none |
 | 6 | MCP sign-in/status (`mcpServerStatus`, `reconnectMcpServer`, `mcpAuthenticate`, `mcpSubmitOAuthCallbackUrl`), slash `supportedCommands` | `basic-mcp-auth`, `p5-mcp`, `basic-settings-mcp`, `p8-settings-mcp` | `mcp_auth.rs` and `slash.rs` spawns |
@@ -375,12 +375,11 @@ Removed in total: ~700 lines of `claude.rs` protocol/handshake code (and its tes
   the version floor of §4. A compiled host (A) stays only as a later option (§4).
 - **Redistribution** (was the second open question): closed by that decision. Under C, ppm-rs's packages do not
   contain the SDK; npm fetches it from Anthropic's registry, as for TS's npm package. It would come back only with A.
+- **ppm-rs's own fixes around the host calls** (was the third open question; anh, card 996503c4, 2026-12-05):
+  match TS. No nofollow/protected check or `fileId` before `session.*`; the SDK reads by path. The deviations that
+  touch host calls follow TS (§1, Deviations removed). One rule stays: where ppm-rs still differs from TS, a
+  transcript replaced by rename never gives an error or an empty chat (§2).
 
 ## 8. Open question for anh
 
-1. **Keep ppm-rs's own fixes around the host calls?** Rust keeps the nofollow + protected-file guard before every
-   `session.*` call (§2); TS has none. The SDK-reads-by-path cases keep a small swap window. Should we close it fully,
-   by always feeding the SDK from the host's own `O_NOFOLLOW` read through `sessionStore`? That may differ from TS
-   on files over 5 MB with no bounding compaction. The same question applies to the other places where ppm-rs
-   deliberately differs from TS (`docs/deviations.md`, e.g. rename of a chat with no transcript, `:128`): keep
-   each fix around the host call, or match TS?
+None.
