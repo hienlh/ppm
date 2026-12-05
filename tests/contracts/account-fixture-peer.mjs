@@ -28,8 +28,12 @@ Bun.serve({hostname:"127.0.0.1",port:18443,tls:{key:Bun.file("/scratch/peer.key"
   if(!["Bearer sk-ant-oat-fixture","Bearer sk-ant-oat-fixture-renewed"].includes(request.headers.get("authorization")))
     return Response.json({error:"invalid fixture token"},{status:401});
   if(path==="/api/oauth/profile")return Response.json({account:{uuid:"fixture-profile",email:"oauth@example.invalid",display_name:"Fixture"},organization:{name:"Team",uuid:"fixture-org"}});
-  if(path==="/api/oauth/usage")return Response.json({five_hour:{utilization:100,resets_at:"2030-01-01T00:00:00Z"},seven_day:{utilization:6,resets_at:"2030-01-06T00:00:00Z"},cedar_ember:{eligible:true,at_limit:true,grants:[{id:"demo",label:"Fixture reset",usable_now:true,resets_left:1,resets_total:1,clears:["five_hour"]}]}});
+  // As Anthropic does: free limit resets are listed, and claimed, only by Claude Code itself
+  // (TS src/services/claude-cli-identity.ts); anything else reads `ineligible_reason: "surface"`.
+  const asClaudeCode=/^claude-cli\/\d+\.\d+\.\d+ \(external, cli\)$/.test(request.headers.get("user-agent")??"")&&request.headers.get("x-app")==="cli";
+  if(path==="/api/oauth/usage")return Response.json({five_hour:{utilization:100,resets_at:"2030-01-01T00:00:00Z"},seven_day:{utilization:6,resets_at:"2030-01-06T00:00:00Z"},cedar_ember:asClaudeCode?{eligible:true,at_limit:true,grants:[{id:"demo",label:"Fixture reset",usable_now:true,resets_left:1,resets_total:1,clears:["five_hour"]}]}:{eligible:false,ineligible_reason:"surface",grants:[]}});
   if(path==="/api/organizations/fixture-org/reset_rate_limits"){
+    if(!asClaudeCode)return Response.json({result:"ineligible",reason:"surface"});
     const body=await request.json();
     assert.equal(body.program,"cedar_ember");assert.equal(body.grant_id,"demo");assert.match(body.request_id,/^[0-9a-f-]{36}$/);
     return Response.json({result:"reset",resets_left:0});

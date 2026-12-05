@@ -174,6 +174,45 @@ fn grants(raw: &Value) -> Option<Value> {
     }
     Some(out)
 }
+/// Claude Code's CLI identity, as TS's `src/services/claude-cli-identity.ts` sends it: Anthropic
+/// decides who is offered free limit resets (`cedar_ember`) by the asking app, not the account,
+/// and answers anything else `eligible: false, ineligible_reason: "surface"` with no grant. Kept
+/// to the two calls TS keeps it to: the usage read and the claim. The version is the Claude Code
+/// the pinned Agent SDK ships.
+const CLAUDE_CLI_VERSION: &str = "2.1.322";
+fn claude_cli_identity() -> [(&'static str, String); 2] {
+    [
+        (
+            "User-Agent",
+            format!("claude-cli/{CLAUDE_CLI_VERSION} (external, cli)"),
+        ),
+        ("x-app", "cli".into()),
+    ]
+}
+fn header_refs<'a>(headers: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    headers.iter().map(|(k, v)| (*k, v.as_str())).collect()
+}
+/// The usage read with the account's free limit resets in it.
+fn usage_headers(token: &str) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("Accept", "application/json".into()),
+        ("Authorization", format!("Bearer {token}")),
+        ("anthropic-beta", "oauth-2025-04-20".into()),
+    ];
+    headers.extend(claude_cli_identity());
+    headers
+}
+/// `POST /api/organizations/:org/reset_rate_limits`, the claim that spends one reset.
+fn claim_headers(token: &str) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("Accept", "application/json".into()),
+        ("Content-Type", "application/json".into()),
+        ("Authorization", format!("Bearer {token}")),
+        ("anthropic-beta", "oauth-2025-04-20".into()),
+    ];
+    headers.extend(claude_cli_identity());
+    headers
+}
 fn valid_id(id: &str) -> bool {
     (1..=40).contains(&id.len())
         && id
@@ -186,15 +225,11 @@ pub(crate) async fn sample(s: Server, id: String) -> Result<Value, api::Failure>
     if !token.starts_with("sk-ant-oat") {
         return Ok(json!({}));
     }
-    let bearer = format!("Bearer {token}");
+    let headers = usage_headers(token);
     let r = http::send(
         "GET",
         "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1",
-        &[
-            ("Authorization", &bearer),
-            ("Accept", "application/json"),
-            ("anthropic-beta", "oauth-2025-04-20"),
-        ],
+        &header_refs(&headers),
         None,
         10,
         false,
@@ -337,14 +372,11 @@ pub(super) async fn reset(
         .push(org)
         .push("reset_rate_limits");
     let body=json!({"program":"cedar_ember","grant_id":grant,"request_id":uuid::Uuid::new_v4().to_string()}).to_string();
+    let headers = claim_headers(token);
     let result = http::send(
         "POST",
         dest.as_str(),
-        &[
-            ("Authorization", &format!("Bearer {token}")),
-            ("anthropic-beta", "oauth-2025-04-20"),
-            ("Content-Type", "application/json"),
-        ],
+        &header_refs(&headers),
         Some(http::Body::Text(&body)),
         25,
         false,
@@ -365,4 +397,56 @@ pub(super) async fn reset(
     answer["kind"] = g["kind"].clone();
     answer["usage"] = sample(s, id).await.unwrap_or(live);
     Ok(api::ok(answer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header<'a>(headers: &'a [(&'static str, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    // Anthropic lists an account's free limit resets only to Claude Code: the same token read
+    // without its identity comes back `eligible: false, ineligible_reason: "surface"`, which is
+    // how every live card showed "Free resets · 0" while TS listed the account's two Fable resets.
+    #[test]
+    fn usage_read_and_claim_go_out_as_claude_code() {
+        for headers in [usage_headers("sk-ant-oat-x"), claim_headers("sk-ant-oat-x")] {
+            assert_eq!(
+                header(&headers, "User-Agent"),
+                Some("claude-cli/2.1.322 (external, cli)")
+            );
+            assert_eq!(header(&headers, "x-app"), Some("cli"));
+            assert_eq!(
+                header(&headers, "Authorization"),
+                Some("Bearer sk-ant-oat-x")
+            );
+            assert_eq!(header(&headers, "anthropic-beta"), Some("oauth-2025-04-20"));
+            assert_eq!(header(&headers, "Accept"), Some("application/json"));
+        }
+        assert_eq!(
+            header(&claim_headers("t"), "Content-Type"),
+            Some("application/json")
+        );
+    }
+
+    // TS pins the identity to the Claude Code the bundled Agent SDK ships (claudeCodeVersion);
+    // SDK 0.3.N ships Claude Code 2.1.N, so a bump of the pin in package.json fails here.
+    #[test]
+    fn cli_version_follows_the_pinned_agent_sdk() {
+        let pkg: Value = serde_json::from_str(include_str!("../../../package.json")).unwrap();
+        let sdk = pkg["dependencies"]["@anthropic-ai/claude-agent-sdk"]
+            .as_str()
+            .unwrap();
+        let patch = sdk
+            .trim_start_matches(['^', '~'])
+            .rsplit('.')
+            .next()
+            .unwrap();
+        assert_eq!(CLAUDE_CLI_VERSION, format!("2.1.{patch}"));
+    }
 }
