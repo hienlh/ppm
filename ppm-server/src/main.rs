@@ -1501,6 +1501,45 @@ mod router_fallback_tests {
         (status, headers, String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    /// POSTs `prefix` then `extra` bytes of filler as a stream (no length known up front, as a chunked upload sends it).
+    async fn post_stream(app: &Router, uri: &str, content_type: &str, prefix: &'static str, extra: usize) -> StatusCode {
+        const MIB: usize = 1024 * 1024;
+        let filler = axum::body::Bytes::from(vec![b'x'; MIB]);
+        let mut chunks = vec![Ok::<_, std::io::Error>(axum::body::Bytes::from_static(prefix.as_bytes()))];
+        chunks.extend((0..extra / MIB).map(|_| Ok(filler.clone())));
+        chunks.push(Ok(filler.slice(..extra % MIB)));
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("Authorization", "Bearer test-token")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from_stream(futures_util::stream::iter(chunks)))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    /// Victor L7: chat send, chat upload and the project image had no body limit at all. They take Bun.serve's 128 MiB
+    /// as every other route does, and a body over it is a 413.
+    #[tokio::test]
+    async fn chat_send_upload_and_project_image_refuse_a_body_over_128_mib() {
+        let (_dir, _server, app) = fixture_app();
+        let over = 128 * 1024 * 1024 + 1;
+        let part = |name: &str| format!("--b\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n");
+        let upload: &'static str = Box::leak(part("files").into_boxed_str());
+        // A field that is not the image is skipped, not size-checked by the handler: only the body limit stops it.
+        let other: &'static str = Box::leak(part("other").into_boxed_str());
+        let cases = [
+            ("/api/project/demo/chat/sessions/x/messages", "application/json", ""),
+            ("/api/project/demo/chat/upload", "multipart/form-data; boundary=b", upload),
+            ("/api/project/demo/chat/upload", "application/x-www-form-urlencoded", ""),
+            ("/api/projects/demo/image", "multipart/form-data; boundary=b", other),
+        ];
+        for (uri, kind, prefix) in cases {
+            assert_eq!(post_stream(&app, uri, kind, prefix, over).await, StatusCode::PAYLOAD_TOO_LARGE, "{uri} {kind}");
+            assert_ne!(post_stream(&app, uri, kind, prefix, 16).await, StatusCode::PAYLOAD_TOO_LARGE, "{uri} {kind} small");
+        }
+    }
+
     #[tokio::test]
     async fn a_delete_with_no_usable_body_answers_as_the_reference_does() {
         let (_dir, _server, app) = fixture_app();

@@ -102,6 +102,19 @@ impl Plan {
     }
 }
 
+/// Which settings files and MCP servers of the user's the CLI loads (TS `buildQueryOptions`). The Assistant is isolated:
+/// no settings file and none of the user's MCP servers. Every other chat loads `user` and `project` only (TS
+/// `CLAUDE_SETTING_SOURCES`), never the project's `.claude/settings.local.json`, whose deny rules would hide tools and
+/// whose `env` could move the chat onto another API key. A chat bound by an extension's tool policy also gets none of the
+/// user's MCP servers (TS `strictMcpConfig: assistantPolicy || !!extensionPolicy`).
+fn settings_scope_args(assistant: bool, extension_policy: bool) -> &'static [&'static str] {
+    match (assistant, extension_policy) {
+        (true, _) => &["--strict-mcp-config", "--setting-sources", ""],
+        (false, true) => &["--strict-mcp-config", "--setting-sources", "user,project"],
+        (false, false) => &["--setting-sources", "user,project"],
+    }
+}
+
 pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     let Inputs { server, project, id, started, mode, model, effort, binding, extension_turn, restricted, design, sessions_on, tabs_on, ai, assistant_cfg, limit } = i;
     let provider = &ai["providers"]["claude"];
@@ -118,6 +131,7 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     if let Some(effort) = effort {
         args.extend(["--effort", effort]);
     }
+    args.extend(settings_scope_args(project == "__assistant__", policy.is_some()));
     let extension_access=if binding["toolsets"].as_array().is_some_and(|v|!v.is_empty()){
         Some(crate::extensions::mcp::Access::new(server,id,binding["extensionId"].as_str().ok_or_else(||io::Error::other("Invalid extension binding"))?,if extension_turn{"extension"}else{"ws"})?)
     }else{None};
@@ -171,7 +185,7 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     } else {
         None
     };
-    if let Some(access)=&assistant_access{args.extend(["--strict-mcp-config","--setting-sources","","--mcp-config",access.path()]);}
+    if let Some(access)=&assistant_access{args.extend(["--mcp-config",access.path()]);}
     if !disallowed_csv.is_empty() {
         args.extend(["--disallowedTools", disallowed_csv.as_str()]);
     }
@@ -183,6 +197,34 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     if limit!="0"{args.extend(["--max-turns",limit]);}
     let args = args.into_iter().map(str::to_owned).collect();
     Ok(Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, attached_ppm_mcp, design_policy, design_check_tool })
+}
+
+#[cfg(test)]
+mod settings_scope_tests {
+    use super::settings_scope_args;
+
+    fn value_of<'a>(args: &[&'a str], flag: &str) -> Option<&'a str> {
+        args.iter().position(|a| *a == flag).map(|i| args[i + 1])
+    }
+
+    /// Victor M1 / L3: a normal chat never loads `local` settings, a bound chat starts none of the user's MCP servers,
+    /// and the Assistant stays isolated (TS `CLAUDE_SETTING_SOURCES`, `strictMcpConfig`, `isolated`).
+    #[test]
+    fn every_chat_names_its_setting_sources_and_bound_chats_are_strict() {
+        let normal = settings_scope_args(false, false);
+        assert_eq!(value_of(normal, "--setting-sources"), Some("user,project"));
+        assert!(!normal.contains(&"--strict-mcp-config"));
+
+        let bound = settings_scope_args(false, true);
+        assert_eq!(value_of(bound, "--setting-sources"), Some("user,project"));
+        assert!(bound.contains(&"--strict-mcp-config"));
+
+        for policy in [false, true] {
+            let assistant = settings_scope_args(true, policy);
+            assert_eq!(value_of(assistant, "--setting-sources"), Some(""));
+            assert_eq!(assistant.iter().filter(|a| **a == "--strict-mcp-config").count(), 1);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -342,10 +342,50 @@ async fn batch(
         let fd = format!("/proc/self/fd/{}", file.as_raw_fd());
         cmd.arg(&fd);
         paths.insert(fd, name.clone());
-        rustix::io::fcntl_setfd(file, rustix::io::FdFlags::empty())
-            .map_err(|e| bad(e.to_string()))?;
     }
+    inherit_in_child(&mut cmd, files.iter().map(|(file, _)| file.as_raw_fd()).collect());
     run_search_command(cmd, paths, q, found, grep).await
+}
+
+/// Lets the child inherit exactly `fds`: their close-on-exec flag is cleared in the child, after the fork, so the
+/// parent's stay close-on-exec and a search spawned beside this one does not inherit them (Victor L8). The descriptors
+/// must stay open until the spawn.
+#[cfg(target_os = "linux")]
+fn inherit_in_child(cmd: &mut Command, fds: Vec<std::os::fd::RawFd>) {
+    // Async-signal-safe: one fcntl per descriptor, no allocation.
+    unsafe {
+        cmd.pre_exec(move || {
+            for &fd in &fds {
+                rustix::io::fcntl_setfd(std::os::fd::BorrowedFd::borrow_raw(fd), rustix::io::FdFlags::empty())?;
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod inherit_tests {
+    use super::*;
+
+    async fn sees(cmd: &mut Command, fd: i32) -> String {
+        let out = cmd.arg("-c").arg(format!("[ -e /proc/self/fd/{fd} ] && echo open || echo closed")).output().await.unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Victor L8: only the search that names a descriptor inherits it; the parent's copy keeps close-on-exec, so any
+    /// other child (another search running at the same time) does not get it.
+    #[tokio::test]
+    async fn only_the_named_child_inherits_the_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = File::create(dir.path().join("a")).unwrap();
+        let fd = file.as_raw_fd();
+        let mut named = Command::new("sh");
+        inherit_in_child(&mut named, vec![fd]);
+        assert_eq!(sees(&mut named, fd).await, "open");
+        let flags = rustix::io::fcntl_getfd(&file).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "the parent's descriptor keeps close-on-exec");
+        assert_eq!(sees(&mut Command::new("sh"), fd).await, "closed", "a child spawned beside it does not inherit it");
+    }
 }
 
 /// Non-Linux (macOS / other Unix / Windows) zero-copy bounded streaming search:
