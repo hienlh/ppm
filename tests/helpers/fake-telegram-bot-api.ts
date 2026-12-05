@@ -48,8 +48,12 @@ export interface FakeSentMessage {
   history: string[];
   /** A photo the bot sent (`sendPhoto`, or one item of `sendMediaGroup`): its upload; `text` is its caption. */
   photo?: { bytes: number; filename: string; album?: number };
-  /** A video or document the bot sent (`sendVideo`, `sendDocument`): its upload; `text` is its caption. */
-  file?: { method: "sendVideo" | "sendDocument"; bytes: number; filename: string; type: string; streaming?: boolean };
+  /**
+   * A video, audio or document the bot sent (`sendVideo`, `sendAudio`, `sendDocument`, or one item
+   * of `sendMediaGroup`, named by the call that sends that kind alone): its upload; `text` is its
+   * caption. `album` is shared by the items of one group.
+   */
+  file?: { method: "sendVideo" | "sendAudio" | "sendDocument"; bytes: number; filename: string; type: string; streaming?: boolean; album?: number };
 }
 
 export interface FakeFailure {
@@ -299,6 +303,29 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
   };
   let nextAlbum = 1;
 
+  /** One video, audio or document message from an uploaded part, checked as Telegram checks it; or the refusal. */
+  const fileMessage = (
+    chatId: number, method: "sendVideo" | "sendAudio" | "sendDocument", part: unknown, caption: unknown, html: boolean,
+    silent: boolean, streaming: boolean, album?: number,
+  ): FakeSentMessage | Response => {
+    const field = method === "sendVideo" ? "video" : method === "sendAudio" ? "audio" : "document";
+    if (!(part instanceof File) || part.size === 0) return refuse(400, `Bad Request: there is no ${field} in the request`);
+    // The Bot API's own limit for an uploaded file.
+    if (part.size > 50 * 1024 * 1024) return refuse(413, "Request Entity Too Large");
+    let text = "";
+    if (caption !== undefined) {
+      if (typeof caption !== "string" || caption.length > 1024) return refuse(400, "Bad Request: message caption is too long");
+      const parsed = html ? parseTelegramHtml(caption) : { text: caption };
+      if ("error" in parsed) return refuse(400, parsed.error);
+      text = parsed.text;
+    }
+    return {
+      message_id: messageId(chatId), chat_id: chatId, text, ...(caption !== undefined ? { parse_mode: "HTML" } : {}),
+      silent, history: [],
+      file: { method, bytes: part.size, filename: part.name, type: part.type, ...(streaming ? { streaming: true } : {}), ...(album !== undefined ? { album } : {}) },
+    };
+  };
+
   /** `reply_parameters` of a multipart call: JSON in a text field, as Telegram reads it. */
   const replyToOf = (raw: unknown): number | undefined => {
     if (typeof raw !== "string") return undefined;
@@ -318,43 +345,41 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
         return ok(botMessage(sent));
       }
       case "sendVideo":
+      case "sendAudio":
       case "sendDocument": {
         const chatId = Number(body.chat_id);
         if (!Number.isFinite(chatId)) return refuse(400, "Bad Request: chat not found");
-        const part = body[method === "sendVideo" ? "video" : "document"];
-        if (!(part instanceof File) || part.size === 0) return refuse(400, `Bad Request: there is no ${method === "sendVideo" ? "video" : "document"} in the request`);
-        // The Bot API's own limit for an uploaded file.
-        if (part.size > 50 * 1024 * 1024) return refuse(413, "Request Entity Too Large");
-        let text = "";
-        if (body.caption !== undefined) {
-          if (typeof body.caption !== "string" || body.caption.length > 1024) return refuse(400, "Bad Request: message caption is too long");
-          const parsed = body.parse_mode === "HTML" ? parseTelegramHtml(body.caption) : { text: body.caption };
-          if ("error" in parsed) return refuse(400, parsed.error);
-          text = parsed.text;
-        }
+        const field = method === "sendVideo" ? "video" : method === "sendAudio" ? "audio" : "document";
+        const sent = fileMessage(chatId, method, body[field], body.caption, body.parse_mode === "HTML", body.disable_notification === "true", body.supports_streaming === "true");
+        if (sent instanceof Response) return sent;
         const replyTo = replyToOf(body.reply_parameters);
-        const sent: FakeSentMessage = {
-          message_id: messageId(chatId), chat_id: chatId, text, ...(body.caption !== undefined ? { parse_mode: "HTML" } : {}),
-          ...(replyTo ? { reply_to: replyTo } : {}),
-          silent: body.disable_notification === "true", history: [],
-          file: { method, bytes: part.size, filename: part.name, type: part.type, ...(body.supports_streaming === "true" ? { streaming: true } : {}) },
-        };
+        if (replyTo) sent.reply_to = replyTo;
         messages.set(chatId, [...(messages.get(chatId) ?? []), sent]);
         return ok(botMessage(sent));
       }
       case "sendMediaGroup": {
         const chatId = Number(body.chat_id);
         if (!Number.isFinite(chatId)) return refuse(400, "Bad Request: chat not found");
-        let media: Array<{ type?: string; media?: string; caption?: string }>;
+        let media: Array<{ type?: string; media?: string; caption?: string; parse_mode?: string; supports_streaming?: boolean }>;
         try { media = JSON.parse(String(body.media)); } catch { return refuse(400, "Bad Request: can't parse media JSON"); }
         if (!Array.isArray(media) || media.length < 2 || media.length > 10) return refuse(400, "Bad Request: wrong number of media");
+        // Telegram's rule: photos and videos may share an album; audio and documents only their own kind.
+        const families = new Set(media.map((m) => (m.type === "photo" || m.type === "video" ? "visual" : m.type)));
+        if (families.size > 1) return refuse(400, "Bad Request: MEDIA_INVALID: audio and documents can't be mixed with other media types");
         const album = nextAlbum++;
+        const silent = body.disable_notification === "true";
+        const replyTo = replyToOf(body.reply_parameters);
         const made: FakeSentMessage[] = [];
         for (const item of media) {
           const ref = /^attach:\/\/(\w+)$/.exec(item.media ?? "");
-          if (item.type !== "photo" || !ref) return refuse(400, "Bad Request: wrong media");
-          const sent = photoMessage(chatId, body[ref[1]!], item.caption, body.disable_notification === "true", album);
+          if (!ref || !["photo", "video", "audio", "document"].includes(item.type ?? "")) return refuse(400, "Bad Request: wrong media");
+          const part = body[ref[1]!];
+          const sent = item.type === "photo"
+            ? photoMessage(chatId, part, item.caption, silent, album)
+            : fileMessage(chatId, item.type === "video" ? "sendVideo" : item.type === "audio" ? "sendAudio" : "sendDocument",
+              part, item.caption, item.parse_mode === "HTML", silent, item.supports_streaming === true, album);
           if (sent instanceof Response) return sent;
+          if (replyTo) sent.reply_to = replyTo;
           made.push(sent);
         }
         messages.set(chatId, [...(messages.get(chatId) ?? []), ...made]);

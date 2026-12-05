@@ -104,10 +104,12 @@ export type TelegramFilePlan =
   | { method: "too_large" };
 
 /**
- * Which Bot API call carries a file. Always `sendDocument`, pictures and videos included: a
- * document reaches the phone byte for byte, while `sendPhoto` re-encodes a picture as a smaller
- * JPEG and a video sent with `sendVideo` plays in Telegram's player, which may show a
- * lower-quality copy. The user asked for the original quality, so a file is a file. Over the 50 MB
+ * Which Bot API call carries a file. `sendDocument`, pictures and videos included: a document
+ * reaches the phone byte for byte, while `sendPhoto` re-encodes a picture as a smaller JPEG and a
+ * video sent with `sendVideo` plays in Telegram's player, which may show a lower-quality copy. The
+ * user asked for the original quality, so a file is a file. (Audio is the exception, decided from
+ * its bytes when it is sent: it goes as audio so it plays with one tap,
+ * `assistant-telegram-card-files.ts`.) Over the 50 MB
  * upload limit a video is compressed first when ffmpeg is on the host (keeping its resolution);
  * anything else, or a video with no ffmpeg, is too large.
  */

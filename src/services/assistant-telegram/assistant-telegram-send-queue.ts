@@ -256,7 +256,7 @@ export function sendMessageTask(
 }
 
 /** A silence rule that throws is read as "not silent": a sound too many beats a lost message. */
-function readSilent(silent: boolean | (() => boolean) | undefined): boolean {
+export function readSilent(silent: boolean | (() => boolean) | undefined): boolean {
   if (typeof silent !== "function") return silent === true;
   try {
     return silent();

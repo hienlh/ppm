@@ -26,7 +26,7 @@ import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
 import type { RelayedCard } from "./assistant-telegram-cards.ts";
 import { cardEndLine, formatManagerCard, type CardDetail } from "./assistant-telegram-card-kinds.ts";
 import { placeLink } from "./assistant-telegram-links.ts";
-import { cardPhotosTask } from "./assistant-telegram-card-photos.ts";
+import { cardPhotoTasks } from "./assistant-telegram-card-photos.ts";
 import { cardFileSends } from "./assistant-telegram-card-files.ts";
 import { notificationLink } from "../notification-link.ts";
 import { cardFileAppPath } from "../../shared/card-files.ts";
@@ -279,15 +279,15 @@ export class AssistantTelegramManagerCards implements CardOutboundSink {
     const group = groupOf(card.id, chatId);
     // The pictures first, so the card to answer them on comes last; never for a title-only project.
     const photos = detail === "full"
-      ? cardPhotosTask(chatId, card, { silent: () => card.kind !== "urgent" && this.silent() })
-      : null;
-    if (photos) this.deps.queue.enqueue(chatId, photos);
+      ? cardPhotoTasks(chatId, card, { silent: () => card.kind !== "urgent" && this.silent() })
+      : [];
+    for (const task of photos) this.deps.queue.enqueue(chatId, task);
     const { html, rows, link } = this.message(chatId, card, formatted, url, extras);
     // The files after the card, answering its message; never for a title-only project.
     let cardMessageId: number | undefined;
     const base = this.fileLinkBase;
     const files = detail === "full"
-      ? cardFileSends(chatId, card, { replyTo: () => cardMessageId, url, viewLink: base ? (id) => `${base}${cardFileAppPath(id)}` : undefined })
+      ? cardFileSends(chatId, card, { replyTo: () => cardMessageId, viewLink: base ? (id) => `${base}${cardFileAppPath(id)}` : undefined })
       : [];
     this.deps.queue.enqueue(chatId, sendMessageTask(this.deps.queue, chatId, {
       html,
