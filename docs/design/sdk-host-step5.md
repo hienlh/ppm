@@ -45,7 +45,7 @@ query never kills the previous CLI.
 The fix:
 - A Stop still returns at once.
 - The session's next open waits for that close to be answered before the no-overlap check, at most 5 s. The close is
-  answered when the CLI exits, or when the 3 s grace kill fires.
+  answered when the CLI exits, or when the grace kill fires (3 s at first; 7 s since the follow-up below).
 - A dropped link's close is tracked the same way.
 
 Test `the_next_open_lets_a_stopped_cli_finish_exiting`: a CLI that takes 1 s to exit on SIGTERM exits on its own. It
@@ -79,3 +79,11 @@ is red without the wait.
 
 - `sdk-host.md` §5 says the cache-TTL reader uses the same env function. It does not: `credential_cache_ttl_ms` is a
   separate reader with the same precedence.
+
+## Follow-up: the grace follows the SDK (`sdk-host-step5-fix`)
+
+- The next-open test was flaky (4/10 red on 7db8eefa, 6/10 on 74028173). The SDK SIGTERMs a closed CLI only 2 s after
+  `close()`, and the fake then took 1 s, so it exited exactly at the 3 s grace kill. The fake took 100 ms after that.
+- The grace itself then followed TS (card 996503c4): the group is killed at the SDK's own 7 s (SIGTERM at 2 s,
+  SIGKILL 5 s later), never before, and the next open waits at most 8 s. A Stop still returns at once. Test: a CLI
+  taking 1.5 s after SIGTERM exits on its own, where the 3 s grace killed it.

@@ -333,6 +333,12 @@ rename must never produce an error or an empty chat:
 - **Process groups (Unix).** The host's spawn is a port of `claude-cli-process-group.ts`: `detached: true`, then on
   exit SIGTERM the group and SIGKILL it 20 s later. It reports `spawned` with pid and start time, so Rust's spawn
   tracker, memory guard, idle release, the no-overlap rule (§3) and leftover sweep keep working.
+- **A Stop (`query.close`).** It returns at once, as TS `abortQuery`. The SDK's `close()` ends the CLI's input,
+  SIGTERMs it 2 s later and SIGKILLs it 5 s after that (`sdk.mjs`, `jXe=2000`); that is all TS gives a closed CLI.
+  Rust sends `groupGraceMs: 7000`, so the host SIGKILLs the group at the SDK's own 7 s and never earlier: a CLI still
+  writing the stopped turn into its transcript is not cut short. The session's next open waits for that close to be
+  answered, at most 8 s, before the no-overlap rule (§3) may kill anything; a CLI usually exits within a few hundred
+  ms of its input closing, so only a stuck one makes the next message wait.
 - **Windows.**
   - The host runs in a Job object with `KILL_ON_JOB_CLOSE`, so the host and its CLIs end with Rust.
   - **Measure before writing any FFI (step 1).** Does a CLI spawned by the host inherit the host's stdin/stdout pipe
