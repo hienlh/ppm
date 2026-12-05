@@ -60,7 +60,6 @@ of ppm-rs's own goes around it.
   sends it only after the caller has given up, so this does not happen in practice.
 - **`check-claude` keeps the old handshake.** It is a dev command (`p5-claude-initialize.py`), and step 9 removes
   that handshake with the rest.
-- **The spare is built without the fallback model chain**, as TS's spare is.
 
 ## Tests (2026-12-05)
 
