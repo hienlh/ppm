@@ -15,6 +15,8 @@ import type { TaskReference } from "../../shared/chat-task-ref.ts";
 import { neutralizePpmTags } from "../../services/assistant-watch/watch-event-text.ts";
 import type { SessionDelivery } from "../../shared/session-collab.ts";
 import type { ReplyImage } from "../../services/assistant-cards/card-reply-images.ts";
+import { sentFileMarker, sentFilesNote, type SentFile } from "../../shared/sent-file-message.ts";
+import { isStoredTelegramFilePath } from "../../services/assistant-telegram/assistant-telegram-documents.ts";
 import { getSessionDesignSlug, getSessionProvider, resolveMigratedSession } from "../../services/db.service.ts";
 import { isAssistantSession } from "../../services/assistant/assistant-session.ts";
 import { chatLifecycle } from "../../services/chat-control/chat-lifecycle.ts";
@@ -37,6 +39,13 @@ export interface DeliverUserWordsInput {
    * naming the file opens the message so the chat draws it as the composer's images are drawn.
    */
   images?: readonly ReplyImage[];
+  /**
+   * Files the user sent from Telegram with the words (a PDF, a DOCX), each already saved by the
+   * bridge in PPM's uploads folder (`assistant-telegram-documents.ts`): named in the composer's file
+   * marker, with a note that their contents are data, before the words. Refused unless every path
+   * is one the bridge saved.
+   */
+  files?: readonly SentFile[];
   /**
    * The words were spoken: a voice message the server stored in PPM's uploads folder and had
    * Whisper read, `text` being its transcript. The voice part (marker, the note that the words may
@@ -102,13 +111,16 @@ const inlineImageMarker = (path: string): string => `[Attached image (contents i
  * the text was neutralized, so the text can neither forge nor alter them), then the user's words,
  * then the user-words block — the only block that decodes.
  */
-export function userWordsContent(input: Pick<DeliverUserWordsInput, "text" | "images" | "voice" | "userWords" | "cardContext" | "taskRefs" | "projectName">): string {
+export function userWordsContent(input: Pick<DeliverUserWordsInput, "text" | "images" | "files" | "voice" | "userWords" | "cardContext" | "taskRefs" | "projectName">): string {
   // Pasted text (an email, a log) may carry a loose PPM-looking tag or a copy of the user-words
   // header: both are defused, so the one block PPM builds below is the only one there.
   const words = defuseCommand(defuseAttachmentMarkers(defuseUserWordsHeader(neutralizePpmTags(input.text))));
   // A voice part is always last in a message: the chat draws its player from the last marker line.
   const said = input.voice ? encodeVoicePart({ path: input.voice.path, durationSec: input.voice.durationSec, transcript: words }) : words;
   const markers = (input.images ?? []).map((img) => inlineImageMarker(img.path));
+  // Files after the images: the display reads inline-image markers first, then one file marker.
+  const files = input.files ?? [];
+  if (files.length) markers.push(sentFileMarker(files), sentFilesNote(files));
   const body = markers.length ? `${markers.join("\n\n")}\n\n${said}` : said;
   return encodeMessageBlocks(body, {
     userWords: input.userWords, cardContext: input.cardContext ?? null, taskRefs: input.taskRefs ?? null, ownProject: input.projectName || undefined,
@@ -121,7 +133,9 @@ const wordsFrom = (input: DeliverUserWordsInput): string =>
 
 export async function deliverUserWords(input: DeliverUserWordsInput): Promise<DeliverUserWordsResult> {
   const images = input.images ?? [];
-  if (!input.text.trim() && !images.length) return { ok: false, error: "The message is empty" };
+  const files = input.files ?? [];
+  if (!input.text.trim() && !images.length && !files.length) return { ok: false, error: "The message is empty" };
+  if (files.some((f) => !isStoredTelegramFilePath(f.path))) return { ok: false, error: "A file is not one PPM saved" };
   if (input.voice && (!input.text.trim() || !isStoredVoicePath(input.voice.path))) return { ok: false, error: "The voice message is not one PPM stored" };
   const target = resolveMigratedSession(input.targetSessionId);
   if (isAssistantSession(target)) return { ok: false, error: "A PPM Assistant session takes the user's words from its own chat" };

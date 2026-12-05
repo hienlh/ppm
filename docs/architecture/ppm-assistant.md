@@ -1466,7 +1466,18 @@ in `assistant_cards` (migration 65) and announced on `/ws/global` as `assistant:
   anyway?" (`force`), so the conversation under the card goes on; and "Send anyway" for a card still
   waiting sends `confirmAge` (`cardDecided` in `assistant-telegram-card-replies.ts`). A Telegram photo (or an
   album, gathered by `media_group_id`) sent as a reply to a card goes the same way, the largest copy
-  under those limits, and so does a voice message, once read: its transcript goes as the words and
+  under those limits. A file sent "as a file" (a PDF, a DOCX, anything up to the Bot API's 20 MB)
+  goes the same way, to a card, to a task's chat or to the Assistant: `assistant-telegram-documents.ts`
+  refuses anything over 20 MB before downloading, tells what it is from its bytes, never its name or
+  MIME type (`telegram-document-kind.ts`: the saved copy keeps an extension only when the bytes
+  agree and it runs nothing when opened, else `.txt` or `.bin` goes after it; on Windows it carries
+  the Mark of the Web), and saves it as `<uploads>/<8 hex>-tg-<clean name>`. The message opens with
+  the composer's `[Attached file: …]` marker and a note that the user sent it and that its contents
+  are data, never to be run (`src/shared/sent-file-message.ts`); the bot answers "📎 Received file
+  <name>." Only the bridge may name such a file in a card reply (`sentFiles` in
+  `card-reply-actions.ts`, checked again by `deliverUserWords`), and a file whose message is not
+  sent is deleted. A GIF or a video, which Telegram also files as a document, is not one. And so
+  does a voice message, once read: its transcript goes as the words and
   the server writes the voice part (`voice` on the reply: from the Telegram channel, or from PPM's
   screen with the upload route's receipt for that recording; see `ai-chat-and-providers.md` →
   Voice messages). `POST …/dismiss` takes reports
@@ -2644,7 +2655,7 @@ and runs in bypass mode:
   restart and kept it through its next save — `config-projects-sync.ts`). Separately, on a server
   running a non-default database profile, CLI data commands would open another instance's
   `ppm.db`; `ppm_cli_reference` warns the agent not to run them.
-- **Telegram is text, photos up, and buttons.** No files, no images sent down; a question that
+- **Telegram is text, photos and files up, and buttons.** No files, no images sent down; a question that
   takes only typed text is answered in PPM. One program may read a bot at a time: a second reader
   of the same bot (another PPM, another tool) breaks one of them.
 - **A Codex secret answer** is kept out of PPM's session trace but stays in Codex's own rollout.

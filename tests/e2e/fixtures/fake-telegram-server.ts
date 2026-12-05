@@ -9,6 +9,7 @@
  *                answers a card; `extra.media_group_id` makes one photo of an album)
  *   POST /voice  { chatId, userId, duration?, mime?, extra?, bytesBase64? } → the update (a voice note)
  *   POST /audio  { chatId, userId, duration?, mime?, fileName?, bytesBase64? } → the update (an audio file)
+ *   POST /document { chatId, userId, bytesBase64, fileName?, mime?, caption?, declaredSize?, extra? } → the update (a file)
  *   POST /press  { chatId, userId, messageId, data, stale? }  → the update, or 400 when no such button
  *   POST /fail   { method, failure: { code, retryAfter?, description? } }
  *   GET  /chat?id=<chat>   → { sent, deleted } for that chat
@@ -69,6 +70,17 @@ const control = Bun.serve({
             ...(typeof b.mime === "string" ? { mime: b.mime } : {}),
             ...(typeof b.fileName === "string" ? { fileName: b.fileName } : {}),
             ...(typeof b.bytesBase64 === "string" ? { bytes: new Uint8Array(Buffer.from(b.bytesBase64, "base64")) } : {}),
+          }));
+        }
+        case "POST /document": {
+          const b = await body(req);
+          return json(fake.pushDocument(Number(b.chatId), Number(b.userId), {
+            bytes: new Uint8Array(Buffer.from(String(b.bytesBase64 ?? ""), "base64")),
+            ...(typeof b.fileName === "string" ? { fileName: b.fileName } : {}),
+            ...(typeof b.mime === "string" ? { mime: b.mime } : {}),
+            ...(typeof b.caption === "string" ? { caption: b.caption } : {}),
+            ...(typeof b.declaredSize === "number" ? { declaredSize: b.declaredSize } : {}),
+            ...(b.extra && typeof b.extra === "object" ? { extra: b.extra as Record<string, unknown> } : {}),
           }));
         }
         case "POST /press": {

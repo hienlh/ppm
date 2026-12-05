@@ -21,6 +21,8 @@ import { BindingError, ensureBoundSession } from "./assistant-telegram-binding.t
 import { parseCommand, quietStatusHtml, runCommand } from "./assistant-telegram-commands.ts";
 import { setQuietWhileInPpm } from "./assistant-telegram-silence.ts";
 import { fetchPhoto, fetchPhotos } from "./assistant-telegram-photos.ts";
+import { discardStoredFiles, takeDocuments } from "./assistant-telegram-documents.ts";
+import { withSentFiles, type SentFile } from "../../shared/sent-file-message.ts";
 import { MAX_REPLY_IMAGE_BYTES, REPLY_IMAGE_SIZE_TEXT } from "../assistant-cards/card-reply-images.ts";
 import { sendMessageTask, type AssistantTelegramSendQueue } from "./assistant-telegram-send-queue.ts";
 import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
@@ -59,6 +61,12 @@ export const CARD_ALBUM_DEBOUNCE_MS = 1200;
 export const BACKLOG_PHOTO_ONLY_NOTE = "A photo sent while PPM was off cannot answer a card. Send it again as a reply to the card.";
 /** Said beside the backlog question when such a reply also had words: only they are kept. */
 export const BACKLOG_PHOTO_DROPPED_NOTE = "The photo sent with it while PPM was off is not kept; only the words can be sent. Send the photo again as a reply to the card if it matters.";
+/** As {@link BACKLOG_PHOTO_ONLY_NOTE}, for a file: it is not downloaded. */
+export const BACKLOG_FILE_ONLY_NOTE = "A file sent while PPM was off cannot answer a card. Send it again as a reply to the card.";
+/** As {@link BACKLOG_PHOTO_DROPPED_NOTE}, for a file. */
+export const BACKLOG_FILE_DROPPED_NOTE = "The file sent with it while PPM was off is not kept; only the words can be sent. Send the file again as a reply to the card if it matters.";
+/** What a message the bot can do nothing with is told. */
+export const UNREADABLE_MESSAGE_NOTE = "I can read text, photos and files only.";
 
 type Image = { data: string; mediaType: string };
 /**
@@ -146,7 +154,7 @@ interface ChatLane { chain: Promise<void>; gathered: Gathered | null; timer: Ret
 export class AssistantTelegramInbound {
   private readonly lanes = new Map<string, ChatLane>();
   private readonly refused = new Set<string>();
-  private readonly backlog = new Map<string, { chatId: string; text: string; images: Image[]; card?: CardReplyMessage; quote?: TelegramQuote }>();
+  private readonly backlog = new Map<string, { chatId: string; text: string; images: Image[]; files: SentFile[]; card?: CardReplyMessage; quote?: TelegramQuote }>();
   private readonly now: () => number;
   private readonly voice: TelegramVoiceMessages | null;
   /** When each chat last sent the Assistant a photo, so a voice arriving after it says it follows it. */
@@ -204,8 +212,13 @@ export class AssistantTelegramInbound {
     if (lane?.timer) clearTimeout(lane.timer);
     if (lane?.album?.timer) clearTimeout(lane.album.timer);
     for (const id of [...lane?.gathered?.updateIds ?? [], ...lane?.album?.updateIds ?? []]) this.deps.delivered(id);
+    discardStoredFiles(lane?.gathered?.files);
     if (lane) { lane.gathered = null; lane.timer = null; lane.album = null; }
-    for (const [id, b] of this.backlog) if (b.chatId === chatId) this.backlog.delete(id);
+    for (const [id, b] of this.backlog) {
+      if (b.chatId !== chatId) continue;
+      this.backlog.delete(id);
+      discardStoredFiles(b.files);
+    }
     this.heldReplies?.forgetChat(chatId);
     this.forgetRefusals(chatId);
     this.photoSentAt.delete(chatId);
@@ -270,6 +283,12 @@ export class AssistantTelegramInbound {
 
   /** True when the update was gathered (its delivery is reported on flush). */
   private async message(chatId: string, message: TelegramMessage, updateId: number): Promise<boolean> {
+    // Telegram also fills `document` for a GIF (`animation`), a video or a sticker, for older
+    // clients: those are not files the user attached, and stay as they were before files were read.
+    if (message.document && (message.animation || message.video || message.sticker || message.voice || message.audio)) {
+      const { document: _document, ...rest } = message;
+      message = rest as TelegramMessage;
+    }
     const text = message.text ?? message.caption ?? "";
     // A tapped connect link connects the chat itself, so it comes before the access check.
     // The Assistant's link refuses a group itself (`privateOnly`), leaving the link unused.
@@ -354,7 +373,8 @@ export class AssistantTelegramInbound {
         text: message.text ?? message.caption ?? "",
         ...(repliedTo !== undefined ? { replyToMessageId: repliedTo } : {}),
         notTheUsers: !!from || !!message.via_bot,
-        hasPhoto: !!message.photo?.length,
+        // A file goes on with its words, as a photo does: neither is a typed answer.
+        hasPhoto: !!message.photo?.length || !!message.document,
       });
       if (said !== null) {
         await this.flush(chatId);
@@ -367,9 +387,11 @@ export class AssistantTelegramInbound {
     // into a gathered message. One sent while PPM was off is asked about first, like any other.
     /** The photo, when the card-reply path already tried to fetch it (null: it could not be). */
     let prefetched: Image | null | undefined;
+    /** Likewise the files: fetched and the user told once, whatever path the message ends on. */
+    let prefetchedFiles: SentFile[] | undefined;
     if (repliedTo !== undefined && this.deps.replyToCard && this.deps.isCardMessage?.(chatId, repliedTo)) {
       await this.flush(chatId);
-      if (message.media_group_id && message.photo?.length) {
+      if (message.media_group_id && (message.photo?.length || message.document)) {
         // The first photo of an album: the rest arrive as updates of their own, and the reply goes
         // once with all of them.
         const lane = this.lanes.get(chatId)!;
@@ -382,6 +404,7 @@ export class AssistantTelegramInbound {
       // The card could not be found after all: the message goes on to the Assistant below, with
       // the photo already fetched here rather than downloaded (and its failure reported) twice.
       if (answered.photosTried) prefetched = answered.images[0] ?? null;
+      if (answered.filesTried) prefetchedFiles = answered.files;
     }
 
     // A reply to a task card, or the message after "Message about this task" (or "Ask manager"),
@@ -392,9 +415,12 @@ export class AssistantTelegramInbound {
     const aboutTask = recent ? this.deps.taskWords?.wants(chatId, repliedTo) ?? null : null;
     if (aboutTask && this.deps.taskWords) {
       await this.flush(chatId);
+      const notTheUsers = !!from || !!message.via_bot;
+      // Someone else's file is refused with its words, so it is not downloaded first.
+      const files = notTheUsers ? [] : prefetchedFiles ?? await this.documentsOf(chatId, [message]);
       await this.deps.taskWords.take(chatId, {
         text, messageId: message.message_id, ...(repliedTo !== undefined ? { replyToMessageId: repliedTo } : {}),
-        notTheUsers: !!from || !!message.via_bot, hasPhoto: !!message.photo?.length,
+        notTheUsers, hasPhoto: !!message.photo?.length, ...(files.length ? { files } : {}),
       }, aboutTask);
       return false;
     }
@@ -405,16 +431,18 @@ export class AssistantTelegramInbound {
       if (photo.ok) image = photo.image;
       else this.reply(chatId, `⚠️ ${escapeTelegramHtml(photo.reason)}`);
     }
+    const files = prefetchedFiles ?? await this.documentsOf(chatId, [message]);
     const part = from ? wrapForwarded(from, text) : text;
-    if (!part.trim() && !image) {
-      if (!message.photo?.length) this.reply(chatId, "I can read text and photos only.");
+    if (!part.trim() && !image && !files.length) {
+      // A photo or a file that could not be fetched was already explained.
+      if (!message.photo?.length && !message.document) this.reply(chatId, UNREADABLE_MESSAGE_NOTE);
       return false;
     }
     const quote = this.quoteOf(chatId, message);
 
     if (this.now() - message.date * 1000 > BACKLOG_AGE_MS) {
       await this.flush(chatId);
-      this.askAboutBacklog(chatId, message.date, part, image ? [image] : [], updateId, undefined, quote);
+      this.askAboutBacklog(chatId, message.date, part, image ? [image] : [], updateId, undefined, quote, files);
       return false;
     }
 
@@ -426,6 +454,7 @@ export class AssistantTelegramInbound {
     gathered.updateIds.push(updateId);
     if (part.trim()) gathered.parts.push(part);
     if (image) gathered.images.push(image);
+    if (files.length) (gathered.files ??= []).push(...files);
     gathered.quote ??= quote;
     if (lane.timer) clearTimeout(lane.timer);
     lane.timer = null;
@@ -445,27 +474,33 @@ export class AssistantTelegramInbound {
    */
   private async answerCard(
     chatId: string, messages: readonly TelegramMessage[], repliedTo: number, updateId: number,
-  ): Promise<{ handled: boolean; text: string; images: Image[]; photosTried: boolean }> {
+  ): Promise<{ handled: boolean; text: string; images: Image[]; photosTried: boolean; files: SentFile[]; filesTried: boolean }> {
     const first = messages[0]!;
     const from = forwardedFrom(first) ?? viaInlineBot(first);
     const text = messages.map((m) => m.text ?? m.caption ?? "").filter((t) => t.trim()).join("\n\n");
     const photos = messages.flatMap((m) => (m.photo?.length ? [m.photo] : []));
+    const documents = messages.filter((m) => m.document);
     const card: CardReplyMessage = {
       text, replyToMessageId: repliedTo, messageId: first.message_id, notTheUsers: !!from || !!first.via_bot,
     };
     if (this.now() - first.date * 1000 > BACKLOG_AGE_MS) {
       // A backlog reply is asked about with its words only: its photos are not held for hours.
-      if (photos.length && !text.trim()) {
-        this.reply(chatId, BACKLOG_PHOTO_ONLY_NOTE);
-        return { handled: true, text, images: [], photosTried: false };
+      // Files likewise: not downloaded for a reply that may never be sent.
+      const none = { handled: true, text, images: [], photosTried: false, files: [], filesTried: false };
+      if ((photos.length || documents.length) && !text.trim()) {
+        this.reply(chatId, photos.length ? BACKLOG_PHOTO_ONLY_NOTE : BACKLOG_FILE_ONLY_NOTE);
+        return none;
       }
       if (photos.length) this.reply(chatId, BACKLOG_PHOTO_DROPPED_NOTE);
+      if (documents.length) this.reply(chatId, BACKLOG_FILE_DROPPED_NOTE);
       // Quoted too: when Run comes, the card may no longer take replies and the words go to the Assistant.
       this.askAboutBacklog(chatId, first.date, from ? wrapForwarded(from, text) : text, [], updateId, card, this.quoteOf(chatId, first));
-      return { handled: true, text, images: [], photosTried: false };
+      return none;
     }
     let images: Image[] = [];
     let photosTried = false;
+    let files: SentFile[] = [];
+    let filesTried = false;
     // A forwarded photo is refused along with its words, so it is not downloaded first.
     if (photos.length && !card.notTheUsers) {
       // A card reply's images are held to the card reply's own cap, smaller than the Assistant's.
@@ -474,11 +509,19 @@ export class AssistantTelegramInbound {
       images = fetched.images;
       for (const reason of fetched.failures) this.reply(chatId, `⚠️ ${escapeTelegramHtml(reason)}`);
       if (fetched.dropped) this.reply(chatId, `Only the first ${MAX_IMAGES} photos were sent.`);
-      // Nothing left to send: the user was told why, and an empty reply is never sent.
-      if (!text.trim() && !images.length) return { handled: true, text, images, photosTried };
       if (images.length) card.images = images;
     }
-    return { handled: await this.deps.replyToCard!(chatId, card), text, images, photosTried };
+    // A forwarded file is refused along with its words, so it is not downloaded first either.
+    if (documents.length && !card.notTheUsers) {
+      files = await this.documentsOf(chatId, documents);
+      filesTried = true;
+      if (files.length) card.files = files;
+    }
+    // Nothing left to send: the user was told why, and an empty reply is never sent.
+    if ((photosTried || filesTried) && !text.trim() && !images.length && !files.length) {
+      return { handled: true, text, images, photosTried, files, filesTried };
+    }
+    return { handled: await this.deps.replyToCard!(chatId, card), text, images, photosTried, files, filesTried };
   }
 
   /** (Re)starts the wait for an album's next photo; a timer outliving its album does nothing. */
@@ -502,7 +545,7 @@ export class AssistantTelegramInbound {
     try {
       const messages = [...album.messages].sort((a, b) => a.message_id - b.message_id);
       const answered = await this.answerCard(chatId, messages, album.replyTo, album.updateIds[0]!);
-      if (!answered.handled) await this.deliver(chatId, answered.text, answered.images, this.quoteOf(chatId, messages[0]!));
+      if (!answered.handled) await this.deliver(chatId, answered.text, answered.images, this.quoteOf(chatId, messages[0]!), answered.files);
     } finally {
       for (const id of album.updateIds) this.deps.delivered(id);
     }
@@ -546,7 +589,8 @@ export class AssistantTelegramInbound {
       if (bundle.words && voice) return await this.answerWithVoice(chatId, bundle.words, voice, bundle.quote);
       const parts = voice ? [...bundle.parts, encodeVoicePart(voice)] : bundle.parts;
       if (bundle.images.length) this.photoSentAt.set(chatId, this.now());
-      if (parts.length || bundle.images.length) await this.deliver(chatId, parts.join("\n\n"), bundle.images, bundle.quote);
+      const files = bundle.files ?? [];
+      if (parts.length || bundle.images.length || files.length) await this.deliver(chatId, parts.join("\n\n"), bundle.images, bundle.quote, files);
     } finally {
       for (const id of bundle.updateIds.splice(0)) this.deps.delivered(id);
     }
@@ -654,31 +698,51 @@ export class AssistantTelegramInbound {
     this.reply(chatId, voiceOffHtml(ready), markup);
   }
 
-  private async deliver(chatId: string, text: string, images: Image[], quote: TelegramQuote | null = null): Promise<void> {
+  /** The files of these messages, fetched and saved; the user is told about each. */
+  private documentsOf(chatId: string, messages: readonly TelegramMessage[]): Promise<SentFile[]> {
+    if (!messages.some((m) => m.document)) return Promise.resolve([]);
+    return takeDocuments(this.deps.client, messages, (html) => this.reply(chatId, html));
+  }
+
+  private async deliver(chatId: string, text: string, images: Image[], quote: TelegramQuote | null = null, files: readonly SentFile[] = []): Promise<void> {
     const control = chatControl();
-    if (!control) return this.reply(chatId, "⚠️ PPM's chat service is not running.");
+    if (!control) {
+      discardStoredFiles(files);
+      return this.reply(chatId, "⚠️ PPM's chat service is not running.");
+    }
     if (images.length > MAX_IMAGES) this.reply(chatId, `Only the first ${MAX_IMAGES} photos were sent.`);
+    let sent = false;
     try {
       const bound = await ensureBoundSession(chatId);
-      const result = await control.sendUserMessage(bound.sessionId, text, {
+      // The files lead the message, in the composer's marker, so the chat draws them as attachments.
+      const result = await control.sendUserMessage(bound.sessionId, withSentFiles(text, files), {
         origin: "telegram", channel: "telegram", projectName: ASSISTANT_PROJECT_NAME, providerId: bound.providerId,
         ...(images.length ? { images: images.slice(0, MAX_IMAGES) } : {}),
         ...(quote ? { replyTo: toReplyReference(quote, bound.sessionId, bound.providerId) } : {}),
       });
+      sent = result.ok;
       if (!result.ok) this.reply(chatId, `⚠️ Not sent: ${escapeTelegramHtml(result.error)}`);
     } catch (e) {
       const message = e instanceof BindingError ? e.message : "PPM could not start a conversation; see its log.";
       if (!(e instanceof BindingError)) log.warn(`Telegram chat ${chatId}: could not deliver: ${(e as Error).message}`);
       this.reply(chatId, `⚠️ ${escapeTelegramHtml(message)}`);
+    } finally {
+      // Named by no message: a file that did not go out is not kept.
+      if (!sent) discardStoredFiles(files);
     }
   }
 
   private askAboutBacklog(
     chatId: string, date: number, text: string, images: Image[], updateId: number, card?: CardReplyMessage, quote?: TelegramQuote | null,
+    files: SentFile[] = [],
   ): void {
-    while (this.backlog.size >= MAX_PENDING_BACKLOG) this.backlog.delete(this.backlog.keys().next().value!);
+    while (this.backlog.size >= MAX_PENDING_BACKLOG) {
+      const oldest = this.backlog.keys().next().value!;
+      discardStoredFiles(this.backlog.get(oldest)?.files ?? []);
+      this.backlog.delete(oldest);
+    }
     const pendingId = `${chatId}:${updateId}`;
-    this.backlog.set(pendingId, { chatId, text, images, ...(card ? { card } : {}), ...(quote ? { quote } : {}) });
+    this.backlog.set(pendingId, { chatId, text, images, files, ...(card ? { card } : {}), ...(quote ? { quote } : {}) });
     const group = `backlog:${pendingId}`;
     const markup = { inline_keyboard: [[
       { text: "Run", callback_data: this.deps.codes.mint(chatId, group, { kind: "backlog", pendingId, run: true }) },
@@ -792,10 +856,12 @@ export class AssistantTelegramInbound {
     const pending = this.backlog.get(action.pendingId);
     this.backlog.delete(action.pendingId);
     await this.deps.client.answerCallbackQuery(cq.id, !pending ? "This button is no longer valid." : action.run ? "Sending it now." : "Skipped.");
-    if (!pending || !action.run) return;
+    if (!pending) return;
+    // Skipped: its files are named by nothing and go.
+    if (!action.run) return discardStoredFiles(pending.files);
     // A reply to a card that waited while PPM was off still answers that card.
     if (pending.card && this.deps.replyToCard && await this.deps.replyToCard(chatId, pending.card)) return;
-    await this.deliver(chatId, pending.text, pending.images, pending.quote ?? null);
+    await this.deliver(chatId, pending.text, pending.images, pending.quote ?? null, pending.files);
   }
 
   private removeButtons(chatId: string, messageId: number): void {

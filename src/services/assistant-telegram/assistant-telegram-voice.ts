@@ -254,5 +254,5 @@ export class TelegramVoiceMessages {
 }
 
 function hasRest(bundle: VoiceBundle): boolean {
-  return bundle.images.length > 0 || bundle.parts.some((p) => p.trim());
+  return bundle.images.length > 0 || !!bundle.files?.length || bundle.parts.some((p) => p.trim());
 }

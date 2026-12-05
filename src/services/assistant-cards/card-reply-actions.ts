@@ -33,6 +33,9 @@ import { wakeManagerForCheckerCard } from "./checker-card-ok.ts";
 import { isCheckerCard } from "../ppm-tasks/child-check/child-check-findings.ts";
 import { cardDelivery } from "./card-delivery.ts";
 import { validateReplyImages } from "./card-reply-images.ts";
+import { isStoredTelegramFilePath } from "../assistant-telegram/assistant-telegram-documents.ts";
+import { displayFileName, FILE_KIND_LABELS } from "../assistant-telegram/telegram-document-kind.ts";
+import type { SentFile } from "../../shared/sent-file-message.ts";
 import type { FollowupOrigin } from "./card-reply-followup-tracker.ts";
 
 export type CardReplyResult =
@@ -250,6 +253,29 @@ function spokenWords(raw: unknown, actor: CardActor): SpokenWords | null | false
 /** A browser's recorder stops a beat after the limit; anything longer was not recorded by PPM. */
 const VOICE_DURATION_SLACK_SEC = 5;
 
+/**
+ * A reply's `files`: [] when there are none, false when they are not acceptable. Only the Telegram
+ * bridge sends files, and only ones it saved itself (`isStoredTelegramFilePath`): a body from PPM's
+ * REST route, or a path naming anything else, is refused rather than forwarded.
+ */
+function sentFiles(raw: unknown, actor: CardActor): SentFile[] | false {
+  if (raw === undefined) return [];
+  if (actor.channel !== "telegram" || !Array.isArray(raw) || raw.length > MAX_REPLY_FILES) return false;
+  const files: SentFile[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") return false;
+    const { path, name, label, bytes } = entry as Record<string, unknown>;
+    if (!isStoredTelegramFilePath(path) || typeof name !== "string" || typeof label !== "string" || !FILE_KIND_LABELS.has(label)) return false;
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return false;
+    // Cleaned again: the name goes into the note the chat reads.
+    files.push({ path, name: displayFileName(name), label, bytes });
+  }
+  return files;
+}
+
+/** As many files as an album holds. */
+const MAX_REPLY_FILES = 10;
+
 export async function replyToCard(id: string, body: unknown, actor: CardActor, deps: CardReplyDeps = realDeps): Promise<CardReplyResult> {
   const b = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
   if (typeof b.text !== "string") return { ok: false, status: 400, error: "text is required" };
@@ -262,12 +288,14 @@ export async function replyToCard(id: string, body: unknown, actor: CardActor, d
     return { ok: false, status: 400, error: actor.channel === "ppm" ? "This recording could not be verified. Record it again." : "voice is not accepted here" };
   }
   if (voice && !b.text.trim()) return { ok: false, status: 400, error: "text is required" };
+  const files = sentFiles(b.files, actor);
+  if (files === false) return { ok: false, status: 400, error: "files are not accepted here" };
   const card = deps.cards.get(id);
   if (!card) return { ok: false, status: 404, error: "No such card" };
   // Decoding the images is the costly check, so it comes after the cheap ones.
   const images = validateReplyImages(b.images);
   if (!images.ok) return { ok: false, status: 400, error: images.error };
-  if (!b.text.trim() && !images.images.length) return { ok: false, status: 400, error: "text is required" };
+  if (!b.text.trim() && !images.images.length && !files.length) return { ok: false, status: 400, error: "text is required" };
   if (actor.channel === "ppm" && !repliesToManager(card)) return { ok: false, status: 400, error: "This card has no manager chat: write to the Assistant instead." };
   const now = deps.now();
   // `force` sends whatever the card's state ("Send anyway"). `confirmAge` only says the user saw
@@ -295,7 +323,7 @@ export async function replyToCard(id: string, body: unknown, actor: CardActor, d
   const followUp = followupOrigin(actor);
   const forwarded = await deps.forward(card, b.text, {
     actor, supersede, ...(followUp ? { followUp } : {}), ...(images.images.length ? { images: images.images } : {}),
-    ...(voice ? { voice } : {}),
+    ...(voice ? { voice } : {}), ...(files.length ? { files } : {}),
   });
   if (!forwarded.ok) {
     if (answered) deps.cards.reopen(id);
