@@ -107,7 +107,7 @@ impl Plan {
 /// `CLAUDE_SETTING_SOURCES`), never the project's `.claude/settings.local.json`, whose deny rules would hide tools and
 /// whose `env` could move the chat onto another API key. A chat bound by an extension's tool policy also gets none of the
 /// user's MCP servers (TS `strictMcpConfig: assistantPolicy || !!extensionPolicy`).
-fn settings_scope_args(assistant: bool, extension_policy: bool) -> &'static [&'static str] {
+pub(crate) fn settings_scope_args(assistant: bool, extension_policy: bool) -> &'static [&'static str] {
     match (assistant, extension_policy) {
         (true, _) => &["--strict-mcp-config", "--setting-sources", ""],
         (false, true) => &["--strict-mcp-config", "--setting-sources", "user,project"],
