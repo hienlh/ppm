@@ -1,4 +1,11 @@
 use serde_json::{json, Value};
+
+/// The text of a Codex `error` notification as the reference's mapper shows it: `error.message`, else the notification's
+/// own `message`, else "codex error", through `redactTruncate` (256 for a retry notice, 1024 for an error).
+pub fn error_text(params: &Value, max: usize) -> String {
+    let raw = params["error"]["message"].as_str().or(params["message"].as_str()).unwrap_or("codex error");
+    super::codex_redact::redact_truncate(&Value::String(raw.to_owned()), max)
+}
 pub fn item_event(method: &str, item: &Value) -> Option<Value> {
     let started = method == "item/started";
     let id = &item["id"];
@@ -97,6 +104,16 @@ pub fn item_event(method: &str, item: &Value) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_error_s_text_is_picked_and_redacted_as_the_reference_maps_it() {
+        let key = "sk-fixtureFAKEtoken0123456789";
+        assert_eq!(super::error_text(&json!({"error":{"message":format!("bad key {key}")}}), 1024), "bad key sk-***");
+        assert_eq!(super::error_text(&json!({"error":{"code":1},"message":"top level"}), 1024), "top level");
+        assert_eq!(super::error_text(&json!({"error":null}), 1024), "codex error");
+        let long = super::error_text(&json!({"error":{"message":format!("{key} {}", "x".repeat(300))}}), 256);
+        assert!(long.starts_with("sk-*** xxx") && long.ends_with("… [truncated 51 chars]"), "{long}");
+    }
+
     use super::*;
 
     fn shown(item: Value) -> Value {

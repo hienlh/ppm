@@ -199,7 +199,7 @@ async fn fork_codex_thread(s: &Server, name: &str, source: &str, message: &str, 
 }
 
 async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, String)>, RawQuery(raw): RawQuery, body: Bytes) -> Result<(StatusCode, Json<Value>), Failure> {
-    let cli = std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into());
+    let cli = crate::codex::cli::cli().unwrap_or_default();
     fork_with_cli(s, name, source, raw, body, &cli).await
 }
 

@@ -42,6 +42,7 @@ async function turn(c, session, content, provider, opts = {}) {
       const timer = setTimeout(() => reject(Error("Timeout on " + c.port + " " + content)), 60000);
       ws.onmessage = (e) => {
         const f = JSON.parse(e.data);
+        opts.frames?.push(f);
         if (f.type === "session_migrated") session = f.newSessionId;
         if (f.type === "session_state" && !sent) {
           sent = true;
@@ -169,6 +170,64 @@ rmSync("/scratch/turn-started", { force: true });
 await scenario("one Codex turn (renamed thread)", "codex", [["trace-codex", {}]]);
 await scenario("two Codex turns", "codex", [["trace-codex", {}], ["trace-codex-again", {}]]);
 await scenario("a Codex turn refused for its usage limit", "codex", [["fixture-codex-limit trace", {}]]);
+// A turn codex fails for a model the account cannot use: an error that is no account refusal ends it with nothing answered.
+// The browser is shown the error and the turn's stop, and the trace holds the error row before the `done`, which is what
+// every reader of how the turn ended (session tools, restart news, work stats) goes by.
+const modelRefused = (prompt) => async (c, session) => {
+  const frames = [];
+  session = await turn(c, session, prompt, "codex", { frames });
+  const errors = frames.filter((f) => f.type === "error");
+  assert.equal(errors.length, 1, c.port + " shows one error: " + JSON.stringify(frames.map((f) => f.type)));
+  assert.match(errors[0].message, /model is not supported/, c.port + " shows the error");
+  assert.match(frames.find((f) => f.type === "turn_stop")?.stop?.message ?? "", /model is not supported/, c.port + " sends the turn's stop");
+  return session;
+};
+await scenario("a Codex turn failed for a model the account cannot use", "codex", [modelRefused("fixture-codex-model trace")]);
+await scenario("a Codex turn failed for a model, no error on turn/completed", "codex", [modelRefused("fixture-codex-model-bare trace")]);
+// A retry notice carrying a key, over 256 characters, the turn recovers from: the notice is redacted and cut to 256 as the
+// reference's mapper does (the trace rows are compared too), and nothing reads as an error.
+await scenario("a Codex retry notice with a key in it", "codex", [async (c, session) => {
+  const frames = [];
+  session = await turn(c, session, "fixture-codex-retry-key trace", "codex", { frames });
+  const notice = frames.find((f) => f.type === "status_update")?.message ?? "";
+  assert(notice.startsWith("Reconnecting... 1/5 key sk-*** xxx") && notice.endsWith("… [truncated 75 chars]"), c.port + " notice: " + notice);
+  assert.equal(frames.filter((f) => f.type === "error" || f.type === "turn_stop").length, 0, c.port + " no error");
+  return session;
+}]);
+
+/**
+ * Where this server deliberately differs, each side's frames are checked on their own rather than compared: the reference
+ * never reads `turn.error` on a failed `turn/completed`, so an error that only arrives there (or a second one after output)
+ * is shown and fails the turn here only. Neither side may ever send a key.
+ */
+async function sides(name, prompt, check) {
+  const settled = await Promise.allSettled(clients.map(async (c, i) => {
+    const [, made] = await c("/api/project/trace-test/chat/sessions", "POST", { providerId: "codex" });
+    const frames = [];
+    await turn(c, made.data.id, prompt, "codex", { frames });
+    assert(!JSON.stringify(frames).includes("sk-fixtureFAKE"), c.port + " sent the key");
+    check(c, frames, i === 1);
+  }));
+  const failed = settled.find((r) => r.status === "rejected");
+  if (failed) { console.log("FAIL", name, String(failed.reason?.message).split("\n")[0]); failures.push(name); }
+  else console.log("PASS", name);
+}
+const typesOf = (frames) => JSON.stringify(frames.map((f) => f.type));
+await sides("a failed Codex turn whose only error is on turn/completed (redacted, rust shows it)", "fixture-codex-completed-only trace", (c, frames, rust) => {
+  const errors = frames.filter((f) => f.type === "error").map((f) => f.message);
+  const stops = frames.filter((f) => f.type === "turn_stop").map((f) => f.stop.message);
+  assert.deepEqual(errors, rust ? ["stream lost with key sk-***"] : [], c.port + " errors " + typesOf(frames));
+  assert.deepEqual(stops, rust ? ["stream lost with key sk-***"] : [], c.port + " stops");
+});
+await sides("an error, then output, then a failed turn/completed naming another error", "fixture-codex-model-then-other trace", (c, frames, rust) => {
+  const errors = frames.filter((f) => f.type === "error").map((f) => f.message.slice(0, 30));
+  const stops = frames.filter((f) => f.type === "turn_stop").map((f) => f.stop.message);
+  // Both show the first error once; only this server shows the second, which then stands as the turn's stop.
+  assert.equal(errors.length, rust ? 2 : 1, c.port + " error frames " + typesOf(frames));
+  assert.match(errors[0], /^400 invalid_request_error/);
+  if (rust) assert.equal(errors[1], "stream disconnected before com");
+  assert.deepEqual(stops, rust ? ["stream disconnected before completion"] : [], c.port + " stops");
+});
 
 // A vault value the model has been given and repeats in a later turn of a renamed Codex chat. The value is read through the
 // chat's own session tools (as the model would call vault_read) and the card is approved; the next turn's answer repeats it
