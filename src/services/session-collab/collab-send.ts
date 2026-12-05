@@ -151,6 +151,8 @@ async function deliverChecked(
     delivered: out.delivered,
     status: statusOf(env, target.sessionId, target.providerId, caller.sessionId, !!out.reply),
     ...(out.reply ? { reply: out.reply } : {}),
+    // Why the message waits: the chat stands on a card the user has not answered, kept this time.
+    ...(out.waitingBehindCard ? { waitingBehindCard: out.waitingBehindCard } : {}),
     // The Assistant's targets live in other projects; its tool card opens them there.
     ...(caller.kind === "assistant" ? { project: target.projectName } : {}),
   };

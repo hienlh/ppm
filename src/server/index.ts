@@ -1473,6 +1473,13 @@ if (process.argv.includes("__serve__")) {
         console.error("[assistant-telegram] Startup error:", e);
       });
 
+    // Deferred cards (a script schedule waiting to be allowed in PPM): armed again, overdue ones expire
+    import("../services/deferred-approvals/deferred-approvals-live.ts")
+      .then(({ startDeferredApprovals }) => startDeferredApprovals())
+      .catch((e) => {
+        console.error("[deferred-approvals] Startup error:", e);
+      });
+
     // PPM Tasks: daily history compaction (the store itself needs no startup)
     import("../services/ppm-tasks/ppm-tasks-startup.ts")
       .then(({ startPpmTasks }) => startPpmTasks())

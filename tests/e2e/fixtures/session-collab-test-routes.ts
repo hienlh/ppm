@@ -57,6 +57,10 @@ export async function testRoute(req: Request, url: URL, ctx: Ctx): Promise<Respo
   }
   if (path === "/ntfy") return json({ published: ctx.ntfyPublished() });
   if (path === "/pending-cards") return json({ count: collabApprovalBroker.pendingCount() });
+  if (path === "/pending-card") {
+    const id = resolveMigratedSession(url.searchParams.get("sessionId") ?? "");
+    return json({ requestId: collabApprovalBroker.pendingEvent(id)?.requestId ?? null });
+  }
   if (path === "/live") {
     const id = url.searchParams.get("sessionId") ?? "";
     const canonical = resolveMigratedSession(id);

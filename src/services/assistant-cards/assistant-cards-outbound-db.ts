@@ -1,4 +1,5 @@
 import { getDb } from "../db.service.ts";
+import { WAITING_CARD_KINDS } from "../../shared/assistant-cards.ts";
 import { CARD_COLUMNS, rowFromDb, type CardOutbound, type CardRow, type TelegramCardRef } from "./assistant-cards-db.ts";
 
 /**
@@ -65,15 +66,18 @@ export function findCardByTelegramRef(chatId: string, messageId: number): CardRo
 }
 
 /**
- * Open approval and question cards that never reached the phone because nothing could carry them
+ * Open cards waiting on the user that never reached the phone because nothing could carry them
  * when they were made (`pending`: the Telegram bridge was not running; `skipped`: it ran with no
- * chat connected), oldest first. Each is a chat stopped until the user answers.
+ * chat connected), oldest first. Every waiting kind, not only a chat's approvals and questions: a
+ * held rules change or a decision skipped this way was otherwise never sent and never listed on
+ * the pinned desk, so it waited unseen for as long as nobody opened PPM.
  */
 export function listUnsentWaitingCardRows(): CardRow[] {
+  const kinds = WAITING_CARD_KINDS.map(() => "?").join(", ");
   return getDb().query(`SELECT ${CARD_COLUMNS} FROM assistant_cards
-    WHERE outbound IN ('pending', 'skipped') AND status = 'open' AND kind IN ('approval', 'question')
+    WHERE outbound IN ('pending', 'skipped') AND status = 'open' AND kind IN (${kinds})
       AND COALESCE(json_extract(payload_json, '$.queued'), 0) = 0
-    ORDER BY created_at, rowid`).all().map(rowFromDb);
+    ORDER BY created_at, rowid`).all(...WAITING_CARD_KINDS).map(rowFromDb);
 }
 
 /** Cards held for the end of quiet hours, oldest first. */

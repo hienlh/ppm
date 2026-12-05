@@ -9,10 +9,12 @@
  * already made any urgent card past the per-window cap into a held decision. So does a card that
  * answers a reply the user typed on Telegram moments ago: it is the answer they are waiting for.
  *
- * A chat's approval or question made while nothing could carry it to the phone (the bridge not
- * running yet, or running with no chat connected) is not lost: once a chat can be reached it goes
- * out under one "Still waiting for you" header, if it still waits — the chat it came from is stopped
- * until someone answers, and nobody may know that otherwise. Other kinds made then stay in PPM.
+ * A card waiting on the user (a chat's approval or question, a decision, a held rules change…)
+ * made while nothing could carry it to the phone (the bridge not running yet, or running with no
+ * chat connected) is not lost: once a chat can be reached it goes out under one "Still waiting for
+ * you" header, if it still waits — nobody may know about it otherwise. A held one is listed on the
+ * pinned desk at once (an edit rings nothing), so quiet hours delay its sound, not its visibility.
+ * Other kinds made then stay in PPM.
  *
  * Only cards are held. The user's own conversation with the Assistant on Telegram is never held,
  * and the wake turns PPM would start are gated by the wake queue itself, so nothing waits mid-stream.
@@ -20,7 +22,7 @@
 import { createLogger } from "../logger.ts";
 import { assistantClock, type AssistantClock, type Cancel } from "../assistant-wake/assistant-clock.ts";
 import { currentQuietWindowEnd } from "../assistant-wake/wake-quiet-hours.ts";
-import type { AssistantCard } from "../../shared/assistant-cards.ts";
+import { WAITING_CARD_KINDS, type AssistantCard } from "../../shared/assistant-cards.ts";
 import { assistantCards, type AssistantCards } from "./assistant-cards.service.ts";
 import { getCardRow, type CardOutbound, type CardRow } from "./assistant-cards-db.ts";
 import { listHeldCardRows, listUnsentWaitingCardRows, setCardOutbound } from "./assistant-cards-outbound-db.ts";
@@ -38,6 +40,11 @@ export interface CardOutboundSink {
   send(cards: AssistantCard[], header?: string): void;
   /** A card shown earlier stopped waiting: its copies lose their buttons and say how it ended. */
   changed(card: AssistantCard): void;
+  /**
+   * A card waiting on the user was held for the end of quiet hours: listed on the pinned desk now,
+   * which an edit does without a sound, so it is not out of sight until the window ends.
+   */
+  listHeld?(card: AssistantCard): void;
   /**
    * A card sent earlier has stood unanswered past `APPROVAL_OVERDUE_MS`: one more message, with a
    * sound whether or not the user is at PPM, saying the chat has waited since `waitingSince`.
@@ -101,6 +108,12 @@ export function createCardOutbound(deps: CardOutboundDeps = realDeps) {
     try { return deps.quietEnd(); } catch (e) { log.warn(`quiet hours unreadable, sending: ${(e as Error).message}`); return null; }
   };
 
+  /** Puts a held card on the pinned desk; a failure there never stops the card being held. */
+  function listHeld(card: AssistantCard): void {
+    if (!WAITING_CARD_KINDS.includes(card.kind)) return;
+    try { sink?.listHeld?.(card); } catch (e) { log.warn(`card ${card.id} not listed on the desk while held: ${(e as Error).message}`); }
+  }
+
   function schedule(at: number): void {
     timer?.();
     timer = deps.clock.setTimer(() => { timer = null; flush(); }, Math.max(MIN_TIMER_MS, at - deps.clock.now()));
@@ -121,6 +134,7 @@ export function createCardOutbound(deps: CardOutboundDeps = realDeps) {
     if (end !== null) {
       deps.setOutbound(card.id, "held", now);
       log.info(`card ${card.id} held for the end of quiet hours`);
+      listHeld(card);
       if (!timer) schedule(end);
       return;
     }
@@ -174,7 +188,9 @@ export function createCardOutbound(deps: CardOutboundDeps = realDeps) {
       return;
     }
     if (STILL_SHOWN.has(card.status)) return;
-    if (deps.row(card.id)?.outbound === "sent") sink?.changed(card);
+    // A held card has no message to rewrite, but may be listed on the desk: it leaves there now.
+    const outbound = deps.row(card.id)?.outbound;
+    if (outbound === "sent" || outbound === "held") sink?.changed(card);
   }
 
   /** Sends what quiet hours held, once they are over; skips cards that stopped waiting. */
@@ -207,7 +223,10 @@ export function createCardOutbound(deps: CardOutboundDeps = realDeps) {
     const now = deps.clock.now();
     const end = safeQuietEnd();
     if (end !== null) {
-      for (const row of rows) deps.setOutbound(row.id, "held", now);
+      for (const row of rows) {
+        deps.setOutbound(row.id, "held", now);
+        listHeld(deps.cards.toCard(row));
+      }
       if (!timer) schedule(end);
       return;
     }

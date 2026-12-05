@@ -50,6 +50,8 @@ configService.set("ai", {
 const { answerFeatureIntro } = await import("../../../src/services/feature-intros.service");
 const { FEATURE_INTROS } = await import("../../../src/shared/feature-intros");
 answerFeatureIntro(FEATURE_INTROS[0]!.id, "on");
+// The never-blocked suite (ppm/167) proposes script schedules, so that one question is answered "on" first.
+if (process.env.PPM_COLLAB_SCRIPT_PROPOSALS === "1") answerFeatureIntro("script-schedule-proposals-2026-11", "on");
 // Every later feature's question would cover what the scenarios click; they stay off, so the
 // session tools' list is the one the scenarios expect.
 for (const intro of FEATURE_INTROS.slice(1)) answerFeatureIntro(intro.id, "off");

@@ -43,6 +43,7 @@ const ANSWER_IN_PPM_ERRORS: Record<NonNullable<AssistantCard["payload"]["answerI
   vault: "Answer this in the chat in PPM: it needs a password typed there.",
   design: "Answer this in the design in PPM: a Design chat is answered where its canvas is.",
   mcp_sign_in: "Sign in from the chat in PPM.",
+  review_in_ppm: "Allow this in the chat in PPM, where the whole script is shown; it can be denied there too.",
 };
 
 export function answerCard(id: string, body: unknown, deps: CardActionDeps = realDeps): CardActionResult {
@@ -124,6 +125,9 @@ export function sweepGoneRequestCards(deps: CardActionDeps = realDeps): number {
   const control = deps.control();
   let gone = 0;
   for (const row of listOpenCardRows(ANSWERABLE_CARD_KINDS)) {
+    // A deferred card (a script schedule) is never in a chat's slot and outlives a restart: its
+    // own store closes its mirror when it ends (`startDeferredApprovals`).
+    if (row.payload.answerInPpm === "review_in_ppm") continue;
     const live = row.sessionId ? control?.liveState(row.sessionId) ?? null : null;
     if (live && (live.card?.requestId === row.payload.requestId || live.queuedCards > 0)) continue;
     if (deps.cards.transition(row.id, "gone", { by: "ppm", channel: "ppm", at: deps.now(), note: "No longer waiting" }).ok) gone++;

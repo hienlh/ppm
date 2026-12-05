@@ -201,7 +201,7 @@ export interface AssistantCardPayload {
    * Approval cards answered in the chat in PPM only: a `db_execute` change or a vault unlock, both
    * of which take a password typed into PPM. Such a card has no Allow or Deny anywhere else.
    */
-  answerInPpm?: "db_execute" | "vault" | "design" | "mcp_sign_in";
+  answerInPpm?: "db_execute" | "vault" | "design" | "mcp_sign_in" | "review_in_ppm";
   /**
    * Approval and question cards: the card waits behind another card of the same chat, so it cannot
    * be answered yet anywhere (no buttons). Cleared when it reaches the front.
@@ -212,6 +212,8 @@ export interface AssistantCardPayload {
    * waiting on it (ms since the epoch). The chat has done nothing since.
    */
   waitingSince?: number;
+  /** Which reminder of a card unanswered too long was told last (0 the first). */
+  overdueRound?: number;
   /** An overdue card of a turn a schedule started: nobody is at that chat, and its schedule is stuck too. */
   scheduledTurn?: boolean;
   /** A Design chat's card (`answerInPpm: "design"`): the design that opens it. */

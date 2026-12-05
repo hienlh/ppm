@@ -28,11 +28,14 @@ const advance = (ms: number) => {
 const cards = createAssistantCards({ now: () => now, projects: () => [{ name: "api", path: "/p/api" }], announce: () => {} });
 const sent: Array<{ ids: string[]; header?: string }> = [];
 const changed: AssistantCard[] = [];
+/** Cards listed on the pinned desk while quiet hours hold their message. */
+const listedHeld: string[] = [];
 let ready = true;
 const sink: CardOutboundSink = {
   ready: () => ready,
   send: (list, header) => sent.push({ ids: list.map((c) => c.id), ...(header ? { header } : {}) }),
   changed: (card) => changed.push(card),
+  listHeld: (card) => listedHeld.push(card.id),
 };
 const gate = createCardOutbound({
   cards,
@@ -52,7 +55,7 @@ const outbound = (id: string) => getCardRow(id)!.outbound;
 beforeEach(() => {
   gate.detach();
   getDb().run("DELETE FROM assistant_cards");
-  sent.length = 0; changed.length = 0; timers.length = 0; quietUntil = null; ready = true; phoneAnswers.clear();
+  sent.length = 0; changed.length = 0; listedHeld.length = 0; timers.length = 0; quietUntil = null; ready = true; phoneAnswers.clear();
   gate.attach(sink);
 });
 
@@ -108,6 +111,29 @@ describe("the outbound gate", () => {
   });
 });
 
+describe("a held rules change", () => {
+  const rules = () => card("rules_change", "The manager changed its rules");
+
+  it("is listed on the pinned desk at once in quiet hours, its message held for the window's end", () => {
+    quietUntil = now + 60 * 60_000;
+    const r = rules();
+    const news = card("done", "Nightly done");
+    expect(sent).toEqual([]);
+    expect(outbound(r.id)).toBe("held");
+    // Only a card that waits on the user goes on the desk.
+    expect(listedHeld).toEqual([r.id]);
+    advance(61 * 60_000);
+    expect(sent.at(-1)).toEqual({ ids: [r.id, news.id], header: awayHeader(2) });
+  });
+
+  it("leaves the desk when it is decided in PPM while still held", () => {
+    quietUntil = now + 60 * 60_000;
+    const r = rules();
+    cards.transition(r.id, "answered", { by: "user", channel: "ppm", at: now, note: "Change approved" });
+    expect(changed.map((c) => c.id)).toEqual([r.id]);
+  });
+});
+
 describe("a chat's card made before any chat could be reached", () => {
   const catching = createCardOutbound({
     cards,
@@ -158,6 +184,31 @@ describe("a chat's card made before any chat could be reached", () => {
     ready = true;
     catching.catchUp();
     expect(sent).toEqual([{ ids: [skipped.id], header: stillWaitingHeader(1) }]);
+  });
+
+  it("covers a held rules change or a decision skipped the same way, not only a chat's request", () => {
+    ready = false;
+    catching.attach(sink);
+    const r = cards.create({ kind: "rules_change", projectName: "api", projectPath: "/p/api", sessionId: "mgr", title: "Rules changed" });
+    const d = cards.create({ kind: "needs_decision", projectName: "api", projectPath: "/p/api", sessionId: "mgr", title: "Ship it?" });
+    const news = cards.create({ kind: "done", projectName: "api", projectPath: "/p/api", sessionId: "mgr", title: "Nightly done" });
+    expect([r, d, news].map((c) => outbound(c.id))).toEqual(["skipped", "skipped", "skipped"]);
+    ready = true;
+    catching.catchUp();
+    expect(sent).toEqual([{ ids: [r.id, d.id], header: stillWaitingHeader(2) }]);
+    expect(outbound(news.id)).toBe("skipped");
+  });
+
+  it("is listed on the desk when a chat connects during quiet hours, its message held", () => {
+    ready = false;
+    catching.attach(sink);
+    const r = cards.create({ kind: "rules_change", projectName: "api", projectPath: "/p/api", sessionId: "mgr", title: "Rules changed" });
+    quietUntil = now + 60 * 60_000;
+    ready = true;
+    catching.catchUp();
+    expect(sent).toEqual([]);
+    expect(outbound(r.id)).toBe("held");
+    expect(listedHeld).toContain(r.id);
   });
 
   it("is held for the end of quiet hours like any card made then", () => {

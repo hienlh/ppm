@@ -1395,10 +1395,19 @@ in `assistant_cards` (migration 65) and announced on `/ws/global` as `assistant:
   `manager-context-entry.ts`) tells the manager to report anything that turn leaves the user to do
   or decide; nothing detects such a turn on its own, since every turn a child's progress message
   opens would then make a card.
-- **Never-sent waiting cards.** An approval or question card made while nothing could carry it
-  (`pending`: the bridge was not running; `skipped`: no chat connected) goes out under one "Still
-  waiting for you" header once a chat can be reached — at bridge start and on every binding change
-  (`cardOutbound.catchUp`) — if it still waits; in quiet hours it is held like any card. A manager
+- **Never-sent waiting cards.** A card of any kind in `WAITING_CARD_KINDS` (an approval, a
+  question, a decision, a held rules change…) made while nothing could carry it (`pending`: the
+  bridge was not running; `skipped`: no chat connected) goes out under one "Still waiting for you"
+  header once a chat can be reached — at bridge start and on every binding change
+  (`cardOutbound.catchUp`) — if it still waits; in quiet hours it is held like any card. It used to
+  be approvals and questions only, so a rules change skipped this way waited unseen until someone
+  opened PPM.
+- **Held waiting cards are on the desk at once.** A waiting card held for the end of quiet hours is
+  listed on the pinned card desk straight away with no message of its own yet (`messageId: null`,
+  so no "Go to the card's message"); an edit rings nothing, so the window keeps its silence. When
+  the window ends its message goes out and replaces the entry; one decided in PPM meanwhile leaves
+  the desk (`CardOutboundSink.listHeld`, `restoreDesk` after a restart). A held rules change sent
+  silently is reminded once, like a decision. A manager
   chat's card on Telegram is headed "Manager chat “…” in … is stopped, waiting for your answer"
   (or decision), so it is not read as one more line of the conversation.
 - **Who may report.** The tool is listed by the session tools' endpoint for a project's current

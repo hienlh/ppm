@@ -6,6 +6,7 @@ import { vaultService, VaultError, type UnlockFailure } from "../../services/vau
 import { vaultAttachments } from "../../services/vault/vault-attachments.service.ts";
 import { settingsHolder, vaultGrants } from "../../services/vault/vault-grants.ts";
 import { vaultUnlockBroker } from "../../services/vault/vault-unlock-broker.ts";
+import { withdrawnCardNote } from "../ws/chat-ppm-card-withdrawal.ts";
 
 /**
  * `/api/vault` — Settings → Vault and the answers to the vault's chat cards. Behind PPM's auth,
@@ -299,7 +300,12 @@ vaultRoutes.post("/files/:fileId/delete", async (c) => {
 vaultRoutes.post("/cards/:requestId", async (c) => {
   const b = (await c.req.json().catch(() => null)) as Partial<VaultCardAnswer> | null;
   const r = await vaultUnlockBroker.answer(c.req.param("requestId"), b);
-  if (!r.ok) return c.json({ ...err(r.error), attemptsLeft: r.attemptsLeft, retryAfterMs: r.retryAfterMs }, r.status);
+  if (!r.ok) {
+    // Withdrawn when a message reached the chat: nothing was read; the card asking again, if any, is named.
+    const withdrawn = r.status === 404 ? withdrawnCardNote(c.req.param("requestId")) : null;
+    if (withdrawn) return c.json({ ...err(withdrawn.message), ...(withdrawn.replacedBy ? { replacedBy: withdrawn.replacedBy } : {}) }, 409);
+    return c.json({ ...err(r.error), attemptsLeft: r.attemptsLeft, retryAfterMs: r.retryAfterMs }, r.status);
+  }
   return c.json(ok(r.result));
 });
 

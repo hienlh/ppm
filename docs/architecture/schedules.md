@@ -121,6 +121,36 @@ allowed a card. Code in `src/services/schedule-proposals/`.
   `chat_answer_approval` refuses to allow it — the existing "Allow only when the whole deciding
   input fits" rule, applied whatever the script's length. `settleCollabApprovalFromServer` also
   refuses an Allow press for such a card, whatever a surface drew.
+- **A chat's proposal never holds its call (deferred card).** Since the card can be allowed only in
+  PPM, `session_schedule_propose_script` does not wait for it: the proposal is kept as a deferred
+  card (`src/services/deferred-approvals/`) and the tool answers `pending` with the card's id at
+  once. Waiting held the chat's turn for up to an hour, and with it every message sent to the chat
+  (a model reads nothing until its tool call returns): on 03/12/2026 a manager chat stood still,
+  the Assistant's messages queued behind the card, while the user on Telegram could not allow it.
+  The card waits up to a day (`DEFERRED_APPROVAL_TTL_MS`), at most three per chat
+  (`MAX_DEFERRED_PER_CHAT`), and the same proposal again gets the same card. It shows above the
+  chat's composer (`deferred-approvals-bar.tsx`, the same `CollabApprovalCard`, answered on
+  `POST /api/sessions-collab/approvals/:id`), in the Assistant as an "allow it in PPM" card, and on
+  Telegram as a notice that says so first and links to the chat (`ppm_only_card_shown` with kind
+  `review_in_ppm`). Allowing re-checks the file, the default provider and that the folder is still
+  a registered project, then saves exactly what was shown. Allowed, denied, stale or expired, the
+  chat is told in a `ppm_ui` message, whose turn counts as unattended (`markTurnUnattended`), so
+  nothing in it may ask for anything, not even a provider's own approval, a `db_execute` change or
+  a vault unlock. Kept in `deferred-approvals[.<profile>].json` beside the database rather than a
+  table, so it takes no migration number; written whole to a temp file that is fsynced before it
+  is renamed over the old one, so a crash or a power cut leaves the previous file or the new one.
+  An unreadable file is set aside as `<file>.corrupt-<ms>` (never overwritten) and read as empty.
+  The file is **not** in `ppm backup` snapshots (those hold the database and the vault files): a
+  lost, restored or unreadable file loses the cards waiting in it, accepted because each is one
+  proposal the chat can make again. At start each card the Assistant still mirrors but the file no
+  longer knows is closed, and the chat that proposed it is told (`startDeferredApprovals`). Before a
+  card runs: its deadline is checked again (a late timer runs nothing), a hash of the card shown and
+  its payload taken at creation must still match (a damaged file or a careless edit runs nothing;
+  the hash has no key, so it is no guard against someone who writes a matching hash on purpose,
+  who could as well write PPM's database), and its
+  `executing` status must be saved first (a failed save runs nothing, 503). The Assistant's own
+  `schedule_propose_script` defers the same way, and its cards wait in its own window (desktop) or
+  tab (phone).
 - **What is created is what was shown.** The schedule is saved from the same frozen proposal the
   card was built from (`proposalRouteBody`, created on). After the answer, a `file` hashing
   differently, or a default provider that changed, creates nothing (`stale`); after the save the

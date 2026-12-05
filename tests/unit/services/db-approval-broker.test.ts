@@ -30,6 +30,19 @@ function setup(opts: { announce?: boolean; canonical?: (id: string) => string } 
   return { broker, announced, resolved, lastId };
 }
 
+describe("db_execute approvals in a turn PPM started with nobody in it", () => {
+  it("is refused at once, with no card shown", async () => {
+    const announced: unknown[] = [];
+    const broker = createDbApprovalBroker({
+      chat: () => ({ announce: (_s, e) => { announced.push(e); return true; }, resolved: () => {} }),
+      passwordRequired: () => true, unattended: (id) => id === "outcome-turn",
+    });
+    expect(await broker.request("outcome-turn", INPUT)).toMatchObject({ approved: false, reason: "unattended" });
+    expect(announced).toEqual([]);
+    expect(broker.pendingCount()).toBe(0);
+  });
+});
+
 describe("db_execute approvals", () => {
   it("shows the change in the session's chat and runs it once the right password is typed", async () => {
     const { broker, announced, resolved, lastId } = setup();

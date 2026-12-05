@@ -40,6 +40,23 @@ describe("overdue cards", () => {
     expect(t.size()).toBe(0);
   });
 
+  it("tells a card still shown again at each later reminder, counted from when it was shown, and stops when it leaves", () => {
+    const clock = fakeClock();
+    const fired: Array<[number, number]> = [];
+    const t = createApprovalOverdueTimers({
+      delayMs: () => 180_000, repeatsMs: () => [1_200_000, 3_600_000], ...clock,
+      fire: (_s, _r, _at, round) => fired.push([clock.now(), round]),
+    });
+    t.arm("chat", "req");
+    clock.advance(180_000);
+    clock.advance(1_020_000);
+    expect(fired).toEqual([[180_000, 0], [1_200_000, 1]]);
+    t.cancel("req");
+    clock.advance(3_600_000);
+    expect(fired).toHaveLength(2);
+    expect(t.size()).toBe(0);
+  });
+
   it("never fires for a card that left first", () => {
     const clock = fakeClock();
     const fired: string[] = [];

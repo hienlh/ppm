@@ -8,10 +8,18 @@
  * is done at once (it only stops something), turning one on goes through a card in this chat. A
  * schedule elsewhere reads exactly like one that does not exist. Every change is logged. A script schedule is created only from a card the user allowed, from the very
  * proposal the card was built from, and only in this chat's project folder.
+ *
+ * A script schedule's card is allowed only in PPM, where the whole script is shown, so the call
+ * never waits on it: it is kept as a deferred card (`deferred-approvals/`) and the tool answers
+ * "pending" at once. Waiting held the chat's turn — and every message sent to it — for up to an
+ * hour while a user on Telegram could not allow it from there. The answer reaches the chat later
+ * as a message from PPM.
  */
 import { textResult, type Json } from "../mcp-http-endpoint.ts";
 import { createLogger } from "../logger.ts";
-import { isUnattendedTurn } from "../chat-control/chat-control.ts";
+import { isUnattendedTurn, UNATTENDED_TURN_REFUSAL } from "../chat-control/chat-control.ts";
+import type { NewDeferredApproval, ProposeResult } from "../deferred-approvals/deferred-approvals.service.ts";
+import { scriptProposalDedupeKey, type ScriptProposalPayload } from "../deferred-approvals/deferred-script-proposal.ts";
 import type { SessionCollabScheduleApproval } from "../../shared/session-collab.ts";
 import type { Schedule } from "../../types/scheduler.ts";
 import { getSchedule } from "../scheduler-db.service.ts";
@@ -22,13 +30,15 @@ import { projectOfFolder, unchangedSince } from "../assistant-mcp/assistant-sche
 import type { CollabApprovalOutcome } from "./collab-approval-broker.ts";
 import { parseScriptProposal, type ScriptScheduleProposal } from "../schedule-proposals/script-proposal.ts";
 import { scriptProposalSummary, type ProposalCardDeps } from "../schedule-proposals/script-proposal-card.ts";
-import { proposalStaleReason, type ProposalCreate } from "../schedule-proposals/script-proposal-create.ts";
+import type { ProposalCreate } from "../schedule-proposals/script-proposal-create.ts";
 import { scheduleToggleSummary } from "../schedule-proposals/schedule-toggle.ts";
 
 export interface ScheduleProposalToolEnv {
   target: ScheduleTargetDeps;
   /** Shows the card in the chat and waits for the user's answer (`collabApprovalBroker.request`). */
   ask(sessionId: string, input: SessionCollabScheduleApproval, signal?: AbortSignal): Promise<CollabApprovalOutcome>;
+  /** Keeps a card allowed only in PPM as a deferred one and answers at once (`deferredApprovals.propose`). */
+  defer(input: NewDeferredApproval): ProposeResult;
   /** The provider a new schedule is snapshotted to (the default one, read now). */
   providerId(): string;
   card(): ProposalCardDeps;
@@ -65,28 +75,30 @@ function view(s: Schedule) {
   };
 }
 
-export async function proposeScriptTool(env: ScheduleProposalToolEnv, chat: ScheduleTarget, args: Record<string, unknown>, signal?: AbortSignal): Promise<Json> {
+export async function proposeScriptTool(env: ScheduleProposalToolEnv, chat: ScheduleTarget, args: Record<string, unknown>, _signal?: AbortSignal): Promise<Json> {
   const project = { name: chat.projectName, path: chat.projectPath };
   const providerId = env.providerId();
   const parsed = parseScriptProposal(args, project, providerId, [chat.projectPath]);
   if (!parsed.ok) return fail(parsed.error);
   const proposal = parsed.proposal;
+  // A turn PPM started with nobody in it asks nobody, as before: not even a card left for later.
+  if (env.unattended(chat.sessionId)) return json({ done: false, outcome: "unattended", note: UNATTENDED_TURN_REFUSAL }, true);
   const card: SessionCollabScheduleApproval = {
     kind: "schedule", action: "create_script", summary: scriptProposalSummary(proposal, providerId, env.card()),
   };
-  const outcome = await env.ask(chat.sessionId, card, signal);
-  if (!outcome.allowed) return notAllowed(outcome, "No schedule was created.");
-
-  const stale = proposalStaleReason(proposal, providerId, env.providerId());
-  if (stale) return json({ done: false, outcome: "stale", note: `${stale} Nothing was created; propose it again if it is still wanted.` }, true);
-  const created = env.create(proposal, providerId, chat.sessionId);
-  if (!created.ok) return fail(created.error);
-  env.changed();
-  log.info(`chat ${chat.sessionId} created script schedule #${created.schedule.id} "${created.schedule.name}" in project "${chat.projectName}" after the user allowed its card`);
+  const payload: ScriptProposalPayload = { proposal, providerId };
+  const deferred = env.defer({
+    sessionId: chat.sessionId, projectName: chat.projectName, projectPath: chat.projectPath, providerId: chat.providerId,
+    kind: "create_script", input: card, payload, dedupeKey: scriptProposalDedupeKey(proposal, providerId),
+  });
+  if (!deferred.ok) return fail(deferred.error);
+  log.info(`chat ${chat.sessionId} proposed script schedule "${proposal.name}" in project "${chat.projectName}"; card ${deferred.id} waits in PPM${deferred.existing ? " (already waiting)" : ""}`);
   return json({
-    created: true, schedule: view(created.schedule),
-    note: "The user allowed it. It runs at its next fire; its log is in Settings → Schedules. Pause it with "
-      + "session_schedule_set_enabled, never by deleting and creating it again.",
+    pending: true, card: deferred.id, expiresAt: new Date(deferred.expiresAt).toISOString(),
+    note: (deferred.existing ? "This proposal already waits for the user; no second card was made. " : "")
+      + "Nothing is created yet. The card waits in PPM, the only place it can be allowed (the whole script is shown there; "
+      + "Telegram can only point to it). Do not wait for it and do not propose it again: carry on with your work. "
+      + "PPM tells you in a message when the user allows or denies it, or after a day with no answer.",
   });
 }
 
@@ -150,17 +162,19 @@ export async function setEnabledTool(env: ScheduleProposalToolEnv, chat: Schedul
 
 /** The live environment: the session tools' card broker, the route's save functions. */
 export async function liveScheduleProposalToolEnv(): Promise<ScheduleProposalToolEnv> {
-  const [{ collabApprovalBroker }, { configService }, create, toggle, { liveScheduleTargetDeps }, { announceSchedulesChanged }] = await Promise.all([
+  const [{ collabApprovalBroker }, { configService }, create, toggle, { liveScheduleTargetDeps }, { announceSchedulesChanged }, { deferredApprovals }] = await Promise.all([
     import("./collab-approval-broker.ts"),
     import("../config.service.ts"),
     import("../schedule-proposals/script-proposal-create.ts"),
     import("../schedule-proposals/schedule-toggle.ts"),
     import("../session-schedules/session-schedule-target.ts"),
     import("../session-schedules/session-schedules-changed.ts"),
+    import("../deferred-approvals/deferred-approvals-live.ts"),
   ]);
   return {
     target: liveScheduleTargetDeps,
     ask: (sessionId, input, signal) => collabApprovalBroker.request(sessionId, input, signal),
+    defer: (input) => deferredApprovals.propose(input),
     providerId: () => String(configService.get("ai")?.default_provider ?? "claude"),
     card: create.liveProposalCardDeps,
     create: create.createProposedSchedule,

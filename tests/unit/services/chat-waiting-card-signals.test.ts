@@ -72,12 +72,17 @@ describe("a card queued behind another of its chat", () => {
 });
 
 describe("a card left unanswered too long", () => {
-  it("says since when, once, and names a schedule's turn", () => {
+  it("says since when, once per reminder, and names a schedule's turn", () => {
     const h = harness();
     h.deps.cards.create(mirrorCardInput(owner, createCard, "pic", h.deps));
     markOverdueCard({ ...place, requestId: "req-1", shownAt: 1000, scheduled: true }, h.deps);
     markOverdueCard({ ...place, requestId: "req-1", shownAt: 1000, scheduled: true }, h.deps);
-    expect(h.patched).toEqual([{ id: "card-1", patch: { waitingSince: 1000, scheduledTurn: true }, change: "overdue" }]);
+    expect(h.patched).toEqual([{ id: "card-1", patch: { waitingSince: 1000, overdueRound: 0, scheduledTurn: true }, change: "overdue" }]);
+    // A later reminder (20 minutes, an hour) rings again; the same one twice does not.
+    markOverdueCard({ ...place, requestId: "req-1", shownAt: 1000, scheduled: true, round: 1 }, h.deps);
+    markOverdueCard({ ...place, requestId: "req-1", shownAt: 1000, scheduled: true, round: 1 }, h.deps);
+    expect(h.patched).toHaveLength(2);
+    expect(h.patched[1]).toEqual({ id: "card-1", patch: { waitingSince: 1000, overdueRound: 1, scheduledTurn: true }, change: "overdue" });
   });
 });
 

@@ -22,6 +22,9 @@ import {
 import { getSessionProvider, resolveMigratedSession } from "../../services/db.service.ts";
 import { countSpawned } from "../../services/session-collab/session-links.service.ts";
 import { collabWaits } from "../../services/session-collab/collab-waits.ts";
+import { withdrawPpmCardsForMessage } from "./chat-ppm-card-withdrawal.ts";
+import { chatControl } from "../../services/chat-control/chat-control.ts";
+import { waitingCardReason } from "../../services/chat-control/waiting-card-reason.ts";
 import { turnRunning } from "./chat-turn-origin.ts";
 import { chatLifecycle } from "../../services/chat-control/chat-lifecycle.ts";
 import { createLogger } from "../../services/logger.ts";
@@ -82,6 +85,11 @@ export interface DeliverToSessionResult {
   content: string;
   /** The turn the message opened or joined, when that was already known on return. */
   turnBinding?: TurnBinding;
+  /**
+   * The card the receiving chat still waits on, so the message waits behind it: one of PPM's own
+   * kept by the withdrawal loop guard. Says why, for the sender to pass on.
+   */
+  waitingBehindCard?: string;
 }
 
 /** A delivery refused before or during hand-off; the message did not reach the session. */
@@ -226,12 +234,30 @@ export async function deliverToSession(input: DeliverToSessionInput): Promise<De
     // The message is in: a wait the receiving chat stands in ends now, since it reads nothing until
     // that tool call returns. A reply the chat was waiting for never comes this way (the sender's
     // call hands it to the wait first); a message that was refused ends nothing.
+    const queuedForNextTurn = (input.priority ?? "next") === "later" && runningBefore;
     collabWaits.interruptWaiter(target, {
       kind: fromSession.kind === "assistant" ? "assistant" : "session",
       sessionId: fromSession.sessionId,
       ...(fromSession.title ? { title: fromSession.title.slice(0, WAITING_CARD_TITLE_MAX) } : {}),
-      ...((input.priority ?? "next") === "later" && runningBefore ? { queued: true } : {}),
+      ...(queuedForNextTurn ? { queued: true } : {}),
     });
+    // A card of PPM's own holds the chat's tool call, so it would read this only once the user
+    // answered: the card is withdrawn (nothing done) and the chat asks again if it must. Never a
+    // provider's own card, and never a card the loop guard keeps (said back to the sender). Never
+    // for a message PPM itself started either (the morning digest, restart news): only a real
+    // message may withdraw, or a card could be taken away from a user about to answer it.
+    const startedByPpm = input.provenance?.startedBy === "ppm";
+    const withdrawal = startedByPpm
+      ? { withdrawn: [] as string[], kept: [] as Array<{ requestId: string; tool: string; reason: string }> }
+      : withdrawPpmCardsForMessage(target, fromSession.kind === "assistant" ? "assistant" : "session", queuedForNextTurn);
+    const kept = withdrawal.kept[0];
+    // Queued behind a card nothing withdraws (the provider's own: a Bash approval, a question):
+    // the sender is told which, and where the user can answer it.
+    let waitingBehindCard = kept ? `The chat waits on a card (${kept.tool}) the user has not answered; ${kept.reason}.` : undefined;
+    if (!waitingBehindCard && result.delivered === "queued" && !queuedForNextTurn) {
+      const live = chatControl()?.liveState(target);
+      if (live?.card) waitingBehindCard = waitingCardReason(live.card, live.cardShownAt);
+    }
     log.info(`session=${target} message from session=${fromSession.sessionId} ${result.delivered}`);
     // Server-side listeners hear this message as they hear one a device typed.
     chatLifecycle.emit("user_message", {
@@ -239,7 +265,15 @@ export async function deliverToSession(input: DeliverToSessionInput): Promise<De
       projectName: entry.projectName ?? input.projectName, providerId: entry.providerId,
     });
     const turnBinding = recentBindings.get(clientMessageId);
-    return { delivered: result.delivered, targetSessionId: target, clientMessageId, content, ...(turnBinding ? { turnBinding } : {}) };
+    return {
+      // Queued only behind the card just withdrawn: the chat reads it at its next step after all.
+      delivered: result.delivered === "queued" && withdrawal.withdrawn.length > 0 && !queuedForNextTurn && withdrawal.kept.length === 0
+        && !chatControl()?.liveState(target)?.card
+        ? "inserted" : result.delivered,
+      targetSessionId: target, clientMessageId, content,
+      ...(turnBinding ? { turnBinding } : {}),
+      ...(waitingBehindCard ? { waitingBehindCard } : {}),
+    };
   });
 }
 

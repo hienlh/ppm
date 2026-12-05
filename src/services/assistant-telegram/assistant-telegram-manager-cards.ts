@@ -84,6 +84,16 @@ export const mcardDeskKey = (cardId: string): string => `mcard:${cardId}`;
 function waitsOnUser(card: AssistantCard): boolean {
   return card.status === "open" && WAITING_CARD_KINDS.includes(card.kind);
 }
+/**
+ * A card this module lists on the desk without its message: approvals and questions are listed by
+ * the relay that shows them (their request lives in the chat), and a card answered only in PPM
+ * (a password, a Design chat) has its own notice instead.
+ */
+function deskListable(card: AssistantCard): boolean {
+  return waitsOnUser(card) && card.kind !== "approval" && card.kind !== "question" && !card.payload.answerInPpm;
+}
+/** Kinds whose card, sent silently, rings once more if it is still open later. */
+const REMINDED_KINDS: readonly AssistantCard["kind"][] = ["needs_decision", "rules_change"];
 const MAX_THREADED = 500;
 
 /**
@@ -303,8 +313,9 @@ export class AssistantTelegramManagerCards implements CardOutboundSink {
         cardMessageId = sent.message_id;
         record(sent.message_id);
         if (waitsOnUser(card)) this.putOnDesk(chatId, card, sent.message_id, { html, rows, group });
-        // A decision sent silently gets one reminder if it is still open later.
-        if (info.silent && card.kind === "needs_decision") {
+        // A decision sent silently gets one reminder if it is still open later; so does a held rules
+        // change, which waits on the user just the same and was otherwise seen only on the desk.
+        if (info.silent && REMINDED_KINDS.includes(card.kind)) {
           this.deps.reminders?.schedule({
             chatId, messageId: sent.message_id, label: `${card.kind} card`,
             stillWaiting: () => this.isOpen(card.id),
@@ -413,26 +424,53 @@ export class AssistantTelegramManagerCards implements CardOutboundSink {
 
   /**
    * After a restart: the open cards this chat was shown, back on the desk with fresh buttons (the
-   * codes on their own messages died with the old process). Approvals and questions are not: their
-   * request ended with the chat it waited in.
+   * codes on their own messages died with the old process), and the cards still held for the end
+   * of quiet hours, which have no message yet. Approvals and questions are not: their request
+   * ended with the chat it waited in.
    */
   async restoreDesk(chatId: string): Promise<void> {
     const desk = this.deps.desk;
     if (!desk) return;
     for (const row of listOpenCardRows()) {
       const ref = row.telegramRefs.find((r) => r.chatId === chatId && !r.followUp);
-      if (!ref || desk.has(chatId, mcardDeskKey(row.id))) continue;
+      if ((!ref && row.outbound !== "held") || desk.has(chatId, mcardDeskKey(row.id))) continue;
       const card = assistantCards.toCard(row);
-      if (!waitsOnUser(card) || card.kind === "approval" || card.kind === "question") continue;
+      if (!deskListable(card)) continue;
+      if (row.kind === "rules_change" || card.payload.files?.length) await this.refreshFileLinkBase();
       const url = await this.linkFor(card).catch(() => null);
       const extras = await taskCardExtras(card, this.deps.chatLink).catch(() => null);
       const shown = this.message(chatId, card, formatManagerCard({ ...cardForTelegram(card), fileLinkBase: this.fileLinkBase }, this.detail(card)), url, extras);
-      this.putOnDesk(chatId, card, ref.messageId, shown);
+      this.putOnDesk(chatId, card, ref?.messageId ?? null, shown);
+    }
+  }
+
+  /**
+   * A card waiting on the user that quiet hours hold back: listed on every reachable chat's desk
+   * now, with its own buttons but no message of its own yet. An edit of the desk rings nothing, so
+   * the window keeps its silence while the card stays in sight. When the window ends its message
+   * goes out and that entry replaces this one (same key).
+   */
+  listHeld(card: AssistantCard): void {
+    if (!this.deps.desk || !deskListable(card)) return;
+    const chats = this.recipients();
+    if (!chats.length) return;
+    void this.putHeldOnDesk(card, chats).catch((e) => log.warn(`card ${card.id}: not listed on the desk while held: ${(e as Error).message}`));
+  }
+
+  private async putHeldOnDesk(card: AssistantCard, chats: string[]): Promise<void> {
+    if (card.kind === "rules_change" || card.payload.files?.length) await this.refreshFileLinkBase();
+    const url = await this.linkFor(card).catch(() => null);
+    const extras = await taskCardExtras(card, this.deps.chatLink).catch(() => null);
+    const formatted = formatManagerCard({ ...cardForTelegram(card), fileLinkBase: this.fileLinkBase }, this.detail(card));
+    for (const chatId of chats) {
+      // Already there: sent meanwhile (the window ended), or listed by a restore.
+      if (this.deps.desk?.has(chatId, mcardDeskKey(card.id)) || !this.isOpen(card.id)) continue;
+      this.putOnDesk(chatId, card, null, this.message(chatId, card, formatted, url, extras));
     }
   }
 
   /** Lists the card on the desk with what its message shows, its own buttons included. */
-  private putOnDesk(chatId: string, card: AssistantCard, messageId: number, shown: { html: string; rows: InlineKeyboardButton[][]; group: string | null }): void {
+  private putOnDesk(chatId: string, card: AssistantCard, messageId: number | null, shown: { html: string; rows: InlineKeyboardButton[][]; group: string | null }): void {
     this.deps.desk?.put(chatId, {
       key: mcardDeskKey(card.id), icon: cardIcon(card.kind), urgent: card.kind === "urgent",
       // The title is the manager's own text: a vault value in it is replaced here too.

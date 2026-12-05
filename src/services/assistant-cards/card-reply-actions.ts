@@ -306,9 +306,10 @@ export async function replyToCard(id: string, body: unknown, actor: CardActor, d
   const stale = card.status !== "open" || now - card.createdAt > STALE_REPLY_MS;
   if (stale && !force && !confirmAge) return { ok: false, status: 409, error: "confirm", card, question: staleQuestion(card, now, deps.zone()) };
 
-  // An open card is answered by the reply; one closed already is left as it was.
+  // An open card is answered by the reply; one closed already is left as it was. A deferred card
+  // (allowed only in PPM) is not: the words still reach the chat, the card keeps waiting.
   let answered = false;
-  if (card.status === "open") {
+  if (card.status === "open" && card.payload.answerInPpm !== "review_in_ppm") {
     const moved = deps.cards.transition(id, "answered", {
       by: "user", channel: actor.channel, at: now, note: `You replied ${where(actor.channel)}`, delivery: "pending",
     });

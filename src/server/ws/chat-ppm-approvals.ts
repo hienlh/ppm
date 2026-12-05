@@ -12,6 +12,8 @@ import { vaultUnlockBroker } from "../../services/vault/vault-unlock-broker.ts";
 
 interface PpmApprovalBroker {
   has(requestId: string): boolean;
+  /** The user's answer is being checked right now (a vault password); absent when a broker answers at once. */
+  isAnswering?(requestId: string): boolean;
   pendingEvent(sessionId: string): { type: string; requestId: string; tool: string; input: unknown } | null;
   cancelSession(sessionId: string, message: string): boolean;
 }
@@ -28,6 +30,15 @@ export const ppmApprovals = {
       if (event) return event;
     }
     return null;
+  },
+  /** The session's waiting PPM approvals, one per broker, each with a way to settle only that one. */
+  pendingCards(sessionId: string): Array<{
+    event: { requestId: string; tool: string; input: unknown }; answering: boolean; cancel: (message: string) => boolean;
+  }> {
+    return brokers.flatMap((b) => {
+      const event = b.pendingEvent(sessionId);
+      return event ? [{ event, answering: b.isAnswering?.(event.requestId) ?? false, cancel: (message: string) => b.cancelSession(sessionId, message) }] : [];
+    });
   },
   /** Settles every PPM approval the session has as not allowed; true when there was one. */
   cancelSession(sessionId: string, message: string): boolean {

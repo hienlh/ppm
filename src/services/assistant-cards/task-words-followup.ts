@@ -238,7 +238,8 @@ export function startTaskWordsFollowups(): () => void {
     })),
     chatLifecycle.on("migrated", (e) => taskWordsFollowups.onMigrated(e.oldSessionId, e.newSessionId)),
     chatLifecycle.on("approval_shown", (e) => taskWordsFollowups.onCardShown(e.sessionId, e.card.isQuestion ? "question" : "approval")),
-    chatLifecycle.on("ppm_only_card_shown", (e) => taskWordsFollowups.onCardShown(e.sessionId, "ppm")),
+    // A deferred card (`review_in_ppm`) holds nothing: the chat goes on, so it is not waiting on it.
+    chatLifecycle.on("ppm_only_card_shown", (e) => { if (e.kind !== "review_in_ppm") taskWordsFollowups.onCardShown(e.sessionId, "ppm"); }),
     assistantCards.onChange((card, change) => { if (change === "created") taskWordsFollowups.onCardCreated(card); }),
   ];
   return () => {

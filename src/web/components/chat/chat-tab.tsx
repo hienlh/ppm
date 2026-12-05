@@ -39,6 +39,7 @@ import { ActivityChip } from "./activity-chip";
 import { AgentSessionProvider, normalizeProviderId } from "./agent-session-context";
 import { McpSignInBar } from "@/components/mcp-auth/mcp-sign-in-bar";
 import { ManagerChatWaitingCards } from "@/components/assistant/manager-chat-waiting-cards";
+import { DeferredApprovalsBar } from "./deferred-approvals-bar";
 import { SessionChangesChip } from "./session-changes-chip";
 import { ManagerTasksChip } from "@/components/ppm-tasks/chip/manager-tasks-chip";
 import { ChatTaskStrip } from "@/components/ppm-tasks/chat-strip/chat-task-strip";
@@ -1517,6 +1518,10 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
 
       {/* A manager chat's own reports still waiting on the user in the PPM Assistant */}
       {!assistant && <ManagerChatWaitingCards sessionId={sessionId} />}
+
+      {/* Requests only PPM can allow (a script schedule) that hold nothing: the chat went on. The
+          PPM Assistant's own proposals wait here too, in its window on a desktop and its tab on a phone. */}
+      <DeferredApprovalsBar sessionId={sessionId} />
 
       {/* Why the last turn ended, when an error ended it */}
       <TurnStopBar

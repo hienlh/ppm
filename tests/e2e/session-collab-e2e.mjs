@@ -23,6 +23,8 @@
 // PPM_COLLAB_WEB_DIR=<dir> keeps the bundle there (built on the first run, reused after);
 // PPM_COLLAB_ARTIFACTS=<dir> keeps the screenshots and logs.
 // PPM_COLLAB_WAIT_SHOTS=before runs only the wait cards' screenshots (desktop 1440, phone 390).
+// PPM_COLLAB_SUITE=never-blocked with PPM_COLLAB_SCRIPT_PROPOSALS=1 runs only the 03/12/2026 incident
+// (fixtures/session-collab-steps-never-blocked.mjs): a manager chat never stands still on a card.
 // PPM_E2E_RECORD_VIDEO=<dir> also records a walkthrough video, one clip per check, with a small
 // slowMo (PPM_E2E_SLOWMO, default 150 ms); see fixtures/e2e-video-recorder.mjs.
 import { spawn } from "node:child_process";
@@ -38,6 +40,7 @@ import { runCreateSteps } from "./fixtures/session-collab-steps-create.mjs";
 import { runLimitSteps } from "./fixtures/session-collab-steps-limits.mjs";
 import { runSettingsSteps } from "./fixtures/session-collab-steps-settings.mjs";
 import { runWaitCardShots, runWaitSteps } from "./fixtures/session-collab-steps-waits.mjs";
+import { runNeverBlockedSteps } from "./fixtures/session-collab-steps-never-blocked.mjs";
 import { videoRecorder } from "./fixtures/e2e-video-recorder.mjs";
 
 const sandbox = await mkdtemp(join(tmpdir(), "ppm-collab-e2e-"));
@@ -102,7 +105,10 @@ try {
   ctx.pageErrors = []; page.on("pageerror", (e) => ctx.pageErrors.push(String(e)));
   await page.goto(`${web}/project/alpha`);
 
-  if (process.env.PPM_COLLAB_WAIT_SHOTS === "before") {
+  if (process.env.PPM_COLLAB_SUITE === "never-blocked") {
+    // ppm/167 only: a manager chat never stands still on a card (needs PPM_COLLAB_SCRIPT_PROPOSALS=1).
+    await runNeverBlockedSteps(ctx);
+  } else if (process.env.PPM_COLLAB_WAIT_SHOTS === "before") {
     // Only the wait cards, to compare against a bundle built before they changed.
     await runWaitCardShots(ctx, "before");
   } else {

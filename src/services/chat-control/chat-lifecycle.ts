@@ -46,7 +46,8 @@ export interface ChatLifecycleEvents {
    * a schedule (no person is at the chat, and the schedule cannot run again until it is answered).
    */
   approval_overdue: {
-    sessionId: string; requestId: string; shownAt: number; scheduled: boolean;
+    /** `round`: 0 the first time, then 1, 2… for the later reminders (`APPROVAL_OVERDUE_REPEATS_MS`). */
+    sessionId: string; requestId: string; shownAt: number; scheduled: boolean; round?: number;
     projectName: string; providerId: string; projectPath?: string;
   };
   /**
@@ -57,11 +58,14 @@ export interface ChatLifecycleEvents {
   mcp_sign_in_needed: { sessionId: string; servers: string[]; projectName: string; providerId: string; projectPath?: string };
   /**
    * A card only PPM's screen can answer is now on the chat's screen: a `db_execute` change or a
-   * vault unlock, both taking a password typed into PPM. Its content is not given: a listener may
-   * only say that the chat waits (`approval_resolved` says when it no longer does).
+   * vault unlock, both taking a password typed into PPM, or a deferred card (`review_in_ppm`: a
+   * script schedule, read whole and allowed only in PPM; the chat does not wait on it). Its content
+   * is not given: a listener may only say that it waits (`approval_resolved` says when it no longer
+   * does). `title` is the server's own headline for a deferred card, never the request itself.
    */
   ppm_only_card_shown: {
-    sessionId: string; requestId: string; kind: "db_execute" | "vault"; projectName: string; providerId: string; projectPath?: string;
+    sessionId: string; requestId: string; kind: "db_execute" | "vault" | "review_in_ppm"; title?: string;
+    projectName: string; providerId: string; projectPath?: string;
   };
   /**
    * A card left, answered or not. `by` names who answered; absent when it went for another
