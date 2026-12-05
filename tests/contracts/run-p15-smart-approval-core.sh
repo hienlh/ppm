@@ -24,6 +24,12 @@ mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$s
 git -C "$reference" archive 76b70b9d1 src packages package.json | tar -x -C "$scratch/source"
 "$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
+# The SDK host switch on the Rust side, as in run-p1.sh: PPM_RS_SDK_HOST=1 turns `ai.claude_sdk_host` on.
+set --
+if [ -n "${PPM_RS_SDK_HOST:-}" ]; then
+    mkdir -p "$scratch/source/scripts/sdk-host"
+    set -- --ro-bind "$repo/scripts/sdk-host" /oracle/scripts/sdk-host --setenv PPM_RS_CLAUDE_SDK_HOST "$PPM_RS_SDK_HOST"
+fi
 
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
@@ -41,4 +47,5 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --setenv PPM_TS_PORT "$ts_port" \
     --setenv PPM_HOME /scratch/reference \
     --setenv PPM_RS_HOME /scratch/rust \
+    "$@" \
     /tools/bun /contracts/p15-smart-approval-core.mjs

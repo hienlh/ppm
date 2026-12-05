@@ -1,0 +1,454 @@
+//! A chat's Claude CLI as a query on the SDK host (docs/design/sdk-host.md §6, step 4), behind the same
+//! `claude::Connection` the turn loop reads: the frames Rust writes become host ops, and the host's events become the
+//! frames the CLI would have written. Every decision in `chat/socket.rs` (approvals, hooks, policy) stays where it
+//! is; only the transport changes (inventory A17: "decisions stay in Rust; only transport changes").
+//!
+//! | Rust writes (CLI stdin frame)                         | host op                                             |
+//! |-------------------------------------------------------|-----------------------------------------------------|
+//! | `{"type":"user",…}`                                   | `query.send {message}` (TS pushes it on the channel) |
+//! | `control_request` `initialize`                        | `query.control initializationResult`                |
+//! | `control_request` `interrupt`                         | `query.interrupt`                                   |
+//! | `control_request` `background_tasks`                  | `query.control backgroundTasks [tool_use_id]`       |
+//! | `control_request` `get_context_usage`                 | `query.control getContextUsage [{…}]`               |
+//! | `control_request` `side_question`                     | `query.control askSideQuestion [question, {history}]` |
+//! | `control_response` (to a `can_use_tool`/`hook_callback`) | `reply` to the host's `call`                     |
+//! | end of input                                          | `query.endInput`                                    |
+//!
+//! | host event                  | frame Rust reads                                                          |
+//! |-----------------------------|---------------------------------------------------------------------------|
+//! | `message`                   | the SDK message, as the CLI wrote it                                      |
+//! | `call` `canUseTool`         | `control_request` `can_use_tool` (the CLI's field names)                  |
+//! | `call` `hook`               | `control_request` `hook_callback` with `callback_id` = the hook's name    |
+//! | `cancel`                    | `control_cancel_request`                                                  |
+//! | `exit` / host death         | end of output                                                             |
+
+use ppm_sdk_host::{HostError, QueryEvent, SdkHost};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::sync::watch;
+
+/// How much of a frame the in-process pipes hold before a writer waits.
+const PIPE_BYTES: usize = 1 << 20;
+
+/// What `query.open` is sent.
+pub(crate) struct Open {
+    pub(crate) host: SdkHost,
+    /// The Claude session the CLI runs (`sessionId` or `resume`), for the no-overlap rule.
+    pub(crate) session: String,
+    /// TS `buildQueryOptions`' object (`claude_spawn::host_options`).
+    pub(crate) options: Value,
+    /// The `initialize` request `capture::hooks` builds; its `hooks` become `query.open`'s.
+    pub(crate) hooks_init: Value,
+}
+
+/// How the query ended: `None` while it runs.
+type Ended = Option<Result<(), String>>;
+
+/// The host side of a connection: which query, its CLI's pid, how it ended.
+pub(crate) struct HostLink {
+    host: SdkHost,
+    q: String,
+    pid: Option<u32>,
+    ended: watch::Receiver<Ended>,
+    /// `query.close` was sent (or need not be): dropping the link does not send it again.
+    closed: bool,
+}
+
+impl HostLink {
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// `query.close`, answered by the host once the CLI has exited (its group killed after the grace).
+    pub(crate) async fn close(mut self) -> io::Result<()> {
+        self.closed = true;
+        match self.host.request("query.close", json!({"q": self.q})).await {
+            Ok(_) => Ok(()),
+            Err(HostError::HostDied { .. }) => Ok(()),
+            Err(e) => Err(io::Error::other(e.to_string())),
+        }
+    }
+
+    /// After the input ended: waits for the CLI to exit, as `child.wait()` does, and says how it went.
+    pub(crate) async fn finish(mut self) -> io::Result<()> {
+        let mut ended = self.ended.clone();
+        let result = loop {
+            if let Some(result) = ended.borrow_and_update().clone() {
+                break result;
+            }
+            if ended.changed().await.is_err() {
+                break Err("Claude exited unsuccessfully".to_owned());
+            }
+        };
+        self.closed = true;
+        let _ = self.host.request("query.close", json!({"q": self.q})).await;
+        result.map_err(io::Error::other)
+    }
+}
+
+impl Drop for HostLink {
+    /// A connection dropped without `cancel`/`finish` (a warm CLI evicted, a turn's task cut) ends its query, as
+    /// `kill_on_drop` ends a child.
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        let (host, q) = (self.host.clone(), self.q.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = host.request("query.close", json!({"q": q})).await;
+                host.forget_query(&q);
+            });
+        }
+    }
+}
+
+/// `capture::hooks`' `initialize` request as `query.open`'s `hooks`: each matcher's `hookCallbackIds` become the
+/// names the host calls back with, so Rust sees the same `callback_id`s it registered.
+pub(crate) fn host_hooks(hooks_init: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for (event, matchers) in hooks_init["hooks"].as_object().into_iter().flatten() {
+        let list: Vec<Value> = matchers
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| {
+                let mut spec = serde_json::Map::new();
+                if let Some(matcher) = m.get("matcher") {
+                    spec.insert("matcher".into(), matcher.clone());
+                }
+                if let Some(timeout) = m.get("timeout") {
+                    spec.insert("timeout".into(), timeout.clone());
+                }
+                spec.insert("callbacks".into(), m["hookCallbackIds"].clone());
+                Value::Object(spec)
+            })
+            .collect();
+        out.insert(event.clone(), Value::Array(list));
+    }
+    Value::Object(out)
+}
+
+/// A `call` as the control request the CLI writes for it (the SDK's mapping, read backwards).
+fn call_frame(id: &str, call: &Value) -> Value {
+    match call["kind"].as_str() {
+        Some("hook") => json!({"type": "control_request", "request_id": id, "request": {
+            "subtype": "hook_callback", "callback_id": call["name"], "input": call["input"], "tool_use_id": call["toolUseID"]}}),
+        _ => {
+            let ctx = &call["ctx"];
+            let mut request = json!({"subtype": "can_use_tool", "tool_name": call["tool"], "input": call["input"]});
+            for (from, to) in [
+                ("toolUseID", "tool_use_id"),
+                ("suggestions", "permission_suggestions"),
+                ("blockedPath", "blocked_path"),
+                ("decisionReason", "decision_reason"),
+                ("agentID", "agent_id"),
+                ("title", "title"),
+                ("displayName", "display_name"),
+                ("description", "description"),
+            ] {
+                if let Some(v) = ctx.get(from).filter(|v| !v.is_null()) {
+                    request[to] = v.clone();
+                }
+            }
+            json!({"type": "control_request", "request_id": id, "request": request})
+        }
+    }
+}
+
+type ReadBack = fn(Value) -> Value;
+
+fn as_is(v: Value) -> Value {
+    v
+}
+fn value(v: Value) -> Value {
+    v["value"].clone()
+}
+/// `backgroundTasks(id)` answers `response.backgrounded ?? true`.
+fn backgrounded(v: Value) -> Value {
+    json!({"backgrounded": v["value"]})
+}
+/// `askSideQuestion` answers null for the CLI's `response: null`, else `{response, synthetic, …}`.
+fn side_answer(v: Value) -> Value {
+    if v["value"].is_null() {
+        json!({"response": null})
+    } else {
+        v["value"].clone()
+    }
+}
+
+/// A control request Rust sends the CLI, as the host op TS's `Query` method makes, and how its answer reads back.
+fn control_op(q: &str, request: &Value) -> Option<(&'static str, Value, ReadBack)> {
+    Some(match request["subtype"].as_str()? {
+        "initialize" => ("query.control", json!({"q": q, "method": "initializationResult"}), value as ReadBack),
+        "interrupt" => ("query.interrupt", json!({"q": q}), as_is as ReadBack),
+        "background_tasks" => (
+            "query.control",
+            json!({"q": q, "method": "backgroundTasks", "args": request.get("tool_use_id").filter(|v| !v.is_null()).into_iter().collect::<Vec<_>>()}),
+            backgrounded as ReadBack,
+        ),
+        "get_context_usage" => {
+            let mut opts = request.clone();
+            if let Some(o) = opts.as_object_mut() {
+                o.remove("subtype");
+            }
+            ("query.control", json!({"q": q, "method": "getContextUsage", "args": [opts]}), value as ReadBack)
+        }
+        "side_question" => (
+            "query.control",
+            json!({"q": q, "method": "askSideQuestion", "args": [request["question"], {"history": request.get("history").cloned().unwrap_or(json!([]))}]}),
+            side_answer as ReadBack,
+        ),
+        _ => return None,
+    })
+}
+
+/// Opens the query and starts the pump between Rust's frames and the host. Returns the link, the writer Rust sends
+/// CLI frames into and the reader it reads CLI frames from.
+pub(crate) async fn open(open: Open) -> io::Result<(HostLink, DuplexStream, DuplexStream)> {
+    let Open { host, session, options, hooks_init } = open;
+    // §3, "No two CLIs on one session": the session's last CLI must be gone before another opens it.
+    host.ensure_session_free(&session).await.map_err(|e| io::Error::other(e.to_string()))?;
+    let q = uuid::Uuid::new_v4().to_string();
+    let events = host.watch_query(&q, Some(&session));
+    let opened = host
+        .request("query.open", json!({"q": q, "options": options, "hooks": host_hooks(&hooks_init), "canUseTool": true, "stderr": true}))
+        .await;
+    let opened = match opened {
+        Ok(v) => v,
+        Err(e) => {
+            host.forget_query(&q);
+            return Err(io::Error::other(format!("Claude is unavailable: {e}")));
+        }
+    };
+    let pid = opened["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+    let (rust_in, pump_in) = tokio::io::duplex(PIPE_BYTES);
+    let (pump_out, rust_out) = tokio::io::duplex(PIPE_BYTES);
+    let (ended_tx, ended) = watch::channel(None);
+    let pump = Pump { host: host.clone(), q: q.clone(), gens: Arc::new(Mutex::new(HashMap::new())) };
+    tokio::spawn(pump.run(events, pump_in, pump_out, ended_tx));
+    Ok((HostLink { host, q, pid, ended, closed: false }, rust_in, rust_out))
+}
+
+#[derive(Clone)]
+struct Pump {
+    host: SdkHost,
+    q: String,
+    /// The generation of each call Rust has not answered yet, by its id.
+    gens: Arc<Mutex<HashMap<String, u64>>>,
+}
+
+impl Pump {
+    async fn run(
+        self,
+        mut events: tokio::sync::mpsc::UnboundedReceiver<QueryEvent>,
+        input: DuplexStream,
+        output: DuplexStream,
+        ended: watch::Sender<Ended>,
+    ) {
+        let out = Arc::new(tokio::sync::Mutex::new(Some(output)));
+        let reader = tokio::spawn(self.clone().read_rust(input, out.clone()));
+        let mut end_error: Option<String> = None;
+        // On Unix the CLI's exit can arrive before the SDK's iterator has handed over the last messages it read; the
+        // output ends once both the stream and the process have ended (or a short while after the exit).
+        let (mut stream_ended, mut exited): (bool, Option<Result<(), String>>) = (false, None);
+        let mut after_exit: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        loop {
+            let event = tokio::select! {
+                event = events.recv() => match event { Some(event) => event, None => break },
+                _ = async { after_exit.as_mut().expect("armed").await }, if after_exit.is_some() => break,
+            };
+            match event {
+                QueryEvent::Message(msg) => write_frame(&out, &msg).await,
+                QueryEvent::Call { gen, id, call } => {
+                    self.gens.lock().unwrap().insert(id.clone(), gen);
+                    write_frame(&out, &call_frame(&id, &call)).await;
+                }
+                QueryEvent::Cancel { id, .. } => {
+                    self.gens.lock().unwrap().remove(&id);
+                    write_frame(&out, &json!({"type": "control_cancel_request", "request_id": id})).await;
+                }
+                QueryEvent::End { error } => {
+                    end_error = error.and_then(|e| e.as_str().map(str::to_owned));
+                    stream_ended = true;
+                    if exited.is_some() {
+                        break;
+                    }
+                }
+                QueryEvent::Exit { code, signal } => {
+                    exited = Some(if code == Some(0) {
+                        Ok(())
+                    } else {
+                        Err(match (code, signal) {
+                            (Some(code), _) => format!("Claude exited unsuccessfully (exit {code})"),
+                            (None, Some(signal)) => format!("Claude exited unsuccessfully ({signal})"),
+                            _ => "Claude exited unsuccessfully".to_owned(),
+                        })
+                    });
+                    if stream_ended {
+                        break;
+                    }
+                    after_exit = Some(Box::pin(tokio::time::sleep(std::time::Duration::from_secs(5))));
+                }
+                QueryEvent::HostDied { message, .. } => {
+                    let _ = ended.send(Some(Err(message)));
+                    break;
+                }
+                QueryEvent::TooLarge => {
+                    eprintln!("[sdk-host] a Claude message over 1 GiB was dropped (q {})", self.q);
+                }
+                QueryEvent::Spawned { .. } | QueryEvent::Stderr(_) => {}
+            }
+        }
+        if let Some(result) = exited {
+            let _ = ended.send(Some(result.map_err(|e| end_error.clone().unwrap_or(e))));
+        }
+        // The output ends: Rust reads "Claude closed its output", as from a CLI that exited.
+        out.lock().await.take();
+        reader.abort();
+        self.host.forget_query(&self.q);
+        let _ = ended.send_if_modified(|e| {
+            if e.is_none() {
+                *e = Some(Err("Claude exited unsuccessfully".to_owned()));
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Rust's CLI frames, as host ops.
+    async fn read_rust(self, input: DuplexStream, out: Arc<tokio::sync::Mutex<Option<DuplexStream>>>) {
+        let mut lines = BufReader::new(input).lines();
+        loop {
+            let line = match lines.next_line().await {
+                Ok(Some(line)) => line,
+                _ => break,
+            };
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue };
+            match frame["type"].as_str() {
+                Some("user") => {
+                    if let Err(e) = self.host.request("query.send", json!({"q": self.q, "message": frame})).await {
+                        eprintln!("[sdk-host] a message to Claude was not delivered: {e}");
+                    }
+                }
+                Some("control_response") => {
+                    let response = &frame["response"];
+                    let Some(id) = response["request_id"].as_str() else { continue };
+                    let Some(gen) = self.gens.lock().unwrap().remove(id) else { continue };
+                    let result = if response["subtype"] == "error" {
+                        Err(response["error"].as_str().unwrap_or("Claude refused the request").to_owned())
+                    } else {
+                        Ok(response["response"].clone())
+                    };
+                    // A reply for a dead generation is never sent (`Stale`): its card was withdrawn with the host.
+                    let _ = self.host.reply(gen, &self.q, id, result);
+                }
+                Some("control_request") => {
+                    let id = frame["request_id"].clone();
+                    let this = self.clone();
+                    let out = out.clone();
+                    // Each answered on its own, so a slow `/context` never holds up a message behind it.
+                    tokio::spawn(async move {
+                        let answer = match control_op(&this.q, &frame["request"]) {
+                            None => json!({"subtype": "error", "request_id": id, "error": "Unsupported control request"}),
+                            Some((op, mut args, read)) => match {
+                                // Named so a `control_cancel_request` for it can abort it (`query.abortControl`).
+                                args["abortId"] = id.clone();
+                                this.host.request(op, args).await
+                            } {
+                                Ok(v) => json!({"subtype": "success", "request_id": id, "response": read(v)}),
+                                Err(e) => json!({"subtype": "error", "request_id": id, "error": op_message(e)}),
+                            },
+                        };
+                        write_frame(&out, &json!({"type": "control_response", "response": answer})).await;
+                    });
+                }
+                // Rust gave up on a request: abort its SDK call, whose signal makes the SDK send the CLI its own
+                // `control_cancel_request` (TS aborts `askSideQuestion` the same way). Only `/btw` takes a signal.
+                Some("control_cancel_request") => {
+                    let host = self.host.clone();
+                    let args = json!({"q": self.q, "abortId": frame["request_id"]});
+                    tokio::spawn(async move {
+                        let _ = host.request("query.abortControl", args).await;
+                    });
+                }
+                _ => {}
+            }
+        }
+        // Rust closed the input (`finish`): `controller.done()`.
+        let _ = self.host.request("query.endInput", json!({"q": self.q})).await;
+    }
+}
+
+fn op_message(e: HostError) -> String {
+    match e {
+        HostError::Op { message, .. } => message,
+        other => other.to_string(),
+    }
+}
+
+async fn write_frame(out: &tokio::sync::Mutex<Option<DuplexStream>>, frame: &Value) {
+    let mut guard = out.lock().await;
+    let Some(w) = guard.as_mut() else { return };
+    let Ok(mut line) = serde_json::to_vec(frame) else { return };
+    line.push(b'\n');
+    if w.write_all(&line).await.is_err() {
+        guard.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hooks_keep_rust_s_callback_names_matchers_and_timeouts() {
+        let init = crate::basic::file_changes::capture::hooks(true, true);
+        let hooks = host_hooks(&init);
+        assert_eq!(hooks["PreToolUse"][0], json!({"matcher": "Write|Edit|MultiEdit|NotebookEdit", "callbacks": ["capture-write"]}));
+        assert_eq!(hooks["PreToolUse"][1]["callbacks"], json!(["heavy-gate"]));
+        assert!(hooks["PreToolUse"][1]["timeout"].is_u64());
+        assert_eq!(hooks["PreToolUse"][2]["callbacks"], json!(["hard-limit"]));
+        assert_eq!(hooks["PostToolUse"][0]["callbacks"], json!(["capture-write"]));
+        let init = crate::basic::file_changes::capture::hooks(false, false);
+        assert_eq!(host_hooks(&init)["PreToolUse"][1], json!({"callbacks": ["approve-write"]}));
+    }
+
+    #[test]
+    fn calls_read_as_the_cli_s_control_requests() {
+        let can = call_frame("c1", &json!({"kind": "canUseTool", "tool": "Bash", "input": {"command": "ls"},
+            "ctx": {"toolUseID": "tu1", "suggestions": [{"type": "addRules"}], "blockedPath": null, "agentID": "a1"}}));
+        assert_eq!(can, json!({"type": "control_request", "request_id": "c1", "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+            "input": {"command": "ls"}, "tool_use_id": "tu1", "permission_suggestions": [{"type": "addRules"}], "agent_id": "a1"}}));
+        let hook = call_frame("c2", &json!({"kind": "hook", "event": "PreToolUse", "name": "approve-write",
+            "input": {"hook_event_name": "PreToolUse", "tool_name": "Write"}, "toolUseID": "tu2"}));
+        assert_eq!(hook["request"], json!({"subtype": "hook_callback", "callback_id": "approve-write",
+            "input": {"hook_event_name": "PreToolUse", "tool_name": "Write"}, "tool_use_id": "tu2"}));
+    }
+
+    #[test]
+    fn rust_s_control_requests_map_to_the_sdk_methods_and_read_back_as_the_cli_answered() {
+        let (op, args, read) = control_op("q", &json!({"subtype": "background_tasks", "tool_use_id": "t"})).unwrap();
+        assert_eq!((op, args["method"].as_str(), &args["args"]), ("query.control", Some("backgroundTasks"), &json!(["t"])));
+        let (_, args, _) = control_op("q", &json!({"subtype": "background_tasks"})).unwrap();
+        assert_eq!(args["args"], json!([]), "no id: TS calls backgroundTasks() with no argument");
+        assert_eq!(read(json!({"value": false})), json!({"backgrounded": false}));
+        let (_, args, read) = control_op("q", &json!({"subtype": "get_context_usage", "detail": "full"})).unwrap();
+        assert_eq!(args["args"], json!([{"detail": "full"}]));
+        assert_eq!(read(json!({"value": {"categories": []}})), json!({"categories": []}));
+        let (_, args, read) = control_op("q", &json!({"subtype": "side_question", "question": "why"})).unwrap();
+        assert_eq!(args["args"], json!(["why", {"history": []}]));
+        assert_eq!(read(json!({"value": null})), json!({"response": null}));
+        assert_eq!(read(json!({"value": {"response": "because", "synthetic": false}}))["response"], "because");
+        let (op, _, _) = control_op("q", &json!({"subtype": "interrupt"})).unwrap();
+        assert_eq!(op, "query.interrupt");
+        let (_, args, read) = control_op("q", &json!({"subtype": "initialize", "hooks": {}})).unwrap();
+        assert_eq!(args["method"], "initializationResult");
+        assert_eq!(read(json!({"value": {"commands": []}})), json!({"commands": []}));
+        assert!(control_op("q", &json!({"subtype": "get_usage"})).is_none(), "step 7 decides get_usage");
+    }
+}

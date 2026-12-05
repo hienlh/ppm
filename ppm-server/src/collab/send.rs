@@ -367,7 +367,7 @@ pub(crate) async fn call(
             grant = limit.max(1);
         }
     }
-    let delivery = uuid::Uuid::new_v4().to_string();
+    let delivery = format!("{}{}", crate::chat::turn_bindings::CLIENT_ID_PREFIX, uuid::Uuid::new_v4());
     let outcome = async {
         let reply =
             json!({"replied":true,"text":message,"sentAt":jiff::Timestamp::now().to_string()});

@@ -83,6 +83,12 @@ pub(crate) struct Plan {
     pub(crate) attached_ppm_mcp: super::allowed_tools::AttachedPpmMcp,
     pub(crate) design_policy: bool,
     pub(crate) design_check_tool: Option<&'static str>,
+    /// What the SDK host's options carry where the argv has flags (`host_options`).
+    pub(crate) allowed_tools: Vec<String>,
+    pub(crate) disallowed_tools: Vec<String>,
+    /// The session's own instructions (design or Assistant) and the extension binding's, in TS's order.
+    pub(crate) session_instructions: Option<String>,
+    pub(crate) extension_instructions: Option<String>,
 }
 
 impl Plan {
@@ -151,15 +157,16 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     let design_policy = !restricted && policy.is_none() && design && mode == "acceptEdits";
     let design_check_tool = (!restricted && policy.is_none() && design && design_access.is_some())
         .then_some(super::allowed_tools::CLAUDE_DESIGN_CHECK_TOOL);
-    let allowed_tools_csv = super::allowed_tools::allowed_tools_for(super::allowed_tools::AllowedToolsParams {
+    let allowed_list = super::allowed_tools::allowed_tools_for(super::allowed_tools::AllowedToolsParams {
         is_bypass: mode == "bypassPermissions",
         agent_teams: provider["agent_teams"] == true,
         design_policy,
         design_check_tool,
         assistant_policy: restricted,
         extension_policy: policy.is_some(),
-    })
-    .join(",");
+    });
+    let allowed_tools_csv = allowed_list.join(",");
+    let allowed_tools: Vec<String> = allowed_list.iter().map(|t| (*t).to_owned()).collect();
     if !allowed_tools_csv.is_empty() {
         args.extend(["--allowedTools", allowed_tools_csv.as_str()]);
     }
@@ -170,13 +177,14 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
         session_collab: !restricted && policy.is_none() && !design && spec_access.as_ref().is_some_and(|a| a.has_sessions()),
         spec_tools: !restricted && policy.is_none() && !design && spec_access.as_ref().is_some_and(|a| a.has_specs()),
     };
-    let disallowed_csv = super::allowed_tools::disallowed_tools_for(
+    let disallowed_list = super::allowed_tools::disallowed_tools_for(
         ai,
         attached_ppm_mcp.session_collab,
         restricted,
         assistant_cfg,
-    )
-    .join(",");
+    );
+    let disallowed_csv = disallowed_list.join(",");
+    let disallowed_tools: Vec<String> = disallowed_list.iter().map(|t| t.to_string()).collect();
     let assistant_instructions = if restricted {
         Some(crate::assistant::persona::build_instructions(
             assistant_cfg,
@@ -195,8 +203,267 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
     if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
     if limit!="0"{args.extend(["--max-turns",limit]);}
+    let session_instructions = assistant_instructions.clone().or_else(|| design_access.as_ref().map(|a| a.instructions.clone()));
+    let extension_instructions = binding["instructions"].as_str().map(str::to_owned);
     let args = args.into_iter().map(str::to_owned).collect();
-    Ok(Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, attached_ppm_mcp, design_policy, design_check_tool })
+    Ok(Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, attached_ppm_mcp, design_policy, design_check_tool,
+        allowed_tools, disallowed_tools, session_instructions, extension_instructions })
+}
+
+/// What the SDK host's options take beside the plan.
+pub(crate) struct OptionInputs<'a> {
+    pub(crate) cli: &'a Path,
+    pub(crate) cwd: &'a Path,
+    pub(crate) id: &'a str,
+    pub(crate) started: bool,
+    pub(crate) mode: &'a str,
+    /// TS `opts.model ?? config.model`: the turn's or the Assistant's model, else the provider's, else none.
+    pub(crate) model: Option<&'a str>,
+    pub(crate) effort: Option<&'a str>,
+    pub(crate) provider: &'a Value,
+    /// An Assistant session (`assistantPolicy`): no setting sources, strict MCP config.
+    pub(crate) restricted: bool,
+    /// The chat has an extension tool policy (`extensionPolicy`).
+    pub(crate) extension_policy: bool,
+    /// `buildQueryEnv`'s environment (`claude_env::query_env`).
+    pub(crate) env: &'a std::collections::HashMap<String, String>,
+    /// The user's servers (`resolveMcpServers`), for an ordinary chat.
+    pub(crate) user_servers: Value,
+    pub(crate) limit: &'a str,
+}
+
+/// TS `buildQueryOptions` (`claude-agent-sdk.ts:1070-1151`) as the call site fills it (`:1879-1896`), for `query.open`.
+pub(crate) fn host_options(plan: &Plan, i: OptionInputs<'_>) -> io::Result<Value> {
+    let p = i.provider;
+    // `buildSystemPromptOption`: the Assistant gets its instructions only; any other chat the provider's
+    // additional instructions, its design instructions and its extension's, each trimmed, empty ones dropped.
+    let parts: Vec<String> = if i.restricted {
+        vec![plan.session_instructions.clone()]
+    } else {
+        vec![p["system_prompt"].as_str().map(str::to_owned), plan.session_instructions.clone(), plan.extension_instructions.clone()]
+    }
+    .into_iter()
+    .flatten()
+    .map(|s| crate::basic::appearance::js_trim(&s).to_owned())
+    .filter(|s| !s.is_empty())
+    .collect();
+    let system_prompt = if parts.is_empty() {
+        json!({"type": "preset", "preset": "claude_code"})
+    } else {
+        json!({"type": "preset", "preset": "claude_code", "append": parts.join("\n\n")})
+    };
+    // `mcpServers` in the call site's order: the user's, design, tab tools, database, sessions/specs, extension;
+    // the Assistant its own servers; an extension-bound chat its extension's only. Each access's file holds them.
+    let mut servers = serde_json::Map::new();
+    if !i.restricted && !i.extension_policy {
+        for (name, server) in i.user_servers.as_object().into_iter().flatten() {
+            servers.insert(name.clone(), server.clone());
+        }
+    }
+    let mut merge = |path: Option<&str>| -> io::Result<()> {
+        let Some(path) = path else { return Ok(()) };
+        let file: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        for (name, server) in file["mcpServers"].as_object().into_iter().flatten() {
+            servers.insert(name.clone(), server.clone());
+        }
+        Ok(())
+    };
+    if i.restricted {
+        merge(plan.assistant_access.as_ref().map(|a| a.path()))?;
+        merge(plan.spec_access.as_ref().map(|a| a.path()))?;
+    } else if i.extension_policy {
+        merge(plan.extension_access.as_ref().map(|a| a.path()))?;
+    } else {
+        merge(plan.design_access.as_ref().map(|a| a.path()))?;
+        merge(plan.tab_access.as_ref().map(|a| a.path()))?;
+        merge(plan.db_access.as_ref().map(|a| a.path()))?;
+        merge(plan.spec_access.as_ref().map(|a| a.path()))?;
+        merge(plan.extension_access.as_ref().map(|a| a.path()))?;
+    }
+    // `buildModelQueryOptions`: the [1m] suffix, effort, thinking.
+    let use_1m = truthy(&p["context_1m"]);
+    let model = i.model.filter(|m| !m.is_empty()).map(|m| {
+        if use_1m && !m.to_ascii_lowercase().ends_with("[1m]") {
+            format!("{m}[1m]")
+        } else {
+            m.to_owned()
+        }
+    });
+    let thinking = match p["thinking_budget_tokens"].as_f64() {
+        Some(b) if b == 0.0 => json!({"type": "disabled"}),
+        Some(b) if b > 0.0 => json!({"type": "enabled", "budgetTokens": p["thinking_budget_tokens"], "display": "summarized"}),
+        _ => json!({"type": "adaptive", "display": "summarized"}),
+    };
+    let mut o = serde_json::Map::new();
+    let cli = i.cli.to_string_lossy();
+    if cfg!(windows) && [".js", ".cjs", ".mjs"].iter().any(|e| cli.to_ascii_lowercase().ends_with(e)) {
+        o.insert("executable".into(), json!("node"));
+    }
+    o.insert("pathToClaudeCodeExecutable".into(), json!(cli));
+    if i.started {
+        o.insert("resume".into(), json!(i.id));
+    } else {
+        o.insert("sessionId".into(), json!(i.id));
+    }
+    o.insert("cwd".into(), json!(i.cwd));
+    o.insert("systemPrompt".into(), system_prompt);
+    o.insert("settingSources".into(), if i.restricted { json!([]) } else { json!(["user", "project"]) });
+    o.insert("env".into(), json!(i.env));
+    o.insert("settings".into(), json!({"permissions": {"allow": [], "deny": []}}));
+    o.insert("allowedTools".into(), json!(plan.allowed_tools));
+    if !plan.disallowed_tools.is_empty() {
+        o.insert("disallowedTools".into(), json!(plan.disallowed_tools));
+    }
+    if !servers.is_empty() {
+        o.insert("mcpServers".into(), Value::Object(servers));
+    }
+    if i.restricted || i.extension_policy {
+        o.insert("strictMcpConfig".into(), json!(true));
+    }
+    o.insert("permissionMode".into(), json!(i.mode));
+    o.insert("allowDangerouslySkipPermissions".into(), json!(i.mode == "bypassPermissions"));
+    if let Some(model) = model {
+        o.insert("model".into(), json!(model));
+    }
+    if let Some(effort) = i.effort {
+        o.insert("effort".into(), json!(effort));
+    }
+    if let Ok(turns) = i.limit.parse::<u64>() {
+        if turns > 0 {
+            o.insert("maxTurns".into(), json!(turns));
+        }
+    }
+    if p["max_budget_usd"].as_f64().is_some_and(|v| v != 0.0) {
+        o.insert("maxBudgetUsd".into(), p["max_budget_usd"].clone());
+    }
+    o.insert("thinking".into(), thinking);
+    if use_1m && i.env.get("ANTHROPIC_API_KEY").is_some_and(|k| !k.is_empty()) {
+        o.insert("betas".into(), json!(["context-1m-2025-08-07"]));
+    }
+    o.insert("includePartialMessages".into(), json!(true));
+    o.insert("promptSuggestions".into(), json!(true));
+    Ok(Value::Object(o))
+}
+
+type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<T>> + Send + 'a>>;
+
+/// What a turn's host query is built from (kept out of the turn's own future, which is already very large).
+pub(crate) struct TurnHost<'a> {
+    pub(crate) server: &'a Server,
+    pub(crate) project: &'a str,
+    pub(crate) cwd: &'a Path,
+    pub(crate) id: &'a str,
+    pub(crate) cli: &'a std::ffi::OsStr,
+    pub(crate) started: bool,
+    pub(crate) mode: &'a str,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) effort: Option<&'a str>,
+    pub(crate) ai: &'a Value,
+    pub(crate) restricted: bool,
+    pub(crate) extension_policy: bool,
+    pub(crate) token: Option<&'a str>,
+    pub(crate) limit: &'a str,
+}
+
+/// A turn's `query.open` options: `buildQueryEnv`, the user's MCP servers, `buildQueryOptions`.
+pub(crate) fn turn_host_options<'a>(plan: &'a Plan, t: TurnHost<'a>) -> Boxed<'a, Value> {
+    Box::pin(async move {
+        let env = super::claude_env::query_env(super::claude_env::EnvInputs {
+            server: t.server,
+            project: t.project,
+            assistant: t.restricted,
+            token: t.token,
+            ai: t.ai,
+            config_dir: None,
+            session_id: Some(t.id),
+        });
+        let user_servers = if t.restricted || t.extension_policy {
+            Value::Null
+        } else {
+            crate::basic::mcp_auth::servers_for(t.server, &t.cwd.to_string_lossy()).await
+        };
+        host_options(plan, OptionInputs {
+            cli: Path::new(t.cli),
+            cwd: t.cwd,
+            id: t.id,
+            started: t.started,
+            mode: t.mode,
+            model: t.model,
+            effort: t.effort,
+            provider: &t.ai["providers"]["claude"],
+            restricted: t.restricted,
+            extension_policy: t.extension_policy,
+            env: &env,
+            user_servers,
+            limit: t.limit,
+        })
+    })
+}
+
+/// Opens a turn's CLI on the SDK host. `again`: a retry, whose env follows the token now in use and which resumes
+/// once the conversation exists (`resume`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_turn_host(
+    server: &Server,
+    project: &str,
+    id: &str,
+    ai: &Value,
+    restricted: bool,
+    token: Option<&str>,
+    options: &Value,
+    hooks_init: &Value,
+    again: Option<bool>,
+) -> Boxed<'static, crate::claude::Connection> {
+    let options = match again {
+        None => options.clone(),
+        Some(resume) => {
+            let env = super::claude_env::query_env(super::claude_env::EnvInputs {
+                server,
+                project,
+                assistant: restricted,
+                token,
+                ai,
+                config_dir: None,
+                session_id: Some(id),
+            });
+            respawn_options(options, env, &ai["providers"]["claude"], resume)
+        }
+    };
+    let (session, hooks_init) = (id.to_owned(), hooks_init.clone());
+    Box::pin(async move {
+        let host = super::sdk_host::host().map_err(io::Error::other)?;
+        crate::claude::Connection::open_host(crate::claude_host::Open { host, session, options, hooks_init }).await
+    })
+}
+
+/// The options of a CLI started again (a crash retry, a new account or token): `buildQueryEnv` for the token it now
+/// uses, the `betas` that depend on it, and `resume` once the conversation exists (TS `rebuildQuery`).
+pub(crate) fn respawn_options(options: &Value, env: std::collections::HashMap<String, String>, provider: &Value, resume: bool) -> Value {
+    let mut o = options.clone();
+    let api_key = env.get("ANTHROPIC_API_KEY").is_some_and(|k| !k.is_empty());
+    o["env"] = json!(env);
+    if let Some(map) = o.as_object_mut() {
+        map.remove("betas");
+        if resume {
+            if let Some(id) = map.remove("sessionId") {
+                map.insert("resume".into(), id);
+            }
+        }
+    }
+    if truthy(&provider["context_1m"]) && api_key {
+        o["betas"] = json!(["context-1m-2025-08-07"]);
+    }
+    o
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    }
 }
 
 #[cfg(test)]

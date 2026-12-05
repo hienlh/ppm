@@ -359,13 +359,54 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         .digest(token.as_deref())
     };
     let ttl = super::claude_warm::credential_cache_ttl_ms(provider, token.as_deref());
+    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    // `ai.claude_sdk_host`: the spare is a query on the SDK host, with the options its turn would open (`prewarm`).
+    let host_options = if super::sdk_host::enabled() {
+        let env = super::claude_env::query_env(super::claude_env::EnvInputs {
+            server: &server,
+            project: &project,
+            assistant: false,
+            token: token.as_deref(),
+            ai: &ai,
+            config_dir: None,
+            session_id: Some(&id),
+        });
+        let user_servers = crate::basic::mcp_auth::servers_for(&server, &cwd.to_string_lossy()).await;
+        let model = body["model"].as_str().filter(|s| !s.is_empty()).or(provider["model"].as_str().filter(|s| !s.is_empty()));
+        let options = spawn::host_options(&plan, spawn::OptionInputs {
+            cli: std::path::Path::new(&cli),
+            cwd: &cwd,
+            id: &id,
+            started: false,
+            mode: &mode,
+            model,
+            effort: effort.as_deref(),
+            provider,
+            restricted: false,
+            extension_policy: false,
+            env: &env,
+            user_servers,
+            limit: &limit,
+        });
+        match options {
+            Ok(options) => Some(options),
+            Err(e) => return eprintln!("[sdk] prewarm failed: {e}"),
+        }
+    } else {
+        None
+    };
     let key = cwd.to_string_lossy().into_owned();
     let (print, session) = (digest.clone(), id.clone());
     spares().offer(&key, &digest, id, async move {
-        let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
-        let mut conn = {
-            let args: Vec<&str> = plan.args.iter().map(String::as_str).collect();
-            crate::claude::Connection::spawn_with_env(cli.as_ref(), &cwd, &login, &args, false, &env)?
+        let mut conn = match host_options {
+            Some(options) => {
+                let host = super::sdk_host::host().map_err(std::io::Error::other)?;
+                crate::claude::Connection::open_host(crate::claude_host::Open { host, session: session.clone(), options, hooks_init: hooks_init.clone() }).await?
+            }
+            None => {
+                let args: Vec<&str> = plan.args.iter().map(String::as_str).collect();
+                crate::claude::Connection::spawn_with_env(cli.as_ref(), &cwd, &login, &args, false, &env)?
+            }
         };
         let guard = server.spawn_tracker.track(conn.pid(), "claude", Some(session));
         conn.initialize_with(hooks_init).await?;

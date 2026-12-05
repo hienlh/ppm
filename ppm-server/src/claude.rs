@@ -2,8 +2,8 @@ use crate::accounts::CliLogin;
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet, VecDeque}, io, path::Path, process::Stdio, sync::{Arc, Mutex}};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::{Child, ChildStdout, Command},
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    process::{Child, Command},
     sync::oneshot,
 };
 use crate::provider_input::ProviderInput;
@@ -145,13 +145,22 @@ impl InitClock {
     }
 }
 
-/// Newline-delimited JSON on the pinned Claude CLI's stdio transport.
+/// What runs behind a connection: the CLI as a child of ours, or a query on the SDK host (`ai.claude_sdk_host`).
+enum Proc {
+    Cli {
+        child: Child,
+        #[cfg(windows)]
+        tree: crate::win_proc_tree::CliProcessTree,
+    },
+    Host(crate::claude_host::HostLink),
+}
+
+/// Newline-delimited JSON on the pinned Claude CLI's stdio transport. Through the SDK host the same frames are
+/// carried by `claude_host`, which turns them into host ops and the host's events back into the CLI's frames.
 pub struct Connection {
-    child: Child,
-    #[cfg(windows)]
-    tree: crate::win_proc_tree::CliProcessTree,
+    proc: Proc,
     input: ProviderInput,
-    output: BufReader<ChildStdout>,
+    output: BufReader<Box<dyn AsyncRead + Send + Sync + Unpin>>,
     partial_frame: Vec<u8>,
     /// Frames the CLI wrote before it answered a handshake, handed to the next `receive` calls in order.
     early: VecDeque<Value>,
@@ -361,22 +370,36 @@ impl Connection {
         #[cfg(windows)]
         let tree = crate::win_proc_tree::CliProcessTree::attach(child.id());
         let input = ProviderInput::new(child.stdin.take().expect("piped stdin"));
-        let output = BufReader::new(child.stdout.take().expect("piped stdout"));
-        Ok(Self {
-            child,
-            #[cfg(windows)]
-            tree,
+        let output: Box<dyn AsyncRead + Send + Sync + Unpin> = Box::new(child.stdout.take().expect("piped stdout"));
+        Ok(Self::with(Proc::Cli { child, #[cfg(windows)] tree }, input, output))
+    }
+
+    fn with(proc: Proc, input: ProviderInput, output: Box<dyn AsyncRead + Send + Sync + Unpin>) -> Self {
+        Self {
+            proc,
             input,
-            output,
+            output: BufReader::new(output),
             partial_frame: Vec::new(),
             early: VecDeque::new(),
             last_frame_len: 0,
             router: RouterCloser::default(),
+        }
+    }
+
+    /// A chat's CLI as a query on the SDK host (`query.open` with TS's options), its frames carried as the CLI's.
+    /// Boxed, so the turn's own (very large) future does not carry this one's state.
+    pub(crate) fn open_host(open: crate::claude_host::Open) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Self>> + Send>> {
+        Box::pin(async move {
+            let (link, input, output) = crate::claude_host::open(open).await?;
+            Ok(Self::with(Proc::Host(link), ProviderInput::new(input), Box::new(output)))
         })
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+        match &self.proc {
+            Proc::Cli { child, .. } => child.id(),
+            Proc::Host(link) => link.pid(),
+        }
     }
 
     pub async fn send(&mut self, frame: &Value) -> io::Result<()> {
@@ -535,41 +558,54 @@ impl Connection {
         }
     }
 
-    pub async fn cancel(mut self) -> io::Result<()> {
-        #[cfg(windows)]
-        {
-            self.tree.terminate();
-            if tokio::time::timeout(std::time::Duration::from_secs(3), self.child.wait())
-                .await
-                .is_err()
-            {
-                let _ = self.child.kill().await;
+    pub async fn cancel(self) -> io::Result<()> {
+        match self.proc {
+            // `abortQuery`: `query.close`, answered once the CLI has exited.
+            Proc::Host(link) => link.close().await,
+            #[cfg(windows)]
+            Proc::Cli { mut child, tree } => {
+                tree.terminate();
+                if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = child.kill().await;
+                }
+                Ok(())
             }
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        {
-            if let Some(pid) = self.child.id().and_then(crate::platform::ProcessId::from_u32) {
-                crate::platform::terminate_pid(pid)?;
+            #[cfg(not(windows))]
+            Proc::Cli { mut child } => {
+                if let Some(pid) = child.id().and_then(crate::platform::ProcessId::from_u32) {
+                    crate::platform::terminate_pid(pid)?;
+                }
+                if tokio::time::timeout(std::time::Duration::from_secs(3),child.wait()).await.is_err(){
+                    child.kill().await?;
+                }
+                Ok(())
             }
-            if tokio::time::timeout(std::time::Duration::from_secs(3),self.child.wait()).await.is_err(){
-                self.child.kill().await?;
-            }
-            Ok(())
         }
     }
 
-    pub async fn finish(mut self) -> io::Result<()> {
-        #[cfg(windows)]
-        let leftovers = self.tree.snapshot_leftovers();
-        self.input.close().await;
-        let status = self.child.wait().await?;
-        #[cfg(windows)]
-        self.tree.finish_and_reap("claude", leftovers);
-        if status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other("Claude exited unsuccessfully"))
+    pub async fn finish(self) -> io::Result<()> {
+        match self.proc {
+            Proc::Host(link) => {
+                // `closeStreamingSession`: the input ends, then the CLI's exit is waited for.
+                self.input.close().await;
+                link.finish().await
+            }
+            Proc::Cli { mut child, #[cfg(windows)] tree } => {
+                #[cfg(windows)]
+                let leftovers = tree.snapshot_leftovers();
+                self.input.close().await;
+                let status = child.wait().await?;
+                #[cfg(windows)]
+                tree.finish_and_reap("claude", leftovers);
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("Claude exited unsuccessfully"))
+                }
+            }
         }
     }
 }

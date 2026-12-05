@@ -27,6 +27,7 @@ pub mod history;
 pub(crate) mod sdk_host;
 pub(crate) mod turn_bindings;
 pub mod socket;
+pub(crate) mod claude_env;
 pub(crate) mod claude_live;
 pub(crate) mod context_meter;
 pub(crate) mod claude_messages;

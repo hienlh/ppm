@@ -16,6 +16,7 @@ mod provider_input;
 mod chat;
 mod chat_session_processes;
 mod claude;
+mod claude_host;
 mod accounts;
 mod antigravity;
 mod cursor;

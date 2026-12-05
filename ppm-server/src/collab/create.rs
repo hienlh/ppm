@@ -198,7 +198,7 @@ async fn create_manager(
     let mut reply = None;
     let mut task_note = None;
     if !task.trim().is_empty() {
-        let delivery = uuid::Uuid::new_v4().to_string();
+        let delivery = format!("{}{}", crate::chat::turn_bindings::CLIENT_ID_PREFIX, uuid::Uuid::new_v4());
         let wait = if args["wait"] == true {
             Some(s.collab_waits.start(&parent.original, &child, &delivery).map_err(api::bad)?)
         } else {
@@ -567,7 +567,7 @@ where
         }
         announce_agent_created(&s, role, &target_project, &child, &provider, &perm_mode, rules.as_ref()).await;
     }
-    let delivery = uuid::Uuid::new_v4().to_string();
+    let delivery = format!("{}{}", crate::chat::turn_bindings::CLIENT_ID_PREFIX, uuid::Uuid::new_v4());
     let wait = if args["wait"] == true {
         Some(
             s.collab_waits
