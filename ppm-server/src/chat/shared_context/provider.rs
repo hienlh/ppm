@@ -1990,7 +1990,8 @@ fn replace_ppm_memory_open_angle(text: &str) -> String {
                     j += text[j..].chars().next().unwrap().len_utf8();
                 }
             }
-            if text[j..].len() >= 10 && text[j..j + 10].eq_ignore_ascii_case("ppm_memory") {
+            // `get`, not an index: ten bytes on can fall inside a multi-byte character, which is no tag either.
+            if text.get(j..j + 10).is_some_and(|s| s.eq_ignore_ascii_case("ppm_memory")) {
                 j += 10;
                 while j < text.len() && text[j..].chars().next().is_some_and(is_js_space) {
                     j += text[j..].chars().next().unwrap().len_utf8();
@@ -2170,4 +2171,32 @@ pub(crate) fn read_memory_list(
             .unwrap_or_default(),
     };
     build_memory_list_from_rows(rows, recipient_provider_id, max_chars)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A memory with `<` followed by a multi-byte character within ten bytes panicked the server's worker
+    /// (`end byte index 71 is not a char boundary; it is inside '—'`), killing whatever built that chat's context.
+    #[test]
+    fn a_memory_with_a_multibyte_character_after_an_open_angle_does_not_panic() {
+        for n in 0..12 {
+            let text = format!("a <{}—c… tail", "b".repeat(n));
+            assert_eq!(replace_ppm_memory_open_angle(&text), text, "{text}");
+        }
+        assert_eq!(replace_ppm_memory_open_angle("a <b—c…"), "a <b—c…");
+        assert_eq!(replace_ppm_memory_open_angle("x <\u{a0}é ppm_memory"), "x <\u{a0}é ppm_memory");
+        // The tag itself is still defused, also after spaces and a slash.
+        assert_eq!(replace_ppm_memory_open_angle("<PPM_MEMORY> and < / ppm_memory >—"), "‹PPM_MEMORY> and ‹ / ppm_memory >—");
+        let row = MemoryRow {
+            id: "m-1".into(),
+            project_key: "p".into(),
+            name: "n <abcdefgh—x".into(),
+            description: "a <b—c…".into(),
+            source: "ppm".into(),
+            archived: false,
+        };
+        assert_eq!(memory_line(&row), "m-1  n <abcdefgh—x — a <b—c…");
+    }
 }
