@@ -4,7 +4,7 @@ use crate::api::{bad, db, ok, Failure, Reply};
 use crate::Server;
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, FromRequest, Path, RawQuery, Request, State},
+    extract::{FromRequest, Path, RawQuery, Request, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, patch},
@@ -35,7 +35,8 @@ pub fn routes() -> Router<Server> {
         .route("/api/projects/{name}/color", patch(color))
         .route(
             "/api/projects/{name}/image",
-            get(image).post(upload_image).delete(delete_image).layer(DefaultBodyLimit::disable()),
+            // The app-wide 128 MiB (Bun.serve's default) applies: a bigger body is a 413 (`image_failure`).
+            get(image).post(upload_image).delete(delete_image),
         )
 }
 
@@ -281,6 +282,15 @@ fn drop_avatar(c: &Connection, home: &FsPath, name: Option<&str>) {
     let _ = std::fs::remove_file(home.join("avatars").join(name));
 }
 
+/// A body over the route's limit is a 413, as Bun.serve answers; a form that does not parse stays a 400.
+fn image_failure(e: axum::extract::multipart::MultipartError) -> Failure {
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        Failure(StatusCode::PAYLOAD_TOO_LARGE, e.body_text())
+    } else {
+        bad(e.to_string())
+    }
+}
+
 async fn upload_image(State(s): State<Server>, Path(name): Path<String>, req: Request) -> Reply {
     let check = name.clone();
     db(s.clone(), move |c| {
@@ -289,13 +299,13 @@ async fn upload_image(State(s): State<Server>, Path(name): Path<String>, req: Re
     .await?;
     let mut form = axum::extract::Multipart::from_request(req, &()).await.map_err(|e| bad(e.to_string()))?;
     let mut bytes: Option<Vec<u8>> = None;
-    while let Some(mut field) = form.next_field().await.map_err(|e| bad(e.to_string()))? {
+    while let Some(mut field) = form.next_field().await.map_err(image_failure)? {
         // Only a file part counts, as in `form.get("file") instanceof File`.
         if field.name() != Some("file") || field.file_name().is_none() {
             continue;
         }
         let mut data = Vec::new();
-        while let Some(chunk) = field.chunk().await.map_err(|e| bad(e.to_string()))? {
+        while let Some(chunk) = field.chunk().await.map_err(image_failure)? {
             data.extend_from_slice(&chunk);
             if data.len() > 2_000_000 {
                 return Err(bad("Image too large (max 2MB)"));

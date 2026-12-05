@@ -5,7 +5,7 @@ use crate::api::{assistant_work_dir, bad, chat_project_path, db, ok, Failure, Re
 use crate::Server;
 use axum::{
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
+    extract::{FromRequest, Path, Request, State},
     http::{header, HeaderMap, StatusCode},
     response::Response,
     routing::{delete, get, post, put},
@@ -35,7 +35,8 @@ pub fn routes() -> Router<Server> {
         .route("/api/project/{name}/chat/sessions/{id}/side-question", post(side_question))
         .route("/api/project/{name}/chat/sessions/{id}/images", get(images))
         .route("/api/project/{name}/chat/sessions/{id}/images/strip", post(strip))
-        .route("/api/project/{name}/chat/upload", post(upload).layer(DefaultBodyLimit::disable()))
+        // The app-wide 128 MiB (Bun.serve's default) applies: a bigger upload is a 413 (`upload_failure`).
+        .route("/api/project/{name}/chat/upload", post(upload))
         .route("/api/project/{name}/chat/uploads/{filename}", get(upload_get).delete(upload_delete))
 }
 
@@ -679,6 +680,12 @@ pub(crate) fn verify_voice_upload_receipt_at(path: &str, receipt: Option<&str>, 
     hmac::verify(receipt_key(), format!("ppm-voice-upload-v1\n{path}\n{issued_at}").as_bytes(), &tag).is_ok()
 }
 
+/// A body over the route's limit is a 413, as Bun.serve answers; any other failure to read it stays a 500.
+fn upload_failure(status: StatusCode, message: String) -> Failure {
+    let status = if status == StatusCode::PAYLOAD_TOO_LARGE { status } else { StatusCode::INTERNAL_SERVER_ERROR };
+    Failure(status, message)
+}
+
 async fn upload(State(s): State<Server>, Path(name): Path<String>, req: Request) -> Result<(StatusCode, Json<Value>), Failure> {
     project_exists(&s, name).await?;
     let kind = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
@@ -687,19 +694,19 @@ async fn upload(State(s): State<Server>, Path(name): Path<String>, req: Request)
         let mut form = axum::extract::Multipart::from_request(req, &())
             .await
             .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        while let Some(mut field) = form.next_field().await.map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
+        while let Some(mut field) = form.next_field().await.map_err(|e| upload_failure(e.status(), e.to_string()))? {
             if field.name() != Some("files") {
                 continue;
             }
             let file_name = field.file_name().map(str::to_owned);
                         let mut data = Vec::new();
-            while let Some(chunk) = field.chunk().await.map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
+            while let Some(chunk) = field.chunk().await.map_err(|e| upload_failure(e.status(), e.to_string()))? {
                 data.extend_from_slice(&chunk);
             }
             entries.push(file_name.map(|n| (n, data)));
         }
     } else if kind.starts_with("application/x-www-form-urlencoded") {
-        let body = axum::body::to_bytes(req.into_body(), usize::MAX).await.map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let body = Bytes::from_request(req, &()).await.map_err(|e| upload_failure(e.status(), e.body_text()))?;
         for (key, _) in url::form_urlencoded::parse(&body) {
             if key == "files" {
                 entries.push(None);

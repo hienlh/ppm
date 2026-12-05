@@ -258,6 +258,36 @@ async fn drive_with_clis(
     }
 }
 
+/// A Claude schedule run's CLI arguments. TS sends the run through the Claude provider, so it loads `user` and `project`
+/// settings only, never the project's `settings.local.json` (`CLAUDE_SETTING_SOURCES`).
+fn claude_args(schedule: &Value, session: &str, resume: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        if resume { "--resume" } else { "--session-id" }.into(),
+        session.into(),
+        "--permission-mode".into(),
+        schedule["permission_mode"].as_str().unwrap_or("bypassPermissions").into(),
+    ];
+    args.extend(crate::chat::claude_spawn::settings_scope_args(false, false).iter().map(|a| (*a).to_owned()));
+    if let Some(turns) = schedule["max_turns"].as_i64() {
+        args.extend(["--max-turns".into(), turns.to_string()]);
+    }
+    args
+}
+
+#[cfg(test)]
+mod claude_args_tests {
+    /// Victor M1, schedules: a Claude schedule run never loads the project's `settings.local.json`.
+    #[test]
+    fn a_claude_schedule_run_loads_user_and_project_settings_only() {
+        for (schedule, resume) in [(serde_json::json!({}), false), (serde_json::json!({"permission_mode": "plan", "max_turns": 3}), true)] {
+            let args = super::claude_args(&schedule, "s1", resume);
+            let at = args.iter().position(|a| a == "--setting-sources").expect("--setting-sources is passed");
+            assert_eq!(args[at + 1], "user,project");
+            assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
+        }
+    }
+}
+
 async fn drive_claude(
     s: &Server,
     schedule: &Value,
@@ -269,15 +299,7 @@ async fn drive_claude(
     if !cwd.is_dir() {
         return Err(format!("Project folder not found: {}", cwd.display()));
     }
-    let mut args: Vec<String> = vec![
-        if resume { "--resume" } else { "--session-id" }.into(),
-        session.into(),
-        "--permission-mode".into(),
-        schedule["permission_mode"].as_str().unwrap_or("bypassPermissions").into(),
-    ];
-    if let Some(turns) = schedule["max_turns"].as_i64() {
-        args.extend(["--max-turns".into(), turns.to_string()]);
-    }
+    let args = claude_args(schedule, session, resume);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut claude_env = s.chat_child_env("");
     claude_env.push(("CLAUDE_CODE_ENTRYPOINT", "ppm".to_owned()));

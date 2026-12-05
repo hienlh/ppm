@@ -439,6 +439,36 @@ async fn member_reply(
     Ok(cost)
 }
 
+/// A speaker's CLI arguments. TS runs each turn through the Claude provider, so it loads `user` and `project` settings
+/// only, never the project's `settings.local.json` (`CLAUDE_SETTING_SOURCES`).
+fn provider_args<'a>(id: &'a str, resume: bool, model: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = vec![
+        if resume { "--resume" } else { "--session-id" },
+        id,
+        "--permission-mode",
+        "bypassPermissions",
+    ];
+    args.extend(crate::chat::claude_spawn::settings_scope_args(false, false));
+    if let Some(model) = model {
+        args.extend(["--model", model]);
+    }
+    args
+}
+
+#[cfg(test)]
+mod provider_args_tests {
+    /// Victor M1, group chats: a speaker's CLI never loads the project's `settings.local.json`.
+    #[test]
+    fn a_group_speaker_loads_user_and_project_settings_only() {
+        for (resume, model) in [(false, None), (true, Some("sonnet"))] {
+            let args = super::provider_args("s1", resume, model);
+            let at = args.iter().position(|a| *a == "--setting-sources").expect("--setting-sources is passed");
+            assert_eq!(args[at + 1], "user,project");
+            assert!(!args.contains(&"--strict-mcp-config"));
+        }
+    }
+}
+
 async fn provider(
     cwd: &Path,
     id: &str,
@@ -447,15 +477,7 @@ async fn provider(
     prompt: &str,
 ) -> io::Result<(String, f64)> {
     let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
-    let mut args = vec![
-        if resume { "--resume" } else { "--session-id" },
-        id,
-        "--permission-mode",
-        "bypassPermissions",
-    ];
-    if let Some(model) = model {
-        args.extend(["--model", model]);
-    }
+    let args = provider_args(id, resume, model);
     let mut conn = Connection::spawn(cli.as_ref(), cwd, &CliLogin::default(), &args)?;
     conn.initialize().await?;
     conn.send(&json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":prompt}})).await?;

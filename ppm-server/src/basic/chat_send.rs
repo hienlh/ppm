@@ -15,7 +15,8 @@ use rusqlite::OptionalExtension;
 use serde_json::{json, Map, Value};
 
 pub fn routes() -> Router<Server> {
-    Router::new().route("/api/project/{name}/chat/sessions/{id}/messages", post(send).layer(axum::extract::DefaultBodyLimit::disable()))
+    // No limit of its own: the app-wide 128 MiB (Bun.serve's default) applies, and the `Bytes` extractor answers 413 above it.
+    Router::new().route("/api/project/{name}/chat/sessions/{id}/messages", post(send))
 }
 
 const MAX_CONTENT: usize = 1_000_000;

@@ -621,6 +621,9 @@ mod linux_real {
     type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
     type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
     type XSetErrorHandlerFn = unsafe extern "C" fn(Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>) -> *mut c_void;
+    type XSetIOErrorHandlerFn = unsafe extern "C" fn(Option<unsafe extern "C" fn(*mut c_void) -> c_int>) -> *mut c_void;
+    /// libX11 >= 1.7 only; per display.
+    type XSetIOErrorExitHandlerFn = unsafe extern "C" fn(*mut c_void, Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>, *mut c_void);
     type XGrabKeyboardFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int, c_int, c_ulong) -> c_int;
     type XGrabPointerFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_uint, c_int, c_int, c_ulong, c_ulong, c_ulong) -> c_int;
     type XUngrabKeyboardFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
@@ -713,6 +716,43 @@ mod linux_real {
         0
     }
 
+    // Xlib's default I/O error handler calls `exit()`: a logout, a GPU reset or a display manager restart would end the
+    // whole server, every chat and terminal with it (TS `remote-desktop-x11.ts`). So, as TS does, all three handlers are
+    // replaced: protocol errors go to `noop_x_error`, the I/O error handler returns instead of exiting, and libX11 >= 1.7's
+    // per-display exit handler cancels the `exit()` that otherwise follows even when that one returns. They are plain
+    // `extern "C" fn` items, so they live as long as the process (TS has to pin its `JSCallback`s for the same reason).
+    // A display that took an I/O error has no safe call left, not even `XCloseDisplay`, so it is recorded here and
+    // dropped un-closed (a few KB, once per lost X server); its address cannot be reused while it is never freed.
+    static LOST_DISPLAYS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    fn mark_display_lost(dpy: *mut c_void) {
+        let mut lost = LOST_DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
+        if !lost.contains(&(dpy as usize)) {
+            lost.push(dpy as usize);
+        }
+    }
+
+    /// Whether `dpy` took an I/O error, forgetting it: the caller is about to drop it.
+    fn take_display_lost(dpy: *mut c_void) -> bool {
+        let mut lost = LOST_DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = lost.len();
+        lost.retain(|d| *d != dpy as usize);
+        lost.len() != before
+    }
+
+    fn display_lost(dpy: *mut c_void) -> bool {
+        LOST_DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(dpy as usize))
+    }
+
+    unsafe extern "C" fn on_x_io_error(dpy: *mut c_void) -> c_int {
+        mark_display_lost(dpy);
+        0
+    }
+
+    unsafe extern "C" fn on_x_io_exit(dpy: *mut c_void, _data: *mut c_void) {
+        mark_display_lost(dpy);
+    }
+
     #[allow(dead_code)]
     struct X11Api {
         x11: *mut c_void,
@@ -720,7 +760,9 @@ mod linux_real {
         xrandr: *mut c_void,
         xext: *mut c_void,
         open_display: XOpenDisplayFn,
-        close_display: XCloseDisplayFn,
+        /// Never called directly: `close_display` skips a display that took an I/O error.
+        x_close_display: XCloseDisplayFn,
+        set_io_exit: Option<XSetIOErrorExitHandlerFn>,
         default_screen: XDefaultScreenFn,
         default_root: XDefaultRootWindowFn,
         display_width: XDisplayWidthFn,
@@ -762,12 +804,20 @@ mod linux_real {
                 if let Some(set_err) = sym::<XSetErrorHandlerFn>(x11, "XSetErrorHandler") {
                     set_err(Some(noop_x_error));
                 }
+                if let Some(set_io) = sym::<XSetIOErrorHandlerFn>(x11, "XSetIOErrorHandler") {
+                    set_io(Some(on_x_io_error));
+                }
+                let set_io_exit = sym::<XSetIOErrorExitHandlerFn>(x11, "XSetIOErrorExitHandler");
+                if set_io_exit.is_none() {
+                    eprintln!("[remote-desktop] libX11 < 1.7: losing the X server will terminate PPM");
+                }
                 let xtst = open_lib(&["libXtst.so.6", "libXtst.so"]);
                 let xrandr = open_lib(&["libXrandr.so.2", "libXrandr.so"]);
                 let xext = open_lib(&["libXext.so.6", "libXext.so"]);
                 Some(Self {
                     open_display: sym(x11, "XOpenDisplay")?,
-                    close_display: sym(x11, "XCloseDisplay")?,
+                    x_close_display: sym(x11, "XCloseDisplay")?,
+                    set_io_exit,
                     default_screen: sym(x11, "XDefaultScreen")?,
                     default_root: sym(x11, "XDefaultRootWindow")?,
                     display_width: sym(x11, "XDisplayWidth")?,
@@ -802,12 +852,23 @@ mod linux_real {
             .as_ref()
         }
 
+        /// `XCloseDisplay`, or nothing for a display that took an I/O error (see `LOST_DISPLAYS`).
+        unsafe fn close_display(&self, dpy: *mut c_void) {
+            if !take_display_lost(dpy) {
+                (self.x_close_display)(dpy);
+            }
+        }
+
         fn open_display_handle(&self, display: &str) -> Option<(*mut c_void, c_int, c_ulong, bool)> {
             let c_disp = CString::new(display).ok()?;
             unsafe {
                 let dpy = (self.open_display)(c_disp.as_ptr());
                 if dpy.is_null() {
                     return None;
+                }
+                // Per display, so only once the connection exists (TS installs it at the same point).
+                if let Some(set_io_exit) = self.set_io_exit {
+                    set_io_exit(dpy, Some(on_x_io_exit), std::ptr::null_mut());
                 }
                 let screen = (self.default_screen)(dpy);
                 let root = (self.default_root)(dpy);
@@ -877,7 +938,7 @@ mod linux_real {
             Ok(())
         })();
         unsafe {
-            (api.close_display)(dpy);
+            api.close_display(dpy);
         }
         res
     }
@@ -910,7 +971,7 @@ mod linux_real {
             Ok(())
         })();
         unsafe {
-            (api.close_display)(dpy);
+            api.close_display(dpy);
         }
         res
     }
@@ -937,7 +998,7 @@ mod linux_real {
             Ok(true)
         })();
         unsafe {
-            (api.close_display)(dpy);
+            api.close_display(dpy);
         }
         res
     }
@@ -958,7 +1019,7 @@ mod linux_real {
             }
         }
         unsafe {
-            (api.close_display)(dpy);
+            api.close_display(dpy);
         }
         Ok(())
     }
@@ -969,7 +1030,7 @@ mod linux_real {
             .open_display_handle(display)
             .ok_or_else(|| "Cannot reach the host's X server.".to_string())?;
         if !has_xtest {
-            unsafe { (api.close_display)(dpy); }
+            unsafe { api.close_display(dpy); }
             return Err("The host's X server has no XTEST extension, so a grab would block remote input too.".into());
         }
         unsafe {
@@ -980,13 +1041,13 @@ mod linux_real {
             const GRAB_MODE_ASYNC: c_int = 1;
             const POINTER_MASK: c_uint = 0xffff;
             if (api.grab_keyboard)(dpy, root, 0, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC, 0) != GRAB_SUCCESS {
-                (api.close_display)(dpy);
+                api.close_display(dpy);
                 return Err("Another program already holds the keyboard (a screen lock, or an open menu).".into());
             }
             if (api.grab_pointer)(dpy, root, 0, POINTER_MASK, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC, 0, 0, 0) != GRAB_SUCCESS {
                 (api.ungrab_keyboard)(dpy, 0);
                 (api.flush)(dpy);
-                (api.close_display)(dpy);
+                api.close_display(dpy);
                 return Err("Another program already holds the pointer (a screen lock, or an open menu).".into());
             }
             let can_blank = api.dpms_capable.map_or(false, |f| f(dpy) != 0) && api.dpms_force.is_some();
@@ -1007,7 +1068,7 @@ mod linux_real {
                                 force(d2, 3); // DPMSModeOff
                                 (api.sync)(d2, 0);
                             }
-                            (api.close_display)(d2);
+                            api.close_display(d2);
                         }
                     }
                 }))
@@ -1016,6 +1077,14 @@ mod linux_real {
             };
             Ok(PrivacyGuard::new(can_blank, move || {
                 let d = dpy_addr as *mut c_void;
+                // The X server went away while the grab was held: nothing to release, and no call is safe on `d`.
+                if display_lost(d) {
+                    if let Some(ctrl) = dpms_ctrl {
+                        ctrl.release(|| {});
+                    }
+                    take_display_lost(d);
+                    return;
+                }
                 if let Some(ctrl) = dpms_ctrl {
                     ctrl.release(|| {
                         if let Some(api) = X11Api::load() {
@@ -1030,7 +1099,7 @@ mod linux_real {
                     (api.ungrab_pointer)(d, 0);
                     (api.ungrab_keyboard)(d, 0);
                     (api.flush)(d);
-                    (api.close_display)(d);
+                    api.close_display(d);
                 }
             }))
         }
@@ -1070,7 +1139,7 @@ mod linux_real {
             let res_ptr = get_res(dpy, root) as *mut XRRScreenResources;
             if res_ptr.is_null() {
                 return {
-                    (api.close_display)(dpy);
+                    api.close_display(dpy);
                     fail("The X server returned no screen resources.")
                 };
             }
@@ -1147,7 +1216,7 @@ mod linux_real {
                 fail("No connected output with a CRTC.")
             };
             free_res(res_ptr as *mut c_void);
-            (api.close_display)(dpy);
+            api.close_display(dpy);
             out_res
         };
         result
@@ -1194,7 +1263,7 @@ mod linux_real {
         unsafe {
             let res_ptr = get_res(dpy, root) as *mut XRRScreenResources;
             if res_ptr.is_null() {
-                (api.close_display)(dpy);
+                api.close_display(dpy);
                 return fail("The X server returned no screen resources.");
             }
             let res = &*res_ptr;
@@ -1210,7 +1279,7 @@ mod linux_real {
             }
             let Some((new_w, new_h)) = target_dim else {
                 free_res(res_ptr as *mut c_void);
-                (api.close_display)(dpy);
+                api.close_display(dpy);
                 return fail("That mode is not one this host advertises.");
             };
             let mut active: Option<(c_ulong, *mut XRROutputInfo)> = None;
@@ -1230,7 +1299,7 @@ mod linux_real {
             }
             let Some((oid, info_ptr)) = active else {
                 free_res(res_ptr as *mut c_void);
-                (api.close_display)(dpy);
+                api.close_display(dpy);
                 return fail("No connected output with a CRTC.");
             };
             let o = &*info_ptr;
@@ -1242,14 +1311,14 @@ mod linux_real {
             if !advertised {
                 free_out(info_ptr as *mut c_void);
                 free_res(res_ptr as *mut c_void);
-                (api.close_display)(dpy);
+                api.close_display(dpy);
                 return fail("That mode is not one this host advertises.");
             }
             let crtc_ptr = get_crtc(dpy, res_ptr as *mut c_void, o.crtc) as *mut XRRCrtcInfo;
             if crtc_ptr.is_null() {
                 free_out(info_ptr as *mut c_void);
                 free_res(res_ptr as *mut c_void);
-                (api.close_display)(dpy);
+                api.close_display(dpy);
                 return fail("Could not read the CRTC.");
             }
             let cx = (*crtc_ptr).x;
@@ -1313,7 +1382,7 @@ mod linux_real {
             };
             free_out(info_ptr as *mut c_void);
             free_res(res_ptr as *mut c_void);
-            (api.close_display)(dpy);
+            api.close_display(dpy);
             out
         }
     }
@@ -1611,6 +1680,20 @@ mod linux_real {
         }
     }
 
+    /// Storage for a `DBusMessageIter` (72 bytes on 64-bit) or a `DBusError` (32), which libdbus fills with pointers:
+    /// a plain `[u8; N]` only guarantees alignment 1, so the buffer is aligned like the pointers written into it.
+    #[repr(C, align(8))]
+    struct DbusBuf<const N: usize>([u8; N]);
+
+    impl<const N: usize> DbusBuf<N> {
+        fn new() -> Self {
+            Self([0; N])
+        }
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.0.as_mut_ptr()
+        }
+    }
+
     enum OptVal {
         Str(String),
         U32(u32),
@@ -1618,12 +1701,12 @@ mod linux_real {
     }
 
     unsafe fn append_options(d: &DbusApi, iter: *mut c_void, opts: &[(&str, OptVal)]) {
-        let mut arr = [0u8; 128];
+        let mut arr = DbusBuf::<128>::new();
         let sig_sv = CString::new("{sv}").unwrap();
         (d.iter_open)(iter, b'a' as c_int, sig_sv.as_ptr(), arr.as_mut_ptr() as *mut c_void);
         for (k, v) in opts {
-            let mut ent = [0u8; 128];
-            let mut var = [0u8; 128];
+            let mut ent = DbusBuf::<128>::new();
+            let mut var = DbusBuf::<128>::new();
             (d.iter_open)(arr.as_mut_ptr() as *mut c_void, b'e' as c_int, std::ptr::null(), ent.as_mut_ptr() as *mut c_void);
             let ck = CString::new(*k).unwrap();
             let kp = ck.as_ptr();
@@ -1680,7 +1763,7 @@ mod linux_real {
         if msg.is_null() {
             return Err("failed allocating D-Bus portal message".into());
         }
-        let mut iter = [0u8; 128];
+        let mut iter = DbusBuf::<128>::new();
         (d.iter_init_append)(msg, iter.as_mut_ptr() as *mut c_void);
         if let Some(sp) = session_path {
             let cs = CString::new(sp).unwrap();
@@ -1703,7 +1786,7 @@ mod linux_real {
         }
         append_options(d, iter.as_mut_ptr() as *mut c_void, &all_opts);
 
-        let mut err = [0u8; 64];
+        let mut err = DbusBuf::<64>::new();
         (d.err_init)(err.as_mut_ptr() as *mut c_void);
         let reply = (d.conn_send_reply)(conn, msg, 15_000, err.as_mut_ptr() as *mut c_void);
         (d.msg_unref)(msg);
@@ -1736,7 +1819,7 @@ mod linux_real {
                     (d.msg_unref)(incoming);
                     continue;
                 }
-                let mut riter = [0u8; 128];
+                let mut riter = DbusBuf::<128>::new();
                 if (d.iter_init)(incoming, riter.as_mut_ptr() as *mut c_void) == 0 {
                     (d.msg_unref)(incoming);
                     return Err("portal returned empty Response".into());
@@ -1761,10 +1844,10 @@ mod linux_real {
                 if (d.iter_next)(riter.as_mut_ptr() as *mut c_void) != 0
                     && (d.iter_arg_type)(riter.as_mut_ptr() as *mut c_void) == b'a' as c_int
                 {
-                    let mut arr = [0u8; 128];
+                    let mut arr = DbusBuf::<128>::new();
                     (d.iter_recurse)(riter.as_mut_ptr() as *mut c_void, arr.as_mut_ptr() as *mut c_void);
                     while (d.iter_arg_type)(arr.as_mut_ptr() as *mut c_void) == b'e' as c_int {
-                        let mut ent = [0u8; 128];
+                        let mut ent = DbusBuf::<128>::new();
                         (d.iter_recurse)(arr.as_mut_ptr() as *mut c_void, ent.as_mut_ptr() as *mut c_void);
                         let mut key_ptr: *const c_char = std::ptr::null();
                         if (d.iter_arg_type)(ent.as_mut_ptr() as *mut c_void) == b's' as c_int {
@@ -1778,7 +1861,7 @@ mod linux_real {
                         if (d.iter_next)(ent.as_mut_ptr() as *mut c_void) != 0
                             && (d.iter_arg_type)(ent.as_mut_ptr() as *mut c_void) == b'v' as c_int
                         {
-                            let mut var = [0u8; 128];
+                            let mut var = DbusBuf::<128>::new();
                             (d.iter_recurse)(ent.as_mut_ptr() as *mut c_void, var.as_mut_ptr() as *mut c_void);
                             match key.as_str() {
                                 "session_handle" | "restore_token" => {
@@ -1798,10 +1881,10 @@ mod linux_real {
                                 }
                                 "streams" => {
                                     if (d.iter_arg_type)(var.as_mut_ptr() as *mut c_void) == b'a' as c_int {
-                                        let mut sarr = [0u8; 128];
+                                        let mut sarr = DbusBuf::<128>::new();
                                         (d.iter_recurse)(var.as_mut_ptr() as *mut c_void, sarr.as_mut_ptr() as *mut c_void);
                                         if (d.iter_arg_type)(sarr.as_mut_ptr() as *mut c_void) == b'r' as c_int {
-                                            let mut st = [0u8; 128];
+                                            let mut st = DbusBuf::<128>::new();
                                             (d.iter_recurse)(sarr.as_mut_ptr() as *mut c_void, st.as_mut_ptr() as *mut c_void);
                                             if (d.iter_arg_type)(st.as_mut_ptr() as *mut c_void) == b'u' as c_int {
                                                 let mut nid: u32 = 0;
@@ -1827,7 +1910,7 @@ mod linux_real {
     pub fn start_portal_blocking(home: &Path, draw_mouse: bool) -> Result<PortalHandle, String> {
         let d = DbusApi::load().ok_or_else(|| "libdbus-1 is not installed on this host".to_string())?;
         unsafe {
-            let mut err = [0u8; 64];
+            let mut err = DbusBuf::<64>::new();
             (d.err_init)(err.as_mut_ptr() as *mut c_void);
             let conn = (d.bus_get_private)(0, err.as_mut_ptr() as *mut c_void);
             if conn.is_null() {
@@ -1942,6 +2025,131 @@ mod linux_real {
     #[allow(dead_code)]
     fn _keep_dlclose() {
         let _ = dlclose as unsafe extern "C" fn(*mut c_void) -> c_int;
+    }
+
+    #[cfg(test)]
+    mod x_io_error_tests {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+
+        fn u16le(v: u16) -> [u8; 2] { v.to_le_bytes() }
+        fn u32le(v: u32) -> [u8; 4] { v.to_le_bytes() }
+
+        /// A connection-setup success for one 1024x768 TrueColor screen, little-endian.
+        fn setup_reply() -> Vec<u8> {
+            let mut b = Vec::new();
+            for v in [0u32, 0x0040_0000, 0x001f_ffff, 0] { b.extend(u32le(v)); }
+            b.extend(u16le(3)); // vendor length
+            b.extend(u16le(65535)); // maximum request length
+            b.extend([1, 1, 0, 0, 32, 32, 8, 255, 0, 0, 0, 0]); // screens, formats, orders, unit, pad, keycodes, unused
+            b.extend(b"ppm\0");
+            b.extend([24, 32, 32, 0, 0, 0, 0, 0]); // format
+            for v in [0x100u32, 0x20, 0xff_ffff, 0, 0] { b.extend(u32le(v)); }
+            for v in [1024u16, 768, 270, 203, 1, 1] { b.extend(u16le(v)); }
+            b.extend(u32le(0x21));
+            b.extend([0, 0, 24, 1]); // backing stores, save-unders, root depth, depths
+            b.extend([24, 0]); b.extend(u16le(1)); b.extend([0; 4]); // depth 24, one visual
+            b.extend(u32le(0x21)); b.extend([4, 8]); b.extend(u16le(256));
+            for v in [0xff_0000u32, 0xff00, 0xff, 0] { b.extend(u32le(v)); }
+            let mut out = vec![1, 0];
+            out.extend(u16le(11));
+            out.extend(u16le(0));
+            out.extend(u16le((b.len() / 4) as u16));
+            out.extend(b);
+            out
+        }
+
+        /// Answers the setup and every request that has a reply with an all-zero reply (no extension, no property),
+        /// until the test shuts the socket.
+        fn serve(mut s: UnixStream) {
+            let mut head = [0u8; 12];
+            if s.read_exact(&mut head).is_err() { return; }
+            let pad = |n: usize| (n + 3) & !3;
+            let auth = pad(u16::from_le_bytes([head[6], head[7]]) as usize) + pad(u16::from_le_bytes([head[8], head[9]]) as usize);
+            let mut skip = vec![0u8; auth];
+            if s.read_exact(&mut skip).is_err() || s.write_all(&setup_reply()).is_err() { return; }
+            let mut seq: u16 = 0;
+            loop {
+                let mut req = [0u8; 4];
+                if s.read_exact(&mut req).is_err() { return; }
+                let len = u16::from_le_bytes([req[2], req[3]]) as usize * 4;
+                let mut rest = vec![0u8; len.saturating_sub(4)];
+                if s.read_exact(&mut rest).is_err() { return; }
+                seq = seq.wrapping_add(1);
+                // GetWindowAttributes, GetGeometry, QueryTree, InternAtom, GetAtomName, GetProperty, GetSelectionOwner,
+                // QueryPointer, GetInputFocus, QueryExtension, ListExtensions.
+                if [3u8, 14, 15, 16, 17, 20, 23, 38, 43, 98, 99].contains(&req[0]) {
+                    let mut reply = [0u8; 32];
+                    reply[0] = 1;
+                    reply[2..4].copy_from_slice(&u16le(seq));
+                    if s.write_all(&reply).is_err() { return; }
+                }
+            }
+        }
+
+        /// Victor M2: the X server going away must not `exit()` the process. A fake X server accepts the display, answers one
+        /// round trip, then hangs up; the next `XSync` takes an I/O error that, without the three handlers, ends this test
+        /// binary. Afterwards the display is known lost and `close_display` leaves it alone.
+        #[test]
+        fn a_lost_x_server_does_not_exit_the_process() {
+            let Some(api) = X11Api::load() else {
+                eprintln!("skipped: no libX11");
+                return;
+            };
+            if api.set_io_exit.is_none() {
+                eprintln!("skipped: libX11 < 1.7 cannot cancel the exit");
+                return;
+            }
+            let n = 40_001 + 2 * (std::process::id() % 5_000);
+            let addr = SocketAddr::from_abstract_name(format!("/tmp/.X11-unix/X{n}")).unwrap();
+            let listener = UnixListener::bind_addr(&addr).unwrap();
+            let (stream_tx, stream_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                stream_tx.send(s.try_clone().unwrap()).unwrap();
+                serve(s);
+            });
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let api = X11Api::load().unwrap();
+                let (dpy, _, _, _) = api.open_display_handle(&format!(":{n}")).expect("the fake X server is accepted");
+                unsafe { (api.sync)(dpy, 0) };
+                assert!(!display_lost(dpy), "a working display is not lost");
+                let server_side: UnixStream = stream_rx.recv().unwrap();
+                server_side.shutdown(std::net::Shutdown::Both).unwrap();
+                unsafe { (api.sync)(dpy, 0) };
+                let lost = display_lost(dpy);
+                unsafe { api.close_display(dpy) };
+                done_tx.send((lost, display_lost(dpy))).unwrap();
+            });
+            let (lost, still_listed) = done_rx.recv_timeout(std::time::Duration::from_secs(20)).expect("Xlib calls returned");
+            assert!(lost, "the I/O error handler recorded the display");
+            assert!(!still_listed, "close_display dropped the lost display un-closed");
+        }
+
+        /// Victor M3: libdbus writes pointers into a `DBusMessageIter` / `DBusError`, so their storage must be aligned like
+        /// one (and of the C sizes: 72 and 32 bytes on 64-bit).
+        #[test]
+        fn dbus_buffers_are_pointer_aligned() {
+            assert!(std::mem::align_of::<DbusBuf<128>>() >= std::mem::align_of::<*mut c_void>());
+            assert!(std::mem::align_of::<DbusBuf<64>>() >= std::mem::align_of::<u64>());
+            let (mut iter, mut err) = (DbusBuf::<128>::new(), DbusBuf::<64>::new());
+            assert_eq!(iter.as_mut_ptr() as usize % 8, 0);
+            assert_eq!(err.as_mut_ptr() as usize % 8, 0);
+            assert!(std::mem::size_of::<DbusBuf<128>>() >= 72 && std::mem::size_of::<DbusBuf<64>>() >= 32);
+        }
+
+        #[test]
+        fn the_io_handlers_return_and_record_the_display() {
+            let fake = 0x5eed_0000usize as *mut c_void;
+            assert_eq!(unsafe { on_x_io_error(fake) }, 0);
+            assert!(display_lost(fake));
+            unsafe { on_x_io_exit(fake, std::ptr::null_mut()) };
+            assert!(take_display_lost(fake));
+            assert!(!take_display_lost(fake));
+        }
     }
 }
 

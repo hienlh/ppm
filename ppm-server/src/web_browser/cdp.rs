@@ -16,7 +16,7 @@ use std::{
 #[cfg(unix)]
 use std::{
     io::{Read, Write},
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, BorrowedFd},
     os::unix::process::CommandExt,
 };
 use tokio::{
@@ -783,12 +783,16 @@ pub(crate) fn spawn_pipe_cdp(
                 .map_err(std::io::Error::from)?;
             let tmp_w = rustix::io::fcntl_dupfd_cloexec(BorrowedFd::borrow_raw(from_w_fd), 10)
                 .map_err(std::io::Error::from)?;
-            let mut fd3 = OwnedFd::from_raw_fd(3);
-            rustix::io::dup2(&tmp_r, &mut fd3).map_err(std::io::Error::from)?;
-            std::mem::forget(fd3);
-            let mut fd4 = OwnedFd::from_raw_fd(4);
-            rustix::io::dup2(&tmp_w, &mut fd4).map_err(std::io::Error::from)?;
-            std::mem::forget(fd4);
+            // Raw dup2 onto 3 and 4: an `OwnedFd` naming a descriptor that may not be open breaks its contract, and
+            // one dropped by an early `?` would close fd 3 or 4 (Victor's unsafe-table nit).
+            extern "C" {
+                fn dup2(oldfd: std::os::raw::c_int, newfd: std::os::raw::c_int) -> std::os::raw::c_int;
+            }
+            for (tmp, target) in [(&tmp_r, 3), (&tmp_w, 4)] {
+                if dup2(tmp.as_raw_fd(), target) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
             Ok(())
         });
     }
