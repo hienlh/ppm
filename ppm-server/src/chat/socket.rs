@@ -12799,3 +12799,7 @@ async fn the_mode_route_takes_the_listed_id_of_an_antigravity_or_cursor_chat() {
 #[cfg(all(test, unix))]
 #[path = "socket_smart_tests.rs"]
 mod smart_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_init_tests.rs"]
+mod init_tests;

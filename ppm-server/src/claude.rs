@@ -1,12 +1,149 @@
 use crate::accounts::CliLogin;
 use serde_json::{json, Value};
-use std::{collections::HashMap, io, path::Path, process::Stdio, sync::{Arc, Mutex}};
+use std::{collections::{HashMap, HashSet, VecDeque}, io, path::Path, process::Stdio, sync::{Arc, Mutex}};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, ChildStdout, Command},
     sync::oneshot,
 };
 use crate::provider_input::ProviderInput;
+use std::time::Duration;
+
+/// How long a handshake may take: the SDK's default `initializeTimeoutMs`, 60000 ms
+/// (`var dS=60000` in @anthropic-ai/claude-agent-sdk 0.3.322 `sdk.mjs`; `sdk.d.ts` 2944-2947 and 10131-10139).
+/// Time in which the CLI reports a startup hook running is not counted, up to [`STARTUP_HOOKS_ALLOWANCE`].
+pub(crate) const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The most time, in all, that a running startup hook keeps off the handshake's clock: the SDK's `PJ=600000`
+/// (`IJ=PJ`, class `xk` in `sdk.mjs`). Once it is used up, time counts again against what is left of the 60 s.
+pub(crate) const STARTUP_HOOKS_ALLOWANCE: Duration = Duration::from_secs(600);
+/// The hooks whose running time is not counted (`uS=["SessionStart","Setup"]`); the CLI always reports them,
+/// `--include-hook-events` or not (`sdk.d.ts` `includeHookEvents`).
+const STARTUP_HOOK_EVENTS: [&str; 2] = ["SessionStart", "Setup"];
+/// How many hook ids are followed by id (`t8e=64`); more are counted without one.
+const STARTUP_HOOKS_FOLLOWED_MAX: usize = 64;
+/// The most frames the CLI may write before it answers a handshake, kept for the turn loop.
+const EARLY_FRAMES_MAX: usize = 1000;
+/// The most bytes those frames may hold, counted as the CLI wrote them.
+const EARLY_BYTES_MAX: usize = 8 * 1024 * 1024;
+/// How much of the CLI's own refusal text is passed on (characters), after its secrets are taken out.
+const REFUSAL_MAX_CHARS: usize = 300;
+
+/// The CLI's refusal as PPM passes it on to a chat, a schedule's log, a notification or the database:
+/// on one line, its secrets taken out (TS `log-redact.ts` rules) and then capped, so a cut never leaves half a secret.
+fn refusal_text(raw: &str) -> String {
+    let one_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = crate::logs::redact::redact_secrets_only(&one_line);
+    match clean.char_indices().nth(REFUSAL_MAX_CHARS) {
+        Some((at, _)) => format!("{}…", &clean[..at]),
+        None => clean,
+    }
+}
+
+/// The handshake's clock, as the SDK keeps it (class `xk` in `sdk.mjs`): a `system`/`hook_started` frame for a
+/// SessionStart or Setup hook stops it, while the allowance lasts, until the matching `system`/`hook_response`
+/// (same `hook_id`) has arrived for every hook it stopped for. A silent CLI, or one writing anything else, runs it.
+struct InitClock {
+    limit: Duration,
+    counted_left: Duration,
+    uncounted_left: Duration,
+    uncounted: Duration,
+    counting: bool,
+    since: tokio::time::Instant,
+    followed: HashSet<String>,
+    unfollowed_open: usize,
+}
+
+impl InitClock {
+    fn new(limit: Duration, hooks_allowance: Duration) -> Self {
+        Self {
+            limit,
+            counted_left: limit,
+            uncounted_left: hooks_allowance,
+            uncounted: Duration::ZERO,
+            counting: true,
+            since: tokio::time::Instant::now(),
+            followed: HashSet::new(),
+            unfollowed_open: 0,
+        }
+    }
+
+    /// Books the time since the last frame: uncounted while a hook runs and the allowance lasts, counted otherwise.
+    fn settle(&mut self) {
+        let now = tokio::time::Instant::now();
+        let mut elapsed = now.saturating_duration_since(self.since);
+        self.since = now;
+        if !self.counting {
+            let free = elapsed.min(self.uncounted_left);
+            self.uncounted_left -= free;
+            self.uncounted += free;
+            elapsed -= free;
+            self.counting = self.uncounted_left.is_zero();
+        }
+        self.counted_left = self.counted_left.saturating_sub(elapsed);
+    }
+
+    /// When the handshake runs out of time if no other frame arrives first.
+    fn expires_at(&self) -> tokio::time::Instant {
+        let paused = if self.counting { Duration::ZERO } else { self.uncounted_left };
+        self.since + paused + self.counted_left
+    }
+
+    /// Whether the handshake is out of time, checked on every frame after [`Self::settle`]: a frame already waiting
+    /// in the pipe is handed over by `timeout_at` past its deadline, so the deadline alone never ends a CLI that
+    /// keeps writing.
+    fn spent(&self) -> bool {
+        self.counting && self.counted_left.is_zero()
+    }
+
+    /// Follows the startup hooks a frame reports; call [`Self::settle`] first.
+    fn note(&mut self, frame: &Value) {
+        if frame["type"] != "system" {
+            return;
+        }
+        let startup = frame["hook_event"].as_str().is_some_and(|event| STARTUP_HOOK_EVENTS.contains(&event));
+        let id = match &frame["hook_id"] {
+            Value::String(id) => id.clone(),
+            other => other.to_string(),
+        };
+        match frame["subtype"].as_str() {
+            Some("hook_started") => {
+                if !startup || self.followed.contains(&id) {
+                    return;
+                }
+                if self.followed.len() < STARTUP_HOOKS_FOLLOWED_MAX {
+                    self.followed.insert(id);
+                } else {
+                    self.unfollowed_open += 1;
+                }
+                if !self.uncounted_left.is_zero() {
+                    self.counting = false;
+                }
+            }
+            Some("hook_response") => {
+                if !self.followed.remove(&id) {
+                    if self.unfollowed_open == 0 || !startup {
+                        return;
+                    }
+                    self.unfollowed_open -= 1;
+                }
+                self.counting = (self.followed.is_empty() && self.unfollowed_open == 0) || self.uncounted_left.is_zero();
+            }
+            _ => {}
+        }
+    }
+
+    fn expired(&mut self) -> io::Error {
+        self.settle();
+        let mut message = format!("Claude did not answer the initialization handshake within {:?}", self.limit);
+        if !self.uncounted.is_zero() {
+            message.push_str(&format!(
+                "; not counted: {:?} in which Claude reported a SessionStart or Setup hook running",
+                self.uncounted
+            ));
+        }
+        io::Error::new(io::ErrorKind::TimedOut, message)
+    }
+}
 
 /// Newline-delimited JSON on the pinned Claude CLI's stdio transport.
 pub struct Connection {
@@ -16,6 +153,10 @@ pub struct Connection {
     input: ProviderInput,
     output: BufReader<ChildStdout>,
     partial_frame: Vec<u8>,
+    /// Frames the CLI wrote before it answered a handshake, handed to the next `receive` calls in order.
+    early: VecDeque<Value>,
+    /// The size of the frame `receive_frame` last parsed, as the CLI wrote it.
+    last_frame_len: usize,
     /// Control requests PPM itself sent outside the turn (`/btw`, `/context-usage`), answered by id as frames are read.
     /// Closed, failing every waiter, when the output ends or the connection is dropped.
     router: RouterCloser,
@@ -228,6 +369,8 @@ impl Connection {
             input,
             output,
             partial_frame: Vec::new(),
+            early: VecDeque::new(),
+            last_frame_len: 0,
             router: RouterCloser::default(),
         })
     }
@@ -252,6 +395,14 @@ impl Connection {
 
     /// The next frame, after handing any answer to a `Controller` request to its waiter.
     pub async fn receive(&mut self) -> io::Result<Value> {
+        if let Some(frame) = self.early.pop_front() {
+            return Ok(frame);
+        }
+        self.receive_routed().await
+    }
+
+    /// The next frame read from the CLI, after handing any answer to a `Controller` request to its waiter.
+    async fn receive_routed(&mut self) -> io::Result<Value> {
         loop {
             let frame = match self.receive_frame().await {
                 Ok(frame) => frame,
@@ -297,6 +448,7 @@ impl Connection {
             self.output.consume(count + usize::from(newline.is_some()));
             if newline.is_some() {
                 let result = serde_json::from_slice(bytes);
+                self.last_frame_len = bytes.len();
                 bytes.clear();
                 return Ok(result?);
             }
@@ -308,22 +460,79 @@ impl Connection {
     }
 
     pub async fn initialize_with(&mut self, request:Value) -> io::Result<Value> {
+        self.initialize_within(request, INITIALIZE_TIMEOUT, STARTUP_HOOKS_ALLOWANCE).await
+    }
+
+    /// The handshake, all of it (the write and every frame read until the answer) within `limit`, not counting
+    /// up to `hooks_allowance` of time in which the CLI reports a startup hook running ([`InitClock`]).
+    pub(crate) async fn initialize_within(
+        &mut self,
+        request: Value,
+        limit: Duration,
+        hooks_allowance: Duration,
+    ) -> io::Result<Value> {
+        let mut clock = InitClock::new(limit, hooks_allowance);
         let id = uuid::Uuid::new_v4().to_string();
-        self.send(
-            &json!({"type":"control_request","request_id":id,"request":request}),
-        )
-        .await?;
-        let frame = self.receive().await?;
-        let response = &frame["response"];
-        if frame["type"] != "control_response"
-            || response["request_id"] != id
-            || response["subtype"] != "success"
-        {
-            return Err(io::Error::other(
-                "Claude rejected the initialization handshake",
-            ));
+        let hello = json!({"type":"control_request","request_id":id,"request":request});
+        match tokio::time::timeout_at(clock.expires_at(), self.send(&hello)).await {
+            Ok(sent) => sent?,
+            Err(_) => return Err(clock.expired()),
         }
-        Ok(response["response"].clone())
+        // The answer is matched by its request id, as the SDK does (`pendingControlResponses`): a CLI resuming a chat
+        // may first write a title change or orphaned tasks' notices, which the turn loop still gets, in order.
+        // The wire length of each frame this handshake kept, in the order they sit at the end of `early`.
+        let (mut lens, mut bytes) = (VecDeque::<usize>::new(), 0usize);
+        loop {
+            let frame = match tokio::time::timeout_at(clock.expires_at(), self.receive_routed()).await {
+                Ok(frame) => frame?,
+                Err(_) => return Err(clock.expired()),
+            };
+            clock.settle();
+            if clock.spent() {
+                return Err(clock.expired());
+            }
+            clock.note(&frame);
+            let response = &frame["response"];
+            if frame["type"] != "control_response" {
+                if frame["type"] == "system" && frame["subtype"] == "hook_progress" {
+                    // Only the newest unread progress of a hook is kept, as the SDK does (`dropUnreadHookProgress`),
+                    // so a long startup hook's output does not fill the cap below.
+                    let held = self.early.len() - lens.len();
+                    let same = |kept: &Value| {
+                        kept["type"] == "system" && kept["subtype"] == "hook_progress" && kept["hook_id"] == frame["hook_id"]
+                    };
+                    if let Some(at) = self.early.iter().skip(held).rposition(same) {
+                        self.early.remove(held + at);
+                        bytes -= lens.remove(at).expect("one length per kept frame");
+                    }
+                }
+                lens.push_back(self.last_frame_len);
+                bytes += self.last_frame_len;
+                if lens.len() > EARLY_FRAMES_MAX || bytes > EARLY_BYTES_MAX {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Claude wrote more than {EARLY_FRAMES_MAX} messages or {} MiB before answering the initialization handshake",
+                            EARLY_BYTES_MAX >> 20
+                        ),
+                    ));
+                }
+                self.early.push_back(frame);
+                continue;
+            }
+            if response["request_id"] != id {
+                // An answer nobody waits for never reaches the turn loop (the SDK keeps it aside).
+                continue;
+            }
+            if response["subtype"] == "success" {
+                return Ok(response["response"].clone());
+            }
+            let reason = response["error"].as_str().map(refusal_text).filter(|s| !s.is_empty());
+            return Err(io::Error::other(match reason {
+                Some(reason) => format!("Claude rejected the initialization handshake: {reason}"),
+                None => "Claude rejected the initialization handshake".to_owned(),
+            }));
+        }
     }
 
     pub async fn cancel(mut self) -> io::Result<()> {
@@ -549,6 +758,248 @@ mod tests {
         let out2 = cmd2.output().await.expect("spawn /bin/sh");
         assert!(out2.status.success());
         assert_eq!(String::from_utf8_lossy(&out2.stdout), "<unset>|/tmp/rg.conf|kept");
+    }
+
+    /// CLI 2.1.332 resuming a chat writes `session_title_changed` (a renamed chat) or `task_notification`s
+    /// (background tasks orphaned by the last exit) before it answers `initialize`. The SDK matches the answer by
+    /// request id and streams the rest; so does the handshake here, and a refusal carries the CLI's own words.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initialize_hands_on_frames_written_before_its_answer_and_reports_the_clis_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli.py");
+        std::fs::write(&cli, r#"#!/usr/bin/env python3
+import json, sys
+def send(obj):
+    print(json.dumps(obj), flush=True)
+for line in sys.stdin:
+    f = json.loads(line)
+    r = f.get("request", {})
+    if f.get("type") != "control_request":
+        continue
+    if r.get("subtype") == "initialize" and r.get("refuse"):
+        send({"type": "control_response", "response": {"subtype": "error", "request_id": f["request_id"], "error": "Unknown hook callback: capture-write"}})
+    elif r.get("subtype") == "initialize":
+        send({"type": "system", "subtype": "session_title_changed", "title": "PPM web", "session_id": "s"})
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": "nobody-asked", "response": {}}})
+        send({"type": "system", "subtype": "task_notification", "task_id": "t1", "status": "stopped", "session_id": "s"})
+        send({"type": "system", "subtype": "task_notification", "task_id": "t2", "status": "stopped", "session_id": "s"})
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": f["request_id"], "response": {"commands": []}}})
+    else:
+        send({"type": "system", "subtype": "after", "seen": r.get("subtype")})
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let quick = std::time::Duration::from_secs(10);
+
+        let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
+        let answer = tokio::time::timeout(quick, conn.initialize()).await.unwrap().expect("the answer follows the early frames");
+        assert_eq!(answer, json!({"commands": []}));
+        // The frames written before the answer reach the turn loop in order; an answer nobody waits for does not.
+        let early: Vec<Value> = vec![conn.receive().await.unwrap(), conn.receive().await.unwrap(), conn.receive().await.unwrap()];
+        assert_eq!(early[0]["subtype"], "session_title_changed");
+        assert_eq!((early[1]["task_id"].clone(), early[2]["task_id"].clone()), (json!("t1"), json!("t2")));
+        conn.send(&json!({"type":"control_request","request_id":"r2","request":{"subtype":"ping"}})).await.unwrap();
+        let next = tokio::time::timeout(quick, conn.receive()).await.unwrap().unwrap();
+        assert_eq!((next["subtype"].clone(), next["seen"].clone()), (json!("after"), json!("ping")));
+        conn.cancel().await.unwrap();
+
+        let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
+        let err = tokio::time::timeout(quick, conn.initialize_with(json!({"subtype":"initialize","refuse":true}))).await.unwrap().unwrap_err();
+        assert_eq!(err.to_string(), "Claude rejected the initialization handshake: Unknown hook callback: capture-write");
+        conn.cancel().await.unwrap();
+    }
+
+    /// A CLI that writes a notice (or an answer to someone else) and then goes quiet with its output open fails the
+    /// handshake within its deadline; one that keeps writing fails once the frames kept for the turn loop pass their cap;
+    /// a refusal is passed on with its secrets out, on one line, capped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initialize_gives_up_on_a_cli_that_never_answers_or_floods_and_scrubs_its_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli.py");
+        std::fs::write(&cli, r#"#!/usr/bin/env python3
+import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    f = json.loads(line)
+    mode = f.get("request", {}).get("mode")
+    rid = f.get("request_id")
+    if mode == "silent":
+        send({"type": "system", "subtype": "session_title_changed", "title": "t"})
+    elif mode == "wrong-id":
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": "someone-else", "response": {}}})
+    elif mode == "flood-frames":
+        for i in range(1001):
+            send({"type": "system", "subtype": "task_notification", "task_id": "t%d" % i, "status": "stopped"})
+    elif mode == "flood-bytes":
+        for i in range(9):
+            send({"type": "system", "subtype": "status", "pad": "x" * (1024 * 1024)})
+    elif mode == "secret":
+        error = "Invalid key sk-ant-api03-" + "A" * 40 + "\nAuthorization: Bearer abcdefghijklmnopqrstu\n" + "y" * 1000
+        send({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": error}})
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let start = |mode: &str| (Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap(), json!({"subtype":"initialize","mode":mode}));
+
+        for mode in ["silent", "wrong-id"] {
+            let (mut conn, request) = start(mode);
+            let began = std::time::Instant::now();
+            let err = conn.initialize_within(request, Duration::from_millis(500), STARTUP_HOOKS_ALLOWANCE).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{mode}: {err}");
+            assert_eq!(err.to_string(), "Claude did not answer the initialization handshake within 500ms");
+            assert!(began.elapsed() < Duration::from_secs(5), "{mode}: gave up after {:?}", began.elapsed());
+            conn.cancel().await.unwrap();
+        }
+        assert_eq!(INITIALIZE_TIMEOUT, Duration::from_secs(60), "the SDK's default initializeTimeoutMs");
+
+        for mode in ["flood-frames", "flood-bytes"] {
+            let (mut conn, request) = start(mode);
+            let began = std::time::Instant::now();
+            let err = conn.initialize_within(request, Duration::from_secs(30), STARTUP_HOOKS_ALLOWANCE).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{mode}: {err}");
+            assert_eq!(err.to_string(), "Claude wrote more than 1000 messages or 8 MiB before answering the initialization handshake");
+            assert!(began.elapsed() < Duration::from_secs(20), "{mode}: the cap, not the deadline, ended it");
+            assert!(conn.early.len() <= EARLY_FRAMES_MAX, "{mode}: kept {}", conn.early.len());
+            conn.cancel().await.unwrap();
+        }
+
+        let (mut conn, request) = start("secret");
+        let err = conn.initialize_within(request, Duration::from_secs(10), STARTUP_HOOKS_ALLOWANCE).await.unwrap_err().to_string();
+        let reason = err.strip_prefix("Claude rejected the initialization handshake: ").expect(&err);
+        assert!(reason.starts_with("Invalid key [REDACTED] Authorization: [REDACTED]"), "{reason}");
+        assert!(!err.contains("sk-ant-api03") && !err.contains("abcdefghijklmnop") && !err.contains('\n'), "{err}");
+        assert_eq!(reason.chars().count(), REFUSAL_MAX_CHARS + 1, "capped, with an ellipsis: {reason}");
+        assert!(reason.ends_with("y…"));
+        conn.cancel().await.unwrap();
+    }
+
+    /// Time in which the CLI reports a SessionStart or Setup hook running is off the handshake's clock, as in the SDK:
+    /// a hook longer than the limit that then succeeds is fine, a long hook's progress does not fill the cap, and once
+    /// the allowance is used up the clock runs again. Any other hook, or none, leaves the clock running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initialize_does_not_count_a_running_startup_hook_until_its_allowance_is_used_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli.py");
+        std::fs::write(&cli, r#"#!/usr/bin/env python3
+import json, sys, time
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def hook(subtype, event, hid, **extra):
+    send(dict({"type": "system", "subtype": subtype, "hook_id": hid, "hook_name": event + ":startup", "hook_event": event}, **extra))
+for line in sys.stdin:
+    f = json.loads(line)
+    mode = f.get("request", {}).get("mode")
+    rid = f.get("request_id")
+    ok = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mode": mode}}}
+    if mode == "hook-long":
+        hook("hook_started", "SessionStart", "h1")
+        send({"type": "system", "subtype": "session_title_changed", "title": "t"})
+        time.sleep(1.5)
+        hook("hook_response", "SessionStart", "h1", outcome="success")
+        send(ok)
+    elif mode == "hook-chatty":
+        hook("hook_started", "Setup", "h1")
+        for i in range(1500):
+            hook("hook_progress", "Setup", "h1", stdout="line %d" % i)
+        hook("hook_response", "Setup", "h1", outcome="success")
+        send(ok)
+    elif mode == "hook-roomy":
+        hook("hook_started", "Setup", "h1")
+        for i in range(9):
+            sys.stdout.write('{"type": "system", "subtype": "hook_progress", "hook_id": "h1", "hook_event": "Setup", "n": %d' % i + " " * (1024 * 1024) + "}\n")
+        sys.stdout.flush()
+        hook("hook_response", "Setup", "h1", outcome="success")
+        send(ok)
+    elif mode == "hook-forever":
+        hook("hook_started", "SessionStart", "h1")
+    elif mode == "other-hook":
+        hook("hook_started", "PreToolUse", "h2")
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let start = |mode: &str| (Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap(), json!({"subtype":"initialize","mode":mode}));
+        let limit = Duration::from_millis(700);
+
+        let (mut conn, request) = start("hook-long");
+        let began = std::time::Instant::now();
+        let answer = conn.initialize_within(request, limit, Duration::from_secs(10)).await.expect("the hook's time is not counted");
+        assert_eq!(answer, json!({"mode": "hook-long"}));
+        assert!(began.elapsed() >= Duration::from_millis(1500), "answered after {:?}", began.elapsed());
+        let kept: Vec<Value> = (0..3).map(|_| conn.early.pop_front().unwrap()).collect();
+        let subtypes: Vec<&str> = kept.iter().map(|f| f["subtype"].as_str().unwrap()).collect();
+        assert_eq!(subtypes, ["hook_started", "session_title_changed", "hook_response"]);
+        assert!(conn.early.is_empty());
+        conn.cancel().await.unwrap();
+
+        let (mut conn, request) = start("hook-chatty");
+        let answer = conn.initialize_within(request, Duration::from_secs(20), STARTUP_HOOKS_ALLOWANCE).await.expect("progress does not fill the cap");
+        assert_eq!(answer, json!({"mode": "hook-chatty"}));
+        let kept: Vec<Value> = conn.early.drain(..).collect();
+        assert_eq!(kept.len(), 3, "started, the newest progress, response");
+        assert_eq!((kept[1]["subtype"].clone(), kept[1]["stdout"].clone()), (json!("hook_progress"), json!("line 1499")));
+        conn.cancel().await.unwrap();
+
+        // Each progress frame is 1 MiB of valid whitespace on the wire, nine in all: only the newest is kept, and the
+        // cap counts what the CLI wrote for the frames kept, not their length once parsed.
+        let (mut conn, request) = start("hook-roomy");
+        let answer = conn.initialize_within(request, Duration::from_secs(20), STARTUP_HOOKS_ALLOWANCE).await.expect("one 1 MiB frame kept");
+        assert_eq!(answer, json!({"mode": "hook-roomy"}));
+        let kept: Vec<Value> = conn.early.drain(..).collect();
+        assert_eq!((kept.len(), kept[1]["n"].clone()), (3, json!(8)));
+        conn.cancel().await.unwrap();
+
+        let (mut conn, request) = start("hook-forever");
+        let began = std::time::Instant::now();
+        let err = conn.initialize_within(request, limit, Duration::from_millis(800)).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert_eq!(
+            err.to_string(),
+            "Claude did not answer the initialization handshake within 700ms; not counted: 800ms in which Claude reported a SessionStart or Setup hook running"
+        );
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(800) && took < Duration::from_secs(5), "gave up after {took:?}");
+        conn.cancel().await.unwrap();
+
+        let (mut conn, request) = start("other-hook");
+        let began = std::time::Instant::now();
+        let err = conn.initialize_within(request, limit, Duration::from_secs(10)).await.unwrap_err();
+        assert_eq!(err.to_string(), "Claude did not answer the initialization handshake within 700ms");
+        assert!(began.elapsed() < Duration::from_secs(5), "a PreToolUse hook stopped the clock: {:?}", began.elapsed());
+        conn.cancel().await.unwrap();
+        assert_eq!(STARTUP_HOOKS_ALLOWANCE, Duration::from_secs(600), "the SDK's PJ=600000");
+    }
+
+    /// A handshake out of time ends at the next frame even when frames are already waiting in the pipe, which
+    /// `timeout_at` hands over past its deadline: here 1001 notices sit there before the handshake starts, with no
+    /// time left, and the first one read ends it (without the check, the cap would end it instead).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initialize_out_of_time_stops_at_the_next_frame_even_with_frames_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli.py");
+        std::fs::write(&cli, r#"#!/usr/bin/env python3
+import sys
+sys.stdout.write('{"type":"system","subtype":"x"}\n' * 1001)
+sys.stdout.flush()
+for line in sys.stdin:
+    pass
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
+        // 1001 × 32 bytes fits in the pipe, so every read below is ready at once.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let err = conn.initialize_within(json!({"subtype":"initialize"}), Duration::ZERO, STARTUP_HOOKS_ALLOWANCE).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert_eq!(err.to_string(), "Claude did not answer the initialization handshake within 0ns");
+        assert!(conn.early.is_empty(), "kept {} frames past the deadline", conn.early.len());
+        conn.cancel().await.unwrap();
     }
 
     #[cfg(unix)]
