@@ -34,6 +34,12 @@ sed -i \
     "$scratch/source/src/services/memory-watchdog.ts"
 
 install -m 755 "$repo/tests/contracts/fixture-claude-memguard.py" "$scratch/fake-claude"
+# The SDK host switch on the Rust side, as in run-p1.sh: PPM_RS_SDK_HOST=1 turns `ai.claude_sdk_host` on.
+set --
+if [ -n "${PPM_RS_SDK_HOST:-}" ]; then
+    mkdir -p "$scratch/source/scripts/sdk-host"
+    set -- --ro-bind "$repo/scripts/sdk-host" /oracle/scripts/sdk-host --setenv PPM_RS_CLAUDE_SDK_HOST "$PPM_RS_SDK_HOST"
+fi
 
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
@@ -53,4 +59,5 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --setenv PPM_TS_PORT "$ts_port" \
     --setenv PPM_HOME /scratch/reference \
     --setenv PPM_RS_HOME /scratch/rust \
+    "$@" \
     /tools/bun /contracts/p15-memguard.mjs

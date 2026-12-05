@@ -226,9 +226,64 @@ async fn a_resume_kills_the_session_s_previous_cli_first() {
         .unwrap();
     let pid = opened["pid"].as_u64().unwrap() as u32;
     host.request("query.control", json!({"q": "q3", "method": "initializationResult"})).await.unwrap();
-    // The old CLI is still alive when a turn would resume the same session.
+    // The old CLI is still alive (it ignores SIGTERM and its query was never closed) when a turn resumes the
+    // session: Rust (`claude_host::open`) frees the session first, then opens the resume.
+    host.forget_query("q3");
     host.ensure_session_free(session).await.unwrap();
     assert!(gone_within(pid, 100).await, "SIGKILLed and waited for");
+    assert!(host.clis().session(session).is_none(), "the old CLI's record is gone before the resume");
+    let mut options = f.options(session, &[]);
+    options.as_object_mut().unwrap().remove("sessionId");
+    options["resume"] = json!(session);
+    let _rx = host.watch_query("q3b", Some(session));
+    let resumed = host.request("query.open", json!({"q": "q3b", "options": options, "canUseTool": true})).await.unwrap();
+    let new_pid = resumed["pid"].as_u64().unwrap() as u32;
+    assert_ne!(new_pid, pid);
+    assert_eq!(host.clis().session(session).map(|r| r.pid), Some(new_pid), "only the new CLI runs the session");
+    host.request("query.control", json!({"q": "q3b", "method": "initializationResult"})).await.unwrap();
+    let argv: Vec<Vec<String>> = f
+        .records()
+        .into_iter()
+        .filter_map(|r| r.get("argv").map(|a| serde_json::from_value(a.clone()).unwrap()))
+        .collect();
+    assert_eq!(argv.len(), 2, "{argv:?}");
+    // The SDK passes it as `--resume <id>` or `--resume=<id>`.
+    let resumed_id = argv[1]
+        .iter()
+        .enumerate()
+        .find_map(|(i, a)| a.strip_prefix("--resume=").map(str::to_owned).or_else(|| (a == "--resume").then(|| argv[1][i + 1].clone())))
+        .unwrap_or_else(|| panic!("the second CLI resumes: {:?}", argv[1]));
+    assert_eq!(resumed_id, session);
+    host.request("query.close", json!({"q": "q3b"})).await.unwrap();
+    host.shutdown().await;
+}
+
+/// §5 env: the CLI runs with the options' `env`, and the empty auth keys Rust's `buildQueryEnv` port sets keep a
+/// project's `.env` out. The fake CLI is a Bun script started in the project, so it loads that `.env` the way the
+/// real (Bun-built) CLI does; Bun never overrides a variable that is set, even to "".
+#[tokio::test]
+async fn the_cli_keeps_the_empty_auth_keys_over_the_project_s_dotenv() {
+    let f = fixture();
+    std::fs::write(
+        f.project.join(".env"),
+        "ANTHROPIC_API_KEY=POISON_PROJECT\nCLAUDE_CODE_OAUTH_TOKEN=POISON_PROJECT\nANTHROPIC_BASE_URL=POISON_PROJECT\nANTHROPIC_AUTH_TOKEN=POISON_PROJECT\nPOISON_ONLY_IN_DOTENV=POISON_PROJECT\n",
+    )
+    .unwrap();
+    let (config, _logs) = config(&f.home);
+    let host = SdkHost::start(config);
+    ready(&host, 1).await;
+    let session = "55555555-5555-4555-8555-555555555555";
+    let _rx = host.watch_query("q5", Some(session));
+    host.request("query.open", json!({"q": "q5", "options": f.options(session, &[]), "canUseTool": true})).await.unwrap();
+    host.request("query.control", json!({"q": "q5", "method": "initializationResult"})).await.unwrap();
+    let started = f.records().into_iter().find(|r| r.get("argv").is_some()).unwrap();
+    let env = started["env"].as_object().unwrap();
+    // The trap is live in this CLI: a key the options leave out is filled from the project's .env.
+    assert_eq!(env.get("POISON_ONLY_IN_DOTENV"), Some(&json!("POISON_PROJECT")), "{env:?}");
+    for key in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"] {
+        assert_eq!(env.get(key), Some(&json!("")), "{key}: {env:?}");
+    }
+    host.request("query.close", json!({"q": "q5"})).await.unwrap();
     host.shutdown().await;
 }
 
