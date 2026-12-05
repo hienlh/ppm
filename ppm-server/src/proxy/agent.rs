@@ -175,9 +175,13 @@ impl ClaudeRun {
 /// `buildSdkEnv`'s env (the server's, the account's OAuth token, no API key, no base URL). No `cwd` and no CLI path:
 /// TS passes neither, so the SDK finds its own CLI and runs it in the host's folder.
 pub(crate) fn sdk_bridge_options(prompt_model: &str, system_prompt: Option<&str>, token: &str, include_partials: bool) -> Value {
+    // TS `buildSdkEnv` (`proxy-openai-bridge.ts`): an OAuth token goes in `CLAUDE_CODE_OAUTH_TOKEN`, an API key in
+    // `ANTHROPIC_API_KEY`; `forwardOpenAi` takes any account. The Messages bridge only ever gets OAuth tokens, for
+    // which this is its own env (`proxy-sdk-bridge.ts`).
+    let is_oauth = token.starts_with("sk-ant-oat");
     let mut env: HashMap<String, String> = std::env::vars().collect();
-    env.insert("ANTHROPIC_API_KEY".into(), String::new());
-    env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), token.to_owned());
+    env.insert("ANTHROPIC_API_KEY".into(), if is_oauth { String::new() } else { token.to_owned() });
+    env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), if is_oauth { token.to_owned() } else { String::new() });
     env.insert("ANTHROPIC_BASE_URL".into(), String::new());
     let env = crate::chat_session_processes::cli_env_map(env, None);
     let mut o = json!({"maxTurns": 1, "model": prompt_model, "env": env});
@@ -1700,6 +1704,10 @@ mod sdk_bridge_tests {
         assert_eq!((o["maxTurns"].clone(), o["model"].clone()), (json!(1), json!("haiku")));
         assert_eq!(o["env"]["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-x");
         assert_eq!((o["env"]["ANTHROPIC_API_KEY"].clone(), o["env"]["ANTHROPIC_BASE_URL"].clone()), (json!(""), json!("")));
+        // An API key account (the OpenAI bridge takes any): the key goes in `ANTHROPIC_API_KEY`, as TS `buildSdkEnv`.
+        let k = sdk_bridge_options("sonnet", None, "sk-ant-api03-x", false);
+        assert_eq!(k["env"]["ANTHROPIC_API_KEY"], "sk-ant-api03-x");
+        assert_eq!((k["env"]["CLAUDE_CODE_OAUTH_TOKEN"].clone(), k["env"]["ANTHROPIC_BASE_URL"].clone()), (json!(""), json!("")));
         let s = sdk_bridge_options("opus", Some("Be terse."), "t", true);
         assert_eq!((s["systemPrompt"].clone(), s["includePartialMessages"].clone()), (json!("Be terse."), json!(true)));
     }

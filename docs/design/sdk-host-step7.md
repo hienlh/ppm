@@ -46,13 +46,23 @@ Scope, as the PM set it (2026-12-05, after the inventory's Q1/Q4 came back open)
     a time-out is passed on.
   - Unlike TS's `usable()`, Rust cannot see an abort it did not make; it checks that the query has not ended
     (`Connection::has_ended`).
+  - TS starts reading the spare's output as soon as it starts (`readOneShotRun` before `take`), so the CLI is never
+    left blocked on its output and an early error marks it unusable. Rust reads only once it is taken:
+    `read_one_shot` takes the whole connection, which also writes the prompt, so reading early would mean splitting
+    `Connection` into a reader and a writer. The CLI is not blocked meanwhile, because the host reads its stdout and
+    buffers the frames for Rust (1 MiB in-process pipe; a waiting CLI writes only its init frames). An early error is
+    seen as an ended query, and the call runs cold. Left as is (review nit, step 7).
 - **The OAuth proxy bridges (D-c).** `forward_via_sdk` and `forward_openai_via_sdk` (OAuth accounts, one turn) open
   `query({prompt, options})` on the host with TS's options (`proxy::agent::sdk_bridge_options`): `maxTurns: 1`, the
   mapped model, `systemPrompt` only when non-empty, `includePartialMessages` only when streaming, and `buildSdkEnv`'s
   env (the server's, the account's OAuth token, `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` empty). As TS passes no
   `cwd` and no CLI path, neither does Rust: the SDK runs its own CLI in the host's folder. The old spawn added `cwd` =
   the proxy workspace, `--permission-mode plan` and stripped `EMBEDDED_SEARCH_TOOLS`; TS does none of these. Their
-  frames are read by the same SSE and JSON converters as before (`ClaudeRun`, one reader for both kinds).
+  frames are read by the same SSE and JSON converters as before (`ClaudeRun`, one reader for both kinds). The
+  account's credential goes in by its kind, as `buildSdkEnv` does: an OAuth token in `CLAUDE_CODE_OAUTH_TOKEN`, an
+  API key in `ANTHROPIC_API_KEY`. The OpenAI bridge takes any account. The first version put every token in the
+  OAuth variable, which broke `/proxy/v1/chat/completions` for API key accounts with the switch on (review fix;
+  p10-proxy's "which-credential" case).
 - **Usage (D-e).** With the switch on, a refresh with no managed Claude account no longer asks the CLI `get_usage`.
   As TS's `refreshUsageNow` → `fetchLegacyClaudeUsage`, it reads the CLI's own login (the macOS Keychain item
   `Claude Code-credentials`, else `~/.claude/.credentials.json` under the real home) and asks

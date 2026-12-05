@@ -65,6 +65,17 @@ for line in sys.stdin:
             text = "agent-part1-agent-part2"
         else:
             text = "proxy-agent-ok"
+            if "which-credential" in prompt_str:
+                # Where the account's credential reached the CLI: an API key belongs in ANTHROPIC_API_KEY, an OAuth
+                # token in CLAUDE_CODE_OAUTH_TOKEN (TS `buildSdkEnv`); anything else is a CLI that cannot sign in.
+                api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+                oauth = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+                if api_key.startswith("sk-ant-api") and not oauth:
+                    text = "credential: api_key"
+                elif oauth.startswith("sk-ant-oat") and not api_key:
+                    text = "credential: oauth"
+                else:
+                    text = "credential: wrong"
             send({
                 "type": "stream_event",
                 "session_id": session,
