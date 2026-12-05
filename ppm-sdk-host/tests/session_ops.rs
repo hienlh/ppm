@@ -57,13 +57,15 @@ impl Transcript {
     /// A compaction that preserves nothing, followed by its summary prompt.
     fn compact(&mut self) -> &mut Self {
         let b = self.uuid();
-        let mut boundary = self.base("system", &b);
-        boundary["parentUuid"] = Value::Null;
-        boundary["logicalParentUuid"] = json!(self.last);
-        boundary["subtype"] = json!("compact_boundary");
-        boundary["content"] = json!("Conversation compacted");
-        boundary["level"] = json!("info");
-        boundary["compactMetadata"] = json!({"trigger": "auto", "preTokens": 1000, "postTokens": 10});
+        // As Claude Code writes it: the marker near the line's start (the SDK only looks within its first 256 bytes).
+        let mut boundary = json!({"parentUuid": null, "logicalParentUuid": self.last, "isSidechain": false,
+            "type": "system", "subtype": "compact_boundary", "content": "Conversation compacted", "level": "info",
+            "compactMetadata": {"trigger": "auto", "preTokens": 1000, "postTokens": 10}});
+        for (k, v) in self.base("system", &b).as_object().unwrap() {
+            if boundary.get(k).is_none() {
+                boundary[k] = v.clone();
+            }
+        }
         self.lines.push(boundary);
         self.last = Some(b);
         let s = self.uuid();
