@@ -38,7 +38,7 @@ impl ProviderClis {
     pub fn live(s: &Server) -> Self {
         Self {
             claude: std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into()),
-            codex: crate::codex::cli::cli(),
+            codex: crate::codex::cli::cli().unwrap_or_default(),
             cursor: crate::cursor::resolve_cursor_exe(),
             agy: None,
             agy_available: crate::antigravity::connection::is_available(Some(&s.home)),

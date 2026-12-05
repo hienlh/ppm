@@ -62,7 +62,7 @@ impl Client {
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_scoped_with_env(cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>,extra_env:&[(&str,String)]) -> io::Result<Self> {
-        let cli = cli::cli();
+        let cli = cli::cli()?;
         Self::open_with_cli_env(&cli, cwd, home, access, db, design, assistant, tabs, extra_env).await
     }
     #[allow(clippy::too_many_arguments)]
@@ -71,6 +71,11 @@ impl Client {
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_with_cli_env(cli:&std::ffi::OsStr,cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>,extra_env:&[(&str,String)]) -> io::Result<Self> {
+        // An empty name is what a caller holds when `cli::cli()` found no CLI it may run: refused, never looked up again
+        // from the project's directory.
+        if cli.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "Codex CLI not found on this server (PATH or PPM_RS_CODEX_CLI)"));
+        }
         let mut cmd = Command::new(cli);
         cmd.env_remove(crate::tab_tools::CODEX_TOKEN_ENV);
         if let Some(tabs)=tabs{tabs.configure_child(&mut cmd);}
@@ -195,7 +200,7 @@ impl Client {
 }
 
 pub(crate) async fn extension_completion(cwd: &Path, input: &Value) -> io::Result<Value> {
-    let cli = cli::cli();
+    let cli = cli::cli()?;
     extension_completion_with_cli(&cli, cwd, None, input).await
 }
 

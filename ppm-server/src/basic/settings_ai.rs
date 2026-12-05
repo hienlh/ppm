@@ -247,7 +247,7 @@ fn redact_truncate(input: &str, max_units: usize) -> String {
     format!("{kept}… [truncated {truncated} chars]")
 }
 
-fn codex_cli_command() -> std::ffi::OsString {
+fn codex_cli_command() -> std::io::Result<std::ffi::OsString> {
     crate::codex::cli::cli()
 }
 
@@ -525,8 +525,10 @@ fn codex_probe_manager() -> Arc<CodexProbeManager> {
     Arc::clone(MANAGER.get_or_init(|| {
         let runner: Arc<ProbeRunner> = Arc::new(|| {
             Box::pin(async move {
-                let cmd = codex_cli_command();
-                run_codex_version_probe(&cmd, CODEX_PROBE_TIMEOUT).await
+                match codex_cli_command() {
+                    Ok(cmd) => run_codex_version_probe(&cmd, CODEX_PROBE_TIMEOUT).await,
+                    Err(e) => ProbeOutcome::Failed { reason: e.to_string(), retryable: true },
+                }
             })
         });
         CodexProbeManager::new(runner, CODEX_BACKOFF_SECS.map(Duration::from_secs))
