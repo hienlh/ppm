@@ -27,6 +27,9 @@ pub(crate) async fn oneshot_api(
 ) -> Result<Value, ClientError> {
     let (server, direct_token) = crate::open_offline_server(&ctx.home, &ctx.db_file)
         .map_err(ClientError::ServerRefused)?;
+    // The routes read Claude chats through the SDK host when `ai.claude_sdk_host` is on, here as in the server.
+    let switch_db = crate::storage::open_db_file_readonly(&ctx.home, &ctx.db_file).ok();
+    crate::chat::sdk_host::init_cli(switch_db.as_ref(), &ctx.home);
     let app = crate::build_app(server, "cli-direct".into(), false);
 
     let http_method: Method = method

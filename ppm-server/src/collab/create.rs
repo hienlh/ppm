@@ -228,6 +228,7 @@ async fn create_manager(
                 if let Some(w) = wait {
                     reply = Some(w.outcome(Duration::from_secs(minutes.saturating_mul(60))).await);
                 }
+                name_in_provider(&s, &child, "claude", &target_project, &title, &delivery);
                 // The manager's answer to its task, when nothing waited for it, comes back as wake news.
                 let claimed = reply.as_ref().is_some_and(|r: &Value| r["replied"] == true || r["reason"] == "turn_ended_without_reply");
                 if assign_error.is_none() && !claimed {
@@ -606,6 +607,7 @@ where
         }
         None => None,
     };
+    name_in_provider(&s, &child, &provider, &target_project, &title, &delivery);
     let view = super::status(s.clone(), project.clone(), parent.original.clone(), json!({"session_ids":[child]}),reply.is_some()).await?;
     let data: Value = serde_json::from_str(view["content"][0]["text"].as_str().unwrap_or("{}"))?;
     super::note_ai_text_read(&s, &project, &parent.original, &[data["sessions"][0].clone()], reply.as_ref());
@@ -628,6 +630,33 @@ where
     }
     Ok(text_result(&serde_json::to_string_pretty(&result)?, false))
 }
+
+/// TS `nameInProvider` (`collab-env.ts:105-116`) for a Claude chat, with the SDK host on: once the task's turn is named
+/// (`waitForTurnBinding`, two minutes at most, then it goes ahead anyway), the chat's title goes into Claude's transcript
+/// with `renameSession(id, title, { dir: projectPath })`. A failure is a warning, as in TS.
+fn name_in_provider(s: &Server, child: &str, provider: &str, project: &str, title: &str, delivery: &str) {
+    if provider != "claude" || !crate::chat::sdk_host::enabled() {
+        return;
+    }
+    let (s, child, project, title, delivery) = (s.clone(), child.to_owned(), project.to_owned(), title.to_owned(), delivery.to_owned());
+    tokio::spawn(async move {
+        crate::chat::turn_bindings::wait(&delivery, NAME_WAIT).await;
+        let home = s.home.clone();
+        let named = match api::db(s, move |db| api::chat_project_path(db, &home, &project)).await {
+            Ok(path) => {
+                let id = child.clone();
+                tokio::task::spawn_blocking(move || crate::chat::sdk_host::rename_session(&id, &title, &path)).await.unwrap_or_else(|e| Err(e.to_string()))
+            }
+            Err(e) => Err(e.1),
+        };
+        if let Err(e) = named {
+            eprintln!("[WARN] session={child} could not be named in claude: {e}");
+        }
+    });
+}
+
+/// TS `NAME_WAIT_MS`.
+const NAME_WAIT: Duration = Duration::from_secs(120);
 
 /// Tells the user, after the fact, that an AI made this agent: the note card in PPM and on Telegram
 /// (`collab-create-role.ts:announceAgentCreated`).

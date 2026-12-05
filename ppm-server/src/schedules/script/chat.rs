@@ -249,6 +249,29 @@ async fn settle(s: Server, p: Settle, outcome: Outcome) -> Value {
         };
         let wanted = if p.is_new { Some(p.title.clone().unwrap_or_else(|| key.clone())) } else { p.title.clone() };
         let mut title = last.clone();
+        if let Some(wanted) = wanted.clone().filter(|w| Some(w) != last.as_ref()).filter(|_| crate::chat::sdk_host::enabled()) {
+            // TS `renameChatSession`: the title is kept, then Claude's `renameSession` (not for a Codex chat); when that
+            // throws, a warning, and the chat stays bound under its last title.
+            db.execute(
+                "INSERT INTO session_titles(session_id,title) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title",
+                rusqlite::params![id, wanted],
+            )?;
+            let codex: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1) OR EXISTS(SELECT 1 FROM assistant_sessions WHERE id=?1 AND provider='codex')",
+                [&id],
+                |r| r.get(0),
+            )?;
+            let named = if codex { Ok(()) } else { crate::chat::sdk_host::rename_session(&id, &wanted, &p.project.path) };
+            match named {
+                Ok(()) => {
+                    db.execute("UPDATE chat_sessions SET title=? WHERE id=?", rusqlite::params![wanted, id])?;
+                    title = Some(wanted);
+                }
+                Err(e) => eprintln!("[WARN] Schedule {schedule}: could not name chat {id} \"{wanted}\": {e}"),
+            }
+            bind(db, schedule, &key, &id, title.as_deref())?;
+            return Ok(true);
+        }
         if let Some(wanted) = wanted.filter(|w| Some(w) != last.as_ref()) {
             db.execute("UPDATE chat_sessions SET title=? WHERE id=?", rusqlite::params![wanted, id])?;
             db.execute(

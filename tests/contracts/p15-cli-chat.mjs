@@ -150,7 +150,12 @@ function startLiveServer(side, port) {
       : ["/tools/ppm-server", ...args];
   return Bun.spawn(cmd, {
     cwd: "/oracle",
-    env: baseEnv({ PPM_RS_WEB_DIST: "/scratch/web" }),
+    // The SDK host switch (run-p15-cli-chat.sh `PPM_RS_SDK_HOST`) reaches the Rust server, which runs where the host's
+    // scripts are; the CLI, run from project folders, does not get it (docs/design/sdk-host-step3.md).
+    env: baseEnv({
+      PPM_RS_WEB_DIST: "/scratch/web",
+      ...(process.env.PPM_RS_CLAUDE_SDK_HOST ? { PPM_RS_CLAUDE_SDK_HOST: process.env.PPM_RS_CLAUDE_SDK_HOST } : {}),
+    }),
     stdin: "ignore",
     stdout: "ignore",
     stderr: "pipe",
@@ -263,6 +268,7 @@ const withId = (...rest) => (side) => ["chat", rest[0], sid[side], ...rest.slice
 await same("create from a folder inside the project", ["chat", "create", "--provider", "claude"]);
 // A chat that was started has a transcript; a freshly created one has none, and TS refuses to rename it.
 // Not paired: TS refuses to rename a chat with no transcript yet, the Rust route accepts it (docs/deviations.md).
+// With the SDK host on, it is paired through the live servers below.
 for (const side of SIDES) {
   transcript(slug(app(side)), sid[side], [{ type: "user", uuid: crypto.randomUUID(), parentUuid: null, isSidechain: false, userType: "external", cwd: app(side), sessionId: sid[side], version: "2.1.322", timestamp: "2026-12-01T09:00:00.000Z", message: { role: "user", content: "Opening prompt" } }], 1_700_000_900);
 }
@@ -384,6 +390,13 @@ try {
   await same("turns (live)", withId("turns"));
   await same("changes list (live)", withId("changes", "list"));
   await same("stop with no turn running (live)", withId("stop"));
+  // With the SDK host on (the server's switch, see `startLiveServer`), the route asks the SDK's `renameSession` as TS does: a chat with no transcript is
+  // refused and the command exits 1.
+  if (process.env.PPM_RS_CLAUDE_SDK_HOST === "1") {
+    const fresh = {};
+    for (const side of SIDES) fresh[side] = createdId(await runCli(side, ["chat", "create", "-p", "app", "-t", "No transcript yet"], { cwd: app(side) }));
+    await same("rename of a chat with no transcript yet (live, SDK host)", (side) => ["chat", "rename", fresh[side], "Too early"]);
+  }
   await same("rename (live)", withId("rename", "Live title"));
   await same("pin (live)", withId("pin"));
   await same("read (live)", withId("read"));

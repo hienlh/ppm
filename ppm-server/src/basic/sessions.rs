@@ -137,6 +137,21 @@ async fn rename(State(s): State<Server>, Path((name, id)): Path<(String, String)
         // The title is kept first; a chat whose conversation is missing then answers with the provider's complaint.
         c.execute("INSERT INTO session_titles(session_id,title) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title", params![id, title])?;
         let known = row_id(c, &id)?;
+        if crate::chat::sdk_host::enabled() {
+            // TS `renameChatSession`: unless the chat is Codex's, `renameSession(id, title, { dir: projectPath })`, whose
+            // error is the route's 500; the copies of the title below are written only once it has answered.
+            if !known.as_ref().is_some_and(|(_, codex, _)| *codex) {
+                crate::chat::sdk_host::rename_session(&id, &title, &path).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            }
+            if let Some((row, _, owner)) = &known {
+                c.execute("UPDATE chat_sessions SET title=?1 WHERE id=?2", params![title, row])?;
+                if owner == "__assistant__" && name == "__assistant__" {
+                    c.execute("UPDATE assistant_sessions SET title=?1 WHERE id=?2", params![title, row])?;
+                }
+            }
+            let renamed = json!({"sessionId":id,"title":title});
+            return Ok((ok(json!({"id":id,"title":title})), renamed));
+        }
         match &known {
             Some((row, codex, owner)) => {
                 if owner != &name && !codex {

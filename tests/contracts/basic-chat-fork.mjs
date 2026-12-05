@@ -35,6 +35,7 @@ const U = (n) => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
 const src = await make("Source chat");
 const never = await make("Never run");
 const renamed = await make("Before rename");
+const compacted = await make("Compacted chat");
 for (const side of ["ts", "rs"]) {
   mkdirSync("/scratch/home/.claude/projects/" + slugOf(side), { recursive: true });
   writeFileSync(file(side, src[side]), conversation(src[side], roots[side], [
@@ -44,6 +45,19 @@ for (const side of ["ts", "rs"]) {
     reply("msg_2", "second answer"),
   ]));
   await call(side, base + renamed[side], "PATCH", { title: "A name I chose" });
+  // Two turns, a compaction that preserves nothing (the boundary starts a new chain), its summary, two more turns.
+  writeFileSync(file(side, compacted[side]), conversation(compacted[side], roots[side], [
+    user("old question one"),
+    reply("msg_c1", "old answer one"),
+    user("old question two"),
+    reply("msg_c2", "old answer two"),
+    { type: "system", subtype: "compact_boundary", content: "Conversation compacted", level: "info", parentUuid: null, logicalParentUuid: U(4), compactMetadata: { trigger: "auto", preTokens: 1000, postTokens: 10 } },
+    user("This session is being continued from a previous conversation.", { isCompactSummary: true }),
+    user("new question one"),
+    reply("msg_c3", "new answer one"),
+    user("new question two"),
+    reply("msg_c4", "new answer two"),
+  ]));
 }
 
 /** What a fork answered, with ids and times made comparable. */
@@ -66,7 +80,7 @@ const lines = (side, id) => (existsSync(file(side, id)) ? readFileSync(file(side
 const shape = (side, records, ids) => {
   if (!records) return null;
   const order = new Map(records.map((r, i) => [r.uuid, "R" + i]));
-  return mask(side, ids)(records.map((r) => ({ ...r, uuid: order.get(r.uuid), parentUuid: r.parentUuid ? order.get(r.parentUuid) : null, sessionId: "NEW", timestamp: typeof r.timestamp })));
+  return mask(side, ids)(records.map((r) => ({ ...r, uuid: order.get(r.uuid), parentUuid: r.parentUuid ? order.get(r.parentUuid) : null, ...(r.logicalParentUuid ? { logicalParentUuid: order.get(r.logicalParentUuid) ?? r.logicalParentUuid } : {}), sessionId: "NEW", timestamp: typeof r.timestamp })));
 };
 const canon = (v) => (Array.isArray(v) ? v.map(canon) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v);
 const same = (label, a, b) => {
@@ -83,7 +97,7 @@ const same = (label, a, b) => {
 /** Every chat a fork made, in creation order on each side, so the two sides' ids can be given the same names. */
 const created = { ts: [], rs: [] };
 const fork = async (label, source, query = "", body, opts = {}) => {
-  const ids = { SRC: source, NEVER: never, RENAMED: renamed };
+  const ids = { SRC: source, NEVER: never, RENAMED: renamed, COMPACTED: compacted };
   const rs = {};
   for (const side of ["ts", "rs"]) {
     rs[side] = await call(side, base + source[side] + "/fork" + query, "POST", body, opts);
@@ -96,7 +110,7 @@ const fork = async (label, source, query = "", body, opts = {}) => {
     const id = rs[side].body?.data?.id;
     files[side] = id ? shape(side, lines(side, id), ids) : null;
   }
-  if (files.ts || files.rs) same("  the forked conversation file of " + label, files.ts, files.rs);
+  if ((files.ts || files.rs) && !(opts.hostOnly && process.env.PPM_RS_CLAUDE_SDK_HOST !== "1")) same("  the forked conversation file of " + label, files.ts, files.rs);
   return rs;
 };
 
@@ -118,6 +132,14 @@ await fork("with an unknown provider", src, "?providerId=nope", {});
 // A Codex fork is not compared: the reference answers "Provider not found" where no Codex is installed, this server always has one.
 await fork("with a body that is not JSON", src, "", "{not json");
 await fork("with a body that is a string", src, "", "just text");
+// across a compaction: whole, after the first answer past it, at its summary, and before it. A fork that copies the
+// boundary is compared file for file only with the SDK host on: the old Rust copy keeps the boundary's
+// `logicalParentUuid` on the source's record id, where the SDK gives the copy's (docs/deviations.md).
+const hostOnly = { hostOnly: true };
+await fork("of a compacted chat", compacted);
+await fork("of a compacted chat after the first answer past the compaction", compacted, "", { messageId: U(8) }, hostOnly);
+await fork("of a compacted chat at the compaction summary", compacted, "", { messageId: U(6) }, hostOnly);
+await fork("of a compacted chat at an answer before the compaction", compacted, "", { messageId: U(2) });
 
 // Versions of one edited message: every edit is a sibling under the original at the same user ordinal, whichever version
 // was edited, and the history of any of them answers the same `versionMap`. Explicit forks sit in the tree too.
