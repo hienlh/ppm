@@ -130,6 +130,7 @@ for(const client of clients){
   }
   const [code,claim]=await req(account.data.id+"/limit-reset","POST",{grantId:"demo"});
   assert.equal(code,200,JSON.stringify(claim));assert.equal(claim.data.result,"reset");assert.equal(claim.data.kind,"session");
+  assert.deepEqual(claim.data.usage.limitResets?.grants?.map(g=>g.id),["demo"],"the usage read lists the account's free limit resets");
   const [,picked]=await req("pick","POST",{});
   assert(picked.data && picked.data.id!==account.data.id,"prefer the other account when the five-hour window is full");
   const ids=[account.data.id];
