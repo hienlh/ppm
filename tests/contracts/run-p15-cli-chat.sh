@@ -26,6 +26,13 @@ git -C "$reference" archive "${PPM_ORACLE_REV:-76b70b9d182749e427455d8c2b9d07eef
 "$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 
+sdk_host_args=
+# The SDK host switch on the Rust side (docs/design/sdk-host.md §6): PPM_RS_SDK_HOST=1 runs the suite with
+# `ai.claude_sdk_host` on, the host's scripts bound where the binary looks for them; 0 forces it off.
+if [ -n "${PPM_RS_SDK_HOST:-}" ]; then
+    mkdir -p "$scratch/source/scripts/sdk-host"
+    sdk_host_args="--ro-bind $repo/scripts/sdk-host /oracle/scripts/sdk-host --setenv PPM_RS_CLAUDE_SDK_HOST $PPM_RS_SDK_HOST"
+fi
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
     --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp \
@@ -42,4 +49,5 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --setenv PPM_TS_PORT "$ts_port" \
     --setenv PPM_HOME /scratch/reference \
     --setenv PPM_RS_HOME /scratch/rust \
+    $sdk_host_args \
     /tools/bun /contracts/p15-cli-chat.mjs

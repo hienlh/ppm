@@ -331,9 +331,9 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                         }
                         candidates
                             .iter()
-                            .filter_map(|p| crate::chat::history::transcript_path(p, &live_id).ok())
-                            .find(|p| p.is_file())
-                            .and_then(|p| crate::chat::history::read_claude_transcript_title(&p))
+                            .filter_map(|p| Some((p, crate::chat::history::transcript_path(p, &live_id).ok()?)))
+                            .find(|(_, f)| f.is_file())
+                            .and_then(|(p, f)| crate::chat::history::claude_transcript_title(Some(p), &f))
                     }
                     _ => None,
                 };

@@ -55,7 +55,9 @@ pub(crate) fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>,
 /// figures from the same range, background agents' outcomes, and empty messages dropped. A
 /// transcript of any size: the read stops at the newest compaction it needs.
 pub(crate) fn claude_history(s: &Server, path: &std::path::Path, id: &str) -> Result<Vec<Value>, api::Failure> {
-    use crate::basic::jsonl_parse::{merge_tool_results, nest_across_messages, parse_sdk_message, Msg};
+    if super::sdk_host::enabled() {
+        return Ok(claude_history_from_host(path, id));
+    }
     let file = match crate::platform::open_regular_nofollow(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -67,12 +69,37 @@ pub(crate) fn claude_history(s: &Server, path: &std::path::Path, id: &str) -> Re
     }
     // The reference logs a failed read and answers an empty chat.
     let Ok((messages, from_byte)) = super::claude_messages::read_session_messages(&file, meta.len(), id) else { return Ok(Vec::new()) };
+    Ok(finish_claude_history(path, &messages, Some(&file), from_byte))
+}
+
+/// `getMessages` with the switch on: the SDK's own `getSessionMessages`, through the host's port of
+/// `readSessionMessages`, then the same PPM-side pass. As TS: the transcript is read by path, and a failed read
+/// is logged and answered as an empty chat.
+fn claude_history_from_host(path: &std::path::Path, id: &str) -> Vec<Value> {
+    match super::sdk_host::session_messages(id, Some(path)) {
+        Ok((messages, from_byte)) => {
+            // `readCompactions(path, { fromByte })` opens the file again; a transcript replaced by rename since the
+            // host's read can put `from_byte` mid-line, which is skipped: at worst a compaction figure is missing.
+            let file = std::fs::File::open(path).ok();
+            finish_claude_history(path, &messages, file.as_ref(), from_byte)
+        }
+        Err(e) => {
+            eprintln!("[ERROR] session={id} getMessages failed: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// What `getMessages` does with the SDK's messages: each parsed, tool results folded into their calls, subagent
+/// events into their cards, compaction figures from the range the SDK read, background agents' outcomes, empty
+/// messages dropped.
+fn finish_claude_history(path: &std::path::Path, messages: &[Value], file: Option<&std::fs::File>, from_byte: u64) -> Vec<Value> {
+    use crate::basic::jsonl_parse::{merge_tool_results, nest_across_messages, parse_sdk_message, Msg};
     let parsed: Vec<Msg> = messages.iter().map(parse_sdk_message).collect();
-    drop(messages);
     let mut merged = merge_tool_results(parsed);
     nest_across_messages(&mut merged);
     crate::basic::subagent_merge::merge_subagent_children_msgs(&path.with_extension(""), &mut merged);
-    let found = super::claude_messages::compactions_from(&file, from_byte);
+    let found = file.map(|f| super::claude_messages::compactions_from(f, from_byte)).unwrap_or_default();
     for msg in merged.iter_mut() {
         if let Some(info) = found.get(&msg.id) {
             msg.compaction = Some(info.clone());
@@ -81,7 +108,7 @@ pub(crate) fn claude_history(s: &Server, path: &std::path::Path, id: &str) -> Re
     let mut history: Vec<Value> = merged.iter().map(Msg::to_value).collect();
     crate::basic::subagent_merge::apply_background_agent_status(&mut history);
     history.retain(|m| !crate::basic::appearance::js_trim(m["content"].as_str().unwrap_or("")).is_empty() || m["events"].as_array().is_some_and(|e| !e.is_empty()));
-    Ok(history)
+    history
 }
 
 /// `stampClaudeMessages`: each message takes the turn of its record in the session's turn index,
@@ -370,6 +397,24 @@ pub(crate) fn open_claude_transcript_safe(
     meta.is_file().then_some((file, meta))
 }
 
+/// A Claude chat's title from its transcript, `dir` being the project folder it belongs to. With the SDK host on,
+/// TS `getSessionInfoById(sessionId, dir)` without its DB overlay: the SDK's `getSessionInfo`, and for a session the
+/// SDK does not find, `findMissingSessions`' title when the transcript is there. Off, the Rust port below.
+pub(crate) fn claude_transcript_title(dir: Option<&str>, path: &std::path::Path) -> Option<String> {
+    if !super::sdk_host::enabled() {
+        return read_claude_transcript_title(path);
+    }
+    let id = path.file_stem()?.to_str()?;
+    match super::sdk_host::session_info(id, dir) {
+        Ok(Some(info)) => Some(super::sdk_host::info_title(&info).unwrap_or_else(|| "Chat".into())),
+        Ok(None) => (dir.is_some() && path.is_file()).then(|| super::sdk_host::missing_session_title(path)),
+        Err(e) => {
+            eprintln!("[WARN] session={id} getSessionInfo failed: {e}");
+            None
+        }
+    }
+}
+
 /// Reads the display title from a Claude Code `.jsonl` transcript (head 64 KiB + tail 64 KiB),
 /// matching `@anthropic-ai/claude-agent-sdk` (`wl`/`Fm`/`Yi`/`PM`) + `claude-agent-sdk.ts:737`
 /// precedence: `customTitle` → `aiTitle` → `lastPrompt` → `summary` → `firstPrompt` →
@@ -549,6 +594,43 @@ fn read_claude_transcript_title_from_file(
         .or(command_fallback)
         .or_else(|| media_fallback.map(str::to_owned))
         .or(queue_content)
+}
+
+/// The Claude part of a project's listing with the SDK host on: TS `listSessionsByDir(dir)` with no limit, i.e. every
+/// session the SDK lists (`listAllSdkSessions`), then `findMissingSessions` for the transcripts in `transcripts` it
+/// left out. Titles without the DB overlay (the caller lays `session_titles` over them, as TS does). A failed listing
+/// is logged and lists nothing from disk, as TS falls back to its live sessions.
+pub(crate) fn list_project_claude_sessions(project: &str, transcripts: &std::path::Path) -> Vec<(String, String, String)> {
+    let listed = match super::sdk_host::list_all_sessions(project) {
+        Ok(listed) => listed,
+        Err(e) => {
+            eprintln!("[WARN] listSessions failed dir={project}: {e}");
+            return Vec::new();
+        }
+    };
+    let mut out: Vec<(String, String, String)> = listed
+        .iter()
+        .filter_map(|info| {
+            let id = info["sessionId"].as_str()?.to_owned();
+            let title = super::sdk_host::info_title(info).filter(|t| !t.is_empty()).unwrap_or_else(|| "Chat".into());
+            Some((id, title, super::sdk_host::info_time(info)))
+        })
+        .collect();
+    let known: std::collections::HashSet<String> = out.iter().map(|(id, _, _)| id.clone()).collect();
+    let Ok(entries) = std::fs::read_dir(transcripts) else { return out };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) else { continue };
+        if !crate::chat::sdk_host::is_lower_uuid(id) || known.contains(id) {
+            continue;
+        }
+        let path = entry.path();
+        if std::fs::metadata(&path).is_err() {
+            continue;
+        }
+        out.push((id.to_owned(), super::sdk_host::missing_session_title(&path), super::sdk_host::file_time(&path)));
+    }
+    out
 }
 
 /// Discovers Claude Code `<uuid>.jsonl` transcripts directly on disk in `dir`, matching TS
@@ -842,5 +924,128 @@ mod tests {
         assert_eq!(listed.len(), 1, "expected only intra-projects symlink, got {listed:?}");
         assert_eq!(listed[0].0, moved_id);
         assert_eq!(listed[0].1, "Moved Chat Inside Projects");
+    }
+
+    #[test]
+    fn compactions_read_after_a_rename_skip_a_line_cut_by_the_old_offset() {
+        // The host answered `from_byte` for the old file; the redactor renamed a new one in before `readCompactions`.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let boundary = r#"{"type":"system","subtype":"compact_boundary","uuid":"b0000000-0000-4000-8000-000000000001","parentUuid":null,"compactMetadata":{"trigger":"auto","preTokens":5000}}"#;
+        let summary = r#"{"type":"user","uuid":"s0000000-0000-4000-8000-000000000002","parentUuid":"b0000000-0000-4000-8000-000000000001","isCompactSummary":true,"message":{"role":"user","content":"x"}}"#;
+        let head = r#"{"type":"user","uuid":"u0000000-0000-4000-8000-000000000000","parentUuid":null,"message":{"role":"user","content":"hello"}}"#;
+        let old = format!("{head}\n{boundary}\n{summary}\n");
+        let from_byte = (head.len() + 1) as u64;
+        std::fs::write(&path, &old).unwrap();
+        // The new file has a longer first line, so the old offset falls inside it.
+        let aside = dir.path().join("t.jsonl.new");
+        std::fs::write(&aside, format!("{}\n{boundary}\n{summary}\n", head.replace("hello", "hello, redacted ******"))).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let found = super::super::claude_messages::compactions_from(&file, from_byte);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found.contains_key("s0000000-0000-4000-8000-000000000002"));
+        // And an offset past the end (a shorter file renamed in) reads nothing, without an error.
+        assert!(super::super::claude_messages::compactions_from(&file, 1 << 20).is_empty());
+    }
+
+    /// Corpus diff for step 2 (docs/design/sdk-host.md §6): every transcript under `PPM_RS_SDK_CORPUS` (a Claude
+    /// config directory, read-only copies) read by the old Rust port and by the SDK host, messages and titles.
+    /// `PPM_RS_SDK_CORPUS=<dir> cargo test -p ppm-server corpus_old_rust_vs_sdk_host -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn corpus_old_rust_vs_sdk_host() {
+        let corpus = PathBuf::from(std::env::var("PPM_RS_SDK_CORPUS").expect("PPM_RS_SDK_CORPUS"));
+        let report = std::env::var("PPM_RS_SDK_CORPUS_REPORT").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir().join("sdk-host-corpus.txt"));
+        // SAFETY: run alone (ignored, filtered); the host reads the corpus through this variable.
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", &corpus) };
+        std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("..")).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        crate::chat::sdk_host::init(true, home.path().to_path_buf());
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        for project in std::fs::read_dir(corpus.join("projects")).unwrap().flatten() {
+            let Ok(entries) = std::fs::read_dir(project.path()) else { continue };
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if let Some(id) = name.strip_suffix(".jsonl").filter(|id| uuid::Uuid::parse_str(id).is_ok()) {
+                    files.push((e.path(), id.to_owned()));
+                }
+            }
+        }
+        files.sort();
+        let mut out = String::new();
+        let (mut same, mut differ, mut old_total, mut new_total) = (0, 0, 0usize, 0usize);
+        let started = std::time::Instant::now();
+        for (path, id) in &files {
+            let old = std::fs::File::open(path)
+                .ok()
+                .and_then(|f| {
+                    let len = f.metadata().ok()?.len();
+                    let (m, from) = super::super::claude_messages::read_session_messages(&f, len, id).ok()?;
+                    Some(finish_claude_history(path, &m, Some(&f), from))
+                })
+                .unwrap_or_default();
+            let new = claude_history_from_host(path, id);
+            old_total += old.len();
+            new_total += new.len();
+            if old == new {
+                same += 1;
+            } else {
+                differ += 1;
+                let at = old.iter().zip(new.iter()).position(|(a, b)| a != b).unwrap_or(old.len().min(new.len()));
+                out.push_str(&format!("MESSAGES {} old={} new={} first_diff_at={at}\n", path.display(), old.len(), new.len()));
+                if let (Some(a), Some(b)) = (old.get(at), new.get(at)) {
+                    let keys: Vec<&String> = a.as_object().unwrap().keys().filter(|k| a[k.as_str()] != b[k.as_str()]).collect();
+                    out.push_str(&format!("    differing keys: {keys:?}\n"));
+                }
+            }
+        }
+        let messages_secs = started.elapsed().as_secs();
+        // Titles: the SDK's listing of every project (TS `listSessions()` pages), and its fallback for the rest.
+        let mut listed = std::collections::HashMap::new();
+        let mut offset = 0;
+        loop {
+            let page = crate::chat::sdk_host::list_sessions(None, 200, offset).unwrap();
+            let short = page.len() < 200;
+            for info in page {
+                listed.insert(info["sessionId"].as_str().unwrap().to_owned(), info);
+            }
+            offset += 200;
+            if short {
+                break;
+            }
+        }
+        let (mut t_same, mut t_differ, mut t_missing, mut t_missing_differ) = (0, 0, 0, 0);
+        for (path, id) in &files {
+            let old = read_claude_transcript_title(path).unwrap_or_else(|| "Chat".into());
+            let (new, missing) = match listed.get(id) {
+                Some(info) => (crate::chat::sdk_host::info_title(info).filter(|t| !t.is_empty()).unwrap_or_else(|| "Chat".into()), false),
+                None => (crate::chat::sdk_host::missing_session_title(path), true),
+            };
+            let old = crate::chat::sessions::session_title_without_context(&old);
+            let new = crate::chat::sessions::session_title_without_context(&new);
+            match (old == new, missing) {
+                (true, false) => t_same += 1,
+                (false, false) => {
+                    t_differ += 1;
+                    out.push_str(&format!("TITLE {} old={old:?} new={new:?}\n", path.display()));
+                }
+                (eq, true) => {
+                    t_missing += 1;
+                    if !eq {
+                        t_missing_differ += 1;
+                        out.push_str(&format!("TITLE-NOT-LISTED {} old={old:?} new={new:?}\n", path.display()));
+                    }
+                }
+            }
+        }
+        let summary = format!(
+            "{} transcripts; messages: {same} same, {differ} differ (old {old_total} vs host {new_total} messages, {messages_secs}s); \
+             titles listed by the SDK: {t_same} same, {t_differ} differ; not listed by the SDK: {t_missing} ({t_missing_differ} differ)\n",
+            files.len()
+        );
+        out.insert_str(0, &summary);
+        std::fs::write(&report, &out).unwrap();
+        println!("{summary}report: {}", report.display());
     }
 }

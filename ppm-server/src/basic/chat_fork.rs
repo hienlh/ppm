@@ -139,7 +139,7 @@ fn record_fork_branch(server: &Server, c: &rusqlite::Connection, path: &str, sou
             .query_row("SELECT title FROM session_titles WHERE session_id=?1", [&parent], |r| r.get(0))
             .optional()
             .map_err(|e| e.to_string())?
-            .or_else(|| super::turns::session_file(path, &parent).ok().and_then(|f| crate::chat::history::read_claude_transcript_title(&f)));
+            .or_else(|| super::turns::session_file(path, &parent).ok().and_then(|f| crate::chat::history::claude_transcript_title(Some(path), &f)));
         if let Some(t) = root_title {
             tx.execute("INSERT INTO session_titles(session_id,title) VALUES (?1,?2) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title", rusqlite::params![fork, t]).map_err(|e| e.to_string())?;
             tx.execute("UPDATE chat_sessions SET title=?1 WHERE id=?2 OR id IN (SELECT id FROM codex_sessions WHERE thread_id=?2)", rusqlite::params![t, fork]).map_err(|e| e.to_string())?;
