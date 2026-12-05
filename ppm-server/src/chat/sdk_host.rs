@@ -35,7 +35,7 @@ fn env_override() -> Option<bool> {
 
 struct Setup {
     on: bool,
-    /// The host's working folder: the PPM directory for the server; a private temporary one for a CLI command, so it
+    /// The host's working folder: the PPM directory for the server; `<PPM dir>/sdk-host-cli` for a CLI command, so it
     /// never sweeps the server's `claude-mcp-config/`.
     home: PathBuf,
 }
@@ -134,7 +134,11 @@ pub(crate) fn request(op: &str, args: Value) -> Result<Value, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let op = op.to_owned();
     r.rt.spawn(async move {
-        let _ = tx.send(r.host.request(&op, args).await.map_err(|e| e.to_string()));
+        // An SDK call that threw answers with its own message, as TS's `(e as Error).message` reads it.
+        let _ = tx.send(r.host.request(&op, args).await.map_err(|e| match e {
+            ppm_sdk_host::HostError::Op { message, .. } => message,
+            other => other.to_string(),
+        }));
     });
     rx.recv().map_err(|_| "the SDK host stopped".to_owned())?
 }
@@ -163,6 +167,18 @@ pub(crate) fn list_sessions(dir: Option<&str>, limit: u64, offset: u64) -> Resul
         Value::Array(sessions) => Ok(sessions),
         _ => Err("the SDK host answered no sessions".into()),
     }
+}
+
+/// TS `forkAtMessage` (`claude-agent-sdk.ts:866-880`): `forkSession(sessionId, { upToMessageId, title, dir })`, the new
+/// session's id. Never retried (§3): a fork that ran once must not run twice.
+pub(crate) fn fork_session(session_id: &str, up_to_message_id: &str, title: Option<&str>, dir: &str) -> Result<String, String> {
+    let answer = request("session.fork", json!({"sessionId": session_id, "upToMessageId": up_to_message_id, "title": title, "dir": dir}))?;
+    answer["sessionId"].as_str().map(str::to_owned).ok_or_else(|| "the SDK host answered no session id".into())
+}
+
+/// TS `sdkRenameSession(id, title, { dir: projectPath })` (`chat-session-admin.ts:20`, `collab-env.ts:112`).
+pub(crate) fn rename_session(session_id: &str, title: &str, dir: &str) -> Result<(), String> {
+    request("session.rename", json!({"sessionId": session_id, "title": title, "dir": dir})).map(|_| ())
 }
 
 const SDK_SESSION_PAGE: u64 = 200;

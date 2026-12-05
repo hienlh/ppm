@@ -2,8 +2,8 @@
 // here, off the loop that carries live chats, and each answer comes back as the `res` frame's UTF-8 bytes,
 // transferred rather than copied, so the main thread only cuts it into fragments.
 //
-// Step 2: `session.messages`, `session.list`, `session.info`, each the SDK call TS makes, with TS's arguments.
-// `session.fork` and `session.rename` arrive with step 3.
+// Step 2: `session.messages`, `session.list`, `session.info`; step 3: `session.fork`, `session.rename`. Each is the SDK
+// call TS makes, with TS's arguments, and nothing of ppm-rs's own around it: the SDK's error is the answer.
 import { readSessionMessagesRetrying } from "./transcript-tail.ts";
 
 declare const self: Worker;
@@ -14,6 +14,8 @@ type Sdk = {
   getSessionMessages: (sessionId: string, options?: any) => Promise<unknown[]>;
   listSessions: (options?: any) => Promise<unknown[]>;
   getSessionInfo: (sessionId: string, options?: any) => Promise<unknown>;
+  forkSession: (sessionId: string, options?: any) => Promise<{ sessionId: string }>;
+  renameSession: (sessionId: string, title: string, options?: any) => Promise<void>;
 };
 let sdk: Promise<Sdk> | null = null;
 function loadSdk(): Promise<Sdk> {
@@ -54,6 +56,23 @@ async function run(op: string, args: any): Promise<unknown> {
       if (!sessionId) throw new OpError("bad_args", "sessionId is required");
       const { getSessionInfo } = await loadSdk();
       return { info: (await getSessionInfo(sessionId, { dir: str(args?.dir) })) ?? null };
+    }
+    case "session.fork": {
+      // TS `forkAtMessage(sessionId, messageId, { title, dir })` → `forkSession(sessionId, { upToMessageId, title, dir })`.
+      const sessionId = str(args?.sessionId);
+      if (!sessionId) throw new OpError("bad_args", "sessionId is required");
+      const { forkSession } = await loadSdk();
+      const result = await forkSession(sessionId, { upToMessageId: str(args?.upToMessageId), title: str(args?.title), dir: str(args?.dir) });
+      return { sessionId: result.sessionId };
+    }
+    case "session.rename": {
+      // TS `sdkRenameSession(id, title, { dir: projectPath })`.
+      const sessionId = str(args?.sessionId);
+      const title = str(args?.title);
+      if (!sessionId || title === undefined) throw new OpError("bad_args", "sessionId and title are required");
+      const { renameSession } = await loadSdk();
+      await renameSession(sessionId, title, { dir: str(args?.dir) });
+      return {};
     }
     default:
       throw new OpError("unsupported", `${op} is not in this build yet`);

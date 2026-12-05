@@ -5059,7 +5059,11 @@ impl Turn {
                             // The reference's SDK answers the CLI's prompt hook as soon as it reads it, ahead of the
                             // `init` message still queued for the stream's reader: the turn's id is written first.
                             let mut trace=self.trace.lock().unwrap();
-                            if let Some(started)=trace_turn_started.take(){trace.observe(&started);}
+                            if let Some(started)=trace_turn_started.take(){
+                                // TS `waitForTurnBinding` resolves here: the CLI's prompt hook names the turn.
+                                if let Some(client)=started["clientMessageId"].as_str(){super::turn_bindings::bound(client);}
+                                trace.observe(&started);
+                            }
                             let mut init=json!({"type":"system","subtype":"init"});
                             if f["mcp_servers"].is_array(){init["mcpServers"]=f["mcp_servers"].clone();}
                             trace.observe(&init);

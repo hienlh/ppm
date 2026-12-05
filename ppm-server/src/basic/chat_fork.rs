@@ -198,6 +198,26 @@ async fn fork_codex_thread(s: &Server, name: &str, source: &str, message: &str, 
     Ok((thread, fork))
 }
 
+/// TS `provider.forkAtMessage(sourceId, messageId, { title: inheritedTitle, dir: projectPath })` through the SDK host:
+/// the new session's id. Whatever the SDK throws is TS's 400, `Cannot fork at message: <its message>`.
+async fn fork_claude_session(s: &Server, name: &str, source: &str, message: &str) -> Result<String, Failure> {
+    let (home, project, source_id) = (s.home.clone(), name.to_owned(), source.to_owned());
+    let (path, inherited) = db(s.clone(), move |c| {
+        let path = chat_project_path(c, &home, &project)?;
+        let inherited: Option<String> = c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [&source_id], |r| r.get(0)).optional()?;
+        Ok((path, inherited))
+    })
+    .await?;
+    let (source, message) = (source.to_owned(), message.to_owned());
+    tokio::task::spawn_blocking(move || crate::chat::sdk_host::fork_session(&source, &message, inherited.as_deref(), &path))
+        .await
+        .map_err(|e| failed(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| {
+            eprintln!("[WARN] forkAtMessage failed: {e}");
+            failed(StatusCode::BAD_REQUEST, format!("Cannot fork at message: {e}"))
+        })
+}
+
 async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, String)>, RawQuery(raw): RawQuery, body: Bytes) -> Result<(StatusCode, Json<Value>), Failure> {
     let cli = crate::codex::cli::cli().unwrap_or_default();
     fork_with_cli(s, name, source, raw, body, &cli).await
@@ -215,6 +235,11 @@ async fn fork_with_cli(s: Server, name: String, source: String, raw: Option<Stri
     };
     let codex_fork = match (codex, message_id.as_deref()) {
         (true, Some(message)) => Some(fork_codex_thread(&s, &name, &source, message, cli).await?),
+        _ => None,
+    };
+    // With the SDK host on, a Claude fork at a message is the SDK's `forkSession`, called as TS calls it.
+    let claude_fork = match (codex, message_id.as_deref()) {
+        (false, Some(message)) if crate::chat::sdk_host::enabled() => Some(fork_claude_session(&s, &name, &source, message).await?),
         _ => None,
     };
     let home = s.home.clone();
@@ -243,6 +268,14 @@ async fn fork_with_cli(s: Server, name: String, source: String, raw: Option<Stri
                     tx.execute("INSERT OR IGNORE INTO assistant_sessions VALUES(?1,'codex',?2,?3)", rusqlite::params![new_id, title, now])?;
                 }
                 (thread.clone(), now.clone())
+            } else if let Some(new_id) = &claude_fork {
+                // The SDK wrote the fork beside its source; it goes again when the rows are not written.
+                fork_file = super::turns::session_file(&path, new_id).ok();
+                tx.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),?3,?4)", rusqlite::params![new_id, name, title, now])?;
+                if assistant {
+                    tx.execute("INSERT OR IGNORE INTO assistant_sessions VALUES(?1,'claude',?2,?3)", rusqlite::params![new_id, title, now])?;
+                }
+                (new_id.clone(), now.clone())
             } else if let Some(message) = message_id.as_deref() {
                 let new_id = uuid::Uuid::new_v4().to_string();
                 let from = super::turns::session_file(&path, &source).map_err(|e| failed(StatusCode::BAD_REQUEST, format!("Cannot fork at message: {}", e.1)))?;

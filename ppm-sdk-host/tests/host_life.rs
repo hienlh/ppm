@@ -38,7 +38,7 @@ async fn hello_ping_unsupported_ops_and_shutdown() {
     assert!(ping["rss"].as_u64().unwrap() > 10_000_000);
     assert_eq!(ping["queries"], 0);
     // Not in this build yet: answered, never hung.
-    for op in ["query.open", "session.fork", "session.rename"] {
+    for op in ["query.open", "session.delete"] {
         match host.request(op, json!({"q":"x"})).await {
             Err(HostError::Op { code, .. }) => assert_eq!(code, "unsupported", "{op}"),
             other => panic!("{op}: {other:?}"),

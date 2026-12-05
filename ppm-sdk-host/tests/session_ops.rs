@@ -285,3 +285,92 @@ async fn list_and_info_are_the_sdk_s_with_ts_arguments() {
     assert_eq!(anywhere["info"]["summary"], "AI title");
     host.shutdown().await;
 }
+
+fn texts(answer: &Value) -> Vec<String> {
+    answer["messages"].as_array().unwrap().iter().map(|m| m["message"]["content"].to_string()).collect()
+}
+
+/// The uuid of the first record whose content mentions `needle`.
+fn uuid_of(t: &Transcript, needle: &str) -> String {
+    t.lines.iter().find(|l| l["message"]["content"].to_string().contains(needle)).unwrap()["uuid"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_is_the_sdk_s_across_a_compaction_and_refuses_an_unknown_message() {
+    std::fs::create_dir_all(CWD).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let dir = project_dir(claude.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = sid(10);
+    let mut t = Transcript::new(&id);
+    for i in 0..4 {
+        t.turn(&format!("old{i}"), 10);
+    }
+    t.compact();
+    for i in 0..4 {
+        t.turn(&format!("new{i}"), 10);
+    }
+    let source = dir.join(format!("{id}.jsonl"));
+    std::fs::write(&source, t.bytes()).unwrap();
+    let host = host_with_claude(home.path(), claude.path()).await;
+
+    // Up to the answer to `new1`, named as TS names it (the inherited title), in the project's folder (`dir`).
+    let at = uuid_of(&t, "answer to new1");
+    let forked = host
+        .request("session.fork", json!({"sessionId": id, "upToMessageId": at, "title": "Kept title", "dir": CWD}))
+        .await
+        .unwrap();
+    let fork_id = forked["sessionId"].as_str().unwrap().to_owned();
+    assert_ne!(fork_id, id);
+    let fork_path = dir.join(format!("{fork_id}.jsonl"));
+    assert!(fork_path.is_file(), "the SDK writes the fork beside its source");
+    // The fork reads as the source does up to the cut: from the compaction on, nothing after `new1`.
+    let source_texts = texts(&messages(&host, &id, &source).await);
+    let fork_texts = texts(&messages(&host, &fork_id, &fork_path).await);
+    let cut = source_texts.iter().position(|t| t.contains("answer to new1")).unwrap();
+    assert_eq!(fork_texts, source_texts[..=cut].to_vec());
+    assert!(fork_texts.iter().all(|t| !t.contains("old")), "{fork_texts:?}");
+    let info = host.request("session.info", json!({"sessionId": fork_id, "dir": CWD})).await.unwrap();
+    assert_eq!(info["info"]["customTitle"], "Kept title");
+
+    // A message the source does not hold: the SDK's own refusal, no file written.
+    let before = std::fs::read_dir(&dir).unwrap().count();
+    match host.request("session.fork", json!({"sessionId": id, "upToMessageId": sid(99), "dir": CWD})).await {
+        Err(ppm_sdk_host::HostError::Op { code, message }) => {
+            assert_eq!(code, "error");
+            assert!(!message.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_writes_the_title_and_a_chat_with_no_transcript_is_the_sdk_s_error() {
+    std::fs::create_dir_all(CWD).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let dir = project_dir(claude.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut t = Transcript::new(&sid(11));
+    t.turn("first prompt", 1);
+    std::fs::write(dir.join(format!("{}.jsonl", sid(11))), t.bytes()).unwrap();
+    let host = host_with_claude(home.path(), claude.path()).await;
+
+    host.request("session.rename", json!({"sessionId": sid(11), "title": "Renamed", "dir": CWD})).await.unwrap();
+    let info = host.request("session.info", json!({"sessionId": sid(11), "dir": CWD})).await.unwrap();
+    assert_eq!(info["info"]["customTitle"], "Renamed");
+
+    // No transcript yet (TS: `ppm chat rename` of such a chat fails): the SDK's message, nothing created.
+    match host.request("session.rename", json!({"sessionId": sid(12), "title": "X", "dir": CWD})).await {
+        Err(ppm_sdk_host::HostError::Op { code, message }) => {
+            assert_eq!(code, "error");
+            assert!(message.contains(&sid(12)), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!dir.join(format!("{}.jsonl", sid(12))).exists());
+    host.shutdown().await;
+}
