@@ -1,6 +1,6 @@
 use crate::accounts::CliLogin;
 use serde_json::{json, Value};
-use std::{collections::{HashMap, VecDeque}, io, path::Path, process::Stdio, sync::{Arc, Mutex}};
+use std::{collections::{HashMap, HashSet, VecDeque}, io, path::Path, process::Stdio, sync::{Arc, Mutex}};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, ChildStdout, Command},
@@ -9,10 +9,18 @@ use tokio::{
 use crate::provider_input::ProviderInput;
 use std::time::Duration;
 
-/// How long a whole handshake may take: the SDK's default `initializeTimeoutMs`, 60000 ms
+/// How long a handshake may take: the SDK's default `initializeTimeoutMs`, 60000 ms
 /// (`var dS=60000` in @anthropic-ai/claude-agent-sdk 0.3.322 `sdk.mjs`; `sdk.d.ts` 2944-2947 and 10131-10139).
-/// Unlike the SDK, time a SessionStart or Setup hook reports running is counted too.
+/// Time in which the CLI reports a startup hook running is not counted, up to [`STARTUP_HOOKS_ALLOWANCE`].
 pub(crate) const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The most time, in all, that a running startup hook keeps off the handshake's clock: the SDK's `PJ=600000`
+/// (`IJ=PJ`, class `xk` in `sdk.mjs`). Once it is used up, time counts again against what is left of the 60 s.
+pub(crate) const STARTUP_HOOKS_ALLOWANCE: Duration = Duration::from_secs(600);
+/// The hooks whose running time is not counted (`uS=["SessionStart","Setup"]`); the CLI always reports them,
+/// `--include-hook-events` or not (`sdk.d.ts` `includeHookEvents`).
+const STARTUP_HOOK_EVENTS: [&str; 2] = ["SessionStart", "Setup"];
+/// How many hook ids are followed by id (`t8e=64`); more are counted without one.
+const STARTUP_HOOKS_FOLLOWED_MAX: usize = 64;
 /// The most frames the CLI may write before it answers a handshake, kept for the turn loop.
 const EARLY_FRAMES_MAX: usize = 1000;
 /// The most bytes those frames may hold, counted as the CLI wrote them.
@@ -28,6 +36,105 @@ fn refusal_text(raw: &str) -> String {
     match clean.char_indices().nth(REFUSAL_MAX_CHARS) {
         Some((at, _)) => format!("{}…", &clean[..at]),
         None => clean,
+    }
+}
+
+/// The handshake's clock, as the SDK keeps it (class `xk` in `sdk.mjs`): a `system`/`hook_started` frame for a
+/// SessionStart or Setup hook stops it, while the allowance lasts, until the matching `system`/`hook_response`
+/// (same `hook_id`) has arrived for every hook it stopped for. A silent CLI, or one writing anything else, runs it.
+struct InitClock {
+    limit: Duration,
+    counted_left: Duration,
+    uncounted_left: Duration,
+    uncounted: Duration,
+    counting: bool,
+    since: tokio::time::Instant,
+    followed: HashSet<String>,
+    unfollowed_open: usize,
+}
+
+impl InitClock {
+    fn new(limit: Duration, hooks_allowance: Duration) -> Self {
+        Self {
+            limit,
+            counted_left: limit,
+            uncounted_left: hooks_allowance,
+            uncounted: Duration::ZERO,
+            counting: true,
+            since: tokio::time::Instant::now(),
+            followed: HashSet::new(),
+            unfollowed_open: 0,
+        }
+    }
+
+    /// Books the time since the last frame: uncounted while a hook runs and the allowance lasts, counted otherwise.
+    fn settle(&mut self) {
+        let now = tokio::time::Instant::now();
+        let mut elapsed = now.saturating_duration_since(self.since);
+        self.since = now;
+        if !self.counting {
+            let free = elapsed.min(self.uncounted_left);
+            self.uncounted_left -= free;
+            self.uncounted += free;
+            elapsed -= free;
+            self.counting = self.uncounted_left.is_zero();
+        }
+        self.counted_left = self.counted_left.saturating_sub(elapsed);
+    }
+
+    /// When the handshake runs out of time if no other frame arrives first.
+    fn expires_at(&self) -> tokio::time::Instant {
+        let paused = if self.counting { Duration::ZERO } else { self.uncounted_left };
+        self.since + paused + self.counted_left
+    }
+
+    fn note(&mut self, frame: &Value) {
+        self.settle();
+        if frame["type"] != "system" {
+            return;
+        }
+        let startup = frame["hook_event"].as_str().is_some_and(|event| STARTUP_HOOK_EVENTS.contains(&event));
+        let id = match &frame["hook_id"] {
+            Value::String(id) => id.clone(),
+            other => other.to_string(),
+        };
+        match frame["subtype"].as_str() {
+            Some("hook_started") => {
+                if !startup || self.followed.contains(&id) {
+                    return;
+                }
+                if self.followed.len() < STARTUP_HOOKS_FOLLOWED_MAX {
+                    self.followed.insert(id);
+                } else {
+                    self.unfollowed_open += 1;
+                }
+                if !self.uncounted_left.is_zero() {
+                    self.counting = false;
+                }
+            }
+            Some("hook_response") => {
+                if !self.followed.remove(&id) {
+                    if self.unfollowed_open == 0 || !startup {
+                        return;
+                    }
+                    self.unfollowed_open -= 1;
+                }
+                self.counting = (self.followed.is_empty() && self.unfollowed_open == 0) || self.uncounted_left.is_zero();
+            }
+            _ => {}
+        }
+    }
+
+    fn expired(&mut self) -> io::Error {
+        self.settle();
+        let mut message = format!("Claude did not answer the initialization handshake within {:?}", self.limit);
+        if !self.uncounted.is_zero() {
+            message.push_str(&format!(
+                "; not counted: {:?} in which Claude reported a SessionStart or Setup hook running",
+                self.uncounted
+            ));
+        }
+        io::Error::new(io::ErrorKind::TimedOut, message)
     }
 }
 
@@ -346,33 +453,48 @@ impl Connection {
     }
 
     pub async fn initialize_with(&mut self, request:Value) -> io::Result<Value> {
-        self.initialize_within(request, INITIALIZE_TIMEOUT).await
+        self.initialize_within(request, INITIALIZE_TIMEOUT, STARTUP_HOOKS_ALLOWANCE).await
     }
 
-    /// The handshake, all of it (the write and every frame read until the answer) within `deadline`.
-    pub(crate) async fn initialize_within(&mut self, request: Value, deadline: Duration) -> io::Result<Value> {
-        match tokio::time::timeout(deadline, self.handshake(request)).await {
-            Ok(answer) => answer,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("Claude did not answer the initialization handshake within {deadline:?}"),
-            )),
-        }
-    }
-
-    async fn handshake(&mut self, request: Value) -> io::Result<Value> {
+    /// The handshake, all of it (the write and every frame read until the answer) within `limit`, not counting
+    /// up to `hooks_allowance` of time in which the CLI reports a startup hook running ([`InitClock`]).
+    pub(crate) async fn initialize_within(
+        &mut self,
+        request: Value,
+        limit: Duration,
+        hooks_allowance: Duration,
+    ) -> io::Result<Value> {
+        let mut clock = InitClock::new(limit, hooks_allowance);
         let id = uuid::Uuid::new_v4().to_string();
-        self.send(
-            &json!({"type":"control_request","request_id":id,"request":request}),
-        )
-        .await?;
+        let send = self.send(&json!({"type":"control_request","request_id":id,"request":request}));
+        match tokio::time::timeout_at(clock.expires_at(), send).await {
+            Ok(sent) => sent?,
+            Err(_) => return Err(clock.expired()),
+        }
         // The answer is matched by its request id, as the SDK does (`pendingControlResponses`): a CLI resuming a chat
         // may first write a title change or orphaned tasks' notices, which the turn loop still gets, in order.
         let (mut frames, mut bytes) = (0usize, 0usize);
         loop {
-            let frame = self.receive_routed().await?;
+            let frame = match tokio::time::timeout_at(clock.expires_at(), self.receive_routed()).await {
+                Ok(frame) => frame?,
+                Err(_) => return Err(clock.expired()),
+            };
+            clock.note(&frame);
             let response = &frame["response"];
             if frame["type"] != "control_response" {
+                if frame["type"] == "system" && frame["subtype"] == "hook_progress" {
+                    // Only the newest unread progress of a hook is kept, as the SDK does (`dropUnreadHookProgress`),
+                    // so a long startup hook's output does not fill the cap below.
+                    let held = self.early.len() - frames.min(self.early.len());
+                    let same = |kept: &Value| {
+                        kept["type"] == "system" && kept["subtype"] == "hook_progress" && kept["hook_id"] == frame["hook_id"]
+                    };
+                    if let Some(at) = self.early.iter().skip(held).rposition(same).map(|at| at + held) {
+                        let dropped = self.early.remove(at).expect("found above");
+                        frames -= 1;
+                        bytes = bytes.saturating_sub(serde_json::to_vec(&dropped).map_or(0, |b| b.len()));
+                    }
+                }
                 frames += 1;
                 bytes += self.last_frame_len;
                 if frames > EARLY_FRAMES_MAX || bytes > EARLY_BYTES_MAX {
@@ -715,7 +837,7 @@ for line in sys.stdin:
         for mode in ["silent", "wrong-id"] {
             let (mut conn, request) = start(mode);
             let began = std::time::Instant::now();
-            let err = conn.initialize_within(request, Duration::from_millis(500)).await.unwrap_err();
+            let err = conn.initialize_within(request, Duration::from_millis(500), STARTUP_HOOKS_ALLOWANCE).await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{mode}: {err}");
             assert_eq!(err.to_string(), "Claude did not answer the initialization handshake within 500ms");
             assert!(began.elapsed() < Duration::from_secs(5), "{mode}: gave up after {:?}", began.elapsed());
@@ -726,7 +848,7 @@ for line in sys.stdin:
         for mode in ["flood-frames", "flood-bytes"] {
             let (mut conn, request) = start(mode);
             let began = std::time::Instant::now();
-            let err = conn.initialize_within(request, Duration::from_secs(30)).await.unwrap_err();
+            let err = conn.initialize_within(request, Duration::from_secs(30), STARTUP_HOOKS_ALLOWANCE).await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{mode}: {err}");
             assert_eq!(err.to_string(), "Claude wrote more than 1000 messages or 8 MiB before answering the initialization handshake");
             assert!(began.elapsed() < Duration::from_secs(20), "{mode}: the cap, not the deadline, ended it");
@@ -735,13 +857,95 @@ for line in sys.stdin:
         }
 
         let (mut conn, request) = start("secret");
-        let err = conn.initialize_within(request, Duration::from_secs(10)).await.unwrap_err().to_string();
+        let err = conn.initialize_within(request, Duration::from_secs(10), STARTUP_HOOKS_ALLOWANCE).await.unwrap_err().to_string();
         let reason = err.strip_prefix("Claude rejected the initialization handshake: ").expect(&err);
         assert!(reason.starts_with("Invalid key [REDACTED] Authorization: [REDACTED]"), "{reason}");
         assert!(!err.contains("sk-ant-api03") && !err.contains("abcdefghijklmnop") && !err.contains('\n'), "{err}");
         assert_eq!(reason.chars().count(), REFUSAL_MAX_CHARS + 1, "capped, with an ellipsis: {reason}");
         assert!(reason.ends_with("y…"));
         conn.cancel().await.unwrap();
+    }
+
+    /// Time in which the CLI reports a SessionStart or Setup hook running is off the handshake's clock, as in the SDK:
+    /// a hook longer than the limit that then succeeds is fine, a long hook's progress does not fill the cap, and once
+    /// the allowance is used up the clock runs again. Any other hook, or none, leaves the clock running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initialize_does_not_count_a_running_startup_hook_until_its_allowance_is_used_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli.py");
+        std::fs::write(&cli, r#"#!/usr/bin/env python3
+import json, sys, time
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def hook(subtype, event, hid, **extra):
+    send(dict({"type": "system", "subtype": subtype, "hook_id": hid, "hook_name": event + ":startup", "hook_event": event}, **extra))
+for line in sys.stdin:
+    f = json.loads(line)
+    mode = f.get("request", {}).get("mode")
+    rid = f.get("request_id")
+    ok = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mode": mode}}}
+    if mode == "hook-long":
+        hook("hook_started", "SessionStart", "h1")
+        send({"type": "system", "subtype": "session_title_changed", "title": "t"})
+        time.sleep(1.5)
+        hook("hook_response", "SessionStart", "h1", outcome="success")
+        send(ok)
+    elif mode == "hook-chatty":
+        hook("hook_started", "Setup", "h1")
+        for i in range(1500):
+            hook("hook_progress", "Setup", "h1", stdout="line %d" % i)
+        hook("hook_response", "Setup", "h1", outcome="success")
+        send(ok)
+    elif mode == "hook-forever":
+        hook("hook_started", "SessionStart", "h1")
+    elif mode == "other-hook":
+        hook("hook_started", "PreToolUse", "h2")
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let start = |mode: &str| (Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap(), json!({"subtype":"initialize","mode":mode}));
+        let limit = Duration::from_millis(700);
+
+        let (mut conn, request) = start("hook-long");
+        let began = std::time::Instant::now();
+        let answer = conn.initialize_within(request, limit, Duration::from_secs(10)).await.expect("the hook's time is not counted");
+        assert_eq!(answer, json!({"mode": "hook-long"}));
+        assert!(began.elapsed() >= Duration::from_millis(1500), "answered after {:?}", began.elapsed());
+        let kept: Vec<Value> = (0..3).map(|_| conn.early.pop_front().unwrap()).collect();
+        let subtypes: Vec<&str> = kept.iter().map(|f| f["subtype"].as_str().unwrap()).collect();
+        assert_eq!(subtypes, ["hook_started", "session_title_changed", "hook_response"]);
+        assert!(conn.early.is_empty());
+        conn.cancel().await.unwrap();
+
+        let (mut conn, request) = start("hook-chatty");
+        let answer = conn.initialize_within(request, Duration::from_secs(20), STARTUP_HOOKS_ALLOWANCE).await.expect("progress does not fill the cap");
+        assert_eq!(answer, json!({"mode": "hook-chatty"}));
+        let kept: Vec<Value> = conn.early.drain(..).collect();
+        assert_eq!(kept.len(), 3, "started, the newest progress, response");
+        assert_eq!((kept[1]["subtype"].clone(), kept[1]["stdout"].clone()), (json!("hook_progress"), json!("line 1499")));
+        conn.cancel().await.unwrap();
+
+        let (mut conn, request) = start("hook-forever");
+        let began = std::time::Instant::now();
+        let err = conn.initialize_within(request, limit, Duration::from_millis(800)).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert_eq!(
+            err.to_string(),
+            "Claude did not answer the initialization handshake within 700ms; not counted: 800ms in which Claude reported a SessionStart or Setup hook running"
+        );
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(800) && took < Duration::from_secs(5), "gave up after {took:?}");
+        conn.cancel().await.unwrap();
+
+        let (mut conn, request) = start("other-hook");
+        let began = std::time::Instant::now();
+        let err = conn.initialize_within(request, limit, Duration::from_secs(10)).await.unwrap_err();
+        assert_eq!(err.to_string(), "Claude did not answer the initialization handshake within 700ms");
+        assert!(began.elapsed() < Duration::from_secs(5), "a PreToolUse hook stopped the clock: {:?}", began.elapsed());
+        conn.cancel().await.unwrap();
+        assert_eq!(STARTUP_HOOKS_ALLOWANCE, Duration::from_secs(600), "the SDK's PJ=600000");
     }
 
     #[cfg(unix)]
