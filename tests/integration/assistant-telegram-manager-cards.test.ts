@@ -398,6 +398,7 @@ describe("a card with design pictures", () => {
     const one = "1".repeat(32), two = "2".repeat(32);
     keepShot(one, "index.html", "Light");
     keepShot(two, "variant-2.html", "Dark");
+    const callsBefore = fake.calls.length;
     const before = fake.sent(PHONE).length;
     await report({ kind: "needs_decision", title: "Pick the Kho task look", body: "Reply 1 or 2.", images: [one, two] });
     const card = await until(() => lastWith("Pick the Kho task look"));
@@ -411,13 +412,7 @@ describe("a card with design pictures", () => {
     // Pictures first, then the card that is answered.
     expect(fresh.indexOf(photos[1]!)).toBeLessThan(fresh.indexOf(card));
     expect(card.text).toContain("2 pictures above");
-  });
-
-  it("logs the album's calls", () => {
-    // The album above, kept as evidence beside the other scenarios: two photos in one sendMediaGroup.
-    const at = fake.calls.findLastIndex((c) => c.method === "sendMediaGroup" && String(c.body.media).includes("\"photo\""));
-    expect(at).toBeGreaterThan(-1);
-    logCalls("design-album", at);
+    logCalls("design-album", callsBefore);
   });
 
   it("sends a full-page screenshot as a document, so its text stays readable", async () => {

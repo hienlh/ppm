@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { pictureSendAs, pictureSize, telegramAudio } from "../../../../src/services/telegram/telegram-media-kind.ts";
-import { groupTelegramMedia, type TelegramMediaAs } from "../../../../src/services/telegram/telegram-media-groups.ts";
+import { MEDIA_GROUP_MAX_BYTES, groupTelegramMedia, type TelegramMediaAs } from "../../../../src/services/telegram/telegram-media-groups.ts";
 
 const MB = 1024 * 1024;
 
@@ -112,8 +112,12 @@ describe("groups Telegram accepts", () => {
     expect(split.map((g) => g.length)).toEqual([10, 10, 3]);
   });
 
-  it("starts a new group before 50 MB in all", () => {
-    const groups = groupTelegramMedia([item("document", "a", 30 * MB), item("document", "b", 15 * MB), item("document", "c", 10 * MB)]);
-    expect(names(groups)).toEqual([["a", "b"], ["c"]]);
+  it("starts a new group before 20 MB in all, and sends a file larger than that alone", () => {
+    const groups = groupTelegramMedia([
+      item("document", "a", 12 * MB), item("document", "b", 8 * MB), item("document", "c", 1 * MB),
+      item("document", "clip", 45 * MB), item("document", "d", 1 * MB),
+    ]);
+    expect(groups.every((g) => g.length === 1 || g.reduce((n, i) => n + i.size, 0) <= MEDIA_GROUP_MAX_BYTES)).toBe(true);
+    expect(names(groups)).toEqual([["a", "b"], ["c"], ["clip"], ["d"]]);
   });
 });

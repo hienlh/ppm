@@ -2,7 +2,8 @@
  * The files a report card carries (`payload.files`), sent to a Telegram chat after the card's own
  * message and as replies to it, so they read as part of that card. The card's message keeps its
  * text and buttons (OK, the choices, the one Open in PPM link); the files follow in as few messages
- * as Telegram allows (`groupTelegramMedia`): one group per kind, of up to ten files.
+ * as Telegram allows (`groupTelegramMedia`): one group per kind, of up to ten files, each group a
+ * queue task of its own (`mediaBatchTask`).
  *
  * - **Audio** (MP3, M4A, Ogg, FLAC, WAV, read from the bytes by `telegramAudio`) goes as audio, so
  *   the phone plays it in Telegram's own player with one tap.
@@ -16,16 +17,18 @@
  *
  * Over the Bot API's 50 MB upload limit a video is compressed with ffmpeg first, when the host has
  * it (two-pass, same resolution), and its caption says what it was compressed from. That can take
- * minutes, so those copies go in a second task that joins the queue only once they are ready: the
- * card's other files, and the chat's other messages, are not held up behind ffmpeg. The copy is kept
- * beside PPM's own (one compression however many chats get the card, none on a resend). Files that
- * still cannot go (no ffmpeg, too long, not a video) are named in one short message under the card.
+ * minutes, so each such copy is a task that joins the queue only once it is ready: the card's other
+ * files, and the chat's other messages, are not held up behind ffmpeg. The copy is kept beside
+ * PPM's own (one compression however many chats get the card, none on a resend). Files that still
+ * cannot go (no ffmpeg, too long, not a video) are named in a short message under the card.
  *
- * A group whose upload timed out may well have arrived, so it is sent again at most once, and only
- * that group (`mediaBatchesTask`). Only for a card shown in full: a title-only project gets no
- * files. A copy already pruned (30 days) is left out.
+ * Which group a file joins is decided when the card is queued, from the first bytes of PPM's copy;
+ * the files themselves are read only when their group is sent. A group whose upload timed out may
+ * well have arrived, so it is sent again at most once, and only that group. Only for a card shown
+ * in full: a title-only project gets no files. A copy already pruned (30 days) is left out.
  */
-import { open, readFile, stat } from "node:fs/promises";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import type { AssistantCard } from "../../shared/assistant-cards.ts";
 import { formatFileSize, telegramFilePlan, type CardFile } from "../../shared/card-files.ts";
 import { cardFilePath, cardFileTelegramCopyPath } from "../assistant-cards/card-files-store.ts";
@@ -33,7 +36,7 @@ import { canCompressVideo, compressVideoForTelegram, type CompressResult } from 
 import { escapeTelegramHtml } from "../notification-format.ts";
 import { telegramAudio } from "../telegram/telegram-media-kind.ts";
 import { groupTelegramMedia } from "../telegram/telegram-media-groups.ts";
-import { mediaBatchesTask, type MediaBatch, type MediaBatchItem } from "./assistant-telegram-media-batches.ts";
+import { mediaBatchTask, type MediaBatch, type MediaBatchItem, type MediaBatchOptions } from "./assistant-telegram-media-batches.ts";
 import type { SendTask } from "./assistant-telegram-send-queue.ts";
 
 export interface CardFileTaskDeps {
@@ -47,10 +50,7 @@ export interface CardFileTaskDeps {
   canCompress?: () => boolean;
   compress?: (input: string, output: string) => Promise<CompressResult>;
   read?: (path: string) => Promise<Uint8Array | null>;
-  /** The first bytes of a file, enough to tell audio from anything else. */
-  head?: (path: string) => Promise<Uint8Array | null>;
   exists?: (path: string) => Promise<boolean>;
-  size?: (path: string) => Promise<number>;
 }
 
 /** How one file goes to Telegram, once decided (and, for a large video, once compressed). */
@@ -74,7 +74,7 @@ export function cardFileCaption(file: CardFile, index: number, total: number, op
   return `📎 ${number}${escapeTelegramHtml(file.name)} · ${size}`;
 }
 
-/** The one message naming every file of a batch Telegram cannot take, and why. */
+/** The one message naming the files Telegram cannot take, and why. */
 export function tooLargeHtml(files: Array<{ file: CardFile; why: string }>, linked: boolean): string {
   // No link of its own: the card's message above carries the one link to PPM.
   const where = linked
@@ -85,22 +85,36 @@ export function tooLargeHtml(files: Array<{ file: CardFile; why: string }>, link
   return [head, ...lines, where].join("\n");
 }
 
-const defaultRead = (path: string) => readFile(path).then((b) => new Uint8Array(b), () => null);
+// A view of the bytes read, not a second copy: a 50 MB file is held once.
+const defaultRead = (path: string) => readFile(path).then((b) => new Uint8Array(b.buffer, b.byteOffset, b.byteLength), () => null);
 const defaultExists = (path: string) => stat(path).then((s) => s.isFile() && s.size > 0, () => false);
-const defaultSize = (path: string) => stat(path).then((s) => s.size, () => 0);
-async function defaultHead(path: string): Promise<Uint8Array | null> {
-  let fh;
+
+/** PPM's copy is there and not empty; checked when the card is queued. */
+function keptNow(path: string): boolean {
   try {
-    fh = await open(path, "r");
-    const buf = new Uint8Array(64);
-    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-    return buf.subarray(0, bytesRead);
+    const s = statSync(path);
+    return s.isFile() && s.size > 0;
   } catch {
-    return null;
-  } finally {
-    await fh?.close().catch(() => {});
+    return false;
   }
 }
+
+/** The first 64 bytes of a file: enough to tell audio from anything else. */
+function headNow(path: string): Uint8Array {
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, "r");
+    const buf = new Uint8Array(64);
+    return buf.subarray(0, readSync(fd, buf, 0, buf.length, 0));
+  } catch {
+    return new Uint8Array();
+  } finally {
+    if (fd !== null) try { closeSync(fd); } catch { /* already closed */ }
+  }
+}
+
+const TOO_LARGE = "it is over Telegram's 50 MB limit for bots";
+const NO_FFMPEG = `${TOO_LARGE}, and ffmpeg is not installed on the PPM host to make it smaller`;
 
 /** Compressions under way, by file id: a card sent to two chats is compressed once. */
 const compressing = new Map<string, Promise<CompressResult>>();
@@ -111,14 +125,7 @@ export async function prepareCardFile(file: CardFile, deps: Omit<CardFileTaskDep
   const original = cardFilePath(file.id);
   if (!(await exists(original))) return { kind: "gone" };
   const plan = telegramFilePlan(file, (deps.canCompress ?? canCompressVideo)());
-  if (plan.method === "too_large") {
-    return {
-      kind: "too_large",
-      why: file.kind === "video"
-        ? "it is over Telegram's 50 MB limit for bots, and ffmpeg is not installed on the PPM host to make it smaller"
-        : "it is over Telegram's 50 MB limit for bots",
-    };
-  }
+  if (plan.method === "too_large") return { kind: "too_large", why: file.kind === "video" ? NO_FFMPEG : TOO_LARGE };
   if (plan.method !== "compress") return { kind: "upload", path: original, name: file.name, mime: file.mime };
   const copy = cardFileTelegramCopyPath(file.id);
   // Looked up and started with no await in between, so two chats asking at once share one job.
@@ -130,72 +137,75 @@ export async function prepareCardFile(file: CardFile, deps: Omit<CardFileTaskDep
     compressing.set(file.id, job);
   }
   const made = await job;
-  if (!made.ok) return { kind: "too_large", why: `it is over Telegram's 50 MB limit for bots and could not be made smaller: ${made.why}` };
+  if (!made.ok) return { kind: "too_large", why: `${TOO_LARGE} and could not be made smaller: ${made.why}` };
   return { kind: "upload", path: copy, name: `${file.name.replace(/\.[^.]+$/, "")}.mp4`, mime: "video/mp4", compressedFrom: file.size };
 }
 
-/**
- * The messages for prepared files: their groups in the card's order, then one message for those
- * Telegram cannot take. `at` is each file's place on the card, for its number.
- */
-async function batchesFor(
-  entries: Array<{ file: CardFile; at: number; prepared: PreparedCardFile }>, total: number, deps: CardFileTaskDeps,
-): Promise<MediaBatch[]> {
+/** The message carrying one compressed copy, or saying why it could not be made. */
+async function compressedBatch(file: CardFile, at: number, total: number, deps: CardFileTaskDeps): Promise<MediaBatch | null> {
+  const prepared = await prepareCardFile(file, deps)
+    .catch((err): PreparedCardFile => ({ kind: "too_large", why: `it could not be prepared: ${(err as Error).message}` }));
+  if (prepared.kind === "gone") return null;
+  if (prepared.kind === "too_large") return { kind: "text", html: tooLargeHtml([{ file, why: prepared.why }], deps.viewLink !== undefined) };
   const read = deps.read ?? defaultRead;
-  const head = deps.head ?? defaultHead;
-  const items: MediaBatchItem[] = [];
-  const refused: Array<{ file: CardFile; why: string }> = [];
-  for (const { file, at, prepared } of entries) {
-    if (prepared.kind === "gone") continue;
-    if (prepared.kind === "too_large") { refused.push({ file, why: prepared.why }); continue; }
-    const compressed = prepared.compressedFrom !== undefined;
-    const audio = compressed ? null : telegramAudio((await head(prepared.path)) ?? new Uint8Array());
-    const size = compressed ? await (deps.size ?? defaultSize)(prepared.path) : file.size;
-    items.push({
-      as: audio ? "audio" : "document",
-      filename: prepared.name,
-      mime: audio?.mime ?? prepared.mime,
-      size,
-      caption: cardFileCaption(file, at, total, compressed ? { sentBytes: size } : {}),
-      load: () => read(prepared.path),
-    });
-  }
-  const batches: MediaBatch[] = groupTelegramMedia(items).map((group) => ({ kind: "media", items: group }));
-  if (refused.length) batches.push({ kind: "text", html: tooLargeHtml(refused, deps.viewLink !== undefined) });
-  return batches;
+  const size = await stat(prepared.path).then((s) => s.size, () => 0);
+  return {
+    kind: "media",
+    items: [{
+      as: "document", filename: prepared.name, mime: prepared.mime, size,
+      caption: cardFileCaption(file, at, total, { sentBytes: size }), load: () => read(prepared.path),
+    }],
+  };
+}
+
+/** A task whose message is known only once `batch` settles; nothing is sent for null. */
+function laterTask(chatId: string, batch: Promise<MediaBatch | null>, opts: MediaBatchOptions): SendTask {
+  let inner: SendTask | null = null;
+  let none = false;
+  return {
+    final: true,
+    label: opts.label,
+    run: async (client) => {
+      if (!inner && !none) {
+        const b = await batch;
+        if (b) inner = mediaBatchTask(chatId, b, opts);
+        else none = true;
+      }
+      return inner ? inner.run(client) : { kind: "done" };
+    },
+  };
 }
 
 /**
- * The card's file tasks: one for the files that can go now, and one for the videos being made
- * smaller, which joins the queue once their copies are ready. Empty when the card has no files.
+ * The card's file tasks, in the order they are queued: one per group of the files that can go now,
+ * then one message for those too large, then one per video being made smaller, each joining the
+ * queue once its copy is ready (`ready`). Empty when the card has no files.
  */
 export function cardFileSends(chatId: string, card: AssistantCard, deps: CardFileTaskDeps): CardFileSend[] {
   const files = card.payload.files ?? [];
   const canCompress = (deps.canCompress ?? canCompressVideo)();
-  const now: Array<{ file: CardFile; at: number }> = [];
-  const later: Array<{ file: CardFile; at: number }> = [];
-  files.forEach((file, at) => (telegramFilePlan(file, canCompress).method === "compress" ? later : now).push({ file, at }));
-  const base = { replyTo: deps.replyTo, silent: true, label: `${card.kind} card files` };
-  const sends: CardFileSend[] = [];
-  if (now.length) {
-    sends.push({
-      task: mediaBatchesTask(chatId, {
-        ...base,
-        batches: async () => batchesFor(
-          await Promise.all(now.map(async (e) => ({ ...e, prepared: await prepareCardFile(e.file, deps) }))), files.length, deps),
-      }),
+  const read = deps.read ?? defaultRead;
+  const opts: MediaBatchOptions = { label: `${card.kind} card files`, replyTo: deps.replyTo, silent: true };
+  const items: MediaBatchItem[] = [];
+  const refused: Array<{ file: CardFile; why: string }> = [];
+  const later: CardFileSend[] = [];
+  files.forEach((file, at) => {
+    const plan = telegramFilePlan(file, canCompress).method;
+    if (plan === "compress") {
+      const batch = compressedBatch(file, at, files.length, deps);
+      later.push({ task: laterTask(chatId, batch, { ...opts, label: `${card.kind} card compressed video` }), ready: batch.catch(() => null) });
+      return;
+    }
+    const path = cardFilePath(file.id);
+    if (!keptNow(path)) return;
+    if (plan === "too_large") { refused.push({ file, why: file.kind === "video" ? NO_FFMPEG : TOO_LARGE }); return; }
+    const audio = telegramAudio(headNow(path));
+    items.push({
+      as: audio ? "audio" : "document", filename: file.name, mime: audio?.mime ?? file.mime, size: file.size,
+      caption: cardFileCaption(file, at, files.length), load: () => read(path),
     });
-  }
-  if (later.length) {
-    // Never rejects: a failed compression is a "too large" answer, and anything else is caught here.
-    const prepared = Promise.all(later.map(async (e) => ({
-      ...e,
-      prepared: await prepareCardFile(e.file, deps).catch((err): PreparedCardFile => ({ kind: "too_large", why: `it could not be prepared: ${(err as Error).message}` })),
-    })));
-    sends.push({
-      task: mediaBatchesTask(chatId, { ...base, label: `${card.kind} card compressed video`, batches: async () => batchesFor(await prepared, files.length, deps) }),
-      ready: prepared,
-    });
-  }
-  return sends;
+  });
+  const sends: CardFileSend[] = groupTelegramMedia(items).map((group) => ({ task: mediaBatchTask(chatId, { kind: "media", items: group }, opts) }));
+  if (refused.length) sends.push({ task: mediaBatchTask(chatId, { kind: "text", html: tooLargeHtml(refused, deps.viewLink !== undefined) }, opts) });
+  return [...sends, ...later];
 }

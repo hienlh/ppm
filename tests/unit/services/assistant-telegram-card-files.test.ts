@@ -124,13 +124,15 @@ describe("a card's files on Telegram", () => {
     expect(fake.sent(chat).slice(1).map((m) => m.file?.method)).toEqual(["sendDocument", "sendDocument"]);
   });
 
-  it("split more than ten files, and keep a group under 50 MB", async () => {
+  it("split more than ten files into groups of ten at most", async () => {
     const twelve = await Promise.all(Array.from({ length: 12 }, (_, i) => keep(`n${i}.pdf`, Buffer.from(`%PDF-1.7 ${i}`))));
     const chat = 110;
     await sendCardFiles(chat, twelve);
-    const albums = fake.sent(chat).slice(1).map((m) => m.file?.album);
-    expect(albums.filter((a) => a === albums[0])).toHaveLength(10);
-    expect(albums.slice(10).every((a) => a === albums[10] && a !== albums[0])).toBe(true);
+    const sent = fake.sent(chat).slice(1);
+    expect(sent.map((m) => m.file?.filename)).toEqual(twelve.map((f) => f.name));
+    const albums = sent.map((m) => m.file?.album);
+    expect(albums.slice(0, 10).every((a) => a !== undefined && a === albums[0])).toBe(true);
+    expect(albums.slice(10).every((a) => a !== undefined && a === albums[10] && a !== albums[0])).toBe(true);
   });
 
   it("name every file Telegram cannot take in one message, with no link of its own", async () => {
@@ -195,9 +197,10 @@ describe("a card's files on Telegram", () => {
     expect(fake.lastText(chat)).toContain("could not be made smaller: the video is too long");
   });
 
-  it("send a group whose upload may have arrived once more, never more, and never the groups before it", async () => {
+  it("send a group whose upload may have arrived once more, never more; the other groups are tasks of their own", async () => {
     const files = [await keep("one.pdf", Buffer.from("%PDF-1.7 a")), await keep("two.pdf", Buffer.from("%PDF-1.7 b")), await keep("song.mp3", MP3), await keep("tune.mp3", MP3)];
-    const [{ task }] = cardFileSends("106", cardWith(files), { replyTo: () => undefined });
+    const sends = cardFileSends("106", cardWith(files), { replyTo: () => undefined });
+    expect(sends).toHaveLength(2);
     const calls: string[] = [];
     const timedOut = { ok: false as const, errorCode: null, description: "timed out", maybeSent: true as const };
     const stub = {
@@ -207,11 +210,28 @@ describe("a card's files on Telegram", () => {
       },
     };
     const c = stub as unknown as TelegramBotClient;
-    expect(await task!.run(c)).toEqual({ kind: "retry", afterMs: MAYBE_SENT_RESEND_MS, why: "timed out" });
-    const second = await task!.run(c);
-    expect(second.kind).toBe("failed");
+    const [docs, audio] = sends.map((s) => s.task);
+    expect(await docs!.run(c)).toEqual({ kind: "done" });
+    expect(await audio!.run(c)).toEqual({ kind: "retry", afterMs: MAYBE_SENT_RESEND_MS, why: "timed out" });
+    expect((await audio!.run(c)).kind).toBe("failed");
     // The document group once; the audio group twice (the one resend); nothing a third time.
     expect(calls).toEqual(["document", "audio", "audio"]);
+  });
+
+  it("send nothing more to a chat that stopped receiving after the first group", async () => {
+    const chat = 111;
+    const files = [await keep("p1.pdf", Buffer.from("%PDF-1.7 p1")), await keep("p2.pdf", Buffer.from("%PDF-1.7 p2")), await keep("s1.mp3", MP3), await keep("s2.mp3", MP3)];
+    let allowed = true;
+    const queue = new AssistantTelegramSendQueue(client, { canSend: () => allowed, scaleDelay: () => 1 });
+    const before = fake.calls.length;
+    const sends = cardFileSends(String(chat), cardWith(files), { replyTo: () => undefined });
+    // The chat is disconnected as soon as the first group has gone.
+    const first = sends[0]!.task;
+    queue.enqueue(String(chat), { ...first, run: async (c) => { const out = await first.run(c); allowed = false; return out; } });
+    for (const { task } of sends.slice(1)) queue.enqueue(String(chat), task);
+    await queue.whenIdle();
+    expect(fake.calls.slice(before).filter((c) => c.method === "sendMediaGroup")).toHaveLength(1);
+    expect(fake.sent(chat).map((m) => m.file?.method)).toEqual(["sendDocument", "sendDocument"]);
   });
 
   it("refuse an upload over the Bot API's limit before sending anything", async () => {

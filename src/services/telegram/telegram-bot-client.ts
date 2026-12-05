@@ -15,7 +15,9 @@ import { createLogger } from "../logger.ts";
 import { turnSecretScrubber } from "../vault/turn-secret-scrubber.ts";
 import { BOT_TOKEN_RE, botFileUrl, botMethodUrl, scrubToken } from "./telegram-api-base.ts";
 import { scrubVaultForTelegramHtml, splitTelegramHtml, stripTelegramHtml } from "./telegram-html-format.ts";
-import { mediaFamily, type TelegramMediaAs } from "./telegram-media-groups.ts";
+import {
+  MAX_TELEGRAM_ALBUM, MAX_TELEGRAM_CAPTION, MAX_TELEGRAM_PHOTO_BYTES, MAX_TELEGRAM_UPLOAD_BYTES, mediaFamily, type TelegramMediaAs,
+} from "./telegram-media-limits.ts";
 import type {
   InlineKeyboardMarkup,
   TelegramApiResult,
@@ -64,10 +66,8 @@ export interface TelegramBotClientOptions {
 const UPDATE_TYPES = ["message", "callback_query"] as const;
 const DOWNLOAD_TIMEOUT_MS = 30_000;
 const UPLOAD_TIMEOUT_MS = 60_000;
-/** Telegram's own limits: 10 MB a photo, 2 to 10 items in one album, 1024 characters of caption. */
-export const MAX_TELEGRAM_PHOTO_BYTES = 10 * 1024 * 1024;
-export const MAX_TELEGRAM_ALBUM = 10;
-export const MAX_TELEGRAM_CAPTION = 1024;
+// Telegram's own limits live in `telegram-media-limits.ts`; re-exported for the callers that read them here.
+export { MAX_TELEGRAM_ALBUM, MAX_TELEGRAM_CAPTION, MAX_TELEGRAM_PHOTO_BYTES, MAX_TELEGRAM_UPLOAD_BYTES } from "./telegram-media-limits.ts";
 
 /** One picture to upload: its bytes, a file name Telegram shows, and an HTML caption. */
 export interface TelegramPhotoUpload {
@@ -75,9 +75,6 @@ export interface TelegramPhotoUpload {
   filename: string;
   caption?: string;
 }
-/** What the Bot API takes in one `sendVideo` or `sendDocument`. */
-export const MAX_TELEGRAM_UPLOAD_BYTES = 50 * 1024 * 1024;
-
 /** One file to upload with the call that shows it best (`telegramFilePlan` picks it). */
 export interface TelegramFileUpload {
   method: "sendPhoto" | "sendVideo" | "sendAudio" | "sendDocument";

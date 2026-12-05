@@ -1746,16 +1746,18 @@ original pictures, a PDF, a zip. The user gets them in PPM and on Telegram.
   has an address for the phone (`notificationLink`: the tunnel, else the Tailscale Service, else
   localhost), each name links to its viewer page. The card's message keeps the text and the
   buttons (a media group cannot carry buttons) and is the one message with a link to PPM. The
-  files follow as silent replies to it, grouped (`groupTelegramMedia`, sent by
-  `assistant-telegram-media-batches.ts`): audio together, everything else together, at most ten
-  files and 50 MB per group, a group of one sent by the call for its kind. **Audio** (MP3, M4A,
+  files follow as silent replies to it, grouped (`groupTelegramMedia`): audio together, everything
+  else together, at most ten files and 20 MB per group (the Bot API states 50 MB per file, nothing
+  for a whole group, so a larger file goes on its own), a group of one sent by the call for its
+  kind. Each group is a send-queue task of its own (`assistant-telegram-media-batches.ts`), so the
+  queue checks the chat may still receive it and gives it its own deadline. **Audio** (MP3, M4A,
   Ogg, FLAC, WAV, read from the bytes by `telegramAudio`) goes as audio, so it plays with one tap;
   a group Telegram refuses as audio (it documents only MP3 and M4A) goes again as documents.
   **Everything else goes as a document** (`telegramFilePlan`), pictures and videos included: a
   document arrives byte for byte, `sendPhoto` re-encodes a picture as a smaller JPEG, and
   `sendVideo` plays in Telegram's player, which may show a lower-quality copy. Captions carry the
   number, name and size and no link. A group whose upload may have arrived is sent again once at
-  most, and only that group: the card and the groups before it are not sent again. The Bot API
+  most, and only that group: the card and the other groups are not sent again. The Bot API
   takes 50 MB at most per upload. A larger video is compressed with ffmpeg when the host has it
   (`card-file-video-compress.ts`): two-pass H.264 at a bitrate worked out from the clip's length
   to land near 47 MB, at the same resolution and frame rate, AAC 128 kbps, four threads, one

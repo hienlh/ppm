@@ -4,22 +4,21 @@
  * documents, audio only with audio. A family therefore becomes one group, or several of at most
  * {@link MAX_TELEGRAM_ALBUM} items; the families come in the order their first file had.
  *
- * A group is also kept to {@link MAX_TELEGRAM_UPLOAD_BYTES} (50 MB) in all. The Bot API states its
- * 50 MB limit per file and says nothing of one request carrying ten such files; a group that stays
- * under one file's limit is known to go, and a card's files are rarely that large.
+ * A group is also kept to {@link MEDIA_GROUP_MAX_BYTES} (20 MB) in all. The Bot API states its
+ * 50 MB limit per file and says nothing of one request carrying ten files; one request near 50 MB
+ * refused as a whole would lose up to ten files at once, while a single file up to 50 MB is known
+ * to go. So a file too large to share a group goes on its own, and a card's usual files (voice
+ * notes, PDFs, screenshots) still fit in one group.
  *
  * A group of one item is sent with the call for its kind (`sendPhoto`, `sendDocument`, ...), since
  * `sendMediaGroup` refuses a single item.
  */
-import { MAX_TELEGRAM_ALBUM, MAX_TELEGRAM_UPLOAD_BYTES } from "./telegram-bot-client.ts";
+import { MAX_TELEGRAM_ALBUM, mediaFamily, type TelegramMediaAs } from "./telegram-media-limits.ts";
 
-/** How Telegram shows one file. */
-export type TelegramMediaAs = "photo" | "video" | "audio" | "document";
+export { mediaFamily, type TelegramMediaAs };
 
-/** Which items may share a `sendMediaGroup`. */
-export function mediaFamily(as: TelegramMediaAs): "visual" | "audio" | "document" {
-  return as === "photo" || as === "video" ? "visual" : as;
-}
+/** The most bytes one `sendMediaGroup` carries in all; see the header. */
+export const MEDIA_GROUP_MAX_BYTES = 20 * 1024 * 1024;
 
 /** Splits `items` into groups Telegram accepts; each keeps the items' order within its family. */
 export function groupTelegramMedia<T extends { as: TelegramMediaAs; size: number }>(items: readonly T[]): T[][] {
@@ -33,7 +32,7 @@ export function groupTelegramMedia<T extends { as: TelegramMediaAs; size: number
     let current: T[] = [];
     let bytes = 0;
     for (const item of members) {
-      if (current.length && (current.length >= MAX_TELEGRAM_ALBUM || bytes + item.size > MAX_TELEGRAM_UPLOAD_BYTES)) {
+      if (current.length && (current.length >= MAX_TELEGRAM_ALBUM || bytes + item.size > MEDIA_GROUP_MAX_BYTES)) {
         groups.push(current);
         current = [];
         bytes = 0;

@@ -17,7 +17,7 @@
  * No separate preview picture is sent beside a document: Telegram already shows an image document
  * with its own thumbnail, and a second message per picture is exactly what was complained about.
  */
-import { MAX_TELEGRAM_PHOTO_BYTES } from "./telegram-bot-client.ts";
+import { MAX_TELEGRAM_PHOTO_BYTES } from "./telegram-media-limits.ts";
 
 /** Longest side Telegram keeps for a photo; anything larger is shrunk to it. */
 export const PHOTO_MAX_SIDE = 1280;
