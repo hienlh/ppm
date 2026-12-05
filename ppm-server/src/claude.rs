@@ -7,6 +7,29 @@ use tokio::{
     sync::oneshot,
 };
 use crate::provider_input::ProviderInput;
+use std::time::Duration;
+
+/// How long a whole handshake may take: the SDK's default `initializeTimeoutMs`, 60000 ms
+/// (`var dS=60000` in @anthropic-ai/claude-agent-sdk 0.3.322 `sdk.mjs`; `sdk.d.ts` 2944-2947 and 10131-10139).
+/// Unlike the SDK, time a SessionStart or Setup hook reports running is counted too.
+pub(crate) const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The most frames the CLI may write before it answers a handshake, kept for the turn loop.
+const EARLY_FRAMES_MAX: usize = 1000;
+/// The most bytes those frames may hold, counted as the CLI wrote them.
+const EARLY_BYTES_MAX: usize = 8 * 1024 * 1024;
+/// How much of the CLI's own refusal text is passed on (characters), after its secrets are taken out.
+const REFUSAL_MAX_CHARS: usize = 300;
+
+/// The CLI's refusal as PPM passes it on to a chat, a schedule's log, a notification or the database:
+/// on one line, its secrets taken out (TS `log-redact.ts` rules) and then capped, so a cut never leaves half a secret.
+fn refusal_text(raw: &str) -> String {
+    let one_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = crate::logs::redact::redact_secrets_only(&one_line);
+    match clean.char_indices().nth(REFUSAL_MAX_CHARS) {
+        Some((at, _)) => format!("{}…", &clean[..at]),
+        None => clean,
+    }
+}
 
 /// Newline-delimited JSON on the pinned Claude CLI's stdio transport.
 pub struct Connection {
@@ -18,6 +41,8 @@ pub struct Connection {
     partial_frame: Vec<u8>,
     /// Frames the CLI wrote before it answered a handshake, handed to the next `receive` calls in order.
     early: VecDeque<Value>,
+    /// The size of the frame `receive_frame` last parsed, as the CLI wrote it.
+    last_frame_len: usize,
     /// Control requests PPM itself sent outside the turn (`/btw`, `/context-usage`), answered by id as frames are read.
     /// Closed, failing every waiter, when the output ends or the connection is dropped.
     router: RouterCloser,
@@ -231,6 +256,7 @@ impl Connection {
             output,
             partial_frame: Vec::new(),
             early: VecDeque::new(),
+            last_frame_len: 0,
             router: RouterCloser::default(),
         })
     }
@@ -308,6 +334,7 @@ impl Connection {
             self.output.consume(count + usize::from(newline.is_some()));
             if newline.is_some() {
                 let result = serde_json::from_slice(bytes);
+                self.last_frame_len = bytes.len();
                 bytes.clear();
                 return Ok(result?);
             }
@@ -319,6 +346,21 @@ impl Connection {
     }
 
     pub async fn initialize_with(&mut self, request:Value) -> io::Result<Value> {
+        self.initialize_within(request, INITIALIZE_TIMEOUT).await
+    }
+
+    /// The handshake, all of it (the write and every frame read until the answer) within `deadline`.
+    pub(crate) async fn initialize_within(&mut self, request: Value, deadline: Duration) -> io::Result<Value> {
+        match tokio::time::timeout(deadline, self.handshake(request)).await {
+            Ok(answer) => answer,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Claude did not answer the initialization handshake within {deadline:?}"),
+            )),
+        }
+    }
+
+    async fn handshake(&mut self, request: Value) -> io::Result<Value> {
         let id = uuid::Uuid::new_v4().to_string();
         self.send(
             &json!({"type":"control_request","request_id":id,"request":request}),
@@ -326,10 +368,22 @@ impl Connection {
         .await?;
         // The answer is matched by its request id, as the SDK does (`pendingControlResponses`): a CLI resuming a chat
         // may first write a title change or orphaned tasks' notices, which the turn loop still gets, in order.
+        let (mut frames, mut bytes) = (0usize, 0usize);
         loop {
             let frame = self.receive_routed().await?;
             let response = &frame["response"];
             if frame["type"] != "control_response" {
+                frames += 1;
+                bytes += self.last_frame_len;
+                if frames > EARLY_FRAMES_MAX || bytes > EARLY_BYTES_MAX {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Claude wrote more than {EARLY_FRAMES_MAX} messages or {} MiB before answering the initialization handshake",
+                            EARLY_BYTES_MAX >> 20
+                        ),
+                    ));
+                }
                 self.early.push_back(frame);
                 continue;
             }
@@ -340,7 +394,7 @@ impl Connection {
             if response["subtype"] == "success" {
                 return Ok(response["response"].clone());
             }
-            let reason = response["error"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let reason = response["error"].as_str().map(refusal_text).filter(|s| !s.is_empty());
             return Err(io::Error::other(match reason {
                 Some(reason) => format!("Claude rejected the initialization handshake: {reason}"),
                 None => "Claude rejected the initialization handshake".to_owned(),
@@ -620,6 +674,73 @@ for line in sys.stdin:
         let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
         let err = tokio::time::timeout(quick, conn.initialize_with(json!({"subtype":"initialize","refuse":true}))).await.unwrap().unwrap_err();
         assert_eq!(err.to_string(), "Claude rejected the initialization handshake: Unknown hook callback: capture-write");
+        conn.cancel().await.unwrap();
+    }
+
+    /// A CLI that writes a notice (or an answer to someone else) and then goes quiet with its output open fails the
+    /// handshake within its deadline; one that keeps writing fails once the frames kept for the turn loop pass their cap;
+    /// a refusal is passed on with its secrets out, on one line, capped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initialize_gives_up_on_a_cli_that_never_answers_or_floods_and_scrubs_its_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli.py");
+        std::fs::write(&cli, r#"#!/usr/bin/env python3
+import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    f = json.loads(line)
+    mode = f.get("request", {}).get("mode")
+    rid = f.get("request_id")
+    if mode == "silent":
+        send({"type": "system", "subtype": "session_title_changed", "title": "t"})
+    elif mode == "wrong-id":
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": "someone-else", "response": {}}})
+    elif mode == "flood-frames":
+        for i in range(1001):
+            send({"type": "system", "subtype": "task_notification", "task_id": "t%d" % i, "status": "stopped"})
+    elif mode == "flood-bytes":
+        for i in range(9):
+            send({"type": "system", "subtype": "status", "pad": "x" * (1024 * 1024)})
+    elif mode == "secret":
+        error = "Invalid key sk-ant-api03-" + "A" * 40 + "\nAuthorization: Bearer abcdefghijklmnopqrstu\n" + "y" * 1000
+        send({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": error}})
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let start = |mode: &str| (Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap(), json!({"subtype":"initialize","mode":mode}));
+
+        for mode in ["silent", "wrong-id"] {
+            let (mut conn, request) = start(mode);
+            let began = std::time::Instant::now();
+            let err = conn.initialize_within(request, Duration::from_millis(500)).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{mode}: {err}");
+            assert_eq!(err.to_string(), "Claude did not answer the initialization handshake within 500ms");
+            assert!(began.elapsed() < Duration::from_secs(5), "{mode}: gave up after {:?}", began.elapsed());
+            conn.cancel().await.unwrap();
+        }
+        assert_eq!(INITIALIZE_TIMEOUT, Duration::from_secs(60), "the SDK's default initializeTimeoutMs");
+
+        for mode in ["flood-frames", "flood-bytes"] {
+            let (mut conn, request) = start(mode);
+            let began = std::time::Instant::now();
+            let err = conn.initialize_within(request, Duration::from_secs(30)).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{mode}: {err}");
+            assert_eq!(err.to_string(), "Claude wrote more than 1000 messages or 8 MiB before answering the initialization handshake");
+            assert!(began.elapsed() < Duration::from_secs(20), "{mode}: the cap, not the deadline, ended it");
+            assert!(conn.early.len() <= EARLY_FRAMES_MAX, "{mode}: kept {}", conn.early.len());
+            conn.cancel().await.unwrap();
+        }
+
+        let (mut conn, request) = start("secret");
+        let err = conn.initialize_within(request, Duration::from_secs(10)).await.unwrap_err().to_string();
+        let reason = err.strip_prefix("Claude rejected the initialization handshake: ").expect(&err);
+        assert!(reason.starts_with("Invalid key [REDACTED] Authorization: [REDACTED]"), "{reason}");
+        assert!(!err.contains("sk-ant-api03") && !err.contains("abcdefghijklmnop") && !err.contains('\n'), "{err}");
+        assert_eq!(reason.chars().count(), REFUSAL_MAX_CHARS + 1, "capped, with an ellipsis: {reason}");
+        assert!(reason.ends_with("y…"));
         conn.cancel().await.unwrap();
     }
 
