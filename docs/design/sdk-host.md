@@ -317,8 +317,9 @@ rename must never produce an error or an empty chat:
     `""`, the self-proxy rule blanks both keys (`:573`, `:582-585`), and the `base_url` precedence follows `:577-579`.
   - Plus `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`/`CLAUDE_CODE_ENABLE_TASKS`, `CLAUDE_CODE_DISABLE_ARTIFACT`,
     `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_ENTRYPOINT=ppm`, and the session-process env (`apply_cli_env`).
-  - The cache-TTL reader (`claude_warm.rs:212`, `credential_cache_ttl_ms`) keeps reading the same precedence, so
-    the two cannot disagree. It uses that one function too.
+  - The cache-TTL reader (`claude_warm.rs:211`, `credential_cache_ttl_ms`) is a function of its own, the port of
+    TS `promptCacheTtlMs` (`claude-agent-sdk.ts:1046`). It does not call `query_env`; it reads the same precedence
+    (settings, account, shell), so the two agree only as long as both follow it.
   - The host passes `env` untouched and never merges its own `process.env`. It is started with a cleared env (§3),
     so nothing of the server's env reaches the CLI unless Rust put it in `env`.
   - **Test:** as TS (`claude-agent-sdk.ts:565`), a key in the server's own env with no setting or account is the

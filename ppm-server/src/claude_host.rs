@@ -134,12 +134,12 @@ impl HostLink {
 
 impl Drop for HostLink {
     /// A connection dropped without `cancel`/`finish` (a warm CLI evicted, a turn's task cut) ends its query, as
-    /// `kill_on_drop` ends a child.
+    /// `kill_on_drop` ends a child, with a Stop's 3 s grace: the session's next open waits for this close.
     fn drop(&mut self) {
         if self.closed {
             return;
         }
-        close_in_background(self.host.clone(), self.session.clone(), self.q.clone(), json!({"q": self.q}), true);
+        close_in_background(self.host.clone(), self.session.clone(), self.q.clone(), json!({"q": self.q, "groupGraceMs": CANCEL_GRACE_MS}), true);
     }
 }
 

@@ -212,6 +212,37 @@ async fn close_waits_for_a_cli_that_ignores_sigterm_and_kills_its_group() {
     host.shutdown().await;
 }
 
+/// A close already waiting out a long grace (a dropped link's) is brought forward by a later, shorter one (a Stop):
+/// the group is killed at the shorter grace, and both closes answer then.
+#[tokio::test]
+async fn a_later_close_brings_the_group_kill_forward() {
+    let f = fixture();
+    let (config, _logs) = config(&f.home);
+    let host = SdkHost::start(config);
+    ready(&host, 1).await;
+    let session = "44444444-4444-4444-8444-444444444444";
+    let _rx = host.watch_query("q4", Some(session));
+    let opened = host
+        .request("query.open", json!({"q": "q4", "options": f.options(session, &[("FAKE_CLI_IGNORE_TERM", "1")]), "canUseTool": true}))
+        .await
+        .unwrap();
+    let pid = opened["pid"].as_u64().unwrap() as u32;
+    host.request("query.control", json!({"q": "q4", "method": "initializationResult"})).await.unwrap();
+    let started = std::time::Instant::now();
+    let first = {
+        let host = host.clone();
+        tokio::spawn(async move { host.request("query.close", json!({"q": "q4", "groupGraceMs": 20000})).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second = host.request("query.close", json!({"q": "q4", "groupGraceMs": 500})).await.unwrap();
+    assert_eq!(second["exited"], true, "{second}");
+    assert!(!alive(pid));
+    let first = first.await.unwrap().unwrap();
+    assert_eq!(first["exited"], true, "{first}");
+    assert!(started.elapsed() < Duration::from_secs(5), "killed at the shorter grace: {:?}", started.elapsed());
+    host.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_resume_kills_the_session_s_previous_cli_first() {
     let f = fixture();
