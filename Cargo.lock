@@ -2737,6 +2737,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ppm-sdk-host"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "libc",
+ "memchr",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ppm-server"
 version = "0.28.0-rc.1"
 dependencies = [

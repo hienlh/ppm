@@ -1,5 +1,5 @@
 [workspace]
-members = ["ppm-walk", "ppm-server"]
+members = ["ppm-walk", "ppm-server", "ppm-sdk-host"]
 resolver = "2"
 
 [profile.dev.package.ppm-server]

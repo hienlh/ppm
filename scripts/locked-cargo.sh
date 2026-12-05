@@ -3,7 +3,8 @@
 #   scripts/locked-cargo.sh build <dest-dir>   build ppm-server from THIS checkout, copy that exact binary to <dest-dir>
 #                                              (a suite binary: built with --features contract-tests, never a release)
 #   scripts/locked-cargo.sh test [cargo test args]
-#   scripts/locked-cargo.sh fetch              resolve Cargo.lock after a Cargo.toml edit (the only mode without --locked)
+#   scripts/locked-cargo.sh pkg <test|build|check|clippy> <package> [args]   one small crate (ppm-sdk-host) on its own
+#   scripts/locked-cargo.sh fetch             resolve Cargo.lock after a Cargo.toml edit (the only mode without --locked)
 # LOCKED_CARGO_JOBS sets build's -j (default 8).
 # A worktree uses a dedicated target and keeps its verified suite binary separately.
 # It takes the one build/copy lock shared by main, h1 and h2 BEFORE the capacity checks and holds it through the
@@ -39,6 +40,14 @@ scope() {
 cd "$repo"
 case "$mode" in
 test) scope cargo test --locked -j 2 -p ppm-server "$@" ;;
+# A small workspace crate on its own (ppm-sdk-host), whose tests fit the 8G scope that ppm-server's no longer do.
+pkg)
+    sub=${1:?pkg <test|build|check|clippy> <package> [args]}
+    pkg=${2:?package}
+    shift 2
+    case "$sub" in test|build|check|clippy) ;; *) echo "pkg: $sub is not test, build, check or clippy" >&2; exit 2 ;; esac
+    case "$pkg" in ppm-server) echo "pkg: use the test or build mode for ppm-server" >&2; exit 2 ;; esac
+    scope cargo "$sub" --locked -j 2 -p "$pkg" "$@" ;;
 fetch) scope cargo fetch ;;
 build)
     dest=${1:?destination directory}
