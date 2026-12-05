@@ -46,8 +46,10 @@ const orgRow = (db: Database, key: string) => db.query(
 const version = (db: Database) => (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
 
 describe("migration 88", () => {
-  it("is the current schema version", () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(88);
+  // Later migrations run after 88, so a database that completes this one ends at the current
+  // version; the step itself is what these tests are about.
+  it("is a step the current schema includes", () => {
+    expect(CURRENT_SCHEMA_VERSION).toBeGreaterThanOrEqual(88);
     expect(version(databaseAt87())).toBe(87);
   });
 
@@ -56,7 +58,7 @@ describe("migration 88", () => {
     const held: Rules = { approved: "- a", accepted: "- a\n- b", proposed: "- a\n- c", hash: "f".repeat(64), at: 1234 };
     manager(db, "/work/ppm", held);
     runMigrations(db);
-    expect(version(db)).toBe(88);
+    expect(version(db)).toBe(CURRENT_SCHEMA_VERSION);
     expect(orgRow(db, "/work/ppm")).toEqual(held);
     expect(db.query("SELECT rules_approved, rules_accepted, rules_proposed, rules_pending_hash FROM manager_chats").get())
       .toEqual({ rules_approved: "- a", rules_accepted: "- a\n- b", rules_proposed: "- a\n- c", rules_pending_hash: held.hash });
@@ -113,9 +115,9 @@ describe("migration 88", () => {
     expect(warnings).toEqual(["Migration 88 left the existing rules layer of project /work/edited as it is: it differs from the manager rules columns"]);
     expect(orgRow(db, "/work/edited")).toMatchObject({ approved: "- layer", at: 9 });
     expect(orgRow(db, "/work/good")?.approved).toBe("- good");
-    // Through the migration itself: it completes at 88.
+    // Through the migration itself: it completes, and the steps after it run too.
     runMigrations(db);
-    expect(version(db)).toBe(88);
+    expect(version(db)).toBe(CURRENT_SCHEMA_VERSION);
   });
 
   it("stops and keeps nothing when a project's copy does not match, naming the project", () => {
@@ -138,7 +140,7 @@ describe("migration 88", () => {
     runMigrations(db);
     db.exec("PRAGMA user_version = 87");
     runMigrations(db);
-    expect(version(db)).toBe(88);
+    expect(version(db)).toBe(CURRENT_SCHEMA_VERSION);
     expect(db.query("SELECT COUNT(*) AS n FROM org_rules_history").get()).toEqual({ n: 1 });
   });
 });
