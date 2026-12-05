@@ -25,6 +25,8 @@ import { minimalPdf } from "../../../helpers/minimal-pdf.ts";
 import { deliverUserWords, userWordsContent } from "../../../../src/server/ws/chat-user-words.ts";
 import { replyToCard, type CardReplyDeps } from "../../../../src/services/assistant-cards/card-reply-actions.ts";
 import { decodeMessageBlocks } from "../../../../src/shared/chat-message-blocks.ts";
+import { sentFileGrants } from "../../../../src/services/assistant/assistant-sent-file-grants.ts";
+import { canonicalPath } from "../../../../src/services/design/design-tool-policy.ts";
 
 const fake = useFakeTelegram();
 const client = clientFor(fake);
@@ -89,6 +91,9 @@ describe("a document sent to the Assistant", () => {
     // No image payload: the file is named, not inlined.
     expect(message[0]!.opts.images).toBeUndefined();
     expect(texts(fake, chat)).toContain("📎 Received file Dev Contract Template.pdf.");
+    // The session it reached may read it without a card; no other session may.
+    expect(sentFileGrants.forSessions([SESSION])).toContain(canonicalPath(path)!);
+    expect(sentFileGrants.forSessions(["another-session"])).not.toContain(canonicalPath(path)!);
   });
 
   it("goes alone, with no caption", async () => {
@@ -214,6 +219,7 @@ describe("a document sent to the Assistant", () => {
     }
     expect(texts(fake, chat).join("\n")).toContain("Not sent: the chat is gone");
     expect(uploads().filter((n) => n.endsWith("-tg-unsent.pdf"))).toHaveLength(0);
+    expect(sentFileGrants.forSessions([SESSION]).some((p) => p.endsWith("-tg-unsent.pdf"))).toBe(false);
   });
 
   it("is deleted again when the card the reply answers refuses it", async () => {

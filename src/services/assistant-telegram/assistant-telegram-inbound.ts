@@ -23,6 +23,7 @@ import { setQuietWhileInPpm } from "./assistant-telegram-silence.ts";
 import { fetchPhoto, fetchPhotos } from "./assistant-telegram-photos.ts";
 import { discardStoredFiles, takeDocuments } from "./assistant-telegram-documents.ts";
 import { withSentFiles, type SentFile } from "../../shared/sent-file-message.ts";
+import { sentFileGrants } from "../assistant/assistant-sent-file-grants.ts";
 import { MAX_REPLY_IMAGE_BYTES, REPLY_IMAGE_SIZE_TEXT } from "../assistant-cards/card-reply-images.ts";
 import { sendMessageTask, type AssistantTelegramSendQueue } from "./assistant-telegram-send-queue.ts";
 import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
@@ -722,6 +723,8 @@ export class AssistantTelegramInbound {
       });
       sent = result.ok;
       if (!result.ok) this.reply(chatId, `⚠️ Not sent: ${escapeTelegramHtml(result.error)}`);
+      // The files reached this session: it may read them without asking (only it, only these).
+      else if (files.length) sentFileGrants.grant(result.sessionId ?? bound.sessionId, files.map((f) => f.path));
     } catch (e) {
       const message = e instanceof BindingError ? e.message : "PPM could not start a conversation; see its log.";
       if (!(e instanceof BindingError)) log.warn(`Telegram chat ${chatId}: could not deliver: ${(e as Error).message}`);

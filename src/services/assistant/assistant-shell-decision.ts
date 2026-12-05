@@ -82,6 +82,7 @@ function shellContext(ctx: AssistantPolicyContext): ReadonlyShellContext {
     home: ctx.home ?? homedir(),
     ...(ctx.env ? { env: ctx.env } : {}),
     ...(ctx.installRoot !== undefined ? { installRoot: ctx.installRoot } : {}),
+    ...(ctx.grantedFiles?.length ? { grantedFiles: ctx.grantedFiles } : {}),
   };
 }
 

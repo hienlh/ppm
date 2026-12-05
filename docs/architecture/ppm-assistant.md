@@ -1476,7 +1476,12 @@ in `assistant_cards` (migration 65) and announced on `/ws/global` as `assistant:
   are data, never to be run (`src/shared/sent-file-message.ts`); the bot answers "📎 Received file
   <name>." Only the bridge may name such a file in a card reply (`sentFiles` in
   `card-reply-actions.ts`, checked again by `deliverUserWords`), and a file whose message is not
-  sent is deleted. A GIF or a video, which Telegram also files as a document, is not one. And so
+  sent is deleted. A GIF or a video, which Telegram also files as a document, is not one. The
+  Assistant session the message reached may read that one file without a card, though it lies in
+  the private PPM folder (`assistant-sent-file-grants.ts`, in memory, recorded only once the
+  message was delivered): a Read of its exact real path, or a read-only command naming it. A
+  search of the uploads folder, a composer upload, another session's file and any path the AI
+  makes up still ask. And so
   does a voice message, once read: its transcript goes as the words and
   the server writes the voice part (`voice` on the reply: from the Telegram channel, or from PPM's
   screen with the upload route's receipt for that recording; see `ai-chat-and-providers.md` →

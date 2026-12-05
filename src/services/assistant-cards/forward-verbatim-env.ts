@@ -49,7 +49,7 @@ export const realForwardEnv: ForwardEnv = {
   now: () => assistantClock.now(),
   managerTarget: managerTargetOf,
   deliverUserWords: async (input) => (await import("../../server/ws/chat-user-words.ts")).deliverUserWords(input),
-  async sendToAssistant(text, card, images) {
+  async sendToAssistant(text, card, images, files) {
     const main = mainSessionId();
     const control = chatControl();
     if (!main || !control) return { ok: false, error: "There is no main Assistant session to send it to." };
@@ -61,7 +61,13 @@ export const realForwardEnv: ForwardEnv = {
       ...(replyTo ? { replyTo } : {}),
       ...(images?.length ? { images: images.map((i) => ({ data: i.data, mediaType: i.mediaType })) } : {}),
     });
-    return result.ok ? { ok: true } : { ok: false, error: result.error };
+    if (!result.ok) return { ok: false, error: result.error };
+    // The files reached the main session: it may read them without asking (only it, only these).
+    if (files?.length) {
+      const { sentFileGrants } = await import("../assistant/assistant-sent-file-grants.ts");
+      sentFileGrants.grant(result.sessionId ?? main, files.map((f) => f.path));
+    }
+    return { ok: true };
   },
   userWrote(sessionId) {
     pairCounter.resetForSession(sessionId);

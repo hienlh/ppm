@@ -27,6 +27,12 @@ export interface ReadPathContext {
   platform?: string;
   /** PPM's install folder: undefined → found from this module's location, null → none. */
   installRoot?: string | null;
+  /**
+   * Real paths of single files the user handed this session from Telegram
+   * (`assistant-sent-file-grants.ts`): each may be read unasked though it lies in PPM's private
+   * folder. A file only, by its exact real path: a read that walks a folder never counts.
+   */
+  grantedFiles?: readonly string[];
 }
 
 /** What a shell command is judged against: the path rule's context plus the shell's working directory. */
@@ -168,6 +174,7 @@ export function judgeReadPath(raw: string, ctx: ReadPathContext, opts: { recursi
   if (!isAbsolute(target)) return ask(`${raw} is a relative path, judged against a working directory PPM cannot vouch for`);
   const resolved = canonicalPath(target);
   if (!resolved) return ask(`${raw} cannot be resolved`);
+  if (!opts.recursive && ctx.grantedFiles?.includes(resolved)) return readonly(`${raw} is a file the user sent to this conversation`);
   const { roots, scope } = readScope(ctx);
   if (isAssistantPrivatePath(resolved, scope)) return ask(`${raw} is private to the user`);
   if (!roots.some((root) => isInside(resolved, root))) return ask(`${raw} is outside every registered project and PPM's install folder`);

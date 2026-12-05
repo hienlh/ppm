@@ -82,6 +82,7 @@ import { AI_CHAT_MARK } from "../services/ai-chat-env.ts";
 import { ppmInstanceEnv } from "../services/ppm-instance-env.ts";
 import { getPpmDir } from "../services/ppm-dir.ts";
 import { createLogger } from "../services/logger.ts";
+import { sentFileGrants } from "../services/assistant/assistant-sent-file-grants.ts";
 
 const log = createLogger("sdk");
 const usageLog = createLogger("usage");
@@ -1342,6 +1343,8 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       // Before the first spawn there is nothing to judge but PPM's own environment, which only
       // makes the policy stricter.
       env: cliEnv,
+      // Files the user sent this session from Telegram, readable unasked; read per call.
+      grantedFiles: sentFileGrants.forSessions([sessionId]),
     });
 
     // `design_check` only reads the canvas, so a design session never asks before it runs.

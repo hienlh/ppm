@@ -12,6 +12,7 @@
  */
 import { configService } from "../../services/config.service.ts";
 import { assistantCommandApprovalVerdict, assistantMayActOnOwn } from "../../services/assistant/assistant-shell-decision.ts";
+import { sentFileGrants } from "../../services/assistant/assistant-sent-file-grants.ts";
 
 export interface UnwrappedCommand {
   shell: "bash" | "powershell";
@@ -113,6 +114,8 @@ export async function codexAssistantApprovalAnswer(
     }
     const verdict = await assistantCommandApprovalVerdict(unwrapCodexCommand(p.command), {
       projectRoots: configService.get("projects").map((project) => project.path),
+      // Files the user sent this session from Telegram: a command reading one of them is a read.
+      grantedFiles: sentFileGrants.forSessions(sessionIds),
     });
     if (!verdict.accept) return { answer: "card", reason: verdict.reason };
     const itemId = typeof p.itemId === "string" ? p.itemId : typeof p.callId === "string" ? p.callId : undefined;

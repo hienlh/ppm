@@ -79,7 +79,9 @@ export interface ForwardEnv {
    * An ordinary message from the user to the main Assistant session, typed on Telegram; `card` is
    * the card it replies to, quoted after the words.
    */
-  sendToAssistant(text: string, card?: AssistantCard, images?: ReadonlyArray<{ data: string; mediaType: string }>): Promise<{ ok: true } | { ok: false; error: string }>;
+  sendToAssistant(
+    text: string, card?: AssistantCard, images?: ReadonlyArray<{ data: string; mediaType: string }>, files?: readonly SentFile[],
+  ): Promise<{ ok: true } | { ok: false; error: string }>;
   /** The user wrote to this chat: its pair counts start again. */
   userWrote(sessionId: string): void;
   mainSession(): string | null;
@@ -145,7 +147,9 @@ export async function forwardUserWords(card: AssistantCard, text: string, how: F
     // Spoken, the transcript goes as the voice part a voice message to the Assistant always carries.
     const said = how.voice ? encodeVoicePart({ path: how.voice.path, durationSec: how.voice.durationSec, transcript: text }) : text;
     // Files lead the message, so the chat draws them as attachments.
-    const sent = await env.sendToAssistant(withSentFiles(`(My reply to the ${kindName(card)} card${project}.)\n\n${said}`, how.files ?? []), card, images?.length ? images : undefined);
+    const sent = await env.sendToAssistant(
+      withSentFiles(`(My reply to the ${kindName(card)} card${project}.)\n\n${said}`, how.files ?? []), card, images?.length ? images : undefined, how.files,
+    );
     return sent.ok ? { ok: true, to: "assistant" } : sent;
   }
   const target = env.managerTarget(card);
