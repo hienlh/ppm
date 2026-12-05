@@ -546,8 +546,10 @@ fn build_rows(rows: Vec<Raw>, now: i64, cores: usize, state: &mut State) -> Buil
     }
     let maps = Maps::of(kept.iter().map(|r| Row { pid: r.pid, ppid: r.ppid, name: r.name.clone(), command: r.command.clone(), create_time_100ns: r.create_time_100ns, started_at: r.started_at }).collect());
     let pids = protected(&maps);
-    // Roots and the guard's set are the same here: this server and the parent that started it.
-    let roots = pids.clone();
+    // The kill guard also protects a boundary parent (`systemd --user` under a unit), but that is no PPM root: every
+    // process of the session hangs below it, so rooting the ownership walk there flags all of them `ppm`.
+    let me = i64::from(std::process::id());
+    let roots = ownership_roots(&pids, me, |pid| maps.by_pid.get(&pid).map(|r| r.name.as_str()), current_platform());
     let mut ppm: HashSet<i64> = HashSet::new();
     for root in &roots {
         if maps.by_pid.contains_key(root) {
@@ -555,7 +557,7 @@ fn build_rows(rows: Vec<Raw>, now: i64, cores: usize, state: &mut State) -> Buil
             ppm.extend(descendants(*root, &maps));
         }
     }
-    ppm.extend(pids.iter().filter(|p| maps.by_pid.contains_key(p)));
+    ppm.extend(roots.iter().filter(|p| maps.by_pid.contains_key(p)));
 
     let key = |r: &Raw| format!("{}:{}", r.pid, r.started_at);
     let wall_ms = state.cpu.as_ref().map_or(0, |(at, _)| now - at);
@@ -604,19 +606,36 @@ fn build_rows(rows: Vec<Raw>, now: i64, cores: usize, state: &mut State) -> Buil
     Built { processes, warnings, roots }
 }
 
+/// PPM's roots among the guard's protected pids: this server, and its parent unless the parent is a grouping boundary.
+fn ownership_roots<'a>(
+    pids: &HashSet<i64>,
+    me: i64,
+    name_of: impl Fn(i64) -> Option<&'a str>,
+    platform: &str,
+) -> HashSet<i64> {
+    pids.iter()
+        .copied()
+        .filter(|pid| *pid == me || !name_of(*pid).is_some_and(|name| is_boundary_named(*pid, name, platform)))
+        .collect()
+}
+
 // ---- grouping
 
 fn is_boundary(p: &Proc, platform: &str) -> bool {
-    let lower = p.name.to_lowercase();
+    is_boundary_named(p.pid, &p.name, platform)
+}
+
+fn is_boundary_named(pid: i64, name: &str, platform: &str) -> bool {
+    let lower = name.to_lowercase();
     if platform == "win32" {
-        p.pid == 0
-            || p.pid == 4
+        pid == 0
+            || pid == 4
             || matches!(
                 lower.as_str(),
                 "services" | "svchost" | "explorer" | "wininit" | "winlogon" | "csrss" | "userinit" | "smss"
             )
     } else {
-        p.pid <= 1 || matches!(lower.as_str(), "launchd" | "systemd" | "init")
+        pid <= 1 || matches!(lower.as_str(), "launchd" | "systemd" | "init")
     }
 }
 
@@ -1157,6 +1176,23 @@ mod tests {
 
     fn proc(pid: i64, ppid: i64, name: &str, cpu: f64, ram: f64, started: i64) -> Proc {
         Proc { pid, ppid, name: name.into(), command: name.into(), cpu, ram_mb: ram, swap_mb: Some(0.0), unit_key: None, started_at: started, ppm: false, protected: false, disk_read_bps: None, disk_write_bps: Some(1.0), gpu_pct: Some(0.0), gpu_mem_mb: Some(0.0) }
+    }
+
+    #[test]
+    fn a_boundary_parent_is_protected_but_is_not_a_ppm_root() {
+        // ppm-server run by `systemd --user`: the guard protects both, only the server owns processes.
+        let names: HashMap<i64, &str> = HashMap::from([(1151, "systemd"), (12, "ppm-server"), (1, "systemd")]);
+        let name_of = |pid: i64| names.get(&pid).copied();
+        let roots = ownership_roots(&HashSet::from([12, 1151]), 12, name_of, "linux");
+        assert_eq!(roots, HashSet::from([12]));
+        // A supervisor that is not a boundary stays a root, and so does the server itself.
+        let names: HashMap<i64, &str> = HashMap::from([(11, "bun"), (12, "ppm-server")]);
+        let roots = ownership_roots(&HashSet::from([12, 11]), 12, |pid| names.get(&pid).copied(), "linux");
+        assert_eq!(roots, HashSet::from([11, 12]));
+        // Windows boundaries are judged by the Windows list.
+        let names: HashMap<i64, &str> = HashMap::from([(300, "explorer"), (402, "ppm-server")]);
+        let roots = ownership_roots(&HashSet::from([402, 300]), 402, |pid| names.get(&pid).copied(), "win32");
+        assert_eq!(roots, HashSet::from([402]));
     }
 
     #[test]
