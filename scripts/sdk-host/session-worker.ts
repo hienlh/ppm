@@ -2,25 +2,91 @@
 // here, off the loop that carries live chats, and each answer comes back as the `res` frame's UTF-8 bytes,
 // transferred rather than copied, so the main thread only cuts it into fragments.
 //
-// Step 1 has the plumbing only: `session.messages/list/info/fork/rename` arrive with steps 2 and 3.
+// Step 2: `session.messages`, `session.list`, `session.info`, each the SDK call TS makes, with TS's arguments.
+// `session.fork` and `session.rename` arrive with step 3.
+import { readSessionMessagesRetrying } from "./transcript-tail.ts";
+
 declare const self: Worker;
 
 const TEST_OPS = process.env.PPM_SDK_HOST_TEST_OPS === "1";
+
+type Sdk = {
+  getSessionMessages: (sessionId: string, options?: any) => Promise<unknown[]>;
+  listSessions: (options?: any) => Promise<unknown[]>;
+  getSessionInfo: (sessionId: string, options?: any) => Promise<unknown>;
+};
+let sdk: Promise<Sdk> | null = null;
+function loadSdk(): Promise<Sdk> {
+  sdk ??= import(Bun.resolveSync("@anthropic-ai/claude-agent-sdk", import.meta.dir)) as Promise<Sdk>;
+  return sdk;
+}
+
+class OpError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+
+async function run(op: string, args: any): Promise<unknown> {
+  switch (op) {
+    case "session.messages": {
+      // TS `getMessages` → `readSessionMessages(sessionId, sessionDir ? `${sessionDir}.jsonl` : null)`.
+      const sessionId = str(args?.sessionId);
+      if (!sessionId) throw new OpError("bad_args", "sessionId is required");
+      const { getSessionMessages } = await loadSdk();
+      return readSessionMessagesRetrying(getSessionMessages, sessionId, str(args?.path) ?? null);
+    }
+    case "session.list": {
+      // TS `sdkListSessions({ dir, limit, offset })`; Rust pages it as `listAllSdkSessions` does.
+      const { listSessions } = await loadSdk();
+      const options: Record<string, unknown> = {};
+      if (str(args?.dir) !== undefined) options.dir = args.dir;
+      if (num(args?.limit) !== undefined) options.limit = args.limit;
+      if (num(args?.offset) !== undefined) options.offset = args.offset;
+      return { sessions: await listSessions(options) };
+    }
+    case "session.info": {
+      // TS `sdkGetSessionInfo(sessionId, { dir })`; `undefined` (not found) answers null.
+      const sessionId = str(args?.sessionId);
+      if (!sessionId) throw new OpError("bad_args", "sessionId is required");
+      const { getSessionInfo } = await loadSdk();
+      return { info: (await getSessionInfo(sessionId, { dir: str(args?.dir) })) ?? null };
+    }
+    default:
+      throw new OpError("unsupported", `${op} is not in this build yet`);
+  }
+}
 
 function encode(frame: unknown): ArrayBuffer {
   const bytes = Buffer.from(JSON.stringify(frame), "utf8");
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
-self.onmessage = (event: MessageEvent<{ id: number; op: string; args: any }>) => {
+function answer(id: number, frame: unknown): void {
+  let bytes: ArrayBuffer;
+  try {
+    bytes = encode(frame);
+  } catch (error) {
+    // JSON.stringify of an answer past the engine's string limit throws: answered as too large, never empty.
+    bytes = encode({ t: "res", id, ok: false, error: { code: "too_large", message: (error as Error)?.message ?? "answer too large" } });
+  }
+  self.postMessage({ id, bytes }, [bytes]);
+}
+
+self.onmessage = async (event: MessageEvent<{ id: number; op: string; args: any }>) => {
   const { id, op, args } = event.data;
-  let frame: unknown;
   if (TEST_OPS && op === "test.big") {
     // A large answer for the interleaving test: `bytes` of padding inside an ordinary `res`.
-    frame = { t: "res", id, ok: true, result: { pad: "x".repeat(Math.max(0, Number(args?.bytes) || 0)) } };
-  } else {
-    frame = { t: "res", id, ok: false, error: { code: "unsupported", message: `${op} is not in this build yet` } };
+    answer(id, { t: "res", id, ok: true, result: { pad: "x".repeat(Math.max(0, Number(args?.bytes) || 0)) } });
+    return;
   }
-  const bytes = encode(frame);
-  self.postMessage({ id, bytes }, [bytes]);
+  try {
+    answer(id, { t: "res", id, ok: true, result: await run(op, args) });
+  } catch (error) {
+    const code = error instanceof OpError ? error.code : "error";
+    answer(id, { t: "res", id, ok: false, error: { code, message: (error as Error)?.message ?? String(error) } });
+  }
 };

@@ -38,7 +38,7 @@ async fn hello_ping_unsupported_ops_and_shutdown() {
     assert!(ping["rss"].as_u64().unwrap() > 10_000_000);
     assert_eq!(ping["queries"], 0);
     // Not in this build yet: answered, never hung.
-    for op in ["query.open", "session.messages", "session.list"] {
+    for op in ["query.open", "session.fork", "session.rename"] {
         match host.request(op, json!({"q":"x"})).await {
             Err(HostError::Op { code, .. }) => assert_eq!(code, "unsupported", "{op}"),
             other => panic!("{op}: {other:?}"),
@@ -89,7 +89,7 @@ async fn the_host_loads_no_bunfig_no_dotenv_and_none_of_the_server_env() {
     let keys: Vec<&str> = env["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
     for key in &keys {
         // Bun sets NoDefaultCurrentDirectoryInExePath in its own process on every platform.
-        let allowed = ["PATH", "HOME", "LANG", "PPM_RS_HOME", "PPM_SDK_HOST_GEN", "PPM_SDK_HOST_TEST_OPS"];
+        let allowed = ["PATH", "HOME", "LANG", "CLAUDE_CONFIG_DIR", "PPM_RS_HOME", "PPM_SDK_HOST_GEN", "PPM_SDK_HOST_TEST_OPS"];
         assert!(
             allowed.contains(key) || *key == "NoDefaultCurrentDirectoryInExePath",
             "unexpected {key} in the host env: {keys:?}"

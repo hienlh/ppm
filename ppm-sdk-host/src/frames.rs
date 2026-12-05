@@ -73,6 +73,15 @@ pub enum Received {
     TooLarge { key: String },
 }
 
+/// What a line amounts to before a joined frame is parsed: see [`Reassembler::push_raw`].
+#[derive(Debug, PartialEq)]
+pub enum Raw {
+    Frame(Value),
+    /// The bytes of a frame that came in fragments, under the stream key its sender named.
+    Joined { key: String, bytes: Vec<u8> },
+    TooLarge { key: String },
+}
+
 struct Partial {
     key: String,
     bytes: Vec<u8>,
@@ -103,9 +112,22 @@ impl Reassembler {
     }
 
     pub fn push(&mut self, line: &[u8]) -> Result<Option<Received>, FrameError> {
+        Ok(match self.push_raw(line)? {
+            None => None,
+            Some(Raw::Frame(v)) => Some(Received::Frame(v)),
+            Some(Raw::TooLarge { key }) => Some(Received::TooLarge { key }),
+            Some(Raw::Joined { bytes, .. }) => {
+                Some(Received::Frame(serde_json::from_slice(&bytes).map_err(|e| FrameError::BadFrame(e.to_string()))?))
+            }
+        })
+    }
+
+    /// As [`push`](Self::push), but a frame that came in fragments is handed back as its joined bytes, unparsed,
+    /// so the caller can parse a large one off its reading task (review a35c4c05, a).
+    pub fn push_raw(&mut self, line: &[u8]) -> Result<Option<Raw>, FrameError> {
         let value: Value = serde_json::from_slice(line).map_err(|e| FrameError::BadFrame(e.to_string()))?;
         if value.get("t").and_then(Value::as_str) != Some("frag") {
-            return Ok(Some(Received::Frame(value)));
+            return Ok(Some(Raw::Frame(value)));
         }
         let bad = |what: &str| FrameError::BadFrame(format!("frag without {what}"));
         let f = value.get("f").and_then(Value::as_u64).ok_or_else(|| bad("f"))?;
@@ -121,7 +143,7 @@ impl Reassembler {
             if entry.bytes.len() + decoded_len(data) >= self.limit {
                 entry.over = true;
                 entry.bytes = Vec::new();
-                result = Some(Received::TooLarge { key: entry.key.clone() });
+                result = Some(Raw::TooLarge { key: entry.key.clone() });
             } else {
                 STANDARD.decode_vec(data, &mut entry.bytes).map_err(|e| FrameError::BadFrame(e.to_string()))?;
             }
@@ -129,8 +151,7 @@ impl Reassembler {
         if last {
             let entry = self.open.remove(&f).expect("entry inserted above");
             if !entry.over {
-                let frame = serde_json::from_slice(&entry.bytes).map_err(|e| FrameError::BadFrame(e.to_string()))?;
-                result = Some(Received::Frame(frame));
+                result = Some(Raw::Joined { key: entry.key, bytes: entry.bytes });
             }
         }
         Ok(result)
@@ -230,35 +251,45 @@ impl Interleaver {
         self.order.is_empty()
     }
 
-    /// The next line to write, taking turns between keys.
+    /// The next bytes to write, taking turns between keys. A turn is one fragment line of a large frame, or as many
+    /// of a key's queued single-line frames as fit in one [`PIECE`]: a key's Nth small frame waits behind at most
+    /// one fragment of another key, not N (review a35c4c05, b).
     pub fn next_line(&mut self) -> Option<Vec<u8>> {
         while !self.order.is_empty() {
             if self.turn >= self.order.len() {
                 self.turn = 0;
             }
-            let key = &self.order[self.turn];
-            let queue = self.queues.get_mut(key).expect("every ordered key has a queue");
-            let line = queue.front_mut().and_then(|frame| frame.next_line(&mut self.next_f));
-            match line {
-                Some(line) => {
-                    if queue.front().is_some_and(|frame| frame.done) {
+            let queue = self.queues.get_mut(&self.order[self.turn]).expect("every ordered key has a queue");
+            let mut out: Vec<u8> = Vec::new();
+            while let Some(frame) = queue.front_mut() {
+                let small = frame.f.is_none() && frame.bytes.len() <= PIECE && !frame.done;
+                if !out.is_empty() && (!small || out.len() >= PIECE) {
+                    break;
+                }
+                match frame.next_line(&mut self.next_f) {
+                    Some(line) => {
+                        let done = frame.done;
+                        out.extend_from_slice(&line);
+                        if done {
+                            queue.pop_front();
+                        }
+                        if !small {
+                            break;
+                        }
+                    }
+                    None => {
                         queue.pop_front();
                     }
-                    if queue.is_empty() {
-                        self.queues.remove(&self.order[self.turn]);
-                        self.order.remove(self.turn);
-                    } else {
-                        self.turn += 1;
-                    }
-                    return Some(line);
                 }
-                None => {
-                    queue.pop_front();
-                    if queue.is_empty() {
-                        self.queues.remove(&self.order[self.turn]);
-                        self.order.remove(self.turn);
-                    }
-                }
+            }
+            if queue.is_empty() {
+                self.queues.remove(&self.order[self.turn]);
+                self.order.remove(self.turn);
+            } else {
+                self.turn += 1;
+            }
+            if !out.is_empty() {
+                return Some(out);
             }
         }
         None
@@ -302,8 +333,17 @@ mod tests {
         out
     }
 
+    /// Every line the interleaver hands out, a round of several small frames split into its lines.
     fn drain(il: &mut Interleaver) -> Vec<Vec<u8>> {
-        std::iter::from_fn(|| il.next_line()).collect()
+        let mut lines = Vec::new();
+        while let Some(round) = il.next_line() {
+            lines.extend(split_lines(&round));
+        }
+        lines
+    }
+
+    fn split_lines(round: &[u8]) -> Vec<Vec<u8>> {
+        round.split_inclusive(|b| *b == b'\n').map(<[u8]>::to_vec).collect()
     }
 
     /// A `res` whose string result puts `ch` across the first PIECE boundary, `into` of its bytes before the cut.
@@ -444,7 +484,7 @@ mod tests {
             il.push(stream_key(&frame), serde_json::to_vec(&frame).unwrap()).unwrap();
             sent.push(frame);
         }
-        let mut lines = vec![first];
+        let mut lines = split_lines(&first);
         lines.extend(drain(&mut il));
         let mut frags = 0;
         let mut small = Vec::new();
@@ -453,8 +493,8 @@ mod tests {
             if v["t"] == "frag" {
                 frags += 1;
             } else {
-                // The i-th small frame had at most i + 1 fragments ahead of it: one per turn.
-                assert!(frags <= small.len() + 1, "{frags} fragments before frame {}", small.len());
+                // Queued together, the query's frames go out in one turn: one fragment ahead of each, not i + 1.
+                assert!(frags <= 1, "{frags} fragments before frame {}", small.len());
                 small.push(v);
             }
         }
@@ -462,6 +502,32 @@ mod tests {
         assert_eq!(frags, (200 * 1000 * 1000usize).div_ceil(PIECE));
         let back = read_back(&lines, MAX_FRAME);
         assert!(matches!(&back[6], Received::Frame(v) if v["result"].as_str().unwrap().len() == 200 * 1000 * 1000 - 40));
+    }
+
+    #[test]
+    fn a_key_s_queued_small_frames_go_out_in_one_turn() {
+        let mut il = Interleaver::default();
+        il.push("id:1".into(), padded_res(4 * PIECE)).unwrap();
+        for n in 0..50 {
+            il.push("q:a".into(), serde_json::to_vec(&json!({"t":"ev","q":"a","n":n})).unwrap()).unwrap();
+        }
+        let rounds: Vec<Vec<u8>> = std::iter::from_fn(|| il.next_line()).collect();
+        // A fragment, then all 50 frames of `q:a` in one round, then the rest of the answer.
+        assert_eq!(split_lines(&rounds[1]).len(), 50);
+        assert_eq!(rounds.len(), 4 + 1);
+        let mut lines = Vec::new();
+        for round in &rounds {
+            lines.extend(split_lines(round));
+        }
+        let ns: Vec<u64> = lines.iter().filter_map(|l| serde_json::from_slice::<Value>(&l[..l.len() - 1]).ok()?["n"].as_u64()).collect();
+        assert_eq!(ns, (0..50).collect::<Vec<_>>());
+        // A round of small frames stops at a PIECE, so another key still waits behind about one fragment.
+        let mut il = Interleaver::default();
+        for n in 0..4 {
+            il.push("q:b".into(), serde_json::to_vec(&json!({"n":n,"s":"x".repeat(PIECE / 2)})).unwrap()).unwrap();
+        }
+        let first = il.next_line().unwrap();
+        assert_eq!(split_lines(&first).len(), 2);
     }
 
     #[test]

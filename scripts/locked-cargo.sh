@@ -90,7 +90,7 @@ for other in filter(None, (l.strip() for l in sys.stdin)):
         echo "artifact=$exe"
         echo "features=contract-tests"
         echo "head=$(git rev-parse HEAD)"
-        echo "tree_sha256=$(git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+        echo "tree_sha256=$(git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk ppm-sdk-host | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
         echo "built_at=$(date -u +%FT%TZ)"
     } >"$dest/ppm-server.build"
     cat "$dest/ppm-server.build"

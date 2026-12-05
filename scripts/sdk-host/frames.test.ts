@@ -110,7 +110,7 @@ describe("fragments", () => {
 });
 
 describe("interleaving", () => {
-  test("small frames of another key wait behind at most one fragment, and each key keeps its order", async () => {
+  test("a key's queued small frames go out in one turn, behind at most one fragment, each key in order", async () => {
     const { lines, writer } = collector();
     writer.send({ t: "res", id: 5, ok: true, result: "z".repeat(20 * PIECE) }, "id:5");
     const sent: any[] = [];
@@ -132,9 +132,18 @@ describe("interleaving", () => {
       }
     }
     expect(small).toEqual(sent);
-    // The i-th small frame (0-based) has at most i + 1 fragment lines ahead of it.
-    fragsBeforeEach.forEach((frags, i) => expect(frags).toBeLessThanOrEqual(i + 1));
+    // Queued together, the query's six frames share one turn: one fragment ahead of each, not i + 1.
+    fragsBeforeEach.forEach((frags) => expect(frags).toBeLessThanOrEqual(1));
     expect(readBack(lines).filter((f) => f.t === "res")[0].result.length).toBe(20 * PIECE);
+  });
+
+  test("a round of small frames stops at a PIECE", async () => {
+    const { lines, writer } = collector();
+    writer.send({ t: "res", id: 2, ok: true, result: "z".repeat(4 * PIECE - 100) }, "id:2");
+    for (let n = 0; n < 4; n++) writer.send({ t: "ev", q: "c", n, s: "x".repeat(PIECE / 2) }, "q:c");
+    await writer.flushed();
+    const kinds = lines.map((l) => (JSON.parse(l.toString()).t === "frag" ? "F" : "s")).join("");
+    expect(kinds).toBe("FssFssFF");
   });
 
   test("two large frames of one key are sent one after the other, never mixed", async () => {

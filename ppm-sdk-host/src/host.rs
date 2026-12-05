@@ -6,7 +6,7 @@
 //! restart backs off; five crashes in two minutes stop it until [`SdkHost::retry`].
 
 use crate::clis::CliRegistry;
-use crate::frames::{stream_key, FrameError, Interleaver, LineReader, Received, Reassembler, TooLarge};
+use crate::frames::{stream_key, FrameError, Interleaver, LineReader, Raw, Reassembler, TooLarge};
 use crate::proc;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -484,10 +484,11 @@ fn prepare_dir(home: &Path) -> std::io::Result<PathBuf> {
 /// The host's whole environment (§3): nothing of the server's env reaches it but these.
 fn host_env(config: &Config, gen: u64) -> Vec<(OsString, OsString)> {
     let mut env = Vec::new();
+    // `CLAUDE_CONFIG_DIR` too: the SDK's session reads must look where Rust and the CLI look (`claude_config_dir`).
     let keep: &[&str] = if cfg!(windows) {
-        &["PATH", "Path", "USERPROFILE", "SystemRoot", "TEMP", "TMP", "LANG"]
+        &["PATH", "Path", "USERPROFILE", "SystemRoot", "TEMP", "TMP", "LANG", "CLAUDE_CONFIG_DIR"]
     } else {
-        &["PATH", "HOME", "LANG"]
+        &["PATH", "HOME", "LANG", "CLAUDE_CONFIG_DIR"]
     };
     for key in keep {
         if let Some(value) = std::env::var_os(key) {
@@ -510,6 +511,15 @@ enum Read {
     Eof,
 }
 
+/// A frame read but not yet handed on: it waits behind a joined frame of its own key that is still being parsed.
+enum Held {
+    Ready(Read),
+    Bytes(Vec<u8>),
+}
+
+/// Reads the host's stdout into frames. A frame that came in fragments (up to 1 GiB) is parsed on the blocking pool,
+/// never on this task, so pings, events and approvals of other keys keep flowing while it parses (review a35c4c05,
+/// a); frames of the same key wait behind it, so one key's order is kept.
 fn spawn_reader(stdout: tokio::process::ChildStdout) -> mpsc::UnboundedReceiver<Read> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -518,28 +528,92 @@ fn spawn_reader(stdout: tokio::process::ChildStdout) -> mpsc::UnboundedReceiver<
         let mut frames = Reassembler::default();
         let mut buf = vec![0u8; 256 * 1024];
         let mut got = Vec::new();
-        loop {
-            let n = match stdout.read(&mut buf).await {
-                Ok(0) | Err(_) => {
-                    let _ = tx.send(Read::Eof);
-                    return;
-                }
-                Ok(n) => n,
-            };
-            if let Err(e) = lines.push(&buf[..n], &mut got) {
-                let _ = tx.send(Read::Error(e.to_string()));
-                return;
-            }
-            for line in got.drain(..) {
-                let read = match frames.push(&line) {
-                    Ok(Some(Received::Frame(v))) => Read::Frame(v),
-                    Ok(Some(Received::TooLarge { key })) => Read::TooLarge(key),
-                    Ok(None) => continue,
-                    Err(FrameError::LineTooLong) => Read::Error("line too long".into()),
-                    Err(e) => Read::Error(e.to_string()),
+        let mut parses: tokio::task::JoinSet<(String, Read)> = tokio::task::JoinSet::new();
+        // Keys with a parse running, and what arrived for them meanwhile, in order.
+        let mut held: HashMap<String, VecDeque<Held>> = HashMap::new();
+        let parse = |parses: &mut tokio::task::JoinSet<(String, Read)>, key: String, bytes: Vec<u8>| {
+            parses.spawn_blocking(move || {
+                let read = match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(v) => Read::Frame(v),
+                    Err(e) => Read::Error(FrameError::BadFrame(e.to_string()).to_string()),
                 };
-                let stop = matches!(read, Read::Error(_));
-                if tx.send(read).is_err() || stop {
+                (key, read)
+            });
+        };
+        let mut eof = false;
+        loop {
+            tokio::select! {
+                Some(done) = parses.join_next(), if !parses.is_empty() => {
+                    let (key, read) = match done {
+                        Ok(pair) => pair,
+                        Err(e) => (String::new(), Read::Error(format!("frame parse failed: {e}"))),
+                    };
+                    let stop = matches!(read, Read::Error(_));
+                    if tx.send(read).is_err() || stop {
+                        return;
+                    }
+                    // Hand on what waited behind it, up to the next joined frame of that key.
+                    let mut queue = held.remove(&key).unwrap_or_default();
+                    while let Some(next) = queue.pop_front() {
+                        match next {
+                            Held::Ready(read) => {
+                                if tx.send(read).is_err() {
+                                    return;
+                                }
+                            }
+                            Held::Bytes(bytes) => {
+                                parse(&mut parses, key.clone(), bytes);
+                                held.insert(key.clone(), queue);
+                                break;
+                            }
+                        }
+                    }
+                }
+                n = stdout.read(&mut buf), if !eof => {
+                    let n = match n {
+                        Ok(0) | Err(_) => {
+                            eof = true;
+                            if parses.is_empty() {
+                                let _ = tx.send(Read::Eof);
+                                return;
+                            }
+                            continue;
+                        }
+                        Ok(n) => n,
+                    };
+                    if let Err(e) = lines.push(&buf[..n], &mut got) {
+                        let _ = tx.send(Read::Error(e.to_string()));
+                        return;
+                    }
+                    for line in got.drain(..) {
+                        let (key, item) = match frames.push_raw(&line) {
+                            Ok(Some(Raw::Frame(v))) => (stream_key(&v), Held::Ready(Read::Frame(v))),
+                            Ok(Some(Raw::TooLarge { key })) => (key.clone(), Held::Ready(Read::TooLarge(key))),
+                            Ok(Some(Raw::Joined { key, bytes })) => (key, Held::Bytes(bytes)),
+                            Ok(None) => continue,
+                            Err(FrameError::LineTooLong) => (String::new(), Held::Ready(Read::Error("line too long".into()))),
+                            Err(e) => (String::new(), Held::Ready(Read::Error(e.to_string()))),
+                        };
+                        if let Some(queue) = held.get_mut(&key) {
+                            queue.push_back(item);
+                            continue;
+                        }
+                        match item {
+                            Held::Bytes(bytes) => {
+                                held.insert(key.clone(), VecDeque::new());
+                                parse(&mut parses, key, bytes);
+                            }
+                            Held::Ready(read) => {
+                                let stop = matches!(read, Read::Error(_));
+                                if tx.send(read).is_err() || stop {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                else => {
+                    let _ = tx.send(Read::Eof);
                     return;
                 }
             }

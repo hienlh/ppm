@@ -20,6 +20,7 @@ tempfile = "3"
 base64 = "0.22"
 ignore = "0.4"
 ppm-walk = { path = "../ppm-walk" }
+ppm-sdk-host = { path = "../ppm-sdk-host" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mime_guess = "2"
 lol_html = "3.0.1"

@@ -100,7 +100,7 @@ const NL = Buffer.from("\n");
  * so a small frame waits behind at most one fragment line, and a key's frames go out in the order they were sent.
  */
 export class FrameWriter {
-  private queues = new Map<string, Generator<Buffer>[]>();
+  private queues = new Map<string, { lines: Generator<Buffer>; small: boolean }[]>();
   private order: string[] = [];
   private turn = 0;
   private pumping: Promise<void> | null = null;
@@ -126,7 +126,7 @@ export class FrameWriter {
       this.queues.set(key, queue);
       this.order.push(key);
     }
-    queue.push(frameLines(bytes, key, () => this.nextF++));
+    queue.push({ lines: frameLines(bytes, key, () => this.nextF++), small: bytes.length <= PIECE });
     this.pumping ??= this.pump().finally(() => {
       this.pumping = null;
       for (const done of this.idle.splice(0)) done();
@@ -139,22 +139,32 @@ export class FrameWriter {
     return this.pumping ? new Promise((done) => this.idle.push(done)) : Promise.resolve();
   }
 
+  /**
+   * One turn per key: the next fragment of a large frame, or as many of the key's queued single-line frames as fit in
+   * one PIECE, so a key's Nth small frame waits behind one fragment of another key, not N (review a35c4c05, b).
+   */
   private async pump(): Promise<void> {
     while (this.order.length) {
       if (this.turn >= this.order.length) this.turn = 0;
       const key = this.order[this.turn];
       const queue = this.queues.get(key)!;
-      const next = queue[0].next();
-      if (next.done) {
-        queue.shift();
-        if (!queue.length) {
-          this.queues.delete(key);
-          this.order.splice(this.turn, 1);
+      let round = 0;
+      while (queue.length) {
+        const front = queue[0];
+        if (round > 0 && (!front.small || round >= PIECE)) break;
+        const next = front.lines.next();
+        if (next.done) {
+          queue.shift();
+          continue;
         }
-        continue;
+        await this.sink(next.value);
+        round += next.value.length;
+        if (!front.small) break;
       }
-      await this.sink(next.value);
-      this.turn++;
+      if (!queue.length) {
+        this.queues.delete(key);
+        this.order.splice(this.turn, 1);
+      } else this.turn++;
     }
   }
 }

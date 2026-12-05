@@ -350,6 +350,8 @@ async fn run() -> storage::Result<()> {
         return Ok(());
     }
     chat::prepare::repair_default_provider(&db).map_err(|f| f.1)?;
+    chat::sdk_host::init(chat::sdk_host::switch_in(&db), home.clone());
+    chat::sdk_host::start_if_on();
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let port = listener.local_addr()?.port();
     let public_port = std::env::var("PPM_PUBLIC_PORT")

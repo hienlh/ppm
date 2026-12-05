@@ -48,6 +48,34 @@ fn locale_string(iso: &str) -> String {
 
 /// Every Claude transcript under the config directory's `projects/`, newest first, one per id.
 pub(super) fn claude_sessions(ctx: &CliContext) -> Vec<Listed> {
+    crate::chat::sdk_host::init_cli(open_db_readonly_if_present(ctx).ok().flatten().as_ref());
+    let all = if crate::chat::sdk_host::enabled() { sdk_listed() } else { disk_listed() };
+    with_ppm_titles(ctx, all)
+}
+
+/// With the SDK host on: the SDK's `listSessions({ limit: 50 })` itself, titled `customTitle ?? summary ??
+/// firstPrompt || "Chat"`. A failed listing lists no Claude chat (TS falls back to the live sessions, none in a CLI).
+fn sdk_listed() -> Vec<Listed> {
+    let listed = match crate::chat::sdk_host::list_sessions(None, LISTED as u64, 0) {
+        Ok(listed) => listed,
+        Err(e) => {
+            eprintln!("[WARN] listSessions failed dir=(all): {e}");
+            return Vec::new();
+        }
+    };
+    listed
+        .iter()
+        .filter_map(|info| {
+            let id = info["sessionId"].as_str()?.to_owned();
+            let title = crate::chat::sdk_host::info_title(info).filter(|t| !t.is_empty()).unwrap_or_else(|| "Chat".into());
+            let created_at = crate::chat::sdk_host::info_time(info);
+            let at_ms = info["lastModified"].as_f64().unwrap_or(0.0) as i64;
+            Some(Listed { id, title, at_ms, created_at })
+        })
+        .collect()
+}
+
+fn disk_listed() -> Vec<Listed> {
     let Some(base) = claude_config_dir() else { return Vec::new() };
     let Ok(entries) = std::fs::read_dir(base.join("projects")) else { return Vec::new() };
     let mut all = Vec::new();
@@ -65,6 +93,10 @@ pub(super) fn claude_sessions(ctx: &CliContext) -> Vec<Listed> {
     }
     all.sort_by(|a, b| b.at_ms.cmp(&a.at_ms));
     all.truncate(LISTED);
+    all
+}
+
+fn with_ppm_titles(ctx: &CliContext, mut all: Vec<Listed>) -> Vec<Listed> {
     // A title set in PPM outranks the transcript's own (`getSessionTitles(ids)`, then `??`).
     if let Ok(Some(db)) = open_db_readonly_if_present(ctx) {
         if table_exists(&db, "session_titles").unwrap_or(false) {

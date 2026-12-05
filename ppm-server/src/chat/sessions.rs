@@ -337,24 +337,23 @@ pub(crate) fn list_sessions_inner(
                 }
                 let file_name = format!("{}.jsonl", row.live_id);
                 let projects_root = claude_base.as_deref().map(|b| b.join("projects"));
-                let mut found_jsonl = resolve_claude_dir(&mut claude_dir_cache, &path)
-                    .map(|d| d.join(&file_name))
-                    .filter(|p| {
-                        super::history::open_claude_transcript_safe(p, projects_root.as_deref())
-                            .is_some()
-                    });
+                // With the SDK host on, a transcript is read by path as TS reads it (symlinks followed, no check).
+                let exists = |p: &std::path::PathBuf| {
+                    if super::sdk_host::enabled() {
+                        p.is_file()
+                    } else {
+                        super::history::open_claude_transcript_safe(p, projects_root.as_deref()).is_some()
+                    }
+                };
+                let mut found_dir = path.as_str();
+                let mut found_jsonl =
+                    resolve_claude_dir(&mut claude_dir_cache, &path).map(|d| d.join(&file_name)).filter(exists);
                 if found_jsonl.is_none() {
                     if let Some(ref bp) = row.backing_path {
                         if bp != &path {
-                            found_jsonl = resolve_claude_dir(&mut claude_dir_cache, bp)
-                                .map(|d| d.join(&file_name))
-                                .filter(|p| {
-                                    super::history::open_claude_transcript_safe(
-                                        p,
-                                        projects_root.as_deref(),
-                                    )
-                                    .is_some()
-                                });
+                            found_dir = bp.as_str();
+                            found_jsonl =
+                                resolve_claude_dir(&mut claude_dir_cache, bp).map(|d| d.join(&file_name)).filter(exists);
                         }
                     }
                 }
@@ -363,7 +362,7 @@ pub(crate) fn list_sessions_inner(
                 };
                 transcript_file = Some(jsonl.clone());
                 st_title
-                    .or_else(|| super::history::read_claude_transcript_title(&jsonl))
+                    .or_else(|| super::history::claude_transcript_title(Some(found_dir), &jsonl))
                     .or_else(|| {
                         let t = row.base_title.trim();
                         (!t.is_empty() && t != "New Chat").then(|| row.base_title.clone())
@@ -442,7 +441,12 @@ pub(crate) fn list_sessions_inner(
 
     if list_claude_disk {
         if let Some(cdir) = resolve_claude_dir(&mut claude_dir_cache, &path) {
-            for (sid, disk_title, created_at) in super::history::list_disk_claude_sessions(&cdir) {
+            let disk = if super::sdk_host::enabled() {
+                super::history::list_project_claude_sessions(&path, &cdir)
+            } else {
+                super::history::list_disk_claude_sessions(&cdir)
+            };
+            for (sid, disk_title, created_at) in disk {
                 if !seen.insert(sid.clone()) {
                     continue;
                 }
