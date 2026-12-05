@@ -152,6 +152,8 @@ async function op(id: number, name: string, args: any): Promise<unknown> {
       return await queries.closeQuery(args);
     case "query.control":
       return await queries.control(args);
+    case "query.abortControl":
+      return queries.abortControl(args);
   }
   if (!TEST_OPS) throw new OpError("unknown_op", `unknown op ${name}`);
   switch (name) {

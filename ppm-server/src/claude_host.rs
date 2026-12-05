@@ -355,7 +355,11 @@ impl Pump {
                     tokio::spawn(async move {
                         let answer = match control_op(&this.q, &frame["request"]) {
                             None => json!({"subtype": "error", "request_id": id, "error": "Unsupported control request"}),
-                            Some((op, args, read)) => match this.host.request(op, args).await {
+                            Some((op, mut args, read)) => match {
+                                // Named so a `control_cancel_request` for it can abort it (`query.abortControl`).
+                                args["abortId"] = id.clone();
+                                this.host.request(op, args).await
+                            } {
                                 Ok(v) => json!({"subtype": "success", "request_id": id, "response": read(v)}),
                                 Err(e) => json!({"subtype": "error", "request_id": id, "error": op_message(e)}),
                             },
@@ -363,8 +367,15 @@ impl Pump {
                         write_frame(&out, &json!({"type": "control_response", "response": answer})).await;
                     });
                 }
-                // The SDK cannot withdraw a request it is already making; the answer is then simply not waited for.
-                Some("control_cancel_request") => {}
+                // Rust gave up on a request: abort its SDK call, whose signal makes the SDK send the CLI its own
+                // `control_cancel_request` (TS aborts `askSideQuestion` the same way). Only `/btw` takes a signal.
+                Some("control_cancel_request") => {
+                    let host = self.host.clone();
+                    let args = json!({"q": self.q, "abortId": frame["request_id"]});
+                    tokio::spawn(async move {
+                        let _ = host.request("query.abortControl", args).await;
+                    });
+                }
                 _ => {}
             }
         }

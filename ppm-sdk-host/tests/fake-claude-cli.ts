@@ -71,7 +71,11 @@ process.stdin.on("data", (chunk) => {
         ok({ commands: [], models: [], account: {}, fake: true });
       } else if (req.subtype === "get_context_usage") ok({ categories: [], fake: true });
       else if (req.subtype === "interrupt") ok({});
+      // A side question is never answered, so the test can abort it.
+      else if (req.subtype === "side_question") record({ sideQuestion: req.question, request_id: frame.request_id });
       else write({ type: "control_response", response: { subtype: "error", request_id: frame.request_id, error: `fake CLI: ${req.subtype}` } });
+    } else if (frame.type === "control_cancel_request") {
+      record({ cancel: frame.request_id });
     } else if (frame.type === "user") {
       record({ user: frame });
       const content = frame.message?.content;

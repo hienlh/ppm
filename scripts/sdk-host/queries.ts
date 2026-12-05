@@ -217,6 +217,8 @@ type HookSpec = { matcher?: string; callbacks?: string[]; timeout?: number };
 
 export class Queries {
   private open = new Map<string, Open>();
+  /** The signals of `query.control` calls Rust may give up on, by `q` and `abortId` (`query.abortControl`). */
+  private aborts = new Map<string, AbortController>();
 
   constructor(
     private send: Send,
@@ -385,9 +387,28 @@ export class Queries {
     if (!CONTROL_METHODS.has(method)) throw new QueryError("not_allowed", `${method} is not an allowed control`);
     const fn = entry.sdkQuery[method];
     if (typeof fn !== "function") throw new QueryError("unsupported", `${method} is not in this SDK`);
-    const list = Array.isArray(args?.args) ? args.args : [];
-    const result = await fn.apply(entry.sdkQuery, list);
-    return { value: result === undefined ? null : result };
+    const list = Array.isArray(args?.args) ? [...args.args] : [];
+    // TS's `askSideQuestion(question, { signal })`: the SDK sends `control_cancel_request` when it aborts.
+    const abortId = method === "askSideQuestion" && typeof args?.abortId === "string" ? `${entry.q}\n${args.abortId}` : null;
+    const stop = abortId ? new AbortController() : null;
+    if (abortId && stop) {
+      this.aborts.set(abortId, stop);
+      list[1] = { ...(list[1] ?? {}), signal: stop.signal };
+    }
+    try {
+      const result = await fn.apply(entry.sdkQuery, list);
+      return { value: result === undefined ? null : result };
+    } finally {
+      if (abortId) this.aborts.delete(abortId);
+    }
+  }
+
+  /** `query.abortControl {q, abortId}`: abort a `query.control` call Rust gave up on. */
+  abortControl(args: any): { aborted: boolean } {
+    const key = `${String(args?.q ?? "")}\n${String(args?.abortId ?? "")}`;
+    const stop = this.aborts.get(key);
+    stop?.abort();
+    return { aborted: !!stop };
   }
 
   /** `query.close {q}`: `q.close()`, answered only after the CLI has exited (its group SIGKILLed after the grace). */

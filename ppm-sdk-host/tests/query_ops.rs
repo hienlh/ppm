@@ -258,6 +258,50 @@ async fn a_resume_kills_the_session_s_previous_cli_first() {
     host.shutdown().await;
 }
 
+/// TS aborts `askSideQuestion` when its caller gives up; `query.abortControl` does that for Rust, and the SDK then
+/// tells the CLI to cancel the question.
+#[tokio::test]
+async fn an_aborted_side_question_is_cancelled_at_the_cli() {
+    let f = fixture();
+    let (config, _logs) = config(&f.home);
+    let host = SdkHost::start(config);
+    ready(&host, 1).await;
+    let session = "66666666-6666-4666-8666-666666666666";
+    let _rx = host.watch_query("q6", Some(session));
+    host.request("query.open", json!({"q": "q6", "options": f.options(session, &[]), "canUseTool": true})).await.unwrap();
+    host.request("query.control", json!({"q": "q6", "method": "initializationResult"})).await.unwrap();
+    let asking = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            host.request("query.control", json!({"q": "q6", "method": "askSideQuestion", "args": ["why", {}], "abortId": "r1"})).await
+        })
+    };
+    let asked = |f: &Fixture| f.records().iter().find_map(|r| r.get("sideQuestion").cloned());
+    for _ in 0..250 {
+        if asked(&f).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(asked(&f), Some(json!("why")));
+    let wrong = host.request("query.abortControl", json!({"q": "q6", "abortId": "other"})).await.unwrap();
+    assert_eq!(wrong["aborted"], false);
+    let aborted = host.request("query.abortControl", json!({"q": "q6", "abortId": "r1"})).await.unwrap();
+    assert_eq!(aborted["aborted"], true);
+    let answer = tokio::time::timeout(Duration::from_secs(10), asking).await.expect("the call ends once aborted").unwrap();
+    assert!(answer.is_err(), "an aborted question is an error: {answer:?}");
+    let cancelled = |f: &Fixture| f.records().iter().any(|r| r.get("cancel").is_some());
+    for _ in 0..250 {
+        if cancelled(&f) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(cancelled(&f), "the CLI got control_cancel_request: {:?}", f.records());
+    host.request("query.close", json!({"q": "q6"})).await.unwrap();
+    host.shutdown().await;
+}
+
 /// §5 env: the CLI runs with the options' `env`, and the empty auth keys Rust's `buildQueryEnv` port sets keep a
 /// project's `.env` out. The fake CLI is a Bun script started in the project, so it loads that `.env` the way the
 /// real (Bun-built) CLI does; Bun never overrides a variable that is set, even to "".

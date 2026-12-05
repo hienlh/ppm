@@ -8,10 +8,13 @@ case "$PWD" in
         prev=
         mode=unset
         sources=unset
+        # Rust's own spawn passes `--flag value`; the SDK (the SDK host, ai.claude_sdk_host) passes `--flag=value`.
         for arg do
-            case "$prev" in
-                --permission-mode) case "$arg" in default|plan|acceptEdits|auto|bypassPermissions|dontAsk) mode=$arg;; esac ;;
-                --setting-sources) case "$arg" in '') sources=empty;; user,project,local) sources=all;; *) sources=other;; esac ;;
+            flag=$prev value=$arg
+            case "$arg" in --permission-mode=*|--setting-sources=*) flag=${arg%%=*} value=${arg#*=} ;; esac
+            case "$flag" in
+                --permission-mode) case "$value" in default|plan|acceptEdits|auto|bypassPermissions|dontAsk) mode=$value;; esac ;;
+                --setting-sources) case "$value" in '') sources=empty;; user,project,local) sources=all;; *) sources=other;; esac ;;
             esac
             prev=$arg
         done
