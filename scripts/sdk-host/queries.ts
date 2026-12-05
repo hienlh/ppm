@@ -416,24 +416,40 @@ export class Queries {
     return { aborted: !!stop };
   }
 
-  /** `query.close {q}`: `q.close()`, answered only after the CLI has exited (its group SIGKILLed after the grace). */
+  /**
+   * `query.close {q, groupGraceMs?, sigtermAfterMs?}`: `q.close()`, answered only after the CLI has exited (its group
+   * SIGKILLed after the grace). With `sigtermAfterMs` (Rust's Stop and dropped link: 100) a CLI still running then is
+   * sent SIGTERM itself, where the SDK would wait 2 s (`sdk.mjs`, `jXe = 2000`): measured with the real CLI, the
+   * transcript it leaves is the same (docs/design/sdk-host-stop-measure.md). Not on Windows, where SIGTERM is
+   * TerminateProcess.
+   */
   closeQuery(args: any): Promise<{ exited: boolean; code: number | null; signal: string | null }> {
     const q = String(args?.q ?? "");
     const entry = this.open.get(q);
     if (!entry) return Promise.resolve({ exited: true, code: null, signal: null });
     const graceMs = Math.max(0, Number(args?.groupGraceMs ?? GROUP_KILL_GRACE_MS));
+    const sigtermMs = typeof args?.sigtermAfterMs === "number" ? Math.max(0, args.sigtermAfterMs) : null;
     // A second close (a Stop after a dropped link's close) may only bring the kill forward.
     if (entry.closing) entry.shortenGrace?.(graceMs);
-    else entry.closing = this.close(entry, graceMs);
+    else entry.closing = this.close(entry, graceMs, sigtermMs);
     return entry.closing;
   }
 
-  private async close(entry: Open, graceMs: number) {
+  private async close(entry: Open, graceMs: number, sigtermMs: number | null = null) {
     entry.channel.done();
     try {
       entry.sdkQuery.close();
     } catch {}
     const pid = entry.pid;
+    if (pid && sigtermMs !== null && process.platform !== "win32" && !entry.hasExited) {
+      const timer = setTimeout(() => {
+        if (entry.hasExited) return;
+        try {
+          process.kill(pid, "SIGTERM");
+        } catch {}
+      }, sigtermMs);
+      void entry.exited.then(() => clearTimeout(timer));
+    }
     if (pid && !entry.hasExited) {
       const late = await Promise.race([entry.exited.then(() => false), this.graceElapsed(entry, graceMs)]);
       if (late) {

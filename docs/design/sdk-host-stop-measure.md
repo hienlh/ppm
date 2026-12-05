@@ -50,3 +50,43 @@ Transcripts: (i) and (ii) are identical in both scenarios, in every run. (iii) d
 The condition is not met: (ii) matches (i) but not (iii). (iii) differs from (i) just as much, and for the same reason,
 which is the wait for the old CLI (Rust's no-overlap rule), not when SIGTERM is sent. Nothing changed; numbers reported
 to the PM.
+
+## The change (branch `sdk-host-stop-100ms`, PM's ruling 2026-12-06)
+
+On those numbers the PM chose (ii): SIGTERM at 100 ms keeps the transcript of (i) and brings the wait close to TS's.
+
+- **Host** (`queries.ts` `closeQuery`): `query.close` takes `sigtermAfterMs`. A CLI still running that long after
+  `close()` is sent SIGTERM, to its pid, as the SDK's own SIGTERM is. Without it the close is as before.
+- **Rust** (`claude_host.rs`): a Stop (`HostLink::close`) and a dropped link (`Drop`) send `sigtermAfterMs:
+  STOP_SIGTERM_MS` (100). `finish` (a query whose input ended normally, its CLI already exiting) does not.
+- **Unchanged, and why:**
+  - `CANCEL_GRACE_MS` (7000, the group SIGKILL) stays the SDK's 7 s. A CLI that ignores SIGTERM is still killed then.
+    One that honours it now has 6.9 s to finish writing instead of 5.
+  - `CLOSING_WAIT` (grace + 1 s) bounds the wait only for a CLI the grace kill ends, which is unchanged.
+  - `ensure_session_free` (the no-overlap rule) is untouched. It runs after the close is answered, as before.
+- **Not on Windows:** there `process.kill(pid, "SIGTERM")` is TerminateProcess, a hard kill the CLI cannot finish
+  writing under, and nothing here was measured on Windows. The SDK's 2 s stays.
+
+Tests:
+
+- `ppm-sdk-host/tests/query_ops.rs` `a_stop_s_close_sigterms_the_cli_at_100_ms_where_the_sdk_waits_2_s`. Through the
+  real host, the close with `sigtermAfterMs: 100` is answered at ≥ 90 ms and < 1 s, and a plain close at ~2 s; both
+  CLIs exit on their own SIGTERM. Without the host's kill it fails at 2.005 s.
+- `claude_host.rs` `the_next_open_lets_a_stopped_cli_finish_exiting`. The fake takes 1.5 s to exit on SIGTERM, so
+  the open after a Stop must wait 1.5–1.95 s: past the CLI's own exit, before the SDK's 2 s. Without
+  `sigtermAfterMs` on the Stop it fails at 3.53 s.
+- `a_stop_returns_at_once_and_kills_a_cli_ignoring_sigterm_at_the_sdk_s_seven_seconds` is unchanged and green: the
+  SIGKILL chain is intact.
+- `ppm-sdk-host/tests/stop_measure.rs` (ignored; how to run it is at its top). The measurement above, through the
+  real host.
+
+Remeasured through the real host (`stop_measure.rs`, real CLI, 3 runs per scenario):
+
+| | wait before the next open, ms | Stop to the next result, ms |
+|---|---|---|
+| stream, plain close (i) | 2012–2014 | 2170–2209 |
+| stream, `sigtermAfterMs: 100` | 113–114 | 300–307 |
+| tool, plain close (i) | 2123–2126 | 2306–2311 |
+| tool, `sigtermAfterMs: 100` | 223–225 | 396–405 |
+
+All twelve host runs and the twelve SDK-level (i)/(ii) runs above group into one transcript per scenario (`norm.py`).

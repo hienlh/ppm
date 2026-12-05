@@ -38,9 +38,16 @@ const PIPE_BYTES: usize = 1 << 20;
 /// that (`sdk.mjs`, `jXe=2000`), so the group is never killed before the SDK has given up on the CLI itself.
 const CANCEL_GRACE_MS: u64 = 7000;
 
+/// When the host SIGTERMs a CLI a Stop or a dropped link closed, counted from `query.close`, where the SDK waits 2 s.
+/// Measured with the real CLI (docs/design/sdk-host-stop-measure.md): it leaves the same transcript, and the message
+/// after a Stop waits 0.1–0.2 s instead of 2. [`CANCEL_GRACE_MS`] stays the SDK's 7 s: a CLI that ignores SIGTERM is
+/// still killed then, and one that honours it now has 6.9 s to write the end of its turn instead of 5.
+const STOP_SIGTERM_MS: u64 = 100;
+
 /// How long an open waits for its session's previous CLI to finish closing before the no-overlap rule kills it.
 /// Just past the grace: only a CLI the grace kill ends makes the open wait this long. Measured (real CLI 2.1.322): an
-/// idle CLI exits within 15 ms of its input closing, one stopped mid-turn ~10 ms after the SDK's SIGTERM at 2 s.
+/// idle CLI exits within 15 ms of its input closing, one stopped mid-turn ~10 ms after its SIGTERM (~120 ms with a tool
+/// running), which [`STOP_SIGTERM_MS`] now sends at 100 ms.
 const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_millis(CANCEL_GRACE_MS + 1000);
 
 /// Sessions whose CLI was sent `query.close` and has not been seen to exit yet: true once the close is answered.
@@ -117,11 +124,12 @@ impl HostLink {
     }
 
     /// A Stop: TS `abortQuery` (`controller.done()`, `query.close()`) returns at once, so this sends `query.close`
-    /// and does not wait for its answer. The SDK SIGTERMs the CLI 2 s later and SIGKILLs it at 7 s; the host
-    /// SIGKILLs the group at [`CANCEL_GRACE_MS`], the same 7 s, not the 20 s it gives an exited CLI's group.
+    /// and does not wait for its answer. The host SIGTERMs the CLI at [`STOP_SIGTERM_MS`] (the SDK would at 2 s),
+    /// the SDK SIGKILLs it at 7 s and the host SIGKILLs the group at [`CANCEL_GRACE_MS`], the same 7 s, not the 20 s
+    /// it gives an exited CLI's group.
     pub(crate) async fn close(mut self) -> io::Result<()> {
         self.closed = true;
-        let args = json!({"q": self.q, "groupGraceMs": CANCEL_GRACE_MS});
+        let args = json!({"q": self.q, "groupGraceMs": CANCEL_GRACE_MS, "sigtermAfterMs": STOP_SIGTERM_MS});
         close_in_background(self.host.clone(), self.session.clone(), self.q.clone(), args, false);
         Ok(())
     }
@@ -150,7 +158,8 @@ impl Drop for HostLink {
         if self.closed {
             return;
         }
-        close_in_background(self.host.clone(), self.session.clone(), self.q.clone(), json!({"q": self.q, "groupGraceMs": CANCEL_GRACE_MS}), true);
+        let args = json!({"q": self.q, "groupGraceMs": CANCEL_GRACE_MS, "sigtermAfterMs": STOP_SIGTERM_MS});
+        close_in_background(self.host.clone(), self.session.clone(), self.q.clone(), args, true);
     }
 }
 
@@ -738,10 +747,10 @@ mod tests {
     /// The message after a Stop resumes the chat at once, but the stopped CLI is left to exit on its SIGTERM (it is
     /// writing the end of the stopped turn into the transcript) rather than SIGKILLed by the no-overlap rule.
     ///
-    /// Timing: the SDK's `close()` ends the CLI's input and sends SIGTERM only 2 s later (`sdk.mjs`, `jXe=2000`), and
-    /// the group is killed at the 7 s grace. The fake takes 1.5 s to exit on SIGTERM, so it exits at ~3.5 s: after the
-    /// old 3 s grace, well inside the SDK's 7 s. Without the wait the no-overlap rule SIGKILLs it at once, before any
-    /// SIGTERM.
+    /// Timing: the close ends the CLI's input and the host sends SIGTERM 100 ms later ([`STOP_SIGTERM_MS`]; the SDK's
+    /// own would come at 2 s), and the group is killed at the 7 s grace. The fake takes 1.5 s to exit on SIGTERM, so
+    /// it exits at ~1.6 s: before the SDK's 2 s, which pins the SIGTERM to the host's 100 ms. Without the wait the
+    /// no-overlap rule SIGKILLs it at once, before any SIGTERM.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_next_open_lets_a_stopped_cli_finish_exiting() {
@@ -755,7 +764,8 @@ mod tests {
         let next = fake.open(session, true, json!({})).await;
         let records = fake.records();
         assert!(records.contains(&format!("{{\"exitedOnTerm\":{pid}}}")), "the stopped CLI exited on its own:\n{records}");
-        assert!(reopened.elapsed() >= Duration::from_millis(3200), "the open waited for the CLI's own exit: {:?}", reopened.elapsed());
+        let waited = reopened.elapsed();
+        assert!(waited >= Duration::from_millis(1500) && waited < Duration::from_millis(1950), "the open waited for the CLI's own exit on the 100 ms SIGTERM: {waited:?}");
         next.close().await.unwrap();
         fake.host.shutdown().await;
     }
