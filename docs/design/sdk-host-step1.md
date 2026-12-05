@@ -74,5 +74,34 @@ stays as the sweep for anything detached. Sockets were not probed (the host open
 - The Linux chat-slice sweep after a host death: the `on_host_death` hook is in place, filled in step 4.
 - A Windows run of the Rust supervisor (Job object, lineage kill): step 8's Windows VM run.
 - macOS start times use `ps -o lstart=`; untested on a Mac.
-- `sdk-host-inventory.md` lists five review questions (usage via the CLI, string prompts for one-shots and the
-  proxy, `cancelAsyncMessage`/`stopTask`/`getSettings`, group chat router and agent proxy as chat turns, rename).
+- `sdk-host-inventory.md` lists five review questions; answered in review a35c4c05, below.
+
+## Review a35c4c05 (approved `11cbb5de`): carry into steps 2/4
+
+Not blocking; each is to be done in the step that first needs it.
+
+- **a) Big frames parse on the reader task.** `host.rs:533` hands a reassembled frame to `frames.rs:132`, which
+  `serde_json`-parses it on the connection's read loop, so a 200 MB answer stalls pings and query events while it
+  parses. Parse a frame that arrived in fragments under `spawn_blocking`; unfragmented frames stay inline.
+- **b) Round-robin is per frame, not per round.** The interleaver takes one line per key per turn, so the Nth
+  queued unfragmented frame of one key waits N fragments of a big frame. Put all of a key's queued unfragmented
+  frames in one round, and assert that a small frame waits behind at most one fragment.
+- **c) No-overlap and recycle belong to `query.open`.** `ensure_session_free` should run inside
+  `request("query.open")` rather than be left to the caller, and an RSS recycle in progress must hold new
+  `query.open` requests until the new generation is ready.
+- **d) Small ones.**
+  - `shutdown()` while the supervisor waits for `hello` waits up to the 20 s hello timeout; it should end the wait.
+  - `Callbacks.closed` (`callbacks.ts`) keeps every closed query id for the host's life; bound it or drop ids once
+    no call of theirs can still be answered.
+  - Windows: the host is put in the Job object after spawn, so a child it starts first escapes the Job. Spawn with
+    `CREATE_SUSPENDED`, assign, then resume.
+
+Inventory answers (`sdk-host-inventory.md` questions):
+
+- **Q1 usage:** as TS does, the usage read is HTTP, not the CLI; no host op.
+- **Q2 string prompts:** `query.open` takes a string `prompt` as well as the message stream (one-shots, the proxy).
+- **Q3 control calls:** add `cancelAsyncMessage` and `stopTask` to the host's query-control allowlist now;
+  `getSettings` at step 4.
+- **Q4 group chat router and agent proxy:** yes, they run as chat turns through the host.
+- **Q5 rename:** `renameSession` comes with step 3; then recheck `docs/deviations.md:129` (`ppm chat rename` for a
+  chat with no transcript: TS fails, Rust accepts).
