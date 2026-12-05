@@ -33,6 +33,45 @@ use tokio::sync::watch;
 /// How much of a frame the in-process pipes hold before a writer waits.
 const PIPE_BYTES: usize = 1 << 20;
 
+/// A cancelled CLI's grace between SIGTERM and SIGKILL of its group (the direct path's 3 s in `Connection::cancel`).
+const CANCEL_GRACE_MS: u64 = 3000;
+
+/// How long an open waits for its session's previous CLI to finish closing before the no-overlap rule kills it.
+const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_millis(CANCEL_GRACE_MS + 2000);
+
+/// Sessions whose CLI was sent `query.close` and has not been seen to exit yet: true once the close is answered.
+static CLOSING: std::sync::LazyLock<Mutex<HashMap<String, watch::Receiver<bool>>>> = std::sync::LazyLock::new(Default::default);
+
+/// Sends `query.close` without waiting for it, and lets the session's next open wait for it instead: a CLI left to
+/// exit on SIGTERM writes the end of its transcript (TS's next query never kills the previous CLI), where the
+/// no-overlap rule would SIGKILL it the moment the next message opens the session again.
+fn close_in_background(host: SdkHost, session: String, q: String, args: Value, forget: bool) {
+    let (done, rx) = watch::channel(false);
+    CLOSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(session.clone(), rx.clone());
+    let spawn = async move {
+        let _ = host.request("query.close", args).await;
+        if forget {
+            host.forget_query(&q);
+        }
+        let _ = done.send(true);
+        let mut closing = CLOSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if closing.get(&session).is_some_and(|r| r.same_channel(&rx)) {
+            closing.remove(&session);
+        }
+    };
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(spawn);
+    }
+}
+
+/// Waits (at most [`CLOSING_WAIT`]) for a close sent for `session` to be answered.
+async fn wait_for_close(session: &str) {
+    let rx = CLOSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(session).cloned();
+    if let Some(mut rx) = rx {
+        let _ = tokio::time::timeout(CLOSING_WAIT, rx.wait_for(|done| *done)).await;
+    }
+}
+
 /// What `query.open` is sent.
 pub(crate) struct Open {
     pub(crate) host: SdkHost,
@@ -51,6 +90,7 @@ type Ended = Option<Result<(), String>>;
 pub(crate) struct HostLink {
     host: SdkHost,
     q: String,
+    session: String,
     pid: Option<u32>,
     ended: watch::Receiver<Ended>,
     /// `query.close` was sent (or need not be): dropping the link does not send it again.
@@ -62,14 +102,15 @@ impl HostLink {
         self.pid
     }
 
-    /// `query.close`, answered by the host once the CLI has exited (its group killed after the grace).
+    /// A Stop: TS `abortQuery` (`controller.done()`, `query.close()`) returns at once, so this sends `query.close`
+    /// and does not wait for its answer. The host SIGTERMs the CLI and SIGKILLs its group after
+    /// [`CANCEL_GRACE_MS`], the 3 s the direct path gives a child before `kill`. Waiting here made a Stop on a CLI
+    /// that ignores SIGTERM take the 20 s group grace.
     pub(crate) async fn close(mut self) -> io::Result<()> {
         self.closed = true;
-        match self.host.request("query.close", json!({"q": self.q})).await {
-            Ok(_) => Ok(()),
-            Err(HostError::HostDied { .. }) => Ok(()),
-            Err(e) => Err(io::Error::other(e.to_string())),
-        }
+        let args = json!({"q": self.q, "groupGraceMs": CANCEL_GRACE_MS});
+        close_in_background(self.host.clone(), self.session.clone(), self.q.clone(), args, false);
+        Ok(())
     }
 
     /// After the input ended: waits for the CLI to exit, as `child.wait()` does, and says how it went.
@@ -96,13 +137,7 @@ impl Drop for HostLink {
         if self.closed {
             return;
         }
-        let (host, q) = (self.host.clone(), self.q.clone());
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _ = host.request("query.close", json!({"q": q})).await;
-                host.forget_query(&q);
-            });
-        }
+        close_in_background(self.host.clone(), self.session.clone(), self.q.clone(), json!({"q": self.q}), true);
     }
 }
 
@@ -129,8 +164,14 @@ pub(crate) fn host_hooks(hooks_init: &Value) -> Value {
             .collect();
         out.insert(event.clone(), Value::Array(list));
     }
+    // TS `buildToolHooks`' `UserPromptSubmit: [{ hooks: [userPromptSubmit] }]`: the CLI names each turn it starts
+    // (design step 5, `chat/prompt_turn_binder.rs`).
+    out.insert("UserPromptSubmit".into(), json!([{"callbacks": [PROMPT_TURN_HOOK]}]));
     Value::Object(out)
 }
+
+/// The callback name the `UserPromptSubmit` hook comes back to Rust under (`socket.rs`).
+pub(crate) const PROMPT_TURN_HOOK: &str = "prompt-turn";
 
 /// A `call` as the control request the CLI writes for it (the SDK's mapping, read backwards).
 fn call_frame(id: &str, call: &Value) -> Value {
@@ -210,6 +251,8 @@ fn control_op(q: &str, request: &Value) -> Option<(&'static str, Value, ReadBack
 /// CLI frames into and the reader it reads CLI frames from.
 pub(crate) async fn open(open: Open) -> io::Result<(HostLink, DuplexStream, DuplexStream)> {
     let Open { host, session, options, hooks_init } = open;
+    // A Stop or a dropped link left its CLI exiting on SIGTERM: let it finish before the no-overlap rule below.
+    wait_for_close(&session).await;
     // §3, "No two CLIs on one session": the session's last CLI must be gone before another opens it.
     host.ensure_session_free(&session).await.map_err(|e| io::Error::other(e.to_string()))?;
     let q = uuid::Uuid::new_v4().to_string();
@@ -230,7 +273,7 @@ pub(crate) async fn open(open: Open) -> io::Result<(HostLink, DuplexStream, Dupl
     let (ended_tx, ended) = watch::channel(None);
     let pump = Pump { host: host.clone(), q: q.clone(), gens: Arc::new(Mutex::new(HashMap::new())) };
     tokio::spawn(pump.run(events, pump_in, pump_out, ended_tx));
-    Ok((HostLink { host, q, pid, ended, closed: false }, rust_in, rust_out))
+    Ok((HostLink { host, q, session, pid, ended, closed: false }, rust_in, rust_out))
 }
 
 #[derive(Clone)]
@@ -414,6 +457,7 @@ mod tests {
         assert!(hooks["PreToolUse"][1]["timeout"].is_u64());
         assert_eq!(hooks["PreToolUse"][2]["callbacks"], json!(["hard-limit"]));
         assert_eq!(hooks["PostToolUse"][0]["callbacks"], json!(["capture-write"]));
+        assert_eq!(hooks["UserPromptSubmit"], json!([{"callbacks": ["prompt-turn"]}]), "TS buildToolHooks: no matcher");
         let init = crate::basic::file_changes::capture::hooks(false, false);
         assert_eq!(host_hooks(&init)["PreToolUse"][1], json!({"callbacks": ["approve-write"]}));
     }
@@ -450,5 +494,104 @@ mod tests {
         assert_eq!(args["method"], "initializationResult");
         assert_eq!(read(json!({"value": {"commands": []}})), json!({"commands": []}));
         assert!(control_op("q", &json!({"subtype": "get_usage"})).is_none(), "step 7 decides get_usage");
+    }
+
+    /// The real host and pinned SDK over `ppm-sdk-host`'s fake CLI (bun on PATH), in a temp folder.
+    #[cfg(unix)]
+    struct FakeCli {
+        dir: tempfile::TempDir,
+        host: SdkHost,
+    }
+
+    #[cfg(unix)]
+    impl FakeCli {
+        async fn start() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("ppm")).unwrap();
+            std::fs::create_dir_all(dir.path().join("project")).unwrap();
+            let fake = root.join("ppm-sdk-host/tests/fake-claude-cli.ts");
+            std::fs::write(dir.path().join("claude"), format!("#!/bin/sh\nexec bun '{}' \"$@\"\n", fake.display())).unwrap();
+            std::fs::set_permissions(dir.path().join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let host = SdkHost::start(ppm_sdk_host::Config::new(root.join("scripts/sdk-host/main.ts"), dir.path().join("ppm")));
+            let mut states = host.states();
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while !matches!(*states.borrow_and_update(), ppm_sdk_host::HostState::Ready { .. }) {
+                    states.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("the host starts");
+            FakeCli { dir, host }
+        }
+
+        fn log(&self) -> std::path::PathBuf {
+            self.dir.path().join("cli.log")
+        }
+
+        fn records(&self) -> String {
+            std::fs::read_to_string(self.log()).unwrap_or_default()
+        }
+
+        /// Opens `session` (resuming it when `resume`) with the CLI env `extra` adds, and answers its initialize.
+        async fn open(&self, session: &str, resume: bool, extra: Value) -> HostLink {
+            let mut env = json!({"PATH": std::env::var("PATH").unwrap(), "HOME": self.dir.path().join("ppm"), "FAKE_CLI_LOG": self.log(),
+                "ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_BASE_URL": "", "ANTHROPIC_AUTH_TOKEN": ""});
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                env[k] = v.clone();
+            }
+            let mut options = json!({"pathToClaudeCodeExecutable": self.dir.path().join("claude"), "cwd": self.dir.path().join("project"),
+                "env": env, "settingSources": [], "permissionMode": "default"});
+            options[if resume { "resume" } else { "sessionId" }] = json!(session);
+            let (link, _input, _output) =
+                open(Open { host: self.host.clone(), session: session.into(), options, hooks_init: json!({}) }).await.unwrap();
+            self.host.request("query.control", json!({"q": link.q, "method": "initializationResult"})).await.unwrap();
+            link
+        }
+    }
+
+    /// A Stop returns at once, as TS `abortQuery` does, and a CLI that ignores SIGTERM is SIGKILLed after the 3 s
+    /// grace, not the host's 20 s.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_returns_at_once_and_kills_a_cli_ignoring_sigterm_after_three_seconds() {
+        use std::time::{Duration, Instant};
+        let fake = FakeCli::start().await;
+        let link = fake.open("77777777-7777-4777-8777-777777777777", false, json!({"FAKE_CLI_IGNORE_TERM": "1"})).await;
+        let pid = link.pid().expect("the CLI's pid");
+
+        let stopped = Instant::now();
+        link.close().await.unwrap();
+        assert!(stopped.elapsed() < Duration::from_millis(500), "a Stop waits for nothing: {:?}", stopped.elapsed());
+        let gone = loop {
+            if ppm_sdk_host::proc::start_time(pid).is_none() {
+                break stopped.elapsed();
+            }
+            assert!(stopped.elapsed() < Duration::from_secs(10), "the CLI outlived the grace");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(gone >= Duration::from_millis(2500) && gone < Duration::from_millis(6000), "killed after the 3 s grace: {gone:?}\n{}", fake.records());
+        fake.host.shutdown().await;
+    }
+
+    /// The message after a Stop resumes the chat at once, but the stopped CLI is left to exit on its SIGTERM (it is
+    /// writing the end of the stopped turn into the transcript) rather than SIGKILLed by the no-overlap rule.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_next_open_lets_a_stopped_cli_finish_exiting() {
+        use std::time::{Duration, Instant};
+        let fake = FakeCli::start().await;
+        let session = "88888888-8888-4888-8888-888888888888";
+        let link = fake.open(session, false, json!({"FAKE_CLI_TERM_DELAY_MS": "1000"})).await;
+        let pid = link.pid().expect("the CLI's pid");
+        link.close().await.unwrap();
+        let reopened = Instant::now();
+        let next = fake.open(session, true, json!({})).await;
+        let records = fake.records();
+        assert!(records.contains(&format!("{{\"exitedOnTerm\":{pid}}}")), "the stopped CLI exited on its own:\n{records}");
+        assert!(reopened.elapsed() >= Duration::from_millis(800), "the open waited for it: {:?}", reopened.elapsed());
+        next.close().await.unwrap();
+        fake.host.shutdown().await;
     }
 }

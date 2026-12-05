@@ -4431,6 +4431,13 @@ impl Turn {
             user_content=json!(blocks);
         }
         let initial_frame=json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}});
+        // With the SDK host the CLI names its turns (`UserPromptSubmit`): every push is remembered for the hook.
+        let host_turns=conn.through_host();
+        // A new CLI starts with nothing queued: the old one's unsubmitted pushes will never open a turn (TS forgets them
+        // when that subprocess ends).
+        if host_turns && !reused {super::prompt_turn_binder::forget(&self.id);}
+        if host_turns{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&initial_frame),Some(client));}
+        let mut last_client=client.to_owned();
         conn.send(&initial_frame).await?;
         // What a retry before any committed output sends again: the latest message pushed into the
         // CLI, its images included, as the reference re-sends its last user content.
@@ -4444,10 +4451,10 @@ impl Turn {
         let mut usage_limited=Vec::<String>::new();
         let mut rate_limited=Vec::<String>::new();
         let mut retry_at=None::<tokio::time::Instant>;
-        self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
+        if !host_turns{self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));}
         // The reference learns a turn's id from the CLI's prompt hook, which runs once the CLI has started the turn
-        // (when its `init` arrives); the trace writes it there.
-        let mut trace_turn_started=Some(json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":client}));
+        // (when its `init` arrives); the trace writes it there. Through the host, the hook itself does.
+        let mut trace_turn_started=(!host_turns).then(||json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":client}));
         let mut last_assistant_uuid=None::<String>;
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
@@ -4636,6 +4643,7 @@ impl Turn {
                     grace=None;background_request=None;interrupted_for_queue=false;
                     // Once an assistant message is in the transcript, sending the prompt again would
                     // start the turn over, so the CLI is asked to carry on instead.
+                    if host_turns{super::prompt_turn_binder::forget(&self.id);if !progressed{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&last_frame),Some(&last_client));}}
                     if progressed {conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?;}
                     else {conn.send(&last_frame).await?;}
                     // Follow-ups pushed into the old CLI open no turn in the new one: the latest was sent
@@ -4648,8 +4656,10 @@ impl Turn {
                             turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
                             self.preview.lock().unwrap().origin = Some(turn_origin);
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();ended=false;
+                            if !host_turns{
                             self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                             trace_turn_started=Some(json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
+                            }
                         }
                     }
                 }
@@ -4664,7 +4674,10 @@ impl Turn {
                     }
                     return Ok(())
                 };match v["type"].as_str(){
-                    Some("cancel")=>{let _ = gate_cancel.0.send(true);self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
+                    Some("cancel")=>{let _ = gate_cancel.0.send(true);self.queue_paused=!self.queue.is_empty();
+                        // TS `abortQuery`: the CLI is killed with its queue, so its pushes never open a turn.
+                        if conn.through_host(){super::prompt_turn_binder::forget(&self.id);}
+                        conn.cancel().await?;
                         {let mut trace=self.trace.lock().unwrap();trace.server(json!({"type":"turn_aborted","reason":"ws_cancel"}));trace.claude_stopped(&self.id);}
                         self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");
                         let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
@@ -4912,6 +4925,8 @@ impl Turn {
                             }
                             last_frame=json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}});
                             let mut frame=last_frame.clone();frame["priority"]=json!("next");
+                            last_client=next["clientMessageId"].as_str().unwrap_or("").to_owned();
+                            if host_turns{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&frame),Some(&last_client));}
                             conn.send(&frame).await?;
                         }
                         if expedite && steered.is_empty() {
@@ -5013,8 +5028,10 @@ impl Turn {
                                 turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
                                 self.preview.lock().unwrap().origin = Some(turn_origin);
                                 turn=id; active_content=msg["content"].as_str().unwrap_or("").to_owned();ended=false;
+                                if !host_turns{
                                 self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":msg["clientMessageId"]}));
                                 self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":msg["clientMessageId"]}));
+                                }
                             }
                         }
                     }
@@ -5120,6 +5137,19 @@ impl Turn {
                     }
                     Some("control_request")=>{
                         let id=f["request_id"].as_str().unwrap_or("");
+                        if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]==crate::claude_host::PROMPT_TURN_HOOK {
+                            // TS `userPromptSubmitHook`: the CLI is starting a turn for a prompt; its `prompt_id` is the turn's id.
+                            if let Some((turn_id,client_id))=super::prompt_turn_binder::bind(&self.id,&f["request"]["input"]["prompt_id"],&f["request"]["input"]["prompt"]){
+                                let mut started=json!({"type":"turn_started","turnId":turn_id});
+                                if let Some(client)=&client_id{started["clientMessageId"]=json!(client);}
+                                // TS `waitForTurnBinding` resolves here.
+                                if let Some(client)=client_id.as_deref(){super::turn_bindings::bound(client);}
+                                self.trace.lock().unwrap().observe(&started);
+                                self.emit(started);
+                            }
+                            conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
+                            continue;
+                        }
                         if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="capture-write" {
                             let server=self.server.clone();let session=self.id.clone();let cwd=self.cwd.clone();let input=f["request"]["input"].clone();
                             let _=tokio::task::spawn_blocking(move||crate::basic::file_changes::capture::observe(&server,&session,std::path::Path::new(&cwd),&input)).await;
@@ -5583,8 +5613,10 @@ impl Turn {
                             turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
                             self.preview.lock().unwrap().origin = Some(turn_origin);
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();
+                            if !host_turns{
                             self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                             self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
+                            }
                             continue;
                         }
                         ended=true;

@@ -321,9 +321,13 @@ rename must never produce an error or an empty chat:
     the two cannot disagree. It uses that one function too.
   - The host passes `env` untouched and never merges its own `process.env`. It is started with a cleared env (§3),
     so nothing of the server's env reaches the CLI unless Rust put it in `env`.
-  - **Test:** start a chat with no account, with a poisoned `ANTHROPIC_API_KEY` in the server env and in the
-    project's `.env`, and assert the CLI sees `""` (fake CLI prints its env). The same test with a poisoned `.env`
-    in `$HOME` and a `~/.bunfig.toml` that sets `env` checks that the host itself does not load them.
+  - **Test:** as TS (`claude-agent-sdk.ts:565`), a key in the server's own env with no setting or account is the
+    shell's and reaches the CLI; what is kept out is the project's `.env`. Start the CLI in a project whose `.env`
+    sets the auth keys, with no key in the server env, and assert the CLI sees `""` for each, while a variable only
+    that `.env` sets does reach it (fake CLI prints its env), so the trap is live (`query_ops.rs`). The paired suites,
+    which run with a key in the server's env and reach the fake API with the switch on, check the shell precedence.
+    The same test with a poisoned `.env` in `$HOME` and a `~/.bunfig.toml` that sets `env` checks that the host
+    itself does not load them (`host_life.rs`).
 - **PATH.** Rust passes the env and the CLI path explicitly. The host's own PATH matters only for finding `node`
   when `executable: "node"` is set (a `.js` CLI on Windows, `needsNodeInterpreter`).
 - **Process groups (Unix).** The host's spawn is a port of `claude-cli-process-group.ts`: `detached: true`, then on
@@ -355,7 +359,7 @@ Every step is checked with paired suites against TS d9655127, run through `ppm-r
 | 5 | `UserPromptSubmit` hook (new to Rust): the prompt-turn binding TS does in `claude-prompt-turn-binder.ts` | The suites that read turn ids (`basic-turns`, `p8-assistant-task-restart`, card-reply flows in `p8-assistant*`) | none |
 | 6 | MCP sign-in/status (`mcpServerStatus`, `reconnectMcpServer`, `mcpAuthenticate`, `mcpSubmitOAuthCallbackUrl`), slash `supportedCommands` | `basic-mcp-auth`, `p5-mcp`, `basic-settings-mcp`, `p8-settings-mcp` | `mcp_auth.rs` and `slash.rs` spawns |
 | 7 | One-shots, proxy and the rest: `complete_once` + warm one-shot, `git/message.rs`, `journal/summary.rs`, `logs/issues.rs`, `org/rules/guard.rs`, `smart_approval/judge.rs`, `speech/voice.rs`, extension `ai:complete`, `proxy/agent.rs`, group chat, schedules (+ script `ctx.ai`), usage | `p15-smart-judge`, `p8-journal`, `p8-group`, `p8-schedules`, `p8-schedule-providers`, `p15-cli-schedule`, `basic-usage-claude`, `p10-proxy`, `p15-cli-d-usage` | `claude.rs` `complete_once`/`one_shot_completion`/`check`, the raw spawn in `proxy/agent.rs` |
-| 8 | Packaging: host in `app/`, the SDK as a pinned dependency of the main npm package, Bun floor check and the missing-Bun error; measure sizes on all 5 platforms; Windows VM run of steps 1, 4 and 6. Outside an install, never look up the host script under the working directory (Bun would run a foreign repository's `scripts/sdk-host/main.ts`): find it from the executable's location or refuse (review of step 3) | `npm-packages.ts --dry-run`; install from the packed tarball; Windows run; a p15 case for `ppm chat list` through the host | none |
+| 8 | Packaging: host in `app/`, the SDK as a pinned dependency of the main npm package, Bun floor check and the missing-Bun error; measure sizes on all 5 platforms; Windows VM run of steps 1, 4 and 6. Outside an install, never look up the host script under the working directory (Bun would run a foreign repository's `scripts/sdk-host/main.ts`): find it from the executable's location or refuse (review of step 3). On Windows a host kill ends only the CLI's own PID, not the MCP servers it started (no process group there): check on the VM run whether they outlive it, and kill by lineage if so (review of step 4) | `npm-packages.ts --dry-run`; install from the packed tarball; Windows run; a p15 case for `ppm chat list` through the host | none |
 | 9 | Flip the switch on, delete the old paths, update `docs/deviations.md` | Full gate | the rest of `claude.rs`'s protocol code, the switch |
 
 Removed in total: ~700 lines of `claude.rs` protocol/handshake code (and its tests), `claude_messages.rs` + tests

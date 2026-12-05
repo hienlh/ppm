@@ -15,7 +15,19 @@ try {
 } catch {}
 record({ argv: process.argv.slice(2), env: process.env, mcpConfig, pid: process.pid });
 
+// A CLI stuck in a turn: SIGTERM does nothing, and a timer keeps it alive once its input has closed. With
+// FAKE_CLI_TERM_DELAY_MS it takes that long to exit on SIGTERM (a CLI writing the end of its transcript) and says so.
+const termDelay = Number(process.env.FAKE_CLI_TERM_DELAY_MS ?? 0);
+const stuck = process.env.FAKE_CLI_IGNORE_TERM === "1" || termDelay > 0;
+if (stuck) setInterval(() => {}, 1000);
 if (process.env.FAKE_CLI_IGNORE_TERM === "1") process.on("SIGTERM", () => {});
+else if (termDelay > 0)
+  process.on("SIGTERM", () =>
+    setTimeout(() => {
+      record({ exitedOnTerm: process.pid });
+      process.exit(0);
+    }, termDelay),
+  );
 
 const write = (frame: unknown) => process.stdout.write(`${JSON.stringify(frame)}\n`);
 const sessionAt = Math.max(process.argv.indexOf("--session-id"), process.argv.indexOf("--resume"));
@@ -83,4 +95,7 @@ process.stdin.on("data", (chunk) => {
     }
   }
 });
-process.stdin.on("end", () => process.exit(0));
+// A CLI stuck in a turn does not end with its input: only SIGTERM (after its delay) or the group kill ends it.
+process.stdin.on("end", () => {
+  if (!stuck) process.exit(0);
+});
