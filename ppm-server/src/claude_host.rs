@@ -33,11 +33,14 @@ use tokio::sync::watch;
 /// How much of a frame the in-process pipes hold before a writer waits.
 const PIPE_BYTES: usize = 1 << 20;
 
-/// A cancelled CLI's grace between SIGTERM and SIGKILL of its group (the direct path's 3 s in `Connection::cancel`).
-const CANCEL_GRACE_MS: u64 = 3000;
+/// A closed CLI's grace before the host SIGKILLs its group, counted from `query.close`: the SDK's own schedule, which
+/// is all TS gives a closed CLI. `close()` ends the CLI's input, SIGTERMs it 2 s later and SIGKILLs it 5 s after
+/// that (`sdk.mjs`, `jXe=2000`), so the group is never killed before the SDK has given up on the CLI itself.
+const CANCEL_GRACE_MS: u64 = 7000;
 
 /// How long an open waits for its session's previous CLI to finish closing before the no-overlap rule kills it.
-const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_millis(CANCEL_GRACE_MS + 2000);
+/// Just past the grace: only a CLI the grace kill ends makes the open wait this long; most exit within a few hundred ms.
+const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_millis(CANCEL_GRACE_MS + 1000);
 
 /// Sessions whose CLI was sent `query.close` and has not been seen to exit yet: true once the close is answered.
 static CLOSING: std::sync::LazyLock<Mutex<HashMap<String, watch::Receiver<bool>>>> = std::sync::LazyLock::new(Default::default);
@@ -103,9 +106,8 @@ impl HostLink {
     }
 
     /// A Stop: TS `abortQuery` (`controller.done()`, `query.close()`) returns at once, so this sends `query.close`
-    /// and does not wait for its answer. The host SIGTERMs the CLI and SIGKILLs its group after
-    /// [`CANCEL_GRACE_MS`], the 3 s the direct path gives a child before `kill`. Waiting here made a Stop on a CLI
-    /// that ignores SIGTERM take the 20 s group grace.
+    /// and does not wait for its answer. The SDK SIGTERMs the CLI 2 s later and SIGKILLs it at 7 s; the host
+    /// SIGKILLs the group at [`CANCEL_GRACE_MS`], the same 7 s, not the 20 s it gives an exited CLI's group.
     pub(crate) async fn close(mut self) -> io::Result<()> {
         self.closed = true;
         let args = json!({"q": self.q, "groupGraceMs": CANCEL_GRACE_MS});
@@ -551,11 +553,11 @@ mod tests {
         }
     }
 
-    /// A Stop returns at once, as TS `abortQuery` does, and a CLI that ignores SIGTERM is SIGKILLed after the 3 s
-    /// grace, not the host's 20 s.
+    /// A Stop returns at once, as TS `abortQuery` does, and a CLI that ignores SIGTERM is gone at the SDK's 7 s (its
+    /// SIGKILL and the host's group kill), not the host's 20 s, and not before.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_stop_returns_at_once_and_kills_a_cli_ignoring_sigterm_after_three_seconds() {
+    async fn a_stop_returns_at_once_and_kills_a_cli_ignoring_sigterm_at_the_sdk_s_seven_seconds() {
         use std::time::{Duration, Instant};
         let fake = FakeCli::start().await;
         let link = fake.open("77777777-7777-4777-8777-777777777777", false, json!({"FAKE_CLI_IGNORE_TERM": "1"})).await;
@@ -568,29 +570,34 @@ mod tests {
             if ppm_sdk_host::proc::start_time(pid).is_none() {
                 break stopped.elapsed();
             }
-            assert!(stopped.elapsed() < Duration::from_secs(10), "the CLI outlived the grace");
+            assert!(stopped.elapsed() < Duration::from_secs(12), "the CLI outlived the grace");
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        assert!(gone >= Duration::from_millis(2500) && gone < Duration::from_millis(6000), "killed after the 3 s grace: {gone:?}\n{}", fake.records());
+        assert!(gone >= Duration::from_millis(6500) && gone < Duration::from_millis(9000), "killed at the 7 s grace: {gone:?}\n{}", fake.records());
         fake.host.shutdown().await;
     }
 
     /// The message after a Stop resumes the chat at once, but the stopped CLI is left to exit on its SIGTERM (it is
     /// writing the end of the stopped turn into the transcript) rather than SIGKILLed by the no-overlap rule.
+    ///
+    /// Timing: the SDK's `close()` ends the CLI's input and sends SIGTERM only 2 s later (`sdk.mjs`, `jXe=2000`), and
+    /// the group is killed at the 7 s grace. The fake takes 1.5 s to exit on SIGTERM, so it exits at ~3.5 s: after the
+    /// old 3 s grace, well inside the SDK's 7 s. Without the wait the no-overlap rule SIGKILLs it at once, before any
+    /// SIGTERM.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_next_open_lets_a_stopped_cli_finish_exiting() {
         use std::time::{Duration, Instant};
         let fake = FakeCli::start().await;
         let session = "88888888-8888-4888-8888-888888888888";
-        let link = fake.open(session, false, json!({"FAKE_CLI_TERM_DELAY_MS": "1000"})).await;
+        let link = fake.open(session, false, json!({"FAKE_CLI_TERM_DELAY_MS": "1500"})).await;
         let pid = link.pid().expect("the CLI's pid");
         link.close().await.unwrap();
         let reopened = Instant::now();
         let next = fake.open(session, true, json!({})).await;
         let records = fake.records();
         assert!(records.contains(&format!("{{\"exitedOnTerm\":{pid}}}")), "the stopped CLI exited on its own:\n{records}");
-        assert!(reopened.elapsed() >= Duration::from_millis(800), "the open waited for it: {:?}", reopened.elapsed());
+        assert!(reopened.elapsed() >= Duration::from_millis(3200), "the open waited for the CLI's own exit: {:?}", reopened.elapsed());
         next.close().await.unwrap();
         fake.host.shutdown().await;
     }
