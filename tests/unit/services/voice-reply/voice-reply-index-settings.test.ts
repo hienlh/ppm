@@ -59,6 +59,17 @@ describe("voice reply index", () => {
     expect(existsSync(path)).toBe(false);
     expect(readVoiceReplies("sess-3")).toEqual({});
   });
+
+  it("deletes only audio in this PPM's own uploads folder, whatever the index names", () => {
+    const elsewhere = join(home, "other", "uploads");
+    mkdirSync(elsewhere, { recursive: true });
+    const foreign = join(elsewhere, "abcd1234-voice-reply.ogg");
+    writeFileSync(foreign, "ogg");
+    recordVoiceReply("sess-4", "t", { path: foreign, durationSec: 1, lang: "en", sid: 0, createdAt: "" });
+    deleteVoiceReplies("sess-4");
+    expect(existsSync(foreign)).toBe(true);
+    expect(readVoiceReplies("sess-4")).toEqual({});
+  });
 });
 
 describe("voice reply settings", () => {

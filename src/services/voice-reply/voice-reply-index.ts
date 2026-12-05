@@ -5,8 +5,9 @@
  * Written to a temp file and renamed, so a reader never sees half of one.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { getPpmDir } from "../ppm-dir.ts";
+import { getUploadsDir } from "../chat-upload-storage.service.ts";
 import { isStoredVoicePath } from "../../shared/voice-message.ts";
 import type { VoiceReplyEntry } from "../../shared/voice-reply-events.ts";
 
@@ -50,7 +51,11 @@ export function recordVoiceReply(sessionId: string, key: string, entry: VoiceRep
 export function deleteVoiceReplies(sessionId: string): void {
   const file = indexFile(sessionId);
   if (!file) return;
-  // One reply is stored under up to two keys: each file is removed once.
-  for (const path of new Set(Object.values(readVoiceReplies(sessionId)).map((e) => e.path))) rmSync(path, { force: true });
+  // One reply is stored under up to two keys: each file is removed once. Only files in this PPM's
+  // own uploads folder: the index is a file on disk, and a path it names is not taken on trust.
+  const uploads = resolve(getUploadsDir());
+  for (const path of new Set(Object.values(readVoiceReplies(sessionId)).map((e) => e.path))) {
+    if (dirname(resolve(path)) === uploads) rmSync(path, { force: true });
+  }
   rmSync(file, { force: true });
 }

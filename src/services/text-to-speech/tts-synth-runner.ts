@@ -68,10 +68,16 @@ async function runOnce(req: TtsSynthRequest, opts: SynthRunOptions): Promise<Tts
     return { ok: false, error: `the speech process could not start: ${(e as Error).message}` };
   }
   let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; proc.kill(); }, opts.timeoutMs ?? SYNTH_TIMEOUT_MS);
+  // SIGKILL, by this PID: a process stuck inside the native library may not act on SIGTERM.
+  const timer = setTimeout(() => { timedOut = true; proc.kill("SIGKILL"); }, opts.timeoutMs ?? SYNTH_TIMEOUT_MS);
   try {
-    proc.stdin.write(JSON.stringify(req));
-    await proc.stdin.end();
+    try {
+      proc.stdin.write(JSON.stringify(req));
+      await proc.stdin.end();
+    } catch {
+      // The process died before reading its request (the library failed to load): what it said
+      // on stderr, below, is the reason.
+    }
     const [stdout, stderr, code] = await Promise.all([
       new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
     ]);
@@ -84,6 +90,8 @@ async function runOnce(req: TtsSynthRequest, opts: SynthRunOptions): Promise<Tts
       log.warn(`speech process failed: ${detail}`);
       return { ok: false, error: `the speech process failed: ${detail}` };
     }
+  } catch (e) {
+    return { ok: false, error: `the speech process failed: ${(e as Error)?.message ?? e}` };
   } finally {
     clearTimeout(timer);
   }

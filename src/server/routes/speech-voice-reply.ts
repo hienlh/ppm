@@ -15,10 +15,10 @@ import {
 } from "../../services/text-to-speech/tts-install.service.ts";
 import { DEFAULT_TTS_MODEL_ID, OPENRAIL_M_RESTRICTIONS, ttsModelById } from "../../services/text-to-speech/tts-catalog.ts";
 import { ttsLibDir, ttsModelDir, ttsTmpDir } from "../../services/text-to-speech/tts-paths.ts";
-import { runTtsSynth } from "../../services/text-to-speech/tts-synth-runner.ts";
+import { runTtsSynth, ttsBusy } from "../../services/text-to-speech/tts-synth-runner.ts";
 import { readVoiceReplySettings, updateVoiceReplySettings, voiceReplySteps } from "../../services/voice-reply/voice-reply-settings.ts";
 import { isSpokenLanguage, normalizeVoiceReplyConfig, type VoiceReplyPatch } from "../../shared/voice-reply-settings.ts";
-import { ffmpegAvailable } from "../../services/voice-reply/voice-reply-audio.ts";
+import { ffmpegAvailable, memoryTooLow } from "../../services/voice-reply/voice-reply-audio.ts";
 import { readVoiceReplies } from "../../services/voice-reply/voice-reply-index.ts";
 import { settleFeaturesDecidedInSettings } from "../../services/feature-intros.service.ts";
 import { FEATURE_INTROS_CHANGED_EVENT } from "../../shared/feature-intros.ts";
@@ -98,6 +98,9 @@ export function registerVoiceReplyRoutes(routes: Hono, broadcast: (event: unknow
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const status = getTtsStatus();
     if (!status.installed) return c.json(err("Voice replies are not installed on this host"), 409);
+    // One Listen at a time, behind no queue of others: each is a ~450 MB process for up to 90 s.
+    if (ttsBusy()) return c.json(err("A voice is already being read on this host; try again in a moment"), 409);
+    if (await memoryTooLow()) return c.json(err("The machine is out of memory; Listen can wait"), 503);
     const settings = normalizeVoiceReplyConfig({ ...readVoiceReplySettings(), ...body });
     const lang = typeof body.lang === "string" && isSpokenLanguage(body.lang) && PREVIEW_TEXT[body.lang] ? body.lang : "en";
     const model = ttsModelById(status.modelId)!;

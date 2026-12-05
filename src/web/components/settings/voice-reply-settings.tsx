@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { ChevronDown, Loader2 } from "@/lib/icons";
 import { TEXT_BUTTON, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { SwitchRow } from "./settings-rows";
+import { ConfirmDialog } from "./assistant/assistant-settings-dialog";
 import {
   fetchTtsStatus, installTts, previewVoice, putVoiceReplySettings, uninstallTts, type TtsStatusView,
 } from "@/lib/voice-reply-client";
@@ -24,7 +25,19 @@ export function VoiceReplySettings() {
   const [agreeing, setAgreeing] = useState(false);
   const [agreed, setAgreed] = useState(false);
   const [listening, setListening] = useState(false);
+  const [confirmingRemove, setConfirmingRemove] = useState(false);
   const audio = useRef<HTMLAudioElement | null>(null);
+  const sampleUrl = useRef<string | null>(null);
+
+  // The sample's blob is let go when the next Listen replaces it, or when the pane closes, whether
+  // or not it played to the end.
+  const stopSample = useCallback(() => {
+    audio.current?.pause();
+    audio.current = null;
+    if (sampleUrl.current) URL.revokeObjectURL(sampleUrl.current);
+    sampleUrl.current = null;
+  }, []);
+  useEffect(() => stopSample, [stopSample]);
 
   const reload = useCallback(() => fetchTtsStatus().then(setStatus).catch(() => setStatus(null)), []);
   useEffect(() => { void reload(); }, [reload]);
@@ -64,7 +77,7 @@ export function VoiceReplySettings() {
   };
 
   const remove = async () => {
-    if (!window.confirm("Remove the voice reply engine and its model from this host?")) return;
+    setConfirmingRemove(false);
     setBusy(true);
     try {
       setStatus(await uninstallTts());
@@ -79,10 +92,10 @@ export function VoiceReplySettings() {
     setListening(true);
     try {
       const url = await previewVoice({ ...status.settings, lang: navigator.language?.toLowerCase().startsWith("vi") ? "vi" : "en" });
-      audio.current?.pause();
+      stopSample();
       const a = new Audio(url);
       audio.current = a;
-      a.onended = () => URL.revokeObjectURL(url);
+      sampleUrl.current = url;
       await a.play();
     } catch (e) {
       toast.error("Could not read the sample", { description: e instanceof Error ? e.message : String(e) });
@@ -193,11 +206,22 @@ export function VoiceReplySettings() {
             </Row>
             {!status.ffmpeg && <Row label="Telegram">Install ffmpeg on this host to also get voice replies on Telegram.</Row>}
             <Row label="Engine" note={`Supertonic 3 · ${status.license.name}`}>
-              <Button variant="ghost" className={TEXT_BUTTON} disabled={busy} onClick={() => void remove()}>Remove</Button>
+              <Button variant="ghost" className={TEXT_BUTTON} disabled={busy} onClick={() => setConfirmingRemove(true)}>Remove</Button>
             </Row>
           </>
         )}
       </div>
+      <ConfirmDialog
+        open={confirmingRemove}
+        title="Remove the voice engine?"
+        confirmLabel="Remove"
+        destructive
+        buttonClassName={TEXT_BUTTON}
+        onConfirm={() => void remove()}
+        onClose={() => setConfirmingRemove(false)}
+      >
+        The speech engine and its voice model are deleted from this host. Voice replies already made stay playable.
+      </ConfirmDialog>
     </section>
   );
 }

@@ -6,7 +6,7 @@
  * page, so "Dạ anh" reaches the model as "D? anh" (measured; the text is never UTF-8 there). The C
  * API takes UTF-8 `char*`, and keeping the model loaded also saves ~0.6 s per reply.
  *
- * Only the TTS host process (`tts-host-process.ts`) loads this: a reply takes 4-9 s of CPU, which
+ * Only the speech process (`tts-synth-process.ts`) loads this: a reply takes 4-9 s of CPU, which
  * must never run on the server's thread. Struct layouts live in `sherpa-onnx-struct-layout.ts`.
  */
 import { join } from "node:path";

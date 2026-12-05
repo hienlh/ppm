@@ -75,7 +75,8 @@ export interface SynthesizeInput {
  * such as test runs, and a desktop that normally runs with 7-14 GB free would almost never hear a
  * reply under it.
  */
-async function memoryTooLow(): Promise<boolean> {
+/** The machine has too little memory left for a speech process (~450 MB while it runs). */
+export async function memoryTooLow(): Promise<boolean> {
   const commit = await readSystemCommit().catch(() => null);
   return !!commit && (commitExhausted(commit) || commit.freeMB < SYNTH_NEEDS_MB);
 }

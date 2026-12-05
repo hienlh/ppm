@@ -62,7 +62,10 @@ export type FeatureIntroSetting =
   | "assistant_permission_mode" | "voice_messages" | "voice_self_learning" | "assistant_settings_tools" | "remembered_approvals"
   | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals" | "voice_replies";
 
-/** Settings that mean nothing until voice messages are on: asked, and switchable, only with them. */
+/**
+ * Settings that matter little until voice messages are on: the new-features screen asks about
+ * them only beside voice messages, or once those are on. Settings itself still switches them freely.
+ */
 export const VOICE_DEPENDENT_SETTINGS: readonly FeatureIntroSetting[] = ["voice_self_learning", "voice_replies"];
 
 export const FEATURE_INTROS: readonly FeatureIntro[] = [
