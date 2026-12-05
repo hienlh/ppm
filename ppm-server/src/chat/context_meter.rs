@@ -97,7 +97,7 @@ mod tests {
         m.saw_call(&call("claude-a", 5, 120_000, 5_000));
         // modelUsage sums every call of the turn: ten calls on this context would read far over 100%.
         let result = json!({"modelUsage":{"claude-a":{"inputTokens":9_000_000,"cacheReadInputTokens":9_000_000,"contextWindow":200_000}}});
-        assert_eq!(m.pct(&result), Some(65)); // (5 + 120000 + 5000) / 200000 = 65.0025%
+        assert_eq!(m.pct(&result), Some(63)); // (5 + 120000 + 5000) / 200000 = 62.5025%
     }
 
     #[test]
