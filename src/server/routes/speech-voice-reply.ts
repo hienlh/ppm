@@ -20,6 +20,8 @@ import { readVoiceReplySettings, updateVoiceReplySettings, voiceReplySteps } fro
 import { isSpokenLanguage, normalizeVoiceReplyConfig, type VoiceReplyPatch } from "../../shared/voice-reply-settings.ts";
 import { ffmpegAvailable } from "../../services/voice-reply/voice-reply-audio.ts";
 import { readVoiceReplies } from "../../services/voice-reply/voice-reply-index.ts";
+import { settleFeaturesDecidedInSettings } from "../../services/feature-intros.service.ts";
+import { FEATURE_INTROS_CHANGED_EVENT } from "../../shared/feature-intros.ts";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -40,7 +42,7 @@ function statusView() {
   };
 }
 
-export function registerVoiceReplyRoutes(routes: Hono): void {
+export function registerVoiceReplyRoutes(routes: Hono, broadcast: (event: unknown) => void = () => {}): void {
   routes.get("/tts/status", (c) => c.json(ok(statusView())));
 
   routes.post("/tts/install", async (c) => {
@@ -82,7 +84,10 @@ export function registerVoiceReplyRoutes(routes: Hono): void {
     if (body.sid !== undefined) patch.sid = body.sid;
     if (body.speed !== undefined) patch.speed = body.speed;
     if (body.quality !== undefined) patch.quality = body.quality;
-    return c.json(ok(updateVoiceReplySettings(patch)));
+    const next = updateVoiceReplySettings(patch);
+    // The switch is also the feature question's answer, as a switch saved in Settings → Tools is.
+    if (patch.enabled !== undefined && settleFeaturesDecidedInSettings()) broadcast({ type: FEATURE_INTROS_CHANGED_EVENT, change: "settings" });
+    return c.json(ok(next));
   });
 
   /**

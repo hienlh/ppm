@@ -72,4 +72,13 @@ describe("the one screen's switches", () => {
     // Voice messages already on (not on the screen): self-learning is answered as it stands.
     expect(answersToSave([LEARN], { [LEARN.id]: "off" }).answers).toEqual({ [LEARN.id]: "off" });
   });
+
+  it("leave voice replies out too while voice messages are switched off: there is nothing to answer", () => {
+    const REPLIES = FEATURE_INTROS.find((i) => i.setting === "voice_replies")!;
+    const off = answersToSave([VOICE, LEARN, REPLIES], { [VOICE.id]: "off", [LEARN.id]: "on", [REPLIES.id]: "on" });
+    expect(off.answers).toEqual({ [VOICE.id]: "off" });
+    expect([...off.blocked].sort()).toEqual([LEARN.id, REPLIES.id].sort());
+    const on = answersToSave([VOICE, REPLIES], { [VOICE.id]: "on", [REPLIES.id]: "on" });
+    expect(on.answers).toEqual({ [VOICE.id]: "on", [REPLIES.id]: "on" });
+  });
 });

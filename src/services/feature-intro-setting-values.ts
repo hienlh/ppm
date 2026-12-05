@@ -9,6 +9,7 @@ import { createLogger } from "./logger.ts";
 import type { PPMBotConfig } from "../types/config.ts";
 import { getAssistantSettings, writeAssistantPermissionMode, writeAssistantSettingsTools } from "./assistant/assistant-settings.service.ts";
 import { readVoiceSettings, updateVoiceSettings } from "./voice-message/voice-settings.ts";
+import { readVoiceReplySettings, updateVoiceReplySettings } from "./voice-reply/voice-reply-settings.ts";
 import { rememberedApprovals } from "./remembered-approvals/remembered-approvals.service.ts";
 import { orgEnabledChoice, setOrgEnabled } from "./org/org-settings.ts";
 import type { FeatureIntroAnswer, FeatureIntroSetting } from "../shared/feature-intros.ts";
@@ -54,6 +55,10 @@ export function answerFromSetting(setting: FeatureIntroSetting): FeatureIntroAns
       const enabled = configService.get("smart_approvals")?.enabled;
       return enabled === true ? "on" : enabled === false ? "off" : null;
     }
+    case "voice_replies": {
+      const enabled = readVoiceReplySettings().enabled;
+      return enabled === true ? "on" : enabled === false ? "off" : null;
+    }
   }
 }
 
@@ -95,6 +100,9 @@ export function writeSettingAnswer(setting: FeatureIntroSetting, answer: Feature
           .catch((e) => log.warn(`Smart approvals were not applied: ${(e as Error).message}`));
       }
       configService.set("smart_approvals", { enabled: answer === "on" });
+      return;
+    case "voice_replies":
+      updateVoiceReplySettings({ enabled: answer === "on" });
       return;
   }
 }

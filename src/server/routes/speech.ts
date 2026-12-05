@@ -151,7 +151,7 @@ export function createSpeechRoutes(voiceDeps: VoiceRouteDeps = defaultVoiceRoute
   });
 
   registerVoiceMessageRoutes(speechRoutes, voiceDeps);
-  registerVoiceReplyRoutes(speechRoutes);
+  registerVoiceReplyRoutes(speechRoutes, voiceDeps.broadcast);
   return speechRoutes;
 }
 

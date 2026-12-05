@@ -56,10 +56,14 @@ export interface FeatureIntro {
  * `web_browser`: `web_browser.enabled`. `telegram_card_desk`: `clawbot.card_desk`.
  * `agent_org`: `agent_org.enabled`. `smart_approvals`: `smart_approvals.enabled`; on also moves Ask
  * chats to Smart, makes Smart every provider's default and turns on remembered approvals.
+ * `voice_replies`: `voice_reply.enabled`, asked only once voice messages are on, as self-learning is.
  */
 export type FeatureIntroSetting =
   | "assistant_permission_mode" | "voice_messages" | "voice_self_learning" | "assistant_settings_tools" | "remembered_approvals"
-  | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals";
+  | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals" | "voice_replies";
+
+/** Settings that mean nothing until voice messages are on: asked, and switchable, only with them. */
+export const VOICE_DEPENDENT_SETTINGS: readonly FeatureIntroSetting[] = ["voice_self_learning", "voice_replies"];
 
 export const FEATURE_INTROS: readonly FeatureIntro[] = [
   {
@@ -127,6 +131,17 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     setting: "voice_self_learning",
     since: "2026-11",
     recommended: "on", // stays on this machine; means nothing until voice messages are on
+  },
+  {
+    id: "voice-replies-2026-12",
+    title: "Answers read aloud",
+    body: "After you send a voice message, the AI's answer also arrives as a short spoken version: a player under the "
+      + "answer in PPM, and a voice note on the PPM Assistant's Telegram bot. The written answer stays as it is. The "
+      + "voice runs on this machine (install it in Settings → Voice Input); each reply uses one short Claude Haiku call.",
+    tools: [],
+    setting: "voice_replies",
+    since: "2026-12",
+    recommended: "off", // downloads a voice model and spends a Haiku call per reply on the user's account
   },
   {
     id: "assistant-settings-tools-2026-11",

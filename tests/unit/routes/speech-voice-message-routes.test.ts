@@ -68,6 +68,8 @@ describe("/voice-settings", () => {
     expect((await json(res)).data).toEqual({
       enabled: false, reviewBeforeSend: true, transcriptFix: { composer: "hints", telegram: "hints" }, cleanupEnabled: false,
       selfLearning: false, learnAutoVocabulary: true, learnFromCleanup: true, learnFromChat: true, weeklySummary: true, vietnameseFixes: true,
+      // The test's row was saved without a language, as an install from before the setting: it listens for vi.
+      language: "vi",
       words: [], projectWords: [], projectLearned: [], projectBlocked: [], projectLearning: [],
       whisperPrompt: [], whisperPromptMaxChars: 600, whisperReady: false,
     });

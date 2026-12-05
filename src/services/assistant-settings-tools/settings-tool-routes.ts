@@ -19,6 +19,7 @@ export const SETTINGS_ROUTES: readonly RouteRule[] = [
   allowRoute("PUT", "/api/settings/design"),
   allowRoute("PUT", "/api/notifications/settings"),
   allowRoute("PUT", "/api/speech/voice-settings"),
+  allowRoute("PUT", "/api/speech/voice-reply-settings"),
   allowRoute("PUT", "/api/assistant/settings"),
   allowRoute("PUT", "/api/accounts/settings"),
   allowRoute("POST", "/api/speech/install"),

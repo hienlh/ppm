@@ -142,14 +142,14 @@ describe("scheduled prompts in a chat", () => {
     // An install from before these questions: a new one starts with both switches on, which settles them.
     delete (configService as any).config.remembered_approvals;
     delete (configService as any).config.smart_approvals;
-    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([INTRO.id, SCHEDULES.id, SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11"]);
+    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([INTRO.id, SCHEDULES.id, SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "voice-replies-2026-12", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11"]);
     answerFeatureIntro(INTRO.id, "on");
     for (const tool of THREE) expect(onTools()).not.toContain(tool);
-    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([SCHEDULES.id, SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11"]);
+    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([SCHEDULES.id, SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "voice-replies-2026-12", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11"]);
 
     answerFeatureIntro(SCHEDULES.id, "on");
     for (const tool of THREE) expect(onTools()).toContain(tool);
-    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11"]);
+    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "voice-replies-2026-12", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11"]);
   });
 
   it("asks apart about script proposals: prompts turned on never agreed to code that runs on this machine", () => {
@@ -227,6 +227,8 @@ describe("Voice messages", () => {
       vietnamese_fixes: true,
       words: ["Hono"],
       projects: {},
+      // A row saved without a language is an install from before the setting: it keeps listening for vi.
+      language: "vi",
     });
     answerFeatureIntro(VOICE.id, "off");
     expect(enabled()).toBe(true);
@@ -271,6 +273,51 @@ describe("Voice self-learning", () => {
     configService.set("voice_message", { enabled: true, self_learning: false, review_before_send: true, words: [], projects: {} });
     expect(settleFeaturesDecidedInSettings()).toBe(true);
     expect(readFeatureIntroStates()[LEARN.id]).toMatchObject({ answer: "off", via: "settings" });
+  });
+});
+
+describe("Voice replies", () => {
+  const REPLIES = FEATURE_INTROS.find((i) => i.id === "voice-replies-2026-12")!;
+  const VOICE = FEATURE_INTROS.find((i) => i.setting === "voice_messages")!;
+  const reply = () => configService.get("voice_reply") as { enabled?: boolean; when?: string; sid?: number } | undefined;
+  beforeEach(() => { configService.set("feature_intros", {}); configService.set("voice_reply", {} as never); });
+  afterEach(() => {
+    configService.set("voice_message", { review_before_send: true, words: [], projects: {} });
+    configService.set("voice_reply", {} as never);
+  });
+
+  it("is a setting, recommended off: it downloads a model and spends a Haiku call per reply", () => {
+    expect(REPLIES.setting).toBe("voice_replies");
+    expect(REPLIES.tools).toEqual([]);
+    expect(REPLIES.recommended).toBe("off");
+  });
+
+  it("is asked only beside voice messages or once they are on, as self-learning is", () => {
+    configService.set("voice_message", { review_before_send: true, words: [], projects: {} });
+    expect(featureIntrosView().pending.map((i) => i.id)).toEqual(expect.arrayContaining([VOICE.id, REPLIES.id]));
+    configService.set("feature_intros", { [VOICE.id]: { answer: "off", skips: 0, via: "tour" } });
+    expect(featureIntrosView().pending.map((i) => i.id)).not.toContain(REPLIES.id);
+    configService.set("voice_message", { enabled: true, review_before_send: true, words: [], projects: {} });
+    expect(featureIntrosView().pending.map((i) => i.id)).toContain(REPLIES.id);
+  });
+
+  it("Turn on writes voice_reply.enabled and keeps the voice the user already chose", () => {
+    configService.set("voice_message", { enabled: true, review_before_send: true, words: [], projects: {} });
+    configService.set("voice_reply", { when: "voice", sid: 3, speed: 1, quality: "high" } as never);
+    expect(answerFeatureIntro(REPLIES.id, "on")).toMatchObject({ ok: true, changed: true });
+    expect(reply()).toMatchObject({ enabled: true, sid: 3 });
+    // Answered once, a feature is decided; Turn off on a fresh install writes false.
+    configService.set("feature_intros", {});
+    configService.set("voice_reply", {} as never);
+    expect(answerFeatureIntro(REPLIES.id, "off")).toMatchObject({ ok: true });
+    expect(reply()?.enabled).toBe(false);
+  });
+
+  it("a choice already made in Settings settles the question", () => {
+    configService.set("voice_message", { enabled: true, review_before_send: true, words: [], projects: {} });
+    configService.set("voice_reply", { enabled: true, when: "voice", sid: 0, speed: 1, quality: "high" } as never);
+    expect(settleFeaturesDecidedInSettings()).toBe(true);
+    expect(readFeatureIntroStates()[REPLIES.id]).toMatchObject({ answer: "on", via: "settings" });
   });
 });
 
