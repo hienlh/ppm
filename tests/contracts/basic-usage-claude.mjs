@@ -45,9 +45,24 @@ for (const [name, r] of Object.entries(readings)) {
   if (r.opus) stored.weeklyOpus = bucket(r.opus, 168);
   rs.query("INSERT INTO managed_usage(account_id, recorded_at, usage) VALUES (?, ?, ?)").run(ids[name].rs, r.recorded, JSON.stringify(stored));
 }
-// The session runs on bob.
-ts.query("INSERT INTO session_metadata(session_id, account_id) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET account_id = excluded.account_id").run("usage-session-1", ids.bob.ts);
-rs.query("INSERT OR REPLACE INTO managed_session_accounts(session, provider, account) VALUES (?, 'claude', ?)").run("usage-session-1", ids.bob.rs);
+// A second project whose chat runs on alice.
+mkdirSync("/scratch/usage-other", { recursive: true });
+await compare("register another project", "/api/projects", "POST", { name: "usage-other", path: "/scratch/usage-other" }, { normalize: (r) => r.status });
+const bind = (session, side, id) => side === "ts"
+  ? ts.query("INSERT INTO session_metadata(session_id, account_id) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET account_id = excluded.account_id").run(session, id)
+  : rs.query("INSERT OR REPLACE INTO managed_session_accounts(session, provider, account) VALUES (?, 'claude', ?)").run(session, id);
+const chat = (session, name) => rs.query("INSERT OR IGNORE INTO chat_sessions(id, project, title, created) VALUES (?, ?, 'usage', '2026-12-05T00:00:00Z')").run(session, name);
+// usage-session-1 is a chat of this project and runs on bob.
+chat("usage-session-1", project);
+for (const side of ["ts", "rs"]) bind("usage-session-1", side, ids.bob[side]);
+// A Codex chat of the same project whose thread id is also "usage-session-1", bound to alice: TS reads a binding
+// under the session's own id only, so it must not be the one answered.
+chat("usage-codex-1", project);
+rs.query("INSERT INTO codex_sessions(id, thread_id) VALUES ('usage-codex-1', 'usage-session-1')").run();
+bind("usage-codex-1", "rs", ids.alice.rs);
+// usage-session-2 is a chat of the other project, on alice.
+chat("usage-session-2", "usage-other");
+for (const side of ["ts", "rs"]) bind("usage-session-2", side, ids.alice[side]);
 ts.close();
 rs.close();
 
@@ -87,5 +102,19 @@ for (const [label, mk, account] of [
   countdownsAgree(label, a.body, b.body);
 }
 await compare("tab asking about an unknown account", usage("&accountId=not-an-account"), "GET", undefined, { expectStatus: 200 });
+
+// One-sided (docs/deviations.md): another project's session through this project's route. TS answers that chat's
+// account (alice); Rust treats it as no session and answers the tab's account (bob), never alice.
+{
+  const label = "another project's session";
+  const [a, b] = await Promise.all(["ts", "rs"].map((side) => call(side, usage("&session=usage-session-2&accountId=" + ids.bob[side]))));
+  console.log("SHOWN " + label + " " + JSON.stringify({ ts: a.body, rs: b.body }));
+  assert.equal(a.status, 200);
+  assert.equal(b.status, 200);
+  assert.equal(a.body.data.activeAccountId, ids.alice.ts, label + ": TS answers the other project's binding");
+  assert.equal(b.body.data.activeAccountId, ids.bob.rs, label + ": Rust answers the tab's account");
+  assert.ok(!JSON.stringify(b.body).includes(ids.alice.rs), label + ": Rust never names the other project's account");
+  console.log("PASS " + label + " (one-sided)");
+}
 
 finish("basic-usage-claude");

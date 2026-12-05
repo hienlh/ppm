@@ -17,6 +17,9 @@ pub struct Usage {
     cost: Arc<Mutex<f64>>,
     cached: Arc<Mutex<Value>>,
     refresh: Arc<AsyncMutex<()>>,
+    /// The Claude accounts a `?refresh=1` read asked the usage API about, for tests.
+    #[cfg(test)]
+    refreshed: Arc<Mutex<Vec<String>>>,
 }
 impl Usage {
     pub fn add_cost(&self, cost: Option<f64>) {
@@ -93,6 +96,7 @@ async fn read(
     Query(q): Query<HashMap<String, String>>,
 ) -> api::Reply {
     let home = s.home.clone();
+    let route_project = project.clone();
     api::db(s.clone(), move |db| api::chat_project_path(db, &home, &project)).await?;
     if q.get("providerId").is_some_and(|v| v == "codex") {
         let forced = q.get("refresh").is_some_and(|v| !v.is_empty());
@@ -124,11 +128,13 @@ async fn read(
     let session = q.get("session").map(String::as_str).filter(|v| !v.is_empty()).map(str::to_owned);
     let asked = q.get("accountId").map(String::as_str).filter(|v| !v.is_empty()).map(str::to_owned);
     let forced = q.get("refresh").is_some_and(|v| !v.is_empty());
-    let chosen = api::db(s.clone(), move |db| claude_account(db, session.as_deref(), asked.as_deref())).await?;
+    let chosen = api::db(s.clone(), move |db| claude_account(db, &route_project, session.as_deref(), asked.as_deref())).await?;
     let mut result = match chosen {
         Some(id) => {
             if forced {
                 // The same OAuth usage read the poller stores, for the one account this answer is about.
+                #[cfg(test)]
+                s.usage.refreshed.lock().unwrap().push(id.clone());
                 let read = crate::accounts::claude_usage_sample(s.clone(), id.clone());
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(15), read).await;
             }
@@ -166,8 +172,14 @@ async fn read(
 /// binding when it has one (a session's binding is authoritative, a client-supplied id never overrides it),
 /// the tab's `?accountId` when there is no session, otherwise the account that ran last. `None` when no
 /// managed Claude account exists.
+///
+/// Unlike TS, a session counts only when it is a chat of the route's own project: another project's
+/// session (or an id that names no chat) is treated as no session, so its account, label and quota are
+/// never answered and `?refresh=1` never reads them (docs/deviations.md). The binding is looked up under
+/// the session's own id, as `getSessionAccount` does, never through a Codex thread id.
 fn claude_account(
     db: &rusqlite::Connection,
+    project: &str,
     session: Option<&str>,
     asked: Option<&str>,
 ) -> Result<Option<String>, api::Failure> {
@@ -176,11 +188,22 @@ fn claude_account(
     if rows.is_empty() {
         return Ok(None);
     }
-    let named = match session {
-        Some(key) => db
+    let session = match session {
+        Some(id) => db
             .query_row(
-                "SELECT account FROM managed_session_accounts WHERE provider='claude' AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1)",
-                [key],
+                "SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,?3)",
+                rusqlite::params![id, project, crate::assistant::sessions::PROJECT],
+                |_| Ok(()),
+            )
+            .optional()?
+            .map(|()| id),
+        None => None,
+    };
+    let named = match session {
+        Some(id) => db
+            .query_row(
+                "SELECT account FROM managed_session_accounts WHERE provider='claude' AND session=?1",
+                [id],
                 |r| r.get::<_, String>(0),
             )
             .optional()?,
@@ -268,6 +291,8 @@ mod tests {
                 db.execute("INSERT INTO managed_usage(account_id,usage) VALUES(?,?)", rusqlite::params![id, u.to_string()])?;
             }
             for (session, id) in &binds {
+                // A chat of the route's project (the Assistant's, stored with no project).
+                db.execute("INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES(?,NULL,'t','2026-12-05T00:00:00Z')", [session])?;
                 db.execute("INSERT INTO managed_session_accounts(session,provider,account) VALUES(?,'claude',?)", rusqlite::params![session, id])?;
             }
             Ok(())
@@ -275,8 +300,21 @@ mod tests {
         .await
         .unwrap();
     }
+    async fn exec(s: &Server, statements: &'static [&'static str]) {
+        api::db(s.clone(), move |db| {
+            for sql in statements {
+                db.execute(sql, [])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
     async fn get(s: &Server, query: &str) -> Value {
-        let uri = format!("/api/project/{}/chat/usage?providerId=claude{query}", crate::assistant::sessions::PROJECT);
+        get_in(s, crate::assistant::sessions::PROJECT, query).await
+    }
+    async fn get_in(s: &Server, project: &str, query: &str) -> Value {
+        let uri = format!("/api/project/{project}/chat/usage?providerId=claude{query}");
         let resp = routes().with_state(s.clone()).oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
@@ -336,5 +374,63 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let s = crate::test_server(tmp.path());
         assert_eq!(get(&s, "&session=S").await, json!({}));
+    }
+
+    /// Two projects, each with a chat bound to its own account: P1's `S1` runs on A, P2's `S2` on B.
+    async fn two_projects(tmp: &std::path::Path) -> Server {
+        let s = crate::test_server(tmp.join("home"));
+        seed(&s, vec![account(A, Some("Alpha"), 200, "active"), account(B, Some("Beta"), 100, "active")],
+            vec![(A, usage(0.10, 0.20)), (B, usage(0.08, 0.42))], vec![]).await;
+        exec(&s, &[
+            "INSERT INTO projects(name,path,sort_order) VALUES('p1','/scratch/p1',0),('p2','/scratch/p2',1)",
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES('S1','p1','t','2026-12-05T00:00:00Z'),('S2','p2','t','2026-12-05T00:00:00Z')",
+            "INSERT INTO managed_session_accounts(session,provider,account) VALUES('S1','claude','aaaaaaaa-0000-4000-8000-000000000001'),('S2','claude','bbbbbbbb-0000-4000-8000-000000000002')",
+        ]).await;
+        s
+    }
+
+    #[tokio::test]
+    async fn another_projects_session_is_answered_as_no_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = two_projects(tmp.path()).await;
+        // In its own project the binding answers.
+        assert_eq!(get_in(&s, "p2", "&session=S2").await["activeAccountId"], B);
+        // Through p1's route, S2 is no session of p1: B's id, label and quota never come back.
+        let foreign = get_in(&s, "p1", "&session=S2").await;
+        assert_eq!(foreign["activeAccountId"], A, "the account that ran last, not S2's binding: {foreign}");
+        assert_eq!(foreign["activeAccountLabel"], "Alpha");
+        assert_eq!(foreign["fiveHour"], 0.10);
+        // With no session of its own the tab's account is honoured, as for a tab with no session at all.
+        let asked = get_in(&s, "p1", "&session=S2&accountId=aaaaaaaa-0000-4000-8000-000000000001").await;
+        assert_eq!(asked["activeAccountId"], A);
+        // An id that names no chat at all is no session either.
+        assert_eq!(get_in(&s, "p1", "&session=nobody").await["activeAccountId"], A);
+    }
+
+    #[tokio::test]
+    async fn another_projects_session_is_never_refreshed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = two_projects(tmp.path()).await;
+        get_in(&s, "p1", "&session=S2&refresh=1").await;
+        assert_eq!(*s.usage.refreshed.lock().unwrap(), vec![A.to_string()], "only the account answered is read");
+        get_in(&s, "p2", "&session=S2&refresh=1").await;
+        assert_eq!(s.usage.refreshed.lock().unwrap().last().map(String::as_str), Some(B));
+    }
+
+    #[tokio::test]
+    async fn the_binding_is_read_under_the_sessions_own_id_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        // S is bound to B. A Codex chat C whose thread id is also "S" is bound to A.
+        seed(&s, vec![account(A, None, 100, "active"), account(B, None, 200, "active")], vec![], vec![("S", B), ("C", A)]).await;
+        exec(&s, &["INSERT INTO codex_sessions(id,thread_id) VALUES('C','S')"]).await;
+        assert_eq!(get(&s, "&session=S").await["activeAccountId"], B);
+        // A chat with no binding of its own does not take a Codex thread's: it falls back like TS (B ran last).
+        exec(&s, &[
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES('U',NULL,'t','2026-12-05T00:00:00Z'),('D',NULL,'t','2026-12-05T00:00:00Z')",
+            "INSERT INTO codex_sessions(id,thread_id) VALUES('D','U')",
+            "INSERT INTO managed_session_accounts(session,provider,account) VALUES('D','claude','aaaaaaaa-0000-4000-8000-000000000001')",
+        ]).await;
+        assert_eq!(get(&s, "&session=U").await["activeAccountId"], B);
     }
 }
