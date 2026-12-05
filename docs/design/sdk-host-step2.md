@@ -25,9 +25,13 @@ Branch `sdk-host-step2` from main `49d6e771`. Plan row: `sdk-host.md` §6, step 
   - `chat/sdk_host.rs` holds the switch:
     - `settings.ai.claude_sdk_host == true`, overridden by `PPM_RS_CLAUDE_SDK_HOST=1|0`;
     - read once per process: at server start (`main.rs`, which also starts the host in the background) and in
-      CLI commands that read Claude chats (`init_cli`, with a private host home so a CLI host never sweeps the
-      server's MCP configs).
-  - The host runs on a 2-thread runtime of its own. Readers wait on it from blocking code.
+      CLI commands that read Claude chats (`init_cli`). A CLI host's home is `<PPM dir>/sdk-host-cli/`: inside the
+      user's own PPM directory (a fixed path in the shared temporary folder could be created first by another
+      account, review a35c4c05), and apart from the server's host home (the PPM directory), so a CLI host never
+      sweeps the server's MCP configs.
+  - The host runs on a 2-thread runtime of its own. Readers wait on it from blocking code. It is started once per
+    process (`start_once`, a lock around the first start): `start_if_on` racing a first request must not start two
+    hosts on one home, or the one that stops would sweep the other's live MCP configs (`after_death`).
   - Switch points, each calling with TS's arguments:
 
     | Rust | TS |
@@ -82,7 +86,8 @@ transcripts, 16 GB):
 - Each difference, explained:
   - `317f6e66…` (messages 24 → 573, and one title): the same session id exists in two project folders (TS's
     assistant work dir and ppm-rs's). TS calls `getSessionMessages(id)` with no `dir`, so the SDK reads the other
-    folder's copy. That is TS's behaviour, but it only bites when two PPM homes share session ids; see Pending.
+    folder's copy. That is TS's behaviour, and it only bites when two PPM homes share session ids. **Decided** (anh, card 12be6a8f,
+    2026-12-05): keep it exactly as TS; `getSessionMessages` gets no `dir`.
   - `2493eb20…` ("Chat" → "Source RustDesk build trên Mac"): the SDK takes the `ai-title` record, which the old
     reader missed. The host now matches TS.
   - 5 not listed (`244f0443…`, `307df095…`, `67efbe65…`, `e833afa0…`, `3d1621cf…`): each starts with a
@@ -91,10 +96,6 @@ transcripts, 16 GB):
 
 ## Pending
 
-- **Duplicate session ids across PPM homes.** With the switch on, a chat whose id also exists in another project
-  folder can show that folder's history, because the SDK looks for it everywhere, as in TS. Passing the project's
-  `dir` would avoid it but departs from TS. Decide before the switch turns on for ppm-rs's live home, whose
-  assistant folder shares ids with TS's.
 - **Main's reds, not from step 2.**
   - `p15-cli-chat` "fork": every fork resolves the Codex CLI (`chat_fork.rs:202`, since e1d77363/e2f006fe), which
     logs `[codex] Codex CLI not found …` on stderr when the scratch has no codex. TS prints nothing.
