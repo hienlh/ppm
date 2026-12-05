@@ -1,4 +1,5 @@
 use crate::api;
+pub(crate) mod cli;
 use serde_json::{json, Value};
 
 /// Translate a validated PPM mode into the policy for a Codex thread (`permissionModeToCodex`).
@@ -61,7 +62,7 @@ impl Client {
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_scoped_with_env(cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>,extra_env:&[(&str,String)]) -> io::Result<Self> {
-        let cli = std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into());
+        let cli = cli::cli();
         Self::open_with_cli_env(&cli, cwd, home, access, db, design, assistant, tabs, extra_env).await
     }
     #[allow(clippy::too_many_arguments)]
@@ -194,7 +195,7 @@ impl Client {
 }
 
 pub(crate) async fn extension_completion(cwd: &Path, input: &Value) -> io::Result<Value> {
-    let cli = std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into());
+    let cli = cli::cli();
     extension_completion_with_cli(&cli, cwd, None, input).await
 }
 

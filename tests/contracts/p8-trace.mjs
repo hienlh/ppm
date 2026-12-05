@@ -42,6 +42,7 @@ async function turn(c, session, content, provider, opts = {}) {
       const timer = setTimeout(() => reject(Error("Timeout on " + c.port + " " + content)), 60000);
       ws.onmessage = (e) => {
         const f = JSON.parse(e.data);
+        opts.frames?.push(f);
         if (f.type === "session_migrated") session = f.newSessionId;
         if (f.type === "session_state" && !sent) {
           sent = true;
@@ -169,6 +170,19 @@ rmSync("/scratch/turn-started", { force: true });
 await scenario("one Codex turn (renamed thread)", "codex", [["trace-codex", {}]]);
 await scenario("two Codex turns", "codex", [["trace-codex", {}], ["trace-codex-again", {}]]);
 await scenario("a Codex turn refused for its usage limit", "codex", [["fixture-codex-limit trace", {}]]);
+// A turn codex fails for a model the account cannot use: an error that is no account refusal ends it with nothing answered.
+// The browser is shown the error and the turn's stop, and the trace holds the error row before the `done`, which is what
+// every reader of how the turn ended (session tools, restart news, work stats) goes by.
+const modelRefused = (prompt) => async (c, session) => {
+  const frames = [];
+  session = await turn(c, session, prompt, "codex", { frames });
+  const shown = frames.find((f) => f.type === "error")?.message ?? "";
+  assert.match(shown, /model is not supported/, c.port + " shows the error: " + JSON.stringify(frames.map((f) => f.type)));
+  assert.match(frames.find((f) => f.type === "turn_stop")?.stop?.message ?? "", /model is not supported/, c.port + " sends the turn's stop");
+  return session;
+};
+await scenario("a Codex turn failed for a model the account cannot use", "codex", [modelRefused("fixture-codex-model trace")]);
+await scenario("a Codex turn failed for a model, no error on turn/completed", "codex", [modelRefused("fixture-codex-model-bare trace")]);
 
 // A vault value the model has been given and repeats in a later turn of a renamed Codex chat. The value is read through the
 // chat's own session tools (as the model would call vault_read) and the card is approved; the next turn's answer repeats it

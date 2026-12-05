@@ -248,7 +248,7 @@ fn redact_truncate(input: &str, max_units: usize) -> String {
 }
 
 fn codex_cli_command() -> std::ffi::OsString {
-    std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into())
+    crate::codex::cli::cli()
 }
 
 async fn run_codex_version_probe(cmd: &std::ffi::OsStr, timeout: Duration) -> ProbeOutcome {

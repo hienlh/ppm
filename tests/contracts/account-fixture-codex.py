@@ -82,6 +82,15 @@ for line in sys.stdin:
             send({"method":"error","params":{"threadId":thread,"turnId":turn,"willRetry":auth_error,"error":error}})
             send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"failed","error":error,"items":[]}}})
             continue
+        # A turn codex fails at once because the account cannot use the model: no refusal, no retry, nothing answered. The
+        # "-bare" turn ends with no error on its turn/completed, so the error notification is the turn's only word.
+        if "fixture-codex-model" in prompt:
+            error={"message":"400 invalid_request_error: \"The 'gpt-fixture' model is not supported when using Codex with a ChatGPT account.\" code=model_not_found","codexErrorInfo":"other"}
+            send({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn,"status":"inProgress","items":[]}}})
+            send({"method":"error","params":{"threadId":thread,"turnId":turn,"willRetry":False,"error":error}})
+            failed=None if "fixture-codex-model-bare" in prompt else error
+            send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"failed","error":failed,"items":[]}}})
+            continue
         # The model reading a vault item through the thread's session tools, as it would call vault_read mid-turn; the call
         # waits for the user's card. What it was handed is kept for the echo below.
         ask=pathlib.Path("/scratch/vault-request-"+thread+".json")

@@ -6207,6 +6207,11 @@ impl Turn {
         // the turn/steer calls still waiting for an answer (the message, prepared input, and whether it is a replay).
         let mut steered_inputs=Vec::<(Value,Value)>::new();
         let mut steer_calls=HashMap::<u64,(Value,Value,bool)>::new();
+        // An `error` notification that is neither a refusal nor a retry notice is shown as the reference's mapper shows it.
+        // `turn_error` is the one standing as the turn's last word (output after it clears it): the turn's stop at
+        // `turn/completed`, as the reference's turn-stop reader reads an error row with no output after it before `done`.
+        let mut error_shown=false;
+        let mut turn_error=None::<String>;
         loop {
             if let Some((p,from_start))=refusal.take(){
                 if let Some((id,_))=account.clone() {
@@ -6228,7 +6233,7 @@ impl Turn {
                                 }
                             }
                             account=Some((next,dir));
-                            pending.clear();steer_calls.clear();smart_waiting.clear();
+                            pending.clear();steer_calls.clear();smart_waiting.clear();error_shown=false;turn_error=None;
                             params["threadId"]=json!(canonical);
                             rpc.request("thread/resume",params.clone()).await?;
                             let mut turn_params = json!({"threadId":canonical,"input":initial_input.clone()});
@@ -6273,6 +6278,14 @@ impl Turn {
                 }
                 if from_start {return Err(io::Error::other(p["error"]["message"].as_str().unwrap_or("Codex request failed").to_owned()));}
                 if p["willRetry"]==true {self.emit(json!({"type":"status_update","phase":"retrying","message":p["error"]["message"]}));}
+                else {
+                    // Not an account refusal (a model the account cannot use, a bad request): the turn fails with it.
+                    let message=super::codex_redact::redact_truncate(&p["error"]["message"].as_str().or(p["message"].as_str()).map_or_else(||json!("codex error"),|m|json!(m)),1024);
+                    self.last_error.get_or_insert_with(||message.clone());
+                    self.emit(json!({"type":"error","message":message}));
+                    error_shown=true;
+                    turn_error=Some(message);
+                }
                 continue;
             }
             tokio::select!{
@@ -6616,11 +6629,16 @@ impl Turn {
                             }
                             if ev["type"]=="tool_use" {
                                 turn_tool_uses.called(ev["tool"].as_str().unwrap_or(""), ev["toolUseId"].as_str().unwrap_or(""));
+                                turn_error=None;
                             }
                             self.emit(ev);
                         },
-                        "item/agentMessage/delta"=>{self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
-                        "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.last_error=Some(err.into());self.emit(json!({"type":"error","message":err}));self.record_provider_stop(err,Some("success")).await?;}
+                        "item/agentMessage/delta"=>{turn_error=None;self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
+                        "turn/completed"=>{
+                            // A failed turn's own error is shown unless its `error` notification already was.
+                            if let Some(err)=p["turn"]["error"]["message"].as_str().filter(|_|!error_shown){self.last_error=Some(err.into());self.emit(json!({"type":"error","message":err}));turn_error=Some(err.into());}
+                            // `done` stays `success`, as the reference's mapper sends it: the error before it is what fails the turn.
+                            if let Some(err)=turn_error.take(){self.record_provider_stop(&err,Some("success")).await?;}
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
                             if let Some(value)=usage.take(){done["usage"]=value;}
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
