@@ -211,8 +211,15 @@ fn activity_ms(created_at: &str, transcript: Option<&std::path::Path>) -> Option
 
 /// The reference's `sessionSpawnLinks`: every listed row gets `spawnedBy` (the chat whose AI opened it, by the id that
 /// chat goes by) and `parentTitle` (its saved title, else its title on this page, else null), both null when nobody
-/// opened it. The Chat History tree folds a chat under its creator by these two fields.
-fn add_spawn_links(db: &rusqlite::Connection, name: &str, rows: &mut [Value]) -> Result<(), api::Failure> {
+/// opened it. The Chat History tree folds a chat under its creator by these two fields. `page_titles` is every listed
+/// chat's title before edit trees collapse and search filters, as the reference's `pageTitles` is: a creator a search
+/// hid is still named.
+fn add_spawn_links(
+    db: &rusqlite::Connection,
+    name: &str,
+    page_titles: &HashMap<String, String>,
+    rows: &mut [Value],
+) -> Result<(), api::Failure> {
     let mut query = db.prepare(
         "SELECT coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id),
             coalesce(pc.thread_id,pag.acp_id,pcur.cli_id,p.parent),
@@ -230,19 +237,15 @@ fn add_spawn_links(db: &rusqlite::Connection, name: &str, rows: &mut [Value]) ->
     let links: HashMap<String, (String, Option<String>)> = query
         .query_map([name], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
         .collect::<Result<_, _>>()?;
-    let page_titles: HashMap<String, Value> = rows
-        .iter()
-        .filter_map(|r| Some((r["id"].as_str()?.to_owned(), r["title"].clone())))
-        .collect();
     for row in rows.iter_mut() {
         let link = row["id"].as_str().and_then(|id| links.get(id));
         let (spawned_by, parent_title) = match link {
             Some((parent, saved)) => (
                 json!(parent),
-                saved.as_ref().map_or_else(
-                    || page_titles.get(parent).cloned().unwrap_or(Value::Null),
-                    |t| json!(t),
-                ),
+                saved
+                    .as_ref()
+                    .or_else(|| page_titles.get(parent))
+                    .map_or(Value::Null, |t| json!(t)),
             ),
             None => (Value::Null, Value::Null),
         };
@@ -589,6 +592,11 @@ pub(crate) fn list_sessions_inner(
         }
     }
 
+    let page_titles: HashMap<String, String> = items
+        .iter()
+        .filter_map(|r| Some((r.json["id"].as_str()?.to_owned(), r.title.clone())))
+        .collect();
+
     // Edit-message branch trees show one row each, their most recently active node. A pinned chat is never collapsed.
     let edits = super::branches::edit_parents(db)?;
     let items = super::branches::collapse_trees_to_heads(
@@ -619,7 +627,7 @@ pub(crate) fn list_sessions_inner(
         .take(limit)
         .map(|r| r.json)
         .collect();
-    add_spawn_links(db, name, &mut rows)?;
+    add_spawn_links(db, name, &page_titles, &mut rows)?;
     Ok(json!({"sessions": rows, "hasMore": more}))
 }
 
@@ -805,6 +813,55 @@ mod tests {
         for id in ["acp-p1", "acp-p2", "acp-solo"] {
             assert!(by_id(id)["spawnedBy"].is_null() && by_id(id)["parentTitle"].is_null(), "{id}");
         }
+
+        // A search that hides the creator still names it: the reference takes `pageTitles` before it filters.
+        db.execute("UPDATE chat_sessions SET title='Unsaved lead' WHERE id='p2'", []).unwrap();
+        db.execute("INSERT INTO session_titles(session_id,title) VALUES('acp-c2','Second child')", []).unwrap();
+        let res = list_sessions_inner(&db, &home, "demo", Some("antigravity"), "second", 50, 0, None).unwrap();
+        let rows = res["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["id"], "acp-c2");
+        assert_eq!(rows[0]["spawnedBy"], "acp-p2");
+        assert_eq!(rows[0]["parentTitle"], "Unsaved lead");
+    }
+
+    #[test]
+    fn list_names_a_codex_creator_and_child_by_their_thread_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("ppm-home");
+        let proj = tmp.path().join("demo");
+        let rollouts = home.join("codex-accounts/acct1/sessions/2026/12/03");
+        fs::create_dir_all(&rollouts).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        let db = crate::storage::open(&home).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy().as_ref()]).unwrap();
+        // Rows keyed by PPM's own id, renamed to Codex's thread id once the thread started: the list and the link both
+        // speak thread ids, while `chat_spawns` still holds the row ids.
+        for (n, (id, thread)) in [("cx-lead", "th-lead"), ("cx-child", "th-child"), ("cx-solo", "th-solo")].iter().enumerate() {
+            db.execute(
+                "INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','New Chat',?2)",
+                rusqlite::params![id, format!("2026-12-03T00:00:0{n}.000Z")],
+            )
+            .unwrap();
+            db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES(?1,?2)", rusqlite::params![id, thread]).unwrap();
+            fs::write(
+                rollouts.join(format!("rollout-2026-12-03T00-00-0{n}-{thread}.jsonl")),
+                format!("{}\n", json!({"type":"session_meta","payload":{"id":thread,"cwd":proj.to_string_lossy()}})),
+            )
+            .unwrap();
+        }
+        db.execute("INSERT INTO session_titles(session_id,title) VALUES('th-lead','Codex lead')", []).unwrap();
+        db.execute("INSERT INTO chat_spawns(child,parent) VALUES('cx-child','cx-lead')", []).unwrap();
+
+        let res = list_sessions_inner(&db, &home, "demo", Some("codex"), "", 50, 0, None).unwrap();
+        let rows = res["sessions"].as_array().unwrap();
+        let by_id = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("{id} not listed in {rows:?}"));
+        assert_eq!(by_id("th-child")["spawnedBy"], "th-lead");
+        assert_eq!(by_id("th-child")["parentTitle"], "Codex lead");
+        for id in ["th-lead", "th-solo"] {
+            assert!(by_id(id)["spawnedBy"].is_null() && by_id(id)["parentTitle"].is_null(), "{id}");
+        }
+        assert!(rows.iter().all(|r| !r["id"].as_str().unwrap().starts_with("cx-")), "row ids leak: {rows:?}");
     }
 
     #[test]
