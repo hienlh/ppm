@@ -577,20 +577,24 @@ mod tests {
 
     /// The message after a Stop resumes the chat at once, but the stopped CLI is left to exit on its SIGTERM (it is
     /// writing the end of the stopped turn into the transcript) rather than SIGKILLed by the no-overlap rule.
+    ///
+    /// Timing: the SDK's `close()` ends the CLI's input and sends SIGTERM only 2 s later (`sdk.mjs`, `jXe=2000`), and
+    /// the host kills the group at the 3 s grace. The fake takes 100 ms to exit on SIGTERM, so it exits at ~2.1 s,
+    /// well inside the grace; without the wait the no-overlap rule SIGKILLs it at once, before any SIGTERM.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_next_open_lets_a_stopped_cli_finish_exiting() {
         use std::time::{Duration, Instant};
         let fake = FakeCli::start().await;
         let session = "88888888-8888-4888-8888-888888888888";
-        let link = fake.open(session, false, json!({"FAKE_CLI_TERM_DELAY_MS": "1000"})).await;
+        let link = fake.open(session, false, json!({"FAKE_CLI_TERM_DELAY_MS": "100"})).await;
         let pid = link.pid().expect("the CLI's pid");
         link.close().await.unwrap();
         let reopened = Instant::now();
         let next = fake.open(session, true, json!({})).await;
         let records = fake.records();
         assert!(records.contains(&format!("{{\"exitedOnTerm\":{pid}}}")), "the stopped CLI exited on its own:\n{records}");
-        assert!(reopened.elapsed() >= Duration::from_millis(800), "the open waited for it: {:?}", reopened.elapsed());
+        assert!(reopened.elapsed() >= Duration::from_millis(1800), "the open waited past the SDK's SIGTERM: {:?}", reopened.elapsed());
         next.close().await.unwrap();
         fake.host.shutdown().await;
     }
