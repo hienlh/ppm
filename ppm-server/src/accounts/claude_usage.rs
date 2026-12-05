@@ -96,7 +96,7 @@ pub(super) async fn test_saved(
     }
     Ok(api::ok(result))
 }
-pub(super) fn latest(db: &Connection, id: &str) -> Result<Value, api::Failure> {
+pub(crate) fn latest(db: &Connection, id: &str) -> Result<Value, api::Failure> {
     let raw: Option<String> = db
         .query_row(
             "SELECT usage FROM managed_usage WHERE account_id=? ORDER BY id DESC LIMIT 1",
@@ -180,7 +180,7 @@ fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
-pub(super) async fn sample(s: Server, id: String) -> Result<Value, api::Failure> {
+pub(crate) async fn sample(s: Server, id: String) -> Result<Value, api::Failure> {
     let (_, t) = access(s.clone(), id.clone()).await?;
     let token = t["accessToken"].as_str().unwrap_or_default();
     if !token.starts_with("sk-ant-oat") {

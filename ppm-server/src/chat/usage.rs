@@ -121,21 +121,220 @@ async fn read(
     if q.get("providerId").is_some_and(|v| v != "claude") {
         return Ok(api::ok(json!({})));
     }
-    if q.get("refresh").is_some_and(|v| !v.is_empty()) {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), refresh(&s)).await;
-    }
-    let mut result = s.usage.cached.lock().unwrap().clone();
-    if !result.is_object() {
-        result = json!({});
-    }
+    let session = q.get("session").map(String::as_str).filter(|v| !v.is_empty()).map(str::to_owned);
+    let asked = q.get("accountId").map(String::as_str).filter(|v| !v.is_empty()).map(str::to_owned);
+    let forced = q.get("refresh").is_some_and(|v| !v.is_empty());
+    let chosen = api::db(s.clone(), move |db| claude_account(db, session.as_deref(), asked.as_deref())).await?;
+    let mut result = match chosen {
+        Some(id) => {
+            if forced {
+                // The same OAuth usage read the poller stores, for the one account this answer is about.
+                let read = crate::accounts::claude_usage_sample(s.clone(), id.clone());
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(15), read).await;
+            }
+            api::db(s.clone(), move |db| {
+                let label = crate::accounts::store::account(db, "claude", &id)?.and_then(|a| a.get("label").cloned());
+                Ok(claude_answer(&id, label.as_ref(), &crate::accounts::claude_usage_latest(db, &id)?))
+            })
+            .await?
+        }
+        None => {
+            // No managed Claude account: the CLI's own login is the only one there is.
+            if forced {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), refresh(&s)).await;
+            }
+            let mut cached = s.usage.cached.lock().unwrap().clone();
+            if !cached.is_object() {
+                cached = json!({});
+            }
+            if !q.contains_key("session") {
+                if let Some(id) = q.get("accountId").filter(|v| !v.is_empty()) {
+                    cached["activeAccountId"] = json!(id);
+                }
+            }
+            cached
+        }
+    };
     let cost = *s.usage.cost.lock().unwrap();
     if cost > 0.0 {
         result["totalCostUsd"] = json!(cost);
     }
-    if !q.contains_key("session") {
-        if let Some(id) = q.get("accountId").filter(|v| !v.is_empty()) {
-            result["activeAccountId"] = json!(id);
+    Ok(api::ok(result))
+}
+
+/// The managed Claude account a usage answer is about, as TS's `readUsageSnapshot` picks it: the chat's
+/// binding when it has one (a session's binding is authoritative, a client-supplied id never overrides it),
+/// the tab's `?accountId` when there is no session, otherwise the account that ran last. `None` when no
+/// managed Claude account exists.
+fn claude_account(
+    db: &rusqlite::Connection,
+    session: Option<&str>,
+    asked: Option<&str>,
+) -> Result<Option<String>, api::Failure> {
+    use rusqlite::OptionalExtension;
+    let rows = crate::accounts::store::all(db, "claude")?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let named = match session {
+        Some(key) => db
+            .query_row(
+                "SELECT account FROM managed_session_accounts WHERE provider='claude' AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1)",
+                [key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?,
+        None => asked.map(str::to_owned),
+    };
+    Ok(named.or_else(|| {
+        // TS keeps the last pick in memory; the stored stand-in is the account whose turn ran last.
+        let mut last: Option<&Value> = None;
+        for a in &rows {
+            if last.is_none_or(|l| a["lastUsedAt"].as_i64().unwrap_or(0) > l["lastUsedAt"].as_i64().unwrap_or(0)) {
+                last = Some(a);
+            }
+        }
+        last.and_then(|a| a["id"].as_str()).map(str::to_owned)
+    }))
+}
+
+/// TS's `getCachedUsage` + `readUsageSnapshot` shape for one account's stored reading: the buckets with
+/// their countdowns worked out now (as `dbBucketToLimitBucket` does), the 5h / weekly figures the footer
+/// rings read, and the account they belong to. `limitResets` stays out, as it does in TS.
+fn claude_answer(id: &str, label: Option<&Value>, stored: &Value) -> Value {
+    let mut v = json!({ "activeAccountId": id });
+    if let Some(label) = label.filter(|l| l.is_string()) {
+        v["activeAccountLabel"] = label.clone();
+    }
+    if let Some(at) = stored.get("lastFetchedAt").filter(|t| t.is_string()) {
+        v["lastFetchedAt"] = at.clone();
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    for key in ["session", "weekly", "weeklyOpus", "weeklySonnet"] {
+        let b = &stored[key];
+        if !b.is_object() {
+            continue;
+        }
+        let hours = if key == "session" { 5 } else { 168 };
+        let resets = b["resetsAt"].as_str().unwrap_or("");
+        let left = chrono::DateTime::parse_from_rfc3339(resets).map_or(0, |t| t.timestamp_millis() - now);
+        let minutes = if left > 0 { (left + 59_999) / 60_000 } else { 0 };
+        v[key] = json!({
+            "utilization": b["utilization"],
+            "resetsAt": resets,
+            "resetsInMinutes": (hours <= 5).then_some(minutes),
+            "resetsInHours": (hours > 5).then_some((minutes as f64 / 60.0 * 100.0).round() / 100.0),
+            "windowHours": hours,
+        });
+    }
+    if let Some(scoped) = stored.get("weeklyScoped").filter(|s| s.is_array()) {
+        v["weeklyScoped"] = scoped.clone();
+    }
+    for (bucket, prefix) in [("session", "fiveHour"), ("weekly", "sevenDay")] {
+        if v[bucket].is_object() {
+            v[prefix] = v[bucket]["utilization"].clone();
+            v[format!("{prefix}ResetsAt")] = v[bucket]["resetsAt"].clone();
         }
     }
-    Ok(api::ok(result))
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::{Request, StatusCode}};
+    use tower::ServiceExt;
+
+    const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+
+    fn account(id: &str, label: Option<&str>, last_used: i64, status: &str) -> Value {
+        json!({"id":id,"label":label,"email":format!("{id}@example.test"),"status":status,"lastUsedAt":last_used,"priority":0,"totalRequests":0})
+    }
+    fn usage(five: f64, week: f64) -> Value {
+        json!({
+            "lastFetchedAt":"2026-12-05T01:00:00Z",
+            "session":{"utilization":five,"resetsAt":"2099-01-01T05:00:00+00:00","resetsInMinutes":1,"resetsInHours":null,"windowHours":5},
+            "weekly":{"utilization":week,"resetsAt":"2099-01-07T00:00:00+00:00","resetsInMinutes":null,"resetsInHours":1.0,"windowHours":168},
+            "limitResets":{"grants":[]}
+        })
+    }
+    async fn seed(s: &Server, accounts: Vec<Value>, rows: Vec<(&'static str, Value)>, binds: Vec<(&'static str, &'static str)>) {
+        api::db(s.clone(), move |db| {
+            for a in &accounts {
+                db.execute("INSERT INTO managed_accounts(provider,id,metadata,credentials) VALUES('claude',?,?,'')", rusqlite::params![a["id"].as_str(), a.to_string()])?;
+            }
+            for (id, u) in &rows {
+                db.execute("INSERT INTO managed_usage(account_id,usage) VALUES(?,?)", rusqlite::params![id, u.to_string()])?;
+            }
+            for (session, id) in &binds {
+                db.execute("INSERT INTO managed_session_accounts(session,provider,account) VALUES(?,'claude',?)", rusqlite::params![session, id])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    async fn get(s: &Server, query: &str) -> Value {
+        let uri = format!("/api/project/{}/chat/usage?providerId=claude{query}", crate::assistant::sessions::PROJECT);
+        let resp = routes().with_state(s.clone()).oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+        body["data"].clone()
+    }
+
+    #[tokio::test]
+    async fn claude_usage_reports_the_account_the_chat_runs_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        // A ran most recently, B is the one session S is bound to; a disabled binding still reports.
+        seed(&s, vec![account(A, Some("Alpha"), 200, "active"), account(B, None, 100, "disabled")],
+            vec![(A, usage(0.10, 0.20)), (B, usage(0.08, 0.42))], vec![("S", B)]).await;
+
+        let bound = get(&s, "&session=S").await;
+        assert_eq!(bound["activeAccountId"], B);
+        assert!(bound.get("activeAccountLabel").is_none(), "a null label is left out: {bound}");
+        assert_eq!(bound["fiveHour"], 0.08);
+        assert_eq!(bound["sevenDay"], 0.42);
+        assert_eq!(bound["fiveHourResetsAt"], "2099-01-01T05:00:00+00:00");
+        assert_eq!(bound["sevenDayResetsAt"], "2099-01-07T00:00:00+00:00");
+        assert_eq!(bound["session"]["utilization"], 0.08);
+        assert_eq!(bound["weekly"]["windowHours"], 168);
+        assert_eq!(bound["lastFetchedAt"], "2026-12-05T01:00:00Z");
+        // Reset countdowns are worked out when read, not when stored.
+        assert!(bound["session"]["resetsInMinutes"].as_i64().unwrap() > 1000);
+        assert!(bound["weekly"]["resetsInHours"].as_f64().unwrap() > 1000.0);
+        assert!(bound["weekly"]["resetsInMinutes"].is_null());
+        // TS's /chat/usage never carried limitResets.
+        assert!(bound.get("limitResets").is_none());
+
+        // No session: the account the tab asked about.
+        let picked = get(&s, &format!("&accountId={A}")).await;
+        assert_eq!(picked["activeAccountId"], A);
+        assert_eq!(picked["activeAccountLabel"], "Alpha");
+        assert_eq!(picked["fiveHour"], 0.10);
+        // A session's binding wins over a client-supplied id.
+        assert_eq!(get(&s, &format!("&session=S&accountId={A}")).await["activeAccountId"], B);
+        // Neither: the account that ran last.
+        let last = get(&s, "").await;
+        assert_eq!(last["activeAccountId"], A);
+        assert_eq!(last["sevenDay"], 0.20);
+        // An unbound session falls back the same way.
+        assert_eq!(get(&s, "&session=unbound").await["activeAccountId"], A);
+    }
+
+    #[tokio::test]
+    async fn claude_usage_names_an_account_with_no_reading_yet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        seed(&s, vec![account(A, Some("Alpha"), 1, "active")], vec![], vec![]).await;
+        assert_eq!(get(&s, "").await, json!({"activeAccountId":A,"activeAccountLabel":"Alpha"}));
+    }
+
+    #[tokio::test]
+    async fn claude_usage_without_managed_accounts_is_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        assert_eq!(get(&s, "&session=S").await, json!({}));
+    }
 }
