@@ -89,7 +89,24 @@ for line in sys.stdin:
             send({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn,"status":"inProgress","items":[]}}})
             send({"method":"error","params":{"threadId":thread,"turnId":turn,"willRetry":False,"error":error}})
             failed=None if "fixture-codex-model-bare" in prompt else error
+            # The model answers a little after the error, then the turn fails with an error of its own.
+            if "fixture-codex-model-then-other" in prompt:
+                send({"method":"item/agentMessage/delta","params":{"threadId":thread,"delta":"partial","itemId":"answer","turnId":turn}})
+                failed={"message":"stream disconnected before completion","codexErrorInfo":"other"}
             send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"failed","error":failed,"items":[]}}})
+            continue
+        # A fake key in codex's own words: a retry notice over 256 characters the turn recovers from, and a failed turn whose
+        # only error is on its turn/completed.
+        fake_key="sk-fixtureFAKEtoken0123456789"
+        if "fixture-codex-retry-key" in prompt:
+            send({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn,"status":"inProgress","items":[]}}})
+            send({"method":"error","params":{"threadId":thread,"turnId":turn,"willRetry":True,"error":{"message":"Reconnecting... 1/5 key "+fake_key+" "+"x"*300}}})
+            send({"method":"item/agentMessage/delta","params":{"threadId":thread,"delta":"recovered","itemId":"answer","turnId":turn}})
+            send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed","items":[],"error":None}}})
+            continue
+        if "fixture-codex-completed-only" in prompt:
+            send({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn,"status":"inProgress","items":[]}}})
+            send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"failed","error":{"message":"stream lost with key "+fake_key},"items":[]}}})
             continue
         # The model reading a vault item through the thread's session tools, as it would call vault_read mid-turn; the call
         # waits for the user's card. What it was handed is kept for the echo below.

@@ -18,33 +18,38 @@ use std::{
 /// What a Codex spawn runs and where that resolves to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Resolved {
-    /// What is handed to `Command::new`, unchanged from before this resolver existed.
+    /// What is handed to `Command::new`: the absolute path when one was found, so the spawn runs the very file the log
+    /// names whatever directory the app-server is started in; else the name as given (the spawn then fails as before).
     pub spawn: OsString,
-    /// The file the OS runs for it (`None`: nothing on `PATH`, the spawn will fail).
+    /// The absolute file it resolved to (`None`: nothing runnable, the spawn will fail).
     pub path: Option<PathBuf>,
     /// `PPM_RS_CODEX_CLI` or `PATH`.
     pub source: &'static str,
 }
 
-/// The order: `$PPM_RS_CODEX_CLI` when set, else `codex` looked up on `path_env` the way the spawn will.
-pub(crate) fn resolve(override_cli: Option<OsString>, path_env: Option<&OsStr>) -> Resolved {
-    let (spawn, source) = match override_cli {
+/// The order: `$PPM_RS_CODEX_CLI` when set, else `codex` looked up on `path_env`. Anything relative (an override like
+/// `./bin/codex`, a `PATH` entry like `bin`) is taken from `cwd`, the server's own directory, never the project the
+/// app-server is started in. Empty `PATH` entries are skipped.
+pub(crate) fn resolve(override_cli: Option<OsString>, path_env: Option<&OsStr>, cwd: &Path) -> Resolved {
+    let (given, source) = match override_cli {
         Some(cli) => (cli, "PPM_RS_CODEX_CLI"),
         None => (OsString::from("codex"), "PATH"),
     };
-    let path = lookup(&spawn, path_env);
+    let path = lookup(&given, path_env, cwd);
+    let spawn = path.clone().map_or(given, PathBuf::into_os_string);
     Resolved { spawn, path, source }
 }
 
-/// The file `Command::new(program)` runs: a program with a directory in it as is, else the first `PATH` entry holding it
-/// as an executable file (Windows: with `.exe`, which is all `Command` appends).
-fn lookup(program: &OsStr, path_env: Option<&OsStr>) -> Option<PathBuf> {
+/// The absolute file for `program`: with a directory in it, that file; else the first `PATH` entry holding it as a file
+/// this process may execute (Windows: with `.exe`, which is all `Command` appends).
+fn lookup(program: &OsStr, path_env: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
     let given = Path::new(program);
     if program.is_empty() {
         return None;
     }
     if given.components().count() > 1 {
-        return runnable(given).then(|| given.to_path_buf());
+        let file = cwd.join(given);
+        return runnable(&file).then_some(file);
     }
     let name = if cfg!(windows) && given.extension().is_none() {
         let mut n = program.to_owned();
@@ -55,27 +60,30 @@ fn lookup(program: &OsStr, path_env: Option<&OsStr>) -> Option<PathBuf> {
     };
     std::env::split_paths(path_env?)
         .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(&name))
+        .map(|dir| cwd.join(dir).join(&name))
         .find(|candidate| runnable(candidate))
 }
 
+/// A regular file this process may execute: `access(X_OK)` asks the kernel for this user, which mode bits alone do not say.
 fn runnable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
     }
     #[cfg(not(unix))]
     {
-        meta.is_file()
+        true
     }
 }
 
 /// The CLI every live Codex spawn runs. The first time each binary is resolved, its path and version are logged.
 pub(crate) fn cli() -> OsString {
     let path_env = std::env::var_os("PATH");
-    let resolved = resolve(std::env::var_os("PPM_RS_CODEX_CLI"), path_env.as_deref());
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let resolved = resolve(std::env::var_os("PPM_RS_CODEX_CLI"), path_env.as_deref(), &cwd);
     static SEEN: OnceLock<Mutex<HashSet<(OsString, Option<PathBuf>)>>> = OnceLock::new();
     let first = SEEN
         .get_or_init(Default::default)
@@ -85,7 +93,7 @@ pub(crate) fn cli() -> OsString {
     if first {
         let Resolved { spawn, path, source } = &resolved;
         match path.clone() {
-            None => eprintln!("[codex] {} (from {source}) is not a runnable file on PATH", spawn.to_string_lossy()),
+            None => eprintln!("[codex] {} (from {source}) is not a file this server may run", spawn.to_string_lossy()),
             Some(path) => {
                 let source = *source;
                 // Off the caller's thread: a version that hangs must not hold up the chat that is starting.
@@ -133,64 +141,78 @@ fn version(path: &Path) -> String {
     }
 }
 
-#[cfg(test)]
+// The resolver's tests run Unix scripts; Windows has no execute bit to test.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    fn exe(dir: &Path, name: &str, mode: u32) -> PathBuf {
+    /// A script printing `codex-cli <tag>`, with the given mode bits.
+    fn exe(dir: &Path, name: &str, tag: &str, mode: u32) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let p = dir.join(name);
-        std::fs::write(&p, "#!/bin/sh\necho codex-cli 9.9.9\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
+        std::fs::write(&p, format!("#!/bin/sh\necho codex-cli {tag}\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
         p
     }
 
     #[test]
-    fn the_override_wins_then_the_first_runnable_codex_on_path() {
+    fn the_override_wins_then_the_first_codex_on_path_this_user_may_run() {
         let tmp = tempfile::tempdir().unwrap();
-        let name = if cfg!(windows) { "codex.exe" } else { "codex" };
-        let (a, b, c) = (tmp.path().join("a"), tmp.path().join("b"), tmp.path().join("c"));
-        // `a` holds a codex that cannot run (not executable), `b` and `c` runnable ones: `b` is what the spawn runs.
-        exe(&a, name, 0o644);
-        let in_b = exe(&b, name, 0o755);
-        exe(&c, name, 0o755);
-        let path = std::env::join_paths([&a, &b, &c]).unwrap();
-        let from_path = resolve(None, Some(&path));
-        #[cfg(unix)]
-        assert_eq!(from_path, Resolved { spawn: "codex".into(), path: Some(in_b.clone()), source: "PATH" });
-        #[cfg(not(unix))]
-        assert_eq!(from_path.source, "PATH");
-
-        // The override is taken over every `PATH` entry, by path as given or by name on `PATH`.
-        let pinned = exe(&tmp.path().join("pinned"), "codex-latest", 0o755);
+        let (a, b, c, d) = (tmp.path().join("a"), tmp.path().join("b"), tmp.path().join("c"), tmp.path().join("d"));
+        // `a`: no execute bit at all. `b`: execute bits for group and others only, so `mode & 0o111` is set but this
+        // user (the owner) may not run it. `c` and `d`: runnable; `c` is what the spawn runs.
+        exe(&a, "codex", "a", 0o644);
+        exe(&b, "codex", "b", 0o611);
+        let in_c = exe(&c, "codex", "c", 0o755);
+        exe(&d, "codex", "d", 0o755);
+        let path = std::env::join_paths([&a, &b, &c, &d]).unwrap();
         assert_eq!(
-            resolve(Some(pinned.clone().into()), Some(&path)),
+            resolve(None, Some(&path), tmp.path()),
+            Resolved { spawn: in_c.clone().into(), path: Some(in_c.clone()), source: "PATH" }
+        );
+
+        // The override is taken over every `PATH` entry, by path or by name on `PATH`.
+        let pinned = exe(&tmp.path().join("pinned"), "codex-latest", "pinned", 0o755);
+        assert_eq!(
+            resolve(Some(pinned.clone().into()), Some(&path), tmp.path()),
             Resolved { spawn: pinned.clone().into(), path: Some(pinned.clone()), source: "PPM_RS_CODEX_CLI" }
         );
-        let by_name = resolve(Some("codex-latest".into()), Some(&std::env::join_paths([&a, &pinned.parent().unwrap().to_path_buf()]).unwrap()));
-        assert_eq!(by_name.spawn, OsString::from("codex-latest"));
-        assert_eq!(by_name.source, "PPM_RS_CODEX_CLI");
-        #[cfg(unix)]
-        assert_eq!(by_name.path, Some(pinned.clone()));
+        let by_name = resolve(Some("codex-latest".into()), Some(&std::env::join_paths([&a, &tmp.path().join("pinned")]).unwrap()), tmp.path());
+        assert_eq!((by_name.spawn, by_name.source), (OsString::from(pinned.clone()), "PPM_RS_CODEX_CLI"));
 
-        // Nothing on `PATH`, no `PATH`, an override that names no file: still spawned as before, resolved to nothing.
-        assert_eq!(resolve(None, Some(&std::env::join_paths([&tmp.path().join("empty")]).unwrap())).path, None);
-        assert_eq!(resolve(None, None), Resolved { spawn: "codex".into(), path: None, source: "PATH" });
-        assert_eq!(resolve(Some(tmp.path().join("gone").into()), Some(&path)).path, None);
-        let _ = in_b;
+        // Nothing runnable, no `PATH`, an override naming no file: spawned by name as before, resolved to nothing.
+        assert_eq!(resolve(None, Some(&std::env::join_paths([&a, &b]).unwrap()), tmp.path()).path, None);
+        assert_eq!(resolve(None, None, tmp.path()), Resolved { spawn: "codex".into(), path: None, source: "PATH" });
+        let gone = tmp.path().join("gone");
+        assert_eq!(resolve(Some(gone.clone().into()), Some(&path), tmp.path()), Resolved { spawn: gone.into(), path: None, source: "PPM_RS_CODEX_CLI" });
     }
 
-    #[cfg(unix)]
+    /// A relative override or `PATH` entry is taken from the server's directory, and what is spawned is that absolute file:
+    /// run from another directory (as the app-server is, from the project), it is still the file the probe ran.
+    #[test]
+    fn a_relative_cli_resolves_once_from_the_server_directory_and_runs_the_same_file_from_any_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, project) = (tmp.path().join("server"), tmp.path().join("project"));
+        let ours = exe(&server.join("bin"), "codex", "server", 0o755);
+        exe(&project.join("bin"), "codex", "project", 0o755);
+        for resolved in [
+            resolve(None, Some(OsStr::new("bin")), &server),
+            resolve(Some("./bin/codex".into()), Some(OsStr::new("/nonexistent")), &server),
+        ] {
+            assert_eq!(resolved.path.as_deref(), Some(server.join("bin").join("codex").as_path()));
+            assert!(Path::new(&resolved.spawn).is_absolute(), "{resolved:?}");
+            assert_eq!(std::fs::canonicalize(&resolved.spawn).unwrap(), std::fs::canonicalize(&ours).unwrap());
+            assert_eq!(version(resolved.path.as_deref().unwrap()), "codex-cli server");
+            let out = std::process::Command::new(&resolved.spawn).arg("--version").current_dir(&project).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "codex-cli server", "{resolved:?} spawned from the project");
+        }
+    }
+
     #[test]
     fn the_version_is_the_first_line_codex_prints() {
         let tmp = tempfile::tempdir().unwrap();
-        let ok = exe(tmp.path(), "codex", 0o755);
+        let ok = exe(tmp.path(), "codex", "9.9.9", 0o755);
         assert_eq!(version(&ok), "codex-cli 9.9.9");
         let quiet = tmp.path().join("quiet");
         std::fs::write(&quiet, "#!/bin/sh\nexit 0\n").unwrap();
