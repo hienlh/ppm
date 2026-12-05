@@ -47,6 +47,13 @@ function ask(request: Record<string, unknown>): Promise<any> {
 async function turn(text: string) {
   write({ type: "system", subtype: "init", session_id: sessionId, cwd: process.cwd(), tools: [] });
   const replies: unknown[] = [];
+  // As the CLI does before a turn: each UserPromptSubmit hook, timed from the ask to the answer.
+  const hookMs: number[] = [];
+  for (const id of hookIds.UserPromptSubmit ?? []) {
+    const asked = performance.now();
+    replies.push(await ask({ subtype: "hook_callback", callback_id: id, input: { hook_event_name: "UserPromptSubmit", prompt: text, prompt_id: `p-${n}` } }));
+    hookMs.push(Math.round(performance.now() - asked));
+  }
   if (text === "tool") {
     const input = { command: "ls" };
     replies.push(await ask({ subtype: "can_use_tool", tool_name: "Bash", input, tool_use_id: "tu1", permission_suggestions: [] }));
@@ -54,7 +61,7 @@ async function turn(text: string) {
       replies.push(await ask({ subtype: "hook_callback", callback_id: id, input: { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: input }, tool_use_id: "tu1" }));
     }
   }
-  write({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: JSON.stringify({ text, replies }) }] } });
+  write({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: JSON.stringify({ text, replies, hookMs }) }] } });
   write({ type: "result", subtype: "success", session_id: sessionId, num_turns: 1, total_cost_usd: 0, is_error: false, result: "ok" });
 }
 

@@ -21,7 +21,8 @@ Branch `sdk-host-step6` on main `fe5ff3e5` (step 5 and its fix, as approved by r
   - `settingSources: ["user", "project"]`;
   - `buildQueryEnv(cwd, null)` (`query_env` with no account);
   - empty permissions;
-  - the MCP servers, when there are any. The SDK writes them to a file of its own.
+  - the MCP servers, when there are any. The host writes them to a file (`moveMcpServersToConfigFile` in
+    `queries.ts`, as TS does), so they never reach the CLI's command line.
 
   It has no hooks and no `canUseTool`. Rust's off path adds `--max-turns 1 --no-session-persistence`; TS passes
   neither, so the host path drops them.

@@ -103,7 +103,7 @@ export class FrameWriter {
   private queues = new Map<string, { lines: Generator<Buffer>; small: boolean }[]>();
   private order: string[] = [];
   private turn = 0;
-  private pumping: Promise<void> | null = null;
+  private pumping = false;
   private nextF = 1;
   private idle: (() => void)[] = [];
 
@@ -127,10 +127,10 @@ export class FrameWriter {
       this.order.push(key);
     }
     queue.push({ lines: frameLines(bytes, key, () => this.nextF++), small: bytes.length <= PIECE });
-    this.pumping ??= this.pump().finally(() => {
-      this.pumping = null;
-      for (const done of this.idle.splice(0)) done();
-    });
+    if (!this.pumping) {
+      this.pumping = true;
+      void this.pump();
+    }
     return true;
   }
 
@@ -144,27 +144,36 @@ export class FrameWriter {
    * one PIECE, so a key's Nth small frame waits behind one fragment of another key, not N (review a35c4c05, b).
    */
   private async pump(): Promise<void> {
-    while (this.order.length) {
-      if (this.turn >= this.order.length) this.turn = 0;
-      const key = this.order[this.turn];
-      const queue = this.queues.get(key)!;
-      let round = 0;
-      while (queue.length) {
-        const front = queue[0];
-        if (round > 0 && (!front.small || round >= PIECE)) break;
-        const next = front.lines.next();
-        if (next.done) {
-          queue.shift();
-          continue;
+    try {
+      while (this.order.length) {
+        if (this.turn >= this.order.length) this.turn = 0;
+        const key = this.order[this.turn];
+        const queue = this.queues.get(key)!;
+        let round = 0;
+        while (queue.length) {
+          const front = queue[0];
+          if (round > 0 && (!front.small || round >= PIECE)) break;
+          const next = front.lines.next();
+          if (next.done) {
+            queue.shift();
+            continue;
+          }
+          await this.sink(next.value);
+          round += next.value.length;
+          if (!front.small) break;
         }
-        await this.sink(next.value);
-        round += next.value.length;
-        if (!front.small) break;
+        if (!queue.length) {
+          this.queues.delete(key);
+          this.order.splice(this.turn, 1);
+        } else this.turn++;
       }
-      if (!queue.length) {
-        this.queues.delete(key);
-        this.order.splice(this.turn, 1);
-      } else this.turn++;
+    } finally {
+      // In the same step that saw the queues empty, so a frame sent a microtask later starts a pump of its own. Cleared in
+      // a `.finally()` on the pump's promise, a few microtasks later, it left a frame sent in between queued with no pump
+      // running until the next frame (an answer to `query.close`, sent right after the CLI's `exit` event, waited for
+      // Rust's 10 s ping: docs/design/sdk-host-perf.md).
+      this.pumping = false;
+      for (const done of this.idle.splice(0)) done();
     }
   }
 }
