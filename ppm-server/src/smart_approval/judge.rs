@@ -178,11 +178,34 @@ pub(crate) async fn judge_call(input: &JudgeInput<'_>, ask: &JudgeAsk, timeout_m
     }
 }
 
-/// Claude Haiku on the user's account through a cold one-shot CLI, no tools, no thinking.
+/// Claude Haiku on the user's account through a cold one-shot CLI, no tools, no thinking; with the SDK host on, the
+/// warm one-shot TS keeps for it (`chat::one_shot_spare`).
 pub(crate) fn claude_judge_ask(s: crate::Server) -> JudgeAsk {
     Arc::new(move |req: JudgeRequest| {
         let s = s.clone();
         Box::pin(async move {
+            // `ai.claude_sdk_host` on: TS `completeOnceWarm`, the warm one-shot on the host.
+            if crate::chat::sdk_host::one_shot_server().is_some() {
+                let request = json!({
+                    "model": JUDGE_MODEL, "prompt": req.prompt, "system": req.system_prompt,
+                    "timeoutMs": req.timeout_ms, "noThinking": true,
+                });
+                let answer = crate::chat::one_shot_spare::complete_warm(&s, &request).await;
+                return match answer.result {
+                    Ok(v) => {
+                        if let Some((id, _)) = answer.picked {
+                            crate::accounts::record_claude_success(s.clone(), id).await;
+                        }
+                        Ok(v["text"].as_str().unwrap_or("").to_owned())
+                    }
+                    Err((msg, problem)) => {
+                        if let (Some((id, _)), Some(failure)) = (answer.picked, problem) {
+                            crate::accounts::record_claude_problem(s.clone(), id, failure).await;
+                        }
+                        Err(msg)
+                    }
+                };
+            }
             let picked = crate::accounts::claude_one_shot_login(s.clone()).await?;
             let cwd = s.home.join("one-shot");
             std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;

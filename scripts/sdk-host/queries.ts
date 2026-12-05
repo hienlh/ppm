@@ -238,7 +238,7 @@ export class Queries {
     return this.open.has(q);
   }
 
-  /** `query.open {q, options, hooks, canUseTool, stderr, groupGraceMs}` → `{pid, startTime}` once the CLI is spawned. */
+  /** `query.open {q, options, prompt?, hooks, canUseTool, stderr, groupGraceMs}` → `{pid, startTime}` once the CLI is spawned. */
   async openQuery(args: any): Promise<Record<string, unknown>> {
     const q = String(args?.q ?? "");
     if (!q) throw new QueryError("bad_args", "q is required");
@@ -321,7 +321,10 @@ export class Queries {
     const { options: moved, release } = moveMcpServersToConfigFile(handed, join(this.home, "claude-mcp-config"));
     let sdkQuery: any;
     try {
-      sdkQuery = query({ prompt: channel.generator, options: moved });
+      // A one-shot or a proxy turn passes its prompt as a string (`claude-complete-once.ts`, `proxy-sdk-bridge.ts`):
+      // the SDK writes it as the one user message itself, and the channel stays unused.
+      const prompt = typeof args?.prompt === "string" ? args.prompt : channel.generator;
+      sdkQuery = query({ prompt, options: moved });
     } catch (error) {
       release();
       throw error;

@@ -349,7 +349,7 @@ Prefer continuity with the last speaker and the roles in the roster. Select inde
     let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
     let options = json!({"model":"claude-haiku-4-5","system":"Choose the next speakers.","prompt":prompt,"timeoutMs":120000});
     let answer =
-        crate::claude::extension_completion(cli.as_ref(), cwd, &CliLogin::default(), &options)
+        crate::claude::extension_completion_spawned(cli.as_ref(), cwd, &CliLogin::default(), &options)
             .await;
     Ok(answer
         .ok()

@@ -401,7 +401,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         let mut conn = match host_options {
             Some(options) => {
                 let host = super::sdk_host::host().map_err(std::io::Error::other)?;
-                crate::claude::Connection::open_host(crate::claude_host::Open { host, session: session.clone(), options, hooks_init: Some(hooks_init.clone()) }).await?
+                crate::claude::Connection::open_host(crate::claude_host::Open { host, session: session.clone(), options, hooks_init: Some(hooks_init.clone()), prompt: None }).await?
             }
             None => {
                 let args: Vec<&str> = plan.args.iter().map(String::as_str).collect();

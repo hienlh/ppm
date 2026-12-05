@@ -65,6 +65,14 @@ fn snapshot(limits: &Value) -> Value {
 }
 async fn refresh(s: &Server) -> std::io::Result<()> {
     let _lock = s.usage.refresh.lock().await;
+    // `ai.claude_sdk_host` on: as TS, which never asks the CLI. `refreshUsageNow` reads the CLI's own login
+    // (`fetchLegacyClaudeUsage`) and asks the usage API over HTTP, and the answer is that reading as stored.
+    if crate::chat::sdk_host::enabled() {
+        let token = crate::accounts::claude_legacy_access_token().ok_or_else(|| std::io::Error::other("no ambient Claude login"))?;
+        let (usage, _) = crate::accounts::claude_usage_for_token(&token).await.map_err(|e| std::io::Error::other(e.1))?;
+        *s.usage.cached.lock().unwrap() = usage;
+        return Ok(());
+    }
     let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
     let cwd = s.home.join("one-shot");
     std::fs::create_dir_all(&cwd)?;

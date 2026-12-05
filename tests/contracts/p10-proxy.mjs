@@ -271,6 +271,18 @@ await compareProxy(
   authHdr,
   { expectStatus: 200, normalize: normOpenAiCompletion },
 );
+// The OpenAI bridge takes any account, API key ones included: the key must reach the CLI as ANTHROPIC_API_KEY (TS
+// `buildSdkEnv`), with the SDK host switch on as well as off.
+{
+  const body = { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "which-credential" }] };
+  const [ts, rs] = [await proxyCall("ts", "/proxy/v1/chat/completions", "POST", body, authHdr), await proxyCall("rs", "/proxy/v1/chat/completions", "POST", body, authHdr)];
+  const said = (r) => r.body?.choices?.[0]?.message?.content;
+  check(
+    "POST /proxy/v1/chat/completions with an API key account reaches the CLI as ANTHROPIC_API_KEY",
+    ts.status === 200 && rs.status === 200 && said(ts) === "credential: api_key" && said(rs) === "credential: api_key",
+    { ts: [ts.status, said(ts)], rs: [rs.status, said(rs)] },
+  );
+}
 const [oaiStreamTs, oaiStreamRs] = [
   await readStreamWithTimings(
     "ts",

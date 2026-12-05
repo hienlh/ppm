@@ -143,7 +143,11 @@ function startLiveServer(side, port) {
       : ["/tools/ppm-server", ...args];
   return Bun.spawn(cmd, {
     cwd: "/oracle",
-    env: baseEnv({ PPM_RS_WEB_DIST: "/scratch/web" }),
+    // The SDK host switch (run-p15-cli-schedule.sh `PPM_RS_SDK_HOST`) reaches the Rust server, as in p15-cli-chat.
+    env: baseEnv({
+      PPM_RS_WEB_DIST: "/scratch/web",
+      ...(process.env.PPM_RS_CLAUDE_SDK_HOST ? { PPM_RS_CLAUDE_SDK_HOST: process.env.PPM_RS_CLAUDE_SDK_HOST } : {}),
+    }),
     stdin: "ignore",
     stdout: "ignore",
     stderr: "pipe",
