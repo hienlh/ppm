@@ -80,9 +80,20 @@ process.stdin.on("data", (chunk) => {
           hookIds[event] = matchers.flatMap((m) => m.hookCallbackIds ?? []);
         }
         record({ initialize: req });
-        ok({ commands: [], models: [], account: {}, fake: true });
+        ok({ commands: [{ name: "fake-command", description: "from the fake", argumentHint: "" }], models: [], account: {}, fake: true });
       } else if (req.subtype === "get_context_usage") ok({ categories: [], fake: true });
       else if (req.subtype === "interrupt") ok({});
+      // MCP sign-in and status (step 6): recorded, and answered as the CLI does.
+      else if (req.subtype === "mcp_status") {
+        record({ mcp: req });
+        ok({ mcpServers: [{ name: "fake-mcp", status: "needs-auth", scope: "user" }] });
+      } else if (req.subtype === "mcp_authenticate") {
+        record({ mcp: req });
+        ok({ requiresUserAction: true, authUrl: "https://auth.example/authorize", callbackExpected: true, redirectScheme: req.redirectUri ? "custom" : "localhost", state: "fake-state" });
+      } else if (req.subtype === "mcp_oauth_callback_url" || req.subtype === "mcp_reconnect") {
+        record({ mcp: req });
+        ok({});
+      }
       // A side question is never answered, so the test can abort it.
       else if (req.subtype === "side_question") record({ sideQuestion: req.question, request_id: frame.request_id });
       else write({ type: "control_response", response: { subtype: "error", request_id: frame.request_id, error: `fake CLI: ${req.subtype}` } });

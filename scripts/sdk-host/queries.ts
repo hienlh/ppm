@@ -211,6 +211,8 @@ type Open = {
   settleExit: (exit: Exit) => void;
   hasExited: boolean;
   closing?: Promise<{ exited: boolean; code: number | null; signal: string | null }>;
+  /** While a close waits out its grace: brings the group kill forward to `ms` from now, never later. */
+  shortenGrace?: (ms: number) => void;
 };
 
 type HookSpec = { matcher?: string; callbacks?: string[]; timeout?: number };
@@ -417,7 +419,9 @@ export class Queries {
     const entry = this.open.get(q);
     if (!entry) return Promise.resolve({ exited: true, code: null, signal: null });
     const graceMs = Math.max(0, Number(args?.groupGraceMs ?? GROUP_KILL_GRACE_MS));
-    entry.closing ??= this.close(entry, graceMs);
+    // A second close (a Stop after a dropped link's close) may only bring the kill forward.
+    if (entry.closing) entry.shortenGrace?.(graceMs);
+    else entry.closing = this.close(entry, graceMs);
     return entry.closing;
   }
 
@@ -428,7 +432,7 @@ export class Queries {
     } catch {}
     const pid = entry.pid;
     if (pid && !entry.hasExited) {
-      const late = await Promise.race([entry.exited.then(() => false), Bun.sleep(graceMs).then(() => true)]);
+      const late = await Promise.race([entry.exited.then(() => false), this.graceElapsed(entry, graceMs)]);
       if (late) {
         try {
           if (process.platform === "win32") process.kill(pid, "SIGKILL");
@@ -440,6 +444,23 @@ export class Queries {
     this.callbacks.closeQuery(entry.q);
     if (this.open.get(entry.q) === entry) this.open.delete(entry.q);
     return { exited: end !== null, code: end?.code ?? null, signal: end?.signal ?? null };
+  }
+
+  /** Resolves once `graceMs` has passed, or the shorter grace a later close asked for (`shortenGrace`). */
+  private graceElapsed(entry: Open, graceMs: number): Promise<true> {
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let killAt = Infinity;
+      const arm = (ms: number) => {
+        if (Date.now() + ms >= killAt) return;
+        clearTimeout(timer);
+        killAt = Date.now() + ms;
+        timer = setTimeout(() => resolve(true), ms);
+      };
+      entry.shortenGrace = arm;
+      arm(graceMs);
+      void entry.exited.then(() => clearTimeout(timer));
+    });
   }
 
   async closeAll(graceMs: number): Promise<void> {

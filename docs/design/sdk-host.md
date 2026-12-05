@@ -317,8 +317,9 @@ rename must never produce an error or an empty chat:
     `""`, the self-proxy rule blanks both keys (`:573`, `:582-585`), and the `base_url` precedence follows `:577-579`.
   - Plus `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`/`CLAUDE_CODE_ENABLE_TASKS`, `CLAUDE_CODE_DISABLE_ARTIFACT`,
     `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_ENTRYPOINT=ppm`, and the session-process env (`apply_cli_env`).
-  - The cache-TTL reader (`claude_warm.rs:212`, `credential_cache_ttl_ms`) keeps reading the same precedence, so
-    the two cannot disagree. It uses that one function too.
+  - The cache-TTL reader (`claude_warm.rs:211`, `credential_cache_ttl_ms`) is a function of its own, the port of
+    TS `promptCacheTtlMs` (`claude-agent-sdk.ts:1046`). It does not call `query_env`; it reads the same precedence
+    (settings, account, shell), so the two agree only as long as both follow it.
   - The host passes `env` untouched and never merges its own `process.env`. It is started with a cleared env (§3),
     so nothing of the server's env reaches the CLI unless Rust put it in `env`.
   - **Test:** as TS (`claude-agent-sdk.ts:565`), a key in the server's own env with no setting or account is the
@@ -337,8 +338,10 @@ rename must never produce an error or an empty chat:
   SIGTERMs it 2 s later and SIGKILLs it 5 s after that (`sdk.mjs`, `jXe=2000`); that is all TS gives a closed CLI.
   Rust sends `groupGraceMs: 7000`, so the host SIGKILLs the group at the SDK's own 7 s and never earlier: a CLI still
   writing the stopped turn into its transcript is not cut short. The session's next open waits for that close to be
-  answered, at most 8 s, before the no-overlap rule (§3) may kill anything; a CLI usually exits within a few hundred
-  ms of its input closing, so only a stuck one makes the next message wait.
+  answered, at most 8 s, before the no-overlap rule (§3) may kill anything. Measured with the real CLI (2.1.322)
+  against a fake API, 5 runs each: an idle CLI exits 4-14 ms after its input closes; one mid-turn does not exit on
+  its input closing at all, and exits ~10 ms after the SDK's SIGTERM, i.e. ~2.01 s after the close. So the message
+  after a Stop mid-turn waits ~2 s; only a CLI ignoring SIGTERM makes it wait the full grace.
 - **Windows.**
   - The host runs in a Job object with `KILL_ON_JOB_CLOSE`, so the host and its CLIs end with Rust.
   - **Measure before writing any FFI (step 1).** Does a CLI spawned by the host inherit the host's stdin/stdout pipe

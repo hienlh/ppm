@@ -44,7 +44,7 @@ query never kills the previous CLI.
 
 The fix:
 - A Stop still returns at once.
-- The session's next open waits for that close to be answered before the no-overlap check, at most 5 s. The close is
+- The session's next open waits for that close to be answered before the no-overlap check, at most 5 s (8 s since the follow-up below). The close is
   answered when the CLI exits, or when the grace kill fires (3 s at first; 7 s since the follow-up below).
 - A dropped link's close is tracked the same way.
 

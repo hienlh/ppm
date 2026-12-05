@@ -432,7 +432,7 @@ pub(crate) fn open_turn_host(
     let (session, hooks_init) = (id.to_owned(), hooks_init.clone());
     Box::pin(async move {
         let host = super::sdk_host::host().map_err(io::Error::other)?;
-        crate::claude::Connection::open_host(crate::claude_host::Open { host, session, options, hooks_init }).await
+        crate::claude::Connection::open_host(crate::claude_host::Open { host, session, options, hooks_init: Some(hooks_init) }).await
     })
 }
 
