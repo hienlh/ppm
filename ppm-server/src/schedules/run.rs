@@ -6,6 +6,7 @@
 use super::providers::{
     self, check_provider_available, insert_provider_session, lookup_existing_session, ProviderClis,
 };
+use crate::chat::context_meter::{context_tokens, context_window};
 use crate::{accounts::CliLogin, api, claude::Connection, Server};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
@@ -65,25 +66,6 @@ pub(super) struct SessionTarget {
 
 /// A run past this share of its context window moves the schedule to a fresh chat for its next run.
 const ROTATION_THRESHOLD: f64 = 80.0;
-
-/// `messageContextTokens`: a call's input side, cache reads and writes included; zero is no figure.
-fn context_tokens(usage: &Value) -> Option<f64> {
-    let n = |k: &str| usage[k].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
-    let total = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-    (total > 0.0).then_some(total)
-}
-
-/// `contextWindowOf`: the window `modelUsage` reports for the model, else the largest one reported.
-fn context_window(model_usage: &Value, model: Option<&str>) -> f64 {
-    let entries: Vec<(&String, f64)> = model_usage
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(id, u)| u["contextWindow"].as_f64().filter(|w| *w > 0.0).map(|w| (id, w)))
-        .collect();
-    let mine = model.and_then(|m| entries.iter().find(|(id, _)| id.as_str() == m).or_else(|| entries.iter().find(|(id, _)| id.starts_with(m))));
-    mine.map(|(_, w)| *w).unwrap_or_else(|| entries.iter().fold(0.0, |max, (_, w)| f64::max(max, *w)))
-}
 
 fn codex_context_pct(params: &Value) -> Option<f64> {
     let usage = &params["tokenUsage"];

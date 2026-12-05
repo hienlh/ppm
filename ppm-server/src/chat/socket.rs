@@ -1541,6 +1541,8 @@ struct Preview {
     mcp_connected: Vec<String>,
     /// The live Claude CLI's control channel, while one runs for this chat (`/btw`, `/context-usage`).
     claude_control: Option<crate::claude::Controller>,
+    /// What the chat's context is measured by, for `done`'s `contextWindowPct`; kept across turns.
+    context: super::context_meter::ContextMeter,
     /// The chat's last request and a person's last words, which Smart's judge reads.
     requests: super::smart::LastRequests,
 }
@@ -5064,6 +5066,19 @@ impl Turn {
                             if f["mcp_servers"].is_array(){init["mcpServers"]=f["mcp_servers"].clone();}
                             trace.observe(&init);
                         }
+                        {
+                            // The window the CLI measures against can be set below the model's, and the meter has to
+                            // agree with its `/context`: asked once per CLI and model, in the background (`learnCliContextWindow`).
+                            let model=f["model"].as_str().map(str::to_owned);
+                            if self.preview.lock().unwrap().context.should_ask(model.as_deref()){
+                                let (control,preview)=(conn.controller(),self.preview.clone());
+                                tokio::spawn(async move{
+                                    let view=super::claude_live::read_context_usage(&control,"summary").await;
+                                    let max=(!view.is_null()).then(||view["maxTokens"].as_f64().unwrap_or(0.0));
+                                    preview.lock().unwrap().context.learned(model.as_deref(),max);
+                                });
+                            }
+                        }
                         if self.started {continue;}
 
                         let id=self.id.clone();
@@ -5450,7 +5465,7 @@ impl Turn {
                         let parent_id = f["parent_tool_use_id"].as_str().filter(|s| !s.is_empty());
                         if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
                         if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
-                        if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);}
+                        if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);self.preview.lock().unwrap().context.saw_call(&f);}
                         for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
                         Some("tool_use")=>{
                             let name = block["name"].as_str().unwrap_or("");
@@ -5538,6 +5553,9 @@ impl Turn {
                         if let Some(usage) = turn_usage {
                             done["usage"] = usage;
                         }
+                        // How full the context is: the chip beside the usage rings (`contextWindowPct`).
+                        let context_pct=self.preview.lock().unwrap().context.pct(&f);
+                        if let Some(pct)=context_pct{done["contextWindowPct"]=json!(pct);}
                         // The last top-level assistant message of the turn, as the reference's done names it.
                         if let Some(uuid)=last_assistant_uuid.take(){done["lastMessageUuid"]=json!(uuid);}
                         self.claude_done(done);
