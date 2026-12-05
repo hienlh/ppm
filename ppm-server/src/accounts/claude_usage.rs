@@ -174,12 +174,23 @@ fn grants(raw: &Value) -> Option<Value> {
     }
     Some(out)
 }
-/// Claude Code's CLI identity, as TS's `src/services/claude-cli-identity.ts` sends it: Anthropic
-/// decides who is offered free limit resets (`cedar_ember`) by the asking app, not the account,
-/// and answers anything else `eligible: false, ineligible_reason: "surface"` with no grant. Kept
-/// to the two calls TS keeps it to: the usage read and the claim. The version is the Claude Code
-/// the pinned Agent SDK ships.
+/// The Claude Code version the two calls below go out as. It must equal `CLAUDE_CLI_VERSION` in
+/// TS's `src/services/claude-cli-identity.ts`, which is the Claude Code the bundled Agent SDK
+/// ships (`claudeCodeVersion`); `cli_version_follows_the_pinned_agent_sdk` checks the pin.
 const CLAUDE_CLI_VERSION: &str = "2.1.322";
+/// The headers Claude Code's own CLI sends, ported from TS's `src/services/claude-cli-identity.ts`
+/// (commit fa6c93e58, 2026-11-13).
+///
+/// Why: Anthropic decides who is offered free limit resets by the asking app, not the account.
+/// The same token read with PPM's own headers came back `eligible: false, ineligible_reason:
+/// "surface"` with no grant listed; read with these, it listed every grant claude.ai shows
+/// (measured 2026-11-13).
+///
+/// Going out as the CLI was the user's own decision, made on the TS version knowing it is not
+/// PPM's usual rule. It covers exactly two calls and nothing else: the usage read
+/// (`/api/oauth/usage?cedar_ember=1`, `usage_headers`) and the claim that spends a reset
+/// (`reset_rate_limits`, `claim_headers`). Every other call to Anthropic keeps PPM's own headers,
+/// and the chat subprocess keeps `CLAUDE_CODE_ENTRYPOINT=ppm`.
 fn claude_cli_identity() -> [(&'static str, String); 2] {
     [
         (
