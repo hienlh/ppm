@@ -33,6 +33,9 @@ use tokio::sync::watch;
 /// How much of a frame the in-process pipes hold before a writer waits.
 const PIPE_BYTES: usize = 1 << 20;
 
+/// A cancelled CLI's grace between SIGTERM and SIGKILL of its group (the direct path's 3 s in `Connection::cancel`).
+const CANCEL_GRACE_MS: u64 = 3000;
+
 /// What `query.open` is sent.
 pub(crate) struct Open {
     pub(crate) host: SdkHost,
@@ -62,14 +65,17 @@ impl HostLink {
         self.pid
     }
 
-    /// `query.close`, answered by the host once the CLI has exited (its group killed after the grace).
+    /// A Stop: TS `abortQuery` (`controller.done()`, `query.close()`) returns at once, so this sends `query.close`
+    /// and does not wait for its answer. The host SIGTERMs the CLI and SIGKILLs its group after
+    /// [`CANCEL_GRACE_MS`], the 3 s the direct path gives a child before `kill`. Waiting here made a Stop on a CLI
+    /// that ignores SIGTERM take the 20 s group grace.
     pub(crate) async fn close(mut self) -> io::Result<()> {
         self.closed = true;
-        match self.host.request("query.close", json!({"q": self.q})).await {
-            Ok(_) => Ok(()),
-            Err(HostError::HostDied { .. }) => Ok(()),
-            Err(e) => Err(io::Error::other(e.to_string())),
-        }
+        let (host, q) = (self.host.clone(), self.q.clone());
+        tokio::spawn(async move {
+            let _ = host.request("query.close", json!({"q": q, "groupGraceMs": CANCEL_GRACE_MS})).await;
+        });
+        Ok(())
     }
 
     /// After the input ended: waits for the CLI to exit, as `child.wait()` does, and says how it went.
@@ -450,5 +456,57 @@ mod tests {
         assert_eq!(args["method"], "initializationResult");
         assert_eq!(read(json!({"value": {"commands": []}})), json!({"commands": []}));
         assert!(control_op("q", &json!({"subtype": "get_usage"})).is_none(), "step 7 decides get_usage");
+    }
+
+    /// A Stop returns at once, as TS `abortQuery` does, and a CLI that ignores SIGTERM is SIGKILLed after the 3 s
+    /// grace, not the host's 20 s. Real host and pinned SDK; the CLI is `ppm-sdk-host`'s fake (bun on PATH).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_returns_at_once_and_kills_a_cli_ignoring_sigterm_after_three_seconds() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dir = tempfile::tempdir().unwrap();
+        let (home, project) = (dir.path().join("ppm"), dir.path().join("project"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let cli = dir.path().join("claude");
+        let fake = root.join("ppm-sdk-host/tests/fake-claude-cli.ts");
+        std::fs::write(&cli, format!("#!/bin/sh\nexec bun '{}' \"$@\"\n", fake.display())).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = SdkHost::start(ppm_sdk_host::Config::new(root.join("scripts/sdk-host/main.ts"), home.clone()));
+        let mut states = host.states();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !matches!(*states.borrow_and_update(), ppm_sdk_host::HostState::Ready { .. }) {
+                states.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the host starts");
+
+        let session = "77777777-7777-4777-8777-777777777777";
+        let log = dir.path().join("cli.log");
+        let env = json!({"PATH": std::env::var("PATH").unwrap(), "HOME": home, "FAKE_CLI_IGNORE_TERM": "1", "FAKE_CLI_LOG": log,
+            "ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_BASE_URL": "", "ANTHROPIC_AUTH_TOKEN": ""});
+        let options = json!({"pathToClaudeCodeExecutable": cli, "sessionId": session, "cwd": project, "env": env,
+            "settingSources": [], "permissionMode": "default"});
+        let (link, _input, _output) =
+            open(Open { host: host.clone(), session: session.into(), options, hooks_init: json!({}) }).await.unwrap();
+        let pid = link.pid().expect("the CLI's pid");
+        host.request("query.control", json!({"q": link.q, "method": "initializationResult"})).await.unwrap();
+
+        let stopped = Instant::now();
+        link.close().await.unwrap();
+        assert!(stopped.elapsed() < Duration::from_millis(500), "a Stop waits for nothing: {:?}", stopped.elapsed());
+        let gone = loop {
+            if ppm_sdk_host::proc::start_time(pid).is_none() {
+                break stopped.elapsed();
+            }
+            assert!(stopped.elapsed() < Duration::from_secs(10), "the CLI outlived the grace");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let records = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(gone >= Duration::from_millis(2500) && gone < Duration::from_millis(6000), "killed after the 3 s grace: {gone:?}\n{}", &records[records.len().saturating_sub(3000)..]);
+        host.shutdown().await;
     }
 }

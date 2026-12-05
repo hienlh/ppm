@@ -15,7 +15,11 @@ try {
 } catch {}
 record({ argv: process.argv.slice(2), env: process.env, mcpConfig, pid: process.pid });
 
-if (process.env.FAKE_CLI_IGNORE_TERM === "1") process.on("SIGTERM", () => {});
+// A CLI stuck in a turn: SIGTERM does nothing, and a timer keeps it alive once its input has closed.
+if (process.env.FAKE_CLI_IGNORE_TERM === "1") {
+  process.on("SIGTERM", () => {});
+  setInterval(() => {}, 1000);
+}
 
 const write = (frame: unknown) => process.stdout.write(`${JSON.stringify(frame)}\n`);
 const sessionAt = Math.max(process.argv.indexOf("--session-id"), process.argv.indexOf("--resume"));
@@ -83,4 +87,7 @@ process.stdin.on("data", (chunk) => {
     }
   }
 });
-process.stdin.on("end", () => process.exit(0));
+// A CLI stuck in a turn (FAKE_CLI_IGNORE_TERM) neither ends with its input nor on SIGTERM: only the group kill ends it.
+process.stdin.on("end", () => {
+  if (process.env.FAKE_CLI_IGNORE_TERM !== "1") process.exit(0);
+});
