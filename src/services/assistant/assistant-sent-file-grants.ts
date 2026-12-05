@@ -17,7 +17,7 @@
  */
 import { canonicalPath } from "../design/design-tool-policy.ts";
 import { isStoredTelegramFilePath } from "../assistant-telegram/assistant-telegram-documents.ts";
-import { resolveMigratedSession } from "../db.service.ts";
+import { resolveMigratedSession, sessionIdAliases } from "../db.service.ts";
 import { createLogger } from "../logger.ts";
 
 const log = createLogger("assistant-policy");
@@ -60,10 +60,30 @@ class SentFileGrants {
     while (this.bySession.size > MAX_SESSIONS) this.bySession.delete(this.bySession.keys().next().value!);
   }
 
-  /** The real paths of every file granted to any of these ids (a session known by two after a rename). */
+  /**
+   * The real paths of every file granted to any of these ids, and to every id the session was
+   * known by before a Codex rename (a grant made under the first id still counts after it).
+   */
   forSessions(sessionIds: readonly string[]): string[] {
-    const keys = new Set(sessionIds.filter(Boolean).flatMap((id) => [id, this.key(id)]));
-    return [...keys].flatMap((k) => this.bySession.get(k) ?? []);
+    const keys = new Set<string>();
+    for (const id of sessionIds.filter(Boolean)) {
+      keys.add(id);
+      try {
+        for (const alias of sessionIdAliases(id)) keys.add(alias);
+      } catch { /* no database: the id itself only */ }
+    }
+    return [...new Set([...keys].flatMap((k) => this.bySession.get(k) ?? []))];
+  }
+
+  /** Takes back a grant whose message did not reach the session after all. */
+  revoke(sessionId: string, paths: readonly string[]): void {
+    const key = this.key(sessionId);
+    const list = this.bySession.get(key);
+    if (!list) return;
+    const gone = new Set(paths.map((p) => canonicalPath(p)).filter((p): p is string => !!p));
+    const kept = list.filter((p) => !gone.has(p));
+    if (kept.length) this.bySession.set(key, kept);
+    else this.bySession.delete(key);
   }
 
   /** Tests only. */

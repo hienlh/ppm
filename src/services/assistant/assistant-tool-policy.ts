@@ -8,6 +8,7 @@ import { PPM_TASK_TOOLS } from "../../shared/ppm-task-tools.ts";
 import { ORG_SESSION_TOOLS } from "../../shared/org-tools.ts";
 import { assistantPrivateScope, isAssistantPrivatePath, privateRootWithin, type AssistantPrivateScope } from "./assistant-private-paths.ts";
 import { assistantReadRoots } from "./readonly-shell/readonly-path-check.ts";
+import { namesAlternateStream } from "../tool-path-scope.ts";
 
 /**
  * Permission policy for a PPM Assistant session's Claude tools. The Assistant reads content it
@@ -147,7 +148,7 @@ export function assistantToolTouchesPrivate(toolName: string, input: unknown, ct
 
 /** A Read of exactly one file the user sent this session; never a folder search. */
 function isGrantedFileRead(toolName: string, resolved: string, ctx: AssistantPolicyContext): boolean {
-  return toolName === "Read" && !!ctx.grantedFiles?.includes(resolved);
+  return toolName === "Read" && !namesAlternateStream(resolved) && !!ctx.grantedFiles?.includes(resolved);
 }
 
 /** Where a Read, Glob or Grep call reads, resolved; null when that cannot be told with certainty. */

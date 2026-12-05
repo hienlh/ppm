@@ -713,8 +713,16 @@ export class AssistantTelegramInbound {
     }
     if (images.length > MAX_IMAGES) this.reply(chatId, `Only the first ${MAX_IMAGES} photos were sent.`);
     let sent = false;
+    let grantedTo: string | null = null;
+    const paths = files.map((f) => f.path);
     try {
       const bound = await ensureBoundSession(chatId);
+      // The session this message goes to may read its files without asking (only it, only these).
+      // Granted before the send, so a Read early in the turn it opens finds the grant; taken back if it fails.
+      if (paths.length) {
+        sentFileGrants.grant(bound.sessionId, paths);
+        grantedTo = bound.sessionId;
+      }
       // The files lead the message, in the composer's marker, so the chat draws them as attachments.
       const result = await control.sendUserMessage(bound.sessionId, withSentFiles(text, files), {
         origin: "telegram", channel: "telegram", projectName: ASSISTANT_PROJECT_NAME, providerId: bound.providerId,
@@ -723,15 +731,16 @@ export class AssistantTelegramInbound {
       });
       sent = result.ok;
       if (!result.ok) this.reply(chatId, `⚠️ Not sent: ${escapeTelegramHtml(result.error)}`);
-      // The files reached this session: it may read them without asking (only it, only these).
-      else if (files.length) sentFileGrants.grant(result.sessionId ?? bound.sessionId, files.map((f) => f.path));
     } catch (e) {
       const message = e instanceof BindingError ? e.message : "PPM could not start a conversation; see its log.";
       if (!(e instanceof BindingError)) log.warn(`Telegram chat ${chatId}: could not deliver: ${(e as Error).message}`);
       this.reply(chatId, `⚠️ ${escapeTelegramHtml(message)}`);
     } finally {
-      // Named by no message: a file that did not go out is not kept.
-      if (!sent) discardStoredFiles(files);
+      // Named by no message: a file that did not go out is neither granted nor kept.
+      if (!sent) {
+        if (grantedTo) sentFileGrants.revoke(grantedTo, paths);
+        discardStoredFiles(files);
+      }
     }
   }
 

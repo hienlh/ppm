@@ -5,7 +5,8 @@
  */
 import "../../../test-setup.ts";
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { setSessionMigratedTo } from "../../../../src/services/db.service.ts";
 import { join } from "node:path";
 import { ensureUploadsDir } from "../../../../src/services/chat-upload-storage.service.ts";
 import { sentFileGrants } from "../../../../src/services/assistant/assistant-sent-file-grants.ts";
@@ -56,6 +57,24 @@ describe("a file sent from Telegram, in the session it reached", () => {
   });
 });
 
+describe("a session Codex renamed", () => {
+  it("keeps the grant made under its first id, and lends it to no other chat", () => {
+    const file = telegramFile();
+    const first = `codex-first-${n}`, renamed = `codex-renamed-${n}`;
+    sentFileGrants.grant(first, [file]);
+    setSessionMigratedTo(first, renamed);
+    expect(assistantToolDecision("Read", { file_path: file }, ctxFor(renamed))).toBe("allow");
+    expect(assistantToolDecision("Read", { file_path: file }, ctxFor(`codex-unrelated-${n}`))).toBe("ask");
+  });
+
+  it("loses a grant taken back after a failed send", () => {
+    const file = telegramFile();
+    sentFileGrants.grant("asst-revoked", [file]);
+    sentFileGrants.revoke("asst-revoked", [file]);
+    expect(assistantToolDecision("Read", { file_path: file }, ctxFor("asst-revoked"))).toBe("ask");
+  });
+});
+
 describe("everything else in uploads still asks", () => {
   it("another session's file", () => {
     const file = telegramFile();
@@ -101,15 +120,33 @@ describe("everything else in uploads still asks", () => {
     expect(assistantToolTouchesPrivate("Write", { file_path: file }, ctxFor("asst-h"))).toBe(true);
   });
 
-  it("a link put in place of the granted file's name", () => {
+  it("a link swapped in for the granted file after the grant", () => {
     if (process.platform === "win32") return; // symlinks need a privilege on Windows
     const file = telegramFile();
     sentFileGrants.grant("asst-i", [file]);
-    const dir = join(ensureUploadsDir(), "..", "link-test");
-    mkdirSync(dir, { recursive: true });
-    const link = join(dir, "x.pdf");
-    symlinkSync(join(ensureUploadsDir(), "..", "ppm.db"), link);
-    expect(assistantToolDecision("Read", { file_path: link }, ctxFor("asst-i"))).toBe("ask");
+    const secret = join(ensureUploadsDir(), "..", "link-test-secret.txt");
+    writeFileSync(secret, "secret");
+    rmSync(file);
+    symlinkSync(secret, file);
+    expect(assistantToolDecision("Read", { file_path: file }, ctxFor("asst-i"))).toBe("ask");
+  });
+
+  it("a program that parses the file rather than printing it (sqlite3, file)", async () => {
+    if (process.platform === "win32") return; // bash commands are judged on POSIX hosts
+    const db = telegramFile("data.db");
+    sentFileGrants.grant("asst-j", [db]);
+    const ctx = { projectRoots: [], home: "/nonexistent-home", installRoot: null, grantedFiles: sentFileGrants.forSessions(["asst-j"]) };
+    expect(await assistantCommandApprovalVerdict({ shell: "bash", script: `cat ${db}` }, ctx)).toMatchObject({ accept: true });
+    expect(await assistantCommandApprovalVerdict({ shell: "bash", script: `sqlite3 -readonly ${db} 'SELECT 1'` }, ctx)).toMatchObject({ accept: false });
+    expect(await assistantCommandApprovalVerdict({ shell: "bash", script: `file ${db}` }, ctx)).toMatchObject({ accept: false });
+  });
+
+  it("parsing is judged as never granted by the path rule itself", () => {
+    const file = telegramFile("data.db");
+    sentFileGrants.grant("asst-k", [file]);
+    const ctx = { projectRoots: [], home: "/nonexistent-home", installRoot: null, grantedFiles: sentFileGrants.forSessions(["asst-k"]) };
+    expect(judgeReadPath(file, ctx, { recursive: false }).verdict).toBe("readonly");
+    expect(judgeReadPath(file, ctx, { recursive: false, parses: true }).verdict).toBe("ask");
   });
 
   it("anything at all once no file was granted", () => {

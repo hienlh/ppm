@@ -56,18 +56,23 @@ export const realForwardEnv: ForwardEnv = {
     const providerId = getSessionProvider(main) ?? "claude";
     // Loaded on use: the Telegram bridge's modules import the card services.
     const replyTo = card ? (await import("../assistant-telegram/assistant-telegram-reply-quote.ts")).cardReplyReference(card, main, providerId) : undefined;
-    const result = await control.sendUserMessage(main, text, {
-      origin: "telegram", channel: "telegram", projectName: ASSISTANT_PROJECT_NAME, providerId,
-      ...(replyTo ? { replyTo } : {}),
-      ...(images?.length ? { images: images.map((i) => ({ data: i.data, mediaType: i.mediaType })) } : {}),
-    });
-    if (!result.ok) return { ok: false, error: result.error };
-    // The files reached the main session: it may read them without asking (only it, only these).
-    if (files?.length) {
-      const { sentFileGrants } = await import("../assistant/assistant-sent-file-grants.ts");
-      sentFileGrants.grant(result.sessionId ?? main, files.map((f) => f.path));
+    // The main session may read the reply's files without asking (only it, only these); granted
+    // before the send so a Read early in the turn finds it, taken back if the send fails.
+    const paths = (files ?? []).map((f) => f.path);
+    const { sentFileGrants } = await import("../assistant/assistant-sent-file-grants.ts");
+    if (paths.length) sentFileGrants.grant(main, paths);
+    let sent = false;
+    try {
+      const result = await control.sendUserMessage(main, text, {
+        origin: "telegram", channel: "telegram", projectName: ASSISTANT_PROJECT_NAME, providerId,
+        ...(replyTo ? { replyTo } : {}),
+        ...(images?.length ? { images: images.map((i) => ({ data: i.data, mediaType: i.mediaType })) } : {}),
+      });
+      sent = result.ok;
+      return result.ok ? { ok: true } : { ok: false, error: result.error };
+    } finally {
+      if (!sent && paths.length) sentFileGrants.revoke(main, paths);
     }
-    return { ok: true };
   },
   userWrote(sessionId) {
     pairCounter.resetForSession(sessionId);

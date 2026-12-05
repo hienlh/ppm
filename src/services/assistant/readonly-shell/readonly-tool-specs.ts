@@ -102,7 +102,8 @@ export function judgeSqlite3Argv(args: readonly string[], ctx: ReadonlyShellCont
   if (splitSqlStatements(sql, "sqlite").length !== 1) return ask("the SQL holds more than one statement");
   const safety = assistantSqlSafety(sql, "sqlite");
   if (!safety.proven) return ask(`the SQL is not proven to only read: ${safety.reason}`);
-  return judgeReadPath(database, ctx, { recursive: false });
+  // SQLite parses the database and runs its stored views: a file the user sent is not granted here.
+  return judgeReadPath(database, ctx, { recursive: false, parses: true });
 }
 
 /** `docker` subcommands that list, never `inspect`, `logs` or `exec`, whose output carries env and secrets. */
