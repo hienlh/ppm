@@ -2,26 +2,26 @@
 
 Status: **design, for anh's review. Nothing is implemented.** Branch `design/sdk-host`, base main c2ec5ca7.
 TS reference: `~/Projects/ppm` d9655127, `@anthropic-ai/claude-agent-sdk` 0.3.322.
+Revision 2 addresses review a35c4c05 (approve with changes): six blockers fixed, open questions cut to three.
 
 ## TL;DR
 
 - ppm-rs starts **one** Bun process per server, the *SDK host* (`app/scripts/sdk-host/main.js`). It loads only
   `@anthropic-ai/claude-agent-sdk` 0.3.322 (pinned exactly, as TS does) and a few PPM TS helpers ported next to it.
-- Rust and the host talk over **JSON Lines on the host's stdin/stdout**. The host calls the SDK the way
-  `src/providers/claude-agent-sdk.ts` does. Every decision (permissions, Smart approvals, hard limits, accounts,
-  options, MCP endpoints, trace) stays in Rust. The host only moves frames and callbacks.
-- The host replaces Rust's own Claude protocol code (`claude.rs` handshake/control) and its SDK ports
-  (`claude_messages.rs`, the title reader `history.rs:316-552`, `chat_fork.rs`'s fork writer).
-- If the host dies, every Claude CLI it started dies with it, much like a TS server restart. Rust ends those turns
-  with an error, sweeps leftover CLI groups, and restarts the host with backoff. The next message resumes the
-  session as usual.
-- **Packaging, recommended:** use the `bun` on PATH, as ppm-rs's extension host already does
-  (`extensions/host.rs:25`). The SDK becomes an exact-pinned npm dependency of the main package, as in TS's npm
-  package. The fallback is a `bun build --compile` host binary (+~100 MB per platform).
-- **Cost:** ~+40 MB RSS (measured: Bun 38 MB bare, 76–79 MB with the SDK imported) and ~70 ms once at host start.
-  Each frame costs one extra pipe hop.
-- **Plan:** 8 small steps, each behind a switch and checked by paired suites against TS. About 3,000 lines of Rust
-  go away at the end.
+- Rust and the host talk over **JSON Lines on the host's stdin/stdout**, with transport-level fragments, so a
+  message of any size gets through (§2). The host calls the SDK the way `src/providers/claude-agent-sdk.ts` does.
+  Every decision (permissions, Smart approvals, hard limits, accounts, env, options, MCP endpoints, trace, file
+  guards) stays in Rust. The host moves frames and callbacks.
+- Callbacks are bound to a host generation and a query. A late answer can never approve another call (§2).
+- A session is resumed only once its previous CLI is gone. Two CLIs never write one transcript (§3).
+- The host replaces Rust's own Claude protocol code and its SDK ports (`claude_messages.rs`, the title reader
+  `history.rs:316-552`, `chat_fork.rs`'s fork writer). Every place Rust starts `claude` moves to it, the proxy and
+  the one-shots included.
+- **Packaging, recommended:** use the `bun` on PATH, as ppm-rs's extension host already does. Without Bun,
+  **Claude stops working entirely**, where today only extensions fail. The alternative is a compiled host
+  (+~100 MB per platform). This is open question 1.
+- **Cost:** about +52 MB RSS (reviewer's measurement; mine was +38–41 MB on Bun 1.3.11) and ~70 ms once at host
+  start. Each frame costs one extra pipe hop.
 
 ---
 
@@ -29,251 +29,318 @@ TS reference: `~/Projects/ppm` d9655127, `@anthropic-ai/claude-agent-sdk` 0.3.32
 
 ### Moves to the host (SDK-backed)
 
-| Today in Rust | Host replaces it with | TS reference |
+| Today in Rust | Host replaces it with | TS reference (d9655127) |
 |---|---|---|
-| `claude.rs` `Connection` spawn, `initialize`/`initialize_within` (incl. the 2.1.332 "frames before init" fix), `ControlRouter`/`Controller`, `control_cancel_request` | `query()` + `Query` methods | `claude-agent-sdk.ts:164-176` (`startQuery`), `claude-cli-process-group.ts` |
-| Raw `control_request`/`control_response` handling in `chat/socket.rs` (~30 sites: `can_use_tool`, `hook_callback`, `interrupt`, `background_tasks`) | `call`/`reply` frames (§2). The decision code in socket.rs stays, only the transport changes. | `canUseTool`, `buildToolHooks` in `claude-agent-sdk-query-options.ts` |
-| `chat/claude_live.rs` (`get_context_usage`, `side_question`) | `query.control` | `claude-agent-sdk.ts:3254`, `:3269-3281` |
-| `chat/claude_messages.rs` (all of it but `compactions_from`) | `session.messages` = PPM's `readSessionMessages` + SDK `getSessionMessages` | `claude-transcript-tail.ts:24` |
-| `chat/history.rs:316-552` (title reader, disk listing) | `session.list` / `session.info` | `claude-agent-sdk.ts:683`, `:737`, `:793`; `ws/chat.ts:2344/3968/4014` |
+| `claude.rs` `Connection` spawn, `initialize`/`initialize_within` (incl. the 2.1.332 "frames before init" fix), `ControlRouter`/`Controller`, `control_cancel_request` | `query()` + `Query` methods | `src/providers/claude-agent-sdk.ts:164-176` (`startQuery`), `src/providers/claude-cli-process-group.ts` |
+| Raw `control_request`/`control_response` handling in `chat/socket.rs` (~30 sites: `can_use_tool`, `hook_callback`, `interrupt`, `background_tasks`) | `call`/`reply` frames (§2). The decision code in socket.rs stays, only the transport changes. | `canUseTool`, `buildToolHooks` in `src/providers/claude-agent-sdk-query-options.ts` |
+| Warm and spare CLIs, and the parked CLI a turn adopts (`socket.rs:4374-4376`, park `:5574`; `chat/claude_warm.rs`, `chat/claude_spare.rs`) | Host-held `Query` objects, addressed by `q` | `prewarm` `claude-agent-sdk.ts:1213`, `src/providers/claude-warm-spare.ts`, `claude-one-shot-spare.ts` |
+| `/context`, `/btw` through the parked CLI's Controller (`socket.rs:4217-4219`, `chat/claude_live.rs:14,23`) | `query.control` | `claude-agent-sdk.ts:3255`, `:3269-3281` |
+| MCP sign-in and status (`basic/mcp_auth.rs`: status/reconnect, `mcp_authenticate` `:514`, `mcp_oauth_callback_url` `:597`) | `query.control` (`mcpServerStatus`, `reconnectMcpServer`, `mcpAuthenticate`, `mcpSubmitOAuthCallbackUrl`) | `src/services/mcp-oauth/mcp-oauth-flows.ts:100,144,178,216`, `src/services/mcp-oauth/mcp-status-probe.ts:54` |
+| Slash commands (`chat/slash.rs`) | `query.control` `supportedCommands` | `src/services/slash-discovery/sdk-commands.ts:65-79` |
+| `chat/claude_messages.rs` (all of it but `compactions_from`) | `session.messages` = PPM's `readSessionMessages` + SDK `getSessionMessages` | `src/providers/claude-transcript-tail.ts:24,167-178` |
+| `chat/history.rs:316-552` (title reader, disk listing) | `session.list` / `session.info` | `claude-agent-sdk.ts:683,737,793`; `src/server/ws/chat.ts:2344,3968,4014` |
 | `basic/chat_fork.rs:27-100` (`fork_prefix`) | `session.fork` | `claude-agent-sdk.ts:865-874` |
-| Rename via our own `custom-title` write | `session.rename` | `chat-session-admin.ts:20`, `collab-env.ts:112` |
-| Other CLI spawners: `chat/slash.rs` (commands), `basic/mcp_auth.rs` (MCP status/reconnect), `chat/usage.rs`, `group_chat/engine.rs`, `schedules/run.rs`, `schedules/script/ctx.rs`, `claude.rs` `complete_once`/`one_shot_completion`, `chat/claude_warm.rs`, `chat/claude_spare.rs` | `query.open` with the options TS builds for the same job | `sdk-commands.ts:65-79`, `mcp-oauth-flows.ts:178/216`, `mcp-status-probe.ts:54`, `claude-complete-once.ts`, `claude-one-shot-spare.ts`, `claude-warm-spare.ts`, `prewarm` (`claude-agent-sdk.ts:1213`) |
-
-To confirm in step 0: `proxy/agent.rs:125` (a raw `-p` stream-json run, `--permission-mode plan`) and
-`chat/usage.rs:86` (`get_usage` sent as the *initialize* request). Check what TS uses for each. If it is not the
-SDK, leave it in Rust.
+| Rename via our own `custom-title` write | `session.rename` | `src/services/chat-session-admin.ts:20`, `src/services/session-collab/collab-env.ts:112` |
+| Proxy turns (`proxy/agent.rs:125`, raw `-p` stream-json) | `query.open` | `src/services/proxy-sdk-bridge.ts` |
+| One-shots: `claude.rs` `complete_once`/`one_shot_completion`/`check`, `git/message.rs:52`, `journal/summary.rs:50`, `logs/issues.rs:370`, `org/rules/guard.rs:785,902`, `smart_approval/judge.rs:189`, `speech/voice.rs:745`, `extensions/host.rs:248` (`ai:complete`) | `query.open` with the options `claude-complete-once.ts` builds | `src/providers/claude-complete-once.ts`, `claude-one-shot-spare.ts` |
+| Other spawners: `group_chat/engine.rs:459`, `schedules/run.rs`, `schedules/script/ctx.rs`, `chat/usage.rs:71-86` (`get_usage` as the initialize request) | `query.open` / `query.control` per TS | each one's TS counterpart (checked in step 0) |
 
 ### Stays in Rust
 
 - **All policy:** `allowed_tools.rs`, Smart approvals, hard limits, remembered approvals, design policy, heavy-gate,
   file-write capture (`basic/file_changes/capture.rs`). Rust answers the host's callbacks with the same JSON it sends
-  the CLI today (`hookSpecificOutput…`, `{behavior, updatedInput}`), so these modules do not change.
-- **Building the options:** `chat/claude_spawn.rs` stops producing argv and produces the TS
-  `buildQueryOptions` object (`claude-agent-sdk.ts:1069-1131`) instead. The warm/spare fingerprint
-  (`spawnFingerprint`) is computed over that object, as in TS.
-- Accounts, env (`claude_spawn.rs`, `strip_claude_child_env`), token rotation, the MCP endpoints and their tokens,
-  CLI path resolution (`PPM_RS_CLAUDE_CLI` / PATH `claude`, passed as `pathToClaudeCodeExecutable`).
-- The chat socket, session trace, turn stop, notifications, the warm/spare *pool policy* (the host only holds the
-  `Query`), memory guard, leftover-process slices (`CLAUDE_CODE_SHELL_PREFIX` arrives as env).
-- PPM's own transcript readers, which are not SDK code: `basic/jsonl_parse.rs` (`parseJsonlTranscript`), the turn
-  index (`session_turns`), `compactions_from` (`readCompactions`), search indexing. They read files by byte range
-  and gain nothing from the host.
+  the CLI today (`hookSpecificOutput…`, `{behavior, updatedInput}`).
+- **Building the options and the env:** `chat/claude_spawn.rs` stops producing argv and produces the TS
+  `buildQueryOptions` object (`claude-agent-sdk.ts:1069-1131`), with `env` built exactly as `buildQueryEnv`
+  (`:541-620`) builds it (§5, Env). The warm/spare fingerprint (`spawnFingerprint`) is computed over that object.
+- **File guards:** every transcript path is checked in Rust (`open_regular_nofollow` + `protected.refuses`,
+  `history.rs:58-66`) before any `session.*` call (§2, `session.*` and files).
+- Accounts, token rotation, the MCP endpoints and their tokens, CLI path resolution (`PPM_RS_CLAUDE_CLI` / PATH
+  `claude`, passed as `pathToClaudeCodeExecutable`), the chat socket, session trace, turn stop, notifications, the
+  warm/spare *pool policy* (the host only holds the `Query`), memory guard, leftover-process slices
+  (`CLAUDE_CODE_SHELL_PREFIX` arrives as env).
+- PPM's own transcript readers, which are not SDK code: `basic/jsonl_parse.rs`, the turn index (`session_turns`),
+  `compactions_from`, search indexing.
 - Codex, Antigravity and Cursor are untouched.
 
 Why the line is drawn here: the host must be replaceable and restartable at any time. Anything that holds a
-decision, a database row or a card lives in Rust. The host holds only `Query` objects and their CLIs.
+decision, a database row, a card or a file guard lives in Rust. The host holds only `Query` objects and their CLIs.
 
 ## 2. Protocol (Rust ↔ host)
 
 **Framing.** One JSON object per line, UTF-8, `\n`-terminated, on the host's stdin (Rust → host) and stdout
-(host → Rust). The cap is 64 MiB per frame (same as `extensions/host.rs` `MAX_FRAME`). stderr carries the host's
-log lines, which Rust writes to `ppm.log` with a `[sdk-host]` prefix. The host never logs a frame body (bodies
-carry tokens). Each side has a single writer task, so frames never interleave.
+(host → Rust). Each side has a single writer task, so frames never interleave. stderr carries the host's log lines,
+which go to `ppm.log` with a `[sdk-host]` prefix. The host never logs a frame body (bodies carry tokens).
+
+**Fragments (no size limit per message).** Any frame whose JSON text exceeds 4 MiB is sent as consecutive pieces:
+`{"t":"frag","f":<n>,"data":"<≤4 MiB of the JSON text>","last":false}` … `"last":true`. The receiver concatenates
+the pieces and parses the result as the original frame. Fragments of one frame are never interleaved with other
+frames from the same writer. The only cap is 1 GiB per reassembled frame, a memory bound well above any transcript
+tail Rust reads today. Over it, the request fails with `too_large` (never an empty chat). This replaces the 64 MiB
+`MAX_FRAME` idea: a never-compacted chat's history (`history.rs:57-69`) has no size limit of its own.
 
 **Frame kinds.**
 
 ```jsonc
-// host → Rust, first line after start
-{"t":"hello","protocol":1,"sdk":"0.3.322","bun":"1.x.y","pid":1234}
+// host → Rust, first line after start; gen is the generation Rust passed in PPM_SDK_HOST_GEN
+{"t":"hello","protocol":1,"gen":7,"sdk":"0.3.322","bun":"1.x.y","pid":1234}
 // Rust → host request, host → Rust response
 {"t":"req","id":17,"op":"query.open","args":{…}}
 {"t":"res","id":17,"ok":true,"result":{…}}          // or "ok":false,"error":{"message":"…","code":"…"}
 // host → Rust: stream of one query
 {"t":"ev","q":"<queryId>","kind":"message","msg":{…SDKMessage…}}
-{"t":"ev","q":"…","kind":"spawned","pid":4321}        // the CLI's pid (and pgid on Unix)
-{"t":"ev","q":"…","kind":"stderr","line":"…"}          // only when the query asked for stderr
-{"t":"ev","q":"…","kind":"end","error":null}          // iterator finished; error = message if it threw
+{"t":"ev","q":"…","kind":"spawned","pid":4321,"startTime":"…"}   // CLI pid (= pgid on Unix) + start time
+{"t":"ev","q":"…","kind":"stderr","line":"…"}
+{"t":"ev","q":"…","kind":"end","error":null}
 {"t":"ev","q":"…","kind":"exit","code":0,"signal":null}
 // host → Rust callback (the SDK is waiting on it), Rust → host reply
-{"t":"call","id":"c-88","q":"…","kind":"canUseTool","tool":"Bash","input":{…},"ctx":{"toolUseID":"…","suggestions":[…]}}
-{"t":"call","id":"c-89","q":"…","kind":"hook","name":"approve-write","input":{…hook input…},"toolUseID":"…"}
-{"t":"reply","id":"c-88","ok":true,"result":{"behavior":"allow","updatedInput":{…}}}
-{"t":"cancel","id":"c-88"}                             // host → Rust: the SDK aborted that call's signal
+{"t":"call","gen":7,"q":"…","id":"<uuid>","kind":"canUseTool","tool":"Bash","input":{…},"ctx":{"toolUseID":"…","suggestions":[…]}}
+{"t":"call","gen":7,"q":"…","id":"<uuid>","kind":"hook","event":"PreToolUse","name":"approve-write","input":{…},"toolUseID":"…"}
+{"t":"reply","gen":7,"q":"…","id":"<uuid>","ok":true,"result":{"behavior":"allow","updatedInput":{…}}}
+{"t":"cancel","gen":7,"q":"…","id":"<uuid>"}          // host → Rust: the SDK aborted that call's signal
 ```
 
-`queryId` is chosen by Rust (a UUID), so events never race the `query.open` response.
+**Callbacks are bound (blocker 1).** This is the TS trap "late reply from a dead worker" (`openWorkerChannel`).
+- The call id is a fresh UUID, never a counter. `gen` is the host generation: Rust increments it at every host
+  start and passes it in `PPM_SDK_HOST_GEN`, and the host echoes it in `hello`.
+- A `reply` carries `gen`, `q` and `id`. The host settles a pending call only when all three match one it is
+  holding, and drops anything else with a log line (`stale reply dropped`).
+- On a host restart, Rust drops every pending callback of the old generation (and withdraws its card) **before**
+  reading the new host's `hello`. It never sends a reply whose `gen` is not the current one.
+- When a query closes, the host rejects its pending calls. A reply for a closed `q` is dropped.
 
 **Ops.** Each op maps 1:1 to an SDK call in TS.
 
 | Op | Args → result | SDK call | TS site |
 |---|---|---|---|
-| `query.open` | `{q, options, hooks, canUseTool:bool, stderr:bool, groupGraceMs}` → `{}` | `query({prompt: channel, options})` through PPM's spawn wrapper | `startQuery` `claude-agent-sdk.ts:164`; `prewarm` `:1270`; `sendMessage` `:1294` |
+| `query.open` | `{q, options, hooks, canUseTool:bool, stderr:bool, groupGraceMs}` → `{}` | `query({prompt: channel, options})` through PPM's spawn wrapper (§5) | `startQuery` `claude-agent-sdk.ts:164`; `prewarm` `:1270`; `sendMessage` `:1294`; `src/services/proxy-sdk-bridge.ts`; `claude-complete-once.ts` |
 | `query.send` | `{q, message, priority}` | push onto the streaming-input channel | `createMessageChannel` `:185-225`, `priority` `:1338` |
 | `query.endInput` | `{q}` | `controller.done()` | same |
 | `query.interrupt` | `{q}` | `q.interrupt()` | `:974` |
-| `query.close` | `{q}` | `q.close()` | provider dispose paths |
-| `query.control` | `{q, method, args}` → result | allowlisted `Query` method: `initializationResult`, `getSettings`, `getContextUsage`, `askSideQuestion`, `supportedCommands`, `mcpServerStatus`, `reconnectMcpServer`, `backgroundTasks`, `stopTask` | `:173`, `:3212-3213`, `:3255`, `:3281`, `sdk-commands.ts:79`, `:3193`, `:3188`, `:969`, `:3298` |
-| `session.messages` | `{dir, sessionId}` → `{messages, tailStart}` | `readSessionMessages` (PPM, port of `claude-transcript-tail.ts`) → `getSessionMessages` with a `sessionStore` | `claude-transcript-tail.ts:24` |
+| `query.close` | `{q}` → `{exited:true, code, signal}` | `q.close()`, **answered only after the CLI process has exited** | provider dispose paths |
+| `query.control` | `{q, method, args}` → result | allowlist: `initializationResult`, `getSettings`, `getContextUsage`, `askSideQuestion`, `supportedCommands`, `mcpServerStatus`, `reconnectMcpServer`, `mcpAuthenticate`, `mcpSubmitOAuthCallbackUrl`, `backgroundTasks`, `stopTask` | `:173`, `:3212-3213`, `:3255`, `:3281`, `src/services/slash-discovery/sdk-commands.ts:79`, `:3193`, `:3188`, `src/services/mcp-oauth/mcp-oauth-flows.ts:100,144`, `:969`, `:3298` |
+| `session.messages` | `{dir, sessionId, path, fileId}` → `{messages, tailStart}` | `readSessionMessages` (port of `claude-transcript-tail.ts`) → `getSessionMessages` | `claude-transcript-tail.ts:167-178` |
 | `session.list` | `{dir, limit, offset}` → `SDKSessionInfo[]` | `listSessions` | `:737`, `ws/chat.ts:2344` |
 | `session.info` | `{dir, sessionId}` → info or null | `getSessionInfo` | `:683`, `:793` |
 | `session.fork` | `{dir, sessionId, upToMessageId?, title?}` → `{sessionId}` | `forkSession` | `:865-874` |
-| `session.rename` | `{dir, sessionId, title}` | `renameSession` | `chat-session-admin.ts:20` |
+| `session.rename` | `{dir, sessionId, title}` | `renameSession` | `src/services/chat-session-admin.ts:20` |
 | `host.ping` | → `{rss, heapUsed, queries}` | none | none |
-| `host.shutdown` | `{graceMs}` | close every query, then exit 0 | none |
+| `host.shutdown` | `{graceMs}` | close every query, wait for the CLIs, exit 0 | none |
+
+A method the pinned SDK lacks (`getSettings`, `askSideQuestion`, `getContextUsage` are in `sdk.mjs`, not
+`sdk.d.ts`) answers `{"ok":false,"error":{"code":"unsupported"}}`. Rust then shows what it shows when the CLI is
+not live, as TS does (`claude-agent-sdk.ts:3275`).
 
 **`options` is the TS object, as JSON**, built in Rust exactly as `buildQueryOptions` builds it:
 `pathToClaudeCodeExecutable`, `executable`, `sessionId`/`resume`, `forkSession`, `cwd`, `systemPrompt`,
-`settingSources` (`[]` when isolated, else `["user","project"]`), `env` (**complete**: the host never falls back
-to its own `process.env`), `settings`, `allowedTools`, `disallowedTools`, `mcpServers`, `strictMcpConfig`,
-`permissionMode`, `allowDangerouslySkipPermissions`, `model`, `effort`, `maxTurns`, `maxBudgetUsd`, `thinking`,
-`betas`, `includePartialMessages`, `promptSuggestions`. One-shot options follow `claude-complete-once.ts`.
-Functions cannot cross a pipe, so three keys are replaced:
+`settingSources` (`[]` when isolated, else `["user","project"]`), `env` (complete, §5), `settings`, `allowedTools`,
+`disallowedTools`, `mcpServers`, `strictMcpConfig`, `permissionMode`, `allowDangerouslySkipPermissions`, `model`,
+`effort`, `maxTurns`, `maxBudgetUsd`, `thinking`, `betas`, `includePartialMessages`, `promptSuggestions`. One-shot
+and proxy options follow `claude-complete-once.ts` and `proxy-sdk-bridge.ts`. Functions cannot cross a pipe, so
+three keys are replaced:
 
-- `hooks` = `{"PreToolUse":[{"matcher":"Write|Edit|…","callbacks":["capture-write"],"timeout":N}], …}`. The host
-  builds one function per callback name. Each function sends a `call` frame with `kind:"hook"` and returns Rust's
-  reply verbatim. These are the same names Rust registers today (`capture.rs:13`: `capture-write`, `heavy-gate`,
-  `approve-write`, `hard-limit`; plus `UserPromptSubmit` as in TS `buildToolHooks`).
+- `hooks` = `{"PreToolUse":[{"matcher":"Write|Edit|…","callbacks":["capture-write"],"timeout":N}],
+  "PostToolUse":[…], "PostToolUseFailure":[…], "UserPromptSubmit":[…]}`. The host supports all four events. It
+  builds one function per callback name, sends a `call` with `kind:"hook"` and the event, and returns Rust's reply
+  verbatim. The names are today's (`capture.rs:13`: `capture-write` on Pre/Post/PostFailure, `heavy-gate`,
+  `approve-write`, `hard-limit`). `UserPromptSubmit` is new to Rust (TS `buildToolHooks`) and gets its own step (§6).
 - `canUseTool: true` → a function that sends `kind:"canUseTool"` and returns the reply. It wires the SDK's
   `signal` to a `cancel` frame.
-- `stderr: true` → `stderr` events. The spawn is always the PPM wrapper (§5), never the SDK's default.
+- `stderr: true` → `stderr` events. The spawn is always the PPM wrapper (§5).
 
 **MCP config never reaches argv.** Rust sends `mcpServers` inside the `query.open` frame (a pipe, not argv). The
 host does what `moveMcpServersToConfigFile` does: it writes `<ppm dir>/claude-mcp-config/<uuid>.json` (0600, in a
 0700 folder), passes the path, and deletes the file once `initializationResult()` settles, or after 10 minutes.
-Rust's `Access::path()` files are merged into that one object.
+Rust's `Access::path()` contents are merged into that one object.
+
+**`session.*` and files (blocker 6, guard half).** The SDK opens transcripts by path and follows symlinks. Rust's
+guard stays in front of it:
+1. Rust resolves the transcript path, opens it with `open_regular_nofollow`, rejects `protected.refuses` and any
+   path outside the Claude projects root, and sends `path` plus `fileId` (dev+inode on Unix, volume serial + file
+   index on Windows) with the request. A refused path never reaches the host.
+2. For the tail read (file > 5 MB with a bounding boundary), the host opens `path` itself with `O_NOFOLLOW`,
+   compares the `fileId`, and hands the SDK the records through `sessionStore`. The SDK never opens the file.
+3. For the cases where TS lets the SDK read by path (≤ 5 MB, or no bounding boundary), the host re-checks with
+   `lstat` + `fileId` just before the call. A same-user process swapping the file in that window is the residual
+   risk; TS has no guard at all here. Whether to close it fully is open question 3.
+
+`session.fork` and `session.rename` get the same check of the source path. `session.list` lists a directory Rust
+has checked (the project's folder under the Claude projects root).
 
 **Ordering rules.**
 - Callbacks are separate frames, so an approval reaches Rust's select loop immediately. The TS trap "an approval
-  must wake the turn's loop" (`claude-approval-queue.ts`) cannot occur. Rust must still read `call` frames in the
-  same select as `ev` frames and never block one on the other.
+  must wake the turn's loop" (`claude-approval-queue.ts`) cannot occur. Rust must still read `call` and `ev`
+  frames in the same select and never block one on the other.
 - The host never times out a callback. The hook `timeout` is the CLI's (`PERMISSION_HOOK_TIMEOUT_SECONDS`).
-- When the SDK's iterator throws after a `result` with an error (`Claude Code returned an error result: …`), the
-  host sends `end` with `error`, and Rust shows nothing twice (`claude-session-missing.ts` rule).
+- When the SDK's iterator throws after an error `result` (`Claude Code returned an error result: …`), the host
+  sends `end` with `error`, and Rust shows nothing twice (`claude-session-missing.ts`).
 - "No conversation found" stays a Rust decision (do not resume again), as in TS.
 
 ## 3. Lifecycle
 
-- **Start.** Rust starts the host when the server starts, in the background (70 ms import, measured), so the first
-  chat does not wait. It is started with: `cwd = <ppm dir>/sdk-host/` (empty, owned by PPM, so no project `.env`
-  or `bunfig.toml` is read); `env_clear()` plus only `PATH`, `HOME`/`USERPROFILE`, `SystemRoot`/`TEMP` on
-  Windows, `LANG`, and `PPM_RS_HOME`; and stdin/stdout piped. Rust waits for `hello` and checks `protocol == 1`
-  and `sdk == "0.3.322"`. Any other answer is a start failure.
+- **Start.** Rust starts the host when the server starts, in the background (70 ms import, measured), so the
+  first chat does not wait.
+  - Command: `bun --config=<ppm dir>/sdk-host/bunfig.toml <app>/scripts/sdk-host/main.js`. That bunfig is an
+    empty file PPM writes, so `~/.bunfig.toml` and any project `bunfig.toml` are not read. Dotenv autoload is
+    turned off too (flag checked on the pinned Bun in step 1; the test is in §5).
+  - Environment: `cwd = <ppm dir>/sdk-host/`; `env_clear()` plus only `PATH`, `HOME`/`USERPROFILE`,
+    `SystemRoot`/`TEMP` on Windows, `LANG`, `PPM_RS_HOME`, `PPM_SDK_HOST_GEN`.
+  - stdin/stdout are piped. Rust waits for `hello` and checks `protocol == 1`, `gen`, and `sdk == "0.3.322"`.
+  - At every start the host deletes what is left in `claude-mcp-config/`: files of a dead generation.
 - **Health.** `host.ping` every 10 s. Three misses in a row (5 s each) count as a hang: Rust kills the host and
-  restarts it. `ping` also reports RSS. If RSS stays over 1.5 GB for 3 pings while no query is live, Rust recycles
-  the host quietly.
+  restarts it. If RSS stays over 1.5 GB for 3 pings while no query is live, Rust recycles the host quietly.
+- **No two CLIs on one session (blocker 2).** Rust keeps, per Claude session, the last CLI's `pid` + `startTime`
+  from `spawned` and clears it on `exit`.
+  - Before any `query.open` that names that session (`resume`, `sessionId`, a warm spare taken over), Rust checks
+    that the CLI is gone. If it is still running (same pid *and* start time), Rust SIGKILLs its group (on Windows,
+    its tree by lineage), waits for it to exit (bounded at 5 s), and only then opens. If it cannot confirm the
+    exit, the turn fails with "the previous Claude process for this chat did not stop"; it does not open a second
+    one.
+  - `query.close` itself answers only after the CLI has exited, so the ordinary restart paths (mode change, token
+    rotation, idle release) never overlap either.
 - **Host death (crash, hang kill, OOM).**
-  1. Rust learns of it from the process exit, not only from stdout EOF (see the Windows note in §5).
+  1. Rust learns of it from the process exit, not only from stdout EOF.
   2. Every open query ends. Rust emits the turn's error ("Claude host stopped, exit N; this turn was cut"), the
-     `turn_stop`, and `done`, withdraws pending approval cards, and empties the warm/spare pools. In-flight
-     `session.*` reads are retried once after the restart (they are idempotent). `session.fork` is not retried.
-  3. Rust sweeps the CLIs: it SIGTERMs each recorded `spawned` pid's group, then SIGKILLs after 20 s (Rust's copy
-     of `endProcessGroup`). On Windows it kills by lineage from the recorded pids.
+     `turn_stop` and the `done`, withdraws pending cards of that generation, and empties the warm/spare pools.
+     In-flight `session.*` reads are retried once after the restart (they are idempotent). `session.fork` is not
+     retried.
+  3. Rust sweeps what the dead host left:
+     - SIGTERM to each recorded CLI group, SIGKILL 20 s later (Rust's copy of `endProcessGroup`). The rule above
+       still holds: a resume in those 20 s SIGKILLs first.
+     - On Linux, the chat sessions' slices (`app-ppmchat-<instance>-<session>.slice`) are swept for orphan stdio
+       MCP servers that left the CLI's group.
+     - On Windows, the recorded pids' trees are killed by lineage.
+     - Leftover files in `<ppm dir>/claude-mcp-config/` are deleted.
   4. Restart with backoff 0.5, 1, 2, 4 … up to 30 s, reset after 60 s healthy. After 5 crashes in 2 minutes Rust
-     stops and every Claude chat answers "Claude is unavailable: the SDK host keeps failing" plus the last stderr
+     stops, and every Claude chat answers "Claude is unavailable: the SDK host keeps failing" plus the last stderr
      lines. Codex and the other providers keep working.
-  5. The next message to a cut chat resumes the session (`resume: <id>`), exactly as after a TS restart.
-     Restart-news lists the cut chats.
-- **Rust dies.** On Linux the host gets `PR_SET_PDEATHSIG(SIGTERM)` (set in `pre_exec`). On every OS the host
-  exits on stdin EOF. On macOS, which has no pdeathsig, it also checks `getppid() == 1` every 2 s. Before exiting
-  it closes every query, so the CLIs get SIGTERM in their groups.
+  5. The next message to a cut chat resumes the session (`resume: <id>`), as after a TS restart. Restart-news lists
+     the cut chats.
+- **Rust dies.** The host exits on stdin EOF. Before exiting it closes every query, so the CLIs get SIGTERM in
+  their groups. `PR_SET_PDEATHSIG` is not used: it fires when the *spawning thread* exits, and tokio's blocking
+  pool retires threads, which would kill a healthy host. On Windows the host is in a Job object with
+  `KILL_ON_JOB_CLOSE`.
 - **Server shutdown, upgrade or self-replace.** Rust sends `host.shutdown {graceMs: 5000}` and the host closes
-  every query and waits for its groups. Rust waits up to 6 s and then kills.
+  every query and waits for its CLIs. Rust waits up to 6 s and then kills.
 
 ## 4. Packaging
 
-**Facts.** The ppm-rs npm packages (`scripts/npm-packages.ts`) ship no Bun. But ppm-rs already **needs `bun` on
-PATH**: the extension host is `Command::new("bun")` on `app/scripts/extension-host/main.js`
-(`extensions/host.rs:25`), and the systemd unit puts `~/.bun/bin` first (`docs/cutover.md:42`). Without Bun,
-Git Graph and extensions fail today. With this change, Claude chats would fail too.
+**Facts.**
+- The ppm-rs npm packages (`scripts/npm-packages.ts`) ship no Bun. But ppm-rs already **needs `bun` on PATH**: the
+  extension host is `Command::new("bun")` on `app/scripts/extension-host/main.js` (`extensions/host.rs:25`), and
+  the systemd unit puts `~/.bun/bin` first (`docs/cutover.md:42`).
+- **What changes if Bun is missing:** today only extensions (Git Graph) and the converters fail. With the SDK host,
+  **every Claude chat, one-shot, Smart approval judge and proxy turn fails**. Codex, Antigravity and Cursor keep
+  working.
+- TS's npm package runs `src/index.ts` with Bun, so npm installs the SDK **and** its platform package, which
+  carries the native `claude` CLI. TS's binary archives compile the SDK into the binary and copy the platform
+  `claude` into `cli/` (`scripts/release.sh:316-334`).
+- Measured sizes (linux-x64): Bun 1.3.11 runtime 99 MB; SDK package 5.0 MB (`sdk.mjs` 1.38 MB); SDK platform
+  package 327 MB (the `claude` binary). Windows and macOS are measured in step 7.
 
-How TS ships, for comparison: the npm package runs `src/index.ts` with Bun (`bin: src/index.ts`), so npm installs
-the SDK **and** its platform package, which carries the native `claude` CLI. The binary archives
-(`scripts/release.sh`) compile the SDK into the binary and copy the platform `claude` into `cli/`
-(`release.sh:316-334`).
+| Option | Size per platform package | Notes |
+|---|---|---|
+| **A. Compile the host** (`bun build --compile --target bun-<os>-<arch>`, cross-compiled from Linux) | +~100 MB | No Bun needed: Claude works on any install. The SDK is bundled into our binary, which is the same redistribution as TS's archives. Must be built with Bun ≥ 1.4.4 for Windows (`release.sh:133-137`). Compiled-binary dotenv/bunfig autoload must be off. |
+| **B. Ship a Bun runtime** next to the binary + host `.js` | +~100 MB | Like A, but two files; nothing gained over A. |
+| **C. Use `bun` on PATH** + host `.js` in `app/` | +~50 KB | Bun is already required for extensions. The SDK comes from npm, as an exact-pinned dependency of the main package (`0.3.322`), so npm also installs its optional platform CLI (~320 MB), as TS's npm package does. The host is bundled with `--external @anthropic-ai/claude-agent-sdk` and resolves it from `node_modules` up the tree. The cutover folder already carries `node_modules/` and a `package.json` pinning the SDK (`docs/cutover.md:62`). |
 
-Measured sizes (linux-x64): Bun 1.3.11 runtime 99 MB; SDK package 5.0 MB (`sdk.mjs` 1.38 MB); SDK platform
-package 327 MB (the `claude` binary). Windows and macOS were not measured here; step 7 measures them.
-
-| Option | Linux / macOS / Windows | Size per platform package | Notes |
-|---|---|---|---|
-| **A. Compile the host** (`bun build --compile --target bun-<os>-<arch>`) | all, cross-compiled from Linux | +~100 MB (runtime + bundle) | No Bun needed. The SDK is bundled into our binary, which is the same redistribution as TS's archives. Must be built with Bun ≥ 1.4.4 for Windows (`release.sh:133-137`: older Bun leaks helper threads on Windows). The dotenv autoload of compiled binaries must be turned off (to verify on the pinned Bun). |
-| **B. Ship a Bun runtime** next to the binary + host `.js` | all | +~100 MB | Like A, but two files; nothing gained over A. |
-| **C. Use `bun` on PATH** (as the extension host does) + host `.js` in `app/` | all where Bun is installed | +~0 (host script ~50 KB). The SDK comes from npm as a dependency of the main package, pinned to exactly `0.3.322`. npm also installs the SDK's optional platform CLI (~320 MB), as TS's npm package does. | No new requirement: Bun is already needed. The host is bundled with `--external @anthropic-ai/claude-agent-sdk` and resolves it from `node_modules` up the tree (the main package's or the hoisted global one); Rust can also pass `PPM_SDK_DIR`. The cutover folder already carries `node_modules/` and a `package.json` that pins the SDK (`docs/cutover.md:62`). |
-
-**Proposal: C now, with a Bun version floor.** The host refuses to start on Bun < 1.3.11 on Linux/macOS or
-< 1.4.4 on Windows, and the chat says why. A is the documented fallback if anh wants installs that need no Bun;
-it is a packaging change only, and the protocol is the same. In both cases the CLI that runs is still the one Rust
-resolves today (PATH `claude` / `PPM_RS_CLAUDE_CLI`), passed as `pathToClaudeCodeExecutable`. That is what TS's
-compiled build does, so the SDK's bundled CLI is not used.
+**Proposal: C, with a Bun version floor.** The host refuses to start on Bun < 1.3.11 on Linux/macOS or < 1.4.4 on
+Windows. A missing or old Bun shows as a Claude chat error that names the fix (install or upgrade Bun) and as a
+WARN at server start. A is the fallback, if anh wants installs that need no Bun; only packaging changes, not the
+protocol. In both cases the CLI that runs is the one Rust resolves today (PATH `claude` / `PPM_RS_CLAUDE_CLI`),
+passed as `pathToClaudeCodeExecutable`, as TS's compiled build does.
 
 ## 5. RAM, latency, security, Windows
 
-- **RAM.** Bun with the SDK imported is 76–79 MB RSS against 38 MB bare (Bun 1.3.11, measured 3×). Each live query
-  adds the SDK's buffers, expected to be small; step 1 measures it with 10 warm queries. A `session.messages` read
-  of a large transcript without a usable boundary can push the host's heap up for a while. That is why
-  `readSessionMessages` (tail read) must be the only path to `getSessionMessages` (TS gotcha: the whole-file read
-  cost 5.7 GB once), and why the RSS recycle exists (§3).
+- **RAM.** About +52 MB RSS for the host (review a35c4c05's measurement). Mine on Bun 1.3.11 was 76–79 MB with the
+  SDK imported against 38 MB bare. Step 1 records the figure with 10 warm queries. `readSessionMessages` must be
+  the only path to `getSessionMessages`: in TS, the whole-file read once cost 5.7 GB. That is why the RSS recycle
+  exists (§3).
 - **Latency.** One extra hop per frame, plus a JSON parse and stringify on each side: tens of µs for an ordinary
   frame, roughly 1–3 ms per MB for a big tool result (estimate; step 1 measures p50/p99 on `p5-chat`). CLI boot
-  (~1.4 s) is unchanged and still dominates a cold turn. Host start is paid once per server, not per chat.
-- **Event loop.** A long `session.messages` or `session.list` blocks the host's loop and delays live streams, as
-  it blocked the whole TS server. Mitigation: run `session.*` ops in one Bun Worker inside the host (step 4). The
-  question of a second host process is in §7.
+  (~1.4 s) is unchanged. Host start is paid once per server.
+- **Event loop.** `session.*` ops run in one Bun Worker inside the host, so a large history read never delays live
+  streams.
 - **Secrets.** Tokens and MCP tokens never appear on any argv: options travel on the pipe and MCP servers go into a
-  0600 file (§2). The host logs op names and ids only. The CLI's env still carries `CLAUDE_CODE_OAUTH_TOKEN`, as in
-  TS and ppm-rs today (readable only by the same user).
-- **Env poisoning.** (1) Bun itself loads `.env`/`bunfig.toml` from its cwd. The host's cwd is PPM's empty folder,
-  and dotenv autoload is turned off (flag to verify on the pinned Bun). The test: start the host with a poisoned
-  `.env` in its cwd and in `$HOME`, and assert `ANTHROPIC_*` is absent. (2) The CLI's own project-`.env` problem
-  (`docs/lessons-learned.md` ".env poisoning via project cwd") is handled by the `env` Rust builds today. The host
-  passes it untouched and never merges `process.env` in.
-- **PATH.** Rust passes the env and the CLI path explicitly, so the host's PATH matters only for finding `node`
+  0600 file (§2). The host logs op names and ids only. The CLI's env carries `CLAUDE_CODE_OAUTH_TOKEN`, as in TS
+  and ppm-rs today (readable only by the same user).
+- **Env (blocker 3).** The CLI's env must be exactly what TS `buildQueryEnv` (`claude-agent-sdk.ts:541-620`) builds.
+  Today Rust does not do this: `claude.rs:332-335` only `env_remove`s the auth keys, and only when the chat has an
+  account token. A chat without one inherits the server's env, so a key exported in the service's environment or
+  loaded from a project's `.env` (`docs/lessons-learned.md` ".env poisoning via project cwd") reaches the CLI.
+  Step 4 ports `buildQueryEnv` into Rust as one function:
+  - `base` = `claudeChildBaseEnv` (Rust's `strip_claude_child_env`: drop `EMBEDDED_SEARCH_TOOLS` for every chat,
+    `RIPGREP_CONFIG_PATH` for the Assistant).
+  - Always set **all four** auth keys, `""` when unused: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`,
+    `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`. The precedence is settings `api_key` > account token > shell >
+    `""`, the self-proxy rule blanks both keys (`:573`, `:582-585`), and the `base_url` precedence follows `:577-579`.
+  - Plus `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`/`CLAUDE_CODE_ENABLE_TASKS`, `CLAUDE_CODE_DISABLE_ARTIFACT`,
+    `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_ENTRYPOINT=ppm`, and the session-process env (`apply_cli_env`).
+  - The cache-TTL reader (`claude_warm.rs:212`, `credential_cache_ttl_ms`) keeps reading the same precedence, so
+    the two cannot disagree. It uses that one function too.
+  - The host passes `env` untouched and never merges its own `process.env`. It is started with a cleared env (§3),
+    so nothing of the server's env reaches the CLI unless Rust put it in `env`.
+  - **Test:** start a chat with no account, with a poisoned `ANTHROPIC_API_KEY` in the server env and in the
+    project's `.env`, and assert the CLI sees `""` (fake CLI prints its env). The same test with a poisoned `.env`
+    in `$HOME` and a `~/.bunfig.toml` that sets `env` checks that the host itself does not load them.
+- **PATH.** Rust passes the env and the CLI path explicitly. The host's own PATH matters only for finding `node`
   when `executable: "node"` is set (a `.js` CLI on Windows, `needsNodeInterpreter`).
 - **Process groups (Unix).** The host's spawn is a port of `claude-cli-process-group.ts`: `detached: true`, then on
-  exit SIGTERM the group and SIGKILL it 20 s later. It reports `spawned` with the pid so Rust's spawn tracker,
-  memory guard, idle release and leftover sweep keep working. Rust keeps a copy of the group sweep for when the
-  host itself is gone (§3).
+  exit SIGTERM the group and SIGKILL it 20 s later. It reports `spawned` with pid and start time, so Rust's spawn
+  tracker, memory guard, idle release, the no-overlap rule (§3) and leftover sweep keep working.
 - **Windows.**
   - The host runs in a Job object with `KILL_ON_JOB_CLOSE`, so the host and its CLIs end with Rust.
-  - **Handle inheritance:** Bun's spawn inherits every inheritable handle, *including the host's own stdin/stdout
-    pipes to Rust*. A CLI would then keep the pipe open after the host dies, and Rust would never see EOF. So the
-    host clears `HANDLE_FLAG_INHERIT` on its std handles at start, and on everything else before each spawn (port of
-    `windows-socket-inheritance.ts`, via `bun:ffi`). Rust detects host death by process exit anyway.
-  - The host opens no sockets (PPM's MCP servers are HTTP, reached by the CLI), so the socket half of that TS
-    gotcha does not apply.
-  - No process groups: Rust kills by lineage from the `spawned` pids (`descendantsByLineage` rule: child no older
-    than parent).
+  - **Measure before writing any FFI (step 1).** Does a CLI spawned by the host inherit the host's stdin/stdout pipe
+    handles (so Rust never sees EOF), or any socket? Check with a handle dump of the CLI, as
+    `windows-socket-inheritance.ts` was checked.
+  - Only if the measurement shows a leak: clear `HANDLE_FLAG_INHERIT` on the host's std handles at start and on
+    everything else before each spawn (port of `windows-socket-inheritance.ts`, via `bun:ffi`).
+  - Either way, Rust detects host death by process exit, not EOF.
+  - The host opens no sockets (PPM's MCP servers are HTTP, reached by the CLI).
+  - No process groups: Rust kills by lineage from the `spawned` pids (child no older than parent).
   - Bun ≥ 1.4.4 is required on Windows.
 
-## 6. Plan (small steps, each behind `ai.claude_sdk_host` until step 8)
+## 6. Plan (small steps, behind `ai.claude_sdk_host` until the last)
 
 Every step is checked with paired suites against TS d9655127, run through `ppm-rs-heavy`.
 
 | # | Step | Proof | Rust removed after |
 |---|---|---|---|
-| 0 | Inventory: confirm each Rust spawner's TS counterpart (incl. `proxy/agent.rs`, `chat/usage.rs`), fix the op list. Doc only. | Review | — |
-| 1 | Host skeleton (`scripts/sdk-host/`): hello, ping, shutdown, Worker for `session.*`. Rust `sdk_host` module: spawn, framing, health, restart, crash loop, Windows Job + inheritance. | Unit tests with a fake host; a new `p16-sdk-host-life.mjs` (kill -9 the host mid-turn → turn error, restart, resume); poisoned `.env` test; RSS/latency numbers recorded | — |
-| 2 | `session.messages`, `session.info`, `session.list` behind the switch | `basic-big-transcripts`, `basic-chat-reads`, `basic-chat`, `basic-chat-search`, `basic-turns`, `p15-cli-chat`; plus a corpus diff of `/messages` and titles over `~/.claude/projects` (read-only copies): old Rust vs host | `claude_messages.rs` (except `compactions_from`), `history.rs:316-552` |
-| 3 | `session.fork`, `session.rename` | `basic-chat-fork`, `p15-cli-chat` (rename; deviation `docs/deviations.md:128` is re-checked) | `chat_fork.rs` `fork_prefix` |
-| 4 | Chat turns: `query.open/send/endInput/interrupt/close`, callbacks; `claude_spawn.rs` builds options | `p5-claude-initialize.py`, `p5-chat`, `p6-chat`, `p6-controls`, `basic-chat-send`, `basic-chat-status`, `p5-approval`, `basic-approvals`, `p8-allowed-tools`, `p15-smart-approval-core`, `p8-remembered-approvals`, `basic-file-changes`, `basic-provider-file-capture`, `p2-chat-mode`, `p8-shared-context`, `p15-memguard` | `Connection` chat path; the control plumbing in `socket.rs` |
-| 5 | Warm and spare CLIs, `/context`, `/btw`, background tasks, MCP status/reconnect, slash commands, effort `getSettings` | `p15-warm-cli`, `p6-controls`, `basic-mcp-auth`, `p5-mcp`, `p8-tab-tools`, `p8-spec-mcp`, `p9-db-mcp`, `p9-design-mcp` | `claude_live.rs`, the Controller, `slash.rs`/`mcp_auth.rs` spawns |
-| 6 | One-shots and the rest: `complete_once`, Smart judge, journal, git message, group chat, schedules (+ script `ctx.ai`), usage, proxy if TS uses the SDK | `p15-smart-judge`, `p8-journal`, `p8-group`, `p8-schedules`, `p8-schedule-providers`, `p15-cli-schedule`, `basic-usage-claude`, `p10-proxy` | `claude.rs` `complete_once`/`one_shot_completion`/`check` |
-| 7 | Packaging: host in `app/`, the SDK as a pinned dependency of the main npm package, Bun floor check; measure sizes on all 5 platforms; Windows VM run | `npm-packages.ts --dry-run`; install test from the packed tarball; Windows run of steps 1, 4 and 5 | — |
-| 8 | Flip the switch on, delete the old paths, update `docs/deviations.md` | Full gate | the rest of `claude.rs` protocol code, the old switch |
+| 0 | Inventory: each Rust spawner's TS counterpart, final op and option list. Doc only. | Review | none |
+| 1 | Host skeleton (`scripts/sdk-host/`): hello/gen, fragments, ping, shutdown, Worker for `session.*`, bunfig/dotenv off. Rust `sdk_host` module: spawn, framing, health, restart, crash loop, sweep, Job object. Windows inheritance measured on the VM. | Unit tests with a fake host (fragments over 1 GiB-1, a stale `reply` of an old gen or closed `q` dropped); new `p16-sdk-host-life.mjs` (kill -9 the host mid-turn → turn error, sweep, restart, resume); bunfig/`.env` test; RSS/latency numbers | none |
+| 2 | `session.messages`, `session.info`, `session.list`, with the Rust path guard | `basic-big-transcripts`, `basic-chat-reads`, `basic-chat`, `basic-chat-search`, `basic-turns`, `p15-cli-chat`; a symlinked/protected transcript refused; a > 64 MiB never-compacted chat read whole; corpus diff of `/messages` and titles over `~/.claude/projects` (read-only copies), old Rust vs host | `claude_messages.rs` (but `compactions_from`), `history.rs:316-552` |
+| 3 | `session.fork`, `session.rename` | `basic-chat-fork`, `p15-cli-chat` (rename; `docs/deviations.md:128` re-checked) | `chat_fork.rs` `fork_prefix` |
+| 4 | **Chat turns, in one piece:** `buildQueryEnv` port; `claude_spawn.rs` builds options; `query.open/send/endInput/interrupt/close`; PreToolUse/PostToolUse/PostToolUseFailure callbacks; the parked CLI, warm and spare CLIs, adoption by a turn; `query.control` for `/context`, `/btw`, background tasks, effort `getSettings`; the no-overlap rule | `p5-claude-initialize.py`, `p5-chat`, `p6-chat`, `p6-controls`, `p15-warm-cli`, `basic-chat-send`, `basic-chat-status`, `p5-approval`, `basic-approvals`, `p8-allowed-tools`, `p15-smart-approval-core`, `p8-remembered-approvals`, `basic-file-changes`, `basic-provider-file-capture`, `p2-chat-mode`, `p8-shared-context`, `p15-memguard`, `p8-tab-tools`, `p8-spec-mcp`, `p9-db-mcp`, `p9-design-mcp`; env test (§5); resume-while-old-CLI-alive test | `Connection` chat path, the control plumbing in `socket.rs`, `claude_live.rs`, the Controller |
+| 5 | `UserPromptSubmit` hook (new to Rust): the prompt-turn binding TS does in `claude-prompt-turn-binder.ts` | The suites that read turn ids (`basic-turns`, `p8-assistant-task-restart`, card-reply flows in `p8-assistant*`) | none |
+| 6 | MCP sign-in/status (`mcpServerStatus`, `reconnectMcpServer`, `mcpAuthenticate`, `mcpSubmitOAuthCallbackUrl`), slash `supportedCommands` | `basic-mcp-auth`, `p5-mcp`, `basic-settings-mcp`, `p8-settings-mcp` | `mcp_auth.rs` and `slash.rs` spawns |
+| 7 | One-shots, proxy and the rest: `complete_once` + warm one-shot, `git/message.rs`, `journal/summary.rs`, `logs/issues.rs`, `org/rules/guard.rs`, `smart_approval/judge.rs`, `speech/voice.rs`, extension `ai:complete`, `proxy/agent.rs`, group chat, schedules (+ script `ctx.ai`), usage | `p15-smart-judge`, `p8-journal`, `p8-group`, `p8-schedules`, `p8-schedule-providers`, `p15-cli-schedule`, `basic-usage-claude`, `p10-proxy`, `p15-cli-d-usage` | `claude.rs` `complete_once`/`one_shot_completion`/`check`, the raw spawn in `proxy/agent.rs` |
+| 8 | Packaging: host in `app/`, the SDK as a pinned dependency of the main npm package, Bun floor check and the missing-Bun error; measure sizes on all 5 platforms; Windows VM run of steps 1, 4 and 6 | `npm-packages.ts --dry-run`; install from the packed tarball; Windows run | none |
+| 9 | Flip the switch on, delete the old paths, update `docs/deviations.md` | Full gate | the rest of `claude.rs`'s protocol code, the switch |
 
-Removed in total: ~700 lines of `claude.rs` protocol/handshake code (and its tests), `claude_messages.rs` +
-tests (~1,400), ~240 lines of `history.rs`, ~75 of `chat_fork.rs`, the CLI handshake fix from c2ec5ca7, and the
-`control_*` plumbing in `socket.rs`. It also ends the "SDK internals in Rust" findings of
+Removed in total: ~700 lines of `claude.rs` protocol/handshake code (and its tests), `claude_messages.rs` + tests
+(~1,400), ~240 lines of `history.rs`, ~75 of `chat_fork.rs`, the CLI handshake fix from c2ec5ca7, the raw spawn in
+`proxy/agent.rs`, and the `control_*` plumbing in `socket.rs`. It also ends the "SDK internals in Rust" findings of
 `ppm-rs-notes/sdk-audit.md`. The low-risk comment rewording there still applies.
 
-## 7. Risks and open questions for anh
+## 7. Decisions taken (no question for anh)
 
-1. **One host is a shared failure point.** A host crash cuts every live Claude chat at once, as a TS server crash
-   does today. The alternative is two host processes, *live* (queries) and *reader* (`session.*`). A reader that
-   crashes or hangs on a huge transcript would then never cut a turn. It costs +40 MB and one more process. **Keep
-   one, or split?** (Recommendation: one, with the Worker; split only if step 1/2 numbers show stalls.)
-2. **Packaging C ties Claude to the user's Bun.** Is a hard requirement of Bun ≥ 1.3.11 (≥ 1.4.4 on Windows)
-   acceptable, or should releases carry the compiled host (A, +~100 MB per platform)?
-3. **Redistribution.** Under A, ppm-rs's npm packages contain the SDK's code, as TS's binary archives already do.
-   Under C, npm fetches it from Anthropic's registry. This is a fact for anh and hienlh, not legal advice.
-4. **SDK pin vs CLI version.** The SDK stays at 0.3.322, while the CLI is whatever `claude` is on PATH (2.1.332
-   here), as with TS compiled. Upgrading the SDK becomes a version bump plus the paired suites. **Same policy as TS?**
-5. **Undeclared methods.** `getSettings`, `askSideQuestion` and `getContextUsage` are in `sdk.mjs` but not in
-   `sdk.d.ts` (TS calls them that way too). An SDK update can drop them. The host reports "unsupported", and Rust
-   falls back to what it shows when the CLI is not live.
-6. **Behaviour changes that suites may expose:** the fork/rename deviations (`docs/deviations.md:128`) and
-   `/messages` on odd transcripts will now match TS exactly. Where ppm-rs had deliberately fixed a TS bug in these
-   paths, keep the fix in Rust around the host call, or drop it?
-7. **Windows handle clearing via `bun:ffi`** is new code in the host, with no TS precedent for clearing the
-   host's own std handles. It needs the Windows VM in step 1, not only in step 7.
+- **One host, with a Worker for `session.*`** (was Q1). A second process would only isolate reads that the Worker
+  already keeps off the live loop.
+- **Undeclared SDK methods** (was Q5): answered `unsupported` and handled as "CLI not live", as TS does.
+- **Windows handle inheritance** (was Q7): measured in step 1. FFI only if the measurement shows a leak.
+- **SDK and CLI versions** (was Q4): follow TS. The SDK is pinned to the same version as the TS reference, and the
+  CLI is the `claude` on PATH. An SDK bump is a version change plus the paired suites, as in TS.
+
+## 8. Open questions for anh
+
+1. **Bun required, or a compiled host?** C (recommended) needs Bun ≥ 1.3.11 (≥ 1.4.4 on Windows) on every install.
+   Without it **Claude stops working**, where today only extensions fail. A ships a compiled host, about +100 MB
+   per platform, and Claude works with no Bun.
+2. **Redistribution (with hienlh).** Under A, ppm-rs's npm packages contain the SDK's code, as TS's binary archives
+   already do. Under C, npm fetches it from Anthropic's registry. This is a fact to decide on, not legal advice.
+3. **Keep ppm-rs's own fixes around the host calls?** Rust keeps the nofollow + protected-file guard before every
+   `session.*` call (§2); TS has none. The SDK-reads-by-path cases keep a small swap window. Should we close it fully,
+   by always feeding the SDK from the host's own `O_NOFOLLOW` read through `sessionStore`? That may differ from TS
+   on files over 5 MB with no bounding compaction. The same question applies to the other places where ppm-rs
+   deliberately differs from TS (`docs/deviations.md`, e.g. rename of a chat with no transcript, `:128`): keep
+   each fix around the host call, or match TS?
