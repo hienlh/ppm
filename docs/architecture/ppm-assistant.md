@@ -1346,8 +1346,13 @@ in `assistant_cards` (migration 65) and announced on `/ws/global` as `assistant:
   `FAILED_CARD_GRACE_MS` (a stop the user asked for, a rate limit or an overloaded provider is
   skipped). A report may carry `images`: ids from `design_screenshot` of the manager's own
   project, checked when the card is filed; the card shows them, and on Telegram they go just
-  before the card as one photo or one album (`assistant-telegram-card-photos.ts`), each captioned
-  with its number (no link: the photo is the picture), under the same quiet hours and silence as the card, and
+  before the card (`assistant-telegram-card-photos.ts`), each captioned with its number (no link:
+  the card's message carries the one link to PPM). A picture Telegram would not shrink goes as a
+  photo (photos together as one album); one with its longest side over 1280 px, or 2.5 times as
+  tall as wide or more (a full-page screenshot), goes as a document, byte for byte, because
+  Telegram shrinks a photo to 1280 px on its longest side and a 1280×4000 page then arrives at
+  about 410×1280 with its text unreadable (`pictureSendAs`, `telegram-media-kind.ts`). Documents go
+  together as one group. All of it under the same quiet hours and silence as the card, and
   not at all for a project whose cards reach the phone by title only. A report may also carry
   `files`: paths on this machine (a finished clip, original pictures, a PDF, a zip; at most six,
   500 MB each). See [Files on report cards](#files-on-report-cards). Rules events become `rules_note` / `rules_change` cards, and the Assistant pausing its
@@ -1739,19 +1744,26 @@ original pictures, a PDF, a zip. The user gets them in PPM and on Telegram.
   could not hold the 16 Mbit/s of a 1080×1920 CapCut export.
 - **On Telegram** (`assistant-telegram-card-files.ts`). The card's text lists the files. When PPM
   has an address for the phone (`notificationLink`: the tunnel, else the Tailscale Service, else
-  localhost), each name links to its viewer page. Each file then follows as a silent reply to the
-  card's message, **always by `sendDocument`** (`telegramFilePlan`), pictures and videos included.
-  A document arrives byte for byte. `sendPhoto` re-encodes a picture as a smaller JPEG, and
-  `sendVideo` plays in Telegram's player, which may show a lower-quality copy, so neither is used.
-  Each caption links to the viewer page. The Bot API takes 50 MB at most per upload. A larger video
-  is compressed with ffmpeg when the host has it (`card-file-video-compress.ts`): two-pass H.264
-  at a bitrate worked out from the clip's length to land near 47 MB, at the same resolution and
-  frame rate, AAC 128 kbps, four threads, one compression at a time, the copy kept beside the
-  original. The compression runs beside the send queue, so the chat's other messages are not held
-  up, and the copy's caption says "compressed from 83.0 MB" with a link to the original. A clip
-  that would get under 400 kbps of picture is not compressed. A file that still cannot go is
-  replaced by a message under the card saying it is too large and why, linking to the viewer. A
-  file whose upload may have arrived (`maybeSent`) is sent again once at most. A title-only
+  localhost), each name links to its viewer page. The card's message keeps the text and the
+  buttons (a media group cannot carry buttons) and is the one message with a link to PPM. The
+  files follow as silent replies to it, grouped (`groupTelegramMedia`, sent by
+  `assistant-telegram-media-batches.ts`): audio together, everything else together, at most ten
+  files and 50 MB per group, a group of one sent by the call for its kind. **Audio** (MP3, M4A,
+  Ogg, FLAC, WAV, read from the bytes by `telegramAudio`) goes as audio, so it plays with one tap;
+  a group Telegram refuses as audio (it documents only MP3 and M4A) goes again as documents.
+  **Everything else goes as a document** (`telegramFilePlan`), pictures and videos included: a
+  document arrives byte for byte, `sendPhoto` re-encodes a picture as a smaller JPEG, and
+  `sendVideo` plays in Telegram's player, which may show a lower-quality copy. Captions carry the
+  number, name and size and no link. A group whose upload may have arrived is sent again once at
+  most, and only that group: the card and the groups before it are not sent again. The Bot API
+  takes 50 MB at most per upload. A larger video is compressed with ffmpeg when the host has it
+  (`card-file-video-compress.ts`): two-pass H.264 at a bitrate worked out from the clip's length
+  to land near 47 MB, at the same resolution and frame rate, AAC 128 kbps, four threads, one
+  compression at a time, the copy kept beside the original. The compressed copies go in a second
+  task that joins the queue once they are ready, so neither the card's other files nor the chat's
+  other messages wait for ffmpeg, and a copy's caption says "compressed from 83.0 MB". A clip that
+  would get under 400 kbps of picture is not compressed. Files that still cannot go are named in
+  one message under the card saying why, pointing at their names on the card. A title-only
   project gets no files.
 - **Up to 2 GB through a Local Bot API server (not built).** Telegram's `telegram-bot-api` server
   lifts the upload limit to 2 GB. It needs the app's own `api_id`/`api_hash` from my.telegram.org,
@@ -1762,8 +1774,13 @@ original pictures, a PDF, a zip. The user gets them in PPM and on Telegram.
   gives the original with no limit, so this is not planned.
 - **Tests.** Unit: `card-file-path-check.test.ts`, `card-files-store.test.ts`,
   `manager-report-files.test.ts`, `card-file-video-compress.test.ts` (a real two-pass ffmpeg run
-  when installed, checking the resolution is kept), `assistant-telegram-card-files.test.ts`
-  (against the fake Bot API, which takes `sendVideo` and `sendDocument` with the 50 MB limit),
+  when installed, checking the resolution is kept), `telegram/telegram-media-plan.test.ts`
+  (picture sizes, photo or document, audio, the group rules), `assistant-telegram-card-files.test.ts`
+  (against the fake Bot API, which takes `sendVideo`, `sendAudio`, `sendDocument` and
+  `sendMediaGroup` with Telegram's mixing rules and the 50 MB limit). Integration:
+  `assistant-telegram-manager-cards.test.ts` → "a card with files" (six audio files, a picture with
+  a PDF and audio) and the full-page screenshot under "a card with design pictures"; with
+  `PPM_TG_CALL_LOG_DIR=<dir>` it writes the Telegram calls each scenario made.
   `card-files-route.test.ts` (Range), `card-files-auth.test.ts` and `web/card-files.test.tsx` (the
   card and the viewer). e2e: `tests/e2e/assistant-card-files-e2e.mjs` (desktop and 390 px).
 ## Notebook

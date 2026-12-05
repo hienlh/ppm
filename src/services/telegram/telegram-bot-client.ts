@@ -15,6 +15,7 @@ import { createLogger } from "../logger.ts";
 import { turnSecretScrubber } from "../vault/turn-secret-scrubber.ts";
 import { BOT_TOKEN_RE, botFileUrl, botMethodUrl, scrubToken } from "./telegram-api-base.ts";
 import { scrubVaultForTelegramHtml, splitTelegramHtml, stripTelegramHtml } from "./telegram-html-format.ts";
+import { mediaFamily, type TelegramMediaAs } from "./telegram-media-groups.ts";
 import type {
   InlineKeyboardMarkup,
   TelegramApiResult,
@@ -79,13 +80,34 @@ export const MAX_TELEGRAM_UPLOAD_BYTES = 50 * 1024 * 1024;
 
 /** One file to upload with the call that shows it best (`telegramFilePlan` picks it). */
 export interface TelegramFileUpload {
-  method: "sendPhoto" | "sendVideo" | "sendDocument";
+  method: "sendPhoto" | "sendVideo" | "sendAudio" | "sendDocument";
   bytes: Uint8Array;
   filename: string;
   /** The file's type as sniffed; sent as the part's type. */
   mime: string;
   /** HTML; cut to Telegram's caption length. */
   caption?: string;
+}
+
+/** One file of a `sendMediaGroup`, with how Telegram is to show it. */
+export interface TelegramMediaUpload {
+  as: TelegramMediaAs;
+  bytes: Uint8Array;
+  filename: string;
+  mime: string;
+  /** HTML; cut to Telegram's caption length. */
+  caption?: string;
+}
+
+/** Why Telegram would refuse this group, or null when it takes it. */
+export function mediaGroupRefusal(items: readonly TelegramMediaUpload[]): string | null {
+  if (items.length < 2 || items.length > MAX_TELEGRAM_ALBUM) return `between 2 and ${MAX_TELEGRAM_ALBUM} files per group`;
+  if (new Set(items.map((i) => mediaFamily(i.as))).size > 1) return "photos and videos, documents, and audio cannot share a group";
+  for (const item of items) {
+    const limit = item.as === "photo" ? MAX_TELEGRAM_PHOTO_BYTES : MAX_TELEGRAM_UPLOAD_BYTES;
+    if (item.bytes.byteLength === 0 || item.bytes.byteLength > limit) return `file must be 1 byte to ${limit / (1024 * 1024)} MB as ${item.as}`;
+  }
+  return null;
 }
 
 /**
@@ -109,6 +131,20 @@ const FILE_PATH_RE = /^[\w-]+(?:\/[\w.-]+)*$/;
  */
 function scrubText(v: string): string {
   return scrubVaultForTelegramHtml(v);
+}
+
+/** A caption scrubbed of vault values, then cut whole where a tag or an entity closes. */
+function captionHtml(caption?: string): string | undefined {
+  return caption ? splitTelegramHtml(scrubText(caption), MAX_TELEGRAM_CAPTION)[0] : undefined;
+}
+
+/** The fields every upload carries: the chat, silence, and the message it answers. */
+function uploadForm(chatId: number | string, options: { replyTo?: number; silent?: boolean }): FormData {
+  const f = new FormData();
+  f.set("chat_id", String(chatId));
+  if (options.silent) f.set("disable_notification", "true");
+  if (options.replyTo) f.set("reply_parameters", JSON.stringify({ message_id: options.replyTo, allow_sending_without_reply: true }));
+  return f;
 }
 
 function withoutVaultValues(body: Record<string, unknown>): Record<string, unknown> {
@@ -234,20 +270,46 @@ export class TelegramBotClient {
     if (file.bytes.byteLength === 0 || file.bytes.byteLength > limit) {
       return Promise.resolve({ ok: false, errorCode: 400, description: `file must be 1 byte to ${limit / (1024 * 1024)} MB for ${file.method}` });
     }
-    const field = file.method === "sendPhoto" ? "photo" : file.method === "sendVideo" ? "video" : "document";
+    const field = { sendPhoto: "photo", sendVideo: "video", sendAudio: "audio", sendDocument: "document" }[file.method];
     const form = (): FormData => {
-      const f = new FormData();
-      f.set("chat_id", String(chatId));
-      if (options.silent) f.set("disable_notification", "true");
-      if (options.replyTo) f.set("reply_parameters", JSON.stringify({ message_id: options.replyTo, allow_sending_without_reply: true }));
+      const f = uploadForm(chatId, options);
       if (file.method === "sendVideo") f.set("supports_streaming", "true");
-      // Scrubbed of vault values, then cut whole, as a photo's caption is.
-      const caption = file.caption ? splitTelegramHtml(scrubText(file.caption), MAX_TELEGRAM_CAPTION)[0] : undefined;
+      const caption = captionHtml(file.caption);
       if (caption) { f.set("caption", caption); f.set("parse_mode", "HTML"); }
       f.set(field, new Blob([new Uint8Array(file.bytes)], { type: file.mime || "application/octet-stream" }), file.filename);
       return f;
     };
     return this.upload<TelegramMessage>(file.method, form, uploadTimeoutMs(file.bytes.byteLength));
+  }
+
+  /**
+   * Upload 2 to 10 files as one group (`sendMediaGroup`), each with its own caption: photos and
+   * videos as one album, or documents only, or audio only (Telegram mixes no other way). Refused
+   * here, before anything is sent, when the group breaks those rules or a file is over its call's
+   * limit. Resolves with the messages Telegram made, one per file.
+   */
+  sendMediaGroup(
+    chatId: number | string,
+    items: TelegramMediaUpload[],
+    options: { replyTo?: number; silent?: boolean } = {},
+  ): Promise<TelegramCallResult<TelegramMessage[]>> {
+    const refusal = mediaGroupRefusal(items);
+    if (refusal) return Promise.resolve({ ok: false, errorCode: 400, description: refusal });
+    const form = (): FormData => {
+      const f = uploadForm(chatId, options);
+      f.set("media", JSON.stringify(items.map((item, i) => {
+        const caption = captionHtml(item.caption);
+        return {
+          type: item.as, media: `attach://file${i}`,
+          ...(caption ? { caption, parse_mode: "HTML" } : {}),
+          ...(item.as === "video" ? { supports_streaming: true } : {}),
+        };
+      })));
+      items.forEach((item, i) => f.set(`file${i}`, new Blob([new Uint8Array(item.bytes)], { type: item.mime || "application/octet-stream" }), item.filename));
+      return f;
+    };
+    const total = items.reduce((sum, item) => sum + item.bytes.byteLength, 0);
+    return this.upload<TelegramMessage[]>("sendMediaGroup", form, uploadTimeoutMs(total));
   }
 
   /** A multipart call, with the same single 429 wait as {@link call}. */

@@ -287,7 +287,7 @@ export class AssistantTelegramManagerCards implements CardOutboundSink {
     let cardMessageId: number | undefined;
     const base = this.fileLinkBase;
     const files = detail === "full"
-      ? cardFileSends(chatId, card, { replyTo: () => cardMessageId, url, viewLink: base ? (id) => `${base}${cardFileAppPath(id)}` : undefined })
+      ? cardFileSends(chatId, card, { replyTo: () => cardMessageId, viewLink: base ? (id) => `${base}${cardFileAppPath(id)}` : undefined })
       : [];
     this.deps.queue.enqueue(chatId, sendMessageTask(this.deps.queue, chatId, {
       html,
