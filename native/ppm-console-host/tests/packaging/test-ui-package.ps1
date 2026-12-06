@@ -57,6 +57,24 @@ try {
   $d = New-Package 'signature-folder'; $made += $d; New-Item -ItemType Directory -Path (Join-Path $d $UiSignatureName) | Out-Null
   Check 'a folder named like the signature is refused' (-not (Test-UiPackage $d).ok)
 
+  $d = New-Package 'listed-signature-dot'; $made += $d; Add-Signature $d
+  $mf = Join-Path $d 'manifest.json'; $mj = Get-Content -LiteralPath $mf -Raw | ConvertFrom-Json
+  $sig = Get-Item -LiteralPath (Join-Path $d $UiSignatureName)
+  $mj.files += [pscustomobject]@{ path = "$UiSignatureName."; size = $sig.Length; sha256 = (Get-FileHash -LiteralPath $sig.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+  [IO.File]::WriteAllText($mf, ($mj | ConvertTo-Json -Depth 4))
+  $r = Test-UiPackage $d
+  Check 'the signature listed with a trailing dot is refused' ((-not $r.ok) -and (($r.problems -join ' ') -like "*file name '$UiSignatureName.' is not allowed*")) ($r.problems -join '; ')
+
+  $d = New-Package 'case-variant'; $made += $d; [IO.File]::WriteAllText((Join-Path $d 'MANIFEST.JSON.MINISIG'), 'sig')
+  $r = Test-UiPackage $d
+  # On a case-insensitive disk the name read back is the one written: only the exact spelling passes.
+  Check 'the signature name in another case is refused' (-not $r.ok) ($r.problems -join '; ')
+
+  $d = New-Package 'signature-junction'; $made += $d
+  $target = Join-Path ([IO.Path]::GetTempPath()) ("ppm-ui-test-target-{0}" -f [guid]::NewGuid().ToString('N').Substring(0, 8)); New-Item -ItemType Directory -Path $target | Out-Null; $made += $target
+  New-Item -ItemType Junction -Path (Join-Path $d $UiSignatureName) -Target $target | Out-Null
+  Check 'a junction under the signature name is refused' (-not (Test-UiPackage $d).ok)
+
   $d = New-Package 'listed-signature' @('index.html', $UiSignatureName); $made += $d
   $r = Test-UiPackage $d
   Check 'a manifest that lists the signature as a page file is refused' ((-not $r.ok) -and (($r.problems -join ' ') -like "*file name '$UiSignatureName' is not allowed*")) ($r.problems -join '; ')
@@ -77,6 +95,12 @@ try {
     Write-Host '  (no viewer package in this checkout; skipped)'
   }
 } finally {
+  # Junctions first, removed as links (never followed), then the folders.
+  foreach ($m in $made) {
+    if (Test-Path -LiteralPath $m) {
+      Get-ChildItem -LiteralPath $m -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | ForEach-Object { [IO.Directory]::Delete($_.FullName) }
+    }
+  }
   foreach ($m in $made) { if (Test-Path -LiteralPath $m) { Remove-Item -LiteralPath $m -Recurse -Force } }
 }
 

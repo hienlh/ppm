@@ -48,11 +48,14 @@ pub struct UiPackage {
     files: BTreeMap<String, Vec<u8>>,
 }
 
-/// A name a package may use: letters, digits, `-`, `_`, `.`, not starting with a dot, no `..`.
+/// A name a package may use: letters, digits, `-`, `_`, `.`, not starting or ending with a dot, no
+/// `..`. Not ending with one because Windows drops a trailing dot when it opens a file, so
+/// `manifest.json.minisig.` would name the signature itself.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 100
         && !name.starts_with('.')
+        && !name.ends_with('.')
         && !name.contains("..")
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         && !name.eq_ignore_ascii_case("manifest.json")
@@ -253,7 +256,7 @@ mod tests {
         for ok in ["index.html", "viewer-IyLFa1qs.js", "a_b.woff2"] {
             assert!(valid_name(ok), "{ok}");
         }
-        for bad in ["", ".env", "a/b", "a\\b", "..", "a..b", "manifest.json", "manifest.json.minisig", "MANIFEST.JSON.MINISIG", "c:x", "a b"] {
+        for bad in ["", ".env", "a/b", "a\\b", "..", "a..b", "manifest.json", "manifest.json.minisig", "MANIFEST.JSON.MINISIG", "manifest.json.minisig.", "index.html.", "c:x", "a b"] {
             assert!(!valid_name(bad), "{bad}");
         }
     }
@@ -294,6 +297,17 @@ mod tests {
         let dir = folder("listed-signature");
         write_package(&dir, &[("index.html", b"<html>"), (SIGNATURE, b"sig")], |_| {});
         assert!(UiPackage::load(&dir, 1).is_err(), "a listed signature was accepted");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Nor under the name with a trailing dot, which Windows would open as the signature itself.
+        let dir = folder("listed-signature-dot");
+        good(&dir);
+        std::fs::write(dir.join(SIGNATURE), b"sig").unwrap();
+        let sig_sha = hex(&Sha256::digest(b"sig"));
+        let m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        let mut m = m;
+        m["files"].as_array_mut().unwrap().push(serde_json::json!({"path": "manifest.json.minisig.", "size": 3, "sha256": sig_sha}));
+        std::fs::write(dir.join("manifest.json"), m.to_string()).unwrap();
+        assert!(UiPackage::load(&dir, 1).is_err(), "the signature listed with a trailing dot was accepted");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

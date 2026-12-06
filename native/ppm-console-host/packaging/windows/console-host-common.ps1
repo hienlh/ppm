@@ -141,7 +141,8 @@ function Test-UiPackage([string]$Dir) {
     if ($m.name -ne 'ppm-console-ui') { $problems += "manifest names $($m.name), not ppm-console-ui" }
     foreach ($f in @($m.files)) {
       $name = [string]$f.path
-      if ($name -cnotmatch '^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$' -or $name.Contains('..') -or $name -ieq 'manifest.json' -or $name -ieq $UiSignatureName) { $problems += "file name '$name' is not allowed"; continue }
+      # No trailing dot: Windows drops it when it opens a file, so 'manifest.json.minisig.' would name the signature.
+      if ($name -cnotmatch '^[A-Za-z0-9_-]([A-Za-z0-9._-]{0,98}[A-Za-z0-9_-])?$' -or $name.Contains('..') -or $name -ieq 'manifest.json' -or $name -ieq $UiSignatureName) { $problems += "file name '$name' is not allowed"; continue }
       if ($listed.ContainsKey($name)) { $problems += "$name is listed twice"; continue }
       $listed[$name] = $true
       $item = Get-Item -LiteralPath (Join-Path $Dir $name) -Force -ErrorAction SilentlyContinue
