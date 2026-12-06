@@ -13,7 +13,9 @@ import type { ChatLifecycleEvents } from "../../../../src/services/chat-control/
 import { AssistantTelegramCards } from "../../../../src/services/assistant-telegram/assistant-telegram-cards.ts";
 import { ButtonCodes } from "../../../../src/services/assistant-telegram/assistant-telegram-button-codes.ts";
 import type { BridgeAction } from "../../../../src/services/assistant-telegram/assistant-telegram-actions.ts";
-import { collabApprovalBroker, setCollabApprovalChat } from "../../../../src/services/session-collab/collab-approval-broker.ts";
+import {
+  collabApprovalBroker, currentCollabApprovalChat, setCollabApprovalChat,
+} from "../../../../src/services/session-collab/collab-approval-broker.ts";
 import { settleCollabApprovalFromServer } from "../../../../src/server/ws/chat-collab-approval-relay.ts";
 import { mirrorCardInput } from "../../../../src/services/assistant-cards/chat-waiting-card-signals.ts";
 import { answerCard } from "../../../../src/services/assistant-cards/assistant-card-actions.ts";
@@ -41,7 +43,10 @@ const update: SessionCollabApprovalInput = {
 const ended: Array<{ requestId: string; answer: unknown }> = [];
 let cards!: AssistantTelegramCards;
 const previous = chatControl();
+// The chat socket layer's registration, when another file loaded it first; put back after, not cleared.
+let registered: ReturnType<typeof currentCollabApprovalChat>;
 beforeAll(() => {
+  registered = currentCollabApprovalChat();
   // The broker's chat: shows every card, and says when one ended.
   setCollabApprovalChat({ announce: () => true, resolved: (_s, requestId, answer) => { ended.push({ requestId, answer }); } });
   setChatControl({
@@ -55,7 +60,7 @@ beforeAll(() => {
   } as Partial<ChatControl> as ChatControl);
 });
 afterAll(() => {
-  setCollabApprovalChat(null);
+  setCollabApprovalChat(registered.chat, registered.canonical);
   setChatControl(previous);
 });
 
