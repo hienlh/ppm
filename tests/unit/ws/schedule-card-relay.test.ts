@@ -2,8 +2,10 @@
  * A script schedule's card pressed away from PPM: Telegram and the Assistant's mirror can deny it,
  * never allow it — even if a surface drew an Allow button it should not have.
  */
-import { afterEach, describe, expect, it } from "bun:test";
-import { collabApprovalBroker, setCollabApprovalChat } from "../../../src/services/session-collab/collab-approval-broker.ts";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import {
+  collabApprovalBroker, currentCollabApprovalChat, setCollabApprovalChat,
+} from "../../../src/services/session-collab/collab-approval-broker.ts";
 import { settleCollabApprovalFromServer } from "../../../src/server/ws/chat-collab-approval-relay.ts";
 import type { SessionCollabApprovalRequest, SessionCollabScheduleApproval } from "../../../src/shared/session-collab.ts";
 
@@ -14,7 +16,14 @@ const card = (reviewInPpm?: string): SessionCollabScheduleApproval => ({
 });
 
 let shown: SessionCollabApprovalRequest[] = [];
-setCollabApprovalChat({ announce: (_s, e) => { shown.push(e); return true; }, resolved: () => {} });
+// Whatever the chat socket layer registered (when another file loaded it first) is put back after,
+// or every file run later in the same process announces its cards to this one's list and no chat sees them.
+let registered: ReturnType<typeof currentCollabApprovalChat>;
+beforeAll(() => {
+  registered = currentCollabApprovalChat();
+  setCollabApprovalChat({ announce: (_s, e) => { shown.push(e); return true; }, resolved: () => {} });
+});
+afterAll(() => setCollabApprovalChat(registered.chat, registered.canonical));
 afterEach(() => {
   collabApprovalBroker.cancelSession(SESSION, "test over");
   shown = [];
