@@ -823,3 +823,58 @@ async fn a_reader_that_lags_at_the_turn_boundary_reads_only_its_own_turn() {
     assert_eq!(streamed, "answer 2", "nothing of the turn in front reached the caller");
     drop(st.tmp);
 }
+
+/// The reader falls behind after its own turn has ended, past that turn's `done`, the chat going idle and the start of the
+/// next message's turn (a person's, queued behind it): nothing of that next turn may be read as its own, neither streamed
+/// to the caller nor kept as its text. The reader is held inside `on_text` while the actor runs on, so the burst is real.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_lags_past_its_turns_end_never_reads_the_next_turn() {
+    let st = setup(json!([]));
+    set_test_flood_on_take(&st.proj);
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut watch = chat.events();
+    let mut request = Request::new("internal", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let turn = tokio::spawn({
+        let chat = chat.clone();
+        let streamed = streamed.clone();
+        async move {
+            internal_turn::run(
+                &chat,
+                &request,
+                Duration::from_secs(60),
+                move |t| {
+                    let first = streamed.lock().unwrap().is_empty();
+                    streamed.lock().unwrap().push_str(t);
+                    if first {
+                        // The actor ends this turn, takes the person's message and floods past the buffer meanwhile.
+                        std::thread::sleep(Duration::from_secs(4));
+                    }
+                },
+                std::future::pending(),
+            )
+            .await
+        }
+    });
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), watch.recv()).await.expect("event").expect("recv");
+        if ev["type"] == "message_accepted" {
+            break;
+        }
+    }
+    drop(watch);
+    // Taken in while the internal turn runs, so it waits in the queue behind it (the flood comes as it is taken).
+    chat.submit(json!({"type":"message","content":"person","permissionMode":"default","priority":"later","clientMessageId":"person-1","_fromUserSocket":true}))
+        .unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(60), turn).await.expect("the internal turn ends").unwrap();
+    let streamed = streamed.lock().unwrap().clone();
+    assert!(!out.ok && !out.timed_out, "{out:?}");
+    assert!(out.error.as_deref().is_some_and(|e| e.contains("lagged")), "{out:?}");
+    assert!(!streamed.contains("answer 2"), "the next turn's text reached the caller: {streamed:?}");
+    assert!(!out.text.contains("answer 2"), "the next turn's text was kept as its own: {out:?}");
+    assert_eq!(out.text, "answer 1", "{out:?}");
+    drop(st.tmp);
+}
