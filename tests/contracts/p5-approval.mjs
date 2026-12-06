@@ -84,7 +84,7 @@ for (const [port, home, file, sql] of [
         socket.onerror=()=>{clearTimeout(timer);reject(new Error("socket failed"))};
       }
     }).finally(()=>{ws.close();observer.close()});
-    assert.equal(cards.size,mode===undefined||mode==="bypassPermissions"?0:2,frames.join(","));
+    assert.equal(cards.size,mode==="bypassPermissions"?0:2,frames.join(","));
     if(mode==="default" && !approved){
       const second=new WebSocket(url);
       let asked=false;
