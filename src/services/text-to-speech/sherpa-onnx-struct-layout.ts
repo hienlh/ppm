@@ -90,6 +90,11 @@ export interface SupertonicTtsConfig {
   provider: string;
   /** Pause between sentences (the CLI's default is 0.2). */
   silenceScale: number;
+  /**
+   * Sentences the model reads in one pass. 1 (the CLI's default) unless set: reading a whole
+   * answer in one pass garbled it (Whisper got back a third of it wrong, against 7% for one).
+   */
+  maxNumSentences?: number;
 }
 
 function writePointer(view: DataView, offset: number, p: number | bigint): void {
@@ -103,7 +108,7 @@ export function writeSupertonicTtsConfig(view: DataView, cfg: SupertonicTtsConfi
   view.setInt32(MODEL_CONFIG.debug, 0, true);
   writePointer(view, MODEL_CONFIG.provider, pointerOf(cfg.provider));
   for (const field of SUPERTONIC_FIELDS) writePointer(view, supertonicFieldOffset(field), pointerOf(cfg.paths[field]));
-  view.setInt32(TTS_CONFIG.maxNumSentences, 1, true);
+  view.setInt32(TTS_CONFIG.maxNumSentences, cfg.maxNumSentences ?? 1, true);
   view.setFloat32(TTS_CONFIG.silenceScale, cfg.silenceScale, true);
 }
 

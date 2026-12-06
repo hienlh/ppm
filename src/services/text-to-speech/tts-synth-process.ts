@@ -15,6 +15,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { encodeWav16, openSupertonic } from "./sherpa-onnx-ffi.ts";
+import { tightenPauses } from "./speech-pauses.ts";
 import { SUPERTONIC_MODEL_FILES, type TtsSynthRequest, type TtsSynthResponse } from "./tts-synth-protocol.ts";
 
 /** Supertonic's own pause between sentences, the CLI's default. */
@@ -34,8 +35,10 @@ export async function runSynth(req: TtsSynthRequest): Promise<TtsSynthResponse> 
     });
     const t2 = performance.now();
     if (samples.length === 0) return { ok: false, error: "the model produced no audio" };
-    writeFileSync(req.outPath, encodeWav16(samples, sampleRate));
-    return { ok: true, durationSec: samples.length / sampleRate, sampleRate, loadMs: Math.round(t1 - t0), synthMs: Math.round(t2 - t1) };
+    // The model leaves 1-3 s of silence after most commas and full stops: what made replies halt.
+    const spoken = tightenPauses(samples, sampleRate);
+    writeFileSync(req.outPath, encodeWav16(spoken, sampleRate));
+    return { ok: true, durationSec: spoken.length / sampleRate, sampleRate, loadMs: Math.round(t1 - t0), synthMs: Math.round(t2 - t1) };
   } finally {
     tts.destroy();
   }
