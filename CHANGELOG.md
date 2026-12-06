@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.27.0-beta.4] - 2026-12-07
+
+### Added
+
+- **Listen on every answer** once the speech engine is installed in Settings → Voice: the answer is read aloud on the host and plays sentence by sentence as it is read, so the first words come in about two seconds; a second press stops it, and one reply plays at a time.
+- **Auto-listen** (off by default) reads the answer to a voice message by itself, in the tab that spoke and as a silent Telegram voice note under the answer; "After every message" extends it to typed messages.
+- **Settings → Voice installs the voice reply engine** (sherpa-onnx with the Supertonic 3 voice, downloaded only after you accept its license) and sets the voice, speed and quality; on Linux it names `bzip2` when the host lacks it.
+- **The PPM Assistant's Telegram bot takes files sent as documents** (PDF, DOCX and others, up to 20 MB), and the chat it reached may read that one file without a permission card.
+- **A device already enrolled through PPM can let another device into the Console Host** (Windows, beta): the code panel issues enrolment codes on the relay too, after a fresh fingerprint scan, at most three per session.
+- **Enrolment codes come with a QR link** that opens the right page with the code filled in (`enroll-code`, the installer and the code panel).
+- **Use desktop controls / Use touch controls** in Remote Desktop switches the viewer by hand, and that choice and the Touch/Mouse toggle are remembered per device.
+- **The page offers a reload when the server runs a newer PPM** than the one it loaded.
+
+### Changed
+
+- **A new install is asked nothing about new features**: each starts at its recommended setting and shows as NEW in Settings → Tools. An upgrade answers every open feature on one screen (Turn on recommended, Save choices, or Later) instead of one step per feature.
+- **The guided tour no longer asks how familiar you are with PPM**; it asks only what you want to do.
+- **Voice messages are transcribed in the language you speak**: a new Language setting in Settings → Voice starts on auto for a new install, and an existing install keeps Vietnamese.
+- **A script schedule proposal no longer holds the chat's turn**: it waits up to a day as a card above the composer, in the PPM Assistant and on Telegram (where it says it can be allowed only in PPM), and the chat goes on meanwhile.
+- **A real message withdraws a PPM card the chat is waiting on**: a message from the PPM Assistant, another chat or your own words from Telegram settles the card as not allowed and the AI asks again after reading it. PPM's own news, schedules and digests never withdraw a card, and neither does a provider's own approval or question.
+- **A message held behind a card only you can answer tells its sender why**, and an unanswered card reminds you again at 20 minutes and at an hour.
+- **A card's files reach Telegram grouped**: audio plays in place with one tap, other files come as documents byte for byte, and a full-page design screenshot comes as a document so its text stays readable.
+- **The touch Remote Desktop toolbar uses the app's button sizes** (28 px text buttons, 24 px icon buttons, smaller on a phone) and scrolls sideways when a multi-display host makes it too wide.
+
+### Fixed
+
+- **Remote Desktop keeps the session through a UAC prompt, the lock screen or the sign-in screen**: a panel says what is on the PC and the picture comes back by itself, instead of ending on ffmpeg's "Output file does not contain any stream".
+- **Remote Desktop no longer starts ffmpeg twice** when it connects with a pinned quality.
+- **A foldable opened flat (Galaxy Z Fold) can control Remote Desktop**: the touch viewer is chosen by the main pointer rather than the screen width, and a fold keeps the session.
+- **The Console Host installer accepts the signed viewer package** (`install.ps1`, `update.ps1 -Ui`), which it refused since beta.2 because of the signature file beside the manifest.
+- **"Do you have a domain on Cloudflare?" is asked only while a public link runs**, and never over the guided tour.
+- **The Telegram card desk lists every waiting card**, including one held for quiet hours and one made while no chat was connected.
+
 ## [0.27.0-beta.3] - 2026-12-04
 
 ### Added
