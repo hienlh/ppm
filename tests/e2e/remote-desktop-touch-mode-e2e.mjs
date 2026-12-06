@@ -8,6 +8,7 @@
 // What it proves:
 //   folded       — 412×915 with touch: the touch screen, a picture, the Touch/Mouse and Keyboard buttons;
 //   unfolded     — resized to 1800×2100 mid-session: still the touch screen, same session, picture kept;
+//   button sizes — the touch toolbar at rule 3: 26/22px folded (phone), 28/24px unfolded (md and up);
 //   remembered   — the Touch/Mouse choice survives a reload;
 //   by hand      — More → Use desktop controls swaps to the desktop screen on the same session and the
 //                  new canvas is painted (a 2D context cached from the old canvas would leave it black);
@@ -119,6 +120,15 @@ const screenOf = async (page) => {
 };
 const waitScreen = (page, screen, ms = 5000) => until(async () => (await screenOf(page)) === screen, ms);
 const modeLabel = (page) => page.locator('[data-testid="remote-desktop-mobile-toolbar"] button').first().getAttribute("aria-label");
+/** Drawn heights of the touch toolbar's buttons: the mode chip (text) and Close (icon). */
+const toolbarHeights = (page) => page.evaluate(() => {
+  const h = (sel) => Math.round(document.querySelector(sel)?.getBoundingClientRect().height ?? 0);
+  return {
+    text: h('[data-testid="remote-desktop-mode-toggle"]'),
+    icon: h('[data-testid="remote-desktop-mobile-toolbar"] button[aria-label="Close"]'),
+    rightClick: h('[data-testid="remote-desktop-right-click-button"]'),
+  };
+});
 async function shot(page, name) {
   await page.screenshot({ path: join(SHOTS, `${name}.png`) });
   log(`    screenshot ${name}.png`);
@@ -158,6 +168,9 @@ try {
     await picture(page, "folded");
     check("folded: Touch/Mouse and Keyboard buttons are there",
       (await page.getByRole("button", { name: "Mouse" }).count()) === 1 && (await page.getByRole("button", { name: "Keyboard" }).count()) === 1);
+    const foldedSizes = await toolbarHeights(page);
+    check("folded: toolbar buttons are 26px with text and 22px for an icon (rule 3, phone)",
+      foldedSizes.text === 26 && foldedSizes.rightClick === 26 && foldedSizes.icon === 22, JSON.stringify(foldedSizes));
     await shot(page, "folded-412x915-touch-screen");
     const opened = await sessions();
 
@@ -166,6 +179,12 @@ try {
     await picture(page, "unfolded");
     await sleep(500);
     check("unfolded: the same session, no reconnect", (await sessions()) === opened, `${await sessions()} vs ${opened}`);
+    const unfoldedSizes = await toolbarHeights(page);
+    check("unfolded: toolbar buttons are 28px with text and 24px for an icon (rule 3, md and up)",
+      unfoldedSizes.text === 28 && unfoldedSizes.rightClick === 28 && unfoldedSizes.icon === 24, JSON.stringify(unfoldedSizes));
+    check("no invisible press area on the toolbar buttons", await page.evaluate(() =>
+      [...document.querySelectorAll('[data-testid="remote-desktop-mobile-toolbar"] button')]
+        .every((b) => getComputedStyle(b, "::after").content === "none" || getComputedStyle(b, "::after").content === "normal")));
     await shot(page, "unfolded-1800x2100-touch-screen");
 
     // Touch/Mouse is remembered on this device.
