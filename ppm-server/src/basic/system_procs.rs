@@ -734,8 +734,18 @@ pub(crate) fn redact_secrets(text: &str) -> String {
     out
 }
 
+/// macOS has no `/proc`: its Details come from `ps` and `lsof` (`readProcessDetailsDarwin`), so a live process is not
+/// reported as gone.
 #[cfg(not(windows))]
 fn details_of(pid: i64) -> Option<Value> {
+    if cfg!(target_os = "macos") {
+        return super::process_details_darwin::read(pid, super::process_details_darwin::run);
+    }
+    details_from_proc(pid)
+}
+
+#[cfg(not(windows))]
+fn details_from_proc(pid: i64) -> Option<Value> {
     let (comm, fields) = stat_of(pid)?;
     let ppid = fields.get(1)?.parse::<i64>().ok()?;
     let status = read(&format!("/proc/{pid}/status"));
