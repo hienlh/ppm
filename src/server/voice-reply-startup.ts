@@ -7,7 +7,7 @@ import { startVoiceReplyFollower } from "../services/voice-reply/voice-reply-fol
 import { buildSpokenText } from "../services/voice-reply/spoken-text.ts";
 import { synthesizeVoiceReply } from "../services/voice-reply/voice-reply-audio.ts";
 import { readVoiceReplySettings, voiceReplySteps } from "../services/voice-reply/voice-reply-settings.ts";
-import { recordVoiceReply } from "../services/voice-reply/voice-reply-index.ts";
+import { readVoiceReplies, recordVoiceReply } from "../services/voice-reply/voice-reply-index.ts";
 import { emitVoiceReplyReady, onVoiceReplyReady } from "../services/voice-reply/voice-reply-bus.ts";
 import { renameSpokenLanguage, spokenLanguageOf } from "../services/voice-reply/spoken-language-memo.ts";
 import { anchorAnswerTurn } from "../services/assistant-telegram/assistant-telegram-own-answers.ts";
@@ -41,6 +41,7 @@ export function startVoiceReplies(opts: { broadcast: (event: unknown) => void; d
     resolveTurnId: newestTurnId,
     captureAnchor: anchorAnswerTurn,
     record: recordVoiceReply,
+    existing: (sessionId, keys) => { const stored = readVoiceReplies(sessionId); return keys.map((k) => stored[k]).find(Boolean); },
     emit: emitVoiceReplyReady,
     ...opts.deps,
   });

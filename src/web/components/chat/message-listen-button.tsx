@@ -7,18 +7,20 @@
  * Drawn only where the speech engine is installed. The written answer stays the whole answer; the
  * spoken one is a summary to listen to.
  */
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { Loader2, Square, Volume2 } from "@/lib/icons";
 import { ICON_CONTROL_SIZE } from "@/lib/control-size";
 import { loadUploadedAudioUrl } from "@/lib/voice-upload-audio";
 import { speakAnswer } from "@/lib/voice-reply-client";
-import { addVoiceReplies, clearAutoplay, playVoiceReply, setMaking, stopVoiceReply } from "@/lib/voice-reply-store";
+import {
+  addVoiceReplies, beginPress, clearAutoplay, isLatestPress, pendingAutoplay, playVoiceReply, setMaking, stopVoiceReply,
+} from "@/lib/voice-reply-store";
 import { usePlayback, useVoiceEngineInstalled, useVoiceReplyEntry } from "@/hooks/use-voice-replies";
 import { decodeMessageBlocks } from "../../../shared/chat-message-blocks";
 import { isStoredVoicePath, splitVoiceMessage } from "../../../shared/voice-message";
-import { voiceReplyKeyForText, voiceReplyKeysOf } from "../../../shared/voice-reply-events";
+import { voiceReplyKeysOf } from "../../../shared/voice-reply-events";
 import type { ChatMessage } from "../../../types/chat";
 import { uploadPreviewUrl } from "./message-media";
 
@@ -43,12 +45,13 @@ export interface ListenTarget {
 
 export function ListenButton({ target }: { target: ListenTarget }) {
   const installed = useVoiceEngineInstalled();
-  const keys = voiceReplyKeysOf(target);
-  const textKey = voiceReplyKeyForText(target.text);
+  // The hash walks the whole answer: once per answer text, not on every store change.
+  const keys = useMemo(() => voiceReplyKeysOf(target), [target.text, target.turnId, target.voicePath]);
+  const textKey = keys.find((k) => k.startsWith("text:")) ?? "";
   const entry = useVoiceReplyEntry(target.sessionId, keys);
   const playback = usePlayback();
   const playing = !!entry && playback.playing === entry.path;
-  const making = playback.making === textKey;
+  const making = playback.making.has(textKey);
 
   const play = async (path: string) => {
     const url = await loadUploadedAudioUrl(uploadPreviewUrl(path, target.projectName));
@@ -56,12 +59,13 @@ export function ListenButton({ target }: { target: ListenTarget }) {
   };
 
   // Auto-listen: the reply to the voice message this tab just sent plays by itself, once.
-  const autoplay = !!entry && playback.autoplay === entry.path;
+  const autoplay = !!entry && playback.autoplay?.path === entry.path;
   useEffect(() => {
     if (!autoplay || !entry) return;
+    const fresh = pendingAutoplay(entry.path);
     clearAutoplay(entry.path);
     // A browser that refuses to play without a press just leaves the button, unpressed.
-    void play(entry.path).catch(() => {});
+    if (fresh) void play(entry.path).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoplay, entry?.path]);
 
@@ -70,18 +74,23 @@ export function ListenButton({ target }: { target: ListenTarget }) {
   const press = async () => {
     if (playing) { stopVoiceReply(); return; }
     if (making) return;
+    // Before anything is awaited: the tap unlocks audio on iOS only while it still counts as a tap.
+    const seq = beginPress();
     try {
       let path = entry?.path;
       if (!path) {
-        setMaking(textKey);
-        const made = await speakAnswer({ session: target.sessionId, text: target.text, ...(target.turnId ? { turnId: target.turnId } : {}) });
-        addVoiceReplies(target.sessionId, made.keys, made.entry);
-        path = made.entry.path;
+        setMaking(textKey, true);
+        try {
+          const made = await speakAnswer({ session: target.sessionId, text: target.text, ...(target.turnId ? { turnId: target.turnId } : {}) });
+          addVoiceReplies(target.sessionId, made.keys, made.entry);
+          path = made.entry.path;
+        } finally {
+          setMaking(textKey, false);
+        }
       }
-      setMaking(null);
-      await play(path);
+      // Another answer's Listen pressed meanwhile: that one plays, this one is ready for later.
+      if (isLatestPress(seq)) await play(path);
     } catch (e) {
-      setMaking(null);
       toast.error("Could not read this answer aloud", { description: e instanceof Error ? e.message : String(e) });
     }
   };
@@ -93,7 +102,7 @@ export function ListenButton({ target }: { target: ListenTarget }) {
       onClick={() => void press()}
       title={label}
       aria-label={label}
-      aria-pressed={playing}
+      aria-busy={making || undefined}
       data-listen-state={playing ? "playing" : making ? "making" : entry ? "ready" : "idle"}
       className={cn(
         ICON_CONTROL_SIZE,

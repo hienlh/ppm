@@ -54,9 +54,10 @@ export function tightenPauses(samples: Float32Array, sampleRate: number, opts: P
     else if (f === 0) keep.push([g - Math.min(len, edgeFrames), g]);
     else if (g === frames) keep.push([f, f + Math.min(len, edgeFrames)]);
     else if (len > maxFrames) {
-      const mid = f + Math.floor(len / 2);
-      const half = Math.floor(keepFrames / 2);
-      keep.push([mid - half, mid - half + keepFrames]);
+      // Never more than the run itself, or the window would reach into the speech either side.
+      const k = Math.min(keepFrames, len);
+      const start = f + Math.floor((len - k) / 2);
+      keep.push([start, start + k]);
     } else keep.push([f, g]);
     f = g;
   }

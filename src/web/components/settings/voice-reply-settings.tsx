@@ -170,15 +170,17 @@ export function VoiceReplySettings() {
 
         {status.installed && (
           <>
-            <Row label="Auto-listen after">
-              <Select
-                value={s.when}
-                label="Which answers Auto-listen reads aloud"
-                disabled={busy}
-                options={[["voice", "After a voice message"], ["always", "After every message"]]}
-                onChange={(when) => void save({ when: when as "voice" | "always" })}
-              />
-            </Row>
+            {s.enabled === true && (
+              <Row label="Auto-listen after">
+                <Select
+                  value={s.when}
+                  label="Which answers Auto-listen reads aloud"
+                  disabled={busy}
+                  options={[["voice", "After a voice message"], ["always", "After every message"]]}
+                  onChange={(when) => void save({ when: when as "voice" | "always" })}
+                />
+              </Row>
+            )}
             <Row label="Voice">
               <div className="flex items-center gap-2">
                 <Select

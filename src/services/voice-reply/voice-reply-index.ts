@@ -56,7 +56,7 @@ export function recordVoiceReply(sessionId: string, key: string, entry: VoiceRep
 export function deleteVoiceReplies(sessionId: string): void {
   const file = indexFile(sessionId);
   if (!file) return;
-  // One reply is stored under up to two keys: each file is removed once. Only files in this PPM's
+  // One reply is stored under up to three keys: each file is removed once. Only files in this PPM's
   // own uploads folder: the index is a file on disk, and a path it names is not taken on trust.
   const uploads = resolve(getUploadsDir());
   for (const path of new Set(Object.values(readVoiceReplies(sessionId)).map((e) => e.path))) {

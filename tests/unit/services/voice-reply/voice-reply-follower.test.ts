@@ -107,6 +107,63 @@ describe("voice reply follower", () => {
   });
 });
 
+describe("voice reply follower: the text key and what was already made", () => {
+  function follower(opts: { existing?: boolean } = {}) {
+    const lc = createChatLifecycle();
+    const keys: string[] = [];
+    const answers: string[] = [];
+    let made = 0;
+    startVoiceReplyFollower({
+      lifecycle: lc,
+      settings: () => ({ enabled: true, when: "always", sid: 0, speed: 1, quality: "high" }),
+      installed: () => true,
+      build: async (input) => { answers.push(input.answer); return { lang: "vi", text: "Dạ.", via: "direct" }; },
+      synth: async () => { made++; return { path: "/u/uploads/13-voice-reply.ogg", mime: "audio/ogg", durationSec: 1, synthMs: 1 }; },
+      steps: () => 8,
+      spokenLanguage: () => undefined,
+      record: (_s, key) => { keys.push(key); },
+      existing: () => (opts.existing ? { path: "/u/uploads/pressed.ogg", durationSec: 1, lang: "vi", sid: 0, createdAt: "" } : undefined),
+      emit: () => {},
+      defer: (work) => work(),
+    });
+    const send = (text: string) => lc.emit("user_message", { sessionId: SESSION, text, origin: "ws", imageCount: 0, projectName: "p", providerId: "claude" });
+    const say = (content: string) => lc.emit("stream", { sessionId: SESSION, event: { type: "text", content } });
+    const end = () => lc.emit("turn_ended", { sessionId: SESSION, outcome: "done", projectName: "p", providerId: "claude" });
+    return { keys, answers, made: () => made, send, say, end };
+  }
+
+  it("keys a long answer by all of it, as the chat does, and reads only its first 12,000 characters", async () => {
+    const f = follower();
+    const long = "Một câu trả lời rất dài. ".repeat(800); // ~20,000 characters
+    f.send("tóm tắt giúp anh");
+    f.say(long);
+    f.end();
+    await Bun.sleep(5);
+    expect(f.keys).toContain(voiceReplyKeyForText(long));
+    expect(f.answers[0]!.length).toBeLessThanOrEqual(12_000);
+  });
+
+  it("after a message pushed into the running turn, keys only the answer shown under it", async () => {
+    const f = follower();
+    f.send("việc một");
+    f.say("Phần trả lời việc một.");
+    f.send("thêm việc hai");
+    f.say("Phần trả lời việc hai.");
+    f.end();
+    await Bun.sleep(5);
+    expect(f.keys).toContain(voiceReplyKeyForText("Phần trả lời việc hai."));
+  });
+
+  it("makes nothing when Listen already made this answer's reply", async () => {
+    const f = follower({ existing: true });
+    f.send("gõ tay");
+    f.say("Dạ anh.");
+    f.end();
+    await Bun.sleep(5);
+    expect(f.made()).toBe(0);
+  });
+});
+
 describe("voice reply follower: which answer a reply belongs to", () => {
   it("names the turn and the Telegram answer as the turn ends, not once the audio exists", async () => {
     const lc = createChatLifecycle();

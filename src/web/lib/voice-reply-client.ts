@@ -40,13 +40,19 @@ export const speakAnswer = (body: { session: string; text: string; turnId?: stri
  */
 export const VOICE_ENGINE_CHANGED_EVENT = "ppm:voice-engine-changed";
 let engineInstalled: Promise<boolean> | null = null;
+/** The last answer, so a button drawn later starts with it instead of popping in a frame late. */
+let engineKnown: boolean | undefined;
 export function voiceEngineInstalled(): Promise<boolean> {
-  engineInstalled ??= fetchTtsStatus().then((s) => s.installed === true).catch(() => { engineInstalled = null; return false; });
+  engineInstalled ??= fetchTtsStatus()
+    .then((s) => (engineKnown = s.installed === true))
+    .catch(() => { engineInstalled = null; return false; });
   return engineInstalled;
 }
+export const voiceEngineInstalledNow = (): boolean | undefined => engineKnown;
 /** Settings installed or removed the engine: every Listen button asks again. */
 export function voiceEngineChanged(): void {
   engineInstalled = null;
+  engineKnown = undefined;
   if (typeof window !== "undefined") window.dispatchEvent(new Event(VOICE_ENGINE_CHANGED_EVENT));
 }
 

@@ -6,7 +6,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   currentPlayback, subscribeVoiceReplies, voiceRepliesVersion, voiceReplyFor, type Playback,
 } from "@/lib/voice-reply-store";
-import { VOICE_ENGINE_CHANGED_EVENT, voiceEngineInstalled } from "@/lib/voice-reply-client";
+import { VOICE_ENGINE_CHANGED_EVENT, voiceEngineInstalled, voiceEngineInstalledNow } from "@/lib/voice-reply-client";
 import type { VoiceReplyEntry } from "../../shared/voice-reply-events";
 
 /** The reply stored under any of `keys` for this session, kept current as replies arrive. */
@@ -21,7 +21,7 @@ export function usePlayback(): Playback {
 
 /** Whether Listen can work on this host: the engine and its model are installed. */
 export function useVoiceEngineInstalled(): boolean {
-  const [installed, setInstalled] = useState(false);
+  const [installed, setInstalled] = useState(() => voiceEngineInstalledNow() ?? false);
   useEffect(() => {
     let live = true;
     const read = () => { void voiceEngineInstalled().then((v) => { if (live) setInstalled(v); }); };

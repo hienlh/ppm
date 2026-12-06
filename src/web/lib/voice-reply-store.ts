@@ -3,35 +3,45 @@
  * long chat read from here instead of through props, so a reply arriving redraws its own button and
  * not every message bubble (they are memoised).
  *
- * - Replies per session, by key (`voice-reply-events.ts`): read once when a chat first asks, then
- *   kept current from `voice-reply:ready` on `/ws/global`.
- * - One audio element for the page: pressing Listen on another answer stops the first.
- * - A reply made by itself (Auto-listen) for a session this tab just spoke into starts playing
- *   once, through whichever button shows it.
+ * - Replies per session, by key (`voice-reply-events.ts`): the session's stored list is read once
+ *   (again after a failed read), and kept current from `voice-reply:ready` on `/ws/global`.
+ * - One audio element for the page, unlocked inside the press that first uses it: iOS Safari will
+ *   not start playback seconds after the tap on an element the tap never touched, and the reply is
+ *   only ready once the host has made it. Pressing Listen on another answer stops the first.
+ * - A reply Auto-listen made for a session this tab just spoke into starts playing once, through
+ *   whichever button shows it, if it does so within a minute.
  */
 import { VOICE_REPLY_READY_EVENT, type VoiceReplyEntry, type VoiceReplyReadyEvent } from "../../shared/voice-reply-events";
 import { fetchVoiceReplies, takeAutoplay } from "./voice-reply-client";
 
 type Listener = () => void;
 
-interface SessionReplies { byKey: Record<string, VoiceReplyEntry>; loading: boolean }
-
-const sessions = new Map<string, SessionReplies>();
+const replies = new Map<string, Record<string, VoiceReplyEntry>>();
+/** Sessions whose stored list was read, or is being read. */
+const fetched = new Set<string>();
 const listeners = new Set<Listener>();
 let version = 0;
 let listening = false;
+
+/** An Auto-listen reply waiting to be played by the button that shows it. */
+const AUTOPLAY_WINDOW_MS = 60_000;
 
 /** What is playing, or being made, and for which reply. */
 export interface Playback {
   /** The stored path playing now. */
   playing: string | null;
-  /** The answer (by its text key) whose reply is being made after a press. */
-  making: string | null;
+  /** Answers (by text key) whose reply is being made after a press. */
+  making: ReadonlySet<string>;
   /** A reply made by itself that should start playing once, then is cleared. */
-  autoplay: string | null;
+  autoplay: { path: string; at: number } | null;
 }
-let playback: Playback = { playing: null, making: null, autoplay: null };
+let playback: Playback = { playing: null, making: new Set(), autoplay: null };
 let audio: HTMLAudioElement | null = null;
+/** Bumped by every press: a reply that finishes being made plays only if no later press came. */
+let pressSeq = 0;
+
+/** A silent WAV: what unlocks the page's audio element inside the press. */
+const SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
 
 function changed(): void {
   version++;
@@ -51,33 +61,29 @@ function setPlayback(next: Partial<Playback>): void {
   changed();
 }
 
-/** Adds entries to a session; used by the ready event, the first read and a Listen press. */
+/** Adds an entry under its keys; used by the ready event, the stored list and a Listen press. */
 export function addVoiceReplies(sessionId: string, keys: readonly string[], entry: VoiceReplyEntry): void {
-  const s = sessions.get(sessionId) ?? { byKey: {}, loading: false };
-  sessions.set(sessionId, { ...s, byKey: { ...s.byKey, ...Object.fromEntries(keys.map((k) => [k, entry])) } });
+  replies.set(sessionId, { ...(replies.get(sessionId) ?? {}), ...Object.fromEntries(keys.map((k) => [k, entry])) });
   changed();
 }
 
-/** The reply stored under any of `keys`, reading the session's list the first time it is asked for. */
+/** The reply stored under any of `keys`, reading the session's stored list the first time it is asked for. */
 export function voiceReplyFor(sessionId: string, keys: readonly string[]): VoiceReplyEntry | undefined {
   ensureListening();
-  let s = sessions.get(sessionId);
-  if (!s) {
-    s = { byKey: {}, loading: true };
-    sessions.set(sessionId, s);
+  if (!fetched.has(sessionId)) {
+    fetched.add(sessionId);
     fetchVoiceReplies(sessionId)
       .then((byKey) => {
-        const cur = sessions.get(sessionId);
-        sessions.set(sessionId, { byKey: { ...byKey, ...(cur?.byKey ?? {}) }, loading: false });
+        // What arrived by event meanwhile is newer: it stays over the stored list.
+        replies.set(sessionId, { ...byKey, ...(replies.get(sessionId) ?? {}) });
         changed();
       })
-      .catch(() => {
-        const cur = sessions.get(sessionId);
-        if (cur) sessions.set(sessionId, { ...cur, loading: false });
-      });
+      .catch(() => { fetched.delete(sessionId); });
   }
+  const byKey = replies.get(sessionId);
+  if (!byKey) return undefined;
   for (const k of keys) {
-    const e = s.byKey[k];
+    const e = byKey[k];
     if (e) return e;
   }
   return undefined;
@@ -90,24 +96,41 @@ function ensureListening(): void {
     const d = (e as CustomEvent<VoiceReplyReadyEvent>).detail;
     if (!d?.sessionId || !Array.isArray(d.keys)) return;
     addVoiceReplies(d.sessionId, d.keys, { path: d.path, durationSec: d.durationSec, lang: d.lang, sid: d.sid, createdAt: d.createdAt });
-    // Only a reply made by itself, for the tab that spoke: a pressed one is played by the press.
-    if (!d.requested && document.visibilityState === "visible" && takeAutoplay(d.sessionId)) setPlayback({ autoplay: d.path });
+    // Only a reply made by itself, for the tab that spoke, and not one already playing from a press.
+    if (d.requested || playback.playing === d.path) return;
+    if (document.visibilityState === "visible" && takeAutoplay(d.sessionId)) setPlayback({ autoplay: { path: d.path, at: Date.now() } });
   });
 }
 
-/** Plays a reply's audio (a blob URL the caller loaded); stops whatever was playing. */
+/**
+ * Called first thing in a press, before anything is awaited: unlocks the page's audio element while
+ * the tap still counts as one, and marks the press as the latest.
+ */
+export function beginPress(): number {
+  pressSeq++;
+  if (typeof Audio !== "undefined") {
+    audio ??= new Audio();
+    if (!playback.playing) {
+      audio.src = SILENCE;
+      void audio.play().catch(() => {});
+    }
+  }
+  return pressSeq;
+}
+
+/** Whether `seq` is still the latest press (a later one on another answer wins). */
+export const isLatestPress = (seq: number): boolean => seq === pressSeq;
+
+/** Plays a reply's audio (a blob URL the caller loaded) on the page's element; stops whatever was playing. */
 export async function playVoiceReply(path: string, url: string): Promise<void> {
-  stopVoiceReply();
-  const a = new Audio(url);
-  audio = a;
-  const done = () => {
-    if (audio !== a) return;
-    audio = null;
-    setPlayback({ playing: null });
-  };
+  audio ??= new Audio();
+  const a = audio;
+  a.pause();
+  const done = () => { if (playback.playing === path) setPlayback({ playing: null }); };
   a.onended = done;
   a.onerror = done;
-  setPlayback({ playing: path, autoplay: playback.autoplay === path ? null : playback.autoplay });
+  a.src = url;
+  setPlayback({ playing: path, autoplay: playback.autoplay?.path === path ? null : playback.autoplay });
   try {
     await a.play();
   } catch (e) {
@@ -117,25 +140,35 @@ export async function playVoiceReply(path: string, url: string): Promise<void> {
 }
 
 export function stopVoiceReply(): void {
-  const a = audio;
-  audio = null;
-  if (a) { a.pause(); a.onended = null; a.onerror = null; }
+  audio?.pause();
   if (playback.playing) setPlayback({ playing: null });
 }
 
-export function setMaking(textKey: string | null): void {
-  setPlayback({ making: textKey });
+export function setMaking(textKey: string, making: boolean): void {
+  const next = new Set(playback.making);
+  if (making) next.add(textKey); else next.delete(textKey);
+  setPlayback({ making: next });
+}
+
+/** The autoplay mark for this reply, if it is still fresh; a stale one is dropped. */
+export function pendingAutoplay(path: string): boolean {
+  const a = playback.autoplay;
+  if (!a || a.path !== path) return false;
+  if (Date.now() - a.at > AUTOPLAY_WINDOW_MS) { setPlayback({ autoplay: null }); return false; }
+  return true;
 }
 
 /** The autoplay mark was taken by a button (or could not play): it never fires twice. */
 export function clearAutoplay(path: string): void {
-  if (playback.autoplay === path) setPlayback({ autoplay: null });
+  if (playback.autoplay?.path === path) setPlayback({ autoplay: null });
 }
 
 /** Tests only. */
 export function _resetVoiceReplyStore(): void {
-  sessions.clear();
-  playback = { playing: null, making: null, autoplay: null };
+  replies.clear();
+  fetched.clear();
+  playback = { playing: null, making: new Set(), autoplay: null };
   audio = null;
+  pressSeq = 0;
   changed();
 }

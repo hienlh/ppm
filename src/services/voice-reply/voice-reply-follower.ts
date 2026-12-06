@@ -20,15 +20,18 @@ import { decodeMessageBlocks } from "../../shared/chat-message-blocks.ts";
 import { chatLifecycle, type ChatLifecycle } from "../chat-control/chat-lifecycle.ts";
 import { createLogger } from "../logger.ts";
 import { ownVoicePart } from "../voice-message/voice-hints.ts";
-import { voiceReplyKeysOf, type VoiceReplyEntry, type VoiceReplyReadyEvent } from "../../shared/voice-reply-events.ts";
+import { voiceReplyKeyForText, voiceReplyKeysOf, type VoiceReplyEntry, type VoiceReplyReadyEvent } from "../../shared/voice-reply-events.ts";
+import { onceForAnswer } from "./voice-reply-inflight.ts";
 import type { VoiceReplyConfig } from "../../shared/voice-reply-settings.ts";
 import type { SpokenText } from "./spoken-text.ts";
 import type { SynthesizeInput, VoiceReplyAudio } from "./voice-reply-audio.ts";
 
 const log = createLogger("voice-reply");
 
-/** Text kept from one answer: far more than a spoken summary ever needs. */
+/** Text of one answer handed to speech: far more than a spoken summary ever needs. */
 const MAX_ANSWER_CHARS = 12_000;
+/** Text of one answer kept for its text key; past this the answer is not keyed by text (rare). */
+const MAX_KEYED_CHARS = 400_000;
 /** A follow nobody ended (the message was refused, the turn never closed) is dropped after this. */
 const FOLLOW_TTL_MS = 30 * 60 * 1000;
 /**
@@ -75,6 +78,8 @@ export interface VoiceReplyFollowerDeps {
    */
   captureAnchor?: (sessionId: string, since: number) => string | undefined;
   record: (sessionId: string, key: string, entry: VoiceReplyEntry) => void;
+  /** The reply already stored under any of `keys` (Listen was pressed first), if any. */
+  existing?: (sessionId: string, keys: readonly string[]) => VoiceReplyEntry | undefined;
   emit: (e: VoiceReplyReadyEvent) => void;
   now?: () => Date;
   defer?: (work: () => void) => void;
@@ -98,7 +103,13 @@ export function startVoiceReplyFollower(deps: VoiceReplyFollowerDeps): () => voi
 
   const offs = [
     lifecycle.on("user_message", (m) => {
-      if (isRunning(m.sessionId)) return;
+      if (isRunning(m.sessionId)) {
+        // A message pushed into the running turn: the chat shows it as a new row and the answer
+        // after it as that row's answer, so only the text from here on is the answer it shows.
+        const f = followed.get(m.sessionId);
+        if (f) f.text = "";
+        return;
+      }
       running.set(m.sessionId, { at: now().getTime(), streamed: false });
       followed.delete(m.sessionId);
       if ((m.origin !== "ws" && m.origin !== "telegram") || m.traceOrigin) return;
@@ -128,7 +139,9 @@ export function startVoiceReplyFollower(deps: VoiceReplyFollowerDeps): () => voi
       }
       const f = followed.get(sessionId);
       if (!f || e.parentToolUseId || e.type !== "text" || typeof e.content !== "string") return;
-      if (f.text.length < MAX_ANSWER_CHARS) f.text = (f.text + e.content).slice(0, MAX_ANSWER_CHARS);
+      // Kept whole (to a generous bound) for the text key, which the chat works out from the whole
+      // answer; only what goes to speech is cut to MAX_ANSWER_CHARS.
+      if (f.text.length < MAX_KEYED_CHARS) f.text += e.content;
     }),
     lifecycle.on("migrated", ({ oldSessionId, newSessionId }) => {
       const r = running.get(oldSessionId);
@@ -161,20 +174,25 @@ export function startVoiceReplyFollower(deps: VoiceReplyFollowerDeps): () => voi
     try {
       const config = deps.settings();
       if (config.enabled !== true) return;
-      const spoken = await deps.build({ answer, sessionId: f.sessionId, hintLang: deps.spokenLanguage(f.sessionId) });
-      if (!spoken) return;
-      const builtMs = Date.now() - started;
-      const audio = await deps.synth({ text: spoken.text, lang: spoken.lang, sid: config.sid, speed: config.speed, steps: deps.steps(config) });
-      if (!audio) return;
-      const entry: VoiceReplyEntry = {
-        path: audio.path, durationSec: Math.round(audio.durationSec * 10) / 10, lang: spoken.lang, sid: config.sid, createdAt: now().toISOString(),
-      };
       // The text key is what an answer still on screen from the stream can find it by.
       const keys = voiceReplyKeysOf({ text: answer, voicePath: f.voicePath ?? undefined, turnId: await turnIdAtEnd });
-      for (const key of keys) deps.record(f.sessionId, key, entry);
-      // Times and the route only: what was said never goes into the log.
-      log.info(`voice reply ready in ${Date.now() - started} ms (text ${builtMs} ms via ${spoken.via}, speech ${audio.synthMs} ms, ${entry.durationSec} s, ${spoken.lang})`);
-      deps.emit({ ...entry, sessionId: f.sessionId, keys, source: f.source, telegramReady: audio.mime === "audio/ogg", ...(anchor ? { anchor } : {}) });
+      // Listen was pressed on this answer already: it has its reply, and someone has heard it.
+      if (deps.existing?.(f.sessionId, keys)) return;
+      await onceForAnswer(f.sessionId, voiceReplyKeyForText(answer), async () => {
+        const spoken = await deps.build({ answer: answer.slice(0, MAX_ANSWER_CHARS), sessionId: f.sessionId, hintLang: deps.spokenLanguage(f.sessionId) });
+        if (!spoken) return null;
+        const builtMs = Date.now() - started;
+        const audio = await deps.synth({ text: spoken.text, lang: spoken.lang, sid: config.sid, speed: config.speed, steps: deps.steps(config) });
+        if (!audio) return null;
+        const entry: VoiceReplyEntry = {
+          path: audio.path, durationSec: Math.round(audio.durationSec * 10) / 10, lang: spoken.lang, sid: config.sid, createdAt: now().toISOString(),
+        };
+        for (const key of keys) deps.record(f.sessionId, key, entry);
+        // Times and the route only: what was said never goes into the log.
+        log.info(`voice reply ready in ${Date.now() - started} ms (text ${builtMs} ms via ${spoken.via}, speech ${audio.synthMs} ms, ${entry.durationSec} s, ${spoken.lang})`);
+        deps.emit({ ...entry, sessionId: f.sessionId, keys, source: f.source, telegramReady: audio.mime === "audio/ogg", ...(anchor ? { anchor } : {}) });
+        return { entry, keys };
+      });
     } catch (e) {
       log.warn(`voice reply failed: ${(e as Error)?.message ?? e}`);
     }

@@ -23,12 +23,18 @@ import { isVoiceReplySessionId, readVoiceReplies, recordVoiceReply } from "../..
 import { buildSpokenText } from "../../services/voice-reply/spoken-text.ts";
 import { spokenLanguageOf } from "../../services/voice-reply/spoken-language-memo.ts";
 import { emitVoiceReplyReady } from "../../services/voice-reply/voice-reply-bus.ts";
-import { voiceReplyKeysOf, type VoiceReplyEntry } from "../../shared/voice-reply-events.ts";
-
-/** Text Listen reads from one answer: as much as a reply made by itself keeps. */
-const MAX_LISTEN_CHARS = 12_000;
+import { voiceReplyKeyForText, voiceReplyKeysOf, type VoiceReplyEntry } from "../../shared/voice-reply-events.ts";
+import { onceForAnswer } from "../../services/voice-reply/voice-reply-inflight.ts";
 import { settleFeaturesDecidedInSettings } from "../../services/feature-intros.service.ts";
 import { FEATURE_INTROS_CHANGED_EVENT } from "../../shared/feature-intros.ts";
+import { holdRequestOpen } from "../helpers/hold-request-open.ts";
+
+/** Text of one answer handed to speech: as much as a reply made by itself reads. */
+const MAX_LISTEN_CHARS = 12_000;
+/** The longest answer text taken at all; the key is the whole of it, never the part that is read. */
+const MAX_ANSWER_BODY_CHARS = 400_000;
+/** A press waits for Haiku, a speech job queued behind any other, and ffmpeg: well past Bun's 10 s idle cut. */
+const SPEAK_REQUEST_SECONDS = 240;
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -90,29 +96,45 @@ export function registerVoiceReplyRoutes(routes: Hono, broadcast: (event: unknow
    * made by itself.
    */
   routes.post("/voice-replies/speak", async (c) => {
+    holdRequestOpen(c, SPEAK_REQUEST_SECONDS);
     const body = (await c.req.json().catch(() => null)) as { session?: unknown; text?: unknown; turnId?: unknown } | null;
     const session = typeof body?.session === "string" ? body.session : "";
-    const text = typeof body?.text === "string" ? body.text.slice(0, MAX_LISTEN_CHARS) : "";
+    const text = typeof body?.text === "string" ? body.text : "";
     if (!isVoiceReplySessionId(session)) return c.json(err("session is required"), 400);
     if (!text.trim()) return c.json(err("text is required"), 400);
+    if (text.length > MAX_ANSWER_BODY_CHARS) return c.json(err("This answer is too long to read aloud"), 413);
     const turnId = typeof body?.turnId === "string" && /^[\w:.-]{1,200}$/.test(body.turnId) ? body.turnId : undefined;
     if (!getTtsStatus().installed) return c.json(err("Voice replies are not installed on this host"), 409);
+    // Keyed by the whole answer, as the chat works its key out; only the part that is read is cut.
     const keys = voiceReplyKeysOf({ text, turnId });
     const have = readVoiceReplies(session);
     const existing = keys.map((k) => have[k]).find(Boolean);
     if (existing) return c.json(ok({ entry: existing, keys }));
-    const settings = readVoiceReplySettings();
-    const spoken = await buildSpokenText({ answer: text, sessionId: session, hintLang: spokenLanguageOf(session) });
-    if (!spoken) return c.json(err("There is nothing in this answer the voice can read"), 422);
-    const audio = await synthesizeVoiceReply({ text: spoken.text, lang: spoken.lang, sid: settings.sid, speed: settings.speed, steps: voiceReplySteps(settings) });
-    if (!audio) return c.json(err("The answer could not be read aloud (the machine is short of memory, or the speech process failed)"), 503);
-    const entry: VoiceReplyEntry = {
-      path: audio.path, durationSec: Math.round(audio.durationSec * 10) / 10, lang: spoken.lang, sid: settings.sid, createdAt: new Date().toISOString(),
-    };
-    for (const key of keys) recordVoiceReply(session, key, entry);
-    // Other devices showing this chat get the button's reply too; none of them plays it by itself.
-    emitVoiceReplyReady({ ...entry, sessionId: session, keys, source: "ws", telegramReady: audio.mime === "audio/ogg", requested: true });
-    return c.json(ok({ entry, keys }));
+    try {
+      // Auto-listen may be making this very answer's reply, or another device pressed first: one reply.
+      const made = await onceForAnswer(session, voiceReplyKeyForText(text), async () => {
+        const settings = readVoiceReplySettings();
+        const spoken = await buildSpokenText({ answer: text.slice(0, MAX_LISTEN_CHARS), sessionId: session, hintLang: spokenLanguageOf(session) });
+        if (!spoken) return { failed: 422 as const };
+        const audio = await synthesizeVoiceReply({ text: spoken.text, lang: spoken.lang, sid: settings.sid, speed: settings.speed, steps: voiceReplySteps(settings) });
+        if (!audio) return { failed: 503 as const };
+        const entry: VoiceReplyEntry = {
+          path: audio.path, durationSec: Math.round(audio.durationSec * 10) / 10, lang: spoken.lang, sid: settings.sid, createdAt: new Date().toISOString(),
+        };
+        for (const key of keys) recordVoiceReply(session, key, entry);
+        // Other devices showing this chat get the button's reply too; none of them plays it by itself.
+        emitVoiceReplyReady({ ...entry, sessionId: session, keys, source: "ws", telegramReady: audio.mime === "audio/ogg", requested: true });
+        return { entry, keys };
+      });
+      if (!made || "failed" in made) {
+        return made?.failed === 422
+          ? c.json(err("There is nothing in this answer the voice can read"), 422)
+          : c.json(err("The answer could not be read aloud (the machine is short of memory, or the speech process failed)"), 503);
+      }
+      return c.json(ok({ entry: made.entry, keys: [...new Set([...keys, ...made.keys])] }));
+    } catch (e) {
+      return c.json(err(`The answer could not be read aloud: ${message(e)}`), 500);
+    }
   });
 
   routes.put("/voice-reply-settings", async (c) => {
@@ -135,6 +157,7 @@ export function registerVoiceReplyRoutes(routes: Hono, broadcast: (event: unknow
    * in that voice, read on this host. Nothing the user wrote is read here.
    */
   routes.post("/tts/preview", async (c) => {
+    holdRequestOpen(c, 120);
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const status = getTtsStatus();
     if (!status.installed) return c.json(err("Voice replies are not installed on this host"), 409);
