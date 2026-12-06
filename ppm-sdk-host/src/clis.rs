@@ -26,7 +26,13 @@ struct Records {
 #[derive(Clone, Default)]
 pub struct CliRegistry {
     records: Arc<Mutex<Records>>,
+    /// The last [`CliRegistry::snapshot`]: what the live CLIs had started, for when they die with the host.
+    last_leftovers: Arc<Mutex<Vec<proc::Leftover>>>,
 }
+
+/// How long a closed or dead CLI's leftovers get to exit on their own before they are ended (TS
+/// `reapCliLeftovers`' 3 s).
+pub const LEFTOVER_GRACE: Duration = Duration::from_secs(3);
 
 impl CliRegistry {
     fn lock(&self) -> std::sync::MutexGuard<'_, Records> {
@@ -84,6 +90,24 @@ impl CliRegistry {
         Ok(())
     }
 
+    /// What query `q`'s CLI has started that could outlive it (Windows; empty elsewhere): read before it is closed,
+    /// as TS's `abortAndReap` reads it around the abort.
+    pub fn leftovers_of_query(&self, q: &str) -> Vec<proc::Leftover> {
+        self.all().into_iter().filter(|r| r.q == q).flat_map(|r| proc::leftovers(r.pid, r.start.as_deref())).collect()
+    }
+
+    /// Records what every live CLI has started (Windows, at each host ping): a CLI dies with the host before anything
+    /// can be read, and its MCP servers no longer name a live parent, so only an earlier reading finds them.
+    pub fn snapshot(&self) {
+        let all: Vec<proc::Leftover> = self.all().into_iter().flat_map(|r| proc::leftovers(r.pid, r.start.as_deref())).collect();
+        *self.last_leftovers.lock().unwrap_or_else(|e| e.into_inner()) = all;
+    }
+
+    /// The last [`CliRegistry::snapshot`], emptied.
+    pub fn take_snapshot(&self) -> Vec<proc::Leftover> {
+        std::mem::take(&mut *self.last_leftovers.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// A dead host's CLIs: SIGTERM to each group now, SIGKILL to what is left `grace` later (Rust's copy of the
     /// host's `endProcessGroup`). Records stay until the CLI is gone, so a resume in between kills first.
     pub fn sweep(&self, grace: Duration) -> tokio::task::JoinHandle<()> {
@@ -121,6 +145,20 @@ impl CliRegistry {
             }
         })
     }
+}
+
+/// After `grace`, ends whichever of `leftovers` are still the same processes (TS `reapCliLeftovers`).
+pub fn reap_later(leftovers: Vec<proc::Leftover>, grace: Duration, log: crate::host::LogFn) {
+    if leftovers.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(grace).await;
+        let ended = tokio::task::spawn_blocking(move || proc::reap(&leftovers)).await.unwrap_or(0);
+        if ended > 0 {
+            log(&format!("ended {ended} process(es) a stopped Claude CLI left running (MCP servers)"));
+        }
+    });
 }
 
 #[cfg(all(test, unix))]

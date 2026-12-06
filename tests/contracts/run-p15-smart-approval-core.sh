@@ -27,8 +27,7 @@ echo '<!doctype html>' >"$scratch/web/index.html"
 # The SDK host switch on the Rust side, as in run-p1.sh: PPM_RS_SDK_HOST=1 turns `ai.claude_sdk_host` on.
 set --
 if [ -n "${PPM_RS_SDK_HOST:-}" ]; then
-    mkdir -p "$scratch/source/scripts/sdk-host"
-    set -- --ro-bind "$repo/scripts/sdk-host" /oracle/scripts/sdk-host --setenv PPM_RS_CLAUDE_SDK_HOST "$PPM_RS_SDK_HOST"
+    set -- --ro-bind "$repo/scripts/sdk-host" /tools/scripts/sdk-host --ro-bind "$reference/node_modules" /tools/node_modules --setenv PPM_RS_CLAUDE_SDK_HOST "$PPM_RS_SDK_HOST"
 fi
 
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \

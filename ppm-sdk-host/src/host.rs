@@ -24,6 +24,23 @@ use tokio::sync::{mpsc, oneshot, watch};
 pub const PROTOCOL: u64 = 1;
 /// The SDK version the host must have loaded (the TS reference's exact pin).
 pub const SDK_VERSION: &str = "0.3.322";
+/// The oldest Bun the host runs on (docs/design/sdk-host.md §4): older Windows releases leak every idle helper
+/// thread's handle and memory, which the TS reference also refuses (`bun-runtime-advisory.ts`).
+pub const BUN_FLOOR: (u64, u64, u64) = if cfg!(windows) { (1, 4, 4) } else { (1, 3, 11) };
+
+/// `Some(reason)` when `bun` (the version the host reported in `hello`) is older than [`BUN_FLOOR`] or unreadable.
+pub fn bun_too_old(bun: &str, floor: (u64, u64, u64)) -> Option<String> {
+    let core = bun.split(['-', '+']).next().unwrap_or_default();
+    let parts: Vec<u64> = core.split('.').map(|p| p.parse().unwrap_or(u64::MAX)).collect();
+    let (a, b, c) = floor;
+    let wanted = format!("{a}.{b}.{c}");
+    match parts[..] {
+        [x, y, z] if x != u64::MAX && y != u64::MAX && z != u64::MAX => ((x, y, z) < floor).then(|| {
+            format!("Claude is unavailable: Bun {bun} is older than {wanted}, which the SDK host needs; upgrade Bun (`bun upgrade`)")
+        }),
+        _ => Some(format!("Claude is unavailable: the SDK host runs on a Bun whose version is unreadable ({bun:?}); install Bun ≥ {wanted}")),
+    }
+}
 
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -36,6 +53,8 @@ pub struct Config {
     /// The PPM directory (`PPM_RS_HOME`); the host's cwd and bunfig live in `<home>/sdk-host/`.
     pub home: PathBuf,
     pub expected_sdk: String,
+    /// The oldest Bun accepted in `hello` ([`BUN_FLOOR`]).
+    pub bun_floor: (u64, u64, u64),
     pub hello_timeout: Duration,
     pub ping_every: Duration,
     pub ping_timeout: Duration,
@@ -73,6 +92,7 @@ impl Config {
             script,
             home,
             expected_sdk: SDK_VERSION.to_owned(),
+            bun_floor: BUN_FLOOR,
             hello_timeout: Duration::from_secs(20),
             ping_every: Duration::from_secs(10),
             ping_timeout: Duration::from_secs(5),
@@ -254,6 +274,19 @@ impl SdkHost {
     /// Sends one op and waits for its answer. Reads (`session.messages/list/info`, `host.ping`) are retried once
     /// if the host died under them (§3, Host death 2); anything else reports the death.
     pub async fn request(&self, op: &str, args: Value) -> Result<Value, HostError> {
+        // Windows: a closed CLI the SDK ends with TerminateProcess leaves its MCP servers running, so what it started
+        // is read before the close and ended once the close is answered, if still running (TS `abortAndReap`).
+        let leftovers = if cfg!(windows) && op == "query.close" {
+            self.shared.clis.leftovers_of_query(args.get("q").and_then(Value::as_str).unwrap_or_default())
+        } else {
+            Vec::new()
+        };
+        let answer = self.request_once(op, args).await;
+        crate::clis::reap_later(leftovers, crate::clis::LEFTOVER_GRACE, self.shared.config.log.clone());
+        answer
+    }
+
+    async fn request_once(&self, op: &str, args: Value) -> Result<Value, HostError> {
         let retry = matches!(op, "session.messages" | "session.list" | "session.info" | "host.ping");
         let mut attempt = 0;
         loop {
@@ -449,6 +482,9 @@ fn after_death(shared: &Shared, gen: u64, message: &str) {
     for (_, watcher) in watchers {
         let _ = watcher.tx.send(QueryEvent::HostDied { gen, message: message.to_owned() });
     }
+    // Windows: the CLIs died with the host (Bun ends its children), leaving their MCP servers; end those the last
+    // ping's snapshot found, if still running.
+    crate::clis::reap_later(shared.clis.take_snapshot(), crate::clis::LEFTOVER_GRACE, shared.config.log.clone());
     if !shared.clis.all().is_empty() {
         shared.clis.sweep(shared.config.sweep_grace);
     }
@@ -706,8 +742,11 @@ async fn run_connection(
         Err(e) => {
             return (
                 End::Fatal(format!(
-                    "Claude is unavailable: cannot start the SDK host with `{}` ({e}); install Bun ≥ 1.3.11 (≥ 1.4.4 on Windows)",
-                    config.bun.display()
+                    "Claude is unavailable: cannot start the SDK host with `{}` ({e}); install Bun ≥ {}.{}.{}",
+                    config.bun.display(),
+                    config.bun_floor.0,
+                    config.bun_floor.1,
+                    config.bun_floor.2
                 )),
                 None,
             )
@@ -759,6 +798,8 @@ async fn run_connection(
         Some(format!("Claude is unavailable: the SDK host speaks protocol {}, not {PROTOCOL}", hello["protocol"]))
     } else if hello.get("gen").and_then(Value::as_u64) != Some(gen) {
         Some(format!("Claude is unavailable: the SDK host answered for generation {}, not {gen}", hello["gen"]))
+    } else if let Some(reason) = bun_too_old(hello.get("bun").and_then(Value::as_str).unwrap_or_default(), config.bun_floor) {
+        Some(reason)
     } else if sdk != config.expected_sdk {
         Some(if sdk.is_empty() {
             "Claude is unavailable: the SDK host could not load @anthropic-ai/claude-agent-sdk".to_owned()
@@ -851,6 +892,9 @@ async fn run_connection(
                 None => {}
             },
             _ = ticker.tick() => {
+                if cfg!(windows) {
+                    shared.clis.snapshot();
+                }
                 if ping.is_none() {
                     let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
                     ping = Some((id, tokio::time::Instant::now() + config.ping_timeout));
@@ -973,5 +1017,30 @@ fn route(shared: &Shared, gen: u64, frame: Value) {
             shared.log("a call for a query nobody watches was dropped");
         }
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod bun_floor_tests {
+    use super::*;
+
+    #[test]
+    fn bun_older_than_the_floor_is_refused_with_the_fix() {
+        let unix = (1, 3, 11);
+        assert_eq!(bun_too_old("1.3.11", unix), None);
+        assert_eq!(bun_too_old("1.3.13", unix), None);
+        assert_eq!(bun_too_old("1.4.0", unix), None);
+        assert_eq!(bun_too_old("2.0.0", unix), None);
+        assert_eq!(bun_too_old("1.3.12-canary.5+abc", unix), None);
+        let old = bun_too_old("1.3.10", unix).unwrap();
+        assert!(old.starts_with("Claude is unavailable: Bun 1.3.10 is older than 1.3.11"), "{old}");
+        assert!(old.contains("bun upgrade"), "{old}");
+        assert!(bun_too_old("1.2.23", unix).is_some());
+        let windows = (1, 4, 4);
+        assert!(bun_too_old("1.3.12", windows).unwrap().contains("older than 1.4.4"));
+        assert_eq!(bun_too_old("1.4.4", windows), None);
+        for odd in ["", "nightly", "1.3", "1.x.2"] {
+            assert!(bun_too_old(odd, unix).unwrap().contains("unreadable"), "{odd}");
+        }
     }
 }

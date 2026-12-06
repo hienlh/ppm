@@ -99,15 +99,13 @@ fn running() -> Result<&'static Running, String> {
 }
 
 fn start(setup: &Setup) -> Result<Running, String> {
+    let script = crate::app_files::sdk_host_script()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("sdk-host")
         .enable_all()
         .build()
         .map_err(|e| format!("the SDK host's runtime did not start: {e}"))?;
-    let script = crate::app_files::root()
-        .map_err(|e| e.to_string())?
-        .join(crate::app_files::script("scripts/sdk-host/main.ts"));
     let mut config = Config::new(script, setup.home.clone());
     config.log = std::sync::Arc::new(|line: &str| eprintln!("[sdk-host] {line}"));
     let host = {

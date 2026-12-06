@@ -2,10 +2,12 @@
 // Lays out the npm packages the Rust build is released as (anh, card 7cc8d315), esbuild-style:
 //
 //   <NPM_PACKAGE>             bin/ppm.js, a shim that runs the binary of this machine's platform package;
-//                             one optionalDependency per platform built, so npm installs only the matching one
+//                             one optionalDependency per platform built, so npm installs only the matching one;
+//                             and the Claude Agent SDK, pinned exactly, as a dependency the SDK host loads
 //   <NPM_PACKAGE>-<platform>  `os`/`cpu` set; ppm[.exe], ppm-walk[.exe] and web/ — the layout the updater
 //                             (`ops/upgrade.rs` `apply_binary_upgrade`) unpacks and swaps — and app/: the
-//                             extension host, its worker and the converters bundled to `.js`, and the extensions
+//                             extension host, its worker, the converters and the SDK host bundled to `.js`, and
+//                             the extensions
 //                             PPM ships (`packages/ext-git-graph`), which the server finds beside its binary
 //                             (`ppm-server/src/app_files.rs`) whatever directory it is started from
 //
@@ -138,7 +140,25 @@ const APP_ENTRIES = [
   "scripts/converters/docx.mjs",
   "scripts/converters/draft.ts",
   "scripts/converters/spec-view.ts",
+  // The SDK host and its Worker (docs/design/sdk-host.md §4, option C). The SDK itself is not bundled: the host
+  // resolves it at run time from node_modules up the tree, where npm installs the main package's dependency.
+  "scripts/sdk-host/main.ts",
+  "scripts/sdk-host/session-worker.ts",
 ];
+/** The SDK the host must load, pinned exactly; the main package depends on it. */
+export const SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk";
+
+/**
+ * The exact SDK version: the checkout's package.json pin, which must be the one the host checks in `hello`
+ * (`SDK_VERSION` in ppm-sdk-host/src/host.rs), so an install never loads an SDK the server refuses.
+ */
+export function readSdkVersion(): string {
+  const pin = JSON.parse(readFileSync(join(repo, "package.json"), "utf8")).dependencies?.[SDK_PACKAGE];
+  const rust = readFileSync(join(repo, "ppm-sdk-host/src/host.rs"), "utf8").match(/^pub const SDK_VERSION: &str = "([^"]+)";$/m)?.[1];
+  if (!pin || !/^\d+\.\d+\.\d+$/.test(pin)) throw new Error(`package.json must pin ${SDK_PACKAGE} to an exact version, got ${pin}`);
+  if (pin !== rust) throw new Error(`package.json pins ${SDK_PACKAGE} ${pin} but the SDK host expects ${rust} (ppm-sdk-host/src/host.rs)`);
+  return pin;
+}
 /** The extensions PPM ships, by the relative folder the catalog stores (`extensions/catalog.rs` `seed`). */
 const SHIPPED_EXTENSIONS = ["packages/ext-git-graph"];
 
@@ -148,7 +168,7 @@ export function buildApp(dir: string) {
     throw new Error("the checkout has no node_modules: run `bun install` first (the app/ bundles need its dependencies)");
   }
   const r = Bun.spawnSync(
-    ["bun", "build", ...APP_ENTRIES, "--target", "bun", "--root", ".", "--outdir", dir],
+    ["bun", "build", ...APP_ENTRIES, "--target", "bun", "--root", ".", "--outdir", dir, "--external", SDK_PACKAGE],
     { cwd: repo, stdout: "pipe", stderr: "pipe" },
   );
   if (r.exitCode !== 0) throw new Error(`bun build of app/ failed:\n${r.stderr.toString()}${r.stdout.toString()}`);
@@ -177,8 +197,9 @@ This build replaces the TypeScript one and installs the same \`ppm\` command, so
     npm uninstall -g @hienlh/ppm
     npm install -g ${name}
 
-npm installs the main package and the one \`${name}-<platform>\` package that matches this machine.
-Extensions, DOCX previews, chat drafts and spec views run under [Bun](https://bun.sh), which must be on \`PATH\`.
+npm installs the main package, the one \`${name}-<platform>\` package that matches this machine, and the Claude
+Agent SDK. Claude chats, extensions, DOCX previews, chat drafts and spec views run under [Bun](https://bun.sh)
+(1.3.11 or newer; 1.4.4 or newer on Windows), which must be on \`PATH\`.
 
 Then \`ppm init\` and \`ppm start\`.
 `;
@@ -192,6 +213,7 @@ function copyLegal(dir: string) {
 export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
   const name = readPackageName();
   const version = readVersion();
+  const sdkVersion = readSdkVersion();
   requireFile(join(opts.web, "index.html"), "web/index.html");
   const platforms = [...opts.bins.keys()];
   const dirs: string[] = [];
@@ -245,6 +267,9 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
     description: "PPM (Project & Process Manager), the Rust build.",
     bin: { [BIN_NAME]: "bin/ppm.js" },
     files: ["bin", "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md"],
+    // The platform package's app/scripts/sdk-host/main.js finds the SDK here: npm nests the platform package under
+    // the main one (or, installed in a project, hoists both), so `node_modules` up its tree has it.
+    dependencies: { [SDK_PACKAGE]: sdkVersion },
     optionalDependencies: Object.fromEntries(platforms.map((p) => [`${name}-${p}`, version])),
     engines: { node: ">=18" },
   }, null, 2)}\n`);
