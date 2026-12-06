@@ -1,6 +1,6 @@
 #!/bin/sh
 # Paired P1 new-install defaults (P2a) contract runner inside a private bwrap namespace.
-# Reference pin: TS 76b70b9d1. Both servers start on empty homes, are stopped, edited and started again;
+# Reference pin: TS 62e0cb35c (PPM_TS_REF overrides). Both servers start on empty homes, are stopped, edited and started again;
 # no provider is ever asked anything.
 #   PPM_RS_BINARY=<binary> [PPM_RS_PORT=8531] [PPM_TS_PORT=8533] tests/contracts/run-p15-new-install.sh
 set -eu
@@ -22,7 +22,9 @@ scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$scratch"' EXIT
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" \
     "$scratch/home" "$scratch/reference" "$scratch/rust" "$scratch/web"
-git -C "$reference" archive 76b70b9d1 src packages package.json | tar -x -C "$scratch/source"
+# 62e0cb35c (ppm/29, on local/test, tag ppm29-config-optional-keys): archived from the local checkout, never fetched.
+ts_ref=${PPM_TS_REF:-62e0cb35c0d563b625b1f652e8c8d2dffd01a965}
+git -C "$reference" archive "$ts_ref" src packages package.json | tar -x -C "$scratch/source"
 "$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 

@@ -1,11 +1,12 @@
 #!/usr/bin/env bun
-// Paired contract test: what a new install starts with (P2, TS 19a4587b0 as of the 76b70b9d1 reference).
+// Paired contract test: what a new install starts with (P2, TS 19a4587b0; reference 62e0cb35c, ppm/29).
 //   - Claude's default mode is Smart (`acceptEdits`);
 //   - Smart approvals and remembered approvals are on, so neither feature question is open;
 //   - a default provider with no entry (`default_provider: "codex"`) is given one in Smart when the server
 //     loads its config (`sanitizeConfig`), never the Bypass entry Codex's own registration writes;
-//   - an install that already answered keeps its answer across a restart;
-//   - one known TS bug is pinned, not copied: TS forgets the new-install switches at its first restart.
+//   - the new install keeps both switches across a restart (TS before 62e0cb35c forgot them there:
+//     `createDefault()` set them in memory only; docs/deviations.md, resolved);
+//   - an install that already answered keeps its answer across a restart.
 // Both servers start on empty homes; between restarts the scratch databases are edited directly.
 
 import { Database } from "bun:sqlite";
@@ -157,15 +158,13 @@ try {
     });
   }
   await startBoth();
-  const restarted = await compare("default provider codex", ["defaultProvider", "modes", "codex", "pending"], (ts) => ({
+  // Both store the new install's switches with it (TS from 62e0cb35c), so they survive the restart.
+  await compare("default provider codex", ["defaultProvider", "modes", "codex", "remembered", "pending"], (ts) => ({
     "Codex's entry is Smart": ts.codex?.permission_mode === "acceptEdits",
     "Claude's stays Smart": ts.modes.claude === "acceptEdits",
+    "remembered approvals stay on across the restart": ts.remembered === true,
+    "neither question is open": ts.pending.length === 0,
   }));
-  // Known TS bug, reported rather than copied: `createDefault()` turns both switches on in memory only, and `save()`
-  // writes `CONFIG_TABLE_KEYS`, which name neither, so TS forgets them at its first restart while the feature
-  // questions stay answered "on". Rust stores them with the new install, so they survive the restart.
-  check("default provider codex: TS forgets the new-install switches at restart (TS bug)", restarted.ts.remembered === false);
-  check("default provider codex: RS keeps the new-install switches across a restart", restarted.rs.remembered === true);
   await stopBoth();
 
   // 3. An install that already answered keeps its answers.

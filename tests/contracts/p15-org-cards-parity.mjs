@@ -7,8 +7,9 @@
 //    (TS 62e0cb35c: assembleConfig loads every key of PpmConfig, agent_org included — before it, TS dropped the
 //     row at every start; Rust import (import/settings_config.rs) copies agent_org like the other switches.
 //     Both read the stored switch on after the import, answer identically off and on, and keep it across a
-//     restart.) The ref is on ~/Projects/ppm local/test only (tag ppm29-config-optional-keys, not pushed):
-//     archived from the local checkout, never fetched.
+//     restart.) 62e0cb35c is on ~/Projects/ppm local/test (fast-forwarded there 2026-12-06; local tag
+//     ppm29-config-optional-keys keeps it reachable through the daily rebase), not pushed: archived from the
+//     local checkout, never fetched.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { randomBytes, randomUUID } from "node:crypto";
