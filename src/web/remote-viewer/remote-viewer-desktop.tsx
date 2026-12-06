@@ -5,7 +5,7 @@
  * (`remote-viewer-contract.ts`), so nothing here knows which transport carries the picture.
  */
 import { useMemo, useState, type ReactNode } from "react";
-import { RotateCw, MonitorX } from "@/lib/icons";
+import { RotateCw, MonitorX, Hand } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { useRemoteInputCapture } from "./use-remote-input-capture";
 import { RemoteDesktopStatsOverlay } from "./remote-desktop-stats-overlay";
@@ -28,10 +28,13 @@ export interface RemoteViewerDesktopProps {
   inputEnabled?: boolean;
   /** Rendered last inside the viewer's root, over the picture (badges, notices). */
   overlays?: ReactNode;
+  /** Switches this device to the touch screen; offered in the settings menu when given
+   *  (`useViewerScreenSwitch` gives it only on a device with a touch screen). */
+  onUseTouchControls?: () => void;
 }
 
 export function RemoteViewerDesktop({
-  canvasRef, connection, settings, host, inputEnabled = true, overlays,
+  canvasRef, connection, settings, host, inputEnabled = true, overlays, onUseTouchControls,
 }: RemoteViewerDesktopProps) {
   const {
     connState, decoderStatus, sendMessage, reconnect,
@@ -66,6 +69,14 @@ export function RemoteViewerDesktop({
   const cssSize = canvasCssSize(viewStyle, customScale, frameSize);
 
   const overlayMessage = viewerOverlayMessage(connection);
+
+  // The host's own items, then the switch to the touch screen (last: it leaves this screen).
+  const menuActions = useMemo(() => [
+    ...(host.menuActions ?? []),
+    ...(onUseTouchControls
+      ? [{ id: "touch-controls", label: "Use touch controls", icon: <Hand className="size-3.5" />, onSelect: onUseTouchControls }]
+      : []),
+  ], [host.menuActions, onUseTouchControls]);
 
   return (
     <div
@@ -121,7 +132,7 @@ export function RemoteViewerDesktop({
         showCursor={showCursor}
         onSetShowCursor={setShowCursor}
         cursorToggle={host.cursorToggle !== false}
-        menuActions={host.menuActions}
+        menuActions={menuActions}
         onPrivacyUnavailable={host.onPrivacyUnavailable}
         menuNote={host.menuNote}
         audioOn={audioOn}

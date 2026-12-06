@@ -20,6 +20,8 @@ import type { InputBlocked } from "./remote-desktop-input-blocked-bar";
 import type { ViewStyle } from "./remote-desktop-view-style";
 import type { RemoteDesktopCursorSize } from "./remote-desktop-cursor-size";
 import type { HostFixCommand, HostMode, RemoteDisplay } from "./remote-viewer-host-types";
+import type { RemoteDesktopInputMode } from "./remote-desktop-touch-gesture-tracker";
+import type { ViewerScreenChoice } from "./remote-viewer-screen-choice";
 
 export type RemoteViewerConnState = "connecting" | "streaming" | "error" | "closed";
 
@@ -83,6 +85,14 @@ export interface RemoteViewerSettings {
   setCustomQualityMore: (more: boolean) => void;
   cursorSize: RemoteDesktopCursorSize;
   setCursorSize: (size: RemoteDesktopCursorSize) => void;
+  /** The touch screen's toggle: Touch taps where the finger is, Mouse moves a pointer like a
+   *  trackpad. Remembered per device. */
+  touchInputMode: RemoteDesktopInputMode;
+  setTouchInputMode: (mode: RemoteDesktopInputMode) => void;
+  /** Touch or desktop screen picked by hand on this device; `auto` follows the main pointer
+   *  (`remote-viewer-screen-choice.ts`). */
+  viewerScreen: ViewerScreenChoice;
+  setViewerScreen: (choice: ViewerScreenChoice) => void;
 }
 
 export interface RemoteViewerDisplayChoice {

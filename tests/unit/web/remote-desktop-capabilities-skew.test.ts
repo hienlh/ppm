@@ -79,7 +79,7 @@ describe("no call site reads a skew-prone field without going through the hook",
   test("nothing double-dots into caps past a single optional chain", async () => {
     const files = [
       "src/web/components/remote-desktop/remote-desktop-window-content.tsx",
-      "src/web/components/remote-desktop/remote-desktop-mobile-view.tsx",
+      "src/web/components/remote-desktop/remote-desktop-ppm-viewer.tsx",
       "src/web/components/remote-desktop/use-ppm-remote-viewer-inputs.ts",
     ];
     for (const file of files) {

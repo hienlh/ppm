@@ -22,6 +22,7 @@ import { letterboxedContentRect } from "./remote-desktop-coords";
 import { CURSOR_SIZE_PX } from "./remote-desktop-cursor-size";
 import { RemoteDesktopClipboardNotice } from "./remote-desktop-clipboard-notice";
 import { ViewerStateOverlay, viewerOverlayMessage } from "./remote-viewer-desktop";
+import { MousePointer2 } from "@/lib/icons";
 import type { RemoteViewerConnection, RemoteViewerHost, RemoteViewerSettings } from "./remote-viewer-contract";
 
 export interface RemoteViewerMobileProps {
@@ -36,13 +37,17 @@ export interface RemoteViewerMobileProps {
   onSas?: () => void;
   /** Rendered over the stage, under the toolbar (badges, notices). */
   overlays?: ReactNode;
+  /** Switches this device to the desktop screen; offered in More when given
+   *  (`useViewerScreenSwitch` gives it only where that screen fits). */
+  onUseDesktopControls?: () => void;
 }
 
 export function RemoteViewerMobile({
-  canvasRef, connection, settings, host, onClose, inputEnabled = true, onSas, overlays,
+  canvasRef, connection, settings, host, onClose, inputEnabled = true, onSas, overlays, onUseDesktopControls,
 }: RemoteViewerMobileProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [mode, setMode] = useState<RemoteDesktopInputMode>("mouse");
+  const mode: RemoteDesktopInputMode = settings.touchInputMode;
+  const { setTouchInputMode } = settings;
   const [keyBarOpen, setKeyBarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const display = host.display;
@@ -97,7 +102,14 @@ export function RemoteViewerMobile({
   const viewportInsets = useVisualViewport(true);
   const keyboardInset = viewportInsets?.keyboardInset ?? 0;
 
-  const toggleMode = useCallback(() => setMode((m) => (m === "mouse" ? "touch" : "mouse")), []);
+  const toggleMode = useCallback(() => setTouchInputMode(mode === "mouse" ? "touch" : "mouse"), [mode, setTouchInputMode]);
+  // The host's own items, then the switch to the desktop screen (last: it leaves this screen).
+  const menuActions = [
+    ...(host.menuActions ?? []),
+    ...(onUseDesktopControls
+      ? [{ id: "desktop-controls", label: "Use desktop controls", icon: <MousePointer2 className="size-3.5" />, onSelect: onUseDesktopControls }]
+      : []),
+  ];
   const openKeyboard = useCallback(() => { showKeyboard(); setKeyBarOpen(true); }, [showKeyboard]);
 
   const overlayMessage = viewerOverlayMessage(connection);
@@ -242,7 +254,7 @@ export function RemoteViewerMobile({
             // An action opens something of its own (a dialog), which the panel would sit under.
             menuNote={host.menuNote}
             onPrivacyUnavailable={host.onPrivacyUnavailable && (() => { setSettingsOpen(false); host.onPrivacyUnavailable!(); })}
-            menuActions={host.menuActions?.map((a) => ({ ...a, onSelect: () => { setSettingsOpen(false); a.onSelect(); } }))}
+            menuActions={menuActions.map((a) => ({ ...a, onSelect: () => { setSettingsOpen(false); a.onSelect(); } }))}
             cursorSize={cursorSize}
             onSetCursorSize={settings.setCursorSize}
             clipboardEnabled={clipboardSync}
