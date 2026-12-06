@@ -797,3 +797,29 @@ async fn a_reader_that_lags_only_during_the_turn_in_front_reports_its_own_turn_a
     assert_eq!(out.error, None);
     drop(st.tmp);
 }
+
+/// The reader falls behind as its message is taken, with the end of the turn in front still in what it can read: its
+/// turn starts at its own `user_message`, so neither that turn's text nor its `done` is taken for its own.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reader_that_lags_at_the_turn_boundary_reads_only_its_own_turn() {
+    let st = setup(json!([]));
+    set_test_stale_tail_on_take(&st.proj);
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    chat.submit(json!({"type":"message","content":"person","permissionMode":"default","clientMessageId":"person-1","_fromUserSocket":true}))
+        .unwrap();
+    let mut request = Request::new("internal", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let mut streamed = String::new();
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        internal_turn::run(&chat, &request, Duration::from_secs(60), |t| streamed.push_str(t), std::future::pending()),
+    )
+    .await
+    .expect("the internal turn ends");
+    assert!(out.ok, "{out:?}");
+    assert_eq!(out.text, "answer 2");
+    assert_eq!(streamed, "answer 2", "nothing of the turn in front reached the caller");
+    drop(st.tmp);
+}

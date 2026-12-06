@@ -1600,8 +1600,8 @@ struct Preview {
     /// Internal messages their sender gave up on before their turn (`DeliveryChat::withdraw`): dropped when the actor
     /// would take them.
     withdrawn: std::collections::HashSet<String>,
-    /// The client id of the message the actor took last (from the queue, or as it arrived), for an internal turn's
-    /// reader that fell behind the events (`DeliveryChat::taken`).
+    /// The client id of the message the actor took last (from the queue, or as it arrived), written after the event that
+    /// starts its turn, for an internal turn's reader that fell behind the events (`DeliveryChat::taken`).
     taken: Option<String>,
     /// Final-answer text of the running turn, up to 24,000 chars (+1 sentinel) for Design replies.
     full_answer_buf: String,
@@ -2670,6 +2670,14 @@ static TEST_FLOOD_ON_QUEUED_ACCEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new())
 #[cfg(test)]
 pub(crate) fn set_test_flood_on_queued_accept(folder: &std::path::Path) {
     TEST_FLOOD_ON_QUEUED_ACCEPT.lock().unwrap().push(folder.to_path_buf());
+}
+/// Chats of one folder that, as they take a message from the queue, first send a burst and then the tail of a turn
+/// ("stale" text, a success `done`): a reader falls behind with the turn in front's end still in its window.
+#[cfg(test)]
+static TEST_STALE_TAIL_ON_TAKE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn set_test_stale_tail_on_take(folder: &std::path::Path) {
+    TEST_STALE_TAIL_ON_TAKE.lock().unwrap().push(folder.to_path_buf());
 }
 
 /// A chat as scheduled delivery sees it: what it shows now, what it says, and a door for one message.
@@ -4251,10 +4259,19 @@ impl Turn {
     }
     fn take_queued(&mut self) -> Option<Value> {
         let (msg,entry) = self.queue.pop_front()?;
-        self.preview.lock().unwrap().taken=msg["clientMessageId"].as_str().map(str::to_owned);
         self.sync_next_origin();
         self.announce_queue();
+        #[cfg(test)]
+        if TEST_STALE_TAIL_ON_TAKE.lock().unwrap().iter().any(|f| *f == self.cwd) {
+            for _ in 0..600 {
+                let _ = self.events.send(json!({"type":"test_filler"}));
+            }
+            let _ = self.events.send(json!({"type":"text","content":"stale"}));
+            let _ = self.events.send(json!({"type":"done","sessionId":self.id,"resultSubtype":"success"}));
+        }
         self.emit(json!({"type":"user_message","content":msg["content"],"imageCount":entry["imageCount"],"clientMessageId":msg["clientMessageId"],"timestamp":jiff::Timestamp::now().to_string()}));
+        // After the event: a reader that finds its id here knows that event is in the channel or was dropped.
+        self.preview.lock().unwrap().taken=msg["clientMessageId"].as_str().map(str::to_owned);
         #[cfg(test)]
         if TEST_FLOOD_ON_TAKE.lock().unwrap().iter().any(|f| *f == self.cwd) {
             for _ in 0..600 {
@@ -4479,6 +4496,10 @@ impl Turn {
             accepted_event["queued"] = json!(queued);
         }
         self.emit(accepted_event);
+        if !queued {
+            // After the event, as `take_queued` does.
+            self.preview.lock().unwrap().taken = Some(client.to_owned());
+        }
         #[cfg(test)]
         if queued && TEST_FLOOD_ON_QUEUED_ACCEPT.lock().unwrap().iter().any(|f| *f == self.cwd) {
             for _ in 0..600 {
@@ -6118,7 +6139,6 @@ async fn run(
                 preview.notify_on_done=msg["_notifyOnDone"]==true;
                 preview.next_origin=None;
                 preview.turn_client_ids = if delivery.is_empty() { Vec::new() } else { vec![delivery.clone()] };
-                preview.taken = Some(delivery.clone()).filter(|d| !d.is_empty());
                 preview.reset_answer();
             }
             turn.server.collab_unread.taken(&delivery);
