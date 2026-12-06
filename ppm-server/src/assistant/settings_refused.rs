@@ -108,12 +108,22 @@ pub static UNCOVERED_CATEGORIES: &[Uncovered] = &[
     Uncovered { category: "remote-access", reason: "Use `public_link_set` and `port_forward_*`; the rest needs a sign-in only the user can do." },
     Uncovered { category: "schedules", reason: "Use the schedule tools (`schedules_list`, `schedule_save`, …)." },
     Uncovered { category: "shortcuts", reason: "Key bindings are edited in Settings → Keyboard Shortcuts." },
+    Uncovered { category: "web-browser", reason: "Turning it on starts a Chrome on this host, and its switches decide what that Chrome may open (this machine, the local network), whether it may be used through a public link, and whether AI chats may drive it: the user changes them in Settings → Web Browser." },
     Uncovered { category: "journal", reason: "The daily summary's switch and time are set in Settings → Journal; chats write pages through the journal tools." },
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TS `d9655127` lists the Web Browser area, between Shortcuts and Journal, as one the user changes in PPM.
+    #[test]
+    fn the_web_browser_area_is_changed_elsewhere() {
+        let order: Vec<&str> = UNCOVERED_CATEGORIES.iter().map(|u| u.category).collect();
+        let at = order.iter().position(|c| *c == "web-browser").expect("web-browser is listed");
+        assert_eq!((order[at - 1], order[at + 1]), ("shortcuts", "journal"));
+        assert!(UNCOVERED_CATEGORIES[at].reason.ends_with("the user changes them in Settings → Web Browser."));
+    }
 
     #[test]
     fn secrets_and_exposure_settings_are_refused_including_wildcards_and_descendants() {

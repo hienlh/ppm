@@ -23,10 +23,12 @@ scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$scratch"' EXIT
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" \
     "$scratch/home" "$scratch/reference" "$scratch/rust" "$scratch/web" "$scratch/fixtures"
-# The TS the suite compares against: b22b8718, except the suites ported against 76b70b9d1.
+# The TS the suite compares against: b22b8718, except the suites ported against 76b70b9d1 or d9655127.
 # PPM_TS_REF overrides both.
 case "$suite" in
     p15-cli-d-net) default_ts_ref=76b70b9d182749e427455d8c2b9d07eeff3a5d11 ;;
+    # family3 reserves `console-host` from extension aliases, which TS reserves from d9655127.
+    p15-cli-d-family3) default_ts_ref=d9655127f128a08c3bab5897becd02581b66dbf4 ;;
     *) default_ts_ref=b22b8718a85105537545ea20077409a2586a75a9 ;;
 esac
 git -C "$reference" archive "${PPM_TS_REF:-$default_ts_ref}" src packages assets package.json | tar -x -C "$scratch/source"

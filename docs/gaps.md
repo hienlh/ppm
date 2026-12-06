@@ -1,69 +1,83 @@
-# Feature Gaps & Stub Audit (`ppm-rs` vs TypeScript `b22b8718`)
+# Feature Gaps & Stub Audit (`ppm-rs` vs TypeScript `d9655127`)
 
-Audited on `main@94ebcf09`, refreshed against `main@a8910735`, and re-audited completely on `main@103e0a4f` (final pre-test gap sweep, updated for `p15-tg-cards-rest`) against read-only TypeScript reference `~/Projects/ppm` at `b22b8718`.
+Re-audited on **2026-12-06**, `main@cbe3d025`, against the read-only TypeScript reference `~/Projects/ppm` at `d9655127` (spec ref in the PM's common constraints). The previous audit (`main@103e0a4f`, TS `b22b8718`, 2026-12-03) is superseded.
 
-Sources combined:
-1. Full stub-marker grep across `ppm-server/src` and `ppm-walk/src`: `NOT_IMPLEMENTED`, `not available`, `not in this build` / `unavailable in this build`, `not supported`, `todo!`, `unimplemented!`, `TODO`/`FIXME`, `not ported`, `not yet`.
-2. Complete route inventory diff: all 763 TS HTTP routes (`src/server/index.ts` + `src/server/routes/**`) and all 10 WebSocket paths against `ppm-server/src`.
-3. Complete 7-endpoint MCP `tools/list` diff (`ppm-design`, `ppm-tabs`, `ppm-db`, `ppm-specs`, `ppm-sessions`, `ppm-assistant`, `ext-mcp`).
-
----
-
-## 1. Coverage Snapshot (`main@103e0a4f`)
-
-- **HTTP routes**: **763/763** TS routes accounted for in Rust (**0 missing**; all 6 `bootstrap/routes.json` entries are `"deferred": true` so 0 bootstrap stubs remain active).
-- **WebSocket paths**: **10/10** match (**0 missing**: `/ws/health`, `/ws/global`, `/ws/extensions`, `/ws/remote-desktop`, `/ws/web-browser`, `/ws/android`, `/ws/project/{project}/{terminal,chat,group}/{id}`, `/ws/project/{name}/lsp`).
-- **MCP `tools/list`**:
-  - `ppm-design`: **1/1** (0 missing)
-  - `ppm-tabs`: **26/26** (0 missing)
-  - `ppm-db`: **3/3** (0 missing)
-  - `ppm-specs`: **10/10** (0 missing)
-  - `ext-mcp`: dynamic toolset proxy (0 missing)
-  - `ppm-assistant`: **64/75** on `main@103e0a4f` (remaining 11 are in flight: 5 DB tools + 6 UI tools)
-  - `ppm-sessions`: **15/32** (17 missing tools tracked below)
+Method:
+1. Stub-marker grep across `ppm-server/src`: `not available`, `Not in this build` / `unavailable in this build`, `not supported`, `NOT_IMPLEMENTED`, `todo!`, `unimplemented!`, `TODO`/`FIXME`, `not ported`, `not yet`, `deferred`.
+2. The 03/12 gap list, item by item, against `main` (merge check of each branch plus a code read of each site).
+3. MCP `tools/list`: every tool name from TS `sessionServerToolDefinitions()` (34), `ASSISTANT_TOOL_DEFINITIONS` (76) and `TAB_TOOLS_MCP_TOOL_DEFINITIONS` (22), dumped from the TS module and looked up in `ppm-server/src`.
+4. HTTP routes added to TS between `b22b8718` and `d9655127` (`console-host`, `chat/sessions/:id/permission-mode`, `assistant/cards/:id/rules-change`, `upgrade/channel`, `approval-rules/hard-limits-in-bypass`, project mode/approval settings validation).
+5. Server-side TS code that changed between `76b70b9d1` (the ref most Rust ports cite) and `d9655127`: three files.
+6. A behaviour check of the subsystems the route/tool inventory cannot see (file-change capture, per-platform collectors, Remote Desktop drivers), and of the open rows of `docs/deviations.md`.
 
 ---
 
-## 2. Active Gaps & Assigned Slices (`main@103e0a4f`)
+## 1. Coverage Snapshot (`main@cbe3d025`)
 
-| Gap | Rust file:line | TS counterpart (`b22b8718`) | Status / rough size | `deviations.md` row? |
-|---|---|---|---|---|
-| Prompt schedule runner non-Claude/Codex providers (`mock`, `cursor`, `antigravity`) | `schedules/run.rs:270` | `src/services/scheduler-runner.ts:17,24,50` | Active on `p15-final-gaps` (Small) | No |
-| `ppm-sessions` MCP `design_screenshot` (1 tool; `design_shots.rs` serves stored PNGs only) | `collab/tools.json`, `specs/mcp.rs:195-305`, `design_shots.rs` | `src/services/session-collab/collab-design-shot.ts` (86L) + `src/services/design/shots/{design-shots.service,headless-browser}.ts` (527L) | Active on `p15-final-gaps` (Small–medium) | No |
-| `ppm-sessions` MCP `org_rules_propose` & `org_member_update` (2 tools) | `collab/tools.json`, `specs/mcp.rs:195-305` | `src/services/session-collab/collab-org-*.ts` (380L) + `org-agent-cards.ts` (81L) + `org-rules-propose.ts` (252L) | Active on `p15-final-gaps` (Medium) | No |
-| `ppm-sessions` MCP 5 `manager_spec_*` tools (`status`, `review`, `task`, `run`, `setup`) | `collab/tools.json`, `specs/mcp.rs:195-305` | `src/services/manager-approvals/*.ts` (1,008L) | Assigned separately (Medium–large) | No |
-| `ppm-sessions` MCP 9 remaining `ppm_task_*` tools (`list`, `get`, `project`, `update`, `close`, `reorder`, `undo`, `project_update`, `notify_manager`) | `collab/tools.json`, `specs/mcp.rs:245,301`, `tasks/mcp_create.rs` | `src/services/ppm-tasks/tools/*.ts` (1,232L) | Assigned separately (Medium–large) | No |
-| `ppm-assistant` MCP 5 DB tools (`db_list_connections`, `db_query`, `db_connection_{save,delete,test}`) + 6 UI tools (`ui_close_tab`, `ui_reveal_path`, `ui_open_file_browser`, `ui_read_tab`, `ui_list_commands`, `ui_run_command`) | `assistant/mcp.rs`, `assistant/full_mode.rs` | `src/services/assistant-mcp/assistant-{db,ui}-*.ts` | In flight (`p15-assistant-db`, `p15-assistant-ui`) | No |
-| Allowed-tools | `chat/` | `src/providers/` | In flight (`p8-allowed-tools`; `p15-tg-cards-rest` closed below) | No |
-| Remote Desktop live capture & input on macOS (`avfoundation`/`CGEvent`) and Windows (`gdigrab`/`SendInput`/helper) | `remote_desktop/session.rs:281-303`, `host.rs:996-1000`, `backend.rs:1948-1985` | `src/services/remote-desktop/remote-desktop-{capture-input,input-darwin,input-win32,displays-win32}.ts`, `win32-helper/` | Deferred platform-driver slice (Large) | **Yes** (`docs/deviations.md`, macOS & Windows rows) |
+- **Stub markers**: no `todo!`, `unimplemented!`, `Not in this build` or `not ported` left in `ppm-server/src`. Every `not available` / `not supported` / `NOT_IMPLEMENTED` hit is a TS-exact refusal (§5) except the two macOS sites in §3.
+- **HTTP routes**: the 763 routes of `b22b8718` stay covered (previous audit); every route TS added up to `d9655127` is present (`ops/console_host.rs`, `chat/mode_change.rs`, `assistant/cards.rs`, `ops/upgrade.rs`, `smart_approval/hard_limits_in_bypass.rs`, `smart_approval/project_settings.rs`).
+- **WebSocket paths**: 10/10.
+- **MCP tool names**: `ppm-sessions` 34/34, `ppm-assistant` 76/76, `ppm-tabs` 22/22 static (+ dynamic browser/journal/history tools), `ppm-db` 3/3, `ppm-specs` 10/10, `ppm-design` 1/1.
 
 ---
 
-## 3. Recently Closed on `main` (Since `a8910735`)
+## 2. The 03/12 List
 
-- **Theme import (`source: "url"` & `"vsix"`)**: ported in `basic/appearance.rs` + `basic/theme_import.rs` (SSRF-safe HTTPS fetch + bounded VSIX extraction).
-- **Telegram Assistant parity**: `/team` deck (`assistant/telegram/team.rs`), silent-send card reminders (`card_reminders.rs`), DB/waiting notices (`db_notices.rs`), quiet-while-at-PPM turn silencing (`bridge.rs` → `mirror.rs`/`turn_renderer.rs`), follow-up path-link priming (`card_followups.rs` + `path_links.rs`), multi-photo card-reply album grouping (`inbound.rs`), rules-change `Approve`/`Revert` actions (`card_relay.rs`, `card_replies.rs`), shared per-bot `getUpdates` connect coordinator (`notifications/connect.rs`, `assistant/telegram/connect.rs`), and `p15-tg-cards-rest` (`Relay::overdue`, `superseded_thread`, idempotent `assistant_cards.outbound_error` persistence & import, and `send_pointer` fallback on dropped threaded reply cards; paired in `p8-telegram-cards-rest`).
-- **Voice pipeline (8a/8b/8c)**. Closed across `speech/{voice,voice_hints,voice_understood,voice_chat_learning,gpu}.rs`, `voice_settings.rs`, `basic/chat_misc.rs`, `tab_tools/turn_admission.rs`, `assistant/chat_control.rs`, and `assistant/telegram/voice_live.rs`: Haiku clean-up & edit learning, auto-vocabulary, Whisper GPU preference/CPU retry, web card voice receipt HMAC verification, atomic Telegram enable persistence, `<ppm-voice-hints-v1>` encode/decode/attachment/stripping, and chat self-learning from `"Hiểu là: ..."` lines (`p8-voice-parity` Scenarios A–D).
-- **Assistant settings install tools**: `settings_install` & `settings_install_status` (`assistant/settings_install_tools.rs`, merged at `103e0a4f`).
-- **Schedule proposals & `p15-gaps`**: `schedules/proposals.rs`, 6 `session_schedule_*` tools, Codex `completeOnce` for commit messages, `ctx.ai.ask`, Codex prompt schedules, `create_session { design }`, and `card_followup.rs` plain-text preview.
-- **Stale doc comments**: `assistant/restart_news.rs:11-12` updated to match live `assistant/restart_scan.rs` wiring in `assistant/startup.rs:676-688`, and `assistant/telegram/card_relay.rs` `outbound_error` comment updated.
+| Item | State on `main@cbe3d025` | Where |
+|---|---|---|
+| Telegram `/team`, `/cards`, approval cards, card relay, card replies, connect poller, turn renderer, live voice | Done | `assistant/telegram/{team,cards_desk,approval_cards,card_relay,card_replies,connect,turn_renderer,voice_live}.rs`, wired in `bridge.rs:380-400`; `notifications/connect.rs`. The `p15-tg-cards-rest` work landed patch-equivalent (`git cherry`: 17 of 19 commits; the 2 left are superseded cutover ops commits). |
+| Codex commit message 502 | Done | `git/message.rs:115-134` (Codex `completeOnce` through `codex::extension_completion_with_cli`; 502 only on a real Codex failure, as TS) |
+| Prompt schedules on other providers; `ctx.ai.ask` | Done | `schedules/run.rs:246-260` (`mock`, `cursor`, `antigravity`); `schedules/script/{ctx.rs,harness.js}` |
+| Create a design session | Done | `collab/create.rs:85,271` (`create_session { design }`) |
+| Theme import from URL / VSIX | Done | `basic/theme_import.rs`, `basic/appearance.rs` |
+| `session_schedule_propose_script` | Done | `collab/schedules.rs:33`, `schedules/proposals.rs` |
+| Card follow-up preview | Done | `assistant/card_followup.rs` |
+| macOS: folder ZIP download 404 | Done | `a868a3cc` (stream ZIP from the open tempfile handle) |
+| macOS: `git/repos` answers `/private/var` | Done | `8e1d9635` (keep the registered project path, confine by the canonical one) |
+| `ppm-sessions` `design_screenshot`, org tools, `manager_spec_*`, `ppm_task_*`; Assistant DB/UI tools; Windows Remote Desktop capture/input | Done | merged (`p15-final-gaps`, `p15-org-tools`, `p15-manager-spec-tools`, `p15-ppm-task-tools`, `p15-assistant-db`, `p15-assistant-ui`, `p15-win-rd`, `p15-win-rd-input`) |
 
 ---
 
-## 4. Verified Parity Sites from Stub-Marker Audit
+## 3. Open Gaps
+
+| # | Gap | Rust | TS (`d9655127`) | Size | Plan |
+|---|---|---|---|---|---|
+| G1 | **Shell commands' file changes are not captured.** A file changed by a Bash / PowerShell command (`sed -i`, `git mv`, a generator, `rm`) never enters a chat's file-change list, so it cannot be reviewed, reverted or blamed. Only `Write`/`Edit`/`MultiEdit`/`NotebookEdit` are hooked. | `basic/file_changes/capture.rs:13-30` (hooks list), `:32-36` (`observe` ignores every other tool) | `src/services/session-file-baselines/shell-change-tracker.ts` (514 L: repo snapshot by `git status --porcelain=v2 -z` before the command, pre-images under a budget, settle after, `filesystemNow` ctime clock fix from `d9655127`), called from `claude-agent-sdk.ts:1675-1676` and `noteFileToolWrite` | Large (~600–800 L Rust + paired suite) | Separate chat |
+| G2 | **macOS full metrics tier missing.** `?processes=1` on darwin has no collector: no process table, devices, sensors, GPU, Wi-Fi, per-process I/O/net. Only the light tier (`metrics.rs` `darwin_host`: CPU, memory, uptime, brand) is ported. | `metrics_full.rs:9-13` (Windows + Linux collectors only) | `src/services/system-metrics/*-darwin.ts` (22 files, ~4,000 L: `process-collector-darwin`, `device-collector-darwin`, `smc-darwin`, `ioreport-darwin`, `gpu-darwin`, `wifi-darwin`, …) | Large, needs the Mac | Separate chat (Mac over Tailscale) |
+| G3 | **macOS process Details answer "PID n is no longer running" for a live process.** `supports_process_details("darwin")` is true, but `details_of` reads `/proc`, which macOS lacks — the exact trap TS documents in `system-metrics/CLAUDE.md`. | `basic/system_procs.rs:319,738` | `src/services/system-metrics/process-details-darwin.ts` (166 L, `ps` positional parse) | Small–medium (~200 L) |  **Fixed on `p15-gaps-2026-12` (`46dccc30`).** |
+| G4 | **macOS Remote Desktop capture and input.** Capabilities, displays and TCC actions are ported; capture falls into `_ => "screen capture is not supported on this platform"`, and there is no `CGEvent` input. | `remote_desktop/session.rs:308` | `remote-desktop-capture-input.ts` (`avfoundation` by device name), `remote-desktop-input-darwin.ts` (200 L) | Medium (~400 L), needs the Mac | Separate chat (Mac) — `docs/deviations.md` row "Remote Desktop on macOS" |
+| G7 | **Windows Remote Desktop headless helper not ported.** Capture, input and session rows are ported (Stage 2), but `reattach` and `display-on` always answer "The headless helper is not set up for this Windows user.", and nothing installs the helper. | `remote_desktop/host.rs` `run_host_action` | `src/services/remote-desktop/win32-helper/` (17 files, 1,850 L: install plan and script, helper service, virtual display driver catalog and lease, rescue) | Large, needs the Windows VM | Separate chat |
+| G5 | Assistant `settings_*` "elsewhere" list lacks `web-browser` (added in TS `d9655127`). | `assistant/settings_refused.rs:100-112` | `settings-catalog-refused.ts:72` | Tiny |  **Fixed on `p15-gaps-2026-12` (`266bb849`).** |
+| G6 | `console-host` is not a reserved CLI name, so an extension may contribute a `ppm console-host` alias that shadows the built-in. | `cli/slice_d/ext_alias.rs:25-31` | `src/shared/cli-builtin-commands.ts:13` (added in `d9655127`) | Tiny |  **Fixed on `p15-gaps-2026-12` (`a231beb9`).** |
+
+---
+
+## 4. Stale Rows in `docs/deviations.md` (reworded on this branch)
+
+Checked against the code; these rows described gaps that are closed:
+
+- "File changes (7 routes) … 501": all 8 routes are implemented (`basic/file_changes.rs:34-40`, `chat/change_count.rs`), blame included (`file_changes/comparison.rs`). The remaining hole is G1.
+- "Chat account, slash cache … Account binding refuses": binding is implemented (`basic/chat_misc.rs:212`, `accounts::bind`); the slash cache is a no-op because nothing is cached (TS-visible answer is the same).
+- "Chat list … without collapsing `kind='edit'` branch trees": collapsed (`chat/branches.rs:177`, `chat/sessions.rs:606`).
+- "Chat turns … search excludes Codex; fork … no extension-binding carry, no Codex at-message fork": search indexes Codex (`basic/chat_search.rs:29,216,240`), fork carries the binding and forks Codex (`basic/chat_fork.rs:97-129`).
+- "Remote Desktop on Windows … Still deferred to Stages 2–3": `win32_capture.rs`, `win32_input.rs`, `win32_session*.rs`, `win32_integrity.rs` are on main (the headless helper is not: G7).
+
+---
+
+## 5. Verified Parity Sites from Stub-Marker Audit
 
 Every remaining `not available` / `not supported` / `NOT_IMPLEMENTED` hit in `ppm-server/src` matches TS behavior under the same runtime/platform/settings condition:
 
 | Rust file:line | TS counterpart (`b22b8718`) | Reason it is parity |
 |---|---|---|
 | `android/h2_grpc.rs:107` | Android emulator local gRPC | Local emulator sends uncompressed gRPC frames; explicit frame-flag guard. |
-| `antigravity/usage.rs:249` | `src/providers/antigravity/antigravity-usage.ts:247` | Exact runtime error when Antigravity LS is unreachable. |
+| `antigravity/usage.rs:263` | `src/providers/antigravity/antigravity-usage.ts:247` | Exact runtime error when Antigravity LS is unreachable. |
 | `assistant/card_actions.rs:144,352` | `src/services/assistant-cards/assistant-card-actions.ts:83` | Exact 503 guard when chat control is absent; live server installs it in `main.rs`. |
 | `assistant/git_history_tools.rs:180` | `src/services/assistant-mcp/assistant-git-history-plan.ts:119` | Exact refusal for merge-commit cherry-pick/revert. |
 | `assistant/open_tab_target.rs:219` & `database/assistant_proof/connections.rs:81` | `src/services/assistant-mcp/assistant-db-tools.ts:63` | Exact refusal when per-connection `ai_access == 0`. |
 | `assistant/report_tools.rs:64` | `src/services/assistant-cards/manager-report-tool.ts:123` | Exact refusal when Settings → Tools → Cards withdrawal is off. |
-| `assistant/system_tools.rs:1442` | `src/services/assistant-mcp/assistant-system-resources-tool.ts:127` | Exact `win32` `lowMemoryEvents` string. |
-| `assistant/telegram/card_replies.rs:68,71,85` | `src/services/assistant-telegram/assistant-telegram-card-replies.ts` | Null-object `NoActions` test fallback; `bridge.rs:401` wires `LiveActions`. |
+| `assistant/system_tools.rs:1920` | `src/services/assistant-mcp/assistant-system-resources-tool.ts:127` | Exact `win32` `lowMemoryEvents` string. |
+| `assistant/telegram/card_replies.rs:69,72,86` | `src/services/assistant-telegram/assistant-telegram-card-replies.ts` | Null-object `NoActions` test fallback; `bridge.rs:401` wires `LiveActions`. |
 | `assistant/telegram/client.rs:46,50` | `src/services/assistant-telegram/assistant-telegram-client.ts` | Trait mock defaults; live `Curl` overrides both. |
 | `assistant/telegram/commands.rs:138,142,150` | `src/services/assistant-telegram/assistant-telegram-commands.ts:129-133` | Exact fallbacks; `bridge.rs:383-385` wires `desk`, `tasks`, and `team`. |
 | `assistant/telegram/photos.rs:81` | `src/services/assistant-telegram/assistant-telegram-photos.ts:68` | Exact unsupported image format refusal. |
@@ -72,8 +86,14 @@ Every remaining `not available` / `not supported` / `NOT_IMPLEMENTED` hit in `pp
 | `database/driver.rs:348,516` | PostgreSQL / MySQL drivers on Windows | Unix domain socket paths are not supported on Windows. |
 | `database/mcp/mod.rs:281` | `src/services/db-ai-tools/db-ai-connections.ts:44` | Exact refusal when `ai_access == 0`. |
 | `files/media.rs:146` | `src/server/helpers/media-route-handlers.ts:73` | Real transcoding runs at `:150-294`; 501 matches TS when ffmpeg/H.264 encoder is absent. |
-| `notifications/http.rs:116` | Bun `fetch()` in push/ntfy/telegram | Runtime spawn error if host lacks `curl` binary. |
-| `platform.rs:1810` | Node `process.kill` on Windows | POSIX-only signals are unsupported on Windows. |
-| `remote_desktop/backend.rs:831,890,922,946` & `host.rs:617` | `remote-desktop-x11.ts:206`, `remote-desktop-audio.ts:96` | Runtime `libX11` load guard and non-Linux audio string parity. |
+| `notifications/http.rs:122` | Bun `fetch()` in push/ntfy/telegram | Runtime spawn error if host lacks `curl` binary. |
+| `platform.rs:1820` | Node `process.kill` on Windows | POSIX-only signals are unsupported on Windows. |
+| `remote_desktop/backend.rs:892,951,983,1007` & `host.rs` | `remote-desktop-x11.ts:206`, `remote-desktop-audio.ts:96` | Runtime `libX11` load guard and non-Linux audio string parity. |
 | `schedules/cron.rs:20,23` | `croner` 9 in TS | Explicitly rejects `+`/`W` to match TS `croner` 9 parsing. |
-| `specs/mcp.rs:279` & `tasks/mcp_create.rs:167` | `src/services/ppm-tasks/tools/ppm-task-tool-caller.ts:98` | Exact refusal for design and extension-bound chats. |
+| `specs/mcp.rs:313` & `tasks/mcp_tools.rs:196` | `src/services/ppm-tasks/tools/ppm-task-tool-caller.ts:98` | Exact refusal for design and extension-bound chats. |
+| `basic/system_procs.rs:333,782` (Windows) | `src/server/routes/resources.ts:155` | Exact 501 when `supportsProcessDetails()` is false (Windows). macOS is **not** parity, see §3. |
+| `cli/slice_c/console_host.rs:129` | `src/cli/commands/console-host-cmd.ts:17` | Exact text for a host without the Console Host service. |
+| `ops/console_host.rs:239` | `src/server/routes/console-host.ts:83` | Exact 403 refusal from an AI chat. |
+| `assistant/db_tools.rs:193`, `db_connection_tools.rs:218`, `database/assistant_exec.rs:209`, `cli/slice_c/db/{conn,data}.rs` | `src/services/assistant-mcp/assistant-db-tools.ts`, `src/cli/commands/db-*.ts` | Exact refusal / note for a connection with `ai_access == 0`. |
+| `supervisor/autostart.rs:714,951` | `src/services/autostart-register.ts` | Fallback message when `launchctl` / `schtasks` print nothing. |
+| `remote_desktop/session.rs:290` (Linux, no session) | `remote-desktop-capture-input.ts` | Same refusal with no X11/Wayland session. The `_ =>` arm at `:308` is reached on macOS: see §3. |

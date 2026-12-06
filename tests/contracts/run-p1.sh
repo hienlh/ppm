@@ -52,6 +52,8 @@ case "$suite" in p15-warm-cli|p2-chat-mode|sweep-fallback|p15-system-hardware|p1
 # those read 76b70b9d1. PPM_TS_REF overrides both.
 case "$suite" in
     basic-big-transcripts|basic-codex-history|basic-codex-turns|p8-assistant-tools-schedules|p8-assistant-tools-hub-org|p8-tab-tools|p8-assistant|p10-antigravity-chat|p8-shared-context|p10-settings|p6-controls|p10-account-switch|p8-assistant-tools-chat-mode|p2-chat-mode|p8-remembered-approvals|p8-schedules|p10-vault) default_ts_ref=76b70b9d182749e427455d8c2b9d07eeff3a5d11 ;;
+    # Steps that cover what d9655127 changed: the settings tools' web-browser area.
+    p8-settings-mcp) default_ts_ref=d9655127f128a08c3bab5897becd02581b66dbf4 ;;
     *) default_ts_ref=b22b8718a85105537545ea20077409a2586a75a9 ;;
 esac
 ts_ref=${PPM_TS_REF:-$default_ts_ref}
