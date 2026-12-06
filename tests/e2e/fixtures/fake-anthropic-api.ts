@@ -54,8 +54,13 @@ function lastUserMessageText(body: any): string {
   return "";
 }
 
-function streamReply(text: string, model: string, chunkDelayMs: number): ReadableStream<Uint8Array> {
+/** The thinking a "think fixture" prompt streams first. The real API sends each `thinking_delta` empty unless the
+ * request asks for `display: "summarized"` (measured against CLI 2.1.322), so the fake does the same. */
+const FIXTURE_THOUGHTS = ["Weighing the question, ", "then the answer."];
+
+function streamReply(text: string, model: string, chunkDelayMs: number, thinking?: { shown: boolean }): ReadableStream<Uint8Array> {
   const words = text.split(" ");
+  const at = thinking ? 1 : 0;
   return new ReadableStream({
     async start(controller) {
       const id = `msg_fake_${crypto.randomUUID().slice(0, 8)}`;
@@ -64,14 +69,25 @@ function streamReply(text: string, model: string, chunkDelayMs: number): Readabl
         type: "message_start",
         message: { id, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage },
       }));
-      controller.enqueue(sse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }));
+      if (thinking) {
+        controller.enqueue(sse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } }));
+        for (const thought of FIXTURE_THOUGHTS) {
+          controller.enqueue(sse("content_block_delta", {
+            type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: thinking.shown ? thought : "" },
+          }));
+          await Bun.sleep(50);
+        }
+        controller.enqueue(sse("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "fixture-signature" } }));
+        controller.enqueue(sse("content_block_stop", { type: "content_block_stop", index: 0 }));
+      }
+      controller.enqueue(sse("content_block_start", { type: "content_block_start", index: at, content_block: { type: "text", text: "" } }));
       for (const [i, word] of words.entries()) {
         controller.enqueue(sse("content_block_delta", {
-          type: "content_block_delta", index: 0, delta: { type: "text_delta", text: (i ? " " : "") + word },
+          type: "content_block_delta", index: at, delta: { type: "text_delta", text: (i ? " " : "") + word },
         }));
         if (chunkDelayMs) await Bun.sleep(chunkDelayMs);
       }
-      controller.enqueue(sse("content_block_stop", { type: "content_block_stop", index: 0 }));
+      controller.enqueue(sse("content_block_stop", { type: "content_block_stop", index: at }));
       controller.enqueue(sse("message_delta", {
         type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: words.length },
       }));
@@ -127,7 +143,8 @@ export function startFakeAnthropicApi(opts: { firstToken: string; slowChunkDelay
             usage: { input_tokens: 12, output_tokens: 8 },
           });
         }
-        return new Response(streamReply(reply, body?.model ?? "claude-fake", slow ? slowDelay : 0), {
+        const thinks = /\bthink fixture\b/i.test(prompt) && body?.thinking && body.thinking.type !== "disabled";
+        return new Response(streamReply(reply, body?.model ?? "claude-fake", slow ? slowDelay : 0, thinks ? { shown: body.thinking.display === "summarized" } : undefined), {
           headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
         });
       }

@@ -308,7 +308,9 @@ if argv and argv[0] == "acp":
             return
 
         # Default / HELLO turn: thinking + tool_call + tool_result + text + usage
-        notify_update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking..."}})
+        # Two chunks, as the agent streams its thought (ppm/30: each reaches the chat as its own `thinking` event).
+        notify_update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "think"}})
+        notify_update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "ing..."}})
         notify_update(
             sid,
             {

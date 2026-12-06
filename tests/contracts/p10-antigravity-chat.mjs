@@ -124,6 +124,12 @@ for (const side of ["ts", "rs"]) {
     "thinking...",
     `${side}: thinking mismatch`,
   );
+  // ppm/30: each thought chunk streams as its own `thinking` event, before the answer and `done`.
+  assert.ok(helloFrames.filter((f) => f.type === "thinking").length >= 2, `${side}: thinking should stream chunk by chunk`);
+  assert.ok(
+    helloFrames.findLastIndex((f) => f.type === "thinking") < helloFrames.findIndex((f) => f.type === "done"),
+    `${side}: thinking before done`,
+  );
   const toolUse = helloFrames.find((f) => f.type === "tool_use");
   assert.ok(toolUse, `${side}: expected tool_use`);
   assert.equal(toolUse.tool, "Read", `${side}: read_file maps to Read`);

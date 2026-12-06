@@ -130,5 +130,32 @@ for(const [port,home,file,sql] of [
     assert.deepEqual(normStatus,catalogs.get("/api/chat/sessions/status?project=codex-fixture"),"codex global status parity");
     console.log("PASS paired /api/chat/sessions/status?project=codex-fixture");
   }
+  {
+    // ppm/30: Codex's reasoning summary reaches the chat as it streams, a `thinking` event per delta (and a blank line
+    // per new section, TS `mapCodexEvent`) before the answer and `done`. A project of its own keeps the status count above.
+    const thinkRoot=mkdtempSync("/tmp/codex-thinking-");
+    await post("/api/projects",{name:"codex-thinking",path:thinkRoot});
+    const {id:thinkId}=await post("/api/project/codex-thinking/chat/sessions",{providerId:"codex",title:"Thinking"});
+    const frames=[];
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/codex-thinking/chat/"+thinkId+"?providerId=codex&token="+encodeURIComponent(token));
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{ws.close();reject(Error("thinking turn timed out on "+port+": "+frames.map(f=>f.type)))},35000);
+      let sent=false;
+      ws.onmessage=e=>{
+        const f=JSON.parse(e.data);frames.push(f);
+        if(f.type==="session_state"&&!sent){sent=true;ws.send(JSON.stringify({type:"message",content:"think fixture",model:"gpt-5.1-codex-mini",clientMessageId:crypto.randomUUID(),permissionMode:"default"}));}
+        if(f.type==="error"){clearTimeout(timer);ws.close();reject(Error("port "+port+": "+f.message));}
+        if(f.type==="done"){clearTimeout(timer);ws.close();resolve();}
+      };
+    });
+    const thoughts=frames.filter(f=>f.type==="thinking");
+    assert(thoughts.length>=2,"thinking deltas on "+port+": "+frames.map(f=>f.type).join(","));
+    assert(frames.findLastIndex(f=>f.type==="thinking")<frames.findIndex(f=>f.type==="text"),"thinking streams before the answer on "+port);
+    assert.equal(thoughts.map(f=>f.content).join(""),"\n\nWeighing the question.\n\nThen the answer.");
+    const shape=JSON.stringify(thoughts.map(f=>Object.keys(f).sort()));
+    if(port===rsPort)catalogs.set("thinking-shape",shape);
+    else assert.equal(shape,catalogs.get("thinking-shape"),"thinking event shape parity");
+    console.log("PASS port",port,"Codex reasoning summary streams as thinking events before done");
+  }
 
 }

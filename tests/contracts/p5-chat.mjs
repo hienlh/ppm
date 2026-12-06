@@ -73,6 +73,30 @@ for (const [port, home, file, sql] of [
     }
     console.log("PASS port",port,now?"Claude explicit Send now delivers the follow-up":"Claude plain send runs after the active turn");
   }
+  if(!restarting){
+    // ppm/30: the thinking the model streams reaches the chat as it streams, a `thinking` event per delta before `done`.
+    // The fake API sends text in each delta only when the CLI asks for `display: "summarized"`, as the real one does.
+    const [,thinkingChat]=await request("/api/project/review/chat/sessions",{providerId:"claude",title:"Thinking"});
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/review/chat/"+thinkingChat.data.id+"?providerId=claude&token="+encodeURIComponent(token));
+    const frames=[];
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{ws.close();reject(Error("thinking turn timed out on "+port+": "+frames.map(f=>f.type)))},20000);
+      ws.onmessage=e=>{
+        const f=JSON.parse(e.data);frames.push(f);
+        if(f.type==="session_state" && frames.filter(x=>x.type==="session_state").length===1)ws.send(JSON.stringify({type:"message",content:"think fixture",permissionMode:"default",clientMessageId:crypto.randomUUID()}));
+        if(f.type==="done"){clearTimeout(timer);ws.close();resolve();}
+      };
+    });
+    const thoughts=frames.filter(f=>f.type==="thinking");
+    assert(thoughts.length>=2,"thinking deltas on "+port+": "+frames.map(f=>f.type).join(","));
+    assert(frames.findLastIndex(f=>f.type==="thinking")<frames.findIndex(f=>f.type==="text"),"thinking streams before the answer on "+port);
+    assert.equal(thoughts.map(f=>f.content).join(""),"Weighing the question, then the answer.");
+    const shape=JSON.stringify(thoughts.map(f=>Object.keys(f).sort()));
+    if(port===8305)globalThis.tsThinkingShape=shape;
+    else assert.equal(shape,globalThis.tsThinkingShape,"thinking event shape parity");
+    assert.equal(frames.filter(f=>f.type==="text").map(f=>f.content).join(""),"Reply to: think fixture");
+    console.log("PASS port",port,"Claude thinking streams as thinking events before done");
+  }
   const url="ws://127.0.0.1:"+port+"/ws/project/review/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token);
   for(const [content,cancel] of restarting?[["fixture after restart",false]]:[["fixture hello",false],["slow fixture answer",true],["fixture followup",false]]) {
     const frames=[];

@@ -26,17 +26,33 @@ class Backend(BaseHTTPRequestHandler):
         answer = text
         if "structured retry fixture" in prompt:
             answer = '{"marker":"ok"}' if "previous answer did not fit" in prompt else "missing JSON"
+        # ppm/30: "think fixture" streams a reasoning summary first, in two sections of two deltas, but only when the
+        # request asks for one (`reasoning.summary`), as the Responses API does.
+        summary = (body.get("reasoning") or {}).get("summary")
+        thoughts = [["Weighing ", "the question."], ["Then ", "the answer."]] if "think fixture" in prompt and summary not in (None, "none") else []
+        at = 1 if thoughts else 0
         message = {"id":"msg_one","type":"message","role":"assistant","status":"completed",
                    "content":[{"type":"output_text","text":answer,"annotations":[]}]}
-        response = {"id":"resp_one","object":"response","status":"completed","output":[message],
+        reasoning = {"id":"rs_one","type":"reasoning","summary":[{"type":"summary_text","text":"".join(t)} for t in thoughts]}
+        response = {"id":"resp_one","object":"response","status":"completed","output":([reasoning] if thoughts else [])+[message],
                     "usage":{"input_tokens":5,"output_tokens":4,"total_tokens":9}}
-        for event in [
-            {"type":"response.created","response":dict(response,status="in_progress",output=[])},
-            {"type":"response.output_item.added","output_index":0,"item":dict(message,content=[],status="in_progress")},
-            {"type":"response.output_text.delta","item_id":"msg_one","output_index":0,"content_index":0,"delta":answer},
-            {"type":"response.output_item.done","output_index":0,"item":message},
+        events = [{"type":"response.created","response":dict(response,status="in_progress",output=[])}]
+        if thoughts:
+            events.append({"type":"response.output_item.added","output_index":0,"item":dict(reasoning,summary=[])})
+            for i, parts in enumerate(thoughts):
+                events.append({"type":"response.reasoning_summary_part.added","item_id":"rs_one","output_index":0,"summary_index":i,"part":{"type":"summary_text","text":""}})
+                for part in parts:
+                    events.append({"type":"response.reasoning_summary_text.delta","item_id":"rs_one","output_index":0,"summary_index":i,"delta":part})
+                events.append({"type":"response.reasoning_summary_text.done","item_id":"rs_one","output_index":0,"summary_index":i,"text":"".join(parts)})
+                events.append({"type":"response.reasoning_summary_part.done","item_id":"rs_one","output_index":0,"summary_index":i,"part":{"type":"summary_text","text":"".join(parts)}})
+            events.append({"type":"response.output_item.done","output_index":0,"item":reasoning})
+        events += [
+            {"type":"response.output_item.added","output_index":at,"item":dict(message,content=[],status="in_progress")},
+            {"type":"response.output_text.delta","item_id":"msg_one","output_index":at,"content_index":0,"delta":answer},
+            {"type":"response.output_item.done","output_index":at,"item":message},
             {"type":"response.completed","response":response},
-        ]:
+        ]
+        for event in events:
             self.wfile.write(("event: "+event["type"]+"\ndata: "+json.dumps(event)+"\n\n").encode())
             self.wfile.flush()
 

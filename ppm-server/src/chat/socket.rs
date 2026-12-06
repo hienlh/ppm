@@ -4296,6 +4296,14 @@ impl Turn {
     fn emit(&self, event: Value) {
         self.emit_with(event, true)
     }
+    /// A `thinking` event. TS's socket moves a streaming turn back to the `thinking` phase on one (`ws/chat.ts`, the
+    /// thinking/streaming transitions); a subagent's own thinking leaves the phase as the text arms do.
+    fn emit_thinking(&self, event: Value, top_level: bool) {
+        if top_level && self.state.lock().unwrap()["phase"] == "streaming" {
+            self.emit(json!({"type":"phase_changed","phase":"thinking"}));
+        }
+        self.emit(event);
+    }
     /// Emits the first event of a turn the actor opens without a message of anyone's (an ACP auto-continue, a turn the
     /// CLI starts itself under the SDK host), then notes it (`note_turn_without_message`).
     fn open_turn_without_message(&self, event: Value) {
@@ -4423,7 +4431,8 @@ impl Turn {
         }
         if matches!(
             event["type"].as_str(),
-            Some("text" | "done" | "tool_use" | "tool_result")
+            // TS `BUFFERABLE_TYPES` numbers `thinking` with the text it streams beside (ppm/30).
+            Some("text" | "thinking" | "done" | "tool_use" | "tool_result")
         ) {
             let seq = s["streamSeq"].as_u64().unwrap_or(0) + 1;
             s["streamSeq"] = json!(seq);
@@ -5519,6 +5528,15 @@ impl Turn {
                         if let Some(pid) = parent_id { ev["parentToolUseId"] = json!(pid); }
                         self.emit(ev);
                     }
+                    Some("stream_event") if f["event"]["delta"]["type"]=="thinking_delta"=>{
+                        // TS yields each non-empty `thinking_delta` as a `thinking` event, as it streams.
+                        if let Some(delta)=f["event"]["delta"]["thinking"].as_str().filter(|t|!t.is_empty()){
+                            let parent_id = f["parent_tool_use_id"].as_str().filter(|s| !s.is_empty());
+                            let mut ev = json!({"type":"thinking","content":delta});
+                            if let Some(pid) = parent_id { ev["parentToolUseId"] = json!(pid); }
+                            self.emit_thinking(ev, parent_id.is_none());
+                        }
+                    }
                     Some("control_request")=>{
                         let id=f["request_id"].as_str().unwrap_or("");
                         if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]==crate::claude_host::PROMPT_TURN_HOOK {
@@ -6486,7 +6504,7 @@ impl Turn {
         }
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
-        let (mode,codex_model,codex_effort,thread,design,extension,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
+        let (mode,codex_model,codex_effort,thread,design,extension,sessions_on,tabs_on,assistant_cfg,codex_summary)=api::db(self.server.clone(),move|db|{
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
             let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,'__assistant__') AND id NOT IN (SELECT id FROM internal_chats))",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
@@ -6516,6 +6534,8 @@ impl Turn {
                     || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, extension),
                 crate::tab_tools::any_on(&ai),
                 assistant_cfg,
+                // TS `sendMessage`: a budget of 0 turns the summary off, anything else asks for it in full.
+                if ai["providers"]["codex"]["thinking_budget_tokens"].as_f64()==Some(0.0) {"none"} else {"detailed"},
             ))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let is_assistant = self.project == "__assistant__";
@@ -6621,6 +6641,7 @@ impl Turn {
         if let Some(ref effort) = effective_codex_effort {
             turn_params["effort"] = json!(effort);
         }
+        turn_params["summary"] = json!(codex_summary);
         if is_assistant {
             let (switches, project_roots) = load_assistant_policy_inputs(&self.server).await?;
             let places = crate::assistant::private_paths::Places::live_for_cli(&self.server.home, false);
@@ -6707,6 +6728,7 @@ impl Turn {
                             if let Some(ref effort) = effective_codex_effort {
                                 turn_params["effort"] = json!(effort);
                             }
+                            turn_params["summary"] = json!(codex_summary);
                             if is_assistant {
                                 let (switches, project_roots) = load_assistant_policy_inputs(&self.server).await?;
                                 let places = crate::assistant::private_paths::Places::live_for_cli(&self.server.home, false);
@@ -6919,7 +6941,7 @@ impl Turn {
                     }
                 },
                 frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
-                    if let Some(foreign)=p["threadId"].as_str(){if foreign!=canonical{if method=="item/agentMessage/delta"{self.emit(json!({"type":"text","content":p["delta"],"parentToolUseId":format!("subagent-{foreign}")}));}if f.get("id").is_some(){rpc.send(&json!({"id":f["id"],"error":{"code":-32602,"message":"Unknown thread"}})).await?;}continue;}}
+                    if let Some(foreign)=p["threadId"].as_str(){if foreign!=canonical{if method=="item/agentMessage/delta"{self.emit(json!({"type":"text","content":p["delta"],"parentToolUseId":format!("subagent-{foreign}")}));}if let Some(mut ev)=super::codex_events::reasoning_event(method,p){ev["parentToolUseId"]=json!(format!("subagent-{foreign}"));self.emit(ev);}if f.get("id").is_some(){rpc.send(&json!({"id":f["id"],"error":{"code":-32602,"message":"Unknown thread"}})).await?;}continue;}}
                     if f.get("id").is_some() && !method.is_empty(){
                         match method{
                             "execCommandApproval"|"applyPatchApproval"|"item/commandExecution/requestApproval"|"item/fileChange/requestApproval"|"mcpServer/elicitation/request"|"item/tool/requestUserInput"=>{
@@ -7097,6 +7119,9 @@ impl Turn {
                             self.emit(ev);
                         },
                         "item/agentMessage/delta"=>{turn_error=None;self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
+                        "item/reasoning/textDelta"|"item/reasoning/summaryTextDelta"|"item/reasoning/summaryPartAdded"=>{
+                            if let Some(ev)=super::codex_events::reasoning_event(method,p){self.emit_thinking(ev,true);}
+                        }
                         "turn/completed"=>{
                             // A failed turn's own error is shown, picked and redacted as a notification's is, unless it repeats the
                             // error still standing as the turn's last word (deviation: the reference never reads `turn.error`).
