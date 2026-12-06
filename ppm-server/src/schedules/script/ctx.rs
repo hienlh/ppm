@@ -190,6 +190,25 @@ async fn ask(s: &Server, schedule: &Value, prompt: &str, opts: &AskOptions) -> V
     ask_with_cli(s, schedule, prompt, opts, std::path::Path::new(&cli)).await
 }
 
+/// TS `scheduleAsk`'s `completeOnce` input: `systemPrompt` only when the script gave one, as the effort and schema.
+fn ask_request(prompt: &str, opts: &AskOptions, timeout_ms: u64) -> Value {
+    let mut request = json!({
+        "model": opts.model.as_deref().unwrap_or("haiku"),
+        "prompt": prompt,
+        "timeoutMs": timeout_ms,
+    });
+    if let Some(system) = &opts.system {
+        request["system"] = json!(system);
+    }
+    if let Some(effort) = &opts.effort {
+        request["effort"] = json!(effort);
+    }
+    if let Some(schema) = &opts.json_schema {
+        request["jsonSchema"] = schema.clone();
+    }
+    request
+}
+
 async fn ask_with_cli(
     s: &Server,
     schedule: &Value,
@@ -218,18 +237,7 @@ async fn ask_with_cli(
         token: account.as_ref().map(|(_, token)| token.clone()),
         ..Default::default()
     };
-    let mut request = json!({
-        "model": opts.model.as_deref().unwrap_or("haiku"),
-        "system": opts.system.as_deref().unwrap_or(""),
-        "prompt": prompt,
-        "timeoutMs": timeout_ms,
-    });
-    if let Some(effort) = &opts.effort {
-        request["effort"] = json!(effort);
-    }
-    if let Some(schema) = &opts.json_schema {
-        request["jsonSchema"] = schema.clone();
-    }
+    let request = ask_request(prompt, opts, timeout_ms);
     match crate::claude::extension_completion(claude_cli, &cwd, &login, &request).await {
         Ok(answer) => {
             if let Some((account_id, _)) = account {
@@ -382,5 +390,17 @@ for line in sys.stdin:
         .await;
         assert_eq!(timed["ok"], false);
         assert_eq!(timed["timedOut"], true, "{timed}");
+    }
+
+    /// TS `scheduleAsk` sends `systemPrompt` only when the script gives one; the SDK host then passes none (and the
+    /// SDK sends the CLI an empty one, as the spawned CLI's `--system-prompt ""`).
+    #[test]
+    fn ask_sends_a_system_prompt_only_when_the_script_gives_one() {
+        let none = ask_request("q", &AskOptions::default(), 1000);
+        assert!(none.get("system").is_none(), "{none}");
+        let given = ask_request("q", &AskOptions { system: Some("be brief".into()), ..Default::default() }, 1000);
+        assert_eq!(given["system"], "be brief");
+        assert_eq!(given["model"], "haiku");
+        assert_eq!(given["timeoutMs"], 1000);
     }
 }

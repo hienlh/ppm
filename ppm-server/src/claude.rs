@@ -727,7 +727,8 @@ async fn one_shot_completion_on(
     };
     let model = required("model")?;
     let prompt = required("prompt")?;
-    let system = required("system")?;
+    // No `system` is TS's `systemPrompt` left out, which the SDK sends the CLI as an empty system prompt.
+    let system = request["system"].as_str().unwrap_or("");
     let web = request["webSearch"] == true;
     let effort = request["effort"].as_str().filter(|e| !e.is_empty());
     let schema = request.get("jsonSchema").map(ToString::to_string);
