@@ -26,6 +26,7 @@ for (const [port, home, file, query] of [
     const expected = [200,{ok:true,data:{enabled:false,embedding:{source:"off",has_api_key:true,api_model:"fixture-model"}}}];
     assert.deepEqual(await settings({enabled:false,embedding:{source:"off",api_key:marker,api_model:" fixture-model "}}),expected);
     assert.deepEqual(await settings({embedding:{api_key:" "}}),expected);
+    // Rust-only until the suite's TS ref includes ppm dc0a1b21 (fix/manager-rules-scope), which stops TS answering the key too.
     if(port===RS_PORT){
         for(const [method,patch] of [["GET",undefined],["PUT",{memory:{embedding:{api_key:"replacement"}}}],["PUT",{memory:null}]]){
             const [status,body]=await request("settings/ai",method,patch);
