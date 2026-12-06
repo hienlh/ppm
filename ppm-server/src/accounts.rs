@@ -655,7 +655,10 @@ mod one_shot_pick_tests {
         let dir = tempfile::tempdir().unwrap();
         let server = crate::test_server(dir.path());
         assert_eq!(codex_one_shot_pick(server.clone(), None).await, Ok(None));
+        // c0 comes first, so the pick takes it when nothing is named; naming c1 must take c1.
+        seed_codex_account(&server, "c0", std::path::Path::new("/homes/c0"));
         seed_codex_account(&server, "c1", std::path::Path::new("/homes/c1"));
+        assert_eq!(codex_one_shot_pick(server.clone(), None).await, Ok(Some(("c0".into(), "/homes/c0".into()))));
         assert_eq!(codex_one_shot_pick(server.clone(), Some("c1".into())).await, Ok(Some(("c1".into(), "/homes/c1".into()))));
         assert_eq!(
             codex_one_shot_pick(server.clone(), Some("nope".into())).await,

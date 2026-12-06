@@ -359,6 +359,10 @@ mod completion_tests {
     async fn an_extension_codex_call_runs_in_the_picked_accounts_home() {
         let dir = tempfile::tempdir().unwrap();
         let server = crate::test_server(dir.path());
+        // c0 comes first, so the pick would take it; naming c1 must run in c1's home.
+        let first = dir.path().join("codex-home-c0");
+        std::fs::create_dir_all(&first).unwrap();
+        crate::accounts::seed_codex_account(&server, "c0", &first);
         let home = dir.path().join("codex-home-c1");
         std::fs::create_dir_all(&home).unwrap();
         crate::accounts::seed_codex_account(&server, "c1", &home);
@@ -369,6 +373,8 @@ mod completion_tests {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let codex = |extra: Value| { let mut r = request(extra); r["provider"] = json!("codex"); r["model"] = json!(""); r };
 
+        let _ = run_completion_with_clis(&server, Path::new("/nonexistent-claude"), Some(fake.as_os_str()), &codex(json!({}))).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), first.to_str().unwrap());
         let _ = run_completion_with_clis(&server, Path::new("/nonexistent-claude"), Some(fake.as_os_str()), &codex(json!({"accountId":"c1"}))).await;
         assert_eq!(std::fs::read_to_string(&log).unwrap(), home.to_str().unwrap());
 
