@@ -255,13 +255,22 @@ async fn run_completion(server: &crate::Server, request: &Value) -> Value {
 /// when it can serve now, else the least used; never a chat router's pick), then the provider's one-shot on it. The
 /// shim (`scripts/extension-host/completions.ts`) has already validated the request, filled in its timeout and added
 /// the schema instructions, and retries an answer that does not fit the schema.
-async fn run_completion_with_clis(server: &crate::Server, claude_cli: &Path, _codex_cli: Option<&std::ffi::OsStr>, request: &Value) -> Value {
+async fn run_completion_with_clis(server: &crate::Server, claude_cli: &Path, codex_cli: Option<&std::ffi::OsStr>, request: &Value) -> Value {
     let cwd = server.home.join("one-shot");
     if let Err(e) = std::fs::create_dir_all(&cwd) { return failure("PROVIDER_ERROR",&e.to_string()); }
 
     let explicit = request["accountId"].as_str().map(str::to_owned);
     let (result, account_id) = if request["provider"]=="codex" {
-        (crate::codex::extension_completion(&cwd,request).await, None)
+        let picked = match crate::accounts::codex_one_shot_pick(server.clone(), explicit).await {
+            Ok(picked) => picked,
+            Err(e) => return failure(e.code,&e.message),
+        };
+        let cli = match codex_cli.map(std::ffi::OsStr::to_owned).map_or_else(crate::codex::cli::cli, Ok) {
+            Ok(cli) => cli,
+            Err(e) => return failure("PROVIDER_ERROR",&e.to_string()),
+        };
+        let home = picked.as_ref().map(|(_, home)| Path::new(home));
+        (crate::codex::extension_completion_with_cli(&cli,&cwd,home,request).await, picked.as_ref().map(|(id, _)| id.clone()))
     } else {
         let picked = match crate::accounts::claude_one_shot_pick(server.clone(), explicit).await {
             Ok(picked) => picked,
@@ -308,5 +317,29 @@ mod completion_tests {
         assert_eq!(cli.oauth_token().as_deref(), Some("sk-ant-oat-test-a2"));
         assert_eq!(cli.flag("--model").as_deref(), Some("claude-haiku-4-5"));
         assert_eq!(crate::accounts::round_robin_cursor(&server), None);
+    }
+
+    /// TS `pickCodex` with `accountId`: the named account's `CODEX_HOME` when it is not disabled or refused; an unknown
+    /// one is `BAD_REQUEST`.
+    #[tokio::test]
+    async fn an_extension_codex_call_runs_in_the_picked_accounts_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let home = dir.path().join("codex-home-c1");
+        std::fs::create_dir_all(&home).unwrap();
+        crate::accounts::seed_codex_account(&server, "c1", &home);
+        let log = dir.path().join("codex-env");
+        let fake = dir.path().join("fake-codex.sh");
+        std::fs::write(&fake, format!("#!/bin/sh\nprintf '%s' \"$CODEX_HOME\" > {log:?}\nexit 1\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let codex = |extra: Value| { let mut r = request(extra); r["provider"] = json!("codex"); r["model"] = json!(""); r };
+
+        let _ = run_completion_with_clis(&server, Path::new("/nonexistent-claude"), Some(fake.as_os_str()), &codex(json!({"accountId":"c1"}))).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), home.to_str().unwrap());
+
+        let refused = run_completion_with_clis(&server, Path::new("/nonexistent-claude"), Some(fake.as_os_str()), &codex(json!({"accountId":"nope"}))).await;
+        assert_eq!(refused["error"]["code"], "BAD_REQUEST", "{refused}");
+        assert_eq!(refused["error"]["message"], "accountId does not name an active Codex account");
     }
 }

@@ -500,15 +500,34 @@ pub(crate) async fn claude_one_shot_pick(s: Server, explicit: Option<String>) ->
 /// returns `Ok(None)` when no managed Codex accounts exist (fall back to ambient `~/.codex`), else picks
 /// the lowest-usage active, non-parked account without touching the chat round-robin cursor.
 pub(crate) async fn codex_one_shot_home(s: Server) -> Result<Option<(String, String)>, String> {
-    let managed = api::db(s.clone(), |db| Ok(!store::all(db, "codex")?.is_empty()))
-        .await
-        .map_err(|e| e.1)?;
-    if !managed {
+    codex_one_shot_pick(s, None).await.map_err(|e| e.message)
+}
+
+/// TS `pickOneShotAccount("codex", explicit)` (`pickCodex`) and the account's `CODEX_HOME`: the named account when it
+/// is not disabled and not refused (parked or signed out), else `select_one_shot`'s lowest-usage pick, which moves
+/// no cursor. `Ok(None)` with no Codex account set up (the machine's own `~/.codex` answers).
+pub(crate) async fn codex_one_shot_pick(s: Server, explicit: Option<String>) -> Result<Option<(String, String)>, PickRefusal> {
+    let rows = api::db(s.clone(), |db| store::all(db, "codex")).await.map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))?;
+    let mut chosen = None;
+    if let Some(explicit) = explicit {
+        let named = rows.iter().find(|a| a["id"] == explicit.as_str());
+        if named.is_none_or(|a| a["status"] == "disabled") {
+            return Err(PickRefusal::new("BAD_REQUEST", "accountId does not name an active Codex account"));
+        }
+        if s.account_codex.refusal(&explicit).is_none() {
+            chosen = Some(explicit);
+        }
+    }
+    if rows.is_empty() {
         return Ok(None);
     }
-    let picked = codex_accounts::select_one_shot(&s).await.map_err(|e| e.1)?;
-    let Some(id) = picked["id"].as_str().map(str::to_owned) else {
-        return Err("No Codex account can take a request right now".into());
+    let id = match chosen {
+        Some(id) => id,
+        None => {
+            let picked = codex_accounts::select_one_shot(&s).await.map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))?;
+            picked["id"].as_str().map(str::to_owned)
+                .ok_or_else(|| PickRefusal::new("NO_ACCOUNT", "No Codex account can take a request right now"))?
+        }
     };
     let read_id = id.clone();
     let home = api::db(s, move |db| {
@@ -516,9 +535,9 @@ pub(crate) async fn codex_one_shot_home(s: Server) -> Result<Option<(String, Str
             .and_then(|a| a["home"].as_str().filter(|v| !v.is_empty()).map(str::to_owned)))
     })
     .await
-    .map_err(|e| e.1)?;
+    .map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))?;
     let Some(home) = home else {
-        return Err("That Codex account no longer exists".into());
+        return Err(PickRefusal::new("NO_ACCOUNT", "That Codex account no longer exists"));
     };
     Ok(Some((id, home)))
 }
@@ -568,6 +587,14 @@ pub(crate) fn seed_claude_usage(s: &Server, id: &str, five_hour: f64, weekly: f6
     db.execute("INSERT INTO managed_usage(account_id,usage) VALUES(?,?)", rusqlite::params![id, usage.to_string()]).unwrap();
 }
 
+/// Test seed: one active Codex account whose `CODEX_HOME` is `home`.
+#[cfg(test)]
+pub(crate) fn seed_codex_account(s: &Server, id: &str, home: &std::path::Path) {
+    let record = json!({"id":id,"label":id,"type":"chatgpt","home":home,"status":"active","dailyGuardEnabled":false});
+    let db = s._db_anchor.lock().unwrap();
+    store::save(&db, &s.home, "codex", &record, &Value::Null).unwrap();
+}
+
 /// The chats' round-robin cursor (`account_round_robin_last`), which a one-shot pick must leave alone.
 #[cfg(test)]
 pub(crate) fn round_robin_cursor(s: &Server) -> Option<Value> {
@@ -608,5 +635,20 @@ mod one_shot_pick_tests {
         seed_claude_usage(&server, "a1", 1.0, 0.0);
         seed_claude_usage(&server, "a2", 0.0, 1.0);
         assert_eq!(pick(None).await, Err(refusal("NO_ACCOUNT", "No Claude account can take a request right now")));
+    }
+
+    /// TS `pickCodex`: an unknown or disabled named account is `BAD_REQUEST`; a named one not refused is taken with
+    /// its home; none set up answers `None`.
+    #[tokio::test]
+    async fn codex_one_shot_pick_takes_a_named_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        assert_eq!(codex_one_shot_pick(server.clone(), None).await, Ok(None));
+        seed_codex_account(&server, "c1", std::path::Path::new("/homes/c1"));
+        assert_eq!(codex_one_shot_pick(server.clone(), Some("c1".into())).await, Ok(Some(("c1".into(), "/homes/c1".into()))));
+        assert_eq!(
+            codex_one_shot_pick(server.clone(), Some("nope".into())).await,
+            Err(refusal("BAD_REQUEST", "accountId does not name an active Codex account"))
+        );
     }
 }
