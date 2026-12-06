@@ -205,12 +205,16 @@ try {
         await sendButton(page).click();
         await page.getByText("Còn 3 việc nhỏ", { exact: false }).first().waitFor({ timeout: 30000 });
         const textAt = Date.now();
-        assert.equal(await listenState(page), "idle", "Listen is beside Copy as soon as the answer is written");
+        // Listen is there as soon as the answer is written; Auto-listen may already be reading it.
+        assert.ok(["idle", "making", "playing"].includes(await listenState(page)), "Listen is under the answer as soon as it is written");
         const reached = await listenReaches(page, ["ready", "playing"], "the reply reaches the answer on screen, no reload");
         const voiceAt = Date.now();
         measures.ppmTextMs = textAt - sentAt;
         measures.ppmVoiceAfterTextMs = voiceAt - textAt;
         const playing = reached === "playing" || await until("the reply plays by itself", async () => (await listenState(page)) === "playing" || null, 8000).catch(() => false);
+        // The first answer of a new chat: its reply starts as the turn ends, before any Listen button
+        // exists. It once went unheard, so it never played by itself.
+        assert.ok(playing, "the first reply of a new chat plays by itself");
         await settle(page, 600);
         await shot(page, "desktop-02-chat-listen");
         const spoken = (await install.haikuCalls()).filter((c) => c.kind === "spoken");
@@ -293,6 +297,13 @@ try {
               if (this.src.startsWith("blob:") && !tapped) return Promise.reject(new DOMException("play() needs a tap", "NotAllowedError"));
               return play.call(this);
             };
+            // A reply that plays as it is read goes through Web Audio: a context the browser keeps
+            // suspended until a tap is what a phone does to sound started long after the last one.
+            const Base = window.AudioContext;
+            window.AudioContext = class extends Base {
+              get state() { return tapped ? super.state : "suspended"; }
+              resume() { return tapped ? super.resume() : Promise.resolve(); }
+            };
           });
           const phonePage = await ctx.newPage();
           current.page = phonePage;
@@ -331,8 +342,10 @@ try {
           await listenReaches(page, ["making", "playing", "ready"], "Listen shows it is reading the answer aloud", 10000);
           const res = await speak;
           assert.equal(res.status(), 200, "the answer was read aloud on the host");
+          // The first sentence plays as soon as it is read: time from the press to sound.
+          await listenReaches(page, ["playing"], "Listen plays the first sentence while the rest is read", 20000);
           const madeAt = Date.now();
-          await listenReaches(page, ["playing", "ready"], "Listen plays the reply", 20000);
+          await until("the whole reply stored", async () => (await storedReplies(install)).length === before + 1, 30000);
           assert.equal((await storedReplies(install)).length, before + 1, "one reply made");
           if (await listenState(page) === "playing") {
             await lastListen(page).click();
@@ -343,7 +356,7 @@ try {
           await lastListen(page).click();
           await page.waitForTimeout(1500);
           assert.equal((await storedReplies(install)).length, before + 1, "a second press plays the kept reply, it makes none");
-          kit.record("L: with Auto-listen off, Listen makes the reply on a press, plays it, stops it, and keeps it after a reload", { makeMs: madeAt - pressedAt });
+          kit.record("L: with Auto-listen off, Listen plays the first sentence while the rest is read, stops it, and keeps the reply after a reload", { firstAudioMs: madeAt - pressedAt });
           await putReplySettings(install, { enabled: true });
         });
 

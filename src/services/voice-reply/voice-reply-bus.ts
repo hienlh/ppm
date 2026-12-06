@@ -4,7 +4,7 @@
  * reaches the others or the follower.
  */
 import { createLogger } from "../logger.ts";
-import type { VoiceReplyReadyEvent } from "../../shared/voice-reply-events.ts";
+import type { VoiceReplyReadyEvent, VoiceReplyStartedEvent } from "../../shared/voice-reply-events.ts";
 
 const log = createLogger("voice-reply");
 
@@ -18,6 +18,25 @@ export function onVoiceReplyReady(listener: Listener): () => void {
 
 export function emitVoiceReplyReady(e: VoiceReplyReadyEvent): void {
   for (const l of [...listeners]) {
+    try {
+      l(e);
+    } catch (err) {
+      log.warn(`a voice reply listener failed: ${(err as Error)?.message ?? err}`);
+    }
+  }
+}
+
+type StartedListener = (e: VoiceReplyStartedEvent) => void;
+const startedListeners = new Set<StartedListener>();
+
+/** A reply has started being read (`voice-reply-stream.ts`): browsers can follow it as it is made. */
+export function onVoiceReplyStarted(listener: StartedListener): () => void {
+  startedListeners.add(listener);
+  return () => { startedListeners.delete(listener); };
+}
+
+export function emitVoiceReplyStarted(e: VoiceReplyStartedEvent): void {
+  for (const l of [...startedListeners]) {
     try {
       l(e);
     } catch (err) {

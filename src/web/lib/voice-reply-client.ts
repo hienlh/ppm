@@ -30,9 +30,12 @@ export const uninstallTts = () => api.post<TtsStatusView>("/api/speech/tts/unins
 export const putVoiceReplySettings = (patch: VoiceReplyPatch) => api.put<VoiceReplyConfig>("/api/speech/voice-reply-settings", patch);
 export const fetchVoiceReplies = (sessionId: string) =>
   api.get<Record<string, VoiceReplyEntry>>(`/api/speech/voice-replies?session=${encodeURIComponent(sessionId)}`);
-/** Listen: the answer's reply, made now unless it already exists. */
+/**
+ * Listen: the answer's reply if it already exists, else the stream it is now being read into
+ * (followed at `/api/speech/voice-replies/stream/<streamId>`, piece by piece).
+ */
 export const speakAnswer = (body: { session: string; text: string; turnId?: string }) =>
-  api.post<{ entry: VoiceReplyEntry; keys: string[] }>("/api/speech/voice-replies/speak", body);
+  api.post<{ entry: VoiceReplyEntry; keys: string[] } | { streamId: string; keys: string[] }>("/api/speech/voice-replies/speak", body);
 
 /**
  * Whether the speech engine is installed here, read once per page and again when Settings installs

@@ -33,7 +33,11 @@ export interface GeneratedSpeech {
 export interface SherpaTts {
   numSpeakers: number;
   sampleRate: number;
-  generate(text: string, opts: GenerationOptions): GeneratedSpeech;
+  /**
+   * Reads `text`. With `onPiece`, each piece the model makes (Supertonic reads up to `max_len`
+   * characters at a time) is handed over as soon as it exists, during the call.
+   */
+  generate(text: string, opts: GenerationOptions, onPiece?: (samples: Float32Array) => boolean): GeneratedSpeech;
   destroy(): void;
 }
 
@@ -83,8 +87,22 @@ export async function openSupertonic(libDir: string, cfg: SupertonicTtsConfig): 
   return {
     numSpeakers: lib.SherpaOnnxOfflineTtsNumSpeakers(tts),
     sampleRate: lib.SherpaOnnxOfflineTtsSampleRate(tts),
-    generate(text, opts) {
+    generate(text, opts, onPiece) {
       if (destroyed) throw new Error("the TTS was destroyed");
+      // `SherpaOnnxGeneratedAudioProgressCallbackWithArg`: (const float *samples, int32_t n, float p,
+      // void *arg) → 1 to go on, 0 to stop. Called on this thread, during the call, once per piece;
+      // the samples are valid only inside it, so they are copied. Nothing may throw through the
+      // native frame: `onPiece` answers false to stop instead, and the caller rethrows.
+      const cb = onPiece
+        ? new ffi.JSCallback((samplesPtr: number, n: number) => {
+          try {
+            if (!samplesPtr || n <= 0) return 1;
+            return onPiece(new Float32Array(ffi.toArrayBuffer(samplesPtr as never, 0, n * 4).slice(0))) ? 1 : 0;
+          } catch {
+            return 0;
+          }
+        }, { args: ["ptr", "i32", "f32", "ptr"], returns: "i32" })
+        : null;
       const strings: Buffer[] = [];
       const genPointerOf = (s: string) => {
         const b = cString(s);
@@ -94,7 +112,12 @@ export async function openSupertonic(libDir: string, cfg: SupertonicTtsConfig): 
       const gen = new Uint8Array(STRUCT_SIZES.generationConfig);
       writeGenerationConfig(new DataView(gen.buffer), opts, genPointerOf);
       const textBuf = cString(text);
-      const audio = lib.SherpaOnnxOfflineTtsGenerateWithConfig(tts, ffi.ptr(textBuf), ffi.ptr(gen), null, null);
+      let audio: number | null;
+      try {
+        audio = lib.SherpaOnnxOfflineTtsGenerateWithConfig(tts, ffi.ptr(textBuf), ffi.ptr(gen), cb ? cb.ptr : null, null);
+      } finally {
+        cb?.close();
+      }
       if (!audio) throw new Error("sherpa-onnx generated no audio for this text");
       try {
         const header = new DataView(ffi.toArrayBuffer(audio as never, 0, 16));

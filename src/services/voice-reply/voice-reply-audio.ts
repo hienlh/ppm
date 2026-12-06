@@ -59,6 +59,8 @@ export interface VoiceReplyAudio {
   mime: "audio/ogg" | "audio/wav";
   durationSec: number;
   synthMs: number;
+  /** How long the first piece took to read, when the run streamed. */
+  firstChunkMs?: number;
 }
 
 export interface SynthesizeInput {
@@ -67,6 +69,8 @@ export interface SynthesizeInput {
   sid: number;
   speed: number;
   steps: number;
+  /** Each piece as soon as it is read (16-bit PCM): the reply starts playing before it is all made. */
+  onChunk?: (pcm: Uint8Array, sampleRate: number) => void;
 }
 
 /**
@@ -98,17 +102,19 @@ export async function synthesizeVoiceReply(input: SynthesizeInput): Promise<Voic
     const res = await runTtsSynth({
       libDir: ttsLibDir(), modelDir: ttsModelDir(model.dir), text: input.text, lang: input.lang,
       sid: input.sid, speed: input.speed, steps: input.steps, numThreads: 4, outPath: wav,
-    });
+      ...(input.onChunk ? { stream: true } : {}),
+    }, input.onChunk ? { onChunk: input.onChunk } : {});
     if (!res.ok) {
       log.warn(`voice reply not read: ${res.error}`);
       return null;
     }
+    const timing = { durationSec: res.durationSec, synthMs: res.synthMs, ...(res.firstChunkMs !== undefined ? { firstChunkMs: res.firstChunkMs } : {}) };
     const uploads = ensureUploadsDir();
     const ogg = join(uploads, `${id}-voice-reply.ogg`);
-    if (await toOggOpus(wav, ogg)) return { path: ogg, mime: "audio/ogg", durationSec: res.durationSec, synthMs: res.synthMs };
+    if (await toOggOpus(wav, ogg)) return { path: ogg, mime: "audio/ogg", ...timing };
     const kept = join(uploads, `${id}-voice-reply.wav`);
     renameSync(wav, kept);
-    return { path: kept, mime: "audio/wav", durationSec: res.durationSec, synthMs: res.synthMs };
+    return { path: kept, mime: "audio/wav", ...timing };
   } finally {
     rmSync(wav, { force: true });
   }

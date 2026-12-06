@@ -14,7 +14,7 @@ import { downscaleImage } from "@/lib/image-resize";
 import { INLINE_IMAGE_LIMITS } from "@/lib/image-resize-limits";
 import { randomId } from "@/lib/utils";
 import { autoListenReady, voiceEngineInstalled } from "@/lib/voice-reply-client";
-import { primeVoiceReplyAudio } from "@/lib/voice-reply-store";
+import { ensureVoiceReplyListening, primeVoiceReplyAudio } from "@/lib/voice-reply-store";
 import { ownsGlobalShortcut } from "@/lib/owns-global-shortcut";
 import { SEND_TO_CHAT_EVENT, SEND_TO_CHAT_ACK_EVENT, type SendToChatAck, type SendToChatDetail } from "@/lib/send-to-chat";
 import { isImageFile } from "@/lib/file-support";
@@ -382,8 +382,9 @@ export const MessageInput = memo(function MessageInput({
     project: projectName, sessionId, providerId, getTyped: () => valueRef.current, uploadFile, discardUpload,
     onPersist: onVoiceDraftChange,
   });
-  // Known before the first Send or mic tap, which is when audio for an Auto-listen reply is unlocked.
-  useEffect(() => { void voiceEngineInstalled(); }, []);
+  // Known before the first Send or mic tap, which is when audio for an Auto-listen reply is unlocked;
+  // and reply events heard from now on, so a new chat's first reply can start before any Listen exists.
+  useEffect(() => { void voiceEngineInstalled(); ensureVoiceReplyListening(); }, []);
   // Store pre-voice text so voice appends to existing input
   const preVoiceTextRef = useRef("");
   const voiceResultCb = useCallback((text: string) => {

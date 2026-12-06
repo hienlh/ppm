@@ -10,7 +10,7 @@
 import { resolve } from "node:path";
 import { isCompiledBinary } from "../autostart-generator.ts";
 import { createLogger } from "../logger.ts";
-import { TTS_SYNTH_SENTINEL, type TtsSynthRequest, type TtsSynthResponse } from "./tts-synth-protocol.ts";
+import { TTS_SYNTH_SENTINEL, type TtsSynthChunkLine, type TtsSynthRequest, type TtsSynthResponse } from "./tts-synth-protocol.ts";
 
 const log = createLogger("tts");
 
@@ -40,6 +40,43 @@ export function ttsSynthEnv(
 export interface SynthRunOptions {
   command?: string[];
   timeoutMs?: number;
+  /** A streaming request's pieces, as each is read: 16-bit PCM at `sampleRate`. */
+  onChunk?: (pcm: Uint8Array, sampleRate: number) => void;
+}
+
+/**
+ * Splits the speech process's stdout into lines as they arrive: each piece line goes to `onChunk`
+ * at once, and the last line (the result) is handed back when the stream ends.
+ */
+export async function readSynthOutput(stdout: ReadableStream<Uint8Array>, onChunk?: SynthRunOptions["onChunk"]): Promise<string> {
+  const decoder = new TextDecoder();
+  let buffered = "";
+  let last = "";
+  const take = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith("{\"chunk\"")) {
+      try {
+        const piece = JSON.parse(trimmed) as TtsSynthChunkLine;
+        onChunk?.(new Uint8Array(Buffer.from(piece.chunk, "base64")), piece.sr);
+      } catch { /* a malformed piece is skipped; the WAV still holds it */ }
+      return;
+    }
+    last = trimmed;
+  };
+  const reader = stdout.getReader();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffered += decoder.decode(value, { stream: true });
+    let nl: number;
+    while ((nl = buffered.indexOf("\n")) >= 0) {
+      take(buffered.slice(0, nl));
+      buffered = buffered.slice(nl + 1);
+    }
+  }
+  take(buffered + decoder.decode());
+  return last;
 }
 
 let queue: Promise<unknown> = Promise.resolve();
@@ -78,11 +115,10 @@ async function runOnce(req: TtsSynthRequest, opts: SynthRunOptions): Promise<Tts
       // The process died before reading its request (the library failed to load): what it said
       // on stderr, below, is the reason.
     }
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
+    const [line, stderr, code] = await Promise.all([
+      readSynthOutput(proc.stdout, opts.onChunk), new Response(proc.stderr).text(), proc.exited,
     ]);
     if (timedOut) return { ok: false, error: `reading the reply aloud took longer than ${Math.round((opts.timeoutMs ?? SYNTH_TIMEOUT_MS) / 1000)} s` };
-    const line = stdout.trim().split("\n").pop() ?? "";
     try {
       return JSON.parse(line) as TtsSynthResponse;
     } catch {
