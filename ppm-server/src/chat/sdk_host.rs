@@ -38,13 +38,17 @@ struct Setup {
     /// The host's working folder: the PPM directory for the server; `<PPM dir>/sdk-host-cli` for a CLI command, so it
     /// never sweeps the server's `claude-mcp-config/`.
     home: PathBuf,
+    /// The server's host: on Windows it records what its CLIs leave behind where the supervisor's stop and the next
+    /// start reap it. A CLI command's host runs no queries, so it has nothing to record.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    server: bool,
 }
 
 static SETUP: OnceLock<Setup> = OnceLock::new();
 
-/// Records the switch for this process. The first call wins.
+/// Records the switch for the server process. The first call wins.
 pub(crate) fn init(on: bool, home: PathBuf) {
-    let _ = SETUP.set(Setup { on, home });
+    let _ = SETUP.set(Setup { on, home, server: true });
 }
 
 /// For a CLI command: the switch from its database when it has one, else the environment's. `ppm_dir` is the
@@ -54,7 +58,7 @@ pub(crate) fn init_cli(db: Option<&rusqlite::Connection>, ppm_dir: &Path) {
         Some(db) => switch_in(db),
         None => env_override().unwrap_or(false),
     };
-    init(on, cli_home(ppm_dir));
+    let _ = SETUP.set(Setup { on, home: cli_home(ppm_dir), server: false });
 }
 
 /// A CLI host's working folder: inside the user's own PPM directory, never a fixed path in a shared temporary folder
@@ -108,6 +112,17 @@ fn start(setup: &Setup) -> Result<Running, String> {
         .map_err(|e| format!("the SDK host's runtime did not start: {e}"))?;
     let mut config = Config::new(script, setup.home.clone());
     config.log = std::sync::Arc::new(|line: &str| eprintln!("[sdk-host] {line}"));
+    // A server stopped or upgraded within the 3 s grace after a query closes (on Windows the supervisor always
+    // hard-kills) would leave its CLI's MCP servers running for good: recorded first, they are reaped with the server's
+    // other descendants (`reap_tracked_descendants`, at the supervisor's stop and the server's next start).
+    #[cfg(windows)]
+    if setup.server {
+        let home = setup.home.clone();
+        config.track_leftovers = Some(std::sync::Arc::new(move |leftovers: &[ppm_sdk_host::proc::Leftover]| {
+            let extra: Vec<(u32, u64)> = leftovers.iter().map(|l| (l.pid, l.created)).collect();
+            crate::win_proc_tree::lineage::track_sdk_host_leftovers(&home, &extra);
+        }));
+    }
     let host = {
         let _entered = rt.enter();
         SdkHost::start(config)

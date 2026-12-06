@@ -147,10 +147,16 @@ impl CliRegistry {
     }
 }
 
+/// Told what a closed or dead CLI left running, before the grace (`Config::track_leftovers`).
+pub type TrackFn = Arc<dyn Fn(&[proc::Leftover]) + Send + Sync>;
+
 /// After `grace`, ends whichever of `leftovers` are still the same processes (TS `reapCliLeftovers`).
-pub fn reap_later(leftovers: Vec<proc::Leftover>, grace: Duration, log: crate::host::LogFn) {
+pub fn reap_later(leftovers: Vec<proc::Leftover>, grace: Duration, log: crate::host::LogFn, track: Option<&TrackFn>) {
     if leftovers.is_empty() {
         return;
+    }
+    if let Some(track) = track {
+        track(&leftovers);
     }
     tokio::spawn(async move {
         tokio::time::sleep(grace).await;
@@ -214,5 +220,25 @@ mod tests {
         assert!(!a.success() && !b.success());
         assert!(started.elapsed() >= Duration::from_millis(800));
         assert!(reg.all().is_empty(), "records cleared once the CLIs are gone");
+    }
+}
+
+#[cfg(test)]
+mod reap_later_tests {
+    use super::*;
+
+    /// What a closed or dead CLI left is handed to the tracker before the grace starts: the server records it where
+    /// its supervisor's kill (stop, upgrade, health) and its next start look, so a server killed within the grace
+    /// still has those processes ended.
+    #[tokio::test]
+    async fn leftovers_are_tracked_before_the_grace() {
+        let seen: Arc<Mutex<Vec<proc::Leftover>>> = Arc::default();
+        let sink = seen.clone();
+        let track: TrackFn = Arc::new(move |l: &[proc::Leftover]| sink.lock().unwrap().extend_from_slice(l));
+        let gone = proc::Leftover { pid: u32::MAX - 7, created: 1 };
+        reap_later(vec![gone.clone()], Duration::from_secs(3600), Arc::new(|_| {}), Some(&track));
+        assert_eq!(*seen.lock().unwrap(), vec![gone], "tracked at once, not after the hour");
+        reap_later(Vec::new(), Duration::ZERO, Arc::new(|_| {}), Some(&track));
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing to track, no call");
     }
 }

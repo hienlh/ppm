@@ -56,8 +56,10 @@ Tests:
 
 Release folders: a folder laid out by `npm-packages.ts` (as the live one is) now has the host in `app/`, but it has no
 `node_modules`, so with the switch on its host would answer "could not load @anthropic-ai/claude-agent-sdk". The
-staging that makes it must add `node_modules/@anthropic-ai/claude-agent-sdk` (the pin) beside `app/`, e.g. `npm install
---prefix <folder> @anthropic-ai/claude-agent-sdk@0.3.322`. Not needed until step 9.
+staging that makes it must add `node_modules/@anthropic-ai/claude-agent-sdk` (the pin) beside `app/`: since
+step9-prep, `bun scripts/npm-packages.ts --stage --out DIR` copies it there and starts the staged host once, failing
+unless its `hello` names the pin, and `cutover.sh precheck` refuses a release folder without it
+(`sdk-host-step9-prep.md`).
 
 ## Windows: what a CLI started
 
@@ -86,6 +88,14 @@ The fix is TS's `cli-leftover-reaper.ts`, in the supervisor crate (`ppm-sdk-host
   TS has no counterpart (its server's death leaves them); `sdk-host.md` §3 asked for the dead host's CLI trees to be
   ended.
 - Off Windows both are no-ops: the CLI's process group is signalled, as before.
+- A server stopped or upgraded within that 3 s grace (the supervisor always hard-kills on Windows) used to leave them
+  for good. Since step9-prep the server's host hands each list to `track_leftovers` before the grace, the server
+  writes it to `sdk-host-leftovers.json`, and the reap of tracked descendants (supervisor stop, upgrade, health kill,
+  `ppm stop`, next server start) ends them (`sdk-host-step9-prep.md`).
+- Gap: the death path knows only what the last ping snapshot saw, so an MCP server a CLI started less than 10 s
+  (one ping) before the host died is not in it and runs on. The server's own 30 s snapshot of its descendants does not
+  close this either (the MCP server's parent, the CLI, is already dead). Accepted: a host death is a crash, and the
+  window is one ping; shortening the ping would cost a process-table read every few seconds.
 
 Tests (Windows, run on the VM from a cross-compiled `x86_64-pc-windows-gnu` build): `tests/win_leftovers.rs`, a
 `cmd → cmd → ping` tree whose root is killed and whose leftovers are reaped, and two end-to-end runs with the real
@@ -93,6 +103,5 @@ host, SDK and claude.exe (skipped unless `PPM_WIN_E2E_*` name them): a close tha
 host killed under its CLI, each leaving no MCP server. With the reap disabled both end-to-end tests fail (checked).
 Tree selection is unit-tested on every platform (`proc::leftover_tests`).
 
-Not done here: sizes on all five platforms (only linux-x64 can be built here; the SDK platform packages are 327 MB on
-linux-x64), and the full Windows VM run of steps 1, 4 and 6 of the plan row (the host's own Windows behaviour was
-measured in step 1; this step ran the close and death paths of step 4 on Windows).
+Not done here: sizes on all five platforms and the full Windows VM run of steps 1, 4 and 6 of the plan row; both
+done in step9-prep (`sdk-host-step9-prep.md`).

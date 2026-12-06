@@ -154,7 +154,10 @@ mod tests {
         assert!(rehome(&db, "demo2", &f.proj.to_string_lossy(), home).unwrap().is_empty());
         // Through a symlink and a trailing slash, the schedule's folder is the same one (nit 1).
         let link = f.tmp.path().join("via-link");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&f.loose, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&f.loose, &link).unwrap();
         db.execute("INSERT INTO projects(name,path,sort_order) VALUES('loose',?1,1)", [format!("{}/", link.display())]).unwrap();
         let moved = rehome(&db, "loose", &format!("{}/", link.display()), home).unwrap();
         assert_eq!(moved, [f.schedule_chat.clone()]);

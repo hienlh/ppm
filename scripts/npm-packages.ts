@@ -21,6 +21,12 @@
 //
 //   bun scripts/npm-packages.ts --bin linux-x64=target/release/ppm-server \
 //       [--walk linux-x64=target/release/ppm-walk] [--bin win32-x64=…] [--web dist/web] [--out DIR] [--dry-run]
+//
+// `--stage` (with `--out`, never with `--dry-run`) makes each platform folder a release folder that runs as it is, the
+// way one is staged under ~/.local/share/ppm-rs-release/: npm is not there to install the main package's dependency,
+// so the pinned SDK is copied from the checkout's node_modules into `<folder>/node_modules/` beside app/, and the
+// staged SDK host is started once and must answer `hello` with that SDK, or staging fails. `--check-staged DIR` runs
+// that check alone on a folder staged earlier.
 
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -65,6 +71,7 @@ function parseArgs(argv: string[]) {
   let web = join(repo, "dist/web");
   let out: string | null = null;
   let dryRun = false;
+  let stage = false;
   const pair = (flag: string, value: string | undefined): [Platform, string] => {
     const m = value?.match(/^([a-z0-9]+-[a-z0-9]+)=(.+)$/);
     if (!m || !(m[1] in PLATFORMS)) {
@@ -79,13 +86,15 @@ function parseArgs(argv: string[]) {
     else if (a === "--web") web = resolve(argv[++i]);
     else if (a === "--out") out = resolve(argv[++i]);
     else if (a === "--dry-run") dryRun = true;
+    else if (a === "--stage") stage = true;
     else throw new Error(`unknown argument ${a}`);
   }
   if (bins.size === 0) throw new Error("no --bin given");
   for (const p of walks.keys()) if (!bins.has(p)) throw new Error(`--walk ${p} without --bin ${p}`);
   for (const [p, bin] of bins) requireReleasableBinary(bin, `--bin ${p}`);
   if (!out && !dryRun) throw new Error("--out is required unless --dry-run (which packs into a scratch folder)");
-  return { bins, walks, web, out, dryRun };
+  if (stage && (dryRun || !out)) throw new Error("--stage lays out release folders: it needs --out and cannot be a --dry-run (packages never carry the SDK)");
+  return { bins, walks, web, out, dryRun, stage };
 }
 
 function requireFile(path: string, what: string) {
@@ -159,6 +168,48 @@ export function readSdkVersion(): string {
   if (pin !== rust) throw new Error(`package.json pins ${SDK_PACKAGE} ${pin} but the SDK host expects ${rust} (ppm-sdk-host/src/host.rs)`);
   return pin;
 }
+/** Copies the checkout's SDK, which must be the pin, into `<dir>/node_modules/` beside app/. Only the SDK package: the
+ * host loads `sdk.mjs` alone (it imports Node built-ins only), and the CLI it runs is the one Rust resolves. */
+export function stageSdk(dir: string, version: string) {
+  const from = join(repo, "node_modules", SDK_PACKAGE);
+  const found = existsSync(join(from, "package.json")) ? JSON.parse(readFileSync(join(from, "package.json"), "utf8")).version : null;
+  if (found !== version) {
+    throw new Error(`the checkout's ${SDK_PACKAGE} is ${found ?? "not installed"}, not the pin ${version}: run \`bun install\``);
+  }
+  cpSync(from, join(dir, "node_modules", SDK_PACKAGE), { recursive: true, dereference: true });
+}
+
+/**
+ * Starts the staged SDK host as the server does (no env file, no auto-install, an empty bunfig, a cleared env) with its
+ * stdin closed, and requires its `hello` to name `version`, loaded from this folder's own node_modules: what turning
+ * the switch on needs, so a folder without it fails here rather than with "could not load SDK" in a chat.
+ */
+export function checkStagedSdk(dir: string, version: string) {
+  const host = join(dir, "app/scripts/sdk-host/main.js");
+  requireFile(host, "the SDK host");
+  const own = join(dir, "node_modules", SDK_PACKAGE, "package.json");
+  requireFile(own, `${SDK_PACKAGE} beside app/`);
+  const scratch = mkdtempSync(join(tmpdir(), "ppm-stage-check-"));
+  const bunfig = join(scratch, "bunfig.toml");
+  writeFileSync(bunfig, "");
+  const r = Bun.spawnSync(["bun", `--config=${bunfig}`, "--no-env-file", "--no-install", host], {
+    cwd: scratch,
+    env: { PATH: process.env.PATH ?? "", PPM_RS_HOME: scratch },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 30_000,
+  });
+  const first = r.stdout.toString().split("\n")[0];
+  let hello: { t?: string; sdk?: string | null } = {};
+  try {
+    hello = JSON.parse(first);
+  } catch {}
+  if (hello.t !== "hello" || hello.sdk !== version) {
+    throw new Error(`the staged SDK host in ${dir} could not load ${SDK_PACKAGE} ${version} (hello: ${first || "none"}): ${r.stderr.toString().trim()}`);
+  }
+}
+
 /** The extensions PPM ships, by the relative folder the catalog stores (`extensions/catalog.rs` `seed`). */
 const SHIPPED_EXTENSIONS = ["packages/ext-git-graph"];
 
@@ -275,6 +326,13 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
   }, null, 2)}\n`);
   dirs.unshift(main);
 
+  if (opts.stage) {
+    for (const dir of dirs.slice(1)) {
+      stageSdk(dir, sdkVersion);
+      checkStagedSdk(dir, sdkVersion);
+    }
+  }
+
   const missing = (Object.keys(PLATFORMS) as Platform[]).filter((p) => !opts.bins.has(p));
   const noWalk = platforms.filter((p) => !opts.walks.has(p));
   return { name, version, dirs, missing, noWalk };
@@ -298,6 +356,12 @@ function pack(dirs: string[], dest: string) {
 
 if (import.meta.main) {
   try {
+    if (process.argv[2] === "--check-staged") {
+      const dir = resolve(process.argv[3] ?? ".");
+      checkStagedSdk(dir, readSdkVersion());
+      console.log(`${dir}: its SDK host loads ${SDK_PACKAGE} ${readSdkVersion()}`);
+      process.exit(0);
+    }
     const opts = parseArgs(process.argv.slice(2));
     // Always a fresh folder: laying out over an earlier run would ship whatever it left (a renamed web asset, a
     // binary of a platform not built this time).
@@ -309,6 +373,7 @@ if (import.meta.main) {
     console.log(`${laid.name}@${laid.version}: ${laid.dirs.map((d) => basename(d)).join(", ")} in ${join(root, "packages")}`);
     if (laid.missing.length) console.log(`not built (left out of optionalDependencies): ${laid.missing.join(", ")}`);
     if (laid.noWalk.length) console.log(`no ppm-walk given for: ${laid.noWalk.join(", ")}`);
+    if (opts.stage) console.log(`staged: ${SDK_PACKAGE} ${readSdkVersion()} beside app/ in each platform folder; its SDK host loads it`);
     if (opts.dryRun) {
       pack(laid.dirs, join(root, "tarballs"));
       console.log(`dry run: tarballs in ${join(root, "tarballs")}: ${readdirSync(join(root, "tarballs")).filter((f) => f.endsWith(".tgz")).join(", ")}`);

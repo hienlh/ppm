@@ -172,7 +172,7 @@ impl ClaudeRun {
 
 /// TS `forwardViaSdk` / `forwardOpenAiViaSdk` (`proxy-sdk-bridge.ts`, `proxy-openai-bridge.ts`):
 /// `query({prompt, options: {maxTurns: 1, model, env, systemPrompt?, includePartialMessages?}})`, with
-/// `buildSdkEnv`'s env (the server's, the account's OAuth token, no API key, no base URL). No `cwd` and no CLI path:
+/// `buildSdkEnv`'s env (the server's, the account's credential by its kind, no base URL). No `cwd` and no CLI path:
 /// TS passes neither, so the SDK finds its own CLI and runs it in the host's folder.
 pub(crate) fn sdk_bridge_options(prompt_model: &str, system_prompt: Option<&str>, token: &str, include_partials: bool) -> Value {
     // TS `buildSdkEnv` (`proxy-openai-bridge.ts`): an OAuth token goes in `CLAUDE_CODE_OAUTH_TOKEN`, an API key in

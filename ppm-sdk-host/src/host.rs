@@ -29,13 +29,16 @@ pub const SDK_VERSION: &str = "0.3.322";
 pub const BUN_FLOOR: (u64, u64, u64) = if cfg!(windows) { (1, 4, 4) } else { (1, 3, 11) };
 
 /// `Some(reason)` when `bun` (the version the host reported in `hello`) is older than [`BUN_FLOOR`] or unreadable.
+/// Ordered as semver, as TS `bunRuntimeAdvisory` does with `Bun.semver.order`: build metadata (`+…`) is ignored, and
+/// a prerelease (`1.4.4-canary.3`) comes before its release, so a canary of the floor is older than the floor.
 pub fn bun_too_old(bun: &str, floor: (u64, u64, u64)) -> Option<String> {
-    let core = bun.split(['-', '+']).next().unwrap_or_default();
+    let version = bun.split('+').next().unwrap_or_default();
+    let (core, prerelease) = version.split_once('-').map_or((version, false), |(core, pre)| (core, !pre.is_empty()));
     let parts: Vec<u64> = core.split('.').map(|p| p.parse().unwrap_or(u64::MAX)).collect();
     let (a, b, c) = floor;
     let wanted = format!("{a}.{b}.{c}");
     match parts[..] {
-        [x, y, z] if x != u64::MAX && y != u64::MAX && z != u64::MAX => ((x, y, z) < floor).then(|| {
+        [x, y, z] if x != u64::MAX && y != u64::MAX && z != u64::MAX => ((x, y, z) < floor || ((x, y, z) == floor && prerelease)).then(|| {
             format!("Claude is unavailable: Bun {bun} is older than {wanted}, which the SDK host needs; upgrade Bun (`bun upgrade`)")
         }),
         _ => Some(format!("Claude is unavailable: the SDK host runs on a Bun whose version is unreadable ({bun:?}); install Bun ≥ {wanted}")),
@@ -81,6 +84,9 @@ pub struct Config {
     pub extra_env: Vec<(OsString, OsString)>,
     /// Called after a host died and its CLIs were swept (step 4 adds the chat slices' sweep here).
     pub on_host_death: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Told, before their grace, what closed or dead CLIs left running (Windows): the server records them where its
+    /// supervisor's kill and its own next start reap, since a server killed within the grace never runs the reap.
+    pub track_leftovers: Option<crate::clis::TrackFn>,
     /// Where the host's stderr and this module's own lines go (`ppm.log`, prefixed `[sdk-host]`).
     pub log: LogFn,
 }
@@ -109,6 +115,7 @@ impl Config {
             test_ops: false,
             extra_env: Vec::new(),
             on_host_death: None,
+            track_leftovers: None,
             log: Arc::new(|line| eprintln!("[sdk-host] {line}")),
         }
     }
@@ -282,7 +289,7 @@ impl SdkHost {
             Vec::new()
         };
         let answer = self.request_once(op, args).await;
-        crate::clis::reap_later(leftovers, crate::clis::LEFTOVER_GRACE, self.shared.config.log.clone());
+        crate::clis::reap_later(leftovers, crate::clis::LEFTOVER_GRACE, self.shared.config.log.clone(), self.shared.config.track_leftovers.as_ref());
         answer
     }
 
@@ -484,7 +491,7 @@ fn after_death(shared: &Shared, gen: u64, message: &str) {
     }
     // Windows: the CLIs died with the host (Bun ends its children), leaving their MCP servers; end those the last
     // ping's snapshot found, if still running.
-    crate::clis::reap_later(shared.clis.take_snapshot(), crate::clis::LEFTOVER_GRACE, shared.config.log.clone());
+    crate::clis::reap_later(shared.clis.take_snapshot(), crate::clis::LEFTOVER_GRACE, shared.config.log.clone(), shared.config.track_leftovers.as_ref());
     if !shared.clis.all().is_empty() {
         shared.clis.sweep(shared.config.sweep_grace);
     }
@@ -1039,8 +1046,20 @@ mod bun_floor_tests {
         let windows = (1, 4, 4);
         assert!(bun_too_old("1.3.12", windows).unwrap().contains("older than 1.4.4"));
         assert_eq!(bun_too_old("1.4.4", windows), None);
+        assert_eq!(bun_too_old("1.4.4+abc", windows), None, "build metadata does not order (semver)");
+        assert_eq!(bun_too_old("1.4.5-canary.1", windows), None);
         for odd in ["", "nightly", "1.3", "1.x.2"] {
             assert!(bun_too_old(odd, unix).unwrap().contains("unreadable"), "{odd}");
         }
+    }
+
+    /// As TS `bunRuntimeAdvisory` (`Bun.semver.order(version, "1.4.4") < 0`): a prerelease of the floor comes before it.
+    #[test]
+    fn a_prerelease_of_the_floor_is_older_than_the_floor() {
+        let windows = (1, 4, 4);
+        let canary = bun_too_old("1.4.4-canary.3+f1c4a8b4b", windows).expect("1.4.4-canary is below 1.4.4");
+        assert!(canary.contains("older than 1.4.4"), "{canary}");
+        assert!(bun_too_old("1.3.11-canary.1", (1, 3, 11)).is_some());
+        assert_eq!(bun_too_old("1.3.11+abc", (1, 3, 11)), None);
     }
 }
