@@ -113,5 +113,9 @@ lint on a line this branch changed; the three deny-level lints it reports are ol
 
 Linux, `cargo test` at 12G: `ppm-sdk-host` all pass; `ppm-server` 2341 + 2 pass, 0 fail, 1 ignored.
 `tests/packaging/npm-packages-stage.sh` and `npm-packages-dry-run.sh` pass. The `locked-cargo.sh build` suite binary
-(debug, `contract-tests`) was OOM-killed at 8G with `-j 8` and with `-j 2`; the same build at 12G passes, peaking at
-11.6 GB. Whether main alone also needs more than 8G was not measured.
+(debug, `contract-tests`) builds at 8G with the standard flags (`LOCKED_CARGO_JOBS=1`, `CARGO_INCREMENTAL=0`,
+`RUST_MIN_STACK=16777216`, the local `codegen-units = 256`, `debug = 1` profile for `ppm-server`): `ppm-server` rebuilt
+in 1m48s on 8cc61999 and 1m45s on main `ed3224a3`, each scope reaching the 8G cap (`memory.peak` counts page cache,
+reclaimed at the cap) with no OOM kill. With `-j 8` or `-j 2` it is OOM-killed at 8G (12G: 11.6 GB peak).
+Paired suites on that 8cc61999 binary, off / on: p5-chat 19/19 both, p8-schedules pass both, p10-proxy 79/79 both;
+p15-cli-lifecycle 80/80 and p15-supervisor-core 20/20 (no switch).
