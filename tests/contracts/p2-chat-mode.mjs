@@ -59,6 +59,19 @@ async function until(label, check, ms = 20000) {
 }
 /** The turns the fake CLI ran for one chat, oldest first: each with its process's pid and the mode it ran in. */
 const turnsOf = (id) => lines("/scratch/warm-capture-" + id + ".jsonl");
+/**
+ * An allowed raise restarts the idle CLI ("restart": "now"). The reference reports the chat's mode as the old CLI's until
+ * that stream has ended (`isStreamingActive` is cleared in the turn's `finally`, a few ms after the process exits), while
+ * the Rust server answers the stored mode at once. A request inside that window sees two different "now"s that neither
+ * side gets wrong, so the suite waits the old CLI out, then the reference's loop, before it asks again.
+ */
+async function oldCliGone(ids) {
+  for (const s of sides) {
+    const pid = turnsOf(ids[s.name]).at(-1).pid;
+    await until(s.name + " old CLI " + pid + " gone", () => !existsSync("/proc/" + pid), 10000);
+  }
+  await Bun.sleep(250);
+}
 
 async function openChat(side, project, sessionId) {
   const ws = new WebSocket(`ws://127.0.0.1:${side.port}/ws/project/${project}/chat/${sessionId}?providerId=claude&token=${encodeURIComponent(side.token)}`);
@@ -200,6 +213,7 @@ const denied = await raiseWithCard("raise Plan -> Smart, denied", a, chatsA, "ac
 assert.equal(denied.got[0], 403);
 const allowed = await raiseWithCard("raise Plan -> Smart, allowed", a, chatsA, "acceptEdits", "allow_once");
 assert.equal(allowed.got[1].data.allowedBy, "card");
+await oldCliGone(a);
 
 // 6. Bypass: the first raise there asks and records the project's approval; the next asks nothing.
 const bypass = await raiseWithCard("raise Smart -> Bypass, allowed", a, chatsA, "bypassPermissions", "allow_once");
