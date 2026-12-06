@@ -5,17 +5,21 @@ pub(super) const ORG_RULES_LAYER_MAX_BYTES: usize = 4 * 1024;
 pub(super) const ORG_RULES_PROJECT_LAYER_MAX_BYTES: usize = 16 * 1024;
 pub(super) const ORG_RULES_MERGED_MAX_BYTES: usize = 32 * 1024;
 
-fn layer_max_bytes(kind: &str) -> usize {
-    if kind == "project" {
+/// The most a layer may hold (`orgRulesLayerMaxBytesFor`): the project layer reaches the manager chat
+/// alone, so the manager's `reports` layer, its rules for everyone under it, gets the same 16 KB.
+pub(super) fn layer_max_bytes(db: &Connection, kind: &str, id: &str) -> Result<usize, Failure> {
+    let manager_reports = kind == "reports"
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE session_id=?)", [id], |r| r.get::<_, bool>(0))?;
+    Ok(if kind == "project" || manager_reports {
         ORG_RULES_PROJECT_LAYER_MAX_BYTES
     } else {
         ORG_RULES_LAYER_MAX_BYTES
-    }
+    })
 }
 
 pub(super) fn check_limits(db: &Connection, kind: &str, id: &str, text: &str, base: &str) -> Result<(), Failure> {
     let kb = |n: usize| format!("{:.1} KB", n as f64 / 1024.0);
-    let max = layer_max_bytes(kind);
+    let max = layer_max_bytes(db, kind, id)?;
     if text.len() > max && text.len() > base.len() {
         let who = if kind == "project" {
             "The project layer of rules"
@@ -269,4 +273,29 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
         crate::assistant::announce_managers_for(&s, &[name]).await;
     }
     Ok(api::ok(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_managers_reports_layer_holds_16_kb_like_the_project_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        db.execute(
+            "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at)
+             VALUES('/p/a','/p/a','mgr-1','claude','user',1)",
+            [],
+        )
+        .unwrap();
+        let six_kb = "x".repeat(6000);
+        assert!(check_limits(&db, "reports", "mgr-1", &six_kb, "").is_ok());
+        assert!(check_limits(&db, "reports", "mgr-1", &"x".repeat(16 * 1024 + 1), "").is_err());
+        assert!(check_limits(&db, "reports", "lead-1", &six_kb, "").is_err());
+        assert!(check_limits(&db, "self", "mgr-1", &six_kb, "").is_err());
+        assert_eq!(layer::view(&db, "reports", "mgr-1").unwrap()["maxBytes"], 16 * 1024);
+        assert_eq!(layer::view(&db, "reports", "lead-1").unwrap()["maxBytes"], 4 * 1024);
+        assert_eq!(layer::view(&db, "project", "/p/a").unwrap()["maxBytes"], 16 * 1024);
+    }
 }

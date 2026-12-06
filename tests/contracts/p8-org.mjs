@@ -134,8 +134,11 @@ for(const [port,home,file,sql] of [
   assert.deepEqual(inherited.layers.map(l=>l.scope.kind),["global","dept","reports","self"]);
   const workerView=(await api("GET","org/rules/merged?session="+worker))[1].view;
   assert.equal(workerView.subject.kind,"child");
-  const receivers=(await api("GET","org/rules/layer?kind=reports&id="+lead))[1].detail.receivers;
-  assert.deepEqual(receivers,{agents:1,childChats:1,names:["Reviewer"]});
+  const leadReports=(await api("GET","org/rules/layer?kind=reports&id="+lead))[1].detail;
+  assert.deepEqual(leadReports.receivers,{agents:1,childChats:1,names:["Reviewer"]});
+  // An agent's reports layer holds 4 KB; only a manager's holds 16 KB (TS 73f8cdd5).
+  assert.equal(leadReports.layer.maxBytes,4096);
+  assert.equal((await api("PUT","org/rules/layer",{kind:"reports",id:lead,text:"x".repeat(6000)}))[0],400);
   await api("POST",member(lead)+"/archive",{});
   assert.equal((await api("GET","org"))[1].projects[0].departments[0].headSessionId,null);
   await api("POST",member(lead)+"/restore",{});
@@ -158,6 +161,12 @@ for(const [port,home,file,sql] of [
   assert.equal(managerChild.subject.kind,"child");
   assert.deepEqual(managerChild.layers.map(l=>l.scope.kind),["global","reports"]);
   assert.ok(!managerChild.text.includes("Review the release."));
+  // The manager's reports layer holds 16 KB, like the project layer (TS 73f8cdd5).
+  const big=(await api("PUT","org/rules/layer",{kind:"reports",id:lead,text:"x".repeat(6000)}));
+  assert.equal(big[0],200,JSON.stringify({port,last:steps.at(-1)}));
+  assert.equal(big[1].layer.maxBytes,16384);
+  assert.equal((await api("PUT","org/rules/layer",{kind:"reports",id:lead,text:"x".repeat(16385)}))[0],400);
+  assert.equal((await api("PUT","org/rules/layer",{kind:"reports",id:lead,text:""}))[0],200);
   for(const [action,note] of [["approve","Change approved"],["revert","Change reverted"]]){
     const hash="card-"+action;
     const seeds=new Database(home+"/"+file);
