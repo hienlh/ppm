@@ -17,7 +17,7 @@ import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { loadUploadedAudioUrl } from "@/lib/voice-upload-audio";
 import { speakAnswer } from "@/lib/voice-reply-client";
 import {
-  addVoiceReplies, beginPress, isLatestPress, playStream, playVoiceReplyFile, stopVoiceReply, streamFor,
+  addVoiceReplies, answerId, beginPress, isLatestPress, playStream, playVoiceReplyFile, stopVoiceReply, streamFor,
 } from "@/lib/voice-reply-store";
 import { usePlayback, useVoiceEngineInstalled, useVoiceReplyEntry } from "@/hooks/use-voice-replies";
 import { decodeMessageBlocks } from "../../../shared/chat-message-blocks";
@@ -50,13 +50,14 @@ export function ListenButton({ target }: { target: ListenTarget }) {
   // The hash walks the whole answer: once per answer text, not on every store change.
   const keys = useMemo(() => voiceReplyKeysOf(target), [target.text, target.turnId, target.voicePath]);
   const textKey = keys.find((k) => k.startsWith("text:")) ?? "";
+  const id = answerId(target.sessionId, textKey);
   const entry = useVoiceReplyEntry(target.sessionId, keys);
   const playback = usePlayback();
-  const playing = playback.playing === textKey;
-  const making = playback.making.has(textKey);
+  const playing = playback.playing === id;
+  const making = playback.making.has(id);
   // A browser that would not start an Auto-listen reply by itself says so here: "Tap to listen",
   // never silence (the trial's complaint was a reply that simply never spoke).
-  const blocked = playback.blocked === textKey && !playing;
+  const blocked = playback.blocked === id && !playing;
 
   if (!installed || !target.text.trim()) return null;
 
@@ -68,24 +69,27 @@ export function ListenButton({ target }: { target: ListenTarget }) {
     if (making) return;
     // Before anything is awaited: the tap unlocks audio on a phone only while it still counts as a tap.
     const seq = beginPress();
-    try {
-      // A stored reply plays from its file; one being read now is followed as it is made.
-      if (entry) {
-        const url = await loadUploadedAudioUrl(uploadPreviewUrl(entry.path, target.projectName));
-        if (isLatestPress(seq)) await playVoiceReplyFile(textKey, url);
-        return;
-      }
-      const running = streamFor(textKey);
-      if (running) { playStream(textKey, running.sessionId, running.streamId, failed); return; }
+    const playFile = async (path: string) => {
+      const url = await loadUploadedAudioUrl(uploadPreviewUrl(path, target.projectName));
+      if (isLatestPress(seq)) await playVoiceReplyFile(id, url);
+    };
+    // Asks the host for the reply: the stored one, or a stream it is now being read into.
+    const ask = async () => {
       const made = await speakAnswer({ session: target.sessionId, text: target.text, ...(target.turnId ? { turnId: target.turnId } : {}) });
-      if ("entry" in made) {
-        addVoiceReplies(target.sessionId, made.keys, made.entry);
-        const url = await loadUploadedAudioUrl(uploadPreviewUrl(made.entry.path, target.projectName));
-        if (isLatestPress(seq)) await playVoiceReplyFile(textKey, url);
+      if ("entry" in made) { addVoiceReplies(target.sessionId, made.keys, made.entry); await playFile(made.entry.path); return; }
+      // Another answer's Listen pressed meanwhile: that one plays; this reply is still made and kept.
+      if (isLatestPress(seq)) playStream(id, target.sessionId, made.streamId, failed);
+    };
+    try {
+      // A stored reply plays from its file; one being read now is followed as it is made. A stream
+      // that has ended without a reply (or expired) is asked for again, once, rather than replayed.
+      if (entry) { await playFile(entry.path); return; }
+      const running = streamFor(id);
+      if (running) {
+        playStream(id, running.sessionId, running.streamId, () => { void ask().catch(failed); });
         return;
       }
-      // Another answer's Listen pressed meanwhile: that one plays; this reply is still made and kept.
-      if (isLatestPress(seq)) playStream(textKey, target.sessionId, made.streamId, failed);
+      await ask();
     } catch (e) {
       failed(e);
     }

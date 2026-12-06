@@ -36,13 +36,11 @@ export interface TtsSynthRequest {
    * first sentence can play while the rest is still being made. The WAV holds the same pieces.
    */
   stream?: boolean;
-  /** Longest piece Supertonic reads in one pass (its `max_len`); shorter means sooner first audio. */
-  maxChunkChars?: number;
   /**
-   * Where ONNX Runtime runs the model: `cpu` (the default), or `cuda` with a CUDA build of ONNX
-   * Runtime in `libDir`. sherpa-onnx falls back to the CPU by itself when CUDA cannot start.
+   * Longest piece Supertonic reads in one pass (its `max_len`); shorter means sooner first audio.
+   * {@link STREAM_MAX_CHUNK_CHARS} for a streamed run, Supertonic's own 300 otherwise.
    */
-  provider?: "cpu" | "cuda";
+  maxChunkChars?: number;
 }
 
 /**

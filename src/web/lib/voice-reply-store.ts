@@ -1,8 +1,9 @@
 /**
  * The page's voice replies and the one thing playing them, outside React: the Listen buttons of a
  * long chat read from here instead of through props, so a reply arriving redraws its own button and
- * not every message bubble (they are memoised). Everything about playback is keyed by the answer's
- * text key, since a reply that is still being read has no file yet.
+ * not every message bubble (they are memoised). Playback is keyed by the answer (`answerId`: its
+ * session and text key), since a reply that is still being read has no file yet, and two chats can
+ * hold answers with the same text.
  *
  * - Replies per session, by key (`voice-reply-events.ts`): the session's stored list is read once
  *   (again after a failed read), and kept current from `voice-reply:ready` on `/ws/global`.
@@ -23,16 +24,19 @@ import { StreamPlayback, primeStreamAudio, streamAudioAllowed } from "./voice-re
 
 type Listener = () => void;
 
+/** One answer of one chat: what playback, "Preparing…" and "Tap to listen" are about. */
+export const answerId = (sessionId: string, textKey: string): string => `${sessionId}\u0001${textKey}`;
+
 const replies = new Map<string, Record<string, VoiceReplyEntry>>();
 /** Sessions whose stored list was read, or is being read. */
 const fetched = new Set<string>();
-/** Replies being read on the host, by text key: what a tap on "Tap to listen" or Listen follows. */
+/** Replies being read on the host, by answer: what a tap on "Tap to listen" or Listen follows. */
 const streams = new Map<string, { sessionId: string; streamId: string }>();
 const listeners = new Set<Listener>();
 let version = 0;
 let listening = false;
 
-/** What is playing, or being made, and for which answer (by its text key). */
+/** What is playing, or being made, and for which answer (`answerId`). */
 export interface Playback {
   playing: string | null;
   /** Answers whose reply was asked for and has not started playing yet. */
@@ -41,6 +45,8 @@ export interface Playback {
   blocked: string | null;
 }
 let playback: Playback = { playing: null, making: new Set(), blocked: null };
+/** Which call set each answer's "Preparing…": an older call ending must not clear a newer one's. */
+const makingOwner = new Map<string, object>();
 
 /** What plays now: a stored file, or a reply as it is read. */
 let fileAudio: HTMLAudioElement | null = null;
@@ -69,9 +75,10 @@ function setPlayback(next: Partial<Playback>): void {
   changed();
 }
 
-function setMaking(textKey: string, making: boolean): void {
+function setMaking(id: string, owner: object, making: boolean): void {
+  if (!making && makingOwner.get(id) !== owner) return;
   const next = new Set(playback.making);
-  if (making) next.add(textKey); else next.delete(textKey);
+  if (making) { next.add(id); makingOwner.set(id, owner); } else { next.delete(id); makingOwner.delete(id); }
   setPlayback({ making: next });
 }
 
@@ -107,7 +114,12 @@ export function voiceReplyFor(sessionId: string, keys: readonly string[]): Voice
 const textKeyOf = (keys: readonly string[]) => keys.find((k) => k.startsWith("text:")) ?? null;
 
 /** The reply being read for this answer right now, if any (what Listen follows instead of asking again). */
-export const streamFor = (textKey: string) => streams.get(textKey);
+export const streamFor = (id: string) => streams.get(id);
+
+/** Forgets a stream that ended without a reply, so the next Listen asks for a new one. */
+function dropStream(id: string, streamId: string): void {
+  if (streams.get(id)?.streamId === streamId) { streams.delete(id); changed(); }
+}
 
 function ensureListening(): void {
   if (listening || typeof window === "undefined") return;
@@ -117,22 +129,20 @@ function ensureListening(): void {
     if (!d?.sessionId || !Array.isArray(d.keys)) return;
     addVoiceReplies(d.sessionId, d.keys, { path: d.path, durationSec: d.durationSec, lang: d.lang, sid: d.sid, createdAt: d.createdAt });
     const tk = textKeyOf(d.keys);
-    if (tk) streams.delete(tk);
+    if (tk) streams.delete(answerId(d.sessionId, tk));
   });
   window.addEventListener(VOICE_REPLY_STARTED_EVENT, (e: Event) => {
     const d = (e as CustomEvent<VoiceReplyStartedEvent>).detail;
     const tk = d?.sessionId && Array.isArray(d.keys) ? textKeyOf(d.keys) : null;
     if (!tk || !d.streamId) return;
-    streams.set(tk, { sessionId: d.sessionId, streamId: d.streamId });
+    const id = answerId(d.sessionId, tk);
+    streams.set(id, { sessionId: d.sessionId, streamId: d.streamId });
     changed();
     // Only a reply made by itself, for the tab that sent the message; a pressed one plays where pressed.
-    if (d.requested || playback.playing === tk) return;
+    if (d.requested || playback.playing === id) return;
     noteAutoListenOn();
     if (document.visibilityState !== "visible" || !takeAutoplay(d.sessionId)) return;
-    void (async () => {
-      if (!(await streamAudioAllowed())) { setPlayback({ blocked: tk }); return; }
-      playStream(tk, d.sessionId, d.streamId);
-    })();
+    playStream(id, d.sessionId, d.streamId);
   });
 }
 
@@ -168,46 +178,62 @@ export function stopVoiceReply(): void {
   if (playback.playing) setPlayback({ playing: null });
 }
 
-/** Plays a stored reply (`url`: a blob URL of its file). */
-export async function playVoiceReplyFile(textKey: string, url: string): Promise<void> {
+/** Plays a stored reply (`url`: a blob URL of its file). A play another one interrupted is not an error. */
+export async function playVoiceReplyFile(id: string, url: string): Promise<void> {
   stopVoiceReply();
   fileAudio ??= new Audio();
   const a = fileAudio;
-  const done = () => { if (playback.playing === textKey) setPlayback({ playing: null }); };
+  const done = () => { if (playback.playing === id) setPlayback({ playing: null }); };
   a.onended = done;
   a.onerror = done;
   a.src = url;
-  setPlayback({ playing: textKey, blocked: playback.blocked === textKey ? null : playback.blocked });
+  setPlayback({ playing: id, blocked: playback.blocked === id ? null : playback.blocked });
   try {
     await a.play();
   } catch (e) {
     done();
-    throw e;
+    if ((e as DOMException)?.name !== "AbortError") throw e;
   }
+}
+
+/** Base64 to bytes without a callback per byte: a piece is ~1 MB of it, and a phone feels that. */
+function fromBase64(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 /**
  * Plays a reply as it is read: follows its stream from the start (pieces read before this call
- * arrive at once), shows the button as making until the first piece plays, and records the stored
- * reply when the stream says so.
+ * arrive at once), shows "Preparing…" until the first piece plays, and records the stored reply when
+ * the stream says so. A browser that will not make sound turns the button into "Tap to listen"; a
+ * stream that ends without a reply is forgotten (the next Listen asks for a new one), and the pieces
+ * already scheduled still play out.
  */
-export function playStream(textKey: string, sessionId: string, streamId: string, onError?: (message: string) => void): void {
+export function playStream(id: string, sessionId: string, streamId: string, onError?: (message: string) => void): void {
   stopVoiceReply();
-  setMaking(textKey, true);
+  const owner = {};
+  setMaking(id, owner, true);
   const abort = new AbortController();
   const player = new StreamPlayback(() => {
     if (live?.playback === player) live = null;
-    if (playback.playing === textKey) setPlayback({ playing: null });
+    if (playback.playing === id) setPlayback({ playing: null });
   });
   live = { playback: player, abort };
   let started = false;
   const token = getAuthToken();
   void (async () => {
     try {
+      if (!(await streamAudioAllowed())) {
+        if (live?.playback === player) live = null;
+        setPlayback({ blocked: id });
+        return;
+      }
       const res = await fetch(`/api/speech/voice-replies/stream/${encodeURIComponent(streamId)}`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {}, signal: abort.signal,
       });
-      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok || !res.body) throw new Error(res.status === 404 ? "This reply is no longer being read" : `HTTP ${res.status}`);
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffered = "";
@@ -215,15 +241,14 @@ export function playStream(textKey: string, sessionId: string, streamId: string,
         if (!raw.trim()) return;
         const line = JSON.parse(raw) as VoiceReplyStreamLine;
         if ("pcm" in line) {
-          const bytes = Uint8Array.from(atob(line.pcm), (ch) => ch.charCodeAt(0));
-          if (player.push(bytes, line.sr) && !started) {
+          if (player.push(fromBase64(line.pcm), line.sr) && !started) {
             started = true;
-            setMaking(textKey, false);
-            setPlayback({ playing: textKey, blocked: playback.blocked === textKey ? null : playback.blocked });
+            setMaking(id, owner, false);
+            setPlayback({ playing: id, blocked: playback.blocked === id ? null : playback.blocked });
           }
         } else if ("done" in line) {
           addVoiceReplies(sessionId, line.keys, line.done);
-          streams.delete(textKey);
+          streams.delete(id);
         } else {
           throw new Error(line.error);
         }
@@ -239,10 +264,12 @@ export function playStream(textKey: string, sessionId: string, streamId: string,
       player.finish();
     } catch (e) {
       if (abort.signal.aborted) return;
-      player.stop();
+      dropStream(id, streamId);
+      // What already plays finishes; nothing more comes.
+      if (started) player.finish(); else player.stop();
       onError?.(e instanceof Error ? e.message : String(e));
     } finally {
-      setMaking(textKey, false);
+      setMaking(id, owner, false);
     }
   })();
 }
@@ -252,6 +279,7 @@ export function _resetVoiceReplyStore(): void {
   replies.clear();
   fetched.clear();
   streams.clear();
+  makingOwner.clear();
   playback = { playing: null, making: new Set(), blocked: null };
   fileAudio = null;
   live = null;

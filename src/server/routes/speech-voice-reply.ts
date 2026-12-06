@@ -35,8 +35,6 @@ import { holdRequestOpen } from "../helpers/hold-request-open.ts";
 const MAX_LISTEN_CHARS = 12_000;
 /** The longest answer text taken at all; the key is the whole of it, never the part that is read. */
 const MAX_ANSWER_BODY_CHARS = 400_000;
-/** A followed stream waits for Haiku and a speech job queued behind any other: well past Bun's 10 s idle cut. */
-const SPEAK_REQUEST_SECONDS = 240;
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -139,7 +137,9 @@ export function registerVoiceReplyRoutes(routes: Hono, broadcast: (event: unknow
    * { error, status }. A client that stops listening never stops the reading.
    */
   routes.get("/voice-replies/stream/:id", (c) => {
-    holdRequestOpen(c, SPEAK_REQUEST_SECONDS);
+    // No idle cut at all: before the first piece it waits for Haiku and for any speech job queued
+    // ahead (up to 90 s each), longer than any fixed limit would allow. A client that leaves ends it.
+    holdRequestOpen(c, 0);
     const id = c.req.param("id");
     if (!/^[0-9a-f-]{36}$/.test(id)) return c.json(err("unknown stream"), 404);
     const encoder = new TextEncoder();

@@ -37,7 +37,7 @@ export interface SherpaTts {
    * Reads `text`. With `onPiece`, each piece the model makes (Supertonic reads up to `max_len`
    * characters at a time) is handed over as soon as it exists, during the call.
    */
-  generate(text: string, opts: GenerationOptions, onPiece?: (samples: Float32Array) => void): GeneratedSpeech;
+  generate(text: string, opts: GenerationOptions, onPiece?: (samples: Float32Array) => boolean): GeneratedSpeech;
   destroy(): void;
 }
 
@@ -90,12 +90,17 @@ export async function openSupertonic(libDir: string, cfg: SupertonicTtsConfig): 
     generate(text, opts, onPiece) {
       if (destroyed) throw new Error("the TTS was destroyed");
       // `SherpaOnnxGeneratedAudioProgressCallbackWithArg`: (const float *samples, int32_t n, float p,
-      // void *arg) → 1 to go on. Called on this thread, during the call, once per piece; the samples
-      // are valid only inside it, so they are copied.
+      // void *arg) → 1 to go on, 0 to stop. Called on this thread, during the call, once per piece;
+      // the samples are valid only inside it, so they are copied. Nothing may throw through the
+      // native frame: `onPiece` answers false to stop instead, and the caller rethrows.
       const cb = onPiece
         ? new ffi.JSCallback((samplesPtr: number, n: number) => {
-          if (samplesPtr && n > 0) onPiece(new Float32Array(ffi.toArrayBuffer(samplesPtr as never, 0, n * 4).slice(0)));
-          return 1;
+          try {
+            if (!samplesPtr || n <= 0) return 1;
+            return onPiece(new Float32Array(ffi.toArrayBuffer(samplesPtr as never, 0, n * 4).slice(0))) ? 1 : 0;
+          } catch {
+            return 0;
+          }
         }, { args: ["ptr", "i32", "f32", "ptr"], returns: "i32" })
         : null;
       const strings: Buffer[] = [];

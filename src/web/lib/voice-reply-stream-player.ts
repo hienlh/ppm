@@ -26,6 +26,12 @@ function audioContext(): AudioContext | null {
 
 /** From inside a tap: resumes the page's AudioContext and plays one silent sample (what iOS wants). */
 export function primeStreamAudio(): void {
+  // iOS mutes Web Audio while the ring/silent switch is on (an <audio> element it does not), unless
+  // the page says its sound is playback: a spoken reply is something the user asked to hear.
+  try {
+    const session = (navigator as unknown as { audioSession?: { type: string } }).audioSession;
+    if (session && session.type !== "playback") session.type = "playback";
+  } catch { /* no Audio Session API here */ }
   const c = audioContext();
   if (!c) return;
   void c.resume().catch(() => {});
