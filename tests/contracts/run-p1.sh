@@ -58,6 +58,9 @@ case "$suite" in
 esac
 # The shell change tracker's suite reads d9655127, the ref G1 (docs/gaps.md) was ported from.
 case "$suite" in basic-provider-shell-capture) default_ts_ref=d9655127f128a08c3bab5897becd02581b66dbf4 ;; esac
+# p8-org reads ppm/8 (option A: the project layer is the manager's own rules, reaching the manager chat alone),
+# which is on ~/Projects/ppm local/test only (b29023558, not pushed): archived from the local checkout, never fetched.
+case "$suite" in p8-org) default_ts_ref=b29023558e65c00e8d37662b9763a580e5009de6 ;; esac
 ts_ref=${PPM_TS_REF:-$default_ts_ref}
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"

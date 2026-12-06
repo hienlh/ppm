@@ -13,7 +13,11 @@ case "$suite" in
     *) echo "Unknown suite: $suite" >&2; exit 2 ;;
 esac
 reference=${PPM_REFERENCE:-"$repo/../ppm"}
-ts_ref=${PPM_TS_REF:-76b70b9d182749e427455d8c2b9d07eeff3a5d11}
+default_ts_ref=76b70b9d182749e427455d8c2b9d07eeff3a5d11
+# p15-assistant-delta-org reads ppm/8 (option A: the project layer is the manager's own rules, so its lines skip the
+# duty check), which is on ~/Projects/ppm local/test only (b29023558, not pushed): archived locally, never fetched.
+if [ "$suite" = p15-assistant-delta-org ]; then default_ts_ref=b29023558e65c00e8d37662b9763a580e5009de6; fi
+ts_ref=${PPM_TS_REF:-$default_ts_ref}
 binary=${PPM_RS_BINARY:-"${CARGO_TARGET_DIR:-$repo/target}/debug/ppm-server"}
 rust_port=${PPM_RS_PORT:-8483}
 ts_port=${PPM_TS_PORT:-8485}
