@@ -577,9 +577,17 @@ async fn a_group_chat_runs_in_the_groups_folder() {
 /// queue, and its outcome is its own turn's, however long the person's turn holds a card (past `START_GUARD`) and
 /// whether the actor names turns (`turn_started`, switch off) or only the CLI's prompt hook does (switch on).
 async fn a_turn_in_front(host_turns: bool, hold: Duration) {
+    a_turn_in_front_with(host_turns, hold, false).await;
+}
+
+/// `gap`: another thread's event lands between the internal message's `message_accepted` and the queue it goes into.
+async fn a_turn_in_front_with(host_turns: bool, hold: Duration, gap: bool) {
     let st = setup(json!([{"id":"r-push","tool":"Bash","input":{"command":"git push origin main"}}]));
     if host_turns {
         set_test_host_turns(&st.proj);
+    }
+    if gap {
+        set_test_gap_events(&st.proj);
     }
     let server = st.server.clone();
     let sid = new_chat(&server);
@@ -639,7 +647,14 @@ async fn a_persons_turn_in_front_holding_a_card_past_the_start_guard_with_turns_
 /// Stop, or the time limit, while the internal message still waits behind a person's turn: the message is withdrawn and
 /// never runs, and the person's turn goes on to its own answer.
 async fn ending_a_message_that_waits(by_stop: bool) {
+    ending_a_message_that_waits_with(by_stop, false).await;
+}
+
+async fn ending_a_message_that_waits_with(by_stop: bool, gap: bool) {
     let st = setup(json!([{"id":"r-push","tool":"Bash","input":{"command":"git push origin main"}}]));
+    if gap {
+        set_test_gap_events(&st.proj);
+    }
     let server = st.server.clone();
     let sid = new_chat(&server);
     let key = format!("demo/{sid}");
@@ -718,4 +733,42 @@ async fn stopping_a_message_that_waits_behind_a_persons_turn_withdraws_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_that_times_out_behind_a_persons_turn_is_withdrawn() {
     ending_a_message_that_waits(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_event_landing_between_accept_and_queue_leaves_the_internal_turn_its_own_answer() {
+    a_turn_in_front_with(false, Duration::ZERO, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_after_an_event_landed_between_accept_and_queue_still_leaves_the_turn_in_front() {
+    ending_a_message_that_waits_with(true, true).await;
+}
+
+/// The reader falls behind past its message's `user_message` (more than the chat's 512 buffered events): it still finds
+/// its turn, through the id of the message the actor took last, and says it lagged instead of waiting out a guard.
+/// One thread, so the burst the actor sends cannot be read as it goes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reader_that_lags_past_its_turns_start_finds_it_and_says_it_lagged() {
+    let st = setup(json!([]));
+    set_test_flood_on_take(&st.proj);
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    chat.submit(json!({"type":"message","content":"person","permissionMode":"default","clientMessageId":"person-1","_fromUserSocket":true}))
+        .unwrap();
+    let mut request = Request::new("internal", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let started = std::time::Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        internal_turn::run(&chat, &request, Duration::from_secs(60), |_| {}, std::future::pending()),
+    )
+    .await
+    .expect("the internal turn ends");
+    assert!(!out.ok && !out.timed_out, "{out:?}");
+    assert!(out.error.as_deref().is_some_and(|e| e.contains("lagged")), "{out:?}");
+    assert_eq!(out.text, "answer 2", "what it read is its own turn's");
+    assert!(started.elapsed() < Duration::from_secs(10), "found at once, not after the start guard: {:?}", started.elapsed());
+    drop(st.tmp);
 }

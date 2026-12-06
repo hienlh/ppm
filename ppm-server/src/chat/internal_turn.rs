@@ -115,36 +115,34 @@ fn is_output(kind: &str) -> bool {
 enum Bind {
     /// Not taken yet: whatever the chat runs now is another message's turn.
     Waiting,
-    /// The actor accepted it (`message_accepted`); the next event says whether it starts now or was queued.
-    Accepted,
     /// The actor is running this message's turn.
     Ours,
 }
 
 #[derive(Clone, Copy)]
 enum Step {
-    /// Another message's event.
+    /// Another message's event, or one from outside any turn (a PPM card, a mode change, sent from another thread).
     Skip,
     /// The actor refused this message.
     Failed,
-    /// This event is the first of this message's turn.
-    Begins,
-    Becomes(Bind),
+    /// This message's turn begins with the next event.
+    Ours,
 }
 
 impl Bind {
-    /// The actor names this message in three events: `message_accepted` when it takes it in, `queue_state` while it
-    /// waits behind a turn, and `user_message` when it takes it from the queue. A message taken in between turns
-    /// starts at once (nothing is queued after its `message_accepted`); a queued one starts at its `user_message`.
-    /// An internal message is `priority: later`, so it is never steered into another message's turn.
+    /// The actor names this message in two events: `message_accepted` when it takes it in, saying whether it waits in
+    /// the queue behind a running turn (`queued`, sent for internal messages only), and `user_message` when it takes it
+    /// from the queue. Its turn begins at the first that is not queued. Nothing else decides it: events other threads
+    /// send into the chat can land anywhere between. An internal message is `priority: later`, so it is never steered
+    /// into another message's turn.
     fn next(self, event: &Value, client: &str) -> Step {
-        let ours = event["clientMessageId"] == client;
-        match (self, event["type"].as_str()) {
-            (_, Some("error")) if ours => Step::Failed,
-            (_, Some("user_message")) if ours => Step::Becomes(Bind::Ours),
-            (Bind::Waiting, Some("message_accepted")) if ours => Step::Becomes(Bind::Accepted),
-            (Bind::Accepted, Some("queue_state")) if queued(&event["queue"], client) => Step::Becomes(Bind::Waiting),
-            (Bind::Accepted, _) => Step::Begins,
+        if event["clientMessageId"] != client {
+            return Step::Skip;
+        }
+        match event["type"].as_str() {
+            Some("error") => Step::Failed,
+            Some("user_message") => Step::Ours,
+            Some("message_accepted") if event["queued"] != true => Step::Ours,
             _ => Step::Skip,
         }
     }
@@ -162,18 +160,15 @@ fn waits_its_turn(state: &Value, client: &str) -> bool {
 /// Stop or time out. This message's own turn is cancelled; a message still waiting is withdrawn, so the turn running in
 /// front of it (someone else's) goes on and this one never starts.
 fn end_early(chat: &DeliveryChat, client: &str, bind: Bind) {
-    let running = match bind {
-        Bind::Ours => true,
-        Bind::Waiting => false,
-        // Taken in: started at once, unless the actor put it in the queue (the state is written before the event goes out).
-        Bind::Accepted => !queued(&chat.state()["queue"], client),
-    };
-    if running {
+    if bind == Bind::Ours {
         let _ = chat.submit(json!({"type":"cancel"}));
     } else {
         chat.withdraw(client);
     }
 }
+
+/// The reader of the chat's events fell behind and some were dropped; the answer may be missing part of the turn.
+const LAGGED: &str = "PPM lagged behind this chat's events and may have missed part of the turn";
 
 /// How long a message sent to an idle chat may sit before the turn starts; past it PPM did not start the turn.
 const START_GUARD: Duration = Duration::from_secs(15);
@@ -206,13 +201,27 @@ pub(crate) async fn run(
     let quiet = tokio::time::sleep(far);
     tokio::pin!(deadline, guard, stop, quiet);
     let (mut stop_done, mut answered) = (false, false);
+    // The reader fell more than the chat's 512 buffered events behind: what it missed may have been this turn's.
+    let mut lagged = false;
     let mut bind = Bind::Waiting;
     loop {
         tokio::select! {
             event = events.recv() => {
                 let event = match event {
                     Ok(e) => e,
-                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Lagged(_)) => {
+                        lagged = true;
+                        guard.as_mut().reset(tokio::time::Instant::now() + START_GUARD);
+                        // Its `user_message` or `message_accepted` may be among what was missed: the actor took it if
+                        // it is the message the actor took last.
+                        if bind != Bind::Ours && chat.taken().as_deref() == Some(client.as_str()) {
+                            bind = Bind::Ours;
+                            if let Some(first) = limits.first_event {
+                                quiet.as_mut().reset(tokio::time::Instant::now() + first);
+                            }
+                        }
+                        continue;
+                    }
                     Err(RecvError::Closed) => {
                         out.error = Some(last_error.unwrap_or_else(|| "The turn ended without a result".into()));
                         break;
@@ -222,28 +231,20 @@ pub(crate) async fn run(
                 // run first (a person's, Telegram's, another internal run's), and with the SDK host on a turn is
                 // named only by the CLI's prompt hook, which not every CLI calls.
                 if bind != Bind::Ours {
-                    let step = bind.next(&event, &client);
-                    match step {
-                        Step::Skip => continue,
+                    match bind.next(&event, &client) {
+                        Step::Skip => {}
                         Step::Failed => {
                             out.error = Some(event["message"].as_str().unwrap_or("PPM reported an error").to_owned());
                             break;
                         }
-                        Step::Begins | Step::Becomes(Bind::Ours) => {
+                        Step::Ours => {
+                            bind = Bind::Ours;
                             if let Some(first) = limits.first_event {
                                 quiet.as_mut().reset(tokio::time::Instant::now() + first);
                             }
                         }
-                        Step::Becomes(_) => {}
                     }
-                    let begins = matches!(step, Step::Begins);
-                    bind = match step {
-                        Step::Becomes(b) => b,
-                        _ => Bind::Ours,
-                    };
-                    if !begins {
-                        continue;
-                    }
+                    continue;
                 }
                 if event["type"] == "turn_started" && event["clientMessageId"] == client.as_str() {
                     out.started = true;
@@ -269,8 +270,11 @@ pub(crate) async fn run(
                     Some("error") => last_error = Some(event["message"].as_str().unwrap_or("PPM reported an error").to_owned()),
                     Some("done") => {
                         let subtype = event["resultSubtype"].as_str().unwrap_or("success").to_owned();
-                        out.ok = last_error.is_none() && subtype == "success" && !out.stopped;
-                        out.error = last_error.clone().or_else(|| (subtype != "success").then(|| format!("The turn ended with {subtype}")));
+                        out.ok = last_error.is_none() && subtype == "success" && !out.stopped && !lagged;
+                        out.error = last_error
+                            .clone()
+                            .or_else(|| (subtype != "success").then(|| format!("The turn ended with {subtype}")))
+                            .or_else(|| lagged.then(|| LAGGED.to_owned()));
                         out.cost_usd = event["costUsd"].as_f64();
                         out.context_window_pct = event["contextWindowPct"].as_f64();
                         out.num_turns = event["numTurns"].as_u64();
@@ -279,7 +283,8 @@ pub(crate) async fn run(
                         break;
                     }
                     Some("phase_changed") if event["phase"] == "idle" => {
-                        out.error = Some(last_error.unwrap_or_else(|| "The turn ended without a result".into()));
+                        let ended = if lagged { LAGGED } else { "The turn ended without a result" };
+                        out.error = Some(last_error.unwrap_or_else(|| ended.into()));
                         break;
                     }
                     _ => {}
@@ -310,14 +315,18 @@ pub(crate) async fn run(
                     break;
                 }
             }
-            _ = &mut guard, if bind != Bind::Ours => {
+            // Before its turn; or in it after the reader lagged, when its `done` may be what was missed.
+            _ = &mut guard, if bind != Bind::Ours || lagged => {
                 // Waiting behind another turn, or in the queue, is not "PPM did not start it": look again later.
                 if waits_its_turn(&chat.state(), &client) {
                     guard.as_mut().reset(tokio::time::Instant::now() + START_GUARD);
                     continue;
                 }
-                chat.withdraw(&client);
-                out.error = Some(last_error.unwrap_or_else(|| "PPM did not start the turn".into()));
+                if bind != Bind::Ours {
+                    chat.withdraw(&client);
+                }
+                let why = if lagged { LAGGED } else { "PPM did not start the turn" };
+                out.error = Some(last_error.unwrap_or_else(|| why.into()));
                 break;
             }
         }
