@@ -18,7 +18,6 @@
 use serde_json::Value;
 #[cfg(any(target_os = "linux", test))]
 use sha2::{Digest, Sha256};
-#[cfg(any(target_os = "linux", test))]
 use std::collections::HashMap;
 use std::path::PathBuf;
 

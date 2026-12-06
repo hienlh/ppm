@@ -74,16 +74,23 @@ fn e2e() -> Option<E2e> {
     Some(E2e { bun: var("PPM_WIN_E2E_BUN")?, script: var("PPM_WIN_E2E_SCRIPT")?, claude: var("PPM_WIN_E2E_CLAUDE")?, stub: var("PPM_WIN_E2E_STUB")? })
 }
 
-fn start(e: &E2e, home: &Path) -> (SdkHost, Arc<Mutex<Vec<String>>>) {
+/// The host, its log lines and the leftovers it handed to `track_leftovers` (the server records them where a stop or
+/// upgrade within the 3 s grace still reaps them).
+fn start(e: &E2e, home: &Path) -> (SdkHost, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<u32>>>) {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink = lines.clone();
+    let tracked = Arc::new(Mutex::new(Vec::new()));
+    let track_sink = tracked.clone();
     let mut config = Config::new(e.script.clone(), home.to_path_buf());
     config.bun = e.bun.clone();
     config.test_ops = true;
     config.ping_every = Duration::from_millis(500);
     config.backoff = vec![Duration::from_millis(200)];
     config.log = Arc::new(move |line: &str| sink.lock().unwrap().push(line.to_owned()));
-    (SdkHost::start(config), lines)
+    config.track_leftovers = Some(Arc::new(move |leftovers: &[proc::Leftover]| {
+        track_sink.lock().unwrap().extend(leftovers.iter().map(|l| l.pid));
+    }));
+    (SdkHost::start(config), lines, tracked)
 }
 
 async fn ready(host: &SdkHost) {
@@ -153,7 +160,7 @@ async fn open_with_mcp(host: &SdkHost, e: &E2e, home: &Path, q: &str) -> u32 {
 async fn a_cli_ended_at_its_close_leaves_no_mcp_server_running() {
     let Some(e) = e2e() else { return eprintln!("skipped: PPM_WIN_E2E_* not set") };
     let home = tempfile::tempdir().unwrap();
-    let (host, logs) = start(&e, home.path());
+    let (host, logs, tracked) = start(&e, home.path());
     ready(&host).await;
     let stub = open_with_mcp(&host, &e, home.path(), "q1").await;
     // A grace of 0: the host ends the CLI with TerminateProcess at once (what the SDK's SIGTERM or the grace kill
@@ -162,6 +169,7 @@ async fn a_cli_ended_at_its_close_leaves_no_mcp_server_running() {
     assert_eq!(closed["exited"], true, "{closed}");
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert!(alive(stub), "still running right after the close: the reap waits its 3 s grace");
+    assert!(tracked.lock().unwrap().contains(&stub), "handed to the server before the grace: {:?}", tracked.lock().unwrap());
     assert!(wait_until(10, || !alive(stub)), "the MCP server was reaped; logs: {:?}", logs.lock().unwrap());
     assert!(logs.lock().unwrap().iter().any(|l| l.contains("a stopped Claude CLI left running")));
     host.shutdown().await;
@@ -171,11 +179,12 @@ async fn a_cli_ended_at_its_close_leaves_no_mcp_server_running() {
 async fn a_cli_that_died_with_the_host_leaves_no_mcp_server_running() {
     let Some(e) = e2e() else { return eprintln!("skipped: PPM_WIN_E2E_* not set") };
     let home = tempfile::tempdir().unwrap();
-    let (host, logs) = start(&e, home.path());
+    let (host, logs, tracked) = start(&e, home.path());
     ready(&host).await;
     let stub = open_with_mcp(&host, &e, home.path(), "q2").await;
     // The host dies under it; Bun ends the CLI, whose MCP server would run on.
     let _ = host.request("test.exit", json!({"code": 9})).await;
     assert!(wait_until(15, || !alive(stub)), "the MCP server was reaped; logs: {:?}", logs.lock().unwrap());
+    assert!(tracked.lock().unwrap().contains(&stub), "handed to the server before the grace: {:?}", tracked.lock().unwrap());
     host.shutdown().await;
 }

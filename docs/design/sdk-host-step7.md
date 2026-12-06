@@ -55,7 +55,7 @@ Scope, as the PM set it (2026-12-05, after the inventory's Q1/Q4 came back open)
 - **The OAuth proxy bridges (D-c).** `forward_via_sdk` and `forward_openai_via_sdk` (OAuth accounts, one turn) open
   `query({prompt, options})` on the host with TS's options (`proxy::agent::sdk_bridge_options`): `maxTurns: 1`, the
   mapped model, `systemPrompt` only when non-empty, `includePartialMessages` only when streaming, and `buildSdkEnv`'s
-  env (the server's, the account's OAuth token, `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` empty). As TS passes no
+  env (the server's, the account's credential by its kind as below, `ANTHROPIC_BASE_URL` empty). As TS passes no
   `cwd` and no CLI path, neither does Rust: the SDK runs its own CLI in the host's folder. The old spawn added `cwd` =
   the proxy workspace, `--permission-mode plan` and stripped `EMBEDDED_SEARCH_TOOLS`; TS does none of these. Their
   frames are read by the same SSE and JSON converters as before (`ClaudeRun`, one reader for both kinds). The

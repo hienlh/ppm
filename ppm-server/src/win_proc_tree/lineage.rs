@@ -249,6 +249,29 @@ pub(crate) fn merge_tracked_descendants(
     out
 }
 
+/// Pure update of the SDK host's leftover list: keeps prior entries still running as the same process (same ticks), or
+/// every prior entry when the process table could not be read (`procs` is `None`: the reap checks pid and ticks again,
+/// and dropping them would lose what it should end), and adds `extra` (`(pid, creation ticks)` as
+/// `ppm_sdk_host::proc::Leftover` gives them), one entry per PID, the newest winning. A CLI's MCP server outlives the query it served by the host's 3 s grace, and the server can be stopped in
+/// that grace, or already have no descendant left to snapshot (its CLI is gone): this list is what the next reap of
+/// tracked descendants finds them by.
+pub(crate) fn add_tracked(prior: &[TrackedProc], extra: &[(u32, u64)], procs: Option<&HashMap<u32, ProcInfo>>) -> Vec<TrackedProc> {
+    let mut tracked: HashMap<u32, TrackedProc> = HashMap::new();
+    for entry in prior {
+        if procs.is_none_or(|procs| procs.get(&entry.pid).is_some_and(|info| info.ticks == entry.ticks)) {
+            tracked.insert(entry.pid, entry.clone());
+        }
+    }
+    for &(pid, ticks) in extra {
+        if pid > 0 && ticks > 0 {
+            tracked.insert(pid, TrackedProc { pid, ticks: ticks.to_string() });
+        }
+    }
+    let mut out: Vec<TrackedProc> = tracked.into_values().collect();
+    out.sort_by_key(|t| t.pid);
+    out
+}
+
 /// Pure decision for `reapTrackedDescendants`: verifies `(pid, ticks)`, skips the caller's own
 /// chain and `protect`, and walks each surviving tracked orphan's subtree by lineage.
 pub(crate) fn plan_tracked_reap(
@@ -314,25 +337,38 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const TRACKED_FILE_NAME: &str = "tracked-descendants.json";
+    /// Written by the server alone (`track_sdk_host_leftovers`), never by the supervisor, so the supervisor's own
+    /// snapshot of `tracked-descendants.json` cannot overwrite an entry the server added between its read and write.
+    const LEFTOVERS_FILE_NAME: &str = "sdk-host-leftovers.json";
+    /// Within one process, every read-modify-write of these files.
+    static FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn tracked_file(home: &Path) -> PathBuf {
         home.join(TRACKED_FILE_NAME)
     }
 
     fn read_tracked(home: &Path) -> Vec<TrackedProc> {
-        let Ok(raw) = std::fs::read_to_string(tracked_file(home)) else {
+        read_list(&tracked_file(home))
+    }
+
+    fn read_list(file: &Path) -> Vec<TrackedProc> {
+        let Ok(raw) = std::fs::read_to_string(file) else {
             return Vec::new();
         };
         serde_json::from_str::<Vec<TrackedProc>>(&raw).unwrap_or_default()
     }
 
     fn write_tracked_atomic(home: &Path, items: &[TrackedProc]) {
+        write_list_atomic(home, TRACKED_FILE_NAME, items)
+    }
+
+    fn write_list_atomic(home: &Path, name: &str, items: &[TrackedProc]) {
         let Ok(body) = serde_json::to_string(items) else {
             return;
         };
-        let target = tracked_file(home);
+        let target = home.join(name);
         let tmp = home.join(format!(
-            ".{TRACKED_FILE_NAME}.tmp.{}",
+            ".{name}.tmp.{}",
             uuid::Uuid::new_v4().simple()
         ));
         if std::fs::write(&tmp, &body).is_ok() {
@@ -420,15 +456,32 @@ mod imp {
         let Some(procs) = list_processes_win() else {
             return;
         };
+        let _files = FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prior = read_tracked(home);
         let merged = merge_tracked_descendants(&prior, root_pid, &procs);
         write_tracked_atomic(home, &merged);
     }
 
+    /// Records MCP servers and other processes a Claude CLI of the SDK host left (`ppm_sdk_host::clis::reap_later`) in
+    /// `<home>/sdk-host-leftovers.json`, before its grace runs: a server stopped or upgraded within that grace (the
+    /// supervisor always hard-kills on Windows) would otherwise leave them running for good, since their CLI, the
+    /// ancestor every lineage walk goes through, is already gone. `reap_tracked_descendants` ends them.
+    pub(crate) fn track_sdk_host_leftovers(home: &Path, extra: &[(u32, u64)]) {
+        let procs = list_processes_win();
+        let _files = FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prior = read_list(&home.join(LEFTOVERS_FILE_NAME));
+        write_list_atomic(home, LEFTOVERS_FILE_NAME, &add_tracked(&prior, extra, procs.as_ref()));
+    }
+
     /// Reap previously snapshotted server descendants still matching `(pid, ticks)` together
     /// with their lineage subtrees, then remove `tracked-descendants.json`.
     pub(crate) fn reap_tracked_descendants(home: &Path, protect: &[u32]) -> usize {
-        let tracked = read_tracked(home);
+        let _files = FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let leftovers = home.join(LEFTOVERS_FILE_NAME);
+        let mut tracked = read_tracked(home);
+        tracked.extend(read_list(&leftovers));
+        tracked.sort_by_key(|t| t.pid);
+        tracked.dedup_by_key(|t| t.pid);
         if tracked.is_empty() {
             return 0;
         }
@@ -467,6 +520,7 @@ mod imp {
             }
         }
         let _ = std::fs::remove_file(tracked_file(home));
+        let _ = std::fs::remove_file(&leftovers);
         killed
     }
 }
@@ -474,7 +528,7 @@ mod imp {
 #[cfg(windows)]
 pub(crate) use imp::{
     collect_live_verified_descendants, kill_verified_targets, reap_tracked_descendants,
-    snapshot_server_descendants,
+    snapshot_server_descendants, track_sdk_host_leftovers,
 };
 #[cfg(all(windows, test))]
 pub(crate) use imp::list_processes_win;
@@ -632,6 +686,36 @@ mod tests {
     }
 
     #[test]
+    fn sdk_host_leftovers_are_added_to_what_is_still_running() {
+        let procs = parse_process_list("10|1|100\r\n20|1|200\r\n30|1|300\r\n");
+        let prior = vec![
+            TrackedProc { pid: 10, ticks: "100".into() },
+            TrackedProc { pid: 20, ticks: "999".into() }, // PID reused since
+            TrackedProc { pid: 40, ticks: "400".into() }, // gone
+        ];
+        let got = add_tracked(&prior, &[(30, 300), (10, 100), (0, 5), (50, 0)], Some(&procs));
+        assert_eq!(
+            got,
+            vec![TrackedProc { pid: 10, ticks: "100".into() }, TrackedProc { pid: 30, ticks: "300".into() }],
+            "a live prior entry kept once, a reused or gone one dropped, the new leftover added, no PID 0 or unknown time"
+        );
+        // A leftover not in the table (it started after the table was read) is still recorded: the reap verifies it.
+        let got = add_tracked(&[], &[(60, 600)], Some(&procs));
+        assert_eq!(got, vec![TrackedProc { pid: 60, ticks: "600".into() }]);
+        // A process table that could not be read drops nothing recorded before: the reap verifies each entry itself.
+        let kept = add_tracked(&prior, &[(60, 600)], None);
+        let kept_pids: Vec<u32> = kept.iter().map(|t| t.pid).collect();
+        assert_eq!(kept_pids, vec![10, 20, 40, 60], "every prior entry kept as it was, the new one added");
+        assert_eq!(kept[1], TrackedProc { pid: 20, ticks: "999".into() });
+        // Reaped like any tracked descendant, its subtree included, once the server is stopped.
+        let mut live = procs.clone();
+        live.insert(60, ProcInfo { ppid: 1, ticks: "600".into() });
+        live.insert(61, ProcInfo { ppid: 60, ticks: "610".into() });
+        let plan = plan_tracked_reap(&got, &live, &[], 2);
+        assert_eq!(plan.trees, vec![(60, vec![60, 61])]);
+    }
+
+    #[test]
     fn verified_descendant_targets_handles_missing_snapshot_missing_pin_and_reused_root() {
         let incident = incident_table();
 
@@ -683,5 +767,54 @@ mod tests {
             verified_descendant_targets(23860, Some(220), Some(&incident), &[51116], 50000),
             vec![(12001, 300), (12002, 410)]
         );
+    }
+}
+
+/// On the Windows VM: what the SDK host hands the server (`ppm_sdk_host::proc::leftovers` of a CLI) is ended by the reap
+/// a stopped server's supervisor (or its next start) runs, once that CLI is gone, and the record is gone afterwards.
+#[cfg(all(windows, test))]
+mod windows_tests {
+    use super::*;
+    use ppm_sdk_host::proc;
+
+    #[test]
+    fn a_recorded_sdk_host_leftover_is_reaped_with_its_children() {
+        let home = tempfile::tempdir().unwrap();
+        // The outer cmd stands for the CLI; the inner cmd and its ping for an MCP server run as `cmd /c …`.
+        let mut cli = std::process::Command::new("cmd").args(["/c", "cmd /c ping -n 60 127.0.0.1 >NUL"]).spawn().unwrap();
+        let start = proc::start_time(cli.id());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let leftovers = loop {
+            let found = proc::leftovers(cli.id(), start.as_deref());
+            if found.len() >= 2 {
+                break found;
+            }
+            assert!(std::time::Instant::now() < deadline, "the inner cmd and ping never started: {found:?}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        // The host's creation time and the server's process table name the same number for each.
+        let procs = list_processes_win().unwrap();
+        for l in &leftovers {
+            assert_eq!(procs[&l.pid].ticks, l.created.to_string(), "PID {}", l.pid);
+            assert_eq!(proc::start_time(l.pid), Some(l.created.to_string()), "PID {}", l.pid);
+        }
+        let extra: Vec<(u32, u64)> = leftovers.iter().map(|l| (l.pid, l.created)).collect();
+        track_sdk_host_leftovers(home.path(), &extra);
+        assert!(home.path().join("sdk-host-leftovers.json").exists());
+
+        // The CLI ends; Windows leaves what it started running.
+        cli.kill().unwrap();
+        cli.wait().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let alive = |pid: u32, ticks: u64| proc::start_time(pid) == Some(ticks.to_string());
+        assert!(extra.iter().all(|&(p, t)| alive(p, t)), "still running once the CLI is gone");
+
+        assert!(reap_tracked_descendants(home.path(), &[]) >= 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while extra.iter().any(|&(p, t)| alive(p, t)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(extra.iter().all(|&(p, t)| !alive(p, t)), "reaped: {extra:?}");
+        assert!(!home.path().join("sdk-host-leftovers.json").exists(), "the record is removed after the reap");
     }
 }

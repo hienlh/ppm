@@ -606,7 +606,7 @@ impl Connection {
             // `abortQuery`: `query.close`, answered once the CLI has exited.
             Proc::Host(link) => link.close().await,
             #[cfg(windows)]
-            Proc::Cli { mut child, tree } => {
+            Proc::Cli { mut child, mut tree } => {
                 tree.terminate();
                 if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait())
                     .await
@@ -636,7 +636,7 @@ impl Connection {
                 self.input.close().await;
                 link.finish().await
             }
-            Proc::Cli { mut child, #[cfg(windows)] tree } => {
+            Proc::Cli { mut child, #[cfg(windows)] mut tree } => {
                 #[cfg(windows)]
                 let leftovers = tree.snapshot_leftovers();
                 self.input.close().await;
@@ -1361,7 +1361,6 @@ pub(crate) mod one_shot_fake {
 
         /// A fake that answers the prompt with `result`, one stream-json frame.
         pub(crate) fn answering(dir: &Path, result: &str) -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let log = dir.join("one-shot-fake.json");
             let path = dir.join("one-shot-fake.py");
             let script = format!(
@@ -1383,7 +1382,11 @@ for line in sys.stdin:
                 log = log.to_str().unwrap()
             );
             std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
             Self { path, log }
         }
 

@@ -60,6 +60,7 @@ Required entries checked by `scripts/cutover.sh precheck`:
 - `ppm-walk` (executable)
 - `dist/web/index.html` and `dist/web/assets/monaco/`
 - `scripts/extension-host/` and `packages/ext-git-graph/` (plus `packages/vscode-compat/`, `node_modules/`, `package.json`, `tsconfig.json`, `bun.lock`)
+- `app/scripts/sdk-host/main.js` and `node_modules/@anthropic-ai/claude-agent-sdk/` beside it (the pinned Claude Agent SDK the SDK host loads), laid out by `bun scripts/npm-packages.ts --stage --out DIR`, which also starts the staged host once and fails unless it loads the pin; `bun scripts/npm-packages.ts --check-staged DIR` re-checks a folder
 
 ### Importer Invocation & Intentionally Skipped Data
 

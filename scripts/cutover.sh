@@ -635,6 +635,11 @@ run_prechecks() {
     [[ -d "$RELEASE_DIR/dist/web/assets/monaco" ]] || die "Missing dist/web/assets/monaco in $RELEASE_DIR"
     [[ -d "$RELEASE_DIR/scripts/extension-host" ]] || die "Missing scripts/extension-host in $RELEASE_DIR"
     [[ -d "$RELEASE_DIR/packages/ext-git-graph" ]] || die "Missing packages/ext-git-graph in $RELEASE_DIR"
+    # The Claude SDK host (app/scripts/sdk-host) loads the pinned SDK from node_modules beside app/; staged by
+    # `bun scripts/npm-packages.ts --stage`, which also starts the host once. Without it the SDK host switch fails.
+    [[ -f "$RELEASE_DIR/app/scripts/sdk-host/main.js" ]] || die "Missing app/scripts/sdk-host/main.js in $RELEASE_DIR"
+    [[ -f "$RELEASE_DIR/node_modules/@anthropic-ai/claude-agent-sdk/package.json" ]] \
+        || die "Missing node_modules/@anthropic-ai/claude-agent-sdk beside app/ in $RELEASE_DIR (stage with: bun scripts/npm-packages.ts --stage)"
     log "Release directory sanity check ok ($RELEASE_DIR -> $resolved_release)"
 
     install_rs_unit_if_requested
