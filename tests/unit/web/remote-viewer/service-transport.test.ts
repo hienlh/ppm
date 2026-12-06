@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { ServiceTransport, type SocketLike, type TransportState } from "../../../../src/web/remote-viewer/transport/service-transport";
 import { memoryPinStore } from "../../../../src/web/remote-viewer/transport/service-key-pins";
+import type { EnrollCodeChallengeMsg } from "../../../../src/web/remote-viewer/transport/service-protocol";
 import type { Bytes, Path, ServiceMsg, SessionMsg } from "../../../../src/web/remote-viewer/transport/sealed-channel-format";
 import { MockConsoleHost } from "../../../e2e/fixtures/console-host-viewer-mock/mock-console-host";
 import { SoftwareAuthenticator } from "../../../e2e/fixtures/console-host-viewer-mock/software-authenticator";
@@ -553,8 +554,45 @@ describe("service transport against the mock console host", () => {
     expect(m.expiresAt).toBeGreaterThan(Date.now());
   });
 
-  test("the relay is not told it may ask for one", async () => {
+  test("a relay session gets a code only after a fresh scan, three at most", async () => {
     const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    expect(s.session()!.caps.enrollCode).toBe(true);
+    for (let i = 1; i <= 3; i++) {
+      await t.send({ t: "enroll-code-request" });
+      await until(() => s.messages.filter((m) => m.t === "enroll-code-challenge").length === i);
+      // The request alone gives nothing.
+      expect(s.messages.filter((m) => m.t === "enroll-code").length).toBe(i - 1);
+      const challenge = s.messages.filter((m) => m.t === "enroll-code-challenge").at(-1) as EnrollCodeChallengeMsg;
+      await t.scanForRelayCode(challenge);
+      await until(() => s.messages.filter((m) => m.t === "enroll-code").length === i);
+    }
+    await t.send({ t: "enroll-code-request" });
+    await until(() => s.messages.some((m) => m.t === "blocked"));
+    expect(s.messages.find((m) => m.t === "blocked")).toMatchObject({ reason: "rate-limited" });
+  });
+
+  test("a scan answers its challenge once: replayed, it ends the session", async () => {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    await t.send({ t: "enroll-code-request" });
+    await until(() => s.messages.some((m) => m.t === "enroll-code-challenge"));
+    const challenge = s.messages.find((m) => m.t === "enroll-code-challenge") as EnrollCodeChallengeMsg;
+    await t.scanForRelayCode(challenge);
+    await until(() => s.messages.some((m) => m.t === "enroll-code"));
+    await t.scanForRelayCode(challenge);
+    await until(() => t.currentState === "closed");
+    expect(s.messages.filter((m) => m.t === "enroll-code").length).toBe(1);
+  });
+
+  test("the tunnel door is not told it may ask for one", async () => {
+    const s = await setup("tunnel");
     const t = s.make();
     await t.connect();
     await until(() => t.currentState === "needs-enroll");

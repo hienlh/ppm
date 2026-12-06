@@ -17,7 +17,7 @@ import {
 } from "../../../../src/web/remote-viewer/transport/sealed-channel";
 import {
   authChallenge, encodeAudioHeader, encodeVideoHeader, enrollChallenge, enrollProofs, isValidViewerMessage,
-  normalizeEnrollCode, proofsEqual, resumeProof, transcriptHash, userHandleFor, confirmChallenge, SENSITIVE_SURFACES,
+  normalizeEnrollCode, proofsEqual, resumeProof, transcriptHash, userHandleFor, confirmChallenge, enrollCodeChallenge, SENSITIVE_SURFACES,
 } from "../../../../src/web/remote-viewer/transport/service-protocol";
 import { fromBase64Url, toBase64Url } from "../../../../src/web/remote-viewer/transport/webauthn";
 import { LABELS } from "../../../../src/web/remote-viewer/transport/sealed-channel-format";
@@ -75,6 +75,8 @@ export class MockConsoleHost {
   surface: SurfaceKind = "desktop";
   private tickets = new Map<string, { secret: string; path: Path; expiresAt: number }>();
   private live = new Set<Connection>();
+  /** Codes a session asked for: used once, each remembering the passkey that asked. */
+  private issued = new Map<string, { path: Path; issuedBy: string }>();
 
   constructor(readonly opts: MockConsoleHostOptions) {}
 
@@ -122,6 +124,27 @@ export class MockConsoleHost {
     for (const c of [...this.live]) c.bye(reason);
   }
 
+  /** A fresh single-use code for `path`, as the service makes one for a session that asks. */
+  issueCode(path: Path, issuedBy: string): string {
+    const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    const code = [...crypto.getRandomValues(new Uint8Array(12))].map((b) => alphabet[b & 31]).join("");
+    this.issued.set(code, { path, issuedBy });
+    return code;
+  }
+
+  /** Who issued `code` for `path`, consuming it; null when no live issued code matches. */
+  takeIssuedCode(path: Path, code: string): string | null {
+    const hit = this.issued.get(code);
+    if (!hit || hit.path !== path) return null;
+    this.issued.delete(code);
+    return hit.issuedBy;
+  }
+
+  /** Live issued codes for `path`, oldest first (to match a proof against). */
+  issuedCodes(path: Path): string[] {
+    return [...this.issued].filter(([, v]) => v.path === path).map(([c]) => c);
+  }
+
   issueTicket(path: Path): { ticketId: string; secret: string } {
     const ticketId = toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
     const secret = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
@@ -146,6 +169,12 @@ class Connection {
   private inSession = false;
   private control = false;
   private enrollCode: string | null = null;
+  /** Who issued the code this enrolment used: `admin` for the installer's, else a passkey id. */
+  private enrollIssuedBy = "admin";
+  private codesIssued = 0;
+  /** The relay's scan before a code, as the service keeps it: the latest request only. */
+  private codeChallengeN = 0;
+  private pendingCode: { n: number; nonce: string; at: number } | null = null;
   private enrollRp: { rpId: string; origin: string } | null = null;
   private seq = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -219,10 +248,16 @@ class Connection {
         return this.openSession();
       }
       case "enroll-begin": {
-        const code = normalizeEnrollCode(this.host.opts.enrollCodes[this.path] ?? "");
-        if (!code) throw new Error("no enrolment code for this path");
-        const proofs = await enrollProofs(code, th);
-        if (!proofsEqual(msg.codeProof as string, proofs.client)) throw new Error("wrong code");
+        // The installer's code for this door, or one a session asked for (used once).
+        const candidates = [normalizeEnrollCode(this.host.opts.enrollCodes[this.path] ?? ""), ...this.host.issuedCodes(this.path)].filter((c): c is string => !!c);
+        let code: string | null = null;
+        let proofs: Awaited<ReturnType<typeof enrollProofs>> | null = null;
+        for (const c of candidates) {
+          const p = await enrollProofs(c, th);
+          if (proofsEqual(msg.codeProof as string, p.client)) { code = c; proofs = p; break; }
+        }
+        if (!code || !proofs) throw new Error("wrong code");
+        this.enrollIssuedBy = this.host.takeIssuedCode(this.path, code) ?? "admin";
         // The direct and tunnel doors name their own RP; only the relay page states one.
         const rp = this.ownRp ?? { rpId: msg.rpId as string, origin: msg.origin as string };
         if (!rp.rpId || !rp.origin) throw new Error("relay enrolment needs its own names");
@@ -244,7 +279,7 @@ class Connection {
         });
         this.host.credentials.push(cred);
         this.sessionCred = cred.id;
-        this.host.log(this.path, "enrolled", { id: cred.id, name: msg.name });
+        this.host.log(this.path, "enrolled", { id: cred.id, name: msg.name, issuedBy: this.enrollIssuedBy });
         await this.sendControl({ t: "enrolled", credId: cred.id });
         return this.openSession();
       }
@@ -281,7 +316,7 @@ class Connection {
     this.inSession = true;
     this.host.register(this);
     const caps = {
-      codecs: ["h264", "jpeg"], audio: this.host.opts.audio !== false, clipboard: true, privacy: true, sas: true, enrollCode: this.path !== "relay",
+      codecs: ["h264", "jpeg"], audio: this.host.opts.audio !== false, clipboard: true, privacy: true, sas: true, enrollCode: this.path !== "tunnel",
       confirm: this.path === "relay" && this.host.opts.relayConfirm === true,
       cursor: this.host.opts.cursor === true,
       lock: true,
@@ -412,11 +447,42 @@ class Connection {
       case "ping":
         return this.sendControl({ t: "pong", n: msg.n as number });
       case "enroll-code-request": {
-        // Direct sessions only, as the service does; the code is the relay door's.
-        if (this.path !== "direct") throw new Error("enroll-code-request off the direct path");
-        const code = this.host.opts.relayCodeForRequest ?? this.host.opts.enrollCodes.relay ?? "4D8R-1ZXW-9HTN";
+        // As the service: a session with full rights (direct or relay, never the tunnel door), at
+        // most three codes a session.
+        if (this.path === "tunnel") return this.sendControl({ t: "blocked", reason: "needs-direct", surface: this.host.surface });
+        if (this.codesIssued >= 3) return this.sendControl({ t: "blocked", reason: "rate-limited", surface: this.host.surface });
+        // On the relay the request only brings a challenge: the code follows a fresh scan.
+        if (this.path === "relay") {
+          const nonce = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+          this.pendingCode = { n: ++this.codeChallengeN, nonce, at: Date.now() };
+          this.host.log(this.path, "relay-code-challenge", { n: this.codeChallengeN });
+          return this.sendControl({ t: "enroll-code-challenge", n: this.codeChallengeN, nonce, windowMs: 60_000 });
+        }
+        this.codesIssued++;
         this.host.log(this.path, "relay-code");
+        // Each door is its own mock here, so a direct session hands out the relay door's printed code.
+        const code = this.host.opts.relayCodeForRequest ?? this.host.opts.enrollCodes.relay ?? "4D8R-1ZXW-9HTN";
         return this.sendControl({ t: "enroll-code", code: code.replace(/-/g, ""), path: "relay", expiresAt: Date.now() + 600_000 });
+      }
+      case "enroll-code-confirm": {
+        // As the service: the latest challenge, in time, from the session's own passkey, verified.
+        // Anything else ends the session (thrown: `auth-failed`).
+        const p = this.pendingCode;
+        this.pendingCode = null;
+        if (this.path !== "relay" || !p || p.n !== msg.n || Date.now() - p.at > 60_000) throw new Error("no code scan pending");
+        if (msg.credId !== this.sessionCred) throw new Error("code scan from another passkey");
+        const cred = this.host.credentials.find((c) => c.id === msg.credId);
+        cred!.signCount = await verifyAssertion({
+          credential: cred, path: this.path,
+          challenge: await enrollCodeChallenge(this.th!, this.sessionId, p.n, p.nonce),
+          authenticatorData: msg.authenticatorData as string, clientDataJSON: msg.clientDataJSON as string,
+          signature: msg.signature as string,
+        });
+        if (this.codesIssued >= 3) return this.sendControl({ t: "blocked", reason: "rate-limited", surface: this.host.surface });
+        this.codesIssued++;
+        this.host.log(this.path, "relay-code");
+        const code = this.host.issueCode("relay", this.sessionCred ?? "unknown");
+        return this.sendControl({ t: "enroll-code", code, path: "relay", expiresAt: Date.now() + 600_000 });
       }
       case "display": case "ack": case "keyframe":
         return;

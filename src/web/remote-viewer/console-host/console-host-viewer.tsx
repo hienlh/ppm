@@ -110,7 +110,9 @@ export function ConsoleHostViewer({
     statsExtra: consoleStatsExtra(ch.stats, ch.rttMs),
     menuNote: ch.passkeyId ? `This device's passkey: ${ch.passkeyId}` : null,
     // Only a direct session may ask for a relay code, and only when the service says it gives them.
-    menuActions: path === "direct" && caps?.enrollCode
+    // A session with full rights may let another device in through PPM; an older service says
+    // `enrollCode: false` on the relay, so its viewers never see a button that would be refused.
+    menuActions: (path === "direct" || path === "relay") && caps?.enrollCode
       ? [{ id: "relay-code", label: "Code for PPM (relay)", icon: <KeyRound className="size-3.5" />, onSelect: ch.requestRelayCode }]
       : [],
   };
@@ -173,7 +175,7 @@ export function ConsoleHostViewer({
         />
       )}
       {files && <ConsoleHostFileDrop {...files} compact={mobile} />}
-      <ConsoleHostRelayCode state={ch.relayCode} onRetry={ch.requestRelayCode} onClose={ch.dismissRelayCode} compact={mobile} />
+      <ConsoleHostRelayCode state={ch.relayCode} onRetry={ch.requestRelayCode} onScan={ch.scanForRelayCode} onClose={ch.dismissRelayCode} compact={mobile} />
       {escape && <ConsoleHostEscape reason={escape} path={path} routes={escapeRoutes} onClose={() => setEscape(null)} compact={mobile} />}
       {overlays}
     </>

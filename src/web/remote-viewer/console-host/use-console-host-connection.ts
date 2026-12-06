@@ -17,11 +17,12 @@ import { useOpusAudioPlayer } from "../use-opus-audio-player";
 import { CLIPBOARD_READ_DELAY_MS, writeClientClipboard } from "../remote-desktop-clipboard-client";
 import { ServiceTransport, type ServiceTransportOptions, type TransportState } from "../transport/service-transport";
 import { VideoCodec, type Bytes, type ServiceMsg, type SessionMsg, type SurfaceKind, type VideoHeader } from "../transport/sealed-channel-format";
-import { isDecoderReset, isKeyFrame, type ConfirmChallengeMsg } from "../transport/service-protocol";
+import { isDecoderReset, isKeyFrame, type ConfirmChallengeMsg, type EnrollCodeChallengeMsg } from "../transport/service-protocol";
 import { codecFromAccessUnit } from "./h264-codec-from-access-unit";
 import { toConsoleMessages } from "./console-input-mapper";
 import { nextDisplayId, toViewerDisplays } from "./console-host-displays";
 import type { RelayCodeState } from "./console-host-relay-code";
+import { dropHeldEnrolCode } from "./console-host-enrol-link";
 
 /** How long to wait for the service's `enroll-code` before saying it did not answer. */
 const RELAY_CODE_TIMEOUT_MS = 8_000;
@@ -94,6 +95,8 @@ export interface ConsoleHostState {
   /** A relay enrolment code asked for from this (direct) session. */
   relayCode: RelayCodeState;
   requestRelayCode: () => void;
+  /** On the relay: the scan the service asked for before it gives the code. Call from a real tap. */
+  scanForRelayCode: () => void;
   dismissRelayCode: () => void;
   /** Per-action fingerprint confirmation (relay): the service asks for it with `caps.confirm`. */
   confirm: ConsoleConfirmState;
@@ -137,6 +140,15 @@ export function useConsoleHostConnection(
   const [passkeyId, setPasskeyId] = useState<string | null>(null);
   const [relayCode, setRelayCode] = useState<RelayCodeState>({ status: "idle" });
   const relayCodeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** A code request is waiting for its answer: a `blocked` then is that answer, not an input refusal. */
+  const relayCodeAsking = useRef(false);
+  /** The relay's `enroll-code-challenge` waiting for the person's scan. */
+  const relayCodeChallenge = useRef<EnrollCodeChallengeMsg | null>(null);
+  /** A request is running (asking, scanning or waiting for the code): asking again would replace
+   *  the challenge under the person's own scan, so the menu item does nothing meanwhile. */
+  const relayCodeBusy = useRef(false);
+  /** Bumped by Close and by a new connection: a scan finishing after either sends nothing. */
+  const relayCodeRound = useRef(0);
   const [confirmState, setConfirmState] = useState<ConsoleConfirmState>({ needed: null, open: null, challenge: null });
   const challengeRef = useRef<ConfirmChallengeMsg | null>(null);
   const lastActionKind = useRef<ConsoleActionKind>("click");
@@ -227,6 +239,17 @@ export function useConsoleHostConnection(
             ? "Privacy mode needs the machine's full rights, which this address does not have."
             : "The machine did not turn on privacy mode.");
         }
+        // A code request the machine refused (one session gets three codes at most): shown in the
+        // code panel, not as an input refusal.
+        if (relayCodeAsking.current && (msg.reason === "rate-limited" || msg.reason === "needs-direct" || msg.reason === "unsupported")) {
+          relayCodeAsking.current = false;
+          relayCodeBusy.current = false;
+          if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
+          setRelayCode({ status: "error", message: msg.reason === "rate-limited"
+            ? "This session has already given out three codes. Run enroll-code relay at the machine for more."
+            : msg.reason === "needs-direct" ? "This connection may not give out codes." : "The machine did not give a code. Try again." });
+          return;
+        }
         setLastBlocked({ reason: msg.reason, surface: msg.surface, at: Date.now() });
         return;
       case "control": setControlState(msg.enabled); return;
@@ -247,11 +270,32 @@ export function useConsoleHostConnection(
         return;
       case "displays": setSession((s) => (s ? { ...s, displays: msg.displays, display: msg.display } : s)); setDisplayIndex(msg.display); return;
       case "enroll-code":
+        relayCodeAsking.current = false;
+        relayCodeBusy.current = false;
+        relayCodeChallenge.current = null;
         if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
         // Only the code this session asked for: one arriving unasked is not shown.
-        setRelayCode((c) => (c.status === "asking" && msg.path === "relay"
+        setRelayCode((c) => ((c.status === "asking" || c.status === "scanning") && msg.path === "relay"
           ? { status: "ready", code: msg.code, expiresAt: msg.expiresAt } : c));
         return;
+      case "enroll-code-challenge": {
+        // The relay gives a code only after a fresh scan: show the button that starts it (WebAuthn
+        // needs the person's own tap) and give up when the challenge runs out.
+        if (!relayCodeAsking.current) return;
+        // While the person decides, a `blocked` is about something else (input, clipboard), not this.
+        relayCodeAsking.current = false;
+        if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
+        relayCodeChallenge.current = msg;
+        setRelayCode({ status: "scan" });
+        // The button goes 15 seconds before the machine's window closes, so a scan started at the
+        // last moment still arrives in time.
+        relayCodeTimer.current = setTimeout(() => {
+          relayCodeBusy.current = false;
+          relayCodeChallenge.current = null;
+          setRelayCode((c) => (c.status === "scan" ? { status: "error", message: "The scan was not done in time. No code was given; ask again." } : c));
+        }, Math.max(5_000, msg.windowMs - 15_000));
+        return;
+      }
       case "clipboard": {
         if (!optsRef.current.clipboardSync) return;
         const text = msg.text;
@@ -270,6 +314,16 @@ export function useConsoleHostConnection(
       {
         onState: (s, d) => { setTransportState(s); setDetail(d ?? null); },
         onSession: (s) => {
+          dropHeldEnrolCode();
+          // A new or resumed connection: a challenge from the old one cannot be answered here.
+          if (relayCodeBusy.current) {
+            relayCodeRound.current++;
+            relayCodeBusy.current = false;
+            relayCodeAsking.current = false;
+            relayCodeChallenge.current = null;
+            if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
+            setRelayCode({ status: "error", message: "The connection was renewed. No code was given; ask again." });
+          }
           setSession(s);
           setPasskeyId(passkeyShortId(s, t.sessionCredential));
           setCursorOn(true);
@@ -456,13 +510,50 @@ export function useConsoleHostConnection(
     lock: () => send({ t: "lock" } as never),
     relayCode,
     requestRelayCode: () => {
+      if (relayCodeBusy.current) return;
       if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
+      relayCodeBusy.current = true;
       setRelayCode({ status: "asking" });
+      relayCodeAsking.current = true;
       send({ t: "enroll-code-request" });
-      relayCodeTimer.current = setTimeout(() => setRelayCode((c) => (c.status === "asking"
-        ? { status: "error", message: "The machine did not answer. Try again." } : c)), RELAY_CODE_TIMEOUT_MS);
+      relayCodeTimer.current = setTimeout(() => {
+        relayCodeAsking.current = false;
+        relayCodeBusy.current = false;
+        setRelayCode((c) => (c.status === "asking"
+          ? { status: "error", message: "The machine did not answer. Try again." } : c));
+      }, RELAY_CODE_TIMEOUT_MS);
+    },
+    scanForRelayCode: () => {
+      const t = transportRef.current;
+      const challenge = relayCodeChallenge.current;
+      if (!t || !challenge) return;
+      const round = relayCodeRound.current;
+      const current = () => relayCodeRound.current === round;
+      relayCodeChallenge.current = null;
+      if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
+      setRelayCode({ status: "scanning" });
+      t.scanForRelayCode(challenge, current).then(() => {
+        if (!current()) return;
+        // Sent: the answer is the code, or a refusal that belongs in this panel.
+        relayCodeAsking.current = true;
+        if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
+        relayCodeTimer.current = setTimeout(() => {
+          relayCodeAsking.current = false;
+          relayCodeBusy.current = false;
+          setRelayCode((c) => (c.status === "scanning" ? { status: "error", message: "The machine did not answer. Try again." } : c));
+        }, RELAY_CODE_TIMEOUT_MS);
+      }, () => {
+        if (!current()) return;
+        // Cancelled, or the fingerprint was not recognised: nothing was sent, so no code.
+        relayCodeBusy.current = false;
+        setRelayCode({ status: "error", message: "The scan was cancelled or did not work. No code was given." });
+      });
     },
     dismissRelayCode: () => {
+      relayCodeRound.current++;
+      relayCodeBusy.current = false;
+      relayCodeAsking.current = false;
+      relayCodeChallenge.current = null;
       if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
       setRelayCode({ status: "idle" });
     },

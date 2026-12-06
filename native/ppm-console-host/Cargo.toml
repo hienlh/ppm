@@ -39,6 +39,8 @@ hmac = "0.12"
 minisign-verify = "0.3"
 aes-gcm = "0.10"
 base64 = "0.22"
+# The installer's enrollment QR code, drawn as text in the console (no image features).
+qrcode = { version = "0.15", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"

@@ -29,6 +29,7 @@ const CODE_CLIENT_LABEL: &[u8] = b"ppm-console-host/1 enroll-client";
 const CODE_SERVICE_LABEL: &[u8] = b"ppm-console-host/1 enroll-service";
 const RESUME_LABEL: &[u8] = b"ppm-console-host/1 resume";
 const CONFIRM_LABEL: &[u8] = b"ppm-console-host/1 confirm";
+const ENROLL_CODE_CONFIRM_LABEL: &[u8] = b"ppm-console-host/1 enroll-code-confirm";
 const USER_HANDLE_LABEL: &[u8] = b"ppm-console-host/1 user-handle";
 
 /// Length of an uncompressed SEC1 P-256 point (`0x04 || x || y`), the only encoding on the wire.
@@ -205,6 +206,14 @@ pub fn resume_proof(ticket_secret: &[u8; 32], th: &Hash) -> Hash {
 /// service's counter and nonce for this confirmation, so it is good for exactly one window.
 pub fn confirm_challenge(th: &Hash, session_id: &[u8; 16], surface_byte: u8, n: u32, nonce: &[u8; NONCE_LEN]) -> Hash {
     sha256_parts(&[CONFIRM_LABEL, &[0], th, session_id, &[surface_byte], &n.to_be_bytes(), nonce])
+}
+
+/// The 32 bytes a relay viewer hands to `navigator.credentials.get` before it is given a relay
+/// enrollment code: a fresh scan for this one request, bound to this connection (`th`), this
+/// session and the service's counter and nonce, so neither the sign-in that opened the session nor
+/// an earlier request's scan can stand in for it.
+pub fn enroll_code_challenge(th: &Hash, session_id: &[u8; 16], n: u32, nonce: &[u8; NONCE_LEN]) -> Hash {
+    sha256_parts(&[ENROLL_CODE_CONFIRM_LABEL, &[0], th, session_id, &n.to_be_bytes(), nonce])
 }
 
 /// The WebAuthn `user.id` of every passkey enrolled with this service. Derived from the static key,

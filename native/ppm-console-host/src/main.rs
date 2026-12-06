@@ -7,7 +7,9 @@
 //! - `status`: the service's `hello` and `status` answers from the control pipe (any signed-in user).
 //! - `check`: read-only report for an admin shell: Tailscale state, certificate, config, expiry.
 //! - `dev --state <dir> ...`: the protocol on a developer PC for end-to-end tests (no service, no SYSTEM).
-//! - `enroll-code <direct|relay|tunnel>`: from an elevated shell, ask the running service for one code.
+//! - `enroll-code <direct|relay|tunnel> [https://ppm-address]`: from an elevated shell, ask the
+//!   running service for one code, with a QR code of the enrollment link when its page is known
+//!   (the address is for relay codes: the PPM page the link opens).
 //! - `reopen <direct|relay|tunnel>`: from an elevated shell, clear a path's lockout.
 //! - `passkeys`: from an elevated shell, list the enrolled passkeys (never their keys).
 //! - `remove-passkey <short id>`: from an elevated shell, remove one and end the session it opened.
@@ -30,10 +32,34 @@ fn main() {
         Some("worker") if args.len() == 4 => worker::run(&args[2], &args[3]),
         // Started by the launcher from core\<version>\ (the SCM runs the launcher, not this).
         Some("launched") => service::run_launched(),
-        // From an elevated shell: one enrollment code, printed once, never stored.
-        // From an elevated shell: `enroll-code` prints one code (never stored); `reopen` clears a
-        // path's lockout, a path turned off for the day included.
-        Some(cmd @ ("enroll-code" | "reopen")) if matches!(args.get(2).map(String::as_str), Some("direct" | "relay" | "tunnel")) => {
+        // From an elevated shell: one enrollment code, printed once, never stored. The first line is
+        // the JSON reply (the installer reads it); when the reply carries a link, its QR code follows,
+        // so a phone at the machine can scan it instead of typing the code. `enroll-code relay
+        // <https://ppm-address>` names the PPM page the link opens.
+        Some("enroll-code") if matches!(args.get(2).map(String::as_str), Some("direct" | "relay" | "tunnel")) && args.len() <= 4 => {
+            let mut req = serde_json::json!({"cmd": "enroll-code", "path": args[2]});
+            if let Some(origin) = args.get(3) {
+                req["ppmOrigin"] = origin.as_str().into();
+            }
+            match admin_pipe::request_json(admin_pipe::ADMIN_PIPE, &req) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    let link = serde_json::from_str::<serde_json::Value>(&reply).ok().and_then(|v| v["link"].as_str().map(str::to_string));
+                    if let Some(qr) = link.as_deref().and_then(ppm_console_host::enroll_qr::qr_text) {
+                        println!("{qr}");
+                        println!("Scan this with the device to enroll it (works once, for 10 minutes).");
+                    }
+                    if reply.contains("\"ok\":true") { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        // From an elevated shell: `reopen` clears a path's lockout, a path turned off for the day
+        // included.
+        Some(cmd @ "reopen") if matches!(args.get(2).map(String::as_str), Some("direct" | "relay" | "tunnel")) => {
             match admin_pipe::request(admin_pipe::ADMIN_PIPE, cmd, &args[2]) {
                 Ok(reply) => {
                     println!("{reply}");

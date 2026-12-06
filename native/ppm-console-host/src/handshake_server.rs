@@ -76,6 +76,8 @@ pub struct Opened {
     pub credential_id: String,
     /// Set when this connection enrolled the passkey it signed in with.
     pub enrolled: bool,
+    /// Who issued the code that enrollment used (`EnrollCode::issued_by`); `None` without one.
+    pub code_issued_by: Option<String>,
     /// Set when this connection rejoined a session with a ticket; the caller still checks the
     /// session's own rules (device, 60 seconds, eight hours) before handing it over.
     pub resumed: Option<ResumeTicket>,
@@ -88,7 +90,7 @@ pub struct Opened {
 enum State {
     AwaitHello,
     Challenged { th: Hash, sealer: Sealer, opener: Opener, at_ms: u64 },
-    Enrolling { th: Hash, sealer: Sealer, opener: Opener, at_ms: u64, rp_id: String, origin: String },
+    Enrolling { th: Hash, sealer: Sealer, opener: Opener, at_ms: u64, rp_id: String, origin: String, issued_by: String },
     Done,
 }
 
@@ -151,7 +153,7 @@ impl Handshake {
                             Ok::<_, String>(())
                         })();
                         match checked {
-                            Ok(()) => (vec![], Outcome::Opened(Opened { credential_id: cred_id, enrolled: false, resumed: None, sealer, opener, th })),
+                            Ok(()) => (vec![], Outcome::Opened(Opened { credential_id: cred_id, enrolled: false, code_issued_by: None, resumed: None, sealer, opener, th })),
                             Err(e) => (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, true, e)),
                         }
                     }
@@ -178,7 +180,7 @@ impl Handshake {
                             Ok(p) => p,
                             Err(e) => return (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, false, e)),
                         };
-                        let Some(key) = unb64(&code_proof).ok().and_then(|p| st.codes.redeem(self.path, &p, &th, now_ms)) else {
+                        let Some((key, issued_by)) = unb64(&code_proof).ok().and_then(|p| st.codes.redeem(self.path, &p, &th, now_ms)) else {
                             return (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, true, "no live code matches"));
                         };
                         let options = ServiceMsg::EnrollOptions {
@@ -192,7 +194,7 @@ impl Handshake {
                             timeout_ms: ENROLL_FINISH_MS as u32,
                         };
                         let out = vec![seal_json(&mut sealer, &options)];
-                        self.state = State::Enrolling { th, sealer, opener, at_ms: now_ms, rp_id, origin };
+                        self.state = State::Enrolling { th, sealer, opener, at_ms: now_ms, rp_id, origin, issued_by };
                         (out, Outcome::Continue)
                     }
                     ViewerMsg::Resume { ticket_id, proof } => {
@@ -201,7 +203,7 @@ impl Handshake {
                         match (pos, ok) {
                             (Some(i), true) => {
                                 let ticket = st.tickets.remove(i);
-                                (vec![], Outcome::Opened(Opened { credential_id: ticket.credential_id.clone(), enrolled: false, resumed: Some(ticket), sealer, opener, th }))
+                                (vec![], Outcome::Opened(Opened { credential_id: ticket.credential_id.clone(), enrolled: false, code_issued_by: None, resumed: Some(ticket), sealer, opener, th }))
                             }
                             _ => (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, true, "unknown ticket or wrong proof")),
                         }
@@ -209,7 +211,7 @@ impl Handshake {
                     other => (seal_bye(&mut sealer, ByeReason::Protocol), reject(ByeReason::Protocol, true, format!("{other:?} before the session"))),
                 }
             }
-            State::Enrolling { th, mut sealer, mut opener, at_ms, rp_id, origin } => {
+            State::Enrolling { th, mut sealer, mut opener, at_ms, rp_id, origin, issued_by } => {
                 let msg = match open_control(&mut opener, frame) {
                     Ok(m) => m,
                     Err(e) => return (vec![], reject(ByeReason::Protocol, true, e)),
@@ -235,7 +237,7 @@ impl Handshake {
                 match result {
                     Ok(cred_id) => {
                         let out = vec![seal_json(&mut sealer, &ServiceMsg::Enrolled { cred_id: cred_id.clone() })];
-                        (out, Outcome::Opened(Opened { credential_id: cred_id, enrolled: true, resumed: None, sealer, opener, th }))
+                        (out, Outcome::Opened(Opened { credential_id: cred_id, enrolled: true, code_issued_by: Some(issued_by), resumed: None, sealer, opener, th }))
                     }
                     Err(e) => (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, true, e)),
                 }

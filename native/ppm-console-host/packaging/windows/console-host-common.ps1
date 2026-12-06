@@ -306,27 +306,59 @@ function Clear-Screen {
   if ($env:WT_SESSION) { [Console]::Write("$([char]27)[3J") }
 }
 
+# `enroll-code` through the exe: the reply's code and refusal, and the QR lines that follow it.
+# The QR code is block characters, so the exe's output is read as UTF-8, not the console code page.
+function Invoke-EnrollCodeExe([string[]]$Arguments) {
+  $previousEncoding = $null
+  try { $previousEncoding = [Console]::OutputEncoding; [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { $previousEncoding = $null }
+  try { $run = Invoke-ConsoleHostExe $Arguments } finally { if ($previousEncoding) { try { [Console]::OutputEncoding = $previousEncoding } catch { } } }
+  $code = $null
+  $why = $null
+  if ($run.lines.Count -gt 0) {
+    try { $reply = $run.lines[0] | ConvertFrom-Json; $code = $reply.code; $why = $reply.error } catch { $code = $null }
+  }
+  if ($run.code -ne 0) { $code = $null }
+  [pscustomobject]@{ code = $code; why = $why; lines = $run.lines }
+}
+
 # One code per path, each on a cleared screen, never stored and never in the summary: the
-# screenshot people take of the result must not contain a code.
-function Show-EnrollCodes([string[]]$Paths) {
+# screenshot people take of the result must not contain a code. Under each code the exe draws a QR
+# code of the enrollment link when it knows the page: a phone scans it instead of typing the code.
+# For the relay that page is PPM's, so the QR needs -PpmUrl (or a relay passkey enrolled before).
+function Show-EnrollCodes([string[]]$Paths, [string]$PpmUrl = '') {
   Write-Host ''
   Write-Host 'Enrollment codes come next, each on a screen of its own, valid 10 minutes, usable once.'
   Write-Host 'Do NOT take a screenshot while one is shown. Press Enter to continue.'
   [void](Read-Host)
   foreach ($p in $Paths) {
     Clear-Screen
-    $r = Invoke-ConsoleHostExe @('enroll-code', $p)
-    $code = $null
-    if ($r.code -eq 0 -and $r.lines.Count -gt 0) {
-      try { $code = ($r.lines[0] | ConvertFrom-Json).code } catch { $code = $null }
+    $exeArgs = @('enroll-code', $p)
+    if ($p -eq 'relay' -and $PpmUrl) { $exeArgs += $PpmUrl }
+    $r = Invoke-EnrollCodeExe $exeArgs
+    # A PPM address the service refused (plain HTTP, a quick tunnel, an IP) refuses the whole request
+    # before any code exists: ask again without it, so the install still shows a code.
+    if ($r.code -eq $null -and $exeArgs.Count -gt 2 -and "$($r.why)" -like 'ppmOrigin*') {
+      Write-Host ("No QR code for the relay: {0}" -f $r.why)
+      Write-Host ''
+      $r = Invoke-EnrollCodeExe @('enroll-code', $p)
     }
+    $code = $r.code
+    $why = $r.why
     if ($code) {
       Write-Host ("Enrollment code for the {0} path (shown once). Do NOT take a screenshot now." -f $p)
       Write-Host ''
       Write-Host ("  {0}" -f $code)
       Write-Host ''
-      Write-Host 'Enter it on your device, then press Enter to hide it.'
+      if ($r.lines.Count -gt 1) {
+        $r.lines | Select-Object -Skip 1 | ForEach-Object { Write-Host $_ }
+        Write-Host ''
+      } elseif ($p -eq 'relay') {
+        Write-Host 'No QR code: give PPM''s address (install.ps1 -PpmUrl https://<PPM address>, or enroll-code relay https://<PPM address>) to get one.'
+        Write-Host ''
+      }
+      Write-Host 'Enter it (or scan the QR code) on your device, then press Enter to hide it.'
     } else {
+      if ($why) { Write-Host ("The service refused: {0}" -f $why) }
       Write-Host ("No {0} code: the service did not give one. Get one later with: & `"{1}`" enroll-code {0}" -f $p, $ExePath)
       Write-Host 'Press Enter to continue.'
     }
@@ -343,7 +375,7 @@ function Show-Commands {
   Write-Host ('  Status (any shell):        & "' + $ExePath + '" status')
   Write-Host ('  Turn off (any shell):      & "' + $ExePath + '" off')
   Write-Host  '  Start (elevated):          Start-Service PPMConsoleHost'
-  Write-Host ('  New code (elevated):       & "' + $ExePath + '" enroll-code direct|relay')
+  Write-Host ('  New code (elevated):       & "' + $ExePath + '" enroll-code direct|relay [https://<PPM address>]')
   Write-Host ('  Reopen a locked path:      & "' + $ExePath + '" reopen direct|relay')
   Write-Host ('  Update (elevated):         powershell -ExecutionPolicy Bypass -File "' + (Join-Path $here 'update.ps1') + '" -Source <folder> -Sha256 <hash> [-Ui <folder>\ui]')
   Write-Host ('  Uninstall (elevated):      powershell -ExecutionPolicy Bypass -File "' + (Join-Path $here 'uninstall.ps1') + '"')

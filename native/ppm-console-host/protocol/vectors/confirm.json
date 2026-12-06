@@ -1,5 +1,5 @@
 {
-  "about": "Per-action confirmation on the relay: challenge = SHA-256(label || 0x00 || th || sessionId (16 bytes, base64url-decoded from session.sessionId) || surfaceByte || n (u32 BE) || nonce). th is the relay transcript of handshake.json.",
+  "about": "Per-action confirmation on the relay: challenge = SHA-256(label || 0x00 || th || sessionId (16 bytes, base64url-decoded from session.sessionId) || surfaceByte || n (u32 BE) || nonce). th is the relay transcript of handshake.json. enrollCodeCases: the scan before a relay session is given an enrollment code, challenge = SHA-256(enroll-code-confirm label || 0x00 || th || sessionId || n (u32 BE) || nonce), with the same th, sessionId and nonce.",
   "cases": [
     {
       "challenge": "b9w2NIIXpUe4HMYzkSa9lbRacoWjJWAOQIK9r-BkThU",
@@ -24,6 +24,20 @@
       "n": 4,
       "surface": "login",
       "surfaceByte": 1
+    }
+  ],
+  "enrollCodeCases": [
+    {
+      "challenge": "drKmqmClpBX6fF84jpftnt4jgWvqbgf5W0Tc-yxYu7Y",
+      "n": 1
+    },
+    {
+      "challenge": "cSf7IvoqwwICQ9AbPefbyBE_wX_O0zOMeeMb2bhEV40",
+      "n": 2
+    },
+    {
+      "challenge": "nie284L3Ht-QQM-CBh0eKqYd2b6FJUuPV7qeq03ZVKA",
+      "n": 3
     }
   ],
   "nonce": "c6CrMC_pj-O4MzjGwNF5DWhPErJD80ykxzfqCziP3hs",

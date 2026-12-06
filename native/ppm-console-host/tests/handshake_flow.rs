@@ -42,8 +42,8 @@ impl Service {
             tunnel: None,
         };
         let mut codes = EnrollCodes::default();
-        codes.issue(DIRECT_CODE.into(), Path::Direct, 0);
-        codes.issue(RELAY_CODE.into(), Path::Relay, 0);
+        codes.issue(DIRECT_CODE.into(), Path::Direct, 0, "the admin pipe");
+        codes.issue(RELAY_CODE.into(), Path::Relay, 0, "the admin pipe");
         Self { id, credentials: CredentialStore::default(), codes, tickets: vec![], random: Box::new(counter_random(1)) }
     }
 

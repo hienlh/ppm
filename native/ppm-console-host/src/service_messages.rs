@@ -180,6 +180,11 @@ pub enum ServiceMsg {
     #[serde(rename_all = "camelCase")]
     EnrollCode { code: String, path: Path, expires_at: u64 },
     Pong { n: u32 },
+    /// Relay only, the answer to `enroll-code-request`: scan again, signing
+    /// `enroll_code_challenge(th, sessionId, n, nonce)` within `windowMs`, and send it as
+    /// `enroll-code-confirm` to get the code.
+    #[serde(rename_all = "camelCase")]
+    EnrollCodeChallenge { n: u32, nonce: String, window_ms: u32 },
     /// The challenge for one confirmation: sign `confirm_challenge(th, sessionId, surface, n, nonce)`.
     #[serde(rename_all = "camelCase")]
     ConfirmChallenge {
