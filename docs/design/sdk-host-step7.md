@@ -74,14 +74,14 @@ Scope, as the PM set it (2026-12-05, after the inventory's Q1/Q4 came back open)
 
 ## Not ported, or different from TS
 
-- **D-a, C13, D-b, D-d**: kept on their own CLI (above). The group router reaches the one-shot code, so it calls
-  `extension_completion_spawned`, which never takes the host.
+- **D-a, C13, D-b, D-d**: moved to chat turns by ppm/25 (`docs/design/sdk-host-turns-b.md`); none of them reaches
+  the one-shot code any more.
 - **Usage, outside the switch's reach:** `claude_usage.rs` has no 403 fallback to the rate-limit headers of a
   one-token message (TS `fetchUsageFromRateLimitHeaders`), no `weeklyScoped`, no 429 cooldown per token, and TS caches
   the legacy token for a while. These hold for managed accounts too and are older than this step.
-- **The one-shot's result**: Rust reads usage from the result frame, TS sums the assistant messages' usage; a schema
-  that fails (`error_max_structured_output_retries`) is a plain failure in Rust, `BAD_JSON` in TS. Both paths, both
-  switch positions.
+- **The one-shot's result**: Rust reads usage from the result frame, TS sums the assistant messages' usage. Both
+  paths, both switch positions. (A schema that fails, `error_max_structured_output_retries`, is `BAD_JSON` as in TS
+  since ppm/26: `claude::ONE_SHOT_BAD_JSON`, and the extension shim retries it once as TS `runWithSchema` does.)
 - **Differences at the callers** (the same with the switch on or off): closed on branch `p26-oneshot-callers`
   (ppm/26), so each caller sends what TS sends:
   - journal summary: model `claude-haiku-4-5` (TS `LOGS_AI_MODEL`), `noThinking: true`, 120 s, on the router's next
@@ -102,9 +102,9 @@ Scope, as the PM set it (2026-12-05, after the inventory's Q1/Q4 came back open)
   - a script's `ctx.ai`: `system` only when the script gives one (`ask_request`); with none, the host passes no
     `systemPrompt` and the spawned CLI gets `--system-prompt ""`, which is what the SDK sends for an absent one.
 
-  Still different: Codex's pick has no daily guard and no "every account is signed out" refusal (TS `pickCodex`);
-  Rust has no Codex daily guard anywhere yet. A structured answer the CLI gives up on is still a plain failure in Rust,
-  `BAD_JSON` in TS (above).
+  Also on that branch: with every enabled Codex account signed out, the one-shot pick refuses in TS's words
+  (`assertSomeAccountSignedIn`, `codexSignedOutMessage`). Still different: Codex's pick has no daily guard; Rust has no
+  Codex daily guard anywhere yet (`docs/gaps.md`, section 2).
 
 ## Tests
 
