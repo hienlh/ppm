@@ -148,6 +148,19 @@ impl Bind {
     }
 }
 
+/// Another turn begins here, or another message is steered into this one. Read after a lag, nothing that follows can be
+/// told apart from this turn's: its own `done` may have been among the events missed. A turn the actor opens without a
+/// message names none (an ACP auto-continue's `user_message`, a turn the CLI starts itself under the SDK host), so a
+/// missing id counts as another's; so does this message's own prompt when the CLI's hook did not bind it, which only
+/// ends a turn a lag already failed a little earlier.
+fn another_turn_begins(event: &Value, client: &str) -> bool {
+    match event["type"].as_str() {
+        Some("user_message" | "turn_started") => event["clientMessageId"] != client,
+        Some("message_accepted") => event["clientMessageId"].as_str().is_some_and(|c| c != client) && event["queued"] != true,
+        _ => false,
+    }
+}
+
 fn queued(queue: &Value, client: &str) -> bool {
     queue.as_array().is_some_and(|q| q.iter().any(|e| e["clientMessageId"] == client))
 }
@@ -248,6 +261,12 @@ pub(crate) async fn run(
                             }
                         } else if bind == Bind::Ours {
                             lagged = true;
+                            // The actor has taken another message since: this turn's end and the next turn's start may
+                            // both be among what was missed, so nothing read from here on is surely this turn's.
+                            if chat.taken().as_deref() != Some(client.as_str()) {
+                                out.error = Some(last_error.unwrap_or_else(|| LAGGED.into()));
+                                break;
+                            }
                         } else {
                             lagged_waiting = true;
                         }
@@ -276,6 +295,14 @@ pub(crate) async fn run(
                         }
                     }
                     continue;
+                }
+                // Once events were missed this turn's `done` may be gone, so the next turn's start is where reading ends.
+                // Not before: without a lag a message sent with `now` is steered into this turn and answered in it. The
+                // actor notes every turn it opens as what it took last, also one that sends no event (the CLI carrying
+                // on after a background task), so that is asked first, at every event; the start events are a second net.
+                if lagged && (chat.taken().as_deref() != Some(client.as_str()) || another_turn_begins(&event, &client)) {
+                    out.error = Some(last_error.unwrap_or_else(|| LAGGED.into()));
+                    break;
                 }
                 if event["type"] == "turn_started" && event["clientMessageId"] == client.as_str() {
                     out.started = true;

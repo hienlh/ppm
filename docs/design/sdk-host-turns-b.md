@@ -364,6 +364,31 @@ the install, which belong to the step 8 chat.
     actor has already taken another message (a steered one, the next turn), `taken` no longer names it: it stays
     waiting and the start guard ends it once the chat is idle, with the lag as the reason. The text is lost but nothing
     hangs; rare, and accepted.
+    A lag during its own turn can also drop that turn's `done`, the chat going idle and the next turn's start, after
+    which the next turn's text and `done` would be read as its own (the schedule saved it, the proxy streamed it). An
+    event carries no turn id past its start, so after a lag the reader ends, with the lag as the reason, as soon as
+    another message's turn may have begun: at the lag, when `taken` no longer names its message (the next start was
+    sent before anything of the next turn), and afterwards at the first `user_message` or `turn_started` that does not
+    name its message (a missing id counts: an ACP auto-continue and a turn the CLI starts itself under the SDK host name
+    none) or unqueued `message_accepted` of another message. Its own prompt left unbound by the CLI's hook is then cut
+    early too, still as a lag. Those turns also write `taken` after their first event, as a message's do, so a lag
+    that drops that event too still ends the reader at once: the value is `turn-without-message:` and a fresh uuid
+    (`open_turn_without_message`, the one door for the auto-continue's two prompts and the CLI's own turn), never a
+    message id, since an internal reader's id is a bare uuid. A reader still waiting compares `taken` with its own id
+    only, so this mark never starts its turn; one that lagged past its own start and then sees the mark ends on the
+    start guard with the lag as the reason, instead of reading the next turn as its own.
+    One such turn sends no event at all: Claude without the SDK host carries on by itself once a background task
+    outlives the turn (`task_notification` after `done`), and neither PPM nor TS announces it. It only notes itself
+    (`note_turn_without_message`, which `open_turn_without_message` also calls). So once the reader has lagged it
+    asks `taken` again at every event, before handling it, and ends at the first that no longer names its message;
+    the start events stay a second net. A note can come after an event of the reader's own turn was sent but before it
+    was read, which ends a lagged reader a little early; never the other way round.
+    Every other place a turn begins goes through `take_queued`, `accept` (a message's), `open_turn_without_message`
+    or `note_turn_without_message`: Claude's steered and respawned messages and its post-`done` steer take the
+    queue; Codex's `turn/start` (and its replay on another account) runs the message `accept` or `take_queued` just
+    took; ACP and cursor-agent open one turn per message the same way. Without a lag those events are left alone, since a message sent with `now`
+    is steered into the running turn and answered in it. The text read before that point is the turn's own; a queued
+    or steered person's message seen after a lag ends the reader early, which a lag already made a failure.
 - **Group members and the router run in the group's folder** (`OpenPolicy::ExistingProjectIn`, `open_for_delivery_in`):
   an ordinary chat of the group's project whose CLI starts in `group.projectPath`, which can differ from the
   project's own path (TS creates the session with the group's `projectPath`; p8-group checks it). A chat already open
@@ -408,6 +433,10 @@ the install, which belong to the step 8 chat.
 | (added) A reader that lags past its turn's start | `chat::socket::internal_tests::a_reader_that_lags_past_its_turns_start_finds_it_and_says_it_lagged` |
 | (added) A reader that lags only during the turn in front | `chat::socket::internal_tests::a_reader_that_lags_only_during_the_turn_in_front_reports_its_own_turn_as_usual` |
 | (added) A reader that lags at the boundary, the turn in front's end still readable | `chat::socket::internal_tests::a_reader_that_lags_at_the_turn_boundary_reads_only_its_own_turn` |
+| (added) A reader that lags past its own turn's end and the next turn's start | `chat::socket::internal_tests::a_reader_that_lags_past_its_turns_end_never_reads_the_next_turn` |
+| (added) A reader that lags into a turn naming no message (auto-continue, CLI's own) | `chat::socket::internal_tests::a_reader_that_lags_into_an_auto_continue_never_reads_it`, `…_into_a_turn_the_cli_starts_itself_never_reads_it` |
+| (added) The same, with that turn's start events dropped too | `chat::socket::internal_tests::a_reader_that_lags_past_the_start_of_a_turn_naming_no_message_never_reads_it` |
+| (added) The CLI's own turn after a background task, opened before or after the reader sees its lag | `chat::socket::internal_tests::a_reader_that_lags_past_a_followup_turns_start_never_reads_it`, `…_lagged_before_a_followup_turn_began_never_reads_it` |
 
 ### Results
 
@@ -435,9 +464,9 @@ place of that CLI. The suite's agent cases (`/proxy/claude/v1/*`, D-d) pass both
 above they failed with the switch on.
 
 After the review fixes (turn bound by message id, then `message_accepted.queued` and the lag check), on main with the
-runner fix `dc990f19`, and the lag-boundary follow-up: full `ppm-server` run 2293 passed, 0 failed, 1 ignored; binary
-`~/.cache/ppm-rs-turns-bound-bin`, seconds off / on: p8-group 3 / 3, p8-schedules 88 / 60, p5-chat 29 / 29, p10-proxy
-6 / 7 (79 pass, 0 fail both ways). p8-schedules waits on the scheduler's clock.
+runner fix `dc990f19`, and the two lag follow-ups (turn boundary, own turn's end): full `ppm-server` run 2299 passed,
+0 failed, 1 ignored; binary `~/.cache/ppm-rs-turns-followup-bin`, seconds off / on: p8-group 2 / 3, p8-schedules 39 / 60,
+p5-chat 28 / 29, p10-proxy 6 / 7 (79 pass, 0 fail both ways). p8-schedules waits on the scheduler's clock.
 
 Who started each Claude CLI (a `/proc` watcher keyed on the binary's inode, comm only, no argv kept), one run each:
 

@@ -10,7 +10,7 @@ use std::time::Duration;
 /// A CLI that stays up across turns. Each user message runs `steps.json` as PreToolUse hooks (request ids suffixed with
 /// the turn number), answers with one text and a result. Every start appends its argv to `argv.log`.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(here, "argv.log"), "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
@@ -64,7 +64,22 @@ while True:
           "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "answer %d" % n}}})
     send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "a-%d" % n,
           "message": {"id": "m-%d" % n, "role": "assistant", "content": [{"type": "text", "text": "answer %d" % n}]}})
+    followup = os.path.join(here, "followup.json")
+    if n == 1 and os.path.exists(followup):
+        send({"type": "system", "subtype": "task_started", "session_id": sid, "task_id": "bg-1", "status": "running"})
     send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "answer %d" % n})
+    if n == 1 and os.path.exists(followup):
+        # A background task outlives the turn: its subagent's output (600 events, past the chat's buffer), then its end,
+        # on which the CLI carries on by itself with a turn no message opened.
+        pause = json.load(open(followup))["pause"]
+        for i in range(600):
+            send({"type": "stream_event", "session_id": sid, "parent_tool_use_id": "bg-tool",
+                  "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "."}}})
+        time.sleep(pause)
+        send({"type": "system", "subtype": "task_notification", "session_id": sid, "task_id": "bg-1", "status": "completed"})
+        send({"type": "stream_event", "session_id": sid, "parent_tool_use_id": None,
+              "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "followup"}}})
+        send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "followup"})
 "#;
 
 struct Setup {
@@ -822,4 +837,160 @@ async fn a_reader_that_lags_at_the_turn_boundary_reads_only_its_own_turn() {
     assert_eq!(out.text, "answer 2");
     assert_eq!(streamed, "answer 2", "nothing of the turn in front reached the caller");
     drop(st.tmp);
+}
+
+/// The reader falls behind after its own turn has ended, past that turn's `done`, the chat going idle and the start of the
+/// next message's turn (a person's, queued behind it): nothing of that next turn may be read as its own, neither streamed
+/// to the caller nor kept as its text. The reader is held inside `on_text` while the actor runs on, so the burst is real.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_lags_past_its_turns_end_never_reads_the_next_turn() {
+    let st = setup(json!([]));
+    set_test_flood_on_take(&st.proj);
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut watch = chat.events();
+    let mut request = Request::new("internal", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let turn = tokio::spawn({
+        let chat = chat.clone();
+        let streamed = streamed.clone();
+        async move {
+            internal_turn::run(
+                &chat,
+                &request,
+                Duration::from_secs(60),
+                move |t| {
+                    let first = streamed.lock().unwrap().is_empty();
+                    streamed.lock().unwrap().push_str(t);
+                    if first {
+                        // The actor ends this turn, takes the person's message and floods past the buffer meanwhile.
+                        std::thread::sleep(Duration::from_secs(4));
+                    }
+                },
+                std::future::pending(),
+            )
+            .await
+        }
+    });
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), watch.recv()).await.expect("event").expect("recv");
+        if ev["type"] == "message_accepted" {
+            break;
+        }
+    }
+    drop(watch);
+    // Taken in while the internal turn runs, so it waits in the queue behind it (the flood comes as it is taken).
+    chat.submit(json!({"type":"message","content":"person","permissionMode":"default","priority":"later","clientMessageId":"person-1","_fromUserSocket":true}))
+        .unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(60), turn).await.expect("the internal turn ends").unwrap();
+    let streamed = streamed.lock().unwrap().clone();
+    assert!(!out.ok && !out.timed_out, "{out:?}");
+    assert!(out.error.as_deref().is_some_and(|e| e.contains("lagged")), "{out:?}");
+    assert!(!streamed.contains("answer 2"), "the next turn's text reached the caller: {streamed:?}");
+    assert!(!out.text.contains("answer 2"), "the next turn's text was kept as its own: {out:?}");
+    assert_eq!(out.text, "answer 1", "{out:?}");
+    drop(st.tmp);
+}
+
+/// The reader falls behind past its own turn's `done` while the actor opens a turn that names no message: an ACP
+/// auto-continue (`user_message` with no id) or, under the SDK host, a turn the CLI starts itself (`turn_started` with no
+/// id). That turn's text is never read as its own. One thread, so the burst cannot be read as it goes.
+async fn a_reader_that_lags_into_a_turn_naming_no_message(start: &'static str) {
+    let st = setup(json!([]));
+    set_test_idless_turn_after_done(&st.proj, start);
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut request = Request::new("internal", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let mut streamed = String::new();
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        internal_turn::run(&chat, &request, Duration::from_secs(60), |t| streamed.push_str(t), std::future::pending()),
+    )
+    .await
+    .expect("the internal turn ends");
+    assert!(!out.ok && !out.timed_out, "{out:?}");
+    assert!(out.error.as_deref().is_some_and(|e| e.contains("lagged")), "{out:?}");
+    assert!(!streamed.contains("continued"), "the next turn's text reached the caller: {streamed:?}");
+    assert!(!out.text.contains("continued"), "the next turn's text was kept as its own: {out:?}");
+    if start == "dropped" {
+        // What the actor wrote for the turn naming no message is no message id at all, so no reader takes it for its own.
+        let taken = chat.taken().unwrap_or_default();
+        assert!(taken.starts_with(TAKEN_WITHOUT_MESSAGE) && uuid::Uuid::parse_str(&taken).is_err(), "{taken:?}");
+    }
+    drop(st.tmp);
+}
+
+/// Its turn's `done` and both events that open the next turn are among what it missed: only the actor's note of what it
+/// took last (`taken`) still tells it that turn is not its own.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reader_that_lags_past_the_start_of_a_turn_naming_no_message_never_reads_it() {
+    a_reader_that_lags_into_a_turn_naming_no_message("dropped").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reader_that_lags_into_an_auto_continue_never_reads_it() {
+    a_reader_that_lags_into_a_turn_naming_no_message("user_message").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reader_that_lags_into_a_turn_the_cli_starts_itself_never_reads_it() {
+    a_reader_that_lags_into_a_turn_naming_no_message("turn_started").await;
+}
+
+/// The CLI carries on by itself once a background task outlives the turn (Claude without the SDK host): the turn it opens
+/// names no message and sends no event of its own. The reader is held inside `on_text` while the actor sends that turn's
+/// `done`, the task's output past the buffer and, `pause` seconds later, the new turn: with no pause the new turn has
+/// begun before the reader sees the lag; with one it begins after.
+async fn a_reader_that_lags_into_the_clis_own_followup(pause: u64) {
+    let st = setup(json!([]));
+    std::fs::write(st.cli_dir.join("followup.json"), json!({"pause": pause}).to_string()).unwrap();
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut request = Request::new("internal", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let out = tokio::time::timeout(Duration::from_secs(60), {
+        let streamed = streamed.clone();
+        let chat = chat.clone();
+        async move {
+            internal_turn::run(
+                &chat,
+                &request,
+                Duration::from_secs(60),
+                move |t| {
+                    let first = streamed.lock().unwrap().is_empty();
+                    streamed.lock().unwrap().push_str(t);
+                    if first {
+                        std::thread::sleep(Duration::from_secs(4));
+                    }
+                },
+                std::future::pending(),
+            )
+            .await
+        }
+    })
+    .await
+    .expect("the internal turn ends");
+    let streamed = streamed.lock().unwrap().clone();
+    assert!(!out.ok && !out.timed_out, "{out:?}");
+    assert!(out.error.as_deref().is_some_and(|e| e.contains("lagged")), "{out:?}");
+    assert!(!streamed.contains("followup"), "the CLI's own turn reached the caller: {streamed:?}");
+    assert!(!out.text.contains("followup"), "the CLI's own turn was kept as its own: {out:?}");
+    assert_eq!(out.text, "answer 1", "{out:?}");
+    drop(st.tmp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_lags_past_a_followup_turns_start_never_reads_it() {
+    a_reader_that_lags_into_the_clis_own_followup(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_lagged_before_a_followup_turn_began_never_reads_it() {
+    a_reader_that_lags_into_the_clis_own_followup(6).await;
 }
