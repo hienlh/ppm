@@ -6,6 +6,17 @@ pub fn error_text(params: &Value, max: usize) -> String {
     let raw = params["error"]["message"].as_str().or(params["message"].as_str()).unwrap_or("codex error");
     super::codex_redact::redact_truncate(&Value::String(raw.to_owned()), max)
 }
+/// TS `mapCodexEvent`'s reasoning cases: each delta as a `thinking` event, verbatim, and a blank line where a new
+/// summary section starts.
+pub fn reasoning_event(method: &str, params: &Value) -> Option<Value> {
+    match method {
+        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+            params["delta"].as_str().map(|d| json!({"type": "thinking", "content": d}))
+        }
+        "item/reasoning/summaryPartAdded" => Some(json!({"type": "thinking", "content": "\n\n"})),
+        _ => None,
+    }
+}
 pub fn item_event(method: &str, item: &Value) -> Option<Value> {
     let started = method == "item/started";
     let id = &item["id"];

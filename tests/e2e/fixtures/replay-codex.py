@@ -540,7 +540,10 @@ for line in sys.stdin:
             notice("item/agentMessage/delta",{"delta":json.dumps(out),"itemId":"a","turnId":turn})
             done()
         elif scenario.endswith("routing fixture"):
-            emit({"method":"item/agentMessage/delta","params":{"threadId":str(uuid.uuid4()),"itemId":"foreign","turnId":turn,"delta":"foreign-thread"}})
+            foreign=str(uuid.uuid4())
+            emit({"method":"item/agentMessage/delta","params":{"threadId":foreign,"itemId":"foreign","turnId":turn,"delta":"foreign-thread"}})
+            # A spawned thread's reasoning after its text: its Agent card's, the chat's phase left alone (ppm/30).
+            emit({"method":"item/reasoning/summaryTextDelta","params":{"threadId":foreign,"itemId":"rs-foreign","turnId":turn,"delta":"foreign-think","summaryIndex":0}})
             notice("error",{"willRetry":True,"error":{"message":"Retry fixture"}})
             notice("account/rateLimits/updated",{"rateLimits":limits})
             notice("thread/tokenUsage/updated",{"tokenUsage":{"last":{"inputTokens":100,"cachedInputTokens":60,"outputTokens":3},"modelContextWindow":1000}})

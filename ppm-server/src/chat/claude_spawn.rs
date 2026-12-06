@@ -154,6 +154,10 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
         "--model",
         model,
     ];
+    // The thinking flags the reference's SDK puts on the CLI's command line from `thinking` (`host_options`), in its
+    // order: without `--thinking-display` the CLI asks for `display: "updates"` and its `thinking_delta`s come back empty.
+    let thinking_flags = thinking_args(&thinking_config(provider));
+    args.extend(thinking_flags.iter().map(String::as_str));
     if let Some(effort) = effort {
         args.extend(["--effort", effort]);
     }
@@ -230,6 +234,34 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     let args = args.into_iter().map(str::to_owned).collect();
     Ok(Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, attached_ppm_mcp, design_policy, design_check_tool,
         allowed_tools, disallowed_tools, session_instructions, extension_instructions })
+}
+
+/// TS `resolveThinkingConfig` over the provider's `thinking_budget_tokens`: 0 turns thinking off, a budget enables it,
+/// anything else is adaptive. Shown thinking is always asked for as a summary.
+pub(crate) fn thinking_config(provider: &Value) -> Value {
+    match provider["thinking_budget_tokens"].as_f64() {
+        Some(b) if b == 0.0 => json!({"type": "disabled"}),
+        Some(b) if b > 0.0 => json!({"type": "enabled", "budgetTokens": provider["thinking_budget_tokens"], "display": "summarized"}),
+        _ => json!({"type": "adaptive", "display": "summarized"}),
+    }
+}
+
+/// The SDK's command-line form of a `thinking` option (`sdk.mjs`, the `--thinking` switch in its argv builder).
+pub(crate) fn thinking_args(thinking: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match thinking["type"].as_str() {
+        Some("enabled") if thinking["budgetTokens"].is_null() => out.push("--thinking=adaptive".to_owned()),
+        Some("enabled") => out.push(format!("--max-thinking-tokens={}", thinking["budgetTokens"])),
+        Some("disabled") => out.push("--thinking=disabled".to_owned()),
+        Some("adaptive") => out.push("--thinking=adaptive".to_owned()),
+        _ => {}
+    }
+    if thinking["type"] != "disabled" {
+        if let Some(display) = thinking["display"].as_str() {
+            out.push(format!("--thinking-display={display}"));
+        }
+    }
+    out
 }
 
 /// What the SDK host's options take beside the plan.
@@ -313,11 +345,7 @@ pub(crate) fn host_options(plan: &Plan, i: OptionInputs<'_>) -> io::Result<Value
             m.to_owned()
         }
     });
-    let thinking = match p["thinking_budget_tokens"].as_f64() {
-        Some(b) if b == 0.0 => json!({"type": "disabled"}),
-        Some(b) if b > 0.0 => json!({"type": "enabled", "budgetTokens": p["thinking_budget_tokens"], "display": "summarized"}),
-        _ => json!({"type": "adaptive", "display": "summarized"}),
-    };
+    let thinking = thinking_config(p);
     let mut o = serde_json::Map::new();
     let cli = i.cli.to_string_lossy();
     if cfg!(windows) && [".js", ".cjs", ".mjs"].iter().any(|e| cli.to_ascii_lowercase().ends_with(e)) {

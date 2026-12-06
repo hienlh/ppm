@@ -292,7 +292,9 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         Ok((ai, sessions_on, token))
     })
     .await;
-    let Ok((ai, sessions_on, Some(token))) = read else { return };
+    let Ok((mut ai, sessions_on, Some(token))) = read else { return };
+    // The thinking pick the tab's first message will carry (TS `prewarm`'s `thinkingBudget`), as that turn applies it.
+    super::session_thinking::apply(&mut ai, "claude", body["thinking"].as_bool().map(super::session_thinking::budget_of));
     let provider = &ai["providers"]["claude"];
     let mode = body["permissionMode"]
         .as_str()

@@ -124,6 +124,12 @@ for (const side of ["ts", "rs"]) {
     "thinking...",
     `${side}: thinking mismatch`,
   );
+  // ppm/30: each thought chunk streams as its own `thinking` event, before the answer and `done`.
+  assert.ok(helloFrames.filter((f) => f.type === "thinking").length >= 2, `${side}: thinking should stream chunk by chunk`);
+  assert.ok(
+    helloFrames.findLastIndex((f) => f.type === "thinking") < helloFrames.findIndex((f) => f.type === "done"),
+    `${side}: thinking before done`,
+  );
   const toolUse = helloFrames.find((f) => f.type === "tool_use");
   assert.ok(toolUse, `${side}: expected tool_use`);
   assert.equal(toolUse.tool, "Read", `${side}: read_file maps to Read`);
@@ -156,6 +162,19 @@ for (const side of ["ts", "rs"]) {
   assert.equal(w2Text, w1Text, `${side}: warm process must be reused across turns`);
   assert.ok(w1Text.includes(`SID:${migratedIds[side]}`), `${side}: ACP SID must match migrated id`);
   console.log(`PASS ${side} warm multi-turn reuse (${w1Text.split(" ")[0]})`);
+
+  // 3b'. A thought after text moves the phase back to thinking and the next text to streaming, as TS's socket does.
+  const ttFrames = await runTurn(ws, { content: "TEXT_THEN_THINK", permissionMode: "default" }, { label: `${side} TEXT_THEN_THINK` });
+  const ttSeq = ttFrames
+    .filter((f) => ["phase_changed", "text", "thinking"].includes(f.type))
+    .map((f) => (f.type === "phase_changed" ? `phase:${f.phase}` : `${f.type}:${f.content}`));
+  const ttFrom = ttSeq.indexOf("text:lead ");
+  assert.deepEqual(
+    ttSeq.slice(ttFrom - 1, ttFrom + 5),
+    ["phase:streaming", "text:lead ", "phase:thinking", "thinking:mid", "phase:streaming", "text:tail"],
+    `${side}: phase around a thought after text: ${JSON.stringify(ttSeq)}`,
+  );
+  console.log(`PASS ${side} thought after text switches the phase both ways`);
 
   // 3c. /compact emits compact_status compacting + done
   const compactFrames = await runTurn(ws, { content: "/compact", permissionMode: "default" }, { label: `${side} /compact` });

@@ -124,6 +124,11 @@ for(const [port,home,file,sql] of [
       assert.equal(usage.inputTokens,40);assert.equal(usage.cacheReadTokens,60);
       if(port===8303){footer=data;turnUsage=usage;}else{assert.deepEqual(data,footer);assert.deepEqual(usage,turnUsage);console.log("PASS paired populated Codex footer and turn usage");}
       const frames=seen.flat();assert(!frames.some(f=>f.content==="foreign-thread"&&!f.parentToolUseId));
+      // ppm/30: a spawned thread's text and thinking reach the chat as its Agent card's, and leave the phase alone
+      // (TS ws/chat.ts sends a parentToolUseId event on before its phase transitions).
+      const phaseSeq=frames.filter(f=>["phase_changed","text","thinking"].includes(f.type)).map(f=>f.type==="phase_changed"?"phase:"+f.phase:f.type+":"+f.content+(f.parentToolUseId?"@sub":""));
+      const childAt=phaseSeq.indexOf("text:foreign-thread@sub");
+      assert.deepEqual(phaseSeq.slice(childAt,childAt+2),["text:foreign-thread@sub","thinking:foreign-think@sub"],JSON.stringify(seen.map(s=>s.map(f=>f.type))));
       assert(frames.some(f=>f.type==="status_update" && f.phase==="retrying"));
       assert(frames.some(f=>f.type==="tool_use" && f.tool==="Agent"));
       assert(frames.some(f=>f.type==="tool_result" && f.toolUseId?.startsWith("subagent-")));

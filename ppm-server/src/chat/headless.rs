@@ -150,6 +150,13 @@ pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
             msg[key] = v.clone();
         }
     }
+    // TS `persistHeadlessTurnOverrides`: an extension's thinking pick is kept for the chat as the toggle's is.
+    if let Some(on) = p["thinking"].as_bool() {
+        let row = id.clone();
+        api::db(s.clone(), move |db| Ok(super::session_thinking::store(db, &row, super::session_thinking::budget_of(on))?))
+            .await
+            .map_err(|e| e.1)?;
+    }
     s.headless.reserve(&owner, &id)?;
     let queued = match handle.submit(msg) {
         Ok(q) => q,

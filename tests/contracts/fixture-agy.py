@@ -221,6 +221,15 @@ if argv and argv[0] == "acp":
             send({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
             return
 
+        if text == "TEXT_THEN_THINK":
+            # A thought after the answer started: the chat goes back to the thinking phase, then streams again.
+            notify_update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "lead "}})
+            notify_update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "mid"}})
+            notify_update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "tail"}})
+            append_transcript(sid, text, "lead tail")
+            send({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
+            return
+
         if text == "WHOAMI":
             reply = f"PID:{os.getpid()} SID:{sid}"
             notify_update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
@@ -308,7 +317,9 @@ if argv and argv[0] == "acp":
             return
 
         # Default / HELLO turn: thinking + tool_call + tool_result + text + usage
-        notify_update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking..."}})
+        # Two chunks, as the agent streams its thought (ppm/30: each reaches the chat as its own `thinking` event).
+        notify_update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "think"}})
+        notify_update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "ing..."}})
         notify_update(
             sid,
             {

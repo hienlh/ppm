@@ -3471,7 +3471,7 @@ async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Pr
     };
     let prov_id = provider.as_str();
     let mode_session = initial["sessionId"].as_str().unwrap_or_default().to_owned();
-    if let Ok((def_model, def_effort, default_mode)) = api::db(server.clone(), move |db| {
+    if let Ok((def_model, def_effort, default_mode, thinking)) = api::db(server.clone(), move |db| {
         use rusqlite::OptionalExtension;
         let ai_raw: Option<String> = db
             .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
@@ -3495,11 +3495,18 @@ async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Pr
             .map(str::to_owned);
         // `greetingPermission`: what a message carrying no mode runs in when nothing is stored — shown, never sent.
         let default_mode = super::permission_mode::chat_default_mode(db, &super::prepare::config(db)?, &mode_session, prov_id).0;
-        Ok((a_model.or(p_model), a_effort.or(p_effort), default_mode))
+        // `resolveSessionThinkingEnabled`: the chat's own pick, else the provider's budget.
+        let thinking = super::session_thinking::enabled(super::session_thinking::stored(db, &mode_session)?, &ai["providers"][prov_id]);
+        Ok((a_model.or(p_model), a_effort.or(p_effort), default_mode, thinking))
     })
     .await
     {
         initial["defaultPermissionMode"] = json!(default_mode);
+        // TS greets a new entry without `thinking` (`ws/chat.ts`, the new-entry greeting); a reconnect, `ready`/`resync`
+        // and a `set_thinking` answer carry it. A greeting of a live chat after its first has `mcpNeedsAuth`.
+        if initial.get("mcpNeedsAuth").is_some() {
+            initial["thinking"] = json!(thinking);
+        }
         if initial.get("model").is_none_or(Value::is_null) {
             if let Some(m) = def_model {
                 initial["model"] = json!(m);
@@ -3692,6 +3699,31 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 continue;
                             }
                             server.assistant_approvals.withdraw_session(&session,crate::assistant::approval_broker::TYPED_INSTEAD);
+                            // A thinking pick made on a draft chat rides along on its message and is kept like the toggle's.
+                            if let Some(on)=v["thinking"].as_bool(){
+                                let id=session.clone();
+                                let _=api::db(server.clone(),move|db|Ok(super::session_thinking::store(db,&id,super::session_thinking::budget_of(on))?)).await;
+                            }
+                        }
+                        Some("set_thinking")=>{
+                            // TS `set_thinking`: on = adaptive, off = 0, kept for the chat and winning over the provider's
+                            // setting. A kept CLI started with the other pick is not reused by the next turn
+                            // (`claude_warm::mismatch_reason`), as TS aborts an idle stream.
+                            let on=v["enabled"].as_bool().unwrap_or(false);
+                            let id=session.clone();
+                            if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_thinking::store(db,&id,super::session_thinking::budget_of(on))?)).await{
+                                eprintln!("[chat] session={session} could not save its thinking pick: {}",e.1);
+                            }
+                            eprintln!("[chat] session={session} thinking {}",if on {"on"} else {"off"});
+                            let mut state=h.state.lock().unwrap().clone();
+                            enrich_initial_state(&server,&mut state,h.provider,assistant).await;
+                            // The fields TS's `set_thinking` answer carries.
+                            let mut reply=json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
+                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking"]{
+                                if let Some(value)=state.get(key){reply[key]=value.clone();}
+                            }
+                            if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
+                            continue;
                         }
                         _=>{}
                     }
@@ -4296,6 +4328,15 @@ impl Turn {
     fn emit(&self, event: Value) {
         self.emit_with(event, true)
     }
+    /// A `thinking` event. TS's socket moves a streaming turn back to the `thinking` phase on one, whichever provider
+    /// sent it (`ws/chat.ts`, the thinking/streaming transitions); a subagent's own thinking leaves the phase, because
+    /// TS hands every `parentToolUseId` event to its Agent card (`emitNestedChild`) before those transitions.
+    fn emit_thinking(&self, event: Value, top_level: bool) {
+        if top_level && self.state.lock().unwrap()["phase"] == "streaming" {
+            self.emit(json!({"type":"phase_changed","phase":"thinking"}));
+        }
+        self.emit(event);
+    }
     /// Emits the first event of a turn the actor opens without a message of anyone's (an ACP auto-continue, a turn the
     /// CLI starts itself under the SDK host), then notes it (`note_turn_without_message`).
     fn open_turn_without_message(&self, event: Value) {
@@ -4423,7 +4464,8 @@ impl Turn {
         }
         if matches!(
             event["type"].as_str(),
-            Some("text" | "done" | "tool_use" | "tool_result")
+            // TS `BUFFERABLE_TYPES` numbers `thinking` with the text it streams beside (ppm/30).
+            Some("text" | "thinking" | "done" | "tool_use" | "tool_result")
         ) {
             let seq = s["streamSeq"].as_u64().unwrap_or(0) + 1;
             s["streamSeq"] = json!(seq);
@@ -4622,6 +4664,8 @@ impl Turn {
                 Some(mode)=>json!(mode),
                 None=>super::prepare::config(db)?["providers"]["claude"]["permission_mode"].clone(),
             };
+            // The chat's own thinking pick wins over the provider's budget (TS `opts.thinkingBudget ?? config`).
+            super::session_thinking::apply(&mut ai,"claude",super::session_thinking::stored(db,&id)?);
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let raw:Option<String>=db.query_row("SELECT binding FROM extension_sessions WHERE id=? AND bindable AND NOT closed",[&id],|r|r.get(0)).optional()?;
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
@@ -5518,6 +5562,15 @@ impl Turn {
                         let mut ev = json!({"type":"text","content":f["event"]["delta"]["text"]});
                         if let Some(pid) = parent_id { ev["parentToolUseId"] = json!(pid); }
                         self.emit(ev);
+                    }
+                    Some("stream_event") if f["event"]["delta"]["type"]=="thinking_delta"=>{
+                        // TS yields each non-empty `thinking_delta` as a `thinking` event, as it streams.
+                        if let Some(delta)=f["event"]["delta"]["thinking"].as_str().filter(|t|!t.is_empty()){
+                            let parent_id = f["parent_tool_use_id"].as_str().filter(|s| !s.is_empty());
+                            let mut ev = json!({"type":"thinking","content":delta});
+                            if let Some(pid) = parent_id { ev["parentToolUseId"] = json!(pid); }
+                            self.emit_thinking(ev, parent_id.is_none());
+                        }
                     }
                     Some("control_request")=>{
                         let id=f["request_id"].as_str().unwrap_or("");
@@ -6486,9 +6539,11 @@ impl Turn {
         }
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
-        let (mode,codex_model,codex_effort,thread,design,extension,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
+        let (mode,codex_model,codex_effort,thread,design,extension,sessions_on,tabs_on,assistant_cfg,codex_summary)=api::db(self.server.clone(),move|db|{
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
-            let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
+            let mut ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
+            // The chat's own thinking pick wins over the provider's budget (TS `opts?.thinkingBudget ?? configuredThinking`).
+            super::session_thinking::apply(&mut ai,"codex",super::session_thinking::stored(db,&id)?);
             let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,'__assistant__') AND id NOT IN (SELECT id FROM internal_chats))",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let extension=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
@@ -6516,6 +6571,8 @@ impl Turn {
                     || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, extension),
                 crate::tab_tools::any_on(&ai),
                 assistant_cfg,
+                // TS `sendMessage`: a budget of 0 turns the summary off, anything else asks for it in full.
+                if ai["providers"]["codex"]["thinking_budget_tokens"].as_f64()==Some(0.0) {"none"} else {"detailed"},
             ))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let is_assistant = self.project == "__assistant__";
@@ -6621,6 +6678,7 @@ impl Turn {
         if let Some(ref effort) = effective_codex_effort {
             turn_params["effort"] = json!(effort);
         }
+        turn_params["summary"] = json!(codex_summary);
         if is_assistant {
             let (switches, project_roots) = load_assistant_policy_inputs(&self.server).await?;
             let places = crate::assistant::private_paths::Places::live_for_cli(&self.server.home, false);
@@ -6707,6 +6765,7 @@ impl Turn {
                             if let Some(ref effort) = effective_codex_effort {
                                 turn_params["effort"] = json!(effort);
                             }
+                            turn_params["summary"] = json!(codex_summary);
                             if is_assistant {
                                 let (switches, project_roots) = load_assistant_policy_inputs(&self.server).await?;
                                 let places = crate::assistant::private_paths::Places::live_for_cli(&self.server.home, false);
@@ -6919,7 +6978,7 @@ impl Turn {
                     }
                 },
                 frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
-                    if let Some(foreign)=p["threadId"].as_str(){if foreign!=canonical{if method=="item/agentMessage/delta"{self.emit(json!({"type":"text","content":p["delta"],"parentToolUseId":format!("subagent-{foreign}")}));}if f.get("id").is_some(){rpc.send(&json!({"id":f["id"],"error":{"code":-32602,"message":"Unknown thread"}})).await?;}continue;}}
+                    if let Some(foreign)=p["threadId"].as_str(){if foreign!=canonical{if method=="item/agentMessage/delta"{self.emit(json!({"type":"text","content":p["delta"],"parentToolUseId":format!("subagent-{foreign}")}));}if let Some(mut ev)=super::codex_events::reasoning_event(method,p){ev["parentToolUseId"]=json!(format!("subagent-{foreign}"));self.emit(ev);}if f.get("id").is_some(){rpc.send(&json!({"id":f["id"],"error":{"code":-32602,"message":"Unknown thread"}})).await?;}continue;}}
                     if f.get("id").is_some() && !method.is_empty(){
                         match method{
                             "execCommandApproval"|"applyPatchApproval"|"item/commandExecution/requestApproval"|"item/fileChange/requestApproval"|"mcpServer/elicitation/request"|"item/tool/requestUserInput"=>{
@@ -7097,6 +7156,9 @@ impl Turn {
                             self.emit(ev);
                         },
                         "item/agentMessage/delta"=>{turn_error=None;self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
+                        "item/reasoning/textDelta"|"item/reasoning/summaryTextDelta"|"item/reasoning/summaryPartAdded"=>{
+                            if let Some(ev)=super::codex_events::reasoning_event(method,p){self.emit_thinking(ev,true);}
+                        }
                         "turn/completed"=>{
                             // A failed turn's own error is shown, picked and redacted as a notification's is, unless it repeats the
                             // error still standing as the turn's last word (deviation: the reference never reads `turn.error`).
@@ -7783,7 +7845,11 @@ impl Turn {
             if ev["type"] == "text" {
                 self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
             }
-            self.emit(ev);
+            if ev["type"] == "thinking" {
+                self.emit_thinking(ev, true);
+            } else {
+                self.emit(ev);
+            }
         }
 
         let mut keep_alive = true;
@@ -7823,7 +7889,11 @@ impl Turn {
                                         if ev["type"] == "text" {
                                             self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
                                         }
-                                        self.emit(ev);
+                                        if ev["type"] == "thinking" {
+                                            self.emit_thinking(ev, true);
+                                        } else {
+                                            self.emit(ev);
+                                        }
                                     }
                                 }
                             }
@@ -7972,7 +8042,11 @@ impl Turn {
                                             if ev["type"] == "text" {
                                                 self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
                                             }
-                                            self.emit(ev);
+                                            if ev["type"] == "thinking" {
+                                                self.emit_thinking(ev, true);
+                                            } else {
+                                                self.emit(ev);
+                                            }
                                         }
                                     }
                                 }
@@ -8469,7 +8543,11 @@ impl Turn {
                                 if ev["type"] == "text" {
                                     self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
                                 }
-                                self.emit(ev);
+                                if ev["type"] == "thinking" {
+                                    self.emit_thinking(ev, true);
+                                } else {
+                                    self.emit(ev);
+                                }
                             }
                         }
                         Ok(None) | Err(_) => break,
