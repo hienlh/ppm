@@ -115,8 +115,24 @@ async function observe(side) {
     modes: Object.fromEntries(Object.entries(ai?.providers ?? {}).map(([id, p]) => [id, p?.permission_mode ?? null])),
     codex: ai?.providers?.codex ?? null,
     remembered: rules?.enabled ?? null,
+    smart: storedEnabled(side, "smart_approvals"),
     pending,
   };
+}
+
+/**
+ * A switch's stored `enabled`, read from the running server's database (read-only). No route of either server
+ * answers `smart_approvals`; the stored row is what a restart reads back (TS from 62e0cb35c loads every key of
+ * `PpmConfig`), and a TS before it never wrote the new install's row at all.
+ */
+function storedEnabled(side, key) {
+  const db = new Database(dbPath(side), { readonly: true });
+  try {
+    const row = db.query(`SELECT value FROM ${table(side)} WHERE key = ?`).get(key);
+    return row ? (JSON.parse(row.value)?.enabled ?? null) : null;
+  } finally {
+    db.close();
+  }
 }
 
 const running = {};
@@ -159,10 +175,11 @@ try {
   }
   await startBoth();
   // Both store the new install's switches with it (TS from 62e0cb35c), so they survive the restart.
-  await compare("default provider codex", ["defaultProvider", "modes", "codex", "remembered", "pending"], (ts) => ({
+  await compare("default provider codex", ["defaultProvider", "modes", "codex", "remembered", "smart", "pending"], (ts) => ({
     "Codex's entry is Smart": ts.codex?.permission_mode === "acceptEdits",
     "Claude's stays Smart": ts.modes.claude === "acceptEdits",
     "remembered approvals stay on across the restart": ts.remembered === true,
+    "Smart approvals stay on across the restart": ts.smart === true,
     "neither question is open": ts.pending.length === 0,
   }));
   await stopBoth();
