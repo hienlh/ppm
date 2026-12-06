@@ -205,7 +205,8 @@ try {
         await sendButton(page).click();
         await page.getByText("Còn 3 việc nhỏ", { exact: false }).first().waitFor({ timeout: 30000 });
         const textAt = Date.now();
-        assert.equal(await listenState(page), "idle", "Listen is beside Copy as soon as the answer is written");
+        // Listen is there as soon as the answer is written; Auto-listen may already be reading it.
+        assert.ok(["idle", "making", "playing"].includes(await listenState(page)), "Listen is under the answer as soon as it is written");
         const reached = await listenReaches(page, ["ready", "playing"], "the reply reaches the answer on screen, no reload");
         const voiceAt = Date.now();
         measures.ppmTextMs = textAt - sentAt;
