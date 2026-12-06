@@ -521,6 +521,17 @@ pub(crate) async fn codex_one_shot_pick(s: Server, explicit: Option<String>) -> 
     if rows.is_empty() {
         return Ok(None);
     }
+    // TS `assertSomeAccountSignedIn`: every enabled account signed out is `NO_ACCOUNT`, in TS's words.
+    let enabled: Vec<&Value> = rows.iter().filter(|a| a["status"] != "disabled").collect();
+    if !enabled.is_empty() && enabled.iter().all(|a| s.account_codex.refusal(a["id"].as_str().unwrap_or("")) == Some(None)) {
+        let labels: Vec<&str> = enabled.iter().map(|a| a["label"].as_str().unwrap_or("")).collect();
+        let message = match labels[..] {
+            [""] => "The Codex account is signed out (its login was revoked or expired). Press \"Sign in again\" on its card in Settings → Accounts → Codex.".to_owned(),
+            [label] => format!("Codex account {label} is signed out (its login was revoked or expired). Press \"Sign in again\" on its card in Settings → Accounts → Codex."),
+            _ => format!("Every Codex account is signed out ({}). Press \"Sign in again\" on their cards in Settings → Accounts → Codex.", labels.join(", ")),
+        };
+        return Err(PickRefusal::new("NO_ACCOUNT", message));
+    }
     let id = match chosen {
         Some(id) => id,
         None => {
@@ -649,6 +660,26 @@ mod one_shot_pick_tests {
         assert_eq!(
             codex_one_shot_pick(server.clone(), Some("nope".into())).await,
             Err(refusal("BAD_REQUEST", "accountId does not name an active Codex account"))
+        );
+    }
+
+    /// TS `assertSomeAccountSignedIn` + `codexSignedOutMessage`: with every enabled account signed out, the refusal
+    /// names them in TS's words, not the generic "No Codex account can take a request right now".
+    #[tokio::test]
+    async fn codex_one_shot_pick_says_every_account_is_signed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed_codex_account(&server, "c1", std::path::Path::new("/homes/c1"));
+        server.account_codex.refuse("c1", None);
+        assert_eq!(
+            codex_one_shot_pick(server.clone(), None).await,
+            Err(refusal("NO_ACCOUNT", "Codex account c1 is signed out (its login was revoked or expired). Press \"Sign in again\" on its card in Settings → Accounts → Codex."))
+        );
+        seed_codex_account(&server, "c2", std::path::Path::new("/homes/c2"));
+        server.account_codex.refuse("c2", None);
+        assert_eq!(
+            codex_one_shot_pick(server.clone(), None).await,
+            Err(refusal("NO_ACCOUNT", "Every Codex account is signed out (c1, c2). Press \"Sign in again\" on their cards in Settings → Accounts → Codex."))
         );
     }
 }
