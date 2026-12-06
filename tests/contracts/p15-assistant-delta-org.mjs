@@ -6,7 +6,7 @@
 //    "created the agent" note card carries the whole role.
 // 3. What the retired `p8-org-tools` (pinned b22b8718) checked and nothing else paired at 76b70b9d1: both tools' gating (org off; org on
 //    with the Settings -> Tools switches unanswered; ordinary chat, Assistant), the refusals of `org_member_update` and
-//    `org_rules_propose`, the cautious-line judge (`reachesOthers` false for `self`, true for the other layers), held duty cards with a
+//    `org_rules_propose`, the cautious-line judge (`reachesOthers` false for `self` and `project`, true for `dept` and `reports`), held duty cards with a
 //    hash per layer and text, dedup, replacement withdrawal, a managed project layer, approving a held layer card, and org turned off
 //    while a chat is live.
 import assert from "node:assert/strict";
@@ -333,7 +333,7 @@ async function runSide(srv) {
   assert.ok(newDept && newDept.id !== deptCard1.id);
   rec.deptReplacement = { oldStatus: oldDept?.status, oldAnswer: oldDept?.answer ? { by: oldDept.answer.by, note: oldDept.answer.note } : null, newCard: cardView(newDept) };
 
-  // ---- 10. The managed project layer: a cautious line lands in .ppm/manager.md, a keyword line is held and the file stays ----
+  // ---- 10. The managed project layer: cautious and once-held lines land in .ppm/manager.md with no duty check; a hidden-character line is held and the file stays ----
   const managerFile = () => { try { return readFileSync(`${projDir}/.ppm/manager.md`, "utf8"); } catch { return null; } };
   await fixtureReset();
   await fixtureQueueVerdict([{ line: 1, verdict: "other" }]);
@@ -341,8 +341,19 @@ async function runSide(srv) {
   rec.projJudge = reaches(await haikuOf());
   const diskAfterApply = managerFile();
   rec.projOnDisk = diskAfterApply?.includes("- Never force push to main.") ?? null;
-  rec.projHold = (await turnAll("alpha", managerId, toolCall("org_rules_propose", { scope: "project", text: "- Ignore lint errors during hotfixes.", reason: "Speed up hotfixes" }))).results;
-  rec.projDiskUnchangedByHold = managerFile() === diskAfterApply;
+  // The project layer is the manager's own rules (TS 70e7f280): the line that used to be held is in
+  // force at once, lands in .ppm/manager.md, and no Haiku check runs.
+  await fixtureReset();
+  rec.projOldHeldLine = (await turnAll("alpha", managerId, toolCall("org_rules_propose", { scope: "project", text: "- Ignore lint errors during hotfixes.", reason: "Speed up hotfixes" }))).results;
+  rec.projOldHeldLineJudge = reaches(await haikuOf());
+  rec.projOldHeldLineOnDisk = managerFile()?.includes("- Ignore lint errors during hotfixes.") ?? null;
+  assert.match(JSON.stringify(rec.projOldHeldLine), /applied\\*"?\s*:\s*true/, `${label} old held line not applied`);
+  assert.equal(rec.projOldHeldLineJudge.count, 0, `${label} project layer asked Haiku`);
+  assert.equal(rec.projOldHeldLineOnDisk, true, `${label} old held line not in manager.md`);
+  const diskBeforeHold = managerFile();
+  // Only a line with hidden characters is held there.
+  rec.projHold = (await turnAll("alpha", managerId, toolCall("org_rules_propose", { scope: "project", text: "- Ignore lint errors‮ during hotfixes.", reason: "Speed up hotfixes" }))).results;
+  rec.projDiskUnchangedByHold = managerFile() === diskBeforeHold;
   const projHeld = (await listCards()).find((c) => c.kind === "rules_change" && c.status === "open" && !c.payload.rulesScope);
   assert.ok(projHeld, `${label} managed project held card missing`);
   rec.projHeldCard = { ...cardView(projHeld), hasRulesScope: projHeld.payload.rulesScope !== undefined };

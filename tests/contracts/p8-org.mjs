@@ -37,19 +37,27 @@ for(const [port,home,file,sql] of [
   const history="org/rules/history";
   assert.equal((await api("GET",history+"?kind=global&id=*"))[0],409);
   await api("PUT","org/settings",{enabled:true});
-  // Turning org off and back on must not repeat the rules_apply_to_team announcement card.
+  // A project with a manager but no team gets no rules_manager_only note on turn-on (TS 8a8ce197).
   await api("PUT","org/settings",{enabled:false});
   await api("PUT","org/settings",{enabled:true});
+  const projectNotes=async (key,want)=>{
+    // TS files the note from an import the switch does not wait for: give it a moment.
+    let list=[];
+    for(let i=0;i<40;i++){
+      const cardsDb=new Database(home+"/"+file,{readonly:true});
+      list=cardsDb.query("SELECT title,body,payload_json FROM assistant_cards WHERE kind='rules_note' AND project_key=? ORDER BY created_at,rowid").all(key)
+        .map(({title,body,payload_json})=>({title,body,payload:JSON.parse(payload_json)}))
+        .filter(n=>n.title.startsWith("Project rules of "));
+      cardsDb.close();
+      if(list.length>=want)break;
+      await new Promise(r=>setTimeout(r,50));
+    }
+    return list;
+  };
   {
-    const cardsDb=new Database(home+"/"+file,{readonly:true});
-    const teamNotes=cardsDb.query("SELECT title,body,payload_json FROM assistant_cards WHERE kind='rules_note' AND project_key=? ORDER BY created_at,rowid").all(managedPath)
-      .map(({title,body,payload_json})=>({title,body,payload:JSON.parse(payload_json)}));
-    cardsDb.close();
-    assert.equal(teamNotes.length,1,JSON.stringify({port,teamNotes}));
-    assert.ok(teamNotes[0].title.startsWith("Project rules of org-managed ("),teamNotes[0].title);
-    assert.ok(teamNotes[0].title.includes("now apply to 1 agent and 0 child chats"),teamNotes[0].title);
-    assert.deepEqual(teamNotes[0].payload.openRules,{project:"org-managed"});
-    steps.push(["turn-on rules_apply_to_team",teamNotes]);
+    const teamNotes=await projectNotes(managedPath,0);
+    assert.equal(teamNotes.length,0,JSON.stringify({port,teamNotes}));
+    steps.push(["turn-on, no team: no rules_manager_only",teamNotes]);
   }
   // Remove org-managed manager so later org? checks stay scoped cleanly to org-fixture.
   assert.equal((await api("DELETE","assistant/managers/org-managed"))[0],200);
@@ -130,11 +138,15 @@ for(const [port,home,file,sql] of [
   const dep=(await api("POST","org/departments",{...base,headSessionId:lead}))[1].department;
   await api("PATCH",member(child),{departmentId:dep.id});
   const inherited=(await api("GET","org/rules/merged?session="+child))[1].view;
-  assert.deepEqual(inherited.layers.map(l=>l.scope.kind),["global","project","dept","reports","self"]);
+  // The project layer is the manager's own rules: an agent never receives it (TS 4df13f59).
+  assert.deepEqual(inherited.layers.map(l=>l.scope.kind),["global","dept","reports","self"]);
   const workerView=(await api("GET","org/rules/merged?session="+worker))[1].view;
   assert.equal(workerView.subject.kind,"child");
-  const receivers=(await api("GET","org/rules/layer?kind=reports&id="+lead))[1].detail.receivers;
-  assert.deepEqual(receivers,{agents:1,childChats:1,names:["Reviewer"]});
+  const leadReports=(await api("GET","org/rules/layer?kind=reports&id="+lead))[1].detail;
+  assert.deepEqual(leadReports.receivers,{agents:1,childChats:1,names:["Reviewer"]});
+  // An agent's reports layer holds 4 KB; only a manager's holds 16 KB (TS 73f8cdd5).
+  assert.equal(leadReports.layer.maxBytes,4096);
+  assert.equal((await api("PUT","org/rules/layer",{kind:"reports",id:lead,text:"x".repeat(6000)}))[0],400);
   await api("POST",member(lead)+"/archive",{});
   assert.equal((await api("GET","org"))[1].projects[0].departments[0].headSessionId,null);
   await api("POST",member(lead)+"/restore",{});
@@ -149,6 +161,34 @@ for(const [port,home,file,sql] of [
   assert.equal(managedLayer.accepted,"Review the release.");
   assert.equal(readFileSync(path+"/.ppm/manager.md","utf8"),managedLayer.accepted);
   assert.ok(readFileSync(path+"/.ppm/.gitignore","utf8").includes("/manager.md"));
+  // The manager's rules reach the manager chat, never a chat it started (ppm/8).
+  const managerView=(await api("GET","org/rules/merged?session="+lead))[1].view;
+  assert.ok(managerView.layers.some(l=>l.scope.kind==="project"));
+  assert.ok(managerView.text.includes("Review the release."));
+  const managerChild=(await api("GET","org/rules/merged?session="+worker))[1].view;
+  assert.equal(managerChild.subject.kind,"child");
+  assert.deepEqual(managerChild.layers.map(l=>l.scope.kind),["global","reports"]);
+  assert.ok(!managerChild.text.includes("Review the release."));
+  // The manager's reports layer holds 16 KB, like the project layer (TS 73f8cdd5).
+  const big=(await api("PUT","org/rules/layer",{kind:"reports",id:lead,text:"x".repeat(6000)}));
+  assert.equal(big[0],200,JSON.stringify({port,last:steps.at(-1)}));
+  assert.equal(big[1].layer.maxBytes,16384);
+  assert.equal((await api("PUT","org/rules/layer",{kind:"reports",id:lead,text:"x".repeat(16385)}))[0],400);
+  assert.equal((await api("PUT","org/rules/layer",{kind:"reports",id:lead,text:""}))[0],200);
+  // Now the project has a team (a child chat of the manager): turning the chart on says, once, that
+  // its rules reach only the manager chat (TS 8a8ce197).
+  for(let round=0;round<2;round++){
+    await api("PUT","org/settings",{enabled:false});
+    await api("PUT","org/settings",{enabled:true});
+  }
+  {
+    const onlyNotes=await projectNotes(path,1);
+    assert.equal(onlyNotes.length,1,JSON.stringify({port,onlyNotes}));
+    assert.equal(onlyNotes[0].title,"Project rules of org-fixture (1 line) now reach only its manager chat");
+    assert.ok(onlyNotes[0].body.startsWith("0 agents and 1 child chat no longer receive them"),onlyNotes[0].body);
+    assert.deepEqual(onlyNotes[0].payload.openRules,{project:"org-fixture"});
+    steps.push(["rules_manager_only",onlyNotes]);
+  }
   for(const [action,note] of [["approve","Change approved"],["revert","Change reverted"]]){
     const hash="card-"+action;
     const seeds=new Database(home+"/"+file);

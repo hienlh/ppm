@@ -45,7 +45,7 @@ pub(super) fn view(db: &Connection, kind: &str, id: &str) -> Result<Value, Failu
             let n = project_name(db, id)?;
             (
                 format!("Project {n}"),
-                format!("Everyone working in {n}"),
+                format!("The manager chat of {n}"),
                 "You; the project's manager may add cautious lines",
             )
         }
@@ -108,6 +108,6 @@ pub(super) fn view(db: &Connection, kind: &str, id: &str) -> Result<Value, Failu
     let approved = approved.trim();
     let extra = added.join("\n");
     Ok(
-        json!({"scope":{"kind":kind,"id":id},"label":label,"who":who,"edit":edit,"approved":approved,"added":added,"accepted":accepted,"lines":count_lines(approved)+count_lines(&extra),"bytes":approved.len()+extra.len(),"held":held,"lastChange":last}),
+        json!({"scope":{"kind":kind,"id":id},"label":label,"who":who,"edit":edit,"approved":approved,"added":added,"accepted":accepted,"lines":count_lines(approved)+count_lines(&extra),"bytes":approved.len()+extra.len(),"maxBytes":super::write::layer_max_bytes(db,kind,id)?,"held":held,"lastChange":last}),
     )
 }

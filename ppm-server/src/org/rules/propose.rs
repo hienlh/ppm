@@ -684,7 +684,7 @@ async fn decide(
             lines,
             detail: None,
         });
-    } else if kind != "self" {
+    } else if checks_duties(kind) {
         let visible: Vec<(String, Option<String>)> = added_all
             .into_iter()
             .filter(|(l, _)| !diff::has_hidden_char(l))
@@ -1013,8 +1013,23 @@ async fn decide(
     }
 }
 
+/// Whether an AI's new lines in this layer go through the duty check (`org-rules-propose.ts`): only a
+/// layer other chats read as PPM's own rules, `dept` and `reports`. `self` reaches only its writer, and
+/// the project layer is the manager's own rules, which reach the manager chat alone.
+fn checks_duties(kind: &str) -> bool {
+    kind != "self" && kind != "project"
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_layers_other_chats_read_go_through_the_duty_check() {
+        assert!(checks_duties("dept"));
+        assert!(checks_duties("reports"));
+        assert!(!checks_duties("self"));
+        assert!(!checks_duties("project"));
+    }
+
     use super::*;
 
     #[test]

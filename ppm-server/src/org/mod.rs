@@ -113,6 +113,10 @@ pub(crate) fn read_manager_rules(
 ) -> Result<Option<(Option<String>, Option<String>)>, Failure> {
     Ok(rules::guard::read_project_rules(db, project_key)?.map(|r| (r.approved, r.accepted)))
 }
+/// A team chat's turn: its project's manager-only rules note, once (`org-rules-turn-on.ts`).
+pub(crate) async fn announce_manager_only_rules_for(s: &Server, session_id: &str) {
+    rules::guard::announce_manager_only_rules_for(s, session_id).await
+}
 pub(crate) fn merged_rules_text(db: &Connection, session_id: &str) -> Result<Option<String>, Failure> {
     rules::merged::text_for_session(db, session_id)
 }
@@ -250,7 +254,7 @@ async fn settings(State(s): State<Server>, raw: Bytes) -> Reply {
     changed(&s, &[]);
     crate::assistant::telegram::bridge::refresh_commands();
     if turned_on {
-        rules::guard::announce_rules_in_use(&s).await;
+        rules::guard::announce_manager_only_rules(&s, None).await;
     }
     Ok(api::ok(json!({"enabled": value})))
 }

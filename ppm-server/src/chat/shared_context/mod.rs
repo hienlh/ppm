@@ -460,6 +460,10 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     if initial.manager_row.is_some() && !slash {
         crate::org::check_manager_rules(server, input.session_id).await;
     }
+    // A team chat of a project whose rules now reach only its manager: said once (`org-rules-entry.ts`).
+    if initial.org_on && initial.manager_row.is_none() && !slash {
+        crate::org::announce_manager_only_rules_for(server, input.session_id).await;
+    }
 
     // 2. Shared provider context + PPM memory + journal guide (offloaded to blocking pool).
     let mut shared: Option<String> = None;
