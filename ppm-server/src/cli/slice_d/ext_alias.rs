@@ -22,13 +22,13 @@ use serde_json::Value;
 use std::{fs, path::Path, sync::OnceLock};
 
 /// `BUILTIN_CLI_COMMANDS` and `RESERVED_CLI_NAMES` of `cli-builtin-commands.ts`.
-const BUILTIN: [&str; 47] = [
+const BUILTIN: [&str; 48] = [
     "start", "stop", "down", "restart", "status", "open", "logs", "report", "init", "projects",
     "config", "git", "chat", "tags", "manager", "theme", "ai", "keybindings", "proxy",
     "device-name", "settings", "notify", "telegram-bot", "ppmbot", "mcp", "accounts", "upgrade",
     "autostart", "cloud", "forward", "skills", "ext", "lsp", "speech", "vault", "db", "backup",
-    "restore", "jira", "system", "design", "group-chat", "teams", "schedule", "export", "spec",
-    "help",
+    "restore", "jira", "system", "design", "group-chat", "teams", "schedule", "export", "console-host",
+    "spec", "help",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,6 +446,19 @@ mod tests {
         );
         assert_eq!(aliases[0].description.as_deref(), Some("Midday"));
         assert_eq!(aliases[1].description, None);
+    }
+
+    /// TS keeps `BUILTIN_CLI_COMMANDS` equal to `buildProgram()` by test; here every command the root help lists must
+    /// be reserved, or an extension alias of that name would be dispatched in place of the built-in command.
+    #[test]
+    fn every_root_command_is_reserved_from_extension_aliases() {
+        for row in crate::cli::root_help::ROOT_COMMANDS {
+            assert!(is_builtin(row.name), "`{}` is a built-in command but not reserved from extension aliases", row.name);
+        }
+        let manifests = [manifest("a.ext", json!([{"name": "console-host", "command": "a.run"}]), &["a.run"])];
+        let (aliases, refused) = collect(&manifests, |_| true);
+        assert!(aliases.is_empty());
+        assert_eq!(refused.iter().map(|r| r.reason.to_string()).collect::<Vec<_>>(), ["builtin"]);
     }
 
     #[test]

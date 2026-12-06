@@ -132,6 +132,8 @@ extension(
     { name: "plain", command: "midday.text" },
     // Refused: a built-in name, a bad shape, an undeclared command.
     { name: "start", command: "midday.echo" },
+    // Reserved since TS d9655127.
+    { name: "console-host", command: "midday.echo" },
     { name: "Bad", command: "midday.echo" },
     { name: "ghost", command: "midday.nope" },
   ],
@@ -247,7 +249,7 @@ for (const side of SIDES) {
       /^ {2}midday \[args\.\.\.\] +From aaa$/m.test(help) &&
         aliasLine(help, "only-aaa") !== undefined &&
         aliasLine(help, "plain") !== undefined &&
-        !/^ {2}(Bad|ghost|start) \[args/m.test(help),
+        !/^ {2}(Bad|ghost|start|console-host) \[args/m.test(help),
       help,
     );
   }
@@ -274,6 +276,7 @@ for (const side of SIDES) {
   check("PPM_DEBUG: refusals match", refusals(debug.ts).join("\n") === refusals(debug.rs).join("\n"), debug);
   for (const line of [
     'extension CLI alias "start" from midday.demo refused: builtin',
+    'extension CLI alias "console-host" from midday.demo refused: builtin',
     'extension CLI alias "Bad" from midday.demo refused: invalid-name',
     'extension CLI alias "ghost" from midday.demo refused: undeclared-command',
     'extension CLI alias "midday" from midday.demo refused: duplicate',
