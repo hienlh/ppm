@@ -32,7 +32,7 @@ sdk_host_args=
 # (never in its working directory), with the pinned SDK's node_modules above them; 0 forces it off.
 if [ -n "${PPM_RS_SDK_HOST:-}" ]; then
     # /lone/ppm-server: the same binary with nothing beside it, for the "Claude is unavailable" case.
-    sdk_host_args="--ro-bind $repo/scripts/sdk-host /tools/scripts/sdk-host --ro-bind $reference/node_modules /tools/node_modules --ro-bind $binary /lone/ppm-server --setenv PPM_RS_CLAUDE_SDK_HOST $PPM_RS_SDK_HOST"
+    sdk_host_args="--ro-bind $repo/scripts/sdk-host /tools/scripts/sdk-host --symlink /oracle/node_modules /tools/node_modules --ro-bind $binary /lone/ppm-server --setenv PPM_RS_CLAUDE_SDK_HOST $PPM_RS_SDK_HOST"
 fi
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
