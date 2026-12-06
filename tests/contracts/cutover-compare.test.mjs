@@ -731,7 +731,7 @@ register("actual CLI --phase compare never leaks JSON password or multiline PEM 
   }
 });
 
-register("compareOrgRules: a stored agent_org that TS drops on start passes only when Rust stays off too and the stored managers and layers crossed identically", () => {
+register("compareOrgRules: a stored agent_org that an old TS drops on start passes only when Rust keeps it on and the stored managers and layers crossed identically", () => {
   const layer = (approved, held = undefined) =>
     ex.orgLayer(okObj({ detail: { layer: { lines: 1, approved, accepted: approved, held } } }));
   const shaOf = (l) => ({
@@ -756,50 +756,50 @@ register("compareOrgRules: a stored agent_org that TS drops on start passes only
   const tsOff = ex.org(okObj({ enabled: false, projects: [] }));
   const rsOff = tsOff;
   const rsOn = ex.org(okObj({ enabled: true, projects: [] }));
+  const off = { enabled: false };
   const http409 = { status: 409, ok: false, json: { ok: false, error: "The agent org chart is turned off" } };
   const run = (over = {}) =>
     compareOrgRules({
       preBootTsOrg: orgOf(),
-      preBootRsOrg: orgOf({ enabled: false }),
+      preBootRsOrg: orgOf(),
       aOrg: tsOff,
-      bOrg: rsOff,
+      bOrg: rsOn,
       tsRules: {},
       rsRules: {},
       tsRuleHttpStatuses: [409],
-      rsRuleHttpStatuses: [409],
+      rsRuleHttpStatuses: [200],
       ...over,
     });
 
   const ok = run();
   assert.equal(ok.pass, true, "expected PASS, got " + JSON.stringify(ok));
 
-  // The importer must not turn the chart on: Rust answering on, or storing it on, is a failure.
-  assert.equal(run({ bOrg: rsOn }).pass, false, "rust on");
-  assert.equal(run({ preBootRsOrg: orgOf({ enabled: true }) }).pass, false, "imported home has agent_org on");
-  // Both sides' rule routes must refuse (409); a 200 or 500 from Rust fails.
-  assert.equal(run({ rsRuleHttpStatuses: [200] }).pass, false, "rust rule route open");
+  // The importer keeps the stored switch (card 464d8a96): Rust answering off, or the home storing it off, fails.
+  assert.equal(run({ bOrg: rsOff }).pass, false, "rust off");
+  assert.equal(run({ preBootRsOrg: orgOf(off) }).pass, false, "imported home has agent_org off");
+  // Rust's rule routes must answer (200); a 409 or 500 from Rust fails.
+  assert.equal(run({ rsRuleHttpStatuses: [409] }).pass, false, "rust rule route refused");
   assert.equal(run({ rsRuleHttpStatuses: [500] }).pass, false, "rust rule route error");
   assert.equal(run({ rsRuleHttpStatuses: [] }).pass, false, "rust rule route not probed");
-  assert.match(run({ rsRuleHttpStatuses: [200] }).details, /expected only 409/);
+  assert.match(run({ rsRuleHttpStatuses: [409] }).details, /expected only 200/);
 
   // A layer that moved, went missing or appeared on one side fails, named.
-  const lost = run({ preBootRsOrg: orgOf({ enabled: false, projectLayers: {} }) });
+  const lost = run({ preBootRsOrg: orgOf({ projectLayers: {} }) });
   assert.equal(lost.pass, false);
   assert.match(lost.details, /projectLayer:p1 missing from the imported home/);
-  const moved = run({ preBootRsOrg: orgOf({ enabled: false, projectLayers: { p1: shaOf(layer("changed")) } }) });
+  const moved = run({ preBootRsOrg: orgOf({ projectLayers: { p1: shaOf(layer("changed")) } }) });
   assert.equal(moved.pass, false);
   assert.match(moved.details, /projectLayer:p1\.approvedSha/);
-  const extra = run({ preBootRsOrg: orgOf({ enabled: false, projectLayers: { p1: shaOf(p1), p9: shaOf(p1) } }) });
+  const extra = run({ preBootRsOrg: orgOf({ projectLayers: { p1: shaOf(p1), p9: shaOf(p1) } }) });
   assert.equal(extra.pass, false);
   assert.match(extra.details, /projectLayer:p9 exists only in the imported home/);
-  const noGlobal = run({ preBootRsOrg: orgOf({ enabled: false, globalLayer: undefined }) });
+  const noGlobal = run({ preBootRsOrg: orgOf({ globalLayer: undefined }) });
   assert.equal(noGlobal.pass, false, "global layer missing");
 
   // Same count of managers, swapped assignment.
   assert.equal(
     run({
       preBootRsOrg: orgOf({
-        enabled: false,
         managers: [
           { projectName: "p1", sessionId: "m2" },
           { projectName: "p2", sessionId: "m1" },
@@ -817,26 +817,26 @@ register("compareOrgRules: a stored agent_org that TS drops on start passes only
   assert.equal(
     run({
       preBootTsOrg: orgOf({ managers: mixed }),
-      preBootRsOrg: orgOf({ enabled: false, managers: [...mixed].reverse() }),
+      preBootRsOrg: orgOf({ managers: [...mixed].reverse() }),
     }).pass,
     true,
   );
 
   // A pending proposal: intact passes; a changed proposal or a lost hold fails.
   const heldTs = orgOf({ projectLayers: { p1: shaOf(p1Held) } });
-  assert.equal(run({ preBootTsOrg: heldTs, preBootRsOrg: { ...heldTs, enabled: false } }).pass, true, "intact held");
+  assert.equal(run({ preBootTsOrg: heldTs, preBootRsOrg: heldTs }).pass, true, "intact held");
   assert.notEqual(shaOf(p1Held).proposedSha, null);
   assert.equal(shaOf(p1Held).pendingHash, "h1");
   const changedHeld = layer("project p1 rule", { hash: "h1", proposed: "something else", added: 1, removed: 0 });
   const changed = run({
     preBootTsOrg: heldTs,
-    preBootRsOrg: { ...heldTs, enabled: false, projectLayers: { p1: shaOf(changedHeld) } },
+    preBootRsOrg: { ...heldTs, projectLayers: { p1: shaOf(changedHeld) } },
   });
   assert.equal(changed.pass, false, "changed held.proposed must not escape");
   assert.match(changed.details, /projectLayer:p1\.proposedSha/);
   const lostHeld = run({
     preBootTsOrg: heldTs,
-    preBootRsOrg: { ...heldTs, enabled: false, projectLayers: { p1: shaOf(p1) } },
+    preBootRsOrg: { ...heldTs, projectLayers: { p1: shaOf(p1) } },
   });
   assert.equal(lostHeld.pass, false, "a held change that did not cross");
   assert.match(lostHeld.details, /pendingHash/);

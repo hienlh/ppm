@@ -2188,9 +2188,9 @@ mod tests {
         );
     }
 
-    /// A TS database never holds a `smart_approvals` or `remembered_approvals` row unless the user changed the switch:
-    /// TS turns both on for a new install in memory only (`createDefault`, absent from `CONFIG_TABLE_KEYS`) and forgets
-    /// them at its first restart. The imported install must read as TS reads that database — both off — and ask
+    /// A database made by TS before 62e0cb35c never holds a `smart_approvals` or `remembered_approvals` row unless the
+    /// user changed the switch: that TS turns both on for a new install in memory only (`createDefault`, absent from
+    /// `CONFIG_TABLE_KEYS`) and forgets them at its first restart. The imported install must read as TS reads that database — both off — and ask
     /// again only what TS still asks: nothing once the question was answered, both when it never was.
     #[test]
     fn an_imported_ts_database_without_the_switch_rows_reads_both_off_and_asks_only_what_ts_asks() {
@@ -2237,6 +2237,42 @@ mod tests {
             for key in ["smart_approvals", "remembered_approvals"] {
                 assert_eq!(crate::basic::settings_store::get(&db, key).unwrap(), None, "{label}: {key} still off");
             }
+        }
+    }
+
+    /// The six keys of TS `PpmConfig` that have no `DEFAULT_CONFIG` entry, which TS read back only from
+    /// 62e0cb35c on, come across as stored, and Rust reads each back from its own home after a restart.
+    #[test]
+    fn the_six_optional_config_switches_cross_the_import_and_survive_a_restart() {
+        let rows = [
+            ("agent_org", json!({"enabled": true, "managerOnlyAnnounced": ["/proj"]})),
+            ("smart_approvals", json!({"enabled": false})),
+            ("remembered_approvals", json!({"enabled": true})),
+            ("hard_limits_in_bypass", json!(true)),
+            ("android", json!({"sdk_root": "/opt/android-sdk", "max_concurrent": 2})),
+            ("cloud_url", json!("https://cloud.example.test")),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let (src_db, src_home, dest_home) = (tmp.path().join("src.db"), tmp.path().join("src-home"), tmp.path().join("dest-home"));
+        make_full_source(&src_db, &src_home);
+        {
+            let conn = Connection::open(&src_db).unwrap();
+            for (key, value) in &rows {
+                conn.execute("INSERT OR REPLACE INTO config VALUES(?1, ?2)", rusqlite::params![key, value.to_string()]).unwrap();
+            }
+        }
+        let opts = ImportOptions { source_db: src_db, source_home: Some(src_home), dest_home: dest_home.clone(), json: false, include_large_dbs: false };
+        let report = run_import(&opts).expect("import succeeds");
+        assert!(!report.warnings.iter().any(|w| w.contains("agent_org")), "no agent_org warning: {:?}", report.warnings);
+
+        for pass in ["after the import", "after a restart"] {
+            let db = storage::open(&dest_home).unwrap();
+            for (key, value) in &rows {
+                assert_eq!(crate::basic::settings_store::get(&db, key).unwrap().as_ref(), Some(value), "{pass}: {key}");
+            }
+            assert!(crate::org::enabled(&db).unwrap(), "{pass}: the org chart reads on");
+            assert!(crate::smart_approval::hard_limits_in_bypass::hard_limits_in_bypass(&db), "{pass}: hard limits in Bypass");
+            assert_eq!(crate::bootstrap::choices::read(&db, "android").unwrap()["max_concurrent"], 2, "{pass}: android");
         }
     }
 }

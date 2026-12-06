@@ -9,8 +9,11 @@ use serde_json::{json, Value};
 
 /// Core config keys copied into Rust `settings(key, value)` (JSON-encoded).
 /// Peer extension keys (`notifications`, `ntfy`, `telegram*`, `web_push_*`,
-/// `fcm`, `clawbot`, `ppmbot_telegram`, `assistant*`, `agent_org`,
+/// `fcm`, `clawbot`, `ppmbot_telegram`, `assistant*`,
 /// `ppm_tasks_wake_budget_state`) are owned by `import_ext`.
+/// The switches TS read back only from 62e0cb35c on (`agent_org`, `smart_approvals`, `remembered_approvals`,
+/// `hard_limits_in_bypass`, `android`, `cloud_url`: keys of `PpmConfig` with no `DEFAULT_CONFIG` entry) come
+/// across as stored, like every other key here.
 const CORE_SETTINGS_KEYS: &[&str] = &[
     "ai",
     "theme",
@@ -42,6 +45,8 @@ const CORE_SETTINGS_KEYS: &[&str] = &[
     "web_browser",
     "server_run_log",
     "cloud_url",
+    "android",
+    "agent_org",
     "lastCloneDir",
 ];
 
