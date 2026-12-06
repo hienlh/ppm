@@ -46,7 +46,7 @@ pub(crate) fn original(
     project: &str,
     id: &str,
 ) -> Result<Option<String>, Failure> {
-    Ok(db.query_row("SELECT s.id FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (s.id=?2 OR c.thread_id=?2)",params![project,id],|r|r.get(0)).optional()?)
+    Ok(db.query_row("SELECT s.id FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND (s.id=?2 OR c.thread_id=?2)",params![project,id],|r|r.get(0)).optional()?)
 }
 pub(crate) fn children(
     db: &Connection,
@@ -251,7 +251,7 @@ pub(crate) async fn status(
                 errors.push(format!("{}: That is a PPM Assistant chat; the session tools never message the Assistant.", raw.chars().take(64).collect::<String>()));
                 continue;
             }
-            let session=db.query_row("SELECT s.id,coalesce(c.thread_id,s.id),s.project,c.id IS NOT NULL,t.title FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id) WHERE s.id=?1 OR c.thread_id=?1",[&raw],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
+            let session=db.query_row("SELECT s.id,coalesce(c.thread_id,s.id),s.project,c.id IS NOT NULL,t.title FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id) WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[&raw],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
             let reason=match session {
                 None=>"No PPM session with that id is known in this project. Sessions PPM did not open (one running in a terminal, say) cannot be messaged.",
                 Some((ref orig,_,_,_,_)) if orig==&caller=>"That is your own session; a session cannot message itself.",

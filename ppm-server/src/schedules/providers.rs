@@ -27,7 +27,6 @@ const MOCK_CODE_BLOCK: &str =
     "\n\n```typescript\nfunction hello() {\n  console.log('Hello from PPM!');\n}\n```\n";
 
 pub(super) struct ProviderClis {
-    pub claude: OsString,
     pub codex: OsString,
     pub cursor: Option<PathBuf>,
     pub agy: Option<PathBuf>,
@@ -37,7 +36,6 @@ pub(super) struct ProviderClis {
 impl ProviderClis {
     pub fn live(s: &Server) -> Self {
         Self {
-            claude: std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into()),
             codex: crate::codex::cli::cli().unwrap_or_default(),
             cursor: crate::cursor::resolve_cursor_exe(),
             agy: None,
@@ -934,7 +932,6 @@ pub(super) fn lookup_existing_session(
                     session_id: chat_id,
                     in_chat_sessions: true,
                     project_name: None,
-                    resume: thread_id.is_some(),
                     provider_id_on_disk: thread_id,
                 }));
             }
@@ -943,7 +940,6 @@ pub(super) fn lookup_existing_session(
                     session_id: existing.to_owned(),
                     in_chat_sessions: false,
                     project_name: None,
-                    resume: true,
                     provider_id_on_disk: Some(existing.to_owned()),
                 }));
             }
@@ -964,7 +960,6 @@ pub(super) fn lookup_existing_session(
                     session_id: chat_id,
                     in_chat_sessions: true,
                     project_name: None,
-                    resume: cli_id.is_some(),
                     provider_id_on_disk: cli_id,
                 }));
             }
@@ -974,7 +969,6 @@ pub(super) fn lookup_existing_session(
                     session_id: existing.to_owned(),
                     in_chat_sessions: false,
                     project_name: None,
-                    resume: on_disk,
                     provider_id_on_disk: on_disk.then(|| existing.to_owned()),
                 }));
             }
@@ -995,7 +989,6 @@ pub(super) fn lookup_existing_session(
                     session_id: chat_id,
                     in_chat_sessions: true,
                     project_name: None,
-                    resume: acp_id.is_some(),
                     provider_id_on_disk: acp_id,
                 }));
             }
@@ -1004,7 +997,6 @@ pub(super) fn lookup_existing_session(
                     session_id: existing.to_owned(),
                     in_chat_sessions: false,
                     project_name: None,
-                    resume: true,
                     provider_id_on_disk: Some(existing.to_owned()),
                 }));
             }
@@ -1017,20 +1009,10 @@ pub(super) fn lookup_existing_session(
                 |r| r.get(0),
             )?;
             if known || !project_known {
-                let started: bool = if provider == "claude" {
-                    db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",
-                        [existing],
-                        |r| r.get(0),
-                    )?
-                } else {
-                    false
-                };
                 return Ok(Some(SessionTarget {
                     session_id: existing.to_owned(),
                     in_chat_sessions: known,
                     project_name: None,
-                    resume: started,
                     provider_id_on_disk: None,
                 }));
             }

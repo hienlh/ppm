@@ -257,7 +257,7 @@ fn load_metadata(c: &Connection, ids: &[String]) -> rusqlite::Result<HashMap<Str
                    LEFT JOIN antigravity_sessions a ON a.id = s.id
                    LEFT JOIN cursor_sessions u ON u.id = s.id
                    LEFT JOIN other_chat_providers o ON o.id = s.id
-                  WHERE s.id = ?1",
+                  WHERE s.id = ?1 AND s.id NOT IN (SELECT id FROM internal_chats)",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -278,7 +278,7 @@ fn load_metadata(c: &Connection, ids: &[String]) -> rusqlite::Result<HashMap<Str
                        LEFT JOIN antigravity_sessions a ON a.id = s.id
                        LEFT JOIN cursor_sessions u ON u.id = s.id
                        LEFT JOIN other_chat_providers o ON o.id = s.id
-                      WHERE s.id = ?1",
+                      WHERE s.id = ?1 AND s.id NOT IN (SELECT id FROM internal_chats)",
                     [&orig_id],
                     |r| {
                         Ok((

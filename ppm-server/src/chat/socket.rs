@@ -380,6 +380,23 @@ fn codex_turn_input(v: &Value, shared_context: Option<&str>) -> Value {
     json!(items)
 }
 impl Chats {
+    /// Re-keys the live actors of internal chats that project registration just moved (`chat::internal::rehome`), so the new
+    /// project opens the same actor and never a second CLI on the same conversation. A turn already running finishes as it
+    /// began; the actor takes the new project at its next turn (`execute_with_cli`).
+    pub(crate) fn rehome(&self, ids: &[String], project: &str, path: &str) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut map = self.0.lock().unwrap();
+        for id in ids {
+            let old = format!("{}/{id}", super::internal::PROJECT);
+            let Some(handle) = map.remove(&old) else { continue };
+            let mut moved = handle.clone();
+            moved.project = project.to_string();
+            moved.project_path = PathBuf::from(path);
+            map.entry(format!("{project}/{id}")).or_insert(moved);
+        }
+    }
     /// Every live handle with its key, copied out: the map is released before the caller takes any handle lock.
     fn entries(&self) -> Vec<(String, Handle)> {
         self.0.lock().unwrap().iter().map(|(k, h)| (k.clone(), h.clone())).collect()
@@ -508,6 +525,9 @@ impl Chats {
             if sid != session_id && canonical.as_deref() != Some(session_id) {
                 continue;
             }
+            if internal_turn_locked(&handle) {
+                return None;
+            }
             let showing = state["pendingApproval"]["requestId"].as_str().map(str::to_owned);
             let queued = handle.cards.lock().unwrap().queued_count();
             return Some((showing, queued));
@@ -521,6 +541,7 @@ impl Chats {
             let state=handle.state.lock().unwrap();
             let preview=handle.preview.lock().unwrap();
             if state["sessionId"]!=id && preview.canonical.as_deref()!=Some(id){continue}
+            if preview.origin==Some(crate::assistant::full_mode::TurnOrigin::Internal){return None}
             return Some(CardPlace{
                 project_name:handle.project.clone(),project_path:handle.project_path.to_string_lossy().into_owned(),
                 provider_id:handle.provider.as_str().into(),
@@ -543,7 +564,7 @@ impl Chats {
             if project.is_some_and(|p|p!=chat_project){continue}
             let state=handle.state.lock().unwrap();
             let phase=state["phase"].as_str().unwrap_or("idle");
-            if phase=="idle"{continue}
+            if phase=="idle" || internal_turn_locked(handle){continue}
             let canonical=handle.preview.lock().unwrap().canonical.clone();
             let sid=canonical.as_deref().unwrap_or(id);
             out.push(json!({"sessionId":sid,"phase":phase,"projectName":chat_project}));
@@ -569,6 +590,9 @@ impl Chats {
         for (key, handle) in entries {
             let Some((_, raw_id)) = key.rsplit_once('/') else { continue };
             let state = handle.state.lock().unwrap();
+            if internal_turn_locked(&handle) {
+                continue;
+            }
             let phase = state["phase"].as_str().unwrap_or("idle").to_owned();
             let pending_val = &state["pendingApproval"];
             let canonical = handle.preview.lock().unwrap().canonical.clone();
@@ -605,6 +629,9 @@ impl Chats {
         for (key, handle) in entries {
             let Some((project_name, raw_id)) = key.rsplit_once('/') else { continue };
             let state = handle.state.lock().unwrap();
+            if internal_turn_locked(&handle) {
+                continue;
+            }
             let phase = state["phase"].as_str().unwrap_or("idle").to_owned();
             let pending = &state["pendingApproval"];
             let card = (!pending.is_null()).then(|| pending.clone());
@@ -630,6 +657,9 @@ impl Chats {
             let sid_match = state["sessionId"] == session_id;
             let canon_match = handle.preview.lock().unwrap().canonical.as_deref() == Some(session_id);
             if sid_match || canon_match {
+                if internal_turn_locked(&handle) {
+                    return None;
+                }
                 let pending = &state["pendingApproval"];
                 return (!pending.is_null()).then(|| pending.clone());
             }
@@ -1056,6 +1086,10 @@ impl Chats {
         });
         let Some(handle) = handle else { return Some("stale".into()) };
         if handle.is_deleted() {
+            return Some("stale".into());
+        }
+        // A card of a turn TS runs outside the chat socket is answered from its own chat only (TS `activeSessions`).
+        if internal_turn_locked(&handle) {
             return Some("stale".into());
         }
         let approved = answer["approved"] == true;
@@ -2515,6 +2549,24 @@ pub(super) async fn open(s:Server,project:String,session:String,requested_codex:
     open_session(s,project,session,if requested_codex { Provider::Codex } else { Provider::Claude },OpenPolicy::Any).await
 }
 
+/// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options
+/// of PPM's own turns among them), and the mark that it came from a person's socket.
+pub(super) fn strip_server_fields(v: &mut Value) {
+    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+}
+
+/// A fake Claude CLI for the chats of one folder, so a test drives the real actor without touching the process environment.
+#[cfg(test)]
+static TEST_CLIS: Mutex<Vec<(PathBuf, std::ffi::OsString)>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn set_test_cli(folder: &std::path::Path, cli: &std::ffi::OsStr) {
+    TEST_CLIS.lock().unwrap().push((folder.to_path_buf(), cli.to_os_string()));
+}
+#[cfg(test)]
+fn test_cli_for(folder: &std::path::Path) -> Option<std::ffi::OsString> {
+    TEST_CLIS.lock().unwrap().iter().rev().find(|(f, _)| f == folder).map(|(_, c)| c.clone())
+}
+
 /// A chat as scheduled delivery sees it: what it shows now, what it says, and a door for one message.
 #[derive(Clone)]
 pub(crate) struct DeliveryChat(Handle);
@@ -2619,7 +2671,17 @@ impl DeliveryChat {
 }
 fn live_of(h: &Handle) -> LiveChat {
     let state = h.state.lock().unwrap();
+    // A turn TS runs outside the chat socket is not in its `activeSessions`: whoever asks, the chat looks idle.
+    if internal_turn_locked(h) {
+        return LiveChat { running: false, card: false };
+    }
     LiveChat { running: state["phase"].as_str().unwrap_or("idle") != "idle", card: !state["pendingApproval"].is_null() }
+}
+/// The chat's running turn was opened by `_internalOrigin` (a group member or router turn, a prompt schedule run, an
+/// agent proxy turn). TS runs these outside `ws/chat.ts`, so no live-state reader (attention, `running`, status, the
+/// card doors, the dispatcher) sees them. Takes `preview` only: call it after `state` (the file's lock order).
+fn internal_turn_locked(h: &Handle) -> bool {
+    h.preview.lock().unwrap().origin == Some(crate::assistant::full_mode::TurnOrigin::Internal)
 }
 impl Chats {
     /// Starts a lifetime scope before opening a chat handle (same epoch-ledger discipline as
@@ -2895,11 +2957,18 @@ impl Chats {
 pub(crate) fn transcript_exists(path: &str, id: &str) -> bool {
     super::history::transcript_path(path, id).ok().is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OpenPolicy {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum OpenPolicy {
     Any,
     Upgrade,
     ExistingProject { allow_design: bool },
+    /// PPM's own chat in a folder that is no registered project (`chat::internal`): the agent proxy's workspace and a prompt
+    /// schedule's unregistered folder. Built only in `proxy/agent.rs` and `schedules/run.rs` (`folder_policy_is_built_only_there`);
+    /// no WS or HTTP door parses it.
+    Folder(PathBuf),
+    /// An ordinary chat of the project, as `ExistingProject` with no design chat, whose CLI starts in this folder: a group's
+    /// members and router run in the group's own folder, as TS group sessions carry the group's `projectPath`.
+    ExistingProjectIn(PathBuf),
 }
 
 fn is_safe_segment(id: &str) -> bool {
@@ -2962,6 +3031,12 @@ pub(crate) async fn open_for_delivery(s: Server, project: String, session: Strin
 }
 
 /// Opens (or finds) an existing ordinary chat for server delivery using its declared provider.
+/// `open_for_delivery`, the chat's CLI starting in `folder` rather than the project's own (`OpenPolicy::ExistingProjectIn`).
+/// A chat already open keeps the folder it started in.
+pub(crate) async fn open_for_delivery_in(s: Server, project: String, session: String, folder: PathBuf) -> Result<DeliveryChat, api::Failure> {
+    open_session(s, project, session, Provider::Claude, OpenPolicy::ExistingProjectIn(folder)).await.map(DeliveryChat)
+}
+
 pub(crate) async fn open_for_delivery_provider(s: Server, project: String, session: String, provider_id: &str) -> Result<DeliveryChat, api::Failure> {
     open_session(s, project, session, Provider::from_param(Some(provider_id)), OpenPolicy::ExistingProject { allow_design: false }).await.map(DeliveryChat)
 }
@@ -3058,6 +3133,16 @@ pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&s
     }
     result
 }
+/// Opens PPM's own Claude chat `session` in `policy`'s folder under the reserved project `__internal__`, writing its rows first
+/// (`chat::internal::ensure_row`). Refused when the row belongs to a project (registration moved it there): the caller then
+/// opens it in that project.
+pub(crate) async fn open_in_folder(s:Server,session:String,policy:OpenPolicy,title:String)->Result<DeliveryChat,api::Failure>{
+    let OpenPolicy::Folder(folder)=&policy else { return Err(api::bad("Not a folder chat")) };
+    if !is_valid_provider_session_id(Provider::Claude,&session){return Err(api::bad("Invalid session id"));}
+    let (id,dir)=(session.clone(),folder.to_string_lossy().into_owned());
+    api::db(s.clone(),move|db|Ok(super::internal::ensure_row(db,&id,&title,&dir)?)).await?;
+    open_session(s,super::internal::PROJECT.into(),session,Provider::Claude,policy).await.map(DeliveryChat)
+}
 async fn open_session(s:Server,project:String,session:String,requested:Provider,policy:OpenPolicy)->Result<Handle,api::Failure>{
     match open_session_inner(s,project,session,requested,policy).await? {
         OpenResult::Live(handle) => Ok(handle),
@@ -3095,12 +3180,25 @@ async fn open_session_inner(s:Server,project:String,session:String,requested:Pro
             }
         }
         let assistant=db.query_row("SELECT provider,title FROM assistant_sessions WHERE id=?",[&session],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
-        let path=if project=="__assistant__"{
+        // `__internal__` is no project to every door but the folder opener (`chat::internal`); there the row must be internal.
+        let path=if let OpenPolicy::Folder(ref folder)=policy{
+            if project!=super::internal::PROJECT || assistant.is_some() || !super::internal::is_internal(db,&session)?{
+                return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));
+            }
+            Some(folder.to_string_lossy().into_owned())
+        }else if project==super::internal::PROJECT{
+            if policy!=OpenPolicy::Upgrade{return Err(api::missing(&project));}
+            None
+        }else if project=="__assistant__"{
             if assistant.is_none(){return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));}
             Some(assistant_path.to_string_lossy().into_owned())
         }else{
             if assistant.is_some(){return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));}
             match api::project_path(db,&project) {
+                Ok(_) if matches!(policy, OpenPolicy::ExistingProjectIn(_)) => {
+                    let OpenPolicy::ExistingProjectIn(ref folder) = policy else { unreachable!() };
+                    Some(folder.to_string_lossy().into_owned())
+                }
                 Ok(p) => Some(p),
                 // Match TS `src/server/index.ts` + `src/server/ws/chat.ts` (`reportUnregisteredProject`):
                 // an authenticated browser chat socket for a deleted/unregistered project still upgrades
@@ -3116,10 +3214,15 @@ async fn open_session_inner(s:Server,project:String,session:String,requested:Pro
         let registered_cur=other_provider.as_deref() == Some("cursor")
             || db.query_row("SELECT EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
         let row:Option<(String,String)>=db.query_row(
-            "SELECT coalesce(project,'__assistant__'),title FROM chat_sessions WHERE id=?",[&session],
+            "SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END),title FROM chat_sessions WHERE id=?",[&session],
             |r| Ok((r.get(0)?,r.get(1)?))
         ).optional()?;
-        if let OpenPolicy::ExistingProject { allow_design } = policy {
+        let existing = match policy {
+            OpenPolicy::ExistingProject { allow_design } => Some(allow_design),
+            OpenPolicy::ExistingProjectIn(_) => Some(false),
+            _ => None,
+        };
+        if let Some(allow_design) = existing {
             let blocked_design = !allow_design
                 && db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)", [&session], |r| r.get::<_, bool>(0))?;
             if row.is_none() || project == "__assistant__" || blocked_design {
@@ -3373,7 +3476,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                         }
                         let _=h.tab_results.send(v);continue;
                     }
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+                    strip_server_fields(&mut v);
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
                     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
@@ -3630,8 +3733,26 @@ struct Turn {
     /// provider, which records the answer (Hold 11).
     trace: Arc<Mutex<crate::session_trace::Recorder>>,
 }
+/// The arguments a kept CLI is matched by: a message's own `maxTurns` is left out, so a schedule's message goes into a
+/// chat's live CLI as TS pushes it into an existing stream, and a CLI it opened stays usable to the chat's next turn.
+fn fingerprint_args(args: &[&str], limit: &str, provider_limit: &str) -> Vec<String> {
+    let mut out: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    if limit == provider_limit {
+        return out;
+    }
+    if let Some(at) = out.iter().rposition(|a| a == "--max-turns") {
+        out.drain(at..(at + 2).min(out.len()));
+    }
+    if provider_limit != "0" {
+        out.extend(["--max-turns".to_owned(), provider_limit.to_owned()]);
+    }
+    out
+}
 /// Which door a message came through, as the trace names it (`TraceOrigin`).
 fn trace_origin(msg: &Value) -> &'static str {
+    if let Some(origin) = crate::assistant::full_mode::internal_origin(msg) {
+        return origin;
+    }
     if msg["_traceOrigin"].as_str() == Some("scheduler") {
         return "scheduler";
     }
@@ -3706,12 +3827,13 @@ impl Turn {
     fn publish_end(&self,subtype:&str,stop:Option<Value>){
         use crate::assistant::telegram::ports::{self,Lifecycle,Outcome};
         let stop=stop.filter(|s|s["message"].is_string());
-        let (session_id, final_text, origin) = {
+        let (session_id, final_text, origin, internal) = {
             let preview = self.preview.lock().unwrap();
             (
                 preview.canonical.clone().unwrap_or_else(|| self.id.clone()),
                 (!preview.final_text.is_empty()).then(|| preview.final_text.clone()),
                 preview.origin.map(|o| o.channel().into()),
+                preview.origin == Some(crate::assistant::full_mode::TurnOrigin::Internal),
             )
         };
         let turn_still_running=!self.queue_paused && !self.queue.is_empty();
@@ -3719,7 +3841,7 @@ impl Turn {
             self.server.assistant_provenance.turn_ended(&session_id);
             self.server.task_unattended.flush(&self.server, &session_id, Some(&self.id));
         }
-        if let Some(ports)=ports::get(){
+        if let Some(ports)=ports::get().filter(|_|!internal){
             let outcome=if self.cancel_origin.is_some(){Outcome::Stopped}
                 else if subtype.starts_with("error") || self.last_error.is_some(){Outcome::Failed}else{Outcome::Done};
             let _=ports.lifecycle.send(Lifecycle::TurnEnded{
@@ -3761,7 +3883,7 @@ impl Turn {
         if self.project=="__assistant__"{
             self.server.assistant_provenance.note_message_known_assistant(&session_id,&text,&lifecycle_origin,trace_origin.as_deref());
         }
-        if let Some(ports)=ports::get(){
+        if let Some(ports)=ports::get().filter(|_|origin!=TurnOrigin::Internal){
             let _=ports.lifecycle.send(Lifecycle::UserMessage{
                 session_id,project_name:self.project.clone(),text,origin:lifecycle_origin,trace_origin,
                 image_count:msg["images"].as_array().map_or(0,Vec::len),
@@ -4052,11 +4174,14 @@ impl Turn {
                 if self.cards.lock().unwrap().is_closed() {
                     return;
                 }
-                provider_card(&self.server,&self.id,&event);
+                // A card of a turn TS runs outside the chat socket is shown in the chat only: no collab target, no
+                // lifecycle (`Cards::quiet`), no notification.
+                let internal = self.preview.lock().unwrap().origin == Some(crate::assistant::full_mode::TurnOrigin::Internal);
+                if !internal { provider_card(&self.server,&self.id,&event); }
                 let ticket = self.server.unread_order.reserve();
-                let shown = self.cards.lock().unwrap().offer(&mut s,&self.events,event);
+                let shown = { let mut cards = self.cards.lock().unwrap(); cards.quiet = internal; cards.offer(&mut s,&self.events,event) };
                 drop(s);
-                if let Some(card) = shown {
+                if let Some(card) = shown.filter(|_| !internal) {
                     let session_id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
                     crate::notifications::chat_notify::on_approval_shown_with_ticket(
                         self.server.clone(),
@@ -4073,19 +4198,22 @@ impl Turn {
             Some("text") if event["parentToolUseId"].is_null() => {if let Some(chunk)=event["content"].as_str(){self.preview.lock().unwrap().append(chunk)}},
             Some("tool_use") if event["parentToolUseId"].is_null() => self.preview.lock().unwrap().reset_answer(),
             Some("done") => {
-                let (canonical_id, final_text, is_extension, notify_on_done) = {
+                let (canonical_id, final_text, is_extension, notify_on_done, internal) = {
                     let preview = self.preview.lock().unwrap();
                     (
                         preview.canonical.clone().unwrap_or_else(|| self.id.clone()),
                         (!preview.final_text.is_empty()).then(|| preview.final_text.clone()),
                         preview.is_extension,
                         preview.notify_on_done,
+                        preview.origin == Some(crate::assistant::full_mode::TurnOrigin::Internal),
                     )
                 };
                 let turn_stop = s.get("turnStop").filter(|v| !v.is_null()).cloned();
                 // Reserve unread order before `publish_end` emits `Lifecycle::TurnEnded` (matching TS `ws/chat.ts:2212`); the
                 // suppressors were sampled before this chat's state was taken (`done_suppressed` above).
-                crate::notifications::chat_notify::on_chat_done_sampled(
+                // A turn TS runs outside the chat socket notifies nobody ("Chat completed", unread): D-b's own
+                // `schedule` notification is the schedule runner's.
+                if !internal { crate::notifications::chat_notify::on_chat_done_sampled(
                     self.server.clone(),
                     self.project.clone(),
                     canonical_id,
@@ -4095,7 +4223,7 @@ impl Turn {
                     is_extension,
                     notify_on_done,
                     done_suppressed.unwrap_or(false),
-                );
+                ); }
                 self.publish_end(event["resultSubtype"].as_str().unwrap_or_default(),Some(s["turnStop"].clone()));
                 let cancelled = self.cancel_origin.is_some() || event["resultSubtype"] == "interrupted";
                 self.preview.lock().unwrap().finish_with_answer(!cancelled);
@@ -4150,7 +4278,8 @@ impl Turn {
                 _=>{}
             }
         }
-        if let Some(ports)=ports::get(){
+        let internal=self.preview.lock().unwrap().origin==Some(crate::assistant::full_mode::TurnOrigin::Internal);
+        if let Some(ports)=ports::get().filter(|_|!internal){
             match event["type"].as_str(){
                 Some("turn_started"|"text"|"thinking"|"tool_use")=>{
                     let _=ports.lifecycle.send(Lifecycle::Stream{session_id,event:event.clone()});
@@ -4213,7 +4342,12 @@ impl Turn {
         Ok(())
     }
     async fn execute(&mut self, msg: Value, accepted: bool, rx: &mut CommandInbox) -> io::Result<()> {
-        let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+        #[allow(unused_mut)]
+        let mut cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+        #[cfg(test)]
+        if let Some(fake) = test_cli_for(&self.cwd) {
+            cli = fake;
+        }
         let done = self.execute_with_cli(msg, accepted, rx, cli).await;
         // A CLI parked between turns still answers /btw and /context-usage.
         if let Some(parked) = &self.claude_warm {
@@ -4235,11 +4369,17 @@ impl Turn {
         if !accepted && !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let id=self.id.clone();
+        if self.project==super::internal::PROJECT {
+            // Registration may have moved this internal chat into a project since its last turn (`Chats::rehome`).
+            let row=id.clone();
+            let moved=api::db(self.server.clone(),move|db|{use rusqlite::OptionalExtension;Ok(db.query_row("SELECT project FROM chat_sessions WHERE id=?",[&row],|r|r.get::<_,Option<String>>(0)).optional()?.flatten())}).await.ok().flatten();
+            if let Some(p)=moved{self.project=p;}
+        }
         let project=self.project.clone();
         let (ai,recovery_on,design,binding,ext_bound,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
-            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),coalesce((SELECT title FROM assistant_sessions WHERE id=?1),'New Chat'),strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
-            let owner:String=db.query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,CASE WHEN ?2 IN ('__assistant__','__internal__') THEN NULL ELSE ?2 END,coalesce((SELECT title FROM assistant_sessions WHERE id=?1),'New Chat'),strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
+            let owner:String=db.query_row("SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END) FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
             if owner!=project{return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()))}
             let blocked=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=? AND closed)",[&id],|r|r.get::<_,bool>(0))?;
             if blocked{return Err(api::bad("Extension binding is unavailable for this turn"));}
@@ -4305,14 +4445,20 @@ impl Turn {
         self.state.lock().unwrap()["turnStop"]=Value::Null;
         let opened_run=self.trace_message(&msg);
         self.preview.lock().unwrap().model=Some(effective_model.clone());
-        let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
+        // TS `sendMessage`'s `maxTurns`, `oneMContext` and a send without `prepareSend` (no PPM tools): only the internal
+        // callers set them, and like TS's options they shape a CLI this message opens, never one it is pushed into. A kept
+        // CLI is matched without them (`fingerprint_args`).
+        let provider_limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
+        let limit=msg["_maxTurns"].as_u64().map(|n|n.to_string()).unwrap_or_else(||provider_limit.clone());
+        let ppm_tools=msg["_noPpmTools"]!=true;
+        let one_m=msg["_oneMContext"].as_bool();
         let transcript_missing = self.started
             && super::history::transcript_path(&self.cwd.to_string_lossy(), &self.id)
                 .is_ok_and(|p| p.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
         if transcript_missing {
             self.server.shared_context.invalidate("claude", &self.id);
         }
-        let shared_ctx = self.prepare_shared_context(&msg, design, ext_bound).await;
+        let shared_ctx = if ppm_tools { self.prepare_shared_context(&msg, design, ext_bound).await } else { None };
         let mut user_content = json!(super::shared_context::with_shared_context(
             msg["content"].as_str().unwrap_or(""),
             shared_ctx.as_deref(),
@@ -4346,7 +4492,7 @@ impl Turn {
         }
         let spawn_plan=super::claude_spawn::plan(super::claude_spawn::Inputs{server:&self.server,project:&self.project,id:&self.id,started:self.started,
             mode,model:&effective_model,effort:effective_effort.as_deref(),binding:&binding,extension_turn:msg["_extension"].is_string(),
-            restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit}).await?;
+            restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit,ppm_tools}).await?;
         let warm_paths:Vec<String>=spawn_plan.config_paths().into_iter().map(str::to_owned).collect();
         let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
         if let Some((account_id,_))=account.as_ref().filter(|_|opened_run){
@@ -4365,7 +4511,7 @@ impl Turn {
             let model=msg["model"].as_str().filter(|s|!s.is_empty()).or(assistant_model.as_deref()).or(provider["model"].as_str().filter(|s|!s.is_empty()));
             Some(super::claude_spawn::turn_host_options(&spawn_plan,super::claude_spawn::TurnHost{server:&self.server,project:&self.project,cwd:&self.cwd,id:&self.id,
                 cli:&cli,started:self.started,mode,model,effort:effective_effort.as_deref(),ai:&ai,restricted,extension_policy:policy.is_some(),
-                token:login.token.as_deref(),limit:&limit}).await?)
+                token:login.token.as_deref(),limit:&limit,one_m}).await?)
         }else{None};
         let super::claude_spawn::Plan{args:spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_policy,design_check_tool,..}=spawn_plan;
         let args:Vec<&str>=spawn_args.iter().map(String::as_str).collect();
@@ -4376,7 +4522,9 @@ impl Turn {
         // hooks are part of what a kept CLI must match, so a switch change never reuses one with the old set.
         let limits_in_bypass = mode == "bypassPermissions" && super::smart::limits_in_bypass(&self.server);
         let hooks_init = crate::basic::file_changes::capture::hooks(mode=="bypassPermissions",limits_in_bypass);
-        let warm_print=super::claude_spawn::print(&args,&warm_paths,super::claude_spawn::Facts{cwd:&self.cwd,env:&claude_env,restricted,
+        let print_args=fingerprint_args(&args,&limit,&provider_limit);
+        let print_refs:Vec<&str>=print_args.iter().map(String::as_str).collect();
+        let warm_print=super::claude_spawn::print(&print_refs,&warm_paths,super::claude_spawn::Facts{cwd:&self.cwd,env:&claude_env,restricted,
             assistant_cfg:&assistant_cfg,binding:&binding,design,specs:spec_access.as_ref().map(|a|[a.has_specs(),a.has_sessions()]),
             config_dir:&login.config_dir,init:&hooks_init});
         let warm_digest=warm_print.digest(login.token.as_deref());
@@ -4804,6 +4952,7 @@ impl Turn {
                             let remember = (v["_recordRemember"] != false
                                 && !restricted
                                 && !design_policy
+                                && turn_origin != crate::assistant::full_mode::TurnOrigin::Internal
                                 && entry.tool != "AskUserQuestion")
                                 .then(|| {
                                     // Remembered only as a waiver of exactly the limits the card showed,
@@ -5076,13 +5225,13 @@ impl Turn {
                             for name in servers.iter().filter(|e|e["status"]=="connected").filter_map(|e|e["name"].as_str()).filter(|n|!n.is_empty()){
                                 if !connected.iter().any(|c|c==name){connected.push(name.to_owned());}
                             }
-                            let (lost,session_id)={
+                            let (lost,session_id,internal)={
                                 let mut preview=self.preview.lock().unwrap();
                                 let lost:Vec<String>=needs_auth.iter().filter(|n|preview.mcp_connected.iter().any(|c|c==*n)).map(|n|n.to_string()).collect();
                                 preview.mcp_connected=connected;
-                                (lost,preview.canonical.clone().unwrap_or_else(||self.id.clone()))
+                                (lost,preview.canonical.clone().unwrap_or_else(||self.id.clone()),preview.origin==Some(crate::assistant::full_mode::TurnOrigin::Internal))
                             };
-                            if !lost.is_empty(){
+                            if !lost.is_empty() && !internal{
                                 if let Some(ports)=crate::assistant::telegram::ports::get(){
                                     let _=ports.lifecycle.send(crate::assistant::telegram::ports::Lifecycle::McpSignInNeeded{session_id,servers:lost});
                                 }
@@ -5215,7 +5364,8 @@ impl Turn {
                                     }
                                 }
                             }
-                            if !restricted && !design_policy && tool_name != "AskUserQuestion" {
+                            let internal = turn_origin == crate::assistant::full_mode::TurnOrigin::Internal;
+                            if !restricted && !design_policy && !internal && tool_name != "AskUserQuestion" {
                                 if let Some(matched) = super::remembered_approvals::rule_for(
                                     &self.server,
                                     tool_name,
@@ -5231,7 +5381,7 @@ impl Turn {
                                     continue;
                                 }
                             }
-                            let remember = if !restricted && !design_policy && tool_name != "AskUserQuestion" {
+                            let remember = if !restricted && !design_policy && !internal && tool_name != "AskUserQuestion" {
                                 super::remembered_approvals::offer_for(
                                     &self.server,
                                     tool_name,
@@ -5333,7 +5483,10 @@ impl Turn {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                 continue;
                             }
-                            let ruled = !restricted && !design_policy && fixed_limits.is_empty();
+                            // A turn TS runs outside the chat socket gets none of what the socket adds: no saved or
+                            // remembered rule, no Smart answer, no waiver. Its card waits, as TS's does.
+                            let internal = turn_origin == crate::assistant::full_mode::TurnOrigin::Internal;
+                            let ruled = !restricted && !design_policy && !internal && fixed_limits.is_empty();
                             if ruled
                                 && self.server.chat_approval_rules.saved_approval(
                                     &self.server.home,
@@ -5386,6 +5539,7 @@ impl Turn {
                             // runs a call for them.
                             let smart = super::smart::smart_decision_for(&self.server, &smart_chat, tool_name, &tool["tool_input"]);
                             let acting = turn_origin != crate::assistant::full_mode::TurnOrigin::Watch
+                                && !internal
                                 && !(is_extension_turn && self.events.receiver_count() == 0);
                             if acting {
                                 if let Some(crate::smart_approval::decision::SmartDecision::Allow { source, reason }) = &smart {
@@ -5411,7 +5565,7 @@ impl Turn {
                             // A kind of request the user chose to have approved without a card. A
                             // hard-limited request matches only a waiver of exactly its limits.
                             let asked = super::smart::asked_limits(smart.as_ref());
-                            let remembering = !restricted && !design_policy && tool_name != "AskUserQuestion";
+                            let remembering = !restricted && !design_policy && !internal && tool_name != "AskUserQuestion";
                             if remembering {
                                 if let Some(matched) = super::remembered_approvals::rule_for_limits(
                                     &self.server,
@@ -6092,7 +6246,7 @@ impl Turn {
         let (mode,codex_model,codex_effort,thread,design,extension,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
-            let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,'__assistant__'))",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
+            let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,'__assistant__') AND id NOT IN (SELECT id FROM internal_chats))",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let extension=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let assistant_cfg = if project == "__assistant__" {
@@ -6205,8 +6359,8 @@ impl Turn {
             let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();
             api::db(self.server.clone(),move|db|{
                 let tx=db.transaction()?;
-                tx.execute("INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),coalesce((SELECT title FROM assistant_sessions WHERE id=?1),'New Chat'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",rusqlite::params![id,project])?;
-                let owner:String=tx.query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
+                tx.execute("INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES (?1,CASE WHEN ?2 IN ('__assistant__','__internal__') THEN NULL ELSE ?2 END,coalesce((SELECT title FROM assistant_sessions WHERE id=?1),'New Chat'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",rusqlite::params![id,project])?;
+                let owner:String=tx.query_row("SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END) FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
                 if owner!=project{return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));}
                 tx.execute("INSERT INTO codex_sessions VALUES (?,?) ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id",rusqlite::params![id,target])?;
                 tx.commit()?;Ok(())
@@ -6789,11 +6943,11 @@ impl Turn {
         let ppm_home = self.server.home.clone();
         let (ai, cfg, known_acp_id, brain_dirs, stored_models, design, extension, org_on, task_attach) = api::db(self.server.clone(), move |db| {
             db.execute(
-                "INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,CASE WHEN ?2 IN ('__assistant__','__internal__') THEN NULL ELSE ?2 END,'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",
                 rusqlite::params![id, project],
             )?;
             let owner: String = db.query_row(
-                "SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",
+                "SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END) FROM chat_sessions WHERE id=?",
                 [&id],
                 |r| r.get(0),
             )?;
@@ -7868,11 +8022,11 @@ impl Turn {
         let project = self.project.clone();
         let (ai, cfg, known_cli_id, design, extension) = api::db(self.server.clone(), move |db| {
             db.execute(
-                "INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,CASE WHEN ?2 IN ('__assistant__','__internal__') THEN NULL ELSE ?2 END,'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",
                 rusqlite::params![id, project],
             )?;
             let owner: String = db.query_row(
-                "SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",
+                "SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END) FROM chat_sessions WHERE id=?",
                 [&id],
                 |r| r.get(0),
             )?;
@@ -11806,7 +11960,7 @@ async fn unknown_non_uuid_chat_opens_idle_for_claude_and_codex_while_rejecting_u
     // Internal open policies (Any and ExistingProject) still reject unknown non-UUID IDs with 400.
     for policy in [OpenPolicy::Any, OpenPolicy::ExistingProject { allow_design: false }] {
         for provider in [Provider::Claude, Provider::Codex] {
-            let err = open_session(server.clone(), "demo".into(), "9371".into(), provider, policy)
+            let err = open_session(server.clone(), "demo".into(), "9371".into(), provider, policy.clone())
                 .await
                 .err()
                 .expect("internal open_session must reject non-UUID id");
@@ -12871,3 +13025,7 @@ mod smart_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_init_tests.rs"]
 mod init_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_internal_tests.rs"]
+mod internal_tests;

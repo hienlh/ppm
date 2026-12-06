@@ -119,7 +119,7 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
              LEFT JOIN codex_sessions c ON c.id=s.id
              LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id)
              LEFT JOIN chat_permission_modes m ON m.id=s.id
-             WHERE s.id=?1 OR c.thread_id=?1",
+             WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",
             [id],
             |r| {
                 Ok((
@@ -480,4 +480,21 @@ pub(crate) async fn call(
         result["project"] = json!(to.project);
     }
     Ok(text_result(&serde_json::to_string_pretty(&result)?, false))
+}
+
+#[cfg(test)]
+mod internal_door_tests {
+    /// `send_to_session` never reaches an internal chat (`chat::internal`): it is no session of any project.
+    #[test]
+    fn send_to_session_refuses_an_internal_chat() {
+        let f = crate::chat::internal::fixture::new();
+        let db = f.db();
+        for id in f.internal() {
+            for project in ["demo", crate::assistant::sessions::PROJECT] {
+                let refused = super::session(&db, project, id, &serde_json::json!({})).err().expect("refused");
+                assert!(!refused.1.contains("PPM Assistant"), "{project}: {}", refused.1);
+            }
+        }
+        assert!(super::session(&db, "demo", &f.project_chat, &serde_json::json!({})).is_ok());
+    }
 }

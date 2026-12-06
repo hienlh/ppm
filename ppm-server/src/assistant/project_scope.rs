@@ -156,6 +156,13 @@ pub(crate) fn resolve_session_target_in(
     if is_assistant {
         return Err("That is a PPM Assistant chat, not one of the project's chats.".into());
     }
+    // PPM's own chats in a folder that is no project (`chat::internal`) belong to no project.
+    let internal: bool = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM internal_chats WHERE id IN (?1,?2))", rusqlite::params![raw_id, id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if internal {
+        return Err(format!("Session {raw_id} is not a chat of project \"{}\".", project.name));
+    }
     let recorded_codex: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id = ?1 OR thread_id = ?1)",

@@ -1,0 +1,574 @@
+//! ppm/25: a turn PPM runs for itself (`_internalOrigin`: a group member or router, a prompt schedule, the agent proxy)
+//! goes through the real chat actor and gets none of what the TS chat socket adds. See `docs/design/sdk-host-turns-b.md`
+//! → Tests.
+
+use super::*;
+use crate::chat::internal_turn::{self, Origin, Request};
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
+/// A CLI that stays up across turns. Each user message runs `steps.json` as PreToolUse hooks (request ids suffixed with
+/// the turn number), answers with one text and a result. Every start appends its argv to `argv.log`.
+const FAKE_CLI: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "argv.log"), "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+out = open(os.path.join(here, "answers.jsonl"), "a")
+queue = []
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    return json.loads(line)
+
+def ack(m):
+    send({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+
+def answer_to(rid):
+    while True:
+        m = read()
+        if m.get("type") == "control_response" and m["response"].get("request_id") == rid:
+            return m
+        if m.get("type") == "control_request":
+            ack(m)
+        else:
+            queue.append(m)
+
+def next_user():
+    while True:
+        m = queue.pop(0) if queue else read()
+        if m.get("type") == "control_request":
+            ack(m)
+        elif m.get("type") == "user":
+            return m
+
+ack(read())
+n = 0
+while True:
+    user = next_user()
+    sid = user["session_id"]
+    n += 1
+    for step in json.load(open(os.path.join(here, "steps.json"))):
+        rid = "%s-%d" % (step["id"], n)
+        send({"type": "control_request", "request_id": rid, "request": {"subtype": "hook_callback", "callback_id": "approve-write",
+              "input": {"hook_event_name": "PreToolUse", "tool_name": step["tool"], "tool_input": step["input"]}}})
+        out.write(json.dumps(answer_to(rid)["response"]) + "\n")
+        out.flush()
+    send({"type": "stream_event", "session_id": sid, "parent_tool_use_id": None,
+          "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "answer %d" % n}}})
+    send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "a-%d" % n,
+          "message": {"id": "m-%d" % n, "role": "assistant", "content": [{"type": "text", "text": "answer %d" % n}]}})
+    send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "answer %d" % n})
+"#;
+
+struct Setup {
+    tmp: tempfile::TempDir,
+    server: Server,
+    proj: PathBuf,
+    cli_dir: PathBuf,
+}
+
+/// Project `demo` with a remembered rule for `make` and a remembered waiver for reading its `.env`, and the fake CLI
+/// serving `demo` and the unregistered folder `loose`.
+fn setup(steps: Value) -> Setup {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("demo");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(tmp.path().join("loose")).unwrap();
+    let server = crate::test_server(tmp.path().join("ppm-home"));
+    let p = proj.to_string_lossy().into_owned();
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&p]).unwrap();
+    db.execute(
+        "INSERT INTO settings(key,value) VALUES('remembered_approvals',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [json!({"enabled": true}).to_string()],
+    )
+    .unwrap();
+    let key = super::super::remembered_approvals::project_key(&p);
+    db.execute(
+        "INSERT INTO approval_rules(id,project_key,project_name,kind,pattern,label,created_at,created_via,last_used_at,use_count)
+         VALUES('rule-make',?1,'demo','command','make','Run `make`',100,'chat',NULL,0)",
+        [&key],
+    )
+    .unwrap();
+    let env = json!({"file_path": format!("{p}/.env")});
+    let waiver = super::super::remembered_approvals::approval_pattern_for(&super::super::remembered_approvals::ApprovalRequestShape {
+        tool: "Read",
+        input: &env,
+        project_path: &p,
+        hard_limits: &[crate::smart_approval::types::HardLimitCategory::Secrets],
+    })
+    .expect("a secrets read can be waived");
+    db.execute(
+        "INSERT INTO approval_rules(id,project_key,project_name,kind,pattern,label,created_at,created_via,last_used_at,use_count)
+         VALUES('rule-env',?1,'demo',?2,?3,?4,100,'chat',NULL,0)",
+        rusqlite::params![key, waiver.kind, waiver.pattern, waiver.label],
+    )
+    .unwrap();
+    let cli_dir = tmp.path().join("cli");
+    std::fs::create_dir_all(&cli_dir).unwrap();
+    let cli = cli_dir.join("fake-claude.py");
+    std::fs::write(&cli, FAKE_CLI).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(cli_dir.join("steps.json"), steps.to_string()).unwrap();
+    set_test_cli(&proj, cli.as_os_str());
+    set_test_cli(&tmp.path().join("loose"), cli.as_os_str());
+    Setup { tmp, server, proj, cli_dir }
+}
+
+fn steps(p: &std::path::Path) -> Value {
+    json!([
+        {"id":"r-ls","tool":"Bash","input":{"command":"ls -la"}},
+        {"id":"r-make","tool":"Bash","input":{"command":"make build"}},
+        {"id":"r-env","tool":"Read","input":{"file_path":format!("{}/.env", p.display())}},
+        {"id":"r-push","tool":"Bash","input":{"command":"git push origin main"}},
+    ])
+}
+
+fn new_chat(server: &Server) -> String {
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    crate::chat::sessions::insert_session(&db, "demo", "t", false).unwrap().0
+}
+
+fn rule_uses(server: &Server) -> i64 {
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    db.query_row("SELECT coalesce(sum(use_count),0) FROM approval_rules", [], |r| r.get(0)).unwrap()
+}
+
+fn unread(server: &Server, sid: &str) -> Vec<(String, Option<String>)> {
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    let mut q = db.prepare("SELECT type,project FROM session_unread WHERE session_id=?1").unwrap();
+    q.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// Answers a card the way the chat's own socket does: claim, then `approval_response` from the user socket.
+async fn answer_in_chat(server: &Server, key: &str, request: &str, approved: bool) {
+    let handle = server.chats.handle(key).expect("live chat");
+    let token = match handle.cards.lock().unwrap().claim(&handle.state.lock().unwrap(), request) {
+        ClaimOutcome::Claimed { token, .. } => token,
+        _ => panic!("the chat's own socket can claim {request}"),
+    };
+    handle
+        .commands
+        .send(json!({"type":"approval_response","requestId":request,"_claimToken":token,"approved":approved,"_fromUserSocket":true,"_answerBy":"ws"}))
+        .await
+        .unwrap();
+}
+
+/// What a door outside the chat answers about one waiting card.
+struct Seen {
+    live_card: bool,
+    live_card_state: bool,
+    card_place: bool,
+    attention: bool,
+    status: bool,
+    running: bool,
+    live: LiveChat,
+}
+
+fn seen(server: &Server, project: &str, sid: &str) -> Seen {
+    Seen {
+        live_card: server.chats.live_card(sid).is_some(),
+        live_card_state: server.chats.live_card_state(sid).is_some(),
+        card_place: server.chats.card_place(sid).is_some(),
+        attention: server.chats.list_live().iter().any(|l| l.session_id == sid),
+        status: server.chats.list_live_status().contains_key(sid),
+        running: server.chats.running(None).iter().any(|r| r["sessionId"] == sid),
+        live: server.chats.live(project, sid).expect("live chat"),
+    }
+}
+
+fn lifecycle_names(rx: &mut broadcast::Receiver<crate::assistant::telegram::ports::Lifecycle>, sid: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(l) = rx.try_recv() {
+        let shown = format!("{l:?}");
+        if shown.contains(sid) {
+            out.push(shown.split([' ', '{']).next().unwrap_or("").to_owned());
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn internal_turns_get_none_of_the_sockets_extras_and_a_persons_turn_gets_them_back() {
+    let _ports = crate::assistant::telegram::inbound::tests::PORTS_LOCK.lock().await;
+    let st = setup(json!([]));
+    std::fs::write(st.cli_dir.join("steps.json"), steps(&st.proj).to_string()).unwrap();
+    let server = st.server.clone();
+    crate::assistant::chat_control::install(server.clone());
+    let mut lifecycle = crate::assistant::telegram::ports::get().unwrap().lifecycle.subscribe();
+
+    let mut last = String::new();
+    for origin in [Origin::GroupChat, Origin::Scheduler, Origin::Proxy] {
+        let sid = new_chat(&server);
+        let key = format!("demo/{sid}");
+        let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+        let mut events = chat.events();
+        let mut request = Request::new("go", origin);
+        request.mode = Some("default".into());
+        let turn = tokio::spawn({
+            let chat = chat.clone();
+            async move { internal_turn::run(&chat, &request, Duration::from_secs(60), |_| {}, std::future::pending()).await }
+        });
+        let (mut cards, mut auto) = (Vec::new(), Vec::new());
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("event").expect("recv");
+            match ev["type"].as_str() {
+                Some("approval_request") => {
+                    let req = ev["requestId"].as_str().unwrap().to_owned();
+                    // Stored on the chat, offering nothing to remember.
+                    assert_eq!(chat.state()["pendingApproval"]["requestId"], req.as_str(), "{origin:?}");
+                    assert!(ev.get("remember").is_none() && ev.get("rule").is_none(), "{origin:?}: {ev}");
+                    // Nothing outside the chat sees it.
+                    let s = seen(&server, "demo", &sid);
+                    assert!(!s.live_card && !s.live_card_state && !s.card_place && !s.attention && !s.status && !s.running, "{origin:?}");
+                    assert!(!s.live.running && !s.live.card, "{origin:?}: the dispatcher reads an idle chat");
+                    // And nothing outside the chat can answer it.
+                    for by in ["telegram", "assistant_card"] {
+                        let got = crate::assistant::chat_control::answer_approval_on_server(&server, &sid, &req, &json!({"approved": true}), by).await;
+                        assert_eq!(got.as_deref(), Some("stale"), "{origin:?} {by}");
+                    }
+                    assert_eq!(server.chats.answer_approval(&server, &sid, &req, &json!({"approved": true}), "assistant").await.as_deref(), Some("stale"));
+                    let tool = crate::assistant::hub_tools::call_answer_approval(
+                        &server,
+                        "caller",
+                        json!({"project":"demo","sessionId":sid,"requestId":req,"decision":"allow"}),
+                    )
+                    .await;
+                    assert!(tool.is_err(), "{origin:?}: chat_answer_approval refuses it");
+                    answer_in_chat(&server, &key, &req, true).await;
+                    cards.push(req);
+                }
+                Some("auto_approved") => auto.push(ev),
+                Some("done") => break,
+                _ => {}
+            }
+        }
+        let outcome = turn.await.unwrap();
+        assert!(outcome.ok, "{origin:?}: {outcome:?}");
+        assert_eq!(outcome.text, "answer 1");
+        // No Smart read pass, no remembered rule, no waiver: every step asked.
+        assert_eq!(cards, ["r-ls-1", "r-make-1", "r-env-1", "r-push-1"], "{origin:?}");
+        assert!(auto.is_empty(), "{origin:?}: {auto:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(rule_uses(&server), 0, "{origin:?}: no remembered rule or waiver touched");
+        assert!(unread(&server, &sid).is_empty(), "{origin:?}: no approval or Chat completed notification");
+        assert!(lifecycle_names(&mut lifecycle, &sid).is_empty(), "{origin:?}: no Lifecycle event");
+        last = sid;
+    }
+
+    // A person's message into the same chat gets all of it back.
+    let key = format!("demo/{last}");
+    let chat = open_for_delivery(server.clone(), "demo".into(), last.clone()).await.unwrap();
+    let mut events = chat.events();
+    chat.submit(json!({"type":"message","content":"go","permissionMode":"default","clientMessageId":"person-1","_fromUserSocket":true})).unwrap();
+    let (mut cards, mut auto) = (Vec::new(), Vec::new());
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("event").expect("recv");
+        match ev["type"].as_str() {
+            Some("approval_request") => {
+                let req = ev["requestId"].as_str().unwrap().to_owned();
+                let s = seen(&server, "demo", &last);
+                assert!(s.live_card && s.live_card_state && s.card_place && s.attention && s.status && s.running);
+                assert!(s.live.running && s.live.card);
+                answer_in_chat(&server, &key, &req, true).await;
+                cards.push(req);
+            }
+            Some("auto_approved") => auto.push(ev["requestId"].as_str().unwrap().to_owned()),
+            Some("done") => break,
+            _ => {}
+        }
+    }
+    assert_eq!(cards, ["r-push-2"], "Smart runs the read, the rule and the waiver answer the rest");
+    assert_eq!(auto, ["r-make-2", "r-env-2"], "the chat's second turn");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rule_uses(&server), 2);
+    let kinds: Vec<String> = unread(&server, &last).into_iter().map(|(t, _)| t).collect();
+    assert!(!kinds.is_empty(), "a person's turn notifies: {kinds:?}");
+    let names = lifecycle_names(&mut lifecycle, &last);
+    assert!(names.iter().any(|n| n == "UserMessage") && names.iter().any(|n| n == "TurnEnded"), "{names:?}");
+    drop(st.tmp);
+}
+
+/// The dispatcher sends a session schedule into a chat whose running turn is PPM's own, and the actor queues it behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schedule_firing_during_an_internal_turn_is_sent_and_queued_behind_it() {
+    let st = setup(json!([]));
+    std::fs::write(st.cli_dir.join("steps.json"), json!([{"id":"r-push","tool":"Bash","input":{"command":"git push"}}]).to_string()).unwrap();
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let key = format!("demo/{sid}");
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut events = chat.events();
+    let mut request = Request::new("group turn", Origin::GroupChat);
+    request.mode = Some("default".into());
+    let turn = tokio::spawn({
+        let chat = chat.clone();
+        async move { internal_turn::run(&chat, &request, Duration::from_secs(60), |_| {}, std::future::pending()).await }
+    });
+    let mut order = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("event").expect("recv");
+        match ev["type"].as_str() {
+            Some("approval_request") => {
+                let req = ev["requestId"].as_str().unwrap().to_owned();
+                if req == "r-push-1" {
+                    // What `schedules::dispatch::pump` reads: the chat is idle, so it sends.
+                    let live = chat.live();
+                    assert!(!live.running && !live.card);
+                    assert!(server.chats.live("demo", &sid).is_some_and(|l| !l.running && !l.card));
+                    let queued = chat
+                        .submit(json!({"type":"message","clientMessageId":"schedule-1","content":"scheduled","origin":"schedule"}))
+                        .unwrap();
+                    assert!(queued, "the actor holds it behind the running turn");
+                }
+                answer_in_chat(&server, &key, &req, true).await;
+            }
+            Some("turn_started") => order.push(ev["clientMessageId"].as_str().unwrap_or("").to_owned()),
+            Some("done") => {
+                order.push("done".into());
+                if order.iter().filter(|o| *o == "done").count() == 2 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let first = turn.await.unwrap();
+    assert!(first.ok, "{first:?}");
+    assert_eq!(order.len(), 4, "{order:?}");
+    assert_eq!(order[1], "done");
+    assert_eq!(order[2], "schedule-1", "the schedule's turn starts after the internal one ended: {order:?}");
+}
+
+/// A kept CLI takes an internal message as it is: `maxTurns` and `oneMContext` shape only a CLI the message opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_warm_cli_takes_a_schedule_message_without_restarting() {
+    let st = setup(json!([]));
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut events = chat.events();
+    chat.submit(json!({"type":"message","content":"hi","permissionMode":"default","clientMessageId":"person-1","_fromUserSocket":true})).unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("event").expect("recv");
+        if ev["type"] == "done" {
+            break;
+        }
+    }
+    let mut request = Request::new("scheduled", Origin::Scheduler);
+    request.mode = Some("default".into());
+    request.max_turns = Some(3);
+    request.one_m_context = Some(false);
+    let outcome = internal_turn::run(&chat, &request, Duration::from_secs(30), |_| {}, std::future::pending()).await;
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.text, "answer 2", "the same CLI answered its second message");
+    let starts = std::fs::read_to_string(st.cli_dir.join("argv.log")).unwrap();
+    assert_eq!(starts.lines().count(), 1, "one CLI for both turns");
+}
+
+/// A browser frame cannot carry what only the server sets: `_internalOrigin` and the per-message options are dropped.
+#[test]
+fn a_ws_frame_reaches_the_actor_without_internal_origin_or_options() {
+    let mut frame = json!({"type":"message","content":"x","_internalOrigin":"scheduler","_maxTurns":3,"_oneMContext":false,"_noPpmTools":true});
+    strip_server_fields(&mut frame);
+    assert!(crate::assistant::full_mode::internal_origin(&frame).is_none());
+    for k in ["_internalOrigin", "_maxTurns", "_oneMContext", "_noPpmTools"] {
+        assert!(frame.get(k).is_none(), "{k} survived");
+    }
+    assert_eq!(frame["_fromUserSocket"], true);
+    assert_eq!(trace_origin(&frame), "ws");
+}
+
+/// `OpenPolicy::Folder` is built only by the proxy and the schedule runner; `chat/socket.rs` only matches it.
+#[test]
+fn folder_policy_is_built_only_there() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut built = Vec::new();
+    let mut stack = vec![src.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs") || name == "socket_internal_tests.rs" {
+                continue;
+            }
+            let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            for line in std::fs::read_to_string(&path).unwrap().lines() {
+                if line.contains("Folder(") && line.contains("OpenPolicy") && !line.contains("let OpenPolicy::Folder(") && !line.trim_start().starts_with("//") {
+                    built.push(rel.clone());
+                }
+            }
+        }
+    }
+    built.sort();
+    assert_eq!(built, ["proxy/agent.rs", "schedules/run.rs"]);
+    // No glob import could build it without naming the type.
+    let socket = std::fs::read_to_string(src.join("chat/socket.rs")).unwrap();
+    assert!(!socket.contains("OpenPolicy::*"));
+}
+
+/// `__internal__` is no project to any door but the folder opener, and the folder opener opens only an internal chat.
+#[tokio::test]
+async fn internal_chats_open_only_through_the_folder_opener() {
+    let st = setup(json!([]));
+    let server = st.server.clone();
+    let loose = st.tmp.path().join("loose");
+    let sid = uuid::Uuid::new_v4().to_string();
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        super::super::internal::ensure_row(&db, &sid, "Schedule: x", &loose.to_string_lossy()).unwrap();
+    }
+    let internal = super::super::internal::PROJECT.to_owned();
+    for policy in [OpenPolicy::Any, OpenPolicy::ExistingProject { allow_design: false }] {
+        assert!(open_session(server.clone(), internal.clone(), sid.clone(), Provider::Claude, policy).await.is_err());
+    }
+    // The WS upgrade greets an idle chat and opens nothing.
+    assert!(matches!(
+        open_session_inner(server.clone(), internal.clone(), sid.clone(), Provider::Claude, OpenPolicy::Upgrade).await,
+        Ok(OpenResult::IdleOnly(_))
+    ));
+    assert!(server.chats.handle(&format!("{internal}/{sid}")).is_none());
+    // Neither a project nor the Assistant owns it.
+    assert!(open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.is_err());
+    assert!(open_assistant(server.clone(), sid.clone(), false).await.is_err());
+    // The folder opener refuses a project's chat, and opens the internal one.
+    let project_chat = new_chat(&server);
+    assert!(open_in_folder(server.clone(), project_chat, OpenPolicy::Folder(loose.clone()), "x".into()).await.is_err());
+    assert!(open_in_folder(server.clone(), sid.clone(), OpenPolicy::Any, "x".into()).await.is_err());
+    let chat = open_in_folder(server.clone(), sid.clone(), OpenPolicy::Folder(loose.clone()), "x".into()).await.unwrap();
+    assert!(server.chats.handle(&format!("{internal}/{sid}")).is_some());
+    assert!(chat.live().card == false);
+}
+
+/// Registering the folder of a live internal chat moves its row and its live handle; the actor takes the project at
+/// its next turn (nit 2). The folder matches through a trailing slash and a symlink (nit 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registering_the_folder_moves_a_live_internal_chat_and_its_next_turn_runs_in_the_project() {
+    let st = setup(json!([{"id":"r-push","tool":"Bash","input":{"command":"git push"}}]));
+    let server = st.server.clone();
+    let loose = st.tmp.path().join("loose");
+    let sid = uuid::Uuid::new_v4().to_string();
+    let chat = open_in_folder(server.clone(), sid.clone(), OpenPolicy::Folder(loose.clone()), "Schedule: nightly".into()).await.unwrap();
+    // An internal turn first: it runs while the folder is still nobody's.
+    let mut events = chat.events();
+    let mut request = Request::new("scheduled", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let turn = tokio::spawn({
+        let chat = chat.clone();
+        async move { internal_turn::run(&chat, &request, Duration::from_secs(60), |_| {}, std::future::pending()).await }
+    });
+    let req = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("event").expect("recv");
+        if ev["type"] == "approval_request" {
+            break ev["requestId"].as_str().unwrap().to_owned();
+        }
+    };
+    // Registered mid-turn, through a symlink and with a trailing slash.
+    let link = st.tmp.path().join("loose-link");
+    std::os::unix::fs::symlink(&loose, &link).unwrap();
+    let body = json!({"path": format!("{}/", link.display()), "name": "loose"});
+    let _ = api::add(axum::extract::State(server.clone()), crate::body::Body(body, std::marker::PhantomData)).await.unwrap();
+    let internal = super::super::internal::PROJECT;
+    assert!(server.chats.handle(&format!("{internal}/{sid}")).is_none());
+    let moved = server.chats.handle(&format!("loose/{sid}")).expect("the live handle moved with its row");
+    assert_eq!(moved.project, "loose");
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        let project: Option<String> = db.query_row("SELECT project FROM chat_sessions WHERE id=?1", [&sid], |r| r.get(0)).unwrap();
+        assert_eq!(project.as_deref(), Some("loose"));
+        assert!(!super::super::internal::is_internal(&db, &sid).unwrap());
+    }
+    // The running turn ends as it began.
+    answer_in_chat(&server, &format!("loose/{sid}"), &req, true).await;
+    assert!(turn.await.unwrap().ok);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(unread(&server, &sid).is_empty());
+    // A person's next turn runs in the project: its notification names it.
+    let chat = open_for_delivery(server.clone(), "loose".into(), sid.clone()).await.unwrap();
+    let mut events = chat.events();
+    chat.submit(json!({"type":"message","content":"hi","permissionMode":"default","clientMessageId":"p","_fromUserSocket":true})).unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("event").expect("recv");
+        match ev["type"].as_str() {
+            Some("approval_request") => {
+                assert!(server.chats.running(Some("loose")).iter().any(|r| r["sessionId"] == sid.as_str()));
+                answer_in_chat(&server, &format!("loose/{sid}"), ev["requestId"].as_str().unwrap(), true).await;
+            }
+            Some("done") => break,
+            _ => {}
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rows = unread(&server, &sid);
+    assert!(!rows.is_empty() && rows.iter().all(|(_, p)| p.as_deref() == Some("loose")), "{rows:?}");
+}
+
+/// A turn that ends before it starts (Claude Code no longer has the chat's history) reaches the internal caller at once,
+/// with the actor's reason, as the reference's generator hands it over; it does not wait out the start guard or the
+/// caller's timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_internal_turn_that_ends_before_it_starts_reports_why_at_once() {
+    let st = setup(json!([]));
+    let server = st.server.clone();
+    let loose = st.tmp.path().join("loose");
+    crate::chat::history::set_test_claude_base(&loose, &st.tmp.path().join("no-transcripts"));
+    let sid = uuid::Uuid::new_v4().to_string();
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        super::super::internal::ensure_row(&db, &sid, "Schedule: x", &loose.to_string_lossy()).unwrap();
+        // Claude Code once held this conversation.
+        db.execute("INSERT INTO claude_started_sessions(id) VALUES (?1)", [&sid]).unwrap();
+    }
+    let chat = open_in_folder(server.clone(), sid.clone(), OpenPolicy::Folder(loose.clone()), "Schedule: x".into()).await.unwrap();
+    let began = std::time::Instant::now();
+    let request = Request::new("scheduled", Origin::Scheduler);
+    let out = internal_turn::run(&chat, &request, Duration::from_secs(60), |_| {}, std::future::pending()).await;
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    assert!(!out.ok && !out.timed_out && !out.started, "{out:?}");
+    assert_eq!(out.subtype.as_deref(), Some("error_session_missing"));
+    assert!(out.error.as_deref().unwrap_or("").contains("no longer has this chat's history"), "{out:?}");
+}
+
+/// A group's member or router chat is an ordinary chat of the project whose CLI starts in the group's own folder, which can
+/// differ from the project's (TS creates the session with the group's `projectPath`). The opener still refuses an internal
+/// chat and a chat of no project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_chat_runs_in_the_groups_folder() {
+    let st = setup(json!([]));
+    let server = st.server.clone();
+    // The group's folder has a CLI of its own, so the one that answers says where the chat started.
+    let folder = st.tmp.path().join("demo-historic");
+    let own_cli = st.tmp.path().join("cli-historic");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(&own_cli).unwrap();
+    std::fs::copy(st.cli_dir.join("fake-claude.py"), own_cli.join("fake-claude.py")).unwrap();
+    std::fs::write(own_cli.join("steps.json"), "[]").unwrap();
+    set_test_cli(&folder, own_cli.join("fake-claude.py").as_os_str());
+    let sid = new_chat(&server);
+    let chat = open_for_delivery_in(server.clone(), "demo".into(), sid.clone(), folder.clone()).await.unwrap();
+    let request = Request::new("member turn", Origin::GroupChat);
+    let out = internal_turn::run(&chat, &request, Duration::from_secs(60), |_| {}, std::future::pending()).await;
+    assert!(out.ok, "{out:?}");
+    assert!(own_cli.join("argv.log").is_file(), "the CLI started in the group's folder");
+    assert!(!st.cli_dir.join("argv.log").exists(), "not in the project's");
+    assert!(server.chats.handle(&format!("demo/{sid}")).is_some(), "an ordinary chat of the project");
+    // Neither an internal chat nor a chat of no project opens this way.
+    let internal = uuid::Uuid::new_v4().to_string();
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        super::super::internal::ensure_row(&db, &internal, "Schedule: x", &folder.to_string_lossy()).unwrap();
+    }
+    assert!(open_for_delivery_in(server.clone(), "demo".into(), internal, folder.clone()).await.is_err());
+    assert!(open_for_delivery_in(server.clone(), "demo".into(), uuid::Uuid::new_v4().to_string(), folder.clone()).await.is_err());
+}

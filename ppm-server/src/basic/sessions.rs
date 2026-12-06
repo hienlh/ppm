@@ -84,7 +84,7 @@ pub(crate) fn row_of_provider_id(c: &Connection, id: &str) -> Option<String> {
 fn row_id(c: &Connection, id: &str) -> rusqlite::Result<Option<(String, bool, String)>> {
     if let Some(found) = c
         .query_row(
-            "SELECT s.id, c.id IS NOT NULL, coalesce(s.project, '__assistant__')
+            "SELECT s.id, c.id IS NOT NULL, coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)
          FROM chat_sessions s
          LEFT JOIN codex_sessions c ON c.id=s.id
          LEFT JOIN antigravity_sessions a ON a.id=s.id
@@ -314,10 +314,16 @@ async fn read_many(State(s): State<Server>, body: Bytes) -> Reply {
             .iter()
             .filter_map(|v| v.as_str().filter(|t| !t.is_empty()).map(str::to_owned))
             .collect();
-        for id in &ids {
-            clear_unread(c, id)?;
+        // PPM's own chats in a folder that is no project (`chat::internal`) have no unread state to clear.
+        let mut cleared = Vec::with_capacity(ids.len());
+        for id in ids {
+            if crate::chat::internal::is_internal(c, &id)? {
+                continue;
+            }
+            clear_unread(c, &id)?;
+            cleared.push(id);
         }
-        Ok(ids)
+        Ok(cleared)
     })
     .await?;
     for id in &ids {
@@ -575,6 +581,27 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
     Ok(reply)
 }
 
+/// Deletes a chat PPM made for its own work (a group member's or router chat, the agent proxy's chat) through the same delete as
+/// the session list's: rows, transcript, live actor (which settles a waiting card as denied), vault and tab grants.
+/// `path` is the chat's folder (its project's, or the internal folder of a `__internal__` chat).
+pub(crate) async fn delete_owned_chat(s: &Server, project: &str, path: &str, id: &str) -> Result<(), Failure> {
+    let _ = s.chats.cancel(project, id);
+    let tabs = s.tab_tokens.clone();
+    let (path, seed) = (path.to_owned(), id.to_owned());
+    let (ids, managers, orgs, removed) = db(s.clone(), move |c| {
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let deleted = delete_session_in_tx(&tx, &path, &[&seed])?;
+        let managers = crate::assistant::forget_manager_session_in_db(&tx, &deleted.ids)?;
+        let orgs = crate::org::forget_session_in_db(&tx, &deleted.ids)?;
+        tx.commit()?;
+        deleted.apply_side_effects(&tabs);
+        Ok((deleted.ids, managers, orgs, deleted.removed_schedules))
+    })
+    .await?;
+    finish_delete_side_effects(s, project, &ids, &managers, &orgs, removed).await;
+    Ok(())
+}
+
 async fn finish_delete_side_effects(
     events: &Server,
     project: &str,
@@ -604,7 +631,10 @@ async fn finish_delete_side_effects(
         crate::schedules::announce(events);
         events.schedules.rearm();
     }
-    announce_list(events, project, None);
+    // `__internal__` is no project: no session list shows its chats.
+    if project != crate::chat::internal::PROJECT {
+        announce_list(events, project, None);
+    }
 }
 
 /// Snapshot expectations verified inside the same `BEGIN IMMEDIATE` transaction that deletes a
@@ -884,7 +914,7 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
         let old: Vec<(String, String)> = {
             let mut st = c.prepare(
                 "SELECT s.id, coalesce(x.thread_id,s.id), julianday('now') - julianday(s.created) FROM chat_sessions s LEFT JOIN codex_sessions x ON x.id=s.id
-                 WHERE coalesce(s.project,'__assistant__')=?1 AND ?2=CASE WHEN x.id IS NULL THEN 'claude' ELSE 'codex' END
+                 WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND ?2=CASE WHEN x.id IS NULL THEN 'claude' ELSE 'codex' END
                    AND NOT EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id IN (s.id, x.thread_id))
                    AND NOT EXISTS(SELECT 1 FROM chat_branches b WHERE b.parent=s.id OR b.parent=x.thread_id)
                    AND NOT EXISTS(SELECT 1 FROM manager_chats m WHERE m.session_id IN (s.id, x.thread_id))
@@ -1209,5 +1239,35 @@ mod tests {
             st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
         };
         assert_eq!(remaining, vec!["w-keep".to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod internal_door_tests {
+    use super::*;
+
+    /// The session-id routes see an internal chat (`chat::internal`) as `__internal__`'s, never the Assistant's: neither the
+    /// Assistant's delete nor `/api/chat/sessions/read` reaches it.
+    #[tokio::test]
+    async fn session_routes_never_take_an_internal_chat_for_the_assistants() {
+        let f = crate::chat::internal::fixture::new();
+        {
+            let db = f.db();
+            for id in f.internal() {
+                assert_eq!(row_id(&db, id).unwrap().map(|r| r.2).as_deref(), Some(crate::chat::internal::PROJECT));
+            }
+        }
+        for id in f.internal() {
+            for project in [crate::assistant::sessions::PROJECT, crate::chat::internal::PROJECT] {
+                let out = remove(State(f.server.clone()), Path((project.into(), id.to_owned())), RawQuery(None)).await;
+                assert_eq!(out.err().map(|e| e.0), Some(StatusCode::NOT_FOUND), "{project}");
+            }
+            assert!(crate::chat::internal::is_internal(&f.db(), id).unwrap(), "still there");
+        }
+        let body = Bytes::from(json!({"sessionIds": f.internal()}).to_string());
+        let out = read_many(State(f.server.clone()), body).await.unwrap().0.to_string();
+        for id in f.internal() {
+            assert!(!out.contains(id), "{out}");
+        }
     }
 }

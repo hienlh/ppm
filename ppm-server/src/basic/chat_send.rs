@@ -98,7 +98,7 @@ async fn send(State(s): State<Server>, Path((name, raw_id)): Path<(String, Strin
             let assistant_path = assistant_work_dir(&home).to_string_lossy().into_owned();
             let row: Option<(String, String, bool, String)> = c
                 .query_row(
-                    "SELECT s.id, coalesce(p.path,?2), x.id IS NOT NULL, coalesce(s.project,'__assistant__')
+                    "SELECT s.id, coalesce(p.path,?2), x.id IS NOT NULL, coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)
                      FROM chat_sessions s LEFT JOIN projects p ON p.name=s.project LEFT JOIN codex_sessions x ON x.id=s.id
                      WHERE s.id=?1 OR x.thread_id=?1 LIMIT 1",
                     rusqlite::params![id, assistant_path],

@@ -36,7 +36,7 @@ async fn count(
             return Err(api::bad("Invalid session id"));
         }
         let owner: Option<String> = db
-            .query_row("SELECT project FROM chat_sessions WHERE id=?", [&id], |r| {
+            .query_row("SELECT project FROM chat_sessions WHERE id=?1 AND id NOT IN (SELECT id FROM internal_chats)", [&id], |r| {
                 r.get(0)
             })
             .optional()?;

@@ -66,9 +66,8 @@ pub(super) async fn read(
                 }
             }
         }
-        let name=g["name"].as_str().unwrap_or("");
-        if name.is_empty() || name=="." || name.contains("..") || name.contains(['/', '\\']){return Err(missing());}
-        let archive=state.home.join("teams").join(name).join("transcripts").join(filename);
+        // The archive the group's chats were copied into (`sessions::archive_session`, TS `archiveDir`).
+        let archive=super::sessions::archive_dir(&state.home,g["name"].as_str().unwrap_or("")).join(filename);
         Ok(api::ok(transcript(&state,&archive)?.ok_or_else(missing)?))
     }).await
 }

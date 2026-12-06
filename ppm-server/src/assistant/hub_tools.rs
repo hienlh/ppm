@@ -278,7 +278,7 @@ fn recorded_meta_in_db(db: &Connection, ids: &[String]) -> HashMap<String, ChatM
             .query_row(
                 "SELECT s.project, c.id IS NOT NULL
                    FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id
-                  WHERE s.id=?1 OR c.thread_id=?1 LIMIT 1",
+                  WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats) LIMIT 1",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

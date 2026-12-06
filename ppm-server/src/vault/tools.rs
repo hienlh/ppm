@@ -135,6 +135,8 @@ fn request_context(s: &Server, db: &Connection, project: &str, session: &str) ->
             crate::assistant::full_mode::TurnOrigin::Watch => "watch",
             crate::assistant::full_mode::TurnOrigin::Session => "session",
             crate::assistant::full_mode::TurnOrigin::Extension => "extension",
+            // A group, schedule or proxy turn: PPM's own, as a scheduler message was before it had an origin of its own.
+            crate::assistant::full_mode::TurnOrigin::Internal => "ppm_ui",
         })
         .map(str::to_string);
     let title: Option<String> = db

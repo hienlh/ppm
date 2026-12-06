@@ -232,7 +232,7 @@ fn add_spawn_links(
             LEFT JOIN codex_sessions pc ON pc.id=p.parent
             LEFT JOIN antigravity_sessions pag ON pag.id=p.parent
             LEFT JOIN cursor_sessions pcur ON pcur.id=p.parent
-            WHERE coalesce(s.project,'__assistant__')=?1",
+            WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1",
     )?;
     let links: HashMap<String, (String, Option<String>)> = query
         .query_map([name], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
@@ -285,7 +285,7 @@ pub(crate) fn list_sessions_inner(
             LEFT JOIN other_chat_providers o ON o.id=s.id
             LEFT JOIN session_titles st ON st.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)
             LEFT JOIN chat_session_backing_paths bp ON bp.id=s.id
-            WHERE coalesce(s.project,'__assistant__')=?1
+            WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1
               AND (?2 IS NULL OR ?2=coalesce(o.provider,a.provider,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END))
             ORDER BY 5 DESC,s.created DESC,s.rowid DESC",
     )?;

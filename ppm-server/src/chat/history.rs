@@ -31,8 +31,20 @@ pub(crate) fn project_transcript_dir_in(base: &std::path::Path, path: &str) -> P
     base.join("projects").join(project_slug(&canonical))
 }
 
+/// A test's Claude config directory for chats in `folder`, as a fake CLI started there writes it (`set_test_cli`).
+#[cfg(test)]
+static TEST_CLAUDE_BASES: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn set_test_claude_base(folder: &std::path::Path, base: &std::path::Path) {
+    TEST_CLAUDE_BASES.lock().unwrap().push((folder.to_path_buf(), base.to_path_buf()));
+}
+
 /// The folder Claude keeps a project's transcripts in: the project's canonical path with everything but ASCII letters and digits as `-`.
 pub(crate) fn project_transcript_dir(path:&str)->Result<PathBuf,api::Failure>{
+    #[cfg(test)]
+    if let Some(base) = TEST_CLAUDE_BASES.lock().unwrap().iter().rev().find(|(f, _)| f.as_os_str() == path).map(|(_, b)| b.clone()) {
+        return Ok(project_transcript_dir_in(&base, path));
+    }
     let base = crate::platform::claude_config_dir()
         .ok_or_else(|| api::bad("Claude config directory unavailable"))?;
     Ok(project_transcript_dir_in(&base, path))
@@ -243,9 +255,9 @@ async fn read(
         // row of this project names it (a renamed chat has two: the one renamed to it and its own).
         let live=crate::basic::sessions::resolve_live_id(db,&id)?;
         let named=|sql:&str|->rusqlite::Result<bool>{db.query_row(sql,rusqlite::params![project,live],|r|r.get(0))};
-        let codex_row=named("SELECT EXISTS(SELECT 1 FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (c.id=?2 OR c.thread_id=?2))")?;
-        let ag_row=named("SELECT EXISTS(SELECT 1 FROM antigravity_sessions a JOIN chat_sessions s ON s.id=a.id WHERE coalesce(s.project,'__assistant__')=?1 AND (a.id=?2 OR a.acp_id=?2))")?;
-        let cur_row=named("SELECT EXISTS(SELECT 1 FROM cursor_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (c.id=?2 OR c.cli_id=?2))")?;
+        let codex_row=named("SELECT EXISTS(SELECT 1 FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND (c.id=?2 OR c.thread_id=?2))")?;
+        let ag_row=named("SELECT EXISTS(SELECT 1 FROM antigravity_sessions a JOIN chat_sessions s ON s.id=a.id WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND (a.id=?2 OR a.acp_id=?2))")?;
+        let cur_row=named("SELECT EXISTS(SELECT 1 FROM cursor_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND (c.id=?2 OR c.cli_id=?2))")?;
         let assistant_codex = project == crate::assistant::sessions::PROJECT
             && db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE id IN (?1,?2) AND provider='codex')",

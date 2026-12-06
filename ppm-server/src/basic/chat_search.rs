@@ -566,7 +566,7 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
          LEFT JOIN cursor_sessions cur ON cur.id=s.id
          LEFT JOIN other_chat_providers o ON o.id=s.id
          LEFT JOIN session_titles st ON st.session_id=coalesce(c.thread_id, ag.acp_id, cur.cli_id, s.id)
-         WHERE coalesce(s.project,'__assistant__')=?1 ORDER BY s.rowid",
+         WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 ORDER BY s.rowid",
     )?;
     let rows = stmt
         .query_map([name], |r| {
@@ -1231,5 +1231,21 @@ mod ai_search_tests {
                 "body-b",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod internal_reader_tests {
+    /// The chat search indexes no internal chat (`chat::internal`), not even as the Assistant's.
+    #[test]
+    fn search_lists_no_internal_chat() {
+        let f = crate::chat::internal::fixture::new();
+        let db = f.db();
+        for project in [crate::assistant::sessions::PROJECT, crate::chat::internal::PROJECT, "demo"] {
+            let listed: Vec<String> = super::sessions_of(&db, &f.server.home, project).unwrap().into_iter().map(|s| s.id).collect();
+            for id in f.internal() {
+                assert!(!listed.iter().any(|l| l == id), "{project}: {listed:?}");
+            }
+        }
     }
 }

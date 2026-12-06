@@ -72,7 +72,9 @@ fn chat_facts(db: &Connection, trace: &str) -> rusqlite::Result<Chat> {
         .optional()?;
     let project = project.unwrap_or_default();
     let design = db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id IN (?1, ?2))", [&current, &original], |r| r.get::<_, bool>(0))?;
-    let skip = project == crate::assistant::ASSISTANT_PROJECT || is_assistant(db, &current) || design;
+    // An internal chat (`chat::internal`) is no work chat either: PPM's own runs in a folder that is no project.
+    let internal = crate::chat::internal::is_internal(db, &original)?;
+    let skip = project == crate::assistant::ASSISTANT_PROJECT || is_assistant(db, &current) || design || internal;
     let project_path = db.query_row("SELECT path FROM projects WHERE name = ?1", [&project], |r| r.get::<_, String>(0)).optional()?;
     let mut aliases = vec![current.clone()];
     if original != current {
@@ -350,6 +352,7 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, project TEXT, title TEXT, created TEXT);
+             CREATE TABLE internal_chats (id TEXT PRIMARY KEY, folder TEXT NOT NULL);
              CREATE TABLE codex_sessions (id TEXT PRIMARY KEY, thread_id TEXT);
              CREATE TABLE antigravity_sessions (id TEXT PRIMARY KEY, acp_id TEXT);
              CREATE TABLE cursor_sessions (id TEXT PRIMARY KEY, cli_id TEXT);
@@ -436,5 +439,19 @@ mod tests {
         }
         let (start, end) = window("2026-12-02", "2026-12-02", ms("2026-12-05T00:00:00Z"), "Pacific/Kiritimati");
         assert_eq!(traces(&c, start, end), vec!["at", "last"]);
+    }
+}
+
+#[cfg(test)]
+mod internal_reader_tests {
+    /// `work_stats` (and the journal it feeds) counts no internal chat (`chat::internal`) as work.
+    #[test]
+    fn an_internal_chat_is_no_work_chat() {
+        let f = crate::chat::internal::fixture::new();
+        let db = f.db();
+        for id in f.internal() {
+            assert!(super::chat_facts(&db, id).unwrap().skip, "{id}");
+        }
+        assert!(!super::chat_facts(&db, &f.project_chat).unwrap().skip);
     }
 }

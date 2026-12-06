@@ -48,7 +48,7 @@ pub async fn set(State(s): State<Server>, Path(id): Path<String>, bytes: Bytes) 
             .unwrap_or(chat);
         let row: Option<(String, Option<String>)> = db
             .query_row(
-                "SELECT s.project, p.path FROM chat_sessions s LEFT JOIN projects p ON p.name=s.project WHERE s.id=?",
+                "SELECT s.project, p.path FROM chat_sessions s LEFT JOIN projects p ON p.name=s.project WHERE s.id=?1 AND s.id NOT IN (SELECT id FROM internal_chats)",
                 [&canonical],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

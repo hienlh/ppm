@@ -316,3 +316,99 @@ the install, which belong to the step 8 chat.
     requests instead of a bare `-p` run. They may need to answer `initialize` and hooks the way the p5/p15 chat
     fixtures do.
 - **A process count, as in step 7:** with the switch on, no Claude CLI for these runs is started by ppm-server itself.
+
+## As built
+
+### Where the design moved
+
+- **Internal rows live in `internal_chats(id, folder)`**, not in `session_metadata.project_path`. A chat with a NULL
+  `project` is the Assistant's unless that table names it; every reader that used `coalesce(project,'__assistant__')`
+  now uses the one owner expression (`chat::internal`), and a source-search test fails on the old form.
+- **Doors answer an internal chat as "no such chat"**, the way they answer an id of another project: the session-id
+  doors (collab status/original/send, session schedules, project scope, manager assign, the session tool history, the
+  CLI's bare-id lookup) and the WS upgrade (it greets, opens nothing). `ppm chat … --project X <id>` takes the project
+  as named, as the reference does; the send then finds no chat of X.
+- **`ppm chat list` is not filtered**: it lists every transcript on disk, as TS does.
+- **The dispatcher test** drives the dispatcher's idle decision and the actor's queue, not `pump` itself.
+- **A turn's events are the message's from the start when the chat was idle.** `internal_turn::run` used to read
+  nothing until a `turn_started` named its message. With the switch on that event comes only from the CLI's prompt
+  hook, which the p10-proxy fixture CLI never calls, and a turn can end before it starts (Claude Code no longer has a
+  started chat's history and PPM kept no copy: `error_session_missing`). TS's generator yields every event of the turn
+  either way. Now, sent to an idle chat, the events count from the start unless another message's `turn_started` comes
+  first (then they are that turn's, and counting resumes after its `done`). A schedule used to wait out its timeout
+  in the second case and report a timeout instead of the reason.
+- **Group members and the router run in the group's folder** (`OpenPolicy::ExistingProjectIn`, `open_for_delivery_in`):
+  an ordinary chat of the group's project whose CLI starts in `group.projectPath`, which can differ from the
+  project's own path (TS creates the session with the group's `projectPath`; p8-group checks it). A chat already open
+  keeps the folder it started in, as a TS session keeps its config.
+
+### The three nits (review d765d825)
+
+1. **Folder matching** (`chat::internal::folder_key`): the trailing separator is dropped, the path is resolved through
+   symlinks when it exists, and case is folded on Windows and macOS only.
+2. **A live actor**: `Chats::rehome` re-keys the live handle from `__internal__/<id>` to `<project>/<id>`. A turn
+   already running finishes in the state it began (no person's extras); the actor takes the project at its next turn.
+   Tested mid-turn: the internal turn ends without unread or lifecycle, the person's next turn gets both, under the
+   new project.
+3. **The PPM directory**: registration itself does not refuse a folder inside it (TS does not either). Re-homing does:
+   `rehome` skips any folder that is the PPM directory or inside it, so the agent proxy's workspace never moves.
+   Tested for the directory itself (with a trailing slash) and for `agent-proxy`.
+
+### Tests, point by point
+
+| Doc point | Test |
+|---|---|
+| Message per path | `group_chat::engine::request_tests`, `schedules::run::request_tests`, `proxy::agent::agent_chat_tests::an_agent_message_keeps_its_prompt_and_asks_for_no_ppm_tools`, `chat::internal_turn` tests |
+| `ensure_sessions` reuse/archive/leader/remove/delete | `group_chat::tests::member_chats_are_reused_while_alive_and_archived_after_a_restart_a_removal_and_a_delete` |
+| The archive (copy, check, failed copy, no JSONL, unsafe name) | `group_chat::sessions::tests::{copy_transcript_copies_and_checks_or_does_nothing, safe_segment_keeps_one_segment}` |
+| Router chat per burst | `group_chat::tests::the_router_chat_is_made_for_a_burst_and_deleted_after_it` |
+| D-d delete after the turn | `proxy::agent::agent_chat_tests::an_agent_turn_runs_in_a_chat_of_its_own_and_deletes_it_after` |
+| Registration refuses `__internal__`; routes and WS refuse it | `chat::internal_doors_tests::readers_by_project_leave_internal_chats_out`, `chat::socket::internal_tests::internal_chats_open_only_through_the_folder_opener` |
+| Session-id doors, one case each | `chat::internal_doors_tests::session_id_doors_answer_an_internal_chat_as_no_chat_of_theirs`, `collab::send::internal_door_tests`, `tab_tools::session_history::internal_door_tests`, `basic::sessions::internal_door_tests`, `cli::slice_c::project_ctx::internal_door_tests` |
+| Per-project readers (list, attention, search, stats) | `chat::internal_doors_tests::readers_by_project_leave_internal_chats_out`, `basic::chat_search::internal_reader_tests`, `tab_tools::work_stats::internal_reader_tests` |
+| Registering moves rows, the project lists the old chat | `chat::internal::tests::rehome_matches_the_folder_however_spelled_and_never_moves_a_chat_of_the_ppm_dir`, `chat::socket::internal_tests::registering_the_folder_moves_a_live_internal_chat_and_its_next_turn_runs_in_the_project` |
+| `running` hides the turn, lists a person's | `chat::socket::internal_tests::internal_turns_get_none_of_the_sockets_extras_and_a_persons_turn_gets_them_back` |
+| Folder opener built only in proxy and schedules; WS frame strips `_internalOrigin` | `chat::socket::internal_tests::{folder_policy_is_built_only_there, a_ws_frame_reaches_the_actor_without_internal_origin_or_options}` |
+| Per origin: card stored, no Smart/rule/offer/waiver, no notification, no Lifecycle, not in attention, refused by every outside answer | `chat::socket::internal_tests::internal_turns_get_none_of_the_sockets_extras_and_a_persons_turn_gets_them_back` |
+| Dispatcher queues a schedule behind the turn | `chat::socket::internal_tests::a_schedule_firing_during_an_internal_turn_is_sent_and_queued_behind_it` |
+| A person's message gets everything back | same test as "Per origin" |
+| A warm CLI takes a schedule message | `chat::socket::internal_tests::a_warm_cli_takes_a_schedule_message_without_restarting` |
+| (added) A turn that ends before it starts reports why at once | `chat::socket::internal_tests::an_internal_turn_that_ends_before_it_starts_reports_why_at_once` |
+| (added) Member and router chats run in the group's folder | `chat::socket::internal_tests::a_group_chat_runs_in_the_groups_folder` |
+
+### Results
+
+Full `ppm-server` run (`cargo test -p ppm-server`, 12G scope): 2282 passed, 0 failed, 1 ignored.
+
+Contract suites, binary built from this tree (`~/.cache/ppm-rs-turns-b-bin`), each off then on
+(`PPM_RS_SDK_HOST=0/1`), seconds:
+
+| Suite | off | on |
+|---|---|---|
+| p8-group | 3 | 3 |
+| p8-schedules | 40 | 60 |
+| p8-schedule-providers | 9 | 9 |
+| p10-proxy | 6 | 61, 3 cases fail (below) |
+| p5-chat | 28 | 29 |
+| basic-chat-send | 5 | 5 |
+| p15-warm-cli | 23 | 24 |
+| p15-cli-schedule | 21 | 20 |
+
+p8-schedules waits on the scheduler's clock (38–88 s in step 7 in either position). p10-proxy with the switch on fails
+three `/proxy/v1/chat/completions` cases (non-streaming, the API-key account, SSE), and main `cbe3d025` fails the same
+three, run the same way: the OAuth/OpenAI bridges (D-c) pass no CLI path, so the host's SDK runs its own bundled CLI,
+and since step 8 the runner binds the reference's `node_modules` at `/tools/node_modules` without putting the fixture in
+place of that CLI. The suite's agent cases (`/proxy/claude/v1/*`, D-d) pass both ways; before the `internal_turn` change
+above they failed with the switch on.
+
+Who started each Claude CLI (a `/proc` watcher keyed on the binary's inode, comm only, no argv kept), one run each:
+
+| Suite | main off: ppm-server | main on: ppm-server / host | this off: ppm-server | this on: ppm-server / host |
+|---|---|---|---|---|
+| p8-group | 6 | 6 / 0 | 3 | 0 / 3 |
+| p8-schedules | not run | not run | 7 | 0 / 7 |
+| p10-proxy | 5 | 3 / 3 | 4 | 1 / 6 |
+
+With the switch on, no group, schedule or agent turn starts a CLI of ppm-server's own. The one left in p10-proxy is
+`claude auth status` from adding an API-key account (`accounts::claude_accounts::verify`), which TS also runs itself.
+p8-group starts fewer CLIs than on main because a member's chat stays warm between its turns.
