@@ -1169,27 +1169,6 @@ pub(crate) async fn announce_manager_only_rules(s: &Server, only: Option<String>
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                 .unwrap_or_default()
         };
-        // Every turn of a team chat asks for its project: one already told costs a read, no write lock.
-        if let Some(key) = &only {
-            if listed(&announced(&*db)?).contains(key) {
-                return Ok(Vec::new());
-            }
-        }
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut cfg = announced(&tx)?;
-        let mut done = listed(&cfg);
-        let done_set: HashSet<String> = done.iter().cloned().collect();
-
-        let all = subjects::agents(&tx)?;
-        let org_ids: HashSet<&str> = all.iter().map(|a| a.id.as_str()).collect();
-        let mut stmt = tx.prepare(
-            "SELECT project_key, session_id FROM manager_chats ORDER BY assigned_at",
-        )?;
-        let managers: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-
         struct Fresh {
             key: String,
             name: String,
@@ -1198,41 +1177,67 @@ pub(crate) async fn announce_manager_only_rules(s: &Server, only: Option<String>
             agents: usize,
             child_chats: usize,
         }
-        let mut fresh = Vec::new();
-        for (key, session_id) in managers {
-            if done_set.contains(&key) || only.as_ref().is_some_and(|k| *k != key) {
-                continue;
-            }
-            let view = layer::view(&tx, "project", &key)?;
-            let lines = view["lines"].as_u64().unwrap_or(0);
-            if lines == 0 {
-                continue;
-            }
-            let name = project_name(&tx, &key)?;
-            let mine: Vec<&subjects::Agent> = all.iter().filter(|a| a.key == key).collect();
-            let mut children = HashSet::new();
-            for agent in &mine {
-                if let Some(orig) = crate::collab::original(&tx, &name, &agent.id)? {
-                    for (_, child_id) in crate::collab::children(&tx, &name, &orig)? {
-                        if !org_ids.contains(child_id.as_str()) {
-                            children.insert(child_id);
+        // Which projects qualify and are not told yet, read with no write lock.
+        let qualifying = |db: &Connection, done: &HashSet<String>| -> Result<Vec<Fresh>, Failure> {
+            let all = subjects::agents(db)?;
+            let org_ids: HashSet<&str> = all.iter().map(|a| a.id.as_str()).collect();
+            let mut stmt = db.prepare(
+                "SELECT project_key, session_id FROM manager_chats ORDER BY assigned_at",
+            )?;
+            let managers: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            let mut fresh = Vec::new();
+            for (key, session_id) in managers {
+                if done.contains(&key) || only.as_ref().is_some_and(|k| *k != key) {
+                    continue;
+                }
+                let view = layer::view(db, "project", &key)?;
+                let lines = view["lines"].as_u64().unwrap_or(0);
+                if lines == 0 {
+                    continue;
+                }
+                let name = project_name(db, &key)?;
+                let mine: Vec<&subjects::Agent> = all.iter().filter(|a| a.key == key).collect();
+                let mut children = HashSet::new();
+                for agent in &mine {
+                    if let Some(orig) = crate::collab::original(db, &name, &agent.id)? {
+                        for (_, child_id) in crate::collab::children(db, &name, &orig)? {
+                            if !org_ids.contains(child_id.as_str()) {
+                                children.insert(child_id);
+                            }
                         }
                     }
                 }
+                // Agents carry canonical ids; a Codex manager's row may keep its id from before its thread.
+                let manager = members::canonical(db, &session_id)?;
+                let agents = mine.iter().filter(|a| a.id != manager).count();
+                if agents + children.len() == 0 {
+                    continue;
+                }
+                fresh.push(Fresh {
+                    key,
+                    name,
+                    session_id,
+                    lines,
+                    agents,
+                    child_chats: children.len(),
+                });
             }
-            let agents = mine.iter().filter(|a| a.id != session_id).count();
-            if agents + children.len() == 0 {
-                continue;
-            }
-            fresh.push(Fresh {
-                key,
-                name,
-                session_id,
-                lines,
-                agents,
-                child_chats: children.len(),
-            });
+            Ok(fresh)
+        };
+        // Every turn of a team chat asks for its project: with nothing to say, it never takes the write lock.
+        let told: HashSet<String> = listed(&announced(&*db)?).into_iter().collect();
+        if qualifying(&*db, &told)?.is_empty() {
+            return Ok(Vec::new());
         }
+        // Read again under the write lock, so a project is told once whoever gets here first.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut cfg = announced(&tx)?;
+        let mut done = listed(&cfg);
+        let done_set: HashSet<String> = done.iter().cloned().collect();
+        let fresh = qualifying(&tx, &done_set)?;
         if fresh.is_empty() {
             return Ok(Vec::new());
         }
@@ -1309,6 +1314,51 @@ pub(crate) async fn announce_manager_only_rules_for(s: &Server, session_id: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn manager_only_fixture(manager: &str, codex_thread: Option<&str>) -> (tempfile::TempDir, Server, crate::storage::Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute("INSERT INTO projects(path,name,sort_order) VALUES('/p/a','a',0)", []).unwrap();
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'a','Mgr','2026-01-01T00:00:00Z')", [manager])
+            .unwrap();
+        if let Some(thread) = codex_thread {
+            db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES(?1,?2)", [manager, thread]).unwrap();
+        }
+        // The project layer is the manager template (lines > 0); the project has no team.
+        db.execute(
+            "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at)
+             VALUES('/p/a','/p/a',?1,'claude','user',1)",
+            [manager],
+        )
+        .unwrap();
+        db.execute("INSERT INTO settings(key,value) VALUES('agent_org','{\"enabled\":true}')", []).unwrap();
+        (dir, server, db)
+    }
+
+    fn manager_only_notes(db: &Connection) -> i64 {
+        db.query_row("SELECT COUNT(*) FROM assistant_cards WHERE kind='rules_note'", [], |r| r.get(0)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_team_chats_turn_takes_no_write_lock_while_its_project_does_not_qualify() {
+        let (_dir, server, db) = manager_only_fixture("mgr-1", None);
+        // Another writer holds the database: a BEGIN IMMEDIATE would wait out the busy timeout (5 s).
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        announce_manager_only_rules(&server, Some("/p/a".into())).await;
+        let took = started.elapsed();
+        db.execute_batch("COMMIT").unwrap();
+        assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
+        assert_eq!(manager_only_notes(&db), 0);
+    }
+
+    #[tokio::test]
+    async fn a_codex_manager_set_under_its_old_id_is_not_counted_as_its_own_agent() {
+        let (_dir, server, db) = manager_only_fixture("old-1", Some("th-1"));
+        announce_manager_only_rules(&server, None).await;
+        assert_eq!(manager_only_notes(&db), 0);
+    }
 
     #[test]
     fn held_change_payload_tracks_completeness_and_cleaning() {
