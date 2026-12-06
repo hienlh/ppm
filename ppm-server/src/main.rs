@@ -540,6 +540,7 @@ async fn run() -> storage::Result<()> {
     assistant::startup::start((*root).clone());
     specs::manager_hold::start((*root).clone());
     memory_guard::start((*root).clone());
+    basic::mcp_auth::start_chat_sync((*root).clone());
     assistant::telegram::bridge::sync(&root, false).await;
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
     tokio::spawn(session_trace::schedule_cleanup((*root).clone()));

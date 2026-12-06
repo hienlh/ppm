@@ -476,9 +476,29 @@ fn view_of(id: &str) -> Option<Value> {
     flows().lock().unwrap().get(id).map(view)
 }
 
+/// `mcpOAuthFlows.onAuthorized`: the name of each server a sign-in finished for.
+fn authorized() -> &'static tokio::sync::broadcast::Sender<String> {
+    static AUTHORIZED: OnceLock<tokio::sync::broadcast::Sender<String>> = OnceLock::new();
+    AUTHORIZED.get_or_init(|| tokio::sync::broadcast::channel(64).0)
+}
+
+/// `registerMcpSignInSync`: every sign-in that finishes is reconnected in the open chats that list the server.
+pub fn start_chat_sync(server: Server) {
+    let mut done = authorized().subscribe();
+    tokio::spawn(async move {
+        loop {
+            match done.recv().await {
+                Ok(name) => server.chats.mcp_signed_in(&name),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+}
+
 /// An open flow ends: its timers stop, its CLI is closed, its state forgotten (single-use), and the record goes after five minutes.
 fn settle(id: &str, status: &'static str, error: Option<String>) {
-    let control = {
+    let (control, server) = {
         let mut map = flows().lock().unwrap();
         let Some(flow) = map.get_mut(id) else { return };
         if !is_open(flow.status) {
@@ -490,13 +510,15 @@ fn settle(id: &str, status: &'static str, error: Option<String>) {
             task.abort();
         }
         flow.state = None;
-        flow.control.take()
+        (flow.control.take(), flow.server.clone())
     };
     if let Some(control) = control {
         close(control);
     }
     if status == "done" {
         status_probe().invalidate();
+        // Sent after the flow's CLI is closed, as TS notifies its listeners.
+        let _ = authorized().send(server);
     }
     let id = id.to_string();
     tokio::spawn(async move {
