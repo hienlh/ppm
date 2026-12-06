@@ -116,15 +116,21 @@ and each remembers who asked for it: the enrollment it leads to logs `<Path> pas
 a code from <issuer>`, the issuer being `an administrator (admin pipe)` or `<Path> passkey <id> (<name>)`.
 
 On the **relay** a code needs a fresh scan, because the viewer there is PPM's page and anything running on it could
-ask (anh Victor's choice, 06/12). `enroll-code-request` is answered `enroll-code-challenge{n, nonce, windowMs}`, never
+ask. `enroll-code-request` is answered `enroll-code-challenge{n, nonce, windowMs}`, never
 with a code. The viewer signs `enrollCodeChallenge = SHA-256("ppm-console-host/1 enroll-code-confirm" || 0x00 || th ||
 sessionId (16 bytes) || n (u32 BE) || nonce)` with the passkey that opened the session (user verification required)
 and sends `enroll-code-confirm{n, credId, authenticatorData, clientDataJSON, signature}`; only then is `enroll-code`
 sent (`vectors/confirm.json`, `enrollCodeCases`). The sign-in does not count. A newer request replaces the challenge
-before it, a challenge is answered once and within `windowMs` (60 s), and a cancelled or failed scan sends nothing,
-so no code comes. An `enroll-code-confirm` that does not check out (no challenge, a stale or replayed one, another
-passkey, a bad signature) ends the session `auth-failed` and counts as a failed sign-in on the relay. The direct path
-still answers with the code at once.
+before it, a challenge belongs to the connection it was given on (a resume starts without one) and is answered once,
+and a cancelled or failed scan sends nothing, so no code comes. A genuine scan that arrives after `windowMs` (60 s)
+gives no code and is answered `blocked{unsupported}`, without blame. An `enroll-code-confirm` that does not check out
+(no challenge, a stale or replayed one, one from another connection or passkey, a bad or undecodable signature)
+closes the connection `auth-failed` and counts as a failed sign-in on the relay. The direct path still answers with
+the code at once.
+
+What this does not stop: a script on PPM's page can still call WebAuthn for the relay's name at any moment, and the
+browser's prompt cannot say what the scan is for. It guarantees that a code needs the person to scan, not that they
+know why they are scanning.
 
 An enrollment link carries the code in its fragment, which no server sees: `https://<PPM>/?consoleHostEnrol=relay#code=<code>`
 for the relay (PPM opens Remote Desktop on the relay and fills the code in), `<service page>/#code=<code>` for the

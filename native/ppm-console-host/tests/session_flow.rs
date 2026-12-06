@@ -172,24 +172,26 @@ struct World {
     started: Instant,
     /// Every line the service logged, in order.
     logs: Arc<Mutex<Vec<String>>>,
+    /// Milliseconds added to the service's clock, to step past a lifetime without waiting.
+    skew: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false, tunnel: Some(tunnel_door(false)) };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None), privacy: Mutex::new((false, 0)), audio_calls: Mutex::new(vec![]), privacy_calls: Mutex::new(vec![]), streaming_calls: Mutex::new(vec![]), audio: Mutex::new(Default::default()), actions: Mutex::new(vec![]) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now(), logs: Arc::new(Mutex::new(vec![])) }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None), privacy: Mutex::new((false, 0)), audio_calls: Mutex::new(vec![]), privacy_calls: Mutex::new(vec![]), streaming_calls: Mutex::new(vec![]), audio: Mutex::new(Default::default()), actions: Mutex::new(vec![]) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now(), logs: Arc::new(Mutex::new(vec![])), skew: Arc::new(std::sync::atomic::AtomicU64::new(0)) }
     }
 
     fn now(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64 + 1_000
+        self.started.elapsed().as_millis() as u64 + 1_000 + self.skew.load(Ordering::SeqCst)
     }
 
     /// The service's half of one connection, on its own thread: handshake, then the session loop.
     fn serve(&self, mut link: MemoryLink, path: Path, node: Option<&str>) -> JoinHandle<Option<ByeReason>> {
-        let (gate, screen, stop, started, node, logs) = (self.gate.clone(), self.screen.clone(), self.stop.clone(), self.started, node.map(str::to_string), self.logs.clone());
+        let (gate, screen, stop, started, node, logs, skew) = (self.gate.clone(), self.screen.clone(), self.stop.clone(), self.started, node.map(str::to_string), self.logs.clone(), self.skew.clone());
         std::thread::spawn(move || {
-            let clock = move || started.elapsed().as_millis() as u64 + 1_000;
+            let clock = move || started.elapsed().as_millis() as u64 + 1_000 + skew.load(Ordering::SeqCst);
             let log = |l: &str| logs.lock().unwrap().push(l.to_string());
             let grant = gate.admit(&mut link, path, node.as_deref(), &clock, &log)?;
             let stopping = || stop.load(Ordering::SeqCst);
@@ -731,6 +733,58 @@ fn only_the_passkey_that_opened_the_session_can_scan_for_a_code() {
     link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
     let challenge = next(&mut link, &mut v, "enroll-code-challenge");
     link.send(&v.seal(&code_scan(&mut other, &v, &session, &challenge))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "bye")["reason"], "auth-failed");
+    assert_eq!(svc.join().unwrap(), Some(ByeReason::AuthFailed));
+}
+
+/// A genuine scan that comes back after the challenge's 60 seconds (a slow authenticator) gives no
+/// code, but is nobody's fault: the session goes on and a new request works.
+#[test]
+fn a_late_but_genuine_scan_gives_no_code_and_no_blame() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(70);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Relay, None, 70, &auth);
+    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+    let challenge = next(&mut link, &mut v, "enroll-code-challenge");
+    w.skew.store(61_000, Ordering::SeqCst);
+    // The loop reads its clock once per turn, before it waits: a round trip makes the next turn
+    // start after the clock moved.
+    link.send(&v.seal(&json!({"t":"ping","n":2}))).unwrap();
+    next(&mut link, &mut v, "pong");
+    link.send(&v.seal(&code_scan(&mut auth, &v, &session, &challenge))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "unsupported");
+    let logs = w.logs.lock().unwrap().clone();
+    assert!(!logs.iter().any(|l| l.starts_with("issued a relay enrollment code")), "{logs:?}");
+    link.send(&v.seal(&json!({"t":"ping","n":3}))).unwrap();
+    next(&mut link, &mut v, "pong");
+    relay_code(&mut link, &mut v, &mut auth, &session);
+}
+
+/// Undecodable fields count like a bad signature: the connection closes as a failed sign-in.
+#[test]
+fn a_garbled_scan_is_a_failed_sign_in() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(71);
+    let (mut link, mut v, session, svc) = enroll(&w, Path::Relay, None, 71, &auth);
+    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+    let challenge = next(&mut link, &mut v, "enroll-code-challenge");
+    let mut scan = code_scan(&mut auth, &v, &session, &challenge);
+    scan["signature"] = json!("AA");
+    link.send(&v.seal(&scan)).unwrap();
+    assert_eq!(next(&mut link, &mut v, "bye")["reason"], "auth-failed");
+    assert_eq!(svc.join().unwrap(), Some(ByeReason::AuthFailed));
+}
+
+/// A direct session never needs a scan; one sent anyway answers no challenge and ends the connection.
+#[test]
+fn a_scan_on_the_direct_path_answers_nothing() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(72);
+    let (mut link, mut v, _session, svc) = enroll(&w, Path::Direct, Some("nPHONE"), 72, &auth);
+    let mut scan = auth.assert(&v.th(), RP, ORIGIN);
+    scan["t"] = json!("enroll-code-confirm");
+    scan["n"] = json!(1);
+    link.send(&v.seal(&scan)).unwrap();
     assert_eq!(next(&mut link, &mut v, "bye")["reason"], "auth-failed");
     assert_eq!(svc.join().unwrap(), Some(ByeReason::AuthFailed));
 }

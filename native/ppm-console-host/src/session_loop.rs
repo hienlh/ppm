@@ -510,10 +510,10 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 Err(reason) => blocked(&mut out, reason),
             },
             ViewerMsg::EnrollCodeConfirm { n, cred_id, authenticator_data, client_data_json, signature } => {
-                let checked = (|| {
-                    let (ad, cd, sig) = (unb64(authenticator_data)?, unb64(client_data_json)?, unb64(signature)?);
-                    gate.issue_confirmed_code(out.g, *n, cred_id, &ad, &cd, &sig, now, log)
-                })();
+                // Undecodable fields go in empty, so they fail like any other bad scan: the challenge is
+                // used up and the failure counts.
+                let (ad, cd, sig) = (unb64(authenticator_data).unwrap_or_default(), unb64(client_data_json).unwrap_or_default(), unb64(signature).unwrap_or_default());
+                let checked = gate.issue_confirmed_code(out.g, *n, cred_id, &ad, &cd, &sig, now, log);
                 match checked {
                     Ok(Ok(code)) => {
                         log(&format!("issued a relay enrollment code to a {path:?} session after a fresh scan ({})", code.issued_by));
@@ -521,7 +521,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                     }
                     Ok(Err(reason)) => blocked(&mut out, reason),
                     Err(e) => {
-                        log(&format!("closing the viewer: the scan for a relay code was refused: {e}"));
+                        log(&format!("closing the connection: the scan for a relay code was refused: {e}"));
                         out.msg(&ServiceMsg::Bye { reason: ByeReason::AuthFailed });
                         return ByeReason::AuthFailed;
                     }

@@ -56,6 +56,8 @@ struct Current {
 struct PendingCode {
     n: u32,
     nonce: [u8; 32],
+    /// The connection it was given on: its scan is signed over this transcript.
+    th: Hash,
     at_ms: u64,
 }
 
@@ -224,9 +226,9 @@ impl Gatekeeper {
 
     /// A relay enrollment code asked for by a **direct** session, at most [`MAX_PER_SESSION`] times.
     /// A relay session goes through [`Gatekeeper::code_challenge_begin`] and
-    /// [`Gatekeeper::issue_confirmed_code`] instead: it must scan again for each code (anh Victor's
-    /// choice on card 91abf940, 06/12), so a script on PPM's page cannot ask for one by itself. The
-    /// tunnel door never gets one. The code remembers the session's passkey, so the enrollment it
+    /// [`Gatekeeper::issue_confirmed_code`] instead: its viewer is PPM's page, where any script could
+    /// ask, so it must scan again for each code and a script cannot get one by itself. The tunnel
+    /// door never gets one. The code remembers the session's passkey, so the enrollment it
     /// leads to names it in the log.
     pub fn issue_session_code(&self, g: &Grant, now_ms: u64) -> Result<EnrollCode, BlockedReason> {
         match g.path {
@@ -264,15 +266,17 @@ impl Gatekeeper {
             return Err(BlockedReason::RateLimited);
         }
         c.next_code_challenge += 1;
-        c.pending_code = Some(PendingCode { n: c.next_code_challenge, nonce, at_ms: now_ms });
+        c.pending_code = Some(PendingCode { n: c.next_code_challenge, nonce, th: g.th, at_ms: now_ms });
         Ok((c.next_code_challenge, nonce))
     }
 
     /// The scan for a relay code came back. `Ok(Ok(code))`: the code. `Ok(Err(reason))`: refused
-    /// without blame (the session has had its three codes). `Err(why)`: an assertion that does not
-    /// check out (no challenge was asked for, a stale or replayed one, another passkey, a bad
-    /// signature), which ends the session and counts as a failed sign-in on the relay, like a wrong
-    /// confirmation. Whatever happens, the challenge is used up.
+    /// without blame: the session has had its three codes, or a genuine scan (its signature checks
+    /// out) came back after the challenge's 60 seconds, which a slow authenticator can do. `Err(why)`:
+    /// an assertion that does not check out (no challenge was asked for, a stale or replayed one, one
+    /// from another connection or passkey, a bad signature), which closes the connection and counts
+    /// as a failed sign-in on the relay, like a wrong confirmation. Whatever happens, the challenge
+    /// is used up.
     #[allow(clippy::too_many_arguments)]
     pub fn issue_confirmed_code(&self, g: &Grant, n: u32, cred_id: &str, auth_data: &[u8], client_data: &[u8], signature: &[u8], now_ms: u64, log: &dyn Fn(&str)) -> Result<Result<EnrollCode, BlockedReason>, String> {
         let issued_by = {
@@ -282,7 +286,9 @@ impl Gatekeeper {
                 st.lockouts.path(g.path).record_failure(now_ms / 1000);
             }
             self.save(&st, log);
-            checked?;
+            if !checked? {
+                return Ok(Err(BlockedReason::Unsupported));
+            }
             let st = &mut *st;
             let c = st.current.as_mut().expect("checked above");
             if c.codes_issued >= MAX_PER_SESSION {
@@ -463,6 +469,9 @@ impl Gatekeeper {
                         let cur = st.current.as_mut().expect("checked");
                         cur.policy.resumed();
                         cur.holder = holder;
+                        // A challenge belongs to the connection it was given on: a resume starts clean.
+                        cur.pending_code = None;
+                        cur.pending_confirm = None;
                         cur.id.clone()
                     }
                     Some(Err(why)) => {
@@ -696,17 +705,19 @@ fn issuer_label(credentials: &CredentialStore, cred_id: &str, path: Path) -> Str
     format!("{path:?} passkey {} ({})", short(cred_id), name.as_deref().map(clip).unwrap_or_else(|| "no device name".into()))
 }
 
-/// The relay session's fresh scan before a code: the latest challenge, within its lifetime, signed
-/// by the passkey that opened the session, with user verification (`verify_assertion` requires UV).
+/// The relay session's fresh scan before a code: the latest challenge, given on this connection,
+/// signed by the passkey that opened the session, with user verification (`verify_assertion`
+/// requires UV). `Ok(true)`: in time. `Ok(false)`: a genuine scan that came back after the
+/// challenge's lifetime, which gives no code but is no one's fault.
 #[allow(clippy::too_many_arguments)]
-fn check_code_scan(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: &[u8], client_data: &[u8], signature: &[u8], now_ms: u64) -> Result<(), String> {
+fn check_code_scan(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: &[u8], client_data: &[u8], signature: &[u8], now_ms: u64) -> Result<bool, String> {
     let c = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder).ok_or("the session is gone")?;
     let p = c.pending_code.take().ok_or("no code was asked for")?;
     if p.n != n {
         return Err(format!("code scan {n}, expected {}", p.n));
     }
-    if now_ms.saturating_sub(p.at_ms) > NONCE_LIFETIME_MS {
-        return Err("the code scan's challenge expired".into());
+    if p.th != g.th {
+        return Err("the code scan's challenge was given on another connection".into());
     }
     if cred_id != c.policy.credential_id() {
         return Err("only the passkey that opened the session may ask for a code in it".into());
@@ -716,7 +727,7 @@ fn check_code_scan(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: 
     let challenge = enroll_code_challenge(&g.th, &sid, n, &p.nonce);
     let count = verify_assertion(&cred, g.path, crate::webauthn_verify::Framing::for_path(g.path, &[]), &challenge, auth_data, client_data, signature)?;
     st.credentials.set_sign_count(cred_id, count);
-    Ok(())
+    Ok(now_ms.saturating_sub(p.at_ms) <= NONCE_LIFETIME_MS)
 }
 
 fn check_confirm(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: &[u8], client_data: &[u8], signature: &[u8], now_ms: u64) -> Result<(SurfaceKind, u64), String> {
