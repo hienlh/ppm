@@ -6,7 +6,7 @@ import { DEFAULT_ASSISTANT_SETTINGS, type AssistantSettings } from "../shared/as
 import type { PpmToolSwitches } from "../shared/ppm-tools.ts";
 import type { FeatureIntroStates } from "../shared/feature-intros.ts";
 import { DEFAULT_TRANSCRIPT_FIX, type VoiceMessageConfig } from "../shared/voice-message.ts";
-import type { VoiceReplyConfig } from "../shared/voice-reply-settings.ts";
+import { DEFAULT_VOICE_REPLY_CONFIG, type VoiceReplyConfig } from "../shared/voice-reply-settings.ts";
 import type { SessionCollabSettings } from "../shared/session-collab-settings.ts";
 import { isValidLeftoverIdleMinutes } from "../shared/leftover-processes.ts";
 import { DEFAULT_WEB_BROWSER_SETTINGS, type WebBrowserSettings } from "../shared/web-browser-settings.ts";
@@ -371,6 +371,9 @@ export const DEFAULT_CONFIG: PpmConfig = {
     review_before_send: true, transcript_fix: { ...DEFAULT_TRANSCRIPT_FIX }, learn_auto_vocabulary: true, learn_from_cleanup: true, learn_from_chat: true,
     weekly_summary: true, vietnamese_fixes: true, words: [], projects: {}, language: "auto",
   },
+  // Present so `load()` reads the stored row back: it only takes keys this object has, and a key
+  // missing here made every restart forget Auto-listen, the voice and the speed.
+  voice_reply: { ...DEFAULT_VOICE_REPLY_CONFIG },
   web_browser: { ...DEFAULT_WEB_BROWSER_SETTINGS },
 };
 
