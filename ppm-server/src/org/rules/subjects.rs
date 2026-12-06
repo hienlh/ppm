@@ -197,3 +197,38 @@ pub(in crate::org) fn oversees(db: &Connection, caller: &str, target: &str) -> R
     }
     Ok(false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(id: &str, manager: bool, superior: Option<&str>, department: Option<&str>) -> Agent {
+        Agent {
+            id: id.into(),
+            key: "/p/a".into(),
+            manager,
+            department: department.map(Into::into),
+            superior: superior.map(Into::into),
+            superior_is_assistant: false,
+        }
+    }
+
+    fn kinds(list: &[(&'static str, String)]) -> Vec<String> {
+        list.iter().map(|(k, i)| format!("{k}/{i}")).collect()
+    }
+
+    /// The project layer is the manager's own rules: only the manager chat receives it, never an
+    /// agent and never a child chat of the manager or of an agent (`org-rules-layers.ts:layerScopes`).
+    #[test]
+    fn project_layer_reaches_the_manager_chat_alone() {
+        let all = vec![
+            chat("mgr", true, None, None),
+            chat("lead", false, Some("mgr"), Some("dep")),
+        ];
+        let (mgr, lead) = (&all[0], &all[1]);
+        assert_eq!(kinds(&scopes(mgr, &all, Some("asst"), false)), ["global/*", "project//p/a", "reports/asst", "self/mgr"]);
+        assert_eq!(kinds(&scopes(mgr, &all, Some("asst"), true)), ["global/*", "reports/asst", "reports/mgr"]);
+        assert_eq!(kinds(&scopes(lead, &all, Some("asst"), false)), ["global/*", "dept/dep", "reports/asst", "reports/mgr", "self/lead"]);
+        assert_eq!(kinds(&scopes(lead, &all, Some("asst"), true)), ["global/*", "reports/asst", "reports/mgr", "reports/lead"]);
+    }
+}
