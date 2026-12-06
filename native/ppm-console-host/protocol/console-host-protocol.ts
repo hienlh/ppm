@@ -39,6 +39,7 @@ export const LABELS = {
   enrollService: "ppm-console-host/1 enroll-service",
   resume: "ppm-console-host/1 resume",
   confirm: "ppm-console-host/1 confirm",
+  enrollCodeConfirm: "ppm-console-host/1 enroll-code-confirm",
   userHandle: "ppm-console-host/1 user-handle",
 } as const;
 
@@ -93,6 +94,7 @@ export type ViewerSessionMsg =
   | { t: "keyframe" }
   | { t: "ping"; n: number }
   | { t: "enroll-code-request" }
+  | { t: "enroll-code-confirm"; n: number; credId: B64u; authenticatorData: B64u; clientDataJSON: B64u; signature: B64u }
   | { t: "confirm-begin" }
   | { t: "confirm"; n: number; credId: B64u; authenticatorData: B64u; clientDataJSON: B64u; signature: B64u };
 
@@ -194,6 +196,7 @@ export type ServiceMsg =
   | { t: "resume-ticket"; ticketId: B64u; secret: B64u; expiresInMs: number }
   | { t: "enroll-code"; code: string; path: Path; expiresAt: number }
   | { t: "pong"; n: number }
+  | { t: "enroll-code-challenge"; n: number; nonce: B64u; windowMs: number }
   | { t: "confirm-challenge"; n: number; nonce: B64u; surface: SurfaceKind; windowMs: number; process: string | null }
   | { t: "confirmed"; n: number; surface: SurfaceKind; untilMs: number };
 

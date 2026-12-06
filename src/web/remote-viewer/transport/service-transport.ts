@@ -24,8 +24,8 @@ import {
 import {
   authChallenge, decodeAudioHeader, decodePlainFrame, decodeVideoHeader, encodeHelloFrame, enrollChallenge,
   enrollProofs, isValidViewerMessage, normalizeEnrollCode, parseServiceJson, proofsEqual, resumeProof,
-  transcriptHash, userHandleFor, verifyStaticSignature, confirmChallenge,
-  type ConfirmChallengeMsg, type ConfirmedMsg, type ConfirmViewerMsg,
+  transcriptHash, userHandleFor, verifyStaticSignature, confirmChallenge, enrollCodeChallenge,
+  type ConfirmChallengeMsg, type ConfirmedMsg, type ConfirmViewerMsg, type EnrollCodeChallengeMsg,
 } from "./service-protocol";
 import type { ServicePinStore } from "./service-key-pins";
 import { createPasskey, fromBase64Url, signChallenge, type EnrollOptions, type PasskeyAssertion, type PasskeyRegistration } from "./webauthn";
@@ -435,6 +435,26 @@ export class ServiceTransport {
         t: "confirm", n: challengeMsg.n, credId: a.credId, authenticatorData: a.authenticatorData,
         clientDataJSON: a.clientDataJSON, signature: a.signature,
       });
+    });
+  }
+
+  /**
+   * The relay's scan before an enrollment code: signs the service's `enroll-code-challenge` with the
+   * passkey that opened the session and sends it. The code itself arrives as `enroll-code`. Call
+   * from a real tap; a cancelled or failed scan rejects here and nothing is sent, so no code comes.
+   */
+  async scanForRelayCode(challengeMsg: EnrollCodeChallengeMsg): Promise<void> {
+    if (this.state !== "session" || !this.th || !this.sessionId) throw new Error("No session to ask in.");
+    const signer = this.opts.signer ?? signChallenge;
+    const rpId = this.sessionRpId ?? this.opts.pins.get(this.opts.path, this.pinScope)?.rpId ?? new URL(this.opts.pageOrigin).hostname;
+    const a = await signer({
+      challenge: await enrollCodeChallenge(this.th, this.sessionId, challengeMsg.n, challengeMsg.nonce),
+      rpId,
+      ...(this.sessionCredId ? { allowCredentials: [this.sessionCredId] } : {}),
+    });
+    await this.send({
+      t: "enroll-code-confirm", n: challengeMsg.n, credId: a.credId, authenticatorData: a.authenticatorData,
+      clientDataJSON: a.clientDataJSON, signature: a.signature,
     });
   }
 

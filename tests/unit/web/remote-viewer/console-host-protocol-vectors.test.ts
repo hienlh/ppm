@@ -13,7 +13,7 @@ import {
   authChallenge, decodeAudioHeader, decodePlainFrame, decodeVideoHeader, encodeAudioHeader, encodeHelloFrame,
   encodeVideoHeader, enrollChallenge, enrollCodeKey, enrollProofs, formatEnrollCode, isServiceMessage,
   isValidViewerMessage, normalizeEnrollCode, resumeProof, transcriptHash, verifyStaticSignature,
-  confirmChallenge, userHandleFor,
+  confirmChallenge, enrollCodeChallenge, userHandleFor,
 } from "../../../../src/web/remote-viewer/transport/service-protocol";
 import { CONFIRM_SURFACE_BYTE } from "../../../../src/web/remote-viewer/transport/sealed-channel-format";
 import { fromBase64Url, toBase64Url } from "../../../../src/web/remote-viewer/transport/webauthn";
@@ -157,6 +157,12 @@ describe("per-action confirmation vectors", () => {
   for (const c of v.cases) {
     test(`confirmation ${c.n} on ${c.surface}`, async () => {
       const ch = await confirmChallenge(hex(v.transcriptHash), v.sessionId, c.surface, c.n, v.nonce);
+      expect(toBase64Url(ch)).toBe(c.challenge);
+    });
+  }
+  for (const c of v.enrollCodeCases) {
+    test(`the relay's scan before enrollment code ${c.n}`, async () => {
+      const ch = await enrollCodeChallenge(hex(v.transcriptHash), v.sessionId, c.n, v.nonce);
       expect(toBase64Url(ch)).toBe(c.challenge);
     });
   }

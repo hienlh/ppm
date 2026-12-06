@@ -600,15 +600,36 @@ fn a_direct_session_can_hand_out_a_relay_code_that_works_once() {
     next(&mut r, &mut rv, "enroll-options");
 }
 
-/// A relay session has full rights, so it may let a second device in through PPM; the log then says
-/// which passkey let which passkey in.
+/// The scan a relay session answers before it is given a code: an assertion by `auth` over the
+/// challenge in `challenge`, retagged as `enroll-code-confirm`.
+fn code_scan(auth: &mut Authenticator, v: &Viewer, session: &Value, challenge: &Value) -> Value {
+    let sid: [u8; 16] = unb64(session["sessionId"].as_str().unwrap()).try_into().unwrap();
+    let nonce: [u8; 32] = unb64(challenge["nonce"].as_str().unwrap()).try_into().unwrap();
+    let n = challenge["n"].as_u64().unwrap() as u32;
+    let mut a = auth.assert_challenge(&enroll_code_challenge(&v.th(), &sid, n, &nonce), RELAY_RP, RELAY_ORIGIN);
+    a["t"] = json!("enroll-code-confirm");
+    a["n"] = json!(n);
+    a
+}
+
+/// Ask for a relay code on a relay session, scan again, and return the `enroll-code` answer.
+fn relay_code(link: &mut MemoryLink, v: &mut Viewer, auth: &mut Authenticator, session: &Value) -> Value {
+    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+    let challenge = next(link, v, "enroll-code-challenge");
+    let scan = code_scan(auth, v, session, &challenge);
+    link.send(&v.seal(&scan)).unwrap();
+    next(link, v, "enroll-code")
+}
+
+/// A relay session has full rights, so it may let a second device in through PPM, after a fresh
+/// scan; the log then says which passkey let which passkey in.
 #[test]
 fn a_relay_session_hands_out_a_relay_code_and_the_log_names_who_let_whom_in() {
     let w = World::new(SurfaceKind::None);
-    let (mut link, mut v, session, _svc) = enroll(&w, Path::Relay, None, 60, &Authenticator::new(60));
+    let mut auth = Authenticator::new(60);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Relay, None, 60, &auth);
     assert_eq!(session["caps"]["enrollCode"], true, "offered on the relay");
-    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
-    let issued = next(&mut link, &mut v, "enroll-code");
+    let issued = relay_code(&mut link, &mut v, &mut auth, &session);
     assert_eq!(issued["path"], "relay");
     let code = normalize_code(issued["code"].as_str().unwrap()).unwrap();
     let first = session["passkeyId"].as_str().unwrap().to_string();
@@ -630,7 +651,101 @@ fn a_relay_session_hands_out_a_relay_code_and_the_log_names_who_let_whom_in() {
     let logs = w.logs.lock().unwrap().clone();
     let line = logs.iter().find(|l| l.starts_with("Relay passkey enrolled: ") && l.contains("(Second laptop)")).unwrap_or_else(|| panic!("{logs:?}"));
     assert!(line.ends_with(&format!("with a code from Relay passkey {first} (no device name)")), "{line}");
-    assert!(logs.iter().any(|l| l.starts_with("issued a relay enrollment code to a Relay session (Relay passkey ")), "{logs:?}");
+    assert!(logs.iter().any(|l| l.starts_with("issued a relay enrollment code to a Relay session after a fresh scan (Relay passkey ")), "{logs:?}");
+}
+
+/// The request alone brings only a challenge: without the scan there is no code, and the
+/// assertion that opened the session does not count as one.
+#[test]
+fn a_relay_code_needs_a_fresh_scan_not_the_sign_in() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(64);
+    let (mut link, mut v, _session, svc) = enroll(&w, Path::Relay, None, 64, &auth);
+    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+    let challenge = next(&mut link, &mut v, "enroll-code-challenge");
+    assert_eq!(challenge["windowMs"], 60_000);
+    // Nothing else comes for it: a ping is answered, no code is.
+    link.send(&v.seal(&json!({"t":"ping","n":9}))).unwrap();
+    let mut saw_code = false;
+    let end = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < end {
+        if let Some(f) = link.recv(Duration::from_millis(50)).unwrap() {
+            let (kind, pt) = v.open_any(&f);
+            if kind == KIND_CONTROL && serde_json::from_slice::<Value>(&pt).unwrap()["t"] == "enroll-code" {
+                saw_code = true;
+            }
+        }
+    }
+    assert!(!saw_code, "a request with no scan gave a code");
+    // A sign-in assertion (the `auth` challenge, not this one) sent as the scan ends the session.
+    let mut sign_in = auth.assert(&v.th(), RELAY_RP, RELAY_ORIGIN);
+    sign_in["t"] = json!("enroll-code-confirm");
+    sign_in["n"] = challenge["n"].clone();
+    link.send(&v.seal(&sign_in)).unwrap();
+    assert_eq!(next(&mut link, &mut v, "bye")["reason"], "auth-failed");
+    assert_eq!(svc.join().unwrap(), Some(ByeReason::AuthFailed));
+    let logs = w.logs.lock().unwrap().clone();
+    assert!(!logs.iter().any(|l| l.starts_with("issued a relay enrollment code")), "{logs:?}");
+}
+
+/// A scan answers one challenge once: sent again it finds nothing to answer and ends the session.
+#[test]
+fn a_scan_cannot_be_replayed_for_a_second_code() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(65);
+    let (mut link, mut v, session, svc) = enroll(&w, Path::Relay, None, 65, &auth);
+    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+    let challenge = next(&mut link, &mut v, "enroll-code-challenge");
+    let scan = code_scan(&mut auth, &v, &session, &challenge);
+    link.send(&v.seal(&scan)).unwrap();
+    next(&mut link, &mut v, "enroll-code");
+    link.send(&v.seal(&scan)).unwrap();
+    assert_eq!(next(&mut link, &mut v, "bye")["reason"], "auth-failed");
+    assert_eq!(svc.join().unwrap(), Some(ByeReason::AuthFailed));
+}
+
+/// A newer request replaces the challenge before it, so an older scan cannot be held back and used.
+#[test]
+fn only_the_latest_challenge_can_be_answered() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(66);
+    let (mut link, mut v, session, svc) = enroll(&w, Path::Relay, None, 66, &auth);
+    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+    let first = next(&mut link, &mut v, "enroll-code-challenge");
+    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+    let second = next(&mut link, &mut v, "enroll-code-challenge");
+    assert_ne!(first["n"], second["n"]);
+    assert_ne!(first["nonce"], second["nonce"]);
+    link.send(&v.seal(&code_scan(&mut auth, &v, &session, &first))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "bye")["reason"], "auth-failed");
+    assert_eq!(svc.join().unwrap(), Some(ByeReason::AuthFailed));
+}
+
+/// Another passkey's scan, even a valid one for this challenge, is not the session's.
+#[test]
+fn only_the_passkey_that_opened_the_session_can_scan_for_a_code() {
+    let w = World::new(SurfaceKind::None);
+    let mut other = Authenticator::new(68);
+    let (_l0, _v0, _s0, _svc0) = enroll(&w, Path::Relay, None, 68, &other);
+    let (mut link, mut v, session, svc) = enroll(&w, Path::Relay, None, 67, &Authenticator::new(67));
+    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+    let challenge = next(&mut link, &mut v, "enroll-code-challenge");
+    link.send(&v.seal(&code_scan(&mut other, &v, &session, &challenge))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "bye")["reason"], "auth-failed");
+    assert_eq!(svc.join().unwrap(), Some(ByeReason::AuthFailed));
+}
+
+/// The relay's three codes: the fourth request is refused before anyone is asked to scan.
+#[test]
+fn a_relay_session_gets_three_codes_and_no_fourth_scan() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(69);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Relay, None, 69, &auth);
+    for _ in 0..3 {
+        relay_code(&mut link, &mut v, &mut auth, &session);
+    }
+    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "rate-limited");
 }
 
 #[test]

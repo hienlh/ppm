@@ -135,13 +135,15 @@ pub fn confirm() -> Value {
     let case = |surface: &str, byte: u8, n: u32| {
         json!({"surface": surface, "surfaceByte": byte, "n": n, "challenge": b64(&confirm_challenge(&th, &session_id, byte, n, &nonce))})
     };
+    let code_case = |n: u32| json!({"n": n, "challenge": b64(&enroll_code_challenge(&th, &session_id, n, &nonce))});
     json!({
-        "about": "Per-action confirmation on the relay: challenge = SHA-256(label || 0x00 || th || sessionId (16 bytes, base64url-decoded from session.sessionId) || surfaceByte || n (u32 BE) || nonce). th is the relay transcript of handshake.json.",
+        "about": "Per-action confirmation on the relay: challenge = SHA-256(label || 0x00 || th || sessionId (16 bytes, base64url-decoded from session.sessionId) || surfaceByte || n (u32 BE) || nonce). th is the relay transcript of handshake.json. enrollCodeCases: the scan before a relay session is given an enrollment code, challenge = SHA-256(enroll-code-confirm label || 0x00 || th || sessionId || n (u32 BE) || nonce), with the same th, sessionId and nonce.",
         "transcriptHash": hex(&th),
         "sessionId": b64(&session_id),
         "nonce": b64(&nonce),
         "surfaceBytes": {"desktop": 0, "login": 1, "lock": 2, "uac": 3, "cad": 4, "elevated": 5, "secure": 6, "unknown": 7},
         "cases": [case("uac", 3, 1), case("lock", 2, 2), case("elevated", 5, 3), case("login", 1, 4)],
+        "enrollCodeCases": [code_case(1), code_case(2), code_case(3)],
     })
 }
 

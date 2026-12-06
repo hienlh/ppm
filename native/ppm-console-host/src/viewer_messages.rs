@@ -114,7 +114,19 @@ pub enum ViewerMsg {
     Ack { seq: u32 },
     Keyframe {},
     Ping { n: u32 },
+    /// Ask for a relay enrollment code. Answered with the code on the direct path, and on the relay
+    /// with `enroll-code-challenge`: the code comes only after a fresh scan (`enroll-code-confirm`).
     EnrollCodeRequest {},
+    /// Relay only: the passkey assertion over `enroll_code_challenge(th, sessionId, n, nonce)`.
+    #[serde(rename_all = "camelCase")]
+    EnrollCodeConfirm {
+        n: u32,
+        cred_id: String,
+        authenticator_data: String,
+        #[serde(rename = "clientDataJSON")]
+        client_data_json: String,
+        signature: String,
+    },
     /// Relay only: ask for a confirmation challenge for the surface on screen now.
     ConfirmBegin {},
     /// Relay only: the passkey assertion over that challenge.
@@ -193,6 +205,8 @@ fn validate(msg: &ViewerMsg) -> Result<(), String> {
         ViewerMsg::Resume { ticket_id, proof } if !all_b64(&[ticket_id, proof]) => Err("resume fields must be base64url".into()),
         ViewerMsg::Confirm { cred_id, authenticator_data, client_data_json, signature, .. }
             if !all_b64(&[cred_id, authenticator_data, client_data_json, signature]) => Err("confirm fields must be base64url".into()),
+        ViewerMsg::EnrollCodeConfirm { cred_id, authenticator_data, client_data_json, signature, .. }
+            if !all_b64(&[cred_id, authenticator_data, client_data_json, signature]) => Err("enroll-code-confirm fields must be base64url".into()),
         ViewerMsg::Input { e } => check_input(e),
         ViewerMsg::Quality { tier, percent, fps } => {
             if tier.is_some() == percent.is_some() {

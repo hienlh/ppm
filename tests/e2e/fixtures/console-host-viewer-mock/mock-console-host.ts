@@ -17,7 +17,7 @@ import {
 } from "../../../../src/web/remote-viewer/transport/sealed-channel";
 import {
   authChallenge, encodeAudioHeader, encodeVideoHeader, enrollChallenge, enrollProofs, isValidViewerMessage,
-  normalizeEnrollCode, proofsEqual, resumeProof, transcriptHash, userHandleFor, confirmChallenge, SENSITIVE_SURFACES,
+  normalizeEnrollCode, proofsEqual, resumeProof, transcriptHash, userHandleFor, confirmChallenge, enrollCodeChallenge, SENSITIVE_SURFACES,
 } from "../../../../src/web/remote-viewer/transport/service-protocol";
 import { fromBase64Url, toBase64Url } from "../../../../src/web/remote-viewer/transport/webauthn";
 import { LABELS } from "../../../../src/web/remote-viewer/transport/sealed-channel-format";
@@ -172,6 +172,9 @@ class Connection {
   /** Who issued the code this enrolment used: `admin` for the installer's, else a passkey id. */
   private enrollIssuedBy = "admin";
   private codesIssued = 0;
+  /** The relay's scan before a code, as the service keeps it: the latest request only. */
+  private codeChallengeN = 0;
+  private pendingCode: { n: number; nonce: string; at: number } | null = null;
   private enrollRp: { rpId: string; origin: string } | null = null;
   private seq = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -448,14 +451,38 @@ class Connection {
         // most three codes a session.
         if (this.path === "tunnel") return this.sendControl({ t: "blocked", reason: "needs-direct", surface: this.host.surface });
         if (this.codesIssued >= 3) return this.sendControl({ t: "blocked", reason: "rate-limited", surface: this.host.surface });
+        // On the relay the request only brings a challenge: the code follows a fresh scan.
+        if (this.path === "relay") {
+          const nonce = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+          this.pendingCode = { n: ++this.codeChallengeN, nonce, at: Date.now() };
+          this.host.log(this.path, "relay-code-challenge", { n: this.codeChallengeN });
+          return this.sendControl({ t: "enroll-code-challenge", n: this.codeChallengeN, nonce, windowMs: 60_000 });
+        }
         this.codesIssued++;
         this.host.log(this.path, "relay-code");
-        // Each door is its own mock here, so a direct session hands out the relay door's printed
-        // code; a relay session issues a real single-use code on the relay door it is on.
-        const code = this.path === "relay"
-          ? this.host.issueCode("relay", this.sessionCred ?? "unknown")
-          : this.host.opts.relayCodeForRequest ?? this.host.opts.enrollCodes.relay ?? "4D8R-1ZXW-9HTN";
+        // Each door is its own mock here, so a direct session hands out the relay door's printed code.
+        const code = this.host.opts.relayCodeForRequest ?? this.host.opts.enrollCodes.relay ?? "4D8R-1ZXW-9HTN";
         return this.sendControl({ t: "enroll-code", code: code.replace(/-/g, ""), path: "relay", expiresAt: Date.now() + 600_000 });
+      }
+      case "enroll-code-confirm": {
+        // As the service: the latest challenge, in time, from the session's own passkey, verified.
+        // Anything else ends the session (thrown: `auth-failed`).
+        const p = this.pendingCode;
+        this.pendingCode = null;
+        if (this.path !== "relay" || !p || p.n !== msg.n || Date.now() - p.at > 60_000) throw new Error("no code scan pending");
+        if (msg.credId !== this.sessionCred) throw new Error("code scan from another passkey");
+        const cred = this.host.credentials.find((c) => c.id === msg.credId);
+        cred!.signCount = await verifyAssertion({
+          credential: cred, path: this.path,
+          challenge: await enrollCodeChallenge(this.th!, this.sessionId, p.n, p.nonce),
+          authenticatorData: msg.authenticatorData as string, clientDataJSON: msg.clientDataJSON as string,
+          signature: msg.signature as string,
+        });
+        if (this.codesIssued >= 3) return this.sendControl({ t: "blocked", reason: "rate-limited", surface: this.host.surface });
+        this.codesIssued++;
+        this.host.log(this.path, "relay-code");
+        const code = this.host.issueCode("relay", this.sessionCred ?? "unknown");
+        return this.sendControl({ t: "enroll-code", code, path: "relay", expiresAt: Date.now() + 600_000 });
       }
       case "display": case "ack": case "keyframe":
         return;

@@ -36,6 +36,7 @@ const VIEWER_VALID: &[&str] = &[
     r#"{"t":"keyframe"}"#,
     r#"{"t":"ping","n":7}"#,
     r#"{"t":"enroll-code-request"}"#,
+    r#"{"t":"enroll-code-confirm","n":1,"credId":"Y3JlZA","authenticatorData":"YQ","clientDataJSON":"e30","signature":"MEU"}"#,
     r#"{"t":"confirm-begin"}"#,
     r#"{"t":"confirm","n":1,"credId":"Y3JlZA","authenticatorData":"YQ","clientDataJSON":"e30","signature":"MEU"}"#,
 ];
@@ -63,6 +64,8 @@ const VIEWER_INVALID: &[(&str, &str)] = &[
     (r#"{"t":"enroll-finish","credId":"Y3JlZA","authenticatorData":"YQ","clientDataJSON":"e30","alg":-7,"publicKey":"MFk","name":""}"#, "empty device name"),
     (r#"{"t":"confirm","n":1,"credId":"Y3JlZA","authenticatorData":"YQ","clientDataJSON":"e30","signature":"ME+U"}"#, "standard base64 in a confirm"),
     (r#"{"t":"confirm-begin","surface":"uac"}"#, "the service picks the surface, not the viewer"),
+    (r#"{"t":"enroll-code-confirm","n":1,"credId":"Y3JlZA","authenticatorData":"YQ","clientDataJSON":"e30","signature":"ME+U"}"#, "standard base64 in an enroll-code-confirm"),
+    (r#"{"t":"enroll-code-confirm","credId":"Y3JlZA","authenticatorData":"YQ","clientDataJSON":"e30","signature":"MEU"}"#, "an enroll-code-confirm without its challenge number"),
 ];
 
 fn display() -> Display {
@@ -93,6 +96,7 @@ pub fn service_examples() -> Vec<ServiceMsg> {
         ServiceMsg::ResumeTicket { ticket_id: "dGlk".into(), secret: "c2VjcmV0".into(), expires_in_ms: 60_000 },
         ServiceMsg::EnrollCode { code: "7K3M-9QXR-2ABP".into(), path: Path::Relay, expires_at: 1_764_547_800_000 },
         ServiceMsg::Pong { n: 7 },
+        ServiceMsg::EnrollCodeChallenge { n: 1, nonce: "bm9uY2U".into(), window_ms: 60_000 },
         ServiceMsg::ConfirmChallenge { n: 1, nonce: "bm9uY2U".into(), surface: Surface::Uac, window_ms: 10_000, process: None },
         ServiceMsg::ConfirmChallenge { n: 2, nonce: "bm9uY2U".into(), surface: Surface::Elevated, window_ms: 10_000, process: Some("taskmgr.exe".into()) },
         ServiceMsg::Confirmed { n: 1, surface: Surface::Uac, until_ms: 1_764_547_810_000 },

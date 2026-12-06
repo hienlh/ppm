@@ -8,7 +8,7 @@
  * service's memory; the viewer neither stores nor sends it anywhere else.
  */
 import { useState } from "react";
-import { Check, Copy, KeyRound, Loader2, X } from "@/lib/icons";
+import { Check, Copy, KeyRound, Loader2, ShieldCheck as Fingerprint, X } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
@@ -18,6 +18,9 @@ import { copyTextWithGesture, writeClientClipboard } from "../remote-desktop-cli
 export type RelayCodeState =
   | { status: "idle" }
   | { status: "asking" }
+  /** The relay: the machine asks for a fresh scan before it gives the code. */
+  | { status: "scan" }
+  | { status: "scanning" }
   | { status: "ready"; code: string; expiresAt: number }
   | { status: "error"; message: string };
 
@@ -39,11 +42,13 @@ export function relayCodeExpiry(expiresAt: number, now: number, locale?: string)
 export interface ConsoleHostRelayCodeProps {
   state: RelayCodeState;
   onRetry: () => void;
+  /** The relay's fresh scan before the code (`scan` state). */
+  onScan: () => void;
   onClose: () => void;
   compact?: boolean;
 }
 
-export function ConsoleHostRelayCode({ state, onRetry, onClose, compact }: ConsoleHostRelayCodeProps) {
+export function ConsoleHostRelayCode({ state, onRetry, onScan, onClose, compact }: ConsoleHostRelayCodeProps) {
   const [copied, setCopied] = useState<"yes" | "no" | null>(null);
   if (state.status === "idle") return null;
   const code = state.status === "ready" ? displayRelayCode(state.code) : null;
@@ -82,6 +87,21 @@ export function ConsoleHostRelayCode({ state, onRetry, onClose, compact }: Conso
 
       {state.status === "asking" && (
         <p className="mt-3 flex items-center gap-2 text-xs text-text-2"><Loader2 className="size-3.5 animate-spin" /> Asking the machine…</p>
+      )}
+      {state.status === "scan" && (
+        <>
+          <p className="mt-3 text-xs text-text-2" data-testid="console-host-relay-code-scan-note">
+            Scan your fingerprint to get the code. Each code through PPM needs a fresh scan, so nothing on this page can ask for one without you.
+          </p>
+          <div className="mt-3 flex justify-end">
+            <Button className={TEXT_BUTTON} onClick={onScan} data-testid="console-host-relay-code-scan">
+              <Fingerprint className="size-3.5" /> Scan fingerprint
+            </Button>
+          </div>
+        </>
+      )}
+      {state.status === "scanning" && (
+        <p className="mt-3 flex items-center gap-2 text-xs text-text-2"><Loader2 className="size-3.5 animate-spin" /> Waiting for your fingerprint…</p>
       )}
       {state.status === "error" && (
         <>

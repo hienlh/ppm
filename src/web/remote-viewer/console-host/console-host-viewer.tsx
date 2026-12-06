@@ -175,7 +175,7 @@ export function ConsoleHostViewer({
         />
       )}
       {files && <ConsoleHostFileDrop {...files} compact={mobile} />}
-      <ConsoleHostRelayCode state={ch.relayCode} onRetry={ch.requestRelayCode} onClose={ch.dismissRelayCode} compact={mobile} />
+      <ConsoleHostRelayCode state={ch.relayCode} onRetry={ch.requestRelayCode} onScan={ch.scanForRelayCode} onClose={ch.dismissRelayCode} compact={mobile} />
       {escape && <ConsoleHostEscape reason={escape} path={path} routes={escapeRoutes} onClose={() => setEscape(null)} compact={mobile} />}
       {overlays}
     </>

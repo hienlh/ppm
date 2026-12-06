@@ -211,6 +211,12 @@
     {
       "n": 1,
       "nonce": "bm9uY2U",
+      "t": "enroll-code-challenge",
+      "windowMs": 60000
+    },
+    {
+      "n": 1,
+      "nonce": "bm9uY2U",
       "process": null,
       "surface": "uac",
       "t": "confirm-challenge",
@@ -324,6 +330,14 @@
     {
       "json": "{\"t\":\"confirm-begin\",\"surface\":\"uac\"}",
       "why": "the service picks the surface, not the viewer"
+    },
+    {
+      "json": "{\"t\":\"enroll-code-confirm\",\"n\":1,\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"signature\":\"ME+U\"}",
+      "why": "standard base64 in an enroll-code-confirm"
+    },
+    {
+      "json": "{\"t\":\"enroll-code-confirm\",\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"signature\":\"MEU\"}",
+      "why": "an enroll-code-confirm without its challenge number"
     }
   ],
   "viewerValid": [
@@ -356,6 +370,7 @@
     "{\"t\":\"keyframe\"}",
     "{\"t\":\"ping\",\"n\":7}",
     "{\"t\":\"enroll-code-request\"}",
+    "{\"t\":\"enroll-code-confirm\",\"n\":1,\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"signature\":\"MEU\"}",
     "{\"t\":\"confirm-begin\"}",
     "{\"t\":\"confirm\",\"n\":1,\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"signature\":\"MEU\"}"
   ]

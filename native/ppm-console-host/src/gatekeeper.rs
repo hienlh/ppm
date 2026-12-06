@@ -6,7 +6,7 @@ use crate::credential_store::CredentialStore;
 pub use crate::enroll_codes::ADMIN_ISSUER;
 use crate::enroll_codes::{new_code, EnrollCode, EnrollCodes, MAX_PER_SESSION};
 use crate::frame_link::FrameLink;
-use crate::handshake::{confirm_challenge, Hash, Path};
+use crate::handshake::{confirm_challenge, enroll_code_challenge, Hash, Path};
 use crate::handshake_checks::{b64, unb64, ResumeTicket};
 use crate::handshake_server::{Handshake, Opened, Outcome, ServiceIdentity, Stores, NONCE_LIFETIME_MS};
 use crate::input_approval::Approval;
@@ -48,6 +48,15 @@ struct Current {
     /// Relay codes this session has asked for; kept here rather than in the connection's loop so a
     /// resume does not start the count again.
     codes_issued: u32,
+    /// Counter and the outstanding scan a relay session must answer before it is given a code.
+    next_code_challenge: u32,
+    pending_code: Option<PendingCode>,
+}
+
+struct PendingCode {
+    n: u32,
+    nonce: [u8; 32],
+    at_ms: u64,
 }
 
 struct PendingConfirm {
@@ -213,12 +222,17 @@ impl Gatekeeper {
         self.lock().codes.issue(code, path, now_ms, issued_by)
     }
 
-    /// A relay enrollment code asked for by `g`'s session. Only a session with full rights may ask
-    /// (the direct path or the relay, never the tunnel door), and at most [`MAX_PER_SESSION`] times.
-    /// The code remembers the session's passkey, so the enrollment it leads to names it in the log.
+    /// A relay enrollment code asked for by a **direct** session, at most [`MAX_PER_SESSION`] times.
+    /// A relay session goes through [`Gatekeeper::code_challenge_begin`] and
+    /// [`Gatekeeper::issue_confirmed_code`] instead: it must scan again for each code (anh Victor's
+    /// choice on card 91abf940, 06/12), so a script on PPM's page cannot ask for one by itself. The
+    /// tunnel door never gets one. The code remembers the session's passkey, so the enrollment it
+    /// leads to names it in the log.
     pub fn issue_session_code(&self, g: &Grant, now_ms: u64) -> Result<EnrollCode, BlockedReason> {
-        if !matches!(g.path, Path::Direct | Path::Relay) {
-            return Err(BlockedReason::NeedsDirect);
+        match g.path {
+            Path::Direct => {}
+            Path::Relay => return Err(BlockedReason::Unsupported),
+            Path::Tunnel => return Err(BlockedReason::NeedsDirect),
         }
         let issued_by = {
             let mut st = self.lock();
@@ -230,11 +244,54 @@ impl Gatekeeper {
                 return Err(BlockedReason::RateLimited);
             }
             c.codes_issued += 1;
-            let cred_id = c.policy.credential_id().to_string();
-            let name = st.credentials.find(&cred_id, g.path).and_then(|p| p.name.clone());
-            format!("{:?} passkey {} ({})", g.path, short(&cred_id), name.as_deref().map(clip).unwrap_or_else(|| "no device name".into()))
+            issuer_label(&st.credentials, c.policy.credential_id(), g.path)
         };
         Ok(self.issue_code_by(Path::Relay, now_ms, &issued_by))
+    }
+
+    /// A relay session asked for a code: the scan it must answer first. A fresh nonce each time, and
+    /// a new request replaces the one before it, so only the latest challenge can be answered.
+    /// Refused before any scan when the session has had its three codes.
+    pub fn code_challenge_begin(&self, g: &Grant, now_ms: u64) -> Result<(u32, [u8; 32]), BlockedReason> {
+        if g.path != Path::Relay {
+            return Err(BlockedReason::Unsupported);
+        }
+        let mut nonce = [0u8; 32];
+        self.random(&mut nonce);
+        let mut st = self.lock();
+        let c = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder).ok_or(BlockedReason::Unsupported)?;
+        if c.codes_issued >= MAX_PER_SESSION {
+            return Err(BlockedReason::RateLimited);
+        }
+        c.next_code_challenge += 1;
+        c.pending_code = Some(PendingCode { n: c.next_code_challenge, nonce, at_ms: now_ms });
+        Ok((c.next_code_challenge, nonce))
+    }
+
+    /// The scan for a relay code came back. `Ok(Ok(code))`: the code. `Ok(Err(reason))`: refused
+    /// without blame (the session has had its three codes). `Err(why)`: an assertion that does not
+    /// check out (no challenge was asked for, a stale or replayed one, another passkey, a bad
+    /// signature), which ends the session and counts as a failed sign-in on the relay, like a wrong
+    /// confirmation. Whatever happens, the challenge is used up.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_confirmed_code(&self, g: &Grant, n: u32, cred_id: &str, auth_data: &[u8], client_data: &[u8], signature: &[u8], now_ms: u64, log: &dyn Fn(&str)) -> Result<Result<EnrollCode, BlockedReason>, String> {
+        let issued_by = {
+            let mut st = self.lock();
+            let checked = check_code_scan(&mut st, g, n, cred_id, auth_data, client_data, signature, now_ms);
+            if checked.is_err() {
+                st.lockouts.path(g.path).record_failure(now_ms / 1000);
+            }
+            self.save(&st, log);
+            checked?;
+            let st = &mut *st;
+            let c = st.current.as_mut().expect("checked above");
+            if c.codes_issued >= MAX_PER_SESSION {
+                return Ok(Err(BlockedReason::RateLimited));
+            }
+            c.codes_issued += 1;
+            issuer_label(&st.credentials, c.policy.credential_id(), g.path)
+        };
+        Ok(Ok(self.issue_code_by(Path::Relay, now_ms, &issued_by)))
     }
 
     /// The enrollment link for `code` (see [`crate::enroll_codes::enroll_link`]), or `None` when the
@@ -427,7 +484,7 @@ impl Gatekeeper {
                 if st.current.is_some() {
                     log("a newer sign-in replaces the open session");
                 }
-                st.current = Some(Current { id: id.clone(), policy: if full_tunnel { SessionPolicy::open(path, &o.credential_id, node_id, now).with_full_rights() } else { SessionPolicy::open(path, &o.credential_id, node_id, now) }, holder, next_confirm: 0, pending_confirm: None, codes_issued: 0 });
+                st.current = Some(Current { id: id.clone(), policy: if full_tunnel { SessionPolicy::open(path, &o.credential_id, node_id, now).with_full_rights() } else { SessionPolicy::open(path, &o.credential_id, node_id, now) }, holder, next_confirm: 0, pending_confirm: None, codes_issued: 0, next_code_challenge: 0, pending_code: None });
                 id
             }
         };
@@ -632,6 +689,36 @@ pub struct Overview {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// How the log names the passkey a session was opened with when it issues a code:
+/// `Relay passkey 1a2b3c4d (Pixel)`.
+fn issuer_label(credentials: &CredentialStore, cred_id: &str, path: Path) -> String {
+    let name = credentials.find(cred_id, path).and_then(|p| p.name.clone());
+    format!("{path:?} passkey {} ({})", short(cred_id), name.as_deref().map(clip).unwrap_or_else(|| "no device name".into()))
+}
+
+/// The relay session's fresh scan before a code: the latest challenge, within its lifetime, signed
+/// by the passkey that opened the session, with user verification (`verify_assertion` requires UV).
+#[allow(clippy::too_many_arguments)]
+fn check_code_scan(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: &[u8], client_data: &[u8], signature: &[u8], now_ms: u64) -> Result<(), String> {
+    let c = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder).ok_or("the session is gone")?;
+    let p = c.pending_code.take().ok_or("no code was asked for")?;
+    if p.n != n {
+        return Err(format!("code scan {n}, expected {}", p.n));
+    }
+    if now_ms.saturating_sub(p.at_ms) > NONCE_LIFETIME_MS {
+        return Err("the code scan's challenge expired".into());
+    }
+    if cred_id != c.policy.credential_id() {
+        return Err("only the passkey that opened the session may ask for a code in it".into());
+    }
+    let cred = st.credentials.find(cred_id, g.path).ok_or("that passkey is no longer enrolled")?.clone();
+    let sid: [u8; 16] = unb64(&g.session_id)?.try_into().map_err(|_| "session id is not 16 bytes".to_string())?;
+    let challenge = enroll_code_challenge(&g.th, &sid, n, &p.nonce);
+    let count = verify_assertion(&cred, g.path, crate::webauthn_verify::Framing::for_path(g.path, &[]), &challenge, auth_data, client_data, signature)?;
+    st.credentials.set_sign_count(cred_id, count);
+    Ok(())
+}
+
 fn check_confirm(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: &[u8], client_data: &[u8], signature: &[u8], now_ms: u64) -> Result<(SurfaceKind, u64), String> {
     let c = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder).ok_or("the session is gone")?;
     let p = c.pending_confirm.take().ok_or("no confirmation was asked for")?;

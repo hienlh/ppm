@@ -493,8 +493,15 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                     blocked(&mut out, BlockedReason::Unsupported);
                 }
             }
-            // A session with full rights (direct, or the relay since it has them) may let one more
-            // device in through PPM; the gatekeeper caps how many codes one session gets.
+            // A session with full rights may let one more device in through PPM; the gatekeeper caps
+            // how many codes one session gets. On the relay, a script on PPM's page could ask, so the
+            // person scans again first: the request only brings the challenge.
+            ViewerMsg::EnrollCodeRequest {} if path == Path::Relay => match gate.code_challenge_begin(out.g, now) {
+                Ok((n, nonce)) => {
+                    out.msg(&ServiceMsg::EnrollCodeChallenge { n, nonce: b64(&nonce), window_ms: crate::handshake_server::NONCE_LIFETIME_MS as u32 });
+                }
+                Err(reason) => blocked(&mut out, reason),
+            },
             ViewerMsg::EnrollCodeRequest {} => match gate.issue_session_code(out.g, now) {
                 Ok(code) => {
                     log(&format!("issued a relay enrollment code to a {path:?} session ({})", code.issued_by));
@@ -502,6 +509,24 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 }
                 Err(reason) => blocked(&mut out, reason),
             },
+            ViewerMsg::EnrollCodeConfirm { n, cred_id, authenticator_data, client_data_json, signature } => {
+                let checked = (|| {
+                    let (ad, cd, sig) = (unb64(authenticator_data)?, unb64(client_data_json)?, unb64(signature)?);
+                    gate.issue_confirmed_code(out.g, *n, cred_id, &ad, &cd, &sig, now, log)
+                })();
+                match checked {
+                    Ok(Ok(code)) => {
+                        log(&format!("issued a relay enrollment code to a {path:?} session after a fresh scan ({})", code.issued_by));
+                        out.msg(&ServiceMsg::EnrollCode { code: crate::handshake::format_code(&code.code), path: Path::Relay, expires_at: code.expires_at_ms });
+                    }
+                    Ok(Err(reason)) => blocked(&mut out, reason),
+                    Err(e) => {
+                        log(&format!("closing the viewer: the scan for a relay code was refused: {e}"));
+                        out.msg(&ServiceMsg::Bye { reason: ByeReason::AuthFailed });
+                        return ByeReason::AuthFailed;
+                    }
+                }
+            }
             // Not built yet in this core: answered honestly rather than pretended.
             ViewerMsg::Quality { tier, percent, fps } => {
                 // `viewer_messages` already checked that exactly one of tier/percent is set.

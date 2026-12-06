@@ -115,6 +115,17 @@ three per session, then `blocked{rate-limited}`). PPM never issues one. Codes li
 and each remembers who asked for it: the enrollment it leads to logs `<Path> passkey enrolled: <id> (<name>) with
 a code from <issuer>`, the issuer being `an administrator (admin pipe)` or `<Path> passkey <id> (<name>)`.
 
+On the **relay** a code needs a fresh scan, because the viewer there is PPM's page and anything running on it could
+ask (anh Victor's choice, 06/12). `enroll-code-request` is answered `enroll-code-challenge{n, nonce, windowMs}`, never
+with a code. The viewer signs `enrollCodeChallenge = SHA-256("ppm-console-host/1 enroll-code-confirm" || 0x00 || th ||
+sessionId (16 bytes) || n (u32 BE) || nonce)` with the passkey that opened the session (user verification required)
+and sends `enroll-code-confirm{n, credId, authenticatorData, clientDataJSON, signature}`; only then is `enroll-code`
+sent (`vectors/confirm.json`, `enrollCodeCases`). The sign-in does not count. A newer request replaces the challenge
+before it, a challenge is answered once and within `windowMs` (60 s), and a cancelled or failed scan sends nothing,
+so no code comes. An `enroll-code-confirm` that does not check out (no challenge, a stale or replayed one, another
+passkey, a bad signature) ends the session `auth-failed` and counts as a failed sign-in on the relay. The direct path
+still answers with the code at once.
+
 An enrollment link carries the code in its fragment, which no server sees: `https://<PPM>/?consoleHostEnrol=relay#code=<code>`
 for the relay (PPM opens Remote Desktop on the relay and fills the code in), `<service page>/#code=<code>` for the
 direct path and the tunnel door. `enroll-code` prints it as a QR code under its JSON reply when the page is known:
@@ -233,7 +244,8 @@ that surface is open. Releases always pass. A session with full rights never ask
 | `ack{seq}` | Last video `seq` drawn; drives congestion control (see How the service sends video). A viewer that never acks is never treated as congested |
 | `keyframe` | Ask for a keyframe (decoder reset) |
 | `ping{n}` | Answered by `pong{n}` |
-| `enroll-code-request` | Direct and relay sessions: get a relay enrollment code (three per session; the tunnel door gets `blocked{needs-direct}`) |
+| `enroll-code-request` | Direct and relay sessions: get a relay enrollment code (three per session; the tunnel door gets `blocked{needs-direct}`). On the relay the answer is `enroll-code-challenge` (section 2.2) |
+| `enroll-code-confirm{n, credId, authenticatorData, clientDataJSON, signature}` | Relay only: the fresh scan over `enroll-code-challenge`; answered `enroll-code` |
 | `confirm-begin` | A capped session: ask for a confirmation of the current sensitive surface (section 3.1, not offered) |
 | `confirm{n, credId, authenticatorData, clientDataJSON, signature}` | A capped session: the passkey assertion for confirmation `n` |
 
@@ -249,7 +261,8 @@ that surface is open. Releases always pass. A session with full rights never ask
 | `clipboard{text}` | Answer to `clipboard-pull` |
 | `stats{fps, kbps, encoder, width, height, queueMs, dropped}` | About once a second |
 | `resume-ticket{ticketId, secret, expiresInMs}` | Section 2.3 |
-| `enroll-code{code, path, expiresAt}` | Answer to `enroll-code-request` |
+| `enroll-code{code, path, expiresAt}` | Answer to `enroll-code-request` (direct) or `enroll-code-confirm` (relay) |
+| `enroll-code-challenge{n, nonce, windowMs}` | Relay only: scan again to get the code (section 2.2) |
 | `pong{n}` | |
 | `confirm-challenge{n, nonce, surface, windowMs, process}` | Section 3.1 |
 | `confirmed{n, surface, untilMs}` | Section 3.1 |
