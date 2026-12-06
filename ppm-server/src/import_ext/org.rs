@@ -1,7 +1,7 @@
 //! Family 4: Org (`org_departments`, `org_members`, `org_rules`, `org_rules_history`). The switch
-//! (`agent_org`) is deliberately NOT copied: see [`import_db`].
+//! (`agent_org`) is a config row, copied with the core settings (`import/settings_config.rs`).
 
-use super::{copy_table, table_exists};
+use super::copy_table;
 use crate::storage::Result;
 use rusqlite::Connection;
 
@@ -11,8 +11,6 @@ pub(crate) struct Counts {
     pub members: usize,
     pub rules: usize,
     pub rules_history: usize,
-    /// The stored `agent_org` row that was read and left out, as a one-line description for the report.
-    pub unapplied_switch: Option<String>,
 }
 
 const DEPARTMENTS_COLS: &[&str] = &[
@@ -60,44 +58,17 @@ const RULES_HISTORY_COLS: &[&str] = &[
     "at",
 ];
 
-/// The stored `agent_org` row, described without its project paths: `enabled` as stored and how many
-/// projects its `rulesAnnounced` names.
-fn stored_switch(src: &Connection) -> Result<Option<String>> {
-    if !table_exists(src, "config")? {
-        return Ok(None);
-    }
-    let raw: Option<String> =
-        src.query_row("SELECT value FROM config WHERE key='agent_org'", [], |r| r.get(0)).ok();
-    let Some(raw) = raw else { return Ok(None) };
-    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
-    let enabled = match parsed.get("enabled").and_then(|v| v.as_bool()) {
-        Some(true) => "enabled=true",
-        Some(false) => "enabled=false",
-        None => "enabled absent",
-    };
-    let announced = parsed.get("rulesAnnounced").and_then(|v| v.as_array()).map_or(0, Vec::len);
-    Ok(Some(format!("{enabled}, rulesAnnounced for {announced} project(s)")))
-}
-
-/// The tables come across byte for byte; the switch does not. `76b70b9d1` reads it with
-/// `configService.get("agent_org")`, but `assembleConfig` loads a stored row only for a key in `DEFAULT_CONFIG`,
-/// which has no `agent_org`: after every restart the running TS answers the chart as off whatever the row says,
-/// so an install whose row says on has been running with it off. Copying the row would switch the chart, its
-/// tools, `/team` and the rules layers on for every chat at cutover, which the user never saw or chose. The
-/// import therefore leaves the switch absent (off, "never asked", as TS reads it), reports the row it left
-/// out, and Settings turns the chart on.
+/// The tables come across byte for byte.
 pub(crate) fn import_db(src: &Connection, tx: &Connection) -> Result<Counts> {
     let departments = copy_table(src, tx, "org_departments", DEPARTMENTS_COLS)?;
     let members = copy_table(src, tx, "org_members", MEMBERS_COLS)?;
     let rules = copy_table(src, tx, "org_rules", RULES_COLS)?;
     let rules_history = copy_table(src, tx, "org_rules_history", RULES_HISTORY_COLS)?;
-    let unapplied_switch = stored_switch(src)?;
     Ok(Counts {
         departments,
         members,
         rules,
         rules_history,
-        unapplied_switch,
     })
 }
 
@@ -142,34 +113,18 @@ mod tests {
         src
     }
 
-    /// The tables cross byte for byte, a held proposal included, and the stored switch does not: the chart
-    /// stays off, as TS has been running it, and the report names the row.
+    /// The tables cross byte for byte, a held proposal included. The switch row is the settings
+    /// importer's (`import/settings_config.rs`), so this family leaves it alone.
     #[test]
-    fn imports_org_tables_and_leaves_the_stored_switch_off() {
-        let src = seeded_source(Some(
-            r#"{"enabled":true,"rulesAnnounced":["/proj","/other"]}"#,
-        ));
+    fn imports_org_tables_byte_for_byte() {
+        let src = seeded_source(Some(r#"{"enabled":true,"rulesAnnounced":["/proj","/other"]}"#));
         let dst_dir = tempfile::tempdir().unwrap();
         let mut dst = storage::open(dst_dir.path()).unwrap();
         let tx = dst.transaction().unwrap();
         let counts = import_db(&src, &tx).unwrap();
         tx.commit().unwrap();
 
-        assert_eq!(
-            counts,
-            Counts {
-                departments: 1,
-                members: 1,
-                rules: 2,
-                rules_history: 1,
-                unapplied_switch: Some("enabled=true, rulesAnnounced for 2 project(s)".to_owned()),
-            }
-        );
-        let stored: i64 = dst
-            .query_row("SELECT count(*) FROM settings WHERE key='agent_org'", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(stored, 0, "the switch must not be copied");
-        assert!(!crate::org::enabled(&dst).unwrap(), "the chart reads off after the import");
+        assert_eq!(counts, Counts { departments: 1, members: 1, rules: 2, rules_history: 1 });
 
         // A held proposal and the untrimmed approved text arrive unchanged.
         let (approved, proposed, hash): (String, String, String) = dst
@@ -180,22 +135,5 @@ mod tests {
             )
             .unwrap();
         assert_eq!((approved.as_str(), proposed.as_str(), hash.as_str()), ("Rule P ", "next", "hold-1"));
-    }
-
-    #[test]
-    fn a_source_without_the_switch_reports_nothing_unapplied() {
-        let dst_dir = tempfile::tempdir().unwrap();
-        let mut dst = storage::open(dst_dir.path()).unwrap();
-        let tx = dst.transaction().unwrap();
-        let counts = import_db(&seeded_source(None), &tx).unwrap();
-        assert_eq!(counts.unapplied_switch, None);
-        assert_eq!(
-            stored_switch(&seeded_source(Some(r#"{"enabled":false}"#))).unwrap(),
-            Some("enabled=false, rulesAnnounced for 0 project(s)".to_owned())
-        );
-        assert_eq!(
-            stored_switch(&seeded_source(Some("not json"))).unwrap(),
-            Some("enabled absent, rulesAnnounced for 0 project(s)".to_owned())
-        );
     }
 }

@@ -1022,14 +1022,14 @@ export async function compareChatSessions({ targets, fetchPage, limit = 200, max
 }
 
 /**
- * Compares `/api/org` and `/api/org/rules/*`, with explicit handling for the TS cold-start drop
- * (`config.service.ts` `assembleConfig` loads a stored row only when `key in DEFAULT_CONFIG`, and `agent_org` is not
- * in it, so `isOrgEnabled()` is false after every start and the rule routes answer 409 although the row says on).
- * The cutover decision is that Rust does not turn the chart on either: the importer leaves `agent_org` out and
- * names the row it did not apply. In that case both sides must read the chart as off with every rule route 409,
- * and what is stored must have crossed byte for byte: the managers, the global layer and every project layer,
- * hashed as the route would show them (`hashOrgRuleRow`) from the backup and from the imported Rust home before
- * either server started.
+ * Compares `/api/org` and `/api/org/rules/*`, with explicit handling for the cold-start drop of a TS before
+ * 62e0cb35c (`config.service.ts` `assembleConfig` loaded a stored row only when `key in DEFAULT_CONFIG`, and
+ * `agent_org` is not in it, so `isOrgEnabled()` was false after every start and the rule routes answered 409
+ * although the row said on). The decision (card 464d8a96) is to keep the stored switch: the importer copies
+ * `agent_org` and Rust reads it, as a fixed TS does. In that case Rust must read the chart as on with every rule
+ * route open, and what is stored must have crossed byte for byte: the managers, the global layer and every project
+ * layer, hashed as the route would show them (`hashOrgRuleRow`) from the backup and from the imported Rust home
+ * before either server started. A fixed TS reads the row too and goes through the ordinary comparison.
  */
 export function compareOrgRules({
   preBootTsOrg,
@@ -1055,14 +1055,15 @@ export function compareOrgRules({
       pass: false,
       ts: "off(409)",
       rs: rsCombined.valid ? fmtOrg(rsCombined.value) : rsCombined.reason,
-      details: "TS dropped the stored agent_org on start; Rust must stay off with the same stored rules: " + why,
+      details: "TS dropped the stored agent_org on start; Rust must keep it on with the same stored rules: " + why,
     });
     if (!rsCombined.valid) return fail(rsCombined.reason);
     const mismatch = [];
-    if (bOrg.value.enabled !== false) mismatch.push("rs.org.enabled!=false (the importer must not turn the chart on)");
-    if (preBootRsOrg?.enabled === true) mismatch.push("imported rs home has agent_org on before boot");
-    if (!all409(rsRuleHttpStatuses)) {
-      mismatch.push("rs rule routes answered " + JSON.stringify(rsRuleHttpStatuses) + ", expected only 409");
+    if (bOrg.value.enabled !== true) mismatch.push("rs.org.enabled!=true (the stored switch must be read)");
+    if (preBootRsOrg?.enabled !== true) mismatch.push("imported rs home does not have agent_org on before boot");
+    const all200 = rsRuleHttpStatuses.length > 0 && rsRuleHttpStatuses.every((st) => st === 200);
+    if (!all200) {
+      mismatch.push("rs rule routes answered " + JSON.stringify(rsRuleHttpStatuses) + ", expected only 200");
     }
     const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
     const canonicalizeManagers = (list) =>
@@ -1104,7 +1105,7 @@ export function compareOrgRules({
         ts: "off(409)",
         rs: fmtOrg(rsCombined.value),
         details:
-          "agent_org stored on but dropped by TS on start; Rust stays off too (409) and the stored managers and rule layers are identical to the backup",
+          "agent_org stored on but dropped by TS on start; Rust keeps it on and the stored managers and rule layers are identical to the backup",
       };
     }
     return fail(mismatch.join("; "));
