@@ -1144,22 +1144,40 @@ pub(crate) async fn check_manager_rules(s: &Server, session_id: &str) {
     }
 }
 
-/// Said once per project when the agent org chart is turned on (`org-rules-turn-on.ts`).
-pub(crate) async fn announce_rules_in_use(s: &Server) {
-    let cards = api::db(s.clone(), |db| {
+/// Said once per project (`org-rules-turn-on.ts`): its project layer (the manager's own rules) reaches
+/// the manager chat alone, so the agents and child chats working in it are not sent those lines, and a
+/// line meant for the team belongs in the manager's `reports` layer or in Global. A project qualifies when
+/// its project layer holds a rule line and at least one agent or child chat works in it; checked for every
+/// project when the chart is turned on, and for `only` (a team chat's project) each time that chat is
+/// sent its rules, so a project that qualifies later is told then. Remembered in
+/// `agent_org.managerOnlyAnnounced`.
+pub(crate) async fn announce_manager_only_rules(s: &Server, only: Option<String>) {
+    let cards = api::db(s.clone(), move |db| {
+        let announced = |db: &Connection| -> Result<Value, Failure> {
+            let raw: Option<String> = db
+                .query_row("SELECT value FROM settings WHERE key='agent_org'", [], |r| r.get(0))
+                .optional()?;
+            Ok(raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({})))
+        };
+        let listed = |cfg: &Value| -> Vec<String> {
+            cfg["managerOnlyAnnounced"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default()
+        };
+        // Every turn of a team chat asks for its project: one already told costs a read, no write lock.
+        if let Some(key) = &only {
+            if listed(&announced(&*db)?).contains(key) {
+                return Ok(Vec::new());
+            }
+        }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let raw: Option<String> = tx
-            .query_row("SELECT value FROM settings WHERE key='agent_org'", [], |r| r.get(0))
-            .optional()?;
-        let mut cfg: Value = raw
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
-        let mut done: Vec<String> = cfg["rulesAnnounced"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default();
+        let mut cfg = announced(&tx)?;
+        let mut done = listed(&cfg);
         let done_set: HashSet<String> = done.iter().cloned().collect();
 
         let all = subjects::agents(&tx)?;
@@ -1182,7 +1200,7 @@ pub(crate) async fn announce_rules_in_use(s: &Server) {
         }
         let mut fresh = Vec::new();
         for (key, session_id) in managers {
-            if done_set.contains(&key) {
+            if done_set.contains(&key) || only.as_ref().is_some_and(|k| *k != key) {
                 continue;
             }
             let view = layer::view(&tx, "project", &key)?;
@@ -1202,22 +1220,27 @@ pub(crate) async fn announce_rules_in_use(s: &Server) {
                     }
                 }
             }
+            let agents = mine.iter().filter(|a| a.id != session_id).count();
+            if agents + children.len() == 0 {
+                continue;
+            }
             fresh.push(Fresh {
                 key,
                 name,
                 session_id,
                 lines,
-                agents: mine.len(),
+                agents,
                 child_chats: children.len(),
             });
         }
         if fresh.is_empty() {
             return Ok(Vec::new());
         }
+        // Remembered before the notes go out: nothing is said twice, whatever happens next.
         for item in &fresh {
             done.push(item.key.clone());
         }
-        cfg["rulesAnnounced"] = json!(done);
+        cfg["managerOnlyAnnounced"] = json!(done);
         tx.execute(
             "INSERT INTO settings(key,value) VALUES('agent_org',?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1228,13 +1251,15 @@ pub(crate) async fn announce_rules_in_use(s: &Server) {
         let mut created = Vec::new();
         for item in fresh {
             let title = format!(
-                "Project rules of {} ({}) now apply to {} and {}",
+                "Project rules of {} ({}) now reach only its manager chat",
                 item.name,
                 plural(item.lines, "line"),
+            );
+            let body = format!(
+                "{} and {} no longer receive them: the project layer is the manager's own rules. Move any line meant for the whole team to the manager's reports layer, or to Global.",
                 plural(item.agents as u64, "agent"),
                 plural(item.child_chats as u64, "child chat"),
             );
-            let body = "Lines meant only for the manager now reach them too. Open the rules to move those lines to the manager's own layer.";
             let payload = json!({"openRules": {"project": item.name}, "projectName": item.name});
             if let Some(card) = insert_card_in(
                 &tx,
@@ -1243,7 +1268,7 @@ pub(crate) async fn announce_rules_in_use(s: &Server) {
                 Some(&item.key),
                 Some(&item.session_id),
                 &title,
-                body,
+                &body,
                 &payload,
                 now,
             )? {
@@ -1255,10 +1280,29 @@ pub(crate) async fn announce_rules_in_use(s: &Server) {
     })
     .await;
     if let Ok(cards) = cards {
-        for card in cards {
-            card_store::announce(s, &card, false, "created").await;
+        if !cards.is_empty() {
+            for card in cards {
+                card_store::announce(s, &card, false, "created").await;
+            }
+            review::sweep_stale_rules_cards(s).await;
         }
-        review::sweep_stale_rules_cards(s).await;
+    }
+}
+
+/// The hook a team chat's turn runs (`org-rules-entry.ts:orgRulesEntryFor`): an agent or a child chat
+/// asks for its project's manager-only note; a manager chat or a chat outside the org asks nothing.
+pub(crate) async fn announce_manager_only_rules_for(s: &Server, session_id: &str) {
+    let sid = session_id.to_owned();
+    let key = api::db(s.clone(), move |db| {
+        Ok(subjects::subject_of(db, &sid)?
+            .filter(|x| x.kind != subjects::SubjectKind::Manager)
+            .map(|x| x.project_key))
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(key) = key {
+        announce_manager_only_rules(s, Some(key)).await;
     }
 }
 
