@@ -394,7 +394,7 @@ fn credential(server: &Server, path: &Path) -> bool {
 }
 
 /// A listed file before the command: its signature, and its bytes while the budget lasts.
-fn read_before(path: &Path, budget: &mut u64) -> Before {
+fn read_before(path: &Path, budget: &Mutex<u64>) -> Before {
     let sig = signature(path);
     let m = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -410,10 +410,13 @@ fn read_before(path: &Path, budget: &mut u64) -> Before {
     if m.len() > BASELINE_MAX_BYTES {
         return Before { sig, image: Some(Source::TooLarge) };
     }
-    if m.len() > *budget {
-        return Before { sig, image: None };
+    {
+        let mut left = budget.lock().unwrap();
+        if m.len() > *left {
+            return Before { sig, image: None };
+        }
+        *left -= m.len();
     }
-    *budget -= m.len();
     match std::fs::read(path) {
         Ok(bytes) => Before { sig, image: Some(Source::Bytes(bytes)) },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Before { sig, image: Some(Source::Absent) },
@@ -476,7 +479,7 @@ fn candidate_repos(session: &str, cwd: Option<&str>, command: Option<&str>) -> V
     tops
 }
 
-fn snapshot_repo(server: &Server, top: &Path, budget: &mut u64) -> Option<RepoSnapshot> {
+fn snapshot_repo(server: &Server, top: &Path, budget: &Mutex<u64>) -> Option<RepoSnapshot> {
     let status = read_status(top)?;
     let mut before = HashMap::new();
     for rel in status.entries.keys() {
@@ -499,9 +502,13 @@ pub(crate) fn begin(server: &Server, session: &str, call: &Call) {
     let started_at = now_ms();
     TRACKER.lock().unwrap().pending.retain(|_, job| started.duration_since(job.started) <= PENDING_TTL);
     let fs_started_at = filesystem_now();
-    let mut budget = PREIMAGE_BUDGET_BYTES;
+    let budget = Mutex::new(PREIMAGE_BUDGET_BYTES);
     let tops = candidate_repos(session, call.cwd.as_deref(), call.command.as_deref());
-    let repos: Vec<RepoSnapshot> = tops.iter().filter_map(|top| snapshot_repo(server, top, &mut budget)).collect();
+    // All repositories at once, as TS's `Promise.all`: one slow status costs its own 5 s, not the sum.
+    let repos: Vec<RepoSnapshot> = std::thread::scope(|scope| {
+        let runs: Vec<_> = tops.iter().map(|top| scope.spawn(|| snapshot_repo(server, top, &budget))).collect();
+        runs.into_iter().filter_map(|run| run.join().ok().flatten()).collect()
+    });
     if !repos.is_empty() {
         TRACKER.lock().unwrap().pending.insert((session.to_owned(), call.tool_use_id.clone()), Pending {
             session: session.to_owned(),
@@ -554,8 +561,8 @@ fn blobs_at(top: &Path, head: &str, rels: &[String]) -> HashMap<String, Option<(
     out
 }
 
-fn settle_repo(server: &Server, job: &Pending, repo: &RepoSnapshot, room: usize) -> Vec<PathBuf> {
-    let Some(after) = read_status(&repo.top) else { return Vec::new() };
+fn settle_repo(server: &Server, job: &Pending, repo: &RepoSnapshot, after: Option<RepoStatus>, room: usize) -> Vec<PathBuf> {
+    let Some(after) = after else { return Vec::new() };
     let writes: HashMap<PathBuf, (String, f64)> = {
         let t = TRACKER.lock().unwrap();
         t.file_tool_writes.iter().map(|(k, (s, at, _))| (k.clone(), (s.clone(), *at))).collect()
@@ -663,9 +670,15 @@ fn settle_repo(server: &Server, job: &Pending, repo: &RepoSnapshot, room: usize)
 /// files given a "before". Never fails.
 pub(crate) fn end(server: &Server, session: &str, tool_use_id: &str) -> Vec<PathBuf> {
     let Some(job) = TRACKER.lock().unwrap().pending.remove(&(session.to_owned(), tool_use_id.to_owned())) else { return Vec::new() };
+    // The statuses after the command at once (they are what can take 5 s each); then each repository in turn, as TS
+    // does, so the records cap is shared in order.
+    let afters: Vec<Option<RepoStatus>> = std::thread::scope(|scope| {
+        let runs: Vec<_> = job.repos.iter().map(|repo| scope.spawn(|| read_status(&repo.top))).collect();
+        runs.into_iter().map(|run| run.join().ok().flatten()).collect()
+    });
     let mut recorded = Vec::new();
-    for repo in &job.repos {
-        recorded.extend(settle_repo(server, &job, repo, MAX_RECORDS_PER_COMMAND.saturating_sub(recorded.len())));
+    for (repo, after) in job.repos.iter().zip(afters) {
+        recorded.extend(settle_repo(server, &job, repo, after, MAX_RECORDS_PER_COMMAND.saturating_sub(recorded.len())));
     }
     recorded
 }
@@ -673,45 +686,86 @@ pub(crate) fn end(server: &Server, session: &str, tool_use_id: &str) -> Vec<Path
 /// The tracker as it rides a chat's CLI connection: it learns each shell call's PreToolUse request when the CLI asks,
 /// and takes the call's snapshot just before PPM's answer is written, unless that answer denies the call. Every answer
 /// path (Bypass's heavy-command gate; elsewhere the permission hook's many allow paths, a card answered later, Smart's
-/// async half) ends in that one write, so none of them has to remember to take it.
+/// async half) ends in that one write, so none of them has to remember to take it. A file tool's write is noted for
+/// the session's later brackets the same way (`noteFileToolWrite`): only once the call is let through, as TS's
+/// `thenCapture` does outside Bypass.
 pub(crate) struct ShellCapture {
     server: Server,
     session: String,
-    asked: Mutex<HashMap<String, Call>>,
+    /// The CLI was started with Bypass's hooks (no permission hook; the gate and the file-write hook answer).
+    bypass: bool,
+    asked: Mutex<HashMap<String, Asked>>,
+}
+
+enum Asked {
+    Shell(Call),
+    File(PathBuf),
+}
+
+/// The file a file tool's hook input names (`fileWriteTarget`), resolved against the call's directory.
+fn file_target(input: &Value) -> Option<PathBuf> {
+    let key = match input["tool_name"].as_str()? {
+        "Write" | "Edit" | "MultiEdit" => "file_path",
+        "NotebookEdit" => "notebook_path",
+        _ => return None,
+    };
+    let raw = input["tool_input"][key].as_str().filter(|s| !s.is_empty())?;
+    Some(match input["cwd"].as_str() {
+        Some(cwd) if !Path::new(raw).is_absolute() => Path::new(cwd).join(raw),
+        _ => PathBuf::from(raw),
+    })
 }
 
 impl ShellCapture {
-    pub(crate) fn new(server: Server, session: String) -> Self {
-        Self { server, session, asked: Mutex::default() }
+    pub(crate) fn new(server: Server, session: String, bypass: bool) -> Self {
+        Self { server, session, bypass, asked: Mutex::default() }
     }
 
-    /// A frame the CLI wrote: a shell call's PreToolUse request to the hook that answers for it (`heavy-gate` in
-    /// Bypass, `approve-write` elsewhere) is remembered by request id.
+    /// A frame the CLI wrote: the PreToolUse request of the hook that lets a call run is remembered by request id —
+    /// a shell call's (`heavy-gate` in Bypass, `approve-write` elsewhere) and a file tool's (`capture-write` in
+    /// Bypass, `approve-write` elsewhere).
     pub(crate) fn saw(&self, frame: &Value) {
         if frame["type"] != "control_request" || frame["request"]["subtype"] != "hook_callback" {
             return;
         }
-        if !matches!(frame["request"]["callback_id"].as_str(), Some("heavy-gate" | "approve-write")) {
+        let input = &frame["request"]["input"];
+        if input["hook_event_name"] != "PreToolUse" {
             return;
         }
-        let (Some(id), Some((true, call))) = (frame["request_id"].as_str(), hook_call(&frame["request"]["input"])) else { return };
-        let mut asked = self.asked.lock().unwrap();
-        if asked.len() > 256 {
-            asked.clear();
+        let Some(id) = frame["request_id"].as_str() else { return };
+        let (shell_hook, file_hook) = if self.bypass { ("heavy-gate", "capture-write") } else { ("approve-write", "approve-write") };
+        let callback = frame["request"]["callback_id"].as_str().unwrap_or("");
+        let asked = if callback == shell_hook {
+            hook_call(input).map(|(_, call)| Asked::Shell(call))
+        } else {
+            None
+        };
+        let Some(asked) = asked.or_else(|| (callback == file_hook).then(|| file_target(input)).flatten().map(Asked::File)) else { return };
+        let mut map = self.asked.lock().unwrap();
+        if map.len() > 256 {
+            map.clear();
         }
-        asked.insert(id.to_owned(), call);
+        map.insert(id.to_owned(), asked);
     }
 
-    /// A frame PPM is about to write: the snapshot to take first when it is the answer that lets a shell call run.
+    /// A frame PPM is about to write: when it is the answer that lets a remembered call run, the shell call's snapshot
+    /// to take first (a file tool's write is noted at once).
     pub(crate) fn before_send(&self, frame: &Value) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
         if frame["type"] != "control_response" {
             return None;
         }
-        let call = self.asked.lock().unwrap().remove(frame["response"]["request_id"].as_str()?)?;
+        let asked = self.asked.lock().unwrap().remove(frame["response"]["request_id"].as_str()?)?;
         let response = &frame["response"];
         if response["subtype"] != "success" || response["response"]["hookSpecificOutput"]["permissionDecision"] == "deny" {
             return None;
         }
+        let call = match asked {
+            Asked::Shell(call) => call,
+            Asked::File(path) => {
+                note_file_tool_write(&self.session, &path);
+                return None;
+            }
+        };
         let (server, session) = (self.server.clone(), self.session.clone());
         Some(async move {
             let _ = tokio::task::spawn_blocking(move || begin(&server, &session, &call)).await;

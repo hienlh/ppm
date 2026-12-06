@@ -137,8 +137,6 @@ pub(crate) fn observe(server:&Server,session:&str,cwd:&Path,input:&Value)->std::
     let Some(raw)=input["tool_input"][key].as_str().filter(|s|!s.is_empty()) else{return Ok(())};
     let resolved=super::resolve_in(&cwd.to_string_lossy(),raw);
     let path=resolved.to_string_lossy();
-    // TS `noteFileToolWrite`: the session's later shell commands are bracketed in this file's repository too.
-    if event=="PreToolUse"{super::shell::note_file_tool_write(session,&resolved);}
     let Some((snapshot,state))=read_now(server,&path)? else{return Ok(())};
     let dir=server.home.join("session-baselines").join(session);
     let name=record_name(&path);
