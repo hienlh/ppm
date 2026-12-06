@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import {
-  addressWithoutEnrolLink, hasHeldEnrolCode, holdEnrolCode, parseEnrolLink, relayEnrolLinkFromAddress,
+  addressWithoutEnrolLink, dropHeldEnrolCode, hasHeldEnrolCode, holdEnrolCode, parseEnrolLink, relayEnrolLinkFromAddress,
   resetHeldEnrolCodeForTests, takeEnrolCode,
 } from "../../../../src/web/remote-viewer/console-host/console-host-enrol-link";
 
@@ -38,6 +38,12 @@ describe("enrolment QR links", () => {
     expect(hasHeldEnrolCode("relay")).toBe(true);
     expect(takeEnrolCode("relay")).toBe("7K3M9QXR2ABP");
     expect(takeEnrolCode("relay")).toBeNull();
+  });
+
+  it("an opened session drops a code no form took, so it stops steering openings", () => {
+    holdEnrolCode({ path: "relay", code: "7K3M9QXR2ABP" });
+    dropHeldEnrolCode();
+    expect(hasHeldEnrolCode("relay")).toBe(false);
   });
 
   it("a code with no path goes to whichever form asks first", () => {

@@ -306,6 +306,21 @@ function Clear-Screen {
   if ($env:WT_SESSION) { [Console]::Write("$([char]27)[3J") }
 }
 
+# `enroll-code` through the exe: the reply's code and refusal, and the QR lines that follow it.
+# The QR code is block characters, so the exe's output is read as UTF-8, not the console code page.
+function Invoke-EnrollCodeExe([string[]]$Arguments) {
+  $previousEncoding = $null
+  try { $previousEncoding = [Console]::OutputEncoding; [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { $previousEncoding = $null }
+  try { $run = Invoke-ConsoleHostExe $Arguments } finally { if ($previousEncoding) { try { [Console]::OutputEncoding = $previousEncoding } catch { } } }
+  $code = $null
+  $why = $null
+  if ($run.lines.Count -gt 0) {
+    try { $reply = $run.lines[0] | ConvertFrom-Json; $code = $reply.code; $why = $reply.error } catch { $code = $null }
+  }
+  if ($run.code -ne 0) { $code = $null }
+  [pscustomobject]@{ code = $code; why = $why; lines = $run.lines }
+}
+
 # One code per path, each on a cleared screen, never stored and never in the summary: the
 # screenshot people take of the result must not contain a code. Under each code the exe draws a QR
 # code of the enrollment link when it knows the page: a phone scans it instead of typing the code.
@@ -319,16 +334,16 @@ function Show-EnrollCodes([string[]]$Paths, [string]$PpmUrl = '') {
     Clear-Screen
     $exeArgs = @('enroll-code', $p)
     if ($p -eq 'relay' -and $PpmUrl) { $exeArgs += $PpmUrl }
-    # The QR code is block characters: read the exe's output as UTF-8, not the console code page.
-    $previousEncoding = $null
-    try { $previousEncoding = [Console]::OutputEncoding; [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { $previousEncoding = $null }
-    try { $r = Invoke-ConsoleHostExe $exeArgs } finally { if ($previousEncoding) { try { [Console]::OutputEncoding = $previousEncoding } catch { } } }
-    $code = $null
-    $why = $null
-    if ($r.lines.Count -gt 0) {
-      try { $reply = $r.lines[0] | ConvertFrom-Json; $code = $reply.code; $why = $reply.error } catch { $code = $null }
+    $r = Invoke-EnrollCodeExe $exeArgs
+    # A PPM address the service refused (plain HTTP, a quick tunnel, an IP) refuses the whole request
+    # before any code exists: ask again without it, so the install still shows a code.
+    if ($r.code -eq $null -and $exeArgs.Count -gt 2 -and "$($r.why)" -like 'ppmOrigin*') {
+      Write-Host ("No QR code for the relay: {0}" -f $r.why)
+      Write-Host ''
+      $r = Invoke-EnrollCodeExe @('enroll-code', $p)
     }
-    if ($r.code -ne 0) { $code = $null }
+    $code = $r.code
+    $why = $r.why
     if ($code) {
       Write-Host ("Enrollment code for the {0} path (shown once). Do NOT take a screenshot now." -f $p)
       Write-Host ''
@@ -351,7 +366,6 @@ function Show-EnrollCodes([string[]]$Paths, [string]$PpmUrl = '') {
     Clear-Screen
     $code = $null
     $r = $null
-    $reply = $null
   }
 }
 

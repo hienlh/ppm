@@ -118,8 +118,10 @@ a code from <issuer>`, the issuer being `an administrator (admin pipe)` or `<Pat
 An enrollment link carries the code in its fragment, which no server sees: `https://<PPM>/?consoleHostEnrol=relay#code=<code>`
 for the relay (PPM opens Remote Desktop on the relay and fills the code in), `<service page>/#code=<code>` for the
 direct path and the tunnel door. `enroll-code` prints it as a QR code under its JSON reply when the page is known:
-the relay's needs PPM's address (`enroll-code relay <https://address>`, admin pipe `ppmOrigin`, checked like a relay
-viewer's origin), else the address the newest relay passkey was enrolled on.
+the relay's needs PPM's address (`enroll-code relay <https://address>`, admin pipe `ppmOrigin`: checked like a relay
+viewer's origin, and no IP address, trailing dot or port 0), else a PPM address an administrator gave `set-tunnel`.
+Never an address a relay viewer stated at enrollment, which anyone with a relay session chooses. A session's codes
+never push out an administrator's when a path is full.
 
 - `codeKey = HKDF-SHA-256(ikm = normalized code (ASCII), salt = th, info = "ppm-console-host/1 enroll-code")`, 32 bytes;
 - `codeProof = HMAC-SHA-256(codeKey, "ppm-console-host/1 enroll-client" || 0x00 || th)`;

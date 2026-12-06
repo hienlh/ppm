@@ -3,6 +3,7 @@
 //! loop asks it, per message, what the current session may do.
 
 use crate::credential_store::CredentialStore;
+pub use crate::enroll_codes::ADMIN_ISSUER;
 use crate::enroll_codes::{new_code, EnrollCode, EnrollCodes, MAX_PER_SESSION};
 use crate::frame_link::FrameLink;
 use crate::handshake::{confirm_challenge, Hash, Path};
@@ -76,8 +77,6 @@ pub const TUNNEL_FAILURES_BEFORE_CODE_REVOKE: u32 = 20;
 const REFUSALS_LOGGED_PER_MINUTE: u32 = 20;
 /// Text a viewer controls (an origin, a message type) is cut to this length in the log.
 const MAX_LOGGED_DETAIL: usize = 160;
-/// Who issued a code that came through the admin pipe (or developer mode), as the log names it.
-pub const ADMIN_ISSUER: &str = "an administrator (admin pipe)";
 
 fn clip(s: &str) -> String {
     let mut out: String = s.chars().take(MAX_LOGGED_DETAIL).collect();
@@ -238,20 +237,21 @@ impl Gatekeeper {
         Ok(self.issue_code_by(Path::Relay, now_ms, &issued_by))
     }
 
-    /// The PPM address the newest relay passkey was enrolled on: where a relay enrollment link
-    /// points when the administrator gave none.
-    pub fn latest_relay_origin(&self) -> Option<String> {
-        let st = self.lock();
-        st.credentials.credentials.iter().filter(|c| c.path == Path::Relay).max_by_key(|c| c.enrolled_at).map(|c| c.origin.clone())
-    }
-
     /// The enrollment link for `code` (see [`crate::enroll_codes::enroll_link`]), or `None` when the
-    /// page it would open is not known: a relay code with no PPM address given and no relay passkey
-    /// yet, a direct code before the machine has a MagicDNS name, a tunnel code with no door.
-    /// `ppm_origin` must already have passed [`crate::enroll_codes::ppm_link_origin`].
+    /// page it would open is not known: a relay code with no PPM address, a direct code before the
+    /// machine has a MagicDNS name, a tunnel code with no door. `ppm_origin` must already have passed
+    /// [`crate::enroll_codes::ppm_link_origin`].
+    ///
+    /// A relay link without `ppm_origin` falls back only to an address an administrator set (the PPM
+    /// addresses given to `set-tunnel`), never to one a relay viewer stated when it enrolled: anyone
+    /// with a relay session can enrol a passkey under a domain of their own, and the next QR code
+    /// would then send its code there.
     pub fn enroll_link(&self, path: Path, code: &str, ppm_origin: Option<&str>) -> Option<String> {
         let base = match path {
-            Path::Relay => ppm_origin.map(str::to_string).or_else(|| self.latest_relay_origin()),
+            Path::Relay => ppm_origin.map(str::to_string).or_else(|| {
+                let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+                id.tunnel.as_ref().and_then(|t| t.ppm_origins.iter().find_map(|o| crate::enroll_codes::ppm_link_origin(o).ok()))
+            }),
             Path::Direct => Some(self.identity.read().unwrap_or_else(|e| e.into_inner()).direct_origin.clone()).filter(|o| o.starts_with("https://")),
             Path::Tunnel => self.identity.read().unwrap_or_else(|e| e.into_inner()).tunnel.as_ref().map(|t| t.origin.clone()),
         }?;

@@ -22,6 +22,7 @@ import { codecFromAccessUnit } from "./h264-codec-from-access-unit";
 import { toConsoleMessages } from "./console-input-mapper";
 import { nextDisplayId, toViewerDisplays } from "./console-host-displays";
 import type { RelayCodeState } from "./console-host-relay-code";
+import { dropHeldEnrolCode } from "./console-host-enrol-link";
 
 /** How long to wait for the service's `enroll-code` before saying it did not answer. */
 const RELAY_CODE_TIMEOUT_MS = 8_000;
@@ -231,12 +232,12 @@ export function useConsoleHostConnection(
         }
         // A code request the machine refused (one session gets three codes at most): shown in the
         // code panel, not as an input refusal.
-        if (relayCodeAsking.current && (msg.reason === "rate-limited" || msg.reason === "needs-direct")) {
+        if (relayCodeAsking.current && (msg.reason === "rate-limited" || msg.reason === "needs-direct" || msg.reason === "unsupported")) {
           relayCodeAsking.current = false;
           if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
           setRelayCode({ status: "error", message: msg.reason === "rate-limited"
             ? "This session has already given out three codes. Run enroll-code relay at the machine for more."
-            : "This connection may not give out codes." });
+            : msg.reason === "needs-direct" ? "This connection may not give out codes." : "The machine did not give a code. Try again." });
           return;
         }
         setLastBlocked({ reason: msg.reason, surface: msg.surface, at: Date.now() });
@@ -283,6 +284,7 @@ export function useConsoleHostConnection(
       {
         onState: (s, d) => { setTransportState(s); setDetail(d ?? null); },
         onSession: (s) => {
+          dropHeldEnrolCode();
           setSession(s);
           setPasskeyId(passkeyShortId(s, t.sessionCredential));
           setCursorOn(true);

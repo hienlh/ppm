@@ -66,6 +66,12 @@ export function takeEnrolCode(path: Path): string | null {
   return code;
 }
 
+/** A session opened (the device was enrolled already, or just was): a code still held is not
+ *  needed, and must not keep steering later openings onto the relay. */
+export function dropHeldEnrolCode(): void {
+  held = null;
+}
+
 /** For tests only. */
 export function resetHeldEnrolCodeForTests(): void {
   held = null;

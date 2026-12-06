@@ -15,6 +15,8 @@ pub const MAX_LIVE_PER_PATH: usize = 4;
 /// Codes one session may ask for. A session that wants more is either spamming or stuck in a loop;
 /// an administrator can still issue more through the admin pipe.
 pub const MAX_PER_SESSION: u32 = 3;
+/// Who issued a code that came through the admin pipe (or developer mode), as the log names it.
+pub const ADMIN_ISSUER: &str = "an administrator (admin pipe)";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,8 +46,23 @@ pub fn new_code(random: impl FnOnce(&mut [u8; CODE_LEN])) -> String {
 /// the same rule the relay checks a viewer's origin with at enrollment. A trailing `/` is dropped.
 pub fn ppm_link_origin(input: &str) -> Result<String, String> {
     let origin = input.trim().trim_end_matches('/');
-    let host = origin.strip_prefix("https://").map(|rest| rest.rsplit_once(':').map_or(rest, |(h, _)| h));
-    crate::handshake_checks::relay_enrollment_origin(host, Some(origin)).map(|(_, o)| o)
+    let rest = origin.strip_prefix("https://");
+    let (host, port) = match rest.map(|r| r.rsplit_once(':')) {
+        Some(Some((h, p))) => (Some(h), Some(p)),
+        Some(None) => (rest, None),
+        None => (None, None),
+    };
+    let checked = crate::handshake_checks::relay_enrollment_origin(host, Some(origin)).map(|(_, o)| o)?;
+    // Stricter than a viewer's origin, since an administrator types this: a trailing dot would slip
+    // a quick tunnel's name past the suffix check, and a passkey cannot be bound to an IP address.
+    let host = host.unwrap_or_default();
+    if host.ends_with('.') || host.split('.').all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit())) {
+        return Err("PPM's address must be a stable domain name, not an IP address or a name ending in a dot".into());
+    }
+    if port.is_some_and(|p| p.parse::<u16>().map_or(true, |n| n == 0)) {
+        return Err("PPM's address has a port out of range".into());
+    }
+    Ok(checked)
 }
 
 /// The link a phone opens by scanning the installer's QR code. `base` is the page the code is
@@ -67,9 +84,16 @@ impl EnrollCodes {
 
     pub fn issue(&mut self, code: String, path: Path, now_ms: u64, issued_by: &str) -> EnrollCode {
         self.forget_expired(now_ms);
+        // A session's codes never push out an administrator's: the issuer's own oldest code goes
+        // first, then the oldest a session asked for, and an administrator's only when nothing else
+        // is left to drop.
         while self.codes.iter().filter(|c| c.path == path).count() >= MAX_LIVE_PER_PATH {
-            let oldest = self.codes.iter().position(|c| c.path == path).expect("counted above");
-            self.codes.remove(oldest);
+            let on_path = |c: &&EnrollCode| c.path == path;
+            let victim = self.codes.iter().filter(on_path).position(|c| c.issued_by == issued_by)
+                .or_else(|| self.codes.iter().filter(on_path).position(|c| c.issued_by != ADMIN_ISSUER))
+                .unwrap_or(0);
+            let index = self.codes.iter().enumerate().filter(|(_, c)| c.path == path).nth(victim).map(|(i, _)| i).expect("counted above");
+            self.codes.remove(index);
         }
         let entry = EnrollCode { code, path, expires_at_ms: now_ms + CODE_LIFETIME_MS, issued_by: issued_by.to_string() };
         self.codes.push(entry.clone());
@@ -154,9 +178,23 @@ mod tests {
     fn a_relay_link_points_only_at_a_stable_https_ppm() {
         assert_eq!(ppm_link_origin(" https://PC.Example.com/ ").as_deref(), Ok("https://pc.example.com"));
         assert_eq!(ppm_link_origin("https://pc.example.com:8443").as_deref(), Ok("https://pc.example.com:8443"));
-        for bad in ["http://pc.example.com", "https://x.trycloudflare.com", "https://pc.example.com/app", "https://localhost", "pc.example.com", ""] {
+        for bad in ["http://pc.example.com", "https://x.trycloudflare.com", "https://x.trycloudflare.com.", "https://pc.example.com/app", "https://localhost", "pc.example.com", "", "https://192.168.1.5", "https://pc.example.com:0", "https://pc.example.com:70000", "https://u@pc.example.com"] {
             assert!(ppm_link_origin(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_session_never_pushes_out_an_administrators_code() {
+        let mut codes = EnrollCodes::default();
+        codes.issue("AAAAAAAAAAA1".into(), Path::Relay, 0, ADMIN_ISSUER);
+        for c in ["BBBBBBBBBBB1", "BBBBBBBBBBB2", "BBBBBBBBBBB3"] {
+            codes.issue(c.into(), Path::Relay, 0, "Relay passkey aaaaaaaa (a)");
+        }
+        // Another session fills the path: a session's code goes, the administrator's stays.
+        codes.issue("CCCCCCCCCCC1".into(), Path::Relay, 0, "Relay passkey cccccccc (c)");
+        assert!(codes.redeem(Path::Relay, &proof("AAAAAAAAAAA1"), &TH, 1).is_some(), "the administrator's code is still live");
+        assert!(codes.redeem(Path::Relay, &proof("BBBBBBBBBBB1"), &TH, 1).is_none(), "the oldest session code was dropped");
+        assert!(codes.redeem(Path::Relay, &proof("CCCCCCCCCCC1"), &TH, 1).is_some());
     }
 
     #[test]

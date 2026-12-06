@@ -107,7 +107,8 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
               That happens after the console host is reinstalled — or when something sits between you and the machine.
               If you did not reinstall it, stop here. Otherwise enrol this device again with a new code.
             </p>
-            <EnrollForm path={path} busy={busy} onSubmit={(code, name) => void run(() => onEnroll(code, name))} />
+            {/* Never filled in from a link here: this screen exists to make someone stop and think. */}
+            <EnrollForm path={path} busy={busy} takeLinkCode={false} onSubmit={(code, name) => void run(() => onEnroll(code, name))} />
           </>
         )}
         {state === "needs-enroll" && (() => {
@@ -180,10 +181,10 @@ function Status({ icon, title }: { icon: React.ReactNode; title: string }) {
   );
 }
 
-function EnrollForm({ path, busy, onSubmit }: { path: Path; busy: boolean; onSubmit: (code: string, name?: string) => void }) {
+function EnrollForm({ path, busy, onSubmit, takeLinkCode = true }: { path: Path; busy: boolean; onSubmit: (code: string, name?: string) => void; takeLinkCode?: boolean }) {
   // A code a scanned QR code brought in (`console-host-enrol-link.ts`), taken once: the form is the
   // first place it is shown, and the person still has to press Enrol.
-  const [fromLink] = useState(() => { const c = takeEnrolCode(path); return c ? formatEnrollCode(c) : null; });
+  const [fromLink] = useState(() => { const c = takeLinkCode ? takeEnrolCode(path) : null; return c ? formatEnrollCode(c) : null; });
   const [code, setCode] = useState(fromLink ?? "");
   const [name, setName] = useState("");
   return (
