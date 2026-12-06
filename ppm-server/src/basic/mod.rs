@@ -31,6 +31,7 @@ pub mod settings_store;
 pub mod subagent_merge;
 mod subagent_stream;
 pub mod system_info;
+pub mod protected_pids;
 pub mod system_procs;
 pub mod tags;
 pub mod theme_import;
