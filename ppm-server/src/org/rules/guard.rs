@@ -1070,11 +1070,11 @@ pub(crate) async fn check_manager_rules(s: &Server, session_id: &str) {
                     hold_locked(s, &t, &rules, text, hash, reason, None).await;
                 }
                 diff::RulesChange::Additions(added_lines) => {
-                    let org_on = api::db(s.clone(), |db| enabled(db))
-                        .await
-                        .unwrap_or(false);
                     let approved = rules.approved.as_deref().unwrap_or("");
-                    match check_added_lines(s, approved, &accepted, &text, org_on).await {
+                    // Judged as the manager's own rules, chart on or off (`manager-rules-guard.ts`): the
+                    // project layer reaches no other chat, so a line that orders an action is no duty
+                    // handed to a team.
+                    match check_added_lines(s, approved, &accepted, &text, false).await {
                         CheckVerdict::Hold { reason, detail } => {
                             hold_locked(s, &t, &rules, text, hash, reason, detail).await;
                         }
