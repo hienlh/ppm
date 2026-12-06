@@ -2608,6 +2608,14 @@ static TEST_FLOOD_ON_TAKE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 pub(crate) fn set_test_flood_on_take(folder: &std::path::Path) {
     TEST_FLOOD_ON_TAKE.lock().unwrap().push(folder.to_path_buf());
 }
+/// Chats of one folder that send the same burst when they take a message into the queue behind a running turn: a reader
+/// falls behind during the turn in front, before its own message is taken.
+#[cfg(test)]
+static TEST_FLOOD_ON_QUEUED_ACCEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn set_test_flood_on_queued_accept(folder: &std::path::Path) {
+    TEST_FLOOD_ON_QUEUED_ACCEPT.lock().unwrap().push(folder.to_path_buf());
+}
 
 /// A chat as scheduled delivery sees it: what it shows now, what it says, and a door for one message.
 #[derive(Clone)]
@@ -4408,6 +4416,12 @@ impl Turn {
             accepted_event["queued"] = json!(queued);
         }
         self.emit(accepted_event);
+        #[cfg(test)]
+        if queued && TEST_FLOOD_ON_QUEUED_ACCEPT.lock().unwrap().iter().any(|f| *f == self.cwd) {
+            for _ in 0..600 {
+                let _ = self.events.send(json!({"type":"test_filler"}));
+            }
+        }
         #[cfg(test)]
         if test_gap_events(&self.cwd) {
             // Another thread's event (a PPM card, a mode change) landing between this and the queue it goes into.

@@ -772,3 +772,28 @@ async fn a_reader_that_lags_past_its_turns_start_finds_it_and_says_it_lagged() {
     assert!(started.elapsed() < Duration::from_secs(10), "found at once, not after the start guard: {:?}", started.elapsed());
     drop(st.tmp);
 }
+
+/// The reader falls behind during the person's turn in front, before its own message is taken: everything it missed was
+/// that turn's, so its own turn, read whole, is a plain success.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reader_that_lags_only_during_the_turn_in_front_reports_its_own_turn_as_usual() {
+    let st = setup(json!([]));
+    set_test_flood_on_queued_accept(&st.proj);
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    chat.submit(json!({"type":"message","content":"person","permissionMode":"default","clientMessageId":"person-1","_fromUserSocket":true}))
+        .unwrap();
+    let mut request = Request::new("internal", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        internal_turn::run(&chat, &request, Duration::from_secs(60), |_| {}, std::future::pending()),
+    )
+    .await
+    .expect("the internal turn ends");
+    assert!(out.ok, "{out:?}");
+    assert_eq!(out.text, "answer 2");
+    assert_eq!(out.error, None);
+    drop(st.tmp);
+}

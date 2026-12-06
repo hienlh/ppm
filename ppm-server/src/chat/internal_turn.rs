@@ -201,8 +201,11 @@ pub(crate) async fn run(
     let quiet = tokio::time::sleep(far);
     tokio::pin!(deadline, guard, stop, quiet);
     let (mut stop_done, mut answered) = (false, false);
-    // The reader fell more than the chat's 512 buffered events behind: what it missed may have been this turn's.
+    // The reader fell more than the chat's 512 buffered events behind during this message's turn (or as it began), so
+    // what it missed may have been the turn's. A lag before the message was taken lost only other turns' events.
     let mut lagged = false;
+    // It fell behind before its turn: if the guard then finds nothing, that is why.
+    let mut lagged_waiting = false;
     let mut bind = Bind::Waiting;
     loop {
         tokio::select! {
@@ -210,7 +213,6 @@ pub(crate) async fn run(
                 let event = match event {
                     Ok(e) => e,
                     Err(RecvError::Lagged(_)) => {
-                        lagged = true;
                         guard.as_mut().reset(tokio::time::Instant::now() + START_GUARD);
                         // Its `user_message` or `message_accepted` may be among what was missed: the actor took it if
                         // it is the message the actor took last.
@@ -219,6 +221,11 @@ pub(crate) async fn run(
                             if let Some(first) = limits.first_event {
                                 quiet.as_mut().reset(tokio::time::Instant::now() + first);
                             }
+                        }
+                        if bind == Bind::Ours {
+                            lagged = true;
+                        } else {
+                            lagged_waiting = true;
                         }
                         continue;
                     }
@@ -325,7 +332,7 @@ pub(crate) async fn run(
                 if bind != Bind::Ours {
                     chat.withdraw(&client);
                 }
-                let why = if lagged { LAGGED } else { "PPM did not start the turn" };
+                let why = if lagged || lagged_waiting { LAGGED } else { "PPM did not start the turn" };
                 out.error = Some(last_error.unwrap_or_else(|| why.into()));
                 break;
             }

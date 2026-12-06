@@ -355,6 +355,11 @@ the install, which belong to the step 8 chat.
     has begun. Its answer is reported as an error that says PPM lagged, since part of the turn may be missing, and
     the start guard also covers a `done` lost the same way. Before, the reader went on waiting and the start guard
     answered "PPM did not start the turn" about 15 s after the chat went idle.
+    Only a lag during its own turn (or the one that hides its start) counts: one during the turn in front loses only
+    that turn's events, and its own turn then reports as usual. If the reader lags past its own `user_message` and the
+    actor has already taken another message (a steered one, the next turn), `taken` no longer names it: it stays
+    waiting and the start guard ends it once the chat is idle, with the lag as the reason. The text is lost but nothing
+    hangs; rare, and accepted.
 - **Group members and the router run in the group's folder** (`OpenPolicy::ExistingProjectIn`, `open_for_delivery_in`):
   an ordinary chat of the group's project whose CLI starts in `group.projectPath`, which can differ from the
   project's own path (TS creates the session with the group's `projectPath`; p8-group checks it). A chat already open
@@ -397,6 +402,7 @@ the install, which belong to the step 8 chat.
 | (added) Stop or the time limit while waiting withdraws the message; the turn in front is untouched | `chat::socket::internal_tests::{stopping_a_message_that_waits_behind_a_persons_turn_withdraws_it, a_message_that_times_out_behind_a_persons_turn_is_withdrawn}` |
 | (added) Another thread's event between `message_accepted` and the queue; Stop after it | `chat::socket::internal_tests::{an_event_landing_between_accept_and_queue_leaves_the_internal_turn_its_own_answer, stopping_after_an_event_landed_between_accept_and_queue_still_leaves_the_turn_in_front}` |
 | (added) A reader that lags past its turn's start | `chat::socket::internal_tests::a_reader_that_lags_past_its_turns_start_finds_it_and_says_it_lagged` |
+| (added) A reader that lags only during the turn in front | `chat::socket::internal_tests::a_reader_that_lags_only_during_the_turn_in_front_reports_its_own_turn_as_usual` |
 
 ### Results
 
@@ -424,8 +430,8 @@ place of that CLI. The suite's agent cases (`/proxy/claude/v1/*`, D-d) pass both
 above they failed with the switch on.
 
 After the review fixes (turn bound by message id, then `message_accepted.queued` and the lag check), on main with the
-runner fix `dc990f19`: full `ppm-server` run 2291 passed, 0 failed, 1 ignored; binary `~/.cache/ppm-rs-turns-gap-bin`,
-seconds off / on: p8-group 3 / 3, p8-schedules 47 / 60, p5-chat 29 / 29, p10-proxy 7 / 6 (79 pass, 0 fail both ways).
+runner fix `dc990f19`: full `ppm-server` run 2292 passed, 0 failed, 1 ignored; binary `~/.cache/ppm-rs-turns-lag2-bin`,
+seconds off / on: p8-group 4 / 3, p8-schedules 45 / 60, p5-chat 28 / 30, p10-proxy 6 / 7 (79 pass, 0 fail both ways).
 
 Who started each Claude CLI (a `/proc` watcher keyed on the binary's inode, comm only, no argv kept), one run each:
 
