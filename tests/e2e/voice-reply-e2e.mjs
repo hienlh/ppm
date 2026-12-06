@@ -61,7 +61,15 @@ const kit = {
 };
 const shot = (page, name) => page.screenshot({ path: join(shots, `${name}.png`) });
 const ANSWER = "Dạ anh, em đã sửa xong lỗi **middleware** cho `Bun.serve` rồi ạ.\n\n| Việc | Trạng thái |\n|---|---|\n| ppm/161 | xong |\n\nCòn 3 việc nhỏ, chi tiết ở PR #128.";
-const voiceReply = (page) => page.locator("[data-voice-reply]");
+/** The Listen button of the newest answer, and its state: idle, making, ready or playing. */
+const lastListen = (page) => page.locator("[data-listen-state]").last();
+const listenState = (page) => lastListen(page).getAttribute("data-listen-state");
+/** Waits until the newest answer's Listen button is in one of `states`; answers the state. */
+const listenReaches = (page, states, label, timeout = 120000) =>
+  until(label, async () => { const s = await listenState(page).catch(() => null); return states.includes(s) ? s : null; }, timeout, 100);
+const putReplySettings = (install, patch) => fetch(`${install.web}/api/speech/voice-reply-settings`, {
+  method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch),
+}).then((r) => { assert.ok(r.ok, `settings: ${r.status}`); });
 
 function startFakeTelegram() {
   return new Promise((resolveStart, reject) => {
@@ -158,7 +166,7 @@ try {
         const { page, context } = await openChat({ browser, web: install.web, install, device, title: "Intro" });
         await row(page).waitFor({ timeout: 30000 });
         assert.equal(await row(page).getByRole("switch").isChecked(), false, "the switch starts off, as recommended");
-        assert.ok((await row(page).innerText()).includes("Answers read aloud"));
+        assert.ok((await row(page).innerText()).includes("Auto-listen to answers"));
         await settle(page, 600);
         await shot(page, `${phone ? "phone" : "desktop"}-00-new-features-voice-replies`);
         if (phone) {
@@ -186,7 +194,7 @@ try {
       assert.equal(state.settings.enabled, true);
       kit.record("engine installed through the real install path from the pinned archives", { waitedMs });
 
-      await kit.scenario("R1 voice message in PPM: written answer, then a voice reply that plays here", async () => {
+      await kit.scenario("R1 voice message with Auto-listen: written answer, then its reply, playing here, with no reload", async () => {
         await install.test("/reply", { text: ANSWER });
         const { page, context, errors } = await openChat({ browser, web: install.web, install, title: "Voice reply" });
         await recordVoice(page, 3);
@@ -197,14 +205,14 @@ try {
         await sendButton(page).click();
         await page.getByText("Còn 3 việc nhỏ", { exact: false }).first().waitFor({ timeout: 30000 });
         const textAt = Date.now();
-        await voiceReply(page).first().waitFor({ timeout: 120000 });
+        assert.equal(await listenState(page), "idle", "Listen is beside Copy as soon as the answer is written");
+        const reached = await listenReaches(page, ["ready", "playing"], "the reply reaches the answer on screen, no reload");
         const voiceAt = Date.now();
         measures.ppmTextMs = textAt - sentAt;
         measures.ppmVoiceAfterTextMs = voiceAt - textAt;
-        const playing = await until("the reply plays by itself", async () =>
-          (await page.getByRole("button", { name: "Pause voice message" }).count()) > 0 || null, 15000).catch(() => false);
-        await settle(page, 1200);
-        await shot(page, "desktop-02-chat-voice-reply");
+        const playing = reached === "playing" || await until("the reply plays by itself", async () => (await listenState(page)) === "playing" || null, 8000).catch(() => false);
+        await settle(page, 600);
+        await shot(page, "desktop-02-chat-listen");
         const spoken = (await install.haikuCalls()).filter((c) => c.kind === "spoken");
         assert.equal(spoken.length, 1, "one Haiku call wrote the spoken version (the answer has numbers and a table)");
         const files = await storedReplies(install);
@@ -213,12 +221,14 @@ try {
         assert.ok(head.startsWith("OggS") && head.includes("OpusHead"), "it is Ogg/Opus");
         await copyFile(files[0], join(shots, "sample-ppm-voice-reply.ogg"));
         assert.deepEqual(errors, [], "no page errors");
-        kit.record("R1: answer text, then a voice reply under it, stored as Ogg/Opus", { textMs: measures.ppmTextMs, voiceAfterTextMs: measures.ppmVoiceAfterTextMs, autoplayed: !!playing });
+        kit.record("R1: answer text, then its reply on the answer's Listen button with no reload, stored as Ogg/Opus", { textMs: measures.ppmTextMs, voiceAfterTextMs: measures.ppmVoiceAfterTextMs, autoplayed: !!playing });
+        if (await listenState(page) === "playing") await lastListen(page).click();
 
         await gotoApp(page);
-        await voiceReply(page).first().waitFor({ timeout: 30000 });
-        assert.equal(await page.getByRole("button", { name: "Pause voice message" }).count(), 0, "a reload does not play it again");
-        kit.record("R1: the voice reply is still under the answer after a reload, and does not play by itself");
+        await listenReaches(page, ["ready", "playing"], "the reply found again after a reload", 30000);
+        await page.waitForTimeout(1500);
+        assert.equal(await listenState(page), "ready", "a reload does not play it again");
+        kit.record("R1: after a reload the answer's Listen button still has its reply, and nothing plays by itself");
 
         // The same chat on a phone.
         const phone = await browser.newContext({ ...PHONE, serviceWorkers: "block" });
@@ -226,22 +236,75 @@ try {
         const phonePage = await phone.newPage();
         current.page = phonePage;
         await gotoApp(phonePage, page.url());
-        await voiceReply(phonePage).first().waitFor({ timeout: 30000 });
-        await voiceReply(phonePage).first().scrollIntoViewIfNeeded();
-        await settle(phonePage, 800);
-        await shot(phonePage, "phone-02-chat-voice-reply");
+        await listenReaches(phonePage, ["ready"], "the Listen button on the phone", 30000);
+        await lastListen(phonePage).scrollIntoViewIfNeeded();
+        const box = await lastListen(phonePage).boundingBox();
+        assert.ok(box && Math.round(box.height) === 22, `a 22 px icon button on a phone (${box?.height})`);
+        await settle(phonePage, 600);
+        await shot(phonePage, "phone-02-chat-listen");
         await phone.close();
-        kit.record("R1: the voice reply on a 390 px phone");
+        const desktopBox = await lastListen(page).boundingBox();
+        assert.ok(desktopBox && Math.round(desktopBox.height) === 24, `a 24 px icon button on a desktop (${desktopBox?.height})`);
+        kit.record("R1: Listen beside Copy, 24 px on a desktop and 22 px on a 390 px phone");
 
-        await kit.scenario("R2 typed message after a voice message: no voice reply", async () => {
-          const before = await voiceReply(page).count();
+        await kit.scenario("R2 typed message, Auto-listen after a voice message: nothing is made by itself", async () => {
+          const before = (await storedReplies(install)).length;
           await install.test("/reply", { text: "Dạ, em ghi nhận rồi ạ." });
           await composer(page).fill("chỉ gõ chữ thôi");
           await sendButton(page).click();
           await page.getByText("em ghi nhận rồi").first().waitFor({ timeout: 30000 });
-          await page.waitForTimeout(15000);
-          assert.equal(await voiceReply(page).count(), before, "no voice reply for a typed message");
-          kit.record("R2: a typed message gets no voice reply under \"after a voice message\"");
+          await page.waitForTimeout(12000);
+          assert.equal((await storedReplies(install)).length, before, "no reply made for a typed message");
+          assert.equal(await listenState(page), "idle", "its Listen button waits for a press");
+          kit.record("R2: a typed message gets no reply by itself under \"after a voice message\", only an idle Listen button");
+        });
+
+        await kit.scenario("A typed message, Auto-listen after every message: the reply reaches the answer with no reload", async () => {
+          // The trial's case: "after every message", typing. The reply was stored under the turn id
+          // alone, which an answer still on screen from the stream does not have yet.
+          await putReplySettings(install, { when: "always" });
+          await install.test("/reply", { text: "Dạ anh, em đọc cho anh nghe đây ạ." });
+          const url = page.url();
+          await composer(page).fill("anh đang trên máy bay, đọc cho anh nghe");
+          await sendButton(page).click();
+          await page.getByText("em đọc cho anh nghe đây").first().waitFor({ timeout: 30000 });
+          const t0 = Date.now();
+          await listenReaches(page, ["ready", "playing"], "the reply on the answer just written, without a reload", 120000);
+          assert.equal(page.url(), url, "the page was not reloaded");
+          kit.record("A: with Auto-listen after every message, a typed message's reply reaches its answer without a reload", { afterTextMs: Date.now() - t0 });
+          await putReplySettings(install, { when: "voice" });
+        });
+
+        await kit.scenario("L Listen with Auto-listen off: pressed, made, played, kept", async () => {
+          await putReplySettings(install, { enabled: false });
+          await install.test("/reply", { text: "Dạ, em đã gửi bản tổng hợp cho anh rồi ạ. Anh xem khi rảnh nhé." });
+          await composer(page).fill("gửi giúp anh bản tổng hợp");
+          await sendButton(page).click();
+          await page.getByText("bản tổng hợp cho anh").first().waitFor({ timeout: 30000 });
+          const before = (await storedReplies(install)).length;
+          await page.waitForTimeout(6000);
+          assert.equal((await storedReplies(install)).length, before, "nothing is made until Listen is pressed");
+          assert.equal(await listenState(page), "idle");
+          const speak = page.waitForResponse((r) => r.url().endsWith("/api/speech/voice-replies/speak"), { timeout: 120000 });
+          const pressedAt = Date.now();
+          await lastListen(page).click();
+          await listenReaches(page, ["making", "playing", "ready"], "Listen shows it is reading the answer aloud", 10000);
+          const res = await speak;
+          assert.equal(res.status(), 200, "the answer was read aloud on the host");
+          const madeAt = Date.now();
+          await listenReaches(page, ["playing", "ready"], "Listen plays the reply", 20000);
+          assert.equal((await storedReplies(install)).length, before + 1, "one reply made");
+          if (await listenState(page) === "playing") {
+            await lastListen(page).click();
+            await listenReaches(page, ["ready"], "pressing again stops it", 5000);
+          }
+          await gotoApp(page);
+          await listenReaches(page, ["ready"], "after a reload the answer still has its reply", 30000);
+          await lastListen(page).click();
+          await page.waitForTimeout(1500);
+          assert.equal((await storedReplies(install)).length, before + 1, "a second press plays the kept reply, it makes none");
+          kit.record("L: with Auto-listen off, Listen makes the reply on a press, plays it, stops it, and keeps it after a reload", { makeMs: madeAt - pressedAt });
+          await putReplySettings(install, { enabled: true });
         });
 
         // Settings with the engine installed.

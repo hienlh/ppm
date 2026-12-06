@@ -15,8 +15,13 @@ const SAFE_ID = /^[A-Za-z0-9._-]{1,200}$/;
 
 export const voiceRepliesDir = () => resolve(getPpmDir(), "voice-replies");
 
+/** A session id this index can name a file after. */
+export function isVoiceReplySessionId(sessionId: string): boolean {
+  return SAFE_ID.test(sessionId) && !sessionId.startsWith(".");
+}
+
 function indexFile(sessionId: string): string | null {
-  return SAFE_ID.test(sessionId) && !sessionId.startsWith(".") ? resolve(voiceRepliesDir(), `${sessionId}.json`) : null;
+  return isVoiceReplySessionId(sessionId) ? resolve(voiceRepliesDir(), `${sessionId}.json`) : null;
 }
 
 /** The session's voice replies by key; entries naming anything but a stored voice file are dropped. */

@@ -1,8 +1,8 @@
 /**
- * Settings → Voice, voice replies: whether an answer to a voice message is also read aloud on this
- * host, after which messages, in which voice, how fast and at which quality — plus installing the
- * engine (the model's license is shown and has to be agreed to before anything downloads), "Listen"
- * to hear a voice, and Remove.
+ * Settings → Voice, voice replies: installing the engine (the model's license is shown and has to
+ * be agreed to before anything downloads), which brings Listen to every answer; Auto-listen, which
+ * reads the answer to a voice message aloud by itself; the voice, speed and quality; "Listen" to
+ * hear a voice; and Remove.
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
@@ -12,7 +12,7 @@ import { TEXT_BUTTON, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { SwitchRow } from "./settings-rows";
 import { ConfirmDialog } from "./assistant/assistant-settings-dialog";
 import {
-  fetchTtsStatus, installTts, previewVoice, putVoiceReplySettings, uninstallTts, type TtsStatusView,
+  fetchTtsStatus, installTts, previewVoice, putVoiceReplySettings, uninstallTts, voiceEngineChanged, type TtsStatusView,
 } from "@/lib/voice-reply-client";
 import type { VoiceReplyPatch } from "../../../shared/voice-reply-settings";
 
@@ -49,6 +49,13 @@ export function VoiceReplySettings() {
     const t = setInterval(() => { void reload(); }, 1000);
     return () => clearInterval(t);
   }, [running, reload]);
+  // An install that finished brings Listen to every answer already on screen.
+  const installed = status?.installed === true;
+  const wasInstalled = useRef(installed);
+  useEffect(() => {
+    if (installed !== wasInstalled.current) voiceEngineChanged();
+    wasInstalled.current = installed;
+  }, [installed]);
 
   if (!status) return null;
 
@@ -81,6 +88,7 @@ export function VoiceReplySettings() {
     setBusy(true);
     try {
       setStatus(await uninstallTts());
+      voiceEngineChanged();
     } catch (e) {
       toast.error("Could not remove it", { description: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -111,8 +119,8 @@ export function VoiceReplySettings() {
       <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-text-3">Voice replies</div>
       <div className="divide-y divide-border-soft overflow-hidden rounded-xl border border-border bg-panel">
         <SwitchRow
-          label="Read answers aloud"
-          note="After you send a voice message, the AI's answer also arrives as a short spoken version, read on this host. The written answer stays as it is."
+          label="Auto-listen"
+          note="Once the voice engine is installed, every answer has a Listen button beside Copy that reads it aloud on this host. With Auto-listen on, the answer to a voice message is read aloud and starts playing by itself. The written answer stays as it is."
           checked={s.enabled === true}
           disabled={busy}
           onChange={(enabled) => void save({ enabled })}
@@ -162,10 +170,10 @@ export function VoiceReplySettings() {
 
         {status.installed && (
           <>
-            <Row label="When">
+            <Row label="Auto-listen after">
               <Select
                 value={s.when}
-                label="When to read answers aloud"
+                label="Which answers Auto-listen reads aloud"
                 disabled={busy}
                 options={[["voice", "After a voice message"], ["always", "After every message"]]}
                 onChange={(when) => void save({ when: when as "voice" | "always" })}
@@ -195,7 +203,7 @@ export function VoiceReplySettings() {
                 onChange={(speed) => void save({ speed: Number(speed) })}
               />
             </Row>
-            <Row label="Quality" note="Fast reads a reply in about half the time, a little less smoothly.">
+            <Row label="Quality" note="Fast is ready in about half the time, but its speech is noticeably rougher and some words come out wrong.">
               <Select
                 value={s.quality}
                 label="Quality"

@@ -1,43 +1,33 @@
 /**
- * The voice replies of one chat, by key (`voice-reply-events.ts`): read once when the chat opens,
- * then kept current from `voice-reply:ready` on `/ws/global`. A reply that just arrived for a session
- * this tab spoke into is marked to play by itself.
+ * React's view of the page's voice replies (`voice-reply-store.ts`): the reply an answer has, what
+ * is playing, and whether the speech engine is installed here at all.
  */
-import { useEffect, useState } from "react";
-import { fetchVoiceReplies, takeAutoplay } from "@/lib/voice-reply-client";
-import { VOICE_REPLY_READY_EVENT, type VoiceReplyEntry, type VoiceReplyReadyEvent } from "../../shared/voice-reply-events";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import {
+  currentPlayback, subscribeVoiceReplies, voiceRepliesVersion, voiceReplyFor, type Playback,
+} from "@/lib/voice-reply-store";
+import { VOICE_ENGINE_CHANGED_EVENT, voiceEngineInstalled } from "@/lib/voice-reply-client";
+import type { VoiceReplyEntry } from "../../shared/voice-reply-events";
 
-export interface VoiceReplies {
-  byKey: Record<string, VoiceReplyEntry>;
-  /** The path of the reply that should start playing by itself, once. */
-  autoplayPath: string | null;
+/** The reply stored under any of `keys` for this session, kept current as replies arrive. */
+export function useVoiceReplyEntry(sessionId: string | undefined, keys: readonly string[]): VoiceReplyEntry | undefined {
+  useSyncExternalStore(subscribeVoiceReplies, voiceRepliesVersion, voiceRepliesVersion);
+  return sessionId && keys.length ? voiceReplyFor(sessionId, keys) : undefined;
 }
 
-const EMPTY: VoiceReplies = { byKey: {}, autoplayPath: null };
+export function usePlayback(): Playback {
+  return useSyncExternalStore(subscribeVoiceReplies, currentPlayback, currentPlayback);
+}
 
-export function useVoiceReplies(sessionId: string | undefined): VoiceReplies {
-  const [state, setState] = useState<VoiceReplies>(EMPTY);
-
+/** Whether Listen can work on this host: the engine and its model are installed. */
+export function useVoiceEngineInstalled(): boolean {
+  const [installed, setInstalled] = useState(false);
   useEffect(() => {
-    setState(EMPTY);
-    if (!sessionId) return;
     let live = true;
-    fetchVoiceReplies(sessionId)
-      .then((byKey) => { if (live) setState((s) => ({ ...s, byKey: { ...byKey, ...s.byKey } })); })
-      .catch(() => { /* a PPM without voice replies: nothing to draw */ });
-    const onReady = (e: Event) => {
-      const d = (e as CustomEvent<VoiceReplyReadyEvent>).detail;
-      if (!d || d.sessionId !== sessionId) return;
-      const entry: VoiceReplyEntry = { path: d.path, durationSec: d.durationSec, lang: d.lang, sid: d.sid, createdAt: d.createdAt };
-      const autoplay = typeof document !== "undefined" && document.visibilityState === "visible" && takeAutoplay(sessionId);
-      setState((s) => ({
-        byKey: { ...s.byKey, ...Object.fromEntries(d.keys.map((k) => [k, entry])) },
-        autoplayPath: autoplay ? d.path : s.autoplayPath,
-      }));
-    };
-    window.addEventListener(VOICE_REPLY_READY_EVENT, onReady);
-    return () => { live = false; window.removeEventListener(VOICE_REPLY_READY_EVENT, onReady); };
-  }, [sessionId]);
-
-  return state;
+    const read = () => { void voiceEngineInstalled().then((v) => { if (live) setInstalled(v); }); };
+    read();
+    window.addEventListener(VOICE_ENGINE_CHANGED_EVENT, read);
+    return () => { live = false; window.removeEventListener(VOICE_ENGINE_CHANGED_EVENT, read); };
+  }, []);
+  return installed;
 }

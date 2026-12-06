@@ -4,7 +4,7 @@ import { startVoiceReplyFollower } from "../../../../src/services/voice-reply/vo
 import { encodeVoicePart } from "../../../../src/shared/voice-message.ts";
 import { encodeUserWords } from "../../../../src/shared/user-words-block.ts";
 import type { VoiceReplyConfig } from "../../../../src/shared/voice-reply-settings.ts";
-import type { VoiceReplyReadyEvent } from "../../../../src/shared/voice-reply-events.ts";
+import { voiceReplyKeyForText, type VoiceReplyReadyEvent } from "../../../../src/shared/voice-reply-events.ts";
 
 const SESSION = "s-1";
 const VOICE_PATH = "/home/u/.ppm/uploads/ab12cd34-telegram-voice.ogg";
@@ -55,7 +55,7 @@ describe("voice reply follower", () => {
   it("reads the answer to the user's voice message aloud and announces it under both keys", async () => {
     await turn(voiceMessage());
     expect(built).toEqual([{ answer: "Dạ anh, em xong rồi.", sessionId: SESSION, hintLang: "vi" } as never]);
-    expect(records.map((r) => r.key)).toEqual([`voice:${VOICE_PATH}`, "turn:turn-42"]);
+    expect(records.map((r) => r.key)).toEqual([`voice:${VOICE_PATH}`, "turn:turn-42", voiceReplyKeyForText("Dạ anh, em xong rồi.")]);
     expect(emitted).toHaveLength(1);
     expect(emitted[0]).toMatchObject({ sessionId: SESSION, source: "telegram", telegramReady: true, lang: "vi", durationSec: 3.2, sid: 0 });
   });
@@ -67,7 +67,18 @@ describe("voice reply follower", () => {
     await turn("just typed", { origin: "ws" });
     expect(synthCalls).toBe(1);
     expect(emitted[0]!.source).toBe("ws");
-    expect(records.map((r) => r.key)).toEqual(["turn:turn-42"]);
+    expect(records.map((r) => r.key)).toEqual(["turn:turn-42", voiceReplyKeyForText("Dạ anh, em xong rồi.")]);
+  });
+
+  it("stores a typed message's reply under a key the answer still on screen can work out", async () => {
+    // The answer streamed in two text pieces; the chat shows them as two messages joined by a blank
+    // line and has no turn id until history is read back. Before the text key, this reply was only
+    // under `turn:` and appeared after a reload.
+    config = { ...config, when: "always" };
+    await turn("typed on a plane", { origin: "ws", answer: ["Dạ anh,", " em xong rồi."] });
+    const onScreen = ["Dạ anh,", "em xong rồi."].join("\n\n");
+    expect(records.map((r) => r.key)).toContain(voiceReplyKeyForText(onScreen));
+    expect(emitted[0]!.keys).toContain(voiceReplyKeyForText(onScreen));
   });
 
   it("never reads a stopped turn, a schedule's prompt, a script's message or a forwarded card reply", async () => {
@@ -125,7 +136,7 @@ describe("voice reply follower: which answer a reply belongs to", () => {
     newestTurn = "turn-B";
     releaseSynth();
     await Bun.sleep(5);
-    expect(keys).toEqual([`voice:${VOICE_PATH}`, "turn:turn-A"]);
+    expect(keys).toEqual([`voice:${VOICE_PATH}`, "turn:turn-A", voiceReplyKeyForText("Dạ anh.")]);
     expect(got[0]!.anchor).toBe(`anchor-of-${SESSION}-turn-A`);
   });
 

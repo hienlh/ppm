@@ -1,7 +1,8 @@
 /**
- * Voice replies: after a turn the user opened with a voice message (or any message they sent, with
- * "always"), the answer is also read aloud on this host and announced (`voice-reply:ready`), so
- * PPM can play it and the Telegram bridge can send it as a voice note.
+ * Auto-listen: after a turn the user opened with a voice message (or any message they sent, with
+ * "always"), the answer is read aloud on this host by itself and announced (`voice-reply:ready`), so
+ * PPM can play it and the Telegram bridge can send it as a voice note. Without Auto-listen nothing
+ * here runs; the user presses Listen on an answer instead (`POST /api/speech/voice-replies/speak`).
  *
  * Follows the chat lifecycle the way voice self-learning does (`voice-chat-learning.ts`), so it
  * works with no browser open and for Telegram too:
@@ -19,9 +20,7 @@ import { decodeMessageBlocks } from "../../shared/chat-message-blocks.ts";
 import { chatLifecycle, type ChatLifecycle } from "../chat-control/chat-lifecycle.ts";
 import { createLogger } from "../logger.ts";
 import { ownVoicePart } from "../voice-message/voice-hints.ts";
-import {
-  voiceReplyKeyForTurn, voiceReplyKeyForVoice, type VoiceReplyEntry, type VoiceReplyReadyEvent,
-} from "../../shared/voice-reply-events.ts";
+import { voiceReplyKeysOf, type VoiceReplyEntry, type VoiceReplyReadyEvent } from "../../shared/voice-reply-events.ts";
 import type { VoiceReplyConfig } from "../../shared/voice-reply-settings.ts";
 import type { SpokenText } from "./spoken-text.ts";
 import type { SynthesizeInput, VoiceReplyAudio } from "./voice-reply-audio.ts";
@@ -170,14 +169,8 @@ export function startVoiceReplyFollower(deps: VoiceReplyFollowerDeps): () => voi
       const entry: VoiceReplyEntry = {
         path: audio.path, durationSec: Math.round(audio.durationSec * 10) / 10, lang: spoken.lang, sid: config.sid, createdAt: now().toISOString(),
       };
-      const keys: string[] = [];
-      if (f.voicePath) keys.push(voiceReplyKeyForVoice(f.voicePath));
-      const turnId = await turnIdAtEnd;
-      if (turnId) keys.push(voiceReplyKeyForTurn(turnId));
-      if (!keys.length) {
-        log.info("voice reply made but nothing to attach it to (no voice message, no turn index)");
-        return;
-      }
+      // The text key is what an answer still on screen from the stream can find it by.
+      const keys = voiceReplyKeysOf({ text: answer, voicePath: f.voicePath ?? undefined, turnId: await turnIdAtEnd });
       for (const key of keys) deps.record(f.sessionId, key, entry);
       // Times and the route only: what was said never goes into the log.
       log.info(`voice reply ready in ${Date.now() - started} ms (text ${builtMs} ms via ${spoken.via}, speech ${audio.synthMs} ms, ${entry.durationSec} s, ${spoken.lang})`);

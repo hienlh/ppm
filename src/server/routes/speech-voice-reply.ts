@@ -18,8 +18,15 @@ import { ttsLibDir, ttsModelDir, ttsTmpDir } from "../../services/text-to-speech
 import { runTtsSynth, ttsBusy } from "../../services/text-to-speech/tts-synth-runner.ts";
 import { readVoiceReplySettings, updateVoiceReplySettings, voiceReplySteps } from "../../services/voice-reply/voice-reply-settings.ts";
 import { isSpokenLanguage, normalizeVoiceReplyConfig, type VoiceReplyPatch } from "../../shared/voice-reply-settings.ts";
-import { ffmpegAvailable, memoryTooLow } from "../../services/voice-reply/voice-reply-audio.ts";
-import { readVoiceReplies } from "../../services/voice-reply/voice-reply-index.ts";
+import { ffmpegAvailable, memoryTooLow, synthesizeVoiceReply } from "../../services/voice-reply/voice-reply-audio.ts";
+import { isVoiceReplySessionId, readVoiceReplies, recordVoiceReply } from "../../services/voice-reply/voice-reply-index.ts";
+import { buildSpokenText } from "../../services/voice-reply/spoken-text.ts";
+import { spokenLanguageOf } from "../../services/voice-reply/spoken-language-memo.ts";
+import { emitVoiceReplyReady } from "../../services/voice-reply/voice-reply-bus.ts";
+import { voiceReplyKeysOf, type VoiceReplyEntry } from "../../shared/voice-reply-events.ts";
+
+/** Text Listen reads from one answer: as much as a reply made by itself keeps. */
+const MAX_LISTEN_CHARS = 12_000;
 import { settleFeaturesDecidedInSettings } from "../../services/feature-intros.service.ts";
 import { FEATURE_INTROS_CHANGED_EVENT } from "../../shared/feature-intros.ts";
 
@@ -73,6 +80,39 @@ export function registerVoiceReplyRoutes(routes: Hono, broadcast: (event: unknow
     const session = c.req.query("session") ?? "";
     if (!session) return c.json(err("session is required"), 400);
     return c.json(ok(readVoiceReplies(session)));
+  });
+
+  /**
+   * POST /api/speech/voice-replies/speak { session, text, turnId? } → { entry, keys }: Listen beside
+   * Copy. Reads that answer aloud now (or hands back the reply it already has) and stores it under
+   * the answer's text key, so the button finds it again after a reload. The text is the answer as
+   * the chat shows it; it goes through the same spoken-text rules (vault scrub, Haiku) as a reply
+   * made by itself.
+   */
+  routes.post("/voice-replies/speak", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { session?: unknown; text?: unknown; turnId?: unknown } | null;
+    const session = typeof body?.session === "string" ? body.session : "";
+    const text = typeof body?.text === "string" ? body.text.slice(0, MAX_LISTEN_CHARS) : "";
+    if (!isVoiceReplySessionId(session)) return c.json(err("session is required"), 400);
+    if (!text.trim()) return c.json(err("text is required"), 400);
+    const turnId = typeof body?.turnId === "string" && /^[\w:.-]{1,200}$/.test(body.turnId) ? body.turnId : undefined;
+    if (!getTtsStatus().installed) return c.json(err("Voice replies are not installed on this host"), 409);
+    const keys = voiceReplyKeysOf({ text, turnId });
+    const have = readVoiceReplies(session);
+    const existing = keys.map((k) => have[k]).find(Boolean);
+    if (existing) return c.json(ok({ entry: existing, keys }));
+    const settings = readVoiceReplySettings();
+    const spoken = await buildSpokenText({ answer: text, sessionId: session, hintLang: spokenLanguageOf(session) });
+    if (!spoken) return c.json(err("There is nothing in this answer the voice can read"), 422);
+    const audio = await synthesizeVoiceReply({ text: spoken.text, lang: spoken.lang, sid: settings.sid, speed: settings.speed, steps: voiceReplySteps(settings) });
+    if (!audio) return c.json(err("The answer could not be read aloud (the machine is short of memory, or the speech process failed)"), 503);
+    const entry: VoiceReplyEntry = {
+      path: audio.path, durationSec: Math.round(audio.durationSec * 10) / 10, lang: spoken.lang, sid: settings.sid, createdAt: new Date().toISOString(),
+    };
+    for (const key of keys) recordVoiceReply(session, key, entry);
+    // Other devices showing this chat get the button's reply too; none of them plays it by itself.
+    emitVoiceReplyReady({ ...entry, sessionId: session, keys, source: "ws", telegramReady: audio.mime === "audio/ogg", requested: true });
+    return c.json(ok({ entry, keys }));
   });
 
   routes.put("/voice-reply-settings", async (c) => {

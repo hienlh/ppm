@@ -99,14 +99,14 @@ export const CORE_SETTINGS: readonly SettingEntry[] = [
   // Voice replies' own settings. Installing the engine is not here: its license has to be agreed to
   // by the user in Settings, never by the Assistant for them.
   {
-    key: "voice.reply.enabled", category: "voice", label: "Voice Input → Read answers aloud", tier: "direct",
+    key: "voice.reply.enabled", category: "voice", label: "Voice Input → Auto-listen", tier: "direct",
     value: BOOL,
     read: () => readVoiceReplySettings().enabled === true,
     write: (value) => ({ method: "PUT", path: "/api/speech/voice-reply-settings", body: { enabled: value } }),
-    note: "Replies are read only once the voice engine is installed in Settings → Voice Input (the user agrees to its license there).",
+    note: "On: the answer to a voice message is read aloud and plays by itself. Off: the user presses Listen beside Copy. Either way only once the voice engine is installed in Settings → Voice Input (the user agrees to its license there).",
   },
   {
-    key: "voice.reply.when", category: "voice", label: "Voice Input → When to read answers aloud", tier: "direct",
+    key: "voice.reply.when", category: "voice", label: "Voice Input → Auto-listen after", tier: "direct",
     value: { type: "enum", values: ["voice", "always"], labels: { voice: "After a voice message", always: "After every message" } },
     read: () => readVoiceReplySettings().when,
     write: (value) => ({ method: "PUT", path: "/api/speech/voice-reply-settings", body: { when: value } }),

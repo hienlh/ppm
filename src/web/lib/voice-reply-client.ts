@@ -30,6 +30,25 @@ export const uninstallTts = () => api.post<TtsStatusView>("/api/speech/tts/unins
 export const putVoiceReplySettings = (patch: VoiceReplyPatch) => api.put<VoiceReplyConfig>("/api/speech/voice-reply-settings", patch);
 export const fetchVoiceReplies = (sessionId: string) =>
   api.get<Record<string, VoiceReplyEntry>>(`/api/speech/voice-replies?session=${encodeURIComponent(sessionId)}`);
+/** Listen: the answer's reply, made now unless it already exists. */
+export const speakAnswer = (body: { session: string; text: string; turnId?: string }) =>
+  api.post<{ entry: VoiceReplyEntry; keys: string[] }>("/api/speech/voice-replies/speak", body);
+
+/**
+ * Whether the speech engine is installed here, read once per page and again when Settings installs
+ * or removes it (`VOICE_ENGINE_CHANGED_EVENT`): Listen is drawn only where it can work.
+ */
+export const VOICE_ENGINE_CHANGED_EVENT = "ppm:voice-engine-changed";
+let engineInstalled: Promise<boolean> | null = null;
+export function voiceEngineInstalled(): Promise<boolean> {
+  engineInstalled ??= fetchTtsStatus().then((s) => s.installed === true).catch(() => { engineInstalled = null; return false; });
+  return engineInstalled;
+}
+/** Settings installed or removed the engine: every Listen button asks again. */
+export function voiceEngineChanged(): void {
+  engineInstalled = null;
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(VOICE_ENGINE_CHANGED_EVENT));
+}
 
 /** "Listen": the fixed sentence read in this voice, as a blob URL the caller revokes. */
 export async function previewVoice(opts: { sid: number; speed: number; quality: string; lang: string }): Promise<string> {
@@ -47,8 +66,8 @@ export async function previewVoice(opts: { sid: number; speed: number; quality: 
 }
 
 /**
- * Sessions this tab sent a voice message in, and when: the voice reply to it plays by itself here
- * (the tab the user just spoke into), and nowhere else.
+ * Sessions this tab sent a voice message in, and when: with Auto-listen on, the voice reply to it
+ * plays by itself here (the tab the user just spoke into), and nowhere else.
  */
 const sentVoiceAt = new Map<string, number>();
 const AUTOPLAY_WINDOW_MS = 10 * 60_000;

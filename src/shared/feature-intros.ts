@@ -137,14 +137,15 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
   },
   {
     id: "voice-replies-2026-12",
-    title: "Answers read aloud",
-    body: "After you send a voice message, the AI's answer also arrives as a short spoken version: a player under the "
-      + "answer in PPM, and a voice note on the PPM Assistant's Telegram bot. The written answer stays as it is. The "
-      + "voice runs on this machine (install it in Settings → Voice Input); each reply uses one short Claude Haiku call.",
+    title: "Auto-listen to answers",
+    body: "Once the voice engine is installed (Settings → Voice Input), every answer has a Listen button beside Copy "
+      + "that reads a short spoken version of it on this machine. Turn this on to have the answer to each voice message "
+      + "read aloud and played by itself, and sent as a voice note on the PPM Assistant's Telegram bot. The written "
+      + "answer stays as it is; each spoken version uses one short Claude Haiku call.",
     tools: [],
     setting: "voice_replies",
     since: "2026-12",
-    recommended: "off", // downloads a voice model and spends a Haiku call per reply on the user's account
+    recommended: "off", // spends a Haiku call per answer on the user's account without being asked
   },
   {
     id: "assistant-settings-tools-2026-11",
