@@ -78,7 +78,7 @@ Pass `--include-large-dbs` to `scripts/cutover.sh` to forward `--include-large-d
 - **Exit codes:** `0` on full atomic publish + `PRAGMA foreign_key_check` == 0; non-zero on existing destination, overlapping paths, invalid schema, missing `account.key`, or any SQL/FK/IO error (only the temp `.importing-*` dir is removed; `~/.ppm` is never modified).
 - **Intentionally skipped:**
   - Tables: `turn_usage`, `claude_limit_snapshots`.
-  - Obsolete config keys: `ppmbot_migrated`, `smart_approvals`.
+  - Obsolete config keys: `ppmbot_migrated`.
   - Large auxiliary DBs unless `--include-large-dbs`: `search-index-v3.db` (rebuilds lazily) and `session-trace.db`.
 
 ### Imported Schedules & Missed-Fire Behavior

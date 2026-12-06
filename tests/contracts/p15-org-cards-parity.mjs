@@ -1,16 +1,14 @@
 #!/usr/bin/env bun
-// Paired TS (b22b8718) vs Rust (ppm-server) contract fixture for:
+// Paired TS (62e0cb35c, ppm/29) vs Rust (ppm-server) contract fixture for:
 // 1. Assistant cards startup sweep & 90-day retention pruning
-//    (TS: assistant-cards-startup.ts:123-133 -> assistant-card-actions.ts:144-154,
-//         assistant-cards-db.ts:204-206;
+//    (TS: assistant-cards-startup.ts -> assistant-card-actions.ts, assistant-cards-db.ts;
 //     Rust: assistant/startup.rs + assistant/card_store.rs).
-// 2. Agent org chart switch across a cutover and a restart
-//    (TS b22b8718: config.service.ts:280-291 assembleConfig drops agent_org on every start because
-//     DEFAULT_CONFIG in types/config.ts:323-380 omits it -> enabled=false & HTTP 409, whatever the row says;
-//     Rust import (main 4cfe762d, import_ext/org.rs): the snapshot's agent_org row is NOT copied, so the
-//     chart starts off exactly as TS reads it, and the import reports the row it left out;
-//     once either server is turned on in-process they answer identically; a Rust that is then restarted
-//     on its own database keeps the switch on, which TS cannot do).
+// 2. Agent org chart switch across a cutover and a restart (card 464d8a96)
+//    (TS 62e0cb35c: assembleConfig loads every key of PpmConfig, agent_org included — before it, TS dropped the
+//     row at every start; Rust import (import/settings_config.rs) copies agent_org like the other switches.
+//     Both read the stored switch on after the import, answer identically off and on, and keep it across a
+//     restart.) The ref is on ~/Projects/ppm local/test only (tag ppm29-config-optional-keys, not pushed):
+//     archived from the local checkout, never fetched.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -28,7 +26,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "../..");
 const PPM_REPO = resolve(process.env.PPM_REFERENCE || join(REPO, "../ppm"));
-const TS_REF = process.env.PPM_TS_REF || "b22b8718a85105537545ea20077409a2586a75a9";
+const TS_REF = process.env.PPM_TS_REF || "62e0cb35c0d563b625b1f652e8c8d2dffd01a965";
 const RS_BIN = resolve(
   process.env.PPM_RS_BINARY ||
     join(
@@ -77,7 +75,7 @@ const GLOBAL_RULE = "Global rule: always confirm destructive writes.";
 const PROJECT_RULE = "Project rule: keep diffs minimal.";
 
 function seedSnapshotDb(tsSrcDir, tsHomeDir, path) {
-  // Initialize an authentic TS b22b8718 schema with all migrations cleanly applied.
+  // Initialize an authentic TS reference schema with all migrations cleanly applied.
   const initRes = Bun.spawnSync(
     ["bun", "-e", "import { getDb, closeDb } from './src/services/db.service.ts'; getDb(); closeDb();"],
     {
@@ -174,7 +172,7 @@ let tsProc = null;
 let rsProc = null;
 
 try {
-  // Extract pinned TS b22b8718 source into scratch/ts-src first so TS creates its authentic schema.
+  // Extract pinned TS reference source into scratch/ts-src first so TS creates its authentic schema.
   const arch = Bun.spawnSync(
     ["sh", "-eu", "-c", `git -C "$1" archive "$2" src packages package.json | tar -x -C "$3"`, "_", PPM_REPO, TS_REF, tsSrc],
     { stdout: "pipe", stderr: "pipe" },
@@ -190,19 +188,21 @@ try {
   );
   assert.equal(imp.exitCode, 0, `import-snapshot failed: ${imp.stderr.toString()}`);
 
-  assert.match(imp.stdout.toString(), /agent_org not applied \(enabled=true/, "import reports the agent_org row it left out");
+  assert.doesNotMatch(imp.stdout.toString(), /agent_org not applied/, "the import copies agent_org (card 464d8a96)");
 
   const bootFloorMs = Date.now() - 1000;
-  tsProc = Bun.spawn(["bun", "src/server/index.ts", "__serve__", String(TS_PORT), "127.0.0.1"], {
-    cwd: tsSrc,
-    env: {
-      ...process.env,
-      PPM_HOME: tsHome,
-      TUNNEL_ORIGIN_CERT: join(tsHome, "origin-cert.pem"),
-    },
-    stdout: "ignore",
-    stderr: "ignore",
-  });
+  const spawnTs = () =>
+    Bun.spawn(["bun", "src/server/index.ts", "__serve__", String(TS_PORT), "127.0.0.1"], {
+      cwd: tsSrc,
+      env: {
+        ...process.env,
+        PPM_HOME: tsHome,
+        TUNNEL_ORIGIN_CERT: join(tsHome, "origin-cert.pem"),
+      },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+  tsProc = spawnTs();
   const spawnRust = () =>
     Bun.spawn([RS_BIN, "__serve__", String(RS_PORT), "127.0.0.1"], {
       cwd: REPO,
@@ -218,7 +218,7 @@ try {
   rsProc = spawnRust();
 
   await Promise.all([
-    waitHealth(TS_PORT, tsProc, "TS b22b8718"),
+    waitHealth(TS_PORT, tsProc, "TS reference"),
     waitHealth(RS_PORT, rsProc, "Rust ppm-server"),
   ]);
 
@@ -281,27 +281,33 @@ try {
   assert.deepEqual(rsMap.get(ids.qResolved).answer, tsMap.get(ids.qResolved).answer);
   console.log("PASS Scenario A: assistant-cards startup sweep & 90-day retention match TS identically");
 
-  // --- Scenario B: Agent org chart cold-start persistence deviation ---
-  const [tsOrgCold, rsOrgCold, tsGlobCold, rsGlobCold, tsMergedCold, rsMergedCold] = await Promise.all([
-    api(TS_PORT, "GET", "/api/org"),
-    api(RS_PORT, "GET", "/api/org"),
-    api(TS_PORT, "GET", "/api/org/rules/layer?kind=global&id=*"),
-    api(RS_PORT, "GET", "/api/org/rules/layer?kind=global&id=*"),
-    api(TS_PORT, "GET", "/api/org/rules/merged?project=demo"),
-    api(RS_PORT, "GET", "/api/org/rules/merged?project=demo"),
-  ]);
-
-  // TS b22b8718 cold-start bug: assembleConfig drops agent_org -> enabled=false & 409 on rules.
-  assert.equal(tsOrgCold.status, 200);
-  assert.equal(tsOrgCold.json.data.enabled, false, "TS b22b8718 reproduces cold-start agent_org drop");
-  assert.equal(tsGlobCold.status, 409, "TS b22b8718 returns 409 on global rules after cold start");
-  assert.equal(tsMergedCold.status, 409, "TS b22b8718 returns 409 on merged rules after cold start");
-
-  // Rust's import left the switch absent (main 4cfe762d), so the chart starts off as TS reads it.
-  assert.equal(rsOrgCold.status, 200);
-  assert.equal(rsOrgCold.json.data.enabled, false, "Rust import leaves the agent org chart off, as TS reads it");
-  assert.equal(rsGlobCold.status, 409, "Rust returns 409 on global rules while the chart is off");
-  assert.equal(rsMergedCold.status, 409, "Rust returns 409 on merged rules while the chart is off");
+  // --- Scenario B: the stored agent_org switch on a cold start, on both sides ---
+  const coldOrg = async () => {
+    const [tsOrg, rsOrg, tsGlob, rsGlob, tsMerged, rsMerged] = await Promise.all([
+      api(TS_PORT, "GET", "/api/org"),
+      api(RS_PORT, "GET", "/api/org"),
+      api(TS_PORT, "GET", "/api/org/rules/layer?kind=global&id=*"),
+      api(RS_PORT, "GET", "/api/org/rules/layer?kind=global&id=*"),
+      api(TS_PORT, "GET", "/api/org/rules/merged?project=demo"),
+      api(RS_PORT, "GET", "/api/org/rules/merged?project=demo"),
+    ]);
+    return { tsOrg, rsOrg, tsGlob, rsGlob, tsMerged, rsMerged };
+  };
+  const assertBothOn = (c, when) => {
+    // TS from 62e0cb35c loads agent_org at start; Rust's import copied it and Rust reads it.
+    assert.equal(c.tsOrg.status, 200, `${when}: ts /api/org`);
+    assert.equal(c.rsOrg.status, 200, `${when}: rs /api/org`);
+    assert.equal(c.tsOrg.json.data.enabled, true, `${when}: TS honors persisted agent_org.enabled=true`);
+    assert.equal(c.rsOrg.json.data.enabled, true, `${when}: Rust honors persisted agent_org.enabled=true`);
+    for (const [label, r] of [["ts global", c.tsGlob], ["rs global", c.rsGlob], ["ts merged", c.tsMerged], ["rs merged", c.rsMerged]]) {
+      assert.equal(r.status, 200, `${when}: ${label} rules answer`);
+    }
+    assert.equal(c.rsGlob.json.data.detail.layer.approved, GLOBAL_RULE, `${when}: rs global layer`);
+    assert.equal(c.rsGlob.json.data.detail.layer.approved, c.tsGlob.json.data.detail.layer.approved, `${when}: global layer`);
+    assert.equal(c.rsMerged.json.data.view.text, c.tsMerged.json.data.view.text, `${when}: merged rules`);
+    assert.ok(c.rsMerged.json.data.view.text.includes(PROJECT_RULE), `${when}: merged rules hold the project layer`);
+  };
+  assertBothOn(await coldOrg(), "cold start after the import");
 
   // Turning org OFF on both -> both return enabled=false and HTTP 409 on rules.
   assert.equal((await api(TS_PORT, "PUT", "/api/org/settings", { enabled: false })).status, 200);
@@ -326,17 +332,19 @@ try {
   assert.equal(tsMergedOn.status, 200);
   assert.equal(rsMergedOn.status, 200);
   assert.equal(rsMergedOn.json.data.view.text, tsMergedOn.json.data.view.text);
-  // A Rust restarted on its own database keeps what Settings saved (TS drops it at every start).
-  rsProc.kill();
-  await rsProc.exited;
+  // Both restarted on their own databases keep what Settings saved.
+  for (const p of [tsProc, rsProc]) {
+    p.kill();
+    await p.exited;
+  }
+  tsProc = spawnTs();
   rsProc = spawnRust();
-  await waitHealth(RS_PORT, rsProc, "Rust ppm-server (restarted)");
-  const rsOrgRestart = await api(RS_PORT, "GET", "/api/org");
-  assert.equal(rsOrgRestart.json.data.enabled, true, "Rust keeps agent_org.enabled=true saved before a restart");
-  const rsGlobRestart = await api(RS_PORT, "GET", "/api/org/rules/layer?kind=global&id=*");
-  assert.equal(rsGlobRestart.status, 200);
-  assert.equal(rsGlobRestart.json.data.detail.layer.approved, GLOBAL_RULE);
-  console.log("PASS Scenario B: the import leaves the chart off as TS does, turning it on matches, and Rust keeps it on across a restart");
+  await Promise.all([
+    waitHealth(TS_PORT, tsProc, "TS reference (restarted)"),
+    waitHealth(RS_PORT, rsProc, "Rust ppm-server (restarted)"),
+  ]);
+  assertBothOn(await coldOrg(), "after both restart");
+  console.log("PASS Scenario B: both sides read the stored chart on after the import, match off and on, and keep it across a restart");
 
   console.log("PASS p15-org-cards-parity");
 } finally {
