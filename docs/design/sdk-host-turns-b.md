@@ -332,12 +332,17 @@ the install, which belong to the step 8 chat.
 - **The dispatcher test** drives the dispatcher's idle decision and the actor's queue, not `pump` itself.
 - **A turn is bound to its message by id, never by order** (review of 9c96a6df). `internal_turn::run` used to read
   nothing until a `turn_started` named its message, and with the switch on that event comes only from the CLI's prompt
-  hook, which the p10-proxy fixture CLI never calls. The actor already names the message in three events it sends
-  anyway: `message_accepted` when it takes the message in, `queue_state` while the message waits behind a turn, and
-  `user_message` when it takes it from the queue. `run` binds on those: accepted and not queued next is its turn now;
-  queued, its turn starts at its `user_message`. Everything before is another message's turn (a person's, Telegram's,
-  another internal run's), its `done` and its return to idle included, with or without `turn_started`. An internal
-  message is `priority: later`, which the actor never steers into a running turn, so a turn never mixes the two.
+  hook, which the p10-proxy fixture CLI never calls. The actor names the message in two events: `message_accepted` when
+  it takes the message in, which for an internal message also says whether it goes into the queue behind a running
+  turn (`queued`; TS runs these messages outside the socket, so no browser message changes), and `user_message` when
+  it takes it from the queue. The turn begins at the first of the two that is not queued. Nothing else decides it,
+  because other threads send events into the chat at any moment (PPM and collab cards, `auto_approved`,
+  `permission_mode_changed`, a query tab): an earlier version read "the event after `message_accepted` is not
+  `queue_state`" as "started", and such an event landing between the two (review of 62aca358) made it take the turn
+  in front for its own and send Stop's `cancel` into it. Everything before is another message's turn (a person's,
+  Telegram's, another internal run's), its `done` and its return to idle included, with or without `turn_started`. An
+  internal message is `priority: later`, which the actor never steers into a running turn, so a turn never mixes the
+  two.
   - The 15 s start guard re-arms while the chat is busy or holds the message in its queue (paused included): a turn in
     front that runs or holds a card past it is not "PPM did not start the turn".
   - The first-event limit (the proxy's) starts when the turn becomes the message's.
@@ -345,7 +350,16 @@ the install, which belong to the step 8 chat.
     from the queue, or on arrival, and never runs it) instead of sending `cancel`, which would stop the turn in front.
   - A turn that ends before it starts (Claude Code no longer has a started chat's history and PPM kept no copy,
     `error_session_missing`) ends at its own `done`, at once.
-  - Left: a `user_message` missed because the reader lagged 512 events behind leaves the run waiting to its time limit.
+  - A reader that falls more than the chat's 512 buffered events behind may miss its own `message_accepted` or
+    `user_message`. It then asks the actor which message it took last (`DeliveryChat::taken`): its own means its turn
+    has begun. Its answer is reported as an error that says PPM lagged, since part of the turn may be missing, and
+    the start guard also covers a `done` lost the same way. Before, the reader went on waiting and the start guard
+    answered "PPM did not start the turn" about 15 s after the chat went idle.
+    Only a lag during its own turn (or the one that hides its start) counts: one during the turn in front loses only
+    that turn's events, and its own turn then reports as usual. If the reader lags past its own `user_message` and the
+    actor has already taken another message (a steered one, the next turn), `taken` no longer names it: it stays
+    waiting and the start guard ends it once the chat is idle, with the lag as the reason. The text is lost but nothing
+    hangs; rare, and accepted.
 - **Group members and the router run in the group's folder** (`OpenPolicy::ExistingProjectIn`, `open_for_delivery_in`):
   an ordinary chat of the group's project whose CLI starts in `group.projectPath`, which can differ from the
   project's own path (TS creates the session with the group's `projectPath`; p8-group checks it). A chat already open
@@ -386,6 +400,9 @@ the install, which belong to the step 8 chat.
 | (added) Member and router chats run in the group's folder | `chat::socket::internal_tests::a_group_chat_runs_in_the_groups_folder` |
 | (added) A person's turn in front, short or holding a card past the start guard, switch off and turns named by the prompt hook only | `chat::socket::internal_tests::a_persons_turn_in_front_*` (four) |
 | (added) Stop or the time limit while waiting withdraws the message; the turn in front is untouched | `chat::socket::internal_tests::{stopping_a_message_that_waits_behind_a_persons_turn_withdraws_it, a_message_that_times_out_behind_a_persons_turn_is_withdrawn}` |
+| (added) Another thread's event between `message_accepted` and the queue; Stop after it | `chat::socket::internal_tests::{an_event_landing_between_accept_and_queue_leaves_the_internal_turn_its_own_answer, stopping_after_an_event_landed_between_accept_and_queue_still_leaves_the_turn_in_front}` |
+| (added) A reader that lags past its turn's start | `chat::socket::internal_tests::a_reader_that_lags_past_its_turns_start_finds_it_and_says_it_lagged` |
+| (added) A reader that lags only during the turn in front | `chat::socket::internal_tests::a_reader_that_lags_only_during_the_turn_in_front_reports_its_own_turn_as_usual` |
 
 ### Results
 
@@ -411,6 +428,10 @@ three, run the same way: the OAuth/OpenAI bridges (D-c) pass no CLI path, so the
 and since step 8 the runner binds the reference's `node_modules` at `/tools/node_modules` without putting the fixture in
 place of that CLI. The suite's agent cases (`/proxy/claude/v1/*`, D-d) pass both ways; before the `internal_turn` change
 above they failed with the switch on.
+
+After the review fixes (turn bound by message id, then `message_accepted.queued` and the lag check), on main with the
+runner fix `dc990f19`: full `ppm-server` run 2292 passed, 0 failed, 1 ignored; binary `~/.cache/ppm-rs-turns-lag2-bin`,
+seconds off / on: p8-group 4 / 3, p8-schedules 45 / 60, p5-chat 28 / 30, p10-proxy 6 / 7 (79 pass, 0 fail both ways).
 
 Who started each Claude CLI (a `/proc` watcher keyed on the binary's inode, comm only, no argv kept), one run each:
 

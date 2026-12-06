@@ -1600,6 +1600,9 @@ struct Preview {
     /// Internal messages their sender gave up on before their turn (`DeliveryChat::withdraw`): dropped when the actor
     /// would take them.
     withdrawn: std::collections::HashSet<String>,
+    /// The client id of the message the actor took last (from the queue, or as it arrived), for an internal turn's
+    /// reader that fell behind the events (`DeliveryChat::taken`).
+    taken: Option<String>,
     /// Final-answer text of the running turn, up to 24,000 chars (+1 sentinel) for Design replies.
     full_answer_buf: String,
     full_answer_chars: usize,
@@ -2641,6 +2644,33 @@ fn test_host_turns(folder: &std::path::Path) -> bool {
 fn test_host_turns(_: &std::path::Path) -> bool {
     false
 }
+/// Chats of one folder where another thread's event lands right after `message_accepted`.
+#[cfg(test)]
+static TEST_GAP_EVENTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn set_test_gap_events(folder: &std::path::Path) {
+    TEST_GAP_EVENTS.lock().unwrap().push(folder.to_path_buf());
+}
+#[cfg(test)]
+fn test_gap_events(folder: &std::path::Path) -> bool {
+    TEST_GAP_EVENTS.lock().unwrap().iter().any(|f| f == folder)
+}
+/// Chats of one folder that send a burst of filler events right after taking a message from the queue, so a reader
+/// on the same thread falls behind past that message's `user_message`.
+#[cfg(test)]
+static TEST_FLOOD_ON_TAKE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn set_test_flood_on_take(folder: &std::path::Path) {
+    TEST_FLOOD_ON_TAKE.lock().unwrap().push(folder.to_path_buf());
+}
+/// Chats of one folder that send the same burst when they take a message into the queue behind a running turn: a reader
+/// falls behind during the turn in front, before its own message is taken.
+#[cfg(test)]
+static TEST_FLOOD_ON_QUEUED_ACCEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn set_test_flood_on_queued_accept(folder: &std::path::Path) {
+    TEST_FLOOD_ON_QUEUED_ACCEPT.lock().unwrap().push(folder.to_path_buf());
+}
 
 /// A chat as scheduled delivery sees it: what it shows now, what it says, and a door for one message.
 #[derive(Clone)]
@@ -2718,6 +2748,10 @@ impl DeliveryChat {
     /// and never runs it. The turn in front of it is not touched.
     pub(crate) fn withdraw(&self, client: &str) {
         self.0.preview.lock().unwrap().withdrawn.insert(client.to_owned());
+    }
+    /// The client id of the message the actor took last: its turn has begun (or ended).
+    pub(crate) fn taken(&self) -> Option<String> {
+        self.0.preview.lock().unwrap().taken.clone()
     }
     /// Delivers user words forwarded from a card (`deliverUserWords`), reporting whether a turn
     /// `started`, the words were `inserted`, or they `queued` behind a waiting approval/compaction.
@@ -4217,9 +4251,16 @@ impl Turn {
     }
     fn take_queued(&mut self) -> Option<Value> {
         let (msg,entry) = self.queue.pop_front()?;
+        self.preview.lock().unwrap().taken=msg["clientMessageId"].as_str().map(str::to_owned);
         self.sync_next_origin();
         self.announce_queue();
         self.emit(json!({"type":"user_message","content":msg["content"],"imageCount":entry["imageCount"],"clientMessageId":msg["clientMessageId"],"timestamp":jiff::Timestamp::now().to_string()}));
+        #[cfg(test)]
+        if TEST_FLOOD_ON_TAKE.lock().unwrap().iter().any(|f| *f == self.cwd) {
+            for _ in 0..600 {
+                let _ = self.events.send(json!({"type":"test_filler"}));
+            }
+        }
         Some(msg)
     }
     fn emit(&self, event: Value) {
@@ -4417,7 +4458,9 @@ impl Turn {
         self.emit(json!({"type":"turn_stop","stop":stop}));
         Ok(())
     }
-    async fn accept(&self, msg:&Value) -> io::Result<bool> {
+    /// `queued`: taken in while a turn runs, so it waits in the queue; otherwise it opens the turn now. Said on
+    /// `message_accepted` for an internal message only (TS runs those outside the socket), for its reader.
+    async fn accept(&self, msg:&Value, queued: bool) -> io::Result<bool> {
         let client=msg["clientMessageId"].as_str().unwrap_or("");
         if client.is_empty(){self.publish_user_message(msg);return Ok(true);}
         let project=self.project.clone();
@@ -4431,7 +4474,22 @@ impl Turn {
             tx.commit()?;
             Ok((fresh,accepted))
         }).await.map_err(|e|io::Error::other(e.1))?;
-        self.emit(json!({"type":"message_accepted","clientMessageId":client,"content":accepted}));
+        let mut accepted_event = json!({"type":"message_accepted","clientMessageId":client,"content":accepted});
+        if crate::assistant::full_mode::internal_origin(msg).is_some() {
+            accepted_event["queued"] = json!(queued);
+        }
+        self.emit(accepted_event);
+        #[cfg(test)]
+        if queued && TEST_FLOOD_ON_QUEUED_ACCEPT.lock().unwrap().iter().any(|f| *f == self.cwd) {
+            for _ in 0..600 {
+                let _ = self.events.send(json!({"type":"test_filler"}));
+            }
+        }
+        #[cfg(test)]
+        if test_gap_events(&self.cwd) {
+            // Another thread's event (a PPM card, a mode change) landing between this and the queue it goes into.
+            let _ = self.events.send(json!({"type":"permission_mode_changed","sessionId":self.id,"mode":"default"}));
+        }
         if fresh{self.publish_user_message(msg);}
         Ok(fresh)
     }
@@ -4470,7 +4528,7 @@ impl Turn {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid session id"));
         }
         let client = msg["clientMessageId"].as_str().unwrap_or("");
-        if !accepted && !self.accept(&msg).await? {return Ok(());}
+        if !accepted && !self.accept(&msg, false).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let id=self.id.clone();
         if self.project==super::internal::PROJECT {
@@ -5125,7 +5183,7 @@ impl Turn {
                         use crate::assistant::full_mode::{MessagePriority, TurnOrigin};
                         let prio = if v["type"] == "message" { MessagePriority::of_message(&v) } else { Some(MessagePriority::Now) };
                         if v["type"]=="message" {
-                            if !self.accept(&v).await? {continue;}
+                            if !self.accept(&v, true).await? {continue;}
                             let supersede = v["_supersedeApproval"] == true;
                             if TurnOrigin::of_message(&v).is_user() || supersede {
                                 self.release_held_cards();
@@ -6060,6 +6118,7 @@ async fn run(
                 preview.notify_on_done=msg["_notifyOnDone"]==true;
                 preview.next_origin=None;
                 preview.turn_client_ids = if delivery.is_empty() { Vec::new() } else { vec![delivery.clone()] };
+                preview.taken = Some(delivery.clone()).filter(|d| !d.is_empty());
                 preview.reset_answer();
             }
             turn.server.collab_unread.taken(&delivery);
@@ -6411,7 +6470,7 @@ impl Turn {
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
         let client=msg["clientMessageId"].as_str().unwrap_or("");
-        if !accepted && !self.accept(&msg).await? {return Ok(());}
+        if !accepted && !self.accept(&msg, false).await? {return Ok(());}
         self.trace_message(&msg);
         let initial_ctx = self.prepare_shared_context(&msg, design, extension).await;
         let initial_input = codex_turn_input(&msg, initial_ctx.as_deref());
@@ -6640,7 +6699,7 @@ impl Turn {
                                 self.emit(json!({"type":"error","message":error.1}));
                                 continue;
                             }
-                            if !self.accept(&cmd).await? { continue; }
+                            if !self.accept(&cmd, true).await? { continue; }
                             let supersede = cmd["_supersedeApproval"] == true;
                             if supersede {
                                 self.cancel_ppm_approvals(PPM_APPROVAL_SUPERSEDED);
@@ -7042,7 +7101,7 @@ impl Turn {
         }
 
         let client_id = msg["clientMessageId"].as_str().unwrap_or("").to_owned();
-        if !accepted && !self.accept(&msg).await? {
+        if !accepted && !self.accept(&msg, false).await? {
             return Ok(());
         }
         self.trace_message(&msg);
@@ -8032,7 +8091,7 @@ impl Turn {
                             use crate::assistant::full_mode::MessagePriority;
                             let prio = if v["type"] == "message" { MessagePriority::of_message(&v) } else { Some(MessagePriority::Now) };
                             if v["type"] == "message" {
-                                if !self.accept(&v).await? {
+                                if !self.accept(&v, true).await? {
                                     continue;
                                 }
                                 self.enqueue(v);
@@ -8122,7 +8181,7 @@ impl Turn {
         }
 
         let client_id = msg["clientMessageId"].as_str().unwrap_or("").to_owned();
-        if !accepted && !self.accept(&msg).await? {
+        if !accepted && !self.accept(&msg, false).await? {
             return Ok(());
         }
         self.trace_message(&msg);
@@ -8424,7 +8483,7 @@ impl Turn {
                             break;
                         }
                         Some("message") => {
-                            if self.accept(&v).await? {
+                            if self.accept(&v, true).await? {
                                 self.enqueue(v);
                             }
                         }
