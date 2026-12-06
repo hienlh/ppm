@@ -4,11 +4,13 @@
 //    (TS: assistant-cards-startup.ts:123-133 -> assistant-card-actions.ts:144-154,
 //         assistant-cards-db.ts:204-206;
 //     Rust: assistant/startup.rs + assistant/card_store.rs).
-// 2. Agent org chart cold-start persistence deviation
-//    (TS b22b8718: config.service.ts:280-291 assembleConfig drops agent_org on cold start
-//     because DEFAULT_CONFIG in types/config.ts:323-380 omits it -> enabled=false & HTTP 409;
-//     Rust: org/mod.rs:82-84 reads settings['agent_org'].enabled directly -> enabled=true & 200;
-//     once TS toggles enabled=true in-process, both servers answer identically).
+// 2. Agent org chart switch across a cutover and a restart
+//    (TS b22b8718: config.service.ts:280-291 assembleConfig drops agent_org on every start because
+//     DEFAULT_CONFIG in types/config.ts:323-380 omits it -> enabled=false & HTTP 409, whatever the row says;
+//     Rust import (main 4cfe762d, import_ext/org.rs): the snapshot's agent_org row is NOT copied, so the
+//     chart starts off exactly as TS reads it, and the import reports the row it left out;
+//     once either server is turned on in-process they answer identically; a Rust that is then restarted
+//     on its own database keeps the switch on, which TS cannot do).
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -188,6 +190,8 @@ try {
   );
   assert.equal(imp.exitCode, 0, `import-snapshot failed: ${imp.stderr.toString()}`);
 
+  assert.match(imp.stdout.toString(), /agent_org not applied \(enabled=true/, "import reports the agent_org row it left out");
+
   const bootFloorMs = Date.now() - 1000;
   tsProc = Bun.spawn(["bun", "src/server/index.ts", "__serve__", String(TS_PORT), "127.0.0.1"], {
     cwd: tsSrc,
@@ -199,17 +203,19 @@ try {
     stdout: "ignore",
     stderr: "ignore",
   });
-  rsProc = Bun.spawn([RS_BIN, "__serve__", String(RS_PORT), "127.0.0.1"], {
-    cwd: REPO,
-    env: {
-      ...process.env,
-      PPM_RS_HOME: rsHome,
-      PPM_RS_PORT: String(RS_PORT),
-      PPM_PUBLIC_PORT: String(RS_PORT),
-    },
-    stdout: "ignore",
-    stderr: "ignore",
-  });
+  const spawnRust = () =>
+    Bun.spawn([RS_BIN, "__serve__", String(RS_PORT), "127.0.0.1"], {
+      cwd: REPO,
+      env: {
+        ...process.env,
+        PPM_RS_HOME: rsHome,
+        PPM_RS_PORT: String(RS_PORT),
+        PPM_PUBLIC_PORT: String(RS_PORT),
+      },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+  rsProc = spawnRust();
 
   await Promise.all([
     waitHealth(TS_PORT, tsProc, "TS b22b8718"),
@@ -291,14 +297,11 @@ try {
   assert.equal(tsGlobCold.status, 409, "TS b22b8718 returns 409 on global rules after cold start");
   assert.equal(tsMergedCold.status, 409, "TS b22b8718 returns 409 on merged rules after cold start");
 
-  // Rust faithfully honors persisted settings.agent_org.enabled=true across restart.
+  // Rust's import left the switch absent (main 4cfe762d), so the chart starts off as TS reads it.
   assert.equal(rsOrgCold.status, 200);
-  assert.equal(rsOrgCold.json.data.enabled, true, "Rust honors persisted agent_org.enabled=true on cold start");
-  assert.equal(rsGlobCold.status, 200);
-  assert.equal(rsGlobCold.json.data.detail.layer.approved, GLOBAL_RULE);
-  assert.equal(rsMergedCold.status, 200);
-  assert.ok(rsMergedCold.json.data.view.text.includes(GLOBAL_RULE));
-  assert.ok(rsMergedCold.json.data.view.text.includes(PROJECT_RULE));
+  assert.equal(rsOrgCold.json.data.enabled, false, "Rust import leaves the agent org chart off, as TS reads it");
+  assert.equal(rsGlobCold.status, 409, "Rust returns 409 on global rules while the chart is off");
+  assert.equal(rsMergedCold.status, 409, "Rust returns 409 on merged rules while the chart is off");
 
   // Turning org OFF on both -> both return enabled=false and HTTP 409 on rules.
   assert.equal((await api(TS_PORT, "PUT", "/api/org/settings", { enabled: false })).status, 200);
@@ -323,7 +326,17 @@ try {
   assert.equal(tsMergedOn.status, 200);
   assert.equal(rsMergedOn.status, 200);
   assert.equal(rsMergedOn.json.data.view.text, tsMergedOn.json.data.view.text);
-  console.log("PASS Scenario B: org-rules cold-start persistence deviation pinned & enabled-state parity verified");
+  // A Rust restarted on its own database keeps what Settings saved (TS drops it at every start).
+  rsProc.kill();
+  await rsProc.exited;
+  rsProc = spawnRust();
+  await waitHealth(RS_PORT, rsProc, "Rust ppm-server (restarted)");
+  const rsOrgRestart = await api(RS_PORT, "GET", "/api/org");
+  assert.equal(rsOrgRestart.json.data.enabled, true, "Rust keeps agent_org.enabled=true saved before a restart");
+  const rsGlobRestart = await api(RS_PORT, "GET", "/api/org/rules/layer?kind=global&id=*");
+  assert.equal(rsGlobRestart.status, 200);
+  assert.equal(rsGlobRestart.json.data.detail.layer.approved, GLOBAL_RULE);
+  console.log("PASS Scenario B: the import leaves the chart off as TS does, turning it on matches, and Rust keeps it on across a restart");
 
   console.log("PASS p15-org-cards-parity");
 } finally {

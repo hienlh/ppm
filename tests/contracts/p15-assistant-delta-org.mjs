@@ -1,4 +1,4 @@
-// Paired TS (76b70b9d1) == Rust (ppm-server) contract for P3-b, the agent org chart changes an AI makes:
+// Paired TS (b29023558, ppm/8; was 76b70b9d1) == Rust (ppm-server) contract for P3-b, the agent org chart changes an AI makes:
 // 1. `org_member_update` applies at once (title, icon, department, superior, `archive: true`), refuses what
 //    the caller may not do, and leaves a `rules_note` card carrying `payload.teamChange` that names the chat.
 // 2. `create_session { role }` makes the agent without a card; its starting rules are held on a `rules_change`
@@ -377,7 +377,7 @@ async function runSide(srv) {
   return { rec };
 }
 
-console.log("=== P3-b: paired TS (76b70b9d1) == RS org member update, archive, role creation, notes ===");
+console.log("=== P3-b: paired TS (b29023558) == RS org member update, archive, role creation, notes ===");
 await fetch(`${FIXTURE}/reset`, { method: "POST" });
 const ts = await runSide(SERVERS[0]);
 const rs = await runSide(SERVERS[1]);
