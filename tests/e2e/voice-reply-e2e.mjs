@@ -239,13 +239,15 @@ try {
         await listenReaches(phonePage, ["ready"], "the Listen button on the phone", 30000);
         await lastListen(phonePage).scrollIntoViewIfNeeded();
         const box = await lastListen(phonePage).boundingBox();
-        assert.ok(box && Math.round(box.height) === 22, `a 22 px icon button on a phone (${box?.height})`);
+        assert.ok(box && Math.round(box.height) === 26, `a 26 px text button on a phone (${box?.height})`);
+        assert.equal(await lastListen(phonePage).innerText(), "Listen", "labelled, like Copy and Reply");
+        assert.equal(await lastListen(phonePage).evaluate((el) => el.previousElementSibling?.getAttribute("aria-label")), "Reply", "right after Reply");
         await settle(phonePage, 600);
         await shot(phonePage, "phone-02-chat-listen");
         await phone.close();
         const desktopBox = await lastListen(page).boundingBox();
-        assert.ok(desktopBox && Math.round(desktopBox.height) === 24, `a 24 px icon button on a desktop (${desktopBox?.height})`);
-        kit.record("R1: Listen beside Copy, 24 px on a desktop and 22 px on a 390 px phone");
+        assert.ok(desktopBox && Math.round(desktopBox.height) === 28, `a 28 px text button on a desktop (${desktopBox?.height})`);
+        kit.record("R1: Listen after Reply with its label, 28 px on a desktop and 26 px on a 390 px phone");
 
         await kit.scenario("R2 typed message, Auto-listen after a voice message: nothing is made by itself", async () => {
           const before = (await storedReplies(install)).length;
@@ -259,9 +261,10 @@ try {
           kit.record("R2: a typed message gets no reply by itself under \"after a voice message\", only an idle Listen button");
         });
 
-        await kit.scenario("A typed message, Auto-listen after every message: the reply reaches the answer with no reload", async () => {
-          // The trial's case: "after every message", typing. The reply was stored under the turn id
-          // alone, which an answer still on screen from the stream does not have yet.
+        await kit.scenario("A typed message, Auto-listen after every message: the reply reaches the answer with no reload and plays by itself", async () => {
+          // The trial's cases: "after every message", typing. The reply was stored under the turn id
+          // alone (an answer still on screen has none yet), and once found it never played, because
+          // only a voice message marked the tab it should play in.
           await putReplySettings(install, { when: "always" });
           await install.test("/reply", { text: "Dạ anh, em đọc cho anh nghe đây ạ." });
           const url = page.url();
@@ -269,9 +272,46 @@ try {
           await sendButton(page).click();
           await page.getByText("em đọc cho anh nghe đây").first().waitFor({ timeout: 30000 });
           const t0 = Date.now();
-          await listenReaches(page, ["ready", "playing"], "the reply on the answer just written, without a reload", 120000);
+          await listenReaches(page, ["playing"], "the typed message's reply plays by itself, without a reload", 120000);
           assert.equal(page.url(), url, "the page was not reloaded");
-          kit.record("A: with Auto-listen after every message, a typed message's reply reaches its answer without a reload", { afterTextMs: Date.now() - t0 });
+          kit.record("A: with Auto-listen after every message, a typed message's reply reaches its answer and plays by itself, no reload", { afterTextMs: Date.now() - t0 });
+          await lastListen(page).click();
+          await putReplySettings(install, { when: "voice" });
+        });
+
+        await kit.scenario("B a browser that will not play by itself: the button says Tap to listen, and a tap plays it", async () => {
+          // What a phone browser does to sound started 10-20 s after the last tap: it refuses. Here
+          // play() is refused unless a Listen button was just tapped, whatever the timing.
+          const ctx = await browser.newContext({ ...PHONE, serviceWorkers: "block" });
+          await ctx.addInitScript(tourDismissed);
+          await ctx.addInitScript(() => {
+            if (window.top !== window) return;
+            let tapped = false;
+            document.addEventListener("pointerdown", (e) => { if (e.target?.closest?.("[data-listen-state]")) tapped = true; }, true);
+            const play = HTMLMediaElement.prototype.play;
+            HTMLMediaElement.prototype.play = function () {
+              if (this.src.startsWith("blob:") && !tapped) return Promise.reject(new DOMException("play() needs a tap", "NotAllowedError"));
+              return play.call(this);
+            };
+          });
+          const phonePage = await ctx.newPage();
+          current.page = phonePage;
+          await putReplySettings(install, { when: "always" });
+          await install.test("/reply", { text: "Dạ, em đã ghi lại việc này rồi ạ." });
+          await gotoApp(phonePage, page.url());
+          await composer(phonePage).waitFor({ timeout: 30000 });
+          await composer(phonePage).fill("ghi lại giúp anh");
+          await sendButton(phonePage).click();
+          await phonePage.getByText("em đã ghi lại việc này").first().waitFor({ timeout: 30000 });
+          await listenReaches(phonePage, ["blocked"], "a refused autoplay shows on the button", 120000);
+          assert.equal(await lastListen(phonePage).innerText(), "Tap to listen", "it asks for the tap instead of staying silent");
+          await lastListen(phonePage).scrollIntoViewIfNeeded();
+          await settle(phonePage, 400);
+          await shot(phonePage, "phone-03-tap-to-listen");
+          await lastListen(phonePage).click();
+          await listenReaches(phonePage, ["playing"], "a tap plays it", 15000);
+          kit.record("B: when the browser refuses to play by itself, Listen says Tap to listen, and a tap plays the reply");
+          await ctx.close();
           await putReplySettings(install, { when: "voice" });
         });
 

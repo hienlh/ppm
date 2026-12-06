@@ -64,6 +64,8 @@ export function VoiceReplySettings() {
     try {
       const settings = await putVoiceReplySettings(patch);
       setStatus((s) => (s ? { ...s, settings } : s));
+      // Auto-listen switched: the composer reads again whether a Send should unlock audio.
+      if (patch.enabled !== undefined) voiceEngineChanged();
     } catch (e) {
       toast.error("Could not save the voice reply settings", { description: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -120,7 +122,7 @@ export function VoiceReplySettings() {
       <div className="divide-y divide-border-soft overflow-hidden rounded-xl border border-border bg-panel">
         <SwitchRow
           label="Auto-listen"
-          note="Once the voice engine is installed, every answer has a Listen button beside Copy that reads it aloud on this host. With Auto-listen on, the answer to a voice message is read aloud and starts playing by itself. The written answer stays as it is."
+          note="Once the voice engine is installed, every answer has a Listen button beside Reply that reads it aloud on this host. With Auto-listen on, the answer to a voice message is read aloud and starts playing by itself. The written answer stays as it is."
           checked={s.enabled === true}
           disabled={busy}
           onChange={(enabled) => void save({ enabled })}

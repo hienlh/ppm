@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef, useEffect, useMemo, startTransition } from "react";
-import { splitVoiceMessage } from "../../shared/voice-message";
-import { noteVoiceMessageSent } from "@/lib/voice-reply-client";
+import { autoListenReady, noteMessageSent } from "@/lib/voice-reply-client";
+import { primeVoiceReplyAudio } from "@/lib/voice-reply-store";
 import { ChatAttemptLifecycle, type ChatAttemptEvent } from "@/lib/chat-attempt-lifecycle";
 import { useWebSocket } from "./use-websocket";
 import { api, projectUrl } from "@/lib/api-client";
@@ -1790,8 +1790,10 @@ export function useChat(
       setPendingApproval(null);
       if (approvalToastRef.current != null) { toast.dismiss(approvalToastRef.current); approvalToastRef.current = null; }
 
-      // The voice reply to a voice message sent from this tab plays here by itself.
-      if (sessionIdRef.current && splitVoiceMessage(content).voice) noteVoiceMessageSent(sessionIdRef.current);
+      // With Auto-listen, the reply to a message sent from this tab plays here by itself. The send is
+      // a tap; the reply comes 5-20 s later, so the audio is unlocked now, while the tap still counts.
+      if (sessionIdRef.current) noteMessageSent(sessionIdRef.current);
+      if (autoListenReady()) primeVoiceReplyAudio();
       send(JSON.stringify({
         type: "message",
         clientMessageId: optimisticId,

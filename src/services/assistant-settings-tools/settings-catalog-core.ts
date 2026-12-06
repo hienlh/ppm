@@ -103,7 +103,7 @@ export const CORE_SETTINGS: readonly SettingEntry[] = [
     value: BOOL,
     read: () => readVoiceReplySettings().enabled === true,
     write: (value) => ({ method: "PUT", path: "/api/speech/voice-reply-settings", body: { enabled: value } }),
-    note: "On: the answer to a voice message is read aloud and plays by itself. Off: the user presses Listen beside Copy. Either way only once the voice engine is installed in Settings → Voice Input (the user agrees to its license there).",
+    note: "On: the answer to a voice message is read aloud and plays by itself. Off: the user presses Listen beside Reply. Either way only once the voice engine is installed in Settings → Voice Input (the user agrees to its license there).",
   },
   {
     key: "voice.reply.when", category: "voice", label: "Voice Input → Auto-listen after", tier: "direct",

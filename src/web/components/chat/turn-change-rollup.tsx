@@ -50,8 +50,8 @@ export function TurnChangeRollup({ timestamp, content, changes, turn, onJumpToEd
       content={content}
       className="-mt-1.5"
     >
-      {listen && <ListenButton target={listen} />}
       {onReply && <ActionButton icon={<RotateCcw className="size-3.5" />} label="Reply" title="Reply to this message" onClick={onReply} standardSize />}
+      {listen && <ListenButton target={listen} />}
       {changes && changes.length > 0 && (
         <TurnChangePill
           ref={pillRef}

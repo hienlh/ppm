@@ -42,17 +42,33 @@ export const VOICE_ENGINE_CHANGED_EVENT = "ppm:voice-engine-changed";
 let engineInstalled: Promise<boolean> | null = null;
 /** The last answer, so a button drawn later starts with it instead of popping in a frame late. */
 let engineKnown: boolean | undefined;
+let autoListenKnown = false;
 export function voiceEngineInstalled(): Promise<boolean> {
   engineInstalled ??= fetchTtsStatus()
-    .then((s) => (engineKnown = s.installed === true))
+    .then((s) => {
+      autoListenKnown = s.settings?.enabled === true;
+      return (engineKnown = s.installed === true);
+    })
     .catch(() => { engineInstalled = null; return false; });
   return engineInstalled;
 }
 export const voiceEngineInstalledNow = (): boolean | undefined => engineKnown;
-/** Settings installed or removed the engine: every Listen button asks again. */
+/**
+ * Whether a tap (Send, the mic) should unlock audio for the reply Auto-listen will play: only with
+ * the engine installed and Auto-listen on. Playing even a silent clip pauses other audio on a phone
+ * (music in another app), which nobody should hear on every message for nothing.
+ */
+export const autoListenReady = (): boolean => engineKnown === true && autoListenKnown;
+/** A reply Auto-listen made arrived: it is on, however it was switched on (the Assistant can do it). */
+export function noteAutoListenOn(): void {
+  engineKnown = true;
+  autoListenKnown = true;
+}
+/** Settings installed or removed the engine, or switched Auto-listen: every reader asks again. */
 export function voiceEngineChanged(): void {
   engineInstalled = null;
   engineKnown = undefined;
+  autoListenKnown = false;
   if (typeof window !== "undefined") window.dispatchEvent(new Event(VOICE_ENGINE_CHANGED_EVENT));
 }
 
@@ -72,17 +88,19 @@ export async function previewVoice(opts: { sid: number; speed: number; quality: 
 }
 
 /**
- * Sessions this tab sent a voice message in, and when: with Auto-listen on, the voice reply to it
- * plays by itself here (the tab the user just spoke into), and nowhere else.
+ * Sessions this tab sent a message in, and when: with Auto-listen on, the reply it makes for that
+ * message plays by itself here (the tab the user just wrote or spoke into), and nowhere else. Any
+ * message counts, typed too: the server decides which ones get a reply ("after a voice message" or
+ * "after every message"), and a typed one under "after every message" used to be made and never played.
  */
 const sentVoiceAt = new Map<string, number>();
 const AUTOPLAY_WINDOW_MS = 10 * 60_000;
 
-export function noteVoiceMessageSent(sessionId: string, now = Date.now()): void {
+export function noteMessageSent(sessionId: string, now = Date.now()): void {
   sentVoiceAt.set(sessionId, now);
 }
 
-/** True once for a session this tab spoke into recently; the next reply has to be pressed. */
+/** True once for a session this tab sent into recently; the next reply has to be pressed. */
 export function takeAutoplay(sessionId: string, now = Date.now()): boolean {
   const at = sentVoiceAt.get(sessionId);
   if (at === undefined) return false;
