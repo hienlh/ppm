@@ -901,7 +901,19 @@ async fn a_reader_that_lags_into_a_turn_naming_no_message(start: &'static str) {
     assert!(out.error.as_deref().is_some_and(|e| e.contains("lagged")), "{out:?}");
     assert!(!streamed.contains("continued"), "the next turn's text reached the caller: {streamed:?}");
     assert!(!out.text.contains("continued"), "the next turn's text was kept as its own: {out:?}");
+    if start == "dropped" {
+        // What the actor wrote for the turn naming no message is no message id at all, so no reader takes it for its own.
+        let taken = chat.taken().unwrap_or_default();
+        assert!(taken.starts_with(TAKEN_WITHOUT_MESSAGE) && uuid::Uuid::parse_str(&taken).is_err(), "{taken:?}");
+    }
     drop(st.tmp);
+}
+
+/// Its turn's `done` and both events that open the next turn are among what it missed: only the actor's note of what it
+/// took last (`taken`) still tells it that turn is not its own.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reader_that_lags_past_the_start_of_a_turn_naming_no_message_never_reads_it() {
+    a_reader_that_lags_into_a_turn_naming_no_message("dropped").await;
 }
 
 #[tokio::test(flavor = "current_thread")]

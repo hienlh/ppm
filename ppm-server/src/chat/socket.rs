@@ -34,6 +34,9 @@ use super::approval_queue::{Cards, ClaimOutcome, Closing, DeclineGuard, Dispatch
 
 const PPM_APPROVAL_SUPERSEDED: &str = "The user sent a message instead of approving, so nothing ran.";
 const SUPERSEDED_PROVIDER_REASON: &str = "The user sent another message instead of answering; not run.";
+/// What `taken` holds after a turn the actor opens without a message (prefix + a fresh uuid): never a message id, since
+/// every id an internal reader sends is a bare uuid, so no reader takes that turn for its own.
+pub(crate) const TAKEN_WITHOUT_MESSAGE: &str = "turn-without-message:";
 
 async fn load_assistant_policy_inputs(
     server: &Server,
@@ -2626,7 +2629,8 @@ pub(crate) fn set_test_stale_tail_on_take(folder: &std::path::Path) {
 }
 /// Chats of one folder that, once, right after a turn's `done`, send a burst and then a turn the actor opens without any
 /// message id (`start` is its first event, `user_message` as an ACP auto-continue or `turn_started` as a CLI's own turn
-/// under the SDK host), with "continued" text and its `done`: a reader falls behind past the turn's end.
+/// under the SDK host), with "continued" text and its `done`: a reader falls behind past the turn's end. `dropped`: both
+/// start events go out first and the burst after them, so the reader misses them too.
 #[cfg(test)]
 static TEST_IDLESS_TURN_AFTER_DONE: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
 #[cfg(test)]
@@ -4229,6 +4233,13 @@ impl Turn {
     fn emit(&self, event: Value) {
         self.emit_with(event, true)
     }
+    /// Emits the first event of a turn the actor opens without a message of anyone's (an ACP auto-continue, a turn the
+    /// CLI starts itself under the SDK host), then notes it as what the actor took last, as `take_queued` and `accept` do
+    /// for a message: a reader that lags past that event and its own turn's end then sees the turn is not its own.
+    fn open_turn_without_message(&self, event: Value) {
+        self.emit(event);
+        self.preview.lock().unwrap().taken = Some(format!("{TAKEN_WITHOUT_MESSAGE}{}", uuid::Uuid::new_v4()));
+    }
     /// The approval request as the reference's provider yields it, into the trace before PPM decides it.
     fn trace_approval_request(&self, event: &Value) {
         let mut traced = event.clone();
@@ -4411,15 +4422,18 @@ impl Turn {
             let mut armed = TEST_IDLESS_TURN_AFTER_DONE.lock().unwrap();
             if let Some(i) = armed.iter().position(|(f, _)| *f == self.cwd) {
                 let (_, start) = armed.remove(i);
+                if start == "dropped" {
+                    self.open_turn_without_message(json!({"type":"user_message","content":"continue"}));
+                    self.open_turn_without_message(json!({"type":"turn_started","turnId":"cli-own"}));
+                }
                 for _ in 0..600 {
                     let _ = self.events.send(json!({"type":"test_filler"}));
                 }
-                let first = if start == "turn_started" {
-                    json!({"type":"turn_started","turnId":"cli-own"})
-                } else {
-                    json!({"type":"user_message","content":"continue"})
-                };
-                let _ = self.events.send(first);
+                match start {
+                    "turn_started" => drop(self.events.send(json!({"type":"turn_started","turnId":"cli-own"}))),
+                    "user_message" => drop(self.events.send(json!({"type":"user_message","content":"continue"}))),
+                    _ => {}
+                }
                 let _ = self.events.send(json!({"type":"text","content":"continued"}));
                 let _ = self.events.send(json!({"type":"done","sessionId":self.id,"resultSubtype":"success"}));
             }
@@ -5441,7 +5455,7 @@ impl Turn {
                                 // TS `waitForTurnBinding` resolves here.
                                 if let Some(client)=client_id.as_deref(){super::turn_bindings::bound(client);}
                                 self.trace.lock().unwrap().observe(&started);
-                                self.emit(started);
+                                if client_id.is_some() {self.emit(started);} else {self.open_turn_without_message(started);}
                             }
                             conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                             continue;
@@ -6278,7 +6292,7 @@ impl Turn {
                     if fired && !live.continue_asked {
                         live.continue_asked = true;
                         live.out_of_turn_deadline = None;
-                        self.emit(json!({"type": "user_message", "content": AUTO_CONTINUE_PROMPT}));
+                        self.open_turn_without_message(json!({"type": "user_message", "content": AUTO_CONTINUE_PROMPT}));
                         Ok(Some(json!({
                             "type": "message",
                             "content": AUTO_CONTINUE_PROMPT,
@@ -6296,7 +6310,7 @@ impl Turn {
                     if !live.continue_asked && !live.out_of_turn.is_empty() {
                         live.continue_asked = true;
                         live.task_watch = None;
-                        self.emit(json!({"type": "user_message", "content": OUT_OF_TURN_CONTINUE_PROMPT}));
+                        self.open_turn_without_message(json!({"type": "user_message", "content": OUT_OF_TURN_CONTINUE_PROMPT}));
                         Ok(Some(json!({
                             "type": "message",
                             "content": OUT_OF_TURN_CONTINUE_PROMPT,
