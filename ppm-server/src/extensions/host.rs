@@ -82,9 +82,6 @@ impl Host {
                                         failure("BAD_REQUEST","Invalid or duplicate callId")
                                     } else if !known_extension(&server,extension) {
                                         failure("BAD_REQUEST","extensionId does not name an installed, enabled extension")
-                                    } else if p["request"]["accountId"].is_string() {
-                                        let name = if p["request"]["provider"]=="codex" { "Codex" } else { "Claude" };
-                                        failure("BAD_REQUEST",&format!("accountId does not name an active {name} account"))
                                     } else if completions.len()>=8 || completions.values().filter(|(id,_)|id==extension).count()>=4 {
                                         failure("QUEUE_FULL","No completion slot is available")
                                     } else {
@@ -317,6 +314,29 @@ mod completion_tests {
         assert_eq!(cli.oauth_token().as_deref(), Some("sk-ant-oat-test-a2"));
         assert_eq!(cli.flag("--model").as_deref(), Some("claude-haiku-4-5"));
         assert_eq!(crate::accounts::round_robin_cursor(&server), None);
+    }
+
+    /// TS `pickClaude` with `accountId`: the named account when it can serve, even if it is not the least used; an
+    /// unknown one is `BAD_REQUEST` and runs nothing.
+    #[tokio::test]
+    async fn an_extension_claude_call_takes_a_named_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        crate::accounts::seed_claude_account(&server, "a1", "sk-ant-oat-test-a1");
+        crate::accounts::seed_claude_account(&server, "a2", "sk-ant-oat-test-a2");
+        crate::accounts::seed_claude_usage(&server, "a1", 0.5, 0.1);
+        let cli = FakeCli::new(dir.path());
+        let answer = run_completion_with_clis(&server, &cli.path, None, &request(json!({"accountId":"a1"}))).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(answer["result"]["accountId"], "a1");
+        assert_eq!(cli.oauth_token().as_deref(), Some("sk-ant-oat-test-a1"));
+
+        let other = tempfile::tempdir().unwrap();
+        let unused = FakeCli::new(other.path());
+        let refused = run_completion_with_clis(&server, &unused.path, None, &request(json!({"accountId":"nope"}))).await;
+        assert_eq!(refused["error"]["code"], "BAD_REQUEST", "{refused}");
+        assert_eq!(refused["error"]["message"], "accountId does not name an active Claude account");
+        assert!(!other.path().join("one-shot-fake.json").exists(), "a refused call must not start the CLI");
     }
 
     /// TS `pickCodex` with `accountId`: the named account's `CODEX_HOME` when it is not disabled or refused; an unknown
