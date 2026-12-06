@@ -46,20 +46,21 @@ Method:
 | G2 | **macOS full metrics tier missing.** `?processes=1` on darwin has no collector: no process table, devices, sensors, GPU, Wi-Fi, per-process I/O/net. Only the light tier (`metrics.rs` `darwin_host`: CPU, memory, uptime, brand) is ported. | `metrics_full.rs:9-13` (Windows + Linux collectors only) | `src/services/system-metrics/*-darwin.ts` (22 files, ~4,000 L: `process-collector-darwin`, `device-collector-darwin`, `smc-darwin`, `ioreport-darwin`, `gpu-darwin`, `wifi-darwin`, …) | Large, needs the Mac | Separate chat (Mac over Tailscale) |
 | G3 | **macOS process Details answer "PID n is no longer running" for a live process.** `supports_process_details("darwin")` is true, but `details_of` reads `/proc`, which macOS lacks — the exact trap TS documents in `system-metrics/CLAUDE.md`. | `basic/system_procs.rs:319,738` | `src/services/system-metrics/process-details-darwin.ts` (166 L, `ps` positional parse) | Small–medium (~200 L) | This branch (parse tested on fixtures; live Mac check by PM) |
 | G4 | **macOS Remote Desktop capture and input.** Capabilities, displays and TCC actions are ported; capture falls into `_ => "screen capture is not supported on this platform"`, and there is no `CGEvent` input. | `remote_desktop/session.rs:308` | `remote-desktop-capture-input.ts` (`avfoundation` by device name), `remote-desktop-input-darwin.ts` (200 L) | Medium (~400 L), needs the Mac | Separate chat (Mac) — `docs/deviations.md` row "Remote Desktop on macOS" |
+| G7 | **Windows Remote Desktop headless helper not ported.** Capture, input and session rows are ported (Stage 2), but `reattach` and `display-on` always answer "The headless helper is not set up for this Windows user.", and nothing installs the helper. | `remote_desktop/host.rs` `run_host_action` | `src/services/remote-desktop/win32-helper/` (17 files, 1,850 L: install plan and script, helper service, virtual display driver catalog and lease, rescue) | Large, needs the Windows VM | Separate chat |
 | G5 | Assistant `settings_*` "elsewhere" list lacks `web-browser` (added in TS `d9655127`). | `assistant/settings_refused.rs:100-112` | `settings-catalog-refused.ts:72` | Tiny | This branch |
 | G6 | `console-host` is not a reserved CLI name, so an extension may contribute a `ppm console-host` alias that shadows the built-in. | `cli/slice_d/ext_alias.rs:25-31` | `src/shared/cli-builtin-commands.ts:13` (added in `d9655127`) | Tiny | This branch |
 
 ---
 
-## 4. Stale Rows in `docs/deviations.md`
+## 4. Stale Rows in `docs/deviations.md` (reworded on this branch)
 
-Checked against the code; these rows describe gaps that are closed and should be reworded when that file is next edited:
+Checked against the code; these rows described gaps that are closed:
 
 - "File changes (7 routes) … 501": all 8 routes are implemented (`basic/file_changes.rs:34-40`, `chat/change_count.rs`), blame included (`file_changes/comparison.rs`). The remaining hole is G1.
 - "Chat account, slash cache … Account binding refuses": binding is implemented (`basic/chat_misc.rs:212`, `accounts::bind`); the slash cache is a no-op because nothing is cached (TS-visible answer is the same).
 - "Chat list … without collapsing `kind='edit'` branch trees": collapsed (`chat/branches.rs:177`, `chat/sessions.rs:606`).
 - "Chat turns … search excludes Codex; fork … no extension-binding carry, no Codex at-message fork": search indexes Codex (`basic/chat_search.rs:29,216,240`), fork carries the binding and forks Codex (`basic/chat_fork.rs:97-129`).
-- "Remote Desktop on Windows … Still deferred to Stages 2–3": `win32_capture.rs`, `win32_input.rs`, `win32_session*.rs`, `win32_integrity.rs` are on main.
+- "Remote Desktop on Windows … Still deferred to Stages 2–3": `win32_capture.rs`, `win32_input.rs`, `win32_session*.rs`, `win32_integrity.rs` are on main (the headless helper is not: G7).
 
 ---
 
