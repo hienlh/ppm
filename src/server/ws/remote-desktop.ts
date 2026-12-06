@@ -6,7 +6,7 @@
  * token already travels as `?token=` on every WS URL (`isWsUpgradeAuthorized`,
  * `src/server/index.ts`) and proves nothing beyond "holds the one reusable app token", so a
  * single-use short-TTL nonce (`POST /api/remote-desktop/session`) must be presented as the
- * client's *first* message — `{type:"auth", nonce, displayId?, cursor?, codec?}` — before
+ * client's *first* message — `{type:"auth", nonce, displayId?, cursor?, codec?, quality?}` — before
  * capture or input starts. `displayId` picks one of `/capabilities`' `displays`; absent/unknown = primary.
  * `cursor` and `codec` carry the client's saved cursor and encoder prefs, because ffmpeg takes
  * both at startup and applying them afterwards would respawn it on every connect. `webrtc`
@@ -80,6 +80,9 @@ async function authenticateFirstMessage(ws: RemoteDesktopWs, text: string): Prom
       // Opt-in, and only honoured when the relay is installed: an older client sends no flag
       // and keeps the WebSocket path it has always used.
       webrtc: parsed.webrtc === true,
+      // The rung this device restores, so the first ffmpeg already runs it. An older client
+      // sends a `quality` message after `auth` instead, which still works (with one respawn).
+      quality: parsed.quality && typeof parsed.quality === "object" ? (parsed.quality as { preset: unknown }) : undefined,
     });
   } catch (e) {
     log.error("failed to start capture:", e);

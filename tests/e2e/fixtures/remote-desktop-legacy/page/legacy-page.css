@@ -1,0 +1,6 @@
+/* The app's styles, with Tailwind pointed at the viewer's sources: this page's own folder is
+   outside `src/web`, so without these the viewer renders unstyled. */
+@import "../../../../../src/web/styles/globals.css";
+@source "../../../../../src/web/remote-viewer";
+@source "../../../../../src/web/components/remote-desktop";
+@source "../../../../../src/web/components/ui";

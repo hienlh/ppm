@@ -16,6 +16,7 @@ import { RemoteDesktopMobileSettings } from "./remote-desktop-mobile-settings";
 import { useRemoteDesktopRecorder } from "./use-remote-desktop-recorder";
 import { saveCanvasScreenshot } from "./remote-desktop-recording";
 import { RemoteDesktopInputBlockedBar } from "./remote-desktop-input-blocked-bar";
+import { RemoteDesktopSecureScreenPanel } from "./remote-desktop-secure-screen-panel";
 import { RemoteDesktopStatsOverlay } from "./remote-desktop-stats-overlay";
 import { letterboxedContentRect } from "./remote-desktop-coords";
 import { CURSOR_SIZE_PX } from "./remote-desktop-cursor-size";
@@ -50,7 +51,7 @@ export function RemoteViewerMobile({
     connState, decoderStatus, sendMessage, reconnect,
     getTotalBytes, getFrameCount, setQuality, showCursor, setShowCursor,
     audioOn, setAudioOn, getAudioTracks, privacyOn, privacyError, setPrivacyOn,
-    hostModeId, hostOriginalModeId, resolutionError, setHostMode, inputBlocked,
+    hostModeId, hostOriginalModeId, resolutionError, setHostMode, inputBlocked, secureScreen,
     pendingHostClipboard, clearHostClipboard, sendClipboard, requestHostClipboard,
   } = connection;
   const { clipboardSync, qualityChoice, cursorSize } = settings;
@@ -185,6 +186,7 @@ export function RemoteViewerMobile({
 
         {/* Top of the stage: the bottom belongs to the toolbar and the on-screen keyboard. */}
         <RemoteDesktopInputBlockedBar blocked={inputBlocked} />
+        <RemoteDesktopSecureScreenPanel active={secureScreen} />
 
         {/* Hidden input the toolbar's Keyboard button focuses to bring up the soft keyboard —
             kept in normal layout flow (not display:none) since a hidden element cannot receive

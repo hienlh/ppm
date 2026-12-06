@@ -376,6 +376,26 @@ try {
       check(`relay: no refusal panel on the ${kind} surface`, (await page.locator('[data-testid="console-host-escape"]').count()) === 0);
     }
     await shot(page, "desktop-1440-relay-lock-full-rights");
+    // ppm/175: an administrator PowerShell opened over the relay raises UAC, and both of its
+    // buttons can be pressed from here: Yes (left of the prompt), then No (right of it).
+    await surface("relay", "uac");
+    await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
+    const uacCanvas = page.locator('[data-testid="remote-desktop-canvas"]');
+    const box = await uacCanvas.boundingBox();
+    const pressesAt = async () => (await events("relay"))
+      .filter((e) => e.kind === "input" && e.detail?.down === true && typeof e.detail?.x === "number");
+    const uacBefore = (await pressesAt()).length;
+    await uacCanvas.click({ position: { x: box.width * 0.4, y: box.height * 0.62 } });
+    await uacCanvas.click({ position: { x: box.width * 0.6, y: box.height * 0.62 } });
+    const uacPresses = await until(async () => { const p = await pressesAt(); return p.length >= uacBefore + 2 ? p.slice(uacBefore) : null; });
+    check("relay: UAC Yes then No both reach the machine",
+      !!uacPresses && uacPresses[0].detail.x < uacPresses[1].detail.x,
+      uacPresses ? uacPresses.map((e) => e.detail.x.toFixed(2)).join(" < ") : "no presses");
+    check("relay: no refusal panel on the administrator prompt", (await page.locator('[data-testid="console-host-escape"]').count()) === 0);
+    await shot(page, "desktop-1440-relay-uac-yes-no");
+    // Back to the lock screen, where the original next step (Ctrl+Alt+Del) was taken.
+    await surface("relay", "lock");
+    await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "lock");
     const sasBefore = await count("relay", "sas");
     await page.locator('[data-testid="console-host-sas"]').click();
     check("relay: Ctrl+Alt+Del reaches the machine", !!(await until(async () => (await count("relay", "sas")) > sasBefore)));

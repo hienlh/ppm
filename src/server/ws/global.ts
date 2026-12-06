@@ -1,4 +1,5 @@
 import { isMinimalMode } from "../../services/runtime-mode.ts";
+import { VERSION } from "../../version.ts";
 /**
  * Global event bus WebSocket (`/ws/global`).
  *
@@ -131,7 +132,9 @@ onDesignEvent((type, { projectPath, slug, requestId, screenshot }) => {
 export const globalWebSocket = {
   open(ws: GlobalWsSocket) {
     clients.add(ws);
-    ws.send(JSON.stringify({ type: "global_ready" }));
+    // The version lets a page left open across an upgrade see that it is older than the server
+    // (`src/web/lib/stale-web-version.ts`).
+    ws.send(JSON.stringify({ type: "global_ready", version: VERSION }));
   },
 
   message(ws: GlobalWsSocket, raw: string | Buffer) {

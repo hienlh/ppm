@@ -39,6 +39,12 @@ const FRAME_AUDIO = 2;
  *  so a viewer reopened from the same origin does not wait out `CONNECT_DEADLINE_MS` again. */
 const WEBRTC_UNUSABLE_KEY = "ppm.remoteDesktop.webrtcUnusable";
 
+/** A `quality` message as it rides inside `auth`: everything but its `type`. */
+export function wireQuality(msg: Record<string, unknown>): Record<string, unknown> {
+  const { type: _type, ...rest } = msg;
+  return rest;
+}
+
 function webrtcMarkedUnusable(): boolean {
   try { return sessionStorage.getItem(WEBRTC_UNUSABLE_KEY) === "1"; } catch { return false; }
 }
@@ -115,6 +121,9 @@ export interface UseRemoteDesktopConnectionResult {
   /** The host is dropping this viewer's input because an administrator app has focus there;
    *  null once input gets through again (the host says so). */
   inputBlocked: InputBlocked | null;
+  /** The PC shows a secure screen (UAC prompt, lock or sign-in screen) this path cannot capture;
+   *  the host keeps the session and captures again once it closes. */
+  secureScreen: boolean;
   /** Ask the host to change its own display mode. Respawns the capture: `-video_size` is fixed
    *  at spawn, so the old grabber would keep reading a rectangle the framebuffer no longer has. */
   setHostMode: (modeId: string) => void;
@@ -207,6 +216,7 @@ export function useRemoteDesktopConnection(
   const [hostOriginalModeId, setHostOriginalModeId] = useState<string | null>(null);
   const [resolutionError, setResolutionError] = useState<string | null>(null);
   const [inputBlocked, setInputBlocked] = useState<InputBlocked | null>(null);
+  const [secureScreen, setSecureScreen] = useState(false);
 
   const sendMessage = useCallback((msg: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -314,6 +324,7 @@ export function useRemoteDesktopConnection(
     let pingTimer: ReturnType<typeof setInterval> | null = null;
     setConnState("connecting");
     setErrorMessage(null);
+    setSecureScreen(false);
     // Until the host says otherwise with a `webrtc` message, the picture comes on this socket.
     setTransport("websocket");
     // A fresh session engages nothing, and the old session's grab died with its socket.
@@ -353,9 +364,12 @@ export function useRemoteDesktopConnection(
           // better on every axis, and on a plain-HTTP LAN origin the WebCodecs path cannot
           // start at all (`VideoDecoder` is secure-context only).
           webrtc: !(webrtcUnusableRef.current || webrtcMarkedUnusable()),
+          // The pinned rung rides along too, so the first ffmpeg already runs it. Sent as its own
+          // message after `auth`, it restarted the capture a few ms after every connect, and
+          // re-pinning on reconnect is what keeps a deliberate choice from resetting to balanced.
+          ...(pinnedRef.current ? { quality: wireQuality(qualityMessage(pinnedRef.current)) } : {}),
         }));
         // Re-pin across a reconnect so a deliberate choice is not silently reset to balanced.
-        if (pinnedRef.current) ws.send(JSON.stringify(qualityMessage(pinnedRef.current)));
         pingTimer = setInterval(() => sendMessage({ type: "ping" }), PING_INTERVAL_MS);
       };
       ws.onmessage = (event) => {
@@ -389,6 +403,8 @@ export function useRemoteDesktopConnection(
             setResolutionError(null);
           } else if (msg.type === "resolutionError") {
             setResolutionError(typeof msg.message === "string" ? msg.message : "The host refused the mode.");
+          } else if (msg.type === "secureScreen") {
+            setSecureScreen(msg.active === true);
           } else if (msg.type === "inputBlocked") {
             setInputBlocked(parseInputBlocked(msg.blocked));
           } else if (msg.type === "privacy") {
@@ -496,6 +512,7 @@ export function useRemoteDesktopConnection(
     hostOriginalModeId,
     resolutionError,
     inputBlocked,
+    secureScreen,
     setHostMode,
     pendingHostClipboard,
     clearHostClipboard,
