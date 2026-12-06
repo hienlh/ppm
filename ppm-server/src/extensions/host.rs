@@ -248,18 +248,33 @@ fn known_extension(ctx: &super::notify::Context, id: &str) -> bool {
 
 async fn run_completion(server: &crate::Server, request: &Value) -> Value {
     let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(||"claude".into());
-    run_completion_with_cli(server, Path::new(&cli), request).await
+    run_completion_with_clis(server, Path::new(&cli), None, request).await
 }
 
-/// `ppm.ai.complete`. A Claude call runs on the account the router picks next, as TS `pickOneShotAccount` does.
-async fn run_completion_with_cli(server: &crate::Server, cli: &Path, request: &Value) -> Value {
+/// `ppm.ai.complete` (TS `completeForExtension` → `run`): the account TS `pickOneShotAccount` picks (the named one
+/// when it can serve now, else the least used; never a chat router's pick), then the provider's one-shot on it. The
+/// shim (`scripts/extension-host/completions.ts`) has already validated the request, filled in its timeout and added
+/// the schema instructions, and retries an answer that does not fit the schema.
+async fn run_completion_with_clis(server: &crate::Server, claude_cli: &Path, _codex_cli: Option<&std::ffi::OsStr>, request: &Value) -> Value {
     let cwd = server.home.join("one-shot");
     if let Err(e) = std::fs::create_dir_all(&cwd) { return failure("PROVIDER_ERROR",&e.to_string()); }
 
-    let result = if request["provider"]=="codex" { crate::codex::extension_completion(&cwd,request).await }
-        else { crate::claude::one_shot_on_picked_account(server,cli,&cwd,request).await };
+    let explicit = request["accountId"].as_str().map(str::to_owned);
+    let (result, account_id) = if request["provider"]=="codex" {
+        (crate::codex::extension_completion(&cwd,request).await, None)
+    } else {
+        let picked = match crate::accounts::claude_one_shot_pick(server.clone(), explicit).await {
+            Ok(picked) => picked,
+            Err(e) => return failure(e.code,&e.message),
+        };
+        let id = picked.as_ref().map(|(id, _)| id.clone());
+        (crate::claude::one_shot_on_account(server,claude_cli,&cwd,picked,request).await, id)
+    };
     match result {
-        Ok(v) => json!({"ok":true,"result":v}),
+        Ok(mut v) => {
+            if let Some(id) = account_id { v["accountId"] = json!(id); }
+            json!({"ok":true,"result":v})
+        }
         Err(e) if e.kind()==io::ErrorKind::TimedOut => failure("TIMEOUT","The call ran out of time"),
         Err(e) => failure("PROVIDER_ERROR",&e.to_string()),
     }
@@ -270,17 +285,28 @@ mod completion_tests {
     use super::*;
     use crate::claude::one_shot_fake::FakeCli;
 
-    /// TS `completeOnce` with no `accountId` runs on the account the router picks next (`pickOneShotAccount`).
+    fn request(extra: Value) -> Value {
+        let mut r = json!({"provider":"claude","model":"claude-haiku-4-5","system":"s","prompt":"p","timeoutMs":10000});
+        r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        r
+    }
+
+    /// TS `pickClaude`: no `accountId` takes the least used account (not the router's round-robin first), names it
+    /// in the answer, and leaves the chats' round-robin cursor where it was.
     #[tokio::test]
-    async fn an_extension_claude_call_runs_on_the_routers_account() {
+    async fn an_extension_claude_call_runs_on_the_least_used_account() {
         let dir = tempfile::tempdir().unwrap();
         let server = crate::test_server(dir.path());
-        crate::accounts::seed_claude_account(&server, "a1", "sk-ant-oat-test-token-p26");
+        crate::accounts::seed_claude_account(&server, "a1", "sk-ant-oat-test-a1");
+        crate::accounts::seed_claude_account(&server, "a2", "sk-ant-oat-test-a2");
+        crate::accounts::seed_claude_usage(&server, "a1", 0.5, 0.1);
+        crate::accounts::seed_claude_usage(&server, "a2", 0.1, 0.1);
         let cli = FakeCli::new(dir.path());
-        let request = json!({"provider":"claude","model":"claude-haiku-4-5","system":"s","prompt":"p","timeoutMs":10000});
-        let answer = run_completion_with_cli(&server, &cli.path, &request).await;
+        let answer = run_completion_with_clis(&server, &cli.path, None, &request(json!({}))).await;
         assert_eq!(answer["ok"], true, "{answer}");
-        assert_eq!(cli.oauth_token().as_deref(), Some("sk-ant-oat-test-token-p26"));
+        assert_eq!(answer["result"]["accountId"], "a2");
+        assert_eq!(cli.oauth_token().as_deref(), Some("sk-ant-oat-test-a2"));
         assert_eq!(cli.flag("--model").as_deref(), Some("claude-haiku-4-5"));
+        assert_eq!(crate::accounts::round_robin_cursor(&server), None);
     }
 }

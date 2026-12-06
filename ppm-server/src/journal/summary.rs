@@ -69,7 +69,9 @@ async fn write_with_cli(
 ) -> Result<String, String> {
     let cwd = s.home.join("one-shot");
     std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
-    let answer = crate::claude::complete_once(s, cli, &cwd, &summary_request(system, &prompt))
+    // TS `summarize` passes no `accountId`, so `claudeCompleteOnce` takes the router's next account.
+    let account = crate::accounts::claude_one_shot_login(s.clone()).await?;
+    let answer = crate::claude::complete_once(s, cli, &cwd, account, &summary_request(system, &prompt))
         .await
         .map_err(|e| e.to_string())?;
     let mut lines = answer.trim().lines().peekable();

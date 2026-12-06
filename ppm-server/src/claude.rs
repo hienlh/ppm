@@ -650,28 +650,29 @@ pub async fn check(cli: &Path, cwd: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// TS `completeOnce` for PPM's own small jobs (git message, journal summary): the account the router picks next
-/// (`claudeCompleteOnce` → `resolveAccount`), the model and `noThinking` the caller put in `request`, the text trimmed.
+/// TS `completeOnce` for PPM's own small jobs (git message, journal summary) on `account`, the one the caller picked
+/// as TS does (the journal through the router, the git message through `pickOneShotAccount`), the text trimmed.
 pub(crate) async fn complete_once(
     s: &crate::Server,
     cli: &Path,
     cwd: &Path,
+    account: Option<(String, String)>,
     request: &Value,
 ) -> io::Result<String> {
-    let result = one_shot_on_picked_account(s, cli, cwd, request).await?;
+    let result = one_shot_on_account(s, cli, cwd, account, request).await?;
     result["text"].as_str().map(str::trim).filter(|s| !s.is_empty())
         .map(str::to_owned).ok_or_else(||io::Error::other("The AI returned an empty commit message"))
 }
 
-/// A one-shot on the account the router would pick next, recording the outcome against it as TS `readOneShotRun`
-/// does. With no managed Claude account it runs on the environment's credentials.
-pub(crate) async fn one_shot_on_picked_account(
+/// A one-shot on `account` (`None`: the environment's credentials), recording the outcome against it as TS
+/// `readOneShotRun` does.
+pub(crate) async fn one_shot_on_account(
     s: &crate::Server,
     cli: &Path,
     cwd: &Path,
+    account: Option<(String, String)>,
     request: &Value,
 ) -> io::Result<Value> {
-    let account = crate::accounts::claude_one_shot_login(s.clone()).await.map_err(io::Error::other)?;
     let login = CliLogin { token: account.as_ref().map(|(_, token)| token.clone()), ..Default::default() };
     match one_shot_completion(cli, cwd, &login, request).await {
         Ok(result) => {

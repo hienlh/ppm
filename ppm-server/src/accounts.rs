@@ -363,6 +363,12 @@ pub(crate) async fn claude_one_shot_login(s: Server) -> Result<Option<(String, S
     let Some(id) = picked["id"].as_str().map(str::to_owned) else {
         return Err("No Claude account can take a request right now".into());
     };
+    let token = claude_fresh_token(s, id.clone()).await?;
+    Ok(Some((id, token)))
+}
+
+/// TS `accountService.ensureFreshToken(id)`: the account's access token, refreshed when it is about to expire.
+async fn claude_fresh_token(s: Server, id: String) -> Result<String, String> {
     let home = s.home.clone();
     let check_id = id.clone();
     let (needs_refresh, has_refresh, expired) = api::db(s.clone(), move |db| {
@@ -404,9 +410,89 @@ pub(crate) async fn claude_one_shot_login(s: Server) -> Result<Option<(String, S
     })
     .await
     .map_err(|e| e.1)?;
-    let Some(token) = token else {
-        return Err("The Claude account's sign-in has expired".into());
+    token.ok_or_else(|| "The Claude account's sign-in has expired".to_string())
+}
+
+/// Why a one-shot found no account to run on: TS `OneShotError`'s code and message.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PickRefusal {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl PickRefusal {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+/// TS `accountSelector.canServe`: switched on, holding a token it can authenticate with, and not at a cap.
+fn claude_can_serve(db: &rusqlite::Connection, home: &std::path::Path, a: &Value, now: i64, cooldown_on: bool) -> Result<bool, api::Failure> {
+    let selectable = a["status"] == "active" || (!cooldown_on && a["status"] == "cooldown");
+    if !selectable || a["reauthRequired"] == true {
+        return Ok(false);
+    }
+    let id = a["id"].as_str().unwrap_or_default();
+    let token_ok = match a["expiresAt"].as_i64() {
+        None => true,
+        Some(at) if at >= now => true,
+        // Undecryptable credentials are not this filter's call to make (TS returns true).
+        Some(_) => store::tokens(db, home, "claude", id).map_or(true, |t| {
+            t.is_none_or(|t| t["refreshToken"].as_str().is_some_and(|r| !r.is_empty()))
+        }),
     };
+    let (five_hour, weekly) = claude_utilization(db, id)?;
+    let at_cap = |u: f64| (u * 100.0).round() >= 100.0;
+    Ok(token_ok && !at_cap(five_hour) && !at_cap(weekly))
+}
+
+/// The latest 5-hour and weekly use of an account (TS `getLatestSnapshotForAccount`), 0 when unknown.
+fn claude_utilization(db: &rusqlite::Connection, id: &str) -> Result<(f64, f64), api::Failure> {
+    let u = claude_usage::latest(db, id)?;
+    Ok((u["session"]["utilization"].as_f64().unwrap_or(0.0), u["weekly"]["utilization"].as_f64().unwrap_or(0.0)))
+}
+
+/// TS `pickOneShotAccount("claude", explicit)` (`extension-ai-account.ts` `pickClaude`), then the fresh token
+/// `claudeCompleteOnce`'s `resolveAccount(accountId)` gets. The git message and extensions' `ai:complete` run on it.
+/// Never the router's pick: that would move the round-robin cursor chats rotate on. The named account when it can
+/// serve now, else the usable account with the lowest 5-hour use, then weekly use, then the oldest. `Ok(None)` with
+/// no Claude account set up (the CLI's own sign-in answers).
+pub(crate) async fn claude_one_shot_pick(s: Server, explicit: Option<String>) -> Result<Option<(String, String)>, PickRefusal> {
+    let home = s.home.clone();
+    let picked = api::db(s.clone(), move |db| {
+        let rows = store::all(db, "claude")?;
+        let now = chrono::Utc::now().timestamp();
+        let cooldown_on = settings_store::get(db, "account_cooldown_enabled")? == Some(json!(true));
+        if let Some(explicit) = &explicit {
+            let Some(named) = rows.iter().find(|a| a["id"] == explicit.as_str()) else {
+                return Ok(Err(PickRefusal::new("BAD_REQUEST", "accountId does not name an active Claude account")));
+            };
+            if named["status"] == "disabled" {
+                return Ok(Err(PickRefusal::new("BAD_REQUEST", "accountId does not name an active Claude account")));
+            }
+            if claude_can_serve(db, &home, named, now, cooldown_on)? {
+                return Ok(Ok(Some(explicit.clone())));
+            }
+        }
+        if rows.is_empty() {
+            return Ok(Ok(None));
+        }
+        let mut usable = Vec::new();
+        for a in &rows {
+            if claude_can_serve(db, &home, a, now, cooldown_on)? {
+                let id = a["id"].as_str().unwrap_or_default().to_owned();
+                let (five_hour, weekly) = claude_utilization(db, &id)?;
+                usable.push((five_hour, weekly, a["createdAt"].as_i64().unwrap_or(0), id));
+            }
+        }
+        usable.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+        Ok(usable.into_iter().next().map(|(_, _, _, id)| Some(id))
+            .ok_or_else(|| PickRefusal::new("NO_ACCOUNT", "No Claude account can take a request right now")))
+    })
+    .await
+    .map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))??;
+    let Some(id) = picked else { return Ok(None) };
+    let token = claude_fresh_token(s, id.clone()).await.map_err(|e| PickRefusal::new("NO_ACCOUNT", e))?;
     Ok(Some((id, token)))
 }
 
@@ -472,4 +558,55 @@ pub(crate) fn seed_claude_account(s: &Server, id: &str, token: &str) {
         "priority":0,"totalRequests":0,"lastUsedAt":null,"createdAt":0,"reauthRequired":false});
     let db = s._db_anchor.lock().unwrap();
     store::save(&db, &s.home, "claude", &record, &json!({"accessToken":token,"refreshToken":""})).unwrap();
+}
+
+/// Test seed: the latest usage of a Claude account (5-hour and weekly use, as fractions).
+#[cfg(test)]
+pub(crate) fn seed_claude_usage(s: &Server, id: &str, five_hour: f64, weekly: f64) {
+    let usage = json!({"session":{"utilization":five_hour},"weekly":{"utilization":weekly}});
+    let db = s._db_anchor.lock().unwrap();
+    db.execute("INSERT INTO managed_usage(account_id,usage) VALUES(?,?)", rusqlite::params![id, usage.to_string()]).unwrap();
+}
+
+/// The chats' round-robin cursor (`account_round_robin_last`), which a one-shot pick must leave alone.
+#[cfg(test)]
+pub(crate) fn round_robin_cursor(s: &Server) -> Option<Value> {
+    let db = s._db_anchor.lock().unwrap();
+    settings_store::get(&db, "account_round_robin_last").unwrap()
+}
+
+#[cfg(test)]
+mod one_shot_pick_tests {
+    use super::*;
+
+    fn refusal(code: &'static str, message: &str) -> PickRefusal {
+        PickRefusal { code, message: message.into() }
+    }
+
+    /// TS `pickClaude`: lowest 5-hour use, then weekly, then oldest; an account at a cap is never taken; a named
+    /// account that can serve wins, one that cannot falls back to the pick; none set up answers `None`.
+    #[tokio::test]
+    async fn claude_one_shot_pick_is_ts_pick_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let pick = |explicit: Option<&str>| claude_one_shot_pick(server.clone(), explicit.map(str::to_owned));
+        assert_eq!(pick(None).await, Ok(None));
+
+        seed_claude_account(&server, "a1", "sk-ant-oat-a1");
+        seed_claude_account(&server, "a2", "sk-ant-oat-a2");
+        seed_claude_account(&server, "a3", "sk-ant-oat-a3");
+        seed_claude_usage(&server, "a1", 0.30, 0.50);
+        seed_claude_usage(&server, "a2", 0.30, 0.20);
+        seed_claude_usage(&server, "a3", 1.00, 0.00);
+        assert_eq!(pick(None).await, Ok(Some(("a2".into(), "sk-ant-oat-a2".into()))));
+        assert_eq!(pick(Some("a1")).await, Ok(Some(("a1".into(), "sk-ant-oat-a1".into()))));
+        // a3 is at its 5-hour cap: named, it falls back to the pick.
+        assert_eq!(pick(Some("a3")).await, Ok(Some(("a2".into(), "sk-ant-oat-a2".into()))));
+        assert_eq!(pick(Some("nope")).await, Err(refusal("BAD_REQUEST", "accountId does not name an active Claude account")));
+        assert_eq!(round_robin_cursor(&server), None, "a one-shot pick must not move the chats' cursor");
+
+        seed_claude_usage(&server, "a1", 1.0, 0.0);
+        seed_claude_usage(&server, "a2", 0.0, 1.0);
+        assert_eq!(pick(None).await, Err(refusal("NO_ACCOUNT", "No Claude account can take a request right now")));
+    }
 }
