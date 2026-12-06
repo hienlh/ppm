@@ -5,6 +5,8 @@ import { SETTINGS_CLIENT_HEADER } from "../../shared/settings-events";
 import type { PpmTheme, PpmThemeMode, PpmThemeStyle } from "@/theme/types";
 import { parseQualityChoice, type QualityChoice } from "../../shared/remote-desktop-quality";
 import { parseCursorSize, type RemoteDesktopCursorSize } from "../components/remote-desktop/remote-desktop-cursor-size";
+import type { RemoteDesktopInputMode } from "../remote-viewer/remote-desktop-touch-gesture-tracker";
+import { parseTouchInputMode, parseViewerScreenChoice, type ViewerScreenChoice } from "../remote-viewer/remote-viewer-screen-choice";
 import { isUnlinkMap, updateUnlinks, type UnlinkMap } from "../../shared/linked-session-unlinks";
 import {
   DEFAULT_DB_EXPLORER, DEFAULT_DB_EXPLORER_VIEW, sanitizeDbExplorer, sanitizeDbExplorerView,
@@ -163,6 +165,10 @@ interface SettingsState {
   remoteDesktopClipboardSync: boolean;
   /** Size of the phone viewer's virtual cursor in Mouse mode. */
   remoteDesktopCursorSize: RemoteDesktopCursorSize;
+  /** The touch viewer's Touch/Mouse toggle, remembered per device. */
+  remoteDesktopTouchInputMode: RemoteDesktopInputMode;
+  /** Touch or desktop viewer picked by hand on this device; `auto` follows the main pointer. */
+  remoteDesktopViewerScreen: ViewerScreenChoice;
   /**
    * H.264 encoder to ask the host for, or null to take the host's own first choice.
    *
@@ -182,6 +188,8 @@ interface SettingsState {
   setRemoteDesktopShowCursor: (show: boolean) => void;
   setRemoteDesktopClipboardSync: (enabled: boolean) => void;
   setRemoteDesktopCursorSize: (size: RemoteDesktopCursorSize) => void;
+  setRemoteDesktopTouchInputMode: (mode: RemoteDesktopInputMode) => void;
+  setRemoteDesktopViewerScreen: (choice: ViewerScreenChoice) => void;
   setRemoteDesktopCodec: (encoder: string | null) => void;
   setThemeStyle: (style: PpmThemeStyle) => void;
   setThemeMode: (mode: PpmThemeMode) => void;
@@ -271,6 +279,8 @@ interface PersistedSettings {
   remoteDesktopShowCursor?: boolean;
   remoteDesktopClipboardSync?: boolean;
   remoteDesktopCursorSize?: RemoteDesktopCursorSize;
+  remoteDesktopTouchInputMode?: RemoteDesktopInputMode;
+  remoteDesktopViewerScreen?: ViewerScreenChoice;
   remoteDesktopCodec?: string | null;
   sysmonTempUnit?: TempUnit;
   sysmonKernelTimes?: boolean;
@@ -482,6 +492,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   remoteDesktopShowCursor: _initial.remoteDesktopShowCursor ?? true,
   remoteDesktopClipboardSync: _initial.remoteDesktopClipboardSync ?? true,
   remoteDesktopCursorSize: parseCursorSize(_initial.remoteDesktopCursorSize),
+  remoteDesktopTouchInputMode: parseTouchInputMode(_initial.remoteDesktopTouchInputMode),
+  remoteDesktopViewerScreen: parseViewerScreenChoice(_initial.remoteDesktopViewerScreen),
   remoteDesktopCodec: typeof _initial.remoteDesktopCodec === "string" ? _initial.remoteDesktopCodec : null,
   mobileWordWrap: _initial.mobileWordWrap ?? true,
   lspEnabled: _initial.lspEnabled ?? false,
@@ -694,6 +706,16 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   setRemoteDesktopCursorSize: (size) => {
     persistDevicePref({ remoteDesktopCursorSize: size });
     set({ remoteDesktopCursorSize: size });
+  },
+
+  setRemoteDesktopTouchInputMode: (mode) => {
+    persistDevicePref({ remoteDesktopTouchInputMode: mode });
+    set({ remoteDesktopTouchInputMode: mode });
+  },
+
+  setRemoteDesktopViewerScreen: (choice) => {
+    persistDevicePref({ remoteDesktopViewerScreen: choice });
+    set({ remoteDesktopViewerScreen: choice });
   },
 
   setRemoteDesktopCodec: (encoder) => {

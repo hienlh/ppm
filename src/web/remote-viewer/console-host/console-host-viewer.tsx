@@ -9,6 +9,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { RemoteViewerDesktop } from "../remote-viewer-desktop";
 import { RemoteViewerMobile } from "../remote-viewer-mobile";
+import { useViewerScreenSwitch } from "../use-remote-viewer-screen";
 import type { RemoteViewerConnection, RemoteViewerHost, RemoteViewerSettings } from "../remote-viewer-contract";
 import type { QualityChoice } from "../../../shared/remote-desktop-quality";
 import type { Path } from "../transport/sealed-channel-format";
@@ -38,7 +39,8 @@ export interface ConsoleHostViewerProps {
   /** Running inside another page's frame: turns on the click guard. */
   embedded: boolean;
   onClose?: () => void;
-  /** Phone or desktop screen; `auto` follows the width (the `md` breakpoint). */
+  /** Phone or desktop screen; `auto` takes the phone (touch) screen below `md` or when the main
+   *  pointer is a finger, unless this device picked one by hand (`settings.viewerScreen`). */
   layout?: "auto" | "desktop" | "mobile";
   pins?: ServicePinStore;
   /** Where sent files go and copied files come from: PPM, which moves them with the user's own
@@ -49,20 +51,6 @@ export interface ConsoleHostViewerProps {
   /** Where a capped session can send someone for what it may not do (PPM's status of the
    *  console host). Absent: only getting Tailscale is offered. */
   escapeRoutes?: ConsoleHostEscapeRoutes;
-}
-
-const PHONE_QUERY = "(max-width: 767px)";
-
-function usePhoneWidth(): boolean {
-  const [phone, setPhone] = useState(() => typeof matchMedia !== "undefined" && matchMedia(PHONE_QUERY).matches);
-  useEffect(() => {
-    if (typeof matchMedia === "undefined") return;
-    const mq = matchMedia(PHONE_QUERY);
-    const on = () => setPhone(mq.matches);
-    mq.addEventListener("change", on);
-    return () => mq.removeEventListener("change", on);
-  }, []);
-  return phone;
 }
 
 export function ConsoleHostViewer({
@@ -78,8 +66,10 @@ export function ConsoleHostViewer({
   });
   const guard = useClickGuard(rootRef, ch.surface, embedded);
   useFullscreenKeyboardLock();
-  const phone = usePhoneWidth();
-  const mobile = layout === "mobile" || (layout === "auto" && phone);
+  // `auto` follows the main pointer as well as the width: a foldable opened flat is tablet-wide
+  // but driven by a finger (remote-viewer-screen-choice.ts). Swapping screens keeps the session.
+  const screenSwitch = useViewerScreenSwitch(settings.viewerScreen, layout === "auto" ? settings.setViewerScreen : undefined);
+  const mobile = layout === "mobile" || (layout === "auto" && screenSwitch.screen === "mobile");
 
   // Remember a chosen rung where the caller keeps one; the console host itself starts each
   // session on its own default, so the choice is re-sent when the session opens.
@@ -215,6 +205,7 @@ export function ConsoleHostViewer({
           inputEnabled={inputEnabled}
           onSas={sas}
           overlays={extra}
+          onUseDesktopControls={screenSwitch.switchToDesktop}
         />
       ) : (
         <RemoteViewerDesktop
@@ -224,6 +215,7 @@ export function ConsoleHostViewer({
           host={host}
           inputEnabled={inputEnabled}
           overlays={extra}
+          onUseTouchControls={screenSwitch.switchToTouch}
         />
       )}
     </div>

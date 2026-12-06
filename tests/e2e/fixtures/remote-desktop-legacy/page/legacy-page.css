@@ -4,3 +4,4 @@
 @source "../../../../../src/web/remote-viewer";
 @source "../../../../../src/web/components/remote-desktop";
 @source "../../../../../src/web/components/ui";
+@source "../../../../../src/web/lib/control-size.ts";

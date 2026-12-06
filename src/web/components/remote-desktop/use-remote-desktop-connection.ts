@@ -3,8 +3,8 @@
  * feeds binary access units to the H.264 decoder, and answers the server's heartbeat ping.
  * Factored out of the desktop floating-window body so the mobile full-screen viewer can share
  * the exact same connection logic instead of a parallel implementation — see
- * `remote-desktop-window-content.tsx` (desktop) and `remote-desktop-mobile-view.tsx` (mobile),
- * both now thin callers of this hook.
+ * `remote-desktop-ppm-viewer.tsx`, which holds one of these for both the desktop and the touch
+ * screen, so swapping screens keeps the session.
  *
  * Connection is one-shot — a lost connection reports `connState: "closed"`/`"error"` and waits
  * for the caller to bump `reconnect()`. We deliberately do NOT auto-reconnect on every close (a
