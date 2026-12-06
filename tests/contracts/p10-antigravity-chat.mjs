@@ -163,6 +163,19 @@ for (const side of ["ts", "rs"]) {
   assert.ok(w1Text.includes(`SID:${migratedIds[side]}`), `${side}: ACP SID must match migrated id`);
   console.log(`PASS ${side} warm multi-turn reuse (${w1Text.split(" ")[0]})`);
 
+  // 3b'. A thought after text moves the phase back to thinking and the next text to streaming, as TS's socket does.
+  const ttFrames = await runTurn(ws, { content: "TEXT_THEN_THINK", permissionMode: "default" }, { label: `${side} TEXT_THEN_THINK` });
+  const ttSeq = ttFrames
+    .filter((f) => ["phase_changed", "text", "thinking"].includes(f.type))
+    .map((f) => (f.type === "phase_changed" ? `phase:${f.phase}` : `${f.type}:${f.content}`));
+  const ttFrom = ttSeq.indexOf("text:lead ");
+  assert.deepEqual(
+    ttSeq.slice(ttFrom - 1, ttFrom + 5),
+    ["phase:streaming", "text:lead ", "phase:thinking", "thinking:mid", "phase:streaming", "text:tail"],
+    `${side}: phase around a thought after text: ${JSON.stringify(ttSeq)}`,
+  );
+  console.log(`PASS ${side} thought after text switches the phase both ways`);
+
   // 3c. /compact emits compact_status compacting + done
   const compactFrames = await runTurn(ws, { content: "/compact", permissionMode: "default" }, { label: `${side} /compact` });
   assert.ok(compactFrames.some((f) => f.type === "compact_status" && f.status === "compacting"), `${side}: missing compacting`);

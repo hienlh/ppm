@@ -151,6 +151,14 @@ def run_turns():
             release = pathlib.Path(f"/scratch/warm-release-{name}")
             while not release.exists():
                 time.sleep(0.02)
+        if last == "SUBPHASE":
+            # A subagent's thinking and text, streamed while the top-level answer is under way: TS's socket leaves
+            # the phase alone for them (ppm/30).
+            for parent, kind, value in [(None, "text_delta", "lead "), ("toolu_sub", "thinking_delta", "sub-think"),
+                                        ("toolu_sub", "text_delta", "sub-text")]:
+                field = "thinking" if kind == "thinking_delta" else "text"
+                send({"type": "stream_event", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": parent,
+                      "event": {"type": "content_block_delta", "index": 0, "delta": {"type": kind, field: value}}})
         text = f"answer to {last}"
         write_transcript(session, typed, text)
         msg_id = str(uuid.uuid4())

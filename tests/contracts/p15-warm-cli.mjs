@@ -212,6 +212,31 @@ for (const s of sides) {
 console.log("PASS a first message with another model starts cold on both servers");
 for (const s of sides) { warmChats[s.name].close(); coldChats[s.name].close(); }
 
+// 5b. A subagent's thinking and text leave the chat's phase alone: TS hands every `parentToolUseId` event to its Agent
+// card before the thinking/streaming transitions (`ws/chat.ts`, `emitNestedChild`) (ppm/30).
+const subIds = await both(async (s) => {
+  const [st, body] = await s.api("/api/project/warm/chat/sessions", "POST", { providerId: "claude", title: "Subphase" });
+  assert.equal(st, 201, JSON.stringify(body));
+  return body.data.id;
+});
+const subChats = await both((s) => openChat(s, "warm", subIds[s.name]));
+for (const s of sides) subChats[s.name].send("SUBPHASE");
+await both((s) => subChats[s.name].done(1));
+const subSeq = await both(async (s) => {
+  const seq = subChats[s.name].events
+    .filter((e) => ["phase_changed", "text", "thinking"].includes(e.type))
+    .map((e) => (e.type === "phase_changed" ? `phase:${e.phase}` : `${e.type}:${e.content}${e.parentToolUseId ? "@sub" : ""}`));
+  const from = seq.indexOf("text:lead ");
+  assert(from >= 0, `${s.name}: ${JSON.stringify(seq)}`);
+  // Only the window the subagent streams in: what follows is how each server reconciles the final message with the
+  // streamed text, which this fixture does not keep consistent.
+  return seq.slice(from, from + 3);
+});
+assert.deepEqual(subSeq.ts, ["text:lead ", "thinking:sub-think@sub", "text:sub-text@sub"]);
+assert.deepEqual(subSeq.rs, subSeq.ts, `rs ${JSON.stringify(subSeq.rs)} vs ts ${JSON.stringify(subSeq.ts)}`);
+console.log("PASS a subagent's thinking and text leave the phase alone on both servers");
+for (const s of sides) subChats[s.name].close();
+
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));

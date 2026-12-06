@@ -4296,8 +4296,9 @@ impl Turn {
     fn emit(&self, event: Value) {
         self.emit_with(event, true)
     }
-    /// A `thinking` event. TS's socket moves a streaming turn back to the `thinking` phase on one (`ws/chat.ts`, the
-    /// thinking/streaming transitions); a subagent's own thinking leaves the phase as the text arms do.
+    /// A `thinking` event. TS's socket moves a streaming turn back to the `thinking` phase on one, whichever provider
+    /// sent it (`ws/chat.ts`, the thinking/streaming transitions); a subagent's own thinking leaves the phase, because
+    /// TS hands every `parentToolUseId` event to its Agent card (`emitNestedChild`) before those transitions.
     fn emit_thinking(&self, event: Value, top_level: bool) {
         if top_level && self.state.lock().unwrap()["phase"] == "streaming" {
             self.emit(json!({"type":"phase_changed","phase":"thinking"}));
@@ -7808,7 +7809,11 @@ impl Turn {
             if ev["type"] == "text" {
                 self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
             }
-            self.emit(ev);
+            if ev["type"] == "thinking" {
+                self.emit_thinking(ev, true);
+            } else {
+                self.emit(ev);
+            }
         }
 
         let mut keep_alive = true;
@@ -7848,7 +7853,11 @@ impl Turn {
                                         if ev["type"] == "text" {
                                             self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
                                         }
-                                        self.emit(ev);
+                                        if ev["type"] == "thinking" {
+                                            self.emit_thinking(ev, true);
+                                        } else {
+                                            self.emit(ev);
+                                        }
                                     }
                                 }
                             }
@@ -7997,7 +8006,11 @@ impl Turn {
                                             if ev["type"] == "text" {
                                                 self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
                                             }
-                                            self.emit(ev);
+                                            if ev["type"] == "thinking" {
+                                                self.emit_thinking(ev, true);
+                                            } else {
+                                                self.emit(ev);
+                                            }
                                         }
                                     }
                                 }
@@ -8494,7 +8507,11 @@ impl Turn {
                                 if ev["type"] == "text" {
                                     self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
                                 }
-                                self.emit(ev);
+                                if ev["type"] == "thinking" {
+                                    self.emit_thinking(ev, true);
+                                } else {
+                                    self.emit(ev);
+                                }
                             }
                         }
                         Ok(None) | Err(_) => break,
