@@ -4609,6 +4609,7 @@ impl Turn {
         if !reused {
         conn.initialize_with(hooks_init.clone()).await?;
         }
+        conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone()));
         self.preview.lock().unwrap().claude_control = Some(conn.controller());
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
@@ -4826,6 +4827,7 @@ impl Turn {
                     warm_window.respawned();
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
                     conn.initialize_with(hooks_init.clone()).await?;
+                    conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone()));
                     self.preview.lock().unwrap().claude_control = Some(conn.controller());
                     // Whatever the old CLI was waiting on or about to do went with it.
                     self.held_cards.extend(pending.drain().map(|(id,_)|id));
@@ -5343,6 +5345,12 @@ impl Turn {
                         if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="capture-write" {
                             let server=self.server.clone();let session=self.id.clone();let cwd=self.cwd.clone();let input=f["request"]["input"].clone();
                             let _=tokio::task::spawn_blocking(move||crate::basic::file_changes::capture::observe(&server,&session,std::path::Path::new(&cwd),&input)).await;
+                            conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
+                            continue;
+                        }
+                        if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]==crate::basic::file_changes::shell::END_CALLBACK {
+                            // TS `shellCommandHook` after the call: what the command changed goes into the review.
+                            crate::basic::file_changes::shell::observe_end(&self.server,&self.id,&f["request"]["input"]).await;
                             conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                             continue;
                         }

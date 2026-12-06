@@ -516,7 +516,10 @@ mod tests {
         assert_eq!(hooks["PreToolUse"][1]["callbacks"], json!(["heavy-gate"]));
         assert!(hooks["PreToolUse"][1]["timeout"].is_u64());
         assert_eq!(hooks["PreToolUse"][2]["callbacks"], json!(["hard-limit"]));
-        assert_eq!(hooks["PostToolUse"][0]["callbacks"], json!(["capture-write"]));
+        // TS `buildToolHooks`: PostToolUse runs the shell hook, then the file-write hook.
+        assert_eq!(hooks["PostToolUse"][0], json!({"matcher": "Bash|PowerShell", "callbacks": ["capture-shell"]}));
+        assert_eq!(hooks["PostToolUse"][1]["callbacks"], json!(["capture-write"]));
+        assert_eq!(hooks["PostToolUseFailure"], hooks["PostToolUse"]);
         assert_eq!(hooks["UserPromptSubmit"], json!([{"callbacks": ["prompt-turn"]}]), "TS buildToolHooks: no matcher");
         let init = crate::basic::file_changes::capture::hooks(false, false);
         assert_eq!(host_hooks(&init)["PreToolUse"][1], json!({"callbacks": ["approve-write"]}));
