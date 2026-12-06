@@ -69,6 +69,9 @@ pub(crate) struct Inputs<'a> {
     pub(crate) ai: &'a Value,
     pub(crate) assistant_cfg: &'a Value,
     pub(crate) limit: &'a str,
+    /// PPM's own MCP servers (tab, database, design, sessions/specs). Off for an agent proxy turn, which TS sends
+    /// straight to the provider without `prepareSend` (`proxy-agent-turn.ts`); the user's own servers still load.
+    pub(crate) ppm_tools: bool,
 }
 
 /// The arguments, and the accesses that must live as long as the process they were minted for.
@@ -122,7 +125,7 @@ pub(crate) fn settings_scope_args(assistant: bool, extension_policy: bool) -> &'
 }
 
 pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
-    let Inputs { server, project, id, started, mode, model, effort, binding, extension_turn, restricted, design, sessions_on, tabs_on, ai, assistant_cfg, limit } = i;
+    let Inputs { server, project, id, started, mode, model, effort, binding, extension_turn, restricted, design, sessions_on, tabs_on, ai, assistant_cfg, limit, ppm_tools } = i;
     let provider = &ai["providers"]["claude"];
     let policy = binding.get("toolPolicy").filter(|v| !v.is_null());
     let mut args = vec![
@@ -143,14 +146,16 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     }else{None};
     let spec_access = if restricted {
         Some(crate::specs::mcp::Access::new_scoped(server,project,id,false,true)?)
+    } else if !ppm_tools {
+        None
     } else if !design && binding.is_null() {
         Some(crate::specs::mcp::Access::new(server,project,id,sessions_on)?)
     } else { None };
     let db_access = if spec_access.as_ref().is_some_and(|a| a.has_specs()) { crate::database::mcp::Access::offered(server,project,id).await? } else {None};
-    let design_access=if design && !restricted && binding.is_null(){Some(crate::design_mcp::Access::new(server,project,id).await?)}else{None};
+    let design_access=if ppm_tools && design && !restricted && binding.is_null(){Some(crate::design_mcp::Access::new(server,project,id).await?)}else{None};
     if let Some(access)=&design_access{args.extend(["--mcp-config",access.path(),"--append-system-prompt",&access.instructions]);}
     if let Some(access)=&db_access{args.extend(["--mcp-config",access.path()]);}
-    let tab_access=if tabs_on && !restricted && !design && binding.is_null(){Some(crate::tab_tools::Access::new(server,id)?)}else{None};
+    let tab_access=if ppm_tools && tabs_on && !restricted && !design && binding.is_null(){Some(crate::tab_tools::Access::new(server,id)?)}else{None};
     if let Some(access)=&tab_access{args.extend(["--mcp-config",access.path()]);}
     if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
     let assistant_access=if project=="__assistant__"{Some(crate::assistant::mcp::Access::new_with_servers(server,id,assistant_cfg)?)}else{None};
@@ -230,6 +235,8 @@ pub(crate) struct OptionInputs<'a> {
     /// The user's servers (`resolveMcpServers`), for an ordinary chat.
     pub(crate) user_servers: Value,
     pub(crate) limit: &'a str,
+    /// The turn's own `oneMContext` (TS `opts.oneMContext ?? config.context_1m`); None follows the provider's setting.
+    pub(crate) one_m: Option<bool>,
 }
 
 /// TS `buildQueryOptions` (`claude-agent-sdk.ts:1070-1151`) as the call site fills it (`:1879-1896`), for `query.open`.
@@ -281,7 +288,7 @@ pub(crate) fn host_options(plan: &Plan, i: OptionInputs<'_>) -> io::Result<Value
         merge(plan.extension_access.as_ref().map(|a| a.path()))?;
     }
     // `buildModelQueryOptions`: the [1m] suffix, effort, thinking.
-    let use_1m = truthy(&p["context_1m"]);
+    let use_1m = i.one_m.unwrap_or_else(|| truthy(&p["context_1m"]));
     let model = i.model.filter(|m| !m.is_empty()).map(|m| {
         if use_1m && !m.to_ascii_lowercase().ends_with("[1m]") {
             format!("{m}[1m]")
@@ -363,6 +370,7 @@ pub(crate) struct TurnHost<'a> {
     pub(crate) extension_policy: bool,
     pub(crate) token: Option<&'a str>,
     pub(crate) limit: &'a str,
+    pub(crate) one_m: Option<bool>,
 }
 
 /// A turn's `query.open` options: `buildQueryEnv`, the user's MCP servers, `buildQueryOptions`.
@@ -396,6 +404,7 @@ pub(crate) fn turn_host_options<'a>(plan: &'a Plan, t: TurnHost<'a>) -> Boxed<'a
             env: &env,
             user_servers,
             limit: t.limit,
+            one_m: t.one_m,
         })
     })
 }
@@ -450,7 +459,9 @@ pub(crate) fn respawn_options(options: &Value, env: std::collections::HashMap<St
             }
         }
     }
-    if truthy(&provider["context_1m"]) && api_key {
+    // A turn that turned 1M off (`oneMContext: false`) named its model without the suffix; keep it off.
+    let turned_off = o["model"].as_str().is_some_and(|m| !m.to_ascii_lowercase().ends_with("[1m]"));
+    if truthy(&provider["context_1m"]) && api_key && !turned_off {
         o["betas"] = json!(["context-1m-2025-08-07"]);
     }
     o

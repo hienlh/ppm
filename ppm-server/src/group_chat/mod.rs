@@ -1,4 +1,5 @@
 pub mod engine;
+mod sessions;
 pub mod socket;
 mod transcript;
 use crate::{api, Server};
@@ -170,14 +171,25 @@ async fn settings(State(s): State<Server>, Path(id): Path<String>, raw: Bytes) -
     .await
 }
 async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
-    api::db(s, move |db| {
+    // TS `archiveAndForget`: stop the burst, then archive every member's chat once the group is gone.
+    if valid(&id) {
+        let _ = engine::stop(&s, &id).await;
+    }
+    let (reply, record, roster) = api::db(s.clone(), move |db| {
         let tx = db.transaction()?;
-        group(&tx, &id)?;
+        let record = group(&tx, &id)?;
+        let roster = members(&tx, &id)?;
         tx.execute("DELETE FROM chat_groups WHERE id=?", [&id])?;
         tx.commit()?;
-        Ok(api::ok(json!({"deleted":id})))
+        Ok((api::ok(json!({"deleted":id})), record, roster))
     })
-    .await
+    .await?;
+    for m in &roster {
+        if let Some(session) = m["sessionId"].as_str().filter(|v| !v.is_empty()) {
+            sessions::archive_session(&s, &record, session).await;
+        }
+    }
+    Ok(reply)
 }
 fn member(db: &Connection, id: &str, mid: &str) -> Result<Value, api::Failure> {
     rows(
@@ -244,12 +256,13 @@ async fn remove_member(
     State(s): State<Server>,
     Path((id, mid)): Path<(String, String)>,
 ) -> api::Reply {
-    api::db(s, move |db| {
+    let state = s.clone();
+    let (reply, record, session) = api::db(s, move |db| {
         if !valid(&id) || !valid(&mid) {
             return Err(api::bad("Invalid id"));
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        group(&tx, &id)?;
+        let record = group(&tx, &id)?;
         let m = member(&tx, &id, &mid)?;
         if members(&tx, &id)?.len() <= 1 {
             return Err(api::bad("a group needs at least one member"));
@@ -262,9 +275,14 @@ async fn remove_member(
             params![id, mid],
         )?;
         tx.commit()?;
-        Ok(api::ok(json!({"deleted":mid})))
+        Ok((api::ok(json!({"deleted":mid})), record, m["sessionId"].as_str().map(str::to_owned)))
     })
-    .await
+    .await?;
+    // TS `archiveMemberSession`.
+    if let Some(session) = session.filter(|v| !v.is_empty()) {
+        sessions::archive_session(&state, &record, &session).await;
+    }
+    Ok(reply)
 }
 async fn feed(
     State(s): State<Server>,
@@ -307,5 +325,87 @@ mod tests {
         let error = launch_directory(&stored).unwrap_err();
         assert_eq!(error.0, StatusCode::BAD_REQUEST);
         assert_eq!(error.1, "Group working directory is no longer a directory");
+    }
+
+    /// D-a's member chats (TS `ensureSessions` and the archive): reused while alive, archived and replaced after a restart,
+    /// a new member gets one, the leader's is written; removing a member and deleting the group archive theirs.
+    #[tokio::test]
+    async fn member_chats_are_reused_while_alive_and_archived_after_a_restart_a_removal_and_a_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let s = crate::test_server(tmp.path().join("home"));
+        let p = proj.to_string_lossy().into_owned();
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&p]).unwrap();
+        let root = tmp.path().join("claude-projects");
+        std::fs::create_dir_all(root.join("-demo")).unwrap();
+        sessions::set_test_root(&s.home, &root);
+        let transcript = |id: &str| std::fs::write(root.join("-demo").join(format!("{id}.jsonl")), "{}\n").unwrap();
+        let archived = |id: &str| s.home.join("teams/Team A/transcripts").join(format!("{id}.jsonl")).is_file();
+        let row = |id: &str| -> Option<(Option<String>, String)> {
+            use rusqlite::OptionalExtension;
+            db.query_row("SELECT project,title FROM chat_sessions WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional().unwrap()
+        };
+        let body = json!({"projectName":"demo","projectPath":p,"name":"Team A","members":[{"name":"Lead","role":"leader"},{"name":"Dev","role":"member"}]});
+        let gid = create(State(s.clone()), Bytes::from(body.to_string())).await.unwrap().0["data"]["id"].as_str().unwrap().to_owned();
+        let ensure = || async {
+            let record = api::db(s.clone(), { let g = gid.clone(); move |db| with_members(db, &g) }).await.unwrap();
+            let roster = record["members"].as_array().unwrap().clone();
+            let out = sessions::ensure_sessions(&s, &record, &roster).await.unwrap();
+            let ids: HashMap<String, String> = out.iter().map(|m| (m["name"].as_str().unwrap().to_owned(), m["sessionId"].as_str().unwrap().to_owned())).collect();
+            ids
+        };
+        let first = ensure().await;
+        assert_eq!(row(&first["Lead"]), Some((Some("demo".into()), "[group:Team A] Lead".into())));
+        assert_eq!(row(&first["Dev"]), Some((Some("demo".into()), "[group:Team A] Dev".into())));
+        let leader: Option<String> = db.query_row("SELECT leader_session_id FROM chat_groups WHERE id=?1", [&gid], |r| r.get(0)).unwrap();
+        assert_eq!(leader.as_deref(), Some(first["Lead"].as_str()));
+        // Alive in this process: reused.
+        assert_eq!(ensure().await, first);
+        // After a restart (nothing alive): archived, removed and replaced. A chat with no transcript is only replaced.
+        s.group_runs.forget_alive(&first["Lead"]);
+        s.group_runs.forget_alive(&first["Dev"]);
+        transcript(&first["Lead"]);
+        let second = ensure().await;
+        assert_ne!(second["Lead"], first["Lead"]);
+        assert_ne!(second["Dev"], first["Dev"]);
+        assert!(archived(&first["Lead"]) && row(&first["Lead"]).is_none(), "copied, checked, then removed");
+        assert!(!archived(&first["Dev"]) && row(&first["Dev"]).is_some(), "no transcript: nothing archived or removed");
+        // A new member gets a chat; the others are kept.
+        let added = add(State(s.clone()), Path(gid.clone()), Bytes::from(json!({"name":"QA"}).to_string())).await.unwrap().0;
+        let third = ensure().await;
+        assert_eq!((third["Lead"].as_str(), third["Dev"].as_str()), (second["Lead"].as_str(), second["Dev"].as_str()));
+        assert_eq!(row(&third["QA"]).unwrap().1, "[group:Team A] QA");
+        // Removing a member archives its chat.
+        transcript(&third["QA"]);
+        let _ = remove_member(State(s.clone()), Path((gid.clone(), added["data"]["id"].as_str().unwrap().to_owned()))).await.unwrap();
+        assert!(archived(&third["QA"]) && row(&third["QA"]).is_none());
+        // Deleting the group archives every member's.
+        transcript(&third["Lead"]);
+        transcript(&third["Dev"]);
+        let _ = remove(State(s.clone()), Path(gid.clone())).await.unwrap();
+        for name in ["Lead", "Dev"] {
+            assert!(archived(&third[name]) && row(&third[name]).is_none(), "{name}");
+        }
+    }
+
+    /// C13's router chat: one per burst, deleted at its end with no archive.
+    #[tokio::test]
+    async fn the_router_chat_is_made_for_a_burst_and_deleted_after_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let s = crate::test_server(tmp.path().join("home"));
+        let p = proj.to_string_lossy().into_owned();
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&p]).unwrap();
+        let group = json!({"id":"g1","name":"Team A","projectName":"demo","projectPath":p});
+        let router = sessions::make_router(&s, &group).await.unwrap();
+        let title: String = db.query_row("SELECT title FROM chat_sessions WHERE id=?1 AND project='demo'", [&router], |r| r.get(0)).unwrap();
+        assert_eq!(title, "[group:Team A] router");
+        sessions::delete_router(&s, &group, &router).await;
+        assert!(!db.prepare("SELECT 1 FROM chat_sessions WHERE id=?1").unwrap().exists([&router]).unwrap());
+        assert!(!s.home.join("teams").exists(), "nothing archived");
     }
 }

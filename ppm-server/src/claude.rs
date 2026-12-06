@@ -678,13 +678,6 @@ pub(crate) async fn one_shot_completion(
     one_shot_completion_on(cli, cwd, login, request, true).await
 }
 
-/// The group chat's next-speaker router: TS runs it as a chat turn (`responder-router.ts:112`), not a one-shot, so
-/// it stays on its own CLI spawn with the switch either way until it moves to the chat turn (docs/design/
-/// sdk-host-step7.md).
-pub(crate) async fn extension_completion_spawned(cli: &Path, cwd: &Path, login: &CliLogin, request: &Value) -> io::Result<Value> {
-    one_shot_completion_on(cli, cwd, login, request, false).await.map_err(one_shot_io_error)
-}
-
 fn one_shot_io_error((msg, _): (String, Option<crate::accounts::retry::Failure>)) -> io::Error {
     if msg == "Claude took too long to answer" {
         io::Error::new(io::ErrorKind::TimedOut, msg)

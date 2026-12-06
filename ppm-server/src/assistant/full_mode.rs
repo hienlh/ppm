@@ -47,6 +47,17 @@ impl MessagePriority {
     }
 }
 
+/// The server-set origin of a turn TS runs outside the chat socket: `group-chat`, `scheduler` or `proxy`. Only internal
+/// callers write `_internalOrigin`; the chat socket strips it from what a client sends.
+pub(crate) fn internal_origin(msg: &Value) -> Option<&'static str> {
+    match msg["_internalOrigin"].as_str()? {
+        "group-chat" => Some("group-chat"),
+        "scheduler" => Some("scheduler"),
+        "proxy" => Some("proxy"),
+        _ => None,
+    }
+}
+
 /// Who started a turn, as the server saw its opening message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TurnOrigin {
@@ -62,6 +73,10 @@ pub(crate) enum TurnOrigin {
     Session,
     /// An extension or headless REST turn (`_extension`).
     Extension,
+    /// A group chat member or router turn, a prompt schedule run or an agent proxy turn (`_internalOrigin`): TS runs
+    /// these through `chatService.sendMessage` or the provider, outside the chat socket's `activeSessions`, so nothing
+    /// the socket adds (Smart, remembered rules, notifications, lifecycle events) applies to them.
+    Internal,
 }
 impl TurnOrigin {
     /// The origin a queued message carries into its turn. Flags are the server's: the socket reader strips
@@ -75,6 +90,8 @@ impl TurnOrigin {
             Self::Watch
         } else if msg["_extension"].is_string() {
             Self::Extension
+        } else if internal_origin(msg).is_some() {
+            Self::Internal
         } else if msg["_systemTurn"] == true || msg["_traceOrigin"].is_string() {
             Self::PpmUi
         } else {
@@ -93,6 +110,7 @@ impl TurnOrigin {
             Self::Session => "session",
             Self::PpmUi => "ppm",
             Self::Extension => "extension",
+            Self::Internal => "internal",
         }
     }
     /// `telegram` when the turn was typed there, else `ppm`: what a settings change records as its origin.
@@ -114,7 +132,7 @@ impl TurnOrigin {
         incoming: Self,
         priority: Option<MessagePriority>,
     ) {
-        let joins_running = !matches!(incoming, Self::Extension | Self::Watch) && priority != Some(MessagePriority::Later);
+        let joins_running = !matches!(incoming, Self::Extension | Self::Watch | Self::Internal) && priority != Some(MessagePriority::Later);
         if !running {
             *active = Some(incoming);
             *next = None;

@@ -134,7 +134,7 @@ impl MemoryGuard {
                     });
                 let project: Option<String> = db
                     .query_row(
-                        "SELECT coalesce(project, '__assistant__') FROM chat_sessions WHERE id=?1",
+                        "SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END) FROM chat_sessions WHERE id=?1",
                         [&sid],
                         |r| r.get(0),
                     )

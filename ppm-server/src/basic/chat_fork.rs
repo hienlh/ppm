@@ -178,7 +178,7 @@ async fn fork_codex_thread(s: &Server, name: &str, source: &str, message: &str, 
         let cwd = chat_project_path(c, &home, &project)?;
         let thread: Option<String> = c
             .query_row(
-                "SELECT c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (c.id=?2 OR c.thread_id=?2)",
+                "SELECT c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND (c.id=?2 OR c.thread_id=?2)",
                 rusqlite::params![project, source_id],
                 |r| r.get(0),
             )

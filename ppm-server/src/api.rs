@@ -36,7 +36,7 @@ impl From<serde_json::Error> for Failure {
 pub(crate) fn bad(s: impl Into<String>) -> Failure {
     Failure(StatusCode::BAD_REQUEST, s.into())
 }
-fn missing(name: &str) -> Failure {
+pub(crate) fn missing(name: &str) -> Failure {
     Failure(StatusCode::NOT_FOUND, format!("Project not found: {name}"))
 }
 pub fn ok(v: Value) -> Json<Value> {
@@ -145,6 +145,8 @@ pub async fn add(
     crate::body::Body(v, _): crate::body::Body<Value, crate::body::Caught400>,
 ) -> std::result::Result<(StatusCode, Json<Value>), Failure> {
     let sender = s.events.clone();
+    let home = s.home.clone();
+    let live = s.chats.clone();
     db(s,move|c|{
         let p=v["path"].as_str().filter(|x|!x.is_empty()).ok_or_else(||bad("Missing required field: path"))?;
         let p=std::path::absolute(p).map_err(|e|bad(e.to_string()))?;
@@ -160,7 +162,10 @@ pub async fn add(
         for (order,(tag,color)) in [("Todo","#22c55e"),("In Progress","#3b82f6"),("Review","#f59e0b"),("Done","#8b5cf6")].iter().enumerate(){
             tx.execute("INSERT INTO project_tags(project,name,color,position) VALUES(?1,?2,?3,?4)",params![name,tag,color,order as i64])?;
         }
+        // A schedule's chats in this folder from before it was a project join it (`chat::internal::rehome`).
+        let moved=crate::chat::internal::rehome(&tx,name,&path,&home)?;
         tx.commit()?;
+        live.rehome(&moved,name,&path);
         let _=sender.send(json!({"type":"projects:changed"}).to_string());
         Ok((StatusCode::CREATED,ok(json!({"path":path,"name":name}))))
     }).await

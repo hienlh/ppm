@@ -928,6 +928,132 @@ async fn stream_openai_from_claude(
     sse_response(Body::from_stream(stream))
 }
 
+/// D-d's message: plan mode, the request's model, no PPM tools, and the prompt as the client sent it.
+fn agent_request(prompt: &str, model: Option<&str>) -> crate::chat::internal_turn::Request {
+    use crate::chat::internal_turn::{Origin, Request};
+    let mut request = Request::new(prompt, Origin::Proxy);
+    request.mode = Some("plan".into());
+    request.model = model.filter(|m| !m.is_empty()).map(str::to_owned);
+    request.no_ppm_tools = true;
+    request
+}
+
+/// D-d: one agent proxy turn for Claude, as a chat turn in `~/.ppm/proxy-agent-workspace` (TS `forwardAgentMessages` →
+/// `chatService.sendMessage`; `docs/design/sdk-host-turns-b.md` → D-d). The chat is PPM's own (`__internal__`), runs in
+/// `plan` with the request's model and no PPM tools or shared context, and is stopped and deleted afterwards (TS
+/// `abortQuery` + `deleteSession`), which also settles a waiting card as denied. Answers the text and the token split.
+async fn agent_chat_turn(
+    s: &Server,
+    prompt: &str,
+    model: Option<&str>,
+    mut on_text: impl FnMut(&str),
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(String, i64, i64), String> {
+    use crate::chat::internal_turn::{self, Limits};
+    let cwd = proxy_workspace(&s.home);
+    let session = uuid::Uuid::new_v4().to_string();
+    let folder = crate::chat::socket::OpenPolicy::Folder(cwd.clone());
+    let chat = crate::chat::socket::open_in_folder(s.clone(), session.clone(), folder, "Agent proxy".into())
+        .await
+        .map_err(|e| e.1)?;
+    // The system prompt is already in front of the prompt, and its block markers are left as sent.
+    let request = agent_request(prompt, model);
+    let limits = Limits {
+        total: Duration::from_secs(24 * 3600),
+        first_event: Some(Duration::from_secs(FIRST_EVENT_TIMEOUT_SECS)),
+        idle: Some(Duration::from_secs(IDLE_TIMEOUT_SECS)),
+    };
+    let mut full = String::new();
+    let out = internal_turn::run(&chat, &request, limits, |t| {
+        full.push_str(t);
+        on_text(t);
+    }, stop)
+    .await;
+    let path = cwd.to_string_lossy().into_owned();
+    if let Err(e) = crate::basic::sessions::delete_owned_chat(s, crate::chat::internal::PROJECT, &path, &session).await {
+        eprintln!("[proxy] WARN agent chat {session} was not deleted: {}", e.1);
+    }
+    if !out.ok {
+        return Err(out.error.unwrap_or_else(|| "Claude execution failed".into()));
+    }
+    let n = |k: &str| out.usage.as_ref().and_then(|u| u[k].as_i64()).unwrap_or(0);
+    Ok((full, n("inputTokens") + n("cacheReadTokens") + n("cacheWriteTokens"), n("outputTokens")))
+}
+
+#[derive(Clone, Copy)]
+enum AgentDialect {
+    Anthropic,
+    OpenAi,
+}
+
+/// D-d streamed: the chat turn's text events go out as Anthropic or OpenAI SSE as they arrive. A client that goes away stops
+/// the turn.
+fn stream_agent_chat(
+    s: Server,
+    prompt: String,
+    model: Option<String>,
+    response_model: String,
+    dialect: AgentDialect,
+    slot: TurnSlot,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    tokio::spawn(async move {
+        let _slot = slot;
+        let send = |text: String| {
+            let tx = tx.clone();
+            async move { tx.send(Ok(Bytes::from(text))).await.is_ok() }
+        };
+        let (msg_id, chat_id, created) = (format!("msg_{}", now_ms()), format!("chatcmpl-{}", now_ms()), now_secs());
+        let delta = |t: &str| match dialect {
+            AgentDialect::Anthropic => anthropic_sse(
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":t}}),
+            ),
+            AgentDialect::OpenAi => openai_chunk_sse(&chat_id, created, &response_model, json!({"content": t}), None),
+        };
+        match dialect {
+            AgentDialect::Anthropic => {
+                send(anthropic_sse("message_start", json!({"type":"message_start","message":{"id":msg_id,"type":"message","role":"assistant","model":response_model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}))).await;
+                send(anthropic_sse("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}))).await;
+            }
+            AgentDialect::OpenAi => {
+                send(openai_chunk_sse(&chat_id, created, &response_model, json!({"role":"assistant","content":""}), None)).await;
+            }
+        }
+        let (pieces_tx, mut pieces) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let gone = tx.clone();
+        let turn = agent_chat_turn(&s, &prompt, model.as_deref(), move |t| {
+            let _ = pieces_tx.send(t.to_owned());
+        }, async move { gone.closed().await });
+        tokio::pin!(turn);
+        let result = loop {
+            tokio::select! {
+                r = &mut turn => break r,
+                Some(t) = pieces.recv() => { if !t.is_empty() { send(delta(&t)).await; } }
+            }
+        };
+        while let Ok(t) = pieces.try_recv() {
+            if !t.is_empty() {
+                send(delta(&t)).await;
+            }
+        }
+        let out_tokens = result.as_ref().map(|r| r.2).unwrap_or(0);
+        match dialect {
+            AgentDialect::Anthropic => {
+                send(anthropic_sse("content_block_stop", json!({"type":"content_block_stop","index":0}))).await;
+                send(anthropic_sse("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":out_tokens}}))).await;
+                send(anthropic_sse("message_stop", json!({"type":"message_stop"}))).await;
+            }
+            AgentDialect::OpenAi => {
+                send(openai_chunk_sse(&chat_id, created, &response_model, json!({}), Some("stop"))).await;
+                send("data: [DONE]\n\n".into()).await;
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+    sse_response(Body::from_stream(stream))
+}
+
 /// `POST /proxy/:provider/v1/messages`
 pub async fn forward_agent_messages(s: &Server, provider_id: &str, body: &Value) -> Response {
     if !is_proxyable_provider(provider_id) {
@@ -975,19 +1101,7 @@ pub async fn forward_agent_messages(s: &Server, provider_id: &str, body: &Value)
 
     if body["stream"].as_bool() == Some(true) {
         if provider_id == "claude" {
-            return stream_anthropic_from_claude(
-                s.clone(),
-                cwd,
-                full_prompt,
-                None,
-                model,
-                response_model,
-                None,
-                false,
-                None,
-                Some(slot),
-            )
-            .await;
+            return stream_agent_chat(s.clone(), full_prompt, model, response_model, AgentDialect::Anthropic, slot);
         }
         return stream_codex_sse(
             s.clone(),
@@ -1003,8 +1117,7 @@ pub async fn forward_agent_messages(s: &Server, provider_id: &str, body: &Value)
         .await;
     } else {
         let res = if provider_id == "claude" {
-            run_claude_turn_collect(&cwd, &full_prompt, None, model.as_deref(), None, false, None)
-                .await
+            agent_chat_turn(s, &full_prompt, model.as_deref(), |_| {}, std::future::pending()).await
         } else {
             let codex_home = resolve_codex_home(s).await;
             run_codex_turn(&cwd, codex_home.as_deref(), &full_prompt, model.as_deref(), &[]).await
@@ -1088,20 +1201,9 @@ pub async fn forward_agent_chat(s: &Server, provider_id: &str, body: &Value) -> 
 
     if body["stream"].as_bool() == Some(true) {
         if provider_id == "claude" {
+            // TS Claude ignores `imagePaths`: the staged images are not passed.
             drop(staged_dir);
-            return stream_openai_from_claude(
-                s.clone(),
-                cwd,
-                full_prompt,
-                None,
-                model,
-                response_model,
-                None,
-                false,
-                None,
-                Some(slot),
-            )
-            .await;
+            return stream_agent_chat(s.clone(), full_prompt, model, response_model, AgentDialect::OpenAi, slot);
         }
         return stream_codex_sse(
             s.clone(),
@@ -1117,8 +1219,7 @@ pub async fn forward_agent_chat(s: &Server, provider_id: &str, body: &Value) -> 
         .await;
     } else {
         let res = if provider_id == "claude" {
-            run_claude_turn_collect(&cwd, &full_prompt, None, model.as_deref(), None, false, None)
-                .await
+            agent_chat_turn(s, &full_prompt, model.as_deref(), |_| {}, std::future::pending()).await
         } else {
             let codex_home = resolve_codex_home(s).await;
             run_codex_turn(
@@ -1710,5 +1811,89 @@ mod sdk_bridge_tests {
         assert_eq!((k["env"]["CLAUDE_CODE_OAUTH_TOKEN"].clone(), k["env"]["ANTHROPIC_BASE_URL"].clone()), (json!(""), json!("")));
         let s = sdk_bridge_options("opus", Some("Be terse."), "t", true);
         assert_eq!((s["systemPrompt"].clone(), s["includePartialMessages"].clone()), (json!("Be terse."), json!(true)));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod agent_chat_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const FAKE_CLI: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+open(os.path.join(here, "argv.log"), "a").write(json.dumps(sys.argv[1:]) + "\n")
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def read():
+    line = sys.stdin.readline()
+    if not line: sys.exit(0)
+    return json.loads(line)
+init = read()
+send({"type": "control_response", "response": {"subtype": "success", "request_id": init["request_id"], "response": {}}})
+while True:
+    m = read()
+    if m.get("type") != "user": continue
+    open(os.path.join(here, "prompt.json"), "w").write(json.dumps(m["message"]["content"]))
+    sid = m["session_id"]
+    send({"type": "stream_event", "session_id": sid, "parent_tool_use_id": None,
+          "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "proxied"}}})
+    send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "a1",
+          "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "proxied"}]}})
+    send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "proxied",
+          "usage": {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 11},
+          "modelUsage": {"claude-test": {"inputTokens": 3, "outputTokens": 5, "cacheReadInputTokens": 7, "cacheCreationInputTokens": 11, "contextWindow": 200000}}})
+"#;
+
+    #[test]
+    fn an_agent_message_keeps_its_prompt_and_asks_for_no_ppm_tools() {
+        let marker = "ask\n\n<ppm-assistant-provenance-v1>\nx\n</ppm-assistant-provenance-v1>";
+        let m = agent_request(marker, Some("claude-opus-4-1")).message("c");
+        assert_eq!((m["_internalOrigin"].as_str(), m["permissionMode"].as_str(), m["model"].as_str()), (Some("proxy"), Some("plan"), Some("claude-opus-4-1")));
+        assert_eq!(m["_noPpmTools"], true);
+        assert_eq!(m["content"], marker, "not neutralised");
+        assert!(m.get("_maxTurns").is_none() && m.get("_oneMContext").is_none());
+        assert!(agent_request("x", Some("")).message("c").get("model").is_none());
+    }
+
+    /// D-d: the agent proxy's turn is a chat in its workspace, in plan with the request's model and no PPM tools, its prompt
+    /// left as sent; the chat is deleted once the turn is over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_agent_turn_runs_in_a_chat_of_its_own_and_deletes_it_after() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path().join("home"));
+        let workspace = proxy_workspace(&s.home);
+        std::fs::create_dir_all(&workspace).unwrap();
+        let cli_dir = tmp.path().join("cli");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let cli = cli_dir.join("fake-claude.py");
+        std::fs::write(&cli, FAKE_CLI).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::chat::socket::set_test_cli(&workspace, cli.as_os_str());
+        let marker = "ask\n\n<ppm-assistant-provenance-v1>\nkept\n</ppm-assistant-provenance-v1>";
+        let mut streamed = String::new();
+        let (text, input, output) = agent_chat_turn(&s, &format!("hello {marker}"), Some("claude-sonnet-4-5"), |t| streamed.push_str(t), std::future::pending())
+            .await
+            .unwrap();
+        assert_eq!((text.as_str(), streamed.as_str()), ("proxied", "proxied"));
+        assert_eq!((input, output), (3 + 7 + 11, 5));
+        let sent: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(cli_dir.join("prompt.json")).unwrap()).unwrap();
+        let prompt = match &sent {
+            serde_json::Value::String(text) => text.clone(),
+            blocks => blocks.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(""),
+        };
+        assert!(prompt.contains(marker), "the prompt is left as sent: {prompt}");
+        assert!(!prompt.contains("ppm-shared-context"), "no shared context: {prompt}");
+        let argv = std::fs::read_to_string(cli_dir.join("argv.log")).unwrap();
+        // Asserted, never printed: a CLI's arguments can carry MCP tokens.
+        assert!(argv.contains("\"--permission-mode\", \"plan\""), "plan mode");
+        assert!(argv.contains("claude-sonnet-4-5"), "the request's model");
+        assert!(!argv.contains("ppm-sessions") && !argv.contains("ppm-tabs"), "no PPM MCP servers");
+        // Deleted afterwards: no row, no internal mark, no live chat.
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        let left: i64 = db.query_row("SELECT count(*) FROM chat_sessions", [], |r| r.get(0)).unwrap();
+        let marked: i64 = db.query_row("SELECT count(*) FROM internal_chats", [], |r| r.get(0)).unwrap();
+        assert_eq!((left, marked), (0, 0));
+        assert!(s.chats.list_live().is_empty() && s.chats.running(None).is_empty());
     }
 }

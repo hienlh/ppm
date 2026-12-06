@@ -1921,6 +1921,7 @@ async fn run_init_with_io<R: BufRead, W: Write>(
                 )
                 .is_ok()
             {
+                let _ = crate::chat::internal::rehome(&db, name, &path_str, &ctx.home);
                 existing_names.insert(name.to_owned());
                 existing_paths.insert(path_str);
                 next_order += 1;

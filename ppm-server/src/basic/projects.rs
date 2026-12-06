@@ -62,6 +62,7 @@ fn changed(s: &Server) {
 pub(crate) fn reserved(name: &str) -> Result<(), Failure> {
     match name {
         "__assistant__" => Err(bad("\"__assistant__\" is reserved for the PPM Assistant")),
+        crate::chat::internal::PROJECT => Err(bad("\"__internal__\" is reserved for PPM's own chats")),
         "reorder" => Err(bad("\"reorder\" is reserved by PPM's project routes; choose another name")),
         _ => Ok(()),
     }

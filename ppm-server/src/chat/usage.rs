@@ -199,7 +199,7 @@ fn claude_account(
     let session = match session {
         Some(id) => db
             .query_row(
-                "SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,?3)",
+                "SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,?3) AND id NOT IN (SELECT id FROM internal_chats)",
                 rusqlite::params![id, project, crate::assistant::sessions::PROJECT],
                 |_| Ok(()),
             )

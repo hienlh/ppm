@@ -62,7 +62,7 @@ pub(super) fn device_error(error: Option<&str>) -> String {
 fn session_project(db: &rusqlite::Connection, session: &str) -> Result<Option<Listed>, Failure> {
     let name: Option<String> = db
         .query_row(
-            "SELECT s.project FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id = s.id WHERE s.id = ?1 OR c.thread_id = ?1",
+            "SELECT s.project FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id = s.id WHERE (s.id = ?1 OR c.thread_id = ?1) AND s.id NOT IN (SELECT id FROM internal_chats)",
             [session],
             |r| r.get(0),
         )

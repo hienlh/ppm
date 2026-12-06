@@ -331,6 +331,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         ai: &ai,
         assistant_cfg: &Value::Null,
         limit: &limit,
+        ppm_tools: true,
     })
     .await;
     let plan = match plan {
@@ -387,6 +388,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
             env: &env,
             user_servers,
             limit: &limit,
+            one_m: None,
         });
         match options {
             Ok(options) => Some(options),

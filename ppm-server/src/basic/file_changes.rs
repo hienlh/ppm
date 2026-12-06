@@ -94,7 +94,7 @@ fn session(c: &rusqlite::Connection, home: &FsPath, name: &str, id: &str) -> Res
         return Err(bad("Invalid session id"));
     }
     let owner: Option<String> = c
-        .query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?", [id], |r| r.get(0))
+        .query_row("SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END) FROM chat_sessions WHERE id=?", [id], |r| r.get(0))
         .optional()?;
     let mut chain = vec![id.to_string()];
     for depth in 0..MAX_ANCESTORS {

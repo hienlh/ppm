@@ -247,7 +247,7 @@ async fn create(s: Server, b: Value, new_chat: bool) -> Result<(StatusCode, Json
             (crate::chat::sessions::insert_session(&tx,&name,&title,provider=="codex")?.0,provider.to_string())
         }else{
             let sid=b["sessionId"].as_str().unwrap();
-            let facts:Option<(String,bool,bool)>=tx.query_row("SELECT s.project,c.id IS NOT NULL,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1",[sid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            let facts:Option<(String,bool,bool)>=tx.query_row("SELECT s.project,c.id IS NOT NULL,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[sid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
             let (owner,codex,design)=facts.ok_or_else(||missing(format!("No chat with that id in {name}")))?;
             if owner=="__assistant__"{return Err(api::bad("A PPM Assistant session cannot be an agent"));}
             if design{return Err(api::bad("A design chat cannot be an agent"));}

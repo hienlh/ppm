@@ -308,7 +308,7 @@ pub(crate) fn resolve_chat_target(
         // 1. Exact lookup first (canonical id or provider alias).
         let exact_in_chat = if has_chat {
             db.query_row(
-                "SELECT id, project FROM chat_sessions WHERE id=?1",
+                "SELECT id, project FROM chat_sessions WHERE id=?1 AND id NOT IN (SELECT id FROM internal_chats)",
                 [raw],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
             )
@@ -320,7 +320,7 @@ pub(crate) fn resolve_chat_target(
 
         let exact_via_codex = if exact_in_chat.is_none() && has_chat && has_codex {
             db.query_row(
-                "SELECT s.id, s.project FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE c.thread_id=?1",
+                "SELECT s.id, s.project FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE c.thread_id=?1 AND s.id NOT IN (SELECT id FROM internal_chats)",
                 [raw],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
             )
@@ -412,7 +412,7 @@ pub(crate) fn resolve_chat_target(
                 id = only;
                 if has_chat {
                     if let Some(proj) = db
-                        .query_row("SELECT project FROM chat_sessions WHERE id=?1", [&id], |r| {
+                        .query_row("SELECT project FROM chat_sessions WHERE id=?1 AND id NOT IN (SELECT id FROM internal_chats)", [&id], |r| {
                             r.get::<_, Option<String>>(0)
                         })
                         .optional()
@@ -770,5 +770,32 @@ mod tests {
             // URLSearchParams (and form_urlencoded) write `~` as %7E.
             "/project/app/git/diff?ref1=HEAD%7E1&repo=sub%2Fa"
         );
+    }
+}
+
+#[cfg(test)]
+mod internal_door_tests {
+    /// `ppm chat … <id>` never names an internal chat (`chat::internal`).
+    #[test]
+    fn ppm_chat_refuses_an_internal_chat() {
+        let f = crate::chat::internal::fixture::new();
+        let ctx = crate::cli::client::CliContext {
+            home: (*f.server.home).clone(),
+            profile: None,
+            db_file: "ppm-rs.db".into(),
+            db_path: f.server.home.join("ppm-rs.db"),
+            strict_instance: None,
+        };
+        for id in f.internal() {
+            // With no project named, the id resolves to no chat at all.
+            let found = super::resolve_chat_target(&ctx, id, None);
+            assert!(found.is_err(), "{:?}", found.ok().map(|t| t.project));
+            // A named project is taken as named (as in the reference): the chat is never placed in a project of its own.
+            for project in ["demo", crate::assistant::sessions::PROJECT] {
+                if let Ok(t) = super::resolve_chat_target(&ctx, id, Some(project)) {
+                    assert_eq!(t.project, project);
+                }
+            }
+        }
     }
 }

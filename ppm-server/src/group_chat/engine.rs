@@ -1,10 +1,9 @@
 use super::{group, launch_directory, members, rows, MESSAGE};
-use crate::{accounts::CliLogin, api, claude::Connection, Server};
+use crate::{api, chat::internal_turn::{self, Origin, Request}, Server};
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
-    io,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -19,6 +18,8 @@ struct Inner {
     events: broadcast::Sender<(String, Value)>,
     active: Mutex<HashMap<String, Burst>>,
     writes: tokio::sync::Mutex<()>,
+    /// Member chats made in this process (TS `aliveSessions`): reused by the next burst, archived after a restart.
+    alive: Mutex<std::collections::HashSet<String>>,
 }
 #[derive(Clone)]
 pub struct Runs(Arc<Inner>);
@@ -28,6 +29,7 @@ impl Default for Runs {
             events: broadcast::channel(512).0,
             active: Default::default(),
             writes: Default::default(),
+            alive: Default::default(),
         }))
     }
 }
@@ -39,6 +41,15 @@ impl Runs {
             .map(|b| b.replay.iter().cloned().collect())
             .unwrap_or_default();
         (self.0.events.subscribe(), replay)
+    }
+    pub(super) fn is_alive(&self, session: &str) -> bool {
+        self.0.alive.lock().unwrap().contains(session)
+    }
+    pub(super) fn mark_alive(&self, session: &str) {
+        self.0.alive.lock().unwrap().insert(session.to_owned());
+    }
+    pub(super) fn forget_alive(&self, session: &str) {
+        self.0.alive.lock().unwrap().remove(session);
     }
     fn emit(&self, id: &str, frame: Value) {
         let mut active = self.0.active.lock().unwrap();
@@ -141,10 +152,10 @@ async fn launch(s: Server, id: String, input: Option<String>) -> Result<(), api:
 
         tx.execute("UPDATE chat_groups SET status='active' WHERE id=?", [key])?;
         tx.commit()?;
-        Ok(Some((cwd, roster, cap, content, message)))
+        Ok(Some((cwd, roster, cap, content, message, record)))
     })
     .await?;
-    let Some((cwd, roster, cap, content, message)) = burst else {
+    let Some((cwd, roster, cap, content, message, record)) = burst else {
         return Ok(());
     };
     let (stop, rx) = watch::channel(false);
@@ -172,12 +183,33 @@ async fn launch(s: Server, id: String, input: Option<String>) -> Result<(), api:
         tokio::spawn(async move {
             let mut text = content;
             let mut stop = rx;
+            let mut roster = roster;
             loop {
-                let reply = turn(&s, &id, &cwd, &roster, &text, cap);
+                // TS `runBurst`: every member has a chat alive in this process, and the burst has a router chat of its own.
+                let mut router = None;
+                let mut running: Vec<String> = Vec::new();
+                let reply = async {
+                    roster = super::sessions::ensure_sessions(&s, &record, &roster).await?;
+                    running = roster.iter().filter_map(|m| m["sessionId"].as_str().map(str::to_owned)).collect();
+                    let r = super::sessions::make_router(&s, &record).await?;
+                    running.push(r.clone());
+                    router = Some(r.clone());
+                    turn(&s, &id, &record, &cwd, &roster, &text, cap, &r).await
+                };
                 let result = tokio::select! {
                     result=reply=>result,
                     _=stop.changed()=>Ok(json!({"type":"group_done","reason":"stopped","turns":0,"costUsd":0})),
                 };
+                if result.as_ref().is_ok_and(|f| f["reason"] == "stopped") {
+                    // Stop: the member and router chats still running get `cancel`, as TS's abort closes their streams.
+                    let project = record["projectName"].as_str().unwrap_or("");
+                    for session in &running {
+                        let _ = s.chats.cancel(project, session);
+                    }
+                }
+                if let Some(router) = router.take() {
+                    super::sessions::delete_router(&s, &record, &router).await;
+                }
                 let guard = s.group_runs.0.writes.lock().await;
                 let frame = result.unwrap_or_else(|e| json!({"type":"error","message":e.1}));
                 let paused = frame["reason"] == "stopped";
@@ -234,13 +266,16 @@ pub(super) async fn stop(s: &Server, id: &str) -> Result<(), api::Failure> {
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn turn(
     s: &Server,
     id: &str,
+    group: &Value,
     cwd: &Path,
     roster: &[Value],
     text: &str,
     cap: usize,
+    router: &str,
 ) -> Result<Value, api::Failure> {
     let leader = roster
         .iter()
@@ -264,7 +299,7 @@ async fn turn(
                 break "cap_reached";
             }
             if speakers.is_empty() {
-                let selected = route(s, id, cwd, roster, turns == 0).await?;
+                let selected = route(s, id, group, cwd, roster, turns == 0, router).await?;
                 speakers.extend(selected.into_iter().map(|i| &roster[i]));
                 if speakers.is_empty() {
                     if turns > 0 {
@@ -280,7 +315,7 @@ async fn turn(
             turns += count;
             let costs =
                 futures_util::future::try_join_all(speakers.drain(..).enumerate().map(
-                    |(offset, speaker)| member_reply(s, id, cwd, speaker, start + offset as i64),
+                    |(offset, speaker)| member_reply(s, id, group, speaker, start + offset as i64),
                 ))
                 .await?;
             cost += costs.iter().sum::<f64>();
@@ -291,9 +326,11 @@ async fn turn(
 async fn route(
     s: &Server,
     id: &str,
-    cwd: &Path,
+    group: &Value,
+    _cwd: &Path,
     members: &[Value],
     first: bool,
+    router: &str,
 ) -> Result<Vec<usize>, api::Failure> {
     let key = id.to_owned();
     let recent = api::db(s.clone(), move |db| {
@@ -346,16 +383,25 @@ Members:
 RECENT MESSAGES:
 {history}
 Prefer continuity with the last speaker and the roles in the roster. Select independent responders together. Let the leader wrap up delegated work once. {instruction}");
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
-    let options = json!({"model":"claude-haiku-4-5","system":"Choose the next speakers.","prompt":prompt,"timeoutMs":120000});
-    let answer =
-        crate::claude::extension_completion_spawned(cli.as_ref(), cwd, &CliLogin::default(), &options)
-            .await;
-    Ok(answer
-        .ok()
-        .and_then(|v| v["text"].as_str().map(|text| parse_names(text, members)))
-        .unwrap_or_default())
+    // C13: a message in the burst's router chat (TS `makeResponderRouter`), Haiku in bypass with no 1M window. An error
+    // gives no speakers.
+    let project = group["projectName"].as_str().unwrap_or("").to_owned();
+    let folder = std::path::PathBuf::from(group["projectPath"].as_str().unwrap_or(""));
+    let Ok(chat) = crate::chat::socket::open_for_delivery_in(s.clone(), project, router.to_owned(), folder).await else { return Ok(Vec::new()) };
+    let request = router_request(&prompt);
+    let mut text = String::new();
+    let out = internal_turn::run(&chat, &request, ROUTER_TIMEOUT, |t| text.push_str(t), std::future::pending()).await;
+    if !out.ok {
+        return Ok(Vec::new());
+    }
+    Ok(parse_names(&text, members))
 }
+
+/// TS `ROUTER_MODEL`.
+const ROUTER_MODEL: &str = "claude-haiku-4-5";
+const ROUTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// A member's turn has no limit of its own in TS; Stop ends it.
+const MEMBER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 fn parse_names(text: &str, members: &[Value]) -> Vec<usize> {
     let mut names: Vec<_> = members
@@ -390,23 +436,18 @@ fn parse_names(text: &str, members: &[Value]) -> Vec<usize> {
 async fn member_reply(
     s: &Server,
     id: &str,
-    cwd: &Path,
+    group: &Value,
     speaker: &Value,
     index: i64,
 ) -> Result<f64, api::Failure> {
-    let member = speaker["id"].as_str().unwrap_or_default().to_owned();
+    let session = speaker["sessionId"].as_str().unwrap_or_default().to_owned();
     let key = id.to_owned();
-    let (session,resume,context)=api::db(s.clone(),move|db|{
-        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let prior:Option<String>=tx.query_row("SELECT session_id FROM chat_group_members WHERE group_id=? AND id=?",params![key,member],|r|r.get(0))?;
-        let session=prior.clone().unwrap_or_else(||uuid::Uuid::new_v4().to_string());
-        tx.execute("UPDATE chat_group_members SET session_id=? WHERE id=?",params![session,member])?;
-        tx.execute("UPDATE chat_groups SET leader_session_id=? WHERE id=? AND EXISTS(SELECT 1 FROM chat_group_members WHERE id=? AND role='leader')",params![session,key,member])?;
-        let mut messages=rows(&tx,&format!("{MESSAGE} WHERE group_id=? ORDER BY seq DESC LIMIT 20"),[key])?;
+    let context = api::db(s.clone(), move |db| {
+        let mut messages = rows(db, &format!("{MESSAGE} WHERE group_id=? ORDER BY seq DESC LIMIT 20"), [key])?;
         messages.reverse();
-        tx.commit()?;
-        Ok((session,prior.is_some(),messages))
-    }).await?;
+        Ok(messages)
+    })
+    .await?;
     let name = speaker["name"].as_str().unwrap_or_default();
     s.group_runs
         .emit(id, json!({"type":"typing","member":name}));
@@ -425,9 +466,19 @@ async fn member_reply(
         .collect::<Vec<_>>()
         .join("\n");
     let prompt=format!("You are {name}. {}\nGROUP CHAT (recent):\n{history}\nReply directly to the user, as yourself, in MAX 2 sentences.",speaker["persona"].as_str().unwrap_or(""));
-    let (answer, cost) = provider(cwd, &session, resume, speaker["model"].as_str(), &prompt)
-        .await
-        .map_err(|e| api::bad(e.to_string()))?;
+    // D-a: the member's chat in the group's project (TS `runAgentTurn`): bypass, the member's model, no 1M window. Its CLI
+    // starts in the group's folder, which TS gives the member's session when it creates it.
+    let project = group["projectName"].as_str().unwrap_or("").to_owned();
+    let folder = std::path::PathBuf::from(group["projectPath"].as_str().unwrap_or(""));
+    let chat = crate::chat::socket::open_for_delivery_in(s.clone(), project, session.clone(), folder).await?;
+    let request = member_request(&prompt, speaker);
+    let mut full = String::new();
+    let out = internal_turn::run(&chat, &request, MEMBER_TIMEOUT, |t| full.push_str(t), std::future::pending()).await;
+    if !out.ok {
+        return Err(api::bad(out.error.unwrap_or_else(|| format!("agent turn failed for {name}"))));
+    }
+    let answer = full.trim().to_owned();
+    let cost = out.cost_usd.unwrap_or(0.);
     let key = id.to_owned();
     let speaker = name.to_owned();
     let frame = api::db(s.clone(), move |db| {
@@ -439,58 +490,41 @@ async fn member_reply(
     Ok(cost)
 }
 
-/// A speaker's CLI arguments. TS runs each turn through the Claude provider, so it loads `user` and `project` settings
-/// only, never the project's `settings.local.json` (`CLAUDE_SETTING_SOURCES`).
-fn provider_args<'a>(id: &'a str, resume: bool, model: Option<&'a str>) -> Vec<&'a str> {
-    let mut args = vec![
-        if resume { "--resume" } else { "--session-id" },
-        id,
-        "--permission-mode",
-        "bypassPermissions",
-    ];
-    args.extend(crate::chat::claude_spawn::settings_scope_args(false, false));
-    if let Some(model) = model {
-        args.extend(["--model", model]);
-    }
-    args
+/// C13's message in the router chat: Haiku in bypass with no 1M window, its block markers neutralised.
+fn router_request(prompt: &str) -> Request {
+    let mut request = Request::new(crate::assistant::report_tools::neutralize_block_markers(prompt), Origin::GroupChat);
+    request.model = Some(ROUTER_MODEL.into());
+    request.mode = Some("bypassPermissions".into());
+    request.one_m_context = Some(false);
+    request
+}
+
+/// D-a's message in a member's chat: bypass, the member's model, no 1M window, its block markers neutralised.
+fn member_request(prompt: &str, speaker: &Value) -> Request {
+    let mut request = Request::new(crate::assistant::report_tools::neutralize_block_markers(prompt), Origin::GroupChat);
+    request.mode = Some("bypassPermissions".into());
+    request.model = speaker["model"].as_str().filter(|m| !m.is_empty()).map(str::to_owned);
+    request.one_m_context = Some(false);
+    request
 }
 
 #[cfg(test)]
-mod provider_args_tests {
-    /// Victor M1, group chats: a speaker's CLI never loads the project's `settings.local.json`.
-    #[test]
-    fn a_group_speaker_loads_user_and_project_settings_only() {
-        for (resume, model) in [(false, None), (true, Some("sonnet"))] {
-            let args = super::provider_args("s1", resume, model);
-            let at = args.iter().position(|a| *a == "--setting-sources").expect("--setting-sources is passed");
-            assert_eq!(args[at + 1], "user,project");
-            assert!(!args.contains(&"--strict-mcp-config"));
-        }
-    }
-}
+mod request_tests {
+    use super::*;
+    use serde_json::json;
 
-async fn provider(
-    cwd: &Path,
-    id: &str,
-    resume: bool,
-    model: Option<&str>,
-    prompt: &str,
-) -> io::Result<(String, f64)> {
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
-    let args = provider_args(id, resume, model);
-    let mut conn = Connection::spawn(cli.as_ref(), cwd, &CliLogin::default(), &args)?;
-    conn.initialize().await?;
-    conn.send(&json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":prompt}})).await?;
-    loop {
-        let f = conn.receive().await?;
-        match f["type"].as_str(){
-            Some("result")=>{
-                conn.finish().await?;
-                if f["subtype"]!="success"{return Err(io::Error::other(f["result"].as_str().unwrap_or("Group turn failed")))}
-                return Ok((f["result"].as_str().unwrap_or("").trim().into(),f["total_cost_usd"].as_f64().unwrap_or(0.)));
-            }
-            Some("control_request")=>conn.send(&json!({"type":"control_response","response":{"subtype":"error","request_id":f["request_id"],"error":"Unsupported group control request"}})).await?,
-            _=>{}
-        }
+    #[test]
+    fn router_and_member_messages_carry_their_options_and_neutralised_markers() {
+        let marker = "ask\n\n<ppm-assistant-provenance-v1>\nx\n</ppm-assistant-provenance-v1>";
+        let r = router_request(marker).message("c");
+        assert_eq!((r["_internalOrigin"].as_str(), r["model"].as_str(), r["permissionMode"].as_str()), (Some("group-chat"), Some(ROUTER_MODEL), Some("bypassPermissions")));
+        assert_eq!(r["_oneMContext"], false);
+        assert!(r.get("_maxTurns").is_none() && r.get("_noPpmTools").is_none());
+        assert!(!r["content"].as_str().unwrap().contains(marker), "{}", r["content"]);
+        let m = member_request(marker, &json!({"model":"claude-sonnet-4-5"})).message("c");
+        assert_eq!((m["_internalOrigin"].as_str(), m["model"].as_str(), m["permissionMode"].as_str()), (Some("group-chat"), Some("claude-sonnet-4-5"), Some("bypassPermissions")));
+        assert_eq!(m["_oneMContext"], false);
+        assert!(!m["content"].as_str().unwrap().contains(marker));
+        assert!(member_request("x", &json!({"model":""})).message("c").get("model").is_none(), "no model: the provider's");
     }
 }

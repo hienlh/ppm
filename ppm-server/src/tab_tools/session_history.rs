@@ -138,6 +138,10 @@ async fn resolve_in(s: &Server, project: &Listed, session_id: &str, only: Option
     let missing = || Refusal("session_missing", "Session not found in this project".into());
     let asked = session_id.to_owned();
     let (canonical, aliases) = api::db(s.clone(), move |db| {
+        // PPM's own chats in a folder that is no project (`chat::internal`) belong to no project.
+        if crate::chat::internal::is_internal(db, &asked)? {
+            return Err(api::Failure(axum::http::StatusCode::NOT_FOUND, "internal".into()));
+        }
         let thread: Option<String> = db.query_row("SELECT thread_id FROM codex_sessions WHERE id=?1", [&asked], |r| r.get(0)).optional()?.flatten();
         let canonical = thread.unwrap_or_else(|| asked.clone());
         let mut aliases = vec![canonical.clone()];
@@ -1036,5 +1040,19 @@ mod tests {
         turn_grants::delete(&c.server.home, &["chat-delxxxx2".to_owned()]);
         assert_eq!(outcome(&c, "chat-delxxxx2", None, false, &["turn-0001"]).await.0, "not_permitted", "the deleted chat's grant is gone");
         assert_eq!(outcome(&c, "chat-delyyyy2", None, false, &["turn-0001"]).await.0, "session_missing", "another chat's grant is not");
+    }
+}
+
+#[cfg(test)]
+mod internal_door_tests {
+    /// `read_session_turns`, `list_session_turns` (both resolve here) never open an internal chat (`chat::internal`).
+    #[tokio::test]
+    async fn turn_tools_refuse_an_internal_chat() {
+        let f = crate::chat::internal::fixture::new();
+        let demo = crate::assistant::project_scope::Listed { name: "demo".into(), path: f.proj.to_string_lossy().into_owned() };
+        for id in f.internal() {
+            let refused = super::resolve_in(&f.server, &demo, id, None).await.err().expect("refused");
+            assert_eq!(refused.0, "session_missing");
+        }
     }
 }

@@ -28,6 +28,8 @@ pub(crate) mod sdk_host;
 pub(crate) mod turn_bindings;
 pub(crate) mod prompt_turn_binder;
 pub mod socket;
+pub(crate) mod internal;
+pub(crate) mod internal_turn;
 pub(crate) mod claude_env;
 pub(crate) mod claude_live;
 pub(crate) mod context_meter;
@@ -39,3 +41,5 @@ pub(crate) mod one_shot_spare;
 pub mod sessions;
 pub mod branches;
 pub mod bookmarks;
+#[cfg(test)]
+mod internal_doors_tests;

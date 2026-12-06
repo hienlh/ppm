@@ -73,6 +73,9 @@ pub(super) struct Cards {
     /// finds nothing to claim), nothing is shown, and the cards whose decision was in flight are left to their owners,
     /// which end them (this is what a dispatch or decline given back ends its card with).
     closing: Option<Closing>,
+    /// The running turn is one TS runs outside the chat socket (`TurnOrigin::Internal`): its cards are shown in the chat
+    /// only, and no lifecycle listener (watches, Telegram, attention) hears of them. The actor sets it per turn.
+    pub(super) quiet: bool,
 }
 
 /// What ending a closed chat's card needs, kept by `close` for a dispatch that is given back afterwards.
@@ -208,10 +211,10 @@ fn is_ppm(card: &Value) -> bool {
 }
 
 impl Cards {
-    fn publish_shown(state: &Value, events: &broadcast::Sender<Value>, card: Value) {
+    fn publish_shown(quiet: bool, state: &Value, events: &broadcast::Sender<Value>, card: Value) {
         use crate::assistant::telegram::ports::{self, Lifecycle};
-        if let (Some(ports), Some(session), Some(request)) =
-            (ports::get(), state["sessionId"].as_str(), card["requestId"].as_str())
+        if let (false, Some(ports), Some(session), Some(request)) =
+            (quiet, ports::get(), state["sessionId"].as_str(), card["requestId"].as_str())
         {
             // A `db_execute` or vault card takes a password typed into PPM: listeners only hear that the chat waits.
             let _ = ports.lifecycle.send(match password_kind(&card) {
@@ -224,9 +227,9 @@ impl Cards {
 
     /// A card that waits behind another: listeners hear it now (a provider card, or a session tool's card; a password
     /// card says nothing until shown).
-    fn publish_queued(state: &Value, card: &Value) {
+    fn publish_queued(quiet: bool, state: &Value, card: &Value) {
         use crate::assistant::telegram::ports::{self, Lifecycle};
-        if password_kind(card).is_some() {
+        if quiet || password_kind(card).is_some() {
             return;
         }
         if let (Some(ports), Some(session)) = (ports::get(), state["sessionId"].as_str()) {
@@ -234,12 +237,12 @@ impl Cards {
         }
     }
 
-    fn publish_resolved(state: &Value, events: &broadcast::Sender<Value>, request_id: &str, r: ResolvedCard) {
+    fn publish_resolved(quiet: bool, state: &Value, events: &broadcast::Sender<Value>, request_id: &str, r: ResolvedCard) {
         use crate::assistant::telegram::ports::{self, Lifecycle};
         #[cfg(test)]
         RESOLVED_LOG.lock().unwrap().entry(request_id.to_owned()).or_default().push((r.reason, r.approved));
         let by = (r.reason == "answered").then_some(r.by).flatten();
-        if let (Some(ports), Some(session)) = (ports::get(), state["sessionId"].as_str()) {
+        if let (false, Some(ports), Some(session)) = (quiet, ports::get(), state["sessionId"].as_str()) {
             let _ = ports.lifecycle.send(Lifecycle::ApprovalResolved {
                 session_id: session.into(),
                 request_id: request_id.into(),
@@ -395,7 +398,7 @@ impl Cards {
             *current = card.clone();
             self.shown_since = Some(now_ms());
         } else if is_ppm(&card) {
-            Self::publish_queued(state, &card);
+            Self::publish_queued(self.quiet, state, &card);
             self.ppm.push_back(card);
             return None;
         } else if is_ppm(current) {
@@ -403,11 +406,11 @@ impl Cards {
                 .push_front(std::mem::replace(current, card.clone()));
             self.shown_since = Some(now_ms());
         } else {
-            Self::publish_queued(state, &card);
+            Self::publish_queued(self.quiet, state, &card);
             self.provider.push_back(card);
             return None;
         }
-        Self::publish_shown(state, events, card.clone());
+        Self::publish_shown(self.quiet, state, events, card.clone());
         Some(card)
     }
 
@@ -428,20 +431,20 @@ impl Cards {
                     // A card that was never shown on screen still emits lifecycle ApprovalResolved,
                     // without sending a spurious WS approval_resolved for a hidden card.
                     r.announce_ws = false;
-                    Self::publish_resolved(state, events, id, r);
+                    Self::publish_resolved(self.quiet, state, events, id, r);
                 }
             }
             return None;
         }
         if let Some(r) = resolved {
-            Self::publish_resolved(state, events, id, r);
+            Self::publish_resolved(self.quiet, state, events, id, r);
         }
         // A closed chat shows nothing more: what is left queued is in flight and ends on its own.
         let next = if self.closing.is_some() { None } else { self.provider.pop_front().or_else(|| self.ppm.pop_front()) };
         state["pendingApproval"] = next.clone().unwrap_or(Value::Null);
         self.shown_since = next.as_ref().map(|_| now_ms());
         if let Some(card) = &next {
-            Self::publish_shown(state, events, card.clone());
+            Self::publish_shown(self.quiet, state, events, card.clone());
         }
         next
     }
@@ -492,7 +495,7 @@ impl Cards {
             state["pendingApproval"] = Value::Null;
             self.shown_since = None;
             if let Some(id) = id {
-                Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, announce_ws));
+                Self::publish_resolved(self.quiet, state, events, &id, ResolvedCard::ended(false, reason, announce_ws));
             }
         }
         let mut ended = Vec::new();
@@ -506,7 +509,7 @@ impl Cards {
             });
         }
         for id in ended {
-            Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, false));
+            Self::publish_resolved(self.quiet, state, events, &id, ResolvedCard::ended(false, reason, false));
         }
     }
 }

@@ -7,7 +7,7 @@ use super::providers::{
     self, check_provider_available, insert_provider_session, lookup_existing_session, ProviderClis,
 };
 use crate::chat::context_meter::{context_tokens, context_window};
-use crate::{accounts::CliLogin, api, claude::Connection, Server};
+use crate::{api, Server};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{ffi::OsStr, path::Path, time::Duration};
@@ -61,7 +61,6 @@ pub(super) struct SessionTarget {
     pub(super) in_chat_sessions: bool,
     pub(super) project_name: Option<String>,
     pub(super) provider_id_on_disk: Option<String>,
-    pub(super) resume: bool,
 }
 
 /// A run past this share of its context window moves the schedule to a fresh chat for its next run.
@@ -88,11 +87,10 @@ async fn execute_with_clis(
     s: &Server,
     schedule: &Value,
     run_id: i64,
-    claude_cli: &OsStr,
+    _claude_cli: &OsStr,
     codex_cli: &OsStr,
 ) {
     let clis = ProviderClis {
-        claude: claude_cli.to_os_string(),
         codex: codex_cli.to_os_string(),
         cursor: None,
         agy: None,
@@ -224,7 +222,6 @@ async fn session_for(
             in_chat_sessions,
             project_name: project,
             provider_id_on_disk: None,
-            resume: false,
         })
     })
     .await
@@ -241,7 +238,7 @@ async fn drive_with_clis(
 ) -> Result<Outcome, String> {
     let provider = schedule["provider_id"].as_str().unwrap_or("claude");
     match provider {
-        "claude" => drive_claude(s, schedule, &target.session_id, target.resume, &clis.claude).await,
+        "claude" => drive_claude(s, schedule, target).await,
         "codex" => drive_codex(s, schedule, run_id, target, &clis.codex).await,
         "mock" => providers::drive_mock(schedule, target).await,
         "cursor" => {
@@ -258,164 +255,51 @@ async fn drive_with_clis(
     }
 }
 
-/// A Claude schedule run's CLI arguments. TS sends the run through the Claude provider, so it loads `user` and `project`
-/// settings only, never the project's `settings.local.json` (`CLAUDE_SETTING_SOURCES`).
-fn claude_args(schedule: &Value, session: &str, resume: bool) -> Vec<String> {
-    let mut args: Vec<String> = vec![
-        if resume { "--resume" } else { "--session-id" }.into(),
-        session.into(),
-        "--permission-mode".into(),
-        schedule["permission_mode"].as_str().unwrap_or("bypassPermissions").into(),
-    ];
-    args.extend(crate::chat::claude_spawn::settings_scope_args(false, false).iter().map(|a| (*a).to_owned()));
-    if let Some(turns) = schedule["max_turns"].as_i64() {
-        args.extend(["--max-turns".into(), turns.to_string()]);
-    }
-    args
+/// D-b's message: the prompt with its block markers neutralised, the schedule's mode (Bypass unless set) and its turn limit.
+fn schedule_request(schedule: &Value) -> crate::chat::internal_turn::Request {
+    use crate::chat::internal_turn::{Origin, Request};
+    let mut request = Request::new(crate::assistant::report_tools::neutralize_block_markers(schedule["prompt"].as_str().unwrap_or("")), Origin::Scheduler);
+    request.mode = Some(schedule["permission_mode"].as_str().unwrap_or("bypassPermissions").to_owned());
+    request.max_turns = schedule["max_turns"].as_u64();
+    request
 }
 
-#[cfg(test)]
-mod claude_args_tests {
-    /// Victor M1, schedules: a Claude schedule run never loads the project's `settings.local.json`.
-    #[test]
-    fn a_claude_schedule_run_loads_user_and_project_settings_only() {
-        for (schedule, resume) in [(serde_json::json!({}), false), (serde_json::json!({"permission_mode": "plan", "max_turns": 3}), true)] {
-            let args = super::claude_args(&schedule, "s1", resume);
-            let at = args.iter().position(|a| a == "--setting-sources").expect("--setting-sources is passed");
-            assert_eq!(args[at + 1], "user,project");
-            assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
-        }
-    }
-}
-
-async fn drive_claude(
-    s: &Server,
-    schedule: &Value,
-    session: &str,
-    resume: bool,
-    cli: &OsStr,
-) -> Result<Outcome, String> {
+/// `runScheduleOnce` for Claude: the prompt goes to the schedule's chat as a chat turn with origin `scheduler` (TS
+/// `chatService.sendMessage`), in the schedule's mode, with its `maxTurns` and no model (`docs/design/sdk-host-turns-b.md` → D-b).
+/// A registered folder's chat opens in its project; an unregistered folder's opens under `__internal__` (`chat::internal`).
+async fn drive_claude(s: &Server, schedule: &Value, target: &SessionTarget) -> Result<Outcome, String> {
+    use crate::chat::internal_turn;
     let cwd = Path::new(schedule["project_path"].as_str().unwrap_or(""));
     if !cwd.is_dir() {
         return Err(format!("Project folder not found: {}", cwd.display()));
     }
-    let args = claude_args(schedule, session, resume);
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut claude_env = s.chat_child_env("");
-    claude_env.push(("CLAUDE_CODE_ENTRYPOINT", "ppm".to_owned()));
-    let mut conn = Connection::spawn_with_env(cli.as_ref(), cwd, &CliLogin::default(), &refs, false, &claude_env).map_err(|e| e.to_string())?;
-    conn.initialize().await.map_err(|e| e.to_string())?;
-    if !resume {
-        let id = session.to_owned();
-        let fallback_title = format!("Schedule: {}", schedule["name"].as_str().unwrap_or(""));
-        if let Err(e) = api::db(s.clone(), move |db| {
-            let tx = db.transaction()?;
-            tx.execute("INSERT OR IGNORE INTO claude_started_sessions(id) SELECT id FROM chat_sessions WHERE id=?", [&id])?;
-            // Match TS `ClaudeAgentSdkProvider.sendMessage` (`claude-agent-sdk.ts:1317-1318`) and
-            // `chat/socket.rs`: persist the opening `"Schedule: <name>"` title into `session_titles`
-            // on the first turn so transcript `firstPrompt` never overrides it (a user rename wins
-            // via `INSERT OR IGNORE`). Both writes commit atomically so a title-write failure rolls
-            // back the started marker and propagates before sending the prompt.
-            let title = tx
-                .query_row("SELECT title FROM chat_sessions WHERE id=?", [&id], |r| r.get::<_, String>(0))
-                .optional()?
-                .unwrap_or(fallback_title);
-            if !title.trim_matches(crate::chat::sessions::is_ecmascript_whitespace).is_empty()
-                && title != "New Chat"
-            {
-                tx.execute(
-                    "INSERT OR IGNORE INTO session_titles(session_id,title) VALUES(?,?)",
-                    rusqlite::params![&id, title],
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
-        })
-        .await
-        {
-            let _ = conn.cancel().await;
-            return Err(e.1);
+    let session = target.session_id.clone();
+    let title = format!("Schedule: {}", schedule["name"].as_str().unwrap_or(""));
+    let chat = match &target.project_name {
+        Some(project) => crate::chat::socket::open_for_delivery(s.clone(), project.clone(), session.clone()).await,
+        None => {
+            let folder = crate::chat::socket::OpenPolicy::Folder(cwd.to_path_buf());
+            crate::chat::socket::open_in_folder(s.clone(), session.clone(), folder, title).await
         }
     }
+    .map_err(|e| e.1)?;
+    let request = schedule_request(schedule);
     let timeout_ms = schedule["timeout_ms"].as_u64().unwrap_or(1_800_000);
-    let prompt = schedule["prompt"].as_str().unwrap_or("");
     let mut buffer = Buffer::default();
-    let mut result: Option<Value> = None;
-    // The last top-level call's input side and model: what the window figure is taken from.
-    let mut last_context: Option<(f64, Option<String>)> = None;
-    let drove = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-        conn.send(&json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":prompt}})).await?;
-        loop {
-            let f = conn.receive().await?;
-            match f["type"].as_str() {
-                Some("assistant") => {
-                    if f["parent_tool_use_id"].is_null() {
-                        if let Some(tokens) = context_tokens(&f["message"]["usage"]) {
-                            last_context = Some((tokens, f["message"]["model"].as_str().map(str::to_owned)));
-                        }
-                    }
-                    for block in f["message"]["content"].as_array().into_iter().flatten() {
-                        if let Some(t) = block["text"].as_str().filter(|_| block["type"] == "text") {
-                            buffer.append(t);
-                        }
-                    }
-                }
-                Some("control_request") => {
-                    conn.send(&json!({"type":"control_response","response":{"subtype":"error","request_id":f["request_id"],"error":"Unsupported schedule control request"}})).await?;
-                }
-                Some("result") => {
-                    result = Some(f);
-                    return Ok::<(), std::io::Error>(());
-                }
-                _ => {}
-            }
-        }
-    })
-    .await;
-    let mut errors: Vec<String> = Vec::new();
-    match drove {
-        Ok(Ok(())) => {
-            let _ = conn.finish().await;
-        }
-        Ok(Err(e)) => {
-            errors.push(e.to_string());
-            let _ = conn.cancel().await;
-        }
-        Err(_) => {
-            errors.push(format!("Timed out after {timeout_ms}ms (aborted)"));
-            let _ = conn.cancel().await;
-        }
-    }
-    let (mut cost, mut subtype, mut is_error, mut text, mut context_pct) = (None, None, false, String::new(), None);
-    if let Some(r) = &result {
-        cost = r["total_cost_usd"].as_f64();
-        subtype = r["subtype"].as_str().map(str::to_owned);
-        is_error = r["is_error"] == true;
-        text = r["result"].as_str().unwrap_or("").to_owned();
-        let usage = if r["modelUsage"].is_null() { &r["model_usage"] } else { &r["modelUsage"] };
-        if let Some((tokens, model)) = &last_context {
-            let window = context_window(usage, model.as_deref());
-            if window > 0.0 {
-                context_pct = Some((tokens / window * 100.0).round().min(100.0));
-            }
-        }
-    }
-    let failed = !errors.is_empty() || subtype.as_deref().is_some_and(|t| t != "success") || is_error;
-    let error = failed.then(|| {
-        if !errors.is_empty() {
-            errors.join("\n")
-        } else if is_error && !text.is_empty() {
-            text
-        } else {
-            format!("result: {}", subtype.unwrap_or_default())
-        }
-    });
+    let out = internal_turn::run(&chat, &request, Duration::from_millis(timeout_ms), |t| buffer.append(t), std::future::pending()).await;
+    let error = if out.timed_out {
+        Some(format!("Timed out after {timeout_ms}ms (aborted)"))
+    } else if out.ok {
+        None
+    } else {
+        Some(out.error.clone().unwrap_or_else(|| format!("result: {}", out.subtype.clone().unwrap_or_default())))
+    };
     Ok(Outcome {
         error,
         output: buffer.text(),
-        cost,
-        context_pct,
-        resolved_session_id: Some(session.to_owned()),
+        cost: out.cost_usd,
+        context_pct: out.context_window_pct,
+        resolved_session_id: Some(session),
     })
 }
 
@@ -1312,7 +1196,6 @@ for line in sys.stdin:
             .unwrap()
         };
         let clis = ProviderClis {
-            claude: "/no-claude".into(),
             codex: "/no-codex".into(),
             cursor: None,
             agy: None,
@@ -1550,7 +1433,6 @@ for line in sys.stdin:
         std::fs::set_permissions(&fake_agy, p2).unwrap();
 
         let clis = ProviderClis {
-            claude: "/no-claude".into(),
             codex: "/no-codex".into(),
             cursor: Some(fake_cursor.clone()),
             agy: Some(fake_agy.clone()),
@@ -1675,6 +1557,7 @@ for line in sys.stdin:
         // Fake Claude CLI that answers `initialize`, writes a real Claude `.jsonl` transcript with
         // the opening user prompt, and returns a normal (or >80% context to trigger rotation) reply.
         let fake_claude = dir.path().join("fake-claude-sched.py");
+        let argv_log = dir.path().join("argv.log");
         let script = format!(
             r#"#!/usr/bin/env python3
 import json, os, re, sys
@@ -1685,6 +1568,9 @@ args = sys.argv[1:]
 for i, a in enumerate(args):
     if a in ("--session-id", "--resume") and i + 1 < len(args):
         sid = args[i + 1]
+
+with open({argv_log:?}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\n")
 
 cwd = os.path.realpath(os.getcwd())
 slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
@@ -1715,6 +1601,8 @@ for raw in sys.stdin:
                 "message": {{"role": "user", "content": prompt}},
             }}) + "\n")
         input_tokens = 900 if prompt == "TRIGGER_ROTATE" else 100
+        # A real CLI opens every turn with `system/init`; the chat keeps the opening title there.
+        print(json.dumps({{"type": "system", "subtype": "init", "session_id": sid, "model": "claude-test"}}), flush=True)
         print(json.dumps({{
             "type": "assistant",
             "parent_tool_use_id": None,
@@ -1732,17 +1620,22 @@ for raw in sys.stdin:
             "total_cost_usd": 0.001,
             "modelUsage": {{"claude-test": {{"contextWindow": 1000}}}},
         }}), flush=True)
-        break
 "#,
             claude_base = claude_base.to_str().unwrap(),
+            argv_log = argv_log.to_str().unwrap(),
         );
         std::fs::write(&fake_claude, script).unwrap();
         let mut perms = std::fs::metadata(&fake_claude).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&fake_claude, perms).unwrap();
 
+        // The run is a chat turn: the chat actor starts the CLI, for these folders this fake one.
+        crate::chat::socket::set_test_cli(&proj, fake_claude.as_os_str());
+        crate::chat::socket::set_test_cli(&unreg, fake_claude.as_os_str());
+        // The chat finds the transcripts where this fake writes them.
+        crate::chat::history::set_test_claude_base(&proj, &claude_base);
+        crate::chat::history::set_test_claude_base(&unreg, &claude_base);
         let clis = ProviderClis {
-            claude: fake_claude.as_os_str().to_os_string(),
             codex: "/no-codex".into(),
             cursor: None,
             agy: None,
@@ -1872,105 +1765,72 @@ for raw in sys.stdin:
         execute_with_provider_clis(&server, &sched5, run5, &clis).await;
         let unreg_sid: String = {
             let db = server._db_anchor.lock().unwrap();
-            let sid: String = db
-                .query_row("SELECT session_id FROM schedule_runs WHERE id=?", [run5], |r| r.get(0))
+            let (st, err, sid): (String, Option<String>, String) = db
+                .query_row("SELECT status, error, session_id FROM schedule_runs WHERE id=?", [run5], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .unwrap();
+            assert_eq!(st, "done", "err={err:?}");
+            // Before registration the chat is PPM's own (`__internal__`): no project, its folder kept.
+            let folder: String = db.query_row("SELECT folder FROM internal_chats WHERE id=?", [&sid], |r| r.get(0)).unwrap();
+            assert_eq!(folder, unreg.to_str().unwrap());
             db.execute(
                 "INSERT INTO projects(name,path,sort_order) VALUES('unreg',?,1)",
-                [unreg.to_str().unwrap()],
+                [format!("{}/", unreg.to_str().unwrap())],
             )
             .unwrap();
+            // Registration (a trailing slash in the registered spelling) moves it into the project.
+            let moved = crate::chat::internal::rehome(&db, "unreg", &format!("{}/", unreg.to_str().unwrap()), &home).unwrap();
+            assert_eq!(moved, vec![sid.clone()]);
             sid
         };
         assert_eq!(listed_title("unreg", &unreg_sid).as_deref(), Some("Schedule: Unreg Job"));
 
-        // 6. A SQLite failure on `session_titles` insert rolls back `claude_started_sessions`,
-        //    aborts before sending the prompt, and a subsequent retry saves the title cleanly.
-        let retry_sched_id: i64 = {
+        // 6. The CLI the chat started ran in the schedule's mode with its max turns, and no model of its own.
+        let turns_sched: i64 = {
             let db = server._db_anchor.lock().unwrap();
             db.execute(
-                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind)
-                 VALUES('Retry Job','0 0 1 1 *','claude',?,'retry prompt','bypassPermissions',10000,1,'prompt')",
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind,max_turns)
+                 VALUES('Turns Job','0 0 1 1 *','claude',?,'turns prompt','plan',10000,1,'prompt',3)",
                 [proj.to_str().unwrap()],
             )
             .unwrap();
-            let id = db.last_insert_rowid();
-            db.execute(
-                "CREATE TRIGGER fail_schedule_title_insert BEFORE INSERT ON session_titles
-                 BEGIN
-                   SELECT RAISE(ABORT, 'title write blocked');
-                 END",
-                [],
-            )
-            .unwrap();
-            id
+            db.last_insert_rowid()
         };
-        let (sched6a, run6a) = start_run(retry_sched_id, "retry prompt");
-        execute_with_provider_clis(&server, &sched6a, run6a, &clis).await;
-        let retry_sid: String = {
+        let (sched6, run6) = start_run(turns_sched, "turns prompt");
+        execute_with_provider_clis(&server, &sched6, run6, &clis).await;
+        let sid6: String = {
             let db = server._db_anchor.lock().unwrap();
             let (st, err, sid): (String, Option<String>, String) = db
-                .query_row(
-                    "SELECT status, error, session_id FROM schedule_runs WHERE id=?",
-                    [run6a],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
+                .query_row("SELECT status, error, session_id FROM schedule_runs WHERE id=?", [run6], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .unwrap();
-            assert_eq!(st, "error", "expected error when session_titles insert fails");
-            assert!(
-                err.as_deref().unwrap_or("").contains("title write blocked"),
-                "expected propagated SQLite error, got {err:?}"
-            );
-            let started: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",
-                    [&sid],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert!(!started, "claude_started_sessions must roll back on title write failure");
-            let stored: Option<String> = db
-                .query_row("SELECT title FROM session_titles WHERE session_id=?", [&sid], |r| r.get(0))
-                .optional()
-                .unwrap();
-            assert!(stored.is_none());
-            // Verify prompt was NOT sent before the DB transaction succeeded (no transcript created).
-            let tdir = crate::chat::history::project_transcript_dir_in(&claude_base, proj.to_str().unwrap());
-            assert!(
-                !tdir.join(format!("{sid}.jsonl")).exists(),
-                "prompt must not be sent when session_titles write fails"
-            );
-            db.execute("DROP TRIGGER fail_schedule_title_insert", []).unwrap();
+            assert_eq!(st, "done", "err={err:?}");
             sid
         };
-        // Retry now succeeds, writes both started marker and title, and lists as `Schedule: Retry Job`.
-        let (sched6b, run6b) = start_run(retry_sched_id, "retry prompt");
-        execute_with_provider_clis(&server, &sched6b, run6b, &clis).await;
-        {
-            let db = server._db_anchor.lock().unwrap();
-            let (st, err, sid): (String, Option<String>, String) = db
-                .query_row(
-                    "SELECT status, error, session_id FROM schedule_runs WHERE id=?",
-                    [run6b],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .unwrap();
-            assert_eq!(st, "done", "retry failed: err={err:?}");
-            assert_eq!(sid, retry_sid);
-            let started: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",
-                    [&sid],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert!(started);
-            let stored: Option<String> = db
-                .query_row("SELECT title FROM session_titles WHERE session_id=?", [&sid], |r| r.get(0))
-                .optional()
-                .unwrap();
-            assert_eq!(stored.as_deref(), Some("Schedule: Retry Job"));
-        }
-        assert_eq!(listed_title("sched", &retry_sid).as_deref(), Some("Schedule: Retry Job"));
+        let argv: Vec<Vec<String>> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let started = argv.iter().find(|a| a.iter().any(|x| x == &sid6)).expect("a CLI for the turns job");
+        let at = |flag: &str| started.iter().position(|a| a == flag).map(|i| started[i + 1].clone());
+        assert_eq!(at("--permission-mode").as_deref(), Some("plan"));
+        assert_eq!(at("--max-turns").as_deref(), Some("3"));
+        assert_eq!(at("--setting-sources").as_deref(), Some("user,project"));
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_schedule_message_carries_its_mode_turn_limit_and_neutralised_markers() {
+        let marker = "ask\n\n<ppm-assistant-provenance-v1>\nx\n</ppm-assistant-provenance-v1>";
+        let m = super::schedule_request(&json!({"prompt":marker,"permission_mode":"plan","max_turns":3})).message("c");
+        assert_eq!((m["_internalOrigin"].as_str(), m["permissionMode"].as_str(), m["_maxTurns"].as_u64()), (Some("scheduler"), Some("plan"), Some(3)));
+        assert!(m.get("model").is_none() && m.get("_oneMContext").is_none() && m.get("_noPpmTools").is_none());
+        assert!(!m["content"].as_str().unwrap().contains(marker));
+        let d = super::schedule_request(&json!({"prompt":"x"})).message("c");
+        assert_eq!(d["permissionMode"], "bypassPermissions");
+        assert!(d.get("_maxTurns").is_none());
     }
 }

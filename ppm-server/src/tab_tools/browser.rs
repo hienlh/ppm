@@ -151,13 +151,13 @@ async fn session_info(s: &Server, session: &str) -> Result<(String, String, Opti
     api::db(s.clone(), move |db| {
         let row: Option<(String, String, Option<String>)> = db
             .query_row(
-                "SELECT s.id, coalesce(s.project, '__assistant__'), \
+                "SELECT s.id, coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END), \
                  coalesce((SELECT t.title FROM session_titles t WHERE t.session_id IN (s.id, c.thread_id, ag.acp_id, cur.cli_id) AND t.title <> '' LIMIT 1), NULLIF(s.title, '')) \
                  FROM chat_sessions s \
                  LEFT JOIN codex_sessions c ON c.id = s.id \
                  LEFT JOIN antigravity_sessions ag ON ag.id = s.id \
                  LEFT JOIN cursor_sessions cur ON cur.id = s.id \
-                 WHERE s.id = ?1 OR c.thread_id = ?1 OR ag.acp_id = ?1 OR cur.cli_id = ?1 \
+                 WHERE (s.id = ?1 OR c.thread_id = ?1 OR ag.acp_id = ?1 OR cur.cli_id = ?1) AND s.id NOT IN (SELECT id FROM internal_chats) \
                  LIMIT 1",
                 [&sess],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
