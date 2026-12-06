@@ -282,6 +282,8 @@ async fn run_completion_with_clis(server: &crate::Server, claude_cli: &Path, cod
             json!({"ok":true,"result":v})
         }
         Err(e) if e.kind()==io::ErrorKind::TimedOut => failure("TIMEOUT","The call ran out of time"),
+        // Matched on the text too: a Codex error can be `InvalidData` (a serde error) without being a BAD_JSON.
+        Err(e) if e.kind()==io::ErrorKind::InvalidData && e.to_string()==crate::claude::ONE_SHOT_BAD_JSON => failure("BAD_JSON",crate::claude::ONE_SHOT_BAD_JSON),
         Err(e) => failure("PROVIDER_ERROR",&e.to_string()),
     }
 }
@@ -337,6 +339,18 @@ mod completion_tests {
         assert_eq!(refused["error"]["code"], "BAD_REQUEST", "{refused}");
         assert_eq!(refused["error"]["message"], "accountId does not name an active Claude account");
         assert!(!other.path().join("one-shot-fake.json").exists(), "a refused call must not start the CLI");
+    }
+
+    /// TS `readOneShotRun`: a CLI that gives up on the structured answer is `BAD_JSON` (which the shim retries once,
+    /// as TS `runWithSchema`), not a provider error.
+    #[tokio::test]
+    async fn a_claude_call_whose_cli_gives_up_on_the_schema_is_bad_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let cli = FakeCli::answering(dir.path(), r#"{"type": "result", "subtype": "error_max_structured_output_retries", "is_error": true, "usage": {"input_tokens": 1, "output_tokens": 1}}"#);
+        let answer = run_completion_with_clis(&server, &cli.path, None, &request(json!({"jsonSchema":{"type":"object"}}))).await;
+        assert_eq!(answer["error"]["code"], "BAD_JSON", "{answer}");
+        assert_eq!(answer["error"]["message"], "Claude gave no answer that fits the schema");
     }
 
     /// TS `pickCodex` with `accountId`: the named account's `CODEX_HOME` when it is not disabled or refused; an unknown

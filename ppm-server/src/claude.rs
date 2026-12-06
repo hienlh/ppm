@@ -705,9 +705,14 @@ pub(crate) async fn one_shot_completion(
     one_shot_completion_on(cli, cwd, login, request, true).await
 }
 
+/// TS `readOneShotRun`'s `BAD_JSON`: the CLI gave up on a structured answer (`error_max_structured_output_retries`).
+pub(crate) const ONE_SHOT_BAD_JSON: &str = "Claude gave no answer that fits the schema";
+
 fn one_shot_io_error((msg, _): (String, Option<crate::accounts::retry::Failure>)) -> io::Error {
     if msg == "Claude took too long to answer" {
         io::Error::new(io::ErrorKind::TimedOut, msg)
+    } else if msg == ONE_SHOT_BAD_JSON {
+        io::Error::new(io::ErrorKind::InvalidData, msg)
     } else {
         io::Error::other(msg)
     }
@@ -788,6 +793,10 @@ pub(crate) async fn read_one_shot(
                     .map_err(|e| (e.to_string(), None))?;
             }
             Some("result") => {
+                // TS throws `BAD_JSON` here before recording anything against the account.
+                if frame["subtype"] == "error_max_structured_output_retries" {
+                    return Err((ONE_SHOT_BAD_JSON.to_string(), None));
+                }
                 if frame["subtype"] != "success" || frame["is_error"] == true {
                     let problem = problem.or_else(|| crate::accounts::retry::classify(&frame));
                     return Err(("Claude did not complete the request".to_string(), problem));
@@ -1324,6 +1333,11 @@ pub(crate) mod one_shot_fake {
 
     impl FakeCli {
         pub(crate) fn new(dir: &Path) -> Self {
+            Self::answering(dir, r#"{"type": "result", "subtype": "success", "is_error": false, "result": "feat: fake answer", "total_cost_usd": 0.01, "usage": {"input_tokens": 1, "output_tokens": 1}}"#)
+        }
+
+        /// A fake that answers the prompt with `result`, one stream-json frame.
+        pub(crate) fn answering(dir: &Path, result: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
             let log = dir.join("one-shot-fake.json");
             let path = dir.join("one-shot-fake.py");
@@ -1340,7 +1354,7 @@ for line in sys.stdin:
     if msg.get("type") == "control_request":
         print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": msg["request_id"], "response": {{}}}}}}), flush=True)
     elif msg.get("type") == "user":
-        print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "feat: fake answer", "total_cost_usd": 0.01, "usage": {{"input_tokens": 1, "output_tokens": 1}}}}), flush=True)
+        print(json.dumps(json.loads({result:?})), flush=True)
         break
 "#,
                 log = log.to_str().unwrap()
