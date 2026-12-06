@@ -9,6 +9,7 @@ use super::not_found;
 use crate::api::{bad, ok, Failure, Reply};
 use crate::metrics_full::{current_platform, supported_signals, win_collect::strip_executable_extension};
 use crate::Server;
+use super::protected_pids::{resolve_protected_pids, Input, ProtectedPids};
 use axum::{
     body::Bytes,
     extract::Path,
@@ -237,19 +238,53 @@ fn tree_of(root: i64) -> Vec<i64> {
     order
 }
 
-/// The processes the guard never lets go: this server, and the parent it was started by while
-/// that is alive and started no later than this server (guarding against reused Windows PPIDs).
-pub(crate) fn protected(maps: &Maps) -> HashSet<i64> {
-    let me = std::process::id() as i64;
-    let mut pids = HashSet::from([me]);
-    let parent = maps.ppid(me).unwrap_or(0);
-    if parent > 0
-        && maps.by_pid.contains_key(&parent)
-        && plausible(maps.started(parent), maps.started(me))
-    {
-        pids.insert(parent);
+/// Where the guard reads PPM's other processes from: the PPM folder's `status.json` (supervisor, edge, share host,
+/// tunnels) and the preview tunnels this server spawned. Installed once at server start; empty (self and parent
+/// only) until then.
+#[derive(Clone, Default)]
+pub(crate) struct ProtectSources {
+    home: Option<std::path::PathBuf>,
+    tunnels: Option<crate::network::tunnel_spawn::ActiveTunnels>,
+}
+
+impl ProtectSources {
+    pub(crate) fn new(home: std::path::PathBuf, tunnels: crate::network::tunnel_spawn::ActiveTunnels) -> Self {
+        Self { home: Some(home), tunnels: Some(tunnels) }
     }
-    pids
+}
+
+static PROTECT_SOURCES: std::sync::Mutex<Option<ProtectSources>> = std::sync::Mutex::new(None);
+
+pub(crate) fn install_protect_sources(sources: ProtectSources) {
+    *PROTECT_SOURCES.lock().unwrap_or_else(|e| e.into_inner()) = Some(sources);
+}
+
+/// The processes the guard never lets go (`resolveProtectedPids`): this server, the supervisor from `status.json`
+/// while it is alive and a PPM image, else the parent it was started by while that is alive and started no later than
+/// this server (guarding against reused Windows PPIDs), plus the edge, share host, tunnels and preview tunnels.
+pub(crate) fn protected_pids(maps: &Maps) -> ProtectedPids {
+    let sources = PROTECT_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    let status = sources.home.as_deref().map_or_else(|| json!({}), crate::network::supervisor_state::read_status);
+    let port_tunnels: Vec<i64> = sources
+        .tunnels
+        .as_ref()
+        .map(|t| t.snapshot().into_iter().map(|i| i64::from(i.pid)).collect())
+        .unwrap_or_default();
+    let me = std::process::id() as i64;
+    let ppid = maps.ppid(me).unwrap_or(0);
+    let parent = if maps.by_pid.contains_key(&ppid) && plausible(maps.started(ppid), maps.started(me)) { ppid } else { 0 };
+    resolve_protected_pids(&Input {
+        status: &status,
+        self_pid: me,
+        parent_pid: parent,
+        port_tunnel_pids: &port_tunnels,
+        is_alive: &|pid| maps.by_pid.contains_key(&pid),
+        name_of: &|pid| maps.by_pid.get(&pid).map(|r| normal(&r.name)),
+    })
+}
+
+pub(crate) fn protected(maps: &Maps) -> HashSet<i64> {
+    protected_pids(maps).pids
 }
 
 /// The guard's verdict for an explicit platform and protected set (`checkKillAllowed` in `kill-guard.ts`).

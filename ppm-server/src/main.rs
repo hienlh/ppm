@@ -571,6 +571,10 @@ async fn run() -> storage::Result<()> {
             root_jira.jira.watchers.start_all(root_jira.clone()).await;
         });
     }
+    basic::system_procs::install_protect_sources(basic::system_procs::ProtectSources::new(
+        (*root.home).clone(),
+        root.network.active_tunnels.clone(),
+    ));
     tokio::spawn(network::tunnel_spawn::run_ghost_cleanup(
         root.network.active_tunnels.clone(),
         (*root.home).clone(),

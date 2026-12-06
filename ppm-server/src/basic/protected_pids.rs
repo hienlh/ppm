@@ -28,12 +28,52 @@ pub(crate) struct Input<'a> {
     pub(crate) name_of: &'a dyn Fn(i64) -> Option<String>,
 }
 
+/// Images a supervisor or edge forwarder can run as in the reference (the Bun runtime, Node, the compiled `ppm`), and
+/// `ppm-server`: the Rust supervisor and edge are this same binary. A live pid with any other image is a recycled
+/// `status.json` entry, not PPM.
+const PPM_IMAGE_NAMES: [&str; 4] = ["bun", "node", "ppm", "ppm-server"];
+
+fn pid_of(v: Option<&Value>) -> Option<i64> {
+    v.and_then(Value::as_i64).filter(|p| *p > 0)
+}
+
 pub(crate) fn resolve_protected_pids(input: &Input) -> ProtectedPids {
+    let own_image = (input.name_of)(input.self_pid);
+    let is_ppm_image = |pid: i64| {
+        (input.is_alive)(pid)
+            && (input.name_of)(pid)
+                .is_some_and(|n| PPM_IMAGE_NAMES.contains(&n.as_str()) || own_image.as_deref() == Some(n.as_str()))
+    };
+    let is_cloudflared = |pid: i64| (input.is_alive)(pid) && (input.name_of)(pid).as_deref() == Some("cloudflared");
+
     let mut roots = HashSet::from([input.self_pid]);
-    if input.parent_pid > 0 && (input.is_alive)(input.parent_pid) {
-        roots.insert(input.parent_pid);
+    match pid_of(input.status.get("supervisorPid")) {
+        Some(sup) if is_ppm_image(sup) => {
+            roots.insert(sup);
+        }
+        _ if input.parent_pid > 0 && (input.is_alive)(input.parent_pid) => {
+            roots.insert(input.parent_pid);
+        }
+        _ => {}
     }
-    ProtectedPids { pids: roots.clone(), roots }
+
+    let mut pids = roots.clone();
+    for key in ["edgePid", "shareHostPid"] {
+        if let Some(pid) = pid_of(input.status.get(key)).filter(|p| is_ppm_image(*p)) {
+            pids.insert(pid);
+        }
+    }
+    for key in ["tunnelPid", "shareHostTunnelPid"] {
+        if let Some(pid) = pid_of(input.status.get(key)).filter(|p| is_cloudflared(*p)) {
+            pids.insert(pid);
+        }
+    }
+    for pid in input.port_tunnel_pids {
+        if *pid > 0 && is_cloudflared(*pid) {
+            pids.insert(*pid);
+        }
+    }
+    ProtectedPids { pids, roots }
 }
 
 #[cfg(test)]

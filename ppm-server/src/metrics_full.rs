@@ -13,7 +13,7 @@ pub(crate) mod win_collect;
 pub(crate) mod linux_collect;
 
 use crate::basic::appearance::js_trim;
-use crate::basic::system_procs::{allowed, descendants, protected, redact_secrets, Maps, Row};
+use crate::basic::system_procs::{allowed_for_platform, descendants, protected_pids, redact_secrets, Maps, Row};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -545,11 +545,11 @@ fn build_rows(rows: Vec<Raw>, now: i64, cores: usize, state: &mut State) -> Buil
         kept.push(row);
     }
     let maps = Maps::of(kept.iter().map(|r| Row { pid: r.pid, ppid: r.ppid, name: r.name.clone(), command: r.command.clone(), create_time_100ns: r.create_time_100ns, started_at: r.started_at }).collect());
-    let pids = protected(&maps);
+    let guard = protected_pids(&maps);
     // The kill guard also protects a boundary parent (`systemd --user` under a unit), but that is no PPM root: every
     // process of the session hangs below it, so rooting the ownership walk there flags all of them `ppm`.
     let me = i64::from(std::process::id());
-    let roots = ownership_roots(&pids, me, |pid| maps.by_pid.get(&pid).map(|r| r.name.as_str()), current_platform());
+    let roots = ownership_roots(&guard.roots, me, |pid| maps.by_pid.get(&pid).map(|r| r.name.as_str()), current_platform());
     let mut ppm: HashSet<i64> = HashSet::new();
     for root in &roots {
         if maps.by_pid.contains_key(root) {
@@ -558,6 +558,8 @@ fn build_rows(rows: Vec<Raw>, now: i64, cores: usize, state: &mut State) -> Buil
         }
     }
     ppm.extend(roots.iter().filter(|p| maps.by_pid.contains_key(p)));
+    // Owned outright, with no walk below them: the edge, the share host, the tunnels (`extraPids`).
+    ppm.extend(guard.pids.iter().filter(|p| !guard.roots.contains(p) && maps.by_pid.contains_key(p)));
 
     let key = |r: &Raw| format!("{}:{}", r.pid, r.started_at);
     let wall_ms = state.cpu.as_ref().map_or(0, |(at, _)| now - at);
@@ -594,7 +596,7 @@ fn build_rows(rows: Vec<Raw>, now: i64, cores: usize, state: &mut State) -> Buil
             unit_key: r.unit_key.clone(),
             started_at: r.started_at,
             ppm: ppm.contains(&r.pid),
-            protected: allowed(r.pid, &r.name, false, &maps).is_err(),
+            protected: allowed_for_platform(r.pid, &r.name, false, &maps, current_platform(), &guard.pids).is_err(),
             disk_read_bps: bps(before.and_then(|b| b.0), r.disk_read, wall_sec),
             disk_write_bps: bps(before.and_then(|b| b.1), r.disk_write, wall_sec),
             gpu_pct: r.gpu_pct,
