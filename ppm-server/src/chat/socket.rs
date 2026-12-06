@@ -1542,6 +1542,9 @@ struct Preview {
     final_units: usize,
     /// Client message ids that belonged to the running turn (initial + steered).
     turn_client_ids: Vec<String>,
+    /// Internal messages their sender gave up on before their turn (`DeliveryChat::withdraw`): dropped when the actor
+    /// would take them.
+    withdrawn: std::collections::HashSet<String>,
     /// Final-answer text of the running turn, up to 24,000 chars (+1 sentinel) for Design replies.
     full_answer_buf: String,
     full_answer_chars: usize,
@@ -2567,6 +2570,23 @@ fn test_cli_for(folder: &std::path::Path) -> Option<std::ffi::OsString> {
     TEST_CLIS.lock().unwrap().iter().rev().find(|(f, _)| f == folder).map(|(_, c)| c.clone())
 }
 
+/// Chats of one folder whose turns are named as with the SDK host on: by the CLI's prompt hook only, which a fake CLI
+/// never calls, so the actor sends no `turn_started` (what a fixture CLI does under `ai.claude_sdk_host`).
+#[cfg(test)]
+static TEST_HOST_TURNS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn set_test_host_turns(folder: &std::path::Path) {
+    TEST_HOST_TURNS.lock().unwrap().push(folder.to_path_buf());
+}
+#[cfg(test)]
+fn test_host_turns(folder: &std::path::Path) -> bool {
+    TEST_HOST_TURNS.lock().unwrap().iter().any(|f| f == folder)
+}
+#[cfg(not(test))]
+fn test_host_turns(_: &std::path::Path) -> bool {
+    false
+}
+
 /// A chat as scheduled delivery sees it: what it shows now, what it says, and a door for one message.
 #[derive(Clone)]
 pub(crate) struct DeliveryChat(Handle);
@@ -2638,6 +2658,11 @@ impl DeliveryChat {
     /// True when the message waits behind a turn or another message, false when it starts at once.
     pub(crate) fn submit(&self, msg: Value) -> crate::storage::Result<bool> {
         self.0.submit(msg)
+    }
+    /// Takes back a message sent with `client` that has not started: the actor drops it from its queue, or on arrival,
+    /// and never runs it. The turn in front of it is not touched.
+    pub(crate) fn withdraw(&self, client: &str) {
+        self.0.preview.lock().unwrap().withdrawn.insert(client.to_owned());
     }
     /// Delivers user words forwarded from a card (`deliverUserWords`), reporting whether a turn
     /// `started`, the words were `inserted`, or they `queued` behind a waiting approval/compaction.
@@ -4111,6 +4136,22 @@ impl Turn {
         self.sync_next_origin();
         self.announce_queue();
     }
+    /// Drops withdrawn messages from the queue; true when `msg` is one of them.
+    fn drop_withdrawn(&mut self, msg: Option<&Value>) -> bool {
+        let mut withdrawn = std::mem::take(&mut self.preview.lock().unwrap().withdrawn);
+        if withdrawn.is_empty() {
+            return false;
+        }
+        let before = self.queue.len();
+        self.queue.retain(|(m, _)| !m["clientMessageId"].as_str().is_some_and(|c| withdrawn.remove(c)));
+        let dropped = msg.and_then(|m| m["clientMessageId"].as_str()).is_some_and(|c| withdrawn.remove(c));
+        self.preview.lock().unwrap().withdrawn.extend(withdrawn);
+        if self.queue.len() != before {
+            self.sync_next_origin();
+            self.announce_queue();
+        }
+        dropped
+    }
     fn take_queued(&mut self) -> Option<Value> {
         let (msg,entry) = self.queue.pop_front()?;
         self.sync_next_origin();
@@ -4580,7 +4621,7 @@ impl Turn {
         }
         let initial_frame=json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}});
         // With the SDK host the CLI names its turns (`UserPromptSubmit`): every push is remembered for the hook.
-        let host_turns=conn.through_host();
+        let host_turns=conn.through_host() || test_host_turns(&self.cwd);
         // A new CLI starts with nothing queued: the old one's unsubmitted pushes will never open a turn (TS forgets them
         // when that subprocess ends).
         if host_turns && !reused {super::prompt_turn_binder::forget(&self.id);}
@@ -5860,9 +5901,11 @@ async fn run(
             }
             break;
         }
+        turn.drop_withdrawn(None);
         let queued=if turn.queue_paused {None} else {turn.take_queued()};
         let mut accepted=queued.is_some();
         let msg=match queued {Some(msg)=>msg,None=>match turn.next_idle_command(&mut rx).await {Some(msg)=>msg,None=>break}};
+        if msg["type"]=="message" && !accepted && turn.drop_withdrawn(Some(&msg)) {continue;}
         if rx.is_deleted() {
             if msg["type"] == "message" {
                 turn.refuse_deleted_message(&msg);

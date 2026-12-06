@@ -572,3 +572,150 @@ async fn a_group_chat_runs_in_the_groups_folder() {
     assert!(open_for_delivery_in(server.clone(), "demo".into(), internal, folder.clone()).await.is_err());
     assert!(open_for_delivery_in(server.clone(), "demo".into(), uuid::Uuid::new_v4().to_string(), folder.clone()).await.is_err());
 }
+
+/// A person's message reaches an idle chat first and the internal message right after it: the internal one waits in the
+/// queue, and its outcome is its own turn's, however long the person's turn holds a card (past `START_GUARD`) and
+/// whether the actor names turns (`turn_started`, switch off) or only the CLI's prompt hook does (switch on).
+async fn a_turn_in_front(host_turns: bool, hold: Duration) {
+    let st = setup(json!([{"id":"r-push","tool":"Bash","input":{"command":"git push origin main"}}]));
+    if host_turns {
+        set_test_host_turns(&st.proj);
+    }
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let key = format!("demo/{sid}");
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut events = chat.events();
+    chat.submit(json!({"type":"message","content":"person","permissionMode":"default","clientMessageId":"person-1","_fromUserSocket":true}))
+        .unwrap();
+    let mut request = Request::new("internal", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let turn = tokio::spawn({
+        let chat = chat.clone();
+        async move { internal_turn::run(&chat, &request, Duration::from_secs(90), |_| {}, std::future::pending()).await }
+    });
+    let answering = tokio::spawn({
+        let server = server.clone();
+        async move {
+            while let Ok(ev) = events.recv().await {
+                if ev["type"] == "approval_request" {
+                    let req = ev["requestId"].as_str().unwrap().to_owned();
+                    if req == "r-push-1" {
+                        tokio::time::sleep(hold).await;
+                    }
+                    answer_in_chat(&server, &key, &req, true).await;
+                }
+            }
+        }
+    });
+    let out = tokio::time::timeout(Duration::from_secs(90), turn).await.expect("the internal turn ends").unwrap();
+    answering.abort();
+    assert!(out.ok, "{out:?}");
+    assert_eq!(out.text, "answer 2", "its own turn's answer, never the person's");
+    assert_eq!(out.started, !host_turns, "{out:?}");
+    drop(st.tmp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_turn_in_front_leaves_the_internal_turn_its_own_answer() {
+    a_turn_in_front(false, Duration::ZERO).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_turn_in_front_holding_a_card_past_the_start_guard_leaves_the_internal_turn_its_own_answer() {
+    a_turn_in_front(false, Duration::from_secs(16)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_turn_in_front_leaves_the_internal_turn_its_own_answer_with_turns_named_by_the_prompt_hook() {
+    a_turn_in_front(true, Duration::ZERO).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_turn_in_front_holding_a_card_past_the_start_guard_with_turns_named_by_the_prompt_hook() {
+    a_turn_in_front(true, Duration::from_secs(16)).await;
+}
+
+/// Stop, or the time limit, while the internal message still waits behind a person's turn: the message is withdrawn and
+/// never runs, and the person's turn goes on to its own answer.
+async fn ending_a_message_that_waits(by_stop: bool) {
+    let st = setup(json!([{"id":"r-push","tool":"Bash","input":{"command":"git push origin main"}}]));
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let key = format!("demo/{sid}");
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut events = chat.events();
+    chat.submit(json!({"type":"message","content":"person","permissionMode":"default","clientMessageId":"person-1","_fromUserSocket":true}))
+        .unwrap();
+    let mut request = Request::new("internal", Origin::GroupChat);
+    request.mode = Some("default".into());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let limit = if by_stop { Duration::from_secs(60) } else { Duration::from_secs(2) };
+    let mut turn = Some(tokio::spawn({
+        let chat = chat.clone();
+        async move {
+            internal_turn::run(&chat, &request, limit, |_| {}, async {
+                let _ = stop_rx.await;
+            })
+            .await
+        }
+    }));
+    let mut cards = Vec::new();
+    let mut stop_tx = Some(stop_tx);
+    let person_done = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("event").expect("recv");
+        match ev["type"].as_str() {
+            Some("approval_request") => {
+                let req = ev["requestId"].as_str().unwrap().to_owned();
+                if req == "r-push-1" {
+                    if by_stop {
+                        stop_tx.take().unwrap().send(()).unwrap();
+                    }
+                    let out = tokio::time::timeout(Duration::from_secs(10), turn.take().unwrap())
+                        .await
+                        .expect("the internal turn ends while the person's card waits")
+                        .unwrap();
+                    assert!(!out.ok && !out.started, "{out:?}");
+                    if by_stop {
+                        assert!(out.stopped && out.error.as_deref() == Some("Stopped"), "{out:?}");
+                    } else {
+                        assert!(out.timed_out, "{out:?}");
+                    }
+                }
+                answer_in_chat(&server, &key, &req, true).await;
+                cards.push(req);
+            }
+            Some("done") => break ev,
+            _ => {}
+        }
+    };
+    assert_eq!(person_done["resultSubtype"], "success", "the person's turn was not cancelled: {person_done}");
+    // The withdrawn message never runs.
+    let quiet = tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            let ev = events.recv().await.expect("recv");
+            if matches!(ev["type"].as_str(), Some("turn_started" | "approval_request" | "done")) {
+                return ev;
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err(), "a withdrawn message ran: {quiet:?}");
+    assert_eq!(cards, ["r-push-1"]);
+    let state = chat.state();
+    assert_eq!(state["phase"], "idle");
+    assert!(state["queue"].as_array().is_none_or(Vec::is_empty), "{state}");
+    let answers = std::fs::read_to_string(st.cli_dir.join("answers.jsonl")).unwrap_or_default();
+    assert_eq!(answers.lines().count(), 1, "one turn's card reached the CLI");
+    drop(st.tmp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_a_message_that_waits_behind_a_persons_turn_withdraws_it() {
+    ending_a_message_that_waits(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_times_out_behind_a_persons_turn_is_withdrawn() {
+    ending_a_message_that_waits(false).await;
+}

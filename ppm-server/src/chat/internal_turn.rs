@@ -110,11 +110,77 @@ fn is_output(kind: &str) -> bool {
     matches!(kind, "text" | "thinking" | "tool_use" | "tool_result" | "done" | "error" | "approval_request")
 }
 
+/// Where this message stands in the chat, read from the actor's own events about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bind {
+    /// Not taken yet: whatever the chat runs now is another message's turn.
+    Waiting,
+    /// The actor accepted it (`message_accepted`); the next event says whether it starts now or was queued.
+    Accepted,
+    /// The actor is running this message's turn.
+    Ours,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    /// Another message's event.
+    Skip,
+    /// The actor refused this message.
+    Failed,
+    /// This event is the first of this message's turn.
+    Begins,
+    Becomes(Bind),
+}
+
+impl Bind {
+    /// The actor names this message in three events: `message_accepted` when it takes it in, `queue_state` while it
+    /// waits behind a turn, and `user_message` when it takes it from the queue. A message taken in between turns
+    /// starts at once (nothing is queued after its `message_accepted`); a queued one starts at its `user_message`.
+    /// An internal message is `priority: later`, so it is never steered into another message's turn.
+    fn next(self, event: &Value, client: &str) -> Step {
+        let ours = event["clientMessageId"] == client;
+        match (self, event["type"].as_str()) {
+            (_, Some("error")) if ours => Step::Failed,
+            (_, Some("user_message")) if ours => Step::Becomes(Bind::Ours),
+            (Bind::Waiting, Some("message_accepted")) if ours => Step::Becomes(Bind::Accepted),
+            (Bind::Accepted, Some("queue_state")) if queued(&event["queue"], client) => Step::Becomes(Bind::Waiting),
+            (Bind::Accepted, _) => Step::Begins,
+            _ => Step::Skip,
+        }
+    }
+}
+
+fn queued(queue: &Value, client: &str) -> bool {
+    queue.as_array().is_some_and(|q| q.iter().any(|e| e["clientMessageId"] == client))
+}
+
+/// The chat is busy or holds this message in its queue (a paused queue included): its turn is still to come.
+fn waits_its_turn(state: &Value, client: &str) -> bool {
+    state["phase"].as_str().unwrap_or("idle") != "idle" || queued(&state["queue"], client)
+}
+
+/// Stop or time out. This message's own turn is cancelled; a message still waiting is withdrawn, so the turn running in
+/// front of it (someone else's) goes on and this one never starts.
+fn end_early(chat: &DeliveryChat, client: &str, bind: Bind) {
+    let running = match bind {
+        Bind::Ours => true,
+        Bind::Waiting => false,
+        // Taken in: started at once, unless the actor put it in the queue (the state is written before the event goes out).
+        Bind::Accepted => !queued(&chat.state()["queue"], client),
+    };
+    if running {
+        let _ = chat.submit(json!({"type":"cancel"}));
+    } else {
+        chat.withdraw(client);
+    }
+}
+
 /// How long a message sent to an idle chat may sit before the turn starts; past it PPM did not start the turn.
 const START_GUARD: Duration = Duration::from_secs(15);
 
 /// Sends `request` into `chat` and reads its turn to the end. `on_text` gets each top-level text piece as it streams;
-/// `stop` resolving sends `cancel` (Stop, a schedule's timeout handled by the caller, the proxy's limit). `timeout` cancels too.
+/// `stop` resolving ends it (Stop, a schedule's timeout handled by the caller, the proxy's limit), and so does `timeout`:
+/// its own turn is cancelled, and a message still waiting behind another turn is withdrawn (`end_early`).
 pub(crate) async fn run(
     chat: &DeliveryChat,
     request: &Request,
@@ -126,7 +192,6 @@ pub(crate) async fn run(
     let timeout = limits.total;
     let client = uuid::Uuid::new_v4().to_string();
     let mut events = chat.events();
-    let idle_at_send = chat.state()["phase"].as_str().unwrap_or("idle") == "idle";
     let mut out = Outcome::default();
     if let Err(e) = chat.submit(request.message(&client)) {
         out.error = Some(format!("PPM chat failed: {e}"));
@@ -135,11 +200,13 @@ pub(crate) async fn run(
     let (mut text, mut last_error) = (String::new(), None::<String>);
     let deadline = tokio::time::sleep(timeout);
     let guard = tokio::time::sleep(START_GUARD);
-    // Before the first output this is the first-event limit; after it, the idle limit, re-armed on every event.
+    // Once the turn is this message's: the first-event limit until its first output, then the idle limit, re-armed on
+    // every event.
     let far = Duration::from_secs(365 * 24 * 3600);
-    let quiet = tokio::time::sleep(limits.first_event.unwrap_or(far));
+    let quiet = tokio::time::sleep(far);
     tokio::pin!(deadline, guard, stop, quiet);
-    let (mut stop_done, mut answered, mut foreign) = (false, false, false);
+    let (mut stop_done, mut answered) = (false, false);
+    let mut bind = Bind::Waiting;
     loop {
         tokio::select! {
             event = events.recv() => {
@@ -151,37 +218,36 @@ pub(crate) async fn run(
                         break;
                     }
                 };
-                // The turn's events are this message's once its `turn_started` names it. Sent to an idle chat they are
-                // from the start, unless another message's turn starts first: a CLI that does not call the prompt hook
-                // names no turn, and a turn can end before it starts (Claude Code no longer has the chat's history).
-                // The reference's generator yields every event of the turn either way.
-                if !out.started {
-                    let ours = event["clientMessageId"] == client.as_str();
-                    match event["type"].as_str() {
-                        Some("turn_started") if ours => {
-                            out.started = true;
-                            foreign = false;
-                            continue;
-                        }
-                        Some("error") if ours => {
+                // Which turn an event belongs to is told by this message's id, never by order: another message can
+                // run first (a person's, Telegram's, another internal run's), and with the SDK host on a turn is
+                // named only by the CLI's prompt hook, which not every CLI calls.
+                if bind != Bind::Ours {
+                    let step = bind.next(&event, &client);
+                    match step {
+                        Step::Skip => continue,
+                        Step::Failed => {
                             out.error = Some(event["message"].as_str().unwrap_or("PPM reported an error").to_owned());
                             break;
                         }
-                        Some("turn_started") => {
-                            // What came before was not this message's.
-                            foreign = true;
-                            text.clear();
-                            last_error = None;
-                            answered = false;
-                            continue;
+                        Step::Begins | Step::Becomes(Bind::Ours) => {
+                            if let Some(first) = limits.first_event {
+                                quiet.as_mut().reset(tokio::time::Instant::now() + first);
+                            }
                         }
-                        Some("done") if foreign => {
-                            foreign = false;
-                            continue;
-                        }
-                        _ if foreign || !idle_at_send => continue,
-                        _ => {}
+                        Step::Becomes(_) => {}
                     }
+                    let begins = matches!(step, Step::Begins);
+                    bind = match step {
+                        Step::Becomes(b) => b,
+                        _ => Bind::Ours,
+                    };
+                    if !begins {
+                        continue;
+                    }
+                }
+                if event["type"] == "turn_started" && event["clientMessageId"] == client.as_str() {
+                    out.started = true;
+                    continue;
                 }
                 if is_output(event["type"].as_str().unwrap_or("")) {
                     answered = true;
@@ -219,7 +285,7 @@ pub(crate) async fn run(
                     _ => {}
                 }
             }
-            _ = &mut quiet, if limits.first_event.is_some() || (answered && limits.idle.is_some()) => {
+            _ = &mut quiet, if bind == Bind::Ours && (limits.first_event.is_some() || (answered && limits.idle.is_some())) => {
                 let _ = chat.submit(json!({"type":"cancel"}));
                 out.timed_out = true;
                 out.error = Some(if answered {
@@ -230,7 +296,7 @@ pub(crate) async fn run(
                 break;
             }
             _ = &mut deadline => {
-                let _ = chat.submit(json!({"type":"cancel"}));
+                end_early(chat, &client, bind);
                 out.timed_out = true;
                 out.error = Some(format!("No answer after {} s", timeout.as_secs()));
                 break;
@@ -238,14 +304,19 @@ pub(crate) async fn run(
             _ = &mut stop, if !stop_done => {
                 stop_done = true;
                 out.stopped = true;
-                // A turn not begun yet would start after the cancel; it is still cancelled once it does.
-                let _ = chat.submit(json!({"type":"cancel"}));
-                if !out.started {
+                end_early(chat, &client, bind);
+                if bind != Bind::Ours {
                     out.error = Some("Stopped".into());
                     break;
                 }
             }
-            _ = &mut guard, if !out.started && !answered && idle_at_send => {
+            _ = &mut guard, if bind != Bind::Ours => {
+                // Waiting behind another turn, or in the queue, is not "PPM did not start it": look again later.
+                if waits_its_turn(&chat.state(), &client) {
+                    guard.as_mut().reset(tokio::time::Instant::now() + START_GUARD);
+                    continue;
+                }
+                chat.withdraw(&client);
                 out.error = Some(last_error.unwrap_or_else(|| "PPM did not start the turn".into()));
                 break;
             }
