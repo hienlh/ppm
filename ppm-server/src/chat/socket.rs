@@ -1293,6 +1293,47 @@ impl Chats {
             );
         }
     }
+    /// `handleMcpAuthorized` (`chat-mcp-sign-in-sync.ts`): a sign-in finished, so in every chat that lists the server as needing one the
+    /// server leaves the list (told to the chat's clients at once) and the chat's own CLI reconnects it, since the CLI keeps reporting
+    /// `needs-auth` until asked. A server the CLI still calls `needs-auth` goes back on the list; anything else is left to the next
+    /// `init`. TS may also release an idle CLI that still cannot see the tokens, but its `canDrop` needs `isStreamingActive` false,
+    /// which no CLI that is alive between turns has, so that branch never runs and is not ported.
+    pub(crate) fn mcp_signed_in(&self, server_name: &str) {
+        for (_, handle) in self.entries() {
+            // An internal turn (group, schedule, proxy) is not in TS's `activeSessions`.
+            if handle.is_deleted() || handle.preview.lock().unwrap().origin == Some(crate::assistant::full_mode::TurnOrigin::Internal) {
+                continue;
+            }
+            let rest = {
+                let mut state = handle.state.lock().unwrap();
+                let listed: Vec<String> = state["mcpNeedsAuth"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect();
+                if !listed.iter().any(|n| n == server_name) {
+                    continue;
+                }
+                let rest: Vec<String> = listed.into_iter().filter(|n| n != server_name).collect();
+                state["mcpNeedsAuth"] = json!(rest);
+                rest
+            };
+            let _ = handle.events.send(json!({"type": "mcp_status", "needsAuth": rest}));
+            let controller = handle.preview.lock().unwrap().claude_control.clone();
+            let (state, events, name) = (handle.state.clone(), handle.events.clone(), server_name.to_owned());
+            tokio::spawn(async move {
+                if reconnect_mcp_server(controller, &name).await.as_deref() != Some("needs-auth") {
+                    return;
+                }
+                let again = {
+                    let mut state = state.lock().unwrap();
+                    let mut listed: Vec<String> = state["mcpNeedsAuth"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect();
+                    if !listed.contains(&name) {
+                        listed.push(name);
+                    }
+                    state["mcpNeedsAuth"] = json!(listed);
+                    listed
+                };
+                let _ = events.send(json!({"type": "mcp_status", "needsAuth": again}));
+            });
+        }
+    }
     /// Releases idle / memory-waiting / memory-pressured chat subprocesses (`releaseQuietSubprocesses`).
     pub(crate) fn release_quiet_subprocesses(
         &self,
@@ -1433,6 +1474,20 @@ fn release_warm(server: &Server, handle: &Handle, why_str: &str) -> bool {
         );
     }
     true
+}
+
+/// `reconnectMcpServer` (`claude-agent-sdk.ts`): reconnects one MCP server inside a chat's live CLI and answers its status
+/// afterwards; `None` when the chat has no live CLI or the CLI does not say.
+async fn reconnect_mcp_server(controller: Option<crate::claude::Controller>, name: &str) -> Option<String> {
+    let controller = controller?;
+    let limit = std::time::Duration::from_secs(60);
+    match tokio::time::timeout(limit, controller.request(json!({"subtype": "mcp_reconnect", "serverName": name}), false)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => eprintln!("[mcp-sign-in] reconnect of {name} failed: {e}"),
+        Err(_) => eprintln!("[mcp-sign-in] reconnect of {name} timed out"),
+    }
+    let all = tokio::time::timeout(limit, controller.request(json!({"subtype": "mcp_status"}), false)).await.ok()?.ok()?;
+    all["mcpServers"].as_array()?.iter().find(|s| s["name"] == name)?["status"].as_str().map(str::to_owned)
 }
 
 /// Extracts `msg.status ?? msg.patch?.status` matching `claude-agent-sdk.ts:2218`.
@@ -3457,7 +3512,15 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
     };
     let mut offered=std::collections::HashSet::<String>::new();
     let mut rx = h.events.subscribe();
-    let mut initial = h.state.lock().unwrap().clone();
+    let mut initial = {
+        let mut state = h.state.lock().unwrap();
+        let initial = state.clone();
+        // TS greets a new entry without `mcpNeedsAuth`; every later greeting sends `mcpNeedsAuth ?? []`.
+        if state.get("mcpNeedsAuth").is_none() {
+            state["mcpNeedsAuth"] = json!([]);
+        }
+        initial
+    };
     enrich_initial_state(&server, &mut initial, h.provider, assistant).await;
     if ws
         .send(Message::Text(initial.to_string().into()))
@@ -5259,6 +5322,10 @@ impl Turn {
                         let needs_auth:Vec<_>=f["mcp_servers"].as_array().into_iter().flatten()
                             .filter(|entry|entry["status"]=="needs-auth")
                             .filter_map(|entry|entry["name"].as_str()).collect();
+                        // TS runs internal turns (group, schedule, proxy) outside `activeSessions`: their `init` is no chat's list.
+                        if self.preview.lock().unwrap().origin!=Some(crate::assistant::full_mode::TurnOrigin::Internal){
+                            self.state.lock().unwrap()["mcpNeedsAuth"]=json!(needs_auth);
+                        }
                         self.emit(json!({"type":"mcp_status","needsAuth":needs_auth}));
                         if let Some(servers)=f["mcp_servers"].as_array(){
                             // A server that was connected and now needs a sign-in stopped working mid-session (`serversThatLostSignIn`).
