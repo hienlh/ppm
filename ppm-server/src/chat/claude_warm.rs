@@ -144,15 +144,22 @@ impl SpawnPrint {
 }
 
 /// Why a parked CLI was not the one this turn needed, as the turn's cold start reports it. TS tears a stream down when
-/// the model, effort or mode changes (`set_model`, `set_effort`, `permission_mode`); anything else is a changed option.
+/// the model, effort, mode or thinking changes (`set_model`, `set_effort`, `permission_mode`, `set_thinking`); anything
+/// else is a changed option.
 pub(crate) fn mismatch_reason(old: &[String], new: &[String]) -> &'static str {
     let value = |args: &[String], flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1).cloned());
+    // The `--thinking=…`/`--max-thinking-tokens=…` flags the session's thinking pick sets (TS aborts on `set_thinking`).
+    let thinking = |args: &[String]| -> Vec<String> {
+        args.iter().filter(|a| a.starts_with("--thinking=") || a.starts_with("--max-thinking-tokens=")).cloned().collect()
+    };
     if value(old, "--model") != value(new, "--model") {
         "set_model"
     } else if value(old, "--effort") != value(new, "--effort") {
         "set_effort"
     } else if value(old, "--permission-mode") != value(new, "--permission-mode") {
         "permission_mode"
+    } else if thinking(old) != thinking(new) {
+        "set_thinking"
     } else {
         "options_changed"
     }

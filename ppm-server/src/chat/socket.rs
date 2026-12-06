@@ -3471,7 +3471,7 @@ async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Pr
     };
     let prov_id = provider.as_str();
     let mode_session = initial["sessionId"].as_str().unwrap_or_default().to_owned();
-    if let Ok((def_model, def_effort, default_mode)) = api::db(server.clone(), move |db| {
+    if let Ok((def_model, def_effort, default_mode, thinking)) = api::db(server.clone(), move |db| {
         use rusqlite::OptionalExtension;
         let ai_raw: Option<String> = db
             .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
@@ -3495,11 +3495,18 @@ async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Pr
             .map(str::to_owned);
         // `greetingPermission`: what a message carrying no mode runs in when nothing is stored — shown, never sent.
         let default_mode = super::permission_mode::chat_default_mode(db, &super::prepare::config(db)?, &mode_session, prov_id).0;
-        Ok((a_model.or(p_model), a_effort.or(p_effort), default_mode))
+        // `resolveSessionThinkingEnabled`: the chat's own pick, else the provider's budget.
+        let thinking = super::session_thinking::enabled(super::session_thinking::stored(db, &mode_session)?, &ai["providers"][prov_id]);
+        Ok((a_model.or(p_model), a_effort.or(p_effort), default_mode, thinking))
     })
     .await
     {
         initial["defaultPermissionMode"] = json!(default_mode);
+        // TS greets a new entry without `thinking` (`ws/chat.ts`, the new-entry greeting); a reconnect, `ready`/`resync`
+        // and a `set_thinking` answer carry it. A greeting of a live chat after its first has `mcpNeedsAuth`.
+        if initial.get("mcpNeedsAuth").is_some() {
+            initial["thinking"] = json!(thinking);
+        }
         if initial.get("model").is_none_or(Value::is_null) {
             if let Some(m) = def_model {
                 initial["model"] = json!(m);
@@ -3692,6 +3699,31 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 continue;
                             }
                             server.assistant_approvals.withdraw_session(&session,crate::assistant::approval_broker::TYPED_INSTEAD);
+                            // A thinking pick made on a draft chat rides along on its message and is kept like the toggle's.
+                            if let Some(on)=v["thinking"].as_bool(){
+                                let id=session.clone();
+                                let _=api::db(server.clone(),move|db|Ok(super::session_thinking::store(db,&id,super::session_thinking::budget_of(on))?)).await;
+                            }
+                        }
+                        Some("set_thinking")=>{
+                            // TS `set_thinking`: on = adaptive, off = 0, kept for the chat and winning over the provider's
+                            // setting. A kept CLI started with the other pick is not reused by the next turn
+                            // (`claude_warm::mismatch_reason`), as TS aborts an idle stream.
+                            let on=v["enabled"].as_bool().unwrap_or(false);
+                            let id=session.clone();
+                            if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_thinking::store(db,&id,super::session_thinking::budget_of(on))?)).await{
+                                eprintln!("[chat] session={session} could not save its thinking pick: {}",e.1);
+                            }
+                            eprintln!("[chat] session={session} thinking {}",if on {"on"} else {"off"});
+                            let mut state=h.state.lock().unwrap().clone();
+                            enrich_initial_state(&server,&mut state,h.provider,assistant).await;
+                            // The fields TS's `set_thinking` answer carries.
+                            let mut reply=json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
+                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking"]{
+                                if let Some(value)=state.get(key){reply[key]=value.clone();}
+                            }
+                            if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
+                            continue;
                         }
                         _=>{}
                     }
@@ -4632,6 +4664,8 @@ impl Turn {
                 Some(mode)=>json!(mode),
                 None=>super::prepare::config(db)?["providers"]["claude"]["permission_mode"].clone(),
             };
+            // The chat's own thinking pick wins over the provider's budget (TS `opts.thinkingBudget ?? config`).
+            super::session_thinking::apply(&mut ai,"claude",super::session_thinking::stored(db,&id)?);
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let raw:Option<String>=db.query_row("SELECT binding FROM extension_sessions WHERE id=? AND bindable AND NOT closed",[&id],|r|r.get(0)).optional()?;
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
@@ -6507,7 +6541,9 @@ impl Turn {
         let id=self.id.clone();let project=self.project.clone();
         let (mode,codex_model,codex_effort,thread,design,extension,sessions_on,tabs_on,assistant_cfg,codex_summary)=api::db(self.server.clone(),move|db|{
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
-            let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
+            let mut ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
+            // The chat's own thinking pick wins over the provider's budget (TS `opts?.thinkingBudget ?? configuredThinking`).
+            super::session_thinking::apply(&mut ai,"codex",super::session_thinking::stored(db,&id)?);
             let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,'__assistant__') AND id NOT IN (SELECT id FROM internal_chats))",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let extension=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;

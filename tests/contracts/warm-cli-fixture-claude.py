@@ -58,6 +58,9 @@ log("/scratch/warm-spawns.jsonl", {
     "flag": "--resume" if "--resume" in args else "--session-id" if "--session-id" in args else None,
     "mode": opt("--permission-mode"),
     "model": opt("--model"),
+    # ppm/30 G10: the thinking flags the server's turn options put on the command line.
+    "thinking": opt("--thinking"),
+    "maxThinking": opt("--max-thinking-tokens"),
     "at": time.time(),
 })
 

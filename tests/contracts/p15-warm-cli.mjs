@@ -86,6 +86,9 @@ async function openChat(side, project, sessionId) {
     cancel() {
       ws.send(JSON.stringify({ type: "cancel" }));
     },
+    raw(frame) {
+      ws.send(JSON.stringify(frame));
+    },
     events,
     close: () => ws.close(),
   };
@@ -236,6 +239,61 @@ assert.deepEqual(subSeq.ts, ["text:lead ", "thinking:sub-think@sub", "text:sub-t
 assert.deepEqual(subSeq.rs, subSeq.ts, `rs ${JSON.stringify(subSeq.rs)} vs ts ${JSON.stringify(subSeq.ts)}`);
 console.log("PASS a subagent's thinking and text leave the phase alone on both servers");
 for (const s of sides) subChats[s.name].close();
+
+// 5c. A chat's own thinking pick (ppm/30 G10, TS `session_metadata.thinking_budget`): the toggle (`set_thinking`) and a
+// message's `thinking` are kept for the chat, shown in `session_state.thinking`, and win over the provider's setting on
+// the CLI's command line; a kept CLI started with the other pick is not reused.
+const states = (chat) => chat.events.filter((e) => e.type === "session_state");
+const lastSpawn = (id) => lines("/scratch/warm-spawns.jsonl").filter((r) => r.session === id).at(-1);
+async function newChat(title) {
+  const ids = await both(async (s) => {
+    const [st, body] = await s.api("/api/project/warm/chat/sessions", "POST", { providerId: "claude", title });
+    assert.equal(st, 201, JSON.stringify(body));
+    return body.data.id;
+  });
+  return { ids, chats: await both((s) => openChat(s, "warm", ids[s.name])) };
+}
+async function greetingThinking(ids) {
+  return both(async (s) => {
+    const chat = await openChat(s, "warm", ids[s.name]);
+    chat.close();
+    return states(chat)[0].thinking;
+  });
+}
+const th = await newChat("Thinking pick");
+// A new entry's greeting carries no `thinking` (the browser assumes on); a later one says what is in force.
+const fresh = await both(async (s) => "thinking" in states(th.chats[s.name])[0]);
+assert.deepEqual(fresh, { ts: false, rs: false }, `first greeting has thinking: ${JSON.stringify(fresh)}`);
+assert.deepEqual(await greetingThinking(th.ids), { ts: true, rs: true }, "a later greeting says thinking is on");
+for (const s of sides) th.chats[s.name].raw({ type: "set_thinking", enabled: false });
+await until("both set_thinking answers", () => sides.every((s) => states(th.chats[s.name]).length >= 2));
+const toggled = await both(async (s) => states(th.chats[s.name])[1].thinking);
+assert.deepEqual(toggled, { ts: false, rs: false }, `set_thinking answer: ${JSON.stringify(toggled)}`);
+assert.deepEqual(await greetingThinking(th.ids), { ts: false, rs: false }, "the pick is kept for the chat");
+console.log("PASS set_thinking is answered and kept in session_state.thinking on both servers");
+for (const s of sides) th.chats[s.name].send("thinking off");
+await both((s) => th.chats[s.name].done(1));
+const offFlags = await both(async (s) => lastSpawn(th.ids[s.name])?.thinking);
+assert.deepEqual(offFlags, { ts: "disabled", rs: "disabled" }, `CLI --thinking with the pick off: ${JSON.stringify(offFlags)}`);
+for (const s of sides) th.chats[s.name].raw({ type: "set_thinking", enabled: true });
+await until("both set_thinking answers (on)", () => sides.every((s) => states(th.chats[s.name]).length >= 3));
+for (const s of sides) th.chats[s.name].send("thinking on");
+await both((s) => th.chats[s.name].done(2));
+const onRuns = await both(async (s) => lines("/scratch/warm-spawns.jsonl").filter((r) => r.session === th.ids[s.name]).map((r) => r.thinking));
+assert.deepEqual(onRuns, { ts: ["disabled", "adaptive"], rs: ["disabled", "adaptive"] }, `CLI per turn: ${JSON.stringify(onRuns)}`);
+const thCold = await both(async (s) => th.chats[s.name].events.filter((e) => e.type === "done").map((e) => e.usage?.coldReason ?? null));
+assert.deepEqual(thCold.rs, thCold.ts, `cold reasons: rs ${JSON.stringify(thCold.rs)} vs ts ${JSON.stringify(thCold.ts)}`);
+console.log(`PASS the thinking pick reaches the CLI and a changed pick starts a new one on both servers (${JSON.stringify(thCold.ts)})`);
+for (const s of sides) th.chats[s.name].close();
+
+const flag = await newChat("Thinking flag");
+for (const s of sides) flag.chats[s.name].send("flagged", { thinking: false });
+await both((s) => flag.chats[s.name].done(1));
+const flagFlags = await both(async (s) => lastSpawn(flag.ids[s.name])?.thinking);
+assert.deepEqual(flagFlags, { ts: "disabled", rs: "disabled" }, `CLI --thinking from a message's pick: ${JSON.stringify(flagFlags)}`);
+assert.deepEqual(await greetingThinking(flag.ids), { ts: false, rs: false }, "a message's pick is kept for the chat");
+console.log("PASS a message's thinking pick is kept and reaches the CLI on both servers");
+for (const s of sides) flag.chats[s.name].close();
 
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));

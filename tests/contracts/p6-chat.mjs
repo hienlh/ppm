@@ -135,7 +135,7 @@ for(const [port,home,file,sql] of [
     // per new section, TS `mapCodexEvent`) before the answer and `done`. A project of its own keeps the status count above.
     const thinkRoot=mkdtempSync("/tmp/codex-thinking-");
     await post("/api/projects",{name:"codex-thinking",path:thinkRoot});
-    async function thinkTurn(title){
+    async function thinkTurn(title,extra={}){
       const {id:thinkId}=await post("/api/project/codex-thinking/chat/sessions",{providerId:"codex",title});
       const frames=[];
       const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/codex-thinking/chat/"+thinkId+"?providerId=codex&token="+encodeURIComponent(token));
@@ -144,7 +144,7 @@ for(const [port,home,file,sql] of [
         let sent=false;
         ws.onmessage=e=>{
           const f=JSON.parse(e.data);frames.push(f);
-          if(f.type==="session_state"&&!sent){sent=true;ws.send(JSON.stringify({type:"message",content:"think fixture",model:"gpt-5.1-codex-mini",clientMessageId:crypto.randomUUID(),permissionMode:"default"}));}
+          if(f.type==="session_state"&&!sent){sent=true;ws.send(JSON.stringify({type:"message",content:"think fixture",model:"gpt-5.1-codex-mini",clientMessageId:crypto.randomUUID(),permissionMode:"default",...extra}));}
           if(f.type==="error"){clearTimeout(timer);ws.close();reject(Error("port "+port+": "+f.message));}
           if(f.type==="done"){clearTimeout(timer);ws.close();resolve();}
         };
@@ -167,6 +167,10 @@ for(const [port,home,file,sql] of [
     assert.equal(offFrames.filter(f=>f.type==="thinking").length,0,"no thinking with budget 0 on "+port+": "+offFrames.map(f=>f.type).join(","));
     assert(offFrames.some(f=>f.type==="text"),"the answer still comes on "+port);
     console.log("PASS port",port,"Codex with thinking off streams no thinking");
+    // ppm/30 G10: a chat's own pick wins over the provider's setting (TS `opts.thinkingBudget ?? configuredThinking`).
+    const pickFrames=await thinkTurn("Thinking picked on",{thinking:true});
+    assert.equal(pickFrames.filter(f=>f.type==="thinking").map(f=>f.content).join(""),"\n\nWeighing the question.\n\nThen the answer.","the chat's pick on "+port+": "+pickFrames.map(f=>f.type).join(","));
+    console.log("PASS port",port,"Codex chat's own thinking pick wins over the provider's 0");
   }
 
 }
