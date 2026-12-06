@@ -148,15 +148,17 @@ impl Bind {
     }
 }
 
-/// Another message's turn begins here, or that message is steered into this one. Read after a lag, nothing that follows
-/// can be told apart from this turn's: its own `done` may have been among the events missed.
+/// Another turn begins here, or another message is steered into this one. Read after a lag, nothing that follows can be
+/// told apart from this turn's: its own `done` may have been among the events missed. A turn the actor opens without a
+/// message names none (an ACP auto-continue's `user_message`, a turn the CLI starts itself under the SDK host), so a
+/// missing id counts as another's; so does this message's own prompt when the CLI's hook did not bind it, which only
+/// ends a turn a lag already failed a little earlier.
 fn another_turn_begins(event: &Value, client: &str) -> bool {
-    event["clientMessageId"].as_str().is_some_and(|c| c != client)
-        && match event["type"].as_str() {
-            Some("user_message" | "turn_started") => true,
-            Some("message_accepted") => event["queued"] != true,
-            _ => false,
-        }
+    match event["type"].as_str() {
+        Some("user_message" | "turn_started") => event["clientMessageId"] != client,
+        Some("message_accepted") => event["clientMessageId"].as_str().is_some_and(|c| c != client) && event["queued"] != true,
+        _ => false,
+    }
 }
 
 fn queued(queue: &Value, client: &str) -> bool {

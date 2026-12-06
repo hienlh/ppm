@@ -2624,6 +2624,15 @@ static TEST_STALE_TAIL_ON_TAKE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 pub(crate) fn set_test_stale_tail_on_take(folder: &std::path::Path) {
     TEST_STALE_TAIL_ON_TAKE.lock().unwrap().push(folder.to_path_buf());
 }
+/// Chats of one folder that, once, right after a turn's `done`, send a burst and then a turn the actor opens without any
+/// message id (`start` is its first event, `user_message` as an ACP auto-continue or `turn_started` as a CLI's own turn
+/// under the SDK host), with "continued" text and its `done`: a reader falls behind past the turn's end.
+#[cfg(test)]
+static TEST_IDLESS_TURN_AFTER_DONE: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn set_test_idless_turn_after_done(folder: &std::path::Path, start: &'static str) {
+    TEST_IDLESS_TURN_AFTER_DONE.lock().unwrap().push((folder.to_path_buf(), start));
+}
 
 /// A chat as scheduled delivery sees it: what it shows now, what it says, and a door for one message.
 #[derive(Clone)]
@@ -4397,6 +4406,24 @@ impl Turn {
         self.emit(event);
         // emit(done) already updates the reconnect snapshot. Live clients also need the transition.
         let _=self.events.send(json!({"type":"phase_changed","phase":"idle"}));
+        #[cfg(test)]
+        {
+            let mut armed = TEST_IDLESS_TURN_AFTER_DONE.lock().unwrap();
+            if let Some(i) = armed.iter().position(|(f, _)| *f == self.cwd) {
+                let (_, start) = armed.remove(i);
+                for _ in 0..600 {
+                    let _ = self.events.send(json!({"type":"test_filler"}));
+                }
+                let first = if start == "turn_started" {
+                    json!({"type":"turn_started","turnId":"cli-own"})
+                } else {
+                    json!({"type":"user_message","content":"continue"})
+                };
+                let _ = self.events.send(first);
+                let _ = self.events.send(json!({"type":"text","content":"continued"}));
+                let _ = self.events.send(json!({"type":"done","sessionId":self.id,"resultSubtype":"success"}));
+            }
+        }
         if let Ok(main_file) = super::history::transcript_path(&self.cwd.to_string_lossy(), &self.id) {
             self.server.vault.redactor.schedule_turn_ended(self.id.clone(), move || {
                 crate::vault::redactor::TranscriptRedactor::claude_files(&main_file)

@@ -878,3 +878,38 @@ async fn a_reader_that_lags_past_its_turns_end_never_reads_the_next_turn() {
     assert_eq!(out.text, "answer 1", "{out:?}");
     drop(st.tmp);
 }
+
+/// The reader falls behind past its own turn's `done` while the actor opens a turn that names no message: an ACP
+/// auto-continue (`user_message` with no id) or, under the SDK host, a turn the CLI starts itself (`turn_started` with no
+/// id). That turn's text is never read as its own. One thread, so the burst cannot be read as it goes.
+async fn a_reader_that_lags_into_a_turn_naming_no_message(start: &'static str) {
+    let st = setup(json!([]));
+    set_test_idless_turn_after_done(&st.proj, start);
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut request = Request::new("internal", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let mut streamed = String::new();
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        internal_turn::run(&chat, &request, Duration::from_secs(60), |t| streamed.push_str(t), std::future::pending()),
+    )
+    .await
+    .expect("the internal turn ends");
+    assert!(!out.ok && !out.timed_out, "{out:?}");
+    assert!(out.error.as_deref().is_some_and(|e| e.contains("lagged")), "{out:?}");
+    assert!(!streamed.contains("continued"), "the next turn's text reached the caller: {streamed:?}");
+    assert!(!out.text.contains("continued"), "the next turn's text was kept as its own: {out:?}");
+    drop(st.tmp);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reader_that_lags_into_an_auto_continue_never_reads_it() {
+    a_reader_that_lags_into_a_turn_naming_no_message("user_message").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reader_that_lags_into_a_turn_the_cli_starts_itself_never_reads_it() {
+    a_reader_that_lags_into_a_turn_naming_no_message("turn_started").await;
+}
