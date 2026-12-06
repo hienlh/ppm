@@ -96,6 +96,28 @@ for (const [port, home, file, sql] of [
     else assert.equal(shape,globalThis.tsThinkingShape,"thinking event shape parity");
     assert.equal(frames.filter(f=>f.type==="text").map(f=>f.content).join(""),"Reply to: think fixture");
     console.log("PASS port",port,"Claude thinking streams as thinking events before done");
+    // Thinking off (`thinking_budget_tokens` 0): the CLI is started with `--thinking=disabled`, the fake API is asked for
+    // no thinking and sends none. Put back afterwards (null reads as unset on both servers).
+    const setBudget=async budget=>{
+      const r=await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({providers:{claude:{thinking_budget_tokens:budget}}})});
+      assert.equal(r.status,200,await r.text());
+    };
+    await setBudget(0);
+    const [,offChat]=await request("/api/project/review/chat/sessions",{providerId:"claude",title:"Thinking off"});
+    const offWs=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/review/chat/"+offChat.data.id+"?providerId=claude&token="+encodeURIComponent(token));
+    const offFrames=[];
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{offWs.close();reject(Error("thinking-off turn timed out on "+port+": "+offFrames.map(f=>f.type)))},20000);
+      offWs.onmessage=e=>{
+        const f=JSON.parse(e.data);offFrames.push(f);
+        if(f.type==="session_state" && offFrames.filter(x=>x.type==="session_state").length===1)offWs.send(JSON.stringify({type:"message",content:"think fixture",permissionMode:"default",clientMessageId:crypto.randomUUID()}));
+        if(f.type==="done"){clearTimeout(timer);offWs.close();resolve();}
+      };
+    });
+    await setBudget(null);
+    assert.equal(offFrames.filter(f=>f.type==="thinking").length,0,"no thinking with budget 0 on "+port+": "+offFrames.map(f=>f.type).join(","));
+    assert.equal(offFrames.filter(f=>f.type==="text").map(f=>f.content).join(""),"Reply to: think fixture");
+    console.log("PASS port",port,"Claude with thinking off streams no thinking");
   }
   const url="ws://127.0.0.1:"+port+"/ws/project/review/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token);
   for(const [content,cancel] of restarting?[["fixture after restart",false]]:[["fixture hello",false],["slow fixture answer",true],["fixture followup",false]]) {

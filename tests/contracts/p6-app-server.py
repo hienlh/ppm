@@ -27,9 +27,10 @@ class Backend(BaseHTTPRequestHandler):
         if "structured retry fixture" in prompt:
             answer = '{"marker":"ok"}' if "previous answer did not fit" in prompt else "missing JSON"
         # ppm/30: "think fixture" streams a reasoning summary first, in two sections of two deltas, but only when the
-        # request asks for one (`reasoning.summary`), as the Responses API does.
+        # request asks for the `detailed` summary TS's `turn/start` asks for: codex sends its own default otherwise, so a
+        # server that left `summary` out of `turn/start` gets no reasoning here.
         summary = (body.get("reasoning") or {}).get("summary")
-        thoughts = [["Weighing ", "the question."], ["Then ", "the answer."]] if "think fixture" in prompt and summary not in (None, "none") else []
+        thoughts = [["Weighing ", "the question."], ["Then ", "the answer."]] if "think fixture" in prompt and summary == "detailed" else []
         at = 1 if thoughts else 0
         message = {"id":"msg_one","type":"message","role":"assistant","status":"completed",
                    "content":[{"type":"output_text","text":answer,"annotations":[]}]}
