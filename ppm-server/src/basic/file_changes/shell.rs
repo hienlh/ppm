@@ -806,7 +806,8 @@ mod tests {
     #[test]
     fn names_the_paths_a_command_reaches() {
         let got = command_paths("cd ../other && sed -i s/a/b/ src/x.ts --out=dist/y \"q d/z\" $HOME/w plain -C there", "/r/p");
-        let want: Vec<PathBuf> = ["/r/other", "/r/p/src/x.ts", "/r/p/dist/y", "/r/p/q d/z", "/r/p/there"].iter().map(PathBuf::from).collect();
+        // `s/a/b/` holds a slash, so it is a path to TS too (d9655127 answers the same list).
+        let want: Vec<PathBuf> = ["/r/other", "/r/p/s/a/b", "/r/p/src/x.ts", "/r/p/dist/y", "/r/p/q d/z", "/r/p/there"].iter().map(PathBuf::from).collect();
         assert_eq!(got, want);
     }
 
