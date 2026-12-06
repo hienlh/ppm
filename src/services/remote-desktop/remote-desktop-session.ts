@@ -30,7 +30,9 @@ import {
   type QualityPreset,
 } from "./remote-desktop-quality.ts";
 import { createLogger } from "../logger.ts";
-import { explainCaptureFailure } from "./remote-desktop-capture-error.ts";
+import { explainCaptureFailure, isSecureScreenFailure } from "./remote-desktop-capture-error.ts";
+import { readInputDesktop } from "./remote-desktop-win32-input-desktop.ts";
+import { SecureScreenWait } from "./remote-desktop-secure-screen-wait.ts";
 import { readWindowsSession } from "./remote-desktop-win32-session.ts";
 import { virtualDisplayLease } from "./win32-helper/virtual-display-lease.ts";
 import { currentInputBlock, onInputBlockChange } from "./remote-desktop-input-block.ts";
@@ -52,6 +54,11 @@ const HEARTBEAT_INTERVAL_MS = 5_000;
 // is throttled while its tab is briefly backgrounded, without leaving an unattended session
 // (ffmpeg + input access) live for long. The client also re-pings the moment its tab is visible.
 const HEARTBEAT_TIMEOUT_MS = 30_000;
+/** A capture that fails this soon after coming back from a secure screen is given another wait
+ *  rather than ending the session: right as a UAC prompt closes, gdigrab can still be refused
+ *  once. Bounded by `MAX_SECURE_RESUME_FAILURES` so a capture that is truly broken still ends. */
+const SECURE_RESUME_GRACE_MS = 3_000;
+const MAX_SECURE_RESUME_FAILURES = 3;
 /** Sustained backpressure drops delta AUs until the next keyframe rather than queueing
  *  forever — a slow WAN/tunnel link must degrade to "waits for a keyframe", never to unbounded
  *  memory growth or an ever-growing latency queue. Both thresholds and the "has it lasted long
@@ -136,6 +143,11 @@ export class RemoteDesktopSession {
   /** The last error `restartCapture` logged, so the message that asked for the respawn does not
    *  log the same failure a second time on its way out. */
   private loggedRespawnError: unknown = null;
+  /** Set while the PC shows a secure screen this path cannot capture (UAC, lock, sign-in,
+   *  Ctrl+Alt+Del); the session waits instead of ending. See `waitForSecureScreen`. */
+  private secureWait: SecureScreenWait | null = null;
+  private lastSecureResumeAt = 0;
+  private secureResumeFailures = 0;
 
   constructor(
     private readonly ws: RemoteDesktopSocket,
@@ -163,6 +175,26 @@ export class RemoteDesktopSession {
   /** Which transport the stream actually took — a relay that would not start falls back. */
   get transport(): "webrtc" | "ws" {
     return this.relay ? "webrtc" : "ws";
+  }
+
+  /**
+   * The rung the client restores on connect, applied before the first ffmpeg starts. It used to
+   * arrive as a `quality` message right after `auth`, which restarted the capture 6 ms after it
+   * began on every connect (two ffmpeg starts per opening in the 06/12 log).
+   */
+  setInitialQuality(q: InitialQuality | undefined): void {
+    if (!q || this.capture) return;
+    if (q.preset === "custom") {
+      this.custom = { percent: clampCustomQualityPercent(q.percent, true), fps: clampCustomFps(q.fps) };
+      return;
+    }
+    const chosen = parsePresetId(q.preset);
+    if (chosen) this.presetId = chosen;
+  }
+
+  /** The rung in force, for the opening log line. */
+  get qualityLabel(): string {
+    return this.custom ? `custom(${this.custom.percent}%,${this.custom.fps}fps)` : this.presetId;
   }
 
   async start(): Promise<void> {
@@ -225,7 +257,9 @@ export class RemoteDesktopSession {
     this.sentConfig = false;
     this.droppingUntilKey = false;
     const publishUrl = await this.ensureRelay();
-    this.capture = await startCapture({
+    // `close()` may have run while the relay started; it stopped whatever relay it saw, not this one.
+    if (this.closed) { this.relay?.stop(); this.relay = null; resolveExit(); return; }
+    const capture = await startCapture({
       display: this.display,
       preset: this.effectivePreset(),
       drawMouse: this.drawMouse,
@@ -245,6 +279,7 @@ export class RemoteDesktopSession {
         // A process we deliberately replaced: its exit says nothing about the session.
         if (generation !== this.captureGeneration) return;
         if (!this.closed) {
+          if (reason && this.waitForSecureScreen(reason)) return;
           if (reason) {
             // The session's own state first: ffmpeg words a disconnected session more than one way.
             const windowsSession = process.platform === "win32" ? readWindowsSession() : null;
@@ -255,6 +290,10 @@ export class RemoteDesktopSession {
         }
       },
     });
+    // A grabber that came up after the session closed or after a newer capture took over would
+    // never be stopped by anything; two on one display contend.
+    if (this.closed || generation !== this.captureGeneration) { capture.stop(); return; }
+    this.capture = capture;
     // Announced after the publisher is spawned, but the client still has to retry: MediaMTX
     // answers 404 until ffmpeg's first packet arrives, and a quality change respawns the
     // publisher under the same path, which drops the browser's reader and needs a fresh
@@ -317,6 +356,9 @@ export class RemoteDesktopSession {
    *  `createRemoteDesktopSession`), so the ~400ms gap is accepted rather than overlapped. */
   private async restartCapture(reason: string, mutate: () => void): Promise<boolean> {
     if (this.closed || this.switchingPreset) return false;
+    // No capture runs while a secure screen is up: the setting is kept for the capture that
+    // starts when it closes, rather than spawning an ffmpeg Windows will refuse.
+    if (this.secureWait) { mutate(); return false; }
     this.switchingPreset = true;
     try {
       mutate();
@@ -715,6 +757,59 @@ export class RemoteDesktopSession {
     await releaseAllModifiers();
   }
 
+  /**
+   * The capture died. If the PC is showing a secure screen (a UAC prompt, the lock or sign-in
+   * screen, Ctrl+Alt+Del), keep the session, tell the viewer, and capture again once the screen
+   * closes. Returns false when this is some other failure, which then ends the session as before.
+   *
+   * Found on HIEN-PC on 06/12: a UAC prompt ended the session with ffmpeg's words, and the
+   * reconnect during the prompt failed at once with "Output file does not contain any stream".
+   */
+  private waitForSecureScreen(reason: string): boolean {
+    if (process.platform !== "win32") return false;
+    const session = readWindowsSession();
+    if (session?.state === "disconnected") return false;
+    const justResumed = Date.now() - this.lastSecureResumeAt < SECURE_RESUME_GRACE_MS;
+    if (justResumed) {
+      this.secureResumeFailures += 1;
+      if (this.secureResumeFailures > MAX_SECURE_RESUME_FAILURES) return false;
+    } else {
+      // The last resume outlived its grace, so it worked: count only failures in a row. Not reset
+      // from access units, which never run when the stream leaves over the WebRTC relay.
+      this.secureResumeFailures = 0;
+      if (!isSecureScreenFailure({
+        platform: process.platform, reason, sessionState: session?.state ?? null, inputDesktop: readInputDesktop(),
+      })) {
+        return false;
+      }
+    }
+    log.info("secure screen on the PC (UAC prompt, lock or sign-in screen): waiting for it to close");
+    this.send({ type: "secureScreen", active: true });
+    this.secureWait = new SecureScreenWait({
+      readDesktop: readInputDesktop,
+      resume: () => this.resumeAfterSecureScreen(),
+    });
+    return true;
+  }
+
+  private resumeAfterSecureScreen(): void {
+    this.secureWait = null;
+    if (this.closed) return;
+    this.lastSecureResumeAt = Date.now();
+    log.info("secure screen closed: capturing again");
+    this.send({ type: "secureScreen", active: false });
+    // Held like a restart, so a quality change or the adaptive ladder cannot start a second
+    // grabber while this one is still coming up.
+    this.switchingPreset = true;
+    this.beginCapture("resume:secure-screen")
+      .catch((e) => {
+        log.error(`capture after the secure screen failed: ${(e as Error)?.message ?? e}`);
+        this.send({ type: "error", message: "The picture could not be captured again after the secure screen closed. Reconnect to try again." });
+        this.close("capture-exit");
+      })
+      .finally(() => { this.switchingPreset = false; });
+  }
+
   /** `reason` says which of the six ways in this was: the client's stop, a missed heartbeat,
    *  the capture dying, eviction by a newer session, the socket closing, or process shutdown. */
   close(reason: string): void {
@@ -722,6 +817,8 @@ export class RemoteDesktopSession {
     this.closed = true;
     log.info(`session closed reason=${reason} duration=${Math.round((Date.now() - this.startedAt) / 1000)}s`);
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.secureWait?.stop();
+    this.secureWait = null;
     this.stopInputBlockNotices?.();
     this.stopInputBlockNotices = null;
     this.capture?.stop();
@@ -795,6 +892,7 @@ export class RemoteDesktopSession {
     // Frames still draining out of an ffmpeg we replaced: the client's decoder has already been
     // reconfigured for the new rung, so these would decode as corruption at best.
     if (generation !== this.captureGeneration) return;
+    this.secureResumeFailures = 0;
     if (!this.sentConfig) {
       const sps = this.capture?.cachedSps();
       if (!sps) return; // nothing decodable yet — wait for the encoder's first SPS
@@ -846,13 +944,22 @@ export interface CreateRemoteDesktopSessionOptions {
   /** Ask for the WebRTC transport. Honoured only when the relay is installed and starts; the
    *  session otherwise streams over this WebSocket exactly as before, with no error. */
   webrtc?: boolean;
+  /** The rung this device restores, from `auth`; see `setInitialQuality`. */
+  quality?: InitialQuality;
+}
+
+/** `auth.quality` as received: a rung id, or `custom` with its two numbers (re-clamped). */
+export interface InitialQuality {
+  preset: unknown;
+  percent?: unknown;
+  fps?: unknown;
 }
 
 /** Evict any previous session (awaiting its ffmpeg exit, capped so a wedged process can't
  *  hang a reconnect) before starting the new one. */
 export async function createRemoteDesktopSession(
   ws: RemoteDesktopSocket,
-  { displayId, showCursor = true, encoder, webrtc = false }: CreateRemoteDesktopSessionOptions = {},
+  { displayId, showCursor = true, encoder, webrtc = false, quality }: CreateRemoteDesktopSessionOptions = {},
 ): Promise<RemoteDesktopSession> {
   for (const existing of [...activeSessions]) {
     existing.close("evicted");
@@ -865,6 +972,7 @@ export async function createRemoteDesktopSession(
   const session = new RemoteDesktopSession(
     ws, display, showCursor, usable, webrtc,
   );
+  session.setInitialQuality(quality);
   await session.start();
   activeSessions.add(session);
   // Which encoder ran and whether the client's request was dropped (a device-local pref
@@ -872,7 +980,7 @@ export async function createRemoteDesktopSession(
   // The request is the client's own string, so it is quoted and cut rather than trusted.
   log.info(
     `session started display=${display?.id ?? "default"} transport=${session.transport} encoder=${usable ?? "auto"} ` +
-    `requested=${encoder === undefined ? "none" : JSON.stringify(encoder.slice(0, 40))} preset=${DEFAULT_PRESET_ID} ` +
+    `requested=${encoder === undefined ? "none" : JSON.stringify(encoder.slice(0, 40))} preset=${session.qualityLabel} ` +
     `cursor=${showCursor} input=${getInputBackend()?.id ?? "none"}`,
   );
   return session;

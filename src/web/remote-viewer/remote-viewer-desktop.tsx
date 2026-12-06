@@ -16,6 +16,7 @@ import { useRemoteDesktopRecorder } from "./use-remote-desktop-recorder";
 import { saveCanvasScreenshot } from "./remote-desktop-recording";
 import { RemoteDesktopCustomQualityDialog } from "./remote-desktop-custom-quality-dialog";
 import { RemoteDesktopInputBlockedBar } from "./remote-desktop-input-blocked-bar";
+import { RemoteDesktopSecureScreenPanel } from "./remote-desktop-secure-screen-panel";
 import type { RemoteViewerConnection, RemoteViewerHost, RemoteViewerSettings } from "./remote-viewer-contract";
 
 export interface RemoteViewerDesktopProps {
@@ -37,7 +38,7 @@ export function RemoteViewerDesktop({
     getFrameCount, getTotalBytes, frameSize, quality, setQuality, setCustomQuality,
     showCursor, setShowCursor, codec, setCodec, audioOn, setAudioOn, getAudioTracks,
     privacyOn, privacyError, setPrivacyOn,
-    hostModeId, hostOriginalModeId, resolutionError, setHostMode, inputBlocked,
+    hostModeId, hostOriginalModeId, resolutionError, setHostMode, inputBlocked, secureScreen,
     pendingHostClipboard, clearHostClipboard, sendClipboard, requestHostClipboard,
   } = connection;
   const { viewStyle, customScale, clipboardSync } = settings;
@@ -141,6 +142,7 @@ export function RemoteViewerDesktop({
         onToggleStats={settings.toggleStats}
       />
       <RemoteDesktopInputBlockedBar blocked={inputBlocked} />
+      <RemoteDesktopSecureScreenPanel active={secureScreen} />
       {/* Only after a real paste attempt: a host with no clipboard tool is not worth a warning
           until the user actually reaches for it. */}
       <RemoteDesktopClipboardNotice

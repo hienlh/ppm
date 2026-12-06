@@ -56,6 +56,9 @@ export interface RemoteViewerConnection {
   resolutionError: string | null;
   setHostMode: (modeId: string) => void;
   inputBlocked: InputBlocked | null;
+  /** The PC shows a secure screen this connection cannot capture (PPM's own path only); the
+   *  picture comes back by itself when it closes. */
+  secureScreen: boolean;
   /** Host text that needs a real click to reach this device's clipboard. */
   pendingHostClipboard: string | null;
   clearHostClipboard: () => void;
