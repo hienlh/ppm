@@ -39,12 +39,29 @@ pub(crate) struct Facts<'a> {
 }
 
 /// The fingerprint of a process started with `args` (its MCP config `paths` masked) and `facts`.
+///
+/// An Assistant CLI is fingerprinted by its startup switches only (TS `startupPermissionsChanged`): TS keeps an open
+/// Assistant chat's CLI across every other settings save (instructions, persona, MCP servers), and the CLI keeps the
+/// prompt it started with, so neither the settings nor the appended prompt they build may make the next turn cold. A
+/// change of the switches tears the CLI down as `assistant_permissions` and is still part of the fingerprint.
 pub(crate) fn print(args: &[&str], paths: &[String], facts: Facts<'_>) -> super::claude_warm::SpawnPrint {
     let Facts { cwd, env, restricted, assistant_cfg, binding, design, specs, config_dir, init } = facts;
-    let facts = json!({"cwd": cwd, "env": env, "restricted": restricted, "assistant": assistant_cfg, "binding": binding, "design": design,
+    let assistant = if restricted {
+        use crate::assistant::save_listeners::{act_on_own, full_mode};
+        json!({"actOnOwn": act_on_own(assistant_cfg), "full": full_mode(assistant_cfg)})
+    } else {
+        assistant_cfg.clone()
+    };
+    let facts = json!({"cwd": cwd, "env": env, "restricted": restricted, "assistant": assistant, "binding": binding, "design": design,
         "specs": specs, "configDir": config_dir, "init": init});
+    let args: Vec<&str> = if restricted {
+        let after_prompt_flag = |i: usize| i > 0 && args[i - 1] == "--append-system-prompt";
+        args.iter().enumerate().map(|(i, a)| if after_prompt_flag(i) { "<assistant-instructions>" } else { *a }).collect()
+    } else {
+        args.to_vec()
+    };
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-    super::claude_warm::SpawnPrint::new(args, &paths, facts)
+    super::claude_warm::SpawnPrint::new(&args, &paths, facts)
 }
 
 /// What the arguments are built from.
@@ -511,5 +528,39 @@ mod sessions_on_tests {
         assert!(crate::memory_guard::config::memory_wait_tool_on(&json!({})), "memory_wait is on by default");
         assert!(!sessions_on(&db, &json!({}), "demo", id, false, false), "memory_wait alone must not attach ppm-sessions");
         assert!(sessions_on(&db, &json!({"ppm_tools": {"session_status": true}}), "demo", id, false, false));
+    }
+}
+
+#[cfg(test)]
+mod print_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn digest(restricted: bool, prompt: &str, cfg: &Value) -> String {
+        let args = ["--resume", "c1", "--model", "m", "--append-system-prompt", prompt];
+        let facts = Facts { cwd: Path::new("/tmp/w"), env: &[], restricted, assistant_cfg: cfg, binding: &Value::Null, design: false,
+            specs: None, config_dir: &None, init: &Value::Null };
+        print(&args, &[], facts).digest(Some("k"))
+    }
+
+    /// TS restarts an open Assistant chat's CLI only when `startupPermissionsChanged` (`onAssistantSettingsSaved`): a
+    /// save of its instructions, persona or MCP servers keeps the live CLI, which keeps the prompt it started with.
+    #[test]
+    fn an_assistant_cli_is_kept_across_settings_that_ts_does_not_restart_for() {
+        let before = json!({"permission_mode": "ask", "act_on_own": false, "instructions": "Keep answers short.",
+            "persona": {"name": "Mi"}, "mcp_servers": []});
+        let after = json!({"permission_mode": "ask", "act_on_own": false, "instructions": "Slightly updated.",
+            "persona": {"name": "Ti"}, "mcp_servers": [{"name": "x", "enabled": true}]});
+        assert_eq!(digest(true, "# PPM Assistant\n\nKeep answers short.", &before), digest(true, "# PPM Assistant\n\nSlightly updated.", &after));
+        // A startup switch still changes the process: Edit/Write and the mode section are fixed when it starts.
+        let own = json!({"permission_mode": "ask", "act_on_own": true, "instructions": "Keep answers short."});
+        assert_ne!(digest(true, "p", &before), digest(true, "p", &own));
+        let full = json!({"permission_mode": "full", "act_on_own": true, "instructions": "Keep answers short."});
+        assert_ne!(digest(true, "p", &own), digest(true, "p", &full));
+        // Full includes acting on its own: dropping the switch under Full is the same process.
+        let full_off = json!({"permission_mode": "full", "act_on_own": false});
+        assert_eq!(digest(true, "p", &full), digest(true, "p", &full_off));
+        // Any other chat's appended prompt is still part of what it was started with.
+        assert_ne!(digest(false, "a", &Value::Null), digest(false, "b", &Value::Null));
     }
 }
