@@ -4234,10 +4234,15 @@ impl Turn {
         self.emit_with(event, true)
     }
     /// Emits the first event of a turn the actor opens without a message of anyone's (an ACP auto-continue, a turn the
-    /// CLI starts itself under the SDK host), then notes it as what the actor took last, as `take_queued` and `accept` do
-    /// for a message: a reader that lags past that event and its own turn's end then sees the turn is not its own.
+    /// CLI starts itself under the SDK host), then notes it (`note_turn_without_message`).
     fn open_turn_without_message(&self, event: Value) {
         self.emit(event);
+        self.note_turn_without_message();
+    }
+    /// Notes a turn no message opened as what the actor took last, as `take_queued` and `accept` do for a message: a
+    /// reader that lags past its own turn's end then sees the turn now running is not its own. Alone where that turn
+    /// sends no event of its own (the CLI carrying on after a background task, which TS does not announce either).
+    fn note_turn_without_message(&self) {
         self.preview.lock().unwrap().taken = Some(format!("{TAKEN_WITHOUT_MESSAGE}{}", uuid::Uuid::new_v4()));
     }
     /// The approval request as the reference's provider yields it, into the trace before PPM decides it.
@@ -5366,7 +5371,7 @@ impl Turn {
                                 }
                                 self.emit(json!({"type":"subagent_status","toolUseId":uid,"status":status}));
                             }
-                            if ended {turn=uuid::Uuid::new_v4().to_string(); ended=false;}
+                            if ended {self.note_turn_without_message(); turn=uuid::Uuid::new_v4().to_string(); ended=false;}
                         }
                     }
                     Some("system") if f["subtype"]=="status" && f["status"]=="compacting"=>{

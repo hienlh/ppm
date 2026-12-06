@@ -10,7 +10,7 @@ use std::time::Duration;
 /// A CLI that stays up across turns. Each user message runs `steps.json` as PreToolUse hooks (request ids suffixed with
 /// the turn number), answers with one text and a result. Every start appends its argv to `argv.log`.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(here, "argv.log"), "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
@@ -64,7 +64,22 @@ while True:
           "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "answer %d" % n}}})
     send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "a-%d" % n,
           "message": {"id": "m-%d" % n, "role": "assistant", "content": [{"type": "text", "text": "answer %d" % n}]}})
+    followup = os.path.join(here, "followup.json")
+    if n == 1 and os.path.exists(followup):
+        send({"type": "system", "subtype": "task_started", "session_id": sid, "task_id": "bg-1", "status": "running"})
     send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "answer %d" % n})
+    if n == 1 and os.path.exists(followup):
+        # A background task outlives the turn: its subagent's output (600 events, past the chat's buffer), then its end,
+        # on which the CLI carries on by itself with a turn no message opened.
+        pause = json.load(open(followup))["pause"]
+        for i in range(600):
+            send({"type": "stream_event", "session_id": sid, "parent_tool_use_id": "bg-tool",
+                  "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "."}}})
+        time.sleep(pause)
+        send({"type": "system", "subtype": "task_notification", "session_id": sid, "task_id": "bg-1", "status": "completed"})
+        send({"type": "stream_event", "session_id": sid, "parent_tool_use_id": None,
+              "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "followup"}}})
+        send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "followup"})
 "#;
 
 struct Setup {
@@ -924,4 +939,58 @@ async fn a_reader_that_lags_into_an_auto_continue_never_reads_it() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_reader_that_lags_into_a_turn_the_cli_starts_itself_never_reads_it() {
     a_reader_that_lags_into_a_turn_naming_no_message("turn_started").await;
+}
+
+/// The CLI carries on by itself once a background task outlives the turn (Claude without the SDK host): the turn it opens
+/// names no message and sends no event of its own. The reader is held inside `on_text` while the actor sends that turn's
+/// `done`, the task's output past the buffer and, `pause` seconds later, the new turn: with no pause the new turn has
+/// begun before the reader sees the lag; with one it begins after.
+async fn a_reader_that_lags_into_the_clis_own_followup(pause: u64) {
+    let st = setup(json!([]));
+    std::fs::write(st.cli_dir.join("followup.json"), json!({"pause": pause}).to_string()).unwrap();
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut request = Request::new("internal", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let out = tokio::time::timeout(Duration::from_secs(60), {
+        let streamed = streamed.clone();
+        let chat = chat.clone();
+        async move {
+            internal_turn::run(
+                &chat,
+                &request,
+                Duration::from_secs(60),
+                move |t| {
+                    let first = streamed.lock().unwrap().is_empty();
+                    streamed.lock().unwrap().push_str(t);
+                    if first {
+                        std::thread::sleep(Duration::from_secs(4));
+                    }
+                },
+                std::future::pending(),
+            )
+            .await
+        }
+    })
+    .await
+    .expect("the internal turn ends");
+    let streamed = streamed.lock().unwrap().clone();
+    assert!(!out.ok && !out.timed_out, "{out:?}");
+    assert!(out.error.as_deref().is_some_and(|e| e.contains("lagged")), "{out:?}");
+    assert!(!streamed.contains("followup"), "the CLI's own turn reached the caller: {streamed:?}");
+    assert!(!out.text.contains("followup"), "the CLI's own turn was kept as its own: {out:?}");
+    assert_eq!(out.text, "answer 1", "{out:?}");
+    drop(st.tmp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_lags_past_a_followup_turns_start_never_reads_it() {
+    a_reader_that_lags_into_the_clis_own_followup(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_lagged_before_a_followup_turn_began_never_reads_it() {
+    a_reader_that_lags_into_the_clis_own_followup(6).await;
 }

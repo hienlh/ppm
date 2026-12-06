@@ -297,8 +297,10 @@ pub(crate) async fn run(
                     continue;
                 }
                 // Once events were missed this turn's `done` may be gone, so the next turn's start is where reading ends.
-                // Not before: without a lag a message sent with `now` is steered into this turn and answered in it.
-                if lagged && another_turn_begins(&event, &client) {
+                // Not before: without a lag a message sent with `now` is steered into this turn and answered in it. The
+                // actor notes every turn it opens as what it took last, also one that sends no event (the CLI carrying
+                // on after a background task), so that is asked first, at every event; the start events are a second net.
+                if lagged && (chat.taken().as_deref() != Some(client.as_str()) || another_turn_begins(&event, &client)) {
                     out.error = Some(last_error.unwrap_or_else(|| LAGGED.into()));
                     break;
                 }
