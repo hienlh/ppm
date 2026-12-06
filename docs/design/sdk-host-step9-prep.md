@@ -34,16 +34,20 @@ grace, and a CLI ended is no longer the ancestor any lineage walk goes through.
 - `ppm_sdk_host::Config::track_leftovers`: `clis::reap_later` hands each list to it before the grace starts.
 - The server's host (`chat::sdk_host::start`, Windows, not a CLI command's host, which runs no queries) records them
   with `win_proc_tree::lineage::track_sdk_host_leftovers` in `<PPM dir>/sdk-host-leftovers.json`: prior entries still the
-  same process (pid and creation time) kept, the new ones added. A file of its own, written by the server alone, so the
+  same process (pid and creation time) kept, the new ones added; when the process list cannot be read, every prior
+  entry is kept as it was, since the reap verifies each one again. A file of its own, written by the server alone, so the
   supervisor's snapshot of `tracked-descendants.json` cannot overwrite an entry between its read and its write; one
   in-process lock covers every read-modify-write of both files.
 - `reap_tracked_descendants` reads both files and removes both, so every door that reaps tracked descendants now ends
   these too, each verified by its creation time first.
 
 Tests: `clis::reap_later_tests` (the hook is called before the grace, not for an empty list; red while the hook was
-ignored), `lineage::tests::sdk_host_leftovers_are_added_to_what_is_still_running`, and on the Windows VM
-`lineage::windows_tests::a_recorded_sdk_host_leftover_is_reaped_with_its_children` (a real `cmd → ping` recorded,
-reaped with its child, the file gone) and both end-to-end tests of `tests/win_leftovers.rs`, which now also check the
+ignored), `lineage::tests::sdk_host_leftovers_are_added_to_what_is_still_running` (with no process list every prior
+entry is kept; red while a failed list dropped them), and on the Windows VM
+`lineage::windows_tests::a_recorded_sdk_host_leftover_is_reaped_with_its_children` (a real `cmd → cmd → ping` whose
+outer `cmd` stands for the CLI; the leftovers taken from `proc::leftovers`, as `reap_later` gets them, each creation time
+checked equal to `list_processes_win`'s and to `proc::start_time`; recorded, still running after the CLI ends, reaped,
+the file gone) and both end-to-end tests of `tests/win_leftovers.rs`, which now also check the
 stub MCP server reached the hook.
 
 ## 3. The 10 s snapshot gap

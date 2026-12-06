@@ -249,15 +249,16 @@ pub(crate) fn merge_tracked_descendants(
     out
 }
 
-/// Pure update of the SDK host's leftover list: keeps prior entries still running as the same process (same ticks) and
-/// adds `extra` (`(pid, creation ticks)` as `ppm_sdk_host::proc::Leftover` gives them), one entry per PID, the newest
-/// winning. A CLI's MCP server outlives the query it served by the host's 3 s grace, and the server can be stopped in
+/// Pure update of the SDK host's leftover list: keeps prior entries still running as the same process (same ticks), or
+/// every prior entry when the process table could not be read (`procs` is `None`: the reap checks pid and ticks again,
+/// and dropping them would lose what it should end), and adds `extra` (`(pid, creation ticks)` as
+/// `ppm_sdk_host::proc::Leftover` gives them), one entry per PID, the newest winning. A CLI's MCP server outlives the query it served by the host's 3 s grace, and the server can be stopped in
 /// that grace, or already have no descendant left to snapshot (its CLI is gone): this list is what the next reap of
 /// tracked descendants finds them by.
-pub(crate) fn add_tracked(prior: &[TrackedProc], extra: &[(u32, u64)], procs: &HashMap<u32, ProcInfo>) -> Vec<TrackedProc> {
+pub(crate) fn add_tracked(prior: &[TrackedProc], extra: &[(u32, u64)], procs: Option<&HashMap<u32, ProcInfo>>) -> Vec<TrackedProc> {
     let mut tracked: HashMap<u32, TrackedProc> = HashMap::new();
     for entry in prior {
-        if procs.get(&entry.pid).is_some_and(|info| info.ticks == entry.ticks) {
+        if procs.is_none_or(|procs| procs.get(&entry.pid).is_some_and(|info| info.ticks == entry.ticks)) {
             tracked.insert(entry.pid, entry.clone());
         }
     }
@@ -466,10 +467,10 @@ mod imp {
     /// supervisor always hard-kills on Windows) would otherwise leave them running for good, since their CLI, the
     /// ancestor every lineage walk goes through, is already gone. `reap_tracked_descendants` ends them.
     pub(crate) fn track_sdk_host_leftovers(home: &Path, extra: &[(u32, u64)]) {
-        let procs = list_processes_win().unwrap_or_default();
+        let procs = list_processes_win();
         let _files = FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prior = read_list(&home.join(LEFTOVERS_FILE_NAME));
-        write_list_atomic(home, LEFTOVERS_FILE_NAME, &add_tracked(&prior, extra, &procs));
+        write_list_atomic(home, LEFTOVERS_FILE_NAME, &add_tracked(&prior, extra, procs.as_ref()));
     }
 
     /// Reap previously snapshotted server descendants still matching `(pid, ticks)` together
@@ -692,15 +693,20 @@ mod tests {
             TrackedProc { pid: 20, ticks: "999".into() }, // PID reused since
             TrackedProc { pid: 40, ticks: "400".into() }, // gone
         ];
-        let got = add_tracked(&prior, &[(30, 300), (10, 100), (0, 5), (50, 0)], &procs);
+        let got = add_tracked(&prior, &[(30, 300), (10, 100), (0, 5), (50, 0)], Some(&procs));
         assert_eq!(
             got,
             vec![TrackedProc { pid: 10, ticks: "100".into() }, TrackedProc { pid: 30, ticks: "300".into() }],
             "a live prior entry kept once, a reused or gone one dropped, the new leftover added, no PID 0 or unknown time"
         );
         // A leftover not in the table (it started after the table was read) is still recorded: the reap verifies it.
-        let got = add_tracked(&[], &[(60, 600)], &procs);
+        let got = add_tracked(&[], &[(60, 600)], Some(&procs));
         assert_eq!(got, vec![TrackedProc { pid: 60, ticks: "600".into() }]);
+        // A process table that could not be read drops nothing recorded before: the reap verifies each entry itself.
+        let kept = add_tracked(&prior, &[(60, 600)], None);
+        let kept_pids: Vec<u32> = kept.iter().map(|t| t.pid).collect();
+        assert_eq!(kept_pids, vec![10, 20, 40, 60], "every prior entry kept as it was, the new one added");
+        assert_eq!(kept[1], TrackedProc { pid: 20, ticks: "999".into() });
         // Reaped like any tracked descendant, its subtree included, once the server is stopped.
         let mut live = procs.clone();
         live.insert(60, ProcInfo { ppid: 1, ticks: "600".into() });
@@ -764,39 +770,51 @@ mod tests {
     }
 }
 
-/// On the Windows VM: a process the SDK host recorded is ended by the reap a stopped server's supervisor (or its next
-/// start) runs, with what it started, and the record is gone afterwards.
+/// On the Windows VM: what the SDK host hands the server (`ppm_sdk_host::proc::leftovers` of a CLI) is ended by the reap
+/// a stopped server's supervisor (or its next start) runs, once that CLI is gone, and the record is gone afterwards.
 #[cfg(all(windows, test))]
 mod windows_tests {
     use super::*;
+    use ppm_sdk_host::proc;
 
     #[test]
     fn a_recorded_sdk_host_leftover_is_reaped_with_its_children() {
         let home = tempfile::tempdir().unwrap();
-        // cmd → ping: the recorded cmd and the ping below it, as an MCP server run as `cmd /c …` and its child.
-        let mut child = std::process::Command::new("cmd").args(["/c", "ping -n 60 127.0.0.1 >NUL"]).spawn().unwrap();
-        let pid = child.id();
+        // The outer cmd stands for the CLI; the inner cmd and its ping for an MCP server run as `cmd /c …`.
+        let mut cli = std::process::Command::new("cmd").args(["/c", "cmd /c ping -n 60 127.0.0.1 >NUL"]).spawn().unwrap();
+        let start = proc::start_time(cli.id());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let (ticks, below) = loop {
-            let procs = list_processes_win().unwrap();
-            let below = descendants_by_lineage(pid, &procs);
-            if let (Some(info), false) = (procs.get(&pid), below.is_empty()) {
-                let below: Vec<(u32, String)> = below.iter().map(|p| (*p, procs[p].ticks.clone())).collect();
-                break (info.ticks.parse::<u64>().unwrap(), below);
+        let leftovers = loop {
+            let found = proc::leftovers(cli.id(), start.as_deref());
+            if found.len() >= 2 {
+                break found;
             }
-            assert!(std::time::Instant::now() < deadline, "cmd never started ping");
+            assert!(std::time::Instant::now() < deadline, "the inner cmd and ping never started: {found:?}");
             std::thread::sleep(std::time::Duration::from_millis(100));
         };
-        track_sdk_host_leftovers(home.path(), &[(pid, ticks)]);
+        // The host's creation time and the server's process table name the same number for each.
+        let procs = list_processes_win().unwrap();
+        for l in &leftovers {
+            assert_eq!(procs[&l.pid].ticks, l.created.to_string(), "PID {}", l.pid);
+            assert_eq!(proc::start_time(l.pid), Some(l.created.to_string()), "PID {}", l.pid);
+        }
+        let extra: Vec<(u32, u64)> = leftovers.iter().map(|l| (l.pid, l.created)).collect();
+        track_sdk_host_leftovers(home.path(), &extra);
         assert!(home.path().join("sdk-host-leftovers.json").exists());
 
-        assert_eq!(reap_tracked_descendants(home.path(), &[]), 1);
-        let status = child.wait().unwrap();
-        assert!(!status.success(), "cmd was ended, not left to finish");
-        let procs = list_processes_win().unwrap();
-        for (p, ticks) in below {
-            assert!(procs.get(&p).is_none_or(|i| i.ticks != ticks), "PID {p} below the leftover still runs");
+        // The CLI ends; Windows leaves what it started running.
+        cli.kill().unwrap();
+        cli.wait().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let alive = |pid: u32, ticks: u64| proc::start_time(pid) == Some(ticks.to_string());
+        assert!(extra.iter().all(|&(p, t)| alive(p, t)), "still running once the CLI is gone");
+
+        assert!(reap_tracked_descendants(home.path(), &[]) >= 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while extra.iter().any(|&(p, t)| alive(p, t)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        assert!(extra.iter().all(|&(p, t)| !alive(p, t)), "reaped: {extra:?}");
         assert!(!home.path().join("sdk-host-leftovers.json").exists(), "the record is removed after the reap");
     }
 }
