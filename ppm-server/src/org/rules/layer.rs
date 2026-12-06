@@ -45,7 +45,7 @@ pub(super) fn view(db: &Connection, kind: &str, id: &str) -> Result<Value, Failu
             let n = project_name(db, id)?;
             (
                 format!("Project {n}"),
-                format!("Everyone working in {n}"),
+                format!("The manager chat of {n}"),
                 "You; the project's manager may add cautious lines",
             )
         }

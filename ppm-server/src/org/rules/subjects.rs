@@ -97,7 +97,12 @@ pub(super) fn scopes(
     assistant: Option<&str>,
     child: bool,
 ) -> Vec<(&'static str, String)> {
-    let mut result = vec![("global", "*".into()), ("project", agent.key.clone())];
+    let mut result = vec![("global", "*".into())];
+    // The project layer is the manager's own rules (the old manager columns, `.ppm/manager.md`): it
+    // reaches the manager chat alone, never an agent or a child chat (`org-rules-layers.ts:layerScopes`).
+    if agent.manager && !child {
+        result.push(("project", agent.key.clone()));
+    }
     if !child {
         if let Some(dep) = &agent.department {
             result.push(("dept", dep.clone()));

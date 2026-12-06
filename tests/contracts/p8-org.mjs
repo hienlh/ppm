@@ -130,7 +130,8 @@ for(const [port,home,file,sql] of [
   const dep=(await api("POST","org/departments",{...base,headSessionId:lead}))[1].department;
   await api("PATCH",member(child),{departmentId:dep.id});
   const inherited=(await api("GET","org/rules/merged?session="+child))[1].view;
-  assert.deepEqual(inherited.layers.map(l=>l.scope.kind),["global","project","dept","reports","self"]);
+  // The project layer is the manager's own rules: an agent never receives it (TS 4df13f59).
+  assert.deepEqual(inherited.layers.map(l=>l.scope.kind),["global","dept","reports","self"]);
   const workerView=(await api("GET","org/rules/merged?session="+worker))[1].view;
   assert.equal(workerView.subject.kind,"child");
   const receivers=(await api("GET","org/rules/layer?kind=reports&id="+lead))[1].detail.receivers;
@@ -149,6 +150,14 @@ for(const [port,home,file,sql] of [
   assert.equal(managedLayer.accepted,"Review the release.");
   assert.equal(readFileSync(path+"/.ppm/manager.md","utf8"),managedLayer.accepted);
   assert.ok(readFileSync(path+"/.ppm/.gitignore","utf8").includes("/manager.md"));
+  // The manager's rules reach the manager chat, never a chat it started (ppm/8).
+  const managerView=(await api("GET","org/rules/merged?session="+lead))[1].view;
+  assert.ok(managerView.layers.some(l=>l.scope.kind==="project"));
+  assert.ok(managerView.text.includes("Review the release."));
+  const managerChild=(await api("GET","org/rules/merged?session="+worker))[1].view;
+  assert.equal(managerChild.subject.kind,"child");
+  assert.deepEqual(managerChild.layers.map(l=>l.scope.kind),["global","reports"]);
+  assert.ok(!managerChild.text.includes("Review the release."));
   for(const [action,note] of [["approve","Change approved"],["revert","Change reverted"]]){
     const hash="card-"+action;
     const seeds=new Database(home+"/"+file);
