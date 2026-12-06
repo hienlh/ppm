@@ -77,6 +77,9 @@ async function scenario(label,port,token){
   assert.equal((await call("PUT","/api/assistant/settings",{settings_tools:true}))[0],200);
   assert.equal(await mode("ask"),200);
   rec("tools listed with the tools on",(await turn('get {"keys":["device_name"]}')).results);
+  // The areas changed only elsewhere, `web-browser` among them since TS d9655127.
+  rec("get: the areas, and those changed elsewhere",(await turn('get {}')).results);
+  rec("get: the web-browser area",(await turn('get {"area":"web-browser"}')).results);
 
   // Ask mode: every change shows a card, and only an Allow writes.
   rec("ask: allow",await turn(set("device_name","Probe A")));
