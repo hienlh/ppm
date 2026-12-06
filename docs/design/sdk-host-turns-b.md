@@ -138,6 +138,11 @@ For such a turn the actor turns off:
   joins the same conditions.
 - **The hard-limit waiver**: none is matched or remembered.
 - **The approval notification** (`on_approval_shown_with_ticket`): not sent.
+- **`/api/chat/sessions/running`**: a chat whose running turn has one of these origins is not listed. TS reads only
+  `activeSessions`, so group, router, schedule and proxy turns never show as running (wake lock, spinner).
+- **`/api/chat/sessions/status`**: unchanged in kind. Rust merges the trace's runs with live state as TS
+  `chatSessionStatusSources` does (`chat-global.ts:50-51`), and keeps filtering to registered projects, so
+  `__internal__` rows never appear. The live part follows the `running` rule above.
 
 What stays:
 
@@ -214,8 +219,22 @@ the install, which belong to the step 8 chat.
      - The block goes in `open_session_inner`, which today checks only that the row's owner matches
        (`socket.rs:3122-3126`). A row whose project is `__internal__`, or a requested project `__internal__`, is refused
        for every policy but `Folder`, with the unregistered-project answer.
-     - The chat list, `chats_attention` and search skip the name, so these chats are never shown. TS lists sessions from
-       project folders, and neither folder is one.
+     - **Every door that takes a session id** resolves the session's project and answers as for an unregistered
+       project when it is `__internal__`, whatever else the row says. Each has a test:
+       - `/api/sessions-mcp`: the target of `send_to_session` and `session_status`, and the Assistant's caller policy;
+       - session-schedule targets: `?session=`, the CLI's `--session`, the `session_schedule_*` tools;
+       - `read_session_turns`, `list_session_turns`, `search_sessions`;
+       - `ppm chat … <id>`;
+       - `/api/chat/sessions/read`;
+       - the deep link `/assistant?session=`.
+     - **Every reader of `chat_sessions` by project skips `__internal__`**: the chat list and `ppm chat list`,
+       `chats_attention`, search, `work_stats` and the journal, usage and cost per project, and restart news. TS lists
+       sessions from project folders, and neither folder is one. A test lists each reader.
+     - **Registering the folder later.** Each such row records its folder in `session_metadata.project_path`. When the
+       user registers that folder as a project, every `__internal__` row whose `project_path` is that folder moves to
+       the new project in the same transaction. So the old `Schedule: …` chats show up there, as they do in TS, whose
+       sidebar lists the folder's sessions once it is a project. D-d's rows are deleted after each request, so in
+       practice only schedule rows move.
    - D-b's folder is whatever the user set on the schedule through the API, registered or not, as in TS. Nothing here
      checks or limits it beyond what the schedule routes already do.
 2. **Per-message options**: `maxTurns` (D-b), `oneMContext: false` (D-a, C13) and "no PPM tools" (D-d: no PPM MCP
@@ -272,7 +291,12 @@ the install, which belong to the step 8 chat.
     - registration refuses it;
     - the WS upgrade, `/api/project/__internal__/chat/*` and the session-id routes refuse attach, send and card
       answer;
-    - the list, attention and search never show it, for D-d and for an unregistered D-b.
+    - the list, attention and search never show it, for D-d and for an unregistered D-b;
+    - each session-id door above refuses an `__internal__` session (one case per door);
+    - each per-project reader above leaves it out;
+    - registering an unregistered schedule folder moves its `__internal__` rows to the new project, which then lists
+      the old `Schedule: …` chat.
+  - `/api/chat/sessions/running` does not list a chat during such a turn, and lists it during a person's turn.
   - The folder opener:
     - `OpenPolicy::Folder` is built only in the proxy and schedule code (source search);
     - a WS message carrying `_internalOrigin` reaches the actor without it.
