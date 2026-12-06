@@ -56,6 +56,8 @@ case "$suite" in
     p8-settings-mcp) default_ts_ref=d9655127f128a08c3bab5897becd02581b66dbf4 ;;
     *) default_ts_ref=b22b8718a85105537545ea20077409a2586a75a9 ;;
 esac
+# The shell change tracker's suite reads d9655127, the ref G1 (docs/gaps.md) was ported from.
+case "$suite" in basic-provider-shell-capture) default_ts_ref=d9655127f128a08c3bab5897becd02581b66dbf4 ;; esac
 ts_ref=${PPM_TS_REF:-$default_ts_ref}
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
@@ -125,6 +127,10 @@ fi
 if [ "$suite" = basic-provider-file-capture ]; then
     install -m 700 "$repo/tests/contracts/file-capture-provider.py" "$scratch/fake-write-provider"
     set -- --ro-bind "$scratch/fake-write-provider" /tools/claude --ro-bind "$scratch/fake-write-provider" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
+fi
+if [ "$suite" = basic-provider-shell-capture ]; then
+    install -m 700 "$repo/tests/contracts/shell-capture-provider.py" "$scratch/fake-shell-provider"
+    set -- --ro-bind "$scratch/fake-shell-provider" /tools/claude --ro-bind "$scratch/fake-shell-provider" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
 fi
 if [ "$suite" = basic-media-unavailable ]; then
     set -- --ro-bind /usr/bin/false /usr/bin/ffmpeg

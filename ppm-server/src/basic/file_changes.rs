@@ -27,6 +27,7 @@ pub(crate) mod comparison;
 mod answers;
 mod turn_revert;
 pub(crate) mod capture;
+pub(crate) mod shell;
 
 pub fn routes() -> Router<Server> {
     const B: &str = "/api/project/{name}/chat/sessions/{id}/file-changes";

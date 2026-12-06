@@ -169,6 +169,9 @@ pub struct Connection {
     /// Control requests PPM itself sent outside the turn (`/btw`, `/context-usage`), answered by id as frames are read.
     /// Closed, failing every waiter, when the output ends or the connection is dropped.
     router: RouterCloser,
+    /// A chat's shell-change tracker (`file_changes/shell.rs`): sees each shell call's PreToolUse request as it is read
+    /// and takes the call's snapshot just before the answer that lets it run is written.
+    shell: Option<std::sync::Arc<crate::basic::file_changes::shell::ShellCapture>>,
 }
 
 #[derive(Default)]
@@ -383,7 +386,13 @@ impl Connection {
             early: VecDeque::new(),
             last_frame_len: 0,
             router: RouterCloser::default(),
+            shell: None,
         }
+    }
+
+    /// Brackets this chat's shell calls for its review from now on (`shell-change-tracker.ts`).
+    pub(crate) fn track_shell(&mut self, capture: crate::basic::file_changes::shell::ShellCapture) {
+        self.shell = Some(std::sync::Arc::new(capture));
     }
 
     /// A chat's CLI as a query on the SDK host (`query.open` with TS's options), its frames carried as the CLI's.
@@ -409,6 +418,9 @@ impl Connection {
     }
 
     pub async fn send(&mut self, frame: &Value) -> io::Result<()> {
+        if let Some(snapshot) = self.shell.as_ref().and_then(|s| s.before_send(frame)) {
+            snapshot.await;
+        }
         self.input.send(frame).await
     }
 
@@ -428,7 +440,14 @@ impl Connection {
 
     /// `send` as an owned future: a task that runs it finishes the write and the flush whoever started it.
     pub(crate) fn send_owned(&self, frame: &Value) -> impl std::future::Future<Output = io::Result<()>> + Send + 'static {
-        self.input.send_owned(frame)
+        let snapshot = self.shell.as_ref().and_then(|s| s.before_send(frame));
+        let write = self.input.send_owned(frame);
+        async move {
+            if let Some(snapshot) = snapshot {
+                snapshot.await;
+            }
+            write.await
+        }
     }
 
     /// A handle that sends control requests to this CLI while its output is read elsewhere.
@@ -438,10 +457,14 @@ impl Connection {
 
     /// The next frame, after handing any answer to a `Controller` request to its waiter.
     pub async fn receive(&mut self) -> io::Result<Value> {
-        if let Some(frame) = self.early.pop_front() {
-            return Ok(frame);
+        let frame = match self.early.pop_front() {
+            Some(frame) => frame,
+            None => self.receive_routed().await?,
+        };
+        if let Some(shell) = &self.shell {
+            shell.saw(&frame);
         }
-        self.receive_routed().await
+        Ok(frame)
     }
 
     /// The next frame read from the CLI, after handing any answer to a `Controller` request to its waiter.
