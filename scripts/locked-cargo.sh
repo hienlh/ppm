@@ -5,7 +5,9 @@
 #   scripts/locked-cargo.sh test [cargo test args]
 #   scripts/locked-cargo.sh pkg <test|build|check|clippy> <package> [args]   one small crate (ppm-sdk-host) on its own
 #   scripts/locked-cargo.sh fetch             resolve Cargo.lock after a Cargo.toml edit (the only mode without --locked)
-# LOCKED_CARGO_JOBS sets build's -j (default 8).
+# LOCKED_CARGO_JOBS sets build's -j (default 8). LOCKED_CARGO_ORDINARY=1 makes build an ordinary build (no
+# contract-tests feature, recorded as features=none), the binary scripts/npm-packages.ts and
+# tests/packaging/npm-install-runtime.sh take; the suites and the gate refuse it.
 # A worktree uses a dedicated target and keeps its verified suite binary separately.
 # It takes the one build/copy lock shared by main, h1 and h2 BEFORE the capacity checks and holds it through the
 # copy, so no other checkout can rebuild the shared target (and its debug/ppm-server) between our build and our
@@ -56,7 +58,11 @@ build)
     trap 'rm -f "$log"' EXIT
     # The paired suites need the contract-test build (p10-upgrade and p15-cli-lifecycle point the updater at their
     # fake registry); every other suite runs the same. A release is built without it (ops/upgrade.rs).
-    scope cargo build --locked -j "${LOCKED_CARGO_JOBS:-8}" -p ppm-server --features contract-tests --message-format=json-render-diagnostics >"$log"
+    features="--features contract-tests"
+    record=contract-tests
+    if [ "${LOCKED_CARGO_ORDINARY:-}" = 1 ]; then features=; record=none; fi
+    # shellcheck disable=SC2086 # $features is empty or one flag and its value
+    scope cargo build --locked -j "${LOCKED_CARGO_JOBS:-8}" -p ppm-server $features --message-format=json-render-diagnostics >"$log"
     exe=$(python3 - "$log" "$repo" <<'PY'
 import json, sys
 log, repo = sys.argv[1:]
@@ -88,7 +94,7 @@ for other in filter(None, (l.strip() for l in sys.stdin)):
     {
         echo "binary_sha256=$(sha256sum <"$dest/ppm-server" | cut -d' ' -f1)"
         echo "artifact=$exe"
-        echo "features=contract-tests"
+        echo "features=$record"
         echo "head=$(git rev-parse HEAD)"
         echo "tree_sha256=$(git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk ppm-sdk-host | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
         echo "built_at=$(date -u +%FT%TZ)"

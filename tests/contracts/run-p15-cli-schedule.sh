@@ -28,10 +28,10 @@ echo '<!doctype html>' >"$scratch/web/index.html"
 
 sdk_host_args=
 # The SDK host switch on the Rust side (docs/design/sdk-host.md §6), as run-p15-cli-chat.sh: PPM_RS_SDK_HOST=1 runs
-# the suite with `ai.claude_sdk_host` on, the host's scripts bound where the binary looks for them; 0 forces it off.
+# the suite with `ai.claude_sdk_host` on, the host's scripts bound beside the binary (/tools/ppm-server), where it
+# looks for them (never in its working directory), with the pinned SDK's node_modules above them; 0 forces it off.
 if [ -n "${PPM_RS_SDK_HOST:-}" ]; then
-    mkdir -p "$scratch/source/scripts/sdk-host"
-    sdk_host_args="--ro-bind $repo/scripts/sdk-host /oracle/scripts/sdk-host --setenv PPM_RS_CLAUDE_SDK_HOST $PPM_RS_SDK_HOST"
+    sdk_host_args="--ro-bind $repo/scripts/sdk-host /tools/scripts/sdk-host --ro-bind $reference/node_modules /tools/node_modules --setenv PPM_RS_CLAUDE_SDK_HOST $PPM_RS_SDK_HOST"
 fi
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \

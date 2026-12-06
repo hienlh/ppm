@@ -42,18 +42,24 @@ tar -tzf "$main_tgz" | sort >"$scratch/main.list"
 for e in package/package.json package/ppm package/ppm-walk package/web/index.html package/web/assets/a.js package/LICENSE \
   package/app/scripts/extension-host/main.js package/app/src/services/extension-host-worker.js \
   package/app/scripts/converters/docx.js package/app/scripts/converters/draft.js package/app/scripts/converters/spec-view.js \
+  package/app/scripts/sdk-host/main.js package/app/scripts/sdk-host/session-worker.js \
   package/app/packages/ext-git-graph/package.json package/app/packages/ext-git-graph/src/extension.ts; do
   grep -qx "$e" "$scratch/here.list" || fail "$e not in $here_tgz"
 done
 grep -q 'test-harness' "$scratch/here.list" && fail "the extension's test harness was packed"
 grep -qx package/ppm.exe "$scratch/win.list" || fail "ppm.exe not in the win32 package"
 grep -qx package/app/scripts/extension-host/main.js "$scratch/win.list" || fail "app/ not in the win32 package"
+grep -qx package/app/scripts/sdk-host/main.js "$scratch/win.list" || fail "the SDK host is not in the win32 package"
+# The SDK is resolved at run time from node_modules, never bundled into the host (option C, sdk-host.md §4).
+tar -xzOf "$here_tgz" package/app/scripts/sdk-host/main.js | grep -q '"@anthropic-ai/claude-agent-sdk"' || fail "the host does not name the SDK it resolves"
+[ "$(tar -tzf "$here_tgz" | grep -c 'claude-agent-sdk')" -eq 0 ] || fail "the SDK was packed into the platform package"
 grep -q '^package/ppm-walk' "$scratch/win.list" && fail "win32 package has a ppm-walk it was not given"
 grep -qx package/bin/ppm.js "$scratch/main.list" || fail "shim not in the main package"
 grep -qx package/README.md "$scratch/main.list" || fail "README not in the main package"
 grep -q "npm uninstall -g @hienlh/ppm" <(tar -xzOf "$main_tgz" package/README.md) || fail "README does not say to remove @hienlh/ppm first"
 
 mkdir -p "$scratch/inst/node_modules/$name" "$scratch/inst/node_modules/$name-$here"
+export REPO="$repo"
 tar -xzf "$main_tgz" -C "$scratch/inst/node_modules/$name" --strip-components=1
 tar -xzf "$here_tgz" -C "$scratch/inst/node_modules/$name-$here" --strip-components=1
 node -e '
@@ -64,6 +70,8 @@ want(m.name === name && m.version === version, "main name/version");
 want(m.bin && m.bin.ppm === "bin/ppm.js", "main bin");
 want(JSON.stringify(Object.keys(m.optionalDependencies).sort()) === JSON.stringify([name + "-" + here, name + "-win32-x64"].sort()), "optionalDependencies " + JSON.stringify(m.optionalDependencies));
 want(Object.values(m.optionalDependencies).every((v) => v === version), "optionalDependencies pin the version");
+const sdkPin = require(process.env.REPO + "/package.json").dependencies["@anthropic-ai/claude-agent-sdk"];
+want(JSON.stringify(m.dependencies) === JSON.stringify({ "@anthropic-ai/claude-agent-sdk": sdkPin }) && /^\d+\.\d+\.\d+$/.test(sdkPin), "the main package depends on the exact SDK pin " + JSON.stringify(m.dependencies));
 want(p.name === name + "-" + here && p.version === version, "platform name/version");
 want(JSON.stringify(p.os) === JSON.stringify(["linux"]) && JSON.stringify(p.cpu) === JSON.stringify([here.split("-")[1]]), "platform os/cpu");
 ' "$scratch/inst/node_modules/$name/package.json" "$scratch/inst/node_modules/$name-$here/package.json" "$name" "$here" "$version"

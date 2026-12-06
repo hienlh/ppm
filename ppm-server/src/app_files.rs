@@ -6,7 +6,8 @@
 //! fallback, unchanged. An npm install (`scripts/npm-packages.ts`) keeps them next to the binary, whatever the
 //! working directory is: `web/` (the folder the updater swaps) and `app/`, which holds the same
 //! `scripts/…`, `src/…` and `packages/…` names with the TypeScript scripts bundled to `.js`. What is next to the
-//! binary wins when it is there.
+//! binary wins when it is there. The SDK host is the exception: it is only ever found from the binary's location
+//! ([`sdk_host_script`]).
 
 use std::{
     io,
@@ -69,6 +70,37 @@ fn script_for(exe_dir: Option<&Path>, name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
+/// The SDK host's script (docs/design/sdk-host.md §6, step 8), found from the binary's own location and never from
+/// the working directory: Bun would run whatever `scripts/sdk-host/main.ts` the folder a command was started in holds,
+/// a foreign repository's included. In order:
+/// - `<exe dir>/app/scripts/sdk-host/main.js`: an npm install or a release folder (`scripts/npm-packages.ts`);
+/// - `<exe dir>/scripts/sdk-host/main.ts`: a binary placed in a checkout-shaped folder (the paired suites bind the
+///   host there);
+/// - a debug build only: the checkout it was built from (`cargo run`), a path fixed at compile time.
+///
+/// `Err` names what is missing, as the refusal every Claude chat then shows.
+pub(crate) fn sdk_host_script() -> Result<PathBuf, String> {
+    let dev = cfg!(debug_assertions).then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/sdk-host/main.ts"));
+    sdk_host_script_for(exe_dir(), dev.as_deref())
+}
+
+fn sdk_host_script_for(exe_dir: Option<&Path>, dev: Option<&Path>) -> Result<PathBuf, String> {
+    let beside = exe_dir
+        .into_iter()
+        .flat_map(|d| [d.join("app/scripts/sdk-host/main.js"), d.join("scripts/sdk-host/main.ts")]);
+    if let Some(found) = beside.chain(dev.map(Path::to_path_buf)).find(|p| p.is_file()) {
+        return Ok(found);
+    }
+    Err(match exe_dir {
+        Some(d) => format!(
+            "Claude is unavailable: the SDK host is not installed beside this ppm (no {} next to {}); reinstall ppm",
+            Path::new("app/scripts/sdk-host/main.js").display(),
+            d.display()
+        ),
+        None => "Claude is unavailable: the SDK host cannot be found (the ppm binary's location is unknown)".to_owned(),
+    })
+}
+
 /// A shipped extension's folder as the catalog stores it (`packages/ext-git-graph`), made absolute against
 /// [`root`]; a folder stored absolute (an installed extension) is left as it is.
 pub(crate) fn extension_folder(folder: &Path) -> io::Result<PathBuf> {
@@ -123,6 +155,35 @@ mod tests {
             script_for(Some(exe), "scripts/converters/spec-view.ts"),
             PathBuf::from("scripts/converters/spec-view.ts")
         );
+    }
+
+    #[test]
+    fn the_sdk_host_is_found_beside_the_binary_never_in_the_working_directory() {
+        let exe = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        // A foreign checkout in the working directory is never taken (the lookup has no cwd input at all).
+        fs::create_dir_all(cwd.path().join("scripts/sdk-host")).unwrap();
+        fs::write(cwd.path().join("scripts/sdk-host/main.ts"), "").unwrap();
+        let refused = sdk_host_script_for(Some(exe.path()), None).unwrap_err();
+        assert!(refused.starts_with("Claude is unavailable: the SDK host is not installed beside this ppm"), "{refused}");
+        assert!(refused.contains(&exe.path().display().to_string()), "{refused}");
+        assert!(sdk_host_script_for(None, None).unwrap_err().starts_with("Claude is unavailable"));
+
+        // A debug build's own checkout, when nothing is beside the binary.
+        let dev = cwd.path().join("scripts/sdk-host/main.ts");
+        assert_eq!(sdk_host_script_for(Some(exe.path()), Some(&dev)).unwrap(), dev);
+        // A checkout-shaped folder holding the binary wins over the dev checkout.
+        fs::create_dir_all(exe.path().join("scripts/sdk-host")).unwrap();
+        fs::write(exe.path().join("scripts/sdk-host/main.ts"), "").unwrap();
+        assert_eq!(sdk_host_script_for(Some(exe.path()), Some(&dev)).unwrap(), exe.path().join("scripts/sdk-host/main.ts"));
+        // The install's bundled app/ wins over both.
+        fs::create_dir_all(exe.path().join("app/scripts/sdk-host")).unwrap();
+        fs::write(exe.path().join("app/scripts/sdk-host/main.js"), "").unwrap();
+        assert_eq!(sdk_host_script_for(Some(exe.path()), Some(&dev)).unwrap(), exe.path().join("app/scripts/sdk-host/main.js"));
+        // A folder in place of the file is not a script.
+        let odd = tempfile::tempdir().unwrap();
+        fs::create_dir_all(odd.path().join("app/scripts/sdk-host/main.js")).unwrap();
+        assert!(sdk_host_script_for(Some(odd.path()), None).is_err());
     }
 
     #[test]

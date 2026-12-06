@@ -197,6 +197,25 @@ async fn five_crashes_in_two_minutes_stop_the_host_until_retry() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_bun_older_than_the_floor_stops_the_host_with_the_fix() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut config, logs) = config(home.path());
+    // The real host reports the Bun it runs on; a floor above any release makes it too old.
+    config.bun_floor = (99, 0, 0);
+    let host = SdkHost::start(config);
+    let state = wait_state(&host, 20, |s| matches!(s, HostState::Unavailable { .. })).await;
+    let HostState::Unavailable { reason } = state else { unreachable!() };
+    assert!(reason.starts_with("Claude is unavailable: Bun "), "{reason}");
+    assert!(reason.contains("is older than 99.0.0") && reason.contains("bun upgrade"), "{reason}");
+    assert!(logs.has("is older than 99.0.0"), "the refusal is logged at start");
+    match host.request("host.ping", json!({})).await {
+        Err(HostError::Unavailable(r)) => assert_eq!(r, reason),
+        other => panic!("{other:?}"),
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_hung_host_is_killed_after_three_missed_pings() {
     let home = tempfile::tempdir().unwrap();
     let (mut config, logs) = config(home.path());

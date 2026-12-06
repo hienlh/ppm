@@ -1,15 +1,20 @@
 // Runs inside npm-install-runtime.sh's sandbox, against the installed `ppm` started from /scratch/elsewhere.
 import { Database } from "bun:sqlite";
-import { readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 
 const fail = (msg, extra) => {
   console.error(`FAIL: ${msg}`, extra ?? "");
   process.exit(1);
 };
 const base = `http://127.0.0.1:${process.env.PPM_PORT}`;
-const pkg = realpathSync("/scratch/prefix/lib/node_modules").replace(/$/, "");
-const platformDir = readdirSync(pkg).map((n) => `${pkg}/${n}`).find((d) => /-(linux|darwin|win32)-(x64|arm64)$/.test(d));
-if (!platformDir) fail("no platform package installed", readdirSync(pkg));
+const pkg = realpathSync("/scratch/prefix/lib/node_modules");
+const mainDir = `${pkg}/${process.env.PPM_NPM_NAME}`;
+// `npm install -g <name>` nests the platform package and the SDK under the main package.
+const nested = existsSync(`${mainDir}/node_modules`) ? readdirSync(`${mainDir}/node_modules`) : [];
+const platformDir = nested.map((n) => `${mainDir}/node_modules/${n}`).find((d) => /-(linux|darwin|win32)-(x64|arm64)$/.test(d));
+if (!platformDir) fail("no platform package installed under the main package", nested);
+const sdkPackage = JSON.parse(readFileSync(`${mainDir}/node_modules/@anthropic-ai/claude-agent-sdk/package.json`, "utf8"));
+console.log(`installed ${platformDir} and ${sdkPackage.name}@${sdkPackage.version} under ${mainDir}`);
 
 // 1. The web UI is the one the package shipped, served though the working directory has no dist/web.
 const shell = await fetch(`${base}/`);
@@ -64,6 +69,32 @@ if (hosts.length !== 1 || !hosts[0].some((a) => a === `${platformDir}/app/script
   fail("the extension host did not run from the installed app/", hosts);
 }
 console.log("PASS Git Graph activates from the installed app/ and opens its view");
+
+// 2b. Claude's SDK host (sdk-host.md, step 8): the server (started with the switch on) runs it from the installed
+// app/, it loads the SDK npm put under the main package, and `ppm chat list` from an unrelated folder lists through it.
+const sdkHosts = () => readdirSync("/proc").filter((p) => /^\d+$/.test(p)).map((p) => {
+  try { return readFileSync(`/proc/${p}/cmdline`, "utf8").split("\0"); } catch { return []; }
+}).filter((argv) => argv.some((a) => a.endsWith("/scripts/sdk-host/main.js")));
+// A host whose `hello` failed (no SDK, an old Bun) is killed at once; one still running after this has passed it.
+await Bun.sleep(3000);
+const serverHosts = sdkHosts();
+if (serverHosts.length !== 1 || !serverHosts[0].includes(`${platformDir}/app/scripts/sdk-host/main.js`)) {
+  fail("the server's SDK host is not running from the installed app/", serverHosts);
+}
+const session = "00000000-0000-4000-8000-00000000c1a0";
+mkdirSync("/scratch/home/.claude/projects/-scratch-proj", { recursive: true });
+writeFileSync(
+  `/scratch/home/.claude/projects/-scratch-proj/${session}.jsonl`,
+  `${JSON.stringify({ type: "user", uuid: crypto.randomUUID(), timestamp: "2026-12-01T10:00:00.000Z", sessionId: session, cwd: "/scratch/proj", message: { role: "user", content: "Hello from the install test" } })}\n`,
+);
+const listed = Bun.spawnSync(["ppm", "chat", "list"], { cwd: "/scratch/elsewhere", env: { ...process.env, PPM_RS_CLAUDE_SDK_HOST: "1" } });
+const out = listed.stdout.toString();
+const err = listed.stderr.toString();
+if (listed.exitCode !== 0 || !out.includes("Hello from the install test") || /WARN|unavailable/i.test(err)) {
+  fail("ppm chat list did not list through the installed SDK host", { exitCode: listed.exitCode, out, err });
+}
+if (!existsSync("/scratch/home/ppm-rs/sdk-host-cli/sdk-host/bunfig.toml")) fail("the CLI started no SDK host of its own");
+console.log("PASS the SDK host runs from the installed app/ with the npm-installed SDK; ppm chat list goes through it");
 
 // 3. A released build has updates off however it is started: PPM_RS_TEST_NPM_PACKAGE is set and every HTTPS request
 // goes through this recorder, yet the check asks nothing and the upgrade is refused before any download.

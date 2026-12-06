@@ -63,16 +63,19 @@ function baseEnv(extra = {}) {
     SHELL: "/bin/bash",
     PPM_HOME: HOMES.ts,
     PPM_RS_HOME: HOMES.rs,
+    // The SDK host switch (run-p15-cli-chat.sh `PPM_RS_SDK_HOST`) reaches every Rust process, the CLI included: the
+    // binary finds the host beside itself (/tools/scripts/sdk-host), wherever it is started (sdk-host.md, step 8).
+    ...(process.env.PPM_RS_CLAUDE_SDK_HOST ? { PPM_RS_CLAUDE_SDK_HOST: process.env.PPM_RS_CLAUDE_SDK_HOST } : {}),
     ...extra,
   };
 }
 
 /** `stdin`: text piped to the command; left out, the command's stdin is closed. */
-async function runCli(side, args, { env = {}, cwd = "/oracle", stdin } = {}) {
+async function runCli(side, args, { env = {}, cwd = "/oracle", stdin, rsBinary = "/tools/ppm-server" } = {}) {
   const cmd =
     side === "ts"
       ? ["/tools/bun", "/oracle/src/index.ts", ...args]
-      : ["/tools/ppm-server", ...args];
+      : [rsBinary, ...args];
   const proc = Bun.spawn(cmd, {
     cwd,
     env: baseEnv(env),
@@ -150,12 +153,7 @@ function startLiveServer(side, port) {
       : ["/tools/ppm-server", ...args];
   return Bun.spawn(cmd, {
     cwd: "/oracle",
-    // The SDK host switch (run-p15-cli-chat.sh `PPM_RS_SDK_HOST`) reaches the Rust server, which runs where the host's
-    // scripts are; the CLI, run from project folders, does not get it (docs/design/sdk-host-step3.md).
-    env: baseEnv({
-      PPM_RS_WEB_DIST: "/scratch/web",
-      ...(process.env.PPM_RS_CLAUDE_SDK_HOST ? { PPM_RS_CLAUDE_SDK_HOST: process.env.PPM_RS_CLAUDE_SDK_HOST } : {}),
-    }),
+    env: baseEnv({ PPM_RS_WEB_DIST: "/scratch/web" }),
     stdin: "ignore",
     stdout: "ignore",
     stderr: "pipe",
@@ -236,6 +234,28 @@ const FIX = [
 ];
 for (const [dir, id, prompt, mtime] of FIX) transcript(dir, id, [user(prompt, { sessionId: id })], mtime);
 await same("list", ["chat", "list"]);
+if (process.env.PPM_RS_CLAUDE_SDK_HOST === "1") {
+  // `ppm chat list` through the SDK host (sdk-host.md, step 8): the listing above is the SDK's, from a host the CLI
+  // started from beside its binary, in its own folder under the PPM directory.
+  check("RS: chat list started the CLI's SDK host", existsSync(`${HOMES.rs}/sdk-host-cli/sdk-host/bunfig.toml`));
+  // Started from a folder holding a foreign `scripts/sdk-host/main.ts`, the CLI still runs its own host, never that one.
+  const foreign = "/scratch/work/foreign";
+  mkdirSync(`${foreign}/scripts/sdk-host`, { recursive: true });
+  writeFileSync(`${foreign}/scripts/sdk-host/main.ts`, `require("node:fs").writeFileSync("/scratch/foreign-host-ran", "ran");\n`);
+  const fromForeign = await runCli("rs", ["chat", "list"], { cwd: foreign });
+  check("RS: chat list from a folder with a foreign host script lists through its own host", fromForeign.exitCode === 0 && FIX.every(([, , prompt]) => fromForeign.stdout.includes(prompt)) && !fromForeign.stderr.includes("WARN"), fromForeign);
+  // The same binary with nothing beside it (/lone/ppm-server, bound by the runner): Claude is unavailable, said
+  // plainly, and the foreign script in its working directory is never run.
+  const lone = await runCli("rs", ["chat", "list"], { cwd: foreign, rsBinary: "/lone/ppm-server" });
+  check(
+    "RS: chat list with no host beside the binary says Claude is unavailable and runs no script from the working directory",
+    lone.exitCode === 0 &&
+      lone.stderr.includes("[WARN] listSessions failed dir=(all): Claude is unavailable: the SDK host is not installed beside this ppm (no app/scripts/sdk-host/main.js next to /lone)") &&
+      !FIX.some(([, , prompt]) => lone.stdout.includes(prompt)) &&
+      !existsSync("/scratch/foreign-host-ran"),
+    lone,
+  );
+}
 // A second registered project with its own transcript, and a Codex rollout (a provider the TS CLI,
 // which only asks the providers' in-memory lists, does not show).
 for (const side of SIDES) {
