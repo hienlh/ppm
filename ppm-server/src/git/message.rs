@@ -5,6 +5,13 @@ use std::ffi::OsStr;
 use std::sync::LazyLock;
 
 const COMMIT_MESSAGE_TIMEOUT_MS: u64 = 120_000;
+/// TS `COMMIT_MESSAGE_MODEL` (`git-commit-message.service.ts`): Claude's alias, not `LOGS_AI_MODEL`.
+const COMMIT_MESSAGE_MODEL: &str = "haiku";
+
+/// TS `completeOnce` input for Claude: no `noThinking`; the account is picked beside it (`claude_one_shot_pick`).
+fn claude_request(system: &str, prompt: &str) -> Value {
+    json!({"model":COMMIT_MESSAGE_MODEL,"timeoutMs":COMMIT_MESSAGE_TIMEOUT_MS,"system":system,"prompt":prompt})
+}
 
 pub(crate) fn redact(raw: &str) -> String {
     static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
@@ -134,12 +141,16 @@ async fn generate_with_clis(
         .map_err(|e| Failure(StatusCode::BAD_GATEWAY, e.to_string()))?;
         answer["text"].as_str().unwrap_or("").to_owned()
     } else {
+        // TS `resolveOneShot`: `pickOneShotAccount("claude")`, never the router's pick; a refusal is a 502.
+        let account = crate::accounts::claude_one_shot_pick(s.clone(), None)
+            .await
+            .map_err(|e| Failure(StatusCode::BAD_GATEWAY, e.message))?;
         crate::claude::complete_once(
+            &s,
             std::path::Path::new(claude_cli),
             &cwd,
-            &crate::accounts::CliLogin::default(),
-            system,
-            &prompt,
+            account,
+            &claude_request(system, &prompt),
         )
         .await
         .map_err(|e| Failure(StatusCode::BAD_GATEWAY, e.to_string()))?
@@ -401,5 +412,48 @@ for line in sys.stdin:
         .await
         .unwrap_err();
         assert_eq!(bad_cli.0, StatusCode::BAD_GATEWAY);
+    }
+
+    /// TS `resolveOneShot` + `generate`: Claude's `haiku` alias, no `noThinking`, on the account `pickOneShotAccount` picks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_default_provider_drafts_commit_message_as_ts() {
+        use crate::claude::one_shot_fake::FakeCli;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&repo_dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Tester"]);
+        run_git(&["config", "user.email", "tester@example.invalid"]);
+        std::fs::write(repo_dir.join("a.txt"), "staged\n").unwrap();
+        run_git(&["add", "a.txt"]);
+
+        let server = crate::test_server(dir.path().join("home"));
+        // The router's round-robin would take a1 first; TS `pickOneShotAccount` takes the least used, a2.
+        crate::accounts::seed_claude_account(&server, "a1", "sk-ant-oat-test-a1");
+        crate::accounts::seed_claude_account(&server, "a2", "sk-ant-oat-test-token-p26");
+        crate::accounts::seed_claude_usage(&server, "a1", 0.5, 0.1);
+        crate::accounts::seed_claude_usage(&server, "a2", 0.1, 0.1);
+        {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?,0)", [repo_dir.to_str().unwrap()]).unwrap();
+        }
+        let cli = FakeCli::new(dir.path());
+        let mut query = Params::new();
+        query.insert("repo".into(), repo_dir.to_string_lossy().into_owned());
+        let reply = generate_with_clis(server.clone(), "demo".into(), query, cli.path.as_os_str(), OsStr::new("/nonexistent-codex"))
+            .await
+            .unwrap();
+        assert_eq!(reply.0["data"]["message"], "feat: fake answer");
+        assert_eq!(cli.flag("--model").as_deref(), Some("haiku"));
+        assert!(!cli.argv().iter().any(|a| a.starts_with("--thinking")), "{:?}", cli.argv());
+        assert_eq!(cli.oauth_token().as_deref(), Some("sk-ant-oat-test-token-p26"));
+        assert_eq!(crate::accounts::round_robin_cursor(&server), None, "the chats' cursor must not move");
     }
 }

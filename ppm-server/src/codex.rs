@@ -199,11 +199,6 @@ impl Client {
     }
 }
 
-pub(crate) async fn extension_completion(cwd: &Path, input: &Value) -> io::Result<Value> {
-    let cli = cli::cli()?;
-    extension_completion_with_cli(&cli, cwd, None, input).await
-}
-
 pub(crate) async fn extension_completion_with_cli(
     cli: &std::ffi::OsStr,
     cwd: &Path,

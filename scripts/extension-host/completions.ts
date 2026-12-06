@@ -47,7 +47,13 @@ export class Completions {
           this.send({...frame,params:[{...p,request:{...request,prompt,system,timeoutMs}}]});
         });
         entry.sent=false;
-        if(!response.result?.ok) {this.reply(response);return;}
+        if(!response.result?.ok) {
+          // TS `runWithSchema`: the provider's own BAD_JSON (the CLI gave up on the schema) is a miss, retried once.
+          if(!schema || response.result?.error?.code!=="BAD_JSON") {this.reply(response);return;}
+          if(attempt===1) throw new OneShotError("BAD_JSON","The answer did not fit the JSON Schema after one retry",{raw:""});
+          prompt=request.prompt+"\n\nYour previous answer did not fit the required JSON Schema: "+response.result.error.message+". Answer again with only the corrected JSON.";
+          continue;
+        }
         const result=response.result.result;
         inputTokens+=result.inputTokens;
         outputTokens+=result.outputTokens;

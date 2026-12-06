@@ -74,23 +74,37 @@ Scope, as the PM set it (2026-12-05, after the inventory's Q1/Q4 came back open)
 
 ## Not ported, or different from TS
 
-- **D-a, C13, D-b, D-d**: kept on their own CLI (above). The group router reaches the one-shot code, so it calls
-  `extension_completion_spawned`, which never takes the host.
+- **D-a, C13, D-b, D-d**: moved to chat turns by ppm/25 (`docs/design/sdk-host-turns-b.md`); none of them reaches
+  the one-shot code any more.
 - **Usage, outside the switch's reach:** `claude_usage.rs` has no 403 fallback to the rate-limit headers of a
   one-token message (TS `fetchUsageFromRateLimitHeaders`), no `weeklyScoped`, no 429 cooldown per token, and TS caches
   the legacy token for a while. These hold for managed accounts too and are older than this step.
-- **The one-shot's result**: Rust reads usage from the result frame, TS sums the assistant messages' usage; a schema
-  that fails (`error_max_structured_output_retries`) is a plain failure in Rust, `BAD_JSON` in TS. Both paths, both
-  switch positions.
-- **Differences at the callers** (the same with the switch on or off; left for a separate branch):
-  - journal summary and voice do not pass `noThinking: true` (TS's voice comment: with thinking on, Haiku spent about
-    32 s thinking and clean-ups timed out);
-  - `complete_once` (git message, journal) asks for model `"haiku"` where TS asks `claude-haiku-4-5` for the journal
-    and `COMMIT_MESSAGE_MODEL` for git;
-  - git message, journal and extension `ai:complete` pick no account (`CliLogin::default()`), where TS picks one
-    (`pickOneShotAccount`, `accountSelector.next()`); extension `ai:complete` also has no default timeout, no schema
-    instructions and no second try;
-  - a script's `ctx.ai` always sends a system prompt, TS only when the script gives one.
+- **The one-shot's result**: Rust reads usage from the result frame, TS sums the assistant messages' usage. Both
+  paths, both switch positions. (A schema that fails, `error_max_structured_output_retries`, is `BAD_JSON` as in TS
+  since ppm/26: `claude::ONE_SHOT_BAD_JSON`, and the extension shim retries it once as TS `runWithSchema` does.)
+- **Differences at the callers** (the same with the switch on or off): closed on branch `p26-oneshot-callers`
+  (ppm/26), so each caller sends what TS sends:
+  - journal summary: model `claude-haiku-4-5` (TS `LOGS_AI_MODEL`), `noThinking: true`, 120 s, on the router's next
+    account (`claude_one_shot_login`; TS passes no `accountId`, so `resolveAccount` takes `accountSelector.next()`);
+  - voice clean-up and learning: `noThinking: true` (TS `voiceHaikuCall`: with thinking on, Haiku spent about 32 s
+    thinking and clean-ups timed out); model and account (the router's) were already TS's;
+  - git message: model `haiku` (TS `COMMIT_MESSAGE_MODEL`, Claude's alias, not `LOGS_AI_MODEL`), no `noThinking`, on
+    the account TS `pickOneShotAccount("claude")` picks (`accounts::claude_one_shot_pick`: the usable account with the
+    lowest 5-hour use, then weekly, then the oldest; never the router, whose pick moves the chats' round-robin
+    cursor). A refusal is a 502, as TS;
+  - extension `ai:complete`: the same `pickOneShotAccount` for Claude and, for Codex, `accounts::codex_one_shot_pick`
+    (the named account when not disabled or refused, else `select_one_shot`) with that account's `CODEX_HOME`; an
+    `accountId` the extension names is taken when it can serve (an unknown or disabled one is `BAD_REQUEST`, as TS,
+    where Rust used to refuse every `accountId`); the answer carries the `accountId` it ran on. The default timeout
+    (180 s, 600 s with web search), the schema instructions and the one retry for an answer that does not fit the
+    schema were already TS's: the extension host's shim (`scripts/extension-host/completions.ts`) runs TS's own
+    `validateAiCompleteRequest`, `extractJson` and `validateJson` before Rust sees the call;
+  - a script's `ctx.ai`: `system` only when the script gives one (`ask_request`); with none, the host passes no
+    `systemPrompt` and the spawned CLI gets `--system-prompt ""`, which is what the SDK sends for an absent one.
+
+  Also on that branch: with every enabled Codex account signed out, the one-shot pick refuses in TS's words
+  (`assertSomeAccountSignedIn`, `codexSignedOutMessage`). Still different: Codex's pick has no daily guard; Rust has no
+  Codex daily guard anywhere yet (`docs/gaps.md`, section 2).
 
 ## Tests
 

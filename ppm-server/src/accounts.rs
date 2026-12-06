@@ -363,6 +363,12 @@ pub(crate) async fn claude_one_shot_login(s: Server) -> Result<Option<(String, S
     let Some(id) = picked["id"].as_str().map(str::to_owned) else {
         return Err("No Claude account can take a request right now".into());
     };
+    let token = claude_fresh_token(s, id.clone()).await?;
+    Ok(Some((id, token)))
+}
+
+/// TS `accountService.ensureFreshToken(id)`: the account's access token, refreshed when it is about to expire.
+async fn claude_fresh_token(s: Server, id: String) -> Result<String, String> {
     let home = s.home.clone();
     let check_id = id.clone();
     let (needs_refresh, has_refresh, expired) = api::db(s.clone(), move |db| {
@@ -404,9 +410,89 @@ pub(crate) async fn claude_one_shot_login(s: Server) -> Result<Option<(String, S
     })
     .await
     .map_err(|e| e.1)?;
-    let Some(token) = token else {
-        return Err("The Claude account's sign-in has expired".into());
+    token.ok_or_else(|| "The Claude account's sign-in has expired".to_string())
+}
+
+/// Why a one-shot found no account to run on: TS `OneShotError`'s code and message.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PickRefusal {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl PickRefusal {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+/// TS `accountSelector.canServe`: switched on, holding a token it can authenticate with, and not at a cap.
+fn claude_can_serve(db: &rusqlite::Connection, home: &std::path::Path, a: &Value, now: i64, cooldown_on: bool) -> Result<bool, api::Failure> {
+    let selectable = a["status"] == "active" || (!cooldown_on && a["status"] == "cooldown");
+    if !selectable || a["reauthRequired"] == true {
+        return Ok(false);
+    }
+    let id = a["id"].as_str().unwrap_or_default();
+    let token_ok = match a["expiresAt"].as_i64() {
+        None => true,
+        Some(at) if at >= now => true,
+        // Undecryptable credentials are not this filter's call to make (TS returns true).
+        Some(_) => store::tokens(db, home, "claude", id).map_or(true, |t| {
+            t.is_none_or(|t| t["refreshToken"].as_str().is_some_and(|r| !r.is_empty()))
+        }),
     };
+    let (five_hour, weekly) = claude_utilization(db, id)?;
+    let at_cap = |u: f64| (u * 100.0).round() >= 100.0;
+    Ok(token_ok && !at_cap(five_hour) && !at_cap(weekly))
+}
+
+/// The latest 5-hour and weekly use of an account (TS `getLatestSnapshotForAccount`), 0 when unknown.
+fn claude_utilization(db: &rusqlite::Connection, id: &str) -> Result<(f64, f64), api::Failure> {
+    let u = claude_usage::latest(db, id)?;
+    Ok((u["session"]["utilization"].as_f64().unwrap_or(0.0), u["weekly"]["utilization"].as_f64().unwrap_or(0.0)))
+}
+
+/// TS `pickOneShotAccount("claude", explicit)` (`extension-ai-account.ts` `pickClaude`), then the fresh token
+/// `claudeCompleteOnce`'s `resolveAccount(accountId)` gets. The git message and extensions' `ai:complete` run on it.
+/// Never the router's pick: that would move the round-robin cursor chats rotate on. The named account when it can
+/// serve now, else the usable account with the lowest 5-hour use, then weekly use, then the oldest. `Ok(None)` with
+/// no Claude account set up (the CLI's own sign-in answers).
+pub(crate) async fn claude_one_shot_pick(s: Server, explicit: Option<String>) -> Result<Option<(String, String)>, PickRefusal> {
+    let home = s.home.clone();
+    let picked = api::db(s.clone(), move |db| {
+        let rows = store::all(db, "claude")?;
+        let now = chrono::Utc::now().timestamp();
+        let cooldown_on = settings_store::get(db, "account_cooldown_enabled")? == Some(json!(true));
+        if let Some(explicit) = &explicit {
+            let Some(named) = rows.iter().find(|a| a["id"] == explicit.as_str()) else {
+                return Ok(Err(PickRefusal::new("BAD_REQUEST", "accountId does not name an active Claude account")));
+            };
+            if named["status"] == "disabled" {
+                return Ok(Err(PickRefusal::new("BAD_REQUEST", "accountId does not name an active Claude account")));
+            }
+            if claude_can_serve(db, &home, named, now, cooldown_on)? {
+                return Ok(Ok(Some(explicit.clone())));
+            }
+        }
+        if rows.is_empty() {
+            return Ok(Ok(None));
+        }
+        let mut usable = Vec::new();
+        for a in &rows {
+            if claude_can_serve(db, &home, a, now, cooldown_on)? {
+                let id = a["id"].as_str().unwrap_or_default().to_owned();
+                let (five_hour, weekly) = claude_utilization(db, &id)?;
+                usable.push((five_hour, weekly, a["createdAt"].as_i64().unwrap_or(0), id));
+            }
+        }
+        usable.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+        Ok(usable.into_iter().next().map(|(_, _, _, id)| Some(id))
+            .ok_or_else(|| PickRefusal::new("NO_ACCOUNT", "No Claude account can take a request right now")))
+    })
+    .await
+    .map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))??;
+    let Some(id) = picked else { return Ok(None) };
+    let token = claude_fresh_token(s, id.clone()).await.map_err(|e| PickRefusal::new("NO_ACCOUNT", e))?;
     Ok(Some((id, token)))
 }
 
@@ -414,15 +500,45 @@ pub(crate) async fn claude_one_shot_login(s: Server) -> Result<Option<(String, S
 /// returns `Ok(None)` when no managed Codex accounts exist (fall back to ambient `~/.codex`), else picks
 /// the lowest-usage active, non-parked account without touching the chat round-robin cursor.
 pub(crate) async fn codex_one_shot_home(s: Server) -> Result<Option<(String, String)>, String> {
-    let managed = api::db(s.clone(), |db| Ok(!store::all(db, "codex")?.is_empty()))
-        .await
-        .map_err(|e| e.1)?;
-    if !managed {
+    codex_one_shot_pick(s, None).await.map_err(|e| e.message)
+}
+
+/// TS `pickOneShotAccount("codex", explicit)` (`pickCodex`) and the account's `CODEX_HOME`: the named account when it
+/// is not disabled and not refused (parked or signed out), else `select_one_shot`'s lowest-usage pick, which moves
+/// no cursor. `Ok(None)` with no Codex account set up (the machine's own `~/.codex` answers).
+pub(crate) async fn codex_one_shot_pick(s: Server, explicit: Option<String>) -> Result<Option<(String, String)>, PickRefusal> {
+    let rows = api::db(s.clone(), |db| store::all(db, "codex")).await.map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))?;
+    let mut chosen = None;
+    if let Some(explicit) = explicit {
+        let named = rows.iter().find(|a| a["id"] == explicit.as_str());
+        if named.is_none_or(|a| a["status"] == "disabled") {
+            return Err(PickRefusal::new("BAD_REQUEST", "accountId does not name an active Codex account"));
+        }
+        if s.account_codex.refusal(&explicit).is_none() {
+            chosen = Some(explicit);
+        }
+    }
+    if rows.is_empty() {
         return Ok(None);
     }
-    let picked = codex_accounts::select_one_shot(&s).await.map_err(|e| e.1)?;
-    let Some(id) = picked["id"].as_str().map(str::to_owned) else {
-        return Err("No Codex account can take a request right now".into());
+    // TS `assertSomeAccountSignedIn`: every enabled account signed out is `NO_ACCOUNT`, in TS's words.
+    let enabled: Vec<&Value> = rows.iter().filter(|a| a["status"] != "disabled").collect();
+    if !enabled.is_empty() && enabled.iter().all(|a| s.account_codex.refusal(a["id"].as_str().unwrap_or("")) == Some(None)) {
+        let labels: Vec<&str> = enabled.iter().map(|a| a["label"].as_str().unwrap_or("")).collect();
+        let message = match labels[..] {
+            [""] => "The Codex account is signed out (its login was revoked or expired). Press \"Sign in again\" on its card in Settings → Accounts → Codex.".to_owned(),
+            [label] => format!("Codex account {label} is signed out (its login was revoked or expired). Press \"Sign in again\" on its card in Settings → Accounts → Codex."),
+            _ => format!("Every Codex account is signed out ({}). Press \"Sign in again\" on their cards in Settings → Accounts → Codex.", labels.join(", ")),
+        };
+        return Err(PickRefusal::new("NO_ACCOUNT", message));
+    }
+    let id = match chosen {
+        Some(id) => id,
+        None => {
+            let picked = codex_accounts::select_one_shot(&s).await.map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))?;
+            picked["id"].as_str().map(str::to_owned)
+                .ok_or_else(|| PickRefusal::new("NO_ACCOUNT", "No Codex account can take a request right now"))?
+        }
     };
     let read_id = id.clone();
     let home = api::db(s, move |db| {
@@ -430,9 +546,9 @@ pub(crate) async fn codex_one_shot_home(s: Server) -> Result<Option<(String, Str
             .and_then(|a| a["home"].as_str().filter(|v| !v.is_empty()).map(str::to_owned)))
     })
     .await
-    .map_err(|e| e.1)?;
+    .map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))?;
     let Some(home) = home else {
-        return Err("That Codex account no longer exists".into());
+        return Err(PickRefusal::new("NO_ACCOUNT", "That Codex account no longer exists"));
     };
     Ok(Some((id, home)))
 }
@@ -461,5 +577,112 @@ pub(crate) async fn record_claude_problem(s: Server, id: String, failure: retry:
         retry::Failure::Transient | retry::Failure::Overloaded => {
             let _ = retry::rate_limited(s, id).await;
         }
+    }
+}
+
+/// Test seed: one active Claude account whose access token is `token` (an OAuth token, so the CLI gets it as
+/// `CLAUDE_CODE_OAUTH_TOKEN`).
+#[cfg(test)]
+pub(crate) fn seed_claude_account(s: &Server, id: &str, token: &str) {
+    let record = json!({"id":id,"label":id,"email":null,"expiresAt":null,"status":"active","cooldownUntil":null,
+        "priority":0,"totalRequests":0,"lastUsedAt":null,"createdAt":0,"reauthRequired":false});
+    let db = s._db_anchor.lock().unwrap();
+    store::save(&db, &s.home, "claude", &record, &json!({"accessToken":token,"refreshToken":""})).unwrap();
+}
+
+/// Test seed: the latest usage of a Claude account (5-hour and weekly use, as fractions).
+#[cfg(test)]
+pub(crate) fn seed_claude_usage(s: &Server, id: &str, five_hour: f64, weekly: f64) {
+    let usage = json!({"session":{"utilization":five_hour},"weekly":{"utilization":weekly}});
+    let db = s._db_anchor.lock().unwrap();
+    db.execute("INSERT INTO managed_usage(account_id,usage) VALUES(?,?)", rusqlite::params![id, usage.to_string()]).unwrap();
+}
+
+/// Test seed: one active Codex account whose `CODEX_HOME` is `home`.
+#[cfg(test)]
+pub(crate) fn seed_codex_account(s: &Server, id: &str, home: &std::path::Path) {
+    let record = json!({"id":id,"label":id,"type":"chatgpt","home":home,"status":"active","dailyGuardEnabled":false});
+    let db = s._db_anchor.lock().unwrap();
+    store::save(&db, &s.home, "codex", &record, &Value::Null).unwrap();
+}
+
+/// The chats' round-robin cursor (`account_round_robin_last`), which a one-shot pick must leave alone.
+#[cfg(test)]
+pub(crate) fn round_robin_cursor(s: &Server) -> Option<Value> {
+    let db = s._db_anchor.lock().unwrap();
+    settings_store::get(&db, "account_round_robin_last").unwrap()
+}
+
+#[cfg(test)]
+mod one_shot_pick_tests {
+    use super::*;
+
+    fn refusal(code: &'static str, message: &str) -> PickRefusal {
+        PickRefusal { code, message: message.into() }
+    }
+
+    /// TS `pickClaude`: lowest 5-hour use, then weekly, then oldest; an account at a cap is never taken; a named
+    /// account that can serve wins, one that cannot falls back to the pick; none set up answers `None`.
+    #[tokio::test]
+    async fn claude_one_shot_pick_is_ts_pick_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let pick = |explicit: Option<&str>| claude_one_shot_pick(server.clone(), explicit.map(str::to_owned));
+        assert_eq!(pick(None).await, Ok(None));
+
+        seed_claude_account(&server, "a1", "sk-ant-oat-a1");
+        seed_claude_account(&server, "a2", "sk-ant-oat-a2");
+        seed_claude_account(&server, "a3", "sk-ant-oat-a3");
+        seed_claude_usage(&server, "a1", 0.30, 0.50);
+        seed_claude_usage(&server, "a2", 0.30, 0.20);
+        seed_claude_usage(&server, "a3", 1.00, 0.00);
+        assert_eq!(pick(None).await, Ok(Some(("a2".into(), "sk-ant-oat-a2".into()))));
+        assert_eq!(pick(Some("a1")).await, Ok(Some(("a1".into(), "sk-ant-oat-a1".into()))));
+        // a3 is at its 5-hour cap: named, it falls back to the pick.
+        assert_eq!(pick(Some("a3")).await, Ok(Some(("a2".into(), "sk-ant-oat-a2".into()))));
+        assert_eq!(pick(Some("nope")).await, Err(refusal("BAD_REQUEST", "accountId does not name an active Claude account")));
+        assert_eq!(round_robin_cursor(&server), None, "a one-shot pick must not move the chats' cursor");
+
+        seed_claude_usage(&server, "a1", 1.0, 0.0);
+        seed_claude_usage(&server, "a2", 0.0, 1.0);
+        assert_eq!(pick(None).await, Err(refusal("NO_ACCOUNT", "No Claude account can take a request right now")));
+    }
+
+    /// TS `pickCodex`: an unknown or disabled named account is `BAD_REQUEST`; a named one not refused is taken with
+    /// its home; none set up answers `None`.
+    #[tokio::test]
+    async fn codex_one_shot_pick_takes_a_named_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        assert_eq!(codex_one_shot_pick(server.clone(), None).await, Ok(None));
+        // c0 comes first, so the pick takes it when nothing is named; naming c1 must take c1.
+        seed_codex_account(&server, "c0", std::path::Path::new("/homes/c0"));
+        seed_codex_account(&server, "c1", std::path::Path::new("/homes/c1"));
+        assert_eq!(codex_one_shot_pick(server.clone(), None).await, Ok(Some(("c0".into(), "/homes/c0".into()))));
+        assert_eq!(codex_one_shot_pick(server.clone(), Some("c1".into())).await, Ok(Some(("c1".into(), "/homes/c1".into()))));
+        assert_eq!(
+            codex_one_shot_pick(server.clone(), Some("nope".into())).await,
+            Err(refusal("BAD_REQUEST", "accountId does not name an active Codex account"))
+        );
+    }
+
+    /// TS `assertSomeAccountSignedIn` + `codexSignedOutMessage`: with every enabled account signed out, the refusal
+    /// names them in TS's words, not the generic "No Codex account can take a request right now".
+    #[tokio::test]
+    async fn codex_one_shot_pick_says_every_account_is_signed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed_codex_account(&server, "c1", std::path::Path::new("/homes/c1"));
+        server.account_codex.refuse("c1", None);
+        assert_eq!(
+            codex_one_shot_pick(server.clone(), None).await,
+            Err(refusal("NO_ACCOUNT", "Codex account c1 is signed out (its login was revoked or expired). Press \"Sign in again\" on its card in Settings → Accounts → Codex."))
+        );
+        seed_codex_account(&server, "c2", std::path::Path::new("/homes/c2"));
+        server.account_codex.refuse("c2", None);
+        assert_eq!(
+            codex_one_shot_pick(server.clone(), None).await,
+            Err(refusal("NO_ACCOUNT", "Every Codex account is signed out (c1, c2). Press \"Sign in again\" on their cards in Settings → Accounts → Codex."))
+        );
     }
 }
