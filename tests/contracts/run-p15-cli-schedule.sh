@@ -31,7 +31,7 @@ sdk_host_args=
 # the suite with `ai.claude_sdk_host` on, the host's scripts bound beside the binary (/tools/ppm-server), where it
 # looks for them (never in its working directory), with the pinned SDK's node_modules above them; 0 forces it off.
 if [ -n "${PPM_RS_SDK_HOST:-}" ]; then
-    sdk_host_args="--ro-bind $repo/scripts/sdk-host /tools/scripts/sdk-host --ro-bind $reference/node_modules /tools/node_modules --setenv PPM_RS_CLAUDE_SDK_HOST $PPM_RS_SDK_HOST"
+    sdk_host_args="--ro-bind $repo/scripts/sdk-host /tools/scripts/sdk-host --symlink /oracle/node_modules /tools/node_modules --setenv PPM_RS_CLAUDE_SDK_HOST $PPM_RS_SDK_HOST"
 fi
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \

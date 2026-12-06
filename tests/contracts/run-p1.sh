@@ -348,9 +348,11 @@ EOF
 fi
 # The SDK host switch on the Rust side (docs/design/sdk-host.md §6): PPM_RS_SDK_HOST=1 runs the suite with
 # `ai.claude_sdk_host` on, the host's scripts bound beside the binary (/tools/ppm-server), where it looks for them
-# (never in its working directory), with the pinned SDK's node_modules above them; 0 forces it off.
+# (never in its working directory), and /tools/node_modules a link to /oracle/node_modules, so the SDK the host loads
+# resolves the same native `claude` as TS's (a suite's fixture where it replaces one: the OAuth bridges pass no CLI
+# path, as TS does); 0 forces it off.
 if [ -n "${PPM_RS_SDK_HOST:-}" ]; then
-    set -- "$@" --ro-bind "$repo/scripts/sdk-host" /tools/scripts/sdk-host --ro-bind "$reference/node_modules" /tools/node_modules --setenv PPM_RS_CLAUDE_SDK_HOST "$PPM_RS_SDK_HOST"
+    set -- "$@" --ro-bind "$repo/scripts/sdk-host" /tools/scripts/sdk-host --symlink /oracle/node_modules /tools/node_modules --setenv PPM_RS_CLAUDE_SDK_HOST "$PPM_RS_SDK_HOST"
 fi
   bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
   --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
