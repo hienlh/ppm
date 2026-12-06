@@ -6,7 +6,7 @@ use super::socket::DeliveryChat;
 use serde_json::{json, Value};
 use std::future::Future;
 use std::time::Duration;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 /// Which internal caller runs the turn. Never set from a client: the WS and HTTP doors strip `_internalOrigin`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,22 +207,46 @@ pub(crate) async fn run(
     // It fell behind before its turn: if the guard then finds nothing, that is why.
     let mut lagged_waiting = false;
     let mut bind = Bind::Waiting;
+    // Events read ahead after a lag, this turn's, handled before the channel's next.
+    let mut pending: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
     loop {
         tokio::select! {
-            event = events.recv() => {
+            event = async {
+                match pending.pop_front() {
+                    Some(e) => Ok(e),
+                    None => events.recv().await,
+                }
+            } => {
                 let event = match event {
                     Ok(e) => e,
                     Err(RecvError::Lagged(_)) => {
                         guard.as_mut().reset(tokio::time::Instant::now() + START_GUARD);
-                        // Its `user_message` or `message_accepted` may be among what was missed: the actor took it if
-                        // it is the message the actor took last.
                         if bind != Bind::Ours && chat.taken().as_deref() == Some(client.as_str()) {
+                            // The actor took this message. `taken` is written after the event that starts its turn
+                            // (`message_accepted` or `user_message`) went out, so that event is still in the channel, with
+                            // the end of the turn in front before it, or it was dropped with everything older. Read what
+                            // is there: the turn is what follows that event, or, without it, all of it.
+                            let mut window = Vec::new();
+                            loop {
+                                match events.try_recv() {
+                                    Ok(e) => window.push(e),
+                                    // Dropped again: what is left is newer than what was read.
+                                    Err(TryRecvError::Lagged(_)) => window.clear(),
+                                    Err(_) => break,
+                                }
+                            }
+                            match window.iter().position(|e| matches!(bind.next(e, &client), Step::Ours)) {
+                                Some(start) => pending.extend(window.drain(start + 1..)),
+                                None => {
+                                    pending.extend(window);
+                                    lagged = true;
+                                }
+                            }
                             bind = Bind::Ours;
                             if let Some(first) = limits.first_event {
                                 quiet.as_mut().reset(tokio::time::Instant::now() + first);
                             }
-                        }
-                        if bind == Bind::Ours {
+                        } else if bind == Bind::Ours {
                             lagged = true;
                         } else {
                             lagged_waiting = true;
