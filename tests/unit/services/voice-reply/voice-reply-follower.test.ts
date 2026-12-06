@@ -107,6 +107,46 @@ describe("voice reply follower", () => {
   });
 });
 
+describe("voice reply follower: read piece by piece", () => {
+  it("announces the stream once, passes each piece on, and a Listen press meanwhile follows the same stream", async () => {
+    const lc = createChatLifecycle();
+    const started: Array<{ streamId: string; keys: string[] }> = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    startVoiceReplyFollower({
+      lifecycle: lc,
+      settings: () => ({ enabled: true, when: "always", sid: 0, speed: 1, quality: "high" }),
+      installed: () => true,
+      build: async () => ({ lang: "vi", text: "Câu một. Câu hai.", via: "direct" }),
+      synth: async (input) => {
+        input.onChunk?.(new Uint8Array([1, 0]), 44100);
+        await gate;
+        input.onChunk?.(new Uint8Array([2, 0]), 44100);
+        return { path: "/u/uploads/14-voice-reply.ogg", mime: "audio/ogg", durationSec: 2, synthMs: 1, firstChunkMs: 300 };
+      },
+      steps: () => 8,
+      spokenLanguage: () => undefined,
+      record: () => {},
+      emit: () => {},
+      emitStarted: (e) => started.push(e),
+      defer: (work) => work(),
+    });
+    lc.emit("user_message", { sessionId: "s-stream", text: "đọc giúp anh", origin: "ws", imageCount: 0, projectName: "p", providerId: "claude" });
+    lc.emit("stream", { sessionId: "s-stream", event: { type: "text", content: "Câu một. Câu hai." } });
+    lc.emit("turn_ended", { sessionId: "s-stream", outcome: "done", projectName: "p", providerId: "claude" });
+    await Bun.sleep(5);
+    expect(started).toHaveLength(1);
+    expect(started[0]!.keys).toContain(voiceReplyKeyForText("Câu một. Câu hai."));
+    // Listen pressed now: the route asks for this answer's stream and gets the running one.
+    const { startReplyStream } = await import("../../../../src/services/voice-reply/voice-reply-stream.ts");
+    const pressed = startReplyStream("s-stream", voiceReplyKeyForText("Câu một. Câu hai."), async () => null);
+    expect(pressed.isNew).toBe(false);
+    expect(pressed.stream.id).toBe(started[0]!.streamId);
+    release();
+    expect(await pressed.stream.result).toMatchObject({ entry: { path: "/u/uploads/14-voice-reply.ogg" } });
+  });
+});
+
 describe("voice reply follower: the text key and what was already made", () => {
   function follower(opts: { existing?: boolean } = {}) {
     const lc = createChatLifecycle();

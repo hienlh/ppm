@@ -1,14 +1,15 @@
 /**
  * Listen, after Reply under an answer, with its label like the bar's other buttons: reads that
- * answer aloud on the host and plays it. Pressing it makes the reply the first time ("Preparing…"),
- * plays it ("Stop"), and pressing again stops it. One reply plays at a time on the page. A reply
- * Auto-listen made for a message this tab sent starts playing by itself here, once; if the browser
- * will not start it without a tap, the button says "Tap to listen".
+ * answer aloud on the host and plays it. The first press asks for the reply ("Preparing…") and plays
+ * its first sentence as soon as that is read, while the rest is still being made ("Stop"); pressing
+ * again stops it. One reply plays at a time on the page. A reply Auto-listen reads for a message this
+ * tab sent starts by itself (`voice-reply-store.ts`); if the browser will not make sound without a
+ * tap, the button says "Tap to listen".
  *
  * Drawn only where the speech engine is installed. The written answer stays the whole answer; the
  * spoken one is a summary to listen to.
  */
-import { useEffect, useMemo } from "react";
+import { useMemo } from "react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { Loader2, Square, Volume2 } from "@/lib/icons";
@@ -16,8 +17,7 @@ import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { loadUploadedAudioUrl } from "@/lib/voice-upload-audio";
 import { speakAnswer } from "@/lib/voice-reply-client";
 import {
-  addVoiceReplies, beginPress, clearAutoplay, isLatestPress, markAutoplayBlocked, pendingAutoplay, playVoiceReply, setMaking,
-  stopVoiceReply,
+  addVoiceReplies, beginPress, isLatestPress, playStream, playVoiceReplyFile, stopVoiceReply, streamFor,
 } from "@/lib/voice-reply-store";
 import { usePlayback, useVoiceEngineInstalled, useVoiceReplyEntry } from "@/hooks/use-voice-replies";
 import { decodeMessageBlocks } from "../../../shared/chat-message-blocks";
@@ -52,51 +52,42 @@ export function ListenButton({ target }: { target: ListenTarget }) {
   const textKey = keys.find((k) => k.startsWith("text:")) ?? "";
   const entry = useVoiceReplyEntry(target.sessionId, keys);
   const playback = usePlayback();
-  const playing = !!entry && playback.playing === entry.path;
+  const playing = playback.playing === textKey;
   const making = playback.making.has(textKey);
-
-  const play = async (path: string) => {
-    const url = await loadUploadedAudioUrl(uploadPreviewUrl(path, target.projectName));
-    await playVoiceReply(path, url);
-  };
-
-  // Auto-listen: the reply to the message this tab just sent plays by itself, once.
-  const autoplay = !!entry && playback.autoplay?.path === entry.path;
-  useEffect(() => {
-    if (!autoplay || !entry) return;
-    const path = entry.path;
-    const fresh = pendingAutoplay(path);
-    clearAutoplay(path);
-    // A browser that will not start sound this long after a tap says so on the button: "Tap to
-    // listen", never silence (the trial's complaint was a reply that simply never spoke).
-    if (fresh) void play(path).catch(() => markAutoplayBlocked(path));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoplay, entry?.path]);
-  const blocked = !!entry && playback.blocked === entry.path && !playing;
+  // A browser that would not start an Auto-listen reply by itself says so here: "Tap to listen",
+  // never silence (the trial's complaint was a reply that simply never spoke).
+  const blocked = playback.blocked === textKey && !playing;
 
   if (!installed || !target.text.trim()) return null;
+
+  const failed = (e: unknown) =>
+    toast.error("Could not read this answer aloud", { description: e instanceof Error ? e.message : String(e) });
 
   const press = async () => {
     if (playing) { stopVoiceReply(); return; }
     if (making) return;
-    // Before anything is awaited: the tap unlocks audio on iOS only while it still counts as a tap.
+    // Before anything is awaited: the tap unlocks audio on a phone only while it still counts as a tap.
     const seq = beginPress();
     try {
-      let path = entry?.path;
-      if (!path) {
-        setMaking(textKey, true);
-        try {
-          const made = await speakAnswer({ session: target.sessionId, text: target.text, ...(target.turnId ? { turnId: target.turnId } : {}) });
-          addVoiceReplies(target.sessionId, made.keys, made.entry);
-          path = made.entry.path;
-        } finally {
-          setMaking(textKey, false);
-        }
+      // A stored reply plays from its file; one being read now is followed as it is made.
+      if (entry) {
+        const url = await loadUploadedAudioUrl(uploadPreviewUrl(entry.path, target.projectName));
+        if (isLatestPress(seq)) await playVoiceReplyFile(textKey, url);
+        return;
       }
-      // Another answer's Listen pressed meanwhile: that one plays, this one is ready for later.
-      if (isLatestPress(seq)) await play(path);
+      const running = streamFor(textKey);
+      if (running) { playStream(textKey, running.sessionId, running.streamId, failed); return; }
+      const made = await speakAnswer({ session: target.sessionId, text: target.text, ...(target.turnId ? { turnId: target.turnId } : {}) });
+      if ("entry" in made) {
+        addVoiceReplies(target.sessionId, made.keys, made.entry);
+        const url = await loadUploadedAudioUrl(uploadPreviewUrl(made.entry.path, target.projectName));
+        if (isLatestPress(seq)) await playVoiceReplyFile(textKey, url);
+        return;
+      }
+      // Another answer's Listen pressed meanwhile: that one plays; this reply is still made and kept.
+      if (isLatestPress(seq)) playStream(textKey, target.sessionId, made.streamId, failed);
     } catch (e) {
-      toast.error("Could not read this answer aloud", { description: e instanceof Error ? e.message : String(e) });
+      failed(e);
     }
   };
 

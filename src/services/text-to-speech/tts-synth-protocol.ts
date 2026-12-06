@@ -31,8 +31,47 @@ export interface TtsSynthRequest {
   numThreads: number;
   /** Where the WAV is written. */
   outPath: string;
+  /**
+   * Also print each piece as soon as it is read ({@link TtsSynthChunkLine}, one line each), so the
+   * first sentence can play while the rest is still being made. The WAV holds the same pieces.
+   */
+  stream?: boolean;
+  /** Longest piece Supertonic reads in one pass (its `max_len`); shorter means sooner first audio. */
+  maxChunkChars?: number;
+  /**
+   * Where ONNX Runtime runs the model: `cpu` (the default), or `cuda` with a CUDA build of ONNX
+   * Runtime in `libDir`. sherpa-onnx falls back to the CPU by itself when CUDA cannot start.
+   */
+  provider?: "cpu" | "cuda";
+}
+
+/**
+ * One piece of speech, printed by a streaming run before its final line: 16-bit little-endian
+ * mono PCM in base64, at `sr` Hz, with its silences already trimmed (`speech-pauses.ts`).
+ */
+export interface TtsSynthChunkLine {
+  chunk: string;
+  sr: number;
+  /** Milliseconds since the speech process started reading the text. */
+  atMs: number;
 }
 
 export type TtsSynthResponse =
-  | { ok: true; durationSec: number; sampleRate: number; loadMs: number; synthMs: number }
+  | { ok: true; durationSec: number; sampleRate: number; loadMs: number; synthMs: number; firstChunkMs?: number }
   | { ok: false; error: string };
+
+/** Piece length for a streamed reply: about one sentence, so the first is ready in well under a second. */
+export const STREAM_MAX_CHUNK_CHARS = 120;
+/** Silence kept at each edge of a piece: two edges make the pause between sentences. */
+export const CHUNK_EDGE_SEC = 0.15;
+
+/** Float samples to 16-bit little-endian PCM (clipped to [-1, 1]). */
+export function pcm16(samples: Float32Array): Uint8Array {
+  const out = new Uint8Array(samples.length * 2);
+  const v = new DataView(out.buffer);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]!));
+    v.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return out;
+}

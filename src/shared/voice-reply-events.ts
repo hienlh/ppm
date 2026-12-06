@@ -78,3 +78,25 @@ export interface VoiceReplyReadyEvent extends VoiceReplyEntry {
 }
 
 export const VOICE_REPLY_READY_EVENT = "voice-reply:ready";
+
+/**
+ * A reply has started being read aloud, piece by piece (`voice-reply:started` on `/ws/global`). A
+ * browser follows it at `GET /api/speech/voice-replies/stream/<streamId>` to play the first sentence
+ * while the rest is still being made; `voice-reply:ready` follows once it is all stored.
+ */
+export interface VoiceReplyStartedEvent {
+  sessionId: string;
+  streamId: string;
+  /** Every key the reply will be stored under (the text key always among them). */
+  keys: string[];
+  /** Made because someone pressed Listen: that device plays it, no other plays it by itself. */
+  requested?: true;
+}
+
+export const VOICE_REPLY_STARTED_EVENT = "voice-reply:started";
+
+/** One line of a followed stream (`application/x-ndjson`): a piece, then the stored reply or why not. */
+export type VoiceReplyStreamLine =
+  | { pcm: string; sr: number }
+  | { done: VoiceReplyEntry; keys: string[] }
+  | { error: string; status: number };

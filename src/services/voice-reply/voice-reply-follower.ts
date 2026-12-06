@@ -20,8 +20,10 @@ import { decodeMessageBlocks } from "../../shared/chat-message-blocks.ts";
 import { chatLifecycle, type ChatLifecycle } from "../chat-control/chat-lifecycle.ts";
 import { createLogger } from "../logger.ts";
 import { ownVoicePart } from "../voice-message/voice-hints.ts";
-import { voiceReplyKeyForText, voiceReplyKeysOf, type VoiceReplyEntry, type VoiceReplyReadyEvent } from "../../shared/voice-reply-events.ts";
-import { onceForAnswer } from "./voice-reply-inflight.ts";
+import {
+  voiceReplyKeyForText, voiceReplyKeysOf, type VoiceReplyEntry, type VoiceReplyReadyEvent, type VoiceReplyStartedEvent,
+} from "../../shared/voice-reply-events.ts";
+import { startReplyStream } from "./voice-reply-stream.ts";
 import type { VoiceReplyConfig } from "../../shared/voice-reply-settings.ts";
 import type { SpokenText } from "./spoken-text.ts";
 import type { SynthesizeInput, VoiceReplyAudio } from "./voice-reply-audio.ts";
@@ -81,6 +83,8 @@ export interface VoiceReplyFollowerDeps {
   /** The reply already stored under any of `keys` (Listen was pressed first), if any. */
   existing?: (sessionId: string, keys: readonly string[]) => VoiceReplyEntry | undefined;
   emit: (e: VoiceReplyReadyEvent) => void;
+  /** The reply has started being read, piece by piece: browsers may follow it as it is made. */
+  emitStarted?: (e: VoiceReplyStartedEvent) => void;
   now?: () => Date;
   defer?: (work: () => void) => void;
 }
@@ -178,21 +182,29 @@ export function startVoiceReplyFollower(deps: VoiceReplyFollowerDeps): () => voi
       const keys = voiceReplyKeysOf({ text: answer, voicePath: f.voicePath ?? undefined, turnId: await turnIdAtEnd });
       // Listen was pressed on this answer already: it has its reply, and someone has heard it.
       if (deps.existing?.(f.sessionId, keys)) return;
-      await onceForAnswer(f.sessionId, voiceReplyKeyForText(answer), async () => {
+      // One stream per answer (Listen pressed meanwhile follows this one); browsers are told it has
+      // started, so the tab that sent the message plays the first sentence as soon as it is read.
+      const { stream, isNew } = startReplyStream(f.sessionId, voiceReplyKeyForText(answer), async (onChunk) => {
         const spoken = await deps.build({ answer: answer.slice(0, MAX_ANSWER_CHARS), sessionId: f.sessionId, hintLang: deps.spokenLanguage(f.sessionId) });
         if (!spoken) return null;
         const builtMs = Date.now() - started;
-        const audio = await deps.synth({ text: spoken.text, lang: spoken.lang, sid: config.sid, speed: config.speed, steps: deps.steps(config) });
+        let firstAudioMs: number | undefined;
+        const audio = await deps.synth({
+          text: spoken.text, lang: spoken.lang, sid: config.sid, speed: config.speed, steps: deps.steps(config),
+          onChunk: (pcm, sampleRate) => { firstAudioMs ??= Date.now() - started; onChunk(pcm, sampleRate); },
+        });
         if (!audio) return null;
         const entry: VoiceReplyEntry = {
           path: audio.path, durationSec: Math.round(audio.durationSec * 10) / 10, lang: spoken.lang, sid: config.sid, createdAt: now().toISOString(),
         };
         for (const key of keys) deps.record(f.sessionId, key, entry);
         // Times and the route only: what was said never goes into the log.
-        log.info(`voice reply ready in ${Date.now() - started} ms (text ${builtMs} ms via ${spoken.via}, speech ${audio.synthMs} ms, ${entry.durationSec} s, ${spoken.lang})`);
+        log.info(`voice reply ready in ${Date.now() - started} ms (first audio ${firstAudioMs ?? "?"} ms; text ${builtMs} ms via ${spoken.via}, speech ${audio.synthMs} ms, ${entry.durationSec} s, ${spoken.lang})`);
         deps.emit({ ...entry, sessionId: f.sessionId, keys, source: f.source, telegramReady: audio.mime === "audio/ogg", ...(anchor ? { anchor } : {}) });
         return { entry, keys };
       });
+      if (isNew) deps.emitStarted?.({ sessionId: f.sessionId, streamId: stream.id, keys });
+      await stream.result;
     } catch (e) {
       log.warn(`voice reply failed: ${(e as Error)?.message ?? e}`);
     }
