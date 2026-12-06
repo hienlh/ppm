@@ -39,7 +39,7 @@ pub const ADMIN_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\ppm-conso
 pub const SDDL_ADMIN: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 /// Room for `set-tunnel`, whose request carries cloudflared's credentials file.
 const MAX_REQUEST: usize = 8192;
-const HELP: &str = "commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay|tunnel\"}, {\"cmd\":\"list-passkeys\"}, {\"cmd\":\"remove-passkey\",\"id\"}, {\"cmd\":\"set-tunnel\",\"hostname\",\"tunnelId\",\"ppmOrigins\",\"full\",\"credentials\"}, {\"cmd\":\"clear-tunnel\"}";
+const HELP: &str = "commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay|tunnel\"} (enroll-code relay also takes \"ppmOrigin\": PPM's https address, for the QR link), {\"cmd\":\"list-passkeys\"}, {\"cmd\":\"remove-passkey\",\"id\"}, {\"cmd\":\"set-tunnel\",\"hostname\",\"tunnelId\",\"ppmOrigins\",\"full\",\"credentials\"}, {\"cmd\":\"clear-tunnel\"}";
 
 /// Whether the client of `pipe` is an administrator running elevated. Must be called after a read:
 /// Windows lets a pipe server impersonate only once the client has written.
@@ -147,9 +147,22 @@ pub fn answer(request: &str, caller_ok: Result<bool, String>, gate: &Gatekeeper,
         gate.reopen(path, log);
         return serde_json::json!({"ok": true, "path": path, "reopened": true}).to_string();
     }
+    // Checked before anything is issued: a refused address leaves no live code behind.
+    let ppm_origin = match (path, v["ppmOrigin"].as_str()) {
+        (Path::Relay, Some(o)) => match crate::enroll_codes::ppm_link_origin(o) {
+            Ok(o) => Some(o),
+            Err(e) => return refuse(&format!("ppmOrigin: {e}")),
+        },
+        (_, Some(_)) => return refuse("ppmOrigin is only for relay codes"),
+        _ => None,
+    };
     let code = gate.issue_code(path, unix_now_ms());
     log(&format!("admin pipe: issued a {path:?} enrollment code"));
-    serde_json::json!({"ok": true, "path": path, "code": format_code(&code.code), "expiresAt": code.expires_at_ms}).to_string()
+    let mut reply = serde_json::json!({"ok": true, "path": path, "code": format_code(&code.code), "expiresAt": code.expires_at_ms});
+    if let Some(link) = gate.enroll_link(path, &code.code, ppm_origin.as_deref()) {
+        reply["link"] = link.into();
+    }
+    reply.to_string()
 }
 
 /// `set-tunnel` and `clear-tunnel`, for an elevated administrator already checked.
@@ -297,6 +310,27 @@ mod tests {
         let reply: serde_json::Value = serde_json::from_str(&request(&name, "enroll-code", "relay").unwrap()).unwrap();
         assert_eq!(reply["ok"], false, "{reply}");
         assert!(reply.get("code").is_none());
+    }
+
+    #[test]
+    fn a_relay_code_comes_with_a_link_to_the_ppm_address_given() {
+        let g = gate();
+        // No address and no relay passkey yet: a code, no link.
+        let bare: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"enroll-code","path":"relay"}"#, Ok(true), &g, None, &|_| {})).unwrap();
+        assert_eq!(bare["ok"], true);
+        assert!(bare.get("link").is_none(), "{bare}");
+        let with: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"enroll-code","path":"relay","ppmOrigin":"https://pc.example.com/"}"#, Ok(true), &g, None, &|_| {})).unwrap();
+        let code: String = with["code"].as_str().unwrap().chars().filter(|c| *c != '-').collect();
+        assert_eq!(with["link"].as_str(), Some(format!("https://pc.example.com/?consoleHostEnrol=relay#code={code}").as_str()));
+        // A quick tunnel or plain HTTP is refused before any code exists.
+        for bad in [r#"{"cmd":"enroll-code","path":"relay","ppmOrigin":"https://x.trycloudflare.com"}"#, r#"{"cmd":"enroll-code","path":"relay","ppmOrigin":"http://pc.example.com"}"#, r#"{"cmd":"enroll-code","path":"direct","ppmOrigin":"https://pc.example.com"}"#] {
+            let r: serde_json::Value = serde_json::from_str(&answer(bad, Ok(true), &g, None, &|_| {})).unwrap();
+            assert_eq!(r["ok"], false, "{bad}");
+            assert!(r.get("code").is_none());
+        }
+        // The direct page is the service's own: its link needs no address.
+        let direct: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"enroll-code","path":"direct"}"#, Ok(true), &g, None, &|_| {})).unwrap();
+        assert!(direct["link"].as_str().is_none_or(|l| l.starts_with("https://r/#code=")), "{direct}");
     }
 
     #[test]

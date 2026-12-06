@@ -28,7 +28,8 @@ import { hydrateProjectCache, peekLastProjectRef } from "@/lib/browser-cache/pro
 import "@/lib/slash-items-cache";
 import { CardFileViewer } from "@/components/assistant/cards/card-file-viewer";
 import { RulesChangeViewerHost } from "@/components/assistant/cards/rules-change-viewer-host";
-import { useUrlSync, parseUrlState, autoOpenFromUrl, openAssistantFromAddress, openCardFileFromAddress, openRulesChangeFromAddress, openFileBrowserFromAddress, openSettingsFromAddress, openVaultFromAddress, requestTurnJumpFromUrl } from "@/hooks/use-url-sync";
+import { useUrlSync, parseUrlState, autoOpenFromUrl, openAssistantFromAddress, openCardFileFromAddress, openRulesChangeFromAddress, openFileBrowserFromAddress, openSettingsFromAddress, openVaultFromAddress, requestTurnJumpFromUrl, openConsoleHostEnrolFromAddress } from "@/hooks/use-url-sync";
+import { relayEnrolLinkFromAddress } from "@/remote-viewer/console-host/console-host-enrol-link";
 import { vaultLinkFromSearch } from "@/lib/vault-deep-link";
 import { settingsLinkFromSearch } from "@/lib/settings-deep-link";
 import { useGlobalKeybindings } from "@/hooks/use-global-keybindings";
@@ -129,6 +130,7 @@ export function App() {
   // Read at mount, before anything rewrites the address for the tabs it opens.
   const initialVaultLinkRef = useRef(vaultLinkFromSearch(window.location.search));
   const initialSettingsLinkRef = useRef(settingsLinkFromSearch(window.location.search));
+  const initialEnrolLinkRef = useRef(relayEnrolLinkFromAddress(window.location.search, window.location.hash));
   // A notification's link to an extension command or panel; run once, after the boot project.
   const [bootDeepLink] = useState(takeDeepLinkFromLocation);
   const bootDeepLinkRanRef = useRef(false);
@@ -272,6 +274,10 @@ export function App() {
         const settingsLink = initialSettingsLinkRef.current;
         initialSettingsLinkRef.current = null;
         if (settingsLink) openSettingsFromAddress(settingsLink);
+        // ?consoleHostEnrol=relay#code=… (an enrolment QR code): Remote Desktop, ready to enrol.
+        const enrolLink = initialEnrolLinkRef.current;
+        initialEnrolLinkRef.current = null;
+        if (enrolLink) openConsoleHostEnrolFromAddress(enrolLink);
       };
       if (projects.length === 0) {
         openAssistantFromUrl();

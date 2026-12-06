@@ -34,7 +34,15 @@ page), `-NoStart`.
 
 After starting, the installer shows one enrollment code per path, each on a cleared screen. Codes
 are valid 10 minutes, work once, are never stored and never appear in the summary. **No
-screenshot while a code is shown.**
+screenshot while a code is shown.** Under each code is a QR code a phone can scan instead of typing
+it: the direct one opens the service's own page, the relay one opens PPM ready to enrol, so it
+needs PPM's address: `.\install.ps1 ... -PpmUrl https://pc.example.com` (HTTPS on a name that does
+not change, as the relay itself requires). The code rides in the link's `#` part, which no server
+sees.
+
+A device already enrolled can also let another one in: "Code for PPM (relay)" in Remote Desktop's
+menu, over Tailscale or through PPM (three codes a session). The log says which passkey let which
+passkey in.
 
 ## Every day
 
@@ -43,7 +51,7 @@ screenshot while a code is shown.**
 & "C:\Program Files\PPM Console Host\ppm-console-host.exe" off           # any shell: stop now
 Start-Service PPMConsoleHost                                              # elevated: start again
 & "C:\Program Files\PPM Console Host\ppm-console-host.exe" enroll-code direct   # elevated: a new code
-& "C:\Program Files\PPM Console Host\ppm-console-host.exe" enroll-code relay
+& "C:\Program Files\PPM Console Host\ppm-console-host.exe" enroll-code relay https://pc.example.com   # with a QR code
 & "C:\Program Files\PPM Console Host\ppm-console-host.exe" reopen direct        # elevated: unlock a path
 & "C:\Program Files\PPM Console Host\ppm-console-host.exe" reopen relay
 & "C:\Program Files\PPM Console Host\ppm-console-host.exe" passkeys              # elevated: every passkey, no keys

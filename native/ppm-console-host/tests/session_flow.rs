@@ -271,7 +271,7 @@ fn enrolling_a_passkey_is_logged_with_its_device_name() {
     next(&mut mine, &mut v, "enrolled");
     next(&mut mine, &mut v, "session");
     let logs = w.logs.lock().unwrap().clone();
-    assert!(logs.iter().any(|l| l.starts_with("Relay passkey enrolled: ") && l.ends_with("(Test phone)")), "{logs:?}");
+    assert!(logs.iter().any(|l| l.starts_with("Relay passkey enrolled: ") && l.ends_with("(Test phone) with a code from an administrator (admin pipe)")), "{logs:?}");
     // Signing in again with it is not a new enrollment.
     let (mut l2, theirs) = memory_pair();
     let _svc2 = w.serve(theirs, Path::Relay, None);
@@ -598,6 +598,60 @@ fn a_direct_session_can_hand_out_a_relay_code_that_works_once() {
     let begin = json!({"t":"enroll-begin","codeProof":b64(&code_client_proof(&code_key(&code, &th), &th)),"rpId":RELAY_RP,"origin":RELAY_ORIGIN});
     r.send(&rv.seal(&begin)).unwrap();
     next(&mut r, &mut rv, "enroll-options");
+}
+
+/// A relay session has full rights, so it may let a second device in through PPM; the log then says
+/// which passkey let which passkey in.
+#[test]
+fn a_relay_session_hands_out_a_relay_code_and_the_log_names_who_let_whom_in() {
+    let w = World::new(SurfaceKind::None);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Relay, None, 60, &Authenticator::new(60));
+    assert_eq!(session["caps"]["enrollCode"], true, "offered on the relay");
+    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+    let issued = next(&mut link, &mut v, "enroll-code");
+    assert_eq!(issued["path"], "relay");
+    let code = normalize_code(issued["code"].as_str().unwrap()).unwrap();
+    let first = session["passkeyId"].as_str().unwrap().to_string();
+
+    // The second device enrolls with it, on the relay, under its own name.
+    let (mut r, theirs) = memory_pair();
+    let _svc2 = w.serve(theirs, Path::Relay, None);
+    let mut rv = Viewer::new(Path::Relay, 61);
+    handshake(&mut r, &mut rv);
+    let th = rv.th();
+    r.send(&rv.seal(&json!({"t":"enroll-begin","codeProof":b64(&code_client_proof(&code_key(&code, &th), &th)),"rpId":RELAY_RP,"origin":RELAY_ORIGIN}))).unwrap();
+    next(&mut r, &mut rv, "enroll-options");
+    let mut reg = Authenticator::new(61).register(&th, RELAY_RP, RELAY_ORIGIN);
+    reg["name"] = json!("Second laptop");
+    r.send(&rv.seal(&reg)).unwrap();
+    next(&mut r, &mut rv, "enrolled");
+    next(&mut r, &mut rv, "session");
+
+    let logs = w.logs.lock().unwrap().clone();
+    let line = logs.iter().find(|l| l.starts_with("Relay passkey enrolled: ") && l.contains("(Second laptop)")).unwrap_or_else(|| panic!("{logs:?}"));
+    assert!(line.ends_with(&format!("with a code from Relay passkey {first} (no device name)")), "{line}");
+    assert!(logs.iter().any(|l| l.starts_with("issued a relay enrollment code to a Relay session (Relay passkey ")), "{logs:?}");
+}
+
+#[test]
+fn one_session_gets_at_most_three_codes() {
+    let w = World::new(SurfaceKind::None);
+    let (mut link, mut v, _, _svc) = enroll(&w, Path::Direct, Some("nPHONE"), 62, &Authenticator::new(62));
+    for _ in 0..3 {
+        link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+        next(&mut link, &mut v, "enroll-code");
+    }
+    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "rate-limited");
+}
+
+#[test]
+fn the_tunnel_door_issues_no_codes() {
+    let w = World::new(SurfaceKind::None);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Tunnel, None, 63, &Authenticator::new(63));
+    assert_eq!(session["caps"]["enrollCode"], false);
+    link.send(&v.seal(&json!({"t":"enroll-code-request"}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "needs-direct");
 }
 
 /// The next video frame: `(codec, flags, seq, payload)`.

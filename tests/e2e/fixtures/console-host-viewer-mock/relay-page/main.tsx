@@ -8,12 +8,20 @@ import "@fontsource-variable/geist/wght.css";
 import "../../../../../src/web/console-host-page/console-host.css";
 import { ConsoleHostViewer } from "@/remote-viewer/console-host/console-host-viewer";
 import { useLocalViewerSettings } from "@/remote-viewer/console-host/use-local-viewer-settings";
+import { addressWithoutEnrolLink, holdEnrolCode, relayEnrolLinkFromAddress } from "@/remote-viewer/console-host/console-host-enrol-link";
 
 declare global {
   interface Window { __relayFiles: string[]; __relayPulls: number }
 }
 window.__relayFiles = [];
 window.__relayPulls = 0;
+
+// A relay enrolment QR code's link, read as PPM's app reads it (`openConsoleHostEnrolFromAddress`).
+const enrolLink = relayEnrolLinkFromAddress(location.search, location.hash);
+if (enrolLink) {
+  holdEnrolCode(enrolLink);
+  history.replaceState(null, "", addressWithoutEnrolLink(location.href));
+}
 
 function RelayPage() {
   const settings = useLocalViewerSettings();

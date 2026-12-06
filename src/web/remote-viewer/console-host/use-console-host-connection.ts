@@ -137,6 +137,8 @@ export function useConsoleHostConnection(
   const [passkeyId, setPasskeyId] = useState<string | null>(null);
   const [relayCode, setRelayCode] = useState<RelayCodeState>({ status: "idle" });
   const relayCodeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** A code request is waiting for its answer: a `blocked` then is that answer, not an input refusal. */
+  const relayCodeAsking = useRef(false);
   const [confirmState, setConfirmState] = useState<ConsoleConfirmState>({ needed: null, open: null, challenge: null });
   const challengeRef = useRef<ConfirmChallengeMsg | null>(null);
   const lastActionKind = useRef<ConsoleActionKind>("click");
@@ -227,6 +229,16 @@ export function useConsoleHostConnection(
             ? "Privacy mode needs the machine's full rights, which this address does not have."
             : "The machine did not turn on privacy mode.");
         }
+        // A code request the machine refused (one session gets three codes at most): shown in the
+        // code panel, not as an input refusal.
+        if (relayCodeAsking.current && (msg.reason === "rate-limited" || msg.reason === "needs-direct")) {
+          relayCodeAsking.current = false;
+          if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
+          setRelayCode({ status: "error", message: msg.reason === "rate-limited"
+            ? "This session has already given out three codes. Run enroll-code relay at the machine for more."
+            : "This connection may not give out codes." });
+          return;
+        }
         setLastBlocked({ reason: msg.reason, surface: msg.surface, at: Date.now() });
         return;
       case "control": setControlState(msg.enabled); return;
@@ -247,6 +259,7 @@ export function useConsoleHostConnection(
         return;
       case "displays": setSession((s) => (s ? { ...s, displays: msg.displays, display: msg.display } : s)); setDisplayIndex(msg.display); return;
       case "enroll-code":
+        relayCodeAsking.current = false;
         if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
         // Only the code this session asked for: one arriving unasked is not shown.
         setRelayCode((c) => (c.status === "asking" && msg.path === "relay"
@@ -458,11 +471,16 @@ export function useConsoleHostConnection(
     requestRelayCode: () => {
       if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
       setRelayCode({ status: "asking" });
+      relayCodeAsking.current = true;
       send({ t: "enroll-code-request" });
-      relayCodeTimer.current = setTimeout(() => setRelayCode((c) => (c.status === "asking"
-        ? { status: "error", message: "The machine did not answer. Try again." } : c)), RELAY_CODE_TIMEOUT_MS);
+      relayCodeTimer.current = setTimeout(() => {
+        relayCodeAsking.current = false;
+        setRelayCode((c) => (c.status === "asking"
+          ? { status: "error", message: "The machine did not answer. Try again." } : c));
+      }, RELAY_CODE_TIMEOUT_MS);
     },
     dismissRelayCode: () => {
+      relayCodeAsking.current = false;
       if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
       setRelayCode({ status: "idle" });
     },

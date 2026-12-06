@@ -13,6 +13,7 @@ import {
 } from "../../../shared/console-host";
 import { choosePath, isStablePasskeyHost, type PathChoice } from "./console-host-path-choice";
 import { embedUrl, isFrameReady } from "./console-host-frame-messages";
+import { hasHeldEnrolCode } from "@/remote-viewer/console-host/console-host-enrol-link";
 
 export type ConsoleHostPathState =
   | { phase: "checking"; status: ConsoleHostOverview | null; frameUrl: string | null }
@@ -56,7 +57,9 @@ export function useConsoleHostPath(frameRef: React.RefObject<HTMLIFrameElement |
       }
       if (cancelled) return;
       const origin = status.service === "on" && status.directListening !== false ? status.directOrigin : undefined;
-      if (!origin) { decide(status, null, null); return; }
+      // A relay enrolment QR code opened this: its code works on the relay only, so do not let the
+      // Tailscale page take the opening.
+      if (!origin || hasHeldEnrolCode("relay")) { decide(status, null, null); return; }
 
       // Let the service's page try; the frame element mounts once `frameUrl` is set.
       const url = embedUrl(origin);

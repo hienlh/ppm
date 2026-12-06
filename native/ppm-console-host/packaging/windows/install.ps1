@@ -17,7 +17,8 @@
     3. service PPMConsoleHost, LocalSystem. Manual, or Automatic + Recovery with -Real.
     4. firewall rule PPM-ConsoleHost-8444: inbound TCP 8444, Tailscale interface, this exe only.
   Then starts the service (unless -NoStart) and shows enrollment codes on a screen of their own,
-  never in the summary. Letting the service send Ctrl+Alt+Del is a separate step:
+  never in the summary, each with a QR code of its enrollment link when the page is known (the
+  relay's page is PPM's: give it with -PpmUrl, e.g. -PpmUrl https://pc.example.com). Letting the service send Ctrl+Alt+Del is a separate step:
   set-sas-policy.ps1 (undo: set-sas-policy.ps1 -Restore).
 
   -Codec jpeg: pictures as JPEG only, never opening an H.264 encoder (a way to a picture if the
@@ -41,6 +42,8 @@ param(
   [ValidateRange(0.1, 4.0)][double]$ExpiryHours = 2,
   [ValidateSet('on', 'off')][string]$Relay = 'on',
   [ValidateSet('h264', 'jpeg')][string]$Codec = 'h264',
+  # PPM's HTTPS address, so the relay code comes with a QR code that opens PPM ready to enroll.
+  [string]$PpmUrl = '',
   [switch]$NoStart,
   [switch]$CheckOnly
 )
@@ -182,7 +185,7 @@ if (-not $NoStart) {
 
 if ($health -and $health.healthy) {
   $enrollPaths = @('direct') + $(if ($Relay -eq 'on') { @('relay') } else { @() })
-  Show-EnrollCodes -Paths $enrollPaths
+  Show-EnrollCodes -Paths $enrollPaths -PpmUrl $PpmUrl
 }
 
 Write-Host ''

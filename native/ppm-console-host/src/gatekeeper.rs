@@ -3,7 +3,7 @@
 //! loop asks it, per message, what the current session may do.
 
 use crate::credential_store::CredentialStore;
-use crate::enroll_codes::{new_code, EnrollCode, EnrollCodes};
+use crate::enroll_codes::{new_code, EnrollCode, EnrollCodes, MAX_PER_SESSION};
 use crate::frame_link::FrameLink;
 use crate::handshake::{confirm_challenge, Hash, Path};
 use crate::handshake_checks::{b64, unb64, ResumeTicket};
@@ -44,6 +44,9 @@ struct Current {
     /// Counter and the outstanding challenge of per-action confirmations.
     next_confirm: u32,
     pending_confirm: Option<PendingConfirm>,
+    /// Relay codes this session has asked for; kept here rather than in the connection's loop so a
+    /// resume does not start the count again.
+    codes_issued: u32,
 }
 
 struct PendingConfirm {
@@ -73,6 +76,8 @@ pub const TUNNEL_FAILURES_BEFORE_CODE_REVOKE: u32 = 20;
 const REFUSALS_LOGGED_PER_MINUTE: u32 = 20;
 /// Text a viewer controls (an origin, a message type) is cut to this length in the log.
 const MAX_LOGGED_DETAIL: usize = 160;
+/// Who issued a code that came through the admin pipe (or developer mode), as the log names it.
+pub const ADMIN_ISSUER: &str = "an administrator (admin pipe)";
 
 fn clip(s: &str) -> String {
     let mut out: String = s.chars().take(MAX_LOGGED_DETAIL).collect();
@@ -196,11 +201,61 @@ impl Gatekeeper {
         }
     }
 
-    /// Issue a one-time enrollment code (installer, admin command, or a direct session asking for a
-    /// relay code).
+    /// Issue a one-time enrollment code from the admin pipe (the installer, the `enroll-code`
+    /// command) or developer mode.
     pub fn issue_code(&self, path: Path, now_ms: u64) -> EnrollCode {
+        self.issue_code_by(path, now_ms, ADMIN_ISSUER)
+    }
+
+    /// Issue a one-time enrollment code on behalf of `issued_by` (`Relay passkey 1a2b3c4d (Pixel)`,
+    /// or [`ADMIN_ISSUER`]), which the enrollment it leads to names in the log.
+    pub fn issue_code_by(&self, path: Path, now_ms: u64, issued_by: &str) -> EnrollCode {
         let code = new_code(|b| self.random(b));
-        self.lock().codes.issue(code, path, now_ms)
+        self.lock().codes.issue(code, path, now_ms, issued_by)
+    }
+
+    /// A relay enrollment code asked for by `g`'s session. Only a session with full rights may ask
+    /// (the direct path or the relay, never the tunnel door), and at most [`MAX_PER_SESSION`] times.
+    /// The code remembers the session's passkey, so the enrollment it leads to names it in the log.
+    pub fn issue_session_code(&self, g: &Grant, now_ms: u64) -> Result<EnrollCode, BlockedReason> {
+        if !matches!(g.path, Path::Direct | Path::Relay) {
+            return Err(BlockedReason::NeedsDirect);
+        }
+        let issued_by = {
+            let mut st = self.lock();
+            let st = &mut *st;
+            let Some(c) = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder) else {
+                return Err(BlockedReason::Unsupported);
+            };
+            if c.codes_issued >= MAX_PER_SESSION {
+                return Err(BlockedReason::RateLimited);
+            }
+            c.codes_issued += 1;
+            let cred_id = c.policy.credential_id().to_string();
+            let name = st.credentials.find(&cred_id, g.path).and_then(|p| p.name.clone());
+            format!("{:?} passkey {} ({})", g.path, short(&cred_id), name.as_deref().map(clip).unwrap_or_else(|| "no device name".into()))
+        };
+        Ok(self.issue_code_by(Path::Relay, now_ms, &issued_by))
+    }
+
+    /// The PPM address the newest relay passkey was enrolled on: where a relay enrollment link
+    /// points when the administrator gave none.
+    pub fn latest_relay_origin(&self) -> Option<String> {
+        let st = self.lock();
+        st.credentials.credentials.iter().filter(|c| c.path == Path::Relay).max_by_key(|c| c.enrolled_at).map(|c| c.origin.clone())
+    }
+
+    /// The enrollment link for `code` (see [`crate::enroll_codes::enroll_link`]), or `None` when the
+    /// page it would open is not known: a relay code with no PPM address given and no relay passkey
+    /// yet, a direct code before the machine has a MagicDNS name, a tunnel code with no door.
+    /// `ppm_origin` must already have passed [`crate::enroll_codes::ppm_link_origin`].
+    pub fn enroll_link(&self, path: Path, code: &str, ppm_origin: Option<&str>) -> Option<String> {
+        let base = match path {
+            Path::Relay => ppm_origin.map(str::to_string).or_else(|| self.latest_relay_origin()),
+            Path::Direct => Some(self.identity.read().unwrap_or_else(|e| e.into_inner()).direct_origin.clone()).filter(|o| o.starts_with("https://")),
+            Path::Tunnel => self.identity.read().unwrap_or_else(|e| e.into_inner()).tunnel.as_ref().map(|t| t.origin.clone()),
+        }?;
+        Some(crate::enroll_codes::enroll_link(&base, path, code))
     }
 
     /// Every enrolled passkey without its key, oldest first: what `list-passkeys` shows an
@@ -372,7 +427,7 @@ impl Gatekeeper {
                 if st.current.is_some() {
                     log("a newer sign-in replaces the open session");
                 }
-                st.current = Some(Current { id: id.clone(), policy: if full_tunnel { SessionPolicy::open(path, &o.credential_id, node_id, now).with_full_rights() } else { SessionPolicy::open(path, &o.credential_id, node_id, now) }, holder, next_confirm: 0, pending_confirm: None });
+                st.current = Some(Current { id: id.clone(), policy: if full_tunnel { SessionPolicy::open(path, &o.credential_id, node_id, now).with_full_rights() } else { SessionPolicy::open(path, &o.credential_id, node_id, now) }, holder, next_confirm: 0, pending_confirm: None, codes_issued: 0 });
                 id
             }
         };
@@ -394,7 +449,8 @@ impl Gatekeeper {
         if o.enrolled {
             // A passkey nobody recognises later is the sign of a viewer that read a code (D18.4).
             let name = st.credentials.find(&o.credential_id, path).and_then(|c| c.name.clone());
-            log(&format!("{path:?} passkey enrolled: {} ({})", short(&o.credential_id), name.as_deref().map(clip).unwrap_or_else(|| "no device name".into())));
+            let by = o.code_issued_by.as_deref().map(|b| format!(" with a code from {b}")).unwrap_or_default();
+            log(&format!("{path:?} passkey enrolled: {} ({}){by}", short(&o.credential_id), name.as_deref().map(clip).unwrap_or_else(|| "no device name".into())));
         }
         log(&format!("{path:?} session {} for passkey {}", if resumed { "resumed" } else { "opened" }, short(&o.credential_id)));
         // Read back from the session itself; one that is somehow not ours any more stays capped.

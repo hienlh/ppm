@@ -13,6 +13,8 @@ import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import type { TransportState } from "../transport/service-transport";
 import type { Path } from "../transport/sealed-channel-format";
+import { takeEnrolCode } from "./console-host-enrol-link";
+import { formatEnrollCode } from "../transport/enroll-code-format";
 
 const BYE_TEXT: Record<string, string> = {
   closed: "The connection closed.",
@@ -115,7 +117,7 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
               <p className="text-muted-foreground">
                 {path === "direct"
                   ? "Enter the one-time code the installer showed at the machine, or run the console host's enroll-code command as an administrator."
-                  : "Enter a one-time code for Remote Desktop through PPM. Get one from a Remote Desktop session over Tailscale, or from the installer."}
+                  : "Enter a one-time code for Remote Desktop through PPM. Get one from a device already enrolled (Code for PPM in its Remote Desktop menu), or from the installer."}
               </p>
               <EnrollForm path={path} busy={busy} onSubmit={(code, name) => void run(() => onEnroll(code, name))} />
             </div>
@@ -179,7 +181,10 @@ function Status({ icon, title }: { icon: React.ReactNode; title: string }) {
 }
 
 function EnrollForm({ path, busy, onSubmit }: { path: Path; busy: boolean; onSubmit: (code: string, name?: string) => void }) {
-  const [code, setCode] = useState("");
+  // A code a scanned QR code brought in (`console-host-enrol-link.ts`), taken once: the form is the
+  // first place it is shown, and the person still has to press Enrol.
+  const [fromLink] = useState(() => { const c = takeEnrolCode(path); return c ? formatEnrollCode(c) : null; });
+  const [code, setCode] = useState(fromLink ?? "");
   const [name, setName] = useState("");
   return (
     <form
@@ -199,6 +204,9 @@ function EnrollForm({ path, busy, onSubmit }: { path: Path; busy: boolean; onSub
           className="rounded-md border border-border bg-background px-2 py-1.5 font-mono text-base tracking-wider md:text-sm"
           data-testid="console-host-enroll-code"
         />
+        {fromLink && code === fromLink && (
+          <span className="text-xs text-muted-foreground" data-testid="console-host-enroll-from-link">Filled in from the QR code. Enrol only if you scanned it yourself.</span>
+        )}
       </label>
       <label className="flex flex-col gap-1">
         <span className="text-xs text-muted-foreground">Name for this device (optional)</span>

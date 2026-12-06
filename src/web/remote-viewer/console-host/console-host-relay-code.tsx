@@ -1,7 +1,8 @@
 /**
- * A one-time code for Remote Desktop through PPM, asked for from a session over Tailscale. The
- * service gives one only to a direct session (`enroll-code-request`), so a phone already enrolled
- * over Tailscale can enrol PPM's relay page without anyone running a command at the machine.
+ * A one-time code for Remote Desktop through PPM, asked for from a session with full rights: over
+ * Tailscale or through PPM (`enroll-code-request`; never the tunnel door, at most three a session).
+ * A device already enrolled can so enrol another device's PPM page without anyone running a
+ * command at the machine, and the service's log names which passkey let which one in.
  *
  * The code is shown with a Copy button and the time it stops working. It lives only in the
  * service's memory; the viewer neither stores nor sends it anywhere else.

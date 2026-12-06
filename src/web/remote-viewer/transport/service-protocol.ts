@@ -112,20 +112,7 @@ async function hmac(key: Bytes, data: Bytes): Promise<Bytes> {
 
 // ---- enrolment code ------------------------------------------------------------------------------
 
-const CROCKFORD = /^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{12}$/;
-
-/** What was typed, as the 12-character code; null when it cannot be one. Non-ASCII is refused
- *  before upper-casing, because some letters upper-case *into* ASCII (`ı` becomes `I`). */
-export function normalizeEnrollCode(typed: string): string | null {
-  if (/[^\x20-\x7e]/.test(typed)) return null;
-  const code = typed.toUpperCase().replace(/[-\s]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
-  return CROCKFORD.test(code) ? code : null;
-}
-
-/** `XXXX-XXXX-XXXX`, the way the installer shows it. */
-export function formatEnrollCode(code: string): string {
-  return code.replace(/(.{4})(?=.)/g, "$1-");
-}
+export { formatEnrollCode, normalizeEnrollCode } from "./enroll-code-format";
 
 export async function enrollCodeKey(code: string, th: Bytes): Promise<Bytes> {
   return hkdf32(encoder.encode(code), th, LABELS.enrollCode);

@@ -19,8 +19,11 @@
 //                  Control and privacy mode are dimmed with what to do instead;
 //   relay code   — a direct session's menu ("Code for PPM (relay)") asks the machine for a relay
 //                  code, shows it with Copy and when it stops working, and that code enrols the
-//                  relay page; neither the relay's menu nor its enrolment screen offers what does
-//                  not apply there (no relay code, no scan without a relay passkey);
+//                  relay page; the relay's enrolment screen offers no scan without a relay passkey;
+//   second device — a relay session asks for codes too (three a session, the fourth refused);
+//                  another browser profile opens the QR code's link, finds the code filled in and
+//                  gone from the address, enrols, and the machine records which passkey let it in;
+//                  the same link then fails for a third device;
 //   button sizes — 28px with text on desktop, 26px on a phone.
 // Screenshots go to $PPM_CONSOLE_HOST_SHOTS (default plans/reports/console-host-B-261201).
 //
@@ -417,6 +420,71 @@ try {
     check("relay: the notice's icon keeps its size beside a long, wrapped message", iconSize === "20x20", iconSize);
     await shot(page, "desktop-1440-relay-no-console-user");
 
+    // ---- a relay session lets a second device in ----
+    // This page's device (its relay passkey pinned) scans back in through PPM and asks for codes;
+    // the second device is a browser profile of its own, with its own authenticator, opening the
+    // link an enrolment QR code carries.
+    await page.goto(`${ORIGIN}/relay/`);
+    await gateState(page, "ready-to-scan");
+    await page.locator('[data-testid="console-host-scan"]').click();
+    check("relay: the enrolled device scans back in", !!(await until(() => page.locator('[data-testid="console-host-viewer"]').count(), 15_000)));
+    const firstPasskey = await enrolledShortId("relay");
+    const askRelayCode = async (shotName) => {
+      await page.locator('[data-testid="remote-desktop-settings-trigger"]').click();
+      const item = page.locator('[data-testid="remote-desktop-action-relay-code"]');
+      const offered = (await item.innerText().catch(() => "")).includes("Code for PPM (relay)");
+      await item.dispatchEvent("click");
+      const panel = page.locator('[data-testid="console-host-relay-code"]');
+      await until(async () => ["ready", "error"].includes(await panel.getAttribute("data-status")), 8000);
+      const status = await panel.getAttribute("data-status");
+      const text = await panel.innerText();
+      const code = status === "ready" ? await page.locator('[data-testid="console-host-relay-code-value"]').innerText() : null;
+      if (shotName) await shot(page, shotName);
+      await panel.getByRole("button", { name: "Close", exact: true }).click();
+      await page.keyboard.press("Escape").catch(() => {});
+      return { offered, status, code, text };
+    };
+    const issued = await askRelayCode("desktop-1440-relay-issues-relay-code");
+    check("relay: the settings menu offers Code for PPM (relay) on a relay session", issued.offered);
+    check("relay: a relay session is given a relay code", issued.status === "ready" && /^[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}$/.test(issued.code ?? ""), issued.code ?? issued.text);
+    const more = [await askRelayCode(), await askRelayCode(), await askRelayCode("desktop-1440-relay-fourth-code-refused")];
+    check("relay: one session gets three codes; the fourth is refused, saying why",
+      more[0].status === "ready" && more[1].status === "ready" && more[2].status === "error" && more[2].text.includes("three codes"), more[2].text.replace(/\s+/g, " "));
+    check("relay: the refused code is not reported as dropped input", (await page.locator('[data-testid="remote-desktop-input-blocked"]').count()) === 0);
+
+    const relayLink = `${ORIGIN}/relay/?consoleHostEnrol=relay#code=${(issued.code ?? "").replace(/-/g, "")}`;
+    const second = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const secondPage = await second.newPage();
+    await authenticatorFor(second, secondPage);
+    await secondPage.goto(relayLink);
+    await gateState(secondPage, "needs-enroll");
+    const filled = await secondPage.locator('[data-testid="console-host-enroll-code"]').inputValue();
+    check("second device: the QR link fills in the code", filled.replace(/-/g, "") === (issued.code ?? "").replace(/-/g, ""), filled);
+    check("second device: the page says where the code came from", (await secondPage.locator('[data-testid="console-host-enroll-from-link"]').count()) === 1);
+    check("second device: the address no longer carries the code", !secondPage.url().includes("code=") && !secondPage.url().includes("consoleHostEnrol"), secondPage.url());
+    await secondPage.locator('[data-testid="console-host-enroll-name"]').fill("Second laptop");
+    await shot(secondPage, "desktop-1440-second-device-link-filled");
+    await secondPage.locator('[data-testid="console-host-enroll-submit"]').click();
+    check("second device: the first device's code enrols it and opens a relay session",
+      !!(await until(() => secondPage.locator('[data-testid="console-host-viewer"]').count(), 15_000)));
+    const enrolledByCode = (await events("relay")).filter((e) => e.kind === "enrolled").at(-1)?.detail;
+    check("the machine records which device let which device in",
+      enrolledByCode?.name === "Second laptop" && typeof enrolledByCode?.issuedBy === "string" && enrolledByCode.issuedBy.startsWith(firstPasskey) && firstPasskey.length === 8,
+      JSON.stringify({ name: enrolledByCode?.name, issuedBy: String(enrolledByCode?.issuedBy ?? "").slice(0, 8), first: firstPasskey }));
+    await picture(secondPage, "second device relay H.264");
+    await second.close();
+
+    // The code is spent: a third device opening the same link is turned away.
+    const third = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const thirdPage = await third.newPage();
+    await authenticatorFor(third, thirdPage);
+    await thirdPage.goto(relayLink);
+    await gateState(thirdPage, "needs-enroll");
+    await thirdPage.locator('[data-testid="console-host-enroll-submit"]').click();
+    check("a code works once: the same link does not enrol a third device", !!(await gateState(thirdPage, "closed", 10_000))
+      && (await thirdPage.locator('[data-testid="console-host-viewer"]').count()) === 0);
+    await third.close();
+
     // ---- tunnel door ----
     await page.goto(TUNNEL);
     check("tunnel: a new device is asked for the tunnel's code", !!(await gateState(page, "needs-enroll")));
@@ -550,7 +618,7 @@ try {
     check("phone relay: the copied code enrols the relay page", !!(await enrol(page, phoneCode ?? CODES.relay)));
     await page.getByRole("button", { name: "More" }).tap();
     await until(() => page.locator('[data-testid="remote-desktop-mobile-settings"]').count());
-    check("phone relay: the More panel has no relay code item", (await page.locator('[data-testid="remote-desktop-mobile-action-relay-code"]').count()) === 0);
+    check("phone relay: the More panel offers Code for PPM (relay) too (the relay has full rights)", (await page.locator('[data-testid="remote-desktop-mobile-action-relay-code"]').count()) === 1);
     await page.getByRole("button", { name: "More" }).tap();
     await picture(page, "phone relay H.264");
     await page.locator('[data-testid="console-host-control-toggle"]').tap();

@@ -237,7 +237,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         control: gate.control(g),
         displays: displays(&view),
         display: shown(&view) as u16,
-        caps: Caps { codecs: screen.codecs(), audio: screen.has_audio(), clipboard: true, privacy: true, sas: true, cursor: screen.draws_cursor(), enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS, lock: screen.can_lock_console() },
+        caps: Caps { codecs: screen.codecs(), audio: screen.has_audio(), clipboard: true, privacy: true, sas: true, cursor: screen.draws_cursor(), enroll_code: matches!(path, Path::Direct | Path::Relay), confirm: path == Path::Relay && RELAY_CONFIRMATIONS, lock: screen.can_lock_console() },
         quality,
         expires_at: gate.expires_at_ms(g),
         core_version: gate.core_version(),
@@ -493,12 +493,15 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                     blocked(&mut out, BlockedReason::Unsupported);
                 }
             }
-            ViewerMsg::EnrollCodeRequest {} if path == Path::Direct => {
-                let code = gate.issue_code(Path::Relay, now);
-                log("issued a relay enrollment code to a direct session");
-                out.msg(&ServiceMsg::EnrollCode { code: crate::handshake::format_code(&code.code), path: Path::Relay, expires_at: code.expires_at_ms });
-            }
-            ViewerMsg::EnrollCodeRequest {} => blocked(&mut out, BlockedReason::NeedsDirect),
+            // A session with full rights (direct, or the relay since it has them) may let one more
+            // device in through PPM; the gatekeeper caps how many codes one session gets.
+            ViewerMsg::EnrollCodeRequest {} => match gate.issue_session_code(out.g, now) {
+                Ok(code) => {
+                    log(&format!("issued a relay enrollment code to a {path:?} session ({})", code.issued_by));
+                    out.msg(&ServiceMsg::EnrollCode { code: crate::handshake::format_code(&code.code), path: Path::Relay, expires_at: code.expires_at_ms });
+                }
+                Err(reason) => blocked(&mut out, reason),
+            },
             // Not built yet in this core: answered honestly rather than pretended.
             ViewerMsg::Quality { tier, percent, fps } => {
                 // `viewer_messages` already checked that exactly one of tier/percent is set.

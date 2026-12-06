@@ -109,8 +109,17 @@ four fields of the assertion. The service checks, in this order (`vectors/passke
 A one-time code, 12 characters of Crockford base32 (`0-9 A-Z` without `I L O U`), shown `XXXX-XXXX-XXXX`,
 valid 10 minutes. The viewer normalizes what was typed: upper-case, drop `-` and spaces, `O`→`0`,
 `I`/`L`→`1`; anything else is invalid (`vectors/codes.json`). Codes come from the installer, the admin
-command `enroll-code` (both through the admin pipe, section 5: elevated administrators only), or a **direct**
-session (`enroll-code-request`, gives a relay code). PPM never issues one. Codes live only in the service's memory.
+command `enroll-code` (both through the admin pipe, section 5: elevated administrators only), or a session with
+full rights: **direct** or **relay**, never the tunnel door (`enroll-code-request`, gives a relay code, at most
+three per session, then `blocked{rate-limited}`). PPM never issues one. Codes live only in the service's memory,
+and each remembers who asked for it: the enrollment it leads to logs `<Path> passkey enrolled: <id> (<name>) with
+a code from <issuer>`, the issuer being `an administrator (admin pipe)` or `<Path> passkey <id> (<name>)`.
+
+An enrollment link carries the code in its fragment, which no server sees: `https://<PPM>/?consoleHostEnrol=relay#code=<code>`
+for the relay (PPM opens Remote Desktop on the relay and fills the code in), `<service page>/#code=<code>` for the
+direct path and the tunnel door. `enroll-code` prints it as a QR code under its JSON reply when the page is known:
+the relay's needs PPM's address (`enroll-code relay <https://address>`, admin pipe `ppmOrigin`, checked like a relay
+viewer's origin), else the address the newest relay passkey was enrolled on.
 
 - `codeKey = HKDF-SHA-256(ikm = normalized code (ASCII), salt = th, info = "ppm-console-host/1 enroll-code")`, 32 bytes;
 - `codeProof = HMAC-SHA-256(codeKey, "ppm-console-host/1 enroll-client" || 0x00 || th)`;
@@ -222,7 +231,7 @@ that surface is open. Releases always pass. A session with full rights never ask
 | `ack{seq}` | Last video `seq` drawn; drives congestion control (see How the service sends video). A viewer that never acks is never treated as congested |
 | `keyframe` | Ask for a keyframe (decoder reset) |
 | `ping{n}` | Answered by `pong{n}` |
-| `enroll-code-request` | Direct sessions only: get a relay enrollment code |
+| `enroll-code-request` | Direct and relay sessions: get a relay enrollment code (three per session; the tunnel door gets `blocked{needs-direct}`) |
 | `confirm-begin` | A capped session: ask for a confirmation of the current sensitive surface (section 3.1, not offered) |
 | `confirm{n, credId, authenticatorData, clientDataJSON, signature}` | A capped session: the passkey assertion for confirmation `n` |
 

@@ -21,6 +21,7 @@ pub mod cursor_overlay;
 pub mod dev_screen;
 pub mod displays;
 pub mod enroll_codes;
+pub mod enroll_qr;
 pub mod expiry;
 pub mod frame_link;
 pub mod gatekeeper;

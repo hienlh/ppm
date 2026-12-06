@@ -19,24 +19,23 @@ import { currentViewerScreen } from "@/remote-viewer/use-remote-viewer-screen";
 import { useRemoteDesktopMobileOpenState } from "./use-remote-desktop-mobile-open-state";
 import { remoteDesktopContainer } from "./remote-desktop-container-choice";
 
-export function useOpenRemoteDesktop(): () => void {
-  const openWindow = useWindowStore((s) => s.open);
-  const focusWindow = useWindowStore((s) => s.focus);
-  const closeWindow = useWindowStore((s) => s.close);
-  const openMobileSheet = useRemoteDesktopMobileOpenState((s) => s.open);
+/** Open it from anywhere: a click, or an address that asked for Remote Desktop. */
+export function openRemoteDesktop(): void {
+  const store = useWindowStore.getState();
+  const windows = Object.values(store.windows).filter((w) => w.kind === "remote-desktop");
+  const where = remoteDesktopContainer({
+    phoneWidth: isMobileDevice(),
+    touchScreen: currentViewerScreen(useSettingsStore.getState().remoteDesktopViewerScreen) === "mobile",
+    windowOpen: windows.length > 0,
+  });
+  if (where === "sheet") {
+    // The host takes one session: a window left open would compete with the sheet for it.
+    for (const w of windows) store.close(w.id);
+    useRemoteDesktopMobileOpenState.getState().open();
+  } else if (where === "focus-window") store.focus(windows[0]!.id);
+  else store.open("remote-desktop");
+}
 
-  return useCallback(() => {
-    const windows = Object.values(useWindowStore.getState().windows).filter((w) => w.kind === "remote-desktop");
-    const where = remoteDesktopContainer({
-      phoneWidth: isMobileDevice(),
-      touchScreen: currentViewerScreen(useSettingsStore.getState().remoteDesktopViewerScreen) === "mobile",
-      windowOpen: windows.length > 0,
-    });
-    if (where === "sheet") {
-      // The host takes one session: a window left open would compete with the sheet for it.
-      for (const w of windows) closeWindow(w.id);
-      openMobileSheet();
-    } else if (where === "focus-window") focusWindow(windows[0]!.id);
-    else openWindow("remote-desktop");
-  }, [openWindow, focusWindow, closeWindow, openMobileSheet]);
+export function useOpenRemoteDesktop(): () => void {
+  return useCallback(() => openRemoteDesktop(), []);
 }

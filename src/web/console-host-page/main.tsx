@@ -21,9 +21,20 @@ import {
   CONSOLE_HOST_MESSAGE_TYPE, FILE_DROP_MESSAGE_TYPE, FILE_PULL_MESSAGE_TYPE, parseParentMessage, postToParent,
 } from "./embed-messages";
 import { readConsoleDoor } from "./console-door";
+import { addressWithoutEnrolLink, holdEnrolCode, parseEnrolLink } from "@/remote-viewer/console-host/console-host-enrol-link";
 
 const door = readConsoleDoor(document);
 const embedded = location.pathname.replace(/\/+$/, "").endsWith("/embed") && window.parent !== window;
+
+// Opened from an enrolment QR code (`/#code=…`): the enrol form for this page's door gets the code,
+// and the address loses it at once. Never from the embedded page, whose address PPM chose.
+if (!embedded) {
+  const link = parseEnrolLink(location.search, location.hash);
+  if (link) {
+    holdEnrolCode({ path: link.path ?? door, code: link.code });
+    history.replaceState(null, "", addressWithoutEnrolLink(location.href));
+  }
+}
 
 function ConsoleHostPage() {
   const settings = useLocalViewerSettings();

@@ -553,8 +553,24 @@ describe("service transport against the mock console host", () => {
     expect(m.expiresAt).toBeGreaterThan(Date.now());
   });
 
-  test("the relay is not told it may ask for one", async () => {
+  test("a relay session may ask for one too, three at most", async () => {
     const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    expect(s.session()!.caps.enrollCode).toBe(true);
+    for (let i = 1; i <= 3; i++) {
+      await t.send({ t: "enroll-code-request" });
+      await until(() => s.messages.filter((m) => m.t === "enroll-code").length === i);
+    }
+    await t.send({ t: "enroll-code-request" });
+    await until(() => s.messages.some((m) => m.t === "blocked"));
+    expect(s.messages.find((m) => m.t === "blocked")).toMatchObject({ reason: "rate-limited" });
+  });
+
+  test("the tunnel door is not told it may ask for one", async () => {
+    const s = await setup("tunnel");
     const t = s.make();
     await t.connect();
     await until(() => t.currentState === "needs-enroll");
