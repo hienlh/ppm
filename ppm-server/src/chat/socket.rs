@@ -1300,7 +1300,8 @@ impl Chats {
     /// which no CLI that is alive between turns has, so that branch never runs and is not ported.
     pub(crate) fn mcp_signed_in(&self, server_name: &str) {
         for (_, handle) in self.entries() {
-            if handle.is_deleted() {
+            // An internal turn (group, schedule, proxy) is not in TS's `activeSessions`.
+            if handle.is_deleted() || handle.preview.lock().unwrap().origin == Some(crate::assistant::full_mode::TurnOrigin::Internal) {
                 continue;
             }
             let rest = {
@@ -3511,7 +3512,15 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
     };
     let mut offered=std::collections::HashSet::<String>::new();
     let mut rx = h.events.subscribe();
-    let mut initial = h.state.lock().unwrap().clone();
+    let mut initial = {
+        let mut state = h.state.lock().unwrap();
+        let initial = state.clone();
+        // TS greets a new entry without `mcpNeedsAuth`; every later greeting sends `mcpNeedsAuth ?? []`.
+        if state.get("mcpNeedsAuth").is_none() {
+            state["mcpNeedsAuth"] = json!([]);
+        }
+        initial
+    };
     enrich_initial_state(&server, &mut initial, h.provider, assistant).await;
     if ws
         .send(Message::Text(initial.to_string().into()))
@@ -5313,7 +5322,10 @@ impl Turn {
                         let needs_auth:Vec<_>=f["mcp_servers"].as_array().into_iter().flatten()
                             .filter(|entry|entry["status"]=="needs-auth")
                             .filter_map(|entry|entry["name"].as_str()).collect();
-                        self.state.lock().unwrap()["mcpNeedsAuth"]=json!(needs_auth);
+                        // TS runs internal turns (group, schedule, proxy) outside `activeSessions`: their `init` is no chat's list.
+                        if self.preview.lock().unwrap().origin!=Some(crate::assistant::full_mode::TurnOrigin::Internal){
+                            self.state.lock().unwrap()["mcpNeedsAuth"]=json!(needs_auth);
+                        }
                         self.emit(json!({"type":"mcp_status","needsAuth":needs_auth}));
                         if let Some(servers)=f["mcp_servers"].as_array(){
                             // A server that was connected and now needs a sign-in stopped working mid-session (`serversThatLostSignIn`).

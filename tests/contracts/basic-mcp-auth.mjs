@@ -24,7 +24,7 @@ function fakeServer() {
       if (url.pathname === "/register") { const b = await req.json().catch(() => ({})); return json({ client_id: "fake-client", redirect_uris: b.redirect_uris ?? [], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }, 201); }
       if (url.pathname === "/token") return json({ access_token: "good-token", token_type: "Bearer", expires_in: 3600, refresh_token: "refresh-token" });
       if (url.pathname === "/mcp") {
-        if (req.headers.get("authorization") !== "Bearer good-token") return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "Content-Type": "application/json", "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` } });
+        if (url.searchParams.get("s") === "stale" || req.headers.get("authorization") !== "Bearer good-token") return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "Content-Type": "application/json", "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` } });
         if (req.method === "GET" || req.method === "DELETE") return new Response(null, { status: 405 });
         const msg = await req.json().catch(() => ({}));
         if (msg.id === undefined) return new Response(null, { status: 202 });
@@ -48,6 +48,8 @@ cfg.mcpServers = { ...(cfg.mcpServers ?? {}) };
 for (const side of ["ts", "rs"]) for (const n of ["a", "b", "c", "d", "e"]) cfg.mcpServers[`oauthy-${side}-${n}`] = { type: "http", url: fakes[side].origin + "/mcp?s=" + n };
 // The server a chat that is already open gets signed in to (the "sign-in reaches open chats" scenario at the end).
 for (const side of ["ts", "rs"]) cfg.mcpServers["signsync-" + side] = { type: "http", url: fakes[side].origin + "/mcp?s=sync" };
+// One that keeps refusing the token a sign-in gets, so the chat's CLI still calls it needs-auth after the reconnect.
+for (const side of ["ts", "rs"]) cfg.mcpServers["signstale-" + side] = { type: "http", url: fakes[side].origin + "/mcp?s=stale" };
 // Invalid configs that validateMcpConfig must filter out before handing them to Claude.
 cfg.mcpServers["invalid-ftp"] = { type: "http", url: "ftp://bad.example/mcp" };
 cfg.mcpServers["invalid-empty-cmd"] = { type: "stdio", command: "" };
@@ -289,6 +291,19 @@ for (const [label, body] of [["no body", undefined], ["a blank url", { url: "  "
     sync[side].quiet.ws = ws;
   }
   await Bun.sleep(500);
+  {
+    const first = (side) => { const f = sync[side].quiet.frames.find((x) => x.type === "session_state"); return f ? { has: "mcpNeedsAuth" in f, list: f.mcpNeedsAuth } : null; };
+    same("a new chat's first greeting, before any turn", first("ts"), first("rs"));
+    // TS creates the entry on that first greeting; every later one says `mcpNeedsAuth ?? []`
+    const later = {};
+    for (const side of ["ts", "rs"]) later[side] = await new Promise((resolve) => {
+      const ws = new WebSocket("ws://127.0.0.1:" + (side === "ts" ? process.env.PPM_REF_PORT : process.env.PPM_RS_PORT) + "/ws/project/syncproj/chat/" + sync[side].quiet.id + "?providerId=claude&token=" + encodeURIComponent(tokens[side]));
+      const timer = setTimeout(() => { ws.close(); resolve(null); }, 5000);
+      ws.onmessage = (e) => { const f = JSON.parse(e.data); if (f.type === "session_state") { clearTimeout(timer); ws.close(); resolve({ has: "mcpNeedsAuth" in f, list: f.mcpNeedsAuth }); } };
+    });
+    same("a later greeting before any turn carries an empty list", later.ts, later.rs);
+    check("the later greeting has the list", later.ts?.has === true, later);
+  }
   same("the open chat lists the server as needing a sign-in", lists("ts"), lists("rs"));
   check("the open chat's list names the server", lists("ts").at(-1)?.length === 1 && lists("rs").at(-1)?.length === 1, { ts: lists("ts"), rs: lists("rs") });
   const greet = (side) => new Promise((resolve) => {
@@ -330,6 +345,32 @@ for (const [label, body] of [["no body", undefined], ["a blank url", { url: "  "
   for (const side of ["ts", "rs"]) sync[side].greeted = await greet(side);
   same("after the sign-in a new client's greeting carries the chat's list", greetedList("ts", sync.ts.greeted), greetedList("rs", sync.rs.greeted));
   check("the greeting no longer names the server", (sync.ts.greeted ?? []).every((n) => n !== server("ts")) && (sync.rs.greeted ?? []).every((n) => n !== server("rs")), { ts: sync.ts.greeted, rs: sync.rs.greeted });
+  // the chat's CLI still calls the server needs-auth after the reconnect: it goes back on the list, and the clients are told again
+  {
+    const stale = (side) => "signstale-" + side;
+    const staleLists = (side, from) => sync[side].frames.slice(from).filter((f) => f.type === "mcp_status").map((f) => f.needsAuth.filter((n) => n === stale(side)).map(() => "STALE"));
+    check("the open chat lists the server that will stay refused", sync.ts.frames.filter((f) => f.type === "mcp_status").at(-1)?.needsAuth.includes(stale("ts")) && sync.rs.frames.filter((f) => f.type === "mcp_status").at(-1)?.needsAuth.includes(stale("rs")),
+      { ts: sync.ts.frames.filter((f) => f.type === "mcp_status").at(-1), rs: sync.rs.frames.filter((f) => f.type === "mcp_status").at(-1) });
+    const from = { ts: sync.ts.frames.length, rs: sync.rs.frames.length };
+    for (const side of ["ts", "rs"]) {
+      const st = await call(side, "/api/mcp-auth/start", "POST", { server: stale(side) });
+      check("the sign-in to the refusing server started (" + side + ")", Boolean(st.body.data?.authUrl), st.body);
+      if (!st.body.data?.authUrl) continue;
+      const link = authOf(st);
+      const target = new URL(link.searchParams.get("redirect_uri"));
+      target.searchParams.set("code", "the-code");
+      target.searchParams.set("state", link.searchParams.get("state"));
+      const done = await call(side, "/api/mcp-auth/flows/" + st.body.data.id + "/callback", "POST", { url: target.href });
+      check("the sign-in to the refusing server finished (" + side + ")", done.body.data?.status === "done", done.body);
+    }
+    for (let i = 0; i < 60 && !(staleLists("ts", from.ts).length >= 2 && staleLists("rs", from.rs).length >= 2); i++) await Bun.sleep(250);
+    await Bun.sleep(2000);
+    same("the refused server leaves the list, then comes back on it", staleLists("ts", from.ts), staleLists("rs", from.rs));
+    check("it leaves first and comes back after the reconnect", JSON.stringify(staleLists("ts", from.ts)) === JSON.stringify([[], ["STALE"]]), staleLists("ts", from.ts));
+    const again = { ts: await greet("ts"), rs: await greet("rs") };
+    const named = (side) => (again[side] ?? []).filter((n) => n === stale(side)).map(() => "STALE");
+    same("a new client's greeting names the refused server again", named("ts"), named("rs"));
+  }
   for (const side of ["ts", "rs"]) { sync[side].ws.close(); sync[side].quiet.ws.close(); }
 }
 finish("basic-mcp-auth");
