@@ -25,6 +25,12 @@ it sees every screen but acts only on the normal desktop), `-Codec h264|jpeg` (`
 H.264 encoder), `-Ui <folder>` (the viewer package, default `<Source>\ui`; `-NoUi` installs without a
 page), `-NoStart`.
 
+A released viewer package carries its signature, `manifest.json.minisig`, beside the manifest. The
+installer accepts that one file under that exact name (anything else the manifest does not list is
+refused, as before) and does not copy it: the installed `ui\` holds the manifest and its files only.
+`native\ppm-console-host\tests\packaging\test-ui-package.ps1` (kept outside `packaging\`, which ships;
+read-only, temp folders) checks this.
+
 ## Ctrl+Alt+Del (a separate step)
 
 ```powershell

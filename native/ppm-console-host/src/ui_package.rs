@@ -4,8 +4,12 @@
 //! folder that does not match its manifest is not served at all.
 //!
 //! The same rules a signed package will follow: flat names from a short alphabet, no `..`, no
-//! subfolders, no file the manifest does not list, sizes capped.
+//! subfolders, no file the manifest does not list, sizes capped. The one file besides the manifest
+//! the folder may hold is the release signature, `manifest.json.minisig`: a released package is
+//! the folder plus its signature. It is allowed only under that exact name, as a plain file, and is
+//! never one of the files the manifest lists or the service serves.
 
+use crate::signed_package::SIGNATURE;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -52,6 +56,7 @@ pub fn valid_name(name: &str) -> bool {
         && !name.contains("..")
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         && !name.eq_ignore_ascii_case("manifest.json")
+        && !name.eq_ignore_ascii_case(SIGNATURE)
 }
 
 pub fn content_type(name: &str) -> &'static str {
@@ -128,9 +133,18 @@ impl UiPackage {
             }
             files.insert(f.path.clone(), bytes);
         }
-        // Nothing in the folder that the manifest does not list.
+        // Nothing in the folder that the manifest does not list, except the manifest itself and the
+        // release signature beside it (exact name, a plain file; it is never read or served here).
         for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
-            let name = entry.map_err(|e| e.to_string())?.file_name().to_string_lossy().to_string();
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == SIGNATURE {
+                let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| format!("{name}: {e}"))?;
+                if !meta.is_file() {
+                    return Err(format!("{name} is not a plain file"));
+                }
+                continue;
+            }
             if name != "manifest.json" && !files.contains_key(&name) {
                 return Err(format!("{name} is in the folder but not in the manifest"));
             }
@@ -197,7 +211,7 @@ mod tests {
         assert_eq!(p.file_for("/").unwrap(), (&b"<html>"[..], "text/html; charset=utf-8"));
         assert_eq!(p.file_for("/embed?x=1").unwrap().0, b"<html>", "embed falls back to index");
         assert_eq!(p.file_for("/viewer-1.js").unwrap().1, "text/javascript; charset=utf-8");
-        for bad in ["/manifest.json", "/../config.json", "/missing.js", "/a/b.js", "//index.html", "/.hidden"] {
+        for bad in ["/manifest.json", "/manifest.json.minisig", "/../config.json", "/missing.js", "/a/b.js", "//index.html", "/.hidden"] {
             assert!(p.file_for(bad).is_none(), "{bad}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -239,9 +253,48 @@ mod tests {
         for ok in ["index.html", "viewer-IyLFa1qs.js", "a_b.woff2"] {
             assert!(valid_name(ok), "{ok}");
         }
-        for bad in ["", ".env", "a/b", "a\\b", "..", "a..b", "manifest.json", "c:x", "a b"] {
+        for bad in ["", ".env", "a/b", "a\\b", "..", "a..b", "manifest.json", "manifest.json.minisig", "MANIFEST.JSON.MINISIG", "c:x", "a b"] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    /// A released package carries its signature beside the manifest: that one file is allowed, and
+    /// it is not served.
+    #[test]
+    fn the_release_signature_beside_the_manifest_is_allowed() {
+        let dir = folder("signed");
+        good(&dir);
+        std::fs::write(dir.join(SIGNATURE), b"untrusted comment: x\nRWQ...\n").unwrap();
+        let p = UiPackage::load(&dir, 1).unwrap();
+        assert!(p.file_for("/manifest.json.minisig").is_none(), "the signature is never served");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Only that exact name, only as a file, and never smuggled in as a listed file: anything else
+    /// beside the signature still refuses the package.
+    #[test]
+    fn the_signature_opens_no_door_for_anything_else() {
+        let damages: Vec<(&str, Box<dyn Fn(&Path)>)> = vec![
+            ("signed-plus-extra", Box::new(|d: &Path| {
+                std::fs::write(d.join(SIGNATURE), b"sig").unwrap();
+                std::fs::write(d.join("extra.js"), b"x").unwrap();
+            })),
+            ("other-signature-name", Box::new(|d: &Path| std::fs::write(d.join("index.html.minisig"), b"sig").unwrap())),
+            ("signature-folder", Box::new(|d: &Path| std::fs::create_dir(d.join(SIGNATURE)).unwrap())),
+        ];
+        for (tag, damage) in damages {
+            let dir = folder(tag);
+            good(&dir);
+            damage(&dir);
+            assert!(UiPackage::load(&dir, 1).is_err(), "{tag} was accepted");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // A manifest that lists the signature as one of its files is refused, so it can never be
+        // served or copied as part of the page.
+        let dir = folder("listed-signature");
+        write_package(&dir, &[("index.html", b"<html>"), (SIGNATURE, b"sig")], |_| {});
+        assert!(UiPackage::load(&dir, 1).is_err(), "a listed signature was accepted");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The real viewer package, when present, passes as it is.

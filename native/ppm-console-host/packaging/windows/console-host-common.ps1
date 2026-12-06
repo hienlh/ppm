@@ -123,7 +123,11 @@ function Invoke-ConsoleHostExe([string[]]$Arguments) {
 
 # Checks a viewer package folder the way the service does before serving it: manifest.json names
 # ppm-console-ui, every listed file is a plain file (no link) with a flat name, the stated size and
-# SHA-256, index.html is among them, and the folder holds nothing the manifest does not list.
+# SHA-256, index.html is among them, and the folder holds nothing the manifest does not list. The one
+# exception is the release signature beside the manifest, manifest.json.minisig (a released package
+# is the folder plus its signature): allowed under that exact name as a plain file, never listed in
+# the manifest, and never copied by Copy-UiPackage.
+$UiSignatureName = 'manifest.json.minisig'
 function Test-UiPackage([string]$Dir) {
   $problems = @()
   $m = $null
@@ -137,7 +141,7 @@ function Test-UiPackage([string]$Dir) {
     if ($m.name -ne 'ppm-console-ui') { $problems += "manifest names $($m.name), not ppm-console-ui" }
     foreach ($f in @($m.files)) {
       $name = [string]$f.path
-      if ($name -cnotmatch '^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$' -or $name.Contains('..') -or $name -ieq 'manifest.json') { $problems += "file name '$name' is not allowed"; continue }
+      if ($name -cnotmatch '^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$' -or $name.Contains('..') -or $name -ieq 'manifest.json' -or $name -ieq $UiSignatureName) { $problems += "file name '$name' is not allowed"; continue }
       if ($listed.ContainsKey($name)) { $problems += "$name is listed twice"; continue }
       $listed[$name] = $true
       $item = Get-Item -LiteralPath (Join-Path $Dir $name) -Force -ErrorAction SilentlyContinue
@@ -148,6 +152,10 @@ function Test-UiPackage([string]$Dir) {
     }
     if (-not $listed.ContainsKey('index.html')) { $problems += 'no index.html' }
     foreach ($c in Get-ChildItem -LiteralPath $Dir -Force) {
+      if ($c.Name -ceq $UiSignatureName) {
+        if ($c.PSIsContainer -or ($c.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $problems += "$($c.Name) is not a plain file" }
+        continue
+      }
       if ($c.Name -cne 'manifest.json' -and -not $listed.ContainsKey($c.Name)) { $problems += "$($c.Name) is in the folder but not in the manifest" }
     }
   }
@@ -159,7 +167,8 @@ function Test-UiPackage([string]$Dir) {
   }
 }
 
-# Copies exactly the manifest and the files it lists (nothing else in the source folder).
+# Copies exactly the manifest and the files it lists (nothing else in the source folder; the release
+# signature stays behind, since the installed folder is checked by hash and never re-verified).
 function Copy-UiPackage([string]$From, [string]$To) {
   $m = Get-Content -LiteralPath (Join-Path $From 'manifest.json') -Raw | ConvertFrom-Json
   New-Item -ItemType Directory -Path $To -Force | Out-Null
