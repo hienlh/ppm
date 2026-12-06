@@ -22,7 +22,7 @@ import {
 import { autoVocabulary, clearAutoVocabularyCache } from "../../services/voice-message/voice-auto-vocabulary-sources.ts";
 import { whisperPromptPreview } from "../../services/voice-message/voice-vocabulary.ts";
 import { isFaded } from "../../services/voice-message/voice-learned-fade.ts";
-import { VOICE_SURFACES, WHISPER_PROMPT_MAX_CHARS, type VoiceSurface } from "../../shared/voice-message.ts";
+import { VOICE_SURFACES, WHISPER_PROMPT_MAX_CHARS, isVoiceLanguage, type VoiceSurface } from "../../shared/voice-message.ts";
 
 export interface VoiceRouteDeps {
   broadcast: (event: unknown) => void;
@@ -66,6 +66,7 @@ async function settingsView(project: string | undefined, whisperReady: boolean) 
     learnFromChat: config.learn_from_chat,
     weeklySummary: config.weekly_summary,
     vietnameseFixes: config.vietnamese_fixes,
+    language: config.language,
     words: config.words,
     projectWords: own.words,
     // A faded word is gone from the list even before the next voice message prunes the row.
@@ -106,6 +107,10 @@ function parsePatch(body: unknown): VoiceSettingsPatch | string {
       out[surface as VoiceSurface] = value;
     }
     patch.transcriptFix = out;
+  }
+  if (b.language !== undefined) {
+    if (!isVoiceLanguage(b.language)) return "language must be \"auto\" or a two-letter code";
+    patch.language = b.language;
   }
   for (const key of ["words", "projectWords", "removeLearned", "restoreBlocked", "skipLearning"] as const) {
     const value = b[key];

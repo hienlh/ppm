@@ -56,10 +56,17 @@ export interface FeatureIntro {
  * `web_browser`: `web_browser.enabled`. `telegram_card_desk`: `clawbot.card_desk`.
  * `agent_org`: `agent_org.enabled`. `smart_approvals`: `smart_approvals.enabled`; on also moves Ask
  * chats to Smart, makes Smart every provider's default and turns on remembered approvals.
+ * `voice_replies`: `voice_reply.enabled`, asked only once voice messages are on, as self-learning is.
  */
 export type FeatureIntroSetting =
   | "assistant_permission_mode" | "voice_messages" | "voice_self_learning" | "assistant_settings_tools" | "remembered_approvals"
-  | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals";
+  | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals" | "voice_replies";
+
+/**
+ * Settings that matter little until voice messages are on: the new-features screen asks about
+ * them only beside voice messages, or once those are on. Settings itself still switches them freely.
+ */
+export const VOICE_DEPENDENT_SETTINGS: readonly FeatureIntroSetting[] = ["voice_self_learning", "voice_replies"];
 
 export const FEATURE_INTROS: readonly FeatureIntro[] = [
   {
@@ -127,6 +134,18 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     setting: "voice_self_learning",
     since: "2026-11",
     recommended: "on", // stays on this machine; means nothing until voice messages are on
+  },
+  {
+    id: "voice-replies-2026-12",
+    title: "Auto-listen to answers",
+    body: "Once the voice engine is installed (Settings → Voice Input), every answer has a Listen button beside Reply "
+      + "that reads a short spoken version of it on this machine. Turn this on to have the answer to each voice message "
+      + "read aloud and played by itself, and sent as a voice note on the PPM Assistant's Telegram bot. The written "
+      + "answer stays as it is; each spoken version uses one short Claude Haiku call.",
+    tools: [],
+    setting: "voice_replies",
+    since: "2026-12",
+    recommended: "off", // spends a Haiku call per answer on the user's account without being asked
   },
   {
     id: "assistant-settings-tools-2026-11",

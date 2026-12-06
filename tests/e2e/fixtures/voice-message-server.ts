@@ -12,6 +12,11 @@
  * PPM_VOICE_MODE=telegram also starts the PPM Assistant's Telegram bridge against the fake Bot API
  * (tests/e2e/fixtures/fake-telegram-server.ts, started by the driver) through the same setup the
  * Assistant fixture uses; the Assistant's own provider is this scripted one.
+ *
+ * PPM_VOICE_REPLY_ARCHIVES=<dir> turns voice replies on (tests/e2e/voice-reply-e2e.mjs): the real
+ * engine is installed through the real install path, its downloads served from that folder (the
+ * pinned archives, under their release names, checked against their pinned SHA-256), and the real
+ * follower reads answers aloud with it. Haiku's spoken version is scripted (`POST /__voice-test/spoken`).
  */
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
@@ -110,7 +115,9 @@ export const LEARN_PAIRS = [{ from: "hô nô", to: "Hono" }];
 const turns: Array<{ sessionId: string; message: string; images: number; at: string }> = [];
 /** What the scripted provider answers; a test sets it to answer with a "Hiểu là" line. */
 let nextReply = "Noted.";
-const haikuCalls: Array<{ kind: "cleanup" | "learn" | "unknown"; ok: boolean; at: string }> = [];
+const haikuCalls: Array<{ kind: "cleanup" | "learn" | "spoken" | "unknown"; ok: boolean; at: string }> = [];
+/** What the scripted Haiku answers when a voice reply asks for the answer's spoken version. */
+let spokenReply = { lang: "vi", spoken: "Dạ anh, em đã sửa xong lỗi middleware rồi ạ. Còn ba việc nhỏ nữa, anh xem ở bản chữ nhé." };
 let cleanupMode: "ok" | "throw" = "ok";
 
 class VoiceTestProvider extends MockProvider {
@@ -150,6 +157,10 @@ class VoiceTestProvider extends MockProvider {
     if (system.includes("corrected a speech-to-text transcript")) {
       haikuCalls.push({ kind: "learn", ok: true, at });
       return { text: JSON.stringify({ pairs: LEARN_PAIRS }), ...usage };
+    }
+    if (system.includes("spoken version that a text-to-speech voice will read")) {
+      haikuCalls.push({ kind: "spoken", ok: true, at });
+      return { text: JSON.stringify(spokenReply), ...usage };
     }
     haikuCalls.push({ kind: "unknown", ok: false, at });
     throw new Error("Unexpected prompt in the voice test");
@@ -214,6 +225,16 @@ async function testRoute(req: Request, path: string): Promise<Response> {
     const { getMainSession } = await import("../../../src/services/assistant/assistant-main-session");
     return json({ main: getMainSession() });
   }
+  if (path === "/spoken" && req.method === "POST") {
+    spokenReply = { lang: String(body.lang ?? "vi"), spoken: String(body.spoken ?? "") };
+    return json({ spokenReply });
+  }
+  if (path === "/voice-reply") {
+    const { getTtsStatus } = await import("../../../src/services/text-to-speech/tts-install.service");
+    const { readVoiceReplySettings, updateVoiceReplySettings } = await import("../../../src/services/voice-reply/voice-reply-settings");
+    if (req.method === "POST") updateVoiceReplySettings(body as never);
+    return json({ status: getTtsStatus(), settings: readVoiceReplySettings(), installError: ttsInstallError });
+  }
   if (path === "/voice-enabled" && req.method === "POST") {
     const { updateVoiceSettings } = await import("../../../src/services/voice-message/voice-settings");
     return json({ enabled: updateVoiceSettings({ enabled: body.enabled === true }).enabled ?? null });
@@ -226,6 +247,34 @@ let telegram: Awaited<ReturnType<(typeof import("./assistant-telegram-fixture-se
 if (telegramMode) {
   const { setupFakeTelegram } = await import("./assistant-telegram-fixture-setup");
   telegram = await setupFakeTelegram({ resuming: false });
+}
+
+// Voice replies: the real engine, installed through the real install path from local archives.
+let ttsInstallError: string | null = null;
+const replyArchives = process.env.PPM_VOICE_REPLY_ARCHIVES;
+if (replyArchives) {
+  const { startTtsInstall, getTtsStatus } = await import("../../../src/services/text-to-speech/tts-install.service");
+  const { updateVoiceReplySettings } = await import("../../../src/services/voice-reply/voice-reply-settings");
+  const { startVoiceReplies } = await import("../../../src/server/voice-reply-startup");
+  const { broadcastGlobalEvent } = await import("../../../src/server/ws/global");
+  const { basename } = await import("node:path");
+  // Served from the folder under the release's own file name; anything else is a 404, as GitHub would answer.
+  const localFetch = (async (url: string | URL) => {
+    const file = Bun.file(join(replyArchives, basename(new URL(String(url)).pathname)));
+    return (await file.exists()) ? new Response(file, { headers: { "content-length": String(file.size) } }) : new Response("not found", { status: 404 });
+  }) as unknown as typeof fetch;
+  updateVoiceReplySettings({ enabled: true });
+  startVoiceReplies({ broadcast: broadcastGlobalEvent });
+  try {
+    startTtsInstall("supertonic-3", true, { fetchFn: localFetch });
+  } catch (e) {
+    ttsInstallError = (e as Error).message;
+  }
+  void (async () => {
+    while (!getTtsStatus().job?.done) await Bun.sleep(250);
+    ttsInstallError ??= getTtsStatus().job?.error ?? null;
+    console.log(`voice reply engine: ${ttsInstallError ? `install failed: ${ttsInstallError}` : "installed"}`);
+  })();
 }
 
 type SocketData = { type: "health" | "global" | "chat" | "terminal"; sessionId?: string; projectName?: string; id?: string; cwd?: string };

@@ -11,7 +11,7 @@ const base = (id: string) => `/api/feature-intros/${encodeURIComponent(id)}`;
 
 const KNOWN_SETTINGS: readonly FeatureIntroSetting[] = [
   "assistant_permission_mode", "voice_messages", "voice_self_learning", "assistant_settings_tools", "remembered_approvals",
-  "web_browser", "telegram_card_desk", "agent_org", "smart_approvals",
+  "web_browser", "telegram_card_desk", "agent_org", "smart_approvals", "voice_replies",
 ];
 const isKnownSetting = (value: unknown): value is FeatureIntroSetting =>
   typeof value === "string" && (KNOWN_SETTINGS as readonly string[]).includes(value);
@@ -25,7 +25,7 @@ export function featureIntroSettingsLink(intro: Pick<FeatureIntro, "setting">): 
   if (intro.setting === "agent_org") return null;
   if (intro.setting === "remembered_approvals" || intro.setting === "smart_approvals") return { category: "approvals", label: "Choose in Settings → Approvals instead" };
   if (intro.setting === "web_browser") return { category: "web-browser", label: "Choose in Settings → Web Browser instead" };
-  if (intro.setting === "voice_messages" || intro.setting === "voice_self_learning") {
+  if (intro.setting === "voice_messages" || intro.setting === "voice_self_learning" || intro.setting === "voice_replies") {
     return { category: "voice", label: "Choose in Settings → Voice Input instead" };
   }
   if (intro.setting === "assistant_permission_mode") return { category: "assistant", label: "Choose in Settings → PPM Assistant instead" };

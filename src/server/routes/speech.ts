@@ -1,7 +1,7 @@
 /**
  * Speech-to-text on the host: install status, the install/uninstall buttons in
- * Settings, the transcribe door the chat mic posts a WAV to, and voice messages
- * (`speech-voice-message.ts`).
+ * Settings, the transcribe door the chat mic posts a WAV to, voice messages
+ * (`speech-voice-message.ts`) and voice replies (`speech-voice-reply.ts`).
  *
  * Mounted under `/api`, so every route here is already behind `authMiddleware`.
  */
@@ -23,6 +23,7 @@ import { findWhisperBinary, whisperModelDir } from "../../services/speech-to-tex
 import { transcribeTest, transcribeWav } from "../../services/speech-to-text/whisper-transcribe.service.ts";
 import { broadcastGlobalEvent } from "../ws/global.ts";
 import { defaultVoiceRouteDeps, registerVoiceMessageRoutes, type VoiceRouteDeps } from "./speech-voice-message.ts";
+import { registerVoiceReplyRoutes } from "./speech-voice-reply.ts";
 
 /** 16 kHz mono 16-bit is 32 KB/s, so this is about 13 minutes of speech. */
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
@@ -150,6 +151,7 @@ export function createSpeechRoutes(voiceDeps: VoiceRouteDeps = defaultVoiceRoute
   });
 
   registerVoiceMessageRoutes(speechRoutes, voiceDeps);
+  registerVoiceReplyRoutes(speechRoutes, voiceDeps.broadcast);
   return speechRoutes;
 }
 

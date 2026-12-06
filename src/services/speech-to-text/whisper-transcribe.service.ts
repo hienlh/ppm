@@ -10,7 +10,7 @@
  * same cores, turning two five-second waits into two twelve-second ones.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import { isInventedLine } from "./whisper-hallucinations.ts";
@@ -76,7 +76,7 @@ const MAX_PROMPT_CHARS = 1_000;
  */
 export function whisperArgs(
   binary: string, wavPath: string, modelPath: string, language: string, prompt?: string,
-  opts: { carryPrompt?: boolean; noGpu?: boolean } = {},
+  opts: { carryPrompt?: boolean; noGpu?: boolean; jsonBase?: string } = {},
 ): string[] {
   const hint = prompt?.replace(/\s+/g, " ").trim().slice(0, MAX_PROMPT_CHARS) ?? "";
   return [
@@ -94,6 +94,9 @@ export function whisperArgs(
     ...(hint && opts.carryPrompt ? ["--carry-initial-prompt"] : []),
     // `-ng` is in every whisper-cli, CPU builds included, so it is safe whichever build runs.
     ...(opts.noGpu ? ["-ng"] : []),
+    // Also writes `<jsonBase>.json`, whose `result.language` says which language Whisper heard;
+    // the text on stdout is unchanged.
+    ...(opts.jsonBase ? ["-oj", "-of", opts.jsonBase] : []),
   ];
 }
 
@@ -139,6 +142,8 @@ export interface TranscribeResult {
   backend?: WhisperBackend | null;
   /** The GPU run failed and the text came from the CPU retry. */
   fellBack?: boolean;
+  /** With `language` "auto": the two-letter code Whisper said it heard. */
+  language?: string;
 }
 
 /** Throws when Whisper is not installed, the run fails, or it outruns the timeout. */
@@ -172,8 +177,9 @@ async function runOnce(
   let fellBack = false;
   const started = Date.now();
   try {
+    const jsonBase = language === "auto" ? wavPath.replace(/\.wav$/, "") : undefined;
     const cmd = (noGpu: boolean) =>
-      whisperArgs(binary.path, wavPath, resolve(whisperModelDir(), model.file), language, prompt, { carryPrompt, noGpu });
+      whisperArgs(binary.path, wavPath, resolve(whisperModelDir(), model.file), language, prompt, { carryPrompt, noGpu, jsonBase });
     let run = await runWhisper(cmd(!useGpu));
     // PPM's CPU build needs no probe to know it has no GPU to lose.
     const backend = probeFor(binary)?.backend ?? (installedBuild(binary) === "cpu" ? "none" : null);
@@ -192,9 +198,21 @@ async function runOnce(
     if (run.code !== 0) throw new Error(`whisper-cli failed: ${lastLine(run.stderr, run.code)}`);
     // "gpu" only when a probe saw this binary choose one; an unchecked binary is not claimed.
     const ranOn = useGpu && !fellBack && backend !== null && backend !== "none" ? "gpu" : "cpu";
-    return { text: parseWhisperText(run.stdout), ms: Date.now() - started, ranOn, backend, fellBack };
+    const heard = jsonBase ? readDetectedLanguage(`${jsonBase}.json`) : undefined;
+    return { text: parseWhisperText(run.stdout), ms: Date.now() - started, ranOn, backend, fellBack, ...(heard ? { language: heard } : {}) };
   } finally {
     rmSync(wavPath, { force: true });
+    rmSync(wavPath.replace(/\.wav$/, ".json"), { force: true });
+  }
+}
+
+/** `result.language` of whisper-cli's `-oj` output, when it is a two-letter code. */
+export function readDetectedLanguage(jsonPath: string): string | undefined {
+  try {
+    const lang = (JSON.parse(readFileSync(jsonPath, "utf8")) as { result?: { language?: unknown } }).result?.language;
+    return typeof lang === "string" && /^[a-z]{2}$/.test(lang) ? lang : undefined;
+  } catch {
+    return undefined;
   }
 }
 

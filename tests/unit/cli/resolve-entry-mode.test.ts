@@ -20,6 +20,9 @@ describe("resolveEntryMode — binary daemon sentinel routing", () => {
   it("routes __file_index_walk__ to the file index walk", () => {
     expect(resolveEntryMode(["/opt/ppm/bin/ppm", "__file_index_walk__"])).toBe("file-index-walk");
   });
+  it("routes __tts_synth__ to the voice reply speech process", () => {
+    expect(resolveEntryMode(["/opt/ppm/bin/ppm", "__tts_synth__"])).toBe("tts-synth");
+  });
   it("treats normal CLI commands as cli", () => {
     expect(resolveEntryMode(["ppm", "start"])).toBe("cli");
     expect(resolveEntryMode(["ppm", "upgrade", "--check"])).toBe("cli");

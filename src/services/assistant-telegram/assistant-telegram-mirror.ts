@@ -24,7 +24,7 @@ import { AssistantTelegramWaitNotes, type WaitNotesDeps } from "./assistant-tele
 import { WakeTurnGate } from "./assistant-telegram-wake-gate.ts";
 import { NEWS_OPENER } from "../assistant-wake/wake-news-text.ts";
 import type { TelegramSilence } from "./assistant-telegram-silence.ts";
-import { recordAnswerMessage, renameAnswerSession, type AnswerTurn } from "./assistant-telegram-own-answers.ts";
+import { noteAnswerTurn, recordAnswerMessage, renameAnswerSession, type AnswerTurn } from "./assistant-telegram-own-answers.ts";
 
 /** How much of a message typed in PPM is repeated on Telegram. */
 export const MIRRORED_MESSAGE_MAX = 1000;
@@ -174,7 +174,10 @@ export class AssistantTelegramMirror {
 
   private answerTurn(sessionId: string): AnswerTurn {
     let turn = this.answerTurns.get(sessionId);
-    if (!turn) this.answerTurns.set(sessionId, turn = { sessionId, trusted: true });
+    if (!turn) {
+      this.answerTurns.set(sessionId, turn = { sessionId, trusted: true });
+      noteAnswerTurn(turn);
+    }
     return turn;
   }
 

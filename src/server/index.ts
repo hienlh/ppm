@@ -1466,6 +1466,13 @@ if (process.argv.includes("__serve__")) {
         console.error("[voice-learning] Startup error:", e);
       });
 
+    // Voice replies: an answer to a voice message is also read aloud on this host (when switched on)
+    import("./voice-reply-startup.ts")
+      .then(({ startVoiceReplies }) => startVoiceReplies({ broadcast: broadcastGlobalEvent }))
+      .catch((e) => {
+        console.error("[voice-reply] Startup error:", e);
+      });
+
     // PPM Assistant's hub: chat watches, and the Telegram bridge when it is switched on
     import("../services/assistant-hub/assistant-hub-startup.ts")
       .then(({ startAssistantHub }) => startAssistantHub())

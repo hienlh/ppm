@@ -19,6 +19,19 @@ import { resolveReplyMessage } from "./message-reply-reference";
 import { MessageBubble, assistantMessageText } from "./message-bubble";
 import { CompactionDivider } from "./compaction-divider";
 import { userAnchorKey } from "./scroll-row-anchor";
+import { voicePathBefore } from "./message-listen-button";
+
+/** The recording behind the answer ending at `idx`, decoded once per user message object. */
+const voicePaths = new WeakMap<ChatMessage, string | null>();
+function listenVoicePathOf(rows: ChatMessage[], idx: number): string | undefined {
+  let j = idx;
+  while (j >= 0 && rows[j]!.role === "assistant") j--;
+  const user = rows[j];
+  if (!user) return undefined;
+  let path = voicePaths.get(user);
+  if (path === undefined) { path = voicePathBefore(rows, idx) ?? null; voicePaths.set(user, path); }
+  return path ?? undefined;
+}
 
 /** A user message's anchor key, once per message object (rows keep their objects across flushes). */
 const anchorKeys = new WeakMap<ChatMessage, string>();
@@ -172,6 +185,7 @@ export function MessageRows({
                 onNavigateVersion={onNavigateVersion}
                 versionNavDisabled={isStreaming}
                 bashPartialOutput={bashPartialOutput}
+                listenVoicePath={isLastAssistantInTurn ? listenVoicePathOf(rows, globalIdx) : undefined}
               />
             </RenderErrorBoundary>
           </div>

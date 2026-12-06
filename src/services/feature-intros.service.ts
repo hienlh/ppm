@@ -13,6 +13,7 @@ import { voiceMessagesEnabled } from "./voice-message/voice-settings.ts";
 import { answerFromSetting, writeSettingAnswer } from "./feature-intro-setting-values.ts";
 import {
   answerFromSwitches, FEATURE_INTRO_SKIP_WINDOW_MS, FEATURE_INTROS, featureIntroById, MAX_FEATURE_INTRO_SKIPS, switchesForAnswer,
+  VOICE_DEPENDENT_SETTINGS,
   type FeatureIntro, type FeatureIntroAnswer, type FeatureIntroAnswers, type FeatureIntroSetting, type FeatureIntroState, type FeatureIntroStates,
   type FeatureIntrosView,
 } from "../shared/feature-intros.ts";
@@ -78,11 +79,11 @@ const VOICE_MESSAGES_INTRO = FEATURE_INTROS.find((intro) => intro.setting === "v
 const stillOpen = (state: FeatureIntroState): boolean => !state.answer && state.skips < MAX_FEATURE_INTRO_SKIPS;
 
 /**
- * A question that would mean nothing yet is not asked: self-learning waits for voice messages,
- * unless voice messages are on the same screen, where its switch follows theirs.
+ * A question that would mean nothing yet is not asked: self-learning and voice replies wait for
+ * voice messages, unless voice messages are on the same screen, where their switches follow theirs.
  */
 function introAskable(intro: FeatureIntro, states: FeatureIntroStates): boolean {
-  if (intro.setting !== "voice_self_learning") return true;
+  if (!intro.setting || !VOICE_DEPENDENT_SETTINGS.includes(intro.setting)) return true;
   return voiceMessagesEnabled() || (!!VOICE_MESSAGES_INTRO && stillOpen(stateOf(states, VOICE_MESSAGES_INTRO.id)));
 }
 

@@ -54,6 +54,8 @@ export interface FakeSentMessage {
    * caption. `album` is shared by the items of one group.
    */
   file?: { method: "sendVideo" | "sendAudio" | "sendDocument"; bytes: number; filename: string; type: string; streaming?: boolean; album?: number };
+  /** A voice note the bot sent (`sendVoice`): its upload, and whether it is really Ogg/Opus; `text` is its caption. */
+  voice?: { bytes: number; filename: string; type: string; duration?: number; oggOpus: boolean };
 }
 
 export interface FakeFailure {
@@ -356,6 +358,38 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
         if (replyTo) sent.reply_to = replyTo;
         messages.set(chatId, [...(messages.get(chatId) ?? []), sent]);
         return ok(botMessage(sent));
+      }
+      case "sendVoice": {
+        const chatId = Number(body.chat_id);
+        if (!Number.isFinite(chatId)) return refuse(400, "Bad Request: chat not found");
+        const part = body.voice;
+        if (!(part instanceof File) || part.size === 0) return refuse(400, "Bad Request: there is no voice in the request");
+        if (part.size > 50 * 1024 * 1024) return refuse(413, "Request Entity Too Large");
+        let text = "";
+        if (body.caption !== undefined) {
+          if (typeof body.caption !== "string" || body.caption.length > 1024) return refuse(400, "Bad Request: message caption is too long");
+          const parsed = body.parse_mode === "HTML" ? parseTelegramHtml(body.caption) : { text: body.caption };
+          if ("error" in parsed) return refuse(400, parsed.error);
+          text = parsed.text;
+        }
+        return part.arrayBuffer().then((buf) => {
+          // What Telegram shows with a waveform: an Ogg stream whose first packet is an Opus header.
+          const head = new TextDecoder("latin1").decode(new Uint8Array(buf).subarray(0, 64));
+          const replyTo = replyToOf(body.reply_parameters);
+          const duration = typeof body.duration === "string" ? Number(body.duration) : undefined;
+          const sent: FakeSentMessage = {
+            message_id: messageId(chatId), chat_id: chatId, text, ...(body.caption !== undefined ? { parse_mode: "HTML" } : {}),
+            ...(replyTo ? { reply_to: replyTo } : {}),
+            silent: body.disable_notification === "true", history: [],
+            voice: {
+              bytes: part.size, filename: part.name, type: part.type,
+              ...(duration !== undefined && Number.isFinite(duration) ? { duration } : {}),
+              oggOpus: head.startsWith("OggS") && head.includes("OpusHead"),
+            },
+          };
+          messages.set(chatId, [...(messages.get(chatId) ?? []), sent]);
+          return ok(botMessage(sent));
+        });
       }
       case "sendMediaGroup": {
         const chatId = Number(body.chat_id);

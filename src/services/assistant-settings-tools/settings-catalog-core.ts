@@ -1,5 +1,7 @@
 import { configService } from "../config.service.ts";
 import { readVoiceSettings } from "../voice-message/voice-settings.ts";
+import { readVoiceReplySettings } from "../voice-reply/voice-reply-settings.ts";
+import { SUPERTONIC_3 } from "../text-to-speech/tts-catalog.ts";
 import { VOICE_SURFACES } from "../../shared/voice-message.ts";
 import { LOG_LEVELS } from "../../shared/log-levels.ts";
 import { MAX_LEFTOVER_IDLE_MINUTES } from "../../shared/leftover-processes.ts";
@@ -94,6 +96,39 @@ export const CORE_SETTINGS: readonly SettingEntry[] = [
     read: () => readVoiceSettings().transcript_fix[surface],
     write: (value) => ({ method: "PUT", path: "/api/speech/voice-settings", body: { transcriptFix: { [surface]: value } } }),
   })),
+  // Voice replies' own settings. Installing the engine is not here: its license has to be agreed to
+  // by the user in Settings, never by the Assistant for them.
+  {
+    key: "voice.reply.enabled", category: "voice", label: "Voice Input → Auto-listen", tier: "direct",
+    value: BOOL,
+    read: () => readVoiceReplySettings().enabled === true,
+    write: (value) => ({ method: "PUT", path: "/api/speech/voice-reply-settings", body: { enabled: value } }),
+    note: "On: the answer to a voice message is read aloud and plays by itself. Off: the user presses Listen beside Reply. Either way only once the voice engine is installed in Settings → Voice Input (the user agrees to its license there).",
+  },
+  {
+    key: "voice.reply.when", category: "voice", label: "Voice Input → Auto-listen after", tier: "direct",
+    value: { type: "enum", values: ["voice", "always"], labels: { voice: "After a voice message", always: "After every message" } },
+    read: () => readVoiceReplySettings().when,
+    write: (value) => ({ method: "PUT", path: "/api/speech/voice-reply-settings", body: { when: value } }),
+  },
+  {
+    key: "voice.reply.voice", category: "voice", label: "Voice Input → Voice of the replies", tier: "direct",
+    value: { type: "enum", values: SUPERTONIC_3.voices.map((v) => String(v.sid)), labels: Object.fromEntries(SUPERTONIC_3.voices.map((v) => [String(v.sid), `${v.name} (${v.gender})`])) },
+    read: () => String(readVoiceReplySettings().sid),
+    write: (value) => ({ method: "PUT", path: "/api/speech/voice-reply-settings", body: { sid: Number(value) } }),
+  },
+  {
+    key: "voice.reply.speed", category: "voice", label: "Voice Input → Speed of the replies", tier: "direct",
+    value: { type: "enum", values: ["0.8", "0.9", "1", "1.1", "1.2", "1.3"], labels: { "0.8": "0.8×", "0.9": "0.9×", "1": "1×", "1.1": "1.1×", "1.2": "1.2×", "1.3": "1.3×" } },
+    read: () => String(readVoiceReplySettings().speed),
+    write: (value) => ({ method: "PUT", path: "/api/speech/voice-reply-settings", body: { speed: Number(value) } }),
+  },
+  {
+    key: "voice.reply.quality", category: "voice", label: "Voice Input → Quality of the replies", tier: "direct",
+    value: { type: "enum", values: ["high", "fast"], labels: { high: "High (about 7 s per 30 s of speech)", fast: "Fast (about half that)" } },
+    read: () => readVoiceReplySettings().quality,
+    write: (value) => ({ method: "PUT", path: "/api/speech/voice-reply-settings", body: { quality: value } }),
+  },
   {
     key: "voice.words", category: "voice", label: "Voice Input → Words for every project", tier: "direct",
     value: { type: "string_list", maxItems: 200, maxLength: 80 },

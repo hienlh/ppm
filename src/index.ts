@@ -169,7 +169,7 @@ export async function buildProgram(): Promise<Command> {
  */
 export function resolveEntryMode(
   argv: string[],
-): "supervise" | "serve" | "edge" | "share-host" | "web-egress" | "ensure-supervisor" | "file-index-walk" | "cli" {
+): "supervise" | "serve" | "edge" | "share-host" | "web-egress" | "ensure-supervisor" | "file-index-walk" | "tts-synth" | "cli" {
   if (argv.includes("__supervise__")) return "supervise";
   if (argv.includes("__serve__")) return "serve";
   if (argv.includes("__edge__")) return "edge";
@@ -179,6 +179,8 @@ export function resolveEntryMode(
   // PPM's watchdog task (Windows Task Scheduler): starts PPM when its last run died.
   if (argv.includes("__ensure_supervisor__")) return "ensure-supervisor";
   if (argv.includes("__file_index_walk__")) return "file-index-walk";
+  // One voice reply's speech, read by the sherpa-onnx library in a process of its own.
+  if (argv.includes("__tts_synth__")) return "tts-synth";
   return "cli";
 }
 
@@ -207,6 +209,9 @@ if (import.meta.main) {
       break;
     case "file-index-walk":
       await import("./services/file-index/file-index-walk-process.ts");
+      break;
+    case "tts-synth":
+      await import("./services/text-to-speech/tts-synth-process.ts");
       break;
     default: {
       // A command's stdout is its output (`--json`, a pipe): log lines go to stderr.

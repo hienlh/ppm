@@ -257,6 +257,7 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
         || type.startsWith("tasks:")
         || type.startsWith("feature-intros:")
         || type.startsWith("approvals:")
+        || type.startsWith("voice-reply:")
         || type === "agent-activity"
         || type === SESSION_FILE_CHANGES_PUSH
       ) {

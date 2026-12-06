@@ -33,6 +33,7 @@ export function forgetFeatureIntroSettings(): void {
   };
   strip("assistant", ["permission_mode", "settings_tools"]);
   strip("voice_message", ["enabled", "self_learning"]);
+  strip("voice_reply", ["enabled"]);
   strip("clawbot", ["card_desk"]);
   strip("ai", ["ppm_tools"]);
 }

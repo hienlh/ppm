@@ -29,8 +29,10 @@ export function assistantMessageText(msg: ChatMessage): string {
     : msg.content;
 }
 
-export const MessageBubble = memo(function MessageBubble({ message, isStreaming, voiceAnswer, isLastAssistantInTurn, turnCopyText, turnChanges, turn, onJumpToEdit, projectName, onFork, onEdit, isEditing, onDismiss, prevMsgId, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled, bashPartialOutput, onReply, replyTarget, onJumpToReply, replyAvailable }: {
+export const MessageBubble = memo(function MessageBubble({ message, isStreaming, voiceAnswer, isLastAssistantInTurn, turnCopyText, turnChanges, turn, onJumpToEdit, projectName, onFork, onEdit, isEditing, onDismiss, prevMsgId, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled, bashPartialOutput, onReply, replyTarget, onJumpToReply, replyAvailable, listenVoicePath }: {
   onReply?: (message: ChatMessage) => void;
+  /** Assistant only: the recording of the voice message this answer replies to, for Listen. */
+  listenVoicePath?: string;
   /** Assistant only: the message of this turn that Reply quotes, which may be an earlier one. */
   replyTarget?: ChatMessage;
   onJumpToReply?: (reply: ReplyReference) => void;
@@ -137,6 +139,10 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
           changes={turnChanges}
           turn={turn}
           onJumpToEdit={onJumpToEdit}
+          listen={sessionId ? {
+            sessionId, projectName, text: turnCopyText ?? assistantMessageText(message),
+            ...(message.turnId ? { turnId: message.turnId } : {}), ...(listenVoicePath ? { voicePath: listenVoicePath } : {}),
+          } : undefined}
         />
       )}
     </div>

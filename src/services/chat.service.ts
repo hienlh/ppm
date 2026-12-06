@@ -336,6 +336,13 @@ class ChatService {
     } finally {
       stopChatSessionProcesses(sessionId);
     }
+    // Its voice replies' audio and index go with it.
+    try {
+      const { deleteVoiceReplies } = await import("./voice-reply/voice-reply-index.ts");
+      deleteVoiceReplies(sessionId);
+    } catch (e) {
+      log.warn(`session=${sessionId} could not drop its voice replies: ${(e as Error).message}`);
+    }
     // Only once the chat is really gone: a delete the provider refused keeps its schedules.
     try {
       scheduleLifecycle.forgetSessionSchedulesOf(scheduleTargets);

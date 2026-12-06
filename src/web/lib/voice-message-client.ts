@@ -24,6 +24,8 @@ export interface VoiceSettingsView {
   weeklySummary: boolean;
   /** The clean-up also fixes misheard Vietnamese words. */
   vietnameseFixes: boolean;
+  /** What Whisper listens for: "auto" or a two-letter code. */
+  language: string;
   words: string[];
   projectWords: string[];
   projectLearned: LearnedWord[];
@@ -47,6 +49,7 @@ export interface VoiceSettingsPatch {
   learnFromChat?: boolean;
   weeklySummary?: boolean;
   vietnameseFixes?: boolean;
+  language?: string;
   words?: string[];
   project?: string;
   projectWords?: string[];
@@ -123,6 +126,8 @@ export function parseVoiceSettings(raw: unknown): VoiceSettingsView {
     learnFromChat: v.learnFromChat !== false,
     weeklySummary: v.weeklySummary !== false,
     vietnameseFixes: v.vietnameseFixes !== false,
+    // A server from before the setting always listened for Vietnamese.
+    language: typeof v.language === "string" && /^(auto|[a-z]{2})$/.test(v.language) ? v.language : "vi",
     words: strings(v.words),
     projectWords: strings(v.projectWords),
     projectLearned: learned,
@@ -163,7 +168,8 @@ export async function postVoiceMessage(input: {
   if (input.sessionId) form.append("sessionId", input.sessionId);
   if (input.providerId) form.append("providerId", input.providerId);
   if (input.typed) form.append("typed", input.typed);
-  form.append("lang", input.lang ?? "vi");
+  // Left out, the server listens in the language Settings → Voice names ("auto" on a new install).
+  if (input.lang) form.append("lang", input.lang);
   const token = getAuthToken();
   const res = await fetch("/api/speech/voice-message", {
     method: "POST",
