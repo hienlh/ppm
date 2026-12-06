@@ -121,6 +121,16 @@ function dropStream(id: string, streamId: string): void {
   if (streams.get(id)?.streamId === streamId) { streams.delete(id); changed(); }
 }
 
+/**
+ * Starts hearing reply events. Called by the composer when a chat opens, not only by a Listen
+ * button: the first answer of a new chat has no button yet when its Auto-listen reply starts (the
+ * event comes as the turn ends, the button only once the answer is drawn), and a reply whose start
+ * nobody heard never played by itself.
+ */
+export function ensureVoiceReplyListening(): void {
+  ensureListening();
+}
+
 function ensureListening(): void {
   if (listening || typeof window === "undefined") return;
   listening = true;

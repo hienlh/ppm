@@ -212,6 +212,9 @@ try {
         measures.ppmTextMs = textAt - sentAt;
         measures.ppmVoiceAfterTextMs = voiceAt - textAt;
         const playing = reached === "playing" || await until("the reply plays by itself", async () => (await listenState(page)) === "playing" || null, 8000).catch(() => false);
+        // The first answer of a new chat: its reply starts as the turn ends, before any Listen button
+        // exists. It once went unheard, so it never played by itself.
+        assert.ok(playing, "the first reply of a new chat plays by itself");
         await settle(page, 600);
         await shot(page, "desktop-02-chat-listen");
         const spoken = (await install.haikuCalls()).filter((c) => c.kind === "spoken");
