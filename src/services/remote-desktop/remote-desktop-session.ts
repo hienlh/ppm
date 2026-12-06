@@ -257,7 +257,9 @@ export class RemoteDesktopSession {
     this.sentConfig = false;
     this.droppingUntilKey = false;
     const publishUrl = await this.ensureRelay();
-    this.capture = await startCapture({
+    // `close()` may have run while the relay started; it stopped whatever relay it saw, not this one.
+    if (this.closed) { this.relay?.stop(); this.relay = null; resolveExit(); return; }
+    const capture = await startCapture({
       display: this.display,
       preset: this.effectivePreset(),
       drawMouse: this.drawMouse,
@@ -288,6 +290,10 @@ export class RemoteDesktopSession {
         }
       },
     });
+    // A grabber that came up after the session closed or after a newer capture took over would
+    // never be stopped by anything; two on one display contend.
+    if (this.closed || generation !== this.captureGeneration) { capture.stop(); return; }
+    this.capture = capture;
     // Announced after the publisher is spawned, but the client still has to retry: MediaMTX
     // answers 404 until ffmpeg's first packet arrives, and a quality change respawns the
     // publisher under the same path, which drops the browser's reader and needs a fresh
@@ -767,10 +773,15 @@ export class RemoteDesktopSession {
     if (justResumed) {
       this.secureResumeFailures += 1;
       if (this.secureResumeFailures > MAX_SECURE_RESUME_FAILURES) return false;
-    } else if (!isSecureScreenFailure({
-      platform: process.platform, reason, sessionState: session?.state ?? null, inputDesktop: readInputDesktop(),
-    })) {
-      return false;
+    } else {
+      // The last resume outlived its grace, so it worked: count only failures in a row. Not reset
+      // from access units, which never run when the stream leaves over the WebRTC relay.
+      this.secureResumeFailures = 0;
+      if (!isSecureScreenFailure({
+        platform: process.platform, reason, sessionState: session?.state ?? null, inputDesktop: readInputDesktop(),
+      })) {
+        return false;
+      }
     }
     log.info("secure screen on the PC (UAC prompt, lock or sign-in screen): waiting for it to close");
     this.send({ type: "secureScreen", active: true });
@@ -787,10 +798,16 @@ export class RemoteDesktopSession {
     this.lastSecureResumeAt = Date.now();
     log.info("secure screen closed: capturing again");
     this.send({ type: "secureScreen", active: false });
-    this.beginCapture("resume:secure-screen").catch((e) => {
-      log.error(`capture after the secure screen failed: ${(e as Error)?.message ?? e}`);
-      this.close("capture-exit");
-    });
+    // Held like a restart, so a quality change or the adaptive ladder cannot start a second
+    // grabber while this one is still coming up.
+    this.switchingPreset = true;
+    this.beginCapture("resume:secure-screen")
+      .catch((e) => {
+        log.error(`capture after the secure screen failed: ${(e as Error)?.message ?? e}`);
+        this.send({ type: "error", message: "The picture could not be captured again after the secure screen closed. Reconnect to try again." });
+        this.close("capture-exit");
+      })
+      .finally(() => { this.switchingPreset = false; });
   }
 
   /** `reason` says which of the six ways in this was: the client's stop, a missed heartbeat,

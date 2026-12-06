@@ -431,6 +431,7 @@ export function useRemoteDesktopConnection(
               if (!wrote && !cancelled) setPendingHostClipboard(text);
             });
           } else if (msg.type === "error") {
+            setSecureScreen(false);
             setConnState("error");
             setErrorMessage(typeof msg.message === "string" ? msg.message : "Server error");
           }
@@ -445,8 +446,10 @@ export function useRemoteDesktopConnection(
         if (bytes[0] === FRAME_AUDIO) { audio.decodePacket(bytes.subarray(1)); return; }
         decoder.decodeAccessUnit(bytes.subarray(1), bytes[0] === 1);
       };
-      ws.onerror = () => { if (!cancelled) { setConnState("error"); setErrorMessage("WebSocket error"); } };
-      ws.onclose = () => { if (!cancelled) setConnState((s) => (s === "error" ? s : "closed")); };
+      // A dead socket ends any secure-screen wait: "comes back by itself" must not sit over the
+      // Reconnect overlay of a session that is gone.
+      ws.onerror = () => { if (!cancelled) { setSecureScreen(false); setConnState("error"); setErrorMessage("WebSocket error"); } };
+      ws.onclose = () => { if (!cancelled) { setSecureScreen(false); setConnState((s) => (s === "error" ? s : "closed")); } };
     })();
 
     // A backgrounded tab throttles the ping interval, which can trip the server heartbeat. When
