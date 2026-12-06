@@ -112,10 +112,10 @@ switch applies to it as to any chat turn.
 
 ### Turns the chat socket does not see (TS `activeSessions`)
 
-The message carries a server-set origin, `group-chat`, `scheduler` or `proxy`, in a field only these internal callers
-write. The WS and HTTP doors drop it from client input, as they drop the other `_` fields. The actor keys on the
-origin of the **turn**, not of the chat. So a person who later types into a D-b or D-a chat gets an ordinary turn, as
-in TS, where that message goes through `ws/chat.ts`.
+The message carries a server-set origin, `group-chat`, `scheduler` or `proxy`, in a new field (`_internalOrigin`) only
+these internal callers write. The WS socket's strip list (`socket.rs:3376`, beside `_origin` and `_traceOrigin`) gains
+it, and the HTTP doors drop it the same way. The actor keys on the origin of the **turn**, not of the chat. So a person
+who later types into a D-b or D-a chat gets an ordinary turn, as in TS, where that message goes through `ws/chat.ts`.
 
 For such a turn the actor turns off:
 
@@ -123,8 +123,14 @@ For such a turn the actor turns off:
   the schedule runner as now (TS `scheduler-runner.ts:105-118`).
 - **Every `Lifecycle` event of the turn**: `UserMessage`, `Stream`, `TurnEnded`, `Migrated`, `McpSignInNeeded`. So the
   Assistant's watches, the Telegram relay, `chats_attention` and the session-schedule dispatcher do not see these
-  runs. `chats_attention` and the dispatcher also read some live state. While coding I check that neither lists a
-  card or a running turn of these origins, and a test pins it.
+  runs through events.
+- **Live state readers**, which TS never reaches because these sessions are not in `activeSessions`:
+  - `chats_attention` skips a card and a running turn whose origin is `group-chat`, `scheduler` or `proxy`.
+  - Such a card can be answered only from its own chat. The Assistant's `chat_answer_approval` does not see it and
+    refuses it, as do Telegram and the HTTP answer route.
+  - The session-schedule dispatcher treats a chat whose running turn has one of these origins as idle and sends. The
+    actor queues the schedule's message behind the running turn as a follow-up. This is what TS does: its dispatcher
+    finds no entry in `activeSessions`, and the provider pushes the message into the live stream.
 - **Smart approvals**: no `smart_decision_for` auto-allow or auto-deny. A tool that would need approval in that mode
   raises a card and waits, as in TS. Smart never approves it.
 - **Remembered rules**: no match (`rule_for`, `rule_for_limits`, saved `chat_approval_rules`), no offer (`offer_for*`)
@@ -135,8 +141,8 @@ For such a turn the actor turns off:
 
 What stays:
 
-- **The card**, stored on the chat (decision (a), agreed). Whoever opens that chat (D-a, D-b) sees it and can answer.
-  Nothing announces it. The run otherwise waits as in TS, until Stop, the schedule's timeout or the proxy's limit and
+- **The card**, stored on the chat (decision (a), agreed). Whoever opens that chat (D-a, D-b in a registered folder)
+  sees it and can answer, from that chat only. Nothing announces it. The run otherwise waits as in TS, until Stop, the schedule's timeout or the proxy's limit and
   delete. A delete settles the card as denied.
 - **The read-only pass**, as TS's `READ_ONLY_TOOLS`.
 - **The mode's hooks**: file-write capture, the gated shell hook, and the hard-limit hook in bypass when
@@ -151,11 +157,17 @@ What stays:
   - `group_runs` keeps an in-process set of the member sessions it created (TS `aliveSessions`).
   - At the start of every burst, `ensure_sessions` runs for every member:
     - a member whose session is in the set is reused;
-    - otherwise its old session, if any, is archived to `<ppm home>/teams/<g>/transcripts`, the path
-      `group_chat/transcript.rs` already reads, then deleted through the chat delete. A new `chat_sessions` row is
-      written in the group's project (title `[group:<g>] <name>`), stored on the member, and added to the set;
+    - otherwise its old session, if any, is archived (below). A new `chat_sessions` row is written in the group's
+      project (title `[group:<g>] <name>`), stored on the member, and added to the set;
     - the leader's session is written to the group either way.
-  - Group delete and member removal archive and delete the same way. Rust does neither today.
+  - Group delete and member removal archive the same way. Rust does neither today.
+  - The archive is TS `archiveAndDelete` (`transcript-archive.ts`), best-effort and never failing the caller:
+    - find `<session>.jsonl` under the Claude projects root (`CLAUDE_PROJECTS_DIR`, else the config dir's `projects`);
+      none found → nothing is done;
+    - copy it to `<ppm home>/teams/<safe group name>/transcripts/<session>.jsonl`, the path `group_chat/transcript.rs`
+      already reads. The group name is reduced to one safe segment, as TS `safeSegment`;
+    - check the copy exists; only then remove the session through the chat delete;
+    - if the copy or the check fails, keep the session and log a warning naming the session and the reason.
   - Each reply opens the member's chat (`open_for_delivery`) and submits the neutralised prompt with
     `{permissionMode: "bypassPermissions", model: member.model, oneMContext: false}` and origin `group-chat`. The text
     and cost come from the turn.
@@ -188,12 +200,24 @@ the install, which belong to the step 8 chat.
 
 1. **An opener for a folder that is no registered project** (D-d's workspace, and a schedule whose folder is not
    registered).
-   - Shape: a new `OpenPolicy` carrying the folder, like the Assistant's work dir.
-   - Only internal callers can use it: the policy is `pub(crate)` and built only by the proxy and schedule code. The WS
-     and HTTP doors parse only `Any`, `Upgrade` and `ExistingProject` and cannot reach it.
-   - D-d's row gets a reserved project name that the chat list, `chats_attention` and search skip, so it is not shown
-     while it lives. TS lists sessions from project folders, and the workspace is none.
-   - An unregistered D-b folder is not listed either, as in TS.
+   - Shape: a new `OpenPolicy::Folder(path)`, like the Assistant's work dir.
+   - What keeps it internal is that only the proxy and schedule code build it. `pub(crate)` alone is not enough. A
+     test checks this by searching the crate's sources: `OpenPolicy::Folder` is constructed only in `proxy/agent.rs`
+     and `schedules/run.rs`. The WS and HTTP doors parse only `Any`, `Upgrade` and `ExistingProject`.
+   - **The reserved project `__internal__`.** Both D-d's rows and the rows of a D-b in an unregistered folder carry it.
+     Today such a D-b writes no row at all (`session_for` returns a bare id). The folder itself is kept as the chat's
+     cwd.
+     - Project registration refuses the name, as it refuses `__assistant__` (`basic/projects.rs:64`).
+     - Every door that takes a project name treats it as an unregistered project: the WS upgrade, `/api/project/<name>/chat/*`
+       and the session-id routes that resolve a session's project. That means no attach, no message and no card answer.
+       TS behaves the same way (`reportUnregisteredProject`, `ws/chat.ts:1114`, and the idle greeting).
+     - The block goes in `open_session_inner`, which today checks only that the row's owner matches
+       (`socket.rs:3122-3126`). A row whose project is `__internal__`, or a requested project `__internal__`, is refused
+       for every policy but `Folder`, with the unregistered-project answer.
+     - The chat list, `chats_attention` and search skip the name, so these chats are never shown. TS lists sessions from
+       project folders, and neither folder is one.
+   - D-b's folder is whatever the user set on the schedule through the API, registered or not, as in TS. Nothing here
+     checks or limits it beyond what the schedule routes already do.
 2. **Per-message options**: `maxTurns` (D-b), `oneMContext: false` (D-a, C13) and "no PPM tools" (D-d: no PPM MCP
    servers, no shared context; the user's own MCP servers still load). These are required changes, not maybes.
    - As in TS's `existingStream`, they and the model apply only when the message opens a CLI.
@@ -212,7 +236,7 @@ the install, which belong to the step 8 chat.
 | C13 | Nothing | A `[group:…] router` chat while a burst runs, deleted at its end |
 | D-b | The schedule's chat with a bare CLI run | The same chat, now with PPM's tools, hooks, shared context and account choice; the model is the configured one |
 | D-d | Nothing | Nothing in the sidebar, attention or search. The run uses an account and the user's MCP servers. Images still do not reach Claude |
-| Cards | None: the CLI's control requests are refused, so a tool needing approval fails at once | Under a mode that asks, a card is stored on the chat and the run waits. No notification, no Smart, no remembered rule. Nothing outside the chat hears of it |
+| Cards | None: the CLI's control requests are refused, so a tool needing approval fails at once | Under a mode that asks, a card is stored on the chat and the run waits. No notification, no Smart, no remembered rule. It is answerable only from that chat; attention, the Assistant and Telegram never see it |
 | Notifications | None from these runs | None, except D-b's `schedule` notification as now |
 
 ### Decisions (PM, review of 366461be)
@@ -229,6 +253,9 @@ the install, which belong to the step 8 chat.
 - **The subprocess's token handling.** The actor releases an idle CLI and renews the account's token around these
   chats as it does for every chat (Rust's token rotation and idle release). TS keeps these runs outside the socket's
   bookkeeping. The run's outcome is the same either way.
+- **A tab open on the chat sees the run live.** A tab already showing a D-a member chat or a D-b chat in a registered
+  folder sees the turn stream in, because it rides the actor every tab is attached to. In TS such a tab sees nothing
+  until it reloads the history.
 
 ## Tests
 
@@ -236,15 +263,27 @@ the install, which belong to the step 8 chat.
   - The message each path submits: mode, model, `maxTurns`, `oneMContext`, origin, no-PPM-tools, and markers
     neutralised for D-a, C13 and D-b but not D-d.
   - D-a's `ensure_sessions`: reuse while alive; archive and new session after a "restart" (empty set) and for a new
-    member; leader session written; archive and delete on group delete and on member removal.
+    member; leader session written; archive on group delete and on member removal.
+  - The archive: copied, checked, then removed; a failed copy keeps the session and logs; no JSONL does nothing; an
+    unsafe group name stays inside the archive root.
   - The per-burst router chat and its delete.
-  - D-d's delete after the turn, and its row absent from the list, attention and search while it lives.
-  - The folder opener, unreachable from WS and HTTP input.
+  - D-d's delete after the turn.
+  - `__internal__`:
+    - registration refuses it;
+    - the WS upgrade, `/api/project/__internal__/chat/*` and the session-id routes refuse attach, send and card
+      answer;
+    - the list, attention and search never show it, for D-d and for an unregistered D-b.
+  - The folder opener:
+    - `OpenPolicy::Folder` is built only in the proxy and schedule code (source search);
+    - a WS message carrying `_internalOrigin` reaches the actor without it.
   - Per origin, against a fake CLI asking for approval in a non-bypass mode:
     - a card is stored on the chat;
     - no Smart auto-answer, no remembered-rule match or offer, no waiver;
     - no approval or "Chat completed" notification;
-    - no `Lifecycle` event.
+    - no `Lifecycle` event;
+    - `chats_attention` lists neither the card nor the turn;
+    - `chat_answer_approval`, Telegram and the HTTP answer route refuse the card.
+  - The dispatcher: a session schedule firing during such a turn is sent, and the actor queues it behind the turn.
   - A person's message into the same chat afterwards gets all of these back.
   - A warm CLI takes a schedule message without restarting for `maxTurns` or `oneMContext`.
 - **Suites, off and on, timed:** p8-group, p8-schedules, p8-schedule-providers, p15-cli-schedule (own runner), p10-proxy
