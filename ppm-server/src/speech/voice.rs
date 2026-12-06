@@ -733,8 +733,25 @@ fn valid_pairs(answer: &Value, before: &str, after: &str, known: &[String]) -> V
     out
 }
 
+/// TS `voiceHaikuCall`: thinking is off, because with it on Haiku thought for ~32 s before tidying one sentence,
+/// which timed clean-ups out.
+fn haiku_request(system_prompt: &str, prompt: &str, timeout_ms: u64) -> Value {
+    json!({"model":HAIKU_MODEL,"noThinking":true,"system":system_prompt,"prompt":prompt,"timeoutMs":timeout_ms})
+}
+
 async fn ask_claude_haiku(
     s: &Server,
+    system_prompt: &str,
+    prompt: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    ask_claude_haiku_with_cli(s, Path::new(&cli), system_prompt, prompt, timeout_ms).await
+}
+
+async fn ask_claude_haiku_with_cli(
+    s: &Server,
+    cli: &Path,
     system_prompt: &str,
     prompt: &str,
     timeout_ms: u64,
@@ -742,18 +759,12 @@ async fn ask_claude_haiku(
     let account = crate::accounts::claude_one_shot_login(s.clone()).await?;
     let cwd = s.home.join("one-shot");
     let _ = std::fs::create_dir_all(&cwd);
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
     let login = crate::accounts::CliLogin {
         token: account.as_ref().map(|(_, token)| token.clone()),
         ..Default::default()
     };
-    let req = json!({
-        "model": HAIKU_MODEL,
-        "system": system_prompt,
-        "prompt": prompt,
-        "timeoutMs": timeout_ms,
-    });
-    match crate::claude::one_shot_completion(Path::new(&cli), &cwd, &login, &req).await {
+    let req = haiku_request(system_prompt, prompt, timeout_ms);
+    match crate::claude::one_shot_completion(cli, &cwd, &login, &req).await {
         Ok(res) => {
             if let Some((id, _)) = account {
                 crate::accounts::record_claude_success(s.clone(), id).await;
@@ -3426,6 +3437,21 @@ pub async fn post_voice_learn(State(s): State<Server>, body: Bytes) -> Response 
 
 #[cfg(test)]
 mod tests {
+    /// TS `voiceHaikuCall`: `LOGS_AI_MODEL`, thinking off (Haiku thought ~32 s and clean-ups timed out), the router's account.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_haiku_call_is_ts_voice_haiku_call() {
+        use crate::claude::one_shot_fake::FakeCli;
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        crate::accounts::seed_claude_account(&server, "a1", "sk-ant-oat-test-token-p26");
+        let cli = FakeCli::new(dir.path());
+        ask_claude_haiku_with_cli(&server, &cli.path, "sys", "prompt", 10_000).await.unwrap();
+        assert_eq!(cli.flag("--model").as_deref(), Some("claude-haiku-4-5"));
+        assert!(cli.argv().iter().any(|a| a == "--thinking=disabled"), "{:?}", cli.argv());
+        assert_eq!(cli.oauth_token().as_deref(), Some("sk-ant-oat-test-token-p26"));
+    }
+
     use super::*;
 
     #[test]

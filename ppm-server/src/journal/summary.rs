@@ -37,6 +37,15 @@ fn prompt(header: &str, data: &str) -> String {
         TAG.replace_all(data, |cap: &regex::Captures| cap[0].replace('<', "‹"))
     )
 }
+/// TS `LOGS_AI_MODEL` and `SUMMARY_TIMEOUT_MS` (`journal-startup.ts`).
+const SUMMARY_MODEL: &str = "claude-haiku-4-5";
+const SUMMARY_TIMEOUT_MS: u64 = 120_000;
+
+/// TS `summarize`: `completeOnce({ prompt, systemPrompt, model: LOGS_AI_MODEL, noThinking: true, timeoutMs })`.
+fn summary_request(system: &str, prompt: &str) -> Value {
+    json!({"model":SUMMARY_MODEL,"timeoutMs":SUMMARY_TIMEOUT_MS,"noThinking":true,"system":system,"prompt":prompt})
+}
+
 async fn write(
     s: &Server,
     key: String,
@@ -45,18 +54,24 @@ async fn write(
     system: &str,
     prompt: String,
 ) -> Result<String, String> {
+    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    write_with_cli(s, FsPath::new(&cli), key, name, day, system, prompt).await
+}
+
+async fn write_with_cli(
+    s: &Server,
+    cli: &FsPath,
+    key: String,
+    name: String,
+    day: String,
+    system: &str,
+    prompt: String,
+) -> Result<String, String> {
     let cwd = s.home.join("one-shot");
     std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
-    let answer = crate::claude::complete_once(
-        FsPath::new(&cli),
-        &cwd,
-        &crate::accounts::CliLogin::default(),
-        system,
-        &prompt,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let answer = crate::claude::complete_once(s, cli, &cwd, &summary_request(system, &prompt))
+        .await
+        .map_err(|e| e.to_string())?;
     let mut lines = answer.trim().lines().peekable();
     while lines.peek().is_some_and(|s| {
         let t = s.trim_start_matches('#');
@@ -339,4 +354,26 @@ fn task_events(
         ));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::*;
+    use crate::claude::one_shot_fake::FakeCli;
+
+    /// TS `summarize` (`journal-startup.ts`): Haiku by `LOGS_AI_MODEL`, thinking off, on the account the router picks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_summary_call_is_ts_summarize() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        crate::accounts::seed_claude_account(&server, "a1", "sk-ant-oat-test-token-p26");
+        let cli = FakeCli::new(dir.path());
+        write_with_cli(&server, &cli.path, "/p".into(), "p".into(), "2026-12-06".into(), "sys", "prompt".into())
+            .await
+            .unwrap();
+        assert_eq!(cli.flag("--model").as_deref(), Some("claude-haiku-4-5"));
+        assert!(cli.argv().iter().any(|a| a == "--thinking=disabled"), "{:?}", cli.argv());
+        assert_eq!(cli.oauth_token().as_deref(), Some("sk-ant-oat-test-token-p26"));
+    }
 }

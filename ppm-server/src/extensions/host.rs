@@ -90,11 +90,16 @@ impl Host {
                                     } else {
                                         let (cancel, cancelled) = oneshot::channel();
                                         completions.insert(call.to_owned(),(extension.to_owned(),cancel));
-                                        let home = server.home.clone();
+                                        let runtime = server.server.upgrade();
                                         jobs.spawn(async move {
                                             let result = tokio::select! {
                                                 _ = cancelled => failure("ABORTED","The extension cancelled the call"),
-                                                result = run_completion(&home,&frame["params"][0]["request"]) => result,
+                                                result = async {
+                                                    match runtime {
+                                                        Some(s) => run_completion(&s,&frame["params"][0]["request"]).await,
+                                                        None => failure("PROVIDER_ERROR","Server stopped"),
+                                                    }
+                                                } => result,
                                             };
                                             json!({"type":"response","id":frame["id"],"result":result})
                                         });
@@ -241,16 +246,41 @@ fn known_extension(ctx: &super::notify::Context, id: &str) -> bool {
     ).unwrap_or(false)
 }
 
-async fn run_completion(home: &Path, request: &Value) -> Value {
-    let cwd = home.join("one-shot");
+async fn run_completion(server: &crate::Server, request: &Value) -> Value {
+    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(||"claude".into());
+    run_completion_with_cli(server, Path::new(&cli), request).await
+}
+
+/// `ppm.ai.complete`. A Claude call runs on the account the router picks next, as TS `pickOneShotAccount` does.
+async fn run_completion_with_cli(server: &crate::Server, cli: &Path, request: &Value) -> Value {
+    let cwd = server.home.join("one-shot");
     if let Err(e) = std::fs::create_dir_all(&cwd) { return failure("PROVIDER_ERROR",&e.to_string()); }
 
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(||"claude".into());
     let result = if request["provider"]=="codex" { crate::codex::extension_completion(&cwd,request).await }
-        else { crate::claude::extension_completion(Path::new(&cli),&cwd,&crate::accounts::CliLogin::default(),request).await };
+        else { crate::claude::one_shot_on_picked_account(server,cli,&cwd,request).await };
     match result {
         Ok(v) => json!({"ok":true,"result":v}),
         Err(e) if e.kind()==io::ErrorKind::TimedOut => failure("TIMEOUT","The call ran out of time"),
         Err(e) => failure("PROVIDER_ERROR",&e.to_string()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod completion_tests {
+    use super::*;
+    use crate::claude::one_shot_fake::FakeCli;
+
+    /// TS `completeOnce` with no `accountId` runs on the account the router picks next (`pickOneShotAccount`).
+    #[tokio::test]
+    async fn an_extension_claude_call_runs_on_the_routers_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        crate::accounts::seed_claude_account(&server, "a1", "sk-ant-oat-test-token-p26");
+        let cli = FakeCli::new(dir.path());
+        let request = json!({"provider":"claude","model":"claude-haiku-4-5","system":"s","prompt":"p","timeoutMs":10000});
+        let answer = run_completion_with_cli(&server, &cli.path, &request).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(cli.oauth_token().as_deref(), Some("sk-ant-oat-test-token-p26"));
+        assert_eq!(cli.flag("--model").as_deref(), Some("claude-haiku-4-5"));
     }
 }

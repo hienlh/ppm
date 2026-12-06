@@ -463,3 +463,13 @@ pub(crate) async fn record_claude_problem(s: Server, id: String, failure: retry:
         }
     }
 }
+
+/// Test seed: one active Claude account whose access token is `token` (an OAuth token, so the CLI gets it as
+/// `CLAUDE_CODE_OAUTH_TOKEN`).
+#[cfg(test)]
+pub(crate) fn seed_claude_account(s: &Server, id: &str, token: &str) {
+    let record = json!({"id":id,"label":id,"email":null,"expiresAt":null,"status":"active","cooldownUntil":null,
+        "priority":0,"totalRequests":0,"lastUsedAt":null,"createdAt":0,"reauthRequired":false});
+    let db = s._db_anchor.lock().unwrap();
+    store::save(&db, &s.home, "claude", &record, &json!({"accessToken":token,"refreshToken":""})).unwrap();
+}

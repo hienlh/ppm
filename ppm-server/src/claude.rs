@@ -650,17 +650,43 @@ pub async fn check(cli: &Path, cwd: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub async fn complete_once(
+/// TS `completeOnce` for PPM's own small jobs (git message, journal summary): the account the router picks next
+/// (`claudeCompleteOnce` → `resolveAccount`), the model and `noThinking` the caller put in `request`, the text trimmed.
+pub(crate) async fn complete_once(
+    s: &crate::Server,
     cli: &Path,
     cwd: &Path,
-    login: &CliLogin,
-    system: &str,
-    prompt: &str,
+    request: &Value,
 ) -> io::Result<String> {
-    let options = json!({"model":"haiku","timeoutMs":120000,"system":system,"prompt":prompt});
-    let result = extension_completion(cli, cwd, login, &options).await?;
+    let result = one_shot_on_picked_account(s, cli, cwd, request).await?;
     result["text"].as_str().map(str::trim).filter(|s| !s.is_empty())
         .map(str::to_owned).ok_or_else(||io::Error::other("The AI returned an empty commit message"))
+}
+
+/// A one-shot on the account the router would pick next, recording the outcome against it as TS `readOneShotRun`
+/// does. With no managed Claude account it runs on the environment's credentials.
+pub(crate) async fn one_shot_on_picked_account(
+    s: &crate::Server,
+    cli: &Path,
+    cwd: &Path,
+    request: &Value,
+) -> io::Result<Value> {
+    let account = crate::accounts::claude_one_shot_login(s.clone()).await.map_err(io::Error::other)?;
+    let login = CliLogin { token: account.as_ref().map(|(_, token)| token.clone()), ..Default::default() };
+    match one_shot_completion(cli, cwd, &login, request).await {
+        Ok(result) => {
+            if let Some((id, _)) = account {
+                crate::accounts::record_claude_success(s.clone(), id).await;
+            }
+            Ok(result)
+        }
+        Err((msg, problem)) => {
+            if let (Some((id, _)), Some(failure)) = (account, problem) {
+                crate::accounts::record_claude_problem(s.clone(), id, failure).await;
+            }
+            Err(one_shot_io_error((msg, None)))
+        }
+    }
 }
 
 pub async fn extension_completion(
@@ -1281,5 +1307,63 @@ for line in sys.stdin:
         let second: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(second["after"], true);
         after.await.unwrap().unwrap();
+    }
+}
+
+/// A fake Claude CLI for the callers' tests: records its argv and the credential in its environment, answers once.
+#[cfg(test)]
+pub(crate) mod one_shot_fake {
+    use std::path::{Path, PathBuf};
+
+    pub(crate) struct FakeCli {
+        pub path: PathBuf,
+        log: PathBuf,
+    }
+
+    impl FakeCli {
+        pub(crate) fn new(dir: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let log = dir.join("one-shot-fake.json");
+            let path = dir.join("one-shot-fake.py");
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+with open({log:?}, "w", encoding="utf-8") as f:
+    json.dump({{"argv": sys.argv[1:], "oauth": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")}}, f)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": msg["request_id"], "response": {{}}}}}}), flush=True)
+    elif msg.get("type") == "user":
+        print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "feat: fake answer", "total_cost_usd": 0.01, "usage": {{"input_tokens": 1, "output_tokens": 1}}}}), flush=True)
+        break
+"#,
+                log = log.to_str().unwrap()
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self { path, log }
+        }
+
+        fn read(&self) -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&self.log).expect("the fake CLI never ran")).unwrap()
+        }
+
+        pub(crate) fn argv(&self) -> Vec<String> {
+            serde_json::from_value(self.read()["argv"].clone()).unwrap()
+        }
+
+        /// The value of `--flag`, if given.
+        pub(crate) fn flag(&self, name: &str) -> Option<String> {
+            let argv = self.argv();
+            argv.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+        }
+
+        pub(crate) fn oauth_token(&self) -> Option<String> {
+            self.read()["oauth"].as_str().map(str::to_owned)
+        }
     }
 }
