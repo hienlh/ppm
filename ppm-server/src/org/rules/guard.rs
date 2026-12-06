@@ -1216,10 +1216,11 @@ pub(crate) async fn announce_manager_only_rules(s: &Server, only: Option<String>
                 if agents + children.len() == 0 {
                     continue;
                 }
+                // The card names the manager as TS does, by its resolved id (`manager.sessionId`).
                 fresh.push(Fresh {
                     key,
                     name,
-                    session_id,
+                    session_id: manager,
                     lines,
                     agents,
                     child_chats: children.len(),
@@ -1351,6 +1352,28 @@ mod tests {
         db.execute_batch("COMMIT").unwrap();
         assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
         assert_eq!(manager_only_notes(&db), 0);
+    }
+
+    #[tokio::test]
+    async fn the_note_names_a_codex_manager_by_its_canonical_id() {
+        let (_dir, server, db) = manager_only_fixture("old-1", Some("th-1"));
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('lead-1','a','Lead','2026-01-01T00:00:00Z')", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO org_members(session_id,provider_id,project_key,title,icon,superior_session_id,department_id,created_by_kind,created_by_session,created_at,updated_at,archived_at)
+             VALUES('lead-1','claude','/p/a','Lead','brain',NULL,NULL,'user',NULL,1,1,NULL)",
+            [],
+        )
+        .unwrap();
+        announce_manager_only_rules(&server, None).await;
+        let ids: Vec<Option<String>> = db
+            .prepare("SELECT session_id FROM assistant_cards WHERE kind='rules_note'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids, vec![Some("th-1".to_owned())]);
     }
 
     #[tokio::test]
