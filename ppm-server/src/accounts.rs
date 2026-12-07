@@ -272,11 +272,11 @@ pub(crate) async fn pick_account(s: Server, provider: &str) -> Result<Value, api
     Ok(reply.0["data"].clone())
 }
 
-/// When the Claude accounts were last swept: by anything, and by Settings' refresh button.
+/// When a sweep of the Claude accounts last ended, by anything. Settings' last refresh is kept apart, outside this
+/// lock (`Usage::claude_refreshed`), so a click within the gap answers without waiting for a sweep.
 #[derive(Default)]
 pub(crate) struct ClaudeSweep {
     done: Option<std::time::Instant>,
-    refreshed: Option<std::time::Instant>,
 }
 /// TS `ACCOUNTS_REFRESH_MIN_GAP_MS`: a Settings refresh this soon after the last one asks nothing.
 pub(crate) const ACCOUNTS_REFRESH_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(30);
@@ -305,17 +305,18 @@ async fn sweep_claude_accounts(s:&Server){
 }
 /// A sweep unless one that ended after `asked` already covered it (TS `sweepUsageSource`: callers share the pass in flight).
 async fn sweep_claude_usage(s:&Server,asked:std::time::Instant,refresh:bool){
+    // TS checks the gap before it joins or starts a pass, so a click this soon answers at once, even while the
+    // poller sweeps. A refresh still running has not set the mark yet, so a second click joins it below, as in TS.
+    let refreshed=||*s.usage.claude_refreshed.lock().unwrap()=Some(std::time::Instant::now());
+    if refresh && s.usage.claude_refreshed.lock().unwrap().is_some_and(|r|r.elapsed()<ACCOUNTS_REFRESH_MIN_GAP){return}
     let mut marks=s.usage.claude_sweep.lock().await;
-    let now=std::time::Instant::now();
     if marks.done.is_some_and(|d|d>=asked){
-        if refresh{marks.refreshed=Some(now)}
+        if refresh{refreshed()}
         return;
     }
-    if refresh && marks.refreshed.is_some_and(|r|now.duration_since(r)<ACCOUNTS_REFRESH_MIN_GAP){return}
     sweep_claude_accounts(s).await;
-    let end=std::time::Instant::now();
-    marks.done=Some(end);
-    if refresh{marks.refreshed=Some(end)}
+    marks.done=Some(std::time::Instant::now());
+    if refresh{refreshed()}
 }
 /// TS `refreshAllAccountUsages`: Settings → Accounts' refresh button asks Anthropic for every Claude account now. It
 /// runs apart from the request, so a client that hangs up does not cut the sweep short (TS keeps going).
@@ -716,6 +717,26 @@ pub(crate) fn seed_codex_guarded(s: &Server, id: &str, home: &std::path::Path, g
 pub(crate) fn round_robin_cursor(s: &Server) -> Option<Value> {
     let db = s._db_anchor.lock().unwrap();
     settings_store::get(&db, "account_round_robin_last").unwrap()
+}
+
+#[cfg(test)]
+mod refresh_gap_tests {
+    use super::*;
+
+    /// TS `refreshAllAccountUsages` checks the 30 s gap before anything else: a click that soon after the last
+    /// refresh answers the stored numbers at once, even while the poller is in the middle of a sweep.
+    #[tokio::test]
+    async fn a_refresh_within_the_gap_answers_at_once_while_a_sweep_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        // No accounts: a refresh that asks nothing, and is now the last one.
+        refresh_claude_usage(server.clone()).await;
+        // The poller, mid-sweep.
+        let sweeping = server.usage.claude_sweep.lock().await;
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(2), refresh_claude_usage(server.clone())).await;
+        drop(sweeping);
+        assert!(answered.is_ok(), "a click within 30 s of the last refresh waited for the poller's sweep");
+    }
 }
 
 #[cfg(test)]

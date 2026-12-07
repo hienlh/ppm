@@ -19,6 +19,8 @@ pub struct Usage {
     refresh: Arc<AsyncMutex<()>>,
     /// One sweep of the Claude accounts at a time, poller and Settings' refresh alike (`accounts::sweep_claude_usage`).
     pub(crate) claude_sweep: Arc<AsyncMutex<crate::accounts::ClaudeSweep>>,
+    /// When Settings' refresh button last swept, kept outside `claude_sweep` (TS `accountsRefreshedAt`).
+    pub(crate) claude_refreshed: Arc<Mutex<Option<std::time::Instant>>>,
     /// The Claude accounts a `?refresh=1` read asked the usage API about, for tests.
     #[cfg(test)]
     refreshed: Arc<Mutex<Vec<String>>>,
