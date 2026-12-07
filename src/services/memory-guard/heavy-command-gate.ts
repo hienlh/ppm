@@ -16,25 +16,46 @@ import { belowFreeGB } from "../../shared/memory-guard.ts";
  * looks at every process's command line. Only *new* commands are held; nothing running is touched.
  */
 
+/** One simple command: its words with the quotes taken off, and which of them began with a quote. */
+interface Segment {
+  words: string[];
+  quoted: boolean[];
+}
+
 /**
  * A command line split into its simple commands (at `&&`, `||`, `;`, `|` and newlines outside
  * quotes), each as its words with the quotes taken off. Exported for tests.
  */
-export function commandSegments(command: string): string[][] {
-  const segments: string[][] = [];
+export const commandSegments = (command: string): string[][] => splitCommand(command).map((s) => s.words);
+
+function splitCommand(command: string): Segment[] {
+  const segments: Segment[] = [];
   let words: string[] = [];
+  let quotedWords: boolean[] = [];
   let word = "";
   let quote: string | null = null;
   let inWord = false;
-  const endWord = () => { if (inWord) words.push(word); word = ""; inWord = false; };
-  const endSegment = () => { endWord(); if (words.length) segments.push(words); words = []; };
+  let wordQuoted = false;
+  const endWord = () => {
+    if (inWord) { words.push(word); quotedWords.push(wordQuoted); }
+    word = ""; inWord = false; wordQuoted = false;
+  };
+  const endSegment = () => {
+    endWord();
+    if (words.length) segments.push({ words, quoted: quotedWords });
+    words = []; quotedWords = [];
+  };
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!;
     if (quote) {
       if (c === quote) quote = null; else word += c;
       continue;
     }
-    if (c === '"' || c === "'") { quote = c; inWord = true; continue; }
+    if (c === '"' || c === "'") {
+      // A word that starts quoted, or a PowerShell `$x="…"` whose value is: a string, not a command.
+      if (!inWord || /^\$[A-Za-z_][\w:]*=$/.test(word)) wordQuoted = true;
+      quote = c; inWord = true; continue;
+    }
     if (c === "\n" || c === ";" || c === "|" || (c === "&" && command[i + 1] === "&")) {
       endSegment();
       if ((c === "&" || c === "|") && command[i + 1] === c) i++;
@@ -48,8 +69,11 @@ export function commandSegments(command: string): string[][] {
   return segments;
 }
 
-/** A program's own name: the last path part, lowercased, `.exe`/`.cmd`/`.js` and the like dropped. */
-const programName = (w: string) => w.toLowerCase().replace(/^.*[\\/]/, "").replace(/\.(exe|cmd|bat|ps1|c?m?js)$/, "");
+/**
+ * A program's own name: the last path part, lowercased, `.exe`/`.cmd`/`.js` and the like dropped,
+ * and PowerShell's grouping parenthesis in front (`$out = (node …) 2>&1`).
+ */
+const programName = (w: string) => w.toLowerCase().replace(/^\(+/, "").replace(/^.*[\\/]/, "").replace(/\.(exe|cmd|bat|ps1|c?m?js)$/, "");
 
 /** Words that only wrap the real command in front of it. */
 const WRAPPERS = new Set(["npx", "pnpx", "bunx", "time", "nice", "env", "command", "exec", "&", "call", "start", "sudo", "doas"]);
@@ -74,45 +98,106 @@ const PACKAGE_RUNNER_FLAGS_WITH_VALUE = new Set(["-p", "--package"]);
  * node's and bun's own options that take the next word as their value, skipped to reach the
  * script: `node --max-old-space-size=4096 …/tsc` is how chats run a type check with a bigger heap.
  */
-const NODE_FLAGS_WITH_VALUE = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--title", "--env-file", "--input-type"]);
-const BUN_FLAGS_WITH_VALUE = new Set(["-r", "--preload", "--cwd", "-c", "--config", "--env-file", "--tsconfig-override"]);
-/** node options after which no script file runs: inline code, a syntax check, a version or help query. */
-const NODE_NO_SCRIPT = new Set(["-e", "--eval", "-p", "--print", "-c", "--check", "-v", "--version", "-h", "--help", "-i", "--interactive"]);
+const NODE_FLAGS_WITH_VALUE = new Set([
+  "-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--title", "--env-file",
+  "--env-file-if-exists", "--input-type", "--disable-warning", "--watch-path", "--inspect-port", "--unhandled-rejections",
+  "--redirect-warnings",
+]);
+const BUN_FLAGS_WITH_VALUE = new Set(["-r", "--preload", "--cwd", "--env-file", "--tsconfig-override"]);
+/** Options after which no script file runs: inline code, a syntax check, a version or help query. */
+const NODE_NO_SCRIPT = new Set(["-e", "--eval", "-p", "--print", "-pe", "-c", "--check", "-v", "--version", "-h", "--help", "-i", "--interactive"]);
+const BUN_NO_SCRIPT = new Set(["-e", "--eval", "-p", "--print", "-v", "--version", "-h", "--help"]);
+/** The runtime's own watch modes, given before the script: `node --watch x.js`, `bun --hot x.ts`. */
+const RUNTIME_WATCH = new Set(["--watch", "--watch-path", "--hot"]);
 /** Shells whose `-c "<command>"` is itself a command line to look into. */
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ash"]);
 /** A short-option cluster carrying `-c`: `-c`, `-lc`, `-ec`. */
 const SHELL_COMMAND_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
+/** sh/bash options that take the next word as their value (`bash -o pipefail -c …`). */
+const SHELL_FLAGS_WITH_VALUE = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file"]);
+const POWERSHELLS = new Set(["powershell", "pwsh"]);
+/** PowerShell's options that take a value, skipped on the way to `-Command`. */
+const POWERSHELL_FLAGS_WITH_VALUE = /^-(executionpolicy|ep|ex|workingdirectory|wd|inputformat|outputformat|of|windowstyle|w|configurationname|settingsfile)$/i;
 
 /**
- * The script a `node`/`bun` command runs and the words after it, past the runtime's own options;
- * null when it runs none (`node -e …`, `node --version`, a bare `node`).
+ * The script a `node`/`bun` command runs and the words after it, past the runtime's own options,
+ * and whether one of those options is a watch mode. `"inline"` when an option says no script file
+ * runs (`node -e …`, `bun --print …`, `node --version`): any path in the inline code is not a tool
+ * being run. null when nothing follows the options (a bare `node`).
  */
-function runtimeScript(prog: "node" | "bun", args: readonly string[]): { script: string; rest: string[] } | null {
+function runtimeScript(prog: "node" | "bun", args: readonly string[]): { script: string; rest: string[]; watching: boolean } | "inline" | null {
   const withValue = prog === "node" ? NODE_FLAGS_WITH_VALUE : BUN_FLAGS_WITH_VALUE;
+  const noScript = prog === "node" ? NODE_NO_SCRIPT : BUN_NO_SCRIPT;
+  let watching = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "--") return i + 1 < args.length ? { script: args[i + 1]!, rest: args.slice(i + 2) } : null;
-    if (!a.startsWith("-")) return { script: a, rest: args.slice(i + 1) };
-    if (prog === "node" && NODE_NO_SCRIPT.has(a.split("=")[0]!)) return null;
+    if (a === "--") return i + 1 < args.length ? { script: args[i + 1]!, rest: args.slice(i + 2), watching } : null;
+    if (!a.startsWith("-")) return { script: a, rest: args.slice(i + 1), watching };
+    const name = a.split("=")[0]!;
+    if (noScript.has(name)) return "inline";
+    if (RUNTIME_WATCH.has(name)) watching = true;
     if (withValue.has(a)) i++;
   }
   return null;
 }
 
+/** The command line `sh -c "…"` runs, past the shell's options; null when it runs a script file or nothing. */
+function shellCommand(args: readonly string[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (SHELL_FLAGS_WITH_VALUE.has(a)) { i++; continue; }
+    if (SHELL_COMMAND_FLAG.test(a)) return args[i + 1] ?? null;
+    if (a.startsWith("-") || a.startsWith("+")) continue;
+    return null;
+  }
+  return null;
+}
+
+/** The command line `powershell -Command …` runs; null for `-File` or none. */
+function powershellCommand(args: readonly string[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (/^-(c|command)$/i.test(a)) return args.slice(i + 1).join(" ") || null;
+    if (POWERSHELL_FLAGS_WITH_VALUE.test(a)) { i++; continue; }
+    if (!a.startsWith("-")) return null;
+  }
+  return null;
+}
+
+/** The command line `cmd /c …` runs, past `/s`, `/q`, `/d`; null for anything else. */
+function cmdCommand(args: readonly string[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!.toLowerCase();
+    if (a === "/c" || a === "/k") return args.slice(i + 1).join(" ") || null;
+    if (!a.startsWith("/")) return null;
+  }
+  return null;
+}
+
 /** Whether one simple command starts a heavy job. Exported for tests. */
-export function isHeavySegment(words: readonly string[]): boolean {
+export function isHeavySegment(words: readonly string[], quoted: readonly boolean[] = []): boolean {
   let i = 0;
+  let first: string | undefined;
   // Leading assignments: `FOO=1`, `$env:NODE_OPTIONS=…`, `export X=…`, `cross-env A=B`, and
-  // PowerShell's `$out = node …`, which keeps a command's output in a variable.
+  // PowerShell's `$out = node …` / `$out=node …`, which keeps a command's output in a variable. A
+  // quoted word there is a string, not a command (`$tool = "tsc"`): running one takes `&`.
   for (;;) {
     const w = words[i];
     if (w === undefined) return false;
     if (/^\$env:/i.test(w) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) { i++; continue; }
-    if (/^\$[A-Za-z_][\w:]*$/.test(w) && words[i + 1] === "=") { i += 2; continue; }
+    if (/^\$[A-Za-z_][\w:]*$/.test(w) && words[i + 1] === "=") {
+      if (quoted[i + 2]) return false;
+      i += 2; continue;
+    }
+    const inline = /^\$[A-Za-z_][\w:]*=(.+)$/.exec(w);
+    if (inline) {
+      if (quoted[i]) return false;
+      first = inline[1]; break;
+    }
     if (w === "export" || w === "set" || programName(w) === "cross-env" || programName(w) === "dotenv" || w === "--") { i++; continue; }
     break;
   }
-  let prog = programName(words[i]!);
+  let prog = programName(first ?? words[i]!);
   let rest = words.slice(i + 1);
   for (;;) {
     if (prog === "bun" && rest[0] === "x" && rest.length > 1) {
@@ -129,25 +214,37 @@ export function isHeavySegment(words: readonly string[]): boolean {
     } else break;
   }
   if (RUNNERS_WITH_EXEC.has(prog) && (rest[0] === "exec" || rest[0] === "dlx") && rest.length > 1) {
-    prog = programName(rest[1]!);
-    rest = rest.slice(2);
+    // Past `-p <package>` / `--package=…` and `--`: `npm exec -p typescript -- tsc`.
+    let args = rest.slice(1);
+    while (args.length > 1 && args[0]!.startsWith("-")) {
+      const a = args[0]!;
+      args = args.slice(PACKAGE_RUNNER_FLAGS_WITH_VALUE.has(a) ? 2 : 1);
+      if (a === "--") break;
+    }
+    if (!args.length) return false;
+    prog = programName(args[0]!);
+    rest = args.slice(1);
   }
-  if (SHELLS.has(prog)) {
-    // `sh -c "npm ci && npx tsc --noEmit"`: the job is the command line the shell is handed.
-    const c = rest.findIndex((w) => SHELL_COMMAND_FLAG.test(w));
-    return c >= 0 && rest[c + 1] !== undefined && isHeavyCommand(rest[c + 1]!);
-  }
+  // A command line handed to another shell: `sh -c "npm ci && npx tsc"`, `cmd /c "npx tsc"`,
+  // `powershell -NoProfile -Command "npx tsc"`. The job is that command line.
+  const inner = SHELLS.has(prog) ? shellCommand(rest)
+    : POWERSHELLS.has(prog) ? powershellCommand(rest)
+    : prog === "cmd" ? cmdCommand(rest)
+    : undefined;
+  if (inner !== undefined) return inner !== null && isHeavyCommand(inner);
   const watching = watchingFor(prog, rest);
   if (prog === "node" || prog === "bun") {
     // `node [options] node_modules/jest/bin/jest.js …`: the script names the tool.
     const run = runtimeScript(prog, rest);
+    if (run === "inline") return false;
     const script = (run?.script ?? "").toLowerCase().replace(/\\/g, "/");
     const args = run?.rest ?? [];
+    const watchingTool = (tool: string) => !!run?.watching || watchingFor(tool, args);
     if (prog === "node" || /\//.test(script)) {
-      if (/\/typescript\/(bin\/tsc|lib\/tsc\.js)$|\/\.bin\/tsc$/.test(script)) return !watchingFor("tsc", args);
-      if (/\/(jest|jest-cli)\/bin\/jest|\/vitest\/vitest\.mjs|\/\.bin\/(jest|vitest)$/.test(script)) return !watchingFor(prog, args);
+      if (/\/typescript\/(bin\/tsc|lib\/tsc\.js)$|\/\.bin\/tsc$/.test(script)) return !watchingTool("tsc");
+      if (/\/(jest|jest-cli)\/bin\/jest|\/vitest\/vitest\.mjs|\/\.bin\/(jest|vitest)$/.test(script)) return !watchingTool(prog);
       if (/\/(vite\/bin\/vite|next\/dist\/bin\/next|webpack(-cli)?\/bin\/[^/]+)/.test(script)) {
-        return args.includes("build") || (/webpack/.test(script) && !watchingFor(prog, args));
+        return args.includes("build") || (/webpack/.test(script) && !watchingTool(prog));
       }
       if (/playwright\/cli\.js$|\/\.bin\/playwright$/.test(script)) return args[0] === "test";
       if (prog === "node") return false;
@@ -189,7 +286,7 @@ export function isHeavySegment(words: readonly string[]): boolean {
 }
 
 /** Whether a command line a chat runs starts a heavy job in any of its simple commands. */
-export const isHeavyCommand = (command: string): boolean => commandSegments(command).some(isHeavySegment);
+export const isHeavyCommand = (command: string): boolean => splitCommand(command).some((s) => isHeavySegment(s.words, s.quoted));
 
 /**
  * Running processes that are a heavy job: the runner itself, by its script path, never a word in

@@ -69,6 +69,34 @@ describe("what counts as heavy", () => {
     ]) expect([c, isHeavyCommand(c)]).toEqual([c, false]);
   });
 
+  it("looks past node's options for the other tools too, and into PowerShell and cmd", () => {
+    for (const c of [
+      // The 20/11 jest command with its heap size on node's own command line.
+      "node --max-old-space-size=8192 node_modules/jest/bin/jest.js --forceExit -w 2",
+      "node --disable-warning ExperimentalWarning node_modules/typescript/bin/tsc --noEmit",
+      "$out=node --max-old-space-size=4096 node_modules/typescript/bin/tsc --noEmit",
+      "$out = (node node_modules/typescript/bin/tsc --noEmit) 2>&1", "$out = & node node_modules/typescript/bin/tsc",
+      "npm exec -p typescript -- tsc --noEmit", "npm exec --package=typescript -- tsc", "pnpm dlx -p typescript tsc",
+      'bash -o pipefail -c "npx tsc --noEmit | tee log"',
+      'cmd /c "npx tsc --noEmit"', "cmd /s /c npx tsc", 'powershell -NoProfile -Command "npx tsc --noEmit"',
+      'pwsh -NoProfile -ExecutionPolicy Bypass -c "Set-Location C:\\x; node --max-old-space-size=4096 node_modules\\typescript\\bin\\tsc"',
+      // bun's runner scripts still reach their goal past bun's options.
+      "bun --cwd web test", "bun --filter ./packages/web test", "bun run build",
+    ]) expect([c, isHeavyCommand(c)]).toEqual([c, true]);
+    for (const c of [
+      // Inline code that names a tool's path is not that tool running.
+      "bun -e \"import {isHeavyCommand} from './src/x.ts'; console.log(isHeavyCommand('node node_modules/jest/bin/jest.js'))\"",
+      "bun --print \"require.resolve('./node_modules/vitest/vitest.mjs')\"",
+      "node -pe \"fs.statSync('./node_modules/webpack/bin/webpack.js').size\"",
+      // A PowerShell string that happens to name a tool.
+      '$tool = "tsc"', "$t = 'jest'", '$t="tsc"',
+      // The `-c` belongs to the script file the shell runs, not to the shell.
+      'bash ./scripts/run.sh -c "npm test"', "pwsh -File build.ps1 -c tsc", "cmd /c dir",
+      // node's and bun's own watch modes.
+      "node --watch node_modules/.bin/jest", "node --watch-path src node_modules/typescript/bin/tsc", "bun --hot node_modules/.bin/vitest",
+    ]) expect([c, isHeavyCommand(c)]).toEqual([c, false]);
+  });
+
   it("splits a command line at its operators, outside quotes", () => {
     expect(commandSegments(`cd x && FOO=1 npx jest "a b.spec.ts" | tee log; echo "x && y"`)).toEqual([
       ["cd", "x"], ["FOO=1", "npx", "jest", "a b.spec.ts"], ["tee", "log"], ["echo", "x && y"],
