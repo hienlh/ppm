@@ -37,12 +37,16 @@ pub(crate) trait LeaseDeps: Send + Sync {
 /// The real dependencies: the helper's tasks, the marker in PPM's folder, tokio timers.
 pub(crate) struct RealLeaseDeps {
     pub helper: Arc<HelperService>,
-    timers: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    timers: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>>,
 }
 
 impl RealLeaseDeps {
     pub(crate) fn new(helper: Arc<HelperService>) -> Self {
-        Self { helper, timers: Mutex::default() }
+        Self { helper, timers: Arc::default() }
+    }
+    #[cfg(test)]
+    pub(crate) fn live_timers(&self) -> usize {
+        self.timers.lock().unwrap().len()
     }
     fn marker_path(&self) -> String {
         self.helper.paths().staging_dir.join("virtual-display-on.json").to_string_lossy().into_owned()
@@ -84,11 +88,15 @@ impl LeaseDeps for RealLeaseDeps {
         }
     }
     fn set_timer(&self, id: u64, fire: Box<dyn FnOnce() + Send>, ms: u64) {
+        let timers = self.timers.clone();
+        // The map stays locked across the spawn, so a timer that fires at once still finds its entry.
+        let mut held = self.timers.lock().unwrap();
         let task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(ms)).await;
+            timers.lock().unwrap().remove(&id);
             fire();
         });
-        self.timers.lock().unwrap().insert(id, task.abort_handle());
+        held.insert(id, task.abort_handle());
     }
     fn clear_timer(&self, id: u64) {
         if let Some(t) = self.timers.lock().unwrap().remove(&id) {
@@ -115,7 +123,16 @@ impl VirtualDisplayLease {
     }
 
     /// Turn the display on for a session about to start.
+    ///
+    /// Its own task, so a request dropped while the helper is still answering cannot leave a display
+    /// on with no marker, no idle clock and no late watch.
     pub(crate) async fn turn_on(self: &Arc<Self>) -> HelperRunResult {
+        let me = self.clone();
+        let run = tokio::spawn(async move { me.turn_on_now().await });
+        run.await.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    }
+
+    async fn turn_on_now(self: &Arc<Self>) -> HelperRunResult {
         let result = self.deps.run("DisplayOn").await;
         if result.ok {
             self.adopt().await;

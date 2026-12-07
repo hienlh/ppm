@@ -366,15 +366,17 @@ struct ServiceLeaseDeps {
     timers: Mutex<Vec<(u64, u64, Option<Box<dyn FnOnce() + Send>>)>>,
     runs: Mutex<Vec<&'static str>>,
     scripted: Mutex<Vec<HelperRunResult>>,
+    /// When set, the next `run` waits for the test to send its answer.
+    held: Mutex<Option<tokio::sync::oneshot::Receiver<HelperRunResult>>>,
 }
 
 impl ServiceLeaseDeps {
     fn scripted() -> Arc<Self> {
         let (_, svc) = service();
-        Arc::new(Self { svc, marker: Mutex::default(), timers: Mutex::default(), runs: Mutex::default(), scripted: Mutex::default() })
+        Arc::new(Self { svc, marker: Mutex::default(), timers: Mutex::default(), runs: Mutex::default(), scripted: Mutex::default(), held: Mutex::default() })
     }
     fn over(svc: Arc<HelperService>) -> Arc<Self> {
-        Arc::new(Self { svc, marker: Mutex::default(), timers: Mutex::default(), runs: Mutex::default(), scripted: Mutex::new(vec![]) })
+        Arc::new(Self { svc, marker: Mutex::default(), timers: Mutex::default(), runs: Mutex::default(), scripted: Mutex::new(vec![]), held: Mutex::default() })
     }
     fn pending_timers(&self) -> Vec<u64> {
         self.timers.lock().unwrap().iter().filter(|t| t.2.is_some()).map(|t| t.1).collect()
@@ -399,6 +401,9 @@ impl ServiceLeaseDeps {
 impl LeaseDeps for ServiceLeaseDeps {
     fn run(&self, action: &'static str) -> BoxFuture<'static, HelperRunResult> {
         self.runs.lock().unwrap().push(action);
+        if let Some(held) = self.held.lock().unwrap().take() {
+            return Box::pin(async move { held.await.expect("the test answers a held run") });
+        }
         let scripted = { let mut s = self.scripted.lock().unwrap(); if s.is_empty() { None } else { Some(s.remove(0)) } };
         let svc = self.svc.clone();
         Box::pin(async move {
@@ -482,6 +487,84 @@ async fn the_real_lease_marker_is_a_file_in_staging() {
 }
 
 // --- The lease's own rules (`win32-virtual-display.test.ts`) -----------------------------------------
+
+/// A request dropped while the helper is still answering (reload, closed tab, lost connection):
+/// hyper drops the handler's future, and the display the SYSTEM task still turns on must be
+/// recorded and turned off like any other.
+#[tokio::test]
+async fn a_display_on_whose_request_is_dropped_mid_wait_is_still_recorded_and_turned_off() {
+    let deps = ServiceLeaseDeps::scripted();
+    let (answer, held) = tokio::sync::oneshot::channel();
+    *deps.held.lock().unwrap() = Some(held);
+    let lease = VirtualDisplayLease::new(deps.clone());
+    let request = tokio::spawn({
+        let lease = lease.clone();
+        async move { lease.turn_on().await }
+    });
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(*deps.runs.lock().unwrap(), ["DisplayOn"], "the helper is being asked");
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    let _ = answer.send(HelperRunResult { ok: true, message: "The virtual display is on.".into(), pending: false });
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(deps.read_marker(), "the display the helper turned on is recorded as PPM's");
+    assert_eq!(deps.pending_timers(), [IDLE_MS]);
+    deps.script(true, "The virtual display is off.");
+    deps.fire(IDLE_MS).await;
+    assert_eq!(*deps.runs.lock().unwrap(), ["DisplayOn", "DisplayOff"]);
+    assert!(!deps.read_marker());
+}
+
+/// The same for the checklist's Reattach and the Confirm button: the run outlives the request, so a
+/// task still running when the wait ends is watched for its answer.
+#[tokio::test]
+async fn a_helper_run_whose_request_is_dropped_mid_wait_keeps_watching_for_the_answer() {
+    let (win, svc) = service();
+    mark_installed(&win, &svc, FAKE_SID, Some(HELPER_VERSION));
+    let started = Arc::new(Mutex::new(None::<i64>));
+    let s2 = started.clone();
+    win.on_task_run(move |w, _| *s2.lock().unwrap() = Some(w.now()));
+    let request = tokio::spawn({
+        let svc = svc.clone();
+        async move { svc.run_action("Reattach").await }
+    });
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runs(&win).len(), 1, "the task was started");
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    // The answer wait runs out on the pretend clock and the late watch takes over; a run dropped
+    // with the request moves the clock no further.
+    let past_wait = started.lock().unwrap().unwrap() + ANSWER_WAIT_MS + 1000;
+    for _ in 0..1000 {
+        if win.now() >= past_wait {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(win.now() >= past_wait, "the run kept waiting for the helper after the request was dropped");
+    win.set_file(&svc.paths().last_run, &json!({ "action": "Reattach", "ok": true, "message": "Reattached.", "at": win.iso_now() }).to_string());
+    assert_eq!(svc.late_answer("Reattach").await, Some(HelperRunResult { ok: true, message: "Reattached.".into(), pending: false }));
+}
+
+#[tokio::test]
+async fn a_real_timer_forgets_itself_once_it_has_fired() {
+    let (_, svc) = service();
+    let deps = super::lease::RealLeaseDeps::new(svc);
+    let (fired, rx) = tokio::sync::oneshot::channel::<()>();
+    deps.set_timer(7, Box::new(move || { let _ = fired.send(()); }), 5);
+    deps.set_timer(8, Box::new(|| {}), 60_000);
+    assert_eq!(deps.live_timers(), 2);
+    rx.await.unwrap();
+    assert_eq!(deps.live_timers(), 1, "only the timer still waiting is kept");
+    deps.clear_timer(8);
+    assert_eq!(deps.live_timers(), 0);
+}
 
 #[tokio::test]
 async fn turned_on_with_no_session_following_goes_off_after_the_idle_wait() {

@@ -151,6 +151,18 @@ call is the HTTP API with the server's token; logs in `~/.cache/ppm-rs-p33-logs/
 Not run on the VM: a declined UAC prompt (1223) and a changed payload (10) — `ConsentPromptBehaviorAdmin=0` cannot
 decline; both are covered by the fake-Windows unit tests.
 
+## Review fix (reviewer a35c4c05 on a0e110a2)
+
+- A helper run and a display-on ran inside the HTTP handler's future, which hyper drops when the client goes away
+  mid-request (reload, closed tab, lost connection). The SYSTEM task still turned the display on, but PPM wrote no
+  marker, set no idle timer and started no late watch, so the display stayed on for good and the startup sweep could
+  not see it. TS keeps running the promise whatever happens to the fetch. `HelperService::run_action` and
+  `VirtualDisplayLease::turn_on` now run in `tokio::spawn`; the caller only awaits the handle.
+- Tests (red on a0e110a2, green after): `a_display_on_whose_request_is_dropped_mid_wait_is_still_recorded_and_turned_off`,
+  `a_helper_run_whose_request_is_dropped_mid_wait_keeps_watching_for_the_answer`.
+- Nit: `RealLeaseDeps` kept the abort handle of every timer that had fired; a timer now removes its own entry
+  (`a_real_timer_forgets_itself_once_it_has_fired`).
+
 ## Known deviations
 
 - `RealLeaseDeps::set_mode` returns at once off Windows, where TS spends its six 500 ms tries failing. Nothing reaches

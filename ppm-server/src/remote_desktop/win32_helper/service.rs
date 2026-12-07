@@ -437,10 +437,18 @@ impl HelperService {
     }
 
     /// Runs one fixed task, one at a time. Never `Rescue`: that one is started by its own timer only.
+    ///
+    /// The run is its own task: a request dropped mid-wait (a reload, a lost connection) must not
+    /// drop the run with it, or a task the helper still finishes is never watched (TS keeps running
+    /// the promise whatever happens to the fetch).
     pub(crate) async fn run_action(self: &Arc<Self>, action: &str) -> HelperRunResult {
         debug_assert!(PPM_HELPER_ACTIONS.contains(&action));
-        let _turn = self.running.lock().await;
-        self.run_once(action).await
+        let (me, action) = (self.clone(), action.to_string());
+        let run = tokio::spawn(async move {
+            let _turn = me.running.lock().await;
+            me.run_once(&action).await
+        });
+        run.await.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
     }
 
     /// Monitors of the PC's own, by the helper's definition (`hardware-monitor-count.ts`); None when
