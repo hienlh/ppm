@@ -31,9 +31,13 @@ pub(crate) struct StateStore {
     /// Test seam: the usage an account reports, instead of asking a Codex app-server for it.
     #[cfg(test)]
     quotas: Arc<Mutex<HashMap<String, Value>>>,
-    /// Test seam: how many reads reached the source, and how long each one takes.
+    /// Test seam: how many reads reached the source, how many at most ran at once, and how long each one takes.
     #[cfg(test)]
     reads: Arc<AtomicUsize>,
+    #[cfg(test)]
+    reads_in_flight: Arc<AtomicUsize>,
+    #[cfg(test)]
+    most_reads_at_once: Arc<AtomicUsize>,
     #[cfg(test)]
     read_delay_ms: Arc<AtomicUsize>,
     /// Test seam: the clock the daily guard reads, in ms.
@@ -60,6 +64,10 @@ impl StateStore {
     #[cfg(test)]
     pub(crate) fn usage_reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+    #[cfg(test)]
+    pub(crate) fn most_reads_at_once(&self) -> usize {
+        self.most_reads_at_once.load(Ordering::SeqCst)
     }
     #[cfg(test)]
     pub(crate) fn set_read_delay(&self, ms: usize) {
@@ -620,10 +628,13 @@ async fn read_usage(s: &Server, a: &Value) -> Value {
     #[cfg(test)]
     {
         s.account_codex.reads.fetch_add(1, Ordering::SeqCst);
+        let at_once = s.account_codex.reads_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        s.account_codex.most_reads_at_once.fetch_max(at_once, Ordering::SeqCst);
         let delay = s.account_codex.read_delay_ms.load(Ordering::SeqCst) as u64;
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
+        s.account_codex.reads_in_flight.fetch_sub(1, Ordering::SeqCst);
         if let Some(q) = s.account_codex.quotas.lock().unwrap().get(a["id"].as_str().unwrap_or("")) {
             return q.clone();
         }
