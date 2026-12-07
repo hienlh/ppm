@@ -1289,6 +1289,14 @@ mod tests {
         let src_home = tmp.path().join("src-home");
         let dest_home = tmp.path().join("dest-home");
         make_full_source(&src_db, &src_home);
+        // An agy chat TS knows by its acp id, which Rust keeps in `antigravity_sessions`.
+        Connection::open(&src_db)
+            .unwrap()
+            .execute(
+                "INSERT INTO session_metadata VALUES('ag-1','demo','/work/demo','2026-12-02 10:00:00',NULL,0,NULL,'Agy',NULL,'antigravity',NULL,NULL,NULL,NULL,NULL,'ag-acp',NULL,'default',NULL,0,0,NULL)",
+                [],
+            )
+            .unwrap();
         let hash = "0123456789abcdef";
         fs::create_dir_all(src_home.join("specs").join(hash)).unwrap();
         fs::write(src_home.join("specs").join(hash).join("s1.json"), "{\"slug\":\"s1\",\"tasks\":{\"1\":{}}}").unwrap();
@@ -1297,6 +1305,7 @@ mod tests {
             json!({
                 "cl-1": {"projectPath": "/work/demo", "slug": "s1"},
                 "cx-live": {"projectPath": "/work/demo", "slug": "s1", "taskId": "1"},
+                "ag-acp": {"projectPath": "/work/demo", "slug": "s1", "taskId": "2"},
                 "gone": {"projectPath": "/work/deleted", "slug": "s9"},
                 "bad": {"slug": "s1"}
             })
@@ -1318,7 +1327,7 @@ mod tests {
             fs::read(src_home.join("specs").join(hash).join("s1.json")).unwrap()
         );
         assert!(!dest_home.join("specs/sessions.json").exists());
-        assert_eq!(report.counts.get("spec_session_bindings"), Some(&2));
+        assert_eq!(report.counts.get("spec_session_bindings"), Some(&3));
         assert_eq!(report.skipped.get("spec_session_bindings"), Some(&2));
 
         let db = storage::open(&dest_home).unwrap();
@@ -1336,6 +1345,7 @@ mod tests {
         let mut want = vec![
             ("cl-1".to_string(), "demo".to_string(), "s1".to_string(), None),
             (cx_id, "demo".to_string(), "s1".to_string(), Some("1".to_string())),
+            ("ag-1".to_string(), "demo".to_string(), "s1".to_string(), Some("2".to_string())),
         ];
         want.sort();
         assert_eq!(rows, want);

@@ -47,8 +47,9 @@ pub(crate) fn stage(
 }
 
 /// Maps `sessions.json` (`{sessionId: {projectPath, slug, taskId?}}`) onto
-/// `spec_session_bindings`. A Codex chat is bound under the id Rust stores it
-/// by, not its thread id; a binding whose project was not imported is skipped.
+/// `spec_session_bindings`. A chat is bound under the id Rust stores it by, not
+/// its provider's id (Codex thread, agy acp, cursor cli); a binding whose project
+/// was not imported is skipped.
 pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> {
     let Some(sh) = ctx.source_home else {
         return Ok(());
@@ -72,7 +73,12 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
     let Some(entries) = parsed.as_object() else {
         return Ok(());
     };
-    let has_codex = table_exists(ctx.tx, "codex_sessions")?;
+    let mut maps = Vec::new();
+    for (table, column) in crate::basic::sessions::PROVIDER_ID_MAPS {
+        if table_exists(ctx.tx, table)? {
+            maps.push((table, column));
+        }
+    }
     let (mut bound, mut skipped) = (0usize, 0usize);
     for (session, entry) in entries {
         let (Some(project_path), Some(slug)) =
@@ -94,18 +100,23 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
             skipped += 1;
             continue;
         };
-        let session_id: String = if has_codex {
-            ctx.tx
+        // The id Rust stores the chat by (`sessionIdAliases`): a provider's own id
+        // (Codex thread, agy acp, cursor cli) maps back to its row.
+        let mut session_id = session.clone();
+        for (table, column) in &maps {
+            let row: Option<String> = ctx
+                .tx
                 .query_row(
-                    "SELECT id FROM codex_sessions WHERE thread_id=?1",
+                    &format!("SELECT id FROM {table} WHERE {column}=?1"),
                     [session],
                     |r| r.get(0),
                 )
-                .optional()?
-                .unwrap_or_else(|| session.clone())
-        } else {
-            session.clone()
-        };
+                .optional()?;
+            if let Some(row) = row {
+                session_id = row;
+                break;
+            }
+        }
         bound += ctx.tx.execute(
             "INSERT OR IGNORE INTO spec_session_bindings(session_id, project, slug, task_id) VALUES(?1, ?2, ?3, ?4)",
             params![session_id, project, slug, task_id],
