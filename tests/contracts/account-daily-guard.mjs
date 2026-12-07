@@ -116,3 +116,36 @@ export async function dailyGuardEveryTurn(clients,ports){
   }
   assert.deepEqual(rs,ts);
 }
+
+/**
+ * TS `codexLoginForListing`: the Codex model list is read on the login a new chat would get. With every account held
+ * by its daily guard there is nothing to read on (an empty list, never the machine's own login); with "free" left,
+ * the list is read on it. The empty case runs first: TS keeps a list it read for five minutes, and an empty one never.
+ */
+export async function modelListing(clients){
+  const enroll=async(c,label)=>(await c("/api/codex-accounts/api-key","POST",{apiKey:"fixture-"+label,label},true))[1].data.id;
+  const results=[];
+  for(const c of clients){
+    const [,listed]=await c("/api/codex-accounts","GET",undefined,true);
+    for(const a of listed.data.accounts)await c("/api/codex-accounts/"+a.id,"DELETE",undefined,true);
+    assert.equal((await c("/api/codex-accounts/strategy","PUT",{strategy:"fill-first"},true))[0],200);
+    // Two accounts half used on a weekly-only plan that started today: both over their guard on any day.
+    const guards=[await enroll(c,"guard"),await enroll(c,"guard")];
+    const list=async()=>{const [status,body]=await c("/api/project/account-test/chat/providers/codex/models","GET",undefined,true);return [status,body.data];};
+    const seen={};
+    seen.held=await list();
+    const free=await enroll(c,"free");
+    assert.equal((await c("/api/codex-accounts/"+free,"PATCH",{dailyGuardEnabled:false},true))[0],200);
+    seen.free=await list();
+    for(const id of [...guards,free])await c("/api/codex-accounts/"+id,"DELETE",undefined,true);
+    results.push(seen);
+  }
+  const [ts,rs]=results;
+  console.log("model listing",JSON.stringify(ts));
+  for(const seen of results){
+    assert.deepEqual(seen.held,[200,[]],"every account held by its guard: nothing is read, not the machine's own login");
+    assert.deepEqual(seen.free[0],200);
+    assert.deepEqual(seen.free[1].map(m=>m.value),["model-free"],"the list is read on the account a new chat would get");
+  }
+  assert.deepEqual(rs,ts);
+}

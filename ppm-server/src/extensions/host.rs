@@ -154,9 +154,12 @@ impl Host {
                                     continue;
                                 }
                                 if frame["method"]=="ai:listModels" && jobs.len()<16 {
-                                    let cwd=server.home.clone();
+                                    let cwd=server.home.clone();let runtime=server.server.upgrade();
                                     jobs.spawn(async move{
-                                        let rows=tokio::time::timeout(Duration::from_secs(20),crate::chat::codex_catalog::model_rows(&cwd)).await.unwrap_or_default();
+                                        let rows=match runtime{
+                                            Some(s)=>tokio::time::timeout(Duration::from_secs(20),crate::chat::codex_catalog::model_rows(&s,&cwd)).await.unwrap_or_default(),
+                                            None=>Vec::new(),
+                                        };
                                         let codex:Vec<_>=rows.iter().filter_map(|row|row["value"].as_str()).collect();
                                         json!({"type":"response","id":frame["id"],"result":{"claude":crate::chat::prepare::CLAUDE_MODELS,"codex":codex}})
                                     });

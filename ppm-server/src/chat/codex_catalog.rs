@@ -13,17 +13,26 @@ pub fn routes() -> Router<Server> {
     )
 }
 async fn models(State(s): State<Server>, Path(name): Path<String>) -> api::Reply {
+    let s2 = s.clone();
     let home = s.home.clone();
     let path = api::db(s, move |db| api::chat_project_path(db, &home, &name)).await?;
     // A provider the server does not offer is not found, as for any other provider id.
     if !super::prepare::available().as_array().is_some_and(|rows| rows.iter().any(|r| r["id"] == "codex")) {
         return Err(api::Failure(axum::http::StatusCode::NOT_FOUND, "Provider \"codex\" not found".into()));
     }
-    Ok(api::ok(json!(model_rows(path.as_ref()).await)))
+    Ok(api::ok(json!(model_rows(&s2, path.as_ref()).await)))
 }
-pub(crate) async fn model_rows(path:&FsPath)->Vec<Value>{
+/// The model list, read on the login a new chat would run on (TS `loadModels` → `codexLoginForListing`): the machine's
+/// own `~/.codex` only when no Codex account is on, and nothing at all while a new chat would be refused.
+pub(crate) async fn model_rows(s:&Server,path:&FsPath)->Vec<Value>{
+    use crate::accounts::CodexListingLogin;
+    let home=match crate::accounts::codex_login_for_listing(s).await{
+        Ok(CodexListingLogin::Ambient)=>None,
+        Ok(CodexListingLogin::Account(home))=>Some(std::path::PathBuf::from(home)),
+        Ok(CodexListingLogin::None)|Err(_)=>return Vec::new(),
+    };
     let result=async {
-        let mut client=Client::open(path).await?;
+        let mut client=Client::open_scoped(path,home.as_deref(),None,None,None,None,None).await?;
         let mut out=vec![];let mut cursor=Value::Null;let mut seen=HashSet::new();
         loop{
             let page=client.request("model/list",json!({"cursor":cursor})).await?;

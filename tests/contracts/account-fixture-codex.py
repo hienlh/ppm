@@ -165,6 +165,10 @@ for line in sys.stdin:
     elif method == "account/read":
         info=json.loads(auth.read_text()) if auth.is_file() else {}
         result={"account":({"type":"chatgpt","email":"demo@example.invalid","planType":"plus"} if info.get("fixture")=="chatgpt" else {"type":"apiKey"}) if info else None}
+    elif method == "model/list":
+        # The model list names the login it was read on: an account's label, or "unbound" for the machine's own.
+        label=account_label()
+        result={"data":[{"id":"model-"+label,"displayName":"Model "+label,"isDefault":True}],"nextCursor":None}
     elif method == "account/rateLimits/read":
         full=auth.is_file() and "fixture-full" in auth.read_text()
         # A weekly-only plan, as codex reports a Business account: one 10080-minute window, no five-hour one. The week
