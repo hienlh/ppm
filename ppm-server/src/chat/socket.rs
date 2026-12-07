@@ -6978,6 +6978,9 @@ impl Turn {
                     }
                 },
                 frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
+                    // Ahead of the guards below (`recordFileChangeBaselines`): a patch codex finished is on disk whatever becomes
+                    // of the turn, and a spawned agent's patches belong to this session's review too.
+                    if method=="item/completed"{crate::basic::file_changes::codex_patch::record_file_change_baselines(&self.server,&canonical,&p["item"],&self.cwd);}
                     if let Some(foreign)=p["threadId"].as_str(){if foreign!=canonical{if method=="item/agentMessage/delta"{self.emit(json!({"type":"text","content":p["delta"],"parentToolUseId":format!("subagent-{foreign}")}));}if let Some(mut ev)=super::codex_events::reasoning_event(method,p){ev["parentToolUseId"]=json!(format!("subagent-{foreign}"));self.emit(ev);}if f.get("id").is_some(){rpc.send(&json!({"id":f["id"],"error":{"code":-32602,"message":"Unknown thread"}})).await?;}continue;}}
                     if f.get("id").is_some() && !method.is_empty(){
                         match method{

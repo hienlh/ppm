@@ -1,4 +1,4 @@
-use super::store;
+use super::{codex_daily_guard, store};
 use crate::{api, chat::codex_usage, codex::Client, storage::platform_win, Server};
 use axum::{
     body::Bytes,
@@ -24,8 +24,30 @@ pub(crate) struct StateStore {
     flows: Arc<Mutex<HashMap<String, Flow>>>,
     cursor: Arc<AtomicUsize>,
     refusals: Arc<Mutex<HashMap<String, Option<i64>>>>,
+    /// Test seam: the usage an account reports, instead of asking a Codex app-server for it.
+    #[cfg(test)]
+    quotas: Arc<Mutex<HashMap<String, Value>>>,
+    /// Test seam: the clock the daily guard reads, in ms.
+    #[cfg(test)]
+    clock_ms: Arc<Mutex<Option<i64>>>,
 }
 impl StateStore {
+    #[cfg(test)]
+    pub(crate) fn set_clock(&self, ms: i64) {
+        *self.clock_ms.lock().unwrap() = Some(ms);
+    }
+    fn now_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(ms) = *self.clock_ms.lock().unwrap() {
+            return ms;
+        }
+        chrono::Utc::now().timestamp_millis()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_quota(&self, id: &str, quota: Value) {
+        self.quotas.lock().unwrap().insert(id.to_owned(), quota);
+    }
+
     pub(super) fn refusal(&self, id: &str) -> Option<Option<i64>> {
         let mut entries=self.refusals.lock().unwrap();
         let value=*entries.get(id)?;
@@ -556,6 +578,32 @@ pub(super) async fn quota(a: &Value) -> Result<Value, api::Failure> {
     q["activeAccountLabel"] = a["label"].clone();
     Ok(q)
 }
+/// An account's usage as `quota` shapes it, empty when it cannot be read (TS `getAllCodexUsages` yields `{}`).
+pub(crate) async fn usage_of(s: &Server, a: &Value) -> Value {
+    #[cfg(test)]
+    if let Some(q) = s.account_codex.quotas.lock().unwrap().get(a["id"].as_str().unwrap_or("")) {
+        return q.clone();
+    }
+    let _ = s;
+    quota(a).await.unwrap_or_default()
+}
+/// An account its daily guard holds back right now, with the refusal's words.
+pub(crate) struct GuardBlock {
+    pub id: String,
+    pub message: String,
+}
+/// TS `dailyGuardBlockedIds`: the accounts among `accounts` whose daily guard holds them back, in order.
+pub(crate) async fn guard_blocked(s: &Server, accounts: &[&Value]) -> Vec<GuardBlock> {
+    let now = s.account_codex.now_ms();
+    let mut blocked = Vec::new();
+    for a in accounts.iter().filter(|a| a["dailyGuardEnabled"] != false) {
+        let usage = usage_of(s, a).await;
+        if let Some(state) = codex_daily_guard::verdict(&usage, now).filter(|st| st.blocked) {
+            blocked.push(GuardBlock { id: a["id"].as_str().unwrap_or_default().to_owned(), message: codex_daily_guard::message(&state) });
+        }
+    }
+    blocked
+}
 pub(super) async fn usage(State(s): State<Server>) -> api::Reply {
     let rows = api::db(s, |db| store::all(db, "codex")).await?;
     let mut out = json!({});
@@ -572,6 +620,10 @@ pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
 /// The strategy's pick, consumed. `rotate_from` is the account that just refused a turn: it and
 /// every account already signed out or at its limit are left out, with no fallback to them.
 pub(crate) async fn select(s: &Server, rotate_from: Option<&str>) -> Result<Value, api::Failure> {
+    select_excluding(s, rotate_from, &[]).await
+}
+/// `select` with `exclude` left out for good (TS `selectCodexAccount({ exclude })`): no fallback to them.
+pub(crate) async fn select_excluding(s: &Server, rotate_from: Option<&str>, exclude: &[String]) -> Result<Value, api::Failure> {
     let (accounts, strategy) = api::db(s.clone(), |db| {
         Ok((
             store::all(db, "codex")?,
@@ -579,6 +631,7 @@ pub(crate) async fn select(s: &Server, rotate_from: Option<&str>) -> Result<Valu
         ))
     })
     .await?;
+    let accounts: Vec<Value> = accounts.into_iter().filter(|a| !exclude.iter().any(|id| a["id"] == id.as_str())).collect();
     let mut candidates = Vec::new();
     let has_fresh=accounts.iter().any(|a|a["status"]=="active" && s.account_codex.refusal(a["id"].as_str().unwrap_or("")).is_none());
     for a in accounts.into_iter().filter(|a| a["status"] == "active") {
@@ -591,7 +644,7 @@ pub(crate) async fn select(s: &Server, rotate_from: Option<&str>) -> Result<Valu
             Some(Some(_)) if has_fresh=>continue,
             _=>{}
         }
-        let q = quota(&a).await.unwrap_or_default();
+        let q = usage_of(s, &a).await;
         candidates.push((
             a,
             [q["fiveHour"].as_f64(),q["sevenDay"].as_f64()].into_iter().flatten().reduce(f64::max).unwrap_or(f64::INFINITY),
@@ -623,15 +676,15 @@ pub(crate) async fn select(s: &Server, rotate_from: Option<&str>) -> Result<Valu
 }
 /// One-shot Codex account selection matching TS `pickOneShotAccount("codex")`:
 /// never advances the chat round-robin cursor and never hands back a parked/signed-out account.
-pub(crate) async fn select_one_shot(s: &Server) -> Result<Value, api::Failure> {
+pub(crate) async fn select_one_shot(s: &Server, exclude: &[String]) -> Result<Value, api::Failure> {
     let accounts = api::db(s.clone(), |db| store::all(db, "codex")).await?;
     let mut candidates = Vec::new();
     for a in accounts.into_iter().filter(|a| a["status"] == "active") {
         let id = a["id"].as_str().unwrap_or("");
-        if s.account_codex.refusal(id).is_some() {
+        if s.account_codex.refusal(id).is_some() || exclude.iter().any(|x| x == id) {
             continue;
         }
-        let q = quota(&a).await.unwrap_or_default();
+        let q = usage_of(s, &a).await;
         candidates.push((
             a,
             [q["fiveHour"].as_f64(), q["sevenDay"].as_f64()]

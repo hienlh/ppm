@@ -167,7 +167,7 @@ fn parse_apply_patch(input: &str) -> Vec<PatchChange> {
     out
 }
 
-fn diff_to_old_new(diff: &str) -> (String, String) {
+pub(crate) fn diff_to_old_new(diff: &str) -> (String, String) {
     split_plus_minus(diff.split('\n'))
 }
 

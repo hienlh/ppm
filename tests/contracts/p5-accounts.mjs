@@ -264,3 +264,4 @@ for(const [i,client] of clients.entries()){
   }
 }
 await (await import("./account-retry.mjs")).retries(clients,listeners.map(v=>v[0]));
+await (await import("./account-daily-guard.mjs")).dailyGuard(clients,listeners.map(v=>v[0]));

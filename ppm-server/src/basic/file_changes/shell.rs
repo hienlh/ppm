@@ -387,7 +387,7 @@ fn filesystem_now() -> f64 {
 }
 
 /// A path the session review never copies: PPM's own folder and every guarded credential file.
-fn credential(server: &Server, path: &Path) -> bool {
+pub(super) fn credential(server: &Server, path: &Path) -> bool {
     path.starts_with(&*server.home)
         || std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(&*server.home))
         || std::fs::metadata(path).is_ok_and(|m| server.protected.refuses(&m).unwrap_or(true))
