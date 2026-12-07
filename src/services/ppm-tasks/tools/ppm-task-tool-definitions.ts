@@ -16,6 +16,8 @@ export const DEFAULT_LIST_LIMIT = 30;
 const STORE = "PPM's project task store (the task list the user sees in PPM and on Telegram) — not your own TaskCreate/TaskList to-do list.";
 
 const str = (description: string, maxLength?: number): Json => ({ type: "string", description, ...(maxLength ? { maxLength } : {}) });
+/** The user who owns PPM is not a member: whatever their name, a task names them `me`. */
+const ME_NOTE = "`me` for the user who owns PPM (never their name: they are not a member)";
 const nullableStr = (description: string, maxLength?: number): Json => ({ type: ["string", "null"], description, ...(maxLength ? { maxLength } : {}) });
 
 const PROJECT = str("The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it.");
@@ -48,8 +50,8 @@ const TASK_FIELDS: Record<string, Json> = {
   notes: nullableStr("Longer notes.", L.notes),
   due_date: nullableStr("YYYY-MM-DD, or null to clear."),
   tags: { type: "array", items: { type: "string", maxLength: L.tag }, maxItems: L.tags },
-  assignee: nullableStr("A member's name or id, `me` for the user, or null."),
-  waiting_on: nullableStr("Who the task waits on: a member's name or id, `me`, or null."),
+  assignee: nullableStr(`A member's name or id, ${ME_NOTE}, or null.`),
+  waiting_on: nullableStr(`Who the task waits on: a member's name or id, ${ME_NOTE}, or null. A person, never a chat: the chat doing the work is working_session.`),
   parent: nullableStr("The parent task (`project/123`, `#123` or id), or null."),
   working_session: nullableStr("The chat doing the task: `self` (this chat), a PPM chat id of the same project, or null (the manager does it)."),
   fields: { type: "object", additionalProperties: { type: ["string", "number", "null"] }, description: "Custom field values by key; null removes a key. Keys the project has not declared are kept as they are." },
@@ -67,7 +69,7 @@ export const PPM_TASK_TOOL_DEFINITIONS: readonly Json[] = [
         project: str("The project's name. Leave out for your own project; the PPM Assistant may leave it out to list every project with Tasks on."),
         status_group: { type: "string", enum: [...BASE_GROUPS], description: "Only tasks whose status is in this group." },
         type: str("Only tasks of this type."),
-        person: str("Only tasks assigned to or waiting on this member (name or id, or `me`)."),
+        person: str(`Only tasks assigned to or waiting on this member (name or id, or ${ME_NOTE}).`),
         tag: str("Only tasks with this tag."),
         urgency: { type: "string", enum: [...URGENCIES], description: "Only tasks at this effective urgency." },
         query: str("Text to find in title, why, next step and notes.", 200),
