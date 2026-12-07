@@ -954,6 +954,8 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
                 }
             }
         }
+        // The reference then deletes orphaned drafts, ignoring a failure.
+        let _ = crate::chat::drafts::delete_orphaned_new_chat(c);
         Ok((ok(json!({"deleted":deleted,"total":old.len()})), ids, removed_schedules))
     })
     .await?;

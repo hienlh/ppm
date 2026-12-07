@@ -566,8 +566,9 @@ async fn prepare(State(s): State<Server>, Path(name): Path<String>, body: Bytes)
     } else {
         api::tags(State(s.clone()), Path(name.clone())).await?.0["data"].clone()
     };
-    let draft =
-        super::drafts::load(State(s.clone()), Path((name.clone(), "__new__".to_owned()))).await?;
+    // The asking tab's own draft (`__new__:<tabId>`).
+    let draft_id = super::drafts::new_chat_draft_id(input["tabId"].as_str());
+    let draft = super::drafts::load(State(s.clone()), Path((name.clone(), draft_id))).await?;
     let q = HashMap::from([("providerId".into(), provider.to_owned())]);
     let picked=if input["skipPick"]==true{json!("skipped")}else{crate::accounts::pick_account(s.clone(),provider).await?};
     let slash = tokio::time::timeout(
