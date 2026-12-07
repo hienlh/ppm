@@ -5800,7 +5800,11 @@ impl Turn {
                 }},
                 frame=conn.receive(),if retry_at.is_none()=>{let f=frame?;
                     if !matches!(f["type"].as_str(),Some("control_request"|"control_response")){self.trace.lock().unwrap().heard();}
-                    if let Some((id,_))=account.clone(){
+                    // A turn with no PPM account (the CLI's own sign-in, a key) still waits out a rate limit or a server
+                    // error 15/30/60 s, as TS does whatever the account; there is just no account to switch to or mark.
+                    let unaccounted_wait=account.is_none() && f["type"]=="assistant"
+                        && matches!(crate::accounts::retry::classify(&f),Some(crate::accounts::retry::Failure::Transient|crate::accounts::retry::Failure::Overloaded));
+                    if let Some(id)=account.clone().map(|(id,_)|id).or_else(||unaccounted_wait.then(String::new)){
                         {
                             use crate::accounts::retry::{self,Failure};
                             // Another account takes the turn at once: the same message is sent again on it.
@@ -5835,7 +5839,7 @@ impl Turn {
                                     }
                                     Failure::Transient|Failure::Overloaded=>{
                                         // A server error is Anthropic's, not the account's: it waits on the same account.
-                                        if matches!(failure,Failure::Transient) {
+                                        if matches!(failure,Failure::Transient) && account.is_some() {
                                             retry::rate_limited(self.server.clone(),id.clone()).await.map_err(|e|io::Error::other(e.1))?;
                                             if !rate_limited.contains(&id){rate_limited.push(id.clone());}
                                             if switch_to!(rate_limited.clone(),"Rate limited — switching account"){continue 'frames;}

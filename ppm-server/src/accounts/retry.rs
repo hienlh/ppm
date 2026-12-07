@@ -181,6 +181,11 @@ pub(crate) fn api_error_hint(code: &str, frame: &Value, cwd: &std::path::Path, c
     if frame["message"]["stop_reason"] == "refusal" && !text.is_empty() {
         return text;
     }
+    // TS strips a refused image out of the transcript and retries (`isImageLimitRejection`); ppm-rs does not yet (G20),
+    // so it keeps the API's own words, the only place that says an image is the cause.
+    if frame["isApiErrorMessage"] == true && IMAGE_REJECTION.is_match(&text) {
+        return text;
+    }
     if code == "authentication_failed" && cli_sign_in && CLI_SIGN_IN.is_match(&text) {
         let said = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>();
         let quoted = if said.is_empty() { String::new() } else { format!("Claude said: “{said}”. ") };
@@ -197,6 +202,10 @@ pub(crate) fn api_error_hint(code: &str, frame: &Value, cwd: &std::path::Path, c
         other => format!("API error: {other}"),
     }
 }
+
+/// TS `IMAGE_REJECTION_WORDING` (`image-limit-detection.ts`).
+static IMAGE_REJECTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)image.{0,80}(dimension limit|could not be processed|too large)|fewer images").unwrap());
 
 /// TS `isCliSignInRequest`: the CLI asking for a sign-in ("Not logged in · Please run /login").
 static CLI_SIGN_IN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)not logged in|please run /login").unwrap());
@@ -478,6 +487,9 @@ mod tests {
         assert_eq!(api_error_hint("image_limit", &billing, cwd, false), "API error: image_limit");
         let unknown = api_error_hint("unknown", &billing, cwd, false);
         assert!(unknown.starts_with("API error in project \"/work/app\". Debug:\n1. Run: `cd /work/app && claude -p \"hi\"`"), "{unknown}");
+        // A refused image keeps the API's words: the image is the cause, and TS's strip-and-retry is not ported (G20).
+        let image = api_error("invalid_request", "stop_sequence", "messages.3.content.1.image.source.base64: image exceeds 5 MB maximum: 6291456 bytes > 5242880 bytes. The image is too large");
+        assert_eq!(api_error_hint("invalid_request", &image, cwd, false), image["message"]["content"][0]["text"].as_str().unwrap());
         // A refusal with no text falls back to the code's hint.
         assert_eq!(api_error_hint("invalid_request", &api_error("invalid_request", "refusal", ""), cwd, false), "Invalid request sent to the API.");
     }

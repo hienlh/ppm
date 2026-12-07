@@ -78,6 +78,17 @@ for line in sys.stdin:
             seen.touch()
             send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":[retry_once]})
             break
+        # A rate limit or a server error on the first try only, the way the CLI reports one (an assistant message
+        # carrying `error`, closed by a `success` result): a turn with no PPM account waits and tries again (ppm/57).
+        once=next((code for marker,code in (("fixture-assistant-rate-once","rate_limit"),("fixture-assistant-overload-once","server_error")) if marker in prompt),None)
+        if once and not (base/("once-"+session)).exists():
+            (base/("once-"+session)).touch()
+            message["content"][0]["text"]="API Error: 429 rate limited" if once=="rate_limit" else "API Error: 529 Overloaded"
+            answer["error"]=once
+            answer["isApiErrorMessage"]=True
+            send(answer)
+            send({"type":"result","subtype":"success","session_id":session,"uuid":str(uuid.uuid4()),"is_error":False,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"result":message["content"][0]["text"],"total_cost_usd":0,"usage":message["usage"],"modelUsage":{},"permission_denials":[]})
+            continue
         # The follow-up steered into a refused turn is what a retry sends again.
         if "steer-followup" in prompt and "fixture-switch-steer" not in prompt:
             label=account_label+"-followup"

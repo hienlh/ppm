@@ -87,6 +87,8 @@ async function accounts(c, first) {
   for (const a of rows.data) await c("/api/accounts/" + a.id, "DELETE");
   await c("/api/accounts/settings", "PUT", { cooldownEnabled: true, strategy: "round-robin" });
   const ids = [];
+  // No PPM account at all: the CLI runs on its own sign-in.
+  if (first === "none") return ids;
   if (first === "oauth") {
     const [, url] = await c("/api/accounts/oauth/url", "GET");
     const [status, made] = await c("/api/accounts/oauth/exchange", "POST", { code: "fixture-code", state: url.data.state });
@@ -283,6 +285,19 @@ for (const [name, content, said] of [
     assert.deepEqual(t.rejected.events.filter((e) => e[0] === "error"), [["error", said]]);
     assert.equal(t.rejected.answer, "");
     assert.deepEqual(t.rejected.events.at(-1), ["done", "error_during_execution"]);
+  });
+}
+
+// ppm/57: with no PPM account (the CLI's own sign-in) a rate limit or a server error still waits and tries again, as
+// TS does whatever the account; it never ends the turn at once saying it had retried.
+for (const [name, content] of [
+  ["rate limit with no PPM account waits and retries", "fixture-assistant-rate-once"],
+  ["server error with no PPM account waits and retries", "fixture-assistant-overload-once"],
+]) {
+  await scenario(name, "none", content, (t) => {
+    assert.deepEqual(t.rejected.events.filter((e) => e[0] === "status_update"), [["status_update", "Đang thử lại (1/3)..."]]);
+    assert.equal(t.rejected.events.some((e) => e[0] === "error"), false);
+    assert.deepEqual(t.rejected.events.at(-1), ["done", "success"]);
   });
 }
 
