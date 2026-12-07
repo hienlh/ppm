@@ -425,6 +425,27 @@ pub fn upgrade_of(ws: MaybeUpgrade) -> Result<axum::extract::WebSocketUpgrade, R
     ws.map_err(|_| (StatusCode::BAD_REQUEST, "WebSocket upgrade failed").into_response())
 }
 
+/// TS `projectPathFor` (a registered project's folder, the Assistant's work folder for its own project) and what ownership reads
+/// from the database: the Codex sessions folders the session may live in (`codexSessionsDirs`).
+async fn agent_context(s: &Server, name: String, session: String) -> (Option<String>, crate::agent_transcript::Ctx) {
+    let home = s.home.clone();
+    let assistant = (name == crate::assistant::sessions::PROJECT).then(|| assistant_work_dir(&s.home).to_string_lossy().into_owned());
+    let (path, codex_dirs, recorded_project_path) = db(s.clone(), move |c| {
+        let path = match assistant { Some(p) => Some(p), None => project_path(c, &name).ok() };
+        let recorded: Option<String> = c
+            .query_row(
+                &format!("SELECT p.path FROM chat_sessions s JOIN projects p ON p.name=s.project WHERE s.id IN {}", crate::basic::sessions::ALIASES_OF_P1),
+                [&session],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok((path, crate::chat::codex_history::sessions_dirs(c, &session), recorded))
+    })
+    .await
+    .unwrap_or_default();
+    (path, crate::agent_transcript::Ctx { codex_dirs, home: home.to_path_buf(), recorded_project_path })
+}
+
 pub async fn socket(
     State(s): State<Server>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
@@ -443,8 +464,26 @@ pub async fn socket(
         let mut tail:Option<crate::logs::live::Tail>=None;
         let mut tail_tick=tokio::time::interval(std::time::Duration::from_secs(1));
         tail_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Agent-transcript and running-agents subscriptions (`agent-transcript-hub.ts`), woken every 250 ms.
+        let mut agents=crate::agent_transcript::Subs::default();
+        let mut agents_tick=tokio::time::interval(std::time::Duration::from_millis(250));
+        agents_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut auth_seen:Option<(bool,std::time::Instant)>=None;
         if ws.send(Message::Text(json!({"type":"global_ready"}).to_string().into())).await.is_err(){return;}
-        loop{tokio::select!{
+        'socket: loop{tokio::select!{
+            _=agents_tick.tick(), if !agents.is_empty() => {
+                // The reference re-checks the socket's token before every push (`tokenStillValid`); a stale one
+                // drops every subscription the socket holds.
+                if !s.token.is(first_token(raw.as_deref()).as_deref()) {
+                    let on=match auth_seen { Some((on,at)) if at.elapsed()<std::time::Duration::from_secs(1) => on, _ => {
+                        let on=auth_enabled(&s).await; auth_seen=Some((on,std::time::Instant::now())); on } };
+                    if on { agents=Default::default(); continue; }
+                }
+                let mut taken=std::mem::take(&mut agents);
+                let Ok((back,frames))=tokio::task::spawn_blocking(move||{let f=crate::agent_transcript::tick(&mut taken);(taken,f)}).await else { continue };
+                agents=back;
+                for f in frames { if ws.send(Message::Text(f.into())).await.is_err(){break 'socket;} }
+            },
             event=events.recv()=>match event{Ok(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},Err(_)=>break},
             _=tail_tick.tick(), if tail.is_some() => {
                 // `/ws/global` checks its token at upgrade only: check again before every push.
@@ -475,6 +514,21 @@ pub async fn socket(
                         },
                         Some("logs:unsubscribe") => tail=None,
                         Some("ping") => if ws.send(Message::Text(json!({"type":"pong"}).to_string().into())).await.is_err(){break;},
+                        Some(t) if t.starts_with("agent-transcript:") || t.starts_with("agent-activity:") => {
+                            let frames=match crate::agent_transcript::message(&mut agents,&msg) {
+                                Err(frames) => frames,
+                                Ok(None) => Vec::new(),
+                                Ok(Some(ask)) => {
+                                    let (path,ctx)=agent_context(&s,ask.project_name.clone(),ask.session_id.clone()).await;
+                                    let mut taken=std::mem::take(&mut agents);
+                                    match tokio::task::spawn_blocking(move||{let f=crate::agent_transcript::subscribe(&mut taken,ask,path,ctx);(taken,f)}).await {
+                                        Ok((back,frames)) => { agents=back; frames },
+                                        Err(_) => Vec::new(),
+                                    }
+                                }
+                            };
+                            for f in frames { if ws.send(Message::Text(f.into())).await.is_err(){break 'socket;} }
+                        },
                         _=>()
                     }
                 }},Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,_=>()}

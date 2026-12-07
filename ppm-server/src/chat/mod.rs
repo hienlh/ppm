@@ -2,7 +2,7 @@ pub(crate) mod allowed_tools;
 mod approval_queue;
 pub(crate) mod approval_rules;
 pub(crate) mod remembered_approvals;
-mod codex_redact;
+pub(crate) mod codex_redact;
 pub(crate) mod smart;
 pub(crate) mod shared_context;
 pub(crate) mod mode_change;

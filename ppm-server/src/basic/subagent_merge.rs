@@ -116,6 +116,13 @@ pub(crate) fn list_subagent_transcripts(subagents_dir: &Path) -> Vec<SubagentTra
 pub(crate) fn group_subagents_by_card(
     subagents_dir: &Path,
 ) -> HashMap<String, Vec<SubagentTranscriptEntry>> {
+    group_subagents_by_card_ordered(subagents_dir).into_iter().collect()
+}
+
+/// `group_subagents_by_card` in the order each card's first transcript is listed, as the reference's `Map`.
+pub(crate) fn group_subagents_by_card_ordered(
+    subagents_dir: &Path,
+) -> Vec<(String, Vec<SubagentTranscriptEntry>)> {
     let entries = list_subagent_transcripts(subagents_dir);
     let by_id: HashMap<&str, &SubagentTranscriptEntry> =
         entries.iter().map(|e| (e.agent_id.as_str(), e)).collect();
@@ -140,23 +147,24 @@ pub(crate) fn group_subagents_by_card(
             .map(|id| (id.to_owned(), depth))
     };
 
-    let mut groups: HashMap<String, Vec<(SubagentTranscriptEntry, usize)>> = HashMap::new();
+    let mut groups: Vec<(String, Vec<(SubagentTranscriptEntry, usize)>)> = Vec::new();
     for entry in &entries {
         let Some((root_key, depth)) = root_of(entry) else {
             continue;
         };
-        groups
-            .entry(root_key)
-            .or_default()
-            .push((entry.clone(), depth));
+        match groups.iter_mut().find(|(k, _)| *k == root_key) {
+            Some((_, list)) => list.push((entry.clone(), depth)),
+            None => groups.push((root_key, vec![(entry.clone(), depth)])),
+        }
     }
 
-    let mut out = HashMap::with_capacity(groups.len());
-    for (key, mut list) in groups {
-        list.sort_by_key(|(_, depth)| *depth);
-        out.insert(key, list.into_iter().map(|(e, _)| e).collect());
-    }
-    out
+    groups
+        .into_iter()
+        .map(|(key, mut list)| {
+            list.sort_by_key(|(_, depth)| *depth);
+            (key, list.into_iter().map(|(e, _)| e).collect())
+        })
+        .collect()
 }
 
 /// One child event plus the transcript record time it came from (epoch ms).
