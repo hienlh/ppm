@@ -543,6 +543,28 @@ assert.deepEqual(mpGreeting.rs, mpGreeting.ts, `picks kept: rs ${JSON.stringify(
 assert.deepEqual(mpGreeting.ts, ["claude-haiku-5-5", "low"]);
 console.log(`PASS a message's own picks go into the live CLI and are kept on both servers (${JSON.stringify(mpRuns.ts)})`);
 
+// ppm/36 G12 review: a pick changed while background work keeps the chat's CLI alive. TS needs only an idle chat to tear
+// that CLI down (`abortQuery`) and the work with it, so the next message, carrying the new model as the web always
+// does, runs in a new CLI on it. Rust kept reading the background work and pushed that message into the old CLI.
+const bg = await newChat("Pick beside background work");
+const bgPids = (s) => lines(`/scratch/warm-capture-${bg.ids[s.name]}.jsonl`).map((r) => r.pid);
+for (const s of sides) bg.chats[s.name].send("BGTASK");
+await both((s) => bg.chats[s.name].done(1));
+await Bun.sleep(300);
+await both((s) => ask(bg.chats[s.name], { type: "set_model", model: "claude-haiku-5-5" }, "session_state"));
+for (const s of sides) bg.chats[s.name].send("after the switch", { model: "claude-haiku-5-5" });
+await both((s) => bg.chats[s.name].done(2));
+const bgRuns = await both(async (s) => {
+  const p = bgPids(s);
+  const spawns = lines("/scratch/warm-spawns.jsonl").filter((r) => r.session === bg.ids[s.name]).map((r) => r.model ?? null);
+  const cold = bg.chats[s.name].events.filter((e) => e.type === "done").map((e) => e.usage?.coldReason ?? null);
+  return { turns: p.length, same: p[1] === p[0], spawns, cold };
+});
+assert.deepEqual(bgRuns.rs, bgRuns.ts, `a pick beside background work: rs ${JSON.stringify(bgRuns.rs)} vs ts ${JSON.stringify(bgRuns.ts)}`);
+assert.equal(bgRuns.ts.same, false, `TS runs the next turn in a new CLI: ${JSON.stringify(bgRuns.ts)}`);
+for (const s of sides) bg.chats[s.name].close();
+console.log(`PASS a pick changed beside background work is not lost to the kept CLI on both servers (${JSON.stringify(bgRuns.ts)})`);
+
 // ppm/36 G12(e): a socket opening a chat whose entry a server-side turn created (here a headless turn the CLI has
 // said nothing about yet) gets the greeting of an existing entry, as TS treats any entry it already holds.
 const srv = await both(async (s) => {

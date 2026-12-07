@@ -205,6 +205,10 @@ def run_turns():
                       "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": f"n{i} "}}})
                 if i % 100 == 99:
                     time.sleep(0.02)
+        if last == "BGTASK":
+            # ppm/36 G12 review: a background task the turn leaves running, so the chat is idle while its CLI is busy.
+            send({"type": "system", "subtype": "task_started", "session_id": session, "uuid": str(uuid.uuid4()),
+                  "task_id": f"bg-{pid}", "status": "running"})
         text = f"answer to {last}"
         write_transcript(session, typed, text)
         msg_id = str(uuid.uuid4())

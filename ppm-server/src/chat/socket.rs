@@ -1440,17 +1440,35 @@ impl Chats {
     }
 }
 
+/// TS `abortQuery(…, "set_model" | "set_effort" | "set_thinking")`, which needs only an idle chat: the kept CLI goes at
+/// once, or, while background work keeps it, is marked so the next turn starts a new one with the chat's picks.
+fn release_warm_for_pick(server: &Server, handle: &Handle, why: &str) {
+    if release_warm_beside(server, handle, why, true) {
+        return;
+    }
+    let state = handle.state.lock().unwrap();
+    let mut preview = handle.preview.lock().unwrap();
+    if preview.warm && state["phase"] == "idle" {
+        preview.picks_stale = true;
+    }
+}
+
 /// Marks an idle warm chat cold for `why`, tells its actor to drop the subprocess and records PPM's stop in the trace;
 /// false when the chat got busy or cold meanwhile.
 fn release_warm(server: &Server, handle: &Handle, why_str: &str) -> bool {
+    release_warm_beside(server, handle, why_str, false)
+}
+
+/// `release_warm`, also ending a CLI that only background work keeps (`background`): TS `abortQuery` for a pick needs
+/// only an idle chat, so the turn still reading that work ends with it.
+fn release_warm_beside(server: &Server, handle: &Handle, why_str: &str, background: bool) -> bool {
     let trace_id = {
         let state = handle.state.lock().unwrap();
         let mut preview = handle.preview.lock().unwrap();
         let busy = state["phase"] != "idle"
             || !state["pendingApproval"].is_null()
             || state["queue"].as_array().is_some_and(|q| !q.is_empty())
-            || !preview.running_tasks.is_empty()
-            || preview.background_followup_active;
+            || (!background && (!preview.running_tasks.is_empty() || preview.background_followup_active));
         if busy || !preview.warm {
             None
         } else {
@@ -1636,6 +1654,9 @@ struct Preview {
     warm: bool,
     /// Deferred subprocess restart waiting for the session's next idle moment.
     binding_restart_pending: bool,
+    /// `set_model`, `set_effort` or `set_thinking` changed a pick while the kept Claude CLI could not go (background work
+    /// still runs in it): TS has already torn that CLI down, so the next turn must not take it with the old picks.
+    picks_stale: bool,
     /// Why a pending restart was requested (e.g. `"assistant_permissions"`).
     restart_why: Option<String>,
     /// A restart tore the provider session down while idle; the trace run ends before the next message.
@@ -3813,7 +3834,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_thinking::store(db,&id,super::session_thinking::budget_of(on))?)).await{
                                 eprintln!("[chat] session={session} could not save its thinking pick: {}",e.1);
                             }
-                            if h.provider==Provider::Claude{release_warm(&server,&h,"set_thinking");}
+                            if h.provider==Provider::Claude{release_warm_for_pick(&server,&h,"set_thinking");}
                             eprintln!("[chat] session={session} thinking {}",if on {"on"} else {"off"});
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
@@ -3832,7 +3853,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             }
                             // Its levels and limits were the old model's; the settings files stand in until the next turn asks.
                             h.preview.lock().unwrap().effort_status=None;
-                            if h.provider==Provider::Claude{release_warm(&server,&h,"set_model");}
+                            if h.provider==Provider::Claude{release_warm_for_pick(&server,&h,"set_model");}
                             eprintln!("[chat] session={session} model switched to {model}");
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
@@ -3850,7 +3871,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_effort(db,&id,&e)?)).await{
                                 eprintln!("[chat] session={session} could not save its effort: {}",e.1);
                             }
-                            if h.provider==Provider::Claude{release_warm(&server,&h,"set_effort");}
+                            if h.provider==Provider::Claude{release_warm_for_pick(&server,&h,"set_effort");}
                             eprintln!("[chat] session={session} effort switched to {effort}");
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
@@ -5333,6 +5354,21 @@ impl Turn {
                         self.held_cards.clear();
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
+                    // `release_warm_beside`: a pick changed while the answered turn still reads its background work. TS's
+                    // `abortQuery` ends that stream and the work with it; the next message starts a new CLI.
+                    Some("release_idle") if ended=>{
+                        if conn.through_host(){super::prompt_turn_binder::forget(&self.id);}
+                        conn.cancel().await?;
+                        {
+                            let mut p=self.preview.lock().unwrap();
+                            p.running_tasks.clear();
+                            p.background_followup_active=false;
+                        }
+                        if let Some(spy) = nested_spy.as_mut() {
+                            for child in spy.stop_all() { self.emit(child); }
+                        }
+                        return Ok(());
+                    }
                     Some("approval_response")=>{
                         let ack = self.take_ack(&v);
                         if rx.is_deleted() {
@@ -6584,6 +6620,9 @@ impl Turn {
         kept_picks: Option<&str>,
         args: &[String],
     ) -> Option<super::claude_warm::Parked> {
+        // A pick changed since the kept CLI started is the chat's now, not that CLI's: it is reused only as it is.
+        let stale = std::mem::take(&mut preview.lock().unwrap().picks_stale);
+        let kept_picks = kept_picks.filter(|_| !stale);
         let parked = slot.take()?;
         let warm = preview.lock().unwrap().warm;
         if warm && (parked.fingerprint == print || kept_picks == Some(parked.fingerprint.as_str())) {
