@@ -133,8 +133,8 @@ for (const side of ["ts", "rs"]) {
   }
   const fifth = await openChat(side, "slot-fifth");
   o.fifthAccepted = await fifth.rest("slot-fifth");
-  o.fifthRan = o.fifthAccepted === 202 && (await waitFor(() => texts(fifth.frames).includes("ok:slot-fifth"), "fifth ran", 8000));
-  o.slotTurnsOpen = slots.map((c) => [c.accepted, c.turnDone]);
+  // The fixture answers `ok:` + the first 48 characters, which a REST turn's shared-context block fills.
+  o.fifthRan = o.fifthAccepted === 202 && (await waitFor(() => fifth.dones() >= 1, "fifth ran", 8000));  o.slotTurnsOpen = slots.map((c) => [c.accepted, c.turnDone]);
   for (const c of slots) writeFileSync(`/scratch/bg-release-${c.tag}`, "1");
   for (const c of slots) await waitFor(() => texts(c.frames).includes(`bg-followup:${c.tag}`), "slot followup", 8000);
   for (const c of [...slots, fifth]) c.ws.close();
