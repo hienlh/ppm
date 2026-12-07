@@ -19,7 +19,7 @@
 import { createLogger } from "../logger.ts";
 import { resolveMigratedSession } from "../db.service.ts";
 import { WITHDRAWABLE_CARD_KINDS, type AssistantCard, type CardWithdrawal } from "../../shared/assistant-cards.ts";
-import { WITHDRAW_CARDS_MAX } from "../../shared/card-withdraw.ts";
+import { WITHDRAW_CARDS_MAX, cardRefList } from "../../shared/card-withdraw.ts";
 import { WITHDRAW_FALLBACK_WINDOW_MS, WITHDRAW_PER_TURN, WITHDRAW_REASON_MAX } from "../../shared/assistant-limits.ts";
 import { cleanCardBody } from "./card-text-cleaning.ts";
 import type { AssistantCards, TransitionResult } from "./assistant-cards.service.ts";
@@ -85,12 +85,18 @@ export function withdrawReason(raw: unknown): { ok: true; reason: string } | { o
   return reason ? { ok: true, reason } : { ok: false, message: "`reason` must say something." };
 }
 
-/** Checks a list of card refs: 1 to `WITHDRAW_CARDS_MAX` strings, duplicates dropped. */
+/**
+ * Checks a list of card refs: 1 to `WITHDRAW_CARDS_MAX` strings, duplicates dropped. A string is
+ * read as one id or several separated by commas or spaces (`cardRefList`).
+ */
 export function withdrawRefs(raw: unknown, field = "cards"): { ok: true; refs: string[] } | { ok: false; message: string } {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > WITHDRAW_CARDS_MAX || !raw.every((r) => typeof r === "string" && r.trim() && r.length <= 64)) {
-    return { ok: false, message: `\`${field}\` is a list of 1 to ${WITHDRAW_CARDS_MAX} card ids.` };
+  const list = cardRefList(raw);
+  if (!list || list.length === 0 || list.length > WITHDRAW_CARDS_MAX || !list.every((r) => r.trim() && r.length <= 64)) {
+    // Worded for the field's own schema: `supersedes` is a string, `cards` a list.
+    const shape = field === "supersedes" ? `, as one string: "id" or "id1, id2"` : "";
+    return { ok: false, message: `\`${field}\` is 1 to ${WITHDRAW_CARDS_MAX} card ids${shape}.` };
   }
-  return { ok: true, refs: [...new Set((raw as string[]).map((r) => r.trim()))] };
+  return { ok: true, refs: [...new Set(list.map((r) => r.trim()))] };
 }
 
 /**
