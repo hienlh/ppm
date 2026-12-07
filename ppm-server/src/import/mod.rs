@@ -31,6 +31,7 @@ mod connections_mcp;
 mod core_projects;
 mod disk_dirs;
 mod settings_config;
+mod specs;
 
 use crate::storage::{self, platform_win, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
@@ -1010,6 +1011,7 @@ where
             &mut report,
         )?;
         crate::import_ext::stage_files(opts.source_home.as_deref(), &temp_dir, &mut report)?;
+        specs::stage(opts.source_home.as_deref(), &temp_dir, &mut report)?;
 
         // Build and commit `ppm-rs.db` offline inside `temp_dir` (pinned regardless of `PPM_PROFILE`),
         // then checkpoint and switch to `journal_mode=DELETE` so no WAL/SHM sidecars remain when closed.
@@ -1028,6 +1030,7 @@ where
             core_projects::run(&ctx, &mut report)?;
             settings_config::run(&ctx, &mut report)?;
             chat_sessions::run(&ctx, &mut report)?;
+            specs::run(&ctx, &mut report)?;
             accounts::run(&ctx, &mut report)?;
             connections_mcp::run(&ctx, &mut report)?;
             crate::import_ext::run(&ctx, &mut report)?;
@@ -1277,6 +1280,65 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(".importing-"))
             .collect()
+    }
+
+    #[test]
+    fn spec_state_files_and_session_bindings_are_imported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_db = tmp.path().join("src.db");
+        let src_home = tmp.path().join("src-home");
+        let dest_home = tmp.path().join("dest-home");
+        make_full_source(&src_db, &src_home);
+        let hash = "0123456789abcdef";
+        fs::create_dir_all(src_home.join("specs").join(hash)).unwrap();
+        fs::write(src_home.join("specs").join(hash).join("s1.json"), "{\"slug\":\"s1\",\"tasks\":{\"1\":{}}}").unwrap();
+        fs::write(
+            src_home.join("specs/sessions.json"),
+            json!({
+                "cl-1": {"projectPath": "/work/demo", "slug": "s1"},
+                "cx-live": {"projectPath": "/work/demo", "slug": "s1", "taskId": "1"},
+                "gone": {"projectPath": "/work/deleted", "slug": "s9"},
+                "bad": {"slug": "s1"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let report = run_import(&ImportOptions {
+            source_db: src_db,
+            source_home: Some(src_home.clone()),
+            dest_home: dest_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        })
+        .unwrap();
+
+        assert_eq!(
+            fs::read(dest_home.join("specs").join(hash).join("s1.json")).unwrap(),
+            fs::read(src_home.join("specs").join(hash).join("s1.json")).unwrap()
+        );
+        assert!(!dest_home.join("specs/sessions.json").exists());
+        assert_eq!(report.counts.get("spec_session_bindings"), Some(&2));
+        assert_eq!(report.skipped.get("spec_session_bindings"), Some(&2));
+
+        let db = storage::open(&dest_home).unwrap();
+        let cx_id: String = db
+            .query_row("SELECT id FROM codex_sessions WHERE thread_id='cx-live'", [], |r| r.get(0))
+            .unwrap();
+        let mut rows: Vec<(String, String, String, Option<String>)> = db
+            .prepare("SELECT session_id, project, slug, task_id FROM spec_session_bindings ORDER BY task_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        rows.sort();
+        let mut want = vec![
+            ("cl-1".to_string(), "demo".to_string(), "s1".to_string(), None),
+            (cx_id, "demo".to_string(), "s1".to_string(), Some("1".to_string())),
+        ];
+        want.sort();
+        assert_eq!(rows, want);
     }
 
     #[test]
