@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { clientFor, connectChat, freshChat, memoryState, queueFor, useFakeTelegram } from "./bridge-test-kit.ts";
 import { AssistantTelegramMirror } from "../../../../src/services/assistant-telegram/assistant-telegram-mirror.ts";
+import { ButtonCodes } from "../../../../src/services/assistant-telegram/assistant-telegram-button-codes.ts";
 import { answerMessage, clearOwnAnswers } from "../../../../src/services/assistant-telegram/assistant-telegram-own-answers.ts";
 import { chatLifecycle } from "../../../../src/services/chat-control/chat-lifecycle.ts";
 import { setTelegramBinding } from "../../../../src/services/assistant-hub/assistant-hub-db.ts";
@@ -20,7 +21,7 @@ function mirrorFor(untrusted: { now: boolean }) {
   setTelegramBinding(chat, sessionId, "claude");
   const queue = queueFor(client);
   const mirror = new AssistantTelegramMirror({
-    queue, state: memoryState(), showToolCalls: () => false, onTurnDelivered: () => {}, turnUntrusted: () => untrusted.now,
+    queue, state: memoryState(), codes: new ButtonCodes(), showToolCalls: () => false, onTurnDelivered: () => {}, turnUntrusted: () => untrusted.now,
   });
   mirror.attach();
   return { chat, sessionId, queue, mirror };
@@ -83,7 +84,7 @@ describe("the Assistant's own answers on Telegram", () => {
     const sessionId = `own-${crypto.randomUUID()}`;
     setTelegramBinding(chat, sessionId, "claude");
     const queue = queueFor(client);
-    const mirror = new AssistantTelegramMirror({ queue, state: memoryState(), showToolCalls: () => false, onTurnDelivered: () => {} });
+    const mirror = new AssistantTelegramMirror({ queue, state: memoryState(), codes: new ButtonCodes(), showToolCalls: () => false, onTurnDelivered: () => {} });
     mirror.attach();
     try {
       chatLifecycle.emit("stream", { sessionId, event: { type: "text", content: "Hi." } });

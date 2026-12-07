@@ -221,7 +221,7 @@ export class AssistantTelegramBridge {
     });
     const dbNotices = new AssistantTelegramDbNotices({ queue, chatLink: links.chatLink, silence, reminders, desk });
     const mirror = new AssistantTelegramMirror({
-      queue, state, now, cards, silence,
+      queue, state, codes, now, cards, silence,
       showToolCalls: () => bridgeConfig().show_tool_calls,
       onTurnDelivered: (sessionId) => markRead(sessionId),
       turnUntrusted: (sessionId) => assistantTurnProvenance.provenance(sessionId).untrusted,

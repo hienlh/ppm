@@ -25,6 +25,9 @@ import { WakeTurnGate } from "./assistant-telegram-wake-gate.ts";
 import { NEWS_OPENER } from "../assistant-wake/wake-news-text.ts";
 import type { TelegramSilence } from "./assistant-telegram-silence.ts";
 import { noteAnswerTurn, recordAnswerMessage, renameAnswerSession, type AnswerTurn } from "./assistant-telegram-own-answers.ts";
+import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
+import type { BridgeAction } from "./assistant-telegram-actions.ts";
+import { AssistantTelegramSuggestionButtons, type SuggestionButtonsDeps } from "./assistant-telegram-suggestion-button.ts";
 
 /** How much of a message typed in PPM is repeated on Telegram. */
 export const MIRRORED_MESSAGE_MAX = 1000;
@@ -41,6 +44,10 @@ export interface MirrorCardSink {
 export interface MirrorDeps {
   queue: AssistantTelegramSendQueue;
   state: BridgeStateStore;
+  /** The bridge's button codes: the next-message suggestion's button is minted here. */
+  codes: ButtonCodes<BridgeAction>;
+  /** Where the suggestion button reads the service, its settings and turn ids; left out, the running ones. */
+  suggestions?: Omit<SuggestionButtonsDeps, "queue" | "codes">;
   showToolCalls: () => boolean;
   /** A turn's final answer reached a chat bound to the session. */
   onTurnDelivered: (sessionId: string) => void;
@@ -80,9 +87,12 @@ export class AssistantTelegramMirror {
   private readonly answerTurns = new Map<string, AnswerTurn>();
   private readonly wakeGate = new WakeTurnGate();
   private readonly waitNotes: AssistantTelegramWaitNotes;
+  /** The next-message suggestion under each answer's last page. */
+  private readonly suggestions: AssistantTelegramSuggestionButtons;
 
   constructor(private readonly deps: MirrorDeps) {
     this.waitNotes = new AssistantTelegramWaitNotes({ ...deps.waitNotes, renderers: (sessionId) => this.live(sessionId) });
+    this.suggestions = new AssistantTelegramSuggestionButtons({ ...deps.suggestions, queue: deps.queue, codes: deps.codes });
   }
 
   attach(): void {
@@ -95,17 +105,20 @@ export class AssistantTelegramMirror {
       chatLifecycle.on("approval_shown", (p) => { for (const chatId of this.chatsFor(p.sessionId)) this.deps.cards?.shown(chatId, p); }),
       chatLifecycle.on("approval_resolved", (p) => this.deps.cards?.resolved(p)),
     ];
+    this.suggestions.subscribe();
   }
 
   detach(): void {
     for (const off of this.offs.splice(0)) off();
     this.turns.clear();
     this.waitNotes.clear();
+    this.suggestions.detach();
   }
 
   /** Stops writing to a chat: its live turns are abandoned (its lane is emptied by the caller). */
   forgetChat(chatId: string): void {
     for (const byChat of this.turns.values()) byChat.delete(chatId);
+    this.suggestions.forgetChat(chatId);
   }
 
   /** A binding changed: the next event reads bindings afresh. */
@@ -157,14 +170,16 @@ export class AssistantTelegramMirror {
     if (!r || r.isFinished) {
       const silent = turnSilence(how ? how.silenceOrigin : origin, this.deps.silence);
       const turn = this.answerTurn(sessionId);
-      r = new TurnRenderer({
+      const created: TurnRenderer = new TurnRenderer({
         queue: this.deps.queue, state: this.deps.state, chatId, origin,
         showToolCalls: this.deps.showToolCalls,
         onMessage: (messageId) => recordAnswerMessage(chatId, messageId, turn),
+        onFinal: (messageId) => this.suggestions.pageSent(chatId, created, messageId),
         onDelivered: () => this.deps.onTurnDelivered(sessionId),
         ...(this.deps.now ? { now: this.deps.now } : {}),
         ...(silent ? { silent } : {}),
       });
+      r = created;
       byChat.set(chatId, r);
       r.start();
     }
@@ -255,10 +270,14 @@ export class AssistantTelegramMirror {
   }
 
   private live(sessionId: string): TurnRenderer[] {
+    return this.liveByChat(sessionId).map(({ renderer }) => renderer);
+  }
+
+  private liveByChat(sessionId: string): Array<{ chatId: string; renderer: TurnRenderer }> {
     const byChat = this.turns.get(sessionId);
     if (!byChat) return [];
     const allowed = new Set(this.chatsFor(sessionId));
-    return [...byChat].filter(([chatId, r]) => allowed.has(chatId) && !r.isFinished).map(([, r]) => r);
+    return [...byChat].filter(([chatId, r]) => allowed.has(chatId) && !r.isFinished).map(([chatId, renderer]) => ({ chatId, renderer }));
   }
 
   /** A held wake turn turned out to say something: its line, tools and text go out as they came. */
@@ -276,6 +295,9 @@ export class AssistantTelegramMirror {
     const held = this.wakeGate.end(p.sessionId, p.outcome);
     if (held) this.releaseWake(p.sessionId, held);
     const footer = turnFooter(p);
+    // Told before the answers are finished, so a last page sent at once still finds its turn. A
+    // builtin answered inside a turn still running has not ended it: no suggestion is offered then.
+    if (!p.turnStillRunning) this.suggestions.turnEnded(p.sessionId, this.liveByChat(p.sessionId));
     for (const r of this.live(p.sessionId)) r.finish(footer);
     this.turns.delete(p.sessionId);
     // The final pages go out after this, recorded against the turn as it was judged during it.
@@ -286,6 +308,7 @@ export class AssistantTelegramMirror {
     this.wakeGate.rename(p.oldSessionId, p.newSessionId);
     this.waitNotes.renamed(p.oldSessionId, p.newSessionId);
     renameAnswerSession(p.oldSessionId, p.newSessionId);
+    this.suggestions.renamed(p.oldSessionId, p.newSessionId);
     const turn = this.answerTurns.get(p.oldSessionId);
     if (turn) { this.answerTurns.delete(p.oldSessionId); this.answerTurns.set(p.newSessionId, turn); }
     const byChat = this.turns.get(p.oldSessionId);

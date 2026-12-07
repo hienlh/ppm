@@ -11,6 +11,7 @@ import {
 } from "../../../../src/services/assistant-telegram/assistant-telegram-silence.ts";
 import { LONG_TURN_MS, PLACEHOLDER, TurnRenderer } from "../../../../src/services/assistant-telegram/assistant-telegram-turn-renderer.ts";
 import { AssistantTelegramMirror, turnSilence } from "../../../../src/services/assistant-telegram/assistant-telegram-mirror.ts";
+import { ButtonCodes } from "../../../../src/services/assistant-telegram/assistant-telegram-button-codes.ts";
 import { chatLifecycle } from "../../../../src/services/chat-control/chat-lifecycle.ts";
 import { setTelegramBinding } from "../../../../src/services/assistant-hub/assistant-hub-db.ts";
 import { sendMessageTask } from "../../../../src/services/assistant-telegram/assistant-telegram-send-queue.ts";
@@ -216,7 +217,7 @@ describe("a turn met mid-stream, with no message of its own", () => {
     const queue = queueFor(client);
     const s = { now: 10 * MIN, lastInput: atPpm ? 10 * MIN : null };
     const mirror = new AssistantTelegramMirror({
-      queue, state: memoryState(), showToolCalls: () => false, onTurnDelivered: () => {}, silence: silenceAt(s),
+      queue, state: memoryState(), codes: new ButtonCodes(), showToolCalls: () => false, onTurnDelivered: () => {}, silence: silenceAt(s),
     });
     mirror.attach();
     try {
