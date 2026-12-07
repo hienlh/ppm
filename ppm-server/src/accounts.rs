@@ -849,14 +849,15 @@ mod one_shot_pick_tests {
             let db = server._db_anchor.lock().unwrap();
             bind(&db, "s1", "codex", "c0").unwrap();
         }
-        server.account_codex.set_read_delay(300);
-        let started = std::time::Instant::now();
-        assert_eq!(session_login(server.clone(), "s1".into(), "codex").await.unwrap(), Some(("c0".into(), "/homes/c0".into())));
-        let took = started.elapsed();
-        assert_eq!(server.account_codex.usage_reads(), 3, "each account is read once");
-        assert!(took < std::time::Duration::from_millis(800), "three reads side by side take one read's time: {took:?}");
-        assert_eq!(codex_turn_guard(server.clone(), "s1".into()).await.unwrap(), None);
+        // Each read waits long enough that reads taken one after another could never overlap. A new chat reads every
+        // account for the guard at once.
+        server.account_codex.set_read_delay(50);
         assert!(session_login(server.clone(), "s2".into(), "codex").await.unwrap().is_some());
+        assert_eq!(server.account_codex.usage_reads(), 3, "each account is read once");
+        assert_eq!(server.account_codex.most_reads_at_once(), 3, "the three accounts are read side by side");
+        // The bound chat's own check, its connect and a one-shot pick are answered from those reads.
+        assert_eq!(session_login(server.clone(), "s1".into(), "codex").await.unwrap(), Some(("c0".into(), "/homes/c0".into())));
+        assert_eq!(codex_turn_guard(server.clone(), "s1".into()).await.unwrap(), None);
         assert!(codex_one_shot_pick(server.clone(), None).await.unwrap().is_some());
         assert_eq!(server.account_codex.usage_reads(), 3, "the turn's check and the next picks read nothing again");
         // A reset moves the usage: the next read goes back to the account.
