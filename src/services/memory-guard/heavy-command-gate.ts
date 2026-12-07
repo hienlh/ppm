@@ -71,9 +71,11 @@ function splitCommand(command: string): Segment[] {
 
 /**
  * A program's own name: the last path part, lowercased, `.exe`/`.cmd`/`.js` and the like dropped,
- * and PowerShell's grouping parenthesis in front (`$out = (node …) 2>&1`).
+ * and the parentheses of a group around it (`$out = (node …) 2>&1`, `(npx tsc)`).
  */
-const programName = (w: string) => w.toLowerCase().replace(/^\(+/, "").replace(/^.*[\\/]/, "").replace(/\.(exe|cmd|bat|ps1|c?m?js)$/, "");
+const programName = (w: string) => w.toLowerCase().replace(/^\(+/, "").replace(/\)+$/, "").replace(/^.*[\\/]/, "").replace(/\.(exe|cmd|bat|ps1|c?m?js)$/, "");
+/** A group's closing parenthesis stuck to the last word: `(node …/tsc)`, `(cd web && npm test)`. */
+const ungrouped = (w: string) => w.replace(/\)+$/, "");
 
 /** Words that only wrap the real command in front of it. */
 const WRAPPERS = new Set(["npx", "pnpx", "bunx", "time", "nice", "env", "command", "exec", "&", "call", "start", "sudo", "doas"]);
@@ -88,7 +90,10 @@ const isScriptGoal = (goal: string) => SCRIPT_GOALS.has(goal.split(/[:\-]/)[0]!)
 /** Watch flags. `-w` only for `tsc`: for jest it is `--maxWorkers`, exactly the flag of a heavy run. */
 const WATCHING = /^(--watch|--watchAll|watch|serve|dev|--serve|dev-server)$/i;
 const watchingFor = (prog: string, rest: readonly string[]) =>
-  rest.some((w) => WATCHING.test(w) || ((prog === "tsc" || prog === "vue-tsc") && w === "-w"));
+  rest.some((word) => {
+    const w = ungrouped(word);
+    return WATCHING.test(w) || ((prog === "tsc" || prog === "vue-tsc") && w === "-w");
+  });
 /** Flags of npm/pnpm/yarn/bun that take a value, skipped to reach the script name. */
 const RUNNER_FLAGS_WITH_VALUE = new Set(["--prefix", "--filter", "-F", "--cwd", "-C", "--dir", "--workspace", "-w"]);
 /** Package runners whose `-p <package>` names what to install, not the command (`npx -p typescript tsc`). */
@@ -113,11 +118,21 @@ const RUNTIME_WATCH = new Set(["--watch", "--watch-path", "--hot"]);
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ash"]);
 /** A short-option cluster carrying `-c`: `-c`, `-lc`, `-ec`. */
 const SHELL_COMMAND_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
-/** sh/bash options that take the next word as their value (`bash -o pipefail -c …`). */
-const SHELL_FLAGS_WITH_VALUE = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file"]);
+/**
+ * sh/bash options that take the next word as their value: `-o pipefail`, and any cluster ending in
+ * `o` (`-euo pipefail`), `-O`/`+O` shopt names, `--rcfile`, `--init-file`.
+ */
+const isShellFlagWithValue = (a: string) => /^[-+][A-Za-z]*[oO]$/.test(a) || a === "--rcfile" || a === "--init-file";
 const POWERSHELLS = new Set(["powershell", "pwsh"]);
-/** PowerShell's options that take a value, skipped on the way to `-Command`. */
-const POWERSHELL_FLAGS_WITH_VALUE = /^-(executionpolicy|ep|ex|workingdirectory|wd|inputformat|outputformat|of|windowstyle|w|configurationname|settingsfile)$/i;
+/**
+ * PowerShell's options that take a value, skipped on the way to `-Command`. PowerShell takes any
+ * unambiguous prefix of a parameter's name, so `-exec bypass` is `-ExecutionPolicy Bypass`.
+ */
+const POWERSHELL_PARAMS_WITH_VALUE = ["executionpolicy", "workingdirectory", "windowstyle", "inputformat", "outputformat", "configurationname", "settingsfile"];
+const POWERSHELL_ALIASES_WITH_VALUE = new Set(["ep", "ex", "wd", "w", "if", "of"]);
+const isPowershellCommandFlag = (name: string) => name === "c" || (name.length >= 3 && "command".startsWith(name));
+const isPowershellFlagWithValue = (name: string) =>
+  POWERSHELL_ALIASES_WITH_VALUE.has(name) || (name.length >= 2 && POWERSHELL_PARAMS_WITH_VALUE.some((p) => p.startsWith(name)));
 
 /**
  * The script a `node`/`bun` command runs and the words after it, past the runtime's own options,
@@ -141,37 +156,40 @@ function runtimeScript(prog: "node" | "bun", args: readonly string[]): { script:
   return null;
 }
 
-/** The command line `sh -c "…"` runs, past the shell's options; null when it runs a script file or nothing. */
-function shellCommand(args: readonly string[]): string | null {
+/**
+ * Where the command another shell is handed starts among its arguments: the word after `sh -c`
+ * (past the shell's options), the words after `powershell -Command` or `cmd /c`. -1 when it runs a
+ * script file (`bash ./x.sh -c …`, `pwsh -File x.ps1`) or nothing.
+ */
+function shellCommandAt(args: readonly string[]): number {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (SHELL_FLAGS_WITH_VALUE.has(a)) { i++; continue; }
-    if (SHELL_COMMAND_FLAG.test(a)) return args[i + 1] ?? null;
+    if (isShellFlagWithValue(a)) { i++; continue; }
+    if (SHELL_COMMAND_FLAG.test(a)) return i + 1;
     if (a.startsWith("-") || a.startsWith("+")) continue;
-    return null;
+    return -1;
   }
-  return null;
+  return -1;
 }
 
-/** The command line `powershell -Command …` runs; null for `-File` or none. */
-function powershellCommand(args: readonly string[]): string | null {
+function powershellCommandAt(args: readonly string[]): number {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (/^-(c|command)$/i.test(a)) return args.slice(i + 1).join(" ") || null;
-    if (POWERSHELL_FLAGS_WITH_VALUE.test(a)) { i++; continue; }
-    if (!a.startsWith("-")) return null;
+    if (!a.startsWith("-")) return -1;
+    const name = a.slice(1).toLowerCase();
+    if (isPowershellCommandFlag(name)) return i + 1;
+    if (isPowershellFlagWithValue(name)) i++;
   }
-  return null;
+  return -1;
 }
 
-/** The command line `cmd /c …` runs, past `/s`, `/q`, `/d`; null for anything else. */
-function cmdCommand(args: readonly string[]): string | null {
+function cmdCommandAt(args: readonly string[]): number {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!.toLowerCase();
-    if (a === "/c" || a === "/k") return args.slice(i + 1).join(" ") || null;
-    if (!a.startsWith("/")) return null;
+    if (a === "/c" || a === "/k") return i + 1;
+    if (!a.startsWith("/")) return -1;
   }
-  return null;
+  return -1;
 }
 
 /** Whether one simple command starts a heavy job. Exported for tests. */
@@ -226,18 +244,27 @@ export function isHeavySegment(words: readonly string[], quoted: readonly boolea
     rest = args.slice(1);
   }
   // A command line handed to another shell: `sh -c "npm ci && npx tsc"`, `cmd /c "npx tsc"`,
-  // `powershell -NoProfile -Command "npx tsc"`. The job is that command line.
-  const inner = SHELLS.has(prog) ? shellCommand(rest)
-    : POWERSHELLS.has(prog) ? powershellCommand(rest)
-    : prog === "cmd" ? cmdCommand(rest)
+  // `powershell -NoProfile -Command "npx tsc"`. The job is that command line. One quoted word is a
+  // command line of its own; several words are already one simple command (this line's operators
+  // split them), and are read as words, quotes kept, so `cmd /c git commit -m "fix; npm test"` is
+  // a commit and `-Command & "C:\Program Files\nodejs\node.exe" …` keeps its path whole.
+  const at = SHELLS.has(prog) ? shellCommandAt(rest)
+    : POWERSHELLS.has(prog) ? powershellCommandAt(rest)
+    : prog === "cmd" ? cmdCommandAt(rest)
     : undefined;
-  if (inner !== undefined) return inner !== null && isHeavyCommand(inner);
+  if (at !== undefined) {
+    if (at < 0 || at >= rest.length) return false;
+    if (SHELLS.has(prog) || at === rest.length - 1) return isHeavyCommand(rest[at]!);
+    // `rest` is always a tail of `words`, so its quote marks are the same tail of `quoted`.
+    const restQuoted = quoted.slice(words.length - rest.length);
+    return isHeavySegment(rest.slice(at), restQuoted.slice(at));
+  }
   const watching = watchingFor(prog, rest);
   if (prog === "node" || prog === "bun") {
     // `node [options] node_modules/jest/bin/jest.js …`: the script names the tool.
     const run = runtimeScript(prog, rest);
     if (run === "inline") return false;
-    const script = (run?.script ?? "").toLowerCase().replace(/\\/g, "/");
+    const script = ungrouped(run?.script ?? "").toLowerCase().replace(/\\/g, "/");
     const args = run?.rest ?? [];
     const watchingTool = (tool: string) => !!run?.watching || watchingFor(tool, args);
     if (prog === "node" || /\//.test(script)) {
@@ -268,7 +295,7 @@ export function isHeavySegment(words: readonly string[], quoted: readonly boolea
       if (a === "run" || a === "run-script") { args = args.slice(1); continue; }
       break;
     }
-    const goal = (args[0] ?? "").toLowerCase();
+    const goal = ungrouped(args[0] ?? "").toLowerCase();
     if (prog === "bun" && goal === "test") return !watching;
     if (isScriptGoal(goal) || HEAVY_TOOLS.has(goal)) return !watching;
     return false;

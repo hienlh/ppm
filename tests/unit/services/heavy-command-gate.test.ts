@@ -79,6 +79,10 @@ describe("what counts as heavy", () => {
       "npm exec -p typescript -- tsc --noEmit", "npm exec --package=typescript -- tsc", "pnpm dlx -p typescript tsc",
       'bash -o pipefail -c "npx tsc --noEmit | tee log"',
       'cmd /c "npx tsc --noEmit"', "cmd /s /c npx tsc", 'powershell -NoProfile -Command "npx tsc --noEmit"',
+      // Unquoted words after -Command keep their own quotes: the path with a space stays one word.
+      'pwsh -Command & "C:\\Program Files\\nodejs\\node.exe" --max-old-space-size=4096 C:\\x\\node_modules\\typescript\\bin\\tsc --noEmit',
+      'powershell -exec bypass -c "npx tsc --noEmit"', 'bash -euo pipefail -c "npm test"',
+      "$out = (node node_modules/typescript/bin/tsc)", "(cd web && npm test)", "(npx tsc --noEmit)",
       'pwsh -NoProfile -ExecutionPolicy Bypass -c "Set-Location C:\\x; node --max-old-space-size=4096 node_modules\\typescript\\bin\\tsc"',
       // bun's runner scripts still reach their goal past bun's options.
       "bun --cwd web test", "bun --filter ./packages/web test", "bun run build",
@@ -92,6 +96,9 @@ describe("what counts as heavy", () => {
       '$tool = "tsc"', "$t = 'jest'", '$t="tsc"',
       // The `-c` belongs to the script file the shell runs, not to the shell.
       'bash ./scripts/run.sh -c "npm test"', "pwsh -File build.ps1 -c tsc", "cmd /c dir",
+      // A separator inside a quoted argument stays inside it, after cmd /c and -Command too.
+      'cmd /c git commit -m "fix; npm test"', 'powershell -NoProfile -Command git commit -m "wip; npm test"',
+      "(npx tsc --watch)",
       // node's and bun's own watch modes.
       "node --watch node_modules/.bin/jest", "node --watch-path src node_modules/typescript/bin/tsc", "bun --hot node_modules/.bin/vitest",
     ]) expect([c, isHeavyCommand(c)]).toEqual([c, false]);
