@@ -40,6 +40,8 @@ current_mode = opt("--permission-mode")
 out_lock = threading.Lock()
 turns = queue.Queue()
 last_uuid = None
+# ppm/36 G12(c): set once `stop_task` stops this process's background shell (`BGLIST:<name>`).
+bg_stopped = threading.Event()
 
 
 def log(path, record):
@@ -128,6 +130,16 @@ def answer_control(frame):
             return
         answer = None if q == "NULL" else f"btw:{q}"
         send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"response": answer, "synthetic": False}}})
+    elif sub == "stop_task":
+        # ppm/36 G12(c): the Tasks tab's Stop. Only this process's running shell can be stopped; anything else is an
+        # error, as a CLI that holds no such task answers.
+        tid = req.get("task_id")
+        log("/scratch/warm-stops.jsonl", {"pid": pid, "session": session, "task_id": tid})
+        if tid != f"bg-{pid}" or bg_stopped.is_set():
+            send({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": f"No task {tid}"}})
+            return
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}})
+        bg_stopped.set()
     elif sub == "get_settings":
         # ppm/36 G12(b): what the CLI reports at a turn's init. A settings file pins the effort to medium below an
         # organisation's cap of high, so the effort sent is not the one the CLI was started with.
@@ -209,6 +221,19 @@ def run_turns():
             # ppm/36 G12 review: a background task the turn leaves running, so the chat is idle while its CLI is busy.
             send({"type": "system", "subtype": "task_started", "session_id": session, "uuid": str(uuid.uuid4()),
                   "task_id": f"bg-{pid}", "status": "running"})
+        if last.startswith("BGLIST:"):
+            # ppm/36 G12(c): a background shell and an agent the turn leaves running, as the CLI lists them for the
+            # Tasks tab, among entries a host must not show (an ambient watcher, one with no id).
+            send({"type": "system", "subtype": "task_started", "session_id": session, "uuid": str(uuid.uuid4()),
+                  "task_id": f"bg-{pid}", "status": "running"})
+            send({"type": "system", "subtype": "background_tasks_changed", "session_id": session, "uuid": str(uuid.uuid4()),
+                  "tasks": [
+                      {"task_id": f"bg-{pid}", "task_type": "local_bash", "description": "sleep 600", "status": "running"},
+                      {"task_id": f"watch-{pid}", "task_type": "monitor", "description": "watcher", "ambient": True},
+                      {"task_type": "local_bash", "description": "no id"},
+                      {"task_id": f"ag-{pid}", "task_type": "local_agent", "description": "review",
+                       "subagent_type": "code-reviewer", "parent_task_id": f"bg-{pid}"},
+                  ]})
         text = f"answer to {last}"
         write_transcript(session, typed, text)
         msg_id = str(uuid.uuid4())
@@ -222,6 +247,25 @@ def run_turns():
               "modelUsage": {"claude-fixture": {"inputTokens": 3, "outputTokens": 2, "cacheReadInputTokens": 0,
                                                 "cacheCreationInputTokens": 0, "contextWindow": 200000, "costUSD": 0.0001}},
               "uuid": str(uuid.uuid4())})
+        if last.startswith("BGLIST:"):
+            # The shell ends when the Tasks tab stops it (or /scratch/warm-bgdone-<name> appears); the CLI's list empties
+            # and it carries on by itself with a follow-up turn, as after any background task.
+            name = last.split(":", 1)[1]
+            while not bg_stopped.is_set() and not pathlib.Path(f"/scratch/warm-bgdone-{name}").exists():
+                time.sleep(0.02)
+            send({"type": "system", "subtype": "task_notification", "session_id": session, "uuid": str(uuid.uuid4()),
+                  "task_id": f"bg-{pid}", "status": "stopped" if bg_stopped.is_set() else "completed", "summary": "done"})
+            send({"type": "system", "subtype": "background_tasks_changed", "session_id": session, "uuid": str(uuid.uuid4()),
+                  "tasks": []})
+            follow = "follow-up after the shell"
+            send({"type": "assistant", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "message": {"id": str(uuid.uuid4()), "type": "message", "role": "assistant", "model": "claude-fixture",
+                              "content": [{"type": "text", "text": follow}], "stop_reason": "end_turn",
+                              "usage": {"input_tokens": 3, "output_tokens": 2}}})
+            send({"type": "result", "subtype": "success", "is_error": False, "session_id": session, "num_turns": 1,
+                  "result": follow, "total_cost_usd": 0.0001, "duration_ms": 5, "duration_api_ms": 4,
+                  "usage": {"input_tokens": 3, "output_tokens": 2, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                  "uuid": str(uuid.uuid4())})
         if last.startswith("BGFOLLOW:"):
             # ppm/36 G12 review: the task ends after the turn, and the CLI carries on by itself with a follow-up turn,
             # held before any text, so a pick can land while that turn runs and the chat still reads idle.
