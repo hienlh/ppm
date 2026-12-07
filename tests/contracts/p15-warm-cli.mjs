@@ -521,6 +521,28 @@ assert.equal(observed.ts.switched?.observed, undefined, "set_model drops the CLI
 for (const s of sides) eo.chats[s.name].close();
 console.log(`PASS the CLI's reported effort is told and kept alike on both servers (${JSON.stringify(observed.ts.greeting)})`);
 
+// ppm/36 G12(d): a message carrying its own model, effort and thinking while the chat's CLI is alive goes into that CLI
+// (TS pushes into the live stream): the turn runs in the same process, and the picks are kept for later turns.
+const mp = await newChat("Message picks on a live CLI");
+const mpPids = (s) => lines(`/scratch/warm-capture-${mp.ids[s.name]}.jsonl`).map((r) => r.pid);
+for (const s of sides) mp.chats[s.name].send("live one");
+await both((s) => mp.chats[s.name].done(1));
+for (const s of sides) mp.chats[s.name].send("live two", { model: "claude-haiku-5-5", effort: "low", thinking: false });
+await both((s) => mp.chats[s.name].done(2));
+const mpRuns = await both(async (s) => {
+  const p = mpPids(s);
+  const spawns = lines("/scratch/warm-spawns.jsonl").filter((r) => r.session === mp.ids[s.name]).map((r) => [r.model ?? null, r.effort ?? null, r.thinking ?? null]);
+  const cold = mp.chats[s.name].events.filter((e) => e.type === "done").map((e) => e.usage?.coldReason ?? null);
+  return { turns: p.length, same: p[1] === p[0], spawns, cold };
+});
+assert.deepEqual(mpRuns.rs, mpRuns.ts, `a message's picks on a live CLI: rs ${JSON.stringify(mpRuns.rs)} vs ts ${JSON.stringify(mpRuns.ts)}`);
+assert.equal(mpRuns.ts.same, true, `TS runs the turn in the live CLI: ${JSON.stringify(mpRuns.ts)}`);
+for (const s of sides) mp.chats[s.name].close();
+const mpGreeting = await greetingPicks(mp.ids);
+assert.deepEqual(mpGreeting.rs, mpGreeting.ts, `picks kept: rs ${JSON.stringify(mpGreeting.rs)} vs ts ${JSON.stringify(mpGreeting.ts)}`);
+assert.deepEqual(mpGreeting.ts, ["claude-haiku-5-5", "low"]);
+console.log(`PASS a message's own picks go into the live CLI and are kept on both servers (${JSON.stringify(mpRuns.ts)})`);
+
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));

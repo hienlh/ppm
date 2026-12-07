@@ -143,6 +143,51 @@ impl SpawnPrint {
     }
 }
 
+fn is_pick_flag(arg: &str) -> bool {
+    ["--thinking=", "--max-thinking-tokens=", "--thinking-display="].iter().any(|p| arg.starts_with(p))
+}
+
+/// What a turn's model, effort and thinking picks put on a command line, in its order.
+fn picks(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--model" || arg == "--effort" {
+            out.push(arg.clone());
+            out.extend(it.next().cloned());
+        } else if is_pick_flag(arg) {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
+/// This turn's command line (`new`) carrying the picks a kept CLI was started with (`old`) instead of its own, put where
+/// its `--model` stood. TS pushes a message into a live stream whatever model, effort or thinking it carries
+/// (`pushMessage` ignores them), so when this line's fingerprint is the kept CLI's, that CLI takes the turn and runs it
+/// on its own picks. Everything else (the session flag, the MCP config paths) stays this turn's, as the fingerprint
+/// already compares it.
+pub(crate) fn with_kept_picks(new: &[String], old: &[String]) -> Option<Vec<String>> {
+    let kept = picks(old);
+    let at = new.iter().position(|a| a == "--model")?;
+    if !kept.iter().any(|a| a == "--model") {
+        return None;
+    }
+    let mut out = Vec::with_capacity(new.len());
+    let mut it = new.iter().enumerate();
+    while let Some((i, arg)) = it.next() {
+        if i == at {
+            out.extend(kept.iter().cloned());
+        }
+        if arg == "--model" || arg == "--effort" {
+            it.next();
+        } else if !is_pick_flag(arg) {
+            out.push(arg.clone());
+        }
+    }
+    Some(out)
+}
+
 /// Why a parked CLI was not the one this turn needed, as the turn's cold start reports it. TS tears a stream down when
 /// the model, effort, mode or thinking changes (`set_model`, `set_effort`, `permission_mode`, `set_thinking`); anything
 /// else is a changed option.
@@ -269,6 +314,21 @@ mod tests {
         assert_ne!(a, no_config);
         let other_account = print(&["--include-partial-messages", "--resume", "s1", "--mcp-config", "/tmp/b", "--model", "m"], &["/tmp/b"], json!({"t": 1}), Some("j"));
         assert_ne!(a, other_account);
+    }
+
+    #[test]
+    fn a_command_line_takes_the_kept_clis_picks_and_keeps_the_rest_of_its_own() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let old = v(&["-p", "--session-id", "s", "--model", "a", "--thinking=adaptive", "--thinking-display=summarized", "--effort", "high", "--mcp-config", "/tmp/1"]);
+        let new = v(&["-p", "--resume", "s", "--model", "b", "--thinking=disabled", "--effort", "low", "--mcp-config", "/tmp/2"]);
+        let want = v(&["-p", "--resume", "s", "--model", "a", "--thinking=adaptive", "--thinking-display=summarized", "--effort", "high", "--mcp-config", "/tmp/2"]);
+        assert_eq!(with_kept_picks(&new, &old), Some(want));
+        // A line without an effort takes the kept one's; one the kept CLI lacks is dropped.
+        let bare = v(&["-p", "--resume", "s", "--model", "b", "--mcp-config", "/tmp/2"]);
+        assert_eq!(with_kept_picks(&bare, &old).unwrap()[7..9], v(&["--effort", "high"])[..]);
+        let no_effort = v(&["-p", "--session-id", "s", "--model", "a"]);
+        assert_eq!(with_kept_picks(&new, &no_effort), Some(v(&["-p", "--resume", "s", "--model", "a", "--mcp-config", "/tmp/2"])));
+        assert_eq!(with_kept_picks(&v(&["-p"]), &old), None);
     }
 
     #[test]

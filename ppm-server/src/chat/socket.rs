@@ -4938,32 +4938,47 @@ impl Turn {
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
         // `ai.claude_sdk_host`: the CLI is a query on the SDK host, started with TS's options (`buildQueryOptions`).
         let host_options=if super::sdk_host::enabled(){
-            let model=msg["model"].as_str().filter(|s|!s.is_empty()).or(assistant_model.as_deref()).or(provider["model"].as_str().filter(|s|!s.is_empty()));
+            // The model the CLI's command line names, the default included, as TS's options always carry one.
+            let model=Some(effective_model.as_str());
             Some(super::claude_spawn::turn_host_options(&spawn_plan,super::claude_spawn::TurnHost{server:&self.server,project:&self.project,cwd:&self.cwd,id:&self.id,
                 cli:&cli,started:self.started,mode,model,effort:effective_effort.as_deref(),ai:&ai,restricted,extension_policy:policy.is_some(),
                 token:login.token.as_deref(),limit:&limit,one_m}).await?)
         }else{None};
         let super::claude_spawn::Plan{args:spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_policy,design_check_tool,..}=spawn_plan;
         let args:Vec<&str>=spawn_args.iter().map(String::as_str).collect();
-        let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
+        let mut retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
         let claude_env = super::claude_spawn::child_env(&self.server, &self.project);
         // What else the CLI is started with: its environment, what its MCP config files hold and its handshake.
         // Bypass's hard-limit hook is installed only while the switch is on when the CLI starts, and the
         // hooks are part of what a kept CLI must match, so a switch change never reuses one with the old set.
         let limits_in_bypass = mode == "bypassPermissions" && super::smart::limits_in_bypass(&self.server);
         let hooks_init = crate::basic::file_changes::capture::hooks(mode=="bypassPermissions",limits_in_bypass);
-        let print_args=fingerprint_args(&args,&limit,&provider_limit);
-        let print_refs:Vec<&str>=print_args.iter().map(String::as_str).collect();
-        let warm_print=super::claude_spawn::print(&print_refs,&warm_paths,super::claude_spawn::Facts{cwd:&self.cwd,env:&claude_env,restricted,
-            assistant_cfg:&assistant_cfg,binding:&binding,design,specs:spec_access.as_ref().map(|a|[a.has_specs(),a.has_sessions()]),
-            config_dir:&login.config_dir,init:&hooks_init});
+        let print_of=|args:&[String]|{
+            let refs:Vec<&str>=args.iter().map(String::as_str).collect();
+            let print_args=fingerprint_args(&refs,&limit,&provider_limit);
+            let print_refs:Vec<&str>=print_args.iter().map(String::as_str).collect();
+            super::claude_spawn::print(&print_refs,&warm_paths,super::claude_spawn::Facts{cwd:&self.cwd,env:&claude_env,restricted,
+                assistant_cfg:&assistant_cfg,binding:&binding,design,specs:spec_access.as_ref().map(|a|[a.has_specs(),a.has_sessions()]),
+                config_dir:&login.config_dir,init:&hooks_init})
+        };
+        let mut warm_print=print_of(&retry_args);
         let warm_digest=warm_print.digest(login.token.as_deref());
-        let adopted=match Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.id,&warm_digest,&retry_args) {
+        // TS pushes a message into the live stream whatever model, effort or thinking it carries: a kept CLI that differs
+        // from this turn's only there takes the turn, which then runs on the picks it was started with (the message's are
+        // kept for the chat all the same).
+        let kept_picks=self.claude_warm.as_ref().filter(|p|p.fingerprint!=warm_digest)
+            .and_then(|p|super::claude_warm::with_kept_picks(&retry_args,&p.args))
+            .map(|kept|{let print=print_of(&kept);let digest=print.digest(login.token.as_deref());(kept,print,digest)});
+        let adopted=match Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.id,&warm_digest,kept_picks.as_ref().map(|(_,_,d)|d.as_str()),&retry_args) {
             // A new chat's first turn takes over the CLI prewarmed for it, if that is exactly the process it would spawn.
             None if !self.started && !restricted => super::claude_spare::spares().adopt(&self.id,&warm_digest).await,
             kept => kept,
         };
         let reused=adopted.is_some();
+        if let Some((kept,print,_))=kept_picks.filter(|(_,_,d)|adopted.as_ref().is_some_and(|p|p.fingerprint==*d)){
+            retry_args=kept;
+            warm_print=print;
+        }
         // A kept CLI calls the extension's tools with the token it was started with: that token must name this turn's origin.
         if reused && extension_access.is_some() {
             self.server.ext_tokens.set_turn_origin(&self.id,if msg["_extension"].is_string(){"extension"}else{"ws"});
@@ -6556,11 +6571,12 @@ impl Turn {
         preview: &Mutex<Preview>,
         id: &str,
         print: &str,
+        kept_picks: Option<&str>,
         args: &[String],
     ) -> Option<super::claude_warm::Parked> {
         let parked = slot.take()?;
         let warm = preview.lock().unwrap().warm;
-        if warm && parked.fingerprint == print {
+        if warm && (parked.fingerprint == print || kept_picks == Some(parked.fingerprint.as_str())) {
             return Some(parked);
         }
         let why = if warm { super::claude_warm::mismatch_reason(&parked.args, args) } else { "released" };
