@@ -45,6 +45,8 @@ import { noteServerTime, serverNowIso } from "@/lib/server-clock";
 import { VAULT_CARD_APPROVAL, VAULT_NOTIFICATION_BODY } from "../../shared/vault";
 import type { AutoApprovedEvent } from "../../shared/remembered-approvals";
 import { marksFromGreeting } from "../components/chat/ai-approved-marks-context";
+import { isSuggestionStale, rememberTurnId, suggestionFromWire, type ChatSuggestion } from "@/lib/next-message-suggestion";
+import type { SuggestionFeedbackMessage } from "../../shared/next-message-suggestions";
 
 /** The toast a session-collaboration card raises while its chat is not on screen. */
 function collabApprovalToast(input: SessionCollabApprovalInput): string {
@@ -215,6 +217,13 @@ interface UseChatReturn {
    * when needed; it changes without a re-render.
    */
   currentTurnIdRef: { readonly current: string | null };
+  /**
+   * The message PPM expects the person to send next, while the chat is idle; null otherwise.
+   * Cleared when a message is sent, when a turn starts, and when the server withdraws it.
+   */
+  suggestion: ChatSuggestion | null;
+  /** Tell the server what became of a suggestion (it backs off after repeated dismissals). */
+  sendSuggestionFeedback: (id: string, action: SuggestionFeedbackMessage["action"]) => void;
   /** `answersById` answers a question card by question id; the server converts it for the provider. */
   respondToApproval: (requestId: string, approved: boolean, answersById?: AnswersById, remember?: boolean) => void;
   cancelStreaming: () => void;
@@ -303,6 +312,9 @@ export function useChat(
   const [sessionPermission, setSessionPermission] = useState<SessionPermissionState | null>(null);
   // A ref, not state: nothing draws it, and every `turn_started` would redraw the whole chat tab.
   const currentTurnIdRef = useRef<string | null>(null);
+  const [suggestion, setSuggestion] = useState<ChatSuggestion | null>(null);
+  /** Turn ids this socket saw start, newest last: a suggestion for an older one is out of date. */
+  const seenTurnIdsRef = useRef<string[]>([]);
   const [boundPermissionMode, setBoundPermissionMode] = useState<string | null>(null);
   const [backgroundShells, setBackgroundShells] = useState<BackgroundShell[]>([]);
   const backgroundShellsRef = useRef<BackgroundShell[]>([]);
@@ -1193,8 +1205,24 @@ export function useChat(
       const { turnId, clientMessageId } = data as unknown as { turnId?: unknown; clientMessageId?: unknown };
       if (typeof turnId === "string") {
         currentTurnIdRef.current = turnId;
+        seenTurnIdsRef.current = rememberTurnId(seenTurnIdsRef.current, turnId);
         if (typeof clientMessageId === "string") useTurnBindingStore.getState().bind(clientMessageId, turnId);
       }
+      // A new turn: whatever was suggested after the last one no longer applies.
+      setSuggestion(null);
+      return;
+    }
+
+    // The message PPM expects next, after a turn ended. Sent unbuffered; a reconnect gets the
+    // current one in `session_state`. One that follows a turn this tab saw superseded is dropped.
+    if ((data as any).type === "next_message_suggestion") {
+      const next = suggestionFromWire(data);
+      if (next && !isSuggestionStale(next.turnId, seenTurnIdsRef.current)) setSuggestion(next);
+      return;
+    }
+    if ((data as any).type === "next_message_suggestion_cleared") {
+      const clearedId = (data as unknown as { id?: unknown }).id;
+      setSuggestion((cur) => (cur && cur.id === clearedId ? null : cur));
       return;
     }
 
@@ -1281,8 +1309,8 @@ export function useChat(
       const wasActive = phaseRef.current !== "idle";
       if (!wasActive && p !== "idle") turnFinalizedRef.current = false;
       if (p !== "idle") historyActivityRef.current++;
-      // A new turn is running, so the last one's stop no longer describes the session.
-      if (p !== "idle") setTurnStop(null);
+      // A new turn is running, so the last one's stop (and its suggestion) no longer describe the session.
+      if (p !== "idle") { setTurnStop(null); setSuggestion(null); }
       setPhase(p);
       phaseRef.current = p;
       setConnectingElapsed(p === "connecting" ? ((data as any).elapsed ?? 0) : 0);
@@ -1363,6 +1391,13 @@ export function useChat(
       // says how the last turn ended. A greeting without the field (a model switch) keeps it.
       if (p !== "idle") setTurnStop(null);
       else if ("turnStop" in state) setTurnStop((state.turnStop as TurnStop | null) ?? null);
+      // The server sends the current suggestion only while idle; a greeting without the field
+      // (a model switch) leaves the one shown alone.
+      if (p !== "idle") setSuggestion(null);
+      else if ("suggestion" in state) {
+        const greeted = suggestionFromWire(state.suggestion);
+        setSuggestion(greeted && !isSuggestionStale(greeted.turnId, seenTurnIdsRef.current) ? greeted : null);
+      }
       // Read back from the session trace on every connect: the transcript has no record of them.
       if ("aiApproved" in state) setAiApprovedMarks(marksFromGreeting(state.aiApproved));
       // The server is the only holder of when the cache was last written and how big the
@@ -1565,6 +1600,8 @@ export function useChat(
     setMcpNeedsAuth([]);
     setTurnStop(null);
     currentTurnIdRef.current = null;
+    seenTurnIdsRef.current = [];
+    setSuggestion(null);
     setEffortStatus(undefined);
     // Clear ephemeral pre-compact expansions on session change
     setExpansions(new Map());
@@ -1723,8 +1760,9 @@ export function useChat(
       // The bubble drawn now; the server's `message_accepted` replaces it with the stored text.
       const encodedContent = encodeMessageBlocks(content, { replyTo: opts?.replyTo, turnRefs });
       historyActivityRef.current++;
-      // Whatever ended the last turn, this message moves the session past it.
+      // Whatever ended the last turn, this message moves the session past it — and past its suggestion.
       setTurnStop(null);
+      setSuggestion(null);
 
       const isFollowUp = phaseRef.current !== "idle";
       if (sessionIdRef.current) attemptRef.current?.start(sessionIdRef.current, !isFollowUp, isConnected && connectedSessionId === sessionIdRef.current);
@@ -1811,6 +1849,14 @@ export function useChat(
       }));
     },
     [send, isConnected, connectedSessionId, turnSettings],
+  );
+
+  const sendSuggestionFeedback = useCallback(
+    (id: string, action: SuggestionFeedbackMessage["action"]) => {
+      const message: SuggestionFeedbackMessage = { type: "suggestion_feedback", id, action };
+      send(JSON.stringify(message));
+    },
+    [send],
   );
 
   const setModel = useCallback(
@@ -2124,6 +2170,8 @@ export function useChat(
     findBackgroundShellByOutput,
     sendMessage,
     currentTurnIdRef,
+    suggestion,
+    sendSuggestionFeedback,
     respondToApproval,
     cancelStreaming,
     reconnect,
