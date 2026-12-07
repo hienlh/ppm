@@ -27,7 +27,7 @@ steer_turn = None
 prompt_keys = {}
 def account_label():
     label=json.loads(auth.read_text()).get("fixture","") if auth.is_file() else ""
-    return {"fixture-next":"next","fixture-full":"full","fixture-room":"room","fixture-reset":"reset"}.get(label,"unbound")
+    return {"fixture-next":"next","fixture-full":"full","fixture-room":"room","fixture-reset":"reset","fixture-guard":"guard","fixture-free":"free"}.get(label,"unbound")
 for line in sys.stdin:
     request = json.loads(line)
     if "id" not in request:
@@ -167,6 +167,15 @@ for line in sys.stdin:
         result={"account":({"type":"chatgpt","email":"demo@example.invalid","planType":"plus"} if info.get("fixture")=="chatgpt" else {"type":"apiKey"}) if info else None}
     elif method == "account/rateLimits/read":
         full=auth.is_file() and "fixture-full" in auth.read_text()
+        # A weekly-only plan, as codex reports a Business account: one 10080-minute window, no five-hour one. The week
+        # started today 00:00 UTC, so the daily guard allows 20% on a weekday and 0% on a weekend day: half used is over
+        # it on any day, yet under the 95% that would skip the account anyway.
+        weekly=auth.is_file() and next((k for k in ("fixture-guard","fixture-free") if k in auth.read_text()),None)
+        if weekly:
+            resets=(int(time.time()//86400)+7)*86400
+            result={"rateLimits":{"secondary":{"usedPercent":50 if weekly=="fixture-guard" else 0,"windowDurationMins":10080,"resetsAt":resets},"planType":"business"}}
+            send({"id":request["id"],"result":result})
+            continue
         result={"rateLimits":{"primary":{"usedPercent":100 if full else 10,"windowDurationMins":300},"planType":"plus"},
                 "rateLimitResetCredits":{"credits":[{"id":"fixture-credit","title":"Full","status":"available"}]}}
     elif method == "account/rateLimitResetCredit/consume":

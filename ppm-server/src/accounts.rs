@@ -12,6 +12,7 @@ mod claude_accounts;
 mod claude_usage;
 pub(crate) use claude_usage::{fetch_for_token as claude_usage_for_token, latest as claude_usage_latest, legacy_access_token as claude_legacy_access_token, sample as claude_usage_sample};
 pub(crate) mod codex_accounts;
+mod codex_daily_guard;
 pub(crate) mod oauth;
 pub(crate) mod store;
 pub(crate) mod retry;
@@ -318,17 +319,42 @@ pub(crate) async fn session_login(
         if let Some(key)=bound.clone(){
             let record=api::db(s.clone(),move|db|store::account(db,"codex",&key)).await?;
             if let Some(record)=record{
-                let q=codex_accounts::quota(&record).await.unwrap_or_default();
+                let q=codex_accounts::usage_of(&s,&record).await;
                 if ["fiveHour","sevenDay"].iter().any(|k|q[*k].as_f64().unwrap_or(0.)>=1.){bound=None;}
             }
         }
     }
+    // TS `resolveCodexAccountForSession`: an account held back by its daily guard lets go of its chats and is not picked;
+    // with every usable account held back the turn is refused in the guard's words.
+    let mut exclude: Vec<String> = Vec::new();
+    if provider == "codex" {
+        let rows = api::db(s.clone(), |db| store::all(db, "codex")).await?;
+        let usable: Vec<&Value> = rows
+            .iter()
+            .filter(|a| a["status"] == "active" && s.account_codex.refusal(a["id"].as_str().unwrap_or("")).is_none())
+            .collect();
+        let guarded: Vec<&Value> = usable.iter().copied().filter(|a| a["dailyGuardEnabled"] != false).collect();
+        let blocked = codex_accounts::guard_blocked(&s, &guarded).await;
+        if !blocked.is_empty() {
+            if bound.as_ref().is_some_and(|id| blocked.iter().any(|b| &b.id == id)) {
+                bound = None;
+            }
+            if bound.is_none() && blocked.len() == usable.len() {
+                return Err(api::bad(blocked[0].message.clone()));
+            }
+            exclude = blocked.into_iter().map(|b| b.id).collect();
+        }
+    }
     let id = match bound {
         Some(id) => id,
-        None => pick_account(s.clone(), provider).await?["id"]
-            .as_str()
-            .ok_or_else(|| api::bad("No account is available."))?
-            .to_owned(),
+        None => {
+            let picked = if provider == "codex" {
+                codex_accounts::select_excluding(&s, None, &exclude).await?
+            } else {
+                pick_account(s.clone(), provider).await?
+            };
+            picked["id"].as_str().ok_or_else(|| api::bad("No account is available."))?.to_owned()
+        }
     };
     let home = s.home.clone();
     api::db(s, move |db| {
@@ -508,14 +534,10 @@ pub(crate) async fn codex_one_shot_home(s: Server) -> Result<Option<(String, Str
 /// no cursor. `Ok(None)` with no Codex account set up (the machine's own `~/.codex` answers).
 pub(crate) async fn codex_one_shot_pick(s: Server, explicit: Option<String>) -> Result<Option<(String, String)>, PickRefusal> {
     let rows = api::db(s.clone(), |db| store::all(db, "codex")).await.map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))?;
-    let mut chosen = None;
-    if let Some(explicit) = explicit {
+    if let Some(explicit) = &explicit {
         let named = rows.iter().find(|a| a["id"] == explicit.as_str());
         if named.is_none_or(|a| a["status"] == "disabled") {
             return Err(PickRefusal::new("BAD_REQUEST", "accountId does not name an active Codex account"));
-        }
-        if s.account_codex.refusal(&explicit).is_none() {
-            chosen = Some(explicit);
         }
     }
     if rows.is_empty() {
@@ -532,12 +554,21 @@ pub(crate) async fn codex_one_shot_pick(s: Server, explicit: Option<String>) -> 
         };
         return Err(PickRefusal::new("NO_ACCOUNT", message));
     }
+    // TS `pickCodex`: the daily guard holds an account back like a park does, and a named account under it is not taken.
+    let blocked = codex_accounts::guard_blocked(&s, &enabled).await;
+    let chosen = explicit.filter(|id| s.account_codex.refusal(id).is_none() && !blocked.iter().any(|b| &b.id == id));
     let id = match chosen {
         Some(id) => id,
         None => {
-            let picked = codex_accounts::select_one_shot(&s).await.map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))?;
-            picked["id"].as_str().map(str::to_owned)
-                .ok_or_else(|| PickRefusal::new("NO_ACCOUNT", "No Codex account can take a request right now"))?
+            let exclude: Vec<String> = blocked.iter().map(|b| b.id.clone()).collect();
+            let picked = codex_accounts::select_one_shot(&s, &exclude).await.map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))?;
+            picked["id"].as_str().map(str::to_owned).ok_or_else(|| {
+                if blocked.is_empty() {
+                    PickRefusal::new("NO_ACCOUNT", "No Codex account can take a request right now")
+                } else {
+                    PickRefusal::new("NO_ACCOUNT", "No Codex account is left under its daily guard or with quota")
+                }
+            })?
         }
     };
     let read_id = id.clone();
@@ -606,6 +637,14 @@ pub(crate) fn seed_codex_account(s: &Server, id: &str, home: &std::path::Path) {
     store::save(&db, &s.home, "codex", &record, &Value::Null).unwrap();
 }
 
+/// Test seed: a Codex account with its daily guard on or off.
+#[cfg(test)]
+pub(crate) fn seed_codex_guarded(s: &Server, id: &str, home: &std::path::Path, guard: bool) {
+    let record = json!({"id":id,"label":id,"type":"chatgpt","home":home,"status":"active","dailyGuardEnabled":guard});
+    let db = s._db_anchor.lock().unwrap();
+    store::save(&db, &s.home, "codex", &record, &Value::Null).unwrap();
+}
+
 /// The chats' round-robin cursor (`account_round_robin_last`), which a one-shot pick must leave alone.
 #[cfg(test)]
 pub(crate) fn round_robin_cursor(s: &Server) -> Option<Value> {
@@ -664,6 +703,84 @@ mod one_shot_pick_tests {
             codex_one_shot_pick(server.clone(), Some("nope".into())).await,
             Err(refusal("BAD_REQUEST", "accountId does not name an active Codex account"))
         );
+    }
+
+
+    /// Monday 2026-12-07 10:00Z, in a week that resets Monday 2026-12-14: weekday 1 of 5, so the daily guard allows 20%.
+    const MONDAY: i64 = 1_796_637_600_000;
+
+    /// A plan that only exposes its weekly bucket, used at `used` (as `codex_usage::quota` shapes it).
+    fn weekly_only(used: f64) -> Value {
+        json!({"sevenDay":used,"weekly":{"utilization":used,"windowHours":168.0,"resetsAt":"2026-12-14T00:00:00Z"}})
+    }
+
+    fn guard_server(dir: &std::path::Path, accounts: &[(&str, bool, f64)]) -> Server {
+        let server = crate::test_server(dir);
+        server.account_codex.set_clock(MONDAY);
+        for (id, guard, used) in accounts {
+            seed_codex_guarded(&server, id, std::path::Path::new(&format!("/homes/{id}")), *guard);
+            server.account_codex.set_quota(id, weekly_only(*used));
+        }
+        server
+    }
+
+    const GUARD_MESSAGE: &str = "Daily guard reached: 30% used; weekday 1/5 allows 20%. The cap increases on weekdays only. Turn off Daily guard on this account to continue.";
+
+    /// TS `pickCodex`: an account its daily guard holds back is not used, named or not, even when its usage is the lowest;
+    /// when none is left the refusal says so.
+    #[tokio::test]
+    async fn codex_one_shot_pick_leaves_out_an_account_under_its_daily_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        // c0 is the least used but over Monday's 20%; c1 has no guard.
+        let server = guard_server(dir.path(), &[("c0", true, 0.3), ("c1", false, 0.5)]);
+        let home = |id: &str| Ok(Some((id.to_owned(), format!("/homes/{id}"))));
+        assert_eq!(codex_one_shot_pick(server.clone(), None).await, home("c1"));
+        assert_eq!(codex_one_shot_pick(server.clone(), Some("c0".into())).await, home("c1"), "a named account under its guard is not taken");
+        assert_eq!(codex_one_shot_pick(server.clone(), Some("c1".into())).await, home("c1"));
+
+        // Under the cap the guard lets it through; Plus-shaped usage (a five-hour window too) is never paced.
+        server.account_codex.set_quota("c0", weekly_only(0.1));
+        assert_eq!(codex_one_shot_pick(server.clone(), None).await, home("c0"));
+        let plus = json!({"fiveHour":0.0,"sevenDay":0.3,"session":{"utilization":0.0,"windowHours":5.0},"weekly":weekly_only(0.3)["weekly"].clone()});
+        server.account_codex.set_quota("c0", plus);
+        assert_eq!(codex_one_shot_pick(server.clone(), None).await, home("c0"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[("c0", true, 0.3), ("c1", true, 0.4)]);
+        assert_eq!(
+            codex_one_shot_pick(server.clone(), None).await,
+            Err(refusal("NO_ACCOUNT", "No Codex account is left under its daily guard or with quota"))
+        );
+        assert_eq!(round_robin_cursor(&server), None);
+    }
+
+    /// TS `resolveCodexAccountForSession`: a new chat skips an account under its daily guard, a chat on one moves off it,
+    /// a chat on an account under its cap keeps it, and with every account held back the chat's turn is refused in the guard's words.
+    #[tokio::test]
+    async fn a_codex_chat_is_kept_off_an_account_under_its_daily_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[("c0", true, 0.3), ("c1", false, 0.5)]);
+        let login = |session: &str| session_login(server.clone(), session.to_owned(), "codex");
+        // Round-robin starts at c0, which the guard holds back.
+        assert_eq!(login("s1").await.unwrap(), Some(("c1".into(), "/homes/c1".into())));
+        // Bound to c0 before the guard was reached: it lets go.
+        {
+            let db = server._db_anchor.lock().unwrap();
+            bind(&db, "s2", "codex", "c0").unwrap();
+        }
+        assert_eq!(login("s2").await.unwrap(), Some(("c1".into(), "/homes/c1".into())));
+        // Under its cap, a bound account stays.
+        server.account_codex.set_quota("c0", weekly_only(0.1));
+        {
+            let db = server._db_anchor.lock().unwrap();
+            bind(&db, "s3", "codex", "c0").unwrap();
+        }
+        assert_eq!(login("s3").await.unwrap(), Some(("c0".into(), "/homes/c0".into())));
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[("c0", true, 0.3), ("c1", true, 0.4)]);
+        let refused = session_login(server.clone(), "s4".into(), "codex").await.unwrap_err();
+        assert_eq!(refused.1, GUARD_MESSAGE);
     }
 
     /// TS `assertSomeAccountSignedIn` + `codexSignedOutMessage`: with every enabled account signed out, the refusal
