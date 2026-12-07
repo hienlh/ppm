@@ -56,6 +56,7 @@ import type {
   ModelOption,
 } from "./provider.interface.ts";
 import { configService } from "../services/config.service.ts";
+import { resolveSuggestionSettings } from "../shared/next-message-suggestions.ts";
 import { withSharedContext, stripSharedContext, withAddedSharedContext } from "../shared/provider-context.ts";
 import { cliSignedOutMessage, isCliSignInRequest, isEchoOfResultError, isSessionMissingResult, resultErrorText, resumeRecoveryOn, SESSION_MISSING_SUBTYPE, sessionMissingMessage } from "./claude-session-missing.ts";
 import { buildResumeHandoff, type ResumeHandoff } from "../services/session-trace/resume-handoff.ts";
@@ -103,6 +104,12 @@ const EFFORT_READ_TIMEOUT_MS = 5_000;
  * nothing is found, so the user sees an actionable message rather than the raw
  * SDK "native CLI not found".
  */
+/** Whether new Claude chat subprocesses start with Claude's own next-message suggestions on. */
+function claudeNativeSuggestionsOn(): boolean {
+  const s = resolveSuggestionSettings((configService.get("ai") as { next_message_suggestions?: unknown } | undefined)?.next_message_suggestions);
+  return s.enabled && s.claude_native;
+}
+
 export function resolveCliExecutablePath(
   cliCommandOverride?: string,
   compiled: boolean = isCompiledBinary(),
@@ -1061,6 +1068,9 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       // subprocess. Entitled OAuth accounts still get 1M context via the [1m] model suffix.
       ...(mqo.use1m && !!p.env.ANTHROPIC_API_KEY && { betas: ["context-1m-2025-08-07"] }),
       includePartialMessages: true,
+      // Claude's own next-message suggestions, opt-in. Read when the CLI starts and never again:
+      // once on, every turn of this subprocess pays for one (see `next-message-suggestions.ts`).
+      ...(claudeNativeSuggestionsOn() && { promptSuggestions: true }),
       stderr: p.stderr,
     };
   }
@@ -2050,6 +2060,13 @@ export class ClaudeAgentSdkProvider implements AIProvider {
 
         // Yield any queued approval events
         yield* approvals.drain();
+
+        // Claude's own next-message suggestion (opt-in): after `result`, outside the turn.
+        if ((msg as { type?: string }).type === "prompt_suggestion") {
+          const suggestion = (msg as { suggestion?: unknown }).suggestion;
+          if (typeof suggestion === "string" && suggestion.trim()) yield { type: "prompt_suggestion", text: suggestion };
+          continue;
+        }
 
         // Log system events for debugging SDK lifecycle: the subtype only, never the message.
         // thinking_tokens and status=requesting arrive at token rate, so not even at DEBUG.

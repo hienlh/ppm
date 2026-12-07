@@ -40,7 +40,8 @@ configService.set("ai", { default_provider: "tour-test", new_chat_provider_mode:
 // (tests/e2e/feature-intros-e2e.mjs covers that part).
 const { answerFeatureIntro } = await import("../../../src/services/feature-intros.service");
 const { FEATURE_INTROS } = await import("../../../src/shared/feature-intros");
-for (const intro of FEATURE_INTROS) answerFeatureIntro(intro.id, "on");
+// Suggestions off: with them on, a scripted turn would ask a real Claude one-shot for one.
+for (const intro of FEATURE_INTROS) answerFeatureIntro(intro.id, intro.id === "next-message-suggestions-2026-12" ? "off" : "on");
 
 const { MockProvider } = await import("../../../src/providers/mock-provider");
 const { providerRegistry } = await import("../../../src/providers/registry");

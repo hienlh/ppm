@@ -228,6 +228,8 @@ export type NewChatProviderMode = "default" | "follow-focus";
 
 export interface AIConfig {
   default_provider: string;
+  /** Next-message suggestions (`src/shared/next-message-suggestions.ts`); off unless set. */
+  next_message_suggestions?: Partial<import("../shared/next-message-suggestions.ts").NextMessageSuggestionSettings>;
   /** Missing in legacy settings: use the configured default provider. */
   new_chat_provider_mode?: NewChatProviderMode;
   /** Share project rules and memory between providers. Unset defaults to true. */

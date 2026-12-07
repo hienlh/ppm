@@ -39,7 +39,8 @@ configService.set("ai", {
 // Answer the tour's "new features" question up front, or its step covers what the e2e clicks.
 const { answerFeatureIntro } = await import("../../../src/services/feature-intros.service");
 const { FEATURE_INTROS } = await import("../../../src/shared/feature-intros");
-for (const intro of FEATURE_INTROS) answerFeatureIntro(intro.id, "on");
+// Suggestions off: with them on, a scripted turn would ask a real Claude one-shot for one.
+for (const intro of FEATURE_INTROS) answerFeatureIntro(intro.id, intro.id === "next-message-suggestions-2026-12" ? "off" : "on");
 
 const { MockProvider } = await import("../../../src/providers/mock-provider");
 type ChatEvent = import("../../../src/providers/provider.interface").ChatEvent;

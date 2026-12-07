@@ -13,6 +13,7 @@ import { readVoiceReplySettings, updateVoiceReplySettings } from "./voice-reply/
 import { rememberedApprovals } from "./remembered-approvals/remembered-approvals.service.ts";
 import { orgEnabledChoice, setOrgEnabled } from "./org/org-settings.ts";
 import type { FeatureIntroAnswer, FeatureIntroSetting } from "../shared/feature-intros.ts";
+import { resolveSuggestionSettings } from "../shared/next-message-suggestions.ts";
 
 const log = createLogger("feature-intros");
 
@@ -57,6 +58,11 @@ export function answerFromSetting(setting: FeatureIntroSetting): FeatureIntroAns
     }
     case "voice_replies": {
       const enabled = readVoiceReplySettings().enabled;
+      return enabled === true ? "on" : enabled === false ? "off" : null;
+    }
+    case "next_message_suggestions": {
+      // Only an explicit choice counts: the resolved default is "off" for every install.
+      const enabled = configService.get("ai")?.next_message_suggestions?.enabled;
       return enabled === true ? "on" : enabled === false ? "off" : null;
     }
   }
@@ -104,5 +110,13 @@ export function writeSettingAnswer(setting: FeatureIntroSetting, answer: Feature
     case "voice_replies":
       updateVoiceReplySettings({ enabled: answer === "on" });
       return;
+    case "next_message_suggestions": {
+      const ai = configService.get("ai");
+      configService.set("ai", {
+        ...ai,
+        next_message_suggestions: resolveSuggestionSettings({ ...resolveSuggestionSettings(ai.next_message_suggestions), enabled: answer === "on" }),
+      });
+      return;
+    }
   }
 }

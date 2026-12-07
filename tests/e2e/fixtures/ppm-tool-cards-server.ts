@@ -49,7 +49,8 @@ if (leaveUnanswered.has("smart-approvals-2026-11")) {
   delete config.smart_approvals;
   configService.set("remembered_approvals", { enabled: false });
 }
-for (const intro of FEATURE_INTROS) if (!leaveUnanswered.has(intro.id)) answerFeatureIntro(intro.id, "on");
+// Suggestions off: with them on, a scripted turn would ask a real Claude one-shot for one.
+for (const intro of FEATURE_INTROS) if (!leaveUnanswered.has(intro.id)) answerFeatureIntro(intro.id, intro.id === "next-message-suggestions-2026-12" ? "off" : "on");
 // Smart's judge answers from the e2e instead of a model, when the e2e gives an answer.
 if (process.env.PPM_SMART_JUDGE_ANSWER) {
   const { setSmartJudgeAsk } = await import("../../../src/services/smart-approval/smart-judge.service");

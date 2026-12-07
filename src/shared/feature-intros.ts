@@ -57,10 +57,12 @@ export interface FeatureIntro {
  * `agent_org`: `agent_org.enabled`. `smart_approvals`: `smart_approvals.enabled`; on also moves Ask
  * chats to Smart, makes Smart every provider's default and turns on remembered approvals.
  * `voice_replies`: `voice_reply.enabled`, asked only once voice messages are on, as self-learning is.
+ * `next_message_suggestions`: `ai.next_message_suggestions.enabled`.
  */
 export type FeatureIntroSetting =
   | "assistant_permission_mode" | "voice_messages" | "voice_self_learning" | "assistant_settings_tools" | "remembered_approvals"
-  | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals" | "voice_replies";
+  | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals" | "voice_replies"
+  | "next_message_suggestions";
 
 /**
  * Settings that matter little until voice messages are on: the new-features screen asks about
@@ -229,6 +231,18 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     setting: "smart_approvals",
     since: "2026-11",
     recommended: "off", // a small AI on the user's account decides approvals: spends their usage and acts for them
+  },
+  {
+    id: "next-message-suggestions-2026-12",
+    title: "Suggested next message",
+    body: "After an answer to something you typed, PPM suggests what you will probably send next: grey text in the "
+      + "message box that Tab or → puts in (it never sends on its own), a chip on a phone, a button on the PPM "
+      + "Assistant's Telegram. Each suggestion is one short Claude Haiku call on your account, capped at $0.50 a day; "
+      + "the cap and the model are in Settings → AI Provider.",
+    tools: [],
+    setting: "next_message_suggestions",
+    since: "2026-12",
+    recommended: "off", // spends a Haiku call per answer on the user's account
   },
 ];
 

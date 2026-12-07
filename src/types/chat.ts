@@ -508,6 +508,8 @@ export type ResultSubtype =
 
 export type ChatEvent =
   | { type: "text"; content: string; parentToolUseId?: string; arrivalSeq?: number }
+  /** Claude's own guess at the person's next message (opt-in `promptSuggestions`), after the turn's `done`. */
+  | { type: "prompt_suggestion"; text: string }
   | { type: "thinking"; content: string; parentToolUseId?: string; arrivalSeq?: number }
   | {
       type: "tool_use"; tool: string; input: unknown; toolUseId?: string; parentToolUseId?: string; children?: ChatEvent[];
