@@ -4230,6 +4230,27 @@ impl Turn {
             });
         }
     }
+    /// An extension message's wall-clock budget: its deadline and length (`timeoutMs`, 30 min by default).
+    fn extension_budget(msg: &Value) -> Option<(tokio::time::Instant, u64)> {
+        msg["_extension"].is_string().then(|| {
+            let ms = msg["timeoutMs"].as_u64().unwrap_or(1_800_000);
+            (tokio::time::Instant::now() + std::time::Duration::from_millis(ms), ms)
+        })
+    }
+    /// A queued message the CLI now starts as its own turn: the turn takes that message's owner, notification choice and
+    /// budget, and an extension's place in its cap is given back (TS counts a turn until it is delivered).
+    fn steered_turn_owner(&self, msg: &Value) -> (bool, Option<(tokio::time::Instant, u64)>) {
+        let owner = msg["_extension"].as_str();
+        {
+            let mut p = self.preview.lock().unwrap();
+            p.is_extension = owner.is_some();
+            p.notify_on_done = msg["_notifyOnDone"] == true;
+        }
+        if let Some(owner) = owner {
+            self.server.headless.release(owner, &self.id);
+        }
+        (owner.is_some(), Self::extension_budget(msg))
+    }
     fn take_ack(&self, cmd: &Value) -> Option<tokio::sync::oneshot::Sender<ApprovalAck>> {
         take_ack_from(&self.acks, cmd)
     }
@@ -5072,7 +5093,11 @@ impl Turn {
         }
         let mut pending: HashMap<String, PendingClaudeApproval> = HashMap::new();
         let cwd_str = self.cwd.to_string_lossy().into_owned();
-        let is_extension_turn = msg["_extension"].is_string();
+        // Who owns the running turn. A message the CLI starts as a turn of its own takes over (TS takes a pushed
+        // message's origin when the provider starts it), so an extension's approvals still deny themselves.
+        let mut is_extension_turn = msg["_extension"].is_string();
+        // An extension turn's wall-clock budget (TS `armBudget`): it runs with the turn and ends with it.
+        let mut turn_budget = Self::extension_budget(&msg);
         let smart_project = self.project.clone();
         let smart_chat = super::smart::SmartChat {
             provider: "claude",
@@ -5257,6 +5282,7 @@ impl Turn {
                         steered.clear();
                         if !progressed{
                             self.store_mode(&next).await?;
+                            (is_extension_turn, turn_budget) = self.steered_turn_owner(&next);
                             turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
                             self.preview.lock().unwrap().origin = Some(turn_origin);
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();ended=false;
@@ -5266,6 +5292,10 @@ impl Turn {
                             }
                         }
                     }
+                }
+                _=async {match turn_budget {Some((deadline,_))=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}}=>{
+                    let ms=turn_budget.map_or(0,|(_,ms)|ms);
+                    return Err(io::Error::other(format!("Headless turn cancelled: exceeded the {}s wall-clock budget",ms/1000)));
                 }
                 _=async {match grace {Some(deadline)=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}}=>{
                     grace=None; background_request=None;
@@ -5515,7 +5545,12 @@ impl Turn {
                             // A native push inherits this CLI's permission mode. Start a fresh
                             // turn for a mode change instead of running it with the old grant.
                             let requested=candidate["permissionMode"].as_str().unwrap_or(selected_mode);
-                            if requested!=selected_mode || msg["_extension"].is_string() || candidate["_extension"].is_string() {break;}
+                            // While a turn runs, nothing joins it across owners (TS: behind a running turn that is not the
+                            // extension's own, its message waits). Once the turn is over the CLI is idle and the message opens a
+                            // turn of its own, unless it asks for other picks than the CLI was started with.
+                            let owners_differ = is_extension_turn || candidate["_extension"].is_string();
+                            let own_picks = ["model","effort","thinking"].iter().any(|k| candidate.get(*k).is_some_and(|v| !v.is_null()));
+                            if requested!=selected_mode || (!ended && owners_differ) || (ended && candidate["_extension"].is_string() && own_picks) {break;}
                             let next=candidate.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
                             self.trace_message(&next);
@@ -5631,6 +5666,7 @@ impl Turn {
                                 let (id,msg)=steered.pop_front().unwrap();
                                 self.take_queued();
                                 self.store_mode(&msg).await?;
+                                (is_extension_turn, turn_budget) = self.steered_turn_owner(&msg);
                                 turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
                                 self.preview.lock().unwrap().origin = Some(turn_origin);
                                 turn=id; active_content=msg["content"].as_str().unwrap_or("").to_owned();ended=false;
@@ -6237,9 +6273,11 @@ impl Turn {
                         // The last top-level assistant message of the turn, as the reference's done names it.
                         if let Some(uuid)=last_assistant_uuid.take(){done["lastMessageUuid"]=json!(uuid);}
                         self.claude_done(done);
+                        turn_budget=None;
                         if let Some((next_id,next))=steered.pop_front(){
                             self.take_queued();
                             self.store_mode(&next).await?;
+                            (is_extension_turn, turn_budget) = self.steered_turn_owner(&next);
                             turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
                             self.preview.lock().unwrap().origin = Some(turn_origin);
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();
@@ -6452,7 +6490,8 @@ async fn run(
                 Provider::Claude => turn.execute(msg,accepted,&mut rx).await,
             }};
             let result=if let Some(owner)=owner{
-                let result=tokio::time::timeout(std::time::Duration::from_millis(budget),execute).await;
+                // Claude's budget runs inside the turn (`turn_budget`), since one CLI can carry turns of several owners.
+                let result=if provider==Provider::Claude {Ok(execute.await)} else {tokio::time::timeout(std::time::Duration::from_millis(budget),execute).await};
                 turn.server.headless.release(&owner,&turn.id);
                 result.unwrap_or_else(|_|Err(io::Error::other(format!("Headless turn cancelled: exceeded the {}s wall-clock budget",budget/1000))))
             }else{execute.await};
