@@ -27,6 +27,13 @@ pub(crate) fn any_spec_enabled(ai: &Value) -> bool {
         .any(|name| ai["ppm_tools"][name] != false)
 }
 
+/// Claude's own per-call timeout for `ppm-specs` (`SPEC_TOOLS_TIMEOUT_MS` in the TS PPM): `task_green`
+/// can run the whole suite (20 minutes at most) after the task's own tests. Without it the CLI
+/// falls back to 60 s and drops a long `task_green`/`task_red`/`suite_check` mid-run.
+pub(crate) const SPEC_TOOLS_TIMEOUT_MS: u64 = 30 * 60_000;
+/// `SESSION_COLLAB_TOOLS_TIMEOUT_MS` in the TS PPM: approval wait (60 min) + the longest
+/// `waitTimeoutMinutes` (60) + 2 min margin.
+pub(crate) const SESSION_COLLAB_TOOLS_TIMEOUT_MS: u64 = 60 * 60_000 + 60 * 60_000 + 2 * 60_000;
 pub(crate) struct Access {
     tokens: Tokens,
     token: String,
@@ -55,10 +62,10 @@ impl Access {
         let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
         let mut servers = serde_json::Map::new();
         if specs_on {
-            servers.insert("ppm-specs".into(), json!({"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}));
+            servers.insert("ppm-specs".into(), json!({"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")},"timeout":SPEC_TOOLS_TIMEOUT_MS}));
         }
         if sessions_on {
-            servers.insert("ppm-sessions".into(), json!({"type":"http","url":sessions_url,"headers":{"Authorization":format!("Bearer {sessions_token}")}}));
+            servers.insert("ppm-sessions".into(), json!({"type":"http","url":sessions_url,"headers":{"Authorization":format!("Bearer {sessions_token}")},"timeout":SESSION_COLLAB_TOOLS_TIMEOUT_MS}));
         }
         let config = json!({"mcpServers": servers});
         serde_json::to_writer(&mut file,&config)?;

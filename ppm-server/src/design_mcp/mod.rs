@@ -38,6 +38,9 @@ pub(crate) struct Checks {
     tokens: Arc<Mutex<HashMap<String, Binding>>>,
     pending: Arc<Mutex<HashMap<String, Check>>>,
 }
+/// Claude's per-call timeout for `ppm-design` (`DESIGN_CHECK_TOOL_TIMEOUT_MS` in the TS PPM): a check
+/// waits up to 20 s for a browser; matches `tool_timeout_sec: 45` for Codex.
+const DESIGN_CHECK_TOOL_TIMEOUT_MS: u64 = 45_000;
 pub(crate) struct Access {
     checks: Checks,
     token: String,
@@ -67,7 +70,7 @@ impl Access {
         let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
         serde_json::to_writer(
             &mut file,
-            &json!({"mcpServers":{"ppm-design":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}}}),
+            &json!({"mcpServers":{"ppm-design":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")},"timeout":DESIGN_CHECK_TOOL_TIMEOUT_MS}}}),
         )?;
         let checks = s.design_checks.clone();
         {

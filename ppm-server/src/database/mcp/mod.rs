@@ -17,6 +17,9 @@ pub(crate) struct Tokens(
     Arc<Mutex<HashMap<String, (String, String, tokio::sync::watch::Sender<bool>)>>>,
 );
 
+/// Claude's per-call timeout for `ppm-db` (`DB_TOOLS_TIMEOUT_MS` in the TS PPM): the approval wait
+/// (30 min) + a statement's own limit (30 min) + 5 min; matches `tool_timeout_sec: 3900` for Codex.
+const DB_TOOLS_TIMEOUT_MS: u64 = approval::DB_APPROVAL_WAIT_MS + 30 * 60_000 + 5 * 60_000;
 pub(crate) struct Access {
     tokens: Tokens,
     token: String,
@@ -57,7 +60,7 @@ impl Access {
         let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
         serde_json::to_writer(
             &mut file,
-            &json!({"mcpServers":{"ppm-db":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}}}),
+            &json!({"mcpServers":{"ppm-db":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")},"timeout":DB_TOOLS_TIMEOUT_MS}}}),
         )?;
         let mut store = s.db_tokens.0.lock().unwrap();
         if store.len() >= 256 {

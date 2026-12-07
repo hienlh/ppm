@@ -28,6 +28,9 @@ impl Tokens {
         }
     }
 }
+/// Claude's per-call timeout for `ppm-ext` (`EXTENSION_TOOL_CALL_TIMEOUT_MS + 30_000` in the TS PPM):
+/// outlasts the endpoint's own 10-minute limit for one tool call.
+const EXTENSION_TOOLS_TIMEOUT_MS: u64 = 600_000 + 30_000;
 pub struct Access {
     tokens: Tokens,
     token: String,
@@ -41,7 +44,7 @@ impl Access {
         write!(
             file,
             "{}",
-            json!({"mcpServers":{"ppm-ext":{"type":"http","url":format!("http://127.0.0.1:{port}/api/ext-mcp"),"headers":{"Authorization":format!("Bearer {token}")}}}})
+            json!({"mcpServers":{"ppm-ext":{"type":"http","url":format!("http://127.0.0.1:{port}/api/ext-mcp"),"headers":{"Authorization":format!("Bearer {token}")},"timeout":EXTENSION_TOOLS_TIMEOUT_MS}}})
         )?;
         let mut tokens = s.ext_tokens.0.lock().unwrap();
         if tokens.len() >= 256 {
