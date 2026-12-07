@@ -128,9 +128,26 @@ def answer_control(frame):
             return
         answer = None if q == "NULL" else f"btw:{q}"
         send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"response": answer, "synthetic": False}}})
+    elif sub == "get_settings":
+        # ppm/36 G12(b): what the CLI reports at a turn's init. A settings file pins the effort to medium below an
+        # organisation's cap of high, so the effort sent is not the one the CLI was started with.
+        model = opt("--model") or "claude-opus-5-5"
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {
+            "sources": [
+                {"source": "userSettings", "settings": {"env": {"CLAUDE_CODE_EFFORT_LEVEL": "medium"}}},
+                None,
+                {"source": "policySettings", "settings": {"maxEffortLevel": "high", "modelSettings": {model: {"maxEffortLevel": "xhigh"}}}},
+            ],
+            "applied": {"model": model, "effort": "medium"},
+        }}})
     else:
+        # The models a turn's `initialize` lists, with the levels each takes (`supportedEffortLevels`).
+        models = [
+            {"value": "claude-opus-5-5", "resolvedModel": "claude-opus-5-5", "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
+            {"value": "sonnet[1m]", "resolvedModel": "claude-sonnet-5-5[1m]", "supportedEffortLevels": ["low", "medium", "high", "extra"]},
+        ]
         send({"type": "control_response", "response": {"subtype": "success", "request_id": rid,
-              "response": {"commands": [], "models": [], "agents": [], "account": {}}}})
+              "response": {"commands": [], "models": models, "agents": [], "account": {}}}})
 
 
 def run_turns():

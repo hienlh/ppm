@@ -492,6 +492,35 @@ assert.deepEqual(swCold.rs, swCold.ts, `cold reasons: rs ${JSON.stringify(swCold
 for (const s of sides) sw.chats[s.name].close();
 console.log(`PASS a pick changed between turns ends the live CLI at once on both servers (${JSON.stringify(swCold.ts)})`);
 
+// ppm/36 G12(b): at each turn's init the CLI is asked what effort it really sends (TS `refreshEffortStatus`): the
+// answer goes out as `effort_status` when it changed, every later greeting and answer carries it (with `observed`), and
+// `set_model` drops it until the next turn asks again.
+const eo = await newChat("Effort observed");
+await both(async (s) => {
+  await ask(eo.chats[s.name], { type: "set_model", model: "claude-sonnet-5-5" }, "session_state");
+  await ask(eo.chats[s.name], { type: "set_effort", effort: "max" }, "session_state");
+});
+for (const s of sides) eo.chats[s.name].send("observed one");
+await both((s) => eo.chats[s.name].done(1));
+await Bun.sleep(300);
+for (const s of sides) eo.chats[s.name].send("observed two");
+await both((s) => eo.chats[s.name].done(2));
+await Bun.sleep(300);
+const observed = await both(async (s) => {
+  const frames = eo.chats[s.name].events.filter((e) => e.type === "effort_status").map((e) => e.status);
+  const greeting = await openChat(s, "warm", eo.ids[s.name]);
+  greeting.close();
+  const ready = await ask(eo.chats[s.name], { type: "ready" }, "session_state");
+  const switched = await ask(eo.chats[s.name], { type: "set_model", model: "claude-opus-5-5" }, "session_state");
+  return { frames, greeting: states(greeting)[0].effortStatus, ready: ready.effortStatus, switched: switched.effortStatus };
+});
+assert.deepEqual(observed.rs, observed.ts, `effort status: rs ${JSON.stringify(observed.rs)} vs ts ${JSON.stringify(observed.ts)}`);
+assert.equal(observed.ts.frames.length, 1, `TS tells a changed status once: ${JSON.stringify(observed.ts.frames)}`);
+assert.deepEqual(observed.ts.greeting?.observed, { requested: "max", applied: "medium", model: "claude-sonnet-5-5" });
+assert.equal(observed.ts.switched?.observed, undefined, "set_model drops the CLI's answer");
+for (const s of sides) eo.chats[s.name].close();
+console.log(`PASS the CLI's reported effort is told and kept alike on both servers (${JSON.stringify(observed.ts.greeting)})`);
+
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));

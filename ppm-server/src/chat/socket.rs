@@ -1591,6 +1591,11 @@ fn live_mode_of(project: &str, mode: &str) -> String {
 
 #[derive(Default)]
 struct Preview {
+    /// TS `entry.effortStatus`: what the chat's Claude CLI last said about the effort it sends, asked at each turn's
+    /// `init`; dropped by `set_model`, when the settings files stand in again.
+    effort_status: Option<Value>,
+    /// The models the running Claude CLI's `initialize` answer listed, with the levels each takes.
+    cli_models: Value,
     canonical: Option<String>,
     turn_id: Option<String>,
     /// When the phase last left idle (ms since epoch); cleared when it returns to idle.
@@ -3569,10 +3574,13 @@ async fn attach_idle_only(mut ws: WebSocket, session: IdleOnlySession, server: S
     }
 }
 
-/// TS `resolveEffortStatus` before the CLI has said anything (`estimateEffortStatus`): what overrides the chat's effort
-/// in the settings files and the environment, for its model; nothing for other providers.
+/// TS `resolveEffortStatus`: what the chat's CLI last reported (`entry.effortStatus`), else what overrides the chat's
+/// effort in the settings files and the environment, for its model (`estimateEffortStatus`); nothing for other providers.
 async fn add_effort_status(server: &Server, h: &Handle, state: &mut Value) {
-    let status = if h.provider == Provider::Claude {
+    let reported = h.preview.lock().unwrap().effort_status.clone();
+    let status = if let Some(reported) = reported.filter(|_| h.provider == Provider::Claude) {
+        reported
+    } else if h.provider == Provider::Claude {
         let (s, project, model) = (server.clone(), h.project_path.clone(), state["model"].as_str().map(str::to_owned));
         api::db(server.clone(), move |_| super::effort::claude_status(&s, Some(&project), model.as_deref()))
             .await
@@ -3812,6 +3820,8 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_model(db,&id,&m)?)).await{
                                 eprintln!("[chat] session={session} could not save its model: {}",e.1);
                             }
+                            // Its levels and limits were the old model's; the settings files stand in until the next turn asks.
+                            h.preview.lock().unwrap().effort_status=None;
                             if h.provider==Provider::Claude{release_warm(&server,&h,"set_model");}
                             eprintln!("[chat] session={session} model switched to {model}");
                             let reply=pick_answer(&server,&h,assistant).await;
@@ -4986,7 +4996,8 @@ impl Turn {
             if reused { None } else if self.started { torn.or_else(|| Some("resume".into())) } else { torn }
         };
         if !reused {
-        conn.initialize_with(hooks_init.clone()).await?;
+        let init = conn.initialize_with(hooks_init.clone()).await?;
+        self.preview.lock().unwrap().cli_models = init["models"].clone();
         }
         conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), mode=="bypassPermissions"));
         self.preview.lock().unwrap().claude_control = Some(conn.controller());
@@ -5212,7 +5223,8 @@ impl Turn {
                     warm_keep=None;
                     warm_window.respawned();
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
-                    conn.initialize_with(hooks_init.clone()).await?;
+                    let init = conn.initialize_with(hooks_init.clone()).await?;
+                    self.preview.lock().unwrap().cli_models = init["models"].clone();
                     conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), mode=="bypassPermissions"));
                     self.preview.lock().unwrap().claude_control = Some(conn.controller());
                     // Whatever the old CLI was waiting on or about to do went with it.
@@ -5707,6 +5719,31 @@ impl Turn {
                                     preview.lock().unwrap().context.learned(model.as_deref(),max);
                                 });
                             }
+                        }
+                        if self.preview.lock().unwrap().origin!=Some(crate::assistant::full_mode::TurnOrigin::Internal){
+                            // TS `refreshEffortStatus`, not awaited: the turn goes on while the CLI says what effort it
+                            // really sends; a changed answer is told to the chat's sockets and kept for its greetings. An
+                            // internal turn runs outside the chat's entry there, as for `mcpNeedsAuth` above.
+                            let requested=retry_args.iter().position(|a|a=="--effort").and_then(|i|retry_args.get(i+1)).cloned();
+                            let (control,preview,events,session)=(conn.controller(),self.preview.clone(),self.events.clone(),self.id.clone());
+                            tokio::spawn(async move{
+                                let ask=async{
+                                    let answer=control.request(json!({"subtype":"get_settings"}),false).await.ok()?;
+                                    Some(answer)
+                                };
+                                let Ok(Some(answer))=tokio::time::timeout(std::time::Duration::from_secs(5),ask).await else{return};
+                                let changed={
+                                    let mut p=preview.lock().unwrap();
+                                    let status=super::effort::status_from_cli(&answer,&p.cli_models,requested.as_deref());
+                                    let changed=p.effort_status.as_ref()!=Some(&status);
+                                    p.effort_status=Some(status.clone());
+                                    changed.then_some(status)
+                                };
+                                if let Some(status)=changed{
+                                    if let Some(line)=super::effort::override_log_line(&status){eprintln!("[chat] session={session} {line}");}
+                                    let _=events.send(json!({"type":"effort_status","status":status}));
+                                }
+                            });
                         }
                         if self.started {continue;}
 
