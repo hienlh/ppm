@@ -5,7 +5,8 @@
 #   scripts/locked-cargo.sh test [cargo test args]
 #   scripts/locked-cargo.sh pkg <test|build|check|clippy> <package> [args]   one small crate (ppm-sdk-host) on its own
 #   scripts/locked-cargo.sh fetch             resolve Cargo.lock after a Cargo.toml edit (the only mode without --locked)
-# LOCKED_CARGO_JOBS sets build's -j (default 8). LOCKED_CARGO_ORDINARY=1 makes build an ordinary build (no
+# LOCKED_CARGO_JOBS sets build's -j (default 8). LOCKED_CARGO_TARGET=<triple> cross-builds (build mode only, e.g.
+# x86_64-pc-windows-gnu); give it a CARGO_TARGET_DIR of its own so it never rebuilds over the Linux units. LOCKED_CARGO_ORDINARY=1 makes build an ordinary build (no
 # contract-tests feature, recorded as features=none), the binary scripts/npm-packages.ts and
 # tests/packaging/npm-install-runtime.sh take; the suites and the gate refuse it.
 # A worktree uses a dedicated target and keeps its verified suite binary separately.
@@ -61,8 +62,10 @@ build)
     features="--features contract-tests"
     record=contract-tests
     if [ "${LOCKED_CARGO_ORDINARY:-}" = 1 ]; then features=; record=none; fi
-    # shellcheck disable=SC2086 # $features is empty or one flag and its value
-    scope cargo build --locked -j "${LOCKED_CARGO_JOBS:-8}" -p ppm-server $features --message-format=json-render-diagnostics >"$log"
+    cross=
+    if [ -n "${LOCKED_CARGO_TARGET:-}" ]; then cross="--target $LOCKED_CARGO_TARGET"; fi
+    # shellcheck disable=SC2086 # $features and $cross are empty or one flag and its value
+    scope cargo build --locked -j "${LOCKED_CARGO_JOBS:-8}" -p ppm-server $features $cross --message-format=json-render-diagnostics >"$log"
     exe=$(python3 - "$log" "$repo" <<'PY'
 import json, sys
 log, repo = sys.argv[1:]
@@ -88,18 +91,21 @@ if not has(repo): sys.exit("the binary does not record " + repo + " as its build
 for other in filter(None, (l.strip() for l in sys.stdin)):
     if has(other): sys.exit("the binary records another checkout: " + other)
 ' "$exe" "$repo"
-    cp "$exe" "$dest/ppm-server.new"
-    [ "$(sha256sum <"$exe")" = "$(sha256sum <"$dest/ppm-server.new")" ] || { echo "copy differs from the artifact" >&2; exit 1; }
-    mv "$dest/ppm-server.new" "$dest/ppm-server"
+    name=ppm-server
+    case "$exe" in *.exe) name=ppm-server.exe ;; esac
+    cp "$exe" "$dest/$name.new"
+    [ "$(sha256sum <"$exe")" = "$(sha256sum <"$dest/$name.new")" ] || { echo "copy differs from the artifact" >&2; exit 1; }
+    mv "$dest/$name.new" "$dest/$name"
     {
-        echo "binary_sha256=$(sha256sum <"$dest/ppm-server" | cut -d' ' -f1)"
+        echo "binary_sha256=$(sha256sum <"$dest/$name" | cut -d' ' -f1)"
         echo "artifact=$exe"
         echo "features=$record"
+        if [ -n "${LOCKED_CARGO_TARGET:-}" ]; then echo "target=$LOCKED_CARGO_TARGET"; fi
         echo "head=$(git rev-parse HEAD)"
         echo "tree_sha256=$(git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk ppm-sdk-host | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
         echo "built_at=$(date -u +%FT%TZ)"
-    } >"$dest/ppm-server.build"
-    cat "$dest/ppm-server.build"
+    } >"$dest/$name.build"
+    cat "$dest/$name.build"
     ;;
 *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac

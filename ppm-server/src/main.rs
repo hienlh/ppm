@@ -519,6 +519,7 @@ async fn run() -> storage::Result<()> {
             }
         });
     }
+    remote_desktop::start(&root);
     assistant::chat_control::install((*root).clone());
     chat::sdk_host::install_server((*root).clone());
     let devices=root.devices.clone();

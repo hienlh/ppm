@@ -16,8 +16,8 @@ use std::{
     os::raw::{c_uchar, c_uint},
     path::Path,
     process::Stdio,
-    sync::Mutex,
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 #[cfg(target_os = "linux")]
 use std::{
@@ -1364,7 +1364,11 @@ pub(crate) fn list_darwin_displays() -> Vec<RemoteDisplay> {
     Vec::new()
 }
 
-pub async fn build_capabilities(auth_enabled: bool, backend: &dyn HostBackend) -> Value {
+pub async fn build_capabilities(
+    auth_enabled: bool,
+    backend: &dyn HostBackend,
+    helper: &super::win32_helper::service::HelperService,
+) -> Value {
     let plat = node_platform();
     let (mac_perms, platform_displays) = if plat == "darwin" {
         let perms = mac_permission_status();
@@ -1380,7 +1384,20 @@ pub async fn build_capabilities(auth_enabled: bool, backend: &dyn HostBackend) -
     } else {
         ((true, true), Vec::new())
     };
-    build_capabilities_for_platform(plat, auth_enabled, backend, mac_perms, platform_displays).await
+    let windows_rows = if plat == "win32" { windows_requirement_rows(helper).await } else { Vec::new() };
+    build_capabilities_for_platform(plat, auth_enabled, backend, mac_perms, platform_displays, windows_rows).await
+}
+
+/// The `win-session` / `win-display` rows (`remote-desktop-win32-host.ts`).
+#[cfg(windows)]
+async fn windows_requirement_rows(helper: &super::win32_helper::service::HelperService) -> Vec<Value> {
+    use super::win32_host::{snapshot_windows_host, windows_host_requirements, RealWindowsHost};
+    windows_host_requirements(&snapshot_windows_host(&RealWindowsHost { helper }).await)
+}
+
+#[cfg(not(windows))]
+async fn windows_requirement_rows(_helper: &super::win32_helper::service::HelperService) -> Vec<Value> {
+    Vec::new()
 }
 
 async fn build_capabilities_for_platform(
@@ -1389,6 +1406,7 @@ async fn build_capabilities_for_platform(
     backend: &dyn HostBackend,
     mac_perms: (bool, bool),
     platform_displays: Vec<RemoteDisplay>,
+    windows_rows: Vec<Value>,
 ) -> Value {
     let session = if plat == "linux" {
         backend.detect_session()
@@ -1547,6 +1565,9 @@ async fn build_capabilities_for_platform(
                 }
             }
         }
+        if plat == "win32" {
+            requirements.extend(windows_rows);
+        }
     }
 
     let video_ready = platform_supported
@@ -1679,18 +1700,17 @@ pub(crate) fn run_mac_permission_action_with(
     Some(json!({ "ok": ok }))
 }
 
-pub async fn run_host_action(id: &str, action: &str) -> Option<Value> {
+pub async fn run_host_action(
+    id: &str,
+    action: &str,
+    helper: &Arc<super::win32_helper::service::HelperService>,
+    lease: &Arc<super::win32_helper::lease::VirtualDisplayLease>,
+) -> Option<Value> {
     if id == WIN_SESSION_ID && action == "reattach" {
-        return Some(json!({
-            "ok": false,
-            "message": "The headless helper is not set up for this Windows user.",
-        }));
+        return Some(helper.run_action("Reattach").await.to_json());
     }
     if id == WIN_DISPLAY_ID && action == "display-on" {
-        return Some(json!({
-            "ok": false,
-            "message": "The headless helper is not set up for this Windows user.",
-        }));
+        return Some(lease.turn_on().await.to_json());
     }
     #[cfg(target_os = "macos")]
     {
@@ -1776,72 +1796,6 @@ impl FfmpegInstallerState {
     }
 }
 
-pub struct HeadlessHelperState {
-    job: Mutex<Option<Value>>,
-    _last_checked: Mutex<Option<Instant>>,
-}
-
-impl Default for HeadlessHelperState {
-    fn default() -> Self {
-        Self {
-            job: Mutex::new(None),
-            _last_checked: Mutex::new(None),
-        }
-    }
-}
-
-impl HeadlessHelperState {
-    pub fn get_status(&self) -> Value {
-        let job = self.job.lock().unwrap().clone();
-        json!({
-            "supported": node_platform() == "win32",
-            "usable": false,
-            "installed": false,
-            "version": Value::Null,
-            "outdated": false,
-            "tooOld": false,
-            "otherUser": false,
-            "virtualDisplay": false,
-            "lastRun": Value::Null,
-            "rescue": Value::Null,
-            "job": job,
-        })
-    }
-
-    pub fn get_rescue(&self) -> Value {
-        json!({
-            "armed": Value::Null,
-            "notice": Value::Null,
-        })
-    }
-
-    pub fn run_confirm(&self) -> Value {
-        json!({
-            "ok": false,
-            "message": "The headless helper is not set up for this Windows user.",
-        })
-    }
-
-    pub fn start_job(&self, kind: &str) -> Result<Value, String> {
-        if node_platform() != "win32" {
-            return Err("The headless helper is only for Windows hosts.".into());
-        }
-        let mut g = self.job.lock().unwrap();
-        if let Some(ref cur) = *g {
-            if cur["state"].as_str() == Some("running") {
-                return Ok(cur.clone());
-            }
-        }
-        let next = json!({
-            "kind": kind,
-            "state": "running",
-            "message": Value::Null,
-        });
-        *g = Some(next.clone());
-        Ok(next)
-    }
-}
-
 // Keep unused imports clean across targets
 #[allow(dead_code)]
 fn _keep_c_types(_: c_uchar, _: c_uint) {}
@@ -1863,7 +1817,7 @@ mod darwin_caps_tests {
             height: 2234,
             capture_index: 0,
         }];
-        let caps = build_capabilities_for_platform("darwin", true, &backend, (false, false), sample_displays.clone()).await;
+        let caps = build_capabilities_for_platform("darwin", true, &backend, (false, false), sample_displays.clone(), Vec::new()).await;
         assert_eq!(caps["platform"], "darwin");
         assert_eq!(caps["platformSupported"], true);
         assert_eq!(caps["videoReady"], false);
@@ -1918,7 +1872,7 @@ mod darwin_caps_tests {
         assert_eq!(reqs[2]["gates"], "input");
 
         // When TCC grants are present, inputReady becomes true and screen-recording is ok.
-        let granted = build_capabilities_for_platform("darwin", true, &backend, (true, true), sample_displays).await;
+        let granted = build_capabilities_for_platform("darwin", true, &backend, (true, true), sample_displays, Vec::new()).await;
         assert_eq!(granted["inputReady"], true);
         assert_eq!(granted["inputAvailable"], true);
         assert_eq!(granted["requirements"][1]["ok"], true);
@@ -2096,6 +2050,7 @@ mod darwin_caps_tests {
 #[cfg(test)]
 mod win32_caps_tests {
     use super::*;
+    use std::time::Instant;
 
     #[tokio::test]
     async fn win32_capabilities_match_ts_shape_displays_ffmpeg_clipboard_audio_privacy_resolutions() {
@@ -2124,7 +2079,7 @@ mod win32_caps_tests {
         ];
 
         let caps =
-            build_capabilities_for_platform("win32", true, &backend, (true, true), sample_displays)
+            build_capabilities_for_platform("win32", true, &backend, (true, true), sample_displays, Vec::new())
                 .await;
         assert_eq!(caps["platform"], "win32");
         assert_eq!(caps["platformSupported"], true);
@@ -2204,13 +2159,28 @@ mod win32_caps_tests {
 
         // Unsupported platforms stay unsupported.
         let freebsd =
-            build_capabilities_for_platform("freebsd", true, &backend, (true, true), Vec::new())
+            build_capabilities_for_platform("freebsd", true, &backend, (true, true), Vec::new(), vec![json!({ "id": "win-session" })])
                 .await;
         assert_eq!(freebsd["platformSupported"], false);
         assert_eq!(freebsd["requirements"], json!([]));
         assert_eq!(freebsd["displays"], json!([]));
         assert_eq!(freebsd["videoReady"], false);
         assert_eq!(freebsd["inputReady"], false);
+    }
+
+    /// The Windows checklist rows follow ffmpeg, as `remoteDesktopReadiness` pushes them, and gate
+    /// video like any other row.
+    #[tokio::test]
+    async fn win32_rows_follow_ffmpeg_and_gate_video() {
+        let backend = super::super::backend::SystemHostBackend;
+        let rows = vec![
+            json!({ "id": WIN_SESSION_ID, "ok": true, "gates": "video" }),
+            json!({ "id": WIN_DISPLAY_ID, "ok": false, "gates": "video" }),
+        ];
+        let caps = build_capabilities_for_platform("win32", true, &backend, (true, true), Vec::new(), rows).await;
+        let ids: Vec<&str> = caps["requirements"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["ffmpeg", WIN_SESSION_ID, WIN_DISPLAY_ID]);
+        assert_eq!(caps["videoReady"], false);
     }
 
     #[test]
