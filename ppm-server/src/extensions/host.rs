@@ -11,7 +11,8 @@ type Answer = oneshot::Sender<io::Result<Value>>;
 struct Request {
     method: String,
     params: Value,
-    answer: Answer,
+    /// `None` is an event for the worker (TS `sendEvent`), which nobody answers.
+    answer: Option<Answer>,
 }
 
 #[derive(Clone)]
@@ -50,10 +51,14 @@ impl Host {
                     }
                     request=rx.recv()=>{
                         let Some(request)=request else{break};
+                        let Some(answer)=request.answer else{
+                            if write_frame(&mut stdin,&json!({"type":"event","event":request.method,"data":request.params})).await.is_err(){break;}
+                            continue;
+                        };
                         pending.retain(|_,answer| !answer.is_closed());
                         next+=1;
                         let frame=json!({"type":"request","id":next,"method":request.method,"params":request.params});
-                        pending.insert(next,request.answer);
+                        pending.insert(next,answer);
                         if write_frame(&mut stdin,&frame).await.is_err(){break;}
                     },
                     frame=received.recv()=>{
@@ -65,7 +70,14 @@ impl Host {
                                     let _=answer.send(result);
                                 }
                             }
-                            Some("event")=>{}
+                            Some("event")=>{
+                                // A rebuilt host starts with no zone; give it the one a browser already reported.
+                                if frame["event"]=="worker:ready" {
+                                    if let Some(zone)=server.server.upgrade().and_then(|s|s.ext_bridge.time_zone()){
+                                        if write_frame(&mut stdin,&json!({"type":"event","event":"client:timezone","data":zone})).await.is_err(){break;}
+                                    }
+                                }
+                            }
                             Some("request")=>{
                                 if matches!(frame["method"].as_str(),Some("ai:complete"|"ai:cancel")) {
                                     completions.retain(|_,(_,cancel)| !cancel.is_closed());
@@ -150,6 +162,24 @@ impl Host {
                                     });
                                     continue;
                                 }
+                                if frame["method"].as_str().is_some_and(|m|super::vscode_api::METHODS.contains(&m)) {
+                                    let runtime=server.server.upgrade();
+                                    let emit=emit.clone();
+                                    jobs.spawn(async move{
+                                        let method=frame["method"].as_str().unwrap_or("");
+                                        let answer=match runtime{
+                                            Some(s)=>super::vscode_api::request(&s,&emit,method,&frame["params"]).await,
+                                            None=>Err("Server stopped".into()),
+                                        };
+                                        match answer{
+                                            Ok(Some(v))=>json!({"type":"response","id":frame["id"],"result":v}),
+                                            // TS's `undefined`: the worker reads a response with no result at all.
+                                            Ok(None)=>json!({"type":"response","id":frame["id"]}),
+                                            Err(e)=>json!({"type":"response","id":frame["id"],"error":e}),
+                                        }
+                                    });
+                                    continue;
+                                }
                                 let result=if let Some(event)=super::browser_event(&frame){
                                     let _=emit.send(event);Ok(json!({"ok":true}))
                                 }else{super::worker_api::call(&server,frame["method"].as_str().unwrap_or(""),&frame["params"])};
@@ -179,7 +209,7 @@ impl Host {
                 .send(Request {
                     method: method.into(),
                     params,
-                    answer,
+                    answer: Some(answer),
                 })
                 .await
                 .map_err(|_| io::Error::other("Extension host stopped"))?;
@@ -189,6 +219,10 @@ impl Host {
         })
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Extension request timed out"))?
+    }
+    /// TS `rpc.sendEvent`: a message the worker acts on with no reply; dropped when the host is gone or full.
+    pub fn notify(&self, event: &str, data: Value) {
+        let _ = self.tx.try_send(Request { method: event.into(), params: data, answer: None });
     }
     pub fn stopped(&self) -> bool {
         self.tx.is_closed()
@@ -200,7 +234,9 @@ impl Host {
         let (events, _) = broadcast::channel(8);
         tokio::spawn(async move {
             while let Some(request) = requests.recv().await {
-                let _ = request.answer.send(reply(&request.method));
+                if let Some(answer) = request.answer {
+                    let _ = answer.send(reply(&request.method));
+                }
             }
         });
         Self { tx, events }

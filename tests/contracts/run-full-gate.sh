@@ -328,7 +328,7 @@ for s in "${selected_suites[@]}"; do
         p1-ui-new|p7-extensions) need_playwright=1 ;;
     esac
     case "$s" in
-        p7-http|p7-extensions) need_node_modules=1 ;;
+        p7-http|p7-ext-api|p7-extensions) need_node_modules=1 ;;
     esac
     case "$s" in
         p7-http|p1-ui-new|p6-chat|p6-controls|p8-assistant|p8-telegram|p8-tab-tools|p8-valid-requests) need_codex=1 ;;
