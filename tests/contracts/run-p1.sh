@@ -63,6 +63,8 @@ case "$suite" in basic-provider-shell-capture) default_ts_ref=d9655127f128a08c3b
 case "$suite" in p8-org) default_ts_ref=b29023558e65c00e8d37662b9763a580e5009de6 ;; esac
 # basic-tab-drafts reads ppm/42 (a new chat tab's draft is `__new__:<tabId>`), on ~/Projects/ppm local/test only.
 case "$suite" in basic-tab-drafts) default_ts_ref=ab4cd705c2bbae9a922227997e0dbf144ad7d5b2 ;; esac
+# basic-usage-refresh reads ppm/51 (Settings' refresh button asks Anthropic: GET /api/accounts/usage?refresh=1), on ~/Projects/ppm only.
+case "$suite" in basic-usage-refresh) default_ts_ref=b1376c2b442d8d8a2123225cbaf2ba4680a2e06a ;; esac
 ts_ref=${PPM_TS_REF:-$default_ts_ref}
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
@@ -423,6 +425,14 @@ fi
       export CURL_CA_BUNDLE=/scratch/peer.pem NODE_EXTRA_CA_CERTS=/scratch/peer.pem
       export HTTPS_PROXY=http://127.0.0.1:18444 https_proxy=http://127.0.0.1:18444 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
       bun /contracts/account-fixture-peer.mjs &
+      fake=$!
+      for i in $(seq 1 100); do curl -fs https://api.anthropic.com/health >/dev/null && break; sleep .05; done
+    fi
+    if [ "$PPM_CONTRACT" = basic-usage-refresh ]; then
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=api.anthropic.com -addext subjectAltName=DNS:api.anthropic.com -keyout /scratch/peer.key -out /scratch/peer.pem 2>/dev/null
+      export CURL_CA_BUNDLE=/scratch/peer.pem NODE_EXTRA_CA_CERTS=/scratch/peer.pem
+      export HTTPS_PROXY=http://127.0.0.1:18444 https_proxy=http://127.0.0.1:18444 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+      bun /contracts/usage-refresh-peer.mjs &
       fake=$!
       for i in $(seq 1 100); do curl -fs https://api.anthropic.com/health >/dev/null && break; sleep .05; done
     fi

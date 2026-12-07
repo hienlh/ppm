@@ -94,7 +94,7 @@ export function ClaudeAccountsSection() {
     <div className="space-y-4">
       <AccountsPaneHeader
         description="Connect multiple Claude accounts. PPM rotates between them automatically to avoid rate limits."
-        onRefresh={() => void reload()}
+        onRefresh={() => void reload({ refresh: true })}
         refreshing={refreshing}
         disabled={initialLoading}
         actions={<>

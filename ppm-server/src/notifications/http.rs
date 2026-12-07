@@ -69,6 +69,38 @@ pub async fn send_capped(
     follow: bool,
     max_bytes: u64,
 ) -> Result<Reply, String> {
+    Ok(send_inner(method, url, headers, body, timeout_seconds, follow, max_bytes, None).await?.0)
+}
+
+/// `send` that also reads one response header (empty when absent), for an answer whose header matters (`retry-after`).
+pub async fn send_reading_header(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    timeout_seconds: u64,
+    header: &str,
+) -> Result<(Reply, String), String> {
+    send_inner(method, url, headers, None, timeout_seconds, false, 4 * 1024 * 1024, Some(header)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_inner(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<Body<'_>>,
+    timeout_seconds: u64,
+    follow: bool,
+    max_bytes: u64,
+    read_header: Option<&str>,
+) -> Result<(Reply, String), String> {
+    if read_header.is_some_and(|h| !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+        return Err("Invalid header".into());
+    }
+    let write_out = match read_header {
+        Some(h) => format!("\n%header{{{h}}}\n%{{http_code}}"),
+        None => "\n%{http_code}".to_owned(),
+    };
     // `request = "HEAD"` leaves curl waiting for `Content-Length` body bytes (exit 18 / timeout);
     // `head` sets CURLOPT_NOBODY and `no-include` suppresses response headers from stdout.
     let mut config = if method.eq_ignore_ascii_case("HEAD") {
@@ -109,7 +141,7 @@ pub async fn send_capped(
             "--max-filesize",
             &max_bytes.to_string(),
             "--write-out",
-            "\n%{http_code}",
+            &write_out,
             "--config",
             "-",
         ])
@@ -142,10 +174,19 @@ pub async fn send_capped(
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .ok_or("Malformed answer")?;
-    Ok(Reply {
-        status,
-        body: out.stdout[..split].to_vec(),
-    })
+    let (end, header) = if read_header.is_some() {
+        let at = out.stdout[..split].iter().rposition(|b| *b == b'\n').ok_or("Malformed answer")?;
+        (at, String::from_utf8_lossy(&out.stdout[at + 1..split]).trim().to_owned())
+    } else {
+        (split, String::new())
+    };
+    Ok((
+        Reply {
+            status,
+            body: out.stdout[..end].to_vec(),
+        },
+        header,
+    ))
 }
 
 pub enum FormPart<'a> {

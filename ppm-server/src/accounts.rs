@@ -272,19 +272,62 @@ pub(crate) async fn pick_account(s: Server, provider: &str) -> Result<Value, api
     Ok(reply.0["data"].clone())
 }
 
-pub(crate) async fn poll_managed_usage(s:Server){
-    use tokio::time::{sleep,Duration};
-    loop{
-        if let Ok(rows)=api::db(s.clone(),|db|store::all(db,"claude")).await{
-            for row in rows{
-                let Some(id)=row["id"].as_str()else{continue};
-                if row["reauthRequired"]==true{continue}
-                if row["expiresAt"].as_i64().is_some_and(|t|t<=chrono::Utc::now().timestamp()+60) && oauth::refresh(s.clone(),id.into(),false).await.is_err(){continue}
-                let _=claude_usage::sample(s.clone(),id.to_owned()).await;
-                sleep(Duration::from_secs(1)).await;
+/// When the Claude accounts were last swept: by anything, and by Settings' refresh button.
+#[derive(Default)]
+pub(crate) struct ClaudeSweep {
+    done: Option<std::time::Instant>,
+    refreshed: Option<std::time::Instant>,
+}
+/// TS `ACCOUNTS_REFRESH_MIN_GAP_MS`: a Settings refresh this soon after the last one asks nothing.
+pub(crate) const ACCOUNTS_REFRESH_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(30);
+/// TS `ACCOUNT_STAGGER_MS`: the gap between two accounts in one sweep.
+const ACCOUNT_STAGGER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// One pass over the Claude accounts, in series (TS `sweepSource` over `claudeUsageSource`).
+async fn sweep_claude_accounts(s:&Server){
+    let Ok(rows)=api::db(s.clone(),|db|store::all(db,"claude")).await else{return};
+    let mut asked=false;
+    for row in rows{
+        let Some(id)=row["id"].as_str()else{continue};
+        if row["reauthRequired"]==true{continue}
+        if row["expiresAt"].as_i64().is_some_and(|t|t<=chrono::Utc::now().timestamp()+60) && oauth::refresh(s.clone(),id.into(),false).await.is_err(){continue}
+        // TS `shouldSkipClaudeAccount`: a token still cooling down after a 429 is not asked.
+        if let Some(token)=claude_usage::access_token(s.clone(),id.to_owned()).await{
+            if let Some(left)=claude_usage::cooling_down(&token){
+                eprintln!("[usage] {}: rate-limited, {}s remaining",row["label"].as_str().unwrap_or(id),left.as_millis().div_ceil(1000));
+                continue;
             }
         }
-        sleep(Duration::from_secs(300)).await;
+        if asked{tokio::time::sleep(ACCOUNT_STAGGER).await}
+        asked=true;
+        let _=claude_usage::sample(s.clone(),id.to_owned()).await;
+    }
+}
+/// A sweep unless one that ended after `asked` already covered it (TS `sweepUsageSource`: callers share the pass in flight).
+async fn sweep_claude_usage(s:&Server,asked:std::time::Instant,refresh:bool){
+    let mut marks=s.usage.claude_sweep.lock().await;
+    let now=std::time::Instant::now();
+    if marks.done.is_some_and(|d|d>=asked){
+        if refresh{marks.refreshed=Some(now)}
+        return;
+    }
+    if refresh && marks.refreshed.is_some_and(|r|now.duration_since(r)<ACCOUNTS_REFRESH_MIN_GAP){return}
+    sweep_claude_accounts(s).await;
+    let end=std::time::Instant::now();
+    marks.done=Some(end);
+    if refresh{marks.refreshed=Some(end)}
+}
+/// TS `refreshAllAccountUsages`: Settings → Accounts' refresh button asks Anthropic for every Claude account now. It
+/// runs apart from the request, so a client that hangs up does not cut the sweep short (TS keeps going).
+pub(crate) async fn refresh_claude_usage(s:Server){
+    let asked=std::time::Instant::now();
+    let _=tokio::spawn(async move{sweep_claude_usage(&s,asked,true).await}).await;
+}
+
+pub(crate) async fn poll_managed_usage(s:Server){
+    loop{
+        sweep_claude_usage(&s,std::time::Instant::now(),false).await;
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
     }
 }
 

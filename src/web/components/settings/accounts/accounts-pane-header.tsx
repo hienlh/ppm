@@ -6,8 +6,12 @@
  * forms inline down the page — and switching tabs looked like switching apps.
  */
 
+import { useEffect, useState } from "react";
 import { RefreshCw, X } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
+
+/** A click spins the icon at least this long, so a refresh that answers at once still shows it happened. */
+export const MIN_REFRESH_SPIN_MS = 400;
 
 export function AccountsPaneHeader({ description, onRefresh, refreshing, disabled, actions }: {
   /** One line on what these accounts are for. */
@@ -18,6 +22,15 @@ export function AccountsPaneHeader({ description, onRefresh, refreshing, disable
   /** The pane's action buttons, in a wrapping row. */
   actions: React.ReactNode;
 }) {
+  // Set on click and cleared once the pane is no longer refreshing and the minimum spin has passed.
+  const [clickedAt, setClickedAt] = useState<number | null>(null);
+  useEffect(() => {
+    if (clickedAt === null || refreshing) return;
+    const timer = setTimeout(() => setClickedAt(null), Math.max(0, clickedAt + MIN_REFRESH_SPIN_MS - Date.now()));
+    return () => clearTimeout(timer);
+  }, [clickedAt, refreshing]);
+  const spinning = refreshing || clickedAt !== null;
+
   return (
     <section className="space-y-2">
       <div className="flex items-start justify-between gap-3">
@@ -26,12 +39,12 @@ export function AccountsPaneHeader({ description, onRefresh, refreshing, disable
           variant="ghost"
           size="icon"
           className="size-8 shrink-0 cursor-pointer"
-          onClick={onRefresh}
-          disabled={disabled || refreshing}
+          onClick={() => { setClickedAt(Date.now()); onRefresh(); }}
+          disabled={disabled || spinning}
           title="Refresh"
           aria-label="Refresh accounts"
         >
-          <RefreshCw className={`size-4 ${refreshing ? "animate-spin" : ""}`} />
+          <RefreshCw className={`size-4 ${spinning ? "animate-spin" : ""}`} />
         </Button>
       </div>
       <div className="flex flex-wrap gap-2">{actions}</div>
