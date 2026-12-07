@@ -7,7 +7,8 @@
  * `POST /mock/secure?active=1` plays what the host now does when the PC shows a UAC prompt or the
  * lock screen: `secureScreen` on and no frames; `active=0` plays the screen closing: `secureScreen`
  * off, a fresh `config`, and frames again from a keyframe, with no reconnect.
- * `GET /mock/state` returns what the viewer sent (its `auth`, and every later message type).
+ * `GET /mock/state` returns what the viewer sent (its `auth`, every later message type, and each
+ * pointer press with where it landed).
  */
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -36,7 +37,7 @@ const CAPS = {
 
 type Sock = Bun.ServerWebSocket<{ timer: ReturnType<typeof setInterval> | null; next: number }>;
 const sockets = new Set<Sock>();
-const state: { auth: Record<string, unknown> | null; messages: string[]; connections: number } = { auth: null, messages: [], connections: 0 };
+const state: { auth: Record<string, unknown> | null; messages: string[]; connections: number; pointers: Record<string, unknown>[] } = { auth: null, messages: [], connections: 0, pointers: [] };
 let secure = false;
 
 function sendConfig(ws: Sock) {
@@ -98,6 +99,8 @@ Bun.serve<{ timer: ReturnType<typeof setInterval> | null; next: number }, never>
         return;
       }
       if (msg.type !== "ping") state.messages.push(String(msg.type));
+      // Where a press landed (fractions of the picture), for the Start-button check.
+      if (msg.type === "pointer" && msg.down === true) state.pointers.push(msg);
     },
     close(ws) { stopFrames(ws); sockets.delete(ws); },
   },

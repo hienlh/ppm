@@ -5,7 +5,8 @@
  * or to a callback on the relay path (the viewer runs inside PPM).
  *
  * Dropping files anywhere on the viewer works too; the overlay appears only while something is
- * being dragged over it.
+ * being dragged over it. The two buttons (`ConsoleHostFileButtons`) live in the viewer's strip,
+ * not over the picture, whose bottom right is the host's system tray.
  */
 import { useRef, useState } from "react";
 import { Download, Upload } from "@/lib/icons";
@@ -18,15 +19,14 @@ export interface ConsoleHostFileHandlers {
   onPullCopiedFiles: () => void;
 }
 
-export function ConsoleHostFileDrop({ onSendFiles, onPullCopiedFiles, compact }: ConsoleHostFileHandlers & { compact?: boolean }) {
+/** Catches files dragged over the picture, without taking clicks from it. */
+export function ConsoleHostFileDrop({ onSendFiles }: Pick<ConsoleHostFileHandlers, "onSendFiles">) {
   const [dragging, setDragging] = useState(false);
   const depth = useRef(0);
-  const input = useRef<HTMLInputElement | null>(null);
   const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes("Files");
 
   return (
     <>
-      {/* Catches drags over the whole viewer without taking clicks from it. */}
       <div
         className={cn("absolute inset-0 z-30", dragging ? "pointer-events-auto" : "pointer-events-none")}
         data-testid="console-host-drop-target"
@@ -47,14 +47,16 @@ export function ConsoleHostFileDrop({ onSendFiles, onPullCopiedFiles, compact }:
           </div>
         )}
       </div>
-      <div
-        className={cn(
-          "absolute z-40 flex gap-1.5",
-          // Phone: under the session bar, clear of the bottom toolbar and the keyboard.
-          compact ? "right-2 top-[calc(env(safe-area-inset-top,0px)+2.5rem)]" : "bottom-2 right-2",
-        )}
-        data-testid="console-host-file-buttons"
-      >
+    </>
+  );
+}
+
+/** Send file and Get copied files, laid out by the viewer's strip. */
+export function ConsoleHostFileButtons({ onSendFiles, onPullCopiedFiles, compact }: ConsoleHostFileHandlers & { compact?: boolean }) {
+  const input = useRef<HTMLInputElement | null>(null);
+  return (
+    <>
+      <div className="flex gap-1.5" data-testid="console-host-file-buttons">
         <Button variant="secondary" className={TEXT_BUTTON} onClick={() => input.current?.click()} data-testid="console-host-send-file">
           <Upload className="size-3.5" /> {compact ? "Send" : "Send file"}
         </Button>
