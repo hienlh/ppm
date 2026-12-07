@@ -17,6 +17,8 @@ pub struct Usage {
     cost: Arc<Mutex<f64>>,
     cached: Arc<Mutex<Value>>,
     refresh: Arc<AsyncMutex<()>>,
+    /// One sweep of the Claude accounts at a time, poller and Settings' refresh alike (`accounts::sweep_claude_usage`).
+    pub(crate) claude_sweep: Arc<AsyncMutex<crate::accounts::ClaudeSweep>>,
     /// The Claude accounts a `?refresh=1` read asked the usage API about, for tests.
     #[cfg(test)]
     refreshed: Arc<Mutex<Vec<String>>>,

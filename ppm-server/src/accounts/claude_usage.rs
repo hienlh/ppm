@@ -230,6 +230,38 @@ fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
+/// TS `MIN_COOLDOWN_MS`: a 429 keeps the usage API unasked for at least this long.
+const MIN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+/// TS `tokenCooldowns`: a token's first 20 characters → when the usage API may be asked for it again.
+fn cooldowns() -> std::sync::MutexGuard<'static, HashMap<String, std::time::Instant>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+fn cooldown_key(token: &str) -> &str {
+    token.char_indices().nth(20).map_or(token, |(i, _)| &token[..i])
+}
+/// TS `coolDown`: `retry-after` seconds (60 when absent), never under a minute. A value with no leading digits is
+/// TS's `NaN`, which holds nothing back.
+fn cool_down(token: &str, retry_after: &str, what: &str) -> String {
+    let given = if retry_after.is_empty() { "60" } else { retry_after.trim_start() };
+    let digits: String = given.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let Ok(seconds) = digits.parse::<u64>() else {
+        return format!("{what} 429 — cooldown NaNs");
+    };
+    let wait = std::time::Duration::from_secs(seconds).max(MIN_COOLDOWN);
+    cooldowns().insert(cooldown_key(token).to_owned(), std::time::Instant::now() + wait);
+    format!("{what} 429 — cooldown {}s", wait.as_secs())
+}
+/// TS `shouldSkipClaudeAccount`'s last check: the token is still cooling down after a 429.
+pub(crate) fn cooling_down(token: &str) -> Option<std::time::Duration> {
+    let until = *cooldowns().get(cooldown_key(token))?;
+    until.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero())
+}
+/// The account's stored access token, for the sweep's checks.
+pub(crate) async fn access_token(s: Server, id: String) -> Option<String> {
+    access(s, id).await.ok().and_then(|(_, t)| t["accessToken"].as_str().map(str::to_owned))
+}
+
 pub(crate) async fn sample(s: Server, id: String) -> Result<Value, api::Failure> {
     let (_, t) = access(s.clone(), id.clone()).await?;
     let token = t["accessToken"].as_str().unwrap_or_default();
@@ -237,6 +269,7 @@ pub(crate) async fn sample(s: Server, id: String) -> Result<Value, api::Failure>
         return Ok(json!({}));
     }
     let (usage, now) = fetch_for_token(token).await?;
+    cooldowns().remove(cooldown_key(token)); // TS `fetchClaudeAccountUsage`: cleared on success
     let result = usage.clone();
     api::db(s,move|db|{
         let mut stored=usage;
@@ -249,16 +282,18 @@ pub(crate) async fn sample(s: Server, id: String) -> Result<Value, api::Failure>
 /// One usage read for a token (TS `fetchUsageForToken`, without its 403 fallback): the answer and when it was read.
 pub(crate) async fn fetch_for_token(token: &str) -> Result<(Value, chrono::DateTime<chrono::Utc>), api::Failure> {
     let headers = usage_headers(token);
-    let r = http::send(
+    let (r, retry_after) = http::send_reading_header(
         "GET",
         "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1",
         &header_refs(&headers),
-        None,
         10,
-        false,
+        "retry-after",
     )
     .await
     .map_err(api::bad)?;
+    if r.status == 429 {
+        return Err(api::bad(cool_down(token, &retry_after, "Usage API")));
+    }
     if r.status != 200 {
         return Err(api::bad(format!("Usage API returned {}", r.status)));
     }
@@ -315,7 +350,11 @@ fn oauth_token(creds: &Value) -> Option<String> {
 pub(super) async fn usage(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
     api::db(s, move |db| Ok(api::ok(latest(db, &id)?))).await
 }
-pub(super) async fn all(State(s): State<Server>) -> api::Reply {
+/// `?refresh=1` (Settings' refresh button) asks Anthropic first (`refresh_claude_usage`); without it the stored readings.
+pub(super) async fn all(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> api::Reply {
+    if q.get("refresh").is_some_and(|v| !v.is_empty()) {
+        super::refresh_claude_usage(s.clone()).await;
+    }
     let home = s.home.clone();
     api::db(s,move|db|{let mut rows=Vec::new();for a in store::all(db,"claude")?{let id=a["id"].as_str().unwrap_or("");let t=store::tokens(db,&home,"claude",id)?.unwrap_or_default();
     rows.push(json!({"accountId":id,"accountLabel":a["label"],"accountStatus":a["status"],"isOAuth":t["accessToken"].as_str().is_some_and(|v|v.starts_with("sk-ant-oat")),"usage":latest(db,id)?}));}Ok(api::ok(json!(rows)))}).await
@@ -492,6 +531,29 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(CLAUDE_CLI_VERSION, format!("2.1.{patch}"));
+    }
+
+    // TS `coolDown`: `retry-after` (60 when absent), floored at a minute, keyed by the token's first 20 characters;
+    // a value with no leading digits is TS's NaN, which holds nothing back.
+    #[test]
+    fn a_429_cools_the_token_down_as_ts_does() {
+        let token = "sk-ant-oat-p51-unit-cooldown-a";
+        assert_eq!(cooldown_key(token), "sk-ant-oat-p51-unit-");
+        assert!(cooling_down(token).is_none());
+        assert_eq!(cool_down(token, "120", "Usage API"), "Usage API 429 — cooldown 120s");
+        let left = cooling_down(token).unwrap();
+        assert!(left > std::time::Duration::from_secs(115) && left <= std::time::Duration::from_secs(120));
+        // Another token sharing the first 20 characters shares the cooldown, as in TS.
+        assert!(cooling_down("sk-ant-oat-p51-unit-cooldown-b").is_some());
+        let floor = "sk-ant-oat-p51-floor-x";
+        assert_eq!(cool_down(floor, "5", "Usage API"), "Usage API 429 — cooldown 60s");
+        let absent = "sk-ant-oat-p51-absnt-x";
+        assert_eq!(cool_down(absent, "", "Usage API"), "Usage API 429 — cooldown 60s");
+        let nan = "sk-ant-oat-p51-nanxx-x";
+        assert_eq!(cool_down(nan, "soon", "Usage API"), "Usage API 429 — cooldown NaNs");
+        assert!(cooling_down(nan).is_none());
+        cooldowns().remove(cooldown_key(token));
+        assert!(cooling_down(token).is_none());
     }
 }
 
