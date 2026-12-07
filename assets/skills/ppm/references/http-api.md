@@ -293,6 +293,8 @@ JSON responses are wrapped: `{ "ok": true, "data": … }` or `{ "ok": false, "er
 ## /api/feature-intros
 
 - `GET    /api/feature-intros`
+- `POST   /api/feature-intros/answers`
+- `POST   /api/feature-intros/skip`
 - `POST   /api/feature-intros/:id/answer`
 - `POST   /api/feature-intros/:id/skip`
 - `POST   /api/feature-intros/:id/seen-in-settings`
@@ -734,6 +736,7 @@ JSON responses are wrapped: `{ "ok": true, "data": … }` or `{ "ok": false, "er
 ## /api/sessions-collab
 
 - `POST   /api/sessions-collab/approvals/:requestId`
+- `GET    /api/sessions-collab/deferred`
 
 ## /api/settings
 
@@ -970,4 +973,4 @@ Authenticate with `?token=<token>` (see Authentication).
 - `/ws/android`
 - `/ws/project/<project>/<type>/<id>` — `<type>`: `terminal`, `chat`, `group`, `lsp` (for `chat`, `<id>` is the session id)
 
-<!-- Generated from src/server/routes/ for PPM v0.27.0-beta.3 -->
+<!-- Generated from src/server/routes/ for PPM v0.27.0-beta.4 -->
