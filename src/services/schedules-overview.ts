@@ -9,7 +9,8 @@ import type { Schedule, ScheduleOverview, ScheduleTaskLink, ScheduleView } from 
 import { projectDefaultModeForSession } from "./chat-mode/project-chat-mode.ts";
 import { formatTaskRef } from "../shared/ppm-tasks-refs.ts";
 import { configService } from "./config.service.ts";
-import { getSessionTitles, getStoredPermissionModeAnyAlias } from "./db.service.ts";
+import { getSessionProvider, getSessionTitles, getStoredPermissionModeAnyAlias } from "./db.service.ts";
+import { isAssistantSession } from "./assistant/assistant-session.ts";
 import { projectNameForPath } from "./project-name-for-path.ts";
 import { getTask } from "./ppm-tasks/ppm-tasks-read.ts";
 import { lastRunsFor } from "./scheduler-db.service.ts";
@@ -17,7 +18,12 @@ import { nextFireAt } from "./scheduler-timing.ts";
 import { taskProjectName } from "./task-reminders/task-project-name.ts";
 import { toScheduleView } from "./scheduler-view.ts";
 
-/** Views with each session schedule's chat title and each owning chat's title, read in one query. */
+/**
+ * Views with each session schedule's chat title and each owning chat's title, read in one query,
+ * plus the owning chat's provider and whether it is a PPM Assistant chat: an owner may be a Codex
+ * chat of a schedule saved under the default provider, or the Assistant chat that proposed it, and
+ * either opens wrongly as the schedule's own provider in the schedule's project.
+ */
 export function withChatTitles(views: ScheduleView[]): ScheduleView[] {
   const ids = [...new Set(views.flatMap((v) => [
     ...(v.kind === "session" && v.target_session_id ? [v.target_session_id] : []),
@@ -28,7 +34,11 @@ export function withChatTitles(views: ScheduleView[]): ScheduleView[] {
   return views.map((v) => ({
     ...v,
     ...(v.kind === "session" ? { target_title: titles[v.target_session_id ?? ""] ?? null } : {}),
-    ...(v.created_by_session_id ? { owner_title: titles[v.created_by_session_id] ?? null } : {}),
+    ...(v.created_by_session_id ? {
+      owner_title: titles[v.created_by_session_id] ?? null,
+      owner_provider_id: getSessionProvider(v.created_by_session_id),
+      owner_is_assistant: isAssistantSession(v.created_by_session_id),
+    } : {}),
   }));
 }
 

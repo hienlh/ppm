@@ -15,6 +15,14 @@ import { ScheduleRecentRuns } from "./schedule-recent-runs";
 import { ScheduleOwnerField } from "../settings/schedules/schedule-owner-field";
 import { ICON_BUTTON, KindIcon, PRIMARY_BUTTON, ProjectTag, TEXT_BUTTON } from "./schedules-ui";
 import type { ScheduleActions } from "./use-schedule-actions";
+import type { ScheduleChatRole } from "@/lib/schedules/schedule-chat-targets";
+
+/** What the Open chat button says it opens, by why that chat is the schedule's. */
+const OPEN_CHAT_TITLE: Record<ScheduleChatRole, string> = {
+  reminder: "Open the chat it sends into",
+  owner: "Open the chat that owns it",
+  runs: "Open the chat its runs go into",
+};
 
 export interface ScheduleDetailProps {
   schedule: ScheduleOverview;
@@ -78,7 +86,11 @@ export function ScheduleOverviewDetail({ schedule: s, now, actions, onEdit, onOp
         <button type="button" className={TEXT_BUTTON} onClick={onOpenPrompt}><FileText />{s.kind === "script" ? "Open script" : "Open prompt"}</button>
         <button type="button" className={TEXT_BUTTON} onClick={onEdit}><Pencil />Edit</button>
         {s.task && <button type="button" className={TEXT_BUTTON} onClick={() => actions.openTask(s)}><ClipboardCheck />{s.task.ref}</button>}
-        {chat && <button type="button" className={TEXT_BUTTON} onClick={() => actions.openChat(s)}><MessageSquare />Open chat</button>}
+        {chat && (
+          <button type="button" data-open-schedule-chat={chat.sessionId} title={OPEN_CHAT_TITLE[chat.role]} className={TEXT_BUTTON} onClick={() => actions.openChat(s)}>
+            <MessageSquare />Open chat
+          </button>
+        )}
         <button type="button" aria-label="Delete" title="Delete" className={cn(ICON_BUTTON, "hover:text-error")} onClick={() => void actions.remove(s)}><Trash2 /></button>
       </div>
 
@@ -103,7 +115,10 @@ export function ScheduleOverviewDetail({ schedule: s, now, actions, onEdit, onOp
             ownerId={s.created_by_session_id}
             ownerTitle={s.owner_title}
           />
-          <p className="mt-1 text-[11px] text-text-3">Its footer lists this schedule. Nothing else changes.</p>
+          <p data-owner-caption="" className="mt-1 text-[11px] leading-snug text-text-3">
+            Lists this schedule in that chat's footer, nothing more. Where it runs, its permissions and its notifications
+            stay as they are, and deleting that chat does not delete it.
+          </p>
         </Card>
       )}
 
@@ -117,7 +132,7 @@ export function ScheduleOverviewDetail({ schedule: s, now, actions, onEdit, onOp
       )}
 
       <Card title="Recent runs">
-        <ScheduleRecentRuns scheduleId={s.id} now={now} onOpenChat={(id) => actions.openChatId(s, id)} />
+        <ScheduleRecentRuns scheduleId={s.id} now={now} onOpenRun={(target) => actions.openRun(s, target)} />
       </Card>
     </div>
   );

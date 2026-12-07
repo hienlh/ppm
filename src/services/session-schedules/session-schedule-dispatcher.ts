@@ -28,7 +28,7 @@ import {
 import { watchFlight } from "./session-schedule-flight-watch.ts";
 import { scheduleRunReference } from "./session-schedule-run-reference.ts";
 import {
-  recordOneShotDelivered, recordRunEnded, recordRunStarted, restoreRecurringFire, turnFailed,
+  recordOneShotDelivered, recordRunEnded, recordRunStarted, recordRunTurn, restoreRecurringFire, turnFailed,
 } from "./session-schedule-run-records.ts";
 import { SessionScheduleSetbacks } from "./session-schedule-setbacks.ts";
 import { SessionScheduleWaitingList } from "./session-schedule-waiting-list.ts";
@@ -206,7 +206,7 @@ export class SessionScheduleDispatcher {
    */
   private onStream(p: ChatLifecycleEvents["stream"]): void {
     if (this.flights.size === 0) return;
-    const ev = p.event as { type?: unknown; clientMessageId?: unknown; content?: unknown } | null;
+    const ev = p.event as { type?: unknown; clientMessageId?: unknown; turnId?: unknown; content?: unknown } | null;
     if (showsWork(ev)) {
       // Looked up by the id the event carries, not resolved: this runs for every streamed chunk.
       const flight = this.flights.get(p.sessionId);
@@ -218,6 +218,11 @@ export class SessionScheduleDispatcher {
     const flight = this.flights.get(sessionId);
     if (!flight || flight.clientMessageId !== ev.clientMessageId) return;
     flight.opened = true;
+    if (typeof ev.turnId === "string" && !flight.turnId) {
+      flight.turnId = ev.turnId;
+      // The run may already be recorded: a message the chat took at once starts before its turn is named.
+      if (flight.runId !== null) this.noteRunTurn(flight.runId, ev.turnId);
+    }
     if (flight.phase === "queued") this.begin(sessionId, flight);
   }
 
@@ -241,6 +246,15 @@ export class SessionScheduleDispatcher {
     });
   }
 
+  private noteRunTurn(runId: number, turnId: string): void {
+    try {
+      recordRunTurn(runId, turnId);
+      broadcastSchedulesChanged();
+    } catch (e) {
+      log.warn(`could not record the turn of run ${runId}: ${(e as Error).message}`);
+    }
+  }
+
   private begin(sessionId: string, flight: Flight): void {
     flight.phase = "started";
     this.watch(flight, this.env.flightCheckMs);
@@ -249,7 +263,7 @@ export class SessionScheduleDispatcher {
     try {
       // Read again: the schedule may have been edited or deleted while its message went in.
       const schedule = getSchedule(flight.schedule.id);
-      if (schedule) flight.runId = recordRunStarted(schedule, sessionId, this.env.now());
+      if (schedule) flight.runId = recordRunStarted(schedule, sessionId, this.env.now(), flight.turnId);
     } catch (e) {
       log.warn(`could not record the run of schedule ${flight.schedule.id}: ${(e as Error).message}`);
     }

@@ -295,7 +295,10 @@ else: it never creates a chat. Code in `src/services/session-schedules/`.
   ("Owned by chat", `PATCH /api/schedules/:id/owner`, refused for a chat of another project or a
   session schedule); a chat takes one nobody owns with `session_schedule_claim`, which never
   touches a schedule another chat owns (`collab-schedule-claim.ts`). Owning lists the schedule in
-  the chip and gives the chat nothing else, which is why neither needs a card. Older than the
+  the chip and gives the chat nothing else, which is why neither needs a card: the schedule runs
+  where it ran, in its own permission mode, its notifications go where they went, every chat of
+  the project can still list and pause it, and deleting the owner deletes only the reminders aimed
+  at that chat, never a script or prompt schedule it owns. Older than the
   trace's retention, a schedule stays unlinked until someone sets it.
 - **A prompt that is a slash command.** A scheduled `/skill args` goes through the same alias
   rewrite as a typed one. In a Claude chat it then stays the message's first characters, since
@@ -358,6 +361,19 @@ the drawer, the window and a task's page all read: one read on mount, again on e
 count and "in 8h 10m" stay true between reads. The pure rules of the window (filters, groups,
 the words for next and last runs) are `src/web/lib/schedules/schedules-view.ts`. Times are shown
 on the clock of the zone the cron is read in: a reminder kept in UK time reads "18:30 London".
+"In words" comes from `src/shared/cron-in-words.ts`, which reads both the 5-field cron and the
+6-field one a script may use (seconds first: `0 */3 * * * *` is "Every 3 minutes").
+
+The details' **Open chat** opens the chat the schedule belongs to
+(`src/web/lib/schedules/schedule-chat-targets.ts`): the chat a reminder sends into, else the chat
+that owns a script or prompt schedule, else the one chat a prompt schedule's turns run in. A
+script nobody owns has none. Each **Recent runs** row opens that run where it is: a run keeps the
+id of its turn (`schedule_runs.turn_id`, migration 90, taken from the provider's `turn_started` by
+the session-schedule dispatcher and by `runScheduleOnce`), and the row hands it to `openTurnRef`,
+so the chat opens at that turn. A run from before turn ids were kept opens the chat without a
+place, and says so in its tooltip; a script tick has no chat and no button. The run's place is its
+`session_id`, never `rotated_to_session_id`, which is the fresh chat that replaced it. On a phone
+the details are a sheet, which closes before a chat or a task opens.
 
 ## Task reminders
 

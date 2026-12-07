@@ -461,6 +461,25 @@ describe("when the turn starts", () => {
     expect(listScheduleRuns(id)[0]!.status).toBe("running");
   });
 
+  it("keeps the turn's id on the run when the turn is named before the run is recorded", async () => {
+    reply = (s) => ({ ok: true, sessionId: s.sessionId, delivered: "queued" });
+    const id = pending();
+    await dispatcher.due(id);
+    lifecycle.emit("stream", { sessionId: CHAT, event: { type: "turn_started", turnId: "turn-queued", clientMessageId: sent[0]!.opts.clientMessageId } });
+    expect(listScheduleRuns(id)[0]!.turn_id).toBe("turn-queued");
+  });
+
+  it("keeps the turn's id on the run when the chat took the message at once and named its turn later", async () => {
+    const id = pending();
+    await dispatcher.due(id);
+    expect(listScheduleRuns(id)[0]!.turn_id).toBeNull();
+    lifecycle.emit("stream", { sessionId: CHAT, event: { type: "turn_started", turnId: "turn-late", clientMessageId: sent[0]!.opts.clientMessageId } });
+    expect(listScheduleRuns(id)[0]!.turn_id).toBe("turn-late");
+    // Another message's turn in the same chat is not this run's.
+    lifecycle.emit("stream", { sessionId: CHAT, event: { type: "turn_started", turnId: "someone-else", clientMessageId: "other" } });
+    expect(listScheduleRuns(id)[0]!.turn_id).toBe("turn-late");
+  });
+
   it("leaves the fire pending when the chat says busy", async () => {
     reply = () => ({ ok: false, error: "busy" });
     const id = pending();

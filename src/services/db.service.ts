@@ -20,7 +20,7 @@ const log = createLogger("db");
 const proxyLog = createLogger("proxy");
 // Must equal the last `PRAGMA user_version` below: the pre-migration snapshot is skipped for
 // any database already at this version, so a stale value silently drops that backup.
-export const CURRENT_SCHEMA_VERSION = 89;
+export const CURRENT_SCHEMA_VERSION = 90;
 
 let db: Database | null = null;
 let dbProfile: string | null = null;
@@ -1769,6 +1769,13 @@ export function runMigrations(database: Database): void {
     // Adds a table and a trigger, and records the milestone for an install that has a chat now.
     applyInstallMilestonesSchema(database);
     database.exec(`PRAGMA user_version = 89;`);
+  }
+
+  if (current < 90) {
+    // Which turn of its chat a schedule run was (`turn_started`'s id), so the Schedules window can
+    // open that run where it is in the chat. Older runs keep NULL and open the chat at its end.
+    addColumnIfMissing(database, "schedule_runs", "turn_id", "TEXT");
+    database.exec(`PRAGMA user_version = 90;`);
   }
 }
 
