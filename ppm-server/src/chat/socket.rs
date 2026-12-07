@@ -936,13 +936,19 @@ impl Chats {
                 .map(|(_, h)| h)
         });
         if let Some(h) = handle {
-            let _ = h.events.send(json!({
+            let mut event = json!({
                 "type": "auto_approved",
                 "requestId": request_id,
                 "tool": tool,
                 "ruleId": rule.id,
                 "label": rule.label,
-            }));
+            });
+            // TS `noteAutoApproved`: kept for a device that replays the turn (`bufferAndBroadcast`).
+            {
+                let mut state = h.state.lock().unwrap();
+                h.cards.lock().unwrap().replay.number(&mut state, &mut event);
+            }
+            let _ = h.events.send(event);
         }
     }
     async fn answer_provider_card(
@@ -1585,14 +1591,6 @@ fn live_mode_of(project: &str, mode: &str) -> String {
 
 #[derive(Default)]
 struct Preview {
-    /// TS `entry.turnEvents`: the running turn's numbered events, replayed to a socket that reconnects or asks to
-    /// `resync` mid-turn (`sendTurnEvents`); emptied when a turn starts and at its `done`.
-    turn_events: Vec<Value>,
-    /// TS `entry.nestedBuffered`: how many of them a nested agent's children took.
-    nested_buffered: usize,
-    /// TS `entry.currentUserMessage` / `currentClientMessageId`: the message the running turn answers.
-    turn_user_message: Option<Value>,
-    turn_client_message_id: Option<String>,
     canonical: Option<String>,
     turn_id: Option<String>,
     /// When the phase last left idle (ms since epoch); cleared when it returns to idle.
@@ -2338,56 +2336,6 @@ fn assistant_permissions_restart_fires_immediately_when_idle_and_defers_while_bu
 }
 
 impl Preview {
-    /// TS `emitNestedChild`'s budget: whether a nested agent's child still has room in the running turn's replay.
-    fn take_nested_slot(&mut self) -> bool {
-        const MAX_NESTED_TURN_EVENTS: usize = 2_000;
-        let room = self.nested_buffered < MAX_NESTED_TURN_EVENTS;
-        if room {
-            self.nested_buffered += 1;
-        }
-        room
-    }
-    /// TS `bufferAndBroadcast`: kept up to `MAX_TURN_EVENTS`, a `tool_result` also written onto its `tool_use` so a
-    /// replay that lost it still shows it; a `done` empties the buffer for the next turn.
-    fn buffer_turn_event(&mut self, event: &Value) {
-        const MAX_TURN_EVENTS: usize = 10_000;
-        if self.turn_events.len() < MAX_TURN_EVENTS {
-            self.turn_events.push(event.clone());
-        }
-        if event["type"] == "tool_result" {
-            if let Some(id) = event["toolUseId"].as_str() {
-                if let Some(used) = self.turn_events.iter_mut().rev().find(|e| e["type"] == "tool_use" && e["toolUseId"] == id) {
-                    let mut result = json!({"output":event["output"],"isError":event["isError"],"exitCode":event["exitCode"]});
-                    if crate::assistant::card_store::truthy(&event["autoApproved"]) {
-                        result["autoApproved"] = event["autoApproved"].clone();
-                    }
-                    // `undefined` fields are left out of TS's JSON.
-                    result.as_object_mut().unwrap().retain(|_, v| !v.is_null());
-                    used["result"] = result;
-                }
-            }
-        }
-        if event["type"] == "done" {
-            self.clear_turn_events();
-        }
-    }
-    fn clear_turn_events(&mut self) {
-        self.turn_events.clear();
-        self.nested_buffered = 0;
-    }
-    /// TS `sendTurnEvents`: the running turn so far, as one authoritative snapshot; `None` with nothing buffered.
-    fn turn_events_frame(&self, stream_seq: u64) -> Option<Value> {
-        let last = self.turn_events.last()?["streamSeq"].as_u64().unwrap_or(0);
-        let mut frame = json!({"type":"turn_events","events":self.turn_events,"userMessage":self.turn_user_message.clone().unwrap_or(Value::Null)});
-        if let Some(id) = &self.turn_client_message_id {
-            frame["clientMessageId"] = json!(id);
-        }
-        frame["streamSeq"] = json!(stream_seq);
-        if last < stream_seq {
-            frame["truncated"] = json!(true);
-        }
-        Some(frame)
-    }
     fn reset_answer(&mut self) {
         self.final_text.clear();
         self.final_units = 0;
@@ -3642,7 +3590,7 @@ fn turn_events_snapshot(h: &Handle) -> Option<Value> {
     if state["phase"] == "idle" {
         return None;
     }
-    h.preview.lock().unwrap().turn_events_frame(state["streamSeq"].as_u64().unwrap_or(0))
+    h.cards.lock().unwrap().replay.frame(state["streamSeq"].as_u64().unwrap_or(0))
 }
 
 /// The `session_state` TS answers `set_model`, `set_effort` and `set_thinking` with: that field set, the picks resolved.
@@ -4657,19 +4605,12 @@ impl Turn {
         let nested = event.get("parentToolUseId").is_some_and(|p| !p.is_null());
         let idle = s["phase"] == "idle";
         let buffered = if nested {
-            !idle && self.preview.lock().unwrap().take_nested_slot()
+            !idle && self.cards.lock().unwrap().replay.take_nested_slot()
         } else {
             !(idle && event["type"] == "tool_result" && event["toolUseId"].as_str().is_some_and(|id| id.starts_with("subagent-")))
         };
-        if buffered && matches!(
-            event["type"].as_str(),
-            // TS `BUFFERABLE_TYPES` numbers `thinking` with the text it streams beside (ppm/30).
-            Some("text" | "thinking" | "done" | "tool_use" | "tool_result")
-        ) {
-            let seq = s["streamSeq"].as_u64().unwrap_or(0) + 1;
-            s["streamSeq"] = json!(seq);
-            event["streamSeq"] = json!(seq);
-            self.preview.lock().unwrap().buffer_turn_event(&event);
+        if buffered {
+            self.cards.lock().unwrap().replay.number(&mut s, &mut event);
         }
         if event["type"].as_str() == Some("session_migrated") {
             if let (Some(old), Some(new)) = (event["oldSessionId"].as_str(), event["newSessionId"].as_str()) {
@@ -6475,9 +6416,12 @@ async fn run(
                 preview.next_origin=None;
                 preview.turn_client_ids = if delivery.is_empty() { Vec::new() } else { vec![delivery.clone()] };
                 preview.reset_answer();
-                preview.clear_turn_events();
-                preview.turn_user_message = Some(msg["content"].clone());
-                preview.turn_client_message_id = (!delivery.is_empty()).then(|| delivery.clone());
+            }
+            {
+                let mut cards=turn.cards.lock().unwrap();
+                cards.replay.clear();
+                cards.replay.user_message = Some(msg["content"].clone());
+                cards.replay.client_message_id = (!delivery.is_empty()).then(|| delivery.clone());
             }
             turn.server.collab_unread.taken(&delivery);
             // Every turn runs on the chat's picks (TS `entry.model`, `getSessionEffort`), whoever sent the message.
@@ -6508,7 +6452,7 @@ async fn run(
                 result.unwrap_or_else(|_|Err(io::Error::other(format!("Headless turn cancelled: exceeded the {}s wall-clock budget",budget/1000))))
             }else{execute.await};
             // The turn is over however it ended (TS empties `turnEvents` when its consumer ends too).
-            turn.preview.lock().unwrap().clear_turn_events();
+            turn.cards.lock().unwrap().replay.clear();
             turn.server.spawn_slots.finish(&turn.project,&turn.id);
             turn.server.collab_waits.turn_ended(&turn.id,&delivery);
             turn.server.assistant_approvals.withdraw_session(&turn.id,crate::assistant::approval_broker::TURN_ENDED);
