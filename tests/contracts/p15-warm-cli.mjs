@@ -448,6 +448,22 @@ assert.deepEqual(after.rs, after.ts, `live tool frames after the replay: ${JSON.
 for (const s of sides) { pk.chats[s.name].close(); replays[s.name].joined.close(); }
 console.log("PASS the live frames after a replay carry on from it on both servers");
 
+// A nested agent's children past the replay's share (TS `emitNestedChild`, 2,000) go out with no number, so a tab that
+// resyncs is never told it already holds them.
+const flood = await newChat("Nested flood");
+for (const s of sides) flood.chats[s.name].send("NESTFLOOD");
+await both((s) => flood.chats[s.name].done(1));
+const floodSeqs = await both(async (s) => {
+  const ev = flood.chats[s.name].events;
+  const kids = ev.filter((e) => e.parentToolUseId === "toolu_flood");
+  const numbered = kids.filter((e) => typeof e.streamSeq === "number");
+  return { kids: kids.length, numbered: numbered.length, lastNumbered: numbered.at(-1)?.content ?? null, done: ev.find((e) => e.type === "done")?.streamSeq };
+});
+assert.deepEqual(floodSeqs.rs, floodSeqs.ts, `nested children numbered: rs ${JSON.stringify(floodSeqs.rs)} vs ts ${JSON.stringify(floodSeqs.ts)}`);
+assert(floodSeqs.ts.numbered < floodSeqs.ts.kids, `TS leaves some children unnumbered: ${JSON.stringify(floodSeqs.ts)}`);
+for (const s of sides) flood.chats[s.name].close();
+console.log(`PASS a nested agent's children past the replay's share go out unnumbered on both servers (${JSON.stringify(floodSeqs.ts)})`);
+
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));

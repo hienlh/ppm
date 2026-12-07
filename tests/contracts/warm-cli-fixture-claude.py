@@ -174,6 +174,13 @@ def run_turns():
                 field = "thinking" if kind == "thinking_delta" else "text"
                 send({"type": "stream_event", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": parent,
                       "event": {"type": "content_block_delta", "index": 0, "delta": {"type": kind, field: value}}})
+        if last == "NESTFLOOD":
+            # ppm/31: more of a subagent's children than the turn's replay keeps for them (TS MAX_NESTED_TURN_EVENTS, 2,000).
+            for i in range(2003):
+                send({"type": "stream_event", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": "toolu_flood",
+                      "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": f"n{i} "}}})
+                if i % 100 == 99:
+                    time.sleep(0.02)
         text = f"answer to {last}"
         write_transcript(session, typed, text)
         msg_id = str(uuid.uuid4())
