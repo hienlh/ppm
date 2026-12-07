@@ -253,8 +253,13 @@ async fn smart_runs_reads_and_project_edits_asks_the_judge_and_shows_hard_limits
     assert_eq!(card("r-deploy").unwrap()["hardLimits"], json!([{"category":"production","reason":"it deploys"}]));
     assert_eq!(card("r-rm").unwrap()["hardLimits"][0]["category"], "destructive");
 
-    // Only the judge's allow marks its tool card.
-    assert_eq!(run.auto, vec![json!({"type":"auto_approved","requestId":"r-make","tool":"Bash","source":"judge","label":"a build inside the project","reason":"a build inside the project","toolUseId":"tu-make"})]);
+    // Only the judge's allow marks its tool card, numbered for the turn's replay as TS's `BUFFERABLE_TYPES` are.
+    let mut auto = run.auto.clone();
+    for line in &mut auto {
+        assert!(line["streamSeq"].is_u64(), "{line}");
+        line.as_object_mut().unwrap().remove("streamSeq");
+    }
+    assert_eq!(auto, vec![json!({"type":"auto_approved","requestId":"r-make","tool":"Bash","source":"judge","label":"a build inside the project","reason":"a build inside the project","toolUseId":"tu-make"})]);
     let prompts = asked.lock().unwrap().clone();
     assert_eq!(prompts.len(), 2, "the judge is asked about the build and the deploy only");
     assert!(prompts[0].contains("build it and ship"), "the person's words reach the judge: {}", prompts[0]);

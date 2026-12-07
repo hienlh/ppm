@@ -266,6 +266,8 @@ fn control_op(q: &str, request: &Value) -> Option<(&'static str, Value, ReadBack
             json!({"q": q, "method": "backgroundTasks", "args": request.get("tool_use_id").filter(|v| !v.is_null()).into_iter().collect::<Vec<_>>()}),
             backgrounded as ReadBack,
         ),
+        // TS `readEffortStatus`: `getSettings()`, the effort the CLI really sends and the settings sources it read.
+        "get_settings" => ("query.control", json!({"q": q, "method": "getSettings"}), value as ReadBack),
         "get_context_usage" => {
             let mut opts = request.clone();
             if let Some(o) = opts.as_object_mut() {

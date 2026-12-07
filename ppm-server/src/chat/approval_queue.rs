@@ -76,6 +76,8 @@ pub(super) struct Cards {
     /// The running turn is one TS runs outside the chat socket (`TurnOrigin::Internal`): its cards are shown in the chat
     /// only, and no lifecycle listener (watches, Telegram, attention) hears of them. The actor sets it per turn.
     pub(super) quiet: bool,
+    /// The running turn's replay (TS `entry.turnEvents`): a provider's card is numbered and kept in it when shown.
+    pub(super) replay: super::turn_replay::TurnReplay,
 }
 
 /// What ending a closed chat's card needs, kept by `close` for a dispatch that is given back afterwards.
@@ -211,7 +213,15 @@ fn is_ppm(card: &Value) -> bool {
 }
 
 impl Cards {
-    fn publish_shown(quiet: bool, state: &Value, events: &broadcast::Sender<Value>, card: Value) {
+    /// TS `approvals.show`: a provider's card is numbered and kept for the turn's replay (`bufferAndBroadcast`); one of
+    /// PPM's own is not (`isPpmApproval`: the tool call's card shows what it asks, `session_state` holds the card).
+    fn publish_shown(
+        quiet: bool,
+        replay: &mut super::turn_replay::TurnReplay,
+        state: &mut Value,
+        events: &broadcast::Sender<Value>,
+        mut card: Value,
+    ) {
         use crate::assistant::telegram::ports::{self, Lifecycle};
         if let (false, Some(ports), Some(session), Some(request)) =
             (quiet, ports::get(), state["sessionId"].as_str(), card["requestId"].as_str())
@@ -221,6 +231,9 @@ impl Cards {
                 Some(kind) => Lifecycle::PpmOnlyCardShown { session_id: session.into(), request_id: request.into(), kind },
                 None => Lifecycle::ApprovalShown { session_id: session.into(), request_id: request.into(), card: card.clone() },
             });
+        }
+        if !is_ppm(&card) {
+            replay.number(state, &mut card);
         }
         let _ = events.send(card);
     }
@@ -410,7 +423,7 @@ impl Cards {
             self.provider.push_back(card);
             return None;
         }
-        Self::publish_shown(self.quiet, state, events, card.clone());
+        Self::publish_shown(self.quiet, &mut self.replay, state, events, card.clone());
         Some(card)
     }
 
@@ -436,15 +449,25 @@ impl Cards {
             }
             return None;
         }
-        if let Some(r) = resolved {
+        if let Some(mut r) = resolved {
+            // TS denies an extension's card nobody watches at once and keeps its end in the replay beside it
+            // (`bufferAndBroadcast` of `approval_resolved`); every other end is only broadcast.
+            let replayed = (r.announce_ws && state["pendingApproval"]["approved"] == false).then(|| {
+                r.announce_ws = false;
+                json!({"type":"approval_resolved","requestId":id,"approved":r.approved,"answers":r.answers})
+            });
             Self::publish_resolved(self.quiet, state, events, id, r);
+            if let Some(mut frame) = replayed {
+                self.replay.number(state, &mut frame);
+                let _ = events.send(frame);
+            }
         }
         // A closed chat shows nothing more: what is left queued is in flight and ends on its own.
         let next = if self.closing.is_some() { None } else { self.provider.pop_front().or_else(|| self.ppm.pop_front()) };
         state["pendingApproval"] = next.clone().unwrap_or(Value::Null);
         self.shown_since = next.as_ref().map(|_| now_ms());
         if let Some(card) = &next {
-            Self::publish_shown(self.quiet, state, events, card.clone());
+            Self::publish_shown(self.quiet, &mut self.replay, state, events, card.clone());
         }
         next
     }
@@ -518,6 +541,34 @@ impl Cards {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_provider_card_is_numbered_and_replayed_and_ppm_cards_and_ordinary_ends_are_not() {
+        let (events, mut received) = broadcast::channel(12);
+        let mut cards = Cards::default();
+        let mut state = json!({"sessionId": "s1", "pendingApproval": null, "streamSeq": 7});
+        cards.offer(&mut state, &events, json!({"type":"approval_request","requestId":"db","tool":"ppm:db_execute"}));
+        assert!(received.try_recv().unwrap().get("streamSeq").is_none(), "PPM's own card is not numbered");
+        // A provider card takes the slot from a PPM card, and is numbered as it is shown.
+        cards.offer(&mut state, &events, json!({"type":"approval_request","requestId":"a","tool":"Bash"}));
+        assert_eq!(received.try_recv().unwrap()["streamSeq"], 8);
+        assert!(state["pendingApproval"].get("streamSeq").is_none(), "the slot keeps the card as it came");
+        cards.finish(&mut state, &events, "a", Some(ResolvedCard::answered(false, Some("ws".into()), None)));
+        assert!(received.try_recv().unwrap().get("streamSeq").is_none(), "an answered card's end is only broadcast");
+        let back = received.try_recv().unwrap();
+        assert_eq!((back["requestId"].as_str(), back.get("streamSeq")), (Some("db"), None), "the PPM card returns, unnumbered");
+        cards.finish(&mut state, &events, "db", Some(ResolvedCard::answered(true, Some("ws".into()), None)));
+        assert!(received.try_recv().unwrap().get("streamSeq").is_none());
+        // An extension's turn nobody watches: the card comes marked denied, and its end is kept beside it.
+        cards.offer(&mut state, &events, json!({"type":"approval_request","requestId":"x","tool":"Bash","approved":false}));
+        assert_eq!(received.try_recv().unwrap()["streamSeq"], 9);
+        cards.finish(&mut state, &events, "x", Some(ResolvedCard::answered(false, Some("extension".into()), None)));
+        let end = received.try_recv().unwrap();
+        assert_eq!((end["type"].as_str(), end["streamSeq"].as_u64()), (Some("approval_resolved"), Some(10)));
+        let replay = cards.replay.frame(10).unwrap();
+        let kinds: Vec<_> = replay["events"].as_array().unwrap().iter().map(|e| (e["type"].as_str().unwrap(), e["requestId"].as_str().unwrap())).collect();
+        assert_eq!(kinds, [("approval_request", "a"), ("approval_request", "x"), ("approval_resolved", "x")]);
+    }
 
     #[test]
     fn provider_cards_take_priority_and_the_pending_db_card_returns() {

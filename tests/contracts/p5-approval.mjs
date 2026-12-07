@@ -3,6 +3,9 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
+// ppm/36 G12(a): what each server numbers (`streamSeq`) and replays on `resync` while a card is held, per port.
+const g12a = {};
+
 const rsPort = Number(process.env.PPM_RS_PORT || 8303);
 const tsPort = Number(process.env.PPM_TS_PORT || 8305);
 for (const [port, home, file, sql] of [
@@ -35,12 +38,16 @@ for (const [port, home, file, sql] of [
     let requestId;
     const frames=[];
     const clientMessageId=crypto.randomUUID();
+    const numbered=[];
+    let replay;
     await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(new Error("approval timed out: "+frames.join(","))),20000);
       const ready=new Set();
       for(const [index,socket] of [ws,observer].entries()){
         socket.onmessage=event=>{
           const f=JSON.parse(event.data);frames.push(index+":"+f.type);
+          if(index===0 && typeof f.streamSeq==="number")numbered.push(f.type);
+          if(index===1 && f.type==="turn_events")replay=f.events.map(e=>e.type);
           if(f.type==="session_state"){
             ready.add(index);
             if(ready.size===2)ws.send(JSON.stringify({type:"message",content:"RUN: printf x >> "+marker,permissionMode:mode==="configured"?undefined:mode,clientMessageId}));
@@ -71,6 +78,8 @@ for (const [port, home, file, sql] of [
                   const row2=st2.data.sessions.find(s=>s.sessionId===body.data.id);
                   assert.equal(row2?.pending?.since,row1.pending.since,"pending.since must remain stable across polls");
                   console.log("PASS port",port,"GET /api/chat/sessions/status pending.since stays stable while card is held");
+                  observer.send(JSON.stringify({type:"resync"}));
+                  for(let tries=0;tries<100 && !replay;tries++)await Bun.sleep(50);
                   observer.send(JSON.stringify({type:"approval_response",requestId,approved}));
                 })().catch(err=>{clearTimeout(timer);reject(err);});
               }else{
@@ -85,6 +94,7 @@ for (const [port, home, file, sql] of [
       }
     }).finally(()=>{ws.close();observer.close()});
     assert.equal(cards.size,mode==="bypassPermissions"?0:2,frames.join(","));
+    if(mode==="default" && !approved)g12a[port]={numbered,replay:replay??null};
     if(mode==="default" && !approved){
       const second=new WebSocket(url);
       let asked=false;
@@ -165,3 +175,8 @@ for (const [port, home, file, sql] of [
   }
 
 }
+
+// TS `BUFFERABLE_TYPES`: a provider's card is numbered and kept in the turn's replay like the text around it.
+assert.deepEqual(g12a[rsPort],g12a[tsPort],"numbered and replayed frames: rs "+JSON.stringify(g12a[rsPort])+" vs ts "+JSON.stringify(g12a[tsPort]));
+assert(g12a[tsPort].replay?.includes("approval_request"),"TS replays the held card: "+JSON.stringify(g12a[tsPort]));
+console.log("PASS a held card is numbered and replayed alike on both servers "+JSON.stringify(g12a[tsPort]));

@@ -128,9 +128,26 @@ def answer_control(frame):
             return
         answer = None if q == "NULL" else f"btw:{q}"
         send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"response": answer, "synthetic": False}}})
+    elif sub == "get_settings":
+        # ppm/36 G12(b): what the CLI reports at a turn's init. A settings file pins the effort to medium below an
+        # organisation's cap of high, so the effort sent is not the one the CLI was started with.
+        model = opt("--model") or "claude-opus-5-5"
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {
+            "sources": [
+                {"source": "userSettings", "settings": {"env": {"CLAUDE_CODE_EFFORT_LEVEL": "medium"}}},
+                None,
+                {"source": "policySettings", "settings": {"maxEffortLevel": "high", "modelSettings": {model: {"maxEffortLevel": "xhigh"}}}},
+            ],
+            "applied": {"model": model, "effort": "medium"},
+        }}})
     else:
+        # The models a turn's `initialize` lists, with the levels each takes (`supportedEffortLevels`).
+        models = [
+            {"value": "claude-opus-5-5", "resolvedModel": "claude-opus-5-5", "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
+            {"value": "sonnet[1m]", "resolvedModel": "claude-sonnet-5-5[1m]", "supportedEffortLevels": ["low", "medium", "high", "extra"]},
+        ]
         send({"type": "control_response", "response": {"subtype": "success", "request_id": rid,
-              "response": {"commands": [], "models": [], "agents": [], "account": {}}}})
+              "response": {"commands": [], "models": models, "agents": [], "account": {}}}})
 
 
 def run_turns():
@@ -146,6 +163,13 @@ def run_turns():
         typed = content if isinstance(content, str) else "\n".join(
             b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
         log(f"/scratch/warm-capture-{session}.jsonl", {"pid": pid, "seq": seq, "sessionId": session, "content": typed, "mode": current_mode})
+        if typed.rsplit("\n", 1)[-1].startswith("PREINIT:"):
+            # ppm/36 G12(e): a turn held before the CLI says anything, so a socket opens a chat whose entry exists
+            # but whose turn has reported nothing yet.
+            name = typed.rsplit("\n", 1)[-1].split(":", 1)[1]
+            log(f"/scratch/warm-holding-{name}", {"pid": pid})
+            while not pathlib.Path(f"/scratch/warm-release-{name}").exists():
+                time.sleep(0.02)
         send({"type": "system", "subtype": "init", "session_id": session, "uuid": str(uuid.uuid4()),
               "cwd": os.getcwd(), "tools": [], "mcp_servers": [], "model": "claude-fixture",
               "permissionMode": "default", "slash_commands": [], "apiKeySource": "none"})
@@ -181,6 +205,10 @@ def run_turns():
                       "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": f"n{i} "}}})
                 if i % 100 == 99:
                     time.sleep(0.02)
+        if last == "BGTASK" or last.startswith("BGFOLLOW:"):
+            # ppm/36 G12 review: a background task the turn leaves running, so the chat is idle while its CLI is busy.
+            send({"type": "system", "subtype": "task_started", "session_id": session, "uuid": str(uuid.uuid4()),
+                  "task_id": f"bg-{pid}", "status": "running"})
         text = f"answer to {last}"
         write_transcript(session, typed, text)
         msg_id = str(uuid.uuid4())
@@ -194,6 +222,26 @@ def run_turns():
               "modelUsage": {"claude-fixture": {"inputTokens": 3, "outputTokens": 2, "cacheReadInputTokens": 0,
                                                 "cacheCreationInputTokens": 0, "contextWindow": 200000, "costUSD": 0.0001}},
               "uuid": str(uuid.uuid4())})
+        if last.startswith("BGFOLLOW:"):
+            # ppm/36 G12 review: the task ends after the turn, and the CLI carries on by itself with a follow-up turn,
+            # held before any text, so a pick can land while that turn runs and the chat still reads idle.
+            name = last.split(":", 1)[1]
+            while not pathlib.Path(f"/scratch/warm-bgdone-{name}").exists():
+                time.sleep(0.02)
+            send({"type": "system", "subtype": "task_notification", "session_id": session, "uuid": str(uuid.uuid4()),
+                  "task_id": f"bg-{pid}", "status": "completed", "summary": "done"})
+            log(f"/scratch/warm-holding-{name}", {"pid": pid})
+            while not pathlib.Path(f"/scratch/warm-release-{name}").exists():
+                time.sleep(0.02)
+            follow = "follow-up after the task"
+            send({"type": "assistant", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "message": {"id": str(uuid.uuid4()), "type": "message", "role": "assistant", "model": "claude-fixture",
+                              "content": [{"type": "text", "text": follow}], "stop_reason": "end_turn",
+                              "usage": {"input_tokens": 3, "output_tokens": 2}}})
+            send({"type": "result", "subtype": "success", "is_error": False, "session_id": session, "num_turns": 1,
+                  "result": follow, "total_cost_usd": 0.0001, "duration_ms": 5, "duration_api_ms": 4,
+                  "usage": {"input_tokens": 3, "output_tokens": 2, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                  "uuid": str(uuid.uuid4())})
 
 
 worker = threading.Thread(target=run_turns, daemon=True)

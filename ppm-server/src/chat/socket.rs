@@ -936,13 +936,19 @@ impl Chats {
                 .map(|(_, h)| h)
         });
         if let Some(h) = handle {
-            let _ = h.events.send(json!({
+            let mut event = json!({
                 "type": "auto_approved",
                 "requestId": request_id,
                 "tool": tool,
                 "ruleId": rule.id,
                 "label": rule.label,
-            }));
+            });
+            // TS `noteAutoApproved`: kept for a device that replays the turn (`bufferAndBroadcast`).
+            {
+                let mut state = h.state.lock().unwrap();
+                h.cards.lock().unwrap().replay.number(&mut state, &mut event);
+            }
+            let _ = h.events.send(event);
         }
     }
     async fn answer_provider_card(
@@ -1434,17 +1440,36 @@ impl Chats {
     }
 }
 
+/// TS `abortQuery(…, "set_model" | "set_effort" | "set_thinking")`, which needs only an idle chat: the kept CLI goes at
+/// once, or, while background work keeps it, is marked so the next turn starts a new one with the chat's picks.
+fn release_warm_for_pick(server: &Server, handle: &Handle, why: &str) {
+    if release_warm_beside(server, handle, why, true) {
+        return;
+    }
+    let state = handle.state.lock().unwrap();
+    let mut preview = handle.preview.lock().unwrap();
+    if preview.warm && state["phase"] == "idle" {
+        preview.picks_stale = true;
+    }
+}
+
 /// Marks an idle warm chat cold for `why`, tells its actor to drop the subprocess and records PPM's stop in the trace;
 /// false when the chat got busy or cold meanwhile.
 fn release_warm(server: &Server, handle: &Handle, why_str: &str) -> bool {
+    release_warm_beside(server, handle, why_str, false)
+}
+
+/// `release_warm`, also ending a CLI that only background work keeps (`background`): TS `abortQuery` for a pick needs
+/// only an idle chat, so the answered turn still reading its tasks, or the follow-up turn the CLI opened by itself when
+/// one ended (the chat reads idle until it writes), ends with the CLI.
+fn release_warm_beside(server: &Server, handle: &Handle, why_str: &str, background: bool) -> bool {
     let trace_id = {
         let state = handle.state.lock().unwrap();
         let mut preview = handle.preview.lock().unwrap();
         let busy = state["phase"] != "idle"
             || !state["pendingApproval"].is_null()
             || state["queue"].as_array().is_some_and(|q| !q.is_empty())
-            || !preview.running_tasks.is_empty()
-            || preview.background_followup_active;
+            || (!background && (!preview.running_tasks.is_empty() || preview.background_followup_active));
         if busy || !preview.warm {
             None
         } else {
@@ -1585,14 +1610,11 @@ fn live_mode_of(project: &str, mode: &str) -> String {
 
 #[derive(Default)]
 struct Preview {
-    /// TS `entry.turnEvents`: the running turn's numbered events, replayed to a socket that reconnects or asks to
-    /// `resync` mid-turn (`sendTurnEvents`); emptied when a turn starts and at its `done`.
-    turn_events: Vec<Value>,
-    /// TS `entry.nestedBuffered`: how many of them a nested agent's children took.
-    nested_buffered: usize,
-    /// TS `entry.currentUserMessage` / `currentClientMessageId`: the message the running turn answers.
-    turn_user_message: Option<Value>,
-    turn_client_message_id: Option<String>,
+    /// TS `entry.effortStatus`: what the chat's Claude CLI last said about the effort it sends, asked at each turn's
+    /// `init`; dropped by `set_model`, when the settings files stand in again.
+    effort_status: Option<Value>,
+    /// The models the running Claude CLI's `initialize` answer listed, with the levels each takes.
+    cli_models: Value,
     canonical: Option<String>,
     turn_id: Option<String>,
     /// When the phase last left idle (ms since epoch); cleared when it returns to idle.
@@ -1633,6 +1655,9 @@ struct Preview {
     warm: bool,
     /// Deferred subprocess restart waiting for the session's next idle moment.
     binding_restart_pending: bool,
+    /// `set_model`, `set_effort` or `set_thinking` changed a pick while the kept Claude CLI could not go (background work
+    /// still runs in it): TS has already torn that CLI down, so the next turn must not take it with the old picks.
+    picks_stale: bool,
     /// Why a pending restart was requested (e.g. `"assistant_permissions"`).
     restart_why: Option<String>,
     /// A restart tore the provider session down while idle; the trace run ends before the next message.
@@ -2338,56 +2363,6 @@ fn assistant_permissions_restart_fires_immediately_when_idle_and_defers_while_bu
 }
 
 impl Preview {
-    /// TS `emitNestedChild`'s budget: whether a nested agent's child still has room in the running turn's replay.
-    fn take_nested_slot(&mut self) -> bool {
-        const MAX_NESTED_TURN_EVENTS: usize = 2_000;
-        let room = self.nested_buffered < MAX_NESTED_TURN_EVENTS;
-        if room {
-            self.nested_buffered += 1;
-        }
-        room
-    }
-    /// TS `bufferAndBroadcast`: kept up to `MAX_TURN_EVENTS`, a `tool_result` also written onto its `tool_use` so a
-    /// replay that lost it still shows it; a `done` empties the buffer for the next turn.
-    fn buffer_turn_event(&mut self, event: &Value) {
-        const MAX_TURN_EVENTS: usize = 10_000;
-        if self.turn_events.len() < MAX_TURN_EVENTS {
-            self.turn_events.push(event.clone());
-        }
-        if event["type"] == "tool_result" {
-            if let Some(id) = event["toolUseId"].as_str() {
-                if let Some(used) = self.turn_events.iter_mut().rev().find(|e| e["type"] == "tool_use" && e["toolUseId"] == id) {
-                    let mut result = json!({"output":event["output"],"isError":event["isError"],"exitCode":event["exitCode"]});
-                    if crate::assistant::card_store::truthy(&event["autoApproved"]) {
-                        result["autoApproved"] = event["autoApproved"].clone();
-                    }
-                    // `undefined` fields are left out of TS's JSON.
-                    result.as_object_mut().unwrap().retain(|_, v| !v.is_null());
-                    used["result"] = result;
-                }
-            }
-        }
-        if event["type"] == "done" {
-            self.clear_turn_events();
-        }
-    }
-    fn clear_turn_events(&mut self) {
-        self.turn_events.clear();
-        self.nested_buffered = 0;
-    }
-    /// TS `sendTurnEvents`: the running turn so far, as one authoritative snapshot; `None` with nothing buffered.
-    fn turn_events_frame(&self, stream_seq: u64) -> Option<Value> {
-        let last = self.turn_events.last()?["streamSeq"].as_u64().unwrap_or(0);
-        let mut frame = json!({"type":"turn_events","events":self.turn_events,"userMessage":self.turn_user_message.clone().unwrap_or(Value::Null)});
-        if let Some(id) = &self.turn_client_message_id {
-            frame["clientMessageId"] = json!(id);
-        }
-        frame["streamSeq"] = json!(stream_seq);
-        if last < stream_seq {
-            frame["truncated"] = json!(true);
-        }
-        Some(frame)
-    }
     fn reset_answer(&mut self) {
         self.final_text.clear();
         self.final_units = 0;
@@ -3337,8 +3312,18 @@ pub(crate) async fn open_in_folder(s:Server,session:String,policy:OpenPolicy,tit
     open_session(s,super::internal::PROJECT.into(),session,Provider::Claude,policy).await.map(DeliveryChat)
 }
 async fn open_session(s:Server,project:String,session:String,requested:Provider,policy:OpenPolicy)->Result<Handle,api::Failure>{
+    let internal=project==super::internal::PROJECT;
     match open_session_inner(s,project,session,requested,policy).await? {
-        OpenResult::Live(handle) => Ok(handle),
+        OpenResult::Live(handle) => {
+            // A server-side door (a delivery, a headless turn) made or found the chat's entry: TS greets the first socket
+            // to open it as an existing one (`activeSessions.get` finds it), whose `mcpNeedsAuth` is at least `[]`. An
+            // internal turn runs outside the chat's entry there.
+            if !internal {
+                let mut state=handle.state.lock().unwrap();
+                if state.get("mcpNeedsAuth").is_none(){state["mcpNeedsAuth"]=json!([]);}
+            }
+            Ok(handle)
+        }
         OpenResult::IdleOnly(idle) => Err(api::Failure(idle.reject_status,idle.reject_message.into())),
     }
 }
@@ -3621,10 +3606,13 @@ async fn attach_idle_only(mut ws: WebSocket, session: IdleOnlySession, server: S
     }
 }
 
-/// TS `resolveEffortStatus` before the CLI has said anything (`estimateEffortStatus`): what overrides the chat's effort
-/// in the settings files and the environment, for its model; nothing for other providers.
+/// TS `resolveEffortStatus`: what the chat's CLI last reported (`entry.effortStatus`), else what overrides the chat's
+/// effort in the settings files and the environment, for its model (`estimateEffortStatus`); nothing for other providers.
 async fn add_effort_status(server: &Server, h: &Handle, state: &mut Value) {
-    let status = if h.provider == Provider::Claude {
+    let reported = h.preview.lock().unwrap().effort_status.clone();
+    let status = if let Some(reported) = reported.filter(|_| h.provider == Provider::Claude) {
+        reported
+    } else if h.provider == Provider::Claude {
         let (s, project, model) = (server.clone(), h.project_path.clone(), state["model"].as_str().map(str::to_owned));
         api::db(server.clone(), move |_| super::effort::claude_status(&s, Some(&project), model.as_deref()))
             .await
@@ -3642,7 +3630,7 @@ fn turn_events_snapshot(h: &Handle) -> Option<Value> {
     if state["phase"] == "idle" {
         return None;
     }
-    h.preview.lock().unwrap().turn_events_frame(state["streamSeq"].as_u64().unwrap_or(0))
+    h.cards.lock().unwrap().replay.frame(state["streamSeq"].as_u64().unwrap_or(0))
 }
 
 /// The `session_state` TS answers `set_model`, `set_effort` and `set_thinking` with: that field set, the picks resolved.
@@ -3840,22 +3828,22 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                         }
                         Some("set_thinking")=>{
                             // TS `set_thinking`: on = adaptive, off = 0, kept for the chat and winning over the provider's
-                            // setting. A kept CLI started with the other pick is not reused by the next turn
-                            // (`claude_warm::mismatch_reason`), as TS aborts an idle stream.
+                            // setting. A Claude CLI kept between turns ends at once (TS `abortQuery(…, "set_thinking")`).
                             // `parsed.enabled ? THINKING_ADAPTIVE : 0`: any truthy value is on, as in JavaScript.
                             let on=crate::assistant::card_store::truthy(&v["enabled"]);
                             let id=session.clone();
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_thinking::store(db,&id,super::session_thinking::budget_of(on))?)).await{
                                 eprintln!("[chat] session={session} could not save its thinking pick: {}",e.1);
                             }
+                            if h.provider==Provider::Claude{release_warm_for_pick(&server,&h,"set_thinking");}
                             eprintln!("[chat] session={session} thinking {}",if on {"on"} else {"off"});
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
                             continue;
                         }
                         Some("set_model")=>{
-                            // TS `set_model`: kept for the chat and shown at once; a kept CLI started on the other model is
-                            // not reused by the next turn (`claude_warm::mismatch_reason`), as TS aborts an idle stream.
+                            // TS `set_model`: kept for the chat and shown at once; a Claude CLI kept between turns ends at once
+                            // (TS `abortQuery(…, "set_model")`), so the next turn starts on the new model.
                             let Some(model)=v["model"].as_str().filter(|m|!m.is_empty()).map(str::to_owned) else {
                                 if ws.send(Message::Text(json!({"type":"error","message":"model is required"}).to_string().into())).await.is_err(){return}
                                 continue;
@@ -3864,6 +3852,9 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_model(db,&id,&m)?)).await{
                                 eprintln!("[chat] session={session} could not save its model: {}",e.1);
                             }
+                            // Its levels and limits were the old model's; the settings files stand in until the next turn asks.
+                            h.preview.lock().unwrap().effort_status=None;
+                            if h.provider==Provider::Claude{release_warm_for_pick(&server,&h,"set_model");}
                             eprintln!("[chat] session={session} model switched to {model}");
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
@@ -3871,6 +3862,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                         }
                         Some("set_effort")=>{
                             // TS `set_effort`: only a level the CLI takes ("extra" is the UI's label for xhigh).
+                            // A Claude CLI kept between turns ends at once, as for `set_model`.
                             let Some(effort)=super::session_picks::valid_effort(&v["effort"]).map(str::to_owned) else {
                                 let message=format!("effort must be one of: {}",super::session_picks::EFFORT_LEVELS.join(", "));
                                 if ws.send(Message::Text(json!({"type":"error","message":message}).to_string().into())).await.is_err(){return}
@@ -3880,6 +3872,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_effort(db,&id,&e)?)).await{
                                 eprintln!("[chat] session={session} could not save its effort: {}",e.1);
                             }
+                            if h.provider==Provider::Claude{release_warm_for_pick(&server,&h,"set_effort");}
                             eprintln!("[chat] session={session} effort switched to {effort}");
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
@@ -4654,19 +4647,12 @@ impl Turn {
         let nested = event.get("parentToolUseId").is_some_and(|p| !p.is_null());
         let idle = s["phase"] == "idle";
         let buffered = if nested {
-            !idle && self.preview.lock().unwrap().take_nested_slot()
+            !idle && self.cards.lock().unwrap().replay.take_nested_slot()
         } else {
             !(idle && event["type"] == "tool_result" && event["toolUseId"].as_str().is_some_and(|id| id.starts_with("subagent-")))
         };
-        if buffered && matches!(
-            event["type"].as_str(),
-            // TS `BUFFERABLE_TYPES` numbers `thinking` with the text it streams beside (ppm/30).
-            Some("text" | "thinking" | "done" | "tool_use" | "tool_result")
-        ) {
-            let seq = s["streamSeq"].as_u64().unwrap_or(0) + 1;
-            s["streamSeq"] = json!(seq);
-            event["streamSeq"] = json!(seq);
-            self.preview.lock().unwrap().buffer_turn_event(&event);
+        if buffered {
+            self.cards.lock().unwrap().replay.number(&mut s, &mut event);
         }
         if event["type"].as_str() == Some("session_migrated") {
             if let (Some(old), Some(new)) = (event["oldSessionId"].as_str(), event["newSessionId"].as_str()) {
@@ -4984,32 +4970,47 @@ impl Turn {
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
         // `ai.claude_sdk_host`: the CLI is a query on the SDK host, started with TS's options (`buildQueryOptions`).
         let host_options=if super::sdk_host::enabled(){
-            let model=msg["model"].as_str().filter(|s|!s.is_empty()).or(assistant_model.as_deref()).or(provider["model"].as_str().filter(|s|!s.is_empty()));
+            // The model the CLI's command line names, the default included, as TS's options always carry one.
+            let model=Some(effective_model.as_str());
             Some(super::claude_spawn::turn_host_options(&spawn_plan,super::claude_spawn::TurnHost{server:&self.server,project:&self.project,cwd:&self.cwd,id:&self.id,
                 cli:&cli,started:self.started,mode,model,effort:effective_effort.as_deref(),ai:&ai,restricted,extension_policy:policy.is_some(),
                 token:login.token.as_deref(),limit:&limit,one_m}).await?)
         }else{None};
         let super::claude_spawn::Plan{args:spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_policy,design_check_tool,..}=spawn_plan;
         let args:Vec<&str>=spawn_args.iter().map(String::as_str).collect();
-        let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
+        let mut retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
         let claude_env = super::claude_spawn::child_env(&self.server, &self.project);
         // What else the CLI is started with: its environment, what its MCP config files hold and its handshake.
         // Bypass's hard-limit hook is installed only while the switch is on when the CLI starts, and the
         // hooks are part of what a kept CLI must match, so a switch change never reuses one with the old set.
         let limits_in_bypass = mode == "bypassPermissions" && super::smart::limits_in_bypass(&self.server);
         let hooks_init = crate::basic::file_changes::capture::hooks(mode=="bypassPermissions",limits_in_bypass);
-        let print_args=fingerprint_args(&args,&limit,&provider_limit);
-        let print_refs:Vec<&str>=print_args.iter().map(String::as_str).collect();
-        let warm_print=super::claude_spawn::print(&print_refs,&warm_paths,super::claude_spawn::Facts{cwd:&self.cwd,env:&claude_env,restricted,
-            assistant_cfg:&assistant_cfg,binding:&binding,design,specs:spec_access.as_ref().map(|a|[a.has_specs(),a.has_sessions()]),
-            config_dir:&login.config_dir,init:&hooks_init});
+        let print_of=|args:&[String]|{
+            let refs:Vec<&str>=args.iter().map(String::as_str).collect();
+            let print_args=fingerprint_args(&refs,&limit,&provider_limit);
+            let print_refs:Vec<&str>=print_args.iter().map(String::as_str).collect();
+            super::claude_spawn::print(&print_refs,&warm_paths,super::claude_spawn::Facts{cwd:&self.cwd,env:&claude_env,restricted,
+                assistant_cfg:&assistant_cfg,binding:&binding,design,specs:spec_access.as_ref().map(|a|[a.has_specs(),a.has_sessions()]),
+                config_dir:&login.config_dir,init:&hooks_init})
+        };
+        let mut warm_print=print_of(&retry_args);
         let warm_digest=warm_print.digest(login.token.as_deref());
-        let adopted=match Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.id,&warm_digest,&retry_args) {
+        // TS pushes a message into the live stream whatever model, effort or thinking it carries: a kept CLI that differs
+        // from this turn's only there takes the turn, which then runs on the picks it was started with (the message's are
+        // kept for the chat all the same).
+        let kept_picks=self.claude_warm.as_ref().filter(|p|p.fingerprint!=warm_digest)
+            .and_then(|p|super::claude_warm::with_kept_picks(&retry_args,&p.args))
+            .map(|kept|{let print=print_of(&kept);let digest=print.digest(login.token.as_deref());(kept,print,digest)});
+        let adopted=match Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.id,&warm_digest,kept_picks.as_ref().map(|(_,_,d)|d.as_str()),&retry_args) {
             // A new chat's first turn takes over the CLI prewarmed for it, if that is exactly the process it would spawn.
             None if !self.started && !restricted => super::claude_spare::spares().adopt(&self.id,&warm_digest).await,
             kept => kept,
         };
         let reused=adopted.is_some();
+        if let Some((kept,print,_))=kept_picks.filter(|(_,_,d)|adopted.as_ref().is_some_and(|p|p.fingerprint==*d)){
+            retry_args=kept;
+            warm_print=print;
+        }
         // A kept CLI calls the extension's tools with the token it was started with: that token must name this turn's origin.
         if reused && extension_access.is_some() {
             self.server.ext_tokens.set_turn_origin(&self.id,if msg["_extension"].is_string(){"extension"}else{"ws"});
@@ -5042,7 +5043,8 @@ impl Turn {
             if reused { None } else if self.started { torn.or_else(|| Some("resume".into())) } else { torn }
         };
         if !reused {
-        conn.initialize_with(hooks_init.clone()).await?;
+        let init = conn.initialize_with(hooks_init.clone()).await?;
+        self.preview.lock().unwrap().cli_models = init["models"].clone();
         }
         conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), mode=="bypassPermissions"));
         self.preview.lock().unwrap().claude_control = Some(conn.controller());
@@ -5268,7 +5270,8 @@ impl Turn {
                     warm_keep=None;
                     warm_window.respawned();
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
-                    conn.initialize_with(hooks_init.clone()).await?;
+                    let init = conn.initialize_with(hooks_init.clone()).await?;
+                    self.preview.lock().unwrap().cli_models = init["models"].clone();
                     conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), mode=="bypassPermissions"));
                     self.preview.lock().unwrap().claude_control = Some(conn.controller());
                     // Whatever the old CLI was waiting on or about to do went with it.
@@ -5352,6 +5355,22 @@ impl Turn {
                         self.held_cards.clear();
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
+                    // `release_warm_beside`: a pick changed while the answered turn still reads its background work, or
+                    // while the CLI's own follow-up turn has not written yet. TS's `abortQuery` ends that stream and the
+                    // work with it, the follow-up unanswered; the next message starts a new CLI.
+                    Some("release_idle") if ended || self.preview.lock().unwrap().background_followup_active=>{
+                        if conn.through_host(){super::prompt_turn_binder::forget(&self.id);}
+                        conn.cancel().await?;
+                        {
+                            let mut p=self.preview.lock().unwrap();
+                            p.running_tasks.clear();
+                            p.background_followup_active=false;
+                        }
+                        if let Some(spy) = nested_spy.as_mut() {
+                            for child in spy.stop_all() { self.emit(child); }
+                        }
+                        return Ok(());
+                    }
                     Some("approval_response")=>{
                         let ack = self.take_ack(&v);
                         if rx.is_deleted() {
@@ -5763,6 +5782,31 @@ impl Turn {
                                     preview.lock().unwrap().context.learned(model.as_deref(),max);
                                 });
                             }
+                        }
+                        if self.preview.lock().unwrap().origin!=Some(crate::assistant::full_mode::TurnOrigin::Internal){
+                            // TS `refreshEffortStatus`, not awaited: the turn goes on while the CLI says what effort it
+                            // really sends; a changed answer is told to the chat's sockets and kept for its greetings. An
+                            // internal turn runs outside the chat's entry there, as for `mcpNeedsAuth` above.
+                            let requested=retry_args.iter().position(|a|a=="--effort").and_then(|i|retry_args.get(i+1)).cloned();
+                            let (control,preview,events,session)=(conn.controller(),self.preview.clone(),self.events.clone(),self.id.clone());
+                            tokio::spawn(async move{
+                                let ask=async{
+                                    let answer=control.request(json!({"subtype":"get_settings"}),false).await.ok()?;
+                                    Some(answer)
+                                };
+                                let Ok(Some(answer))=tokio::time::timeout(std::time::Duration::from_secs(5),ask).await else{return};
+                                let changed={
+                                    let mut p=preview.lock().unwrap();
+                                    let status=super::effort::status_from_cli(&answer,&p.cli_models,requested.as_deref());
+                                    let changed=p.effort_status.as_ref()!=Some(&status);
+                                    p.effort_status=Some(status.clone());
+                                    changed.then_some(status)
+                                };
+                                if let Some(status)=changed{
+                                    if let Some(line)=super::effort::override_log_line(&status){eprintln!("[chat] session={session} {line}");}
+                                    let _=events.send(json!({"type":"effort_status","status":status}));
+                                }
+                            });
                         }
                         if self.started {continue;}
 
@@ -6472,9 +6516,12 @@ async fn run(
                 preview.next_origin=None;
                 preview.turn_client_ids = if delivery.is_empty() { Vec::new() } else { vec![delivery.clone()] };
                 preview.reset_answer();
-                preview.clear_turn_events();
-                preview.turn_user_message = Some(msg["content"].clone());
-                preview.turn_client_message_id = (!delivery.is_empty()).then(|| delivery.clone());
+            }
+            {
+                let mut cards=turn.cards.lock().unwrap();
+                cards.replay.clear();
+                cards.replay.user_message = Some(msg["content"].clone());
+                cards.replay.client_message_id = (!delivery.is_empty()).then(|| delivery.clone());
             }
             turn.server.collab_unread.taken(&delivery);
             // Every turn runs on the chat's picks (TS `entry.model`, `getSessionEffort`), whoever sent the message.
@@ -6505,7 +6552,7 @@ async fn run(
                 result.unwrap_or_else(|_|Err(io::Error::other(format!("Headless turn cancelled: exceeded the {}s wall-clock budget",budget/1000))))
             }else{execute.await};
             // The turn is over however it ended (TS empties `turnEvents` when its consumer ends too).
-            turn.preview.lock().unwrap().clear_turn_events();
+            turn.cards.lock().unwrap().replay.clear();
             turn.server.spawn_slots.finish(&turn.project,&turn.id);
             turn.server.collab_waits.turn_ended(&turn.id,&delivery);
             turn.server.assistant_approvals.withdraw_session(&turn.id,crate::assistant::approval_broker::TURN_ENDED);
@@ -6572,11 +6619,15 @@ impl Turn {
         preview: &Mutex<Preview>,
         id: &str,
         print: &str,
+        kept_picks: Option<&str>,
         args: &[String],
     ) -> Option<super::claude_warm::Parked> {
+        // A pick changed since the kept CLI started is the chat's now, not that CLI's: it is reused only as it is.
+        let stale = std::mem::take(&mut preview.lock().unwrap().picks_stale);
+        let kept_picks = kept_picks.filter(|_| !stale);
         let parked = slot.take()?;
         let warm = preview.lock().unwrap().warm;
-        if warm && parked.fingerprint == print {
+        if warm && (parked.fingerprint == print || kept_picks == Some(parked.fingerprint.as_str())) {
             return Some(parked);
         }
         let why = if warm { super::claude_warm::mismatch_reason(&parked.args, args) } else { "released" };

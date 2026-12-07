@@ -26,6 +26,7 @@ pub mod effort;
 pub mod history;
 pub(crate) mod sdk_host;
 pub(crate) mod session_picks;
+mod turn_replay;
 pub(crate) mod session_thinking;
 pub(crate) mod turn_bindings;
 pub(crate) mod prompt_turn_binder;
