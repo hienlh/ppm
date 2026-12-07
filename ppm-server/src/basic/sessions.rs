@@ -500,6 +500,7 @@ pub(crate) fn delete_session_in_tx(
         // Watches the chat set or was the target of go with it (`chat.service.ts:318`).
         crate::assistant::watch::delete_for(c, id)?;
         c.execute("DELETE FROM chat_sessions WHERE id=?1", [id])?;
+        crate::chat::session_thinking::forget(c, id)?;
         c.execute("DELETE FROM session_pins WHERE session_id=?1", [id])?;
         c.execute("DELETE FROM session_archive WHERE session_id=?1", [id])?;
         c.execute("DELETE FROM session_titles WHERE session_id=?1", [id])?;

@@ -3709,7 +3709,8 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             // TS `set_thinking`: on = adaptive, off = 0, kept for the chat and winning over the provider's
                             // setting. A kept CLI started with the other pick is not reused by the next turn
                             // (`claude_warm::mismatch_reason`), as TS aborts an idle stream.
-                            let on=v["enabled"].as_bool().unwrap_or(false);
+                            // `parsed.enabled ? THINKING_ADAPTIVE : 0`: any truthy value is on, as in JavaScript.
+                            let on=crate::assistant::card_store::truthy(&v["enabled"]);
                             let id=session.clone();
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_thinking::store(db,&id,super::session_thinking::budget_of(on))?)).await{
                                 eprintln!("[chat] session={session} could not save its thinking pick: {}",e.1);

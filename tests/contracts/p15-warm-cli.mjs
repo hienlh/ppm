@@ -294,6 +294,37 @@ assert.deepEqual(flagFlags, { ts: "disabled", rs: "disabled" }, `CLI --thinking 
 assert.deepEqual(await greetingThinking(flag.ids), { ts: false, rs: false }, "a message's pick is kept for the chat");
 console.log("PASS a message's thinking pick is kept and reaches the CLI on both servers");
 for (const s of sides) flag.chats[s.name].close();
+// ppm/31: deleting a chat drops its pick with it (TS `deleteSessionMetadata`), so the same id starts from the provider's.
+const deleted = await both(async (s) => {
+  const [st, body] = await s.api(C + flag.ids[s.name], "DELETE");
+  return [st, body?.data?.deleted === flag.ids[s.name]];
+});
+assert.deepEqual(deleted, { ts: [200, true], rs: [200, true] }, `delete the flagged chat: ${JSON.stringify(deleted)}`);
+await greetingThinking(flag.ids);
+assert.deepEqual(await greetingThinking(flag.ids), { ts: true, rs: true }, "a deleted chat's pick is gone");
+console.log("PASS deleting a chat drops its thinking pick on both servers");
+
+// ppm/31: `set_thinking` reads `enabled` as JavaScript truthiness, and keeps the pick for a chat that has no row yet
+// (TS `setSessionThinking` upserts for any id): a draft chat's socket, before its first message.
+const draft = { ts: crypto.randomUUID(), rs: crypto.randomUUID() };
+const truthy = await both(async (s) => {
+  const chat = await openChat(s, "warm", draft[s.name]);
+  const answers = [];
+  for (const enabled of [0, 1, "", "yes", null]) {
+    const n = states(chat).length;
+    chat.raw({ type: "set_thinking", enabled });
+    await until(`${s.name} set_thinking ${JSON.stringify(enabled)}`, () => states(chat).length > n);
+    answers.push(states(chat).at(-1).thinking);
+  }
+  chat.raw({ type: "set_thinking", enabled: 0 });
+  await until(`${s.name} last set_thinking`, () => states(chat).length > 6);
+  chat.close();
+  return answers;
+});
+assert.deepEqual(truthy, { ts: [false, true, false, true, false], rs: [false, true, false, true, false] }, `set_thinking truthiness: ${JSON.stringify(truthy)}`);
+await greetingThinking(draft);
+assert.deepEqual(await greetingThinking(draft), { ts: false, rs: false }, "a draft chat's pick is kept");
+console.log("PASS set_thinking reads enabled as truthiness and keeps a draft chat's pick on both servers");
 
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
