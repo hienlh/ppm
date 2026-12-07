@@ -100,20 +100,31 @@ fn session(c: &rusqlite::Connection, home: &FsPath, name: &str, id: &str) -> Res
     let owner: Option<String> = c
         .query_row("SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END) FROM chat_sessions WHERE id IN (?1,(SELECT id FROM codex_sessions WHERE thread_id=?1)) ORDER BY id=?1 DESC LIMIT 1", [id], |r| r.get(0))
         .optional()?;
-    let mut chain = vec![id.to_string()];
-    for depth in 0..MAX_ANCESTORS {
-        let parent: Option<String> = c.query_row("SELECT parent FROM chat_branches WHERE child=?", [&chain[depth]], |r| r.get(0)).optional()?;
-        match parent {
-            Some(parent) if valid(&parent) && !chain.contains(&parent) => chain.push(parent),
-            _ => break,
+    // Each session of the chain is followed by its other id, and its parent is looked up under either: a fork of a Codex
+    // chat names whichever id its parent was opened under.
+    let alias_of = |of: &str| -> Result<Option<String>, rusqlite::Error> {
+        Ok(c.query_row("SELECT coalesce((SELECT thread_id FROM codex_sessions WHERE id=?1),(SELECT id FROM codex_sessions WHERE thread_id=?1))", [of], |r| r.get(0))
+            .optional()?
+            .flatten())
+    };
+    let parent_of = |of: &str| c.query_row("SELECT parent FROM chat_branches WHERE child=?", [of], |r| r.get::<_, String>(0)).optional();
+    let mut chain: Vec<String> = Vec::new();
+    let mut next = Some(id.to_string());
+    for _ in 0..=MAX_ANCESTORS {
+        let Some(current) = next.take().filter(|s| !chain.contains(s)) else { break };
+        chain.push(current.clone());
+        let alias = alias_of(&current)?.filter(|a| valid(a) && !chain.contains(a));
+        if let Some(alias) = &alias {
+            chain.push(alias.clone());
         }
-    }
-    let alias: Option<String> = c
-        .query_row("SELECT coalesce((SELECT thread_id FROM codex_sessions WHERE id=?1),(SELECT id FROM codex_sessions WHERE thread_id=?1))", [id], |r| r.get(0))
-        .optional()?
-        .flatten();
-    if let Some(alias) = alias.filter(|a| valid(a) && !chain.contains(a)) {
-        chain.insert(1, alias);
+        let parent = match parent_of(&current)? {
+            Some(parent) => Some(parent),
+            None => match &alias {
+                Some(alias) => parent_of(alias)?,
+                None => None,
+            },
+        };
+        next = parent.filter(|p| valid(p));
     }
     let missing = || Failure(StatusCode::NOT_FOUND, "Session not found".into());
     match &owner {
@@ -391,4 +402,28 @@ async fn turns(State(server): State<Server>, Path((name, id)): Path<(String, Str
         })
         .await,
     )
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+
+    /// A Codex chat is kept under PPM's id and opened under its thread's, and a fork names its parent by either. The chain
+    /// follows every session's other id up its ancestors, so a grandparent's patches, kept under its thread id, are read.
+    #[test]
+    fn the_chain_follows_each_codex_session_s_other_id_up_its_ancestors() {
+        let home = tempfile::tempdir().unwrap();
+        let server = crate::test_server(home.path());
+        let db = server._db_anchor.lock().unwrap();
+        db.execute_batch(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES ('c',NULL,'t','x'),('p',NULL,'t','x'),('g',NULL,'t','x');
+             INSERT INTO codex_sessions VALUES ('c','tc'),('p','tp'),('g','tg');
+             INSERT INTO chat_branches(child,parent) VALUES ('tc','p'),('tp','tg');",
+        )
+        .unwrap();
+        let s = session(&db, home.path(), "__assistant__", "c").unwrap();
+        assert_eq!(s.chain, ["c", "tc", "p", "tp", "tg", "g"]);
+        let s = session(&db, home.path(), "__assistant__", "tc").unwrap();
+        assert_eq!(s.chain, ["tc", "c", "p", "tp", "tg", "g"]);
+    }
 }
