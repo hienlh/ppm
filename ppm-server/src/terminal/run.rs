@@ -351,15 +351,32 @@ impl ByteCapture {
             while !text.is_char_boundary(end) {
                 end -= 1;
             }
-            self.first.extend_from_slice(&text.as_bytes()[..end]);
+            let head = &text.as_bytes()[..end];
+            let need = self.first.len() + head.len();
+            if need > self.first.capacity() {
+                let target = (self.first.capacity() * 2).max(need).min(self.cap);
+                self.first.reserve_exact(target - self.first.len());
+            }
+            self.first.extend_from_slice(head);
             text = &text[end..];
         }
-        self.last.extend(text.as_bytes());
-        if self.last.len() > self.cap {
-            let over = self.last.len() - self.cap;
+        let mut bytes = text.as_bytes();
+        // Evict before extending, so the tail's buffer never grows past `cap`.
+        if bytes.len() >= self.cap {
+            self.dropped += self.last.len() + bytes.len() - self.cap;
+            self.last.clear();
+            bytes = &bytes[bytes.len() - self.cap..];
+        } else {
+            let over = (self.last.len() + bytes.len()).saturating_sub(self.cap);
             self.last.drain(..over);
             self.dropped += over;
         }
+        let need = self.last.len() + bytes.len();
+        if need > self.last.capacity() {
+            let target = (self.last.capacity() * 2).max(need).min(self.cap);
+            self.last.reserve_exact(target - self.last.len());
+        }
+        self.last.extend(bytes);
     }
     fn finish(mut self) -> String {
         // The tail may start inside a character: drop its continuation bytes too.
@@ -510,6 +527,37 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bytes(cap: usize) -> ByteCapture {
+        ByteCapture { first: Vec::new(), last: Default::default(), dropped: 0, cap }
+    }
+
+    #[test]
+    fn the_judge_capture_never_holds_more_than_its_cap_at_either_end() {
+        let cap = 4 * 1024 * 1024;
+        let mut c = bytes(cap);
+        let chunk = "a".repeat(8192);
+        for _ in 0..1025 {
+            c.push(&chunk);
+        }
+        // 512 chunks fill the head, 512 the tail, the 1025th evicts one chunk.
+        assert_eq!((c.first.len(), c.last.len(), c.dropped), (cap, cap, 8192));
+        assert!(c.first.capacity() <= cap, "head capacity {}", c.first.capacity());
+        assert!(c.last.capacity() <= cap, "tail capacity {}", c.last.capacity());
+    }
+
+    #[test]
+    fn a_chunk_larger_than_the_cap_keeps_only_its_own_last_bytes() {
+        let mut c = bytes(16);
+        c.push("0123456789abcdef");
+        c.push("tail");
+        let big = format!("{}LAST-SIXTEEN-BYT", "z".repeat(40));
+        c.push(&big);
+        assert_eq!(c.last.iter().copied().collect::<Vec<_>>(), b"LAST-SIXTEEN-BYT");
+        assert_eq!(c.dropped, 4 + 40);
+        assert!(c.last.capacity() <= 16);
+        assert_eq!(c.finish(), "0123456789abcdef\n... [truncated 44 bytes] ...\nLAST-SIXTEEN-BYT");
+    }
 
     #[test]
     fn windows_cmd_raw_arg_preserves_quoted_exe_with_spaces_and_args_verbatim() {
