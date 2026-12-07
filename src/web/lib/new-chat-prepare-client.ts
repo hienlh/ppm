@@ -46,6 +46,8 @@ export interface PrepareRequestBody {
   providerId?: string;
   focusedProvider?: string;
   skipPick?: boolean;
+  /** Names the tab whose draft the answer carries (`__new__:<tabId>`); filled in by `startPrepare`. */
+  tabId?: string;
 }
 
 /** Sends the prepare request. Replaceable in tests, which otherwise depend on whichever
@@ -65,7 +67,7 @@ const pickedNoAccount = new Map<string, string>();
 export function startPrepare(tabId: string, project: ProjectCacheRef, body: PrepareRequestBody): Promise<PreparedChat> {
   const existing = inFlight.get(tabId);
   if (existing) return existing;
-  const promise = transport(`${projectUrl(project.name)}/chat/prepare`, body, AbortSignal.timeout(CHAT_PREPARATION_TIMEOUT_MS))
+  const promise = transport(`${projectUrl(project.name)}/chat/prepare`, { ...body, tabId }, AbortSignal.timeout(CHAT_PREPARATION_TIMEOUT_MS))
     .then((result) => {
       // A tab that got its session (or was forgotten) while this was in flight has
       // moved on: its caches may still be seeded, but its claim and flags must not be.
@@ -114,7 +116,7 @@ export function prepareFoundNoAccount(tabId: string, provider: string): boolean 
 /**
  * Drops everything kept for a tab once it has a session. From then on nothing may join
  * the old answer: a design tab's `/clear` remounts under the same tab id, and joining
- * would restore the `__new__` draft that was just sent and reapply stale settings.
+ * would restore the tab's new-chat draft that was just sent and reapply stale settings.
  */
 export function forgetPrepare(tabId: string): void {
   inFlight.delete(tabId);

@@ -60,6 +60,7 @@ import { NewChatProviderGate, useNewChatPreparation } from "./new-chat-provider-
 import { UserBubble } from "./message-user-bubble";
 import { SideQuestionPanel, sideQuestionOf, useSideQuestion } from "./side-question-panel";
 import { useDraft, type DraftAttachment } from "@/hooks/use-draft";
+import { newChatDraftId } from "../../../shared/new-chat-draft";
 import type { StoredVoiceDraft } from "../../../shared/voice-draft";
 import { currentTabMetadata, patchTabMetadata } from "@/lib/patch-tab-metadata";
 import { readTaskChips, setTaskChips, TASK_CHIP_META_KEY, taskChipsFromRefs, withTaskChip, type ComposerTaskChip } from "@/lib/ppm-tasks/composer-task-chip";
@@ -1258,7 +1259,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
           setProviderId(session.providerId);
           // Queue message — will be sent by effect when WS reports isConnected. It was
           // composed under the new-tab draft, which is what to clear once it goes.
-          queuePendingSend({ content: fullContent, draftId: "__new__", permissionMode: selectedPermission, images, imagePaths, replyTo: selectedReply, turnRefs, taskRefs });
+          queuePendingSend({ content: fullContent, draftId: newChatDraftId(tabId), permissionMode: selectedPermission, images, imagePaths, replyTo: selectedReply, turnRefs, taskRefs });
           return;
         } catch (e) {
           if (attempt !== firstSendAttempt.current) return;
