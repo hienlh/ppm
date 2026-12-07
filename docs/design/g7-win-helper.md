@@ -162,6 +162,12 @@ decline; both are covered by the fake-Windows unit tests.
   `a_helper_run_whose_request_is_dropped_mid_wait_keeps_watching_for_the_answer`.
 - Nit: `RealLeaseDeps` kept the abort handle of every timer that had fired; a timer now removes its own entry
   (`a_real_timer_forgets_itself_once_it_has_fired`).
+- Removing the fix (both spawns and the timer cleanup) turns exactly those three red; with it, `cargo test -p ppm-server`
+  at 12G: 2377 passed, 0 failed, 1 ignored, no warnings. `p10-remote-desktop` with the SDK host off and on: 89 pass each.
+- VM, the Windows binary of 83813d9f run unelevated: install (8 s, no driver prompt this time); `display-on` with a
+  client that gives up after 2 s: the helper answered at 2.5 s, the marker read `on: true` 4 s after the request,
+  the display was set to 1920x1080@60, and the idle clock turned it off 123 s later (`DisplayOff ok=true`, marker
+  `on: false`, device disabled); uninstall clean.
 
 ## Known deviations
 
