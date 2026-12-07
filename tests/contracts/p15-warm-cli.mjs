@@ -565,6 +565,32 @@ assert.equal(bgRuns.ts.same, false, `TS runs the next turn in a new CLI: ${JSON.
 for (const s of sides) bg.chats[s.name].close();
 console.log(`PASS a pick changed beside background work is not lost to the kept CLI on both servers (${JSON.stringify(bgRuns.ts)})`);
 
+// The same pick landing while the CLI runs a follow-up turn of its own (its background task ended after the turn, and
+// that turn has written nothing yet, so the chat still reads idle): the next message must not run on the old picks.
+const fu = await newChat("Pick during a follow-up turn");
+const fuName = (s) => `fu-${s.name}`;
+const fuPids = (s) => lines(`/scratch/warm-capture-${fu.ids[s.name]}.jsonl`).map((r) => r.pid);
+for (const s of sides) fu.chats[s.name].send(`BGFOLLOW:${fuName(s)}`);
+await both((s) => fu.chats[s.name].done(1));
+for (const s of sides) writeFileSync(`/scratch/warm-bgdone-${fuName(s)}`, "");
+await until("both follow-up turns held", () => sides.every((s) => existsSync(`/scratch/warm-holding-${fuName(s)}`)));
+await Bun.sleep(300);
+await both((s) => ask(fu.chats[s.name], { type: "set_model", model: "claude-haiku-5-5" }, "session_state"));
+for (const s of sides) writeFileSync(`/scratch/warm-release-${fuName(s)}`, "");
+await Bun.sleep(800);
+const fuDone = await both(async (s) => fu.chats[s.name].events.filter((e) => e.type === "done").length);
+for (const s of sides) fu.chats[s.name].send("after the follow-up", { model: "claude-haiku-5-5" });
+await both((s) => fu.chats[s.name].done(fuDone[s.name] + 1));
+const fuRuns = await both(async (s) => {
+  const p = fuPids(s);
+  const spawns = lines("/scratch/warm-spawns.jsonl").filter((r) => r.session === fu.ids[s.name]).map((r) => r.model ?? null);
+  const cold = fu.chats[s.name].events.filter((e) => e.type === "done").map((e) => e.usage?.coldReason ?? null);
+  return { turns: p.length, same: p[p.length - 1] === p[0], spawns, cold };
+});
+assert.deepEqual(fuRuns.rs, fuRuns.ts, `a pick during a follow-up turn: rs ${JSON.stringify(fuRuns.rs)} vs ts ${JSON.stringify(fuRuns.ts)}`);
+for (const s of sides) fu.chats[s.name].close();
+console.log(`PASS a pick changed during the CLI's own follow-up turn is kept alike on both servers (${JSON.stringify(fuRuns.ts)})`);
+
 // ppm/36 G12(e): a socket opening a chat whose entry a server-side turn created (here a headless turn the CLI has
 // said nothing about yet) gets the greeting of an existing entry, as TS treats any entry it already holds.
 const srv = await both(async (s) => {

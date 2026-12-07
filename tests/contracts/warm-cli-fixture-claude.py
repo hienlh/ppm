@@ -205,7 +205,7 @@ def run_turns():
                       "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": f"n{i} "}}})
                 if i % 100 == 99:
                     time.sleep(0.02)
-        if last == "BGTASK":
+        if last == "BGTASK" or last.startswith("BGFOLLOW:"):
             # ppm/36 G12 review: a background task the turn leaves running, so the chat is idle while its CLI is busy.
             send({"type": "system", "subtype": "task_started", "session_id": session, "uuid": str(uuid.uuid4()),
                   "task_id": f"bg-{pid}", "status": "running"})
@@ -222,6 +222,26 @@ def run_turns():
               "modelUsage": {"claude-fixture": {"inputTokens": 3, "outputTokens": 2, "cacheReadInputTokens": 0,
                                                 "cacheCreationInputTokens": 0, "contextWindow": 200000, "costUSD": 0.0001}},
               "uuid": str(uuid.uuid4())})
+        if last.startswith("BGFOLLOW:"):
+            # ppm/36 G12 review: the task ends after the turn, and the CLI carries on by itself with a follow-up turn,
+            # held before any text, so a pick can land while that turn runs and the chat still reads idle.
+            name = last.split(":", 1)[1]
+            while not pathlib.Path(f"/scratch/warm-bgdone-{name}").exists():
+                time.sleep(0.02)
+            send({"type": "system", "subtype": "task_notification", "session_id": session, "uuid": str(uuid.uuid4()),
+                  "task_id": f"bg-{pid}", "status": "completed", "summary": "done"})
+            log(f"/scratch/warm-holding-{name}", {"pid": pid})
+            while not pathlib.Path(f"/scratch/warm-release-{name}").exists():
+                time.sleep(0.02)
+            follow = "follow-up after the task"
+            send({"type": "assistant", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "message": {"id": str(uuid.uuid4()), "type": "message", "role": "assistant", "model": "claude-fixture",
+                              "content": [{"type": "text", "text": follow}], "stop_reason": "end_turn",
+                              "usage": {"input_tokens": 3, "output_tokens": 2}}})
+            send({"type": "result", "subtype": "success", "is_error": False, "session_id": session, "num_turns": 1,
+                  "result": follow, "total_cost_usd": 0.0001, "duration_ms": 5, "duration_api_ms": 4,
+                  "usage": {"input_tokens": 3, "output_tokens": 2, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                  "uuid": str(uuid.uuid4())})
 
 
 worker = threading.Thread(target=run_turns, daemon=True)

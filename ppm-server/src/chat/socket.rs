@@ -1460,7 +1460,8 @@ fn release_warm(server: &Server, handle: &Handle, why_str: &str) -> bool {
 }
 
 /// `release_warm`, also ending a CLI that only background work keeps (`background`): TS `abortQuery` for a pick needs
-/// only an idle chat, so the turn still reading that work ends with it.
+/// only an idle chat, so the answered turn still reading its tasks, or the follow-up turn the CLI opened by itself when
+/// one ended (the chat reads idle until it writes), ends with the CLI.
 fn release_warm_beside(server: &Server, handle: &Handle, why_str: &str, background: bool) -> bool {
     let trace_id = {
         let state = handle.state.lock().unwrap();
@@ -5354,9 +5355,10 @@ impl Turn {
                         self.held_cards.clear();
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
-                    // `release_warm_beside`: a pick changed while the answered turn still reads its background work. TS's
-                    // `abortQuery` ends that stream and the work with it; the next message starts a new CLI.
-                    Some("release_idle") if ended=>{
+                    // `release_warm_beside`: a pick changed while the answered turn still reads its background work, or
+                    // while the CLI's own follow-up turn has not written yet. TS's `abortQuery` ends that stream and the
+                    // work with it, the follow-up unanswered; the next message starts a new CLI.
+                    Some("release_idle") if ended || self.preview.lock().unwrap().background_followup_active=>{
                         if conn.through_host(){super::prompt_turn_binder::forget(&self.id);}
                         conn.cancel().await?;
                         {
