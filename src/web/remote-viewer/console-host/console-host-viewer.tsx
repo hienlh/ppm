@@ -48,13 +48,16 @@ export interface ConsoleHostViewerProps {
   files?: ConsoleHostFileHandlers;
   /** Extra controls over the picture. */
   overlays?: ReactNode;
+  /** The page puts a bar of its own above the viewer that already pads for the notch, so the
+   *  phone screen's control strip must not pad for it again. */
+  belowBar?: boolean;
   /** Where a capped session can send someone for what it may not do (PPM's status of the
    *  console host). Absent: only getting Tailscale is offered. */
   escapeRoutes?: ConsoleHostEscapeRoutes;
 }
 
 export function ConsoleHostViewer({
-  url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays, escapeRoutes,
+  url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays, escapeRoutes, belowBar = false,
 }: ConsoleHostViewerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -217,6 +220,7 @@ export function ConsoleHostViewer({
           onSas={sas}
           overlays={extra}
           controlsTop={<>{controls}{fileButtons}{notices}</>}
+          controlsTopSafeArea={!belowBar}
           onUseDesktopControls={screenSwitch.switchToDesktop}
         />
       ) : (

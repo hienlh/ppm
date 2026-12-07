@@ -29,6 +29,7 @@ import { CURSOR_SIZE_PX } from "./remote-desktop-cursor-size";
 import { RemoteDesktopClipboardNotice } from "./remote-desktop-clipboard-notice";
 import { ViewerStateOverlay, viewerOverlayMessage } from "./remote-viewer-desktop";
 import { MousePointer2 } from "@/lib/icons";
+import { cn } from "@/lib/utils";
 import type { RemoteViewerConnection, RemoteViewerHost, RemoteViewerSettings } from "./remote-viewer-contract";
 
 export interface RemoteViewerMobileProps {
@@ -45,13 +46,16 @@ export interface RemoteViewerMobileProps {
   overlays?: ReactNode;
   /** The host's own controls, in a strip above the stage. */
   controlsTop?: ReactNode;
+  /** The strip is at the top of the screen and pads for the notch. False when the page puts a
+   *  bar of its own above the viewer that already does (PPM's relay view). */
+  controlsTopSafeArea?: boolean;
   /** Switches this device to the desktop screen; offered in More when given
    *  (`useViewerScreenSwitch` gives it only where that screen fits). */
   onUseDesktopControls?: () => void;
 }
 
 export function RemoteViewerMobile({
-  canvasRef, connection, settings, host, onClose, inputEnabled = true, onSas, overlays, controlsTop, onUseDesktopControls,
+  canvasRef, connection, settings, host, onClose, inputEnabled = true, onSas, overlays, controlsTop, controlsTopSafeArea = true, onUseDesktopControls,
 }: RemoteViewerMobileProps) {
   // The strip above and the bar below take their own room: the stage ends where they begin.
   const [topStripRef, topStripHeight] = useElementHeight<HTMLDivElement>();
@@ -156,7 +160,10 @@ export function RemoteViewerMobile({
       {controlsTop && (
         <div
           ref={topStripRef}
-          className="absolute inset-x-0 top-0 z-40 flex flex-wrap items-center gap-1.5 bg-neutral-900 px-2 pb-1.5 pt-[calc(env(safe-area-inset-top,0px)+0.375rem)]"
+          className={cn(
+            "absolute inset-x-0 top-0 z-40 flex flex-wrap items-center gap-1.5 bg-neutral-900 px-2 pb-1.5",
+            controlsTopSafeArea ? "pt-[calc(env(safe-area-inset-top,0px)+0.375rem)]" : "pt-1.5",
+          )}
           data-testid="remote-desktop-mobile-controls-strip"
         >
           {controlsTop}
@@ -326,16 +333,30 @@ export function RemoteViewerMobile({
         </div>
       </div>
 
-      {/* Pushed below the app's top-left device-name pill + the notch safe-area (they overlap a
-          plain top-1 position on the phone). */}
-      <RemoteDesktopStatsOverlay
-        visible={settings.statsVisible}
-        canvasRef={canvasRef}
-        getFrameCount={getFrameCount}
-        getTotalBytes={getTotalBytes}
-        extra={host.statsExtra}
-        positionClassName="left-1 top-[calc(env(safe-area-inset-top,0px)+2.75rem)]"
-      />
+      {/* With a strip above the stage the stats start just under it, however many rows it wraps
+          to; without one they are pushed below the app's top-left device-name pill + the notch
+          safe-area (they overlap a plain top-1 position on the phone). */}
+      {controlsTop ? (
+        <div className="pointer-events-none absolute inset-x-0 h-0" style={{ top: topStripHeight }}>
+          <RemoteDesktopStatsOverlay
+            visible={settings.statsVisible}
+            canvasRef={canvasRef}
+            getFrameCount={getFrameCount}
+            getTotalBytes={getTotalBytes}
+            extra={host.statsExtra}
+            positionClassName="left-1 top-1"
+          />
+        </div>
+      ) : (
+        <RemoteDesktopStatsOverlay
+          visible={settings.statsVisible}
+          canvasRef={canvasRef}
+          getFrameCount={getFrameCount}
+          getTotalBytes={getTotalBytes}
+          extra={host.statsExtra}
+          positionClassName="left-1 top-[calc(env(safe-area-inset-top,0px)+2.75rem)]"
+        />
+      )}
     </div>
   );
 }
