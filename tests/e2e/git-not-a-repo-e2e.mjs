@@ -137,8 +137,9 @@ try {
   record("a real repository is still polled, every read a 200");
 
   // ── 3, 4. Source Control ──────────────────────────────────────────────────────────────────────
+  // The rail's section button carries its label in a hover span, not in an aria-label.
   for (const page of Object.values(pages)) {
-    await page.locator('[aria-label="Git"]').first().click();
+    await page.locator("button").filter({ has: page.locator("span", { hasText: /^Git$/ }) }).first().click();
   }
   for (const key of ["halfInit", "fooled"]) {
     await pages[key].getByText("No git repository in this project", { exact: false }).first().waitFor({ timeout: 15000 });

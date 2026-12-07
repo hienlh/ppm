@@ -15,9 +15,20 @@ export const NOT_A_GIT_REPO_CODE = "NOT_A_GIT_REPO";
 export const NOT_A_GIT_REPO_MESSAGE = "This folder is not a git repository.";
 
 /**
- * True for git's own wording: `fatal: not a git repository (or any of the parent
- * directories): .git`, and the `--git-dir` variant `not a git repository: '<path>'`.
+ * True only for git's "found no repository at all" wording: `fatal: not a git repository
+ * (or any of the parent directories): .git`, or `(or any parent up to mount point …)` when
+ * the search stopped at a filesystem boundary.
+ *
+ * Not the bare phrase. A valid repository whose submodule lost its git directory makes
+ * `git status` fail with `fatal: not a git repository: s/../.git/modules/s` — the
+ * repository is fine and `git log` and `git blame` still answer, so calling the whole
+ * project "not a repository" (and stopping every poll on it) would hide a working one.
+ * A `.git` file naming a missing git directory is the same wording, and discovery and the
+ * `?repo=` guard already refuse that case before git runs.
+ *
+ * English only: git's messages follow the host's locale, and on a localised git this
+ * answers false, which leaves the old behaviour (a 500) in place.
  */
 export function isNotAGitRepoMessage(message: string): boolean {
-  return /\bnot a git repository\b/i.test(message);
+  return /not a git repository \(or any (?:of the parent directories|parent up to mount point)/i.test(message);
 }

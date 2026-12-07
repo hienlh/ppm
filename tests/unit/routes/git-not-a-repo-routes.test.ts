@@ -81,6 +81,8 @@ describe("a folder git does not recognise", () => {
       expect(body.ok).toBe(false);
       expect(body.code).toBe(NOT_A_GIT_REPO_CODE);
       expect(body.error).toBe("This folder is not a git repository.");
+      // git's own words are kept beside the plain message.
+      expect(body.detail).toContain("not a git repository (or any");
     });
 
     it(`answers /git/blame the same way for ${label}`, async () => {
@@ -142,8 +144,54 @@ describe("gitFailure", () => {
     expect(body.code).toBeUndefined();
   });
 
-  it("recognises git's --git-dir wording too", async () => {
-    const res = await route(new Error("fatal: not a git repository: '/x/.git'")).request("/");
+  it("recognises the search stopping at a filesystem boundary", async () => {
+    const res = await route(new Error("fatal: not a git repository (or any parent up to mount point /mnt)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).")).request("/");
     expect(res.status).toBe(409);
+  });
+
+  it("keeps a submodule's missing git directory a 500: the repository itself is fine", async () => {
+    const res = await route(new Error("fatal: not a git repository: s/../.git/modules/s")).request("/");
+    expect(res.status).toBe(500);
+    expect((await res.json()).error).toBe("fatal: not a git repository: s/../.git/modules/s");
+  });
+});
+
+describe("a valid repository whose submodule lost its git directory", () => {
+  // `git status` fails there with "not a git repository: s/../.git/modules/s", yet the
+  // repository works: calling the project "not a repository" would stop every poll on it.
+  let superproject: string;
+  beforeAll(() => {
+    const lib = join(scratch, "lib");
+    mkdirSync(lib);
+    git(lib, "init", "-q", "-b", "main");
+    writeFileSync(join(lib, "x.txt"), "x\n");
+    git(lib, "add", "x.txt");
+    git(lib, "commit", "-q", "-m", "lib");
+    superproject = join(scratch, "super");
+    mkdirSync(superproject);
+    git(superproject, "init", "-q", "-b", "main");
+    writeFileSync(join(superproject, "a.txt"), "a\n");
+    git(superproject, "add", "a.txt");
+    git(superproject, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "s");
+    git(superproject, "commit", "-q", "-m", "with submodule");
+    rmSync(join(superproject, ".git", "modules", "s"), { recursive: true, force: true });
+  });
+
+  it("is still discovered as a repository", async () => {
+    const { body } = await get(superproject, "/repos");
+    expect(body.data.rootIsRepo).toBe(true);
+  });
+
+  it("answers /git/status with git's own error, not NOT_A_GIT_REPO", async () => {
+    const { status, body } = await get(superproject, "/status");
+    expect(status).toBe(500);
+    expect(body.code).toBeUndefined();
+    expect(body.error).toContain("modules");
+  });
+
+  it("still answers /git/blame", async () => {
+    const { status, body } = await get(superproject, "/blame?path=a.txt");
+    expect(status).toBe(200);
+    expect(body.ok).toBe(true);
   });
 });
