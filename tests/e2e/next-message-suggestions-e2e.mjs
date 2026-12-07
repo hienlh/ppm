@@ -325,6 +325,8 @@ try {
     assert.equal(await chip.getAttribute("aria-label"), `Use suggestion: ${SUGGESTION}`);
     assert.ok((await chip.textContent()).includes(SUGGESTION));
     assert.equal(await page.locator("[data-composer-suggestion]:visible").count(), 0, "a phone shows the chip, not ghost text");
+    // The answer is drawn by a lazily loaded renderer: wait for its words before the picture.
+    await page.getByText("The parser now accepts trailing commas").first().waitFor({ state: "visible", timeout: 15000 });
     await page.screenshot({ path: join(shots, "phone-390-chip.png") });
 
     const turnsBefore = turnsOf(await state(), sessionId).length;

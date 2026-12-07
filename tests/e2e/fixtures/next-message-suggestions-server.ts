@@ -79,6 +79,10 @@ const { FEATURE_INTROS } = await import("../../../src/shared/feature-intros");
 const suggestIntro = FEATURE_INTROS.find((i) => i.setting === "next_message_suggestions");
 if (!suggestIntro) throw new Error("The next-message suggestions introduction is not in FEATURE_INTROS");
 process.env.PPM_FIXTURE_LEAVE_INTROS = [process.env.PPM_FIXTURE_LEAVE_INTROS, suggestIntro.id].filter(Boolean).join(",");
+// Loaded whole before the answers: answering the card desk starts an un-awaited import of the
+// bridge, and importing it again while that one is still evaluating handed back uninitialised
+// bindings under Bun 1.3.13 ("Cannot access 'assistantTelegramBridge' before initialization").
+await import("../../../src/services/assistant-telegram/assistant-telegram.service");
 await (await import("./answer-feature-intros")).answerFeatureIntrosAtStartup("off");
 const { answerFeatureIntro } = await import("../../../src/services/feature-intros.service");
 const answered = answerFeatureIntro(suggestIntro.id, "on");
@@ -101,6 +105,7 @@ const telegram = await setupFakeTelegram({ resuming: false });
 
 // ── Scripted providers ─────────────────────────────────────────────────────────────────────
 const { MockProvider } = await import("../../../src/providers/mock-provider");
+const { SUGGESTION_SYSTEM_PROMPT } = await import("../../../src/services/next-message-suggestions/suggestion-prompt");
 const { providerRegistry } = await import("../../../src/providers/registry");
 type ChatMessage = import("../../../src/providers/provider.interface").ChatMessage;
 type SendOpts = import("../../../src/providers/provider.interface").SendMessageOpts;
@@ -181,8 +186,13 @@ class ClaudeGuardProvider extends MockProvider {
   override id = "claude";
   override name = "Claude (refused in this e2e)";
 
-  override async completeOnce(input: { prompt: string }): Promise<{ text: string; costUsd: number; inputTokens: number; outputTokens: number }> {
-    throw unexpectedCall("claude.completeOnce", input.prompt.slice(0, 120));
+  override async completeOnce(input: { prompt: string; systemPrompt?: string }): Promise<{ text: string; costUsd: number; inputTokens: number; outputTokens: number }> {
+    // Every call is refused. Only a suggestion reaching Claude fails the run: other PPM features
+    // ask Claude on their own (the Logs window sorts the day's errors when the app opens), and
+    // that is not what this suite tests.
+    if (input.systemPrompt === SUGGESTION_SYSTEM_PROMPT) throw unexpectedCall("claude.completeOnce", input.prompt.slice(0, 120));
+    console.log(`[fixture] refused a non-suggestion Claude one-shot: ${input.prompt.slice(0, 60).replace(/\s+/g, " ")}`);
+    throw new Error("Claude is not available in this e2e");
   }
 
   override async *sendMessage(sessionId: string): AsyncIterable<ChatEvent> {

@@ -12,12 +12,12 @@ import { createLogger } from "../logger.ts";
 import { getPpmDir } from "../ppm-dir.ts";
 import { readSystemCommit } from "../system-commit.ts";
 import { turnSecretScrubber } from "../vault/turn-secret-scrubber.ts";
-import { providerRegistry } from "../../providers/registry.ts";
 import { belowFreeGB, memoryGuardSettings } from "../../shared/memory-guard.ts";
 import { redactLogText } from "../../shared/log-redact.ts";
 import { resolveSuggestionSettings, type NextMessageSuggestionClearedEvent, type NextMessageSuggestionEvent } from "../../shared/next-message-suggestions.ts";
 import { fileBudgetStore, localDay, SuggestionBudget } from "./suggestion-budget.ts";
 import { NextMessageSuggestionService } from "./next-message-suggestions.service.ts";
+import type { SuggestionProvider } from "./suggestion-target.ts";
 
 const log = createLogger("suggestions");
 let service: NextMessageSuggestionService | null = null;
@@ -29,6 +29,12 @@ export interface SuggestionChatHooks {
   liveMode(sessionId: string): string | undefined;
   /** The chat is a design session. */
   isDesign(sessionId: string): boolean;
+  /**
+   * A registered provider. Passed in rather than imported: the Telegram bridge reads this module,
+   * and a static import of the provider registry from here closed an import cycle back to the bridge
+   * (`Cannot access 'assistantTelegramBridge' before initialization` in the e2e fixture).
+   */
+  provider(id: string): SuggestionProvider | undefined;
 }
 
 export function suggestionSettings() {
@@ -48,7 +54,7 @@ export function startNextMessageSuggestions(hooks: SuggestionChatHooks): NextMes
     liveState: (id) => chatControl()?.liveState(id) ?? null,
     hasBackgroundWork: hooks.hasBackgroundWork,
     sessionFacts: (id) => ({ planMode: hooks.liveMode(id) === "plan", design: hooks.isDesign(id) }),
-    provider: (id) => providerRegistry.get(id),
+    provider: hooks.provider,
     publish: hooks.publish,
     // Vault values held for the chat first, then anything shaped like a secret, a home path or an email.
     scrub: (text, id) => redactLogText(turnSecretScrubber.scrub(text, id), { home: true, email: true, chats: false, projects: [] }),

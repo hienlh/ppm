@@ -3314,6 +3314,7 @@ startNextMessageSuggestions({
   isDesign: (sessionId) => {
     try { return !!getSessionDesignSlug(sessionId); } catch { return false; }
   },
+  provider: (id) => providerRegistry.get(id),
 });
 
 /** The suggestion a (re)connecting browser should show, only while the chat is idle. */
