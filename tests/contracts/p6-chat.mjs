@@ -171,6 +171,11 @@ for(const [port,home,file,sql] of [
     const pickFrames=await thinkTurn("Thinking picked on",{thinking:true});
     assert.equal(pickFrames.filter(f=>f.type==="thinking").map(f=>f.content).join(""),"\n\nWeighing the question.\n\nThen the answer.","the chat's pick on "+port+": "+pickFrames.map(f=>f.type).join(","));
     console.log("PASS port",port,"Codex chat's own thinking pick wins over the provider's 0");
+    // Put the provider's setting back as it was, so nothing after this case runs with thinking off.
+    const restore=await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({providers:{codex:{thinking_budget_tokens:null}}})});
+    assert.equal(restore.status,200,await restore.text());
+    const after=await (await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{headers:{Authorization:"Bearer "+token}})).json();
+    assert.notEqual((after.data??after).providers?.codex?.thinking_budget_tokens,0,"codex thinking budget restored on "+port);
   }
 
 }

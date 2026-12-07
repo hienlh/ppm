@@ -17,12 +17,18 @@ pub(crate) fn stored(db: &Connection, id: &str) -> rusqlite::Result<Option<i64>>
     db.query_row("SELECT budget FROM chat_thinking_budgets WHERE id=?1", [id], |r| r.get(0)).optional()
 }
 
-/// TS `setSessionThinking`, for a chat that has a row (as `chat_permission_modes` is written).
+/// TS `setSessionThinking`: an upsert for any id, whether or not the chat has a row yet.
 pub(crate) fn store(db: &Connection, id: &str, budget: i64) -> rusqlite::Result<()> {
     db.execute(
-        "INSERT OR REPLACE INTO chat_thinking_budgets(id,budget) SELECT id,?2 FROM chat_sessions WHERE id=?1",
+        "INSERT INTO chat_thinking_budgets(id,budget) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET budget=excluded.budget",
         rusqlite::params![id, budget],
     )?;
+    Ok(())
+}
+
+/// TS `deleteSessionMetadata`: the pick goes with the chat (the table no longer cascades from `chat_sessions`).
+pub(crate) fn forget(db: &Connection, id: &str) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM chat_thinking_budgets WHERE id=?1", [id])?;
     Ok(())
 }
 

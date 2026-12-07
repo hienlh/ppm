@@ -336,7 +336,8 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS other_chat_providers(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,provider TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS chat_turn_stops(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,stop TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS chat_permission_modes(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,mode TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS chat_thinking_budgets(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,budget INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS chat_thinking_budgets(id TEXT PRIMARY KEY,budget INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS chat_model_picks(id TEXT PRIMARY KEY,model TEXT,effort TEXT);
         CREATE TABLE IF NOT EXISTS claude_started_sessions(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS session_bookmarks(session_id TEXT NOT NULL,turn_id TEXT NOT NULL,turn_n INTEGER,label TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(session_id,turn_id));
         CREATE TABLE IF NOT EXISTS git_discards(repo TEXT NOT NULL,id TEXT NOT NULL,at INTEGER NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(repo,id));
@@ -404,6 +405,18 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     }
     db.execute_batch(include_str!("group_chat/schema.sql"))?;
     db.execute_batch(include_str!("schedules/schema.sql"))?;
+    // TS `setSessionThinking` upserts for any id, with no chat row required: the first build of this table
+    // referenced `chat_sessions`, so a database created then is rebuilt without that reference (ppm/31).
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('chat_thinking_budgets'))", [], |r| r.get::<_, bool>(0))? {
+        db.execute_batch(
+            "BEGIN;
+             CREATE TABLE chat_thinking_budgets_ppm31(id TEXT PRIMARY KEY,budget INTEGER NOT NULL);
+             INSERT INTO chat_thinking_budgets_ppm31(id,budget) SELECT id,budget FROM chat_thinking_budgets;
+             DROP TABLE chat_thinking_budgets;
+             ALTER TABLE chat_thinking_budgets_ppm31 RENAME TO chat_thinking_budgets;
+             COMMIT;",
+        )?;
+    }
     if version < SCHEMA_VERSION {
         db.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
     }
@@ -737,6 +750,33 @@ mod tests {
         assert!(created.is_some_and(|c| !c.is_empty()));
         drop(upgraded);
         // a second open (columns already there) is a no-op
+        open(dir.path()).expect("reopen");
+    }
+
+    #[test]
+    fn open_rebuilds_a_chat_thinking_budgets_table_that_referenced_chat_sessions_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = open(dir.path()).unwrap();
+            // The table as the first build of the thinking pick made it (ppm/30).
+            db.execute_batch(
+                "DROP TABLE chat_thinking_budgets;
+                 CREATE TABLE chat_thinking_budgets(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,budget INTEGER NOT NULL);
+                 INSERT INTO chat_sessions(id,project,title,created) VALUES('c1',NULL,'Chat','2026-12-06T00:00:00Z');
+                 INSERT INTO chat_thinking_budgets VALUES('c1',-1);",
+            )
+            .unwrap();
+        }
+        let db = open(dir.path()).unwrap();
+        let fks: i64 = db.query_row("SELECT count(*) FROM pragma_foreign_key_list('chat_thinking_budgets')", [], |r| r.get(0)).unwrap();
+        assert_eq!(fks, 0);
+        assert_eq!(crate::chat::session_thinking::stored(&db, "c1").unwrap(), Some(-1));
+        // TS `setSessionThinking` keeps a pick for an id with no chat row (a draft chat), and replaces one.
+        crate::chat::session_thinking::store(&db, "draft", 0).unwrap();
+        crate::chat::session_thinking::store(&db, "c1", 0).unwrap();
+        assert_eq!(crate::chat::session_thinking::stored(&db, "draft").unwrap(), Some(0));
+        assert_eq!(crate::chat::session_thinking::stored(&db, "c1").unwrap(), Some(0));
+        drop(db);
         open(dir.path()).expect("reopen");
     }
 

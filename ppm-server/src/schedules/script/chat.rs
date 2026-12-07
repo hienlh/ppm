@@ -237,6 +237,7 @@ async fn settle(s: Server, p: Settle, outcome: Outcome) -> Value {
     let kept = api::db(s, move |db| {
         if empty {
             db.execute("DELETE FROM chat_sessions WHERE id=?", [&id])?;
+            crate::chat::session_picks::forget(db, &id)?;
             db.execute("DELETE FROM schedule_chats WHERE schedule_id=? AND key=?", rusqlite::params![schedule, key])?;
             return Ok(false);
         }

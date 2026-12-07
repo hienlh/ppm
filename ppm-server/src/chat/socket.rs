@@ -1585,6 +1585,14 @@ fn live_mode_of(project: &str, mode: &str) -> String {
 
 #[derive(Default)]
 struct Preview {
+    /// TS `entry.turnEvents`: the running turn's numbered events, replayed to a socket that reconnects or asks to
+    /// `resync` mid-turn (`sendTurnEvents`); emptied when a turn starts and at its `done`.
+    turn_events: Vec<Value>,
+    /// TS `entry.nestedBuffered`: how many of them a nested agent's children took.
+    nested_buffered: usize,
+    /// TS `entry.currentUserMessage` / `currentClientMessageId`: the message the running turn answers.
+    turn_user_message: Option<Value>,
+    turn_client_message_id: Option<String>,
     canonical: Option<String>,
     turn_id: Option<String>,
     /// When the phase last left idle (ms since epoch); cleared when it returns to idle.
@@ -2330,6 +2338,55 @@ fn assistant_permissions_restart_fires_immediately_when_idle_and_defers_while_bu
 }
 
 impl Preview {
+    /// TS `bufferAndBroadcast` (and `emitNestedChild`'s share for a nested agent's children): kept up to
+    /// `MAX_TURN_EVENTS`, a `tool_result` also written onto its `tool_use` so a replay that lost it still shows it; a
+    /// `done` empties the buffer for the next turn.
+    fn buffer_turn_event(&mut self, event: &Value) {
+        const MAX_TURN_EVENTS: usize = 10_000;
+        const MAX_NESTED_TURN_EVENTS: usize = 2_000;
+        let nested = event.get("parentToolUseId").is_some_and(|p| !p.is_null());
+        if !(nested && self.nested_buffered >= MAX_NESTED_TURN_EVENTS) {
+            if nested {
+                self.nested_buffered += 1;
+            }
+            if self.turn_events.len() < MAX_TURN_EVENTS {
+                self.turn_events.push(event.clone());
+            }
+            if event["type"] == "tool_result" {
+                if let Some(id) = event["toolUseId"].as_str() {
+                    if let Some(used) = self.turn_events.iter_mut().rev().find(|e| e["type"] == "tool_use" && e["toolUseId"] == id) {
+                        let mut result = json!({"output":event["output"],"isError":event["isError"],"exitCode":event["exitCode"]});
+                        if crate::assistant::card_store::truthy(&event["autoApproved"]) {
+                            result["autoApproved"] = event["autoApproved"].clone();
+                        }
+                        // `undefined` fields are left out of TS's JSON.
+                        result.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+                        used["result"] = result;
+                    }
+                }
+            }
+        }
+        if event["type"] == "done" {
+            self.clear_turn_events();
+        }
+    }
+    fn clear_turn_events(&mut self) {
+        self.turn_events.clear();
+        self.nested_buffered = 0;
+    }
+    /// TS `sendTurnEvents`: the running turn so far, as one authoritative snapshot; `None` with nothing buffered.
+    fn turn_events_frame(&self, stream_seq: u64) -> Option<Value> {
+        let last = self.turn_events.last()?["streamSeq"].as_u64().unwrap_or(0);
+        let mut frame = json!({"type":"turn_events","events":self.turn_events,"userMessage":self.turn_user_message.clone().unwrap_or(Value::Null)});
+        if let Some(id) = &self.turn_client_message_id {
+            frame["clientMessageId"] = json!(id);
+        }
+        frame["streamSeq"] = json!(stream_seq);
+        if last < stream_seq {
+            frame["truncated"] = json!(true);
+        }
+        Some(frame)
+    }
     fn reset_answer(&mut self) {
         self.final_text.clear();
         self.final_units = 0;
@@ -3483,39 +3540,41 @@ async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Pr
         } else {
             (None, None)
         };
-        let p_model = ai["providers"][prov_id]["model"]
+        // `sessionProviderConfig`: the provider's settings over a new install's defaults (Claude: opus, high).
+        let cfg = super::prepare::config(db)?;
+        let p_model = cfg["providers"][prov_id]["model"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let p_effort = ai["providers"][prov_id]["effort"]
+        let p_effort = cfg["providers"][prov_id]["effort"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        // `resolveSessionModel`/`resolveSessionEffort`: the chat's own pick first.
+        let (s_model, s_effort) = super::session_picks::stored(db, &mode_session)?;
         // `greetingPermission`: what a message carrying no mode runs in when nothing is stored — shown, never sent.
-        let default_mode = super::permission_mode::chat_default_mode(db, &super::prepare::config(db)?, &mode_session, prov_id).0;
+        let default_mode = super::permission_mode::chat_default_mode(db, &cfg, &mode_session, prov_id).0;
         // `resolveSessionThinkingEnabled`: the chat's own pick, else the provider's budget.
         let thinking = super::session_thinking::enabled(super::session_thinking::stored(db, &mode_session)?, &ai["providers"][prov_id]);
-        Ok((a_model.or(p_model), a_effort.or(p_effort), default_mode, thinking))
+        Ok((s_model.or(a_model).or(p_model), s_effort.or(a_effort).or(p_effort), default_mode, thinking))
     })
     .await
     {
         initial["defaultPermissionMode"] = json!(default_mode);
         // TS greets a new entry without `thinking` (`ws/chat.ts`, the new-entry greeting); a reconnect, `ready`/`resync`
         // and a `set_thinking` answer carry it. A greeting of a live chat after its first has `mcpNeedsAuth`.
-        if initial.get("mcpNeedsAuth").is_some() {
+        let later = initial.get("mcpNeedsAuth").is_some();
+        if later {
             initial["thinking"] = json!(thinking);
         }
-        if initial.get("model").is_none_or(Value::is_null) {
-            if let Some(m) = def_model {
-                initial["model"] = json!(m);
-            }
+        if let Some(m) = def_model {
+            initial["model"] = json!(m);
         }
-        if initial.get("effort").is_none_or(Value::is_null) {
-            if let Some(e) = def_effort {
-                initial["effort"] = json!(e);
-            }
+        // The new-entry greeting carries the model but no effort; every later one, and each pick's answer, both.
+        if let Some(e) = def_effort.filter(|_| later) {
+            initial["effort"] = json!(e);
         }
     }
 }
@@ -3561,6 +3620,44 @@ async fn attach_idle_only(mut ws: WebSocket, session: IdleOnlySession, server: S
     }
 }
 
+/// TS `resolveEffortStatus` before the CLI has said anything (`estimateEffortStatus`): what overrides the chat's effort
+/// in the settings files and the environment, for its model; nothing for other providers.
+async fn add_effort_status(server: &Server, h: &Handle, state: &mut Value) {
+    let status = if h.provider == Provider::Claude {
+        let (s, project, model) = (server.clone(), h.project_path.clone(), state["model"].as_str().map(str::to_owned));
+        api::db(server.clone(), move |_| super::effort::claude_status(&s, Some(&project), model.as_deref()))
+            .await
+            .map(|v| v["status"].clone())
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    state["effortStatus"] = status;
+}
+
+/// TS `sendTurnEvents` for a chat that is not idle, read under the state lock the events are numbered under.
+fn turn_events_snapshot(h: &Handle) -> Option<Value> {
+    let state = h.state.lock().unwrap();
+    if state["phase"] == "idle" {
+        return None;
+    }
+    h.preview.lock().unwrap().turn_events_frame(state["streamSeq"].as_u64().unwrap_or(0))
+}
+
+/// The `session_state` TS answers `set_model`, `set_effort` and `set_thinking` with: that field set, the picks resolved.
+async fn pick_answer(server: &Server, h: &Handle, assistant: bool) -> Value {
+    let mut state = h.state.lock().unwrap().clone();
+    enrich_initial_state(server, &mut state, h.provider, assistant).await;
+    add_effort_status(server, h, &mut state).await;
+    let mut reply = json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
+    for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking"] {
+        if let Some(value) = state.get(key) {
+            reply[key] = value.clone();
+        }
+    }
+    reply
+}
+
 async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::GrantScope, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool,has_query_origin:bool) {
     use crate::assistant::{device_broker,requesting_device::Client};
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
@@ -3583,13 +3680,27 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
         }
         initial
     };
+    let reconnect = initial.get("mcpNeedsAuth").is_some();
     enrich_initial_state(&server, &mut initial, h.provider, assistant).await;
+    if reconnect {
+        add_effort_status(&server, &h, &mut initial).await;
+    }
     if ws
         .send(Message::Text(initial.to_string().into()))
         .await
         .is_err()
     {
         return;
+    }
+    // A socket joining a chat that is mid-turn gets the turn so far (TS sends it right after the reconnect greeting).
+    let mut replayed_through = 0u64;
+    if reconnect {
+        if let Some(frame) = turn_events_snapshot(&h) {
+            replayed_through = frame["streamSeq"].as_u64().unwrap_or(0);
+            if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
+                return;
+            }
+        }
     }
     loop {
         tokio::select! {
@@ -3699,29 +3810,77 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 continue;
                             }
                             server.assistant_approvals.withdraw_session(&session,crate::assistant::approval_broker::TYPED_INSTEAD);
-                            // A thinking pick made on a draft chat rides along on its message and is kept like the toggle's.
-                            if let Some(on)=v["thinking"].as_bool(){
+                            // A message's model, effort and thinking picks are kept for the chat (`ws/chat.ts`, the message's
+                            // `model`/`effort`/`thinking`), before the turn reads them.
+                            {
                                 let id=session.clone();
-                                let _=api::db(server.clone(),move|db|Ok(super::session_thinking::store(db,&id,super::session_thinking::budget_of(on))?)).await;
+                                let msg=json!({"model":v["model"],"effort":v["effort"],"thinking":v["thinking"]});
+                                if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_from_message(db,&id,&msg)?)).await{
+                                    eprintln!("[chat] session={session} could not save its message's picks: {}",e.1);
+                                }
                             }
+                        }
+                        Some("ready"|"resync")=>{
+                            // TS: `session_state` again (a tunnel may have lost the greeting), then the running turn so far.
+                            let mut state=h.state.lock().unwrap().clone();
+                            enrich_initial_state(&server,&mut state,h.provider,assistant).await;
+                            add_effort_status(&server,&h,&mut state).await;
+                            let mut reply=json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
+                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","aiApproved","turnBindings","boundPermissionMode"]{
+                                if let Some(value)=state.get(key){reply[key]=value.clone();}
+                            }
+                            if reply["phase"]!="idle"{reply["turnStop"]=Value::Null;}
+                            if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
+                            if let Some(frame)=turn_events_snapshot(&h){
+                                replayed_through=frame["streamSeq"].as_u64().unwrap_or(0);
+                                if ws.send(Message::Text(frame.to_string().into())).await.is_err(){return}
+                            }
+                            continue;
                         }
                         Some("set_thinking")=>{
                             // TS `set_thinking`: on = adaptive, off = 0, kept for the chat and winning over the provider's
                             // setting. A kept CLI started with the other pick is not reused by the next turn
                             // (`claude_warm::mismatch_reason`), as TS aborts an idle stream.
-                            let on=v["enabled"].as_bool().unwrap_or(false);
+                            // `parsed.enabled ? THINKING_ADAPTIVE : 0`: any truthy value is on, as in JavaScript.
+                            let on=crate::assistant::card_store::truthy(&v["enabled"]);
                             let id=session.clone();
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_thinking::store(db,&id,super::session_thinking::budget_of(on))?)).await{
                                 eprintln!("[chat] session={session} could not save its thinking pick: {}",e.1);
                             }
                             eprintln!("[chat] session={session} thinking {}",if on {"on"} else {"off"});
-                            let mut state=h.state.lock().unwrap().clone();
-                            enrich_initial_state(&server,&mut state,h.provider,assistant).await;
-                            // The fields TS's `set_thinking` answer carries.
-                            let mut reply=json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
-                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking"]{
-                                if let Some(value)=state.get(key){reply[key]=value.clone();}
+                            let reply=pick_answer(&server,&h,assistant).await;
+                            if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
+                            continue;
+                        }
+                        Some("set_model")=>{
+                            // TS `set_model`: kept for the chat and shown at once; a kept CLI started on the other model is
+                            // not reused by the next turn (`claude_warm::mismatch_reason`), as TS aborts an idle stream.
+                            let Some(model)=v["model"].as_str().filter(|m|!m.is_empty()).map(str::to_owned) else {
+                                if ws.send(Message::Text(json!({"type":"error","message":"model is required"}).to_string().into())).await.is_err(){return}
+                                continue;
+                            };
+                            let (id,m)=(session.clone(),model.clone());
+                            if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_model(db,&id,&m)?)).await{
+                                eprintln!("[chat] session={session} could not save its model: {}",e.1);
                             }
+                            eprintln!("[chat] session={session} model switched to {model}");
+                            let reply=pick_answer(&server,&h,assistant).await;
+                            if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
+                            continue;
+                        }
+                        Some("set_effort")=>{
+                            // TS `set_effort`: only a level the CLI takes ("extra" is the UI's label for xhigh).
+                            let Some(effort)=super::session_picks::valid_effort(&v["effort"]).map(str::to_owned) else {
+                                let message=format!("effort must be one of: {}",super::session_picks::EFFORT_LEVELS.join(", "));
+                                if ws.send(Message::Text(json!({"type":"error","message":message}).to_string().into())).await.is_err(){return}
+                                continue;
+                            };
+                            let (id,e)=(session.clone(),effort.clone());
+                            if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_effort(db,&id,&e)?)).await{
+                                eprintln!("[chat] session={session} could not save its effort: {}",e.1);
+                            }
+                            eprintln!("[chat] session={session} effort switched to {effort}");
+                            let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
                             continue;
                         }
@@ -3731,7 +3890,12 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                 },
                 Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return,_=>{}
             },
-            output=rx.recv()=>match output{Ok(v)=>if ws.send(Message::Text(v.to_string().into())).await.is_err(){return},Err(_)=>return}
+            output=rx.recv()=>match output{
+                // A frame the replay just sent already holds is not sent again.
+                Ok(v) if v["streamSeq"].as_u64().is_some_and(|seq|seq<=replayed_through)=>{}
+                Ok(v)=>if ws.send(Message::Text(v.to_string().into())).await.is_err(){return},
+                Err(_)=>return
+            }
         }
     }
 }
@@ -4470,6 +4634,7 @@ impl Turn {
             let seq = s["streamSeq"].as_u64().unwrap_or(0) + 1;
             s["streamSeq"] = json!(seq);
             event["streamSeq"] = json!(seq);
+            self.preview.lock().unwrap().buffer_turn_event(&event);
         }
         if event["type"].as_str() == Some("session_migrated") {
             if let (Some(old), Some(new)) = (event["oldSessionId"].as_str(), event["newSessionId"].as_str()) {
@@ -4711,6 +4876,8 @@ impl Turn {
             .filter(|s| !s.is_empty())
             .or(assistant_effort.as_deref())
             .or(provider["effort"].as_str().filter(|s| !s.is_empty()))
+            // A new install's default (`DEFAULT_CONFIG`: high) when the settings name no effort at all.
+            .or_else(|| provider.get("effort").is_none().then_some("high"))
             .filter(|e| crate::assistant::persona::EFFORT_LEVELS.contains(e))
             .map(str::to_owned);
         let policy=binding.get("toolPolicy").filter(|v|!v.is_null());
@@ -6247,8 +6414,20 @@ async fn run(
                 preview.next_origin=None;
                 preview.turn_client_ids = if delivery.is_empty() { Vec::new() } else { vec![delivery.clone()] };
                 preview.reset_answer();
+                preview.clear_turn_events();
+                preview.turn_user_message = Some(msg["content"].clone());
+                preview.turn_client_message_id = (!delivery.is_empty()).then(|| delivery.clone());
             }
             turn.server.collab_unread.taken(&delivery);
+            // Every turn runs on the chat's picks (TS `entry.model`, `getSessionEffort`), whoever sent the message.
+            let mut msg=msg;
+            {
+                let id=turn.id.clone();
+                match api::db(turn.server.clone(),move|db|Ok(super::session_picks::stored(db,&id)?)).await{
+                    Ok((model,effort))=>super::session_picks::apply_to_turn(&mut msg,model,effort),
+                    Err(e)=>eprintln!("[chat] session={} could not read its model and effort picks: {}",turn.id,e.1),
+                }
+            }
             let owner=msg["_extension"].as_str().map(str::to_owned);
             let budget=msg["timeoutMs"].as_u64().unwrap_or(1_800_000);
             let execute=async{match provider {
@@ -6262,6 +6441,8 @@ async fn run(
                 turn.server.headless.release(&owner,&turn.id);
                 result.unwrap_or_else(|_|Err(io::Error::other(format!("Headless turn cancelled: exceeded the {}s wall-clock budget",budget/1000))))
             }else{execute.await};
+            // The turn is over however it ended (TS empties `turnEvents` when its consumer ends too).
+            turn.preview.lock().unwrap().clear_turn_events();
             turn.server.spawn_slots.finish(&turn.project,&turn.id);
             turn.server.collab_waits.turn_ended(&turn.id,&delivery);
             turn.server.assistant_approvals.withdraw_session(&turn.id,crate::assistant::approval_broker::TURN_ENDED);
