@@ -28,6 +28,7 @@ mod ai_resources;
 mod card_files;
 mod bootstrap;
 mod terminal;
+mod agent_transcript;
 mod api;
 mod body;
 mod basic;

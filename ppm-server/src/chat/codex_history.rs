@@ -1422,6 +1422,243 @@ pub(crate) fn pre_compact(file: &str, requested_cwd: Option<&str>, before: Optio
     Err("Transcript changed while it was read".into())
 }
 
+// ---- the live Agent-session window's line-fed reader (`codex-rollout-tail-parser.ts`)
+
+/// One step of a rollout's tail; `replace` when it reuses a `toolUseId` already emitted.
+pub(crate) struct TailEvent {
+    pub ev: Value,
+    pub ts: i64,
+    pub replace: bool,
+}
+
+pub(crate) struct TailFeed {
+    pub events: Vec<TailEvent>,
+    /// The file rewrote its history (compaction, rollback): re-read it from byte 0.
+    pub reset: bool,
+    /// Threads spawned on this line, so their rollouts can be tailed beside this one.
+    pub links: Vec<String>,
+}
+
+/// First cli_version writing `item_completed` instead of the legacy `response_item` pairs.
+const FIRST_ITEM_EVENTS_CLI_VERSION: &str = "0.154.0";
+
+/// `isOlderThan`: dotted parts compared as `Number.parseInt(n) || 0`.
+fn older_than(version: &str, floor: &str) -> bool {
+    let parts = |v: &str| {
+        v.split('.')
+            .map(|n| {
+                let t = n.trim_start();
+                let (sign, digits) = match t.strip_prefix('-') {
+                    Some(rest) => (-1, rest),
+                    None => (1, t.strip_prefix('+').unwrap_or(t)),
+                };
+                sign * digits.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<i64>().unwrap_or(0)
+            })
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (parts(version), parts(floor));
+    for i in 0..a.len().max(b.len()) {
+        let d = a.get(i).copied().unwrap_or(0) - b.get(i).copied().unwrap_or(0);
+        if d != 0 {
+            return d < 0;
+        }
+    }
+    false
+}
+
+/// Flat steps from ONE rollout, line by line, in the order they were written: no turn grouping, so history rendering is untouched.
+/// Only a file's first `session_meta` describes it (a child writes its parent's second).
+#[derive(Default)]
+pub(crate) struct RolloutTailParser {
+    header_seen: bool,
+    legacy: bool,
+    seen_ids: HashSet<String>,
+    last_ts: i64,
+}
+
+impl RolloutTailParser {
+    fn push(&mut self, out: &mut Vec<TailEvent>, ev: Value, ts: i64) {
+        if let Some(id) = ev["toolUseId"].as_str().filter(|s| !s.is_empty()) {
+            if !self.seen_ids.insert(id.to_owned()) {
+                out.push(TailEvent { ev, ts, replace: true });
+                return;
+            }
+        }
+        out.push(TailEvent { ev, ts, replace: false });
+    }
+
+    /// One complete line (already trimmed and non-empty).
+    pub(crate) fn feed_line(&mut self, line: &str) -> TailFeed {
+        let mut out = Vec::new();
+        let mut links: Vec<String> = Vec::new();
+        let mut reset = false;
+        let Ok(rec) = serde_json::from_str::<Value>(line) else {
+            return TailFeed { events: out, reset, links };
+        };
+        let p = match field(&rec, "payload") {
+            Some(v) if !v.is_null() => v.clone(),
+            _ => json!({}),
+        };
+        let ts = match rec["timestamp"].as_str().and_then(|t| t.parse::<jiff::Timestamp>().ok()) {
+            Some(t) => {
+                self.last_ts = t.as_millisecond();
+                self.last_ts
+            }
+            None => self.last_ts,
+        };
+        let kind = rec["type"].as_str().unwrap_or("");
+        let ptype = field(&p, "type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "session_meta" => {
+                if !self.header_seen {
+                    self.header_seen = true;
+                    self.legacy = field(&p, "cli_version").and_then(Value::as_str).is_some_and(|v| !v.is_empty() && older_than(v, FIRST_ITEM_EVENTS_CLI_VERSION));
+                }
+            }
+            "compacted" => {
+                self.seen_ids.clear();
+                reset = true;
+            }
+            "event_msg" if ptype == "thread_rolled_back" => {
+                self.seen_ids.clear();
+                reset = true;
+            }
+            "event_msg" if ptype == "user_message" => {
+                if let Some(m) = field(&p, "message").and_then(Value::as_str) {
+                    self.push(&mut out, json!({"type": "text", "content": strip_shared_context(m)}), ts);
+                }
+            }
+            "event_msg" if ptype == "agent_message" => {
+                if let Some(m) = field(&p, "message").and_then(Value::as_str) {
+                    self.push(&mut out, json!({"type": "text", "content": m}), ts);
+                }
+            }
+            "event_msg" if ptype == "item_completed" && !self.legacy => {
+                let item = field(&p, "item").cloned().unwrap_or(Value::Null);
+                let raw_type = field(&item, "type").and_then(Value::as_str).unwrap_or("").to_owned();
+                match map_item(&item) {
+                    Mapped::User(text) => self.push(&mut out, json!({"type": "text", "content": strip_shared_context(&text)}), ts),
+                    Mapped::Assistant(text) => self.push(&mut out, json!({"type": "text", "content": text}), ts),
+                    Mapped::Events(events) => {
+                        for mut ev in events {
+                            // An unmapped item type carries whatever fields it had: redacted, never verbatim.
+                            if ev["type"] == "tool_use" && ev["tool"].as_str() == Some(raw_type.as_str()) {
+                                ev["input"] = json!(redact(&ev["input"]));
+                            }
+                            self.push(&mut out, ev, ts);
+                        }
+                    }
+                    Mapped::Subagent { thread_id, path, done } => {
+                        if !links.contains(&thread_id) {
+                            links.push(thread_id.clone());
+                        }
+                        let ev = if done { subagent_tool_result(&thread_id, &path, None) } else { subagent_tool_use(&thread_id, &path, None) };
+                        self.push(&mut out, ev, ts);
+                    }
+                    Mapped::Ignore => {}
+                }
+            }
+            "response_item" if self.legacy => {
+                let ev = match ptype {
+                    "function_call" => fn_call_to_tool_use(&p),
+                    "function_call_output" | "custom_tool_call_output" => Some(fn_output_to_tool_result(&p)),
+                    "custom_tool_call" => Some(custom_tool_call_to_tool_use(&p)),
+                    t if t.ends_with("_call_output") => Some(fn_output_to_tool_result(&p)),
+                    t if t.ends_with("_call") => generic_call_to_tool_use(&p).map(|mut ev| {
+                        ev["input"] = json!(redact(&ev["input"]));
+                        ev
+                    }),
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    self.push(&mut out, ev, ts);
+                }
+            }
+            _ => {}
+        }
+        TailFeed { events: out, reset, links }
+    }
+}
+
+/// `completeLines` + `parseLine` over a rollout tail: complete, non-blank lines that parse.
+fn tail_records(text: &str) -> Vec<Value> {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if !text.ends_with('\n') {
+        lines.pop();
+    }
+    lines.into_iter().filter(|l| !js_trim(l).is_empty()).filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect()
+}
+
+fn completed_item(rec: &Value) -> Option<Value> {
+    if rec["type"] != "event_msg" {
+        return None;
+    }
+    let p = field(rec, "payload").filter(|v| !v.is_null()).cloned().unwrap_or(json!({}));
+    if field(&p, "type").and_then(Value::as_str) != Some("item_completed") {
+        return None;
+    }
+    Some(field(&p, "item").cloned().unwrap_or(Value::Null))
+}
+
+/// `subagentActivityFromLines`: each spawned thread named in a rollout's tail and whether its last word was done, first-seen order.
+pub(crate) fn tail_subagents(text: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for rec in tail_records(text) {
+        let Some(item) = completed_item(&rec) else { continue };
+        if let Mapped::Subagent { thread_id, done, .. } = map_item(&item) {
+            match out.iter_mut().find(|(t, _)| *t == thread_id) {
+                Some((_, d)) => *d = done,
+                None => out.push((thread_id, done)),
+            }
+        }
+    }
+    out
+}
+
+/// `lastStepFromLines`: the latest tool's name or the first line of the latest text in a rollout's tail.
+pub(crate) fn tail_last_step(text: &str) -> Option<String> {
+    let mut label = None;
+    for rec in tail_records(text) {
+        let Some(item) = completed_item(&rec) else { continue };
+        let Mapped::Events(events) = map_item(&item) else { continue };
+        for ev in events {
+            if ev["type"] == "tool_use" {
+                label = Some(js_str(&ev["tool"]));
+            } else if ev["type"] == "text" {
+                let t = js_trim(ev["content"].as_str().unwrap_or(""));
+                if !t.is_empty() {
+                    let line = t.split('\n').next().unwrap_or("");
+                    let mut units = 0;
+                    label = Some(line.chars().take_while(|c| { units += c.len_utf16(); units <= 160 }).collect());
+                }
+            }
+        }
+    }
+    label
+}
+
+/// `readSessionMeta(...).parentThreadId`: the thread that spawned this rollout's, from its first `session_meta`.
+pub(crate) fn parent_thread_id(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(8 * 1024 * 1024));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 || !line.ends_with('\n') {
+            return None;
+        }
+        let Ok(rec) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        if rec["type"] == "session_meta" {
+            return field(&rec, "payload").and_then(|p| field(p, "parent_thread_id")).and_then(Value::as_str).map(str::to_owned);
+        }
+    }
+}
+
+/// `findRolloutByThreadId` in one sessions folder, fail-closed on the project's folder.
+pub(crate) fn find_rollout(dir: &Path, thread_id: &str, cwd: &str) -> Option<PathBuf> {
+    Folder::new(dir, Some(cwd)).find(thread_id)
+}
+
 #[cfg(test)]
 #[path = "codex_history/tests.rs"]
 mod tests;

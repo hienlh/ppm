@@ -1959,6 +1959,144 @@ pub fn extract_session_title_from_dirs(brain_dirs: &[PathBuf], session_id: &str)
     None
 }
 
+/// TS `isAntigravitySessionInProject`: Antigravity's own `conversation_summaries.db` decides first (a subagent belongs to no
+/// project), then the project PPM recorded for the session, then the transcript itself: its `Command Working Directory`, else any
+/// mention of the project's folder at a path boundary.
+pub fn is_session_in_project(session_id: &str, transcript_path: &Path, project_path: &str, recorded: Option<&str>) -> bool {
+    static CWD_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)Command Working Directory:\s*((?:[^\r\n"\\]|\\\\)+)"#).unwrap());
+    let norm_project = normalize_path_for_match(project_path);
+    let brain_dir = transcript_path.ancestors().nth(4).unwrap_or(Path::new(""));
+    if let Some(summary) = load_summary_entries(brain_dir).as_ref().and_then(|m| m.get(session_id)) {
+        if summary.is_subagent {
+            return false;
+        }
+        if !summary.workspace_paths.is_empty() {
+            return summary.workspace_paths.contains(&norm_project);
+        }
+    }
+    if let Some(recorded) = recorded {
+        return normalize_path_for_match(recorded) == norm_project;
+    }
+    let Ok(bytes) = std::fs::read(transcript_path) else { return false };
+    let raw = String::from_utf8_lossy(&bytes);
+    if let Some(cwd) = CWD_RE.captures(&raw).and_then(|c| c.get(1)) {
+        let norm_cwd = normalize_path_for_match(cwd.as_str().replace("\\\\", "\\").trim());
+        return norm_cwd == norm_project || norm_cwd.starts_with(&format!("{norm_project}/"));
+    }
+    mentions_project(&raw, &norm_project)
+}
+
+/// The conversations a transcript says it spawned (`extractSubagentIdsFromTranscript`).
+pub fn subagent_ids(path: &Path, owner_id: &str) -> Vec<String> {
+    extract_subagent_ids_from_transcript(path, owner_id)
+}
+
+struct TailPending {
+    tool_use_id: String,
+    is_subagent: bool,
+    deferred: bool,
+    ts: i64,
+    tool_event: Value,
+}
+
+/// TS `createAntigravityTailParser`, for the Agent-session window: one `transcript.jsonl` line at a time. A subagent's tool_use is
+/// held until the result step that names its conversation, so both carry the same `subagent-<id>`.
+pub struct TailParser {
+    parent_session_id: String,
+    pending: VecDeque<TailPending>,
+}
+
+pub struct TailStep {
+    pub events: Vec<(Value, i64)>,
+    pub links: Vec<String>,
+}
+
+impl TailParser {
+    pub fn new(parent_session_id: &str) -> Self {
+        Self { parent_session_id: parent_session_id.to_owned(), pending: VecDeque::new() }
+    }
+
+    fn flush_deferred(&mut self, out: &mut Vec<(Value, i64)>) {
+        for p in self.pending.iter_mut() {
+            if p.deferred {
+                p.deferred = false;
+                out.push((p.tool_event.clone(), p.ts));
+            }
+        }
+    }
+
+    pub fn feed(&mut self, line: &str) -> TailStep {
+        let mut events = Vec::new();
+        let mut links = Vec::new();
+        let trimmed = crate::basic::appearance::js_trim(line);
+        if trimmed.is_empty() {
+            return TailStep { events, links };
+        }
+        let Ok(step) = serde_json::from_str::<Value>(trimmed) else {
+            return TailStep { events, links };
+        };
+        let now = || jiff::Timestamp::now().as_millisecond();
+        let ts = match step["created_at"].as_str().filter(|s| !s.is_empty()) {
+            Some(t) => t.parse::<jiff::Timestamp>().map(|t| t.as_millisecond()).ok().filter(|ms| *ms != 0).unwrap_or_else(now),
+            None => now(),
+        };
+        let step_idx = step["step_index"].as_u64().unwrap_or(0) as usize;
+        let text = |v: &Value| v.as_str().map(str::to_owned);
+        match step["type"].as_str() {
+            Some("PLANNER_RESPONSE") => {
+                self.flush_deferred(&mut events);
+                self.pending.clear();
+                if let Some(t) = text(&step["thinking"]) {
+                    let t = crate::basic::appearance::js_trim(&t).to_owned();
+                    if !t.is_empty() {
+                        events.push((json!({"type": "thinking", "content": t}), ts));
+                    }
+                }
+                if let Some(c) = text(&step["content"]) {
+                    if !crate::basic::appearance::js_trim(&c).is_empty() {
+                        events.push((json!({"type": "text", "content": c}), ts));
+                    }
+                }
+                for (i, call) in step["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
+                    let mapped = map_tool_call(call, step_idx, i);
+                    let ev = json!({"type": "tool_use", "tool": mapped.tool, "input": mapped.input, "toolUseId": mapped.tool_use_id});
+                    if !mapped.is_subagent {
+                        events.push((ev.clone(), ts));
+                    }
+                    self.pending.push_back(TailPending {
+                        tool_use_id: mapped.tool_use_id,
+                        is_subagent: mapped.is_subagent,
+                        deferred: mapped.is_subagent,
+                        ts,
+                        tool_event: ev,
+                    });
+                }
+            }
+            Some("GENERIC") if matches!(step["source"].as_str(), Some("MODEL" | "SYSTEM")) || step["source"].is_null() => {
+                let pending = self.pending.pop_front();
+                let raw = [&step["content"], &step["error"]].into_iter().find_map(|v| v.as_str().filter(|s| !s.is_empty())).unwrap_or("");
+                let output = clean_tool_result_output(raw);
+                let mut tool_use_id = pending.as_ref().map(|p| p.tool_use_id.clone()).unwrap_or_else(|| format!("agy-step-{step_idx}-result"));
+                if let Some(mut p) = pending.filter(|p| p.is_subagent) {
+                    if let Some(sub_id) = extract_subagent_id(&output, Some(self.parent_session_id.as_str())) {
+                        links.push(sub_id.clone());
+                        tool_use_id = format!("subagent-{sub_id}");
+                        p.tool_event["toolUseId"] = json!(tool_use_id);
+                        p.tool_event["transcriptAvailable"] = json!(true);
+                    }
+                    if p.deferred {
+                        events.push((p.tool_event, p.ts));
+                    }
+                }
+                events.push((json!({"type": "tool_result", "output": output, "isError": step["status"] == "ERROR", "toolUseId": tool_use_id}), ts));
+            }
+            _ => {}
+        }
+        TailStep { events, links }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2240,5 +2378,31 @@ mod tests {
         ] {
             assert!(excluded.contains(cid), "missing {cid} from excluded_ids");
         }
+    }
+
+    #[test]
+    fn tail_parser_holds_a_subagent_call_until_its_result_names_the_conversation() {
+        let mut p = TailParser::new("a5500000-0000-4000-8000-000000000001");
+        let plan = r#"{"step_index":1,"created_at":"2026-12-07T01:00:01.000Z","type":"PLANNER_RESPONSE","thinking":" t ","content":"go","tool_calls":[{"name":"run_command","id":"rc1","args":{"CommandLine":"ls"}},{"name":"invoke_subagent","id":"s1","args":{"Role":"w"}}]}"#;
+        let step = p.feed(plan);
+        let kinds: Vec<_> = step.events.iter().map(|(e, _)| e["type"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(kinds, ["thinking", "text", "tool_use"], "the subagent call is held");
+        assert_eq!(step.events[0].0["content"], "t");
+        assert_eq!(step.events[0].1, 1_796_605_201_000);
+        let r1 = p.feed(r#"{"step_index":2,"created_at":"2026-12-07T01:00:02.000Z","type":"GENERIC","source":"MODEL","content":"a"}"#);
+        assert_eq!(r1.events[0].0["toolUseId"], "rc1");
+        let r2 = p.feed(r#"{"step_index":3,"created_at":"2026-12-07T01:00:03.000Z","type":"GENERIC","source":"MODEL","status":"ERROR","content":"Launched subagent conversationId: a5500000-0000-4000-8000-000000000002"}"#);
+        assert_eq!(r2.links, ["a5500000-0000-4000-8000-000000000002"]);
+        let id = "subagent-a5500000-0000-4000-8000-000000000002";
+        assert_eq!(r2.events.len(), 2);
+        assert_eq!(r2.events[0].0["type"], "tool_use");
+        assert_eq!(r2.events[0].0["toolUseId"], id);
+        assert_eq!(r2.events[0].0["transcriptAvailable"], true);
+        assert_eq!(r2.events[1].0["toolUseId"], id);
+        assert_eq!(r2.events[1].0["isError"], true);
+        // With nothing pending, a result is keyed by its own step; a broken or a user line yields nothing.
+        assert_eq!(p.feed(r#"{"step_index":4,"type":"GENERIC"}"#).events[0].0["toolUseId"], "agy-step-4-result");
+        assert!(p.feed("{\"type\":\"GEN").events.is_empty());
+        assert!(p.feed(r#"{"type":"GENERIC","source":"USER"}"#).events.is_empty());
     }
 }
