@@ -291,6 +291,59 @@ def handle_user(frame):
         emit_turn_finish(session, reply)
         return True
 
+    if "fixture-bg:" in text:
+        # A turn that starts a background task and ends while the task still runs, as `run_in_background` does.
+        # The turn holds until /scratch/bg-turn-release-<tag>; the task runs until /scratch/bg-release-<tag>.
+        # Between the two, the CLI is idle: a prompt it gets runs as its own turn at once. When the task ends, the
+        # CLI says so (task_notification) and carries on by itself with a turn no message opened.
+        tag = text.split("fixture-bg:", 1)[1].strip().split()[0]
+        task, tool = f"bg-{tag}", f"tu-bg-{tag}"
+        record_user_record(session, text)
+        send({"type": "system", "subtype": "task_started", "session_id": session, "task_id": task,
+              "tool_use_id": tool, "description": "background wait", "task_type": "local_bash"})
+        send({
+            "type": "stream_event",
+            "session_id": session,
+            "uuid": str(uuid.uuid4()),
+            "parent_tool_use_id": None,
+            "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": f"bg-open:{tag}"}},
+        })
+        pathlib.Path(f"/scratch/bg-open-{tag}").write_text(session, encoding="utf-8")
+        deadline = time.monotonic() + 90.0
+        while time.monotonic() < deadline and not pathlib.Path(f"/scratch/bg-turn-release-{tag}").exists():
+            nxt = read_frame_nonblocking(0.02)
+            if nxt == "EOF":
+                return False
+            if nxt is None:
+                continue
+            if nxt.get("type") == "control_request":
+                send({"type": "control_response", "response": {"subtype": "success", "request_id": nxt["request_id"], "response": {}}})
+            elif nxt.get("type") == "user":
+                append_log({"kind": "mid_turn_user", "cwd": os.getcwd(), "session": session,
+                            "priority": nxt.get("priority"), "content": extract_text(nxt.get("message", {}).get("content", "")), "held_tag": tag})
+                pending_users.append(nxt)
+        record_assistant_record(session, f"bg-turn-done:{tag}")
+        emit_turn_finish(session, f"bg-turn-done:{tag}")
+        deadline = time.monotonic() + 90.0
+        while time.monotonic() < deadline and not pathlib.Path(f"/scratch/bg-release-{tag}").exists():
+            nxt = pending_users.pop(0) if pending_users else read_frame_nonblocking(0.02)
+            if nxt == "EOF":
+                return False
+            if nxt is None:
+                continue
+            if nxt.get("type") == "control_request":
+                send({"type": "control_response", "response": {"subtype": "success", "request_id": nxt["request_id"], "response": {}}})
+            elif nxt.get("type") == "user":
+                if nxt.get("uuid"):
+                    send({"type": "command_lifecycle", "state": "started", "command_uuid": nxt["uuid"]})
+                if not handle_user(nxt):
+                    return False
+        send({"type": "system", "subtype": "task_notification", "session_id": session, "task_id": task,
+              "tool_use_id": tool, "status": "completed", "output_file": f"/scratch/{task}.output", "summary": "background wait done"})
+        record_assistant_record(session, f"bg-followup:{tag}")
+        emit_turn_finish(session, f"bg-followup:{tag}")
+        return True
+
     if "fixture-ask-approval:" in text:
         tag = text.split("fixture-ask-approval:", 1)[1].strip().split()[0]
         req_id = f"ask-{tag}-{uuid.uuid4().hex[:8]}"

@@ -28,6 +28,10 @@ impl Reservations {
         *count += 1;
         Ok(())
     }
+    /// A place `reserve` already took, given back once: when the holder lets it go or is dropped.
+    pub(crate) fn held(&self, owner: &str, session: &str) -> Held {
+        Held(self.clone(), owner.to_owned(), session.to_owned())
+    }
     pub fn release(&self, owner: &str, session: &str) {
         let mut owners = self.0.lock().unwrap();
         if let Some(sessions) = owners.get_mut(owner) {
@@ -41,6 +45,12 @@ impl Reservations {
                 owners.remove(owner);
             }
         }
+    }
+}
+pub(crate) struct Held(Reservations, String, String);
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.release(&self.1, &self.2);
     }
 }
 /// The REST door's turn: the caller is the shared `rest` bucket, and a refusal carries the status the route answers with.
