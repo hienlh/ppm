@@ -27,6 +27,9 @@ struct MetaRow {
     assistant: bool,
     /// TS `thinking_budget`: the chat's own thinking pick (-1 on, 0 off).
     thinking_budget: Option<i64>,
+    /// TS `model` / `effort`: the chat's own model and effort picks.
+    model: Option<String>,
+    effort: Option<String>,
 }
 
 /// Normalizes SQLite `YYYY-MM-DD HH:MM:SS` UTC timestamps into ISO-8601
@@ -112,7 +115,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
             })
         };
         let sql = format!(
-            "SELECT session_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM session_metadata ORDER BY rowid",
+            "SELECT session_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM session_metadata ORDER BY rowid",
             col("project_name")?,
             col("project_path")?,
             col("created_at")?,
@@ -128,6 +131,8 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
             col("spawned_by")?,
             col("assistant")?,
             col("thinking_budget")?,
+            col("model")?,
+            col("effort")?,
         );
         let mut stmt = ctx.source.prepare(&sql)?;
         let mut rows = stmt.query([])?;
@@ -151,6 +156,8 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                 spawned_by: r.get::<_, Option<String>>(13)?.filter(|s| !s.is_empty()),
                 assistant: assistant_int != 0,
                 thinking_budget: r.get(15)?,
+                model: r.get::<_, Option<String>>(16)?.filter(|s| !s.is_empty()),
+                effort: r.get::<_, Option<String>>(17)?.filter(|s| !s.is_empty()),
             });
         }
 
@@ -218,6 +225,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
         let mut orphan_count = 0usize;
         let mut perm_count = 0usize;
         let mut thinking_count = 0usize;
+        let mut picks_count = 0usize;
         let mut design_count = 0usize;
         let mut tag_count = 0usize;
         let mut unread_count_total = 0usize;
@@ -458,6 +466,17 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                 thinking_count += 1;
             }
 
+            // The chat's model and effort picks, the live row's first as above.
+            let model = row.model.as_deref().or_else(|| orig.and_then(|o| o.model.as_deref()));
+            let effort = row.effort.as_deref().or_else(|| orig.and_then(|o| o.effort.as_deref()));
+            if model.is_some() || effort.is_some() {
+                ctx.tx.execute(
+                    "INSERT OR REPLACE INTO chat_model_picks(id, model, effort) VALUES(?1, ?2, ?3)",
+                    params![row_id, model, effort],
+                )?;
+                picks_count += 1;
+            }
+
             // Design slug (store under both row_id and live_id when distinct so every caller finds it)
             if let Some(slug) = row
                 .design_slug
@@ -576,6 +595,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
         report.add_skipped("orphan_sessions", orphan_count);
         report.add_count("chat_permission_modes", perm_count);
         report.add_count("chat_thinking_budgets", thinking_count);
+        report.add_count("chat_model_picks", picks_count);
         report.add_count("session_designs", design_count);
         report.add_count("session_tags", tag_count);
         report.add_count("session_unread", unread_count_total);

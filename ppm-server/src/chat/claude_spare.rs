@@ -312,6 +312,8 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         .as_str()
         .filter(|s| !s.is_empty())
         .or(provider["effort"].as_str().filter(|s| !s.is_empty()))
+        // A new install's default (`DEFAULT_CONFIG`: high) when the settings name no effort at all.
+        .or_else(|| provider.get("effort").is_none().then_some("high"))
         .filter(|e| crate::assistant::persona::EFFORT_LEVELS.contains(e))
         .map(str::to_owned);
     let limit = provider["max_turns"].as_u64().unwrap_or(1000).to_string();

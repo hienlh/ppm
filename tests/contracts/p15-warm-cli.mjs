@@ -326,6 +326,128 @@ await greetingThinking(draft);
 assert.deepEqual(await greetingThinking(draft), { ts: false, rs: false }, "a draft chat's pick is kept");
 console.log("PASS set_thinking reads enabled as truthiness and keeps a draft chat's pick on both servers");
 
+// 5d. A chat's own model and effort picks (ppm/31 G11, TS `session_metadata.model`/`effort`): `set_model`, `set_effort`
+// and a message's picks are kept for the chat, shown in every later greeting and answer, and run every turn.
+const pk = await newChat("Model picks");
+const pkFirst = await both(async (s) => {
+  const g = states(pk.chats[s.name])[0];
+  return { hasEffort: "effort" in g, model: g.model ?? null };
+});
+assert.deepEqual(pkFirst.rs, pkFirst.ts, `first greeting picks: rs ${JSON.stringify(pkFirst.rs)} vs ts ${JSON.stringify(pkFirst.ts)}`);
+async function ask(chat, frame, type) {
+  const n = chat.events.length;
+  chat.raw(frame);
+  await until(`${type} answer`, () => chat.events.slice(n).find((e) => e.type === type));
+  return chat.events.slice(n).find((e) => e.type === type);
+}
+const pickAnswers = await both(async (s) => {
+  const chat = pk.chats[s.name];
+  const out = [];
+  out.push((await ask(chat, { type: "set_model" }, "error")).message);
+  out.push((await ask(chat, { type: "set_model", model: "" }, "error")).message);
+  out.push((await ask(chat, { type: "set_effort", effort: "extra" }, "error")).message);
+  const m = await ask(chat, { type: "set_model", model: "claude-sonnet-5-5" }, "session_state");
+  out.push([m.model, Object.keys(m).sort().join(",")]);
+  const e = await ask(chat, { type: "set_effort", effort: "max" }, "session_state");
+  out.push([e.model, e.effort, Object.keys(e).sort().join(",")]);
+  return out;
+});
+assert.deepEqual(pickAnswers.rs, pickAnswers.ts, `pick answers: rs ${JSON.stringify(pickAnswers.rs)} vs ts ${JSON.stringify(pickAnswers.ts)}`);
+assert.deepEqual(pickAnswers.ts.slice(0, 3), ["model is required", "model is required", "effort must be one of: low, medium, high, xhigh, max"]);
+assert.deepEqual(pickAnswers.ts[4].slice(0, 2), ["claude-sonnet-5-5", "max"]);
+console.log("PASS set_model and set_effort are checked, kept and answered alike on both servers");
+async function greetingPicks(ids) {
+  return both(async (s) => {
+    const chat = await openChat(s, "warm", ids[s.name]);
+    chat.close();
+    const g = states(chat)[0];
+    return [g.model ?? null, g.effort ?? null];
+  });
+}
+assert.deepEqual(await greetingPicks(pk.ids), { ts: ["claude-sonnet-5-5", "max"], rs: ["claude-sonnet-5-5", "max"] }, "a reconnect's greeting shows the picks");
+for (const s of sides) pk.chats[s.name].send("picked turn");
+await both((s) => pk.chats[s.name].done(1));
+const pickedRun = await both(async (s) => { const r = lastSpawn(pk.ids[s.name]); return [r?.model, r?.effort]; });
+assert.deepEqual(pickedRun, { ts: ["claude-sonnet-5-5", "max"], rs: ["claude-sonnet-5-5", "max"] }, `CLI picks: ${JSON.stringify(pickedRun)}`);
+// The same picks run the next turn too, on the CLI kept from the first.
+for (const s of sides) pk.chats[s.name].send("picked again");
+await both((s) => pk.chats[s.name].done(2));
+const pkCold = await both(async (s) => pk.chats[s.name].events.filter((e) => e.type === "done").map((e) => e.usage?.coldReason ?? null));
+assert.deepEqual(pkCold.rs, pkCold.ts, `cold reasons: rs ${JSON.stringify(pkCold.rs)} vs ts ${JSON.stringify(pkCold.ts)}`);
+console.log(`PASS the chat's model and effort reach the CLI every turn on both servers (${JSON.stringify(pkCold.ts)})`);
+// A message's own model runs its turn and is kept, its effort only when TS accepts it ("extra" is neither run nor kept).
+const pm = await newChat("Message picks");
+for (const s of sides) pm.chats[s.name].send("message model", { model: "claude-haiku-5-5", effort: "extra" });
+await both((s) => pm.chats[s.name].done(1));
+const msgRun = await both(async (s) => { const r = lastSpawn(pm.ids[s.name]); return [r?.model, r?.effort]; });
+assert.deepEqual(msgRun.rs, msgRun.ts, `CLI picks from a message: rs ${JSON.stringify(msgRun.rs)} vs ts ${JSON.stringify(msgRun.ts)}`);
+assert.equal(msgRun.ts[0], "claude-haiku-5-5");
+for (const s of sides) pm.chats[s.name].close();
+const pmGreeting = await greetingPicks(pm.ids);
+assert.deepEqual(pmGreeting.rs, pmGreeting.ts, `a message's picks kept: rs ${JSON.stringify(pmGreeting.rs)} vs ts ${JSON.stringify(pmGreeting.ts)}`);
+assert.equal(pmGreeting.ts[0], "claude-haiku-5-5");
+console.log(`PASS a message's model runs its turn and is kept on both servers (${JSON.stringify(msgRun.ts)})`);
+// A draft chat's message picks are kept before the chat has a row (TS upserts for any id).
+const pkDraft = { ts: crypto.randomUUID(), rs: crypto.randomUUID() };
+await both(async (s) => {
+  const chat = await openChat(s, "warm", pkDraft[s.name]);
+  await ask(chat, { type: "set_effort", effort: "low" }, "session_state");
+  chat.close();
+});
+await greetingPicks(pkDraft);
+const draftPicks = await greetingPicks(pkDraft);
+assert.deepEqual(draftPicks.rs[1], "low", `draft chat's effort: ${JSON.stringify(draftPicks)}`);
+assert.deepEqual(draftPicks.rs, draftPicks.ts, `draft greeting: ${JSON.stringify(draftPicks)}`);
+console.log("PASS a draft chat's pick is kept on both servers");
+
+// `ready` and `resync` are answered with `session_state`, and mid-turn with the turn so far (`sendTurnEvents`); a socket
+// joining a chat mid-turn gets the same replay after its greeting.
+const readyKeys = await both(async (s) => {
+  const st = await ask(pk.chats[s.name], { type: "ready" }, "session_state");
+  return [st.phase, st.model, st.effort, st.thinking, "turnStop" in st];
+});
+assert.deepEqual(readyKeys.rs, readyKeys.ts, `ready answer: rs ${JSON.stringify(readyKeys.rs)} vs ts ${JSON.stringify(readyKeys.ts)}`);
+const replayCmid = { ts: crypto.randomUUID(), rs: crypto.randomUUID() };
+for (const s of sides) pk.chats[s.name].send("REPLAY:mid", { clientMessageId: replayCmid[s.name] });
+await until("both replay turns held", () => existsSync("/scratch/warm-holding-mid") && lines("/scratch/warm-holding-mid").length >= 2);
+await until("both tool results streamed", () => sides.every((s) => pk.chats[s.name].events.some((e) => e.type === "tool_result")));
+const shape = (f) => ({
+  userMessage: f.userMessage,
+  clientMessageId: f.clientMessageId,
+  truncated: f.truncated ?? false,
+  last: f.events.at(-1)?.streamSeq === f.streamSeq,
+  events: f.events.map((e) => ({ type: e.type, content: e.content, toolUseId: e.toolUseId, result: e.result?.output, isError: e.result?.isError })),
+});
+const replays = await both(async (s) => {
+  const chat = pk.chats[s.name];
+  const resynced = await ask(chat, { type: "resync" }, "turn_events");
+  const joined = await openChat(s, "warm", pk.ids[s.name]);
+  await until(`${s.name} joined replay`, () => joined.events.find((e) => e.type === "turn_events"));
+  const order = joined.events.map((e) => e.type).slice(0, 2);
+  const frame = joined.events.find((e) => e.type === "turn_events");
+  return { joined: joined, resync: shape(resynced), join: shape(frame), order, cmid: replayCmid[s.name] };
+});
+for (const side of ["ts", "rs"]) {
+  const r = replays[side];
+  assert.equal(r.resync.clientMessageId, r.cmid, `${side} replay names the turn's message`);
+  r.resync.clientMessageId = r.join.clientMessageId = "cmid";
+}
+assert.deepEqual(replays.rs.resync, replays.ts.resync, `resync replay: rs ${JSON.stringify(replays.rs.resync)} vs ts ${JSON.stringify(replays.ts.resync)}`);
+assert.deepEqual(replays.rs.join, replays.ts.join, `join replay: rs ${JSON.stringify(replays.rs.join)} vs ts ${JSON.stringify(replays.ts.join)}`);
+assert.deepEqual(replays.ts.order, ["session_state", "turn_events"]);
+assert.deepEqual(replays.rs.order, replays.ts.order);
+assert.equal(replays.ts.resync.userMessage, "REPLAY:mid");
+assert(replays.ts.resync.events.some((e) => e.type === "tool_use" && e.result === "hi"), JSON.stringify(replays.ts.resync));
+console.log("PASS ready/resync and a mid-turn join replay the turn so far alike on both servers");
+writeFileSync("/scratch/warm-release-mid", "");
+await both((s) => pk.chats[s.name].done(3));
+await until("joined sockets see the done", () => sides.every((s) => replays[s.name].joined.events.some((e) => e.type === "done")));
+// The live frames after the replay carry on from it: no tool call is shown twice.
+const after = await both(async (s) => replays[s.name].joined.events.filter((e) => e.type === "tool_use" || e.type === "tool_result").length);
+assert.deepEqual(after.rs, after.ts, `live tool frames after the replay: ${JSON.stringify(after)}`);
+for (const s of sides) { pk.chats[s.name].close(); replays[s.name].joined.close(); }
+console.log("PASS the live frames after a replay carry on from it on both servers");
+
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));

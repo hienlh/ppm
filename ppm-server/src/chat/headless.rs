@@ -150,10 +150,12 @@ pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
             msg[key] = v.clone();
         }
     }
-    // TS `persistHeadlessTurnOverrides`: an extension's thinking pick is kept for the chat as the toggle's is.
-    if let Some(on) = p["thinking"].as_bool() {
+    // TS `persistHeadlessTurnOverrides`: an extension's model, effort and thinking picks are kept for the chat as the
+    // socket keeps a message's.
+    {
         let row = id.clone();
-        api::db(s.clone(), move |db| Ok(super::session_thinking::store(db, &row, super::session_thinking::budget_of(on))?))
+        let picks = json!({"model":p["model"],"effort":p["effort"],"thinking":p["thinking"]});
+        api::db(s.clone(), move |db| Ok(super::session_picks::store_from_message(db, &row, &picks)?))
             .await
             .map_err(|e| e.1)?;
     }

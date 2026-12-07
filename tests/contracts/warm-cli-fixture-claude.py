@@ -61,6 +61,8 @@ log("/scratch/warm-spawns.jsonl", {
     # ppm/30 G10: the thinking flags the server's turn options put on the command line.
     "thinking": opt("--thinking"),
     "maxThinking": opt("--max-thinking-tokens"),
+    # ppm/31 G11: the effort the server's turn options put on the command line.
+    "effort": opt("--effort"),
     "at": time.time(),
 })
 
@@ -148,8 +150,18 @@ def run_turns():
               "cwd": os.getcwd(), "tools": [], "mcp_servers": [], "model": "claude-fixture",
               "permissionMode": "default", "slash_commands": [], "apiKeySource": "none"})
         last = typed.rsplit("\n", 1)[-1]
-        if last.startswith("HOLD:"):
-            name = last[5:]
+        if last.startswith("REPLAY:"):
+            # ppm/31 G11: part of a turn streamed before it is held, for a socket that joins or resyncs mid-turn.
+            send({"type": "stream_event", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial "}}})
+            send({"type": "assistant", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "message": {"id": str(uuid.uuid4()), "type": "message", "role": "assistant", "model": "claude-fixture",
+                              "content": [{"type": "tool_use", "id": "toolu_replay", "name": "Bash", "input": {"command": "echo hi"}}],
+                              "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}}})
+            send({"type": "user", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_replay", "content": "hi"}]}})
+        if last.startswith("HOLD:") or last.startswith("REPLAY:"):
+            name = last.split(":", 1)[1]
             log(f"/scratch/warm-holding-{name}", {"pid": pid})
             release = pathlib.Path(f"/scratch/warm-release-{name}")
             while not release.exists():
