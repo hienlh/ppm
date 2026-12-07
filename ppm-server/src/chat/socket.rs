@@ -2338,31 +2338,32 @@ fn assistant_permissions_restart_fires_immediately_when_idle_and_defers_while_bu
 }
 
 impl Preview {
-    /// TS `bufferAndBroadcast` (and `emitNestedChild`'s share for a nested agent's children): kept up to
-    /// `MAX_TURN_EVENTS`, a `tool_result` also written onto its `tool_use` so a replay that lost it still shows it; a
-    /// `done` empties the buffer for the next turn.
+    /// TS `emitNestedChild`'s budget: whether a nested agent's child still has room in the running turn's replay.
+    fn take_nested_slot(&mut self) -> bool {
+        const MAX_NESTED_TURN_EVENTS: usize = 2_000;
+        let room = self.nested_buffered < MAX_NESTED_TURN_EVENTS;
+        if room {
+            self.nested_buffered += 1;
+        }
+        room
+    }
+    /// TS `bufferAndBroadcast`: kept up to `MAX_TURN_EVENTS`, a `tool_result` also written onto its `tool_use` so a
+    /// replay that lost it still shows it; a `done` empties the buffer for the next turn.
     fn buffer_turn_event(&mut self, event: &Value) {
         const MAX_TURN_EVENTS: usize = 10_000;
-        const MAX_NESTED_TURN_EVENTS: usize = 2_000;
-        let nested = event.get("parentToolUseId").is_some_and(|p| !p.is_null());
-        if !(nested && self.nested_buffered >= MAX_NESTED_TURN_EVENTS) {
-            if nested {
-                self.nested_buffered += 1;
-            }
-            if self.turn_events.len() < MAX_TURN_EVENTS {
-                self.turn_events.push(event.clone());
-            }
-            if event["type"] == "tool_result" {
-                if let Some(id) = event["toolUseId"].as_str() {
-                    if let Some(used) = self.turn_events.iter_mut().rev().find(|e| e["type"] == "tool_use" && e["toolUseId"] == id) {
-                        let mut result = json!({"output":event["output"],"isError":event["isError"],"exitCode":event["exitCode"]});
-                        if crate::assistant::card_store::truthy(&event["autoApproved"]) {
-                            result["autoApproved"] = event["autoApproved"].clone();
-                        }
-                        // `undefined` fields are left out of TS's JSON.
-                        result.as_object_mut().unwrap().retain(|_, v| !v.is_null());
-                        used["result"] = result;
+        if self.turn_events.len() < MAX_TURN_EVENTS {
+            self.turn_events.push(event.clone());
+        }
+        if event["type"] == "tool_result" {
+            if let Some(id) = event["toolUseId"].as_str() {
+                if let Some(used) = self.turn_events.iter_mut().rev().find(|e| e["type"] == "tool_use" && e["toolUseId"] == id) {
+                    let mut result = json!({"output":event["output"],"isError":event["isError"],"exitCode":event["exitCode"]});
+                    if crate::assistant::card_store::truthy(&event["autoApproved"]) {
+                        result["autoApproved"] = event["autoApproved"].clone();
                     }
+                    // `undefined` fields are left out of TS's JSON.
+                    result.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+                    used["result"] = result;
                 }
             }
         }
@@ -4626,7 +4627,17 @@ impl Turn {
             }
             _ => {}
         }
-        if matches!(
+        // TS `emitNestedChild`: a nested agent's child is buffered, and so numbered, only while the turn is in flight and
+        // within the children's share of the buffer; any other is sent with no number, as is a Codex subagent card's late
+        // result once the chat is idle. Numbering one the replay cannot hold would make a resyncing tab skip it.
+        let nested = event.get("parentToolUseId").is_some_and(|p| !p.is_null());
+        let idle = s["phase"] == "idle";
+        let buffered = if nested {
+            !idle && self.preview.lock().unwrap().take_nested_slot()
+        } else {
+            !(idle && event["type"] == "tool_result" && event["toolUseId"].as_str().is_some_and(|id| id.starts_with("subagent-")))
+        };
+        if buffered && matches!(
             event["type"].as_str(),
             // TS `BUFFERABLE_TYPES` numbers `thinking` with the text it streams beside (ppm/30).
             Some("text" | "thinking" | "done" | "tool_use" | "tool_result")
