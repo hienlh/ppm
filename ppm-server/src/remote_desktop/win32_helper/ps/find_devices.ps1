@@ -1,0 +1,1 @@
+@(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains %%HARDWARE_ID%% })

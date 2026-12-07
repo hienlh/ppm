@@ -17,6 +17,9 @@ pub(crate) mod win32_integrity;
 pub(crate) mod win32_session;
 #[cfg(any(windows, test))]
 pub(crate) mod win32_session_row;
+pub(crate) mod win32_helper;
+#[cfg(any(windows, test))]
+pub(crate) mod win32_host;
 
 use crate::{api, bootstrap::choices, Server};
 use axum::{
@@ -47,21 +50,35 @@ pub struct RemoteDesktopState {
     pub whep: Arc<relay::WhepTicketRegistry>,
     pub relay_installer: Arc<relay::RelayInstallerState>,
     pub ffmpeg_installer: Arc<host::FfmpegInstallerState>,
-    pub headless_helper: Arc<host::HeadlessHelperState>,
+    pub(crate) helper: Arc<win32_helper::service::HelperService>,
+    pub(crate) lease: Arc<win32_helper::lease::VirtualDisplayLease>,
     pub backend: Arc<dyn backend::HostBackend>,
 }
 
 impl Default for RemoteDesktopState {
     fn default() -> Self {
+        let helper: Arc<win32_helper::service::HelperService> = Arc::default();
+        let lease = win32_helper::lease::VirtualDisplayLease::new(Arc::new(win32_helper::lease::RealLeaseDeps::new(helper.clone())));
         Self {
             nonces: Arc::default(),
             hub: Arc::default(),
             whep: Arc::default(),
             relay_installer: Arc::default(),
             ffmpeg_installer: Arc::default(),
-            headless_helper: Arc::default(),
+            helper,
+            lease,
             backend: Arc::new(backend::SystemHostBackend),
         }
+    }
+}
+
+/// Server start: the helper stages into this PPM folder, and a virtual display a previous run turned
+/// on and never turned off (it died mid-session) is turned off (`registerRemoteDesktopExitSweep`).
+pub(crate) fn start(s: &Server) {
+    s.remote_desktop.helper.bind_home(&s.home);
+    if host::node_platform() == "win32" {
+        let lease = s.remote_desktop.lease.clone();
+        tokio::spawn(async move { lease.sweep_on_startup().await });
     }
 }
 
@@ -149,7 +166,7 @@ async fn capabilities(State(s): State<Server>) -> Response {
         Ok(v) => v,
         Err(r) => return r,
     };
-    api::ok(host::build_capabilities(auth_enabled, s.remote_desktop.backend.as_ref()).await)
+    api::ok(host::build_capabilities(auth_enabled, s.remote_desktop.backend.as_ref(), &s.remote_desktop.helper).await)
         .into_response()
 }
 
@@ -200,7 +217,7 @@ async fn post_requirement_action(
     if !host::HOST_ACTIONS.contains(&action.as_str()) {
         return err_json(StatusCode::NOT_FOUND, "unknown action");
     }
-    match host::run_host_action(&id, &action).await {
+    match host::run_host_action(&id, &action, &s.remote_desktop.helper, &s.remote_desktop.lease).await {
         Some(res) => api::ok(res).into_response(),
         None => err_json(StatusCode::NOT_FOUND, "this requirement has no host action"),
     }
@@ -214,7 +231,7 @@ async fn get_headless_helper(State(s): State<Server>, headers: HeaderMap) -> Res
     if let Some(r) = assert_session_allowed(&headers, auth_enabled) {
         return r;
     }
-    api::ok(s.remote_desktop.headless_helper.get_status()).into_response()
+    api::ok(s.remote_desktop.helper.status(false).await).into_response()
 }
 
 async fn get_headless_helper_rescue(State(s): State<Server>, headers: HeaderMap) -> Response {
@@ -225,7 +242,8 @@ async fn get_headless_helper_rescue(State(s): State<Server>, headers: HeaderMap)
     if let Some(r) = assert_session_allowed(&headers, auth_enabled) {
         return r;
     }
-    api::ok(s.remote_desktop.headless_helper.get_rescue()).into_response()
+    let helper = &s.remote_desktop.helper;
+    api::ok(json!({ "armed": helper.rescue_state(), "notice": helper.rescue_notice() })).into_response()
 }
 
 async fn post_headless_helper_kind(
@@ -241,12 +259,12 @@ async fn post_headless_helper_kind(
         return r;
     }
     if kind == "confirm" {
-        return api::ok(s.remote_desktop.headless_helper.run_confirm()).into_response();
+        return api::ok(s.remote_desktop.helper.run_action("Confirm").await.to_json()).into_response();
     }
     if kind != "install" && kind != "uninstall" {
         return err_json(StatusCode::NOT_FOUND, "unknown helper action");
     }
-    match s.remote_desktop.headless_helper.start_job(&kind) {
+    match s.remote_desktop.helper.start_job(&kind) {
         Ok(job) => (StatusCode::ACCEPTED, Json(json!({ "ok": true, "data": job }))).into_response(),
         Err(msg) => err_json(StatusCode::BAD_REQUEST, &msg),
     }
@@ -524,6 +542,7 @@ pub async fn ws_upgrade(
                                 .and_then(Value::as_str)
                                 .map(str::to_string),
                             webrtc: parsed.get("webrtc").and_then(Value::as_bool) == Some(true),
+                            display_lease: Some(s.remote_desktop.lease.clone()),
                         };
                         match s
                             .remote_desktop
@@ -1139,6 +1158,7 @@ mod tests {
                     show_cursor: true,
                     encoder: None,
                     webrtc: false,
+                    display_lease: None,
                 },
             )
             .await
@@ -1307,7 +1327,7 @@ mod tests {
         // Wayland with gst + encoder + uinput -> videoReady=true (if ffmpeg present or gst ok),
         // inputReady=true, gst-pipewire ok, uinput ok.
         let (state, backend) = make_tracked_wayland(fake_gst);
-        let caps = host::build_capabilities(true, backend.as_ref()).await;
+        let caps = host::build_capabilities(true, backend.as_ref(), &Default::default()).await;
         assert_eq!(caps["platformSupported"], true);
         assert_eq!(caps["inputReady"], true);
         let reqs = caps["requirements"].as_array().unwrap();
@@ -1317,7 +1337,7 @@ mod tests {
 
         // Wayland missing H.264 encoder -> videoReady=false and gst-h264 row emitted.
         state.lock().unwrap().gst.x264enc = false;
-        let caps_no_enc = host::build_capabilities(true, backend.as_ref()).await;
+        let caps_no_enc = host::build_capabilities(true, backend.as_ref(), &Default::default()).await;
         assert_eq!(caps_no_enc["videoReady"], false);
         assert!(caps_no_enc["requirements"]
             .as_array()
@@ -1350,7 +1370,7 @@ mod tests {
                 }],
             };
         }
-        let caps_x11 = host::build_capabilities(true, backend.as_ref()).await;
+        let caps_x11 = host::build_capabilities(true, backend.as_ref(), &Default::default()).await;
         assert_eq!(caps_x11["inputReady"], true);
         assert_eq!(caps_x11["privacy"]["available"], true);
         assert_eq!(caps_x11["privacy"]["canBlank"], true);

@@ -226,6 +226,7 @@ struct SessionState {
     last_clipboard_text: Option<String>,
     #[cfg(any(windows, test))]
     input_block_sub: Option<super::win32_input::InputBlockSubscription>,
+    display_lease: Option<Arc<super::win32_helper::lease::VirtualDisplayLease>>,
     closed: bool,
 }
 
@@ -248,6 +249,8 @@ pub struct CreateSessionOpts {
     pub show_cursor: bool,
     pub encoder: Option<String>,
     pub webrtc: bool,
+    /// The virtual display lease a Windows session holds while it runs (`virtual-display-lease.ts`).
+    pub display_lease: Option<Arc<super::win32_helper::lease::VirtualDisplayLease>>,
 }
 
 impl RemoteDesktopSession {
@@ -1583,12 +1586,14 @@ impl RemoteDesktopSession {
     pub fn close(&self, reason: &str) -> Option<Arc<RunningCapture>> {
         #[cfg(any(windows, test))]
         let input_block_sub: Option<super::win32_input::InputBlockSubscription>;
+        let display_lease;
         let (cap, aud, rel, ticket, privacy, orig_mode, mut held_keys) = {
             let mut st = self.state.lock().unwrap();
             if st.closed {
                 return None;
             }
             st.closed = true;
+            display_lease = st.display_lease.take();
             #[cfg(any(windows, test))]
             {
                 input_block_sub = st.input_block_sub.take();
@@ -1626,6 +1631,9 @@ impl RemoteDesktopSession {
         }
         if let Some(ref c) = cap {
             c.stop();
+        }
+        if let Some(lease) = display_lease {
+            lease.release();
         }
         if let Some(a) = aud {
             a.stop();
@@ -1741,12 +1749,18 @@ impl RemoteDesktopSessionHub {
                 last_clipboard_text: None,
                 #[cfg(any(windows, test))]
                 input_block_sub: None,
+                display_lease: None,
                 closed: false,
             }),
             exited: Arc::new(Notify::new()),
             has_exited: AtomicBool::new(false),
         });
 
+        // A virtual display PPM turned on stays on while any session runs.
+        if let Some(lease) = opts.display_lease.filter(|_| host::node_platform() == "win32") {
+            lease.acquire();
+            sess.state.lock().unwrap().display_lease = Some(lease);
+        }
         if let Err(e) = sess.begin_capture().await {
             sess.close("start-failed");
             return Err(e);
@@ -1826,6 +1840,7 @@ mod tests {
                 held_keys: HashSet::new(),
                 last_clipboard_text: None,
                 input_block_sub: None,
+                display_lease: None,
                 closed: false,
             }),
             exited: Arc::new(Notify::new()),
