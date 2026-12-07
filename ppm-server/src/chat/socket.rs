@@ -5088,6 +5088,9 @@ impl Turn {
         let mut interrupted_for_queue = false;
         let mut live_tasks = std::collections::HashSet::<String>::new();
         let mut ended = false;
+        // The turn is over but the CLI stays up for its background tasks: what waits in the queue goes to it now, as
+        // TS's `later` push does (the CLI runs it once its turn ends, whatever runs in the background).
+        let mut send_queued = false;
         enum GateComplete {
             Bypass {
                 id: String,
@@ -5269,7 +5272,7 @@ impl Turn {
                     interrupted_for_queue=true;
                     conn.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}})).await?;
                 }
-                input=rx.recv(false)=>{let Some(v)=input else{
+                input=async{if std::mem::take(&mut send_queued){Some(json!({"type":"queue_send_now"}))}else{rx.recv(false).await}}=>{let Some(v)=input else{
                     if let Some(spy) = nested_spy.as_mut() {
                         for child in spy.stop_all() { self.emit(child); }
                     }
@@ -5507,7 +5510,8 @@ impl Turn {
                         let expedite = !self.queue.is_empty() && !ended && prio == Some(MessagePriority::Now);
                         while let Some(steer_id)=self.queue.get(steered.len()).and_then(|(_,entry)|entry["id"].as_str()).map(str::to_owned){
                             let candidate = &self.queue[steered.len()].0;
-                            if MessagePriority::of_message(candidate) == Some(MessagePriority::Later) { break; }
+                            // A `later` message waits for the running turn to end, never for its background tasks.
+                            if !ended && MessagePriority::of_message(candidate) == Some(MessagePriority::Later) { break; }
                             // A native push inherits this CLI's permission mode. Start a fresh
                             // turn for a mode change instead of running it with the old grant.
                             let requested=candidate["permissionMode"].as_str().unwrap_or(selected_mode);
@@ -6251,7 +6255,7 @@ impl Turn {
                             p.warm = true;
                             p.background_followup_active = false;
                         }
-                        if !live_tasks.is_empty(){continue;}
+                        if !live_tasks.is_empty(){send_queued=!self.queue_paused && !self.queue.is_empty();continue;}
                         if let Some(spy) = nested_spy.as_mut() {
                             for child in spy.stop_all() { self.emit(child); }
                         }
