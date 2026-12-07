@@ -543,6 +543,32 @@ assert.deepEqual(mpGreeting.rs, mpGreeting.ts, `picks kept: rs ${JSON.stringify(
 assert.deepEqual(mpGreeting.ts, ["claude-haiku-5-5", "low"]);
 console.log(`PASS a message's own picks go into the live CLI and are kept on both servers (${JSON.stringify(mpRuns.ts)})`);
 
+// ppm/36 G12(e): a socket opening a chat whose entry a server-side turn created (here a headless turn the CLI has
+// said nothing about yet) gets the greeting of an existing entry, as TS treats any entry it already holds.
+const srv = await both(async (s) => {
+  const [st, body] = await s.api("/api/project/warm/chat/sessions", "POST", { providerId: "claude", title: "Server turn" });
+  assert.equal(st, 201, JSON.stringify(body));
+  return body.data.id;
+});
+const srvSent = await both(async (s) => (await s.api(C + srv[s.name] + "/messages", "POST", { content: "PREINIT:srv" }))[0]);
+assert.deepEqual(srvSent, { ts: 202, rs: 202 }, `headless turns: ${JSON.stringify(srvSent)}`);
+await until("both server turns held", () => existsSync("/scratch/warm-holding-srv") && lines("/scratch/warm-holding-srv").length >= 2);
+const srvChats = await both((s) => openChat(s, "warm", srv[s.name]));
+const srvGreeting = await both(async (s) => {
+  const g = states(srvChats[s.name])[0];
+  // The phase is left out: before the CLI's first frame TS says `connecting`, Rust `thinking` (gaps.md G12 h). So are
+  // the keys no Rust greeting sends, new entry or not (`promptCache`, `queue`, `turnBindings`: gaps.md G12 i) and
+  // `aiApproved`, which this suite's TS (b22b8718) predates.
+  const unrelated = new Set(["serverTime", "promptCache", "queue", "turnBindings", "aiApproved"]);
+  return { keys: Object.keys(g).filter((k) => !unrelated.has(k)).sort(), mcpNeedsAuth: g.mcpNeedsAuth ?? null, thinking: g.thinking ?? null };
+});
+writeFileSync("/scratch/warm-release-srv", "");
+await both((s) => srvChats[s.name].done(1));
+for (const s of sides) srvChats[s.name].close();
+assert.deepEqual(srvGreeting.rs, srvGreeting.ts, `greeting of a server-created entry: rs ${JSON.stringify(srvGreeting.rs)} vs ts ${JSON.stringify(srvGreeting.ts)}`);
+assert(srvGreeting.ts.keys.includes("effort") && srvGreeting.ts.keys.includes("thinking"), JSON.stringify(srvGreeting.ts));
+console.log(`PASS a server-created entry greets its first socket as an existing one on both servers (${JSON.stringify(srvGreeting.ts)})`);
+
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));

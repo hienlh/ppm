@@ -3290,8 +3290,18 @@ pub(crate) async fn open_in_folder(s:Server,session:String,policy:OpenPolicy,tit
     open_session(s,super::internal::PROJECT.into(),session,Provider::Claude,policy).await.map(DeliveryChat)
 }
 async fn open_session(s:Server,project:String,session:String,requested:Provider,policy:OpenPolicy)->Result<Handle,api::Failure>{
+    let internal=project==super::internal::PROJECT;
     match open_session_inner(s,project,session,requested,policy).await? {
-        OpenResult::Live(handle) => Ok(handle),
+        OpenResult::Live(handle) => {
+            // A server-side door (a delivery, a headless turn) made or found the chat's entry: TS greets the first socket
+            // to open it as an existing one (`activeSessions.get` finds it), whose `mcpNeedsAuth` is at least `[]`. An
+            // internal turn runs outside the chat's entry there.
+            if !internal {
+                let mut state=handle.state.lock().unwrap();
+                if state.get("mcpNeedsAuth").is_none(){state["mcpNeedsAuth"]=json!([]);}
+            }
+            Ok(handle)
+        }
         OpenResult::IdleOnly(idle) => Err(api::Failure(idle.reject_status,idle.reject_message.into())),
     }
 }

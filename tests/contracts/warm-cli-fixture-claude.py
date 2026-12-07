@@ -163,6 +163,13 @@ def run_turns():
         typed = content if isinstance(content, str) else "\n".join(
             b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
         log(f"/scratch/warm-capture-{session}.jsonl", {"pid": pid, "seq": seq, "sessionId": session, "content": typed, "mode": current_mode})
+        if typed.rsplit("\n", 1)[-1].startswith("PREINIT:"):
+            # ppm/36 G12(e): a turn held before the CLI says anything, so a socket opens a chat whose entry exists
+            # but whose turn has reported nothing yet.
+            name = typed.rsplit("\n", 1)[-1].split(":", 1)[1]
+            log(f"/scratch/warm-holding-{name}", {"pid": pid})
+            while not pathlib.Path(f"/scratch/warm-release-{name}").exists():
+                time.sleep(0.02)
         send({"type": "system", "subtype": "init", "session_id": session, "uuid": str(uuid.uuid4()),
               "cwd": os.getcwd(), "tools": [], "mcp_servers": [], "model": "claude-fixture",
               "permissionMode": "default", "slash_commands": [], "apiKeySource": "none"})
