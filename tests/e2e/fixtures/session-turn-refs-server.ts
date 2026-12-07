@@ -50,7 +50,8 @@ configService.set("ai", {
 // screen; these flows start from "Turn on".
 const { answerFeatureIntro } = await import("../../../src/services/feature-intros.service");
 const { FEATURE_INTROS } = await import("../../../src/shared/feature-intros");
-for (const intro of FEATURE_INTROS) answerFeatureIntro(intro.id, "on");
+// Suggestions off: with them on, a scripted turn would ask a real Claude one-shot for one.
+for (const intro of FEATURE_INTROS) answerFeatureIntro(intro.id, intro.id === "next-message-suggestions-2026-12" ? "off" : "on");
 
 const { _setClaudeProjectsRoot } = await import("../../../src/services/agent-transcript/claude-projects-root");
 _setClaudeProjectsRoot(claudeProjects);

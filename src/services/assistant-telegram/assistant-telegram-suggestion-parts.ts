@@ -12,10 +12,15 @@ import type { NextMessageSuggestionService } from "../next-message-suggestions/n
 import type { SendTask } from "./assistant-telegram-send-queue.ts";
 import type { SuggestionPress } from "./assistant-telegram-actions.ts";
 
-/** The longest button label, "…" included. */
-export const SUGGESTION_LABEL_MAX = 40;
+/** The longest button label; Telegram shows about this much on a phone before cutting it itself. */
+export const SUGGESTION_LABEL_MAX = 60;
 export const SUGGESTION_OUT_OF_DATE = "This suggestion is out of date.";
 export const SUGGESTION_SENT = "Sent.";
+
+/** Whether the whole suggestion fits on its button, so what is pressed is what is sent. */
+export function suggestionFitsLabel(text: string): boolean {
+  return [...redactForTelegram(text).replace(/\s+/g, " ").trim()].length <= SUGGESTION_LABEL_MAX;
+}
 
 /** The suggestion as a one-line button label of at most {@link SUGGESTION_LABEL_MAX} characters. */
 export function suggestionLabel(text: string): string {

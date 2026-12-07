@@ -19,7 +19,7 @@ import { isPpmTool, patchPpmToolSwitches, type PpmToolSwitches } from "../../sha
 import { isValidLeftoverIdleMinutes, MAX_LEFTOVER_IDLE_MINUTES } from "../../shared/leftover-processes.ts";
 import { isValidFreeGB, isValidIdleCliReleaseMinutes, MAX_IDLE_CLI_RELEASE_MINUTES, MAX_MEMORY_FREE_GB } from "../../shared/memory-guard.ts";
 import { parseSessionCollabPatch, resolveSessionCollabSettings, type SessionCollabSettings } from "../../shared/session-collab-settings.ts";
-import { resolveSuggestionSettings, validateSuggestionSettingsPatch } from "../../shared/next-message-suggestions.ts";
+import { validateSuggestionSettingsPatch } from "../../shared/next-message-suggestions.ts";
 import {
   SESSION_TRACE_MIN_RETENTION_DAYS,
   SESSION_TRACE_MIN_SIZE_MB,
@@ -612,8 +612,9 @@ settingsRoutes.put("/next-message-suggestions", async (c) => {
     const checked = validateSuggestionSettingsPatch(await c.req.json().catch(() => null));
     if (!checked.ok) return c.json(err(checked.error), 400);
     const ai = configService.get("ai");
-    const next = resolveSuggestionSettings({ ...resolveSuggestionSettings(ai.next_message_suggestions), ...checked.patch });
-    configService.set("ai", { ...ai, next_message_suggestions: next });
+    // Stored as the fields someone set, not resolved: a saved budget must not write `enabled:
+    // false`, which the feature introduction would read as the user's answer to its question.
+    configService.set("ai", { ...ai, next_message_suggestions: { ...(ai.next_message_suggestions ?? {}), ...checked.patch } });
     configService.save();
     return c.json(ok(await nextMessageSuggestionsResponse()));
   } catch (e) {

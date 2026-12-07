@@ -156,7 +156,7 @@ export function NextMessageSuggestionsSettings({ providers, compact, labelSize, 
         (v) => void save({ telegram: v }))}
 
       {toggle("ai-suggestions-claude-native", "Use Claude's own suggestions in Claude chats", s.claude_native,
-        "Higher quality, but paid on every turn, automated turns included, and not limited by the daily cap.",
+        "Higher quality, but paid on every turn, automated turns included, and not limited by the daily cap. Applies to Claude chats started after the change; a chat already running keeps its setting until its process restarts.",
         (v) => void save({ claude_native: v }))}
 
       {error && <p role="alert" className="text-[11px] text-error">{error}</p>}

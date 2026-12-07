@@ -253,6 +253,68 @@ describe("next-message suggestion service", () => {
     expect(h.svc.current(SID)).toBeNull();
   });
 
+  test("a turn that read the vault is not context for the next one", async () => {
+    const h = harness();
+    h.lifecycle.emit("user_message", { sessionId: SID, text: "what is my bank PIN", origin: "ws", imageCount: 0, projectName: "p", providerId: "codex" });
+    h.lifecycle.emit("stream", { sessionId: SID, event: { type: "tool_use", tool: "vault_read", input: {} } });
+    h.lifecycle.emit("stream", { sessionId: SID, event: { type: "text", content: "It is 4 8 1 5." } });
+    h.lifecycle.emit("turn_ended", { sessionId: SID, outcome: "done", projectName: "p", providerId: "codex" });
+    h.turn("now fix the parser", "Fixed.");
+    await flush();
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0]!.prompt).not.toContain("4 8 1 5");
+    expect(h.calls[0]!.prompt).not.toContain("bank PIN");
+    expect(h.calls[0]!.prompt).toContain("fix the parser");
+  });
+
+  test("while off, nothing of a chat is kept", async () => {
+    let on = false;
+    const h = harness();
+    const lifecycle = createChatLifecycle();
+    const svc = new NextMessageSuggestionService({
+      on: (n, fn) => lifecycle.on(n, fn as never), settings: () => resolveSuggestionSettings({ enabled: on }),
+      liveState: () => ({ phase: "idle", running: false, projectName: "p", providerId: "codex", queuedCards: 0, turnOrigin: "ws", turnId: "t1" }),
+      hasBackgroundWork: () => false, sessionFacts: () => ({ planMode: false, design: false }),
+      provider: (id) => id === "claude" ? { id, completeOnce: async (i) => { h.calls.push(i); return { text: "<next>ok go</next>", inputTokens: 1, outputTokens: 1 }; } } : undefined,
+      publish: () => {}, scrub: (t) => t, heldSecretIn: () => false, memoryShort: async () => false,
+      budget: new SuggestionBudget(memoryBudgetStore()), log: { info() {}, warn() {}, debug() {} },
+      now: () => (on ? 10_000 : 0),
+    });
+    svc.start();
+    lifecycle.emit("user_message", { sessionId: SID, text: "early secret plan", origin: "ws", imageCount: 0, projectName: "p", providerId: "codex" });
+    lifecycle.emit("stream", { sessionId: SID, event: { type: "text", content: "noted" } });
+    lifecycle.emit("turn_ended", { sessionId: SID, outcome: "done", projectName: "p", providerId: "codex" });
+    on = true;
+    lifecycle.emit("user_message", { sessionId: SID, text: "fix it", origin: "ws", imageCount: 0, projectName: "p", providerId: "codex" });
+    lifecycle.emit("stream", { sessionId: SID, event: { type: "text", content: "Done." } });
+    lifecycle.emit("turn_ended", { sessionId: SID, outcome: "done", projectName: "p", providerId: "codex" });
+    await flush();
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0]!.prompt).not.toContain("early secret plan");
+  });
+
+  test("a chat renamed while its call runs gets the suggestion under its new id", async () => {
+    let release!: () => void;
+    const h = harness({ answer: () => new Promise((r) => { release = () => r({ text: "<next>commit this</next>", inputTokens: 1, outputTokens: 1 }); }) });
+    h.turn("fix it", "Done.");
+    await flush();
+    h.lifecycle.emit("migrated", { oldSessionId: SID, newSessionId: "s-new" });
+    release();
+    await flush();
+    expect(h.svc.current("s-new")?.text).toBe("commit this");
+    expect(h.published.at(-1)?.sessionId).toBe("s-new");
+  });
+
+  test("a Claude-native suggestion arriving while the next turn runs is dropped", async () => {
+    const h = harness({ settings: { claude_native: true }, live: { providerId: "claude" } });
+    h.setLive({ running: true });
+    h.svc.nativeSuggestion(SID, "stale one");
+    h.setLive({ running: false });
+    h.turn("next", "answer");
+    await flush();
+    expect(h.svc.current(SID)).toBeNull();
+  });
+
   test("a renamed chat keeps its suggestion", async () => {
     const h = harness();
     h.turn("fix it", "Done.");

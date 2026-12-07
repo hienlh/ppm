@@ -82,7 +82,10 @@ export class SuggestionContextBuffer {
     const words = personText(text);
     if (!s.open) s.open = { user: [], assistant: "", machineSent, usedVault: false };
     // A message typed into a running turn joins it; the newest sender decides whose turn it is.
-    if (words) s.open.user.push(words);
+    if (words) {
+      s.open.user.push(capped(words));
+      while (s.open.user.length > 1 && s.open.user.reduce((n, u) => n + u.length, 0) > MAX_SIDE_CHARS) s.open.user.shift();
+    }
     s.open.machineSent = machineSent;
   }
 
@@ -107,7 +110,9 @@ export class SuggestionContextBuffer {
     const s = this.get(sessionId);
     const open = s.open;
     s.open = null;
-    if (open && (open.user.length || open.assistant.trim())) {
+    // A turn that read the vault is never kept as context: its answer may repeat a value in a form
+    // the scrubber does not recognise, and later turns would otherwise send it to the model.
+    if (open && !open.usedVault && (open.user.length || open.assistant.trim())) {
       s.done.push({ user: open.user.join("\n\n"), assistant: open.assistant.trim() });
       if (s.done.length > MAX_KEPT_EXCHANGES) s.done.splice(0, s.done.length - MAX_KEPT_EXCHANGES);
     }

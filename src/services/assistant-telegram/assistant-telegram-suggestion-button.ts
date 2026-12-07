@@ -22,7 +22,7 @@ import { nextMessageSuggestions, suggestionSettings } from "../next-message-sugg
 import type { AssistantTelegramSendQueue } from "./assistant-telegram-send-queue.ts";
 import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
 import type { BridgeAction, SuggestionPress } from "./assistant-telegram-actions.ts";
-import { markupTask, suggestionLabel } from "./assistant-telegram-suggestion-parts.ts";
+import { markupTask, suggestionFitsLabel, suggestionLabel } from "./assistant-telegram-suggestion-parts.ts";
 
 /** One ended turn's answer in one chat: the renderer that wrote it, and its last page once sent. */
 interface AnswerPage { renderer: object; messageId: number | null; baseRows: InlineKeyboardButton[][] }
@@ -125,6 +125,9 @@ export class AssistantTelegramSuggestionButtons {
       on = settings.enabled && settings.telegram;
     } catch { /* unreadable settings: no button */ }
     if (!on) return;
+    // A press sends the whole suggestion, so the label must show all of it: one too long for a
+    // button gets no button rather than one that sends words nobody saw.
+    if (!suggestionFitsLabel(s.text)) return;
     const state = this.state(s.sessionId);
     // Offering a new one withdraws the old first, so whatever was attached is already going.
     if (state.suggestion && state.suggestion.id !== s.id) this.removeAll(state);

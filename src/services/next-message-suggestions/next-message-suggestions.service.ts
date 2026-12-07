@@ -87,11 +87,12 @@ export class NextMessageSuggestionService {
     const d = this.deps;
     this.unsubscribe.push(
       d.on("user_message", (p) => {
-        this.buffer.userMessage(p.sessionId, p.text, !!p.traceOrigin);
+        // Nothing of a chat is kept while the feature is off.
+        if (this.enabledNow()) this.buffer.userMessage(p.sessionId, p.text, !!p.traceOrigin);
         this.withdraw(p.sessionId);
       }),
       d.on("stream", (p) => {
-        this.buffer.streamEvent(p.sessionId, p.event);
+        if (this.enabledNow()) this.buffer.streamEvent(p.sessionId, p.event);
         if ((p.event as { type?: unknown } | null)?.type === "turn_started") this.withdraw(p.sessionId);
       }),
       d.on("turn_ended", (p) => this.turnEnded(p)),
@@ -103,6 +104,21 @@ export class NextMessageSuggestionService {
     for (const u of this.unsubscribe.splice(0)) u();
     for (const ac of this.inflight.values()) ac.abort();
     for (const w of this.awaitingNative.values()) clearTimeout(w.timer);
+  }
+
+  /** Whether the feature is on, read at most once a second: `stream` fires per streamed chunk. */
+  private enabledCache = { at: -Infinity, on: false };
+  private enabledNow(): boolean {
+    const t = this.now();
+    if (t - this.enabledCache.at > 1000) this.enabledCache = { at: t, on: this.deps.settings().enabled };
+    return this.enabledCache.on;
+  }
+
+  /** Where a chat lives now, following any renames since a call for it started. */
+  private renamedTo = new Map<string, string>();
+  private resolve(sid: string): string {
+    for (let i = 0; i < 8 && this.renamedTo.has(sid); i++) sid = this.renamedTo.get(sid)!;
+    return sid;
   }
 
   onNews(fn: (n: SuggestionNews) => void): () => void {
@@ -128,7 +144,11 @@ export class NextMessageSuggestionService {
   nativeSuggestion(sessionId: string, text: string): void {
     const waiting = this.awaitingNative.get(sessionId);
     if (!waiting) {
-      this.earlyNative.set(sessionId, { text, at: this.now() });
+      // Held for its turn's end only while that turn is still finishing: one arriving while the
+      // next turn already runs belongs to an older turn.
+      if (!this.deps.liveState(sessionId)?.running) {
+        this.earlyNative.set(sessionId, { text, at: this.now() });
+      }
       return;
     }
     clearTimeout(waiting.timer);
@@ -150,8 +170,10 @@ export class NextMessageSuggestionService {
     // A PPM builtin answered inside a running turn: that turn has not ended.
     if (p.turnStillRunning) return;
     const sid = p.sessionId;
-    const closed = this.buffer.closeTurn(sid);
     const settings = this.deps.settings();
+    this.enabledCache = { at: this.now(), on: settings.enabled };
+    this.buffer.forgetIdle();
+    const closed = this.buffer.closeTurn(sid);
     const live = this.deps.liveState(sid);
     const facts = settings.enabled ? this.deps.sessionFacts(sid) : { planMode: false, design: false };
     const gate = suggestionGate({
@@ -179,6 +201,7 @@ export class NextMessageSuggestionService {
     if (settings.claude_native && p.providerId === "claude") {
       if (early && this.now() - early.at <= NATIVE_WAIT_MS) { this.offer(sid, turnId, early.text, "native"); return; }
       const timer = setTimeout(() => { this.awaitingNative.delete(sid); this.skip(sid, "native"); }, NATIVE_WAIT_MS);
+      (timer as { unref?: () => void }).unref?.();
       this.awaitingNative.set(sid, { turnId, timer });
       return;
     }
@@ -218,9 +241,11 @@ export class NextMessageSuggestionService {
         this.deps.budget.charge(r.costUsd ?? estimateUsd(target.model, r.inputTokens, r.outputTokens));
         this.deps.log.info(`session=${sid} suggestion via ${target.provider.id}/${target.model}: in=${r.inputTokens} out=${r.outputTokens} usd=${(r.costUsd ?? estimateUsd(target.model, r.inputTokens, r.outputTokens)).toFixed(5)}`);
         if (signal.aborted) return this.skip(sid, "superseded");
-        const live = this.deps.liveState(sid);
-        if (live?.running || (turnId && live?.turnId && live.turnId !== turnId)) return this.skip(sid, "superseded");
-        this.offer(sid, turnId, r.text, "one-shot");
+        // The chat may have been renamed while the call ran (Codex names a new chat mid-turn).
+        const now = this.resolve(sid);
+        const live = this.deps.liveState(now);
+        if (live?.running || (turnId && live?.turnId && live.turnId !== turnId)) return this.skip(now, "superseded");
+        this.offer(now, turnId, r.text, "one-shot");
         return;
       } catch (e) {
         if (e instanceof OneShotError) {
@@ -265,6 +290,8 @@ export class NextMessageSuggestionService {
   }
 
   private renamed(oldId: string, newId: string): void {
+    if (oldId !== newId) this.renamedTo.set(oldId, newId);
+    if (this.renamedTo.size > 1000) this.renamedTo.delete(this.renamedTo.keys().next().value!);
     this.buffer.rename(oldId, newId);
     for (const map of [this.shown, this.inflight, this.awaitingNative, this.earlyNative] as Map<string, unknown>[]) {
       const v = map.get(oldId);

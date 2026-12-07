@@ -13,7 +13,6 @@ import { readVoiceReplySettings, updateVoiceReplySettings } from "./voice-reply/
 import { rememberedApprovals } from "./remembered-approvals/remembered-approvals.service.ts";
 import { orgEnabledChoice, setOrgEnabled } from "./org/org-settings.ts";
 import type { FeatureIntroAnswer, FeatureIntroSetting } from "../shared/feature-intros.ts";
-import { resolveSuggestionSettings } from "../shared/next-message-suggestions.ts";
 
 const log = createLogger("feature-intros");
 
@@ -112,10 +111,7 @@ export function writeSettingAnswer(setting: FeatureIntroSetting, answer: Feature
       return;
     case "next_message_suggestions": {
       const ai = configService.get("ai");
-      configService.set("ai", {
-        ...ai,
-        next_message_suggestions: resolveSuggestionSettings({ ...resolveSuggestionSettings(ai.next_message_suggestions), enabled: answer === "on" }),
-      });
+      configService.set("ai", { ...ai, next_message_suggestions: { ...(ai.next_message_suggestions ?? {}), enabled: answer === "on" } });
       return;
     }
   }
