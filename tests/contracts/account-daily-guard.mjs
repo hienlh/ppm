@@ -55,3 +55,64 @@ export async function dailyGuard(clients,ports){
   }
   assert.deepEqual(rs,ts);
 }
+
+/**
+ * TS `dailyGuardError`: a live chat checks its own account's daily guard before every turn. One chat on one socket
+ * runs three turns on "guard" (the oldest, so fill-first takes it): the first with its guard off, the second after
+ * the guard is switched on (refused in the guard's words, not moved to "free"), the third after it is off again.
+ */
+export async function dailyGuardEveryTurn(clients,ports){
+  const route="/api/project/account-test/chat/sessions";
+  const enroll=async(c,label)=>(await c("/api/codex-accounts/api-key","POST",{apiKey:"fixture-"+label,label},true))[1].data.id;
+  const results=[];
+  for(const [i,c] of clients.entries()){
+    const [,listed]=await c("/api/codex-accounts","GET",undefined,true);
+    for(const a of listed.data.accounts)await c("/api/codex-accounts/"+a.id,"DELETE",undefined,true);
+    assert.equal((await c("/api/codex-accounts/strategy","PUT",{strategy:"fill-first"},true))[0],200);
+    const guard=await enroll(c,"guard");
+    const free=await enroll(c,"free");
+    const setGuard=async(id,on)=>assert.equal((await c("/api/codex-accounts/"+id,"PATCH",{dailyGuardEnabled:on},true))[0],200);
+    await setGuard(guard,false);
+    await setGuard(free,false);
+    const [,session]=await c(route,"POST",{providerId:"codex"},true);
+    const ws=new WebSocket("ws://127.0.0.1:"+ports[i]+"/ws/project/account-test/chat/"+session.data.id+"?providerId=codex&token="+encodeURIComponent(c.password));
+    const seen=[];
+    try{
+      let pending=null;
+      ws.onmessage=e=>{
+        const f=JSON.parse(e.data);
+        if(f.type==="session_state"&&pending?.waitingForState){pending.waitingForState=false;pending.send();}
+        if(!pending||pending.waitingForState)return;
+        if(f.type==="text")pending.answer+=f.content;
+        if(f.type==="error")pending.errors.push(f.message);
+        if(f.type==="turn_stop")pending.stopped=f.stop.subtype??null;
+        if(f.type==="done"){const p=pending;pending=null;p.resolve({answer:p.answer,errors:p.errors,stopped:p.stopped,result:f.resultSubtype});}
+      };
+      const turn=(first)=>new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>reject(Error("daily guard live turn timeout")),30000);
+        pending={answer:"",errors:[],stopped:undefined,waitingForState:first,
+          send:()=>ws.send(JSON.stringify({type:"message",content:"guard identity",clientMessageId:crypto.randomUUID()})),
+          resolve:v=>{clearTimeout(timer);resolve(v);}};
+        if(!first)pending.send();
+      });
+      seen.push(await turn(true));
+      await setGuard(guard,true);
+      seen.push(await turn(false));
+      await setGuard(guard,false);
+      seen.push(await turn(false));
+    }finally{ws.close()}
+    for(const id of [guard,free])await c("/api/codex-accounts/"+id,"DELETE",undefined,true);
+    results.push(seen);
+  }
+  const [ts,rs]=results;
+  console.log("daily guard every turn",JSON.stringify(ts));
+  for(const seen of results){
+    assert.deepEqual([seen[0].answer,seen[0].errors],["guard",[]],"the first turn runs on the oldest account");
+    assert.equal(seen[1].answer,"","the second turn is refused, not moved to another account");
+    assert.equal(seen[1].errors.length,1);
+    assert.match(seen[1].errors[0],/^Daily guard reached: 50% used; weekday (1\/5 allows 20|0\/5 allows 0)%\. The cap increases on weekdays only\. Turn off Daily guard on this account to continue\.$/);
+    assert.equal(seen[1].result,"error_during_execution");
+    assert.deepEqual([seen[2].answer,seen[2].errors],["guard",[]],"with the guard off again the chat goes on on its account");
+  }
+  assert.deepEqual(rs,ts);
+}

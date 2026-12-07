@@ -24,9 +24,18 @@ pub(crate) struct StateStore {
     flows: Arc<Mutex<HashMap<String, Flow>>>,
     cursor: Arc<AtomicUsize>,
     refusals: Arc<Mutex<HashMap<String, Option<i64>>>>,
+    /// TS's shared usage cache (`getOrFetchUsage`), kept short: each account's last read and when it was taken, so the
+    /// reads a chat's connect and each of its turns make share one app-server per account. One read per account at a
+    /// time: a caller arriving during a read waits for it rather than starting another (TS's `inflight`).
+    usage: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<(std::time::Instant, Value)>>>>>>,
     /// Test seam: the usage an account reports, instead of asking a Codex app-server for it.
     #[cfg(test)]
     quotas: Arc<Mutex<HashMap<String, Value>>>,
+    /// Test seam: how many reads reached the source, and how long each one takes.
+    #[cfg(test)]
+    reads: Arc<AtomicUsize>,
+    #[cfg(test)]
+    read_delay_ms: Arc<AtomicUsize>,
     /// Test seam: the clock the daily guard reads, in ms.
     #[cfg(test)]
     clock_ms: Arc<Mutex<Option<i64>>>,
@@ -46,6 +55,19 @@ impl StateStore {
     #[cfg(test)]
     pub(crate) fn set_quota(&self, id: &str, quota: Value) {
         self.quotas.lock().unwrap().insert(id.to_owned(), quota);
+        self.forget_usage(id);
+    }
+    #[cfg(test)]
+    pub(crate) fn usage_reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+    #[cfg(test)]
+    pub(crate) fn set_read_delay(&self, ms: usize) {
+        self.read_delay_ms.store(ms, Ordering::SeqCst);
+    }
+    /// The next read of this account goes back to its app-server (TS `invalidateUsage`).
+    pub(crate) fn forget_usage(&self, id: &str) {
+        self.usage.lock().unwrap().remove(id);
     }
 
     pub(super) fn refusal(&self, id: &str) -> Option<Option<i64>> {
@@ -578,14 +600,40 @@ pub(super) async fn quota(a: &Value) -> Result<Value, api::Failure> {
     q["activeAccountLabel"] = a["label"].clone();
     Ok(q)
 }
-/// An account's usage as `quota` shapes it, empty when it cannot be read (TS `getAllCodexUsages` yields `{}`).
+/// How long a usage read answers for. TS keeps a read 5 minutes (a failed one 30 s) behind a poller that refreshes it;
+/// with no poller here, a read is kept only long enough to serve one connect, its turns and their pickers.
+const USAGE_TTL: Duration = Duration::from_secs(30);
+/// An account's usage as `quota` shapes it, empty when it cannot be read (TS `getAllCodexUsages` yields `{}`), from the
+/// shared cache while it is fresh.
 pub(crate) async fn usage_of(s: &Server, a: &Value) -> Value {
+    let id = a["id"].as_str().unwrap_or_default().to_owned();
+    let slot = s.account_codex.usage.lock().unwrap().entry(id).or_default().clone();
+    let mut held = slot.lock().await;
+    if let Some((_, usage)) = held.as_ref().filter(|(at, _)| at.elapsed() < USAGE_TTL) {
+        return usage.clone();
+    }
+    let usage = read_usage(s, a).await;
+    *held = Some((std::time::Instant::now(), usage.clone()));
+    usage
+}
+async fn read_usage(s: &Server, a: &Value) -> Value {
     #[cfg(test)]
-    if let Some(q) = s.account_codex.quotas.lock().unwrap().get(a["id"].as_str().unwrap_or("")) {
-        return q.clone();
+    {
+        s.account_codex.reads.fetch_add(1, Ordering::SeqCst);
+        let delay = s.account_codex.read_delay_ms.load(Ordering::SeqCst) as u64;
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if let Some(q) = s.account_codex.quotas.lock().unwrap().get(a["id"].as_str().unwrap_or("")) {
+            return q.clone();
+        }
     }
     let _ = s;
     quota(a).await.unwrap_or_default()
+}
+/// Every account's usage at once (TS `Promise.all` over `getOrFetchUsage`), in `accounts`' order.
+async fn usages_of(s: &Server, accounts: &[&Value]) -> Vec<Value> {
+    futures_util::future::join_all(accounts.iter().map(|a| usage_of(s, a))).await
 }
 /// An account its daily guard holds back right now, with the refusal's words.
 pub(crate) struct GuardBlock {
@@ -595,14 +643,23 @@ pub(crate) struct GuardBlock {
 /// TS `dailyGuardBlockedIds`: the accounts among `accounts` whose daily guard holds them back, in order.
 pub(crate) async fn guard_blocked(s: &Server, accounts: &[&Value]) -> Vec<GuardBlock> {
     let now = s.account_codex.now_ms();
+    let guarded: Vec<&Value> = accounts.iter().copied().filter(|a| a["dailyGuardEnabled"] != false).collect();
+    let usages = usages_of(s, &guarded).await;
     let mut blocked = Vec::new();
-    for a in accounts.iter().filter(|a| a["dailyGuardEnabled"] != false) {
-        let usage = usage_of(s, a).await;
+    for (a, usage) in guarded.iter().zip(usages) {
         if let Some(state) = codex_daily_guard::verdict(&usage, now).filter(|st| st.blocked) {
             blocked.push(GuardBlock { id: a["id"].as_str().unwrap_or_default().to_owned(), message: codex_daily_guard::message(&state) });
         }
     }
     blocked
+}
+/// TS `dailyGuardError`: the refusal of a turn on a live chat whose account opted into pacing and is over its cap.
+pub(crate) async fn guard_refusal(s: &Server, a: &Value) -> Option<String> {
+    if a["dailyGuardEnabled"] == false {
+        return None;
+    }
+    let usage = usage_of(s, a).await;
+    codex_daily_guard::verdict(&usage, s.account_codex.now_ms()).filter(|st| st.blocked).map(|st| codex_daily_guard::message(&st))
 }
 pub(super) async fn usage(State(s): State<Server>) -> api::Reply {
     let rows = api::db(s, |db| store::all(db, "codex")).await?;
@@ -634,17 +691,23 @@ pub(crate) async fn select_excluding(s: &Server, rotate_from: Option<&str>, excl
     let accounts: Vec<Value> = accounts.into_iter().filter(|a| !exclude.iter().any(|id| a["id"] == id.as_str())).collect();
     let mut candidates = Vec::new();
     let has_fresh=accounts.iter().any(|a|a["status"]=="active" && s.account_codex.refusal(a["id"].as_str().unwrap_or("")).is_none());
-    for a in accounts.into_iter().filter(|a| a["status"] == "active") {
-        let id = a["id"].as_str().unwrap_or("");
-        if rotate_from.is_some_and(|from| from == id || s.account_codex.refusal(id).is_some()) {
-            continue;
-        }
-        match s.account_codex.refusal(id) {
-            Some(None)=>continue,
-            Some(Some(_)) if has_fresh=>continue,
-            _=>{}
-        }
-        let q = usage_of(s, &a).await;
+    let eligible: Vec<Value> = accounts
+        .into_iter()
+        .filter(|a| a["status"] == "active")
+        .filter(|a| {
+            let id = a["id"].as_str().unwrap_or("");
+            if rotate_from.is_some_and(|from| from == id || s.account_codex.refusal(id).is_some()) {
+                return false;
+            }
+            match s.account_codex.refusal(id) {
+                Some(None) => false,
+                Some(Some(_)) => !has_fresh,
+                None => true,
+            }
+        })
+        .collect();
+    let usages = usages_of(s, &eligible.iter().collect::<Vec<_>>()).await;
+    for (a, q) in eligible.into_iter().zip(usages) {
         candidates.push((
             a,
             [q["fiveHour"].as_f64(),q["sevenDay"].as_f64()].into_iter().flatten().reduce(f64::max).unwrap_or(f64::INFINITY),
@@ -679,12 +742,16 @@ pub(crate) async fn select_excluding(s: &Server, rotate_from: Option<&str>, excl
 pub(crate) async fn select_one_shot(s: &Server, exclude: &[String]) -> Result<Value, api::Failure> {
     let accounts = api::db(s.clone(), |db| store::all(db, "codex")).await?;
     let mut candidates = Vec::new();
-    for a in accounts.into_iter().filter(|a| a["status"] == "active") {
-        let id = a["id"].as_str().unwrap_or("");
-        if s.account_codex.refusal(id).is_some() || exclude.iter().any(|x| x == id) {
-            continue;
-        }
-        let q = usage_of(s, &a).await;
+    let eligible: Vec<Value> = accounts
+        .into_iter()
+        .filter(|a| a["status"] == "active")
+        .filter(|a| {
+            let id = a["id"].as_str().unwrap_or("");
+            s.account_codex.refusal(id).is_none() && !exclude.iter().any(|x| x == id)
+        })
+        .collect();
+    let usages = usages_of(s, &eligible.iter().collect::<Vec<_>>()).await;
+    for (a, q) in eligible.into_iter().zip(usages) {
         candidates.push((
             a,
             [q["fiveHour"].as_f64(), q["sevenDay"].as_f64()]
@@ -711,7 +778,7 @@ pub(super) async fn reset(
     raw: Bytes,
 ) -> api::Reply {
     let _claim=s.account_oauth.operation("codex-reset",&id).try_lock_owned().map_err(|_|error(StatusCode::CONFLICT,"A reset for this account is already in progress."))?;
-    let a = api::db(s, move |db| store::account(db, "codex", &id))
+    let a = api::db(s.clone(), move |db| store::account(db, "codex", &id))
         .await?
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "Account not found"))?;
     let label = a["label"].as_str().unwrap_or_default();
@@ -750,6 +817,8 @@ pub(super) async fn reset(
         .await
         .map_err(bad)?;
     c.close().await;
+    // The reset moved the account's usage: a pick must not go on reading the spent figures.
+    s.account_codex.forget_usage(a["id"].as_str().unwrap_or_default());
     Ok(api::ok(
         json!({"outcome":result["outcome"],"usage":quota(&a).await?}),
     ))

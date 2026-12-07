@@ -6607,6 +6607,18 @@ impl Turn {
         let initial_input = codex_turn_input(&msg, initial_ctx.as_deref());
         self.preview.lock().unwrap().teardown_reason = None;
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
+        // TS `dailyGuardError`: a chat whose app-server the reference still holds (warm) checks its own account's daily
+        // guard before every turn, and refuses the turn rather than moving to another account as a connect would.
+        if self.preview.lock().unwrap().warm {
+            if let Some(message) = crate::accounts::codex_turn_guard(self.server.clone(), self.id.clone()).await.map_err(|e| io::Error::other(e.1))? {
+                let session = thread.clone().unwrap_or_else(|| self.id.clone());
+                self.last_error = Some(message.clone());
+                self.emit(json!({"type":"error","message":message}));
+                self.record_provider_stop(&message, Some("error_during_execution")).await?;
+                self.emit(json!({"type":"done","sessionId":session,"resultSubtype":"error_during_execution"}));
+                return Ok(());
+            }
+        }
         let spec_access = if self.project == "__assistant__" {
             Some(crate::specs::mcp::Access::new_scoped(&self.server, &self.project, &self.id, false, true)?)
         } else if !design && !extension {

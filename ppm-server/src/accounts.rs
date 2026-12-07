@@ -288,6 +288,26 @@ pub(crate) async fn poll_managed_usage(s:Server){
     }
 }
 
+/// TS `dailyGuardError`, checked at every turn of a live Codex chat: the refusal when the account the chat is bound to
+/// opted into pacing and is over its cap. The chat does not move to another account, as it would on a connect.
+pub(crate) async fn codex_turn_guard(s: Server, session: String) -> Result<Option<String>, api::Failure> {
+    use rusqlite::OptionalExtension;
+    let account = api::db(s.clone(), move |db| {
+        let id: Option<String> = db
+            .query_row("SELECT account FROM managed_session_accounts WHERE provider='codex' AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1)", [&session], |r| r.get(0))
+            .optional()?;
+        match id {
+            Some(id) => store::account(db, "codex", &id),
+            None => Ok(None),
+        }
+    })
+    .await?;
+    Ok(match account {
+        Some(account) => codex_accounts::guard_refusal(&s, &account).await,
+        None => None,
+    })
+}
+
 pub(crate) async fn session_login(
     s: Server,
     session: String,
@@ -555,7 +575,10 @@ pub(crate) async fn codex_one_shot_pick(s: Server, explicit: Option<String>) -> 
         return Err(PickRefusal::new("NO_ACCOUNT", message));
     }
     // TS `pickCodex`: the daily guard holds an account back like a park does, and a named account under it is not taken.
-    let blocked = codex_accounts::guard_blocked(&s, &enabled).await;
+    // A signed-out account is not asked: its usage cannot be read (TS gets `{}`, which is never over a cap). A parked one
+    // is, as TS reads it: under its guard it still makes the refusal name the guard.
+    let readable: Vec<&Value> = enabled.iter().copied().filter(|a| s.account_codex.refusal(a["id"].as_str().unwrap_or("")) != Some(None)).collect();
+    let blocked = codex_accounts::guard_blocked(&s, &readable).await;
     let chosen = explicit.filter(|id| s.account_codex.refusal(id).is_none() && !blocked.iter().any(|b| &b.id == id));
     let id = match chosen {
         Some(id) => id,
@@ -781,6 +804,65 @@ mod one_shot_pick_tests {
         let server = guard_server(dir.path(), &[("c0", true, 0.3), ("c1", true, 0.4)]);
         let refused = session_login(server.clone(), "s4".into(), "codex").await.unwrap_err();
         assert_eq!(refused.1, GUARD_MESSAGE);
+    }
+
+    /// TS `dailyGuardError`: a turn of a live chat is refused while its own account is over its cap, even with another
+    /// account free (a live chat keeps its account); an account with its guard off, or under its cap, and a chat on no
+    /// account are let through.
+    #[tokio::test]
+    async fn a_live_codex_chat_turn_is_refused_while_its_account_is_over_its_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[("c0", true, 0.3), ("c1", false, 0.0)]);
+        {
+            let db = server._db_anchor.lock().unwrap();
+            bind(&db, "s1", "codex", "c0").unwrap();
+            bind(&db, "s2", "codex", "c1").unwrap();
+        }
+        let check = |session: &str| codex_turn_guard(server.clone(), session.to_owned());
+        assert_eq!(check("s1").await.unwrap().as_deref(), Some(GUARD_MESSAGE));
+        assert_eq!(check("s2").await.unwrap(), None);
+        assert_eq!(check("unbound").await.unwrap(), None);
+        server.account_codex.set_quota("c0", weekly_only(0.1));
+        assert_eq!(check("s1").await.unwrap(), None);
+        server.account_codex.set_quota("c0", weekly_only(0.3));
+        seed_codex_guarded(&server, "c0", std::path::Path::new("/homes/c0"), false);
+        assert_eq!(check("s1").await.unwrap(), None);
+    }
+
+    /// A one-shot pick does not ask a signed-out account for its usage: it cannot answer, and no guard can hold it back.
+    #[tokio::test]
+    async fn codex_one_shot_pick_reads_no_signed_out_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[("c0", true, 0.3), ("c1", true, 0.1)]);
+        server.account_codex.refuse("c0", None);
+        assert_eq!(codex_one_shot_pick(server.clone(), None).await, Ok(Some(("c1".into(), "/homes/c1".into()))));
+        assert_eq!(server.account_codex.usage_reads(), 1, "only c1 is read");
+    }
+
+    /// TS's shared usage cache: one read per account serves a chat's connect, its pick and its next turn's check, the
+    /// bound account included, and the accounts are read side by side rather than one app-server after another.
+    #[tokio::test]
+    async fn a_codex_chat_reads_each_account_once_and_side_by_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[("c0", true, 0.1), ("c1", true, 0.1), ("c2", true, 0.1)]);
+        {
+            let db = server._db_anchor.lock().unwrap();
+            bind(&db, "s1", "codex", "c0").unwrap();
+        }
+        server.account_codex.set_read_delay(300);
+        let started = std::time::Instant::now();
+        assert_eq!(session_login(server.clone(), "s1".into(), "codex").await.unwrap(), Some(("c0".into(), "/homes/c0".into())));
+        let took = started.elapsed();
+        assert_eq!(server.account_codex.usage_reads(), 3, "each account is read once");
+        assert!(took < std::time::Duration::from_millis(800), "three reads side by side take one read's time: {took:?}");
+        assert_eq!(codex_turn_guard(server.clone(), "s1".into()).await.unwrap(), None);
+        assert!(session_login(server.clone(), "s2".into(), "codex").await.unwrap().is_some());
+        assert!(codex_one_shot_pick(server.clone(), None).await.unwrap().is_some());
+        assert_eq!(server.account_codex.usage_reads(), 3, "the turn's check and the next picks read nothing again");
+        // A reset moves the usage: the next read goes back to the account.
+        server.account_codex.forget_usage("c0");
+        assert_eq!(codex_turn_guard(server.clone(), "s1".into()).await.unwrap(), None);
+        assert_eq!(server.account_codex.usage_reads(), 4);
     }
 
     /// TS `assertSomeAccountSignedIn` + `codexSignedOutMessage`: with every enabled account signed out, the refusal
