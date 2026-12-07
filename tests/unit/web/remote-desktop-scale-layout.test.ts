@@ -39,14 +39,22 @@ describe(`remote-desktop scale modes — canvas layout (${VIEWER.split(/[\/]/).p
   });
 
   it("keeps the overlays out of the scroll container", () => {
-    // The toolbar, the stats overlay and the clipboard notice are `position: absolute` against
-    // the viewer root. Inside a scroller they scroll away with the picture instead of floating
-    // over it, which is only visible once a mode that actually overflows is picked.
+    // The stats overlay and the clipboard notice are `position: absolute` against the picture
+    // area. Inside a scroller they scroll away with the picture instead of floating over it,
+    // which is only visible once a mode that actually overflows is picked.
     const scroller = source.indexOf("overflow-auto");
-    for (const overlay of ["<RemoteDesktopToolbar", "<RemoteDesktopStatsOverlay", "<RemoteDesktopClipboardNotice"]) {
+    for (const overlay of ["<RemoteDesktopStatsOverlay", "<RemoteDesktopClipboardNotice"]) {
       expect(source.indexOf(overlay)).toBeGreaterThan(scroller);
       expect(scrollBox).not.toContain(overlay);
     }
+    // The toolbar is in the strip above the picture, never over it (it once hid the host's
+    // Start button in a small window).
+    const strip = source.indexOf('data-testid="remote-desktop-controls-bar"');
+    const picture = source.indexOf('data-testid="remote-desktop-picture-area"');
+    expect(strip).toBeGreaterThan(-1);
+    expect(source.indexOf("<RemoteDesktopToolbar")).toBeGreaterThan(strip);
+    expect(source.indexOf("<RemoteDesktopToolbar")).toBeLessThan(picture);
+    expect(scrollBox).not.toContain("<RemoteDesktopToolbar");
   });
 });
 }
