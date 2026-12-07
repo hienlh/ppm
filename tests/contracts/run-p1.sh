@@ -61,6 +61,8 @@ case "$suite" in basic-provider-shell-capture) default_ts_ref=d9655127f128a08c3b
 # p8-org reads ppm/8 (option A: the project layer is the manager's own rules, reaching the manager chat alone),
 # which is on ~/Projects/ppm local/test only (b29023558, not pushed): archived from the local checkout, never fetched.
 case "$suite" in p8-org) default_ts_ref=b29023558e65c00e8d37662b9763a580e5009de6 ;; esac
+# basic-tab-drafts reads ppm/42 (a new chat tab's draft is `__new__:<tabId>`), on ~/Projects/ppm local/test only.
+case "$suite" in basic-tab-drafts) default_ts_ref=ab4cd705c2bbae9a922227997e0dbf144ad7d5b2 ;; esac
 ts_ref=${PPM_TS_REF:-$default_ts_ref}
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
