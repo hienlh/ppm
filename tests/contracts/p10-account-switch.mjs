@@ -272,5 +272,19 @@ await scenario("MCP tool result reaches the chat as text", "single", "fixture-mc
   assert.deepEqual(t.rejected.events.at(-1), ["done", "success"]);
 }, { toolOutputs: true }));
 
+// ppm/57: an API error the CLI closes with a `success` result still ends the turn in error. A refusal shows the CLI's own
+// words, a billing error its hint; the done reads error_during_execution, and history keeps neither error row.
+const REFUSAL = "Claude Code is unable to respond to this request, which appears to violate our Usage Policy.";
+for (const [name, content, said] of [
+  ["refusal closed by a success result", "fixture-api-refusal", REFUSAL],
+  ["billing error closed by a success result", "fixture-api-billing", "Billing error on this account. Check your subscription status."],
+]) {
+  await scenario(name, "single", content, (t) => {
+    assert.deepEqual(t.rejected.events.filter((e) => e[0] === "error"), [["error", said]]);
+    assert.equal(t.rejected.answer, "");
+    assert.deepEqual(t.rejected.events.at(-1), ["done", "error_during_execution"]);
+  });
+}
+
 if (failures.length) { console.log("FAILED", JSON.stringify(failures)); process.exit(1); }
 console.log("ALL PASS");

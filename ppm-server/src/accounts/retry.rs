@@ -164,6 +164,43 @@ pub(crate) fn classify(frame: &Value) -> Option<Failure> {
     }
 }
 
+/// What the chat says when the CLI ends a turn with an API error PPM does not retry: an assistant
+/// message carrying `error` (`billing_error`, `invalid_request`, …) that the CLI then closes with a
+/// `success` result. TS's `errorHints` (`claude-agent-sdk.ts`): a refusal says what the CLI itself
+/// wrote; a CLI on its own sign-in that asks for one says it is signed out; every other code gets its
+/// hint, an unknown one `API error: <code>`. `cwd` is the project folder, or the home folder when the
+/// project folder is gone; `cli_sign_in` is a turn with no PPM account and no key or token.
+pub(crate) fn api_error_hint(code: &str, frame: &Value, cwd: &std::path::Path, cli_sign_in: bool) -> String {
+    let text = frame["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect::<String>();
+    if frame["message"]["stop_reason"] == "refusal" && !text.is_empty() {
+        return text;
+    }
+    if code == "authentication_failed" && cli_sign_in && CLI_SIGN_IN.is_match(&text) {
+        let said = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>();
+        let quoted = if said.is_empty() { String::new() } else { format!("Claude said: “{said}”. ") };
+        return format!("Claude Code on this computer is signed out.\n{quoted}Add an account in Settings → Accounts, or run `claude auth login` on the computer running PPM, then press Continue.");
+    }
+    let cwd = cwd.display();
+    match code {
+        "authentication_failed" => "API authentication failed. Check your account credentials in Settings → Accounts.".into(),
+        "billing_error" => "Billing error on this account. Check your subscription status.".into(),
+        "rate_limit" => "Rate limited by the API. Retried 3 times without success.".into(),
+        "invalid_request" => "Invalid request sent to the API.".into(),
+        "server_error" => "Anthropic API server error. Retried 3 times without success.".into(),
+        "unknown" => format!("API error in project \"{cwd}\". Debug:\n1. Run: `cd {cwd} && claude -p \"hi\"`\n2. Check env: `echo $ANTHROPIC_API_KEY $ANTHROPIC_BASE_URL` — stale/invalid keys cause this\n3. Try: `ANTHROPIC_API_KEY=\"\" ANTHROPIC_BASE_URL=\"\" claude -p \"hi\"`\n4. Refresh auth: `claude auth login`"),
+        other => format!("API error: {other}"),
+    }
+}
+
+/// TS `isCliSignInRequest`: the CLI asking for a sign-in ("Not logged in · Please run /login").
+static CLI_SIGN_IN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)not logged in|please run /login").unwrap());
+
 fn parse_reset(text: &str) -> Option<(String, Option<i64>)> {
     let c = RESET.captures(text)?;
     let mut h = c[2].parse::<u32>().ok()?;
@@ -420,5 +457,42 @@ mod tests {
             Some(Failure::Limit(_, None))
         ));
         assert!(classify(&assistant("file size limit reached")).is_none());
+    }
+
+    fn api_error(code: &str, stop: &str, text: &str) -> Value {
+        json!({"type":"assistant","error":code,"isApiErrorMessage":true,
+               "message":{"stop_reason":stop,"content":[{"type":"text","text":text}]}})
+    }
+
+    #[test]
+    fn an_api_error_is_shown_as_ts_shows_it() {
+        let cwd = std::path::Path::new("/work/app");
+        // A refusal says what the CLI wrote, whatever its code.
+        let refusal = api_error("invalid_request", "refusal", "Claude Code is unable to respond to this request.");
+        assert_eq!(api_error_hint("invalid_request", &refusal, cwd, false), "Claude Code is unable to respond to this request.");
+        // Not a refusal: the code's hint, not the text.
+        let billing = api_error("billing_error", "stop_sequence", "Credit balance is too low");
+        assert_eq!(api_error_hint("billing_error", &billing, cwd, false), "Billing error on this account. Check your subscription status.");
+        assert_eq!(api_error_hint("invalid_request", &billing, cwd, false), "Invalid request sent to the API.");
+        assert_eq!(api_error_hint("rate_limit", &billing, cwd, false), "Rate limited by the API. Retried 3 times without success.");
+        assert_eq!(api_error_hint("image_limit", &billing, cwd, false), "API error: image_limit");
+        let unknown = api_error_hint("unknown", &billing, cwd, false);
+        assert!(unknown.starts_with("API error in project \"/work/app\". Debug:\n1. Run: `cd /work/app && claude -p \"hi\"`"), "{unknown}");
+        // A refusal with no text falls back to the code's hint.
+        assert_eq!(api_error_hint("invalid_request", &api_error("invalid_request", "refusal", ""), cwd, false), "Invalid request sent to the API.");
+    }
+
+    #[test]
+    fn a_signed_out_cli_is_named_only_on_its_own_sign_in() {
+        let cwd = std::path::Path::new("/work/app");
+        let asked = api_error("authentication_failed", "stop_sequence", "Not logged in ·  Please run /login");
+        assert_eq!(
+            api_error_hint("authentication_failed", &asked, cwd, true),
+            "Claude Code on this computer is signed out.\nClaude said: “Not logged in · Please run /login”. Add an account in Settings → Accounts, or run `claude auth login` on the computer running PPM, then press Continue."
+        );
+        // With a PPM account or token the CLI's sign-in is not the one at fault.
+        assert_eq!(api_error_hint("authentication_failed", &asked, cwd, false), "API authentication failed. Check your account credentials in Settings → Accounts.");
+        let other = api_error("authentication_failed", "stop_sequence", "Invalid API key");
+        assert_eq!(api_error_hint("authentication_failed", &other, cwd, true), "API authentication failed. Check your account credentials in Settings → Accounts.");
     }
 }

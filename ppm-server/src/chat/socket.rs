@@ -5259,6 +5259,9 @@ impl Turn {
         let mut last_assistant_uuid=None::<String>;
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
+        // An API error the CLI closed with a `success` result still ended the turn in error (TS `turnEndedInError`):
+        // the result then reads `error_during_execution`. Reset at every result, so a steered turn starts clean.
+        let mut turn_ended_in_error=false;
         let mut auto_approved_readonly=std::collections::HashSet::<String>::new();
         struct PendingClaudeApproval {
             hook: bool,
@@ -5849,7 +5852,7 @@ impl Turn {
                                     }
                                 };
                                 self.last_error=Some(message.clone());self.emit(json!({"type":"error","message":message}));
-                                if matches!(failure, Failure::Overloaded) && f["type"]=="assistant" { continue 'frames; }
+                                if matches!(failure, Failure::Overloaded) && f["type"]=="assistant" { turn_ended_in_error=true; continue 'frames; }
                                 let mut done=json!({"type":"done","sessionId":self.id});
                                 if !(matches!(failure,Failure::Transient) && f["type"]=="result") {done["resultSubtype"]=json!("error_during_execution");}
                                 self.record_provider_stop(&message,done["resultSubtype"].as_str()).await?;
@@ -6448,6 +6451,16 @@ impl Turn {
                         if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
                         if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
                         if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);self.preview.lock().unwrap().context.saw_call(&f);}
+                        // An API error the account path above did not take (`billing_error`, `invalid_request`, a
+                        // refusal, anything on a turn with no PPM account): TS shows its hint and ends the turn in
+                        // error, and skips the frame's own text.
+                        if let Some(code)=f["error"].as_str().filter(|c| kind=="assistant" && parent_id.is_none() && !c.is_empty()){
+                            let cwd=if self.cwd.exists(){self.cwd.clone()}else{std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()};
+                            let hint=crate::accounts::retry::api_error_hint(code,&f,&cwd,account.is_none() && login.token.is_none());
+                            self.last_error=Some(hint.clone());self.emit(json!({"type":"error","message":hint}));
+                            turn_ended_in_error=true;
+                            continue 'frames;
+                        }
                         for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
                         Some("tool_use")=>{
                             let name = block["name"].as_str().unwrap_or("");
@@ -6493,6 +6506,7 @@ impl Turn {
                     }}},
                     Some("result")=>{
                         grace=None;background_request=None;progressed=false;
+                        let ended_in_error=std::mem::take(&mut turn_ended_in_error);
                         let queue_interrupt=std::mem::take(&mut interrupted_for_queue) && f["subtype"]=="error_during_execution";
                         // A turn the account served resets its refusal count, as the reference's onSuccess does.
                         if f["subtype"]=="success" {if let Some((id,_))=&account{self.server.account_retries.reset(id);}}
@@ -6528,6 +6542,11 @@ impl Turn {
                         }
                         if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                         let mut done=json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]});
+                        if f["subtype"]=="success" && (ended_in_error || f["is_error"]==true) {
+                            done["resultSubtype"]=json!("error_during_execution");
+                            let message=self.last_error.clone().unwrap_or_else(||"Agent encountered an error during execution.".into());
+                            self.record_provider_stop(&message,Some("error_during_execution")).await?;
+                        }
                         if let Some(usage) = turn_usage {
                             done["usage"] = usage;
                         }

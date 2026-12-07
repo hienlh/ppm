@@ -176,6 +176,17 @@ for line in sys.stdin:
         elif "fixture-429" in prompt or "fixture-401" in prompt:
             send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":["API Error: 401 Unauthorized" if "fixture-401" in prompt else "API Error: 429 rate limited"]})
             break
+        elif "fixture-api-refusal" in prompt or "fixture-api-billing" in prompt:
+            # An API error the CLI then closes with a `success` result (ppm/57): a refusal arrives as invalid_request
+            # with the CLI's own words, a billing error as its code. Neither is retried; the turn ends in error.
+            refusal="fixture-api-refusal" in prompt
+            message["content"][0]["text"]="Claude Code is unable to respond to this request, which appears to violate our Usage Policy." if refusal else "Credit balance is too low"
+            message["stop_reason"]="refusal" if refusal else "stop_sequence"
+            answer["error"]="invalid_request" if refusal else "billing_error"
+            answer["isApiErrorMessage"]=True
+            send(answer)
+            send({"type":"result","subtype":"success","session_id":session,"uuid":str(uuid.uuid4()),"is_error":False,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"result":message["content"][0]["text"],"total_cost_usd":0,"usage":message["usage"],"modelUsage":{},"permission_denials":[]})
+            continue
         elif "fixture-reset-time" in prompt or "fixture-overloaded" in prompt:
             message["content"][0]["text"]="You've hit your session limit · resets at 10:10am" if "fixture-reset-time" in prompt else "API Error: 529 Overloaded"
             send(answer)
