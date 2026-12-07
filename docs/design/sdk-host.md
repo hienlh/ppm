@@ -152,7 +152,7 @@ body (bodies carry tokens).
 | `query.endInput` | `{q}` | `controller.done()` | same |
 | `query.interrupt` | `{q}` | `q.interrupt()` | `:974` |
 | `query.close` | `{q}` → `{exited:true, code, signal}` | `q.close()`, **answered only after the CLI process has exited** | provider dispose paths |
-| `query.control` | `{q, method, args}` → result | allowlist: `initializationResult`, `getSettings`, `getContextUsage`, `askSideQuestion`, `supportedCommands`, `mcpServerStatus`, `reconnectMcpServer`, `mcpAuthenticate`, `mcpSubmitOAuthCallbackUrl`, `backgroundTasks`, `stopTask` | `:173`, `:3212-3213`, `:3255`, `:3281`, `src/services/slash-discovery/sdk-commands.ts:79`, `:3193`, `:3188`, `src/services/mcp-oauth/mcp-oauth-flows.ts:100,144`, `:969`, `:3298` |
+| `query.control` | `{q, method, args}` → result | allowlist: `initializationResult`, `getSettings`, `getContextUsage`, `askSideQuestion`, `supportedCommands`, `mcpServerStatus`, `reconnectMcpServer`, `mcpAuthenticate`, `mcpSubmitOAuthCallbackUrl`, `backgroundTasks`, `stopTask`, `cancelAsyncMessage` | `:173`, `:3212-3213`, `:3255`, `:3281`, `src/services/slash-discovery/sdk-commands.ts:79`, `:3193`, `:3188`, `src/services/mcp-oauth/mcp-oauth-flows.ts:100,144`, `:969`, `:3298`, `:943` |
 | `session.messages` | `{dir, sessionId}` → `{messages, tailStart}` | `readSessionMessages` (port of `claude-transcript-tail.ts`) → `getSessionMessages` | `claude-transcript-tail.ts:167-178` |
 | `session.list` | `{dir, limit, offset}` → `SDKSessionInfo[]` | `listSessions` | `:737`, `ws/chat.ts:2344` |
 | `session.info` | `{dir, sessionId}` → info or null | `getSessionInfo` | `:683`, `:793` |

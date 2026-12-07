@@ -771,6 +771,80 @@ assert.deepEqual(sdReady.rs, sdReady.ts, `the bar after the teardown: rs ${JSON.
 for (const s of sides) sd.chats[s.name].close();
 console.log("PASS a torn-down CLI's shells are marked stopped alike on both servers");
 
+// ppm/48: the queue's edit and delete (`queue_take_back`). A message queued behind the running turn comes back to the
+// asking socket alone (`queue_taken_back` with its text, which its composer takes), and leaves every device's queue
+// (`queue_state`); one the live CLI was given is asked back (`cancel_async_message`), and one it started reading, or an
+// id the queue does not hold, is refused. After a Stop every entry is PPM's again and comes back without the CLI.
+const qt = await newChat("Queue take-back");
+for (const s of sides) qt.chats[s.name].send("HOLD:qt1");
+await until("both take-back turns held", () => existsSync("/scratch/warm-holding-qt1") && lines("/scratch/warm-holding-qt1").length >= 2);
+const qtOther = await both((s) => openChat(s, "warm", qt.ids[s.name]));
+const queueOf = (chat) => chat.events.filter((e) => e.type === "queue_state").at(-1)?.queue ?? [];
+const qtIds = { ts: [], rs: [] };
+const qtNamed = (s, v) => (qtIds[s.name].includes(v) ? `<id${qtIds[s.name].indexOf(v)}>` : v);
+const qtTaken = (s, chat) => chat.events.filter((e) => e.type === "queue_taken_back").map((e) => ({ ...e, id: qtNamed(s, e.id) }));
+const qtQueue = (s, chat) => queueOf(chat).map((e) => ({ id: qtNamed(s, e.id), content: e.content }));
+const qtCancels = (s) => lines("/scratch/warm-async-cancels.jsonl").filter((r) => r.session === qt.ids[s.name])
+  .map((r) => ({ id: qtNamed(s, r.uuid), cancelled: r.cancelled }));
+async function qtQueueOne(content, extra) {
+  for (const s of sides) qt.chats[s.name].send(content, extra);
+  await until(`both queued ${content}`, () => sides.every((s) => queueOf(qt.chats[s.name]).some((e) => e.content === content)));
+  for (const s of sides) qtIds[s.name].push(queueOf(qt.chats[s.name]).find((e) => e.content === content).id);
+}
+// `cancels` (the CLI asked to give an entry back) is compared only for entries both servers pushed into the CLI: TS
+// pushes every queued message, Rust only one marked to be read next (gaps.md G17 a).
+async function qtTakeBack(label, id, viaCli = true) {
+  const before = await both(async (s) => qtTaken(s, qt.chats[s.name]).length);
+  for (const s of sides) qt.chats[s.name].raw({ type: "queue_take_back", id: id(s) });
+  await until(`both answered ${label}`, () => sides.every((s) => qtTaken(s, qt.chats[s.name]).length > before[s.name]));
+  await Bun.sleep(300);
+  const got = await both(async (s) => ({
+    asker: qtTaken(s, qt.chats[s.name]).slice(before[s.name]),
+    other: qtTaken(s, qtOther[s.name]),
+    queue: qtQueue(s, qtOther[s.name]),
+    cancels: viaCli ? qtCancels(s).filter((c) => c.id !== "<id0>") : undefined,
+  }));
+  assert.deepEqual(got.rs, got.ts, `${label}: rs ${JSON.stringify(got.rs)} vs ts ${JSON.stringify(got.ts)}`);
+  console.log(`PASS ${label} alike on both servers (${JSON.stringify(got.ts)})`);
+  return got.ts;
+}
+// A message queued as the composer queues it: back whole, out of the queue.
+await qtQueueOne("edit me", { queued: true });
+const qtA = await qtTakeBack("a queued message taken back", (s) => qtIds[s.name][0], false);
+assert.deepEqual(qtA.asker, [{ type: "queue_taken_back", id: "<id0>", content: "edit me", imageCount: 0 }]);
+assert.deepEqual([qtA.other, qtA.queue], [[], []], JSON.stringify(qtA));
+// One the CLI was handed to read next: the CLI gives it back.
+await qtQueueOne("edit next", { priority: "next" });
+const qtB = await qtTakeBack("a message the CLI holds taken back", (s) => qtIds[s.name][1]);
+assert.deepEqual(qtB.asker, [{ type: "queue_taken_back", id: "<id1>", content: "edit next", imageCount: 0 }]);
+assert.deepEqual(qtB.cancels.at(-1), { id: "<id1>", cancelled: true }, JSON.stringify(qtB));
+// One the CLI has started reading stays, and the asker is told so.
+await qtQueueOne("STARTED:c", { priority: "next" });
+const qtC = await qtTakeBack("a message the CLI started reading", (s) => qtIds[s.name][2]);
+assert.deepEqual(qtC.asker, [{ type: "queue_taken_back", id: "<id2>", error: "The AI has already started reading it" }]);
+assert.deepEqual(qtC.queue, [{ id: "<id2>", content: "STARTED:c" }], JSON.stringify(qtC));
+assert.deepEqual(qtC.cancels.at(-1), { id: "<id2>", cancelled: false }, JSON.stringify(qtC));
+// An id the queue does not hold.
+const qtD = await qtTakeBack("an unknown queue id", () => "eeeeeeee-0000-4000-8000-eeeeeeeeeeee");
+assert.deepEqual(qtD.asker, [{ type: "queue_taken_back", id: "eeeeeeee-0000-4000-8000-eeeeeeeeeeee", error: "The AI has already started reading it" }]);
+// A Stop keeps the entry, paused; it then comes back with no turn running, and nothing runs it.
+// Idle, not `done`: on a mid-turn Stop TS also sends `done`, Rust does not (gaps.md G17 b).
+const qtStopAt = await both(async (s) => qt.chats[s.name].events.length);
+for (const s of sides) qt.chats[s.name].cancel();
+await until("both take-back turns stopped", () => sides.every((s) => qt.chats[s.name].events.slice(qtStopAt[s.name])
+  .some((e) => e.type === "phase_changed" && e.phase === "idle")), 10000);
+await Bun.sleep(500);
+const qtE = await qtTakeBack("a paused message taken back after a Stop", (s) => qtIds[s.name][2]);
+assert.deepEqual(qtE.asker, [{ type: "queue_taken_back", id: "<id2>", content: "STARTED:c", imageCount: 0 }]);
+assert.deepEqual([qtE.other, qtE.queue], [[], []], JSON.stringify(qtE));
+writeFileSync("/scratch/warm-release-qt1", "");
+await Bun.sleep(500);
+const qtRan = await both(async (s) => lines(`/scratch/warm-capture-${qt.ids[s.name]}.jsonl`).map((r) => r.content.split("\n").at(-1)));
+assert.deepEqual(qtRan.rs, qtRan.ts, `turns run: rs ${JSON.stringify(qtRan.rs)} vs ts ${JSON.stringify(qtRan.ts)}`);
+assert.deepEqual(qtRan.ts, ["HOLD:qt1"], `no message taken back ever ran: ${JSON.stringify(qtRan.ts)}`);
+for (const s of sides) { qt.chats[s.name].close(); qtOther[s.name].close(); }
+console.log("PASS no message taken back reaches the CLI as a turn on either server");
+
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));

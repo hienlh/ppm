@@ -398,6 +398,53 @@ for (const side of ["ts", "rs"]) {
   console.log(`PASS ${side} cancel delivered session/cancel`);
 }
 
+// ppm/48: the queue's edit and delete. agy is never given a queued message before its turn (TS: not native), so one
+// taken back comes back at once, to the asking socket alone, leaves every socket's queue and never runs; an id the
+// queue does not hold is refused.
+const takeBack = {};
+for (const side of ["ts", "rs"]) {
+  const created = await call(side, "/api/project/ag-chat/chat/sessions", "POST", { providerId: "antigravity", title: "Take back" });
+  assert.equal(created.status, 201);
+  const sockets = [openChatWs(side, created.body.data.id), openChatWs(side, created.body.data.id)];
+  await Promise.all(sockets.map((ws, i) => waitSessionState(ws, `${side} take-back ${i}`)));
+  const seen = [[], []];
+  for (const [i, ws] of sockets.entries()) ws.addEventListener("message", (e) => seen[i].push(JSON.parse(e.data)));
+  const until = async (label, check) => {
+    for (let i = 0; i < 400 && !check(); i++) await Bun.sleep(25);
+    assert.ok(check(), `${side}: ${label}`);
+  };
+  const send = (frame) => sockets[0].send(JSON.stringify(frame));
+  send({ type: "message", content: "SLOW_CANCEL", permissionMode: "default", clientMessageId: crypto.randomUUID() });
+  await until("the turn runs", () => seen[0].some((f) => f.type === "text" && f.content.includes("working")));
+  send({ type: "message", content: "takeback followup", queued: true, permissionMode: "default", clientMessageId: crypto.randomUUID() });
+  await until("queued", () => seen[0].some((f) => f.type === "queue_state" && f.queue.some((q) => q.content === "takeback followup")));
+  const id = seen[0].find((f) => f.type === "queue_state" && f.queue.length).queue[0].id;
+  send({ type: "queue_take_back", id });
+  send({ type: "queue_take_back", id: "eeeeeeee-0000-4000-8000-eeeeeeeeeeee" });
+  await until("both answered", () => seen[0].filter((f) => f.type === "queue_taken_back").length >= 2);
+  send({ type: "cancel" });
+  await until("stopped", () => seen[0].some((f) => f.type === "phase_changed" && f.phase === "idle"));
+  await Bun.sleep(500);
+  for (const ws of sockets) ws.close();
+  takeBack[side] = {
+    asker: seen[0].filter((f) => f.type === "queue_taken_back").map((f) => ({ ...f, id: f.id === id ? "<id>" : f.id })),
+    other: seen[1].filter((f) => f.type === "queue_taken_back").length,
+    queues: seen.map((s) => s.filter((f) => f.type === "queue_state").at(-1).queue),
+    ran: seen.some((s) => s.some((f) => f.type === "user_message" && f.content === "takeback followup")),
+  };
+}
+assert.deepEqual(takeBack.rs, takeBack.ts, `take-back: rs ${JSON.stringify(takeBack.rs)} vs ts ${JSON.stringify(takeBack.ts)}`);
+assert.deepEqual(takeBack.ts, {
+  asker: [
+    { type: "queue_taken_back", id: "<id>", content: "takeback followup", imageCount: 0 },
+    { type: "queue_taken_back", id: "eeeeeeee-0000-4000-8000-eeeeeeeeeeee", error: "The AI has already started reading it" },
+  ],
+  other: 0,
+  queues: [[], []],
+  ran: false,
+}, JSON.stringify(takeBack.ts));
+console.log(`PASS agy: a queued message is taken back to the asker alone and never runs, alike on both servers`);
+
 // 6. Isolated Antigravity account chat: spawns agy acp with isolated HOME, emits account_info, reads isolated transcript
 const isoAcctIds = {};
 const isoSessionIds = {};

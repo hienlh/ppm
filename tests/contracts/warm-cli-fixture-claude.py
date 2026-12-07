@@ -9,6 +9,9 @@
 - `get_context_usage` and `side_question` are answered with fixed data; a question `NULL` gets a
   null answer, `ERR` an error, `HANG` nothing (its `control_cancel_request` is logged to
   /scratch/warm-cancels.jsonl).
+- A push tagged with a `uuid` (a message queued behind the running turn) is reported `command_lifecycle started` when
+  its turn begins, and `cancel_async_message` takes it back while it waits, unless its text's last line starts with
+  `STARTED:` (the CLI has begun reading it); each answer is logged to /scratch/warm-async-cancels.jsonl (ppm/48).
 """
 import json
 import os
@@ -141,6 +144,18 @@ def answer_control(frame):
             return
         send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}})
         bg_stopped.set()
+    elif sub == "cancel_async_message":
+        # ppm/48: the queue's edit and delete. A push still waiting comes back; one the CLI started reading does not.
+        tagged = req.get("message_uuid")
+        cancelled = False
+        with turns.mutex:
+            for f in list(turns.queue):
+                if f is not None and f.get("uuid") == tagged and not frame_text(f).rsplit("\n", 1)[-1].startswith("STARTED:"):
+                    turns.queue.remove(f)
+                    cancelled = True
+                    break
+        log("/scratch/warm-async-cancels.jsonl", {"pid": pid, "session": session, "uuid": tagged, "cancelled": cancelled})
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"cancelled": cancelled}}})
     elif sub == "get_settings":
         # ppm/36 G12(b): what the CLI reports at a turn's init. A settings file pins the effort to medium below an
         # organisation's cap of high, so the effort sent is not the one the CLI was started with.
@@ -163,6 +178,12 @@ def answer_control(frame):
               "response": {"commands": [], "models": models, "agents": [], "account": {}}}})
 
 
+def frame_text(frame):
+    content = frame["message"]["content"]
+    return content if isinstance(content, str) else "\n".join(
+        b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+
+
 def run_turns():
     global session
     seq = 0
@@ -172,9 +193,10 @@ def run_turns():
             return
         seq += 1
         session = frame.get("session_id") or session
-        content = frame["message"]["content"]
-        typed = content if isinstance(content, str) else "\n".join(
-            b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        typed = frame_text(frame)
+        if frame.get("uuid") and frame.get("priority"):
+            send({"type": "command_lifecycle", "command_uuid": frame["uuid"], "state": "started", "session_id": session,
+                  "uuid": str(uuid.uuid4())})
         log(f"/scratch/warm-capture-{session}.jsonl", {"pid": pid, "seq": seq, "sessionId": session, "content": typed, "mode": current_mode})
         if typed.rsplit("\n", 1)[-1].startswith("PREINIT:"):
             # ppm/36 G12(e): a turn held before the CLI says anything, so a socket opens a chat whose entry exists

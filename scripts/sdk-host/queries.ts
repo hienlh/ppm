@@ -200,6 +200,7 @@ const CONTROL_METHODS = new Set([
   "mcpSubmitOAuthCallbackUrl",
   "backgroundTasks",
   "stopTask",
+  "cancelAsyncMessage",
 ]);
 
 type Open = {
