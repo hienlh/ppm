@@ -617,6 +617,77 @@ assert.deepEqual(srvGreeting.rs, srvGreeting.ts, `greeting of a server-created e
 assert(srvGreeting.ts.keys.includes("effort") && srvGreeting.ts.keys.includes("thinking"), JSON.stringify(srvGreeting.ts));
 console.log(`PASS a server-created entry greets its first socket as an existing one on both servers (${JSON.stringify(srvGreeting.ts)})`);
 
+// ppm/36 G12(c): the CLI's live background tasks, the footer's Tasks tab (TS `entry.liveTasks`). Each
+// `background_tasks_changed` list goes to the chat's sockets as `background_tasks`, without ambient or id-less entries; a
+// socket saying `ready` gets it again; the tab's Stop (`stop_background_task`) asks the live CLI to stop the task, and a
+// task no CLI holds is dropped at once; a CLI torn down takes its list with it.
+const btFrames = (chat, id) => chat.events.filter((e) => e.type === "background_tasks").map((e) => {
+  assert.equal(e.sessionId, id, `background_tasks names its chat: ${JSON.stringify(e)}`);
+  const pidless = (v) => v?.replace(/-\d+$/, "-<pid>");
+  return e.tasks.map((t) => ({ ...t, taskId: pidless(t.taskId), ...(t.parentTaskId && { parentTaskId: pidless(t.parentTaskId) }) }));
+});
+async function readyFrames(id, s) {
+  const chat = await openChat(s, "warm", id);
+  chat.raw({ type: "ready" });
+  await until(`${s.name} ready answer`, () => states(chat).length >= 2);
+  await Bun.sleep(400);
+  chat.close();
+  return btFrames(chat, id);
+}
+const bt = await newChat("Background tasks");
+const btName = (s) => `bt-${s.name}`;
+const btPid = (s) => lines(`/scratch/warm-capture-${bt.ids[s.name]}.jsonl`)[0].pid;
+for (const s of sides) bt.chats[s.name].send(`BGLIST:${btName(s)}`);
+await both((s) => bt.chats[s.name].done(1));
+await Bun.sleep(300);
+const btLive = await both(async (s) => btFrames(bt.chats[s.name], bt.ids[s.name]));
+assert.deepEqual(btLive.rs, btLive.ts, `the live list: rs ${JSON.stringify(btLive.rs)} vs ts ${JSON.stringify(btLive.ts)}`);
+assert.equal(btLive.ts.length, 1, `TS sends the list once: ${JSON.stringify(btLive.ts)}`);
+assert.deepEqual(btLive.ts[0].map((t) => t.taskId), ["bg-<pid>", "ag-<pid>"], JSON.stringify(btLive.ts));
+const btReady = await both((s) => readyFrames(bt.ids[s.name], s));
+assert.deepEqual(btReady.rs, btReady.ts, `the list a ready socket gets: rs ${JSON.stringify(btReady.rs)} vs ts ${JSON.stringify(btReady.ts)}`);
+assert.deepEqual(btReady.ts, btLive.ts, `TS replays the live list: ${JSON.stringify(btReady.ts)}`);
+console.log(`PASS the CLI's live background tasks are sent and replayed alike on both servers (${JSON.stringify(btLive.ts)})`);
+
+// Stop from the Tasks tab: the live CLI is asked (no model turn), and its own next list drops the row.
+for (const s of sides) bt.chats[s.name].raw({ type: "stop_background_task", taskId: `bg-${btPid(s)}` });
+await both((s) => bt.chats[s.name].done(2));
+const btStopped = await both(async (s) => ({
+  stops: lines("/scratch/warm-stops.jsonl").filter((r) => r.session === bt.ids[s.name]).map((r) => r.task_id === `bg-${btPid(s)}`),
+  frames: btFrames(bt.chats[s.name], bt.ids[s.name]).slice(1),
+}));
+assert.deepEqual(btStopped.rs, btStopped.ts, `a stopped task: rs ${JSON.stringify(btStopped.rs)} vs ts ${JSON.stringify(btStopped.ts)}`);
+assert.deepEqual(btStopped.ts, { stops: [true], frames: [[]] }, `TS asks the CLI once and shows its empty list: ${JSON.stringify(btStopped.ts)}`);
+const btAfter = await both((s) => readyFrames(bt.ids[s.name], s));
+assert.deepEqual(btAfter, { ts: [], rs: [] }, `no list is replayed once it is empty: ${JSON.stringify(btAfter)}`);
+// A task the live CLI does not hold (it answers an error): the row is stale and an updated list goes out at once.
+for (const s of sides) bt.chats[s.name].raw({ type: "stop_background_task", taskId: "gone-1" });
+await until("both stale-row answers", () => sides.every((s) => btFrames(bt.chats[s.name], bt.ids[s.name]).length >= 3));
+await Bun.sleep(300);
+const btStale = await both(async (s) => ({
+  stops: lines("/scratch/warm-stops.jsonl").filter((r) => r.session === bt.ids[s.name]).map((r) => r.task_id.replace(/-\d+$/, "-<pid>")),
+  frames: btFrames(bt.chats[s.name], bt.ids[s.name]).slice(2),
+}));
+assert.deepEqual(btStale.rs, btStale.ts, `a stale row: rs ${JSON.stringify(btStale.rs)} vs ts ${JSON.stringify(btStale.ts)}`);
+for (const s of sides) bt.chats[s.name].close();
+console.log(`PASS the Tasks tab's Stop asks the live CLI, and a task it does not hold is dropped, alike on both servers (${JSON.stringify(btStale.ts)})`);
+
+// A CLI torn down with tasks still listed (a stop between turns) takes the list with it.
+const bd = await newChat("Background tasks torn down");
+for (const s of sides) bd.chats[s.name].send(`BGLIST:bd-${s.name}`);
+await both((s) => bd.chats[s.name].done(1));
+await Bun.sleep(300);
+for (const s of sides) bd.chats[s.name].cancel();
+await until("both lists emptied", () => sides.every((s) => btFrames(bd.chats[s.name], bd.ids[s.name]).length >= 2), 10000);
+await Bun.sleep(300);
+const bdFrames = await both(async (s) => btFrames(bd.chats[s.name], bd.ids[s.name]).slice(1));
+assert.deepEqual(bdFrames.rs, bdFrames.ts, `a torn-down CLI's list: rs ${JSON.stringify(bdFrames.rs)} vs ts ${JSON.stringify(bdFrames.ts)}`);
+assert.deepEqual(bdFrames.ts, [[]], `TS empties the list: ${JSON.stringify(bdFrames.ts)}`);
+const bdReady = await both((s) => readyFrames(bd.ids[s.name], s));
+assert.deepEqual(bdReady, { ts: [], rs: [] }, `nothing is replayed after the teardown: ${JSON.stringify(bdReady)}`);
+for (const s of sides) bd.chats[s.name].close();
+console.log("PASS a torn-down CLI's background tasks leave the Tasks tab alike on both servers");
+
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));

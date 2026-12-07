@@ -1551,6 +1551,16 @@ fn note_task_event(
     running.insert(id.to_owned())
 }
 
+/// The CLI that ran the chat's background tasks is gone, so none of them still runs (TS `clearBackgroundTasks` and
+/// `broadcastLiveTasks` when the consumer ends). Said only when the Tasks tab still listed some: TS also sends an empty
+/// list over an empty one, which changes nothing a tab shows.
+fn end_live_tasks(preview: &Mutex<Preview>, events: &broadcast::Sender<Value>, session_id: &str) {
+    let had = std::mem::take(&mut preview.lock().unwrap().live_tasks);
+    if !had.is_empty() {
+        let _ = events.send(super::live_tasks::frame(session_id, &[]));
+    }
+}
+
 fn consume_idle_restart(
     state: &Value,
     preview: &mut Preview,
@@ -1666,6 +1676,9 @@ struct Preview {
     teardown_reason: Option<String>,
     /// SDK background task ids currently running in the live CLI subprocess (mirrors TS `runningTaskIds`).
     running_tasks: std::collections::HashSet<String>,
+    /// The CLI's last `background_tasks_changed` list, what the footer's Tasks tab shows (TS `entry.liveTasks`): kept
+    /// while that CLI lives, between turns too, and emptied once it is gone (`end_live_tasks`).
+    live_tasks: Vec<Value>,
     /// Set once a background task notification arrives after `done` until the follow-up turn ends.
     background_followup_active: bool,
     /// MCP servers the CLI last reported connected: one of them asking for a sign-in later lost it (`mcpConnected`).
@@ -3824,6 +3837,31 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 replayed_through=frame["streamSeq"].as_u64().unwrap_or(0);
                                 if ws.send(Message::Text(frame.to_string().into())).await.is_err(){return}
                             }
+                            // TS replays the CLI's live background tasks, so a reconnecting tab repopulates its Tasks tab.
+                            let tasks=h.preview.lock().unwrap().live_tasks.clone();
+                            if !tasks.is_empty() && ws.send(Message::Text(super::live_tasks::frame(&session,&tasks).to_string().into())).await.is_err(){return}
+                            continue;
+                        }
+                        Some("stop_background_task")=>{
+                            // TS: the live CLI stops the task itself (`stop_task`, no model turn) and its next list drops the
+                            // row; with no live CLI to ask, or one that refuses, the row is stale and goes at once.
+                            let Some(task_id)=v["taskId"].as_str().filter(|t|!t.is_empty()).map(str::to_owned) else {continue};
+                            let controller=h.preview.lock().unwrap().claude_control.clone();
+                            let (h2,session2)=(h.clone(),session.clone());
+                            tokio::spawn(async move {
+                                if let Some(controller)=controller {
+                                    match controller.request(json!({"subtype":"stop_task","task_id":task_id}),false).await {
+                                        Ok(_)=>{eprintln!("[chat] session={session2} stop_background_task taskId={task_id}");return;}
+                                        Err(e)=>eprintln!("[chat] session={session2} stop_background_task taskId={task_id} failed: {e}"),
+                                    }
+                                }
+                                let tasks={
+                                    let mut p=h2.preview.lock().unwrap();
+                                    p.live_tasks.retain(|t|t["taskId"]!=task_id.as_str());
+                                    p.live_tasks.clone()
+                                };
+                                let _=h2.events.send(super::live_tasks::frame(&session2,&tasks));
+                            });
                             continue;
                         }
                         Some("set_thinking")=>{
@@ -4806,6 +4844,9 @@ impl Turn {
         // A CLI parked between turns still answers /btw and /context-usage.
         if let Some(parked) = &self.claude_warm {
             self.preview.lock().unwrap().claude_control = Some(parked.conn.controller());
+        } else {
+            // No CLI is kept: the one that ran this turn is gone, its background tasks with it.
+            end_live_tasks(&self.preview, &self.events, &self.id);
         }
         done
     }
@@ -5001,7 +5042,7 @@ impl Turn {
         let kept_picks=self.claude_warm.as_ref().filter(|p|p.fingerprint!=warm_digest)
             .and_then(|p|super::claude_warm::with_kept_picks(&retry_args,&p.args))
             .map(|kept|{let print=print_of(&kept);let digest=print.digest(login.token.as_deref());(kept,print,digest)});
-        let adopted=match Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.id,&warm_digest,kept_picks.as_ref().map(|(_,_,d)|d.as_str()),&retry_args) {
+        let adopted=match Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.events,&self.id,&warm_digest,kept_picks.as_ref().map(|(_,_,d)|d.as_str()),&retry_args) {
             // A new chat's first turn takes over the CLI prewarmed for it, if that is exactly the process it would spawn.
             None if !self.started && !restricted => super::claude_spare::spares().adopt(&self.id,&warm_digest).await,
             kept => kept,
@@ -5723,6 +5764,12 @@ impl Turn {
                             }
                             if ended {self.note_turn_without_message(); turn=uuid::Uuid::new_v4().to_string(); ended=false;}
                         }
+                    }
+                    // Every live background task, replacing the last list (a level, not an edge): the footer's Tasks tab.
+                    Some("system") if f["subtype"]=="background_tasks_changed"=>{
+                        let tasks=super::live_tasks::live_tasks_from(&f["tasks"]);
+                        self.preview.lock().unwrap().live_tasks=tasks.clone();
+                        let _=self.events.send(super::live_tasks::frame(&self.id,&tasks));
                     }
                     Some("system") if f["subtype"]=="status" && f["status"]=="compacting"=>{
                         self.emit(json!({"type":"system","subtype":"compacting"}));
@@ -6617,6 +6664,7 @@ impl Turn {
     fn take_warm_claude(
         slot: &mut Option<super::claude_warm::Parked>,
         preview: &Mutex<Preview>,
+        events: &broadcast::Sender<Value>,
         id: &str,
         print: &str,
         kept_picks: Option<&str>,
@@ -6633,6 +6681,7 @@ impl Turn {
         let why = if warm { super::claude_warm::mismatch_reason(&parked.args, args) } else { "released" };
         preview.lock().unwrap().teardown_reason.get_or_insert_with(|| why.into());
         parked.close(id, why);
+        end_live_tasks(preview, events, id);
         None
     }
     /// Keeps this turn's CLI for the next one.
@@ -6645,6 +6694,7 @@ impl Turn {
         if let Some(parked) = self.claude_warm.take() {
             self.preview.lock().unwrap().claude_control = None;
             parked.close(&self.id, why);
+            end_live_tasks(&self.preview, &self.events, &self.id);
         }
     }
     /// The parked CLI goes for `why` and the session's warm state with it, as a TS teardown does: the next turn starts

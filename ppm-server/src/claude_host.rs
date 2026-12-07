@@ -11,6 +11,7 @@
 //! | `control_request` `background_tasks`                  | `query.control backgroundTasks [tool_use_id]`       |
 //! | `control_request` `get_context_usage`                 | `query.control getContextUsage [{…}]`               |
 //! | `control_request` `side_question`                     | `query.control askSideQuestion [question, {history}]` |
+//! | `control_request` `stop_task`                         | `query.control stopTask [task_id]`                  |
 //! | `control_response` (to a `can_use_tool`/`hook_callback`) | `reply` to the host's `call`                     |
 //! | end of input                                          | `query.endInput`                                    |
 //!
@@ -266,6 +267,8 @@ fn control_op(q: &str, request: &Value) -> Option<(&'static str, Value, ReadBack
             json!({"q": q, "method": "backgroundTasks", "args": request.get("tool_use_id").filter(|v| !v.is_null()).into_iter().collect::<Vec<_>>()}),
             backgrounded as ReadBack,
         ),
+        // TS `stopBackgroundTask`: `stopTask(taskId)`, which answers nothing; the CLI reports the task's end itself.
+        "stop_task" => ("query.control", json!({"q": q, "method": "stopTask", "args": [request["task_id"]]}), nothing as ReadBack),
         // TS `readEffortStatus`: `getSettings()`, the effort the CLI really sends and the settings sources it read.
         "get_settings" => ("query.control", json!({"q": q, "method": "getSettings"}), value as ReadBack),
         "get_context_usage" => {
@@ -549,6 +552,9 @@ mod tests {
         let (_, args, read) = control_op("q", &json!({"subtype": "get_context_usage", "detail": "full"})).unwrap();
         assert_eq!(args["args"], json!([{"detail": "full"}]));
         assert_eq!(read(json!({"value": {"categories": []}})), json!({"categories": []}));
+        let (op, args, read) = control_op("q", &json!({"subtype": "stop_task", "task_id": "bg-1"})).unwrap();
+        assert_eq!((op, args["method"].as_str(), &args["args"]), ("query.control", Some("stopTask"), &json!(["bg-1"])));
+        assert_eq!(read(json!({"value": null})), json!({}));
         let (_, args, read) = control_op("q", &json!({"subtype": "side_question", "question": "why"})).unwrap();
         assert_eq!(args["args"], json!(["why", {"history": []}]));
         assert_eq!(read(json!({"value": null})), json!({"response": null}));
