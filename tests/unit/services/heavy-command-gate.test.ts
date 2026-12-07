@@ -28,6 +28,47 @@ describe("what counts as heavy", () => {
     }
   });
 
+  it("knows tsc however a chat starts it: node options first, package runners, PowerShell, a shell in docker", () => {
+    for (const c of [
+      // The form every chat's type check took on 7/12/2026 and that the gate let through: node's own
+      // options in front of the script, Windows and POSIX paths, quoted or not.
+      "node --max-old-space-size=4096 C:\\Users\\PC\\ppm\\node_modules\\typescript\\bin\\tsc --noEmit",
+      "node --max-old-space-size=4096 node_modules/typescript/bin/tsc -p .",
+      'node --max-old-space-size=4096 "C:\\Program Files\\x\\node_modules\\typescript\\bin\\tsc" --noEmit',
+      "node '--max-old-space-size=4096' './node_modules/typescript/bin/tsc' --noEmit",
+      '"C:\\Program Files\\nodejs\\node.exe" --max-old-space-size=4096 --stack-size=4000 node_modules\\typescript\\bin\\tsc --noEmit',
+      "node -r ts-node/register --max-old-space-size=4096 node_modules/typescript/bin/tsc --noEmit",
+      "node --max-old-space-size=4096 -- node_modules/typescript/bin/tsc --noEmit",
+      "node node_modules/typescript/lib/tsc.js --noEmit", "node node_modules/.bin/tsc --noEmit",
+      "bun --smol node_modules/typescript/bin/tsc --noEmit",
+      // As the report measured it: after Set-Location, and with the output kept in a variable.
+      "Set-Location C:\\Users\\PC\\ppm; node --max-old-space-size=4096 node_modules\\typescript\\bin\\tsc --noEmit -p tsconfig.json",
+      "$out = node --max-old-space-size=4096 node_modules\\typescript\\bin\\tsc --noEmit 2>&1",
+      // Package runners.
+      "bunx tsc --noEmit", "npx tsc", "bun x tsc --noEmit", "bunx --bun tsc", "npx --yes tsc -p .",
+      "npx -p typescript tsc --noEmit", "bun x -p typescript tsc", "pnpm exec tsc", "pnpm dlx tsc --noEmit",
+      // Inside a shell, in or out of docker.
+      'docker run --rm -v "$PWD:/w" -w /w node:20 sh -c "npm ci && npx tsc --noEmit"',
+      'sh -c "npm ci && npx tsc --noEmit"', "bash -lc 'cd /w && node --max-old-space-size=4096 node_modules/typescript/bin/tsc'",
+    ]) expect([c, isHeavyCommand(c)]).toEqual([c, true]);
+    for (const c of [
+      // Watching is not a job to queue behind, in any of those forms.
+      "node --max-old-space-size=4096 node_modules/typescript/bin/tsc -w",
+      "node --max-old-space-size=4096 C:\\x\\node_modules\\typescript\\bin\\tsc --watch -p .",
+      "bunx tsc -w", "bun x tsc --watch", "npx -p typescript tsc --watch", "pnpm exec tsc -w",
+      'sh -c "npx tsc --watch"', "$out = node node_modules/typescript/bin/tsc -w",
+      // Naming tsc is not running it.
+      "grep tsc package.json", "cat node_modules/typescript/bin/tsc", "cat C:\\x\\node_modules\\typescript\\bin\\tsc",
+      "ls node_modules/.bin/tsc", "rg -n typescript/bin/tsc src", "echo node node_modules/typescript/bin/tsc",
+      'git commit -m "node --max-old-space-size=4096 node_modules/typescript/bin/tsc"',
+      // node running no script, or another one.
+      "node --version", "node -e \"require('./node_modules/typescript/bin/tsc')\"", "node --check node_modules/typescript/bin/tsc",
+      "node -p process.version", "node --max-old-space-size=4096 scripts/build-docs.js tsc",
+      "node -r node_modules/typescript/bin/tsc server.js", "npx -p typescript", "bun x", "bun x prettier --check .",
+      'sh -c "ls node_modules/.bin/tsc"', "bash -l", "$out = git status",
+    ]) expect([c, isHeavyCommand(c)]).toEqual([c, false]);
+  });
+
   it("splits a command line at its operators, outside quotes", () => {
     expect(commandSegments(`cd x && FOO=1 npx jest "a b.spec.ts" | tee log; echo "x && y"`)).toEqual([
       ["cd", "x"], ["FOO=1", "npx", "jest", "a b.spec.ts"], ["tee", "log"], ["echo", "x && y"],
@@ -48,6 +89,8 @@ describe("what counts as heavy", () => {
     expect(isHeavyProcess('git commit -m "pytest flakes"')).toBe(false);
     expect(isHeavyProcess("node /r/node_modules/jest/bin/jest.js -w 4")).toBe(true);
     expect(isHeavyProcess("node /r/node_modules/typescript/bin/tsc -w")).toBe(false);
+    expect(isHeavyProcess('"node" --max-old-space-size=4096 C:\\r\\node_modules\\typescript\\lib\\tsc.js --noEmit')).toBe(true);
+    expect(isHeavyProcess("node /r/node_modules/typescript/lib/tsc.js -w")).toBe(false);
     expect(isHeavyProcess("python -m pytest -q")).toBe(true);
     expect(isHeavyProcess("node /repo/node_modules/jest-environment-node/x.js")).toBe(false);
     expect(isHeavyProcess("node /r/node_modules/webpack-dev-server/bin/webpack-dev-server.js")).toBe(false);

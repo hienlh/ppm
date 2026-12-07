@@ -67,23 +67,61 @@ const watchingFor = (prog: string, rest: readonly string[]) =>
   rest.some((w) => WATCHING.test(w) || ((prog === "tsc" || prog === "vue-tsc") && w === "-w"));
 /** Flags of npm/pnpm/yarn/bun that take a value, skipped to reach the script name. */
 const RUNNER_FLAGS_WITH_VALUE = new Set(["--prefix", "--filter", "-F", "--cwd", "-C", "--dir", "--workspace", "-w"]);
+/** Package runners whose `-p <package>` names what to install, not the command (`npx -p typescript tsc`). */
+const PACKAGE_RUNNERS = new Set(["npx", "pnpx", "bunx"]);
+const PACKAGE_RUNNER_FLAGS_WITH_VALUE = new Set(["-p", "--package"]);
+/**
+ * node's and bun's own options that take the next word as their value, skipped to reach the
+ * script: `node --max-old-space-size=4096 …/tsc` is how chats run a type check with a bigger heap.
+ */
+const NODE_FLAGS_WITH_VALUE = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--title", "--env-file", "--input-type"]);
+const BUN_FLAGS_WITH_VALUE = new Set(["-r", "--preload", "--cwd", "-c", "--config", "--env-file", "--tsconfig-override"]);
+/** node options after which no script file runs: inline code, a syntax check, a version or help query. */
+const NODE_NO_SCRIPT = new Set(["-e", "--eval", "-p", "--print", "-c", "--check", "-v", "--version", "-h", "--help", "-i", "--interactive"]);
+/** Shells whose `-c "<command>"` is itself a command line to look into. */
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ash"]);
+/** A short-option cluster carrying `-c`: `-c`, `-lc`, `-ec`. */
+const SHELL_COMMAND_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
+
+/**
+ * The script a `node`/`bun` command runs and the words after it, past the runtime's own options;
+ * null when it runs none (`node -e …`, `node --version`, a bare `node`).
+ */
+function runtimeScript(prog: "node" | "bun", args: readonly string[]): { script: string; rest: string[] } | null {
+  const withValue = prog === "node" ? NODE_FLAGS_WITH_VALUE : BUN_FLAGS_WITH_VALUE;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") return i + 1 < args.length ? { script: args[i + 1]!, rest: args.slice(i + 2) } : null;
+    if (!a.startsWith("-")) return { script: a, rest: args.slice(i + 1) };
+    if (prog === "node" && NODE_NO_SCRIPT.has(a.split("=")[0]!)) return null;
+    if (withValue.has(a)) i++;
+  }
+  return null;
+}
 
 /** Whether one simple command starts a heavy job. Exported for tests. */
 export function isHeavySegment(words: readonly string[]): boolean {
   let i = 0;
-  // Leading assignments: `FOO=1`, `$env:NODE_OPTIONS=…`, `export X=…`, `cross-env A=B`.
+  // Leading assignments: `FOO=1`, `$env:NODE_OPTIONS=…`, `export X=…`, `cross-env A=B`, and
+  // PowerShell's `$out = node …`, which keeps a command's output in a variable.
   for (;;) {
     const w = words[i];
     if (w === undefined) return false;
     if (/^\$env:/i.test(w) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) { i++; continue; }
+    if (/^\$[A-Za-z_][\w:]*$/.test(w) && words[i + 1] === "=") { i += 2; continue; }
     if (w === "export" || w === "set" || programName(w) === "cross-env" || programName(w) === "dotenv" || w === "--") { i++; continue; }
     break;
   }
   let prog = programName(words[i]!);
   let rest = words.slice(i + 1);
   for (;;) {
-    if (WRAPPERS.has(prog) && rest.length) {
-      while (rest.length > 1 && rest[0]!.startsWith("-")) rest = rest.slice(1);
+    if (prog === "bun" && rest[0] === "x" && rest.length > 1) {
+      // `bun x tsc` is `bunx tsc`.
+      prog = "bunx"; rest = rest.slice(1);
+    } else if (WRAPPERS.has(prog) && rest.length) {
+      const valueFlags = PACKAGE_RUNNERS.has(prog) ? PACKAGE_RUNNER_FLAGS_WITH_VALUE : null;
+      while (rest.length > 1 && rest[0]!.startsWith("-")) rest = rest.slice(valueFlags?.has(rest[0]!) ? 2 : 1);
+      if (!rest.length) return false;
       prog = programName(rest[0]!); rest = rest.slice(1);
     } else if (WRAPPERS_WITH_VALUE.has(prog) && rest.length > 1) {
       while (rest.length > 2 && rest[0]!.startsWith("-")) rest = rest.slice(1);
@@ -94,14 +132,26 @@ export function isHeavySegment(words: readonly string[]): boolean {
     prog = programName(rest[1]!);
     rest = rest.slice(2);
   }
+  if (SHELLS.has(prog)) {
+    // `sh -c "npm ci && npx tsc --noEmit"`: the job is the command line the shell is handed.
+    const c = rest.findIndex((w) => SHELL_COMMAND_FLAG.test(w));
+    return c >= 0 && rest[c + 1] !== undefined && isHeavyCommand(rest[c + 1]!);
+  }
   const watching = watchingFor(prog, rest);
-  if (prog === "node" || prog === "bun" && rest[0] && /[\\/]/.test(rest[0])) {
-    // `node node_modules/jest/bin/jest.js …`: the script names the tool.
-    const script = (rest[0] ?? "").toLowerCase().replace(/\\/g, "/");
-    if (/\/(jest|jest-cli)\/bin\/jest|\/vitest\/vitest\.mjs|\/typescript\/bin\/tsc|\/\.bin\/(jest|vitest|tsc)$/.test(script)) return !watching;
-    if (/\/(vite\/bin\/vite|next\/dist\/bin\/next|webpack(-cli)?\/bin\/[^/]+)/.test(script)) return rest.includes("build") || (/webpack/.test(script) && !watching);
-    if (/playwright\/cli\.js$|\/\.bin\/playwright$/.test(script)) return rest[1] === "test";
-    if (prog === "node") return false;
+  if (prog === "node" || prog === "bun") {
+    // `node [options] node_modules/jest/bin/jest.js …`: the script names the tool.
+    const run = runtimeScript(prog, rest);
+    const script = (run?.script ?? "").toLowerCase().replace(/\\/g, "/");
+    const args = run?.rest ?? [];
+    if (prog === "node" || /\//.test(script)) {
+      if (/\/typescript\/(bin\/tsc|lib\/tsc\.js)$|\/\.bin\/tsc$/.test(script)) return !watchingFor("tsc", args);
+      if (/\/(jest|jest-cli)\/bin\/jest|\/vitest\/vitest\.mjs|\/\.bin\/(jest|vitest)$/.test(script)) return !watchingFor(prog, args);
+      if (/\/(vite\/bin\/vite|next\/dist\/bin\/next|webpack(-cli)?\/bin\/[^/]+)/.test(script)) {
+        return args.includes("build") || (/webpack/.test(script) && !watchingFor(prog, args));
+      }
+      if (/playwright\/cli\.js$|\/\.bin\/playwright$/.test(script)) return args[0] === "test";
+      if (prog === "node") return false;
+    }
   }
   if (HEAVY_TOOLS.has(prog)) return !watching;
   if (prog === "webpack" || prog === "webpack-cli") return !watching;
@@ -148,14 +198,14 @@ export const isHeavyCommand = (command: string): boolean => commandSegments(comm
 const HEAVY_PROCESS = new RegExp([
   String.raw`[\\/](jest|jest-cli)[\\/]bin[\\/]jest(\.js)?\b`, String.raw`[\\/]\.bin[\\/]jest(\.cmd)?\b`,
   String.raw`[\\/]vitest[\\/]vitest\.mjs\b`, String.raw`[\\/]\.bin[\\/]vitest(\.cmd)?\b`,
-  String.raw`[\\/]typescript[\\/]bin[\\/]tsc\b`, String.raw`[\\/]\.bin[\\/]tsc(\.cmd)?\b`, String.raw`[\\/]vue-tsc[\\/]bin[\\/]`,
+  String.raw`[\\/]typescript[\\/]bin[\\/]tsc\b`, String.raw`[\\/]typescript[\\/]lib[\\/]tsc\.js\b`, String.raw`[\\/]\.bin[\\/]tsc(\.cmd)?\b`, String.raw`[\\/]vue-tsc[\\/]bin[\\/]`,
   String.raw`[\\/]vite[\\/]bin[\\/]vite\.js["\s]+build\b`, String.raw`[\\/]next[\\/]dist[\\/]bin[\\/]next["\s]+build\b`,
   String.raw`[\\/]webpack(-cli)?[\\/]bin[\\/]`,
   String.raw`playwright[\\/]cli\.js["\s]+test\b`, String.raw`[\\/]\.bin[\\/]playwright(\.cmd)?["\s]+test\b`,
   String.raw`\bbun(\.exe)?"?\s+test\b`, String.raw`[\\/]pytest(\.exe)?\b`, String.raw`^"?pytest\b`,
   String.raw`python[0-9.]*(\.exe)?"?\s+-m\s+pytest\b`, String.raw`[\\/]cypress(\.cmd)?"?\s+run\b`,
 ].join("|"), "i");
-const NOT_HEAVY_PROCESS = /@playwright[\\/]mcp|playwright-mcp|(^|\s)(--watch|--watchAll|watch|serve|dev|--serve)(\s|$)|webpack-dev-server|[\\/](typescript[\\/]bin[\\/]tsc|\.bin[\\/]tsc)\S*.*\s-w(\s|$)/i;
+const NOT_HEAVY_PROCESS = /@playwright[\\/]mcp|playwright-mcp|(^|\s)(--watch|--watchAll|watch|serve|dev|--serve)(\s|$)|webpack-dev-server|[\\/](typescript[\\/]bin[\\/]tsc|typescript[\\/]lib[\\/]tsc\.js|\.bin[\\/]tsc)\S*.*\s-w(\s|$)/i;
 
 export const isHeavyProcess = (cmdline: string): boolean => HEAVY_PROCESS.test(cmdline) && !NOT_HEAVY_PROCESS.test(cmdline);
 
