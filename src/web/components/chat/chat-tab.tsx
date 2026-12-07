@@ -369,7 +369,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
       !preparation?.pending, tabId);
 
   // Draft auto-save/restore
-  const { draft, draftLoading, saveDraft, clearDraft, cancelPendingSave, moveDraft } = useDraft(projectName, sessionId, tabId);
+  const { draft, draftLoading, saveDraft, clearDraft, cancelPendingSave, moveDraft, forgetLoadedDraft } = useDraft(projectName, sessionId, tabId);
 
   const replyOwner = JSON.stringify([projectName, sessionId, providerId]);
   // A fork opens with its message as stored. As with an edit, the body goes in the composer
@@ -1197,6 +1197,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
         firstSendLocked.current = true;
         firstSendContent.current = encodeMessageBlocks(fullContent, { replyTo: selectedReply, turnRefs });
         const attempt = ++firstSendAttempt.current;
+        // The text has left the loaded draft: a failure gives it back once, through `restore`.
+        forgetLoadedDraft();
         setFirstSendPending(true);
         setFirstSendPreview({ content: fullContent, timestamp: new Date().toISOString() });
         try {
@@ -1275,7 +1277,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
       // Only now: the message is on (or queued for) a live session's socket.
       clearDraft();
     },
-    [sessionId, providerId, projectName, sendMessage, permissionMode, metadata, queuePendingSend, restoreUnsentMessage, clearDraft, designSlug, assistant, moveDraft, preparation, ensureAccountClaim, tabId, permissionReplaceable, specStart],
+    [sessionId, providerId, projectName, sendMessage, permissionMode, metadata, queuePendingSend, restoreUnsentMessage, clearDraft, forgetLoadedDraft, designSlug, assistant, moveDraft, preparation, ensureAccountClaim, tabId, permissionReplaceable, specStart],
   );
 
   // Read through a ref so handleInputSend keeps a stable identity — it is passed to

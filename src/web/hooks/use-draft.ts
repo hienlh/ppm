@@ -167,6 +167,20 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
     timerRef.current = undefined;
   }, []);
 
+  /**
+   * Let go of the loaded draft, leaving the server row and this tab's stored copy as they are.
+   *
+   * Called when a new tab's first send takes the composer's text. That send clears its draft
+   * only once the message reaches a socket, so until then the loaded draft would still be
+   * handed back as the composer's `initialValue` — and a failed send refilled the emptied
+   * composer with it before giving the message back, which put the text in twice (ppm/45).
+   */
+  const forgetLoaded = useCallback(() => {
+    ++editRevision.current;
+    recoveryRef.current.draft = null;
+    setDraft(null);
+  }, []);
+
   // Only explicit create/fork transitions move the unsent draft. Picking an
   // unrelated history session must leave its draft under the original owner.
   const moveDraft = useCallback((nextSessionId: string) => {
@@ -214,5 +228,5 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
     };
   }, []);
 
-  return { draft: draftKey === localKey ? draft : null, draftLoading: loading || draftKey !== localKey, saveDraft: save, clearDraft: clear, cancelPendingSave, moveDraft };
+  return { draft: draftKey === localKey ? draft : null, draftLoading: loading || draftKey !== localKey, saveDraft: save, clearDraft: clear, cancelPendingSave, moveDraft, forgetLoadedDraft: forgetLoaded };
 }
