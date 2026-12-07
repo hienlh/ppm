@@ -61,9 +61,10 @@ pub(crate) fn root() -> io::Result<PathBuf> {
 /// `app/<name>.js` beside the binary when there is one, else the name itself, read from the working directory.
 pub(crate) fn script(name: &str) -> PathBuf {
     let found = script_for(exe_dir(), name);
-    // `cargo test` runs in the crate folder; the scripts are in the checkout root above it.
+    // `cargo test` runs in the crate folder; the converters are in the checkout root above it.
+    // Tests only, and only the converters (the spec judge's `spec-view.ts`), so nothing else changes.
     #[cfg(test)]
-    if found.is_relative() && !found.is_file() {
+    if name.starts_with("scripts/converters/") && found.is_relative() && !found.is_file() {
         return Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(name);
     }
     found
