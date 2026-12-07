@@ -199,6 +199,35 @@ describe("waiting at the gate outlasts the service's challenge", () => {
   });
 });
 
+describe("a viewer closed while it is still connecting", () => {
+  // The socket is made only after the key pair is, which is async: a close() in between (the
+  // viewer unmounted, or moved to another window) must not leave a socket nobody owns.
+  test("opens no socket at all", async () => {
+    let made = 0;
+    const t = new ServiceTransport({
+      url: "mock://", path: "relay", pageOrigin: RELAY_ORIGIN, pins: memoryPinStore(),
+      socketFactory: () => { made++; throw new Error("no socket may be opened after close()"); },
+    });
+    const connecting = t.connect();
+    t.close();
+    await connecting;
+    expect(made).toBe(0);
+    expect(t.currentState).toBe("closed");
+  });
+
+  test("a second connect() wins over the first one still making its key", async () => {
+    let made = 0;
+    const socket = { readyState: 0, binaryType: "", send() {}, close() {}, onopen: null, onmessage: null, onclose: null, onerror: null } as unknown as SocketLike;
+    const t = new ServiceTransport({
+      url: "mock://", path: "relay", pageOrigin: RELAY_ORIGIN, pins: memoryPinStore(),
+      socketFactory: () => { made++; return socket; },
+    });
+    transports.push(t);
+    await Promise.all([t.connect(), t.connect()]);
+    expect(made).toBe(1);
+  });
+});
+
 describe("service transport against the mock console host", () => {
   for (const path of ["direct", "relay", "tunnel"] as const) {
     test(`${path}: enrol with a code, then a later connection opens with a scan`, async () => {
