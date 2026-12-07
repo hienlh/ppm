@@ -59,6 +59,11 @@ export function answerFromSetting(setting: FeatureIntroSetting): FeatureIntroAns
       const enabled = readVoiceReplySettings().enabled;
       return enabled === true ? "on" : enabled === false ? "off" : null;
     }
+    case "next_message_suggestions": {
+      // Only an explicit choice counts: the resolved default is "off" for every install.
+      const enabled = configService.get("ai")?.next_message_suggestions?.enabled;
+      return enabled === true ? "on" : enabled === false ? "off" : null;
+    }
   }
 }
 
@@ -104,5 +109,10 @@ export function writeSettingAnswer(setting: FeatureIntroSetting, answer: Feature
     case "voice_replies":
       updateVoiceReplySettings({ enabled: answer === "on" });
       return;
+    case "next_message_suggestions": {
+      const ai = configService.get("ai");
+      configService.set("ai", { ...ai, next_message_suggestions: { ...(ai.next_message_suggestions ?? {}), enabled: answer === "on" } });
+      return;
+    }
   }
 }

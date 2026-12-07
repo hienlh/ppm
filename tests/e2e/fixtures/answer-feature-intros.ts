@@ -19,7 +19,9 @@ export async function answerFeatureIntrosAtStartup(answer: "on" | "off" = "off")
   const leave = new Set((process.env.PPM_FIXTURE_LEAVE_INTROS ?? "").split(",").map((s) => s.trim()).filter(Boolean));
   for (const intro of FEATURE_INTROS) {
     if (leave.has(intro.id)) continue;
-    const result = answerFeatureIntro(intro.id, answer);
+    // Suggestions stay off whatever the suite answers: with them on, every scripted turn a suite
+    // types would start a real Claude one-shot. A suite that tests them turns them on itself.
+    const result = answerFeatureIntro(intro.id, intro.id === "next-message-suggestions-2026-12" ? "off" : answer);
     if (!result.ok) throw new Error(`Could not answer the feature introduction ${intro.id}`);
   }
 }

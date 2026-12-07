@@ -50,6 +50,11 @@ export interface TurnRendererDeps {
   silent?: (phase: "draft" | "final") => boolean;
   /** Every message the turn sent, draft or final page: what a later reply can be told apart by. */
   onMessage?: (messageId: number) => void;
+  /**
+   * The final answer is on the phone and this is its last page's message: where a button under the
+   * answer goes (the next-message suggestion). Called once, before `onDelivered`.
+   */
+  onFinal?: (lastMessageId: number) => void;
 }
 
 /** `mcp__ppm-assistant__chat_search` and `ppm_assistant:chat_search` are both `chat_search`. */
@@ -77,6 +82,8 @@ export class TurnRenderer {
   /** A draft page went out without a sound: a final answer that must ring cannot be an edit of it. */
   private silentDraft = false;
   private attempts = 0;
+  /** The message the final answer's last page went out in, once it has. */
+  private lastFinalId: number | null = null;
   private readonly now: () => number;
   private readonly startedAt: number;
   private readonly key: string;
@@ -222,6 +229,11 @@ export class TurnRenderer {
       this.shown[i] = MOVED_BELOW;
     }
     for (const id of this.ids) this.deps.state.remove(this.deps.chatId, "render", id);
+    // The last page is a new message when one went out, else the draft it was edited into.
+    const lastId = pages.length > inPlace ? this.lastFinalId : this.ids[pages.length - 1] ?? null;
+    if (lastId !== null) {
+      try { this.deps.onFinal?.(lastId); } catch { /* a listener's failure is not the answer's */ }
+    }
     this.deps.onDelivered?.();
     return { kind: "done" };
   }
@@ -232,6 +244,7 @@ export class TurnRenderer {
     if (!res.ok) return outcomeOf(res, this.attempts);
     this.deps.queue.noteSent(this.deps.chatId);
     this.deps.onMessage?.(res.result.message_id);
+    if (!remember) this.lastFinalId = res.result.message_id;
     if (remember) {
       this.ids.push(res.result.message_id);
       this.shown.push(html);

@@ -19,6 +19,7 @@ import { isPpmTool, patchPpmToolSwitches, type PpmToolSwitches } from "../../sha
 import { isValidLeftoverIdleMinutes, MAX_LEFTOVER_IDLE_MINUTES } from "../../shared/leftover-processes.ts";
 import { isValidFreeGB, isValidIdleCliReleaseMinutes, MAX_IDLE_CLI_RELEASE_MINUTES, MAX_MEMORY_FREE_GB } from "../../shared/memory-guard.ts";
 import { parseSessionCollabPatch, resolveSessionCollabSettings, type SessionCollabSettings } from "../../shared/session-collab-settings.ts";
+import { validateSuggestionSettingsPatch } from "../../shared/next-message-suggestions.ts";
 import {
   SESSION_TRACE_MIN_RETENTION_DAYS,
   SESSION_TRACE_MIN_SIZE_MB,
@@ -584,6 +585,38 @@ settingsRoutes.put("/query-audit", async (c) => {
     configService.set("query_audit", { retention_days, max_size_mb });
     configService.save();
     return c.json(ok(await buildQueryAuditResponse()));
+  } catch (e) {
+    return c.json(err((e as Error).message), 400);
+  }
+});
+
+// ── Next-message suggestions ───────────────────────────────────
+
+async function nextMessageSuggestionsResponse() {
+  const { suggestionSettings, suggestionSpentToday } = await import("../../services/next-message-suggestions/next-message-suggestions-runtime.ts");
+  return { settings: suggestionSettings(), spentTodayUsd: suggestionSpentToday() };
+}
+
+/** GET /settings/next-message-suggestions — the settings and what suggestions spent today */
+settingsRoutes.get("/next-message-suggestions", async (c) => {
+  try {
+    return c.json(ok(await nextMessageSuggestionsResponse()));
+  } catch (e) {
+    return c.json(err((e as Error).message), 500);
+  }
+});
+
+/** PUT /settings/next-message-suggestions — any subset of the settings; unknown fields are refused */
+settingsRoutes.put("/next-message-suggestions", async (c) => {
+  try {
+    const checked = validateSuggestionSettingsPatch(await c.req.json().catch(() => null));
+    if (!checked.ok) return c.json(err(checked.error), 400);
+    const ai = configService.get("ai");
+    // Stored as the fields someone set, not resolved: a saved budget must not write `enabled:
+    // false`, which the feature introduction would read as the user's answer to its question.
+    configService.set("ai", { ...ai, next_message_suggestions: { ...(ai.next_message_suggestions ?? {}), ...checked.patch } });
+    configService.save();
+    return c.json(ok(await nextMessageSuggestionsResponse()));
   } catch (e) {
     return c.json(err((e as Error).message), 400);
   }

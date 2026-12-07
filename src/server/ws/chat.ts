@@ -5,6 +5,7 @@ import { scheduleRunPlacement, validateScheduleRun, type ScheduleRunReference } 
 import { validateTurnRefs } from "../../shared/chat-turn-ref.ts";
 import { validateTaskIds, type TaskReference } from "../../shared/chat-task-ref.ts";
 import { recordTurnGrants } from "../../services/session-turns/turn-grant-ledger.ts";
+import { nextMessageSuggestions, startNextMessageSuggestions } from "../../services/next-message-suggestions/next-message-suggestions-runtime.ts";
 import { chatService } from "../../services/chat.service.ts";
 import { providerRegistry } from "../../providers/registry.ts";
 import { resolveChatProjectPath } from "../helpers/resolve-chat-project.ts";
@@ -2041,6 +2042,13 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
       /** How this event ended the turn, when it is the turn's `done`; announced once the chat is idle. */
       let turnEnd: { stop: TurnStop | null; finalText?: string } | undefined;
 
+      // Claude's own next-message suggestion (opt-in) arrives after the turn's `done`: it is not
+      // turn content, and only the suggestion service decides whether anyone sees it.
+      if (evType === "prompt_suggestion") {
+        nextMessageSuggestions()?.nativeSuggestion(sessionId, String(ev.text ?? ""));
+        continue;
+      }
+
       // Child streams can outlive the root turn. Their content and terminal
       // events belong to the Agent card, never to the root turn's lifecycle.
       if (ev.parentToolUseId) {
@@ -3297,6 +3305,25 @@ setChatControl({
   },
 });
 
+// Next-message suggestions listen to every chat through `chatLifecycle`; they reach a chat's
+// browsers unbuffered (a reconnect gets the current one in `session_state`).
+startNextMessageSuggestions({
+  publish: (sessionId, event) => broadcast(resolveMigratedSession(sessionId), event),
+  hasBackgroundWork: (sessionId) => hasBackgroundWork(resolveMigratedSession(sessionId)),
+  liveMode: (sessionId) => activeSessions.get(resolveMigratedSession(sessionId))?.liveMode,
+  isDesign: (sessionId) => {
+    try { return !!getSessionDesignSlug(sessionId); } catch { return false; }
+  },
+  provider: (id) => providerRegistry.get(id),
+});
+
+/** The suggestion a (re)connecting browser should show, only while the chat is idle. */
+function suggestionForGreeting(sessionId: string, phase: string): { id: string; turnId?: string; text: string } | null {
+  if (phase !== "idle") return null;
+  const s = nextMessageSuggestions()?.current(sessionId);
+  return s ? { id: s.id, ...(s.turnId ? { turnId: s.turnId } : {}), text: s.text } : null;
+}
+
 /**
  * The permission fields of a connect greeting. A chat remembers its mode on the server, and
  * one created elsewhere (the session tools' `create_session`, another device) reaches a tab whose
@@ -3778,6 +3805,7 @@ export const chatWebSocket = {
         thinking: resolveSessionThinkingEnabled(sessionId),
         promptCache: promptCacheSnapshot(sessionId, existing),
         turnStop: existing.phase === "idle" ? lastTurnStop(sessionId) : null,
+        suggestion: suggestionForGreeting(sessionId, existing.phase),
         aiApproved: aiApprovedMarks(sessionId),
         ...greetingPermission(sessionId, existing.providerId),
         turnBindings: existing.turnBindings ?? [],
@@ -3838,6 +3866,7 @@ export const chatWebSocket = {
       compactStatus: null,
       model: resolveSessionModel(sessionId),
       turnStop: lastTurnStop(sessionId),
+      suggestion: suggestionForGreeting(sessionId, "idle"),
       aiApproved: aiApprovedMarks(sessionId),
       ...greetingPermission(sessionId, providerId),
     }));
@@ -3999,6 +4028,7 @@ export const chatWebSocket = {
         thinking: resolveSessionThinkingEnabled(sessionId),
         promptCache: promptCacheSnapshot(sessionId, entry),
         turnStop: entry.phase === "idle" ? lastTurnStop(sessionId) : null,
+        suggestion: suggestionForGreeting(sessionId, entry.phase),
         aiApproved: aiApprovedMarks(sessionId),
         turnBindings: entry.turnBindings ?? [],
         boundPermissionMode: boundPermissionModeFor(sessionId, entry.permissionMode),
@@ -4194,6 +4224,10 @@ export const chatWebSocket = {
         effortStatus: resolveEffortStatus(sessionId, entry),
         thinking: resolveSessionThinkingEnabled(sessionId),
       }));
+    } else if (parsed.type === "suggestion_feedback") {
+      if (typeof parsed.id === "string" && (parsed.action === "used" || parsed.action === "dismissed")) {
+        nextMessageSuggestions()?.feedback(parsed.id, parsed.action);
+      }
     } else if (parsed.type === "cancel") {
       // Fully teardown streaming session — user must resume to continue
       cancelTurnCore(sessionId, entry, "ws", ws.data.origin);

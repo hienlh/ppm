@@ -17,7 +17,7 @@ import { escapeTelegramHtml } from "../notification-format.ts";
 import type { TelegramBotClient } from "../telegram/telegram-bot-client.ts";
 import type { InlineKeyboardMarkup, TelegramCallbackQuery, TelegramMessage, TelegramUpdate } from "../telegram/telegram-types.ts";
 import { checkAccess, refusalText } from "./assistant-telegram-access.ts";
-import { BindingError, ensureBoundSession } from "./assistant-telegram-binding.ts";
+import { BindingError, boundSession, ensureBoundSession } from "./assistant-telegram-binding.ts";
 import { parseCommand, quietStatusHtml, runCommand } from "./assistant-telegram-commands.ts";
 import { setQuietWhileInPpm } from "./assistant-telegram-silence.ts";
 import { fetchPhoto, fetchPhotos } from "./assistant-telegram-photos.ts";
@@ -27,7 +27,11 @@ import { sentFileGrants } from "../assistant/assistant-sent-file-grants.ts";
 import { MAX_REPLY_IMAGE_BYTES, REPLY_IMAGE_SIZE_TEXT } from "../assistant-cards/card-reply-images.ts";
 import { sendMessageTask, type AssistantTelegramSendQueue } from "./assistant-telegram-send-queue.ts";
 import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
-import type { BridgeAction, DeskPress, ManagerCardPress, SettingsPress, TaskPress, TeamPress } from "./assistant-telegram-actions.ts";
+import type { BridgeAction, DeskPress, ManagerCardPress, SettingsPress, SuggestionPress, TaskPress, TeamPress } from "./assistant-telegram-actions.ts";
+import {
+  markupTask, suggestionEchoHtml, suggestionStale, withoutButton, SUGGESTION_OUT_OF_DATE, SUGGESTION_SENT,
+} from "./assistant-telegram-suggestion-parts.ts";
+import { nextMessageSuggestions } from "../next-message-suggestions/next-message-suggestions-runtime.ts";
 import type { DeskReplyRoute } from "./assistant-telegram-cards-desk.ts";
 import { DeskHeldReplies } from "./assistant-telegram-desk-held-replies.ts";
 import type { CardReplyMessage } from "./assistant-telegram-card-replies.ts";
@@ -834,6 +838,7 @@ export class AssistantTelegramInbound {
       await this.deps.client.answerCallbackQuery(cq.id, toast);
       return;
     }
+    if (action.kind === "suggestion") return this.pressSuggestion(chatId, action, found.group, cq);
     this.deps.codes.dropGroup(found.group);
     const messageId = cq.message?.message_id;
     if (messageId) this.removeButtons(chatId, messageId);
@@ -874,6 +879,33 @@ export class AssistantTelegramInbound {
     // A reply to a card that waited while PPM was off still answers that card.
     if (pending.card && this.deps.replyToCard && await this.deps.replyToCard(chatId, pending.card)) return;
     await this.deliver(chatId, pending.text, pending.images, pending.quote ?? null, pending.files);
+  }
+
+  /**
+   * The next-message suggestion under an answer: sent as if typed here, unless the chat moved on
+   * since it was offered. Either way its button goes (only its row: the answer keeps any other).
+   */
+  private async pressSuggestion(chatId: string, action: SuggestionPress, group: string, cq: TelegramCallbackQuery): Promise<void> {
+    this.deps.codes.dropGroup(group);
+    const messageId = cq.message?.message_id;
+    if (messageId) {
+      const rest = withoutButton(cq.message?.reply_markup?.inline_keyboard, cq.data);
+      this.deps.queue.enqueue(chatId, markupTask(chatId, messageId, rest, "remove suggestion button", true));
+    }
+    const service = nextMessageSuggestions();
+    let bound: string | null = null;
+    try {
+      bound = this.deps.boundSessionOf ? this.deps.boundSessionOf(chatId) : boundSession(chatId)?.sessionId ?? null;
+    } catch { /* unknown: stale */ }
+    if (suggestionStale(action, { boundSessionId: bound, service })) {
+      await this.deps.client.answerCallbackQuery(cq.id, SUGGESTION_OUT_OF_DATE);
+      return;
+    }
+    service?.feedback(action.suggestionId, "used");
+    await this.deps.client.answerCallbackQuery(cq.id, SUGGESTION_SENT);
+    // A typed message shows itself in the chat; a pressed one is said here, above the answer's draft.
+    this.reply(chatId, suggestionEchoHtml(action.text));
+    await this.deliver(chatId, action.text, []);
   }
 
   private removeButtons(chatId: string, messageId: number): void {

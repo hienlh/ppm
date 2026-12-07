@@ -113,6 +113,19 @@ export interface DeskPress {
   held?: string;
 }
 
+/**
+ * The next-message suggestion under an Assistant answer (`assistant-telegram-suggestion-button.ts`):
+ * pressed, `text` goes to `sessionId` as the user's next message, unless the chat has moved on
+ * since `suggestionId` was offered for `turnId`.
+ */
+export interface SuggestionPress {
+  kind: "suggestion";
+  sessionId: string;
+  suggestionId: string;
+  turnId?: string;
+  text: string;
+}
+
 export type BridgeAction =
   /** `/sessions`: talk to this session from now on. */
   | { kind: "switch"; sessionId: string }
@@ -129,4 +142,5 @@ export type BridgeAction =
   | TaskPress
   | TeamPress
   | SettingsPress
-  | DeskPress;
+  | DeskPress
+  | SuggestionPress;
