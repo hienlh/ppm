@@ -3840,22 +3840,22 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                         }
                         Some("set_thinking")=>{
                             // TS `set_thinking`: on = adaptive, off = 0, kept for the chat and winning over the provider's
-                            // setting. A kept CLI started with the other pick is not reused by the next turn
-                            // (`claude_warm::mismatch_reason`), as TS aborts an idle stream.
+                            // setting. A Claude CLI kept between turns ends at once (TS `abortQuery(…, "set_thinking")`).
                             // `parsed.enabled ? THINKING_ADAPTIVE : 0`: any truthy value is on, as in JavaScript.
                             let on=crate::assistant::card_store::truthy(&v["enabled"]);
                             let id=session.clone();
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_thinking::store(db,&id,super::session_thinking::budget_of(on))?)).await{
                                 eprintln!("[chat] session={session} could not save its thinking pick: {}",e.1);
                             }
+                            if h.provider==Provider::Claude{release_warm(&server,&h,"set_thinking");}
                             eprintln!("[chat] session={session} thinking {}",if on {"on"} else {"off"});
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
                             continue;
                         }
                         Some("set_model")=>{
-                            // TS `set_model`: kept for the chat and shown at once; a kept CLI started on the other model is
-                            // not reused by the next turn (`claude_warm::mismatch_reason`), as TS aborts an idle stream.
+                            // TS `set_model`: kept for the chat and shown at once; a Claude CLI kept between turns ends at once
+                            // (TS `abortQuery(…, "set_model")`), so the next turn starts on the new model.
                             let Some(model)=v["model"].as_str().filter(|m|!m.is_empty()).map(str::to_owned) else {
                                 if ws.send(Message::Text(json!({"type":"error","message":"model is required"}).to_string().into())).await.is_err(){return}
                                 continue;
@@ -3864,6 +3864,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_model(db,&id,&m)?)).await{
                                 eprintln!("[chat] session={session} could not save its model: {}",e.1);
                             }
+                            if h.provider==Provider::Claude{release_warm(&server,&h,"set_model");}
                             eprintln!("[chat] session={session} model switched to {model}");
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
@@ -3871,6 +3872,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                         }
                         Some("set_effort")=>{
                             // TS `set_effort`: only a level the CLI takes ("extra" is the UI's label for xhigh).
+                            // A Claude CLI kept between turns ends at once, as for `set_model`.
                             let Some(effort)=super::session_picks::valid_effort(&v["effort"]).map(str::to_owned) else {
                                 let message=format!("effort must be one of: {}",super::session_picks::EFFORT_LEVELS.join(", "));
                                 if ws.send(Message::Text(json!({"type":"error","message":message}).to_string().into())).await.is_err(){return}
@@ -3880,6 +3882,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_effort(db,&id,&e)?)).await{
                                 eprintln!("[chat] session={session} could not save its effort: {}",e.1);
                             }
+                            if h.provider==Provider::Claude{release_warm(&server,&h,"set_effort");}
                             eprintln!("[chat] session={session} effort switched to {effort}");
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}

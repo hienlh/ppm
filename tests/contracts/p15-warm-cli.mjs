@@ -464,6 +464,34 @@ assert(floodSeqs.ts.numbered < floodSeqs.ts.kids, `TS leaves some children unnum
 for (const s of sides) flood.chats[s.name].close();
 console.log(`PASS a nested agent's children past the replay's share go out unnumbered on both servers (${JSON.stringify(floodSeqs.ts)})`);
 
+// ppm/36 G12(f): `set_model`, `set_effort` and `set_thinking` between turns end the chat's live CLI at once (TS
+// `abortQuery(…, "set_model")`), so nothing answers from it before the next turn, which starts a new one and says why.
+const sw = await newChat("Switch between turns");
+const swPids = (s) => lines(`/scratch/warm-capture-${sw.ids[s.name]}.jsonl`).map((r) => r.pid);
+const swFrames = [
+  { type: "set_model", model: "claude-haiku-5-5" },
+  { type: "set_effort", effort: "low" },
+  { type: "set_thinking", enabled: false },
+];
+for (const s of sides) sw.chats[s.name].send("before the switch");
+await both((s) => sw.chats[s.name].done(1));
+for (const [i, frame] of swFrames.entries()) {
+  await both((s) => ask(sw.chats[s.name], frame, "session_state"));
+  await Bun.sleep(700);
+  await same(`side question after ${frame.type} between turns`, (s) => s.api(C + sw.ids[s.name] + "/side-question", "POST", { question: "still there?" }));
+  for (const s of sides) sw.chats[s.name].send(`after ${frame.type}`);
+  await both((s) => sw.chats[s.name].done(i + 2));
+}
+const swRuns = await both(async (s) => {
+  const p = swPids(s);
+  return { turns: p.length, fresh: p.slice(1).map((pid, i) => pid !== p[i]) };
+});
+assert.deepEqual(swRuns.rs, swRuns.ts, `processes per turn: rs ${JSON.stringify(swRuns.rs)} vs ts ${JSON.stringify(swRuns.ts)}`);
+const swCold = await both(async (s) => sw.chats[s.name].events.filter((e) => e.type === "done").map((e) => e.usage?.coldReason ?? null));
+assert.deepEqual(swCold.rs, swCold.ts, `cold reasons: rs ${JSON.stringify(swCold.rs)} vs ts ${JSON.stringify(swCold.ts)}`);
+for (const s of sides) sw.chats[s.name].close();
+console.log(`PASS a pick changed between turns ends the live CLI at once on both servers (${JSON.stringify(swCold.ts)})`);
+
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));
