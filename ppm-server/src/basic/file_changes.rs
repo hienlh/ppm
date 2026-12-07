@@ -27,6 +27,7 @@ pub(crate) mod comparison;
 mod answers;
 mod turn_revert;
 pub(crate) mod capture;
+pub(crate) mod codex_patch;
 pub(crate) mod shell;
 
 pub fn routes() -> Router<Server> {
@@ -94,8 +95,10 @@ fn session(c: &rusqlite::Connection, home: &FsPath, name: &str, id: &str) -> Res
     if !valid(id) {
         return Err(bad("Invalid session id"));
     }
+    // A Codex chat is kept under PPM's id and opened under its thread's (`session_migrated`); its patches' baselines are
+    // kept under the thread's, as the reference keeps them under the one id it has (`recordFileChangeBaselines`).
     let owner: Option<String> = c
-        .query_row("SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END) FROM chat_sessions WHERE id=?", [id], |r| r.get(0))
+        .query_row("SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END) FROM chat_sessions WHERE id IN (?1,(SELECT id FROM codex_sessions WHERE thread_id=?1)) ORDER BY id=?1 DESC LIMIT 1", [id], |r| r.get(0))
         .optional()?;
     let mut chain = vec![id.to_string()];
     for depth in 0..MAX_ANCESTORS {
@@ -105,13 +108,20 @@ fn session(c: &rusqlite::Connection, home: &FsPath, name: &str, id: &str) -> Res
             _ => break,
         }
     }
+    let alias: Option<String> = c
+        .query_row("SELECT coalesce((SELECT thread_id FROM codex_sessions WHERE id=?1),(SELECT id FROM codex_sessions WHERE thread_id=?1))", [id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    if let Some(alias) = alias.filter(|a| valid(a) && !chain.contains(a)) {
+        chain.insert(1, alias);
+    }
     let missing = || Failure(StatusCode::NOT_FOUND, "Session not found".into());
     match &owner {
         Some(project) if project != name => return Err(missing()),
         None if chain.iter().any(|i| keeps_writes(home, i)) => return Err(missing()),
         _ => (),
     }
-    let codex: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)", [id], |r| r.get(0))?;
+    let codex: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)", [id], |r| r.get(0))?;
     Ok(Session { project_path, id: id.to_string(), chain, home: home.to_path_buf(), codex })
 }
 

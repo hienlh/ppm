@@ -131,6 +131,12 @@ if [ "$suite" = basic-provider-file-capture ]; then
     install -m 700 "$repo/tests/contracts/file-capture-provider.py" "$scratch/fake-write-provider"
     set -- --ro-bind "$scratch/fake-write-provider" /tools/claude --ro-bind "$scratch/fake-write-provider" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
 fi
+if [ "$suite" = basic-provider-codex-patch-capture ]; then
+    mkdir -p "$scratch/bin" "$scratch/codex"
+    install -m 700 "$repo/tests/contracts/codex-patch-capture-provider.py" "$scratch/fake-codex-patch"
+    ln -s /tools/codex "$scratch/bin/codex"
+    set -- "$@" --ro-bind "$scratch/fake-codex-patch" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
+fi
 if [ "$suite" = basic-provider-shell-capture ]; then
     install -m 700 "$repo/tests/contracts/shell-capture-provider.py" "$scratch/fake-shell-provider"
     set -- --ro-bind "$scratch/fake-shell-provider" /tools/claude --ro-bind "$scratch/fake-shell-provider" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
