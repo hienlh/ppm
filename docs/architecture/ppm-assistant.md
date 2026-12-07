@@ -1729,16 +1729,24 @@ original pictures, a PDF, a zip. The user gets them in PPM and on Telegram.
   attachment, with `nosniff` and CSP `sandbox`. `<video>`, `<img>` and a download link cannot send
   a header, so this route (and not its `/info`) takes `?token=` (`middleware/auth.ts`); it names an
   id PPM made, never a path. On the card, `card-files.tsx` (done, failed and decision cards) lists
-  each file with its size, Open (Play for a video) and Download, plus a thumbnail for a picture of
-  8 MB or less.
+  each file with its size, its view button (Play for a video, View for a PDF, Open for a picture,
+  Read for Markdown, code and other text) and Download, plus a thumbnail for a picture of 8 MB or
+  less. Which file gets which view is `cardFileView` (`src/web/lib/card-file-view.ts`).
 - **The viewer page, `/card-file/<id>`.** Open on the card and the link on a Telegram card both
   show `card-file-viewer.tsx`, full screen over the app with the normal PPM session
   (`use-url-sync.ts` → `openCardFileFromAddress`, `card-file-viewer-store.ts`). It plays the
   original: nothing compressed and no size limit. A video plays in the browser's own player
   (`components/media/native-video.tsx`), a picture is shown fitted and a tap enlarges it
-  (`zoomable-image.tsx`), and a PDF is shown inline. Download is a link the server answers as an
-  attachment, so a large clip never sits in the page's memory. Only files a report copied can be
-  opened, so the allowed-folder and secret checks above already applied.
+  (`zoomable-image.tsx`), and a PDF is shown inline. A text file is read in the page, never
+  downloaded to be read (`card-file-text-view.tsx`, a lazy chunk): it is fetched from the same
+  route as `octet-stream` and shown only if the bytes decode as text (UTF-8, or UTF-16 with its
+  BOM, no NUL). Markdown renders in the cards' own mode (HTML shown as text, no image loaded,
+  local or remote, links in a new tab); code and other text is one fenced block coloured by
+  shiki; HTML and SVG are shown as their source, never as a page. Over 256 KB the text is shown
+  plain (formatting it would hold the page up), and over 2 MB it is Download only. Download is a
+  link the server answers as an attachment, so a large clip never sits in the page's memory. Only
+  files a report copied can be opened, so the allowed-folder and secret checks above already
+  applied.
 - **Original / Smooth.** A video on a card gets a Smooth copy made in the background when the card
   is filed (`card-file-smooth.ts`, `encodeSmoothCopy`): two-pass H.264 at 4 Mbit/s, same
   resolution, AAC 128 kbps, faststart, kept as `<id>.smooth.mp4`. A clip already at 5.5 Mbit/s or

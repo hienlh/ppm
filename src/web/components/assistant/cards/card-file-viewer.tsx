@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import { api, getAuthToken } from "@/lib/api-client";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { api } from "@/lib/api-client";
+import { cardFileView } from "@/lib/card-file-view";
+import { cardFileUrl } from "./card-file-url";
 import { Download, Loader2, X } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { PHONE_ICON_CONTROL_SIZE, TEXT_BUTTON } from "@/lib/control-size";
@@ -17,22 +19,14 @@ import { QualityToggle } from "@/components/media/quality-toggle";
  *
  * The original plays as it is, whatever its size: a video streams from `/api/card-files/<id>`
  * with Range (it starts at once and seeks with one small request), a picture is shown from the
- * same URL, a PDF is shown inline. The token rides in the query string because `<video>` and
- * `<img>` cannot send a header; the server takes `?token=` on that one route, which names an id,
- * never a path. Download is a plain link the server answers as an attachment, so even a large
- * clip never sits in the page's memory.
+ * same URL, a PDF is shown inline, and a Markdown, code or text file is read as text in the page
+ * (`card-file-text-view.tsx`, loaded only when one is opened). The token rides in the query
+ * string because `<video>` and `<img>` cannot send a header; the server takes `?token=` on that
+ * one route, which names an id, never a path. Download is a plain link the server answers as an
+ * attachment, so even a large clip never sits in the page's memory.
  */
 
-/** The bytes URL of a card file, with the session token for `<video>`, `<img>` and links. */
-export function cardFileUrl(id: string, opts: { download?: boolean; smooth?: boolean } = {}): string {
-  const params = new URLSearchParams();
-  if (opts.download) params.set("download", "1");
-  if (opts.smooth) params.set("variant", "smooth");
-  const token = getAuthToken();
-  if (token) params.set("token", token);
-  const q = params.toString();
-  return `/api/card-files/${encodeURIComponent(id)}${q ? `?${q}` : ""}`;
-}
+const CardFileTextView = lazy(() => import("./card-file-text-view").then((m) => ({ default: m.CardFileTextView })));
 
 export function CardFileViewer() {
   const id = useCardFileViewer((s) => s.id);
@@ -108,11 +102,14 @@ export function CardFileViewer() {
   }, [id, close]);
 
   if (!id) return null;
+  const view = file ? cardFileView(file) : null;
+  // Text reads on the app's own background and scrolls from the top; media sits centred on black.
+  const text = view?.mode === "markdown" || view?.mode === "code";
   return (
     <div
       role="dialog" aria-modal="true" aria-label={file ? file.name : "File"}
       className="fixed inset-0 z-[200] flex flex-col bg-background"
-      data-card-file-viewer={file?.kind ?? "loading"}
+      data-card-file-viewer={view?.mode ?? "loading"}
     >
       <header className="flex min-w-0 items-center gap-2 border-b border-border px-3 py-2 pt-[max(0.5rem,env(safe-area-inset-top))]">
         <div className="min-w-0 flex-1">
@@ -133,8 +130,15 @@ export function CardFileViewer() {
           <X className="size-4" />
         </Button>
       </header>
-      <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-black/90">
+      <div className={text
+        ? "min-h-0 flex-1 overflow-auto bg-background pb-[env(safe-area-inset-bottom)]"
+        : "flex min-h-0 flex-1 items-center justify-center overflow-auto bg-black/90"}>
         {error && <p className="px-4 text-center text-sm text-white" role="alert">{error}</p>}
+        {file && text && view && (
+          <Suspense fallback={<div className="flex justify-center py-8"><Loader2 className="size-5 animate-spin text-text-subtle" /></div>}>
+            <CardFileTextView file={file} view={view} />
+          </Suspense>
+        )}
         {!error && !file && <Loader2 className="size-5 animate-spin text-white" />}
         {file?.kind === "video" && (
           <NativeVideo
@@ -147,9 +151,9 @@ export function CardFileViewer() {
         )}
         {file?.kind === "image" && <ZoomableImage src={cardFileUrl(file.id)} alt={file.name} />}
         {file?.kind === "pdf" && (pdfUrl ? <iframe src={pdfUrl} title={file.name} className="size-full bg-white" /> : <Loader2 className="size-5 animate-spin text-white" />)}
-        {file?.kind === "other" && (
+        {view?.mode === "none" && (
           <div className="px-6 text-center text-sm text-white">
-            <p>This file has no preview in the browser.</p>
+            <p>{view.tooLarge ? "This file is too large to read here." : "This file has no preview in the browser."}</p>
             <p className="mt-1 text-white/70">Use Download to save it.</p>
           </div>
         )}
