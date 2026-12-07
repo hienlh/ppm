@@ -42,6 +42,8 @@ export type ChatWsClientMessage =
   | { type: "set_thinking"; enabled: boolean }
   | { type: "approval_response"; requestId: string; approved: boolean; reason?: string; data?: unknown; remember?: boolean }
   | { type: "kill_background_shell"; shellId: string }
+  /** What became of a next-message suggestion (`src/shared/next-message-suggestions.ts`). */
+  | { type: "suggestion_feedback"; id: string; action: "used" | "dismissed" }
   | { type: "ready" }
   /** Replay an in-progress turn after a downstream WebSocket content gap. */
   | { type: "resync" }
