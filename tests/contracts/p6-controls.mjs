@@ -19,7 +19,7 @@ for(const [port,home,file,sql] of [
   writeFileSync(root+"/assistant-peer",assistantPeer.id);
   const settings=await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({ppm_tools:{session_status:true,send_to_session:true,create_session:true}})});
   assert.equal(settings.status,200);
-  for(const scenario of ["decline","allow","routing","specs","steer","cancel","queue","death"]){
+  for(const scenario of ["decline","allow","routing","specs","steer","cancel","queue","takeback","death"]){
     const {id}=await post("/api/project/controls/chat/sessions",{providerId:"codex",title:scenario});
     const addr="ws://127.0.0.1:"+port+"/ws/project/controls/chat/"+id+"?providerId=codex&token="+encodeURIComponent(token);
     const sockets=[new WebSocket(addr),new WebSocket(addr)];
@@ -74,6 +74,36 @@ for(const [port,home,file,sql] of [
               assert(frames.some(x=>x.type==="queue_state" && x.queue.some(y=>y.content==="queued followup")));
               assert(frames.findIndex(x=>x.type==="done")<frames.findIndex(x=>x.content==="queued answer"));
               clearTimeout(timer);resolve();
+            }
+            return;
+          }
+          if(scenario==="takeback"){
+            // ppm/48: Codex holds a queued message itself (TS: not native), so it comes back at once, to the asking
+            // socket alone, and leaves every socket's queue; an id the queue does not hold is refused; it never runs.
+            if(!i && f.content==="takeback open" && !acted){
+              acted=true;
+              send("message",{content:"takeback followup",queued:true,permissionMode:"default",clientMessageId:crypto.randomUUID()});
+            }
+            if(!i && f.type==="queue_state" && f.queue.some(y=>y.content==="takeback followup")){
+              const queued=f.queue.find(y=>y.content==="takeback followup");
+              send("queue_take_back",{id:queued.id});
+              send("queue_take_back",{id:"eeeeeeee-0000-4000-8000-eeeeeeeeeeee"});
+            }
+            if(!i && f.type==="done"){
+              setTimeout(()=>{
+                try{
+                  const taken=seen[0].filter(x=>x.type==="queue_taken_back");
+                  const id=seen[0].find(x=>x.type==="queue_state" && x.queue.length)?.queue[0].id;
+                  assert.deepEqual(taken,[
+                    {type:"queue_taken_back",id,content:"takeback followup",imageCount:0},
+                    {type:"queue_taken_back",id:"eeeeeeee-0000-4000-8000-eeeeeeeeeeee",error:"The AI has already started reading it"}],port+" "+JSON.stringify(taken));
+                  assert.equal(seen[1].filter(x=>x.type==="queue_taken_back").length,0,port+" the other socket gets no queue_taken_back");
+                  for(const s of seen) assert.deepEqual(s.filter(x=>x.type==="queue_state").at(-1).queue,[],port+" queue emptied");
+                  assert(!seen[0].some(x=>x.content==="taken answer"),port+" a message taken back never runs");
+                  console.log(`PASS ${port} codex: a queued message is taken back to the asker alone and never runs`);
+                  clearTimeout(timer);resolve();
+                }catch(error){clearTimeout(timer);reject(error)}
+              },800);
             }
             return;
           }

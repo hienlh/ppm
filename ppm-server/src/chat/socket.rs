@@ -1705,6 +1705,9 @@ struct Preview {
     context: super::context_meter::ContextMeter,
     /// The chat's last request and a person's last words, which Smart's judge reads.
     requests: super::smart::LastRequests,
+    /// The sockets waiting for their `queue_take_back` answer, which TS sends the asking socket alone (`_replyId`).
+    take_back_replies: HashMap<u64, tokio::sync::oneshot::Sender<Value>>,
+    next_take_back: u64,
 }
 
 /// The turn loop decides whether a wake can start. It must never enqueue one behind a user turn.
@@ -1720,6 +1723,11 @@ pub(crate) enum ApprovalAck {
 }
 
 type AckMap = Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<ApprovalAck>>>>;
+
+/// TS's answer to a `queue_take_back` it cannot honour: no such entry, or the AI started reading it.
+fn take_back_refused(id: &str) -> Value {
+    json!({"type":"queue_taken_back","id":id,"error":"The AI has already started reading it"})
+}
 
 fn take_ack_from(acks: &AckMap, cmd: &Value) -> Option<tokio::sync::oneshot::Sender<ApprovalAck>> {
     let id = cmd["_ackId"].as_u64()?;
@@ -3885,6 +3893,20 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             });
                             continue;
                         }
+                        Some("queue_take_back")=>{
+                            // TS answers the asking socket alone (its composer gets the text back); the new list goes to every
+                            // device as `queue_state`. The chat's actor owns the queue, so it answers through `_replyId`.
+                            let id=v["id"].as_str().unwrap_or("").to_owned();
+                            let (tx,reply_rx)=tokio::sync::oneshot::channel();
+                            let reply_id={let mut p=h.preview.lock().unwrap();p.next_take_back+=1;let n=p.next_take_back;p.take_back_replies.insert(n,tx);n};
+                            if h.is_deleted() || h.commands.send(json!({"type":"queue_take_back","id":id,"_replyId":reply_id})).await.is_err(){return}
+                            let reply=match tokio::time::timeout(std::time::Duration::from_secs(10),reply_rx).await{
+                                Ok(Ok(reply))=>reply,
+                                _=>{h.preview.lock().unwrap().take_back_replies.remove(&reply_id);take_back_refused(&id)}
+                            };
+                            if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
+                            continue;
+                        }
                         Some("stop_background_task")=>{
                             // TS: the live CLI stops the task itself (`stop_task`, no model turn) and its next list drops the
                             // row; with no live CLI to ask, or one that refuses, the row is stale and goes at once.
@@ -4562,6 +4584,30 @@ impl Turn {
         }
         dropped
     }
+    /// The asking socket's answer to its `queue_take_back`.
+    fn reply_take_back(&self, cmd: &Value, reply: Value) {
+        let tx = cmd["_replyId"].as_u64().and_then(|n| self.preview.lock().unwrap().take_back_replies.remove(&n));
+        if let Some(tx) = tx {
+            let _ = tx.send(reply);
+        }
+    }
+    /// TS `takeBackQueued`: the entry leaves the queue, every device gets the new list, the asker gets the entry back.
+    fn remove_queued(&mut self, at: usize) -> Value {
+        let (_, entry) = self.queue.remove(at).expect("a queued entry");
+        self.sync_next_origin();
+        self.announce_queue();
+        json!({"type":"queue_taken_back","id":entry["id"],"content":entry["content"],"imageCount":entry["imageCount"]})
+    }
+    /// `queue_take_back` for an entry PPM holds (TS `native: false`), which comes back at once. An id the queue does not
+    /// hold is already being read.
+    fn take_back_held(&mut self, cmd: &Value) {
+        let id = cmd["id"].as_str().unwrap_or("");
+        let reply = match self.queue.iter().position(|(_, e)| e["id"] == id) {
+            Some(at) => self.remove_queued(at),
+            None => take_back_refused(id),
+        };
+        self.reply_take_back(cmd, reply);
+    }
     fn take_queued(&mut self) -> Option<Value> {
         let (msg,entry) = self.queue.pop_front()?;
         self.sync_next_origin();
@@ -5231,6 +5277,8 @@ impl Turn {
         };
         let mut turn_tool_uses = super::smart::TurnToolUses::default();
         let mut background_request = None::<String>;
+        // `cancel_async_message` requests in flight, by request id: the entry asked for and the asker's command.
+        let mut take_backs = HashMap::<String, (String, Value)>::new();
         let mut grace = None::<tokio::time::Instant>;
         let mut interrupted_for_queue = false;
         let mut live_tasks = std::collections::HashSet::<String>::new();
@@ -5722,6 +5770,18 @@ impl Turn {
                             background_request=Some(id);
                             grace=Some(tokio::time::Instant::now()+std::time::Duration::from_millis(1500));
                         }
+                    },
+                    Some("queue_take_back")=>{
+                        // TS `takeBackQueued`: an entry pushed into the CLI comes back only if the CLI cancels it
+                        // (`cancelAsyncMessage`), i.e. it has not started reading it; one PPM holds comes back at once.
+                        let id=v["id"].as_str().unwrap_or("").to_owned();
+                        if steered.iter().any(|(s,_)|*s==id) {
+                            let request_id=uuid::Uuid::new_v4().to_string();
+                            conn.send(&json!({"type":"control_request","request_id":request_id,"request":{"subtype":"cancel_async_message","message_uuid":id}})).await?;
+                            take_backs.insert(request_id,(id,v));
+                        } else {
+                            self.take_back_held(&v);
+                        }
                     },_=>{}
                 }},
                 frame=conn.receive(),if retry_at.is_none()=>{let f=frame?;
@@ -5797,6 +5857,19 @@ impl Turn {
                     match f["type"].as_str(){
                     Some("control_response") if background_request.is_some() && f["response"]["request_id"].as_str()==background_request.as_deref()=>{
                         if f["response"]["subtype"]!="success" || f["response"]["response"]["backgrounded"]==false {grace=Some(tokio::time::Instant::now());}
+                    }
+                    Some("control_response") if f["response"]["request_id"].as_str().is_some_and(|r|take_backs.contains_key(r))=>{
+                        let (id,cmd)=take_backs.remove(f["response"]["request_id"].as_str().unwrap()).unwrap();
+                        let cancelled=f["response"]["subtype"]=="success" && f["response"]["response"]["cancelled"]==true;
+                        let at=steered.iter().position(|(s,_)|*s==id);
+                        match (cancelled,at,self.queue.iter().position(|(_,e)|e["id"]==id.as_str())) {
+                            (true,Some(at),Some(queued))=>{
+                                steered.remove(at);
+                                let reply=self.remove_queued(queued);
+                                self.reply_take_back(&cmd,reply);
+                            }
+                            _=>self.reply_take_back(&cmd,take_back_refused(&id)),
+                        }
                     }
                     Some("command_lifecycle") if f["state"]=="started"=>{
                         if steered.front().is_some_and(|(id,_)|f["command_uuid"]==*id){
@@ -6579,6 +6652,8 @@ async fn run(
         }
         if msg["_providerContinue"] == true { accepted = true; }
         if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
+        // Between turns every entry is PPM's: a Stop paused them, and the CLI's own queue went with it (TS `pauseQueue`).
+        if msg["type"]=="queue_take_back" {turn.take_back_held(&msg);continue;}
         if msg["type"]=="approval_response" {
             let ack = turn.take_ack(&msg);
             if rx.is_deleted() {
@@ -7313,6 +7388,8 @@ impl Turn {
                             let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":steer_input.clone()})).await?;
                             steer_calls.insert(call,(next,steer_input,false));
                         }}
+                    // Codex is never given a queued entry before it is steered or the turn ends (TS: not native).
+                    Some("queue_take_back")=>self.take_back_held(&cmd),
                     Some("approval_response")=>{
                         let ack = self.take_ack(&cmd);
                         if rx.is_deleted(){
@@ -8685,6 +8762,8 @@ impl Turn {
                             self.emit(json!({"type": "phase_changed", "phase": "idle"}));
                             break 'turn;
                         }
+                        // Like Codex, an agy entry stays PPM's until it is sent (TS: not native).
+                        Some("queue_take_back") => self.take_back_held(&v),
                         Some("message" | "queue_send_now") => {
                             use crate::assistant::full_mode::MessagePriority;
                             let prio = if v["type"] == "message" { MessagePriority::of_message(&v) } else { Some(MessagePriority::Now) };
@@ -9089,6 +9168,7 @@ impl Turn {
                                 self.enqueue(v);
                             }
                         }
+                        Some("queue_take_back") => self.take_back_held(&v),
                         _ => {}
                     }
                 }

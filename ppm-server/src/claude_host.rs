@@ -12,6 +12,7 @@
 //! | `control_request` `get_context_usage`                 | `query.control getContextUsage [{…}]`               |
 //! | `control_request` `side_question`                     | `query.control askSideQuestion [question, {history}]` |
 //! | `control_request` `stop_task`                         | `query.control stopTask [task_id]`                  |
+//! | `control_request` `cancel_async_message`              | `query.control cancelAsyncMessage [message_uuid]`   |
 //! | `control_response` (to a `can_use_tool`/`hook_callback`) | `reply` to the host's `call`                     |
 //! | end of input                                          | `query.endInput`                                    |
 //!
@@ -252,6 +253,10 @@ fn mcp_servers(v: Value) -> Value {
 fn commands(v: Value) -> Value {
     json!({"commands": v["value"]})
 }
+/// `cancelAsyncMessage(uuid)` answers the CLI's `response.cancelled`; Rust reads the CLI's `{cancelled}`.
+fn cancelled(v: Value) -> Value {
+    json!({"cancelled": v["value"]})
+}
 /// `reconnectMcpServer()` answers nothing; the CLI answered an empty success.
 fn nothing(_: Value) -> Value {
     json!({})
@@ -269,6 +274,12 @@ fn control_op(q: &str, request: &Value) -> Option<(&'static str, Value, ReadBack
         ),
         // TS `stopBackgroundTask`: `stopTask(taskId)`, which answers nothing; the CLI reports the task's end itself.
         "stop_task" => ("query.control", json!({"q": q, "method": "stopTask", "args": [request["task_id"]]}), nothing as ReadBack),
+        // TS `cancelQueuedMessage`: `cancelAsyncMessage(queueId)`, true only when the CLI had not started reading it.
+        "cancel_async_message" => (
+            "query.control",
+            json!({"q": q, "method": "cancelAsyncMessage", "args": [request["message_uuid"]]}),
+            cancelled as ReadBack,
+        ),
         // TS `readEffortStatus`: `getSettings()`, the effort the CLI really sends and the settings sources it read.
         "get_settings" => ("query.control", json!({"q": q, "method": "getSettings"}), value as ReadBack),
         "get_context_usage" => {
@@ -555,6 +566,10 @@ mod tests {
         let (op, args, read) = control_op("q", &json!({"subtype": "stop_task", "task_id": "bg-1"})).unwrap();
         assert_eq!((op, args["method"].as_str(), &args["args"]), ("query.control", Some("stopTask"), &json!(["bg-1"])));
         assert_eq!(read(json!({"value": null})), json!({}));
+        let (op, args, read) = control_op("q", &json!({"subtype": "cancel_async_message", "message_uuid": "m-1"})).unwrap();
+        assert_eq!((op, args["method"].as_str(), &args["args"]), ("query.control", Some("cancelAsyncMessage"), &json!(["m-1"])));
+        assert_eq!(read(json!({"value": true})), json!({"cancelled": true}));
+        assert_eq!(read(json!({"value": false})), json!({"cancelled": false}));
         let (_, args, read) = control_op("q", &json!({"subtype": "side_question", "question": "why"})).unwrap();
         assert_eq!(args["args"], json!(["why", {"history": []}]));
         assert_eq!(read(json!({"value": null})), json!({"response": null}));

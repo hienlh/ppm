@@ -46,6 +46,15 @@ for line in sys.stdin:
             import time
             time.sleep(0.4)
             done()
+        elif scenario.endswith("takeback fixture"):
+            # ppm/48: a turn long enough for a message queued behind it to be taken back.
+            notice("item/agentMessage/delta",{"delta":"takeback open","itemId":"a","turnId":turn})
+            import time
+            time.sleep(1.5)
+            done()
+        elif scenario.endswith("takeback followup"):
+            notice("item/agentMessage/delta",{"delta":"taken answer","itemId":"b","turnId":turn})
+            done()
         elif scenario.endswith("queued followup"):
             notice("item/agentMessage/delta",{"delta":"queued answer","itemId":"b","turnId":turn})
             done()
