@@ -688,6 +688,89 @@ assert.deepEqual(bdReady, { ts: [], rs: [] }, `nothing is replayed after the tea
 for (const s of sides) bd.chats[s.name].close();
 console.log("PASS a torn-down CLI's background tasks leave the Tasks tab alike on both servers");
 
+// ppm/36 G12(c2): the shell bar (TS `backgroundShellRegistry`). A background Bash command is registered once its
+// `.output` file is found through its process's stdout (TS's spy), with the command, file and tool call; `ready`
+// replays the bar; the bar's Stop (`kill_background_shell`) shows `stopping` and asks the live CLI (`stop_task`), the
+// CLI's end marks it stopped; the model's own KillShell marks it stopped; a CLI torn down marks every shell stopped.
+const regFrames = (chat, id) => chat.events.filter((e) => e.type === "background_registry").map((e) => {
+  assert.equal(e.sessionId, id, `background_registry names its chat: ${JSON.stringify(e)}`);
+  return e.shells.map((sh) => {
+    assert.equal(typeof sh.startedAt, "number", JSON.stringify(sh));
+    const { startedAt: _, ...rest } = sh;
+    const pidless = (v) => v.replace(/sh-\d+/g, "sh-<pid>").replace(/sh_\d+/g, "sh_<pid>").replace(/-\d+;/g, "-<pid>;")
+      .replace(/kill -0 \d+/g, "kill -0 <pid>").replace(id, "<session>");
+    return Object.fromEntries(Object.entries(rest).map(([k, v]) => [k, pidless(String(v))]));
+  });
+});
+async function readyShells(id, s) {
+  const chat = await openChat(s, "warm", id);
+  chat.raw({ type: "ready" });
+  await until(`${s.name} ready answer`, () => states(chat).length >= 2);
+  await Bun.sleep(400);
+  chat.close();
+  return regFrames(chat, id);
+}
+const sh = await newChat("Background shells");
+const shPid = (s) => lines(`/scratch/warm-capture-${sh.ids[s.name]}.jsonl`)[0].pid;
+for (const s of sides) sh.chats[s.name].send("BGSHELL:s1");
+await both((s) => sh.chats[s.name].done(1));
+await Bun.sleep(300);
+const shLive = await both(async (s) => regFrames(sh.chats[s.name], sh.ids[s.name]).at(-1) ?? null);
+assert.deepEqual(shLive.rs, shLive.ts, `the shell bar: rs ${JSON.stringify(shLive.rs)} vs ts ${JSON.stringify(shLive.ts)}`);
+assert.deepEqual(shLive.ts, [{ status: "running", shellId: "sh-<pid>", command: "echo bgshell-s1-<pid>; while kill -0 <pid> 2>/dev/null; do sleep 0.1; done",
+  outputPath: "/scratch/warm-shells/<session>/tasks/sh-<pid>.output", toolUseId: "toolu_sh_<pid>" }], `TS finds the shell: ${JSON.stringify(shLive.ts)}`);
+const shReady = await both((s) => readyShells(sh.ids[s.name], s));
+assert.deepEqual(shReady.rs, shReady.ts, `the bar a ready socket gets: rs ${JSON.stringify(shReady.rs)} vs ts ${JSON.stringify(shReady.ts)}`);
+assert.deepEqual(shReady.ts, [shLive.ts], `TS replays the bar: ${JSON.stringify(shReady.ts)}`);
+console.log(`PASS a background command is found, shown and replayed alike on both servers (${JSON.stringify(shLive.ts)})`);
+
+const shBefore = await both(async (s) => regFrames(sh.chats[s.name], sh.ids[s.name]).length);
+for (const s of sides) sh.chats[s.name].raw({ type: "kill_background_shell", shellId: `sh-${shPid(s)}` });
+await both((s) => sh.chats[s.name].done(2));
+// A second Stop on a shell no longer running does nothing.
+for (const s of sides) sh.chats[s.name].raw({ type: "kill_background_shell", shellId: `sh-${shPid(s)}` });
+await Bun.sleep(500);
+const shStopped = await both(async (s) => ({
+  stops: lines("/scratch/warm-stops.jsonl").filter((r) => r.session === sh.ids[s.name]).map((r) => r.task_id === `sh-${shPid(s)}`),
+  statuses: regFrames(sh.chats[s.name], sh.ids[s.name]).slice(shBefore[s.name]).map((f) => f.map((x) => x.status)),
+}));
+assert.deepEqual(shStopped.rs, shStopped.ts, `the bar's Stop: rs ${JSON.stringify(shStopped.rs)} vs ts ${JSON.stringify(shStopped.ts)}`);
+assert.deepEqual(shStopped.ts.statuses.slice(0, 1), [["stopping"]], `TS shows stopping first: ${JSON.stringify(shStopped.ts)}`);
+assert.deepEqual(shStopped.ts.statuses.at(-1), ["stopped"], JSON.stringify(shStopped.ts));
+const shAfter = await both((s) => readyShells(sh.ids[s.name], s));
+assert.deepEqual(shAfter.rs, shAfter.ts, `the bar after a stop: rs ${JSON.stringify(shAfter.rs)} vs ts ${JSON.stringify(shAfter.ts)}`);
+for (const s of sides) sh.chats[s.name].close();
+console.log(`PASS the shell bar's Stop asks the live CLI and the shell ends alike on both servers (${JSON.stringify(shStopped.ts)})`);
+
+// The model stops a shell itself (KillShell, in a turn the CLI starts on its own).
+const ks = await newChat("Background shell killed by the model");
+for (const s of sides) ks.chats[s.name].send("BGSHELL:kill1");
+await both((s) => ks.chats[s.name].done(2));
+await Bun.sleep(300);
+// Whether the task's start is announced before or after the file is found is a race on both servers: only the states
+// the bar went through are compared.
+const ksFrames = await both(async (s) => regFrames(ks.chats[s.name], ks.ids[s.name]).map((f) => f.map((x) => x.status).join())
+  .filter((f, i, all) => f && f !== all[i - 1]));
+assert.deepEqual(ksFrames.rs, ksFrames.ts, `KillShell: rs ${JSON.stringify(ksFrames.rs)} vs ts ${JSON.stringify(ksFrames.ts)}`);
+assert.deepEqual(ksFrames.ts, ["running", "stopped"], JSON.stringify(ksFrames.ts));
+for (const s of sides) ks.chats[s.name].close();
+console.log(`PASS a shell the model stops with KillShell ends alike on both servers (${JSON.stringify(ksFrames.ts)})`);
+
+// A CLI torn down with a shell still running (a stop between turns) marks it stopped.
+const sd = await newChat("Background shell torn down");
+for (const s of sides) sd.chats[s.name].send("BGSHELL:s2");
+await both((s) => sd.chats[s.name].done(1));
+await Bun.sleep(300);
+for (const s of sides) sd.chats[s.name].cancel();
+await until("both shells stopped", () => sides.every((s) => regFrames(sd.chats[s.name], sd.ids[s.name]).at(-1)?.[0]?.status === "stopped"), 10000);
+await Bun.sleep(300);
+const sdLast = await both(async (s) => regFrames(sd.chats[s.name], sd.ids[s.name]).at(-1));
+assert.deepEqual(sdLast.rs, sdLast.ts, `a torn-down CLI's shells: rs ${JSON.stringify(sdLast.rs)} vs ts ${JSON.stringify(sdLast.ts)}`);
+const sdReady = await both((s) => readyShells(sd.ids[s.name], s));
+assert.deepEqual(sdReady.rs, sdReady.ts, `the bar after the teardown: rs ${JSON.stringify(sdReady.rs)} vs ts ${JSON.stringify(sdReady.ts)}`);
+for (const s of sides) sd.chats[s.name].close();
+console.log("PASS a torn-down CLI's shells are marked stopped alike on both servers");
+
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));

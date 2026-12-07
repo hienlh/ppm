@@ -1551,14 +1551,27 @@ fn note_task_event(
     running.insert(id.to_owned())
 }
 
-/// The CLI that ran the chat's background tasks is gone, so none of them still runs (TS `clearBackgroundTasks` and
-/// `broadcastLiveTasks` when the consumer ends). Said only when the Tasks tab still listed some: TS also sends an empty
-/// list over an empty one, which changes nothing a tab shows.
+/// The CLI that ran the chat's background work is gone, so none of it still runs (TS, when the consumer ends:
+/// `markAllStopped` and `broadcastBackgroundRegistry`, `clearBackgroundTasks` and `broadcastLiveTasks`). Each is said
+/// only when it changes what a tab shows: TS also sends both lists unchanged.
 fn end_live_tasks(preview: &Mutex<Preview>, events: &broadcast::Sender<Value>, session_id: &str) {
-    let had = std::mem::take(&mut preview.lock().unwrap().live_tasks);
+    let (had, shells) = {
+        let mut p = preview.lock().unwrap();
+        let shells = p.shells.mark_all_stopped().then(|| super::background_shells::frame(session_id, &p.shells));
+        (std::mem::take(&mut p.live_tasks), shells)
+    };
+    if let Some(frame) = shells {
+        let _ = events.send(frame);
+    }
     if !had.is_empty() {
         let _ = events.send(super::live_tasks::frame(session_id, &[]));
     }
+}
+
+/// TS `broadcastBackgroundRegistry`: the chat's shells as they stand now.
+fn send_shells(preview: &Mutex<Preview>, events: &broadcast::Sender<Value>, session_id: &str) {
+    let frame = super::background_shells::frame(session_id, &preview.lock().unwrap().shells);
+    let _ = events.send(frame);
 }
 
 fn consume_idle_restart(
@@ -1679,6 +1692,9 @@ struct Preview {
     /// The CLI's last `background_tasks_changed` list, what the footer's Tasks tab shows (TS `entry.liveTasks`): kept
     /// while that CLI lives, between turns too, and emptied once it is gone (`end_live_tasks`).
     live_tasks: Vec<Value>,
+    /// The chat's background commands for the shell bar (TS `backgroundShellRegistry`, one per chat): kept for the
+    /// entry's life, each marked stopped once the CLI that ran it is gone.
+    shells: super::background_shells::Shells,
     /// Set once a background task notification arrives after `done` until the follow-up turn ends.
     background_followup_active: bool,
     /// MCP servers the CLI last reported connected: one of them asking for a sign-in later lost it (`mcpConnected`).
@@ -3837,9 +3853,36 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 replayed_through=frame["streamSeq"].as_u64().unwrap_or(0);
                                 if ws.send(Message::Text(frame.to_string().into())).await.is_err(){return}
                             }
-                            // TS replays the CLI's live background tasks, so a reconnecting tab repopulates its Tasks tab.
+                            // TS replays the shell bar and the CLI's live background tasks, so a reconnecting tab repopulates both.
+                            let shells={let p=h.preview.lock().unwrap();(!p.shells.is_empty()).then(||super::background_shells::frame(&session,&p.shells))};
+                            if let Some(frame)=shells{if ws.send(Message::Text(frame.to_string().into())).await.is_err(){return}}
                             let tasks=h.preview.lock().unwrap().live_tasks.clone();
                             if !tasks.is_empty() && ws.send(Message::Text(super::live_tasks::frame(&session,&tasks).to_string().into())).await.is_err(){return}
+                            continue;
+                        }
+                        Some("kill_background_shell")=>{
+                            // TS: only a running shell; it shows `stopping` at once, and the live CLI stops it (its task id is the
+                            // shell's) with no model turn. The CLI reports the end itself. TS asks the AI to call KillShell when
+                            // no live CLI can (gaps.md G12 k, ppm/47); Rust leaves the shell `stopping` then.
+                            let shell_id=match &v["shellId"]{Value::String(s)=>s.clone(),other=>other.to_string()};
+                            let controller={
+                                let mut p=h.preview.lock().unwrap();
+                                if p.shells.get(&shell_id).is_none_or(|s|s.status!="running"){continue;}
+                                p.shells.set_status(&shell_id,"stopping");
+                                p.claude_control.clone()
+                            };
+                            send_shells(&h.preview,&h.events,&session);
+                            let session2=session.clone();
+                            tokio::spawn(async move {
+                                let Some(controller)=controller else {
+                                    eprintln!("[chat] session={session2} kill_background_shell shellId={shell_id}: no live CLI to stop it");
+                                    return;
+                                };
+                                match controller.request(json!({"subtype":"stop_task","task_id":shell_id}),false).await {
+                                    Ok(_)=>eprintln!("[chat] session={session2} kill_background_shell stopped directly shellId={shell_id}"),
+                                    Err(e)=>eprintln!("[chat] session={session2} kill_background_shell direct stop failed shellId={shell_id}: {e}"),
+                                }
+                            });
                             continue;
                         }
                         Some("stop_background_task")=>{
@@ -4559,6 +4602,38 @@ impl Turn {
     fn open_turn_without_message(&self, event: Value) {
         self.emit(event);
         self.note_turn_without_message();
+    }
+    /// The shell bar's side of a Claude tool call (TS, the `tool_use` branch of the consumer), a subagent's too: a
+    /// background Bash or PowerShell command is registered once its `.output` file is found, and `KillShell` marks the
+    /// shell it names stopped.
+    fn note_background_shell(&self, tool: &str, tool_use_id: &str, input: &Value) {
+        if matches!(tool, "Bash" | "PowerShell") && !tool_use_id.is_empty() && input["run_in_background"] == true {
+            let command = match &input["command"] {
+                Value::Null => String::new(),
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            if command.is_empty() {
+                return;
+            }
+            let (preview, events, id, cwd, tool_use_id) =
+                (self.preview.clone(), self.events.clone(), self.id.clone(), self.cwd.to_string_lossy().into_owned(), tool_use_id.to_owned());
+            tokio::spawn(async move {
+                let Some(path) = super::background_shells::find_output_file(&command, &cwd).await else { return };
+                let shell_id = super::background_shells::shell_id_of(&path);
+                preview.lock().unwrap().shells.register(
+                    super::background_shells::NewShell { shell_id: &shell_id, command: &command, output_path: &path, tool_use_id: &tool_use_id },
+                    jiff::Timestamp::now().as_millisecond(),
+                );
+                eprintln!("[chat] session={id} registered background shell {shell_id}");
+                send_shells(&preview, &events, &id);
+            });
+        } else if tool == "KillShell" {
+            let shell_id = super::background_shells::killed_shell_id(input);
+            if !shell_id.is_empty() && self.preview.lock().unwrap().shells.set_status(&shell_id, "stopped") {
+                send_shells(&self.preview, &self.events, &self.id);
+            }
+        }
     }
     /// Notes a turn no message opened as what the actor took last, as `take_queued` and `accept` do for a message: a
     /// reader that lags past its own turn's end then sees the turn now running is not its own. Alone where that turn
@@ -5754,6 +5829,20 @@ impl Turn {
                                 p.background_followup_active = true;
                             }
                         }
+                        // TS: a task's end marks its shell stopped, and one the discovery missed is registered from the
+                        // event's output file; the bar is sent on every event that names a task.
+                        if let Some(task_id)=task_id.filter(|t|!t.is_empty()) {
+                            {
+                                let mut p=self.preview.lock().unwrap();
+                                let output_file=f["output_file"].as_str().unwrap_or("");
+                                if p.shells.get(task_id).is_none() && !output_file.is_empty() {
+                                    let tool_use_id=f["tool_use_id"].as_str().unwrap_or("");
+                                    p.shells.register(super::background_shells::NewShell{shell_id:task_id,command:"",output_path:output_file,tool_use_id},jiff::Timestamp::now().as_millisecond());
+                                }
+                                if terminal { p.shells.set_status(task_id,"stopped"); }
+                            }
+                            send_shells(&self.preview,&self.events,&self.id);
+                        }
                         if subtype == "task_notification" && terminal {
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                             if let Some(uid)=f["tool_use_id"].as_str().filter(|s|!s.is_empty()){
@@ -6291,6 +6380,7 @@ impl Turn {
                                 }
                             }
                             turn_tool_uses.called(name, uid);
+                            self.note_background_shell(name, uid, &block["input"]);
                             let mut ev = json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]});
                             if let Some(pid) = parent_id { ev["parentToolUseId"] = json!(pid); }
                             self.emit(ev);

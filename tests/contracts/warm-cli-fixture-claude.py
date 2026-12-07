@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -135,7 +136,7 @@ def answer_control(frame):
         # error, as a CLI that holds no such task answers.
         tid = req.get("task_id")
         log("/scratch/warm-stops.jsonl", {"pid": pid, "session": session, "task_id": tid})
-        if tid != f"bg-{pid}" or bg_stopped.is_set():
+        if tid not in (f"bg-{pid}", f"sh-{pid}") or bg_stopped.is_set():
             send({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": f"No task {tid}"}})
             return
         send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}})
@@ -221,6 +222,33 @@ def run_turns():
             # ppm/36 G12 review: a background task the turn leaves running, so the chat is idle while its CLI is busy.
             send({"type": "system", "subtype": "task_started", "session_id": session, "uuid": str(uuid.uuid4()),
                   "task_id": f"bg-{pid}", "status": "running"})
+        shell = None
+        if last.startswith("BGSHELL:"):
+            # ppm/36 G12(c2): a real background command (`Bash` with `run_in_background`), writing to its own
+            # `tasks/<id>.output` as the CLI's do, so a server finds that file the way TS's spy does (its process's
+            # stdout). It ends when the fixture kills it by its pid, or when this process is gone.
+            name = last.split(":", 1)[1]
+            tid = f"sh-{pid}"
+            tasks_dir = pathlib.Path(f"/scratch/warm-shells/{session}/tasks")
+            tasks_dir.mkdir(parents=True, exist_ok=True)
+            out_path = tasks_dir / f"{tid}.output"
+            command = f"echo bgshell-{name}-{pid}; while kill -0 {pid} 2>/dev/null; do sleep 0.1; done"
+            with open(out_path, "w") as out:
+                proc = subprocess.Popen(["bash", "-c", command], stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            log("/scratch/warm-shells.jsonl", {"pid": pid, "session": session, "name": name, "shellPid": proc.pid})
+            shell = (name, tid, f"toolu_sh_{pid}", str(out_path), proc)
+            send({"type": "assistant", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "message": {"id": str(uuid.uuid4()), "type": "message", "role": "assistant", "model": "claude-fixture",
+                              "content": [{"type": "tool_use", "id": shell[2], "name": "Bash",
+                                           "input": {"command": command, "run_in_background": True, "description": "wait"}}],
+                              "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}}})
+            send({"type": "user", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": shell[2],
+                              "content": f"Command running in background with ID: {tid}. Output is being written to: {out_path}"}]}})
+            send({"type": "system", "subtype": "task_started", "session_id": session, "uuid": str(uuid.uuid4()),
+                  "task_id": tid, "tool_use_id": shell[2], "description": "wait", "task_type": "local_bash"})
+            # Time for a server to find the file (TS's spy tries for 300 ms) before the turn ends.
+            time.sleep(1.0)
         if last.startswith("BGLIST:"):
             # ppm/36 G12(c): a background shell and an agent the turn leaves running, as the CLI lists them for the
             # Tasks tab, among entries a host must not show (an ambient watcher, one with no id).
@@ -247,6 +275,37 @@ def run_turns():
               "modelUsage": {"claude-fixture": {"inputTokens": 3, "outputTokens": 2, "cacheReadInputTokens": 0,
                                                 "cacheCreationInputTokens": 0, "contextWindow": 200000, "costUSD": 0.0001}},
               "uuid": str(uuid.uuid4())})
+        if shell is not None:
+            name, tid, tool_use, out_path, proc = shell
+            if name.startswith("kill"):
+                # The model stops it itself, with KillShell, in a turn of its own.
+                send({"type": "assistant", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                      "message": {"id": str(uuid.uuid4()), "type": "message", "role": "assistant", "model": "claude-fixture",
+                                  "content": [{"type": "tool_use", "id": f"toolu_kill_{pid}", "name": "KillShell",
+                                               "input": {"shell_id": tid}}],
+                                  "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}}})
+            else:
+                # The shell bar's Stop (`stop_task`), or /scratch/warm-bgdone-<name>.
+                while not bg_stopped.is_set() and not pathlib.Path(f"/scratch/warm-bgdone-{name}").exists():
+                    time.sleep(0.02)
+            proc.kill()
+            proc.wait()
+            send({"type": "system", "subtype": "task_notification", "session_id": session, "uuid": str(uuid.uuid4()),
+                  "task_id": tid, "tool_use_id": tool_use, "status": "stopped",
+                  "output_file": out_path, "summary": "stopped"})
+            if name.startswith("kill"):
+                send({"type": "user", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                      "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"toolu_kill_{pid}",
+                                  "content": f"Successfully killed shell: {tid}"}]}})
+            follow = "follow-up after the shell"
+            send({"type": "assistant", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "message": {"id": str(uuid.uuid4()), "type": "message", "role": "assistant", "model": "claude-fixture",
+                              "content": [{"type": "text", "text": follow}], "stop_reason": "end_turn",
+                              "usage": {"input_tokens": 3, "output_tokens": 2}}})
+            send({"type": "result", "subtype": "success", "is_error": False, "session_id": session, "num_turns": 1,
+                  "result": follow, "total_cost_usd": 0.0001, "duration_ms": 5, "duration_api_ms": 4,
+                  "usage": {"input_tokens": 3, "output_tokens": 2, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                  "uuid": str(uuid.uuid4())})
         if last.startswith("BGLIST:"):
             # The shell ends when the Tasks tab stops it (or /scratch/warm-bgdone-<name> appears); the CLI's list empties
             # and it carries on by itself with a follow-up turn, as after any background task.
