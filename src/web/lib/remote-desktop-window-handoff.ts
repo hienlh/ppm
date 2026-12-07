@@ -86,12 +86,15 @@ export function writeHolder(id: string): void {
   try { storage()?.setItem(HOLDER_STORAGE_KEY, JSON.stringify({ id, at: Date.now() })); } catch { /* private mode */ }
 }
 
-/** Removes the record only if it is still this window's (another may have taken over). */
-export function clearHolder(id: string): void {
+/** Removes the record only if it is still `id`'s (another window may have taken over); says
+ *  whether it did. */
+export function clearHolder(id: string): boolean {
   try {
     const s = storage();
-    if (parseHolder(s?.getItem(HOLDER_STORAGE_KEY) ?? null)?.id === id) s?.removeItem(HOLDER_STORAGE_KEY);
-  } catch { /* private mode */ }
+    if (parseHolder(s?.getItem(HOLDER_STORAGE_KEY) ?? null)?.id !== id) return false;
+    s?.removeItem(HOLDER_STORAGE_KEY);
+    return true;
+  } catch { return false; }
 }
 
 export function openHandoffChannel(): BroadcastChannel | null {

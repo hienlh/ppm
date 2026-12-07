@@ -44,9 +44,11 @@ export function useRemoteDesktopWindowHandoff({ holder }: { holder: boolean }): 
       const m = parseHandoffMessage(ev.data);
       if (!m || m.id === THIS_WINDOW_ID) return;
       if (holder) {
+        // A newer separate window (a restored browser session, a bookmark, a duplicated tab)
+        // takes over: this one steps aside rather than both taking the session from each other.
+        if (m.type === "opened") { setElsewhere("open"); return; }
         if (m.type !== "take-back") return;
-        clearHolder(THIS_WINDOW_ID);
-        post(channel, { type: "closed", id: THIS_WINDOW_ID });
+        if (clearHolder(THIS_WINDOW_ID)) post(channel, { type: "closed", id: THIS_WINDOW_ID });
         setElsewhere("returned");
         // Only a window a script opened may close itself; one opened by hand stays, saying why.
         try { window.close(); } catch { /* stays open */ }
@@ -58,15 +60,16 @@ export function useRemoteDesktopWindowHandoff({ holder }: { holder: boolean }): 
     return () => { channel.close(); channelRef.current = null; };
   }, [holder]);
 
-  // The separate window holds the session from the moment it loads until it goes away.
+  // The separate window holds the session from the moment it loads until it goes away or steps
+  // aside. `closed` goes out only while the record is still this window's: one stepping aside for
+  // a newer window must not tell the others the session is free.
   useEffect(() => {
-    if (!holder || elsewhere === "returned") return;
+    if (!holder || elsewhere) return;
     writeHolder(THIS_WINDOW_ID);
     post(channelRef.current, { type: "opened", id: THIS_WINDOW_ID });
     const refresh = setInterval(() => writeHolder(THIS_WINDOW_ID), HOLDER_REFRESH_MS);
     const leave = () => {
-      clearHolder(THIS_WINDOW_ID);
-      post(channelRef.current, { type: "closed", id: THIS_WINDOW_ID });
+      if (clearHolder(THIS_WINDOW_ID)) post(channelRef.current, { type: "closed", id: THIS_WINDOW_ID });
     };
     window.addEventListener("pagehide", leave);
     return () => {
@@ -98,6 +101,11 @@ export function useRemoteDesktopWindowHandoff({ holder }: { holder: boolean }): 
 
   const bringBack = useCallback(() => {
     post(channelRef.current, { type: "take-back", id: THIS_WINDOW_ID });
+    // A holder that died without `pagehide` (a crashed page) never clears its record: drop it
+    // here, or every box opened in the next minute and a half would step aside for nobody.
+    // Said for it too, since a live holder that finds its record gone sends no `closed` itself.
+    const stale = liveHolder(readHolderRaw(), THIS_WINDOW_ID, Date.now());
+    if (stale && clearHolder(stale.id)) post(channelRef.current, { type: "closed", id: stale.id });
     setOpened(null);
     setElsewhere(null);
   }, []);

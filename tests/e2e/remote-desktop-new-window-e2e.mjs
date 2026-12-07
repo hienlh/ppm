@@ -155,6 +155,20 @@ try {
       assert.equal(await page.getByTestId("console-host-bring-back").textContent(), "Open here");
       await shot(page, "desktop-1440-tailscale-window-closed");
       pass("closing the new window is noticed: the first window offers to open it here");
+
+      // Two separate windows opened by hand (a restored session, a bookmark): the newer wins,
+      // the older steps aside instead of both taking the session from each other.
+      const older = await context.newPage();
+      await older.goto(new URL("/?remoteDesktopWindow=1", harness.web).href);
+      await older.locator('[data-testid="console-host-container"][data-path="direct"]').waitFor({ timeout: 15000 });
+      const newer = await context.newPage();
+      await newer.goto(new URL("/?remoteDesktopWindow=1", harness.web).href);
+      await newer.locator('[data-testid="console-host-container"][data-path="direct"]').waitFor({ timeout: 15000 });
+      await older.locator('[data-testid="console-host-container"][data-elsewhere="open"]').waitFor({ timeout: 5000 });
+      assert.equal(await older.locator('[data-testid="console-host-frame"]').count(), 0, "the older separate window dropped its frame");
+      await page.locator('[data-testid="console-host-container"][data-elsewhere="open"]').waitFor({ timeout: 5000 });
+      await shot(older, "desktop-1440-older-separate-window");
+      pass("a newer separate window takes over; the older one steps aside, and PPM's window follows");
     } finally {
       await context.close();
     }
