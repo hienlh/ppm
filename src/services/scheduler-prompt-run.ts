@@ -13,7 +13,7 @@ export async function executePromptRun(runner: Pick<SchedulerRunner, "ensureSche
       updateScheduleRun(runId, { session_id: sessionId });
       schedule = { ...schedule, session_id: sessionId };
     }
-    const result = await runner.runScheduleOnce(schedule, sessionId);
+    const result = await runner.runScheduleOnce(schedule, sessionId, (turnId) => updateScheduleRun(runId, { turn_id: turnId }));
     updateScheduleRun(runId, {
       status: result.status,
       output_truncated: result.output || null,
@@ -21,6 +21,7 @@ export async function executePromptRun(runner: Pick<SchedulerRunner, "ensureSche
       cost_usd: result.costUsd ?? null,
       error: result.error ?? null,
       rotated_to_session_id: result.rotatedToSessionId ?? null,
+      turn_id: result.turnId ?? null,
       ended_at: new Date().toISOString(),
     });
     const summary = `Schedule ${schedule.id} run ${runId} ${result.status} in ${Date.now() - startedAt}ms`

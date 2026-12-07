@@ -104,6 +104,10 @@ export interface ScheduleView extends Omit<Schedule, "secrets_enc" | "state_json
   target_title?: string | null;
   /** The owning chat (`created_by_session_id`) as the user knows it; null when it has no title or no owner. */
   owner_title?: string | null;
+  /** The owning chat's provider; null when PPM has none recorded for it. */
+  owner_provider_id?: string | null;
+  /** The owning chat is a PPM Assistant chat, which opens in the Assistant rather than in a project. */
+  owner_is_assistant?: boolean;
   /**
    * A session schedule's pending fire held because the user stopped a turn in its chat: it goes once
    * that chat's next turn ends or the schedule's next fire comes due. Absent for other kinds.
@@ -154,6 +158,8 @@ export interface ScheduleRun {
   schedule_id: number;
   session_id: string | null;
   rotated_to_session_id: string | null;
+  /** The turn of `session_id` this run was, when the provider named it; null for older runs and script ticks. */
+  turn_id?: string | null;
   status: RunStatus;
   output_truncated: string | null;
   context_window_pct: number | null;
@@ -196,12 +202,14 @@ export interface RunResult {
   costUsd?: number;
   error?: string;
   rotatedToSessionId?: string;
+  /** The turn the run's prompt opened in its chat (`turn_started`), when the provider named it. */
+  turnId?: string;
 }
 
 /** What the scheduler runs schedules with; constructor-injected (`scheduler.service.ts`). */
 export interface SchedulerRunner {
   ensureScheduleSession(schedule: Schedule): Promise<string>;
-  runScheduleOnce(schedule: Schedule, sessionId: string): Promise<RunResult>;
+  runScheduleOnce(schedule: Schedule, sessionId: string, onTurnStarted?: (turnId: string) => void): Promise<RunResult>;
   /** One tick of a script schedule, to the end of its process. */
   runScriptTick(schedule: Schedule): Promise<void>;
 }

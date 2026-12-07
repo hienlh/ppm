@@ -78,6 +78,23 @@ describe("scheduler-runner", () => {
     expect(result.costUsd).toBe(0.05);
   });
 
+  it("keeps the id of the turn its prompt opened, not a later one the provider started", async () => {
+    sendEvents = [
+      { type: "turn_started", turnId: "turn-of-this-run" },
+      { type: "text", content: "ok" },
+      { type: "turn_started", turnId: "continuation" },
+      doneEvent(),
+    ];
+    const told: string[] = [];
+    const result = await runScheduleOnce(makeSchedule({ session_id: "existing" }), "existing", (id) => told.push(id));
+    expect(result.turnId).toBe("turn-of-this-run");
+    // The run's row hears it once, as soon as the turn is named, not at the end.
+    expect(told).toEqual(["turn-of-this-run"]);
+
+    sendEvents = [{ type: "text", content: "ok" }, doneEvent()];
+    expect((await runScheduleOnce(makeSchedule({ session_id: "existing" }), "existing")).turnId).toBeUndefined();
+  });
+
   it("marks error on error events and non-success subtype", async () => {
     sendEvents = [{ type: "error", message: "boom" }, doneEvent()];
     const result = await runScheduleOnce(makeSchedule(), "existing");

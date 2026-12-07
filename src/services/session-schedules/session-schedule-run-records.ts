@@ -24,11 +24,16 @@ const OUTPUT_KEEP = 2000;
  * ({@link recordOneShotDelivered}): a turn that fails before the model sees the prompt (a sign-in
  * that expired, a provider that would not start) must not take the reminder with it.
  */
-export function recordRunStarted(schedule: Schedule, sessionId: string, at: number): number {
+export function recordRunStarted(schedule: Schedule, sessionId: string, at: number, turnId?: string): number {
   if (schedule.recurring) clearSessionSchedulePending(schedule.id);
   updateSchedule(schedule.id, { last_run_at: new Date(at).toISOString() });
   log.info(`Schedule ${schedule.id} (${schedule.name}) started a turn in session ${sessionId}`);
-  return insertScheduleRun(schedule.id, sessionId, "running");
+  return insertScheduleRun(schedule.id, sessionId, "running", turnId ?? null);
+}
+
+/** The provider named the run's turn after the run was recorded. */
+export function recordRunTurn(runId: number, turnId: string): void {
+  updateScheduleRun(runId, { turn_id: turnId });
 }
 
 /**

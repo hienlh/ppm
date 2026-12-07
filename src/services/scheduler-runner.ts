@@ -33,12 +33,13 @@ export async function ensureScheduleSession(schedule: Schedule): Promise<string>
 }
 
 /** Execute one schedule run: send prompt, drain stream until done, enforce wall-clock timeout. */
-export async function runScheduleOnce(schedule: Schedule, sessionId: string): Promise<RunResult> {
+export async function runScheduleOnce(schedule: Schedule, sessionId: string, onTurnStarted?: (turnId: string) => void): Promise<RunResult> {
   const buffer = new BoundedBuffer();
   const errors: string[] = [];
   let contextWindowPct: number | undefined;
   let costUsd: number | undefined;
   let resultSubtype: string | undefined;
+  let turnId: string | undefined;
   let timedOut = false;
 
   const killer = setTimeout(() => {
@@ -55,6 +56,13 @@ export async function runScheduleOnce(schedule: Schedule, sessionId: string): Pr
     for await (const event of stream) {
       if (event.type === "text") {
         buffer.append(event.content);
+      } else if (event.type === "turn_started") {
+        // The first one names this prompt's turn: the run's row is told at once, so a run still
+        // going (or one that then throws) can already be opened where it is.
+        if (!turnId) {
+          turnId = event.turnId;
+          try { onTurnStarted?.(turnId); } catch (e) { log.warn(`schedule ${schedule.id}: could not record its turn: ${(e as Error).message}`); }
+        }
       } else if (event.type === "error") {
         errors.push(event.message);
       } else if (event.type === "done") {
@@ -76,6 +84,7 @@ export async function runScheduleOnce(schedule: Schedule, sessionId: string): Pr
     contextWindowPct,
     costUsd,
     error: failed ? (errors.join("\n") || `result: ${resultSubtype}`) : undefined,
+    ...(turnId && { turnId }),
   };
 
   // Rotate to a fresh session when context is nearly full — after the run, never

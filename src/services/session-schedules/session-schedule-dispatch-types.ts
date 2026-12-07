@@ -70,6 +70,8 @@ export interface Flight {
   runId: number | null;
   /** The provider named the turn this message opened (`turn_started` with its id). */
   opened?: true;
+  /** That turn's id, kept on the run so the Schedules window can open the run where it is. */
+  turnId?: string;
   /**
    * Its turn already showed work (an answer's text, a tool call) before it ended. A turn that
    * fails after that is never sent again: what its tools did would happen twice.

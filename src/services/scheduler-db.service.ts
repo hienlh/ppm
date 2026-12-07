@@ -79,10 +79,10 @@ export function setScheduleSessionId(id: number, sessionId: string): void {
   ).run(sessionId, id);
 }
 
-export function insertScheduleRun(scheduleId: number, sessionId: string | null, status: RunStatus = "running"): number {
+export function insertScheduleRun(scheduleId: number, sessionId: string | null, status: RunStatus = "running", turnId: string | null = null): number {
   const res = getDb().query(
-    "INSERT INTO schedule_runs (schedule_id, session_id, status) VALUES (?, ?, ?)",
-  ).run(scheduleId, sessionId, status);
+    "INSERT INTO schedule_runs (schedule_id, session_id, status, turn_id) VALUES (?, ?, ?, ?)",
+  ).run(scheduleId, sessionId, status, turnId);
   return Number(res.lastInsertRowid);
 }
 
@@ -105,7 +105,7 @@ export function insertFinishedRun(scheduleId: number, run: {
 
 export function updateScheduleRun(
   runId: number,
-  fields: Partial<Pick<ScheduleRun, "status" | "session_id" | "output_truncated" | "context_window_pct" | "cost_usd" | "error" | "rotated_to_session_id" | "ended_at">>,
+  fields: Partial<Pick<ScheduleRun, "status" | "session_id" | "output_truncated" | "context_window_pct" | "cost_usd" | "error" | "rotated_to_session_id" | "ended_at" | "turn_id">>,
 ): void {
   const keys = Object.keys(fields) as Array<keyof typeof fields>;
   if (keys.length === 0) return;
