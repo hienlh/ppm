@@ -1416,7 +1416,12 @@ in `assistant_cards` (migration 65) and announced on `/ws/global` as `assistant:
 - **Report text is untrusted.** Titles lose leading emoji and openers that imitate PPM ("PPM",
   "Allow", "Approval"), hidden characters are shown as `⟨U+XXXX⟩`, and the server-only block
   markers are broken in every field (`card-text-cleaning.ts`). A draft is only neutralized, so the
-  text the user approves is the text sent; it carries `sha256(to + "\n" + text)`. Every report card
+  text the user approves is the text sent; it carries `sha256(to + "\n" + text)`. The tool takes
+  the draft as two strings, `draft` (the message) and `draft_to` (its recipient), and `supersedes`
+  as one string of ids: a Claude tool call copies any field that is not string-typed into its JSON
+  as the model wrote it, so the old object and array fields produced calls the CLI could not parse
+  whenever a model wrote a bare message or id (`manager-report-args.ts`, which still reads the old
+  shapes). Every report card
   carries a server-written line, "Written by the {project} manager AI" (or "Marked urgent by…").
   A body (and the manager's answer to a reply) is Markdown: the browser draws it with the chat's
   renderer in its card mode (`MarkdownRenderer card`: no raw HTML, the Assistant's no-fetch rules,
@@ -1436,7 +1441,7 @@ in `assistant_cards` (migration 65) and announced on `/ws/global` as `assistant:
   project, session and reason, never its text.
 - **Withdrawing and replacing cards** (`card-withdraw.ts`, switch `report_withdraw` in Settings →
   Tools → Cards, on by default with no feature introduction, so an upgrade asks nothing). A manager takes
-  back a card a newer one replaced (`report_to_assistant { supersedes: [ids] }`) or that the user
+  back a card a newer one replaced (`report_to_assistant { supersedes: "id1, id2" }`) or that the user
   handled elsewhere (`report_withdraw { cards, reason, superseded_by? }`; with no `cards` it lists
   the manager's open cards). The Assistant has `card_withdraw`: any project's report cards in a turn
   the user started, only its own (`byAssistant`) in a turn PPM started. Only `needs_decision`,

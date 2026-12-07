@@ -24,6 +24,7 @@ import type { DeliverOutcome } from "../ppm-tasks-deliver.ts";
 import type { UnattendedChange } from "../ppm-task-unattended-card.ts";
 import { resolveScope, resolveTaskId, TaskToolRefusal, writeContextFor, type TaskCaller, type TaskProjectRef } from "./ppm-task-tool-caller.ts";
 import { changeSummary, clean, projectLookup, refOf } from "./ppm-task-tool-format.ts";
+import { membersNamed, namesTheUser, noMemberMessage } from "./ppm-task-member-name.ts";
 import {
   chatCloseRefusal, chatCreateRefusal, chatNotWorkingRefusal, chatProjectUpdateRefusal, chatReorderRefusal, chatUndoRefusal,
   chatUpdateRefusal,
@@ -64,10 +65,15 @@ function statusIdFor(projectKey: string, raw: unknown): string {
 function memberIdFor(projectKey: string, raw: unknown): string | null {
   if (raw === null) return null;
   if (typeof raw !== "string" || !raw.trim()) return refuse("A member is named by name or id, `me` for the user, or null.");
-  if (lc(raw) === ME_MEMBER_ID || lc(raw) === "you") return ME_MEMBER_ID;
+  if (lc(raw) === ME_MEMBER_ID) return ME_MEMBER_ID;
   const members = memberRows(projectKey).filter((m) => m.archivedAt === null);
-  const hit = members.find((m) => m.id === raw) ?? members.find((m) => lc(m.name) === lc(raw));
-  return hit ? hit.id : refuse(`No member "${clean(raw, 100)}" in this project. Members: ${members.map((m) => clean(m.name, 100)).join(", ") || "none"} (add one with ppm_task_project_update).`);
+  const hit = membersNamed(members, raw);
+  if (hit.length) return hit[0]!.id;
+  // Only after the members: a member really called "Owner" or "User" keeps their name.
+  if (namesTheUser(raw)) return ME_MEMBER_ID;
+  // The JSON null written as text: there is no member of that name to mean instead.
+  if (lc(raw) === "null") return null;
+  return refuse(noMemberMessage(raw, members));
 }
 
 /** The service patch the model's fields describe. Validation of values stays with the service. */

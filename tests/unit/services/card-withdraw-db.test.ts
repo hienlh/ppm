@@ -203,7 +203,28 @@ describe("a report that replaces earlier cards", () => {
     const r = fileReport(reportEnv(), caller, { kind: "digest", title: "x", items: [], supersedes: ["a"] });
     expect(r.ok).toBe(false);
     expect(fileReport(reportEnv(), caller, { kind: "done", title: "x", supersedes: [] }).ok).toBe(false);
+    expect(fileReport(reportEnv(), caller, { kind: "done", title: "x", supersedes: "a, b, c, d, e, f" }).ok).toBe(false);
     expect((getDb().query("SELECT COUNT(*) AS n FROM assistant_cards").get() as { n: number }).n).toBe(0);
+  });
+
+  // The field is a string now: one bare id in an array-typed field is what broke the call's JSON.
+  it("reads `supersedes` written as one id, as ids separated by commas, or as the text of a list", () => {
+    const one = card({ title: "Pay the photographer?" });
+    const r1 = fileReport(reportEnv(), caller, { kind: "needs_decision", title: "Pay today?", supersedes: one.id });
+    if (!r1.ok) throw new Error(r1.message);
+    expect(cards.get(one.id)!.status).toBe("dismissed");
+    expect(cards.get(r1.cardId!)!.payload.supersedes).toEqual([{ id: one.id, title: "Pay the photographer?" }]);
+
+    const a = card({ title: "A?" });
+    const b = card({ title: "B?" });
+    const r2 = fileReport(reportEnv(), caller, { kind: "needs_decision", title: "A and B?", supersedes: `${a.id}, ${b.id}` });
+    if (!r2.ok) throw new Error(r2.message);
+    expect(r2.withdrawn?.map((w) => w.outcome)).toEqual(["withdrawn", "withdrawn"]);
+
+    const c = card({ title: "C?" });
+    const r3 = fileReport(reportEnv(), caller, { kind: "needs_decision", title: "C now?", supersedes: JSON.stringify([c.id]) });
+    if (!r3.ok) throw new Error(r3.message);
+    expect(cards.get(c.id)!.status).toBe("dismissed");
   });
 });
 

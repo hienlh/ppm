@@ -120,6 +120,58 @@ describe("fields", () => {
   });
 });
 
+// `draft` is a string and `draft_to` names who it goes to: an object-typed `draft` let a model that
+// wrote the message itself produce a call whose JSON never parsed. The old object is still read.
+describe("draft as text", () => {
+  const text = "Thanks, the December fix is in.\n\n\"Quoted\" line, a {brace} and a tab\t.";
+
+  it("files `draft` + `draft_to` exactly as written, the same card the old object made", () => {
+    const flat = fakeEnv();
+    expect(fileReport(flat.env, caller, { kind: "needs_decision", title: "Reply to Jim?", draft: text, draft_to: "Jim" }).ok).toBe(true);
+    const old = fakeEnv();
+    expect(fileReport(old.env, caller, { kind: "needs_decision", title: "Reply to Jim?", draft: { to: "Jim", text } }).ok).toBe(true);
+    expect(flat.made[0]!.payload!.draft).toEqual({ to: "Jim", text, sha256: draftSha256("Jim", text) });
+    expect(flat.made[0]!.payload).toEqual(old.made[0]!.payload);
+  });
+
+  it("reads the old object written inside the string, and fills its missing `to` from `draft_to`", () => {
+    const h = fakeEnv();
+    expect(fileReport(h.env, caller, { kind: "urgent", title: "a", draft: JSON.stringify({ to: "#dev", text: "Hi" }) }).ok).toBe(true);
+    expect(h.made[0]!.payload!.draft!.to).toBe("#dev");
+    expect(fileReport(h.env, caller, { kind: "urgent", title: "b", draft: { text: "Hi" }, draft_to: "#ops" }).ok).toBe(true);
+    expect(h.made[1]!.payload!.draft!.to).toBe("#ops");
+    // A message that only starts with a brace stays the message.
+    expect(fileReport(h.env, caller, { kind: "urgent", title: "c", draft: "{not json} hi", draft_to: "Al" }).ok).toBe(true);
+    expect(h.made[2]!.payload!.draft!.text).toBe("{not json} hi");
+  });
+
+  it("names the field to fix", () => {
+    const { env, made } = fakeEnv();
+    const msg = (args: Record<string, unknown>) => {
+      const r = fileReport(env, caller, { kind: "needs_decision", title: "x", ...args });
+      return r.ok ? "filed" : r.message;
+    };
+    expect(msg({ draft: "Hello" })).toContain("`draft_to`");
+    expect(msg({ draft_to: "Jim" })).toContain("`draft_to` goes with `draft`");
+    expect(msg({ draft: "Hello", draft_to: "  " })).toContain("`draft_to` must name");
+    expect(msg({ draft: "  ", draft_to: "Jim" })).toContain("`draft` must hold");
+    expect(msg({ draft: "x".repeat(5000), draft_to: "Jim" })).toContain("`draft` is at most");
+    expect(msg({ draft: { to: "a", text: "b", cc: "c" } })).toContain("`draft_to`");
+    // Two recipients: never pick one silently.
+    expect(msg({ draft: JSON.stringify({ to: "A", text: "Hi" }), draft_to: "B" })).toContain("different recipients");
+    expect(msg({ draft: "Hi", draft_to: 7 })).toContain("`draft_to` is text");
+    expect(fileReport(env, caller, { kind: "done", title: "x", draft: "Hi", draft_to: "Jim" }).ok).toBe(false);
+    expect(made).toHaveLength(0);
+  });
+
+  it("reads a blank `supersedes` or a blank lone `draft_to` as left out", () => {
+    const { env, made } = fakeEnv();
+    expect(fileReport(env, caller, { kind: "urgent", title: "Now", supersedes: " " }).ok).toBe(true);
+    expect(fileReport(env, caller, { kind: "urgent", title: "Later", draft_to: "" }).ok).toBe(true);
+    expect(made).toHaveLength(2);
+  });
+});
+
 describe("no hourly cap", () => {
   it("files every one of 25 different decisions in a row as its own card", () => {
     const h = fakeEnv();

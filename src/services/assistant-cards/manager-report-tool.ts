@@ -14,6 +14,7 @@ import { createLogger } from "../logger.ts";
 import type { NewCard } from "./assistant-cards.service.ts";
 import { describeOpenCards, describeWithdrawals, withdrawReason, withdrawRefs, type WithdrawItem } from "./card-withdraw.ts";
 import { REPORT_WITHDRAW_TOOL, WITHDRAW_CARDS_MAX } from "../../shared/card-withdraw.ts";
+import { normalizeReportArgs } from "./manager-report-args.ts";
 
 /**
  * `report_to_assistant`: how a project's manager chat tells the user something through PPM
@@ -199,24 +200,33 @@ export function reportFilesError(args: Record<string, unknown>): string | null {
 
 /** Why the report's fields are refused, or null: checked before anything is copied or filed. */
 export function reportFieldError(raw: unknown): string | null {
-  return fieldError(isObj(raw) ? raw : {});
+  return fieldError(isObj(raw) ? normalizeReportArgs(raw) : {});
 }
 
+/** Checks fields already read by `normalizeReportArgs`. */
 function fieldError(args: Record<string, unknown>): string | null {
-  const allowed = new Set(["kind", "title", "body", "draft", "items", "images", "files", "options", "chat", "supersedes", "task"]);
+  const allowed = new Set(["kind", "title", "body", "draft", "draft_to", "items", "images", "files", "options", "chat", "supersedes", "task"]);
   const extra = Object.keys(args).find((k) => !allowed.has(k));
   if (extra) return `Unknown field \`${extra.slice(0, 40)}\`.`;
   if (!REPORT_KINDS.includes(args.kind as ReportKind)) return `\`kind\` must be one of ${REPORT_KINDS.join(", ")}.`;
   if (typeof args.title !== "string" || !args.title.trim()) return "`title` is required.";
   if (args.title.length > REPORT_TITLE_MAX) return `\`title\` is at most ${REPORT_TITLE_MAX} characters.`;
   if (args.body !== undefined && (typeof args.body !== "string" || args.body.length > REPORT_BODY_MAX)) return `\`body\` is text of at most ${REPORT_BODY_MAX} characters.`;
+  // A `draft_to` still here found no `draft` to go with (normalizing folds it into the draft).
+  if (args.draft_to !== undefined && args.draft === undefined) return "`draft_to` goes with `draft`: put the message itself in `draft`.";
+  // Still here beside a draft object: that object named another recipient (see normalizeReportArgs).
+  if (isObj(args.draft) && args.draft_to !== undefined) return "`draft` and `draft_to` name different recipients: put the message alone in `draft` and its recipient in `draft_to`.";
+  if (args.draft_to !== undefined && typeof args.draft_to !== "string") return "`draft_to` is text: who the draft goes to.";
   if (args.draft !== undefined) {
     if (args.kind !== "needs_decision" && args.kind !== "urgent") return "`draft` goes only with needs_decision or urgent.";
     const d = args.draft;
-    if (!isObj(d) || typeof d.to !== "string" || typeof d.text !== "string" || !d.to.trim() || !d.text.trim()) return "`draft` needs `to` and `text`.";
-    if (Object.keys(d).some((k) => k !== "to" && k !== "text")) return "`draft` has only `to` and `text`.";
-    if (d.to.length > DRAFT_TO_MAX) return `\`draft.to\` is at most ${DRAFT_TO_MAX} characters.`;
-    if (d.text.length > DRAFT_TEXT_MAX) return `\`draft.text\` is at most ${DRAFT_TEXT_MAX} characters.`;
+    if (typeof d === "string") return "Say who the draft goes to in `draft_to` (the message itself stays in `draft`).";
+    if (!isObj(d) || typeof d.to !== "string" || typeof d.text !== "string") return "`draft` is the message as text, and `draft_to` who it goes to.";
+    if (Object.keys(d).some((k) => k !== "to" && k !== "text")) return "`draft` is the message as text, and `draft_to` who it goes to.";
+    if (!d.to.trim()) return "`draft_to` must name who the draft goes to.";
+    if (!d.text.trim()) return "`draft` must hold the message.";
+    if (d.to.length > DRAFT_TO_MAX) return `\`draft_to\` is at most ${DRAFT_TO_MAX} characters.`;
+    if (d.text.length > DRAFT_TEXT_MAX) return `\`draft\` is at most ${DRAFT_TEXT_MAX} characters.`;
   }
   if (args.images !== undefined) {
     if (args.kind === "digest") return "`images` do not go with digest.";
@@ -326,7 +336,7 @@ function chatCardFor(env: ReportEnv, caller: ReportCaller, args: Record<string, 
 }
 
 export function fileReport(env: ReportEnv, caller: ReportCaller, raw: unknown): ReportResult {
-  const args = isObj(raw) ? raw : {};
+  const args = isObj(raw) ? normalizeReportArgs(raw) : {};
   const invalid = fieldError(args);
   if (invalid) return refuse(caller, args.kind, "invalid fields", invalid);
   const now = env.now();
@@ -520,16 +530,13 @@ export function reportToolDefinition() {
             + "**bold** for what matters, `code` for file names, commands and ids. About six lines, one action per card. "
             + "Never list choices here (\"(1)… (2)…\", \"A) … B) …\"): put them in `options`.",
         },
+        // Strings, not an object: see manager-report-args.ts for why a non-string field broke calls.
         draft: {
-          type: "object",
-          description: "needs_decision and urgent only: the message you would send if the user says OK. Sent exactly as written.",
-          properties: {
-            to: { type: "string", description: `Who it goes to, at most ${DRAFT_TO_MAX} characters.` },
-            text: { type: "string", description: `The message, at most ${DRAFT_TEXT_MAX} characters.` },
-          },
-          required: ["to", "text"],
-          additionalProperties: false,
+          type: "string",
+          description: "needs_decision and urgent only: the message you would send if the user says OK, as plain text, "
+            + `at most ${DRAFT_TEXT_MAX} characters. Sent exactly as written. Needs \`draft_to\`.`,
         },
+        draft_to: { type: "string", description: `Who \`draft\` goes to (a person, a channel, a Jira issue), at most ${DRAFT_TO_MAX} characters.` },
         options: {
           type: "array",
           minItems: CARD_OPTIONS_MIN,
@@ -558,10 +565,11 @@ export function reportToolDefinition() {
             + "card and this report is not filed.",
         },
         supersedes: {
-          type: "array", items: { type: "string" }, minItems: 1, maxItems: WITHDRAW_CARDS_MAX,
-          description: "Not with digest; only when the user turned on card withdrawal. Ids of your earlier cards this card "
-            + "replaces (the user asked again, or the question changed): they are withdrawn, and each says it was replaced "
-            + "by this one. Only your own open reports; at most 5 withdrawn per turn.",
+          type: "string",
+          description: "Not with digest; only when the user turned on card withdrawal. The id of an earlier card of yours "
+            + `this card replaces (the user asked again, or the question changed), or up to ${WITHDRAW_CARDS_MAX} ids separated `
+            + "by commas: they are withdrawn, and each says it was replaced by this one. Only your own open reports; at most "
+            + "5 withdrawn per turn.",
         },
         task: {
           type: "string",

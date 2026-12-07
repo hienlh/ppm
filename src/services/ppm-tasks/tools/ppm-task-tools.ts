@@ -30,6 +30,7 @@ import {
 } from "./ppm-task-tool-caller.ts";
 import { clean, fenced, projectLookup, refOf, taskDetail, taskLine } from "./ppm-task-tool-format.ts";
 import { callWriteTool, type WriteToolsEnv } from "./ppm-task-write-tools.ts";
+import { membersNamed, namesTheUser, noMemberMessage } from "./ppm-task-member-name.ts";
 
 export const TASK_WRITES_PER_MINUTE = 60;
 
@@ -39,8 +40,6 @@ export interface PpmTaskToolsEnv extends TaskCallerEnv, WriteToolsEnv {
 }
 
 type Args = Record<string, unknown>;
-
-const nameMatches = (a: string, b: string): boolean => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 function list(env: PpmTaskToolsEnv, caller: TaskCaller, a: Args): string {
   const scope = resolveScope(caller, a.project, env.projects(), true);
@@ -55,9 +54,12 @@ function list(env: PpmTaskToolsEnv, caller: TaskCaller, a: Args): string {
   let tasks = listTasks(filter);
   if (typeof a.person === "string" && a.person.trim()) {
     const person = a.person.trim();
-    const ids = new Set(person.toLowerCase() === ME_MEMBER_ID ? [ME_MEMBER_ID]
-      : scope.flatMap((s) => memberRows(s.key).filter((m) => m.id === person || nameMatches(m.name, person)).map((m) => m.id)));
-    if (ids.size === 0) return `No member "${clean(person, 100)}" in ${scope.length === 1 ? scope[0]!.name : "these projects"}.`;
+    // Members first, then the ways of naming the user: a member called "Owner" keeps their name.
+    const named = person.toLowerCase() === ME_MEMBER_ID ? [] : scope.flatMap((s) => membersNamed(memberRows(s.key), person).map((m) => m.id));
+    const ids = new Set(named.length ? named : namesTheUser(person) ? [ME_MEMBER_ID] : []);
+    if (ids.size === 0) {
+      return noMemberMessage(person, scope.flatMap((s) => memberRows(s.key).filter((m) => m.archivedAt === null)), scope.length === 1 ? scope[0]!.name : "these projects");
+    }
     tasks = tasks.filter((t) => (t.assigneeMemberId && ids.has(t.assigneeMemberId)) || (t.waitingOnMemberId && ids.has(t.waitingOnMemberId)));
   }
   if (typeof a.urgency === "string") tasks = tasks.filter((t) => t.effectiveUrgency === (a.urgency as Urgency));
