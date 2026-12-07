@@ -60,7 +60,13 @@ pub(crate) fn root() -> io::Result<PathBuf> {
 /// A script PPM runs with bun, named as it is in a checkout (`scripts/converters/draft.ts`): its bundled
 /// `app/<name>.js` beside the binary when there is one, else the name itself, read from the working directory.
 pub(crate) fn script(name: &str) -> PathBuf {
-    script_for(exe_dir(), name)
+    let found = script_for(exe_dir(), name);
+    // `cargo test` runs in the crate folder; the scripts are in the checkout root above it.
+    #[cfg(test)]
+    if found.is_relative() && !found.is_file() {
+        return Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(name);
+    }
+    found
 }
 
 fn script_for(exe_dir: Option<&Path>, name: &str) -> PathBuf {

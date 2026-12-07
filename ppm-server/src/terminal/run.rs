@@ -268,22 +268,56 @@ impl Drop for RunTree {
         self.terminate();
     }
 }
-/// What a chat's Run keeps of a command's output: its first and last 16 KB.
-pub(crate) const RUN_OUTPUT_CAP: usize = 16384;
+/// How much of a command's output `run_command` keeps.
+#[derive(Clone, Copy)]
+pub(crate) enum OutputCap {
+    /// A chat's Run: the first and last 16384 UTF-16 units, as the TS `BoundedBuffer` keeps.
+    ChatRun,
+    /// The first and last `n` bytes of UTF-8, cut on character boundaries.
+    Bytes(usize),
+}
+enum Captured {
+    Run(Capture),
+    Bytes(ByteCapture),
+}
+impl Captured {
+    fn new(cap: OutputCap) -> Self {
+        match cap {
+            OutputCap::ChatRun => Self::Run(Capture { first: Vec::new(), last: Default::default(), dropped: 0 }),
+            OutputCap::Bytes(cap) => Self::Bytes(ByteCapture { first: Vec::new(), last: Default::default(), dropped: 0, cap }),
+        }
+    }
+    fn push(&mut self, text: &str) {
+        match self {
+            Self::Run(c) => c.push(text),
+            Self::Bytes(c) => c.push(text),
+        }
+    }
+    fn finish(self) -> String {
+        match self {
+            Self::Run(c) => c.finish(),
+            Self::Bytes(c) => c.finish(),
+        }
+    }
+}
+fn strip_ansi(out: &str) -> String {
+    regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]")
+        .unwrap()
+        .replace_all(out, "")
+        .into_owned()
+}
 struct Capture {
     first: Vec<u16>,
     last: std::collections::VecDeque<u16>,
     dropped: usize,
-    /// Units kept at each end; the middle beyond `2 * cap` is dropped.
-    cap: usize,
 }
 impl Capture {
     fn push(&mut self, text: &str) {
         for u in text.encode_utf16() {
-            if self.first.len() < self.cap {
+            if self.first.len() < 16384 {
                 self.first.push(u);
             } else {
-                if self.last.len() == self.cap {
+                if self.last.len() == 16384 {
                     self.last.pop_front();
                     self.dropped += 1;
                 }
@@ -299,10 +333,46 @@ impl Capture {
         out.push_str(&String::from_utf16_lossy(
             &self.last.into_iter().collect::<Vec<_>>(),
         ));
-        regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]")
-            .unwrap()
-            .replace_all(&out, "")
-            .into_owned()
+        strip_ansi(&out)
+    }
+}
+/// Keeps the first and last `cap` bytes of UTF-8 output; neither end holds a partial character
+/// and `dropped` counts every byte left out.
+struct ByteCapture {
+    first: Vec<u8>,
+    last: std::collections::VecDeque<u8>,
+    dropped: usize,
+    cap: usize,
+}
+impl ByteCapture {
+    fn push(&mut self, mut text: &str) {
+        if self.last.is_empty() && self.first.len() < self.cap {
+            let mut end = text.len().min(self.cap - self.first.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.first.extend_from_slice(&text.as_bytes()[..end]);
+            text = &text[end..];
+        }
+        self.last.extend(text.as_bytes());
+        if self.last.len() > self.cap {
+            let over = self.last.len() - self.cap;
+            self.last.drain(..over);
+            self.dropped += over;
+        }
+    }
+    fn finish(mut self) -> String {
+        // The tail may start inside a character: drop its continuation bytes too.
+        while self.last.front().is_some_and(|b| b & 0xC0 == 0x80) {
+            self.last.pop_front();
+            self.dropped += 1;
+        }
+        let mut out = String::from_utf8(self.first).expect("cut on a char boundary");
+        if self.dropped > 0 {
+            out.push_str(&format!("\n... [truncated {} bytes] ...\n", self.dropped));
+        }
+        out.push_str(&String::from_utf8(self.last.into_iter().collect()).expect("starts on a char boundary"));
+        strip_ansi(&out)
     }
 }
 pub(crate) async fn run(
@@ -331,7 +401,7 @@ pub(crate) async fn run(
         ),
         "/C",
     );
-    let output = run_command(&s, &cwd, cmd, flag, command, Duration::from_secs(120), RUN_OUTPUT_CAP).await?;
+    let output = run_command(&s, &cwd, cmd, flag, command, Duration::from_secs(120), OutputCap::ChatRun).await?;
     Ok(api::ok(output))
 }
 
@@ -350,8 +420,8 @@ fn windows_cmd_invocation(command: &str) -> ([&'static str; 3], String) {
     (["/d", "/s", "/c"], windows_cmd_raw_arg(command))
 }
 
-/// `cap`: how much output to keep at each end (`RUN_OUTPUT_CAP` for a chat's Run).
-pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Command,option:&str,command:&str,timeout:Duration,cap:usize)->Result<Value,api::Failure>{
+/// `cap`: how much output to keep at each end (`OutputCap::ChatRun` for a chat's Run).
+pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Command,option:&str,command:&str,timeout:Duration,cap:OutputCap)->Result<Value,api::Failure>{
     let start = Instant::now();
     // A single pipe preserves the order in which the shell writes stdout and stderr.
     let (read, write) = std::io::pipe().map_err(|e| bad(e.to_string()))?;
@@ -399,12 +469,7 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
     };
     let pid = child.id().ok_or_else(|| bad("Shell PID unavailable"))?;
     let mut tree = RunTree::open(pid)?;
-    let mut capture = Capture {
-        first: Vec::new(),
-        last: Default::default(),
-        dropped: 0,
-        cap,
-    };
+    let mut capture = Captured::new(cap);
     #[cfg(unix)]
     let mut pipe = tokio::fs::File::from_std(std::fs::File::from(std::os::fd::OwnedFd::from(read)));
     #[cfg(windows)]

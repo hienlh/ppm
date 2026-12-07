@@ -68,12 +68,12 @@ impl Drop for Active {
     }
 }
 
-/// How much of a test run's output the judge sees at each end. The judge reads the runner's
+/// How much of a test run's output the judge sees: 4 MiB of UTF-8 at each end. The judge reads the runner's
 /// summary lines (`test result: FAILED. …`), which sit wherever each test binary finished: a chat
 /// Run's 16 KB + 16 KB dropped them from a 238 KB nesku cargo run (compile warnings first, a
 /// custom summary last) and a valid red read as "broken — exited 101" (2026-12-07). The stored
 /// record is still cut to 12 KB by the judge script.
-const JUDGE_OUTPUT_CAP: usize = 4 * 1024 * 1024;
+const JUDGE_OUTPUT_CAP: crate::terminal::run::OutputCap = crate::terminal::run::OutputCap::Bytes(4 * 1024 * 1024);
 async fn report(s: &Server, path: &str, command: &str, seconds: u64) -> Result<Value, Failure> {
     let mut cmd = tokio::process::Command::new("/bin/sh");
     cmd.env("CI", "1").env("FORCE_COLOR", "0");
@@ -369,8 +369,7 @@ pub(super) async fn task_check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::run::{run_command, RUN_OUTPUT_CAP};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use crate::terminal::run::{run_command, OutputCap};
 
     /// The shape of nesku's smb task-14 red (`image/out/logs/smb-t14-reddiag.log`, 238 KB): ~200 KB
     /// of compile warnings, then the test binaries' `test result: FAILED` lines (some tests run in
@@ -410,26 +409,8 @@ echo "RC 101"
 exit 101
 "#;
 
-    /// Judges one run with the same Bun script `report` uses (by path: the tests' cwd is the crate).
-    async fn judge(run: &Value, command: &str) -> Value {
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/converters/spec-view.ts");
-        let mut input = run.clone();
-        input["command"] = json!(command);
-        input["format"] = json!("judge");
-        let mut child = tokio::process::Command::new("bun")
-            .arg("--no-install")
-            .arg(script)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("bun");
-        child.stdin.take().unwrap().write_all(&serde_json::to_vec(&input).unwrap()).await.unwrap();
-        let mut out = Vec::new();
-        child.stdout.take().unwrap().read_to_end(&mut out).await.unwrap();
-        assert!(child.wait().await.unwrap().success());
-        serde_json::from_slice::<Value>(&out).unwrap()["verdict"].clone()
-    }
-
+    /// Goes through `report`, the path task_red/task_green/suite_check take: if its cap went back to
+    /// a chat Run's, this test fails.
     #[tokio::test]
     async fn a_cargo_red_whose_results_sit_mid_output_is_fail_not_broken() {
         let dir = tempfile::tempdir().unwrap();
@@ -437,21 +418,21 @@ exit 101
         std::fs::write(dir.path().join("test.sh"), NESKU_RED).unwrap();
         let command = "sh ./test.sh net_routes.rs control_queries.rs";
         let cwd = dir.path().to_str().unwrap();
-        let run = |cap| run_command(&s, cwd, tokio::process::Command::new("/bin/sh"), "-c", command, Duration::from_secs(60), cap);
 
-        let full = run(JUDGE_OUTPUT_CAP).await.unwrap();
-        assert_eq!(full["exitCode"], 101);
-        assert!(full["output"].as_str().unwrap().len() > 200_000, "the judge sees the whole run");
-        let verdict = judge(&full, command).await;
+        let run = report(&s, cwd, command, 60).await.unwrap();
+        let verdict = &run["verdict"];
         assert_eq!(verdict["outcome"], "fail", "{verdict}");
         assert_eq!((verdict["failed"].as_i64(), verdict["passed"].as_i64()), (Some(20), Some(40)));
         assert_eq!(verdict["runner"], "cargo");
+        assert_eq!(run["record"]["outcome"], "fail");
 
         // What ppm-rs judged before: a chat Run's 16 KB + 16 KB keeps only the last binary's
         // `test result: ok`, so a run that exited 101 read as "broken — exited 101".
-        let cut = run(RUN_OUTPUT_CAP).await.unwrap();
+        let mut cut = run_command(&s, cwd, tokio::process::Command::new("/bin/sh"), "-c", command, Duration::from_secs(60), OutputCap::ChatRun).await.unwrap();
         assert!(cut["output"].as_str().unwrap().contains("[truncated "));
-        let before = judge(&cut, command).await;
+        cut["command"] = json!(command);
+        cut["format"] = json!("judge");
+        let before = read::view(cut).await.unwrap()["verdict"].clone();
         assert_eq!((before["outcome"].as_str(), before["reason"].as_str()), (Some("broken"), Some("exited 101")), "{before}");
     }
 
@@ -459,9 +440,31 @@ exit 101
     async fn a_compile_error_is_still_broken() {
         let dir = tempfile::tempdir().unwrap();
         let s = crate::test_server(dir.path());
-        let command = "printf 'error[E0432]: unresolved import `crate::net::smb`\\nerror: could not compile `nesku-daemon` (test \"net_routes\")\\n'; exit 101";
-        let run = run_command(&s, dir.path().to_str().unwrap(), tokio::process::Command::new("/bin/sh"), "-c", command, Duration::from_secs(60), JUDGE_OUTPUT_CAP).await.unwrap();
-        let verdict = judge(&run, "cargo test --test net_routes").await;
-        assert_eq!(verdict["outcome"], "broken", "{verdict}");
+        // `true` swallows the words that name the runner; the output is a failed compile.
+        let command = "true cargo test --test net_routes; printf 'error[E0432]: unresolved import `crate::net::smb`\\nerror: could not compile `nesku-daemon` (test \"net_routes\")\\n'; exit 101";
+        let run = report(&s, dir.path().to_str().unwrap(), command, 60).await.unwrap();
+        assert_eq!(run["verdict"]["outcome"], "broken", "{}", run["verdict"]);
+    }
+
+    /// The judge's budget is bytes of UTF-8, cut on character boundaries: 4 MiB of `é` (2 bytes
+    /// each) is 2 Mi characters per end, not 4 Mi.
+    #[tokio::test]
+    async fn the_judge_keeps_four_mib_of_utf8_at_each_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let mib = 1024 * 1024;
+        // `x`, 12 MiB of `é`, `x`: both 4 MiB cuts fall inside an `é`.
+        let command = format!("printf x; head -c {} /dev/zero | tr '\\0' 'e' | sed 's/e/é/g'; printf x", 6 * mib);
+        let out = run_command(&s, dir.path().to_str().unwrap(), tokio::process::Command::new("/bin/sh"), "-c", &command, Duration::from_secs(60), JUDGE_OUTPUT_CAP).await.unwrap();
+        let out = out["output"].as_str().unwrap();
+        let (head, rest) = out.split_once("\n... [truncated ").unwrap();
+        let (dropped, tail) = rest.split_once(" bytes] ...\n").unwrap();
+        // Each end stops one byte short of 4 MiB rather than keep half an `é`; the marker counts
+        // every byte left out, in bytes.
+        assert_eq!(head.len(), 4 * mib - 1);
+        assert_eq!(tail.len(), 4 * mib - 1);
+        assert!(head.starts_with("xé") && head[1..].chars().all(|c| c == 'é'));
+        assert!(tail.ends_with("éx") && tail[..tail.len() - 1].chars().all(|c| c == 'é'));
+        assert_eq!(dropped.parse::<usize>().unwrap(), 2 + 12 * mib - head.len() - tail.len());
     }
 }
