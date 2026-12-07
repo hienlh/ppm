@@ -268,18 +268,22 @@ impl Drop for RunTree {
         self.terminate();
     }
 }
+/// What a chat's Run keeps of a command's output: its first and last 16 KB.
+pub(crate) const RUN_OUTPUT_CAP: usize = 16384;
 struct Capture {
     first: Vec<u16>,
     last: std::collections::VecDeque<u16>,
     dropped: usize,
+    /// Units kept at each end; the middle beyond `2 * cap` is dropped.
+    cap: usize,
 }
 impl Capture {
     fn push(&mut self, text: &str) {
         for u in text.encode_utf16() {
-            if self.first.len() < 16384 {
+            if self.first.len() < self.cap {
                 self.first.push(u);
             } else {
-                if self.last.len() == 16384 {
+                if self.last.len() == self.cap {
                     self.last.pop_front();
                     self.dropped += 1;
                 }
@@ -327,7 +331,7 @@ pub(crate) async fn run(
         ),
         "/C",
     );
-    let output = run_command(&s, &cwd, cmd, flag, command, Duration::from_secs(120)).await?;
+    let output = run_command(&s, &cwd, cmd, flag, command, Duration::from_secs(120), RUN_OUTPUT_CAP).await?;
     Ok(api::ok(output))
 }
 
@@ -346,7 +350,8 @@ fn windows_cmd_invocation(command: &str) -> ([&'static str; 3], String) {
     (["/d", "/s", "/c"], windows_cmd_raw_arg(command))
 }
 
-pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Command,option:&str,command:&str,timeout:Duration)->Result<Value,api::Failure>{
+/// `cap`: how much output to keep at each end (`RUN_OUTPUT_CAP` for a chat's Run).
+pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Command,option:&str,command:&str,timeout:Duration,cap:usize)->Result<Value,api::Failure>{
     let start = Instant::now();
     // A single pipe preserves the order in which the shell writes stdout and stderr.
     let (read, write) = std::io::pipe().map_err(|e| bad(e.to_string()))?;
@@ -398,6 +403,7 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
         first: Vec::new(),
         last: Default::default(),
         dropped: 0,
+        cap,
     };
     #[cfg(unix)]
     let mut pipe = tokio::fs::File::from_std(std::fs::File::from(std::os::fd::OwnedFd::from(read)));

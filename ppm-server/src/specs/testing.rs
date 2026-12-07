@@ -68,6 +68,12 @@ impl Drop for Active {
     }
 }
 
+/// How much of a test run's output the judge sees at each end. The judge reads the runner's
+/// summary lines (`test result: FAILED. …`), which sit wherever each test binary finished: a chat
+/// Run's 16 KB + 16 KB dropped them from a 238 KB nesku cargo run (compile warnings first, a
+/// custom summary last) and a valid red read as "broken — exited 101" (2026-12-07). The stored
+/// record is still cut to 12 KB by the judge script.
+const JUDGE_OUTPUT_CAP: usize = 4 * 1024 * 1024;
 async fn report(s: &Server, path: &str, command: &str, seconds: u64) -> Result<Value, Failure> {
     let mut cmd = tokio::process::Command::new("/bin/sh");
     cmd.env("CI", "1").env("FORCE_COLOR", "0");
@@ -78,6 +84,7 @@ async fn report(s: &Server, path: &str, command: &str, seconds: u64) -> Result<V
         "-c",
         command,
         Duration::from_secs(seconds),
+        JUDGE_OUTPUT_CAP,
     )
     .await?;
     output["command"] = json!(command);
@@ -357,4 +364,104 @@ pub(super) async fn task_check(
         result["message"] = json!(format!("{} {suffix}", result["message"].as_str().unwrap()));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::run::{run_command, RUN_OUTPUT_CAP};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The shape of nesku's smb task-14 red (`image/out/logs/smb-t14-reddiag.log`, 238 KB): ~200 KB
+    /// of compile warnings, then the test binaries' `test result: FAILED` lines (some tests run in
+    /// isolated children that exit 101), then a long custom summary, and the script exits 101.
+    const NESKU_RED: &str = r#"
+i=0
+while [ "$i" -lt 2500 ]; do
+  echo "warning: unused imports: TransactionBehavior and params --> daemon/crates/nesku-daemon/src/net/import.rs:3:60"
+  i=$((i+1))
+done
+echo "     Running tests/net_routes.rs (target/debug/deps/net_routes-40bdc2766db24825)"
+echo "test routes::import_rejects_a_share_without_account ... FAILED"
+echo "thread 'routes::import_rejects_a_share_without_account' panicked at daemon/crates/nesku-daemon/tests/net_routes.rs:88:5:"
+echo "assertion \`left == right\` failed"
+echo "test result: FAILED. 17 passed; 9 failed; 1 ignored; 0 measured; 34 filtered out; finished in 0.16s"
+echo "error: test failed, to rerun pass \`-p nesku-daemon --test net_routes\`"
+echo "     Running tests/control_queries.rs (target/debug/deps/control_queries-c0731f9f24e6bdc4)"
+echo "thread 'main' panicked at daemon/crates/nesku-netfs/tests/support/samba.rs:42:10:"
+echo "called \`Result::unwrap()\` on an \`Err\` value: InvalidQuery"
+echo "isolated which_binds_device_inode_generation_and_folder exited exit status: 101"
+echo "test which_binds_device_inode_generation_and_folder ... FAILED"
+echo "test result: FAILED. 0 passed; 11 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.15s"
+echo "error: test failed, to rerun pass \`-p nesku-netfs --test control_queries\`"
+i=0
+while [ "$i" -lt 400 ]; do
+  echo "warning: unused variable: generation --> daemon/crates/nesku-daemon/src/net/control.rs:118:13"
+  i=$((i+1))
+done
+echo "     Running tests/net_control.rs (target/debug/deps/net_control-aa4174aef889d6ed)"
+echo "test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 34 filtered out; finished in 0.12s"
+i=0
+while [ "$i" -lt 100 ]; do
+  echo "-p nesku-netfs --test control_queries: resolved_short_name_signs_in_and_opens_without_system_dns_$i"
+  i=$((i+1))
+done
+echo "RC 101"
+exit 101
+"#;
+
+    /// Judges one run with the same Bun script `report` uses (by path: the tests' cwd is the crate).
+    async fn judge(run: &Value, command: &str) -> Value {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/converters/spec-view.ts");
+        let mut input = run.clone();
+        input["command"] = json!(command);
+        input["format"] = json!("judge");
+        let mut child = tokio::process::Command::new("bun")
+            .arg("--no-install")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("bun");
+        child.stdin.take().unwrap().write_all(&serde_json::to_vec(&input).unwrap()).await.unwrap();
+        let mut out = Vec::new();
+        child.stdout.take().unwrap().read_to_end(&mut out).await.unwrap();
+        assert!(child.wait().await.unwrap().success());
+        serde_json::from_slice::<Value>(&out).unwrap()["verdict"].clone()
+    }
+
+    #[tokio::test]
+    async fn a_cargo_red_whose_results_sit_mid_output_is_fail_not_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        std::fs::write(dir.path().join("test.sh"), NESKU_RED).unwrap();
+        let command = "sh ./test.sh net_routes.rs control_queries.rs";
+        let cwd = dir.path().to_str().unwrap();
+        let run = |cap| run_command(&s, cwd, tokio::process::Command::new("/bin/sh"), "-c", command, Duration::from_secs(60), cap);
+
+        let full = run(JUDGE_OUTPUT_CAP).await.unwrap();
+        assert_eq!(full["exitCode"], 101);
+        assert!(full["output"].as_str().unwrap().len() > 200_000, "the judge sees the whole run");
+        let verdict = judge(&full, command).await;
+        assert_eq!(verdict["outcome"], "fail", "{verdict}");
+        assert_eq!((verdict["failed"].as_i64(), verdict["passed"].as_i64()), (Some(20), Some(40)));
+        assert_eq!(verdict["runner"], "cargo");
+
+        // What ppm-rs judged before: a chat Run's 16 KB + 16 KB keeps only the last binary's
+        // `test result: ok`, so a run that exited 101 read as "broken — exited 101".
+        let cut = run(RUN_OUTPUT_CAP).await.unwrap();
+        assert!(cut["output"].as_str().unwrap().contains("[truncated "));
+        let before = judge(&cut, command).await;
+        assert_eq!((before["outcome"].as_str(), before["reason"].as_str()), (Some("broken"), Some("exited 101")), "{before}");
+    }
+
+    #[tokio::test]
+    async fn a_compile_error_is_still_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let command = "printf 'error[E0432]: unresolved import `crate::net::smb`\\nerror: could not compile `nesku-daemon` (test \"net_routes\")\\n'; exit 101";
+        let run = run_command(&s, dir.path().to_str().unwrap(), tokio::process::Command::new("/bin/sh"), "-c", command, Duration::from_secs(60), JUDGE_OUTPUT_CAP).await.unwrap();
+        let verdict = judge(&run, "cargo test --test net_routes").await;
+        assert_eq!(verdict["outcome"], "broken", "{verdict}");
+    }
 }
