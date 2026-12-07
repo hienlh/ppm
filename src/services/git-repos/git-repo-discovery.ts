@@ -28,8 +28,8 @@
  *   is every dotfile directory on the machine, one `lstat` at a time, on the
  *   thread answering HTTP. The budget stops and reports what it has.
  */
-import { readdirSync, lstatSync, existsSync } from "node:fs";
-import { basename, relative, resolve, sep } from "node:path";
+import { readdirSync, lstatSync, existsSync, readFileSync, statSync, type Stats } from "node:fs";
+import { basename, dirname, relative, resolve, sep } from "node:path";
 
 export interface GitRepoCandidate {
   /** Absolute path of the repository's working tree. */
@@ -81,9 +81,45 @@ export const DEFAULT_SCAN_DEPTH = 2;
  */
 export const DEFAULT_SCAN_ENTRIES = 20_000;
 
-/** True when `dir` is the working tree of a repository, worktree or submodule. */
+/** A `.git` file is one line (`gitdir: …`); anything larger is not one. */
+const MAX_DOT_GIT_FILE_BYTES = 4096;
+
+/**
+ * True when `dir` is the working tree of a repository, worktree or submodule.
+ *
+ * The test git itself makes, not merely "a `.git` exists". A `.git` folder left
+ * by an interrupted `git init`, or copied in from a template, can hold `hooks/`
+ * and `description` and nothing else; git calls that "not a git repository",
+ * and counting it as one made every git surface ask git about it every few
+ * seconds and get a failure back each time. It also hid the real repositories
+ * below it, because a root that "is" a repository is never walked.
+ *
+ * A `.git` *directory* needs `HEAD`, `objects` and `refs` (git's
+ * `is_git_directory`). A `.git` *file* — a linked worktree or a submodule — has
+ * to name a git directory that is still there: a worktree whose main checkout
+ * was deleted leaves exactly such a file behind.
+ */
 export function isGitRepo(dir: string): boolean {
-  return existsSync(resolve(dir, ".git"));
+  const dotGit = resolve(dir, ".git");
+  let stat: Stats;
+  try {
+    stat = statSync(dotGit);
+  } catch {
+    return false;
+  }
+  if (stat.isDirectory()) return isGitDirectory(dotGit);
+  if (!stat.isFile() || stat.size > MAX_DOT_GIT_FILE_BYTES) return false;
+  try {
+    const match = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, "utf8"));
+    // A relative `gitdir:` (a submodule's `../.git/modules/x`) is relative to the file's folder.
+    return !!match && existsSync(resolve(dirname(dotGit), match[1]!, "HEAD"));
+  } catch {
+    return false;
+  }
+}
+
+function isGitDirectory(gitDir: string): boolean {
+  return ["HEAD", "objects", "refs"].every((entry) => existsSync(resolve(gitDir, entry)));
 }
 
 export interface DiscoverOptions {

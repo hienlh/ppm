@@ -54,16 +54,32 @@ interface GitRepoStore {
   discovery: Record<string, GitRepoDiscovery>;
   /** projectName → chosen repository path. */
   chosen: Record<string, string>;
+  /**
+   * projectName → the scopes (`repoScopeKey`) the server said are not a git
+   * repository. Discovery looks for a `.git`; only git can say whether one
+   * works, and once it has said no, polling the same folder again only
+   * collects the same answer. Kept for the session, cleared by `load(…, true)`
+   * — the panel's "Scan again".
+   */
+  notRepo: Record<string, Record<string, true>>;
   /** Fetch once per project unless `force`. */
   load: (projectName: string, force?: boolean) => Promise<void>;
   choose: (projectName: string, repoPath: string) => void;
+  markNotRepo: (projectName: string, scopeKey: string) => void;
 }
 
 export const useGitRepoStore = create<GitRepoStore>((set, get) => ({
   discovery: {},
   chosen: loadChoices(),
+  notRepo: {},
 
   load: async (projectName, force = false) => {
+    if (force && get().notRepo[projectName]) {
+      set((s) => {
+        const { [projectName]: _cleared, ...rest } = s.notRepo;
+        return { notRepo: rest };
+      });
+    }
     if (!force && get().discovery[projectName]) return;
     // The promise is shared, not just flagged: `resolveGitRoot` awaits this to
     // answer, and a boolean "already loading" would have it return the
@@ -96,6 +112,13 @@ export const useGitRepoStore = create<GitRepoStore>((set, get) => ({
       const chosen = { ...s.chosen, [projectName]: repoPath };
       saveChoices(chosen);
       return { chosen };
+    });
+  },
+
+  markNotRepo: (projectName, scopeKey) => {
+    set((s) => {
+      if (s.notRepo[projectName]?.[scopeKey]) return s;
+      return { notRepo: { ...s.notRepo, [projectName]: { ...s.notRepo[projectName], [scopeKey]: true } } };
     });
   },
 }));

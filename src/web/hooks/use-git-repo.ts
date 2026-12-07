@@ -23,6 +23,7 @@ import {
   projectRelativePath,
   rebaseStatusPaths,
   fileGitScope,
+  repoScopeKey,
   resolveRepo,
   withRepoParam,
   type FileGitScope,
@@ -39,7 +40,11 @@ export interface UseGitRepo {
   isNested: boolean;
   /** True when there is a choice to make and it has not been made. */
   needsPick: boolean;
-  /** True when nothing under the project is a repository. */
+  /**
+   * True when nothing under the project is a repository — or when git itself
+   * answered that the repository the panels point at is not one. Pollers stop
+   * on it; "Scan again" (`reload`) clears the second kind.
+   */
   noRepo: boolean;
   /** `gitUrl("/status")`, `gitUrl("/graph?max=50")` — scope included. */
   gitUrl: (suffix: string) => string;
@@ -60,6 +65,11 @@ export interface UseGitRepo {
   rebaseStatus: <T extends StatusPaths>(status: T) => T;
   choose: (repoPath: string) => void;
   reload: () => void;
+  /**
+   * Record a "not a git repository" answer (`isNotAGitRepoError`) for a call
+   * scoped to `repo` (`null`: no `repo=`), so nothing asks that folder again.
+   */
+  reportNotRepo: (repo: GitRepoCandidate | null) => void;
 }
 
 export function useGitRepo(projectName: string | undefined): UseGitRepo {
@@ -67,12 +77,15 @@ export function useGitRepo(projectName: string | undefined): UseGitRepo {
   const chosen = useGitRepoStore((s) => (projectName ? s.chosen[projectName] : undefined));
   const load = useGitRepoStore((s) => s.load);
   const chooseInStore = useGitRepoStore((s) => s.choose);
+  const notRepo = useGitRepoStore((s) => (projectName ? s.notRepo[projectName] : undefined));
+  const markNotRepo = useGitRepoStore((s) => s.markNotRepo);
 
   useEffect(() => {
     if (projectName) void load(projectName);
   }, [projectName, load]);
 
   const repo = resolveRepo(discovery, chosen);
+  const repoRefused = !!repo && !!notRepo?.[repoScopeKey(repo)];
 
   const gitUrl = useCallback(
     (suffix: string) => withRepoParam(`${projectUrl(projectName ?? "")}/git${suffix}`, repo),
@@ -80,8 +93,12 @@ export function useGitRepo(projectName: string | undefined): UseGitRepo {
   );
 
   const fileScope = useCallback(
-    (projectRelative: string) => fileGitScope(discovery, projectRelative),
-    [discovery],
+    (projectRelative: string) => {
+      const scope = fileGitScope(discovery, projectRelative);
+      // Git already said this folder is no repository: nothing to ask it about.
+      return scope && notRepo?.[repoScopeKey(scope.repo)] ? null : scope;
+    },
+    [discovery, notRepo],
   );
 
   const fileGitUrl = useCallback(
@@ -111,6 +128,13 @@ export function useGitRepo(projectName: string | undefined): UseGitRepo {
     if (projectName) void load(projectName, true);
   }, [projectName, load]);
 
+  const reportNotRepo = useCallback(
+    (scoped: GitRepoCandidate | null) => {
+      if (projectName) markNotRepo(projectName, repoScopeKey(scoped));
+    },
+    [projectName, markNotRepo],
+  );
+
   // Memoised because call sites name `gitRepo` itself in a dependency array —
   // a fresh object literal every render would re-create their `useCallback`s
   // every render, and an effect depending on one of those would re-fetch in a
@@ -130,7 +154,7 @@ export function useGitRepo(projectName: string | undefined): UseGitRepo {
       repos: discovery?.repos ?? [],
       isNested: !!discovery && !discovery.rootIsRepo && discovery.repos.length > 0,
       needsPick: needsPick(discovery, chosen),
-      noRepo: hasNoRepo(discovery),
+      noRepo: hasNoRepo(discovery) || repoRefused,
       gitUrl,
       fileScope,
       fileGitUrl,
@@ -138,7 +162,8 @@ export function useGitRepo(projectName: string | undefined): UseGitRepo {
       rebaseStatus,
       choose,
       reload,
+      reportNotRepo,
     }),
-    [repo, discovery, chosen, gitUrl, fileScope, fileGitUrl, projectFile, rebaseStatus, choose, reload],
+    [repo, discovery, chosen, repoRefused, gitUrl, fileScope, fileGitUrl, projectFile, rebaseStatus, choose, reload, reportNotRepo],
   );
 }

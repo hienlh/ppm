@@ -17,6 +17,7 @@
  *   answers about a path the repository does not track, or reports the file as
  *   untracked, and the annotation quietly shows nothing rather than saying why.
  */
+import { NOT_A_GIT_REPO_CODE } from "../../shared/git-not-a-repo";
 
 export interface GitRepoCandidate {
   path: string;
@@ -122,6 +123,24 @@ export function needsPick(
 /** True when nothing under the project is a repository at all. */
 export function hasNoRepo(discovery: GitRepoDiscovery | undefined): boolean {
   return !!discovery && !discovery.rootIsRepo && discovery.repos.length === 0;
+}
+
+/**
+ * The key a "not a git repository" answer is remembered under: the `repo=` the
+ * request carried, or `.` for none. Unscoped and root-scoped calls build the same
+ * URL (`withRepoParam` drops the root), so they share one answer as well.
+ */
+export function repoScopeKey(repo: GitRepoCandidate | null): string {
+  return !repo || repo.relative === "." ? "." : repo.path;
+}
+
+/**
+ * True when a git route answered that its folder is not a git repository
+ * (`409`, `code: NOT_A_GIT_REPO`, or the `?repo=` guard's 400 with that code).
+ * Duck-typed on `code` so this module stays free of the API client.
+ */
+export function isNotAGitRepoError(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === NOT_A_GIT_REPO_CODE;
 }
 
 /**

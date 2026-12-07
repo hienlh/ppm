@@ -15,6 +15,7 @@ installDom();
 afterAll(uninstallDom);
 
 const { useGitChangesPoller, useGitStatusStore } = await import("../../../src/web/stores/git-status-store.ts");
+const { useGitRepoStore } = await import("../../../src/web/stores/git-repo-store.ts");
 
 let statusReads = 0;
 let ahead = 2;
@@ -95,5 +96,53 @@ describe("the background status poller", () => {
     changed("demo");
     await new Promise((r) => setTimeout(r, 450));
     expect(statusReads).toBe(1);
+  });
+});
+
+describe("a folder git says is not a repository", () => {
+  // A `.git` git rejects used to be polled every ten seconds for as long as the tab
+  // was open, each poll a server error. The first "not a git repository" ends it.
+  let refused = 0;
+
+  beforeEach(() => {
+    refused = 0;
+    useGitRepoStore.setState({ notRepo: {} });
+    installGlobal("fetch", async (url: string) => {
+      const u = String(url);
+      if (u.includes("/git/repos")) {
+        return ok({ root: "/tmp/broken", rootIsRepo: true, repos: [{ path: "/tmp/broken", name: "broken", relative: "." }] });
+      }
+      if (u.includes("/git/status")) {
+        refused++;
+        return new Response(
+          JSON.stringify({ ok: false, error: "This folder is not a git repository.", code: "NOT_A_GIT_REPO" }),
+          { status: 409 },
+        );
+      }
+      return ok(null);
+    });
+  });
+
+  it("stops asking after the first answer, writes included", async () => {
+    view = await mount(<Poller name="broken" />);
+    await until(() => refused === 1);
+    await until(() => useGitRepoStore.getState().notRepo.broken?.["."] === true, 500);
+
+    changed("broken");
+    await new Promise((r) => setTimeout(r, 450));
+    expect(refused).toBe(1);
+  });
+
+  it("asks once more after Scan again, then stops again", async () => {
+    view = await mount(<Poller name="broken" />);
+    await until(() => refused === 1);
+    await until(() => useGitRepoStore.getState().notRepo.broken?.["."] === true, 500);
+
+    await useGitRepoStore.getState().load("broken", true);
+    await until(() => refused === 2, 1000);
+    await until(() => useGitRepoStore.getState().notRepo.broken?.["."] === true, 500);
+    changed("broken");
+    await new Promise((r) => setTimeout(r, 450));
+    expect(refused).toBe(2);
   });
 });

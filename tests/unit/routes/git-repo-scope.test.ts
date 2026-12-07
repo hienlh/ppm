@@ -17,6 +17,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, realpathSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gitRoutes } from "../../../src/server/routes/git.ts";
+import { makeBrokenGitDir, makeFakeGitDir } from "../../helpers/fake-git-dir.ts";
 
 type Env = { Variables: { projectPath: string; projectName: string } };
 
@@ -41,11 +42,12 @@ async function repos(query = ""): Promise<{ status: number; body: any }> {
 
 beforeAll(() => {
   project = mkdtempSync(join(tmpdir(), "ppm-scope-"));
-  mkdirSync(join(project, "frontend", ".git"), { recursive: true });
-  mkdirSync(join(project, "backend", ".git"), { recursive: true });
+  makeFakeGitDir(join(project, "frontend"));
+  makeFakeGitDir(join(project, "backend"));
   mkdirSync(join(project, "docs"), { recursive: true });
+  makeBrokenGitDir(join(project, "half-init"));
   outside = mkdtempSync(join(tmpdir(), "ppm-outside-"));
-  mkdirSync(join(outside, ".git"), { recursive: true });
+  makeFakeGitDir(outside);
 });
 
 afterAll(() => {
@@ -90,13 +92,22 @@ describe("the ?repo= scope guard", () => {
     const { status, body } = await repos(`?repo=${encodeURIComponent(join(project, "docs"))}`);
     expect(status).toBe(400);
     expect(body.error).toContain("not a git repository");
+    // The code is what makes the browser stop asking, not the wording.
+    expect(body.code).toBe("NOT_A_GIT_REPO");
+  });
+
+  it("refuses a folder whose `.git` git would reject", async () => {
+    // `hooks/` and `description` only — what an interrupted `git init` leaves.
+    const { status, body } = await repos(`?repo=${encodeURIComponent(join(project, "half-init"))}`);
+    expect(status).toBe(400);
+    expect(body.code).toBe("NOT_A_GIT_REPO");
   });
 
   it("refuses a sibling whose path merely starts with the project's", async () => {
     // `/tmp/ppm-scope-abc` must not accept `/tmp/ppm-scope-abc-evil`: the
     // containment test has to be on a path separator, not on a prefix.
     const sibling = `${project}-evil`;
-    mkdirSync(join(sibling, ".git"), { recursive: true });
+    makeFakeGitDir(sibling);
     try {
       const { status, body } = await repos(`?repo=${encodeURIComponent(sibling)}`);
       expect(status).toBe(400);
