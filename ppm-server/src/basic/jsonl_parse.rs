@@ -168,6 +168,19 @@ fn stringify_result(content: &Ordered) -> String {
     }
 }
 
+/// A live `tool_result` block's output as the chat shows it, as TS yields it:
+/// `stringifyToolResultContent(block.content ?? block.output ?? "")`. An MCP tool answers a block
+/// array, which the tool card would otherwise get as an array and fail on.
+pub(crate) fn tool_result_output(block: &Value) -> String {
+    match [&block["content"], &block["output"]].into_iter().find(|v| !v.is_null()) {
+        None => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => serde_json::from_value::<Ordered>(other.clone())
+            .map(|content| stringify_result(&content))
+            .unwrap_or_default(),
+    }
+}
+
 // ---- one record as a message (`parseSessionMessage`)
 
 pub(crate) fn strip_teammate_xml(text: &str) -> String {
@@ -753,5 +766,41 @@ mod window_tests {
         assert_eq!(streamed.first().unwrap()["id"], "s");
         assert!(streamed.first().unwrap()["compaction"].is_object(), "the boundary's figures reach its summary");
         assert_eq!(streamed.last().unwrap()["id"], "u39");
+    }
+}
+
+#[cfg(test)]
+mod live_tool_result_tests {
+    use super::*;
+
+    /// ppm/56: a live `tool_result` reached the tool card as an MCP tool's block array, and the card's
+    /// `output.split` threw; the reference sends `stringifyToolResultContent(content ?? output ?? "")`.
+    #[test]
+    fn a_live_tool_result_is_always_text() {
+        let blocks = json!([{"type": "text", "text": "MsgID,UserID\n1,U1"}, {"type": "text", "text": "two"}]);
+        assert_eq!(
+            tool_result_output(&json!({"type": "tool_result", "content": blocks})),
+            r#"[{"type":"text","text":"MsgID,UserID\n1,U1"},{"type":"text","text":"two"}]"#,
+        );
+        // Keys stay in the order the CLI wrote them, as `JSON.stringify` keeps them.
+        assert_eq!(tool_result_output(&json!({"content": [{"text": "b", "type": "text"}]})), r#"[{"text":"b","type":"text"}]"#);
+        assert_eq!(tool_result_output(&json!({"content": "plain"})), "plain");
+        // `content ?? output ?? ""`.
+        assert_eq!(tool_result_output(&json!({"content": null, "output": "from output"})), "from output");
+        assert_eq!(tool_result_output(&json!({"type": "tool_result"})), "");
+        assert_eq!(tool_result_output(&json!({"content": {"ok": true}})), r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn an_image_in_a_live_tool_result_becomes_its_placeholder() {
+        let content = json!([
+            {"type": "text", "text": "shot"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA="}},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png"}},
+        ]);
+        assert_eq!(
+            tool_result_output(&json!({"content": content})),
+            r#"[{"type":"text","text":"shot"},{"type":"text","text":"[image · 2B]"},{"type":"text","text":"[image]"}]"#,
+        );
     }
 }

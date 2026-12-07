@@ -16,8 +16,26 @@ hooks = []
 prompt_hooks = []
 def send(frame):
     print(json.dumps(frame), flush=True)
+# As the real CLI: a user message keeps the uuid it was sent with in the session's transcript, and one whose uuid the
+# session already holds is skipped ("Skipping duplicate user message"), by a CLI that resumed the session too. Kept
+# per session beside the transcript, so the history both servers read stays as it was.
+uuid_base=pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR","/scratch/home/.claude"))
+assert str(uuid_base).startswith("/scratch/")
+def duplicate(frame):
+    """Records a user message's uuid under its session; true when the session already had it."""
+    if not frame.get("uuid"):
+        return False
+    held=uuid_base/("user-uuids-"+(frame.get("session_id") or session))
+    if held.exists() and frame["uuid"] in held.read_text().split():
+        return True
+    held.parent.mkdir(parents=True,exist_ok=True)
+    with held.open("a") as out:
+        out.write(frame["uuid"]+"\n")
+    return False
 for line in sys.stdin:
     frame = json.loads(line)
+    if frame["type"] == "user" and duplicate(frame):
+        continue
     if frame["type"] == "control_request":
         if frame["request"].get("subtype") == "initialize":
             hooks = [i for m in (frame["request"].get("hooks") or {}).get("PreToolUse", []) for i in m.get("hookCallbackIds", [])]
@@ -103,6 +121,12 @@ for line in sys.stdin:
             use={"role":"assistant","model":"fixture","type":"message","id":str(uuid.uuid4()),"content":[{"type":"tool_use","id":"fixture-tool","name":"Bash","input":tool}],"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}
             send({"type":"assistant","session_id":session,"message":use,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None})
             send({"type":"user","session_id":session,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"fixture-tool","content":"fixture","is_error":False}]},"uuid":str(uuid.uuid4()),"parent_tool_use_id":None})
+        # An MCP tool answers a block array, as Slack's does: the chat must get it as text (ppm/56).
+        if "fixture-mcp-blocks" in prompt:
+            use={"role":"assistant","model":"fixture","type":"message","id":str(uuid.uuid4()),"content":[{"type":"tool_use","id":"fixture-mcp","name":"mcp__slack__conversations_replies","input":{"channel_id":"C1"}}],"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}
+            send({"type":"assistant","session_id":session,"message":use,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None})
+            blocks=[{"type":"text","text":"MsgID,UserID\n1,U1"},{"type":"text","text":"two"}]
+            send({"type":"user","session_id":session,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"fixture-mcp","content":blocks,"is_error":False}]},"uuid":str(uuid.uuid4()),"parent_tool_use_id":None})
         switch=next((kind for kind in ("429","401","limit","mid","approval","steer","delta") if "fixture-switch-"+kind in prompt),None)
         if switch and key!="fixture-bob":
             if switch=="delta":
@@ -127,6 +151,7 @@ for line in sys.stdin:
                     if extra["type"]=="control_request":
                         send({"type":"control_response","response":{"subtype":"success","request_id":extra["request_id"],"response":{}}})
                     elif extra["type"]=="user":
+                        duplicate(extra)
                         break
             if switch in ("approval","steer"):
                 send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":["API Error: 429 rate limited"]})

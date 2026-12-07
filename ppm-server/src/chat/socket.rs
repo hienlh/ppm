@@ -1724,6 +1724,18 @@ pub(crate) enum ApprovalAck {
 
 type AckMap = Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<ApprovalAck>>>>;
 
+/// The prompt a retry sends the new CLI, as TS's `buildRetryMsg` does: without the `uuid` (or `priority`) it was first
+/// sent with. The new CLI resumes a transcript that already holds that uuid and skips the message as a duplicate, so
+/// the turn would never run (ppm/56).
+fn retry_frame(frame: &Value) -> Value {
+    let mut frame = frame.clone();
+    if let Some(fields) = frame.as_object_mut() {
+        fields.remove("uuid");
+        fields.remove("priority");
+    }
+    frame
+}
+
 /// TS's answer to a `queue_take_back` it cannot honour: no such entry, or the AI started reading it.
 fn take_back_refused(id: &str) -> Value {
     json!({"type":"queue_taken_back","id":id,"error":"The AI has already started reading it"})
@@ -5247,7 +5259,6 @@ impl Turn {
         let mut last_assistant_uuid=None::<String>;
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
-        let mut ppm_mcp_calls=std::collections::HashSet::new();
         let mut auto_approved_readonly=std::collections::HashSet::<String>::new();
         struct PendingClaudeApproval {
             hook: bool,
@@ -5445,7 +5456,7 @@ impl Turn {
                     // start the turn over, so the CLI is asked to carry on instead.
                     if host_turns{super::prompt_turn_binder::forget(&self.id);if !progressed{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&last_frame),Some(&last_client));}}
                     if progressed {conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?;}
-                    else {conn.send(&last_frame).await?;}
+                    else {conn.send(&retry_frame(&last_frame)).await?;}
                     // Follow-ups pushed into the old CLI open no turn in the new one: the latest was sent
                     // again above (or, after output, nothing was), and its turn is the one now running.
                     if let Some((next_id,next))=steered.pop_back(){
@@ -6444,9 +6455,6 @@ impl Turn {
                             if parent_id.is_none() {
                                 if !name.is_empty() {
                                     tools.push(name.to_owned());
-                                    if name.starts_with("mcp__ppm-db__") || name.starts_with("mcp__ppm-sessions__") || name=="mcp__ppm-design__design_check"{
-                                        if !uid.is_empty(){ppm_mcp_calls.insert(uid.to_owned());}
-                                    }
                                 }
                                 if matches!(name, "Agent" | "Task") && !uid.is_empty() {
                                     if let Some(spy) = nested_spy.as_mut() { spy.start_card(uid); }
@@ -6460,14 +6468,12 @@ impl Turn {
                         },
                         Some("tool_result")=>{
                             let uid = block["tool_use_id"].as_str().unwrap_or("");
-                            let output = if parent_id.is_none() && ppm_mcp_calls.remove(uid) && block["content"].is_array(){
-                                crate::design_mcp::transcript_content(&block["content"])
-                            }else{
-                                block["content"].clone()
-                            };
+                            // As text, as TS sends it: an MCP tool's block array reached the tool card as an array.
+                            let output = crate::basic::jsonl_parse::tool_result_output(block);
                             if parent_id.is_none() && !uid.is_empty() {
-                                let out_text = output.as_str().map(str::to_owned).or_else(|| {
-                                    output.as_array().map(|arr| {
+                                let content = &block["content"];
+                                let out_text = content.as_str().map(str::to_owned).or_else(|| {
+                                    content.as_array().map(|arr| {
                                         arr.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("")
                                     })
                                 });
