@@ -6,6 +6,7 @@ pub mod binding;
 pub mod mcp;
 pub mod host;
 pub mod notify;
+pub mod vscode_api;
 use crate::{api, Server};
 use axum::{
     extract::{
@@ -164,6 +165,8 @@ pub async fn upgrade(
 
 async fn serve(s: Server, mut socket: WebSocket) {
     let id = uuid::Uuid::new_v4().to_string();
+    // Counted while open: `showComposer` answers at once when no tab could show it (TS `getExtClientCount`).
+    let _client = s.ext_bridge.connect();
     let (out, mut outputs) = tokio::sync::mpsc::channel::<Value>(32);
     let mut relay = None;
     let mut generation = None::<host::Host>;
@@ -172,6 +175,21 @@ async fn serve(s: Server, mut socket: WebSocket) {
             input=socket.recv()=>{
                 let Some(Ok(Message::Text(raw)))=input else{break};
                 let Ok(msg)=serde_json::from_str::<Value>(&raw) else{continue};
+                // A browser's answer to a prompt an extension raised; a key left out is TS's `undefined`.
+                let answer=|key:&str|msg.get(key).cloned();
+                match msg["type"].as_str(){
+                    Some("quickpick:resolve")=>{s.ext_bridge.resolve(msg["requestId"].as_str().unwrap_or(""),answer("selected"));continue}
+                    Some("inputbox:resolve")=>{s.ext_bridge.resolve(msg["requestId"].as_str().unwrap_or(""),answer("value"));continue}
+                    Some("composer:resolve")=>{s.ext_bridge.resolve(msg["requestId"].as_str().unwrap_or(""),answer("result"));continue}
+                    Some("notification:action")=>{s.ext_bridge.resolve(msg["id"].as_str().unwrap_or(""),answer("action"));continue}
+                    Some("client:timezone")=>{
+                        if let Some(report)=s.ext_bridge.record_time_zone(&msg["timeZone"],&msg["deviceId"]){
+                            if let Some(host)=s.extensions.lock().await.as_ref(){host.notify("client:timezone",report);}
+                        }
+                        continue
+                    }
+                    _=>{}
+                }
                 if msg["type"]=="ready" {
                     if socket.send(Message::Text(json!({"type":"client:hello","clientId":id}).to_string().into())).await.is_err(){break}
                 }
