@@ -14,6 +14,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api-client";
 import { useGitRepo } from "@/hooks/use-git-repo";
 import { changesToStatus } from "@/lib/git-changes-view";
+import { isNotAGitRepoError } from "@/lib/git-repo-scope";
 import { useGitStatusStore } from "@/stores/git-status-store";
 import type { GitChanges } from "../../shared/git-changes";
 
@@ -34,8 +35,9 @@ export interface UseGitChanges {
 
 export function useGitChanges(projectName: string | undefined): UseGitChanges {
   const gitRepo = useGitRepo(projectName);
-  const url = projectName && gitRepo.repo ? gitRepo.gitUrl("/changes") : null;
-  const { rebaseStatus } = gitRepo;
+  // No URL, so no poll, once git has said the folder is not a repository.
+  const url = projectName && gitRepo.repo && !gitRepo.noRepo ? gitRepo.gitUrl("/changes") : null;
+  const { rebaseStatus, reportNotRepo, repo } = gitRepo;
   const [loaded, setLoaded] = useState<{ url: string; changes: GitChanges } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -67,6 +69,7 @@ export function useGitChanges(projectName: string | undefined): UseGitChanges {
         return changes;
       } catch (e) {
         if (id !== requestId.current) return overtaken();
+        if (isNotAGitRepoError(e)) reportNotRepo(repo);
         setError(e instanceof Error ? e.message : "Could not read the changes");
         return null;
       } finally {
@@ -75,7 +78,7 @@ export function useGitChanges(projectName: string | undefined): UseGitChanges {
     })();
     newest.current = { id, url, read };
     return read;
-  }, [url, projectName, rebaseStatus]);
+  }, [url, projectName, rebaseStatus, reportNotRepo, repo]);
 
   useEffect(() => {
     if (!url) return;

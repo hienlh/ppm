@@ -6,6 +6,7 @@ import { assertSafeRev, gitBlameService } from "../../services/git-blame/git-bla
 import { branchDiff } from "../../services/git-branch-diff/branch-diff.service.ts";
 import { assertRef } from "../../services/git-branch-diff/branch-diff-parse.ts";
 import { hashProblem, pushBranchProblem, refProblem, remoteProblem } from "./git-route-args.ts";
+import { gitFailure, notAGitRepoBody } from "./git-route-errors.ts";
 import { discoverGitRepos, isGitRepo } from "../../services/git-repos/git-repo-discovery.ts";
 import { gitChangesService } from "../../services/git-changes/git-changes.service.ts";
 import { gitDiscardJournal } from "../../services/git-discard-journal/git-discard-journal.service.ts";
@@ -62,7 +63,7 @@ gitRoutes.use("*", async (c, next) => {
       return c.json(err("repo is outside the project"), 400);
     }
     if (!isGitRepo(target)) {
-      return c.json(err("repo is not a git repository"), 400);
+      return c.json(notAGitRepoBody("repo is not a git repository"), 400);
     }
     c.set("projectPath", target);
   }
@@ -120,7 +121,7 @@ gitRoutes.get("/repos", (c) => {
   try {
     return c.json(ok(discoverGitRepos(c.get("projectPath"))));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -131,7 +132,7 @@ gitRoutes.get("/status", async (c) => {
     const status = await gitService.status(projectPath);
     return c.json(ok(status));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -140,7 +141,7 @@ gitRoutes.get("/changes", async (c) => {
   try {
     return c.json(ok(await gitChangesService.getChanges(c.get("projectPath"))));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -152,7 +153,7 @@ gitRoutes.get("/changes/file", async (c) => {
     const detail = await gitChangesService.getFileChanges(c.get("projectPath"), path, c.req.query("oldPath") || undefined);
     return c.json(ok(detail));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -161,7 +162,7 @@ gitRoutes.get("/commit-draft", (c) => {
   try {
     return c.json(ok(gitCommitDraftService.get(c.get("projectPath"))));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -178,7 +179,7 @@ gitRoutes.put("/commit-draft", async (c) => {
     broadcastCommitDraft(c.get("projectName"), repo, draft, typeof body.clientId === "string" ? body.clientId : null);
     return c.json(ok(draft));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -187,7 +188,7 @@ gitRoutes.get("/discards", async (c) => {
   try {
     return c.json(ok(await gitDiscardJournal.list(c.get("projectPath"))));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -213,7 +214,7 @@ gitRoutes.get("/diff", async (c) => {
     const diff = await gitService.diff(projectPath, ref1, ref2);
     return c.json(ok({ diff }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -228,7 +229,7 @@ gitRoutes.get("/diff-stat", async (c) => {
     const files = await gitService.diffStat(projectPath, ref1, ref2);
     return c.json(ok(files));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -270,7 +271,7 @@ gitRoutes.get("/file-diff", async (c) => {
     const diff = await gitService.fileDiff(projectPath, file, ref);
     return c.json(ok({ diff }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -293,7 +294,7 @@ gitRoutes.get("/file-full-diff", async (c) => {
     });
     return c.json(ok(result));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -342,7 +343,7 @@ gitRoutes.get("/file-blob", async (c) => {
       },
     });
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -355,7 +356,7 @@ gitRoutes.get("/graph", async (c) => {
     const data = await gitService.graphData(projectPath, max, skip);
     return c.json(ok(data));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -366,7 +367,7 @@ gitRoutes.get("/branches", async (c) => {
     const branches = await gitService.branches(projectPath);
     return c.json(ok(branches));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -382,7 +383,7 @@ gitRoutes.get("/refs", async (c) => {
   try {
     return c.json(ok(await gitService.refs(c.get("projectPath"))));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -395,7 +396,7 @@ gitRoutes.get("/pr-url", async (c) => {
     const url = await gitService.getCreatePrUrl(projectPath, branch);
     return c.json(ok({ url }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -413,7 +414,7 @@ gitRoutes.post("/fetch", async (c) => {
     await gitService.fetch(projectPath, remote, body.prune === true);
     return c.json(ok({ fetched: true }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -443,7 +444,7 @@ gitRoutes.post("/discard", async (c) => {
     });
     return c.json(ok({ discarded: files, undo }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -456,7 +457,7 @@ gitRoutes.post("/stage", async (c) => {
     await gitService.stage(projectPath, files);
     return c.json(ok({ staged: files }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -469,7 +470,7 @@ gitRoutes.post("/unstage", async (c) => {
     await gitService.unstage(projectPath, files);
     return c.json(ok({ unstaged: files }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -489,7 +490,7 @@ gitRoutes.get("/blame", async (c) => {
     // Untracked, or absent at that revision — not an error the UI should show.
     return c.json(ok(result ?? { lines: [], commits: {} }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -514,7 +515,7 @@ gitRoutes.get("/commit-line", async (c) => {
     // An unknown hash or a path git never had is "no hover", not an error.
     return c.json(ok(result));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -528,7 +529,7 @@ gitRoutes.get("/hunks", async (c) => {
     const result = await gitHunksService.getHunks(projectPath, filePath, scope as HunkScope);
     return c.json(ok(result));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -563,7 +564,7 @@ gitRoutes.post("/stage-hunks", async (c) => {
     await gitHunksService.stage(projectPath, parsed.filePath, parsed.hunks);
     return c.json(ok({ staged: parsed.filePath }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -576,7 +577,7 @@ gitRoutes.post("/unstage-hunks", async (c) => {
     await gitHunksService.unstage(projectPath, parsed.filePath, parsed.hunks);
     return c.json(ok({ unstaged: parsed.filePath }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -597,7 +598,7 @@ gitRoutes.post("/discard-hunks", async (c) => {
     });
     return c.json(ok({ discarded: parsed.filePath, undo }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -624,7 +625,7 @@ gitRoutes.post("/commit", async (c) => {
     } catch { /* the commit stands either way */ }
     return c.json(ok({ hash }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -650,7 +651,7 @@ gitRoutes.post("/push", async (c) => {
     log.info(`pushed ${branch ?? "the current branch"} to ${remote ? remoteForLog(remote) : "its default remote"} in ${projectPath} (${Math.round(performance.now() - started)} ms)`);
     return c.json(ok({ pushed: true }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -662,7 +663,7 @@ gitRoutes.post("/pull", async (c) => {
     await gitWorkflowService.pull(projectPath, { rebase });
     return c.json(ok({ pulled: true }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -671,7 +672,7 @@ gitRoutes.post("/publish", async (c) => {
   try {
     return c.json(ok(await gitWorkflowService.publish(c.get("projectPath"))));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -719,7 +720,7 @@ gitRoutes.get("/stashes", async (c) => {
   try {
     return c.json(ok(await gitWorkflowService.listStashes(c.get("projectPath"))));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -736,7 +737,7 @@ gitRoutes.post("/stash", async (c) => {
     });
     return c.json(ok({ stashed: !!stash, stash }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -749,7 +750,7 @@ for (const action of ["apply", "pop", "drop"] as const) {
       const result = await gitWorkflowService.stashAction(c.get("projectPath"), action, body.index, body.hash);
       return c.json(ok({ [action]: true, ...result }));
     } catch (e) {
-      return c.json(err((e as Error).message), 500);
+      return gitFailure(c, e);
     }
   });
 }
@@ -769,7 +770,7 @@ gitRoutes.post("/branch/create", async (c) => {
     log.info(`created and checked out branch ${name} from ${from ?? "HEAD"} in ${projectPath}`);
     return c.json(ok({ created: name }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -796,7 +797,7 @@ gitRoutes.post("/checkout", async (c) => {
     log.info(`checked out ${ref} (mode=${mode ?? "checkout"}) in ${projectPath}`);
     return c.json(ok({ checkedOut: ref }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -813,7 +814,7 @@ gitRoutes.post("/branch/delete", async (c) => {
     log.info(`deleted branch ${ref} force=${!!force} in ${projectPath}`);
     return c.json(ok({ deleted: ref }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -830,7 +831,7 @@ gitRoutes.post("/merge", async (c) => {
     log.info(`merged ${ref} into HEAD in ${projectPath}`);
     return c.json(ok({ merged: ref }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -846,7 +847,7 @@ gitRoutes.post("/cherry-pick", async (c) => {
     await gitService.cherryPick(projectPath, commit);
     return c.json(ok({ cherryPicked: commit }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -862,7 +863,7 @@ gitRoutes.post("/revert", async (c) => {
     await gitService.revert(projectPath, commit);
     return c.json(ok({ reverted: commit }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -878,7 +879,7 @@ gitRoutes.post("/tag", async (c) => {
     await gitService.createTag(projectPath, tag, hash ? hash.trim() : undefined);
     return c.json(ok({ tagged: tag }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -893,7 +894,7 @@ gitRoutes.get("/worktrees", async (c) => {
     const worktrees = await gitService.listWorktrees(projectPath);
     return c.json(ok(worktrees));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -913,7 +914,7 @@ gitRoutes.post("/worktree/add", async (c) => {
     await gitService.addWorktree(projectPath, targetPath, { branch, newBranch });
     return c.json(ok({ added: targetPath }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -931,7 +932,7 @@ gitRoutes.post("/worktree/remove", async (c) => {
     await gitService.removeWorktree(projectPath, targetPath, force);
     return c.json(ok({ removed: targetPath }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });
 
@@ -942,6 +943,6 @@ gitRoutes.post("/worktree/prune", async (c) => {
     await gitService.pruneWorktrees(projectPath);
     return c.json(ok({ pruned: true }));
   } catch (e) {
-    return c.json(err((e as Error).message), 500);
+    return gitFailure(c, e);
   }
 });

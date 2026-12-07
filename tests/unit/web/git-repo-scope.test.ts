@@ -12,8 +12,11 @@ import {
   repoRelativePath,
   projectRelativePath,
   commandRunsGit,
+  repoScopeKey,
+  isNotAGitRepoError,
   type GitRepoDiscovery,
 } from "../../../src/web/lib/git-repo-scope.ts";
+import { ApiError } from "../../../src/web/lib/api-client.ts";
 
 const ROOT: GitRepoDiscovery = {
   root: "/ws/one",
@@ -217,5 +220,22 @@ describe("commandRunsGit", () => {
     expect(commandRunsGit("git-graph.fileHistory")).toBe(true);
     expect(commandRunsGit("hello-world.open")).toBe(false);
     expect(commandRunsGit("")).toBe(false);
+  });
+});
+
+describe("remembering 'not a git repository'", () => {
+  it("keys unscoped and root-scoped calls together, since they build one URL", () => {
+    expect(repoScopeKey(null)).toBe(".");
+    expect(repoScopeKey(ROOT.repos[0]!)).toBe(".");
+    expect(repoScopeKey(TWO.repos[0]!)).toBe("/ws/backend");
+  });
+
+  it("recognises the server's answer by its code, not its wording", () => {
+    const refused = new ApiError("This folder is not a git repository.", 409, { ok: false, code: "NOT_A_GIT_REPO" });
+    expect(isNotAGitRepoError(refused)).toBe(true);
+    // Any other failure — a 500, a network error, a different 409 — is asked again.
+    expect(isNotAGitRepoError(new ApiError("fatal: not a git repository", 500, { ok: false }))).toBe(false);
+    expect(isNotAGitRepoError(new Error("Failed to fetch"))).toBe(false);
+    expect(isNotAGitRepoError(null)).toBe(false);
   });
 });

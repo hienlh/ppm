@@ -17,18 +17,24 @@ import {
   DEFAULT_SCAN_ENTRIES,
   IGNORED_DIRS,
 } from "../../../../src/services/git-repos/git-repo-discovery.ts";
+import { makeBrokenGitDir, makeFakeGitDir } from "../../../helpers/fake-git-dir.ts";
 
 let root: string;
+/** Where the `linked` worktree's `.git` file points: a git directory that exists. */
+let worktreeGitDir: string;
 
 /** A repository is a working tree with a `.git`; a worktree's is a *file*. */
 function makeRepo(path: string, kind: "dir" | "file" = "dir"): void {
   mkdirSync(path, { recursive: true });
-  if (kind === "dir") mkdirSync(join(path, ".git"));
-  else writeFileSync(join(path, ".git"), "gitdir: /elsewhere/.git/worktrees/x\n");
+  if (kind === "dir") makeFakeGitDir(path);
+  else writeFileSync(join(path, ".git"), `gitdir: ${worktreeGitDir}\n`);
 }
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "ppm-repos-"));
+  worktreeGitDir = join(mkdtempSync(join(tmpdir(), "ppm-repos-main-")), ".git", "worktrees", "x");
+  mkdirSync(worktreeGitDir, { recursive: true });
+  writeFileSync(join(worktreeGitDir, "HEAD"), "ref: refs/heads/x\n");
   makeRepo(join(root, "frontend"));
   makeRepo(join(root, "backend"));
   makeRepo(join(root, "apps", "admin"));            // depth 2
@@ -47,6 +53,7 @@ beforeAll(() => {
 
 afterAll(() => {
   rmSync(root, { recursive: true, force: true });
+  rmSync(join(worktreeGitDir, "..", "..", ".."), { recursive: true, force: true });
 });
 
 describe("discoverGitRepos", () => {
@@ -120,6 +127,64 @@ describe("discoverGitRepos", () => {
     const found = discoverGitRepos(join(root, "no", "such", "place"));
     expect(found.rootIsRepo).toBe(false);
     expect(found.repos).toEqual([]);
+  });
+});
+
+describe("what counts as a repository", () => {
+  // A `.git` that git itself rejects used to count, so the UI polled git status for
+  // it every ten seconds and the server answered each poll with a 500.
+  let scratch: string;
+  beforeAll(() => {
+    scratch = mkdtempSync(join(tmpdir(), "ppm-repo-shape-"));
+  });
+  afterAll(() => {
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  it("does not count a `.git` folder without HEAD, objects and refs", () => {
+    const half = join(scratch, "half-init");
+    mkdirSync(half);
+    makeBrokenGitDir(half);
+    expect(isGitRepo(half)).toBe(false);
+    for (const missing of ["HEAD", "objects", "refs"]) {
+      const dir = join(scratch, `no-${missing}`);
+      mkdirSync(dir);
+      makeFakeGitDir(dir);
+      rmSync(join(dir, ".git", missing), { recursive: true, force: true });
+      expect(isGitRepo(dir)).toBe(false);
+    }
+  });
+
+  it("does not count a `.git` file whose git directory is gone", () => {
+    // A linked worktree whose main checkout was deleted.
+    const orphan = join(scratch, "orphan-worktree");
+    mkdirSync(orphan);
+    writeFileSync(join(orphan, ".git"), `gitdir: ${join(scratch, "deleted", ".git", "worktrees", "x")}\n`);
+    expect(isGitRepo(orphan)).toBe(false);
+    writeFileSync(join(orphan, ".git"), "not a gitdir line\n");
+    expect(isGitRepo(orphan)).toBe(false);
+  });
+
+  it("resolves a relative `gitdir:` against the file's folder, as a submodule writes it", () => {
+    const superproject = join(scratch, "super");
+    const modules = join(superproject, ".git", "modules", "lib");
+    mkdirSync(modules, { recursive: true });
+    writeFileSync(join(modules, "HEAD"), "0123456789abcdef0123456789abcdef01234567\n");
+    const sub = join(superproject, "lib");
+    mkdirSync(sub);
+    writeFileSync(join(sub, ".git"), "gitdir: ../.git/modules/lib\n");
+    expect(isGitRepo(sub)).toBe(true);
+  });
+
+  it("walks past a broken root `.git` to the repositories below it", () => {
+    // Counting the broken root as a repository short-circuited the walk.
+    const container = join(scratch, "container");
+    mkdirSync(container);
+    makeBrokenGitDir(container);
+    makeRepo(join(container, "service"));
+    const found = discoverGitRepos(container);
+    expect(found.rootIsRepo).toBe(false);
+    expect(found.repos.map((r) => r.relative)).toEqual(["service"]);
   });
 });
 
