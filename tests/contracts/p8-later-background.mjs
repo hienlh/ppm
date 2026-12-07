@@ -34,8 +34,8 @@ async function openChat(side, title) {
     // The way PPM's own `later` messages are sent (a spec approval, `send_project_turn`): no owner.
     later: (content) => ws.send(JSON.stringify({ type: "message", content, priority: "later", clientMessageId: crypto.randomUUID() })),
     // A headless turn the `rest` caller owns.
-    rest: async (content) => {
-      const r = await call(side, `/api/project/bgq/chat/sessions/${sess}/messages`, "POST", { content, priority: "later" });
+    rest: async (content, extra = {}) => {
+      const r = await call(side, `/api/project/bgq/chat/sessions/${sess}/messages`, "POST", { content, priority: "later", ...extra });
       return r.status === 202 ? 202 : `${r.status} ${r.body?.error ?? JSON.stringify(r.body)}`;
     },
     dones: () => frames.filter((f) => f.type === "done").length,
@@ -44,6 +44,7 @@ async function openChat(side, title) {
 
 const outcome = {};
 const gap = {};
+const gap16 = {};
 for (const side of ["ts", "rs"]) {
   const dir = `/scratch/proj-bgq-${side}`;
   mkdirSync(dir, { recursive: true });
@@ -108,9 +109,35 @@ for (const side of ["ts", "rs"]) {
   writeFileSync(`/scratch/bg-turn-release-${gtag}`, "1");
   await waitFor(() => texts(g.frames).includes("ok:g14-person"), "g14 person ran", 8000);
   await waitFor(() => gap[side] !== 202 || texts(g.frames).includes("ok:g14-rest"), "g14 rest ran", 8000);
+  // G16 (ppm/43): the turn is over, its background task runs, and a REST message asks for another effort than the
+  // CLI was started with. TS refuses it (the CLI would have to restart, killing the task); Rust queues it.
+  await waitFor(() => g.dones() >= 3, "g14 turns done", 5000);
+  gap16[side] = await g.rest("g16-picks", { effort: "low" });
   writeFileSync(`/scratch/bg-release-${gtag}`, "1");
   await waitFor(() => texts(g.frames).includes(`bg-followup:${gtag}`), "g14 followup", 8000);
   g.ws.close();
+
+  // A REST caller has places for 4 chats at once. A turn that has ended gives its place back even while its CLI
+  // stays up for a background task: four such chats leave room for a fifth.
+  const slots = [];
+  for (let n = 0; n < 4; n++) {
+    const stag = `slot${n}-${side}`;
+    for (const f of ["bg-open", "bg-turn-release", "bg-release"]) rmSync(`/scratch/${f}-${stag}`, { force: true });
+    const c = await openChat(side, `slot${n}`);
+    c.tag = stag;
+    c.accepted = await c.rest(`fixture-bg:${stag}`);
+    await waitFor(() => existsSync(`/scratch/bg-open-${stag}`), "slot turn open");
+    writeFileSync(`/scratch/bg-turn-release-${stag}`, "1");
+    c.turnDone = await waitFor(() => texts(c.frames).includes("bg-turn-done:"), "slot turn done");
+    slots.push(c);
+  }
+  const fifth = await openChat(side, "slot-fifth");
+  o.fifthAccepted = await fifth.rest("slot-fifth");
+  o.fifthRan = o.fifthAccepted === 202 && (await waitFor(() => texts(fifth.frames).includes("ok:slot-fifth"), "fifth ran", 8000));
+  o.slotTurnsOpen = slots.map((c) => [c.accepted, c.turnDone]);
+  for (const c of slots) writeFileSync(`/scratch/bg-release-${c.tag}`, "1");
+  for (const c of slots) await waitFor(() => texts(c.frames).includes(`bg-followup:${c.tag}`), "slot followup", 8000);
+  for (const c of [...slots, fifth]) c.ws.close();
 }
 
 for (const side of ["ts", "rs"]) {
@@ -121,10 +148,13 @@ for (const side of ["ts", "rs"]) {
   check(`${side}: a REST later message waits for the turn, then goes while the background task runs`,
     o.restMidAccepted === 202 && o.restAfterAccepted === 202 && o.restMidRanWhileTaskRuns && o.restAfterRanWhileTaskRuns && o.restMidCount === 1 && o.restAfterCount === 1, o);
   check(`${side}: the task's end reaches the chat once, after the queued messages`, o.followupRan && o.followupCount === 1 && o.order && o.queueEmpty, o);
+  check(`${side}: a REST turn that ended gives its place back while its background task runs`,
+    o.slotTurnsOpen.every(([a, d]) => a === 202 && d) && o.fifthAccepted === 202 && o.fifthRan, o);
 }
 check("ts and rs agree", JSON.stringify(outcome.ts) === JSON.stringify(outcome.rs), outcome.ts, outcome.rs);
 
 // Known gap G14 / ppm/43, kept out of the comparison until ppm/43 lands: then require gap.rs === gap.ts.
 check("ts: a REST message behind a turn already queued for a person is refused (BUSY_QUEUED)", gap.ts === "409 BUSY_QUEUED", gap.ts);
 console.log(`KNOWN GAP G14 / ppm/43: REST behind a person's queued turn — ts=${JSON.stringify(gap.ts)} rs=${JSON.stringify(gap.rs)}${gap.rs === gap.ts ? " (now agrees: drop this mark)" : ""}`);
+console.log(`KNOWN GAP G16 / ppm/43: REST with its own picks while a background task runs — ts=${JSON.stringify(gap16.ts)} rs=${JSON.stringify(gap16.rs)}${gap16.rs === gap16.ts ? " (now agrees: drop this mark)" : ""}`);
 finish("p8-later-background");

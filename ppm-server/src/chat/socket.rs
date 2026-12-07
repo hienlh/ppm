@@ -4830,6 +4830,10 @@ impl Turn {
         rx: &mut CommandInbox,
         cli: std::ffi::OsString,
     ) -> io::Result<()> {
+        // An extension's place for this message is held while its turn runs and given back when that turn ends (or
+        // this returns), not when the CLI does: a CLI kept up for a background task would hold it for hours (TS counts
+        // an extension's turn while it runs).
+        let mut first_slot = msg["_extension"].as_str().map(|owner| self.server.headless.held(owner, &self.id));
         if !is_valid_provider_session_id(Provider::Claude, &self.id) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid session id"));
         }
@@ -6274,6 +6278,7 @@ impl Turn {
                         if let Some(uuid)=last_assistant_uuid.take(){done["lastMessageUuid"]=json!(uuid);}
                         self.claude_done(done);
                         turn_budget=None;
+                        drop(first_slot.take());
                         if let Some((next_id,next))=steered.pop_front(){
                             self.take_queued();
                             self.store_mode(&next).await?;
@@ -6491,8 +6496,12 @@ async fn run(
             }};
             let result=if let Some(owner)=owner{
                 // Claude's budget runs inside the turn (`turn_budget`), since one CLI can carry turns of several owners.
-                let result=if provider==Provider::Claude {Ok(execute.await)} else {tokio::time::timeout(std::time::Duration::from_millis(budget),execute).await};
-                turn.server.headless.release(&owner,&turn.id);
+                // Claude gives the place back itself, when the message's turn ends.
+                let result=if provider==Provider::Claude {Ok(execute.await)} else {
+                    let result=tokio::time::timeout(std::time::Duration::from_millis(budget),execute).await;
+                    turn.server.headless.release(&owner,&turn.id);
+                    result
+                };
                 result.unwrap_or_else(|_|Err(io::Error::other(format!("Headless turn cancelled: exceeded the {}s wall-clock budget",budget/1000))))
             }else{execute.await};
             // The turn is over however it ended (TS empties `turnEvents` when its consumer ends too).
