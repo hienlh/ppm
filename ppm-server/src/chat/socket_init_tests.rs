@@ -80,6 +80,7 @@ async fn frames_before_the_handshake_answer_neither_fail_the_turn_nor_get_lost()
             server.vault.scrubber.clone(),
             Box::new(Vec::new),
         ))),
+        bash_spy_tasks: Default::default(),
     };
     server.chats.0.lock().unwrap().insert(
         format!("demo/{sid}"),

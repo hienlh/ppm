@@ -104,6 +104,7 @@ async fn run_turn(cli: &str, host_turns: bool) -> Rig {
             server.vault.scrubber.clone(),
             Box::new(Vec::new),
         ))),
+        bash_spy_tasks: Default::default(),
     };
     server.chats.0.lock().unwrap().insert(
         format!("demo/{sid}"),
