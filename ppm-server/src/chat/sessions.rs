@@ -16,19 +16,31 @@ pub fn routes() -> Router<Server> {
 async fn spec(State(server): State<Server>, Path((name, id)): Path<(String, String)>) -> api::Reply {
     api::db(server, move |db| {
         api::project_path(db, &name)?;
-        let binding = db.query_row(
-            "SELECT b.slug,b.task_id,CASE WHEN c.id IS NOT NULL THEN 'codex' WHEN s.id IS NOT NULL THEN 'claude' END FROM spec_session_bindings b
-             LEFT JOIN chat_sessions s ON s.id=b.session_id
-             LEFT JOIN codex_sessions c ON c.id=b.session_id OR c.thread_id=b.session_id
-             WHERE b.project=?1 AND (b.session_id=?2 OR c.thread_id=?2 OR c.id=?2)",
-            [name, id], |row| Ok(json!({
-                "slug": row.get::<_, String>(0)?,
-                "taskId": row.get::<_, Option<String>>(1)?,
-                "providerId": row.get::<_, Option<String>>(2)?,
-            })),
-        ).optional()?;
-        Ok(api::ok(json!(binding)))
+        Ok(api::ok(json!(spec_binding(db, &name, &id)?)))
     }).await
+}
+/// The spec a chat of `name` drives, by any id the chat has had, and the chat's provider (Codex, Antigravity, Cursor,
+/// `other_chat_providers`, else Claude): a spec names its chats by id only, and a tab opened without the provider would
+/// show the chat as Claude's.
+fn spec_binding(db: &rusqlite::Connection, name: &str, id: &str) -> rusqlite::Result<Option<Value>> {
+    db.query_row(
+        "SELECT b.slug,b.task_id,
+                CASE WHEN c.id IS NOT NULL THEN 'codex'
+                     WHEN a.id IS NOT NULL THEN 'antigravity'
+                     WHEN u.id IS NOT NULL THEN 'cursor'
+                     WHEN s.id IS NOT NULL THEN coalesce((SELECT provider FROM other_chat_providers WHERE id=s.id),'claude') END
+         FROM spec_session_bindings b
+         LEFT JOIN chat_sessions s ON s.id=b.session_id
+         LEFT JOIN codex_sessions c ON c.id=b.session_id OR c.thread_id=b.session_id
+         LEFT JOIN antigravity_sessions a ON a.id=b.session_id OR a.acp_id=b.session_id
+         LEFT JOIN cursor_sessions u ON u.id=b.session_id OR u.cli_id=b.session_id
+         WHERE b.project=?1 AND (b.session_id=?2 OR c.thread_id=?2 OR c.id=?2 OR a.acp_id=?2 OR a.id=?2 OR u.cli_id=?2 OR u.id=?2)",
+        [name, id], |row| Ok(json!({
+            "slug": row.get::<_, String>(0)?,
+            "taskId": row.get::<_, Option<String>>(1)?,
+            "providerId": row.get::<_, Option<String>>(2)?,
+        })),
+    ).optional()
 }
 async fn design(State(server): State<Server>, Path((name, id)): Path<(String, String)>) -> api::Reply {
     let home = server.home.clone();
@@ -782,6 +794,32 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0]["id"], "1234567éx");
         assert_eq!(sessions[0]["title"], "Antigravity 1234567é");
+    }
+
+    #[test]
+    fn spec_by_session_names_the_provider_of_agy_cursor_codex_and_claude_chats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("ppm-home");
+        let proj = tmp.path().join("demo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        let db = crate::storage::open(&home).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy().as_ref()]).unwrap();
+        for id in ["row-claude", "row-codex", "row-agy", "row-cur"] {
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Chat','2026-12-08T00:00:00.000Z')", [id]).unwrap();
+            db.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?1,'demo','spec-1',NULL)", [id]).unwrap();
+        }
+        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('row-codex','thread-1')", []).unwrap();
+        db.execute("INSERT INTO other_chat_providers(id,provider) VALUES('row-agy','antigravity'),('row-cur','cursor')", []).unwrap();
+        db.execute("INSERT INTO antigravity_sessions(id,acp_id) VALUES('row-agy','acp-1')", []).unwrap();
+        db.execute("INSERT INTO cursor_sessions(id,cli_id) VALUES('row-cur','cli-1')", []).unwrap();
+        let provider = |id: &str| spec_binding(&db, "demo", id).unwrap().map(|b| b["providerId"].clone());
+        assert_eq!(provider("row-claude"), Some(json!("claude")));
+        assert_eq!(provider("row-codex"), Some(json!("codex")));
+        assert_eq!(provider("thread-1"), Some(json!("codex")));
+        assert_eq!(provider("row-agy"), Some(json!("antigravity")));
+        assert_eq!(provider("row-cur"), Some(json!("cursor")));
+        assert_eq!(provider("nobody"), None);
     }
 
     #[test]
