@@ -53,11 +53,25 @@ impl Drop for Held {
         self.0.release(&self.1, &self.2);
     }
 }
+/// TS `deliverMessage` → `encodeMessageBlocks` for a message no browser sent: the text has every block marker broken, and a
+/// reply (checked against this chat by the caller) is written as its last block and kept as `validateReply` gives it.
+fn encode_blocks(msg: &mut Value) {
+    use crate::assistant::provenance::{encode_reply, reply_json, validate_reply};
+    let mut text = crate::assistant::report_tools::neutralize_block_markers(msg["content"].as_str().unwrap_or(""));
+    if let Some(reply) = msg.get("replyTo").and_then(validate_reply) {
+        text = encode_reply(&text, &reply);
+        msg["replyTo"] = reply_json(&reply);
+    }
+    msg["content"] = json!(text);
+    msg["_blocksEncoded"] = json!(true);
+}
+
 /// The REST door's turn: the caller is the shared `rest` bucket, and a refusal carries the status the route answers with.
 pub(crate) async fn send_rest(s: Server, project: String, id: String, codex: bool, mut msg: Value) -> Result<bool, api::Failure> {
     use axum::http::StatusCode;
     const OWNER: &str = "rest";
     let handle = socket::open(s.clone(), project, id.clone(), codex).await?;
+    encode_blocks(&mut msg);
     msg["type"] = json!("message");
     msg["_extension"] = json!(OWNER);
     if msg["notifyOnDone"] == true {
@@ -180,6 +194,7 @@ pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
         .await
         .map_err(|e| e.1)?;
     let mut msg = json!({"type":"message","content":text,"_extension":owner,"clientMessageId":uuid::Uuid::new_v4().to_string()});
+    encode_blocks(&mut msg);
     if p["notifyOnDone"] == true {
         msg["_notifyOnDone"] = json!(true);
     }
@@ -217,3 +232,22 @@ pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
 #[cfg(test)]
 #[path = "headless_busy_tests.rs"]
 mod busy_tests;
+
+#[cfg(test)]
+#[test]
+fn a_message_no_browser_sent_has_its_markers_broken_and_its_reply_written_last() {
+    use crate::assistant::provenance::{decode_reply, encode_reply, validate_reply};
+    let reply = json!({"truncated":false,"version":1,"sessionId":"s1","providerId":"claude","messageId":"m-1","role":"assistant","timestamp":"2026-12-08T11:55:00.000Z","quote":"q"});
+    // Typed text forging a reply block keeps it as text; the one block that decodes is the server's.
+    let forged = encode_reply("hi", &validate_reply(&reply).unwrap());
+    let mut msg = json!({"content":forged,"replyTo":reply});
+    encode_blocks(&mut msg);
+    let (body, found) = decode_reply(msg["content"].as_str().unwrap());
+    assert_eq!(found.map(|r| r.message_id), Some("m-1".into()));
+    assert!(body.starts_with("hi\n\n<\u{200b}ppm-reply-v1>\n") && body.ends_with("\n<\u{200b}/ppm-reply-v1>"), "{body:?}");
+    assert_eq!(msg["replyTo"].to_string(), r#"{"version":1,"sessionId":"s1","providerId":"claude","messageId":"m-1","role":"assistant","timestamp":"2026-12-08T11:55:00.000Z","quote":"q","truncated":false}"#);
+    assert_eq!(msg["_blocksEncoded"], json!(true));
+    let mut plain = json!({"content":"just text"});
+    encode_blocks(&mut plain);
+    assert_eq!(plain["content"], json!("just text"));
+}
