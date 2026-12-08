@@ -32,7 +32,8 @@ export interface StatusDeps {
   remoteDesktop?: () => Promise<RemoteDesktopLinks>;
 }
 
-/** The control pipe answers in milliseconds; a service that hangs must not hold the whole status. */
+/** Per control request (`hello`, then `status`): the pipe answers in milliseconds, and a service
+ *  that hangs must not hold the whole status for more than about three seconds. */
 const CONSOLE_HOST_STATUS_TIMEOUT_MS = 1_500;
 
 const isAlive = (pid: number): boolean => {

@@ -79,7 +79,16 @@ describe("offersTailscaleLink", () => {
   it("is shown on the relay where it asks for a code or turned someone away", () => {
     expect(offersTailscaleLink("relay", "needs-enroll")).toBe(true);
     expect(offersTailscaleLink("relay", "key-changed")).toBe(true);
-    expect(offersTailscaleLink("relay", "closed")).toBe(true);
+    expect(offersTailscaleLink("relay", "closed", "no-console-user")).toBe(true);
+    expect(offersTailscaleLink("relay", "closed", "auth-failed")).toBe(true);
+    expect(offersTailscaleLink("relay", "closed", "relay-disabled")).toBe(true);
+  });
+
+  it("is not shown after an ordinary close", () => {
+    expect(offersTailscaleLink("relay", "closed", "closed")).toBe(false);
+    expect(offersTailscaleLink("relay", "closed", null)).toBe(false);
+    expect(offersTailscaleLink("relay", "closed", "replaced")).toBe(false);
+    expect(offersTailscaleLink("relay", "closed", "version")).toBe(false);
   });
 
   it("is not shown while connecting or scanning, nor on the Tailscale page itself", () => {

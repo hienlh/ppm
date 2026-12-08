@@ -126,7 +126,7 @@ export function ConsoleHostRelayCode({ state, onRetry, onScan, onClose, ppmOrigi
               </div>
               <p className="text-center text-xs text-text-2">
                 Scan it with the new device&apos;s camera. It opens <span className="font-medium text-text">{displayHost(link)}</span> with the code filled in;
-                sign in to PPM there if asked, then enrol.
+                sign in to PPM there if asked, then enrol. Check that this is your PPM&apos;s address.
               </p>
               {needsTailscale(link) && (
                 <p className="text-center text-xs text-amber-600 dark:text-amber-400" data-testid="console-host-add-device-tailnet-note">
@@ -145,8 +145,8 @@ export function ConsoleHostRelayCode({ state, onRetry, onScan, onClose, ppmOrigi
           >
             {code}
           </p>
-          <p className="mt-1.5 text-xs text-text-2" data-testid="console-host-relay-code-expiry">
-            {relayCodeExpiry(state.expiresAt, Date.now())}. It works once.
+          <p className="mt-1.5 text-xs text-text-2">
+            <span data-testid="console-host-relay-code-expiry">{relayCodeExpiry(state.expiresAt, Date.now())}</span>. It works once.
           </p>
           {copied && !copied.ok && (
             <p className="mt-1 text-xs text-text-2">This browser would not copy it. Press and hold the {copied.what} to copy it.</p>

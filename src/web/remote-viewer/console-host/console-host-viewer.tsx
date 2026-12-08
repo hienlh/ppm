@@ -198,7 +198,8 @@ export function ConsoleHostViewer({
         />
       )}
       {files && <ConsoleHostFileDrop onSendFiles={files.onSendFiles} />}
-      <ConsoleHostRelayCode state={ch.relayCode} onRetry={ch.requestRelayCode} onScan={ch.scanForRelayCode} onClose={ch.dismissRelayCode} ppmOrigin={ppmOrigin} compact={mobile} />
+      {/* Keyed by the code: a new one starts with no "Copied" left over from the last. */}
+      <ConsoleHostRelayCode key={ch.relayCode.status === "ready" ? ch.relayCode.code : "pending"} state={ch.relayCode} onRetry={ch.requestRelayCode} onScan={ch.scanForRelayCode} onClose={ch.dismissRelayCode} ppmOrigin={ppmOrigin} compact={mobile} />
       {escape && <ConsoleHostEscape reason={escape} path={path} routes={escapeRoutes} onClose={() => setEscape(null)} compact={mobile} />}
       {overlays}
     </>

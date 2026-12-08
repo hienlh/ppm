@@ -538,7 +538,8 @@ try {
 
     // The copied link, pointed at the mock's relay page in place of the stand-in HTTPS name: what a
     // second device's camera opens.
-    const relayLink = (issued.link ?? `${PPM_PUBLIC}/?consoleHostEnrol=relay#code=${issuedPlain}`).replace(`${PPM_PUBLIC}/`, `${ORIGIN}/relay/`);
+    // No fallback: without a copied link the steps below must fail, not test a hand-built one.
+    const relayLink = (issued.link ?? "about:blank").replace(`${PPM_PUBLIC}/`, `${ORIGIN}/relay/`);
     const second = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const secondPage = await second.newPage();
     await authenticatorFor(second, secondPage);

@@ -180,7 +180,7 @@ function ConsoleHostBox({ legacy, onClose, onOpenWindow }: {
             <RotateCw className="size-3.5" />Try again
           </Button>
           {/* Every reason here comes down to "use a device on your tailnet": say where. */}
-          <ConsoleHostTailscaleLink origin={origin} title="Open it over Tailscale" className="w-full max-w-sm" />
+          <ConsoleHostTailscaleLink origin={origin} title="On a device with Tailscale" className="w-full max-w-sm" />
         </Panel>
       )}
     </div>

@@ -74,10 +74,17 @@ export interface ConsoleHostGateProps {
   tailscaleOrigin?: string | null;
 }
 
-/** Whether the relay's screen in `state` offers the Tailscale address: everywhere it asks for a code
- *  or turned the person away, not while connecting or waiting for a scan that should just work. */
-export function offersTailscaleLink(path: Path, state: TransportState): boolean {
-  return path === "relay" && (state === "needs-enroll" || state === "key-changed" || state === "closed");
+/** Closings that are not a problem with getting in: the person or another device ended it, or the
+ *  page only needs a reload. Those screens do not need another way in. */
+const PLAIN_CLOSE = new Set(["closed", "replaced", "version"]);
+
+/** Whether the relay's screen offers the Tailscale address: where it asks for a code or turned the
+ *  person away, not while connecting, waiting for a scan that should just work, or after an
+ *  ordinary close. */
+export function offersTailscaleLink(path: Path, state: TransportState, detail: string | null = null): boolean {
+  if (path !== "relay") return false;
+  if (state === "closed") return !PLAIN_CLOSE.has(detail ?? "closed");
+  return state === "needs-enroll" || state === "key-changed";
 }
 
 export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onReconnect, preferScan, tailscaleOrigin }: ConsoleHostGateProps) {
@@ -175,7 +182,7 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
         {(error || ((state === "ready-to-scan" || state === "needs-enroll") && detail)) && (
           <p className="text-destructive" role="alert" data-testid="console-host-gate-error">{error ?? detail}</p>
         )}
-        {offersTailscaleLink(path, state) && (
+        {offersTailscaleLink(path, state, detail) && (
           <ConsoleHostTailscaleLink
             origin={tailscaleOrigin}
             title={state === "closed" ? "Another way in: over Tailscale" : "Or enrol over Tailscale"}
