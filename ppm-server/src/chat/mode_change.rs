@@ -297,22 +297,8 @@ fn known(db: &rusqlite::Connection, project: &str, id: &str) -> rusqlite::Result
         None if assistant => (id.to_owned(), crate::assistant::sessions::PROJECT.into()),
         None => return Ok(None),
     };
-    let exists = |sql: &str| db.query_row(sql, [id], |r| r.get::<_, bool>(0));
-    let provider = if exists("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)")?
-        || exists("SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE id=?1 AND provider='codex')")?
-    {
-        "codex".to_owned()
-    } else {
-        db.query_row(
-            "SELECT o.provider FROM other_chat_providers o
-             LEFT JOIN antigravity_sessions a ON a.id=o.id LEFT JOIN cursor_sessions c ON c.id=o.id
-             WHERE o.id=?1 OR a.acp_id=?1 OR c.cli_id=?1",
-            [id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .unwrap_or_else(|| "claude".into())
-    };
+    // The provider PPM recorded for the chat, by its own id or its provider's (`basic::sessions::chat_provider`).
+    let provider = crate::basic::sessions::chat_provider(db, id).unwrap_or("claude").to_owned();
     // `getSessionTitle(id) || id`: only the title PPM persisted (a rename, a first message, a title a tool set). The
     // title a chat was created with lives in its provider's memory in the reference until one of those happens, so a
     // fresh chat answers its id here.

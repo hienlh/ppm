@@ -228,11 +228,16 @@ async fn fork_with_cli(s: Server, name: String, source: String, raw: Option<Stri
     let provider = q.get("providerId").cloned().unwrap_or_else(|| "claude".into());
     let is_edit = q.get("mode").is_some_and(|m| m == "edit");
     let message_id = json_body(&body).ok().and_then(|b| b["messageId"].as_str().filter(|m| !m.is_empty()).map(str::to_string));
+    // TS asks the provider registry, so every provider a chat can run on is accepted here; only Claude and Codex fork at a message.
     let codex = match provider.as_str() {
-        "claude" => false,
+        "claude" | "antigravity" | "cursor" | "mock" => false,
         "codex" => true,
         _ => return Err(not_found("Provider not found")),
     };
+    // provider-lint: allow(TS chat.ts:659 `!provider.forkAtMessage`: only the Claude and Codex providers define forkAtMessage)
+    if message_id.is_some() && !matches!(provider.as_str(), "claude" | "codex") {
+        return Err(failed(StatusCode::BAD_REQUEST, "Provider does not support forking"));
+    }
     let codex_fork = match (codex, message_id.as_deref()) {
         (true, Some(message)) => Some(fork_codex_thread(&s, &name, &source, message, cli).await?),
         _ => None,
@@ -290,11 +295,10 @@ async fn fork_with_cli(s: Server, name: String, source: String, raw: Option<Stri
                 (new_id, now.clone())
             } else if assistant {
                 let new_id = uuid::Uuid::new_v4().to_string();
-                let provider = if codex { "codex" } else { "claude" };
                 tx.execute("INSERT INTO assistant_sessions VALUES(?1,?2,?3,?4)", rusqlite::params![new_id, provider, title, now])?;
                 (new_id, now.clone())
             } else {
-                crate::chat::sessions::insert_session(&tx, &name, &title, codex)?
+                crate::schedules::insert_provider_session(&tx, &name, &title, &provider)?
             };
             if let Some(t) = &inherited {
                 tx.execute("INSERT INTO session_titles(session_id,title) VALUES (?1,?2) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title", rusqlite::params![id, t])?;
@@ -322,7 +326,6 @@ async fn fork_with_cli(s: Server, name: String, source: String, raw: Option<Stri
                 log_warn!("chat", "recordBranch failed: {e}");
             }
         }
-        let provider = if codex { "codex" } else { "claude" };
         let shown = if message_id.is_some() { now } else { created_at };
         Ok(json!({"id": id, "providerId": provider, "title": title, "projectName": name, "projectPath": path, "createdAt": shown, "forkedFrom": source}))
     })

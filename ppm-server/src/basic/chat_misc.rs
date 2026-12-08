@@ -75,6 +75,7 @@ async fn models(State(s): State<Server>, Path((name, provider)): Path<(String, S
 async fn prewarm(State(s): State<Server>, Path(name): Path<String>, body: Bytes) -> Result<(StatusCode, Json<Value>), Failure> {
     let path = project_exists(&s, name.clone()).await?;
     let body: Value = serde_json::from_slice(&body).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    // provider-lint: allow(TS chat.service.ts:261 prewarm: only the Claude provider defines prewarm(), so a spare starts for it alone)
     if body["providerId"].as_str().is_none_or(|p| p == "claude") {
         tokio::spawn(crate::chat::claude_spare::prewarm(s, name, PathBuf::from(path), body));
     }
@@ -86,8 +87,17 @@ async fn prewarm(State(s): State<Server>, Path(name): Path<String>, body: Bytes)
 struct Known {
     project: String,
     project_path: String,
-    codex: bool,
+    /// The provider the chat runs on (`basic::sessions::row_provider`; an Assistant-only row says it itself).
+    provider: &'static str,
     thread: Option<String>,
+}
+
+impl Known {
+    /// Whether the transcript is a Codex rollout. TS `resolveSessionJsonlPath` splits on exactly this: Codex's rollout, else a Claude JSONL.
+    fn is_codex(&self) -> bool {
+        // provider-lint: allow(TS chat.ts:~700 resolveSessionJsonlPath: `providerId === "codex"` picks the rollout, every other provider reads the Claude folder)
+        self.provider == "codex"
+    }
 }
 
 /// The chat as PPM stores it: its project, that project's folder, whether Codex runs it, and its thread id.
@@ -95,20 +105,21 @@ fn known(c: &Connection, home: &std::path::Path, id: &str) -> rusqlite::Result<O
     let assistant_path = assistant_work_dir(home).to_string_lossy().into_owned();
     if let Some(found) = c
         .query_row(
-            "SELECT coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END), coalesce(p.path,?2), x.id IS NOT NULL, x.thread_id
+            "SELECT coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END), coalesce(p.path,?2), s.id, x.thread_id
              FROM chat_sessions s LEFT JOIN projects p ON p.name=s.project LEFT JOIN codex_sessions x ON x.id=s.id
              WHERE s.id=?1 OR x.thread_id=?1 LIMIT 1",
             rusqlite::params![id, assistant_path],
-            |r| Ok(Known { project: r.get(0)?, project_path: r.get(1)?, codex: r.get(2)?, thread: r.get(3)? }),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)),
         )
         .optional()?
     {
-        return Ok(Some(found));
+        let (project, project_path, row, thread) = found;
+        return Ok(Some(Known { project, project_path, provider: crate::basic::sessions::row_provider(c, &row), thread }));
     }
     c.query_row(
-        "SELECT '__assistant__', ?2, provider='codex', NULL FROM assistant_sessions WHERE id=?1 LIMIT 1",
+        "SELECT '__assistant__', ?2, provider, NULL FROM assistant_sessions WHERE id=?1 LIMIT 1",
         rusqlite::params![id, assistant_path],
-        |r| Ok(Known { project: r.get(0)?, project_path: r.get(1)?, codex: r.get(2)?, thread: r.get(3)? }),
+        |r| Ok(Known { project: r.get(0)?, project_path: r.get(1)?, provider: crate::basic::sessions::provider_named(&r.get::<_, String>(2)?), thread: r.get(3)? }),
     )
     .optional()
 }
@@ -150,22 +161,24 @@ fn locate(stored: &str, id: &str) -> Transcript {
 }
 
 /// The transcript of a chat by its id, Claude's by folder and Codex's by rollout.
-pub(crate) fn transcript_of(c: &Connection, home: &std::path::Path, id: &str) -> rusqlite::Result<(Transcript, String, bool)> {
+pub(crate) fn transcript_of(c: &Connection, home: &std::path::Path, id: &str) -> rusqlite::Result<(Transcript, String, &'static str)> {
     let k = known(c, home, id)?;
+    // TS `getSessionProvider(id) ?? "claude"`, which the debug panel shows.
+    let provider = k.as_ref().map_or("claude", |k| k.provider);
     let stored = k.as_ref().map(|k| k.project_path.clone()).unwrap_or_default();
-    if k.as_ref().is_some_and(|k| k.codex) {
+    if k.as_ref().is_some_and(Known::is_codex) {
         let thread = k.as_ref().and_then(|k| k.thread.clone()).unwrap_or_else(|| id.to_owned());
         let found = crate::chat::rollout::find(&thread).or_else(|| crate::chat::rollout::find(id));
         let dir = found.as_ref().and_then(|f| f.parent()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        return Ok((Transcript { exists: found.is_some(), file: found, dir }, stored, true));
+        return Ok((Transcript { exists: found.is_some(), file: found, dir }, stored, provider));
     }
-    Ok((locate(&stored, id), stored, false))
+    Ok((locate(&stored, id), stored, provider))
 }
 
 async fn debug(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
     let session = id.clone();
     let home = s.home.clone();
-    let (t, stored, codex) = db(s, move |c| {
+    let (t, stored, provider) = db(s, move |c| {
         chat_project_path(c, &home, &name)?;
         Ok(transcript_of(c, &home, &id)?)
     })
@@ -187,7 +200,7 @@ async fn debug(State(s): State<Server>, Path((name, id)): Path<(String, String)>
     }
     let path = if t.exists { t.file.as_ref().map(|f| json!(f.to_string_lossy())).unwrap_or(Value::Null) } else { Value::Null };
     Ok(ok(json!({
-        "ppmSessionId": session, "sdkSessionId": session, "providerId": if codex { "codex" } else { "claude" }, "sessionId": session,
+        "ppmSessionId": session, "sdkSessionId": session, "providerId": provider, "sessionId": session,
         "jsonlPath": path, "jsonlDir": t.dir, "projectPath": stored, "jsonlSizeBytes": size, "jsonlLines": lines,
     })))
 }
@@ -244,7 +257,8 @@ async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String
         if !truthy(&body["accountId"]) {
             return Err(bad("accountId is required"));
         }
-        let provider=if known(c,&home,&id)?.is_some_and(|k|k.codex){"codex"}else{"claude"};
+        // TS: `getSessionProvider(id) ?? "claude"`.
+        let provider=known(c,&home,&id)?.map_or("claude",|k|k.provider);
         let account_id=body["accountId"].as_str().unwrap_or_default();
         if let Some(expected)=body.get("expectedAccountId") {
             let current=crate::accounts::session_status::read(c,&id,provider)?;
@@ -297,7 +311,7 @@ async fn side_question(State(s): State<Server>, Path((name, id)): Path<(String, 
     let (project, session) = (name.clone(), id.clone());
     let codex = db(s, move |c| {
         chat_project_path(c, &home, &name)?;
-        Ok(known(c, &home, &id)?.is_some_and(|k| k.codex))
+        Ok(known(c, &home, &id)?.is_some_and(|k| k.is_codex()))
     })
     .await?;
     if codex {

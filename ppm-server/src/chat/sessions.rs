@@ -19,16 +19,12 @@ async fn spec(State(server): State<Server>, Path((name, id)): Path<(String, Stri
         Ok(api::ok(json!(spec_binding(db, &name, &id)?)))
     }).await
 }
-/// The spec a chat of `name` drives, by any id the chat has had, and the chat's provider (Codex, Antigravity, Cursor,
-/// `other_chat_providers`, else Claude): a spec names its chats by id only, and a tab opened without the provider would
+/// The spec a chat of `name` drives, by any id the chat has had, and the chat's provider (`row_provider`): a spec names its chats by id only, and a tab opened without the provider would
 /// show the chat as Claude's.
 fn spec_binding(db: &rusqlite::Connection, name: &str, id: &str) -> rusqlite::Result<Option<Value>> {
     db.query_row(
         "SELECT b.slug,b.task_id,
-                CASE WHEN c.id IS NOT NULL THEN 'codex'
-                     WHEN a.id IS NOT NULL THEN 'antigravity'
-                     WHEN u.id IS NOT NULL THEN 'cursor'
-                     WHEN s.id IS NOT NULL THEN coalesce((SELECT provider FROM other_chat_providers WHERE id=s.id),'claude') END
+                coalesce(c.id,a.id,u.id,s.id)
          FROM spec_session_bindings b
          LEFT JOIN chat_sessions s ON s.id=b.session_id
          LEFT JOIN codex_sessions c ON c.id=b.session_id OR c.thread_id=b.session_id
@@ -38,7 +34,8 @@ fn spec_binding(db: &rusqlite::Connection, name: &str, id: &str) -> rusqlite::Re
         [name, id], |row| Ok(json!({
             "slug": row.get::<_, String>(0)?,
             "taskId": row.get::<_, Option<String>>(1)?,
-            "providerId": row.get::<_, Option<String>>(2)?,
+            // The chat's row, if PPM has one: its provider is `row_provider`'s to say.
+            "providerId": row.get::<_, Option<String>>(2)?.map(|chat| crate::basic::sessions::row_provider(db, &chat)),
         })),
     ).optional()
 }
@@ -286,23 +283,22 @@ pub(crate) fn list_sessions_inner(
             EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)),
             (SELECT json_object('id',t.id,'name',t.name,'color',t.color) FROM session_tags stg JOIN project_tags t ON t.id=stg.tag_id WHERE stg.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)),
             (SELECT state FROM session_archive ar WHERE ar.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)),
-            coalesce(o.provider,a.provider,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END),
+            coalesce(a.provider,''),
             s.rowid,
-            bp.path
+            bp.path,
+            s.id
             FROM chat_sessions s
             LEFT JOIN assistant_sessions a ON a.id=s.id
             LEFT JOIN codex_sessions c ON s.id=c.id
             LEFT JOIN antigravity_sessions ag ON s.id=ag.id
             LEFT JOIN cursor_sessions cur ON s.id=cur.id
-            LEFT JOIN other_chat_providers o ON o.id=s.id
             LEFT JOIN session_titles st ON st.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)
             LEFT JOIN chat_session_backing_paths bp ON bp.id=s.id
             WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1
-              AND (?2 IS NULL OR ?2=coalesce(o.provider,a.provider,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END))
             ORDER BY 5 DESC,s.created DESC,s.rowid DESC",
     )?;
     let db_rows: Vec<DbSessionRow> = query
-        .query_map(rusqlite::params![name, provider_filter], |r| {
+        .query_map(rusqlite::params![name], |r| {
             let tag = r
                 .get::<_, Option<String>>(5)?
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -315,12 +311,19 @@ pub(crate) fn list_sessions_inner(
                 pinned: r.get(4)?,
                 tag,
                 archive: r.get(6)?,
-                provider: r.get(7)?,
+                // An Assistant session says its provider itself; any other chat's is `row_provider`'s to say.
+                provider: match r.get::<_, String>(7)? {
+                    own if !own.is_empty() => own,
+                    _ => crate::basic::sessions::row_provider(db, &r.get::<_, String>(10)?).to_owned(),
+                },
                 rowid: r.get(8)?,
                 backing_path: r.get::<_, Option<String>>(9)?.filter(|p| !p.is_empty()),
             })
         })?
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|r| provider_filter.is_none_or(|wanted| wanted == r.provider))
+        .collect();
 
     let has_claude = db_rows.iter().any(|r| r.provider == "claude");
     let has_codex = db_rows.iter().any(|r| r.provider == "codex");

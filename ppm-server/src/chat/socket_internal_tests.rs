@@ -800,7 +800,7 @@ async fn internal_chats_open_only_through_the_folder_opener() {
     assert!(server.chats.handle(&format!("{internal}/{sid}")).is_none());
     // Neither a project nor the Assistant owns it.
     assert!(open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.is_err());
-    assert!(open_assistant(server.clone(), sid.clone(), false).await.is_err());
+    assert!(open_assistant(server.clone(), sid.clone(), "claude").await.is_err());
     // The folder opener refuses a project's chat, and opens the internal one.
     let project_chat = new_chat(&server);
     assert!(open_in_folder(server.clone(), project_chat, OpenPolicy::Folder(loose.clone()), "x".into()).await.is_err());

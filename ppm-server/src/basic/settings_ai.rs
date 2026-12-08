@@ -118,11 +118,7 @@ async fn install_skill(State(s): State<Server>) -> Reply {
         .flatten()
         .filter(|r| r["supportsDesignInstructions"] == true)
     {
-        let rt = if row["id"].as_str() == Some("codex") {
-            "codex"
-        } else {
-            "claude"
-        };
+        let rt = if row["id"].as_str() == Some("codex") { "codex" } else { "claude" }; // provider-lint: allow(TS design-settings.ts:104 a design chat runs on two skill runtimes only: a provider with its own skill list is codex's, any other Claude's)
         if !runtimes.iter().any(|x| x == rt) {
             runtimes.push(rt.to_string());
         }

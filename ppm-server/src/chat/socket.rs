@@ -3548,8 +3548,8 @@ async fn open_with_grant_scope(s:Server,project:String,session:String,requested:
 }
 #[cfg(test)]
 static HANDOVER_GAP:std::sync::Mutex<Option<(String,Arc<tokio::sync::Notify>,Arc<tokio::sync::Notify>)>>=std::sync::Mutex::new(None);
-pub(super) async fn open(s:Server,project:String,session:String,requested_codex:bool)->Result<Handle,api::Failure>{
-    open_session(s,project,session,if requested_codex { Provider::Codex } else { Provider::Claude },OpenPolicy::Any).await
+pub(super) async fn open(s:Server,project:String,session:String,provider:&str)->Result<Handle,api::Failure>{
+    open_session(s,project,session,Provider::from_param(Some(provider)),OpenPolicy::Any).await
 }
 
 /// The text `Lifecycle::UserMessage` carries for `msg`. A browser's message already ends in its reply block
@@ -4209,8 +4209,8 @@ pub(crate) async fn open_for_delivery_provider(s: Server, project: String, sessi
     open_session(s, project, session, Provider::from_param(Some(provider_id)), OpenPolicy::ExistingProject { allow_design: false }).await.map(DeliveryChat)
 }
 
-pub(crate) async fn open_assistant(s:Server, session:String, codex:bool)->Result<DeliveryChat,api::Failure>{
-    open_session(s,"__assistant__".into(),session,if codex { Provider::Codex } else { Provider::Claude },OpenPolicy::Any).await.map(DeliveryChat)
+pub(crate) async fn open_assistant(s:Server, session:String, provider:&str)->Result<DeliveryChat,api::Failure>{
+    open_session(s,"__assistant__".into(),session,Provider::from_param(Some(provider)),OpenPolicy::Any).await.map(DeliveryChat)
 }
 
 pub(crate) async fn send_project_turn(s:Server,project:String,session:String,text:String)->Result<bool,api::Failure>{
@@ -4367,11 +4367,10 @@ async fn open_session_inner(s:Server,project:String,session:String,requested:Pro
         let canonical_ag:Option<String>=db.query_row("SELECT id FROM antigravity_sessions WHERE acp_id=?",[&session],|r|r.get(0)).optional()?;
         let canonical_cur:Option<String>=db.query_row("SELECT id FROM cursor_sessions WHERE cli_id=?",[&session],|r|r.get(0)).optional()?;
         let session=canonical_codex.or(canonical_ag).or(canonical_cur).unwrap_or(session);
-        let other_provider:Option<String>=db.query_row("SELECT provider FROM other_chat_providers WHERE id=?",[&session],|r|r.get::<_,String>(0)).optional()?;
-        if let Some(ref provider) = other_provider {
-            if provider != "antigravity" && provider != "cursor" {
-                return Err(api::bad(format!("Chat transport for provider \"{provider}\" is unavailable")));
-            }
+        // The provider PPM recorded for this chat (`row_provider` is the one door that infers it from the tables).
+        let kind=crate::basic::sessions::row_provider(db,&session);
+        if kind=="mock" {
+            return Err(api::bad(format!("Chat transport for provider \"{kind}\" is unavailable")));
         }
         let assistant=db.query_row("SELECT provider,title FROM assistant_sessions WHERE id=?",[&session],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
         // `__internal__` is no project to every door but the folder opener (`chat::internal`); there the row must be internal.
@@ -4410,11 +4409,6 @@ async fn open_session_inner(s:Server,project:String,session:String,requested:Pro
                 Err(e) => return Err(e),
             }
         };
-        let registered_codex=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
-        let registered_ag=other_provider.as_deref() == Some("antigravity")
-            || db.query_row("SELECT EXISTS(SELECT 1 FROM antigravity_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
-        let registered_cur=other_provider.as_deref() == Some("cursor")
-            || db.query_row("SELECT EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
         let row:Option<(String,String)>=db.query_row(
             "SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END),title FROM chat_sessions WHERE id=?",[&session],
             |r| Ok((r.get(0)?,r.get(1)?))
@@ -4436,16 +4430,11 @@ async fn open_session_inner(s:Server,project:String,session:String,requested:Pro
         }
         let provider = if let Some((ref p, _)) = assistant {
             Provider::from_param(Some(p.as_str()))
-        } else if registered_codex {
-            Provider::Codex
-        } else if registered_ag {
-            Provider::Antigravity
-        } else if registered_cur {
-            Provider::Cursor
-        } else if row.is_none() {
+        } else if kind=="claude" && row.is_none() {
+            // Nothing recorded for the id: the opener's request decides.
             requested
         } else {
-            Provider::Claude
+            Provider::from_param(Some(kind))
         };
         let provider_valid = is_valid_provider_session_id(provider, &session);
         let has_owned_row = row.is_some();

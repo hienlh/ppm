@@ -146,7 +146,7 @@ pub(crate) fn smart_decision_for(server: &Server, chat: &SmartChat<'_>, tool: &s
     if chat.design && !bypass {
         return None;
     }
-    if chat.provider == "codex" {
+    if chat.provider == "codex" { // provider-lint: allow(TS chat-smart-approval.ts:57 only Codex hands PPM every untrusted call to check; every other provider's calls are judged as they are)
         if let Some(reason) = uncheckable(tool, input) {
             return Some(SmartDecision::Ask { hard_limits: Vec::new(), reason: reason.into() });
         }
@@ -155,7 +155,7 @@ pub(crate) fn smart_decision_for(server: &Server, chat: &SmartChat<'_>, tool: &s
     let call = claude_smart_call(tool, input, None);
     let facts = smart_facts_for(&call, &settings, Some(chat.project_path), None, Some(&server.home));
     // Codex brings every untrusted command and MCP call to PPM in Bypass; Claude only hard limits.
-    Some(decide_smart(&facts, chat.mode, chat.provider == "codex"))
+    Some(decide_smart(&facts, chat.mode, chat.provider == "codex")) // provider-lint: allow(TS chat-smart-approval.ts:61 `bypassAsksForEverything: chat.providerId === "codex"`)
 }
 
 /// `hardLimitsInBypass()` with the server's database: unreadable settings are Bypass as the user
