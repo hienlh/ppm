@@ -87,7 +87,7 @@ impl Access{
     }
     pub(crate) fn path(&self)->&str{self.file.path().to_str().unwrap()}
     pub(crate) fn configure(&self,cmd:&mut tokio::process::Command){cmd.env("PPM_ASSISTANT_MCP_TOKEN",&self.token);}
-    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":enabled_tool_names(),"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
+    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":enabled_tool_names(),"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":ASSISTANT_MCP_TIMEOUT_MS.div_ceil(1000)})}
 }
 
 /// Built-in `ppm-assistant` HTTP timeout (`ASSISTANT_MCP_TIMEOUT_MS` in
@@ -437,6 +437,16 @@ pub(super) fn bounded_json(mut value:Value, list_key:Option<&str>)->String{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Codex: `Math.ceil(ASSISTANT_MCP_TIMEOUT_MS / 1000)` (codex-thread-params.ts:211), not 1800: an approval
+    // wait inside an Assistant call is not to be cut after 30 minutes.
+    #[test]
+    fn codex_assistant_server_names_the_ts_tool_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let access = Access::new(&s, "sess").unwrap();
+        assert_eq!(access.config()["tool_timeout_sec"], json!(2_147_484u64));
+    }
 
     fn mem_db() -> rusqlite::Connection {
         let db = rusqlite::Connection::open_in_memory().unwrap();
