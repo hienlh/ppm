@@ -1518,7 +1518,6 @@ async fn reconnect_mcp_server(controller: Option<crate::claude::Controller>, nam
     all["mcpServers"].as_array()?.iter().find(|s| s["name"] == name)?["status"].as_str().map(str::to_owned)
 }
 
-/// Extracts `msg.status ?? msg.patch?.status` matching `claude-agent-sdk.ts:2218`.
 /// TS `claude-agent-sdk.ts` ("prompt_suggestion"): the CLI's guess at the next prompt (`promptSuggestions`), written
 /// after a turn's `result`, as the event `ws/chat.ts` broadcasts; a blank or missing one is none.
 fn prompt_suggestion_event(frame: &Value) -> Option<Value> {
@@ -1526,6 +1525,7 @@ fn prompt_suggestion_event(frame: &Value) -> Option<Value> {
     (!suggestion.is_empty()).then(|| json!({"type":"prompt_suggestion","suggestion":suggestion}))
 }
 
+/// Extracts `msg.status ?? msg.patch?.status` matching `claude-agent-sdk.ts:2218`.
 fn task_status(frame: &Value) -> Option<&str> {
     frame["status"]
         .as_str()
