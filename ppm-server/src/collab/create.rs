@@ -138,7 +138,7 @@ async fn create_manager(
         }
         let aset = crate::assistant::settings::current(db)?;
         let perm_mode = aset["manager_default_mode"].as_str().unwrap_or("default").to_owned();
-        let minutes = ai["session_collab"]["waitTimeoutMinutes"].as_u64().unwrap_or(10);
+        let minutes = super::collab_setting(&ai, "waitTimeoutMinutes") as u64;
         Ok((parent, target_project, target_path, perm_mode, minutes))
     })
     .await?;
@@ -421,7 +421,7 @@ where
         let design = resolve_design(&state, &target_project, &target_path, &provider, requested_design.as_ref())?;
         let role=requested_role.as_ref().map(|v|crate::org::role::Role::parse(db,&target_project,&parent.id,is_assistant,v)).transpose()?;
         let settings=&ai["session_collab"];
-        let max=settings["maxDepth"].as_i64().unwrap_or(3);
+        let max=super::collab_setting(&ai,"maxDepth");
         let depth=if is_assistant { 0 } else {
             db.query_row("WITH RECURSIVE parents(id,d) AS (SELECT ?1,1 UNION ALL SELECT p.parent,d+1 FROM chat_spawns p JOIN parents ON p.child=parents.id WHERE d<=64) SELECT max(d) FROM parents",[&parent.original],|r|r.get::<_,i64>(0))?
         };
@@ -461,7 +461,7 @@ where
             && perm_mode == "bypassPermissions"
             && !pm::project_bypass_allowed(db, &target_project);
         let ask=is_assistant || (settings["askBeforeCreate"]!=false && !db.query_row("SELECT EXISTS(SELECT 1 FROM collab_create_grants WHERE session=?)",[&parent.original],|r|r.get::<_,bool>(0))?);
-        let max=settings["maxRunningSpawned"].as_u64().unwrap_or(5) as usize;
+        let max=super::collab_setting(&ai,"maxRunningSpawned") as usize;
         let mut q=db.prepare("SELECT child FROM chat_spawns JOIN chat_sessions s ON s.id=child WHERE s.project=?")?;
         let mut slots=state.spawn_slots.0.lock().unwrap();
         let pending=slots.entry(target_project.clone()).or_default();
@@ -470,7 +470,7 @@ where
         if active.len()>=max{return Err(api::bad(format!("{max} AI-created sessions of this project are already running, the most the user allows at once. Wait for one to finish (session_status shows which), or do the work yourself.")))}
         pending.insert(reserved.clone());drop(slots);
         let slot=Reservation{slots:state.spawn_slots.clone(),project:target_project.clone(),id:reserved,handed_off:false};
-        Ok((parent,target_project,provider,perm_mode,mode_source,more_rights,bypass_unallowed,depth,ask,settings["waitTimeoutMinutes"].as_u64().unwrap_or(10),design,role,slot))
+        Ok((parent,target_project,provider,perm_mode,mode_source,more_rights,bypass_unallowed,depth,ask,super::collab_setting(&ai,"waitTimeoutMinutes") as u64,design,role,slot))
     }).await?;
     let inherited = if is_assistant { json!({}) } else { s.chats.collab_status(&project, &parent.original) };
     let model = args["model"].as_str().map(str::trim).or_else(|| {

@@ -140,10 +140,7 @@ impl State {
 /// `maxAutoMessagesPerPair` of the AI settings as the reference resolves it: a finite number rounded and held to 1..200,
 /// anything else the default 20.
 pub(super) fn pair_limit(ai: &Value) -> i64 {
-    match ai["session_collab"]["maxAutoMessagesPerPair"].as_f64().filter(|n| n.is_finite()) {
-        Some(n) => ((n + 0.5).floor() as i64).clamp(1, 200),
-        None => 20,
-    }
+    crate::collab::collab_setting(ai, "maxAutoMessagesPerPair")
 }
 
 /// Counts one wake of the project's manager, or says why it may not go. A wake the user asked for (`by_user`) first lifts
