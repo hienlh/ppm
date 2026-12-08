@@ -122,6 +122,12 @@ Bun.serve<WsData>({
       hosts[(url.searchParams.get("path") ?? "direct") as Path].byeAll(url.searchParams.get("reason") ?? "closed");
       return Response.json({ ok: true });
     }
+    if (url.pathname === "/mock/console" && req.method === "POST") {
+      const host = hosts.relay;
+      host.console = (url.searchParams.get("state") ?? "present") as typeof host.console;
+      host.reclaimFails = url.searchParams.get("fail") === "1";
+      return Response.json({ ok: true });
+    }
     if (url.pathname === "/mock/events") {
       return Response.json(hosts[(url.searchParams.get("path") ?? "direct") as Path].events);
     }

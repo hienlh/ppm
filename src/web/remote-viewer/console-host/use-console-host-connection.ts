@@ -16,7 +16,7 @@ import { useH264CanvasDecoder } from "../use-h264-canvas-decoder";
 import { useOpusAudioPlayer } from "../use-opus-audio-player";
 import { CLIPBOARD_READ_DELAY_MS, writeClientClipboard } from "../remote-desktop-clipboard-client";
 import { ServiceTransport, type ServiceTransportOptions, type TransportState } from "../transport/service-transport";
-import { VideoCodec, type Bytes, type ServiceMsg, type SessionMsg, type SurfaceKind, type VideoHeader } from "../transport/sealed-channel-format";
+import { VideoCodec, type Bytes, type ServiceMsg, type ReclaimOffer, type SessionMsg, type SurfaceKind, type VideoHeader } from "../transport/sealed-channel-format";
 import { isDecoderReset, isKeyFrame, type ConfirmChallengeMsg, type EnrollCodeChallengeMsg } from "../transport/service-protocol";
 import { codecFromAccessUnit } from "./h264-codec-from-access-unit";
 import { toConsoleMessages } from "./console-input-mapper";
@@ -72,6 +72,14 @@ export interface ConsoleHostState {
   transportState: TransportState;
   /** Why the last step failed or the connection ended, for the gate to show. */
   detail: string | null;
+  /** With `no-console-user` on the relay: what this user could bring back to the machine's screen
+   *  (null when the service did not say: an older console host). */
+  reclaimOffer: ReclaimOffer | null;
+  /** The sign-in under way is to bring the session back (after the person confirmed it). */
+  reclaiming: boolean;
+  /** Bring this user's session back to the machine's screen: a fresh connection and, with a pin,
+   *  the scan, all within the tap that confirmed it. */
+  reclaim: () => Promise<void>;
   session: SessionMsg | null;
   surface: SurfaceKind;
   controlEnabled: boolean;
@@ -119,6 +127,7 @@ export function useConsoleHostConnection(
 ): { connection: RemoteViewerConnection; console: ConsoleHostState } {
   const [transportState, setTransportState] = useState<TransportState>("closed");
   const [detail, setDetail] = useState<string | null>(null);
+  const [reclaimInfo, setReclaimInfo] = useState<{ offer: ReclaimOffer | null; active: boolean }>({ offer: null, active: false });
   const [session, setSession] = useState<SessionMsg | null>(null);
   const [surface, setSurface] = useState<SurfaceKind>("unknown");
   const [controlEnabled, setControlState] = useState(false);
@@ -312,7 +321,11 @@ export function useConsoleHostConnection(
     const t = new ServiceTransport(
       { url: o.url, path: o.path, pageOrigin: o.pageOrigin, pins: o.pins, signer: o.signer, creator: o.creator, now: o.now },
       {
-        onState: (s, d) => { setTransportState(s); setDetail(d ?? null); },
+        onState: (s, d) => {
+          setTransportState(s);
+          setDetail(d ?? null);
+          setReclaimInfo({ offer: t.reclaimOffer, active: t.isReclaiming });
+        },
         onSession: (s) => {
           dropHeldEnrolCode();
           // A new or resumed connection: a challenge from the old one cannot be answered here.
@@ -479,6 +492,9 @@ export function useConsoleHostConnection(
     setControlEnabled: (on: boolean) => send({ t: "control", enabled: on }),
     lastBlocked,
     scan: () => transportRef.current?.scan() ?? Promise.reject(new Error("not connected")),
+    reclaimOffer: reclaimInfo.offer,
+    reclaiming: reclaimInfo.active,
+    reclaim: () => transportRef.current?.reclaim() ?? Promise.reject(new Error("not connected")),
     enroll: (code, name) => transportRef.current?.enroll(code, name) ?? Promise.reject(new Error("not connected")),
     sas: () => { lastActionKind.current = "sas"; send({ t: "sas" }); },
     confirm: confirmState,

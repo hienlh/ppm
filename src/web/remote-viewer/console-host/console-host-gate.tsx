@@ -7,12 +7,12 @@
  * the embedding origin, not anything a page can set.
  */
 import { useState } from "react";
-import { KeyRound, Loader2, MonitorX, RotateCw, ShieldAlert, ShieldCheck as Fingerprint } from "@/lib/icons";
+import { KeyRound, Loader2, Monitor, MonitorX, RotateCw, ShieldAlert, ShieldCheck as Fingerprint } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import type { TransportState } from "../transport/service-transport";
-import type { Path } from "../transport/sealed-channel-format";
+import type { Path, ReclaimOffer } from "../transport/sealed-channel-format";
 import { takeEnrolCode } from "./console-host-enrol-link";
 import { formatEnrollCode } from "../transport/enroll-code-format";
 import { ConsoleHostTailscaleLink } from "./console-host-tailscale-link";
@@ -34,7 +34,26 @@ const BYE_TEXT: Record<string, string> = {
   // The signed-in user's session is not on the machine's screen (disconnected, e.g. taken by an
   // RDP connection): nobody else is signed in, so "different user" would be wrong.
   "no-console-user": "Nobody is signed in at the machine's screen (a Remote Desktop/RDP connection may have taken the session). Sign in at the machine or over Tailscale.",
+  "reclaim-failed": "The session could not be brought back to the machine's screen. It can be done once a minute and five times an hour: try again in a minute, or sign in at the machine or over Tailscale.",
 };
+
+/** What the closed screen says for `no-console-user`, by what the machine said this user has. */
+const NO_CONSOLE_USER_TEXT: Record<ReclaimOffer, string> = {
+  disconnected: "Your Windows session is signed in but not on the machine's screen: a Remote Desktop (RDP) connection took it and closed, or Switch user was used at the machine.",
+  remote: "Your Windows session is not on the machine's screen: a Remote Desktop (RDP) connection is showing it right now.",
+  none: "Nobody is signed in to Windows on this machine, so there is no session to bring back here.",
+};
+
+/** The closed screen's title: `no-console-user` worded by what this user could bring back. */
+export function closedTitle(reason: string | null, offer: ReclaimOffer | null): string {
+  if (reason === "no-console-user" && offer) return NO_CONSOLE_USER_TEXT[offer];
+  return byeText(reason);
+}
+
+/** Whether the closed screen offers "Bring the session back to this screen". */
+export function offersReclaim(path: Path, reason: string | null, offer: ReclaimOffer | null): boolean {
+  return path === "relay" && reason === "no-console-user" && (offer === "disconnected" || offer === "remote");
+}
 
 export function byeText(reason: string | null): string {
   return (reason && BYE_TEXT[reason]) || reason || "The connection closed.";
@@ -72,6 +91,12 @@ export interface ConsoleHostGateProps {
   /** The service's own page over Tailscale (`directOrigin`). On the relay's enrol and error screens
    *  it is shown with a QR code and Copy, so nobody has to remember it on a new device. */
   tailscaleOrigin?: string | null;
+  /** With `no-console-user` (relay): what this user could bring back to the machine's screen. */
+  reclaimOffer?: ReclaimOffer | null;
+  /** The sign-in under way is to bring the session back. */
+  reclaiming?: boolean;
+  /** Bring the session back, after the person confirmed: call from the confirming tap. */
+  onReclaim?: () => Promise<void>;
 }
 
 /** Closings that are not a problem with getting in: the person or another device ended it, or the
@@ -87,9 +112,11 @@ export function offersTailscaleLink(path: Path, state: TransportState, detail: s
   return state === "needs-enroll" || state === "key-changed";
 }
 
-export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onReconnect, preferScan, tailscaleOrigin }: ConsoleHostGateProps) {
+export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onReconnect, preferScan, tailscaleOrigin, reclaimOffer = null, reclaiming = false, onReclaim }: ConsoleHostGateProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmingReclaim, setConfirmingReclaim] = useState(false);
+  const canReclaim = state === "closed" && !!onReclaim && offersReclaim(path, detail, reclaimOffer);
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
     setError(null);
@@ -103,7 +130,12 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
           <Status icon={<Loader2 className="size-5 animate-spin" />} title="Connecting to the machine…" />
         )}
         {state === "authenticating" && (
-          <Status icon={<Fingerprint className="size-5" />} title="Waiting for your fingerprint or face…" />
+          <Status icon={<Fingerprint className="size-5" />} title={reclaiming ? "Waiting for your fingerprint, then bringing your session back to the machine's screen…" : "Waiting for your fingerprint or face…"} />
+        )}
+        {reclaiming && (state === "ready-to-scan" || state === "needs-enroll") && (
+          <p className="text-muted-foreground" data-testid="console-host-reclaim-pending">
+            Your session comes back to the machine's screen once you sign in here.
+          </p>
         )}
         {state === "ready-to-scan" && (
           <>
@@ -165,7 +197,45 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
         })()}
         {state === "closed" && (
           <>
-            <Status icon={<MonitorX className="size-5" />} title={byeText(detail)} />
+            <Status icon={<MonitorX className="size-5" />} title={closedTitle(detail, reclaimOffer)} />
+            {detail === "no-console-user" && reclaimOffer === "none" && path === "relay" && (
+              <ol className="list-decimal space-y-1 pl-5 text-muted-foreground" data-testid="console-host-no-session-steps">
+                <li>Sign in to Windows: at the machine itself, or over Tailscale, where Remote Desktop shows the Windows sign-in screen.</li>
+                <li>Then open Remote Desktop through PPM again.</li>
+              </ol>
+            )}
+            {canReclaim && !confirmingReclaim && (
+              <Button className={cn(TEXT_BUTTON, "self-start")} disabled={busy} onClick={() => { setError(null); setConfirmingReclaim(true); }} data-testid="console-host-reclaim">
+                <Monitor className="size-3.5" /> Bring the session back to this screen
+              </Button>
+            )}
+            {canReclaim && confirmingReclaim && (
+              <div role="alertdialog" aria-labelledby="console-host-reclaim-title" aria-describedby="console-host-reclaim-body" className="flex flex-col gap-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3" data-testid="console-host-reclaim-confirm">
+                <div id="console-host-reclaim-title" className="flex items-start gap-2 font-medium">
+                  <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-500" />
+                  <span>Bring your session back to the machine's own screen?</span>
+                </div>
+                <div id="console-host-reclaim-body" className="flex flex-col gap-1 text-muted-foreground">
+                  <p>This unlocks the real screen at the machine: your desktop shows on its monitor, and anyone in front of it can see it and use its keyboard and mouse.</p>
+                  {reclaimOffer === "remote" && <p>The Remote Desktop (RDP) connection showing it now will be disconnected.</p>}
+                  <p>It stays unlocked after you close Remote Desktop: use Lock in its menu before you leave.</p>
+                  <p>You will scan your fingerprint next.</p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    className={cn(TEXT_BUTTON)}
+                    disabled={busy}
+                    onClick={() => void run(async () => { setConfirmingReclaim(false); await onReclaim!(); })}
+                    data-testid="console-host-reclaim-yes"
+                  >
+                    <Fingerprint className="size-3.5" /> Unlock the screen and bring it back
+                  </Button>
+                  <Button variant="secondary" className={cn(TEXT_BUTTON)} disabled={busy} onClick={() => setConfirmingReclaim(false)} data-testid="console-host-reclaim-cancel">
+                    Cancel
+                  </Button>
+                </div>
+              </div>
+            )}
             {detail === "version" ? (
               // Reloading is the only fix: retrying with this copy of the page would only add to the
               // service's count of failed attempts on this path.
@@ -179,7 +249,7 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
             )}
           </>
         )}
-        {(error || ((state === "ready-to-scan" || state === "needs-enroll") && detail)) && (
+        {(error || ((state === "ready-to-scan" || state === "needs-enroll") && detail)) && !confirmingReclaim && (
           <p className="text-destructive" role="alert" data-testid="console-host-gate-error">{error ?? detail}</p>
         )}
         {offersTailscaleLink(path, state, detail) && (

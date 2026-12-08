@@ -254,6 +254,7 @@ that surface is open. Releases always pass. A session with full rights never ask
 | `enroll-code-confirm{n, credId, authenticatorData, clientDataJSON, signature}` | Relay only: the fresh scan over `enroll-code-challenge`; answered `enroll-code` |
 | `confirm-begin` | A capped session: ask for a confirmation of the current sensitive surface (section 3.1, not offered) |
 | `confirm{n, credId, authenticatorData, clientDataJSON, signature}` | A capped session: the passkey assertion for confirmation `n` |
+| `reclaim` | Relay only, and only as the first message after a sign-in whose `hello` had `reclaim:true` (section 4). Inside a session: `bye{protocol}` |
 
 ### Service → viewer (sealed control)
 
@@ -272,7 +273,7 @@ that surface is open. Releases always pass. A session with full rights never ask
 | `pong{n}` | |
 | `confirm-challenge{n, nonce, surface, windowMs, process}` | Section 3.1 |
 | `confirmed{n, surface, untilMs}` | Section 3.1 |
-| `bye{reason}` | Then close. `reason` ∈ closed, replaced, expired, off, service-stopping, protocol, auth-failed, locked-out, busy, version, timeout, relay-disabled, wrong-user, no-console-user |
+| `bye{reason}` | Then close. `reason` ∈ closed, replaced, expired, off, service-stopping, protocol, auth-failed, locked-out, busy, version, timeout, relay-disabled, wrong-user, no-console-user, reclaim-failed |
 
 `vectors/messages.json` lists accepted and refused viewer messages and the exact JSON of every service message.
 
@@ -311,7 +312,23 @@ Audio header, 16 bytes: `codec u8` (1 = Opus, 48 kHz) · `channels u8` · `reser
 - The service accepts a pipe client only when the user of the process at the other end
   (`GetNamedPipeClientProcessId` → token) is the user signed in at the console. With nobody signed in
   at the console (the sign-in screen, a disconnected console session, Remote Desktop holding the user's
-  session) it answers `bye{reason:"no-console-user"}`; with someone else signed in, `bye{reason:"wrong-user"}`.
+  session) it answers `bye{reason:"no-console-user", reclaim}`; with someone else signed in, `bye{reason:"wrong-user"}`.
+  `reclaim` (added 08/12, ignored by older viewers) says what the client's own user could bring back:
+  `disconnected` (exactly one session of that user, with no screen: an RDP connection took it and
+  closed), `remote` (exactly one, shown over an RDP connection now) or `none` (signed out, or more than
+  one session). Only the client's own user is looked at, never anyone else's.
+- **Bringing the session back** (pending the owner's decision: security design D8). After a
+  `disconnected` or `remote` offer, the viewer may connect again with `hello{…, reclaim:true}` (relay
+  only; a direct or tunnel hello with it is a protocol error). The service then runs the handshake
+  instead of refusing, and the **first sealed message after the sign-in must be `reclaim`** (the
+  viewer sends it right behind `auth` or `enroll-finish`): the relay in between sees `hello` only and
+  cannot ask for it. A resume never counts. The service then checks at most one attempt a minute and
+  five an hour (machine-wide, counted before Windows is asked), logs the passkey, moves the user's
+  session to the console (`WTSConnectSessionW` from SYSTEM, no password), waits up to 10 s for it to
+  show and starts the session as usual (`session{…}`). Any refusal or failure is a sealed
+  `bye{reason:"reclaim-failed"}`; anything but `reclaim` first is `bye{reason:"protocol"}`. When the
+  user is already back at the console by then, nothing is moved. Moving a session unlocks the
+  machine's real screen: the viewer asks the person to confirm that first, in those words.
 - Relay off in the service's config → `bye{reason:"relay-disabled"}` right after `hello`.
 
 ## 5. Control pipe (PPM ↔ service, not the viewer)
