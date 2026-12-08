@@ -106,9 +106,15 @@ const directOrigin = embed ? `https://127.0.0.1:${embed.port}` : "https://127.0.
 // ---- The stand-in service's pipes ---------------------------------------------------------
 type Mode = "absent" | "on-direct" | "on-no-direct";
 let mode: Mode = "absent";
-const counts = { off: 0, relayRecords: 0, relayConnections: 0 };
+// `relaySocketsOpen` / `relaySocketsMax`: browser sockets on /ws/console-host-relay open now and
+// at most at once since the last `POST /__ch-test/reset-relay-max` (a second window must never
+// hold one while the first still does).
+const counts = { off: 0, relayRecords: 0, relayConnections: 0, relaySocketsOpen: 0, relaySocketsMax: 0, relaySocketsOpened: 0 };
 let control: net.Server | null = null;
 let relay: net.Server | null = null;
+// `POST /__ch-test/relay-silent`: the relay pipe takes records and answers nothing, so a viewer
+// stays connected waiting for the service (a session held open) instead of failing at once.
+let relaySilent = false;
 
 function listen(path: string, onConn: (c: net.Socket) => void): Promise<net.Server> {
   if (process.platform !== "win32" && existsSync(path)) rmSync(path);
@@ -161,7 +167,7 @@ async function setMode(next: Mode): Promise<void> {
         const record = pending.subarray(0, 4 + len);
         pending = pending.subarray(4 + len);
         counts.relayRecords++;
-        c.write(Buffer.from(record));
+        if (!relaySilent) c.write(Buffer.from(record));
       }
     });
     c.on("error", () => {});
@@ -187,6 +193,14 @@ const server = Bun.serve<SocketData>({
       return Response.json({ mode, directOrigin });
     }
     if (url.pathname === "/__ch-test/counts") return Response.json(counts);
+    if (url.pathname === "/__ch-test/relay-silent" && req.method === "POST") {
+      relaySilent = ((await req.json()) as { silent?: boolean }).silent === true;
+      return Response.json({ relaySilent });
+    }
+    if (url.pathname === "/__ch-test/reset-relay-max" && req.method === "POST") {
+      counts.relaySocketsMax = counts.relaySocketsOpen;
+      return Response.json(counts);
+    }
     // The relay-through-PPM test page (`fixtures/console-host-relay-page`), when one was built.
     const relayPageDir = process.env.PPM_CH_RELAY_PAGE_DIR;
     if (relayPageDir && (url.pathname === "/relay" || url.pathname.startsWith("/relay/"))) {
@@ -217,7 +231,12 @@ const server = Bun.serve<SocketData>({
   websocket: {
     idleTimeout: 960, sendPong: true,
     open(ws) {
-      if (ws.data.type === "console-host-relay") consoleHostRelayWebSocket.open(ws as never);
+      if (ws.data.type === "console-host-relay") {
+        counts.relaySocketsOpen++;
+        counts.relaySocketsOpened++;
+        counts.relaySocketsMax = Math.max(counts.relaySocketsMax, counts.relaySocketsOpen);
+        consoleHostRelayWebSocket.open(ws as never);
+      }
       else if (ws.data.type === "global") globalWebSocket.open(ws as never);
     },
     message(ws, message) {
@@ -229,8 +248,10 @@ const server = Bun.serve<SocketData>({
       if (ws.data.type === "console-host-relay") consoleHostRelayWebSocket.drain(ws as never);
     },
     close(ws) {
-      if (ws.data.type === "console-host-relay") consoleHostRelayWebSocket.close(ws as never);
-      else if (ws.data.type === "global") globalWebSocket.close(ws as never);
+      if (ws.data.type === "console-host-relay") {
+        counts.relaySocketsOpen = Math.max(0, counts.relaySocketsOpen - 1);
+        consoleHostRelayWebSocket.close(ws as never);
+      } else if (ws.data.type === "global") globalWebSocket.close(ws as never);
     },
   },
 });
