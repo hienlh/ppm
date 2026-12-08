@@ -11,6 +11,7 @@ pub(crate) mod owner;
 mod problem;
 pub(crate) mod proposals;
 pub(crate) mod providers;
+pub(crate) use providers::insert_provider_session;
 mod run;
 pub(crate) mod run_block;
 pub(crate) use run_block::neutralize_ppm_tags;

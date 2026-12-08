@@ -347,7 +347,7 @@ async fn create(s: Server, b: Value, new_chat: bool) -> Result<(StatusCode, Json
         return Err(api::bad("firstMessage must be text"));
     }
     if b.get("providerId").is_some()
-        && !matches!(b["providerId"].as_str(), Some("claude" | "codex"))
+        && !matches!(b["providerId"].as_str(), Some("claude" | "codex" | "antigravity" | "cursor"))
     {
         return Err(api::bad("providerId is not a provider PPM knows"));
     }
@@ -365,7 +365,7 @@ async fn create(s: Server, b: Value, new_chat: bool) -> Result<(StatusCode, Json
         let (id,provider)=if new_chat{
             let title=label(&b["title"],60,TITLE)?;
             let provider=b["providerId"].as_str().unwrap();
-            (crate::chat::sessions::insert_session(&tx,&name,&title,provider=="codex")?.0,provider.to_string())
+            (crate::schedules::providers::insert_provider_session(&tx,&name,&title,provider)?.0,provider.to_string())
         }else{
             promotable_chat(&tx,&name,b["sessionId"].as_str().unwrap())?
         };
