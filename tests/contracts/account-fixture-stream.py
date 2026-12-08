@@ -16,8 +16,26 @@ hooks = []
 prompt_hooks = []
 def send(frame):
     print(json.dumps(frame), flush=True)
+# As the real CLI: a user message keeps the uuid it was sent with in the session's transcript, and one whose uuid the
+# session already holds is skipped ("Skipping duplicate user message"), by a CLI that resumed the session too. Kept
+# per session beside the transcript, so the history both servers read stays as it was.
+uuid_base=pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR","/scratch/home/.claude"))
+assert str(uuid_base).startswith("/scratch/")
+def duplicate(frame):
+    """Records a user message's uuid under its session; true when the session already had it."""
+    if not frame.get("uuid"):
+        return False
+    held=uuid_base/("user-uuids-"+(frame.get("session_id") or session))
+    if held.exists() and frame["uuid"] in held.read_text().split():
+        return True
+    held.parent.mkdir(parents=True,exist_ok=True)
+    with held.open("a") as out:
+        out.write(frame["uuid"]+"\n")
+    return False
 for line in sys.stdin:
     frame = json.loads(line)
+    if frame["type"] == "user" and duplicate(frame):
+        continue
     if frame["type"] == "control_request":
         if frame["request"].get("subtype") == "initialize":
             hooks = [i for m in (frame["request"].get("hooks") or {}).get("PreToolUse", []) for i in m.get("hookCallbackIds", [])]
@@ -60,6 +78,17 @@ for line in sys.stdin:
             seen.touch()
             send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":[retry_once]})
             break
+        # A rate limit or a server error on the first try only, the way the CLI reports one (an assistant message
+        # carrying `error`, closed by a `success` result): a turn with no PPM account waits and tries again (ppm/57).
+        once=next((code for marker,code in (("fixture-assistant-rate-once","rate_limit"),("fixture-assistant-overload-once","server_error")) if marker in prompt),None)
+        if once and not (base/("once-"+session)).exists():
+            (base/("once-"+session)).touch()
+            message["content"][0]["text"]="API Error: 429 rate limited" if once=="rate_limit" else "API Error: 529 Overloaded"
+            answer["error"]=once
+            answer["isApiErrorMessage"]=True
+            send(answer)
+            send({"type":"result","subtype":"success","session_id":session,"uuid":str(uuid.uuid4()),"is_error":False,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"result":message["content"][0]["text"],"total_cost_usd":0,"usage":message["usage"],"modelUsage":{},"permission_denials":[]})
+            continue
         # The follow-up steered into a refused turn is what a retry sends again.
         if "steer-followup" in prompt and "fixture-switch-steer" not in prompt:
             label=account_label+"-followup"
@@ -103,6 +132,12 @@ for line in sys.stdin:
             use={"role":"assistant","model":"fixture","type":"message","id":str(uuid.uuid4()),"content":[{"type":"tool_use","id":"fixture-tool","name":"Bash","input":tool}],"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}
             send({"type":"assistant","session_id":session,"message":use,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None})
             send({"type":"user","session_id":session,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"fixture-tool","content":"fixture","is_error":False}]},"uuid":str(uuid.uuid4()),"parent_tool_use_id":None})
+        # An MCP tool answers a block array, as Slack's does: the chat must get it as text (ppm/56).
+        if "fixture-mcp-blocks" in prompt:
+            use={"role":"assistant","model":"fixture","type":"message","id":str(uuid.uuid4()),"content":[{"type":"tool_use","id":"fixture-mcp","name":"mcp__slack__conversations_replies","input":{"channel_id":"C1"}}],"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}
+            send({"type":"assistant","session_id":session,"message":use,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None})
+            blocks=[{"type":"text","text":"MsgID,UserID\n1,U1"},{"type":"text","text":"two"}]
+            send({"type":"user","session_id":session,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"fixture-mcp","content":blocks,"is_error":False}]},"uuid":str(uuid.uuid4()),"parent_tool_use_id":None})
         switch=next((kind for kind in ("429","401","limit","mid","approval","steer","delta") if "fixture-switch-"+kind in prompt),None)
         if switch and key!="fixture-bob":
             if switch=="delta":
@@ -127,6 +162,7 @@ for line in sys.stdin:
                     if extra["type"]=="control_request":
                         send({"type":"control_response","response":{"subtype":"success","request_id":extra["request_id"],"response":{}}})
                     elif extra["type"]=="user":
+                        duplicate(extra)
                         break
             if switch in ("approval","steer"):
                 send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":["API Error: 429 rate limited"]})
@@ -151,6 +187,17 @@ for line in sys.stdin:
         elif "fixture-429" in prompt or "fixture-401" in prompt:
             send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":["API Error: 401 Unauthorized" if "fixture-401" in prompt else "API Error: 429 rate limited"]})
             break
+        elif "fixture-api-refusal" in prompt or "fixture-api-billing" in prompt:
+            # An API error the CLI then closes with a `success` result (ppm/57): a refusal arrives as invalid_request
+            # with the CLI's own words, a billing error as its code. Neither is retried; the turn ends in error.
+            refusal="fixture-api-refusal" in prompt
+            message["content"][0]["text"]="Claude Code is unable to respond to this request, which appears to violate our Usage Policy." if refusal else "Credit balance is too low"
+            message["stop_reason"]="refusal" if refusal else "stop_sequence"
+            answer["error"]="invalid_request" if refusal else "billing_error"
+            answer["isApiErrorMessage"]=True
+            send(answer)
+            send({"type":"result","subtype":"success","session_id":session,"uuid":str(uuid.uuid4()),"is_error":False,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"result":message["content"][0]["text"],"total_cost_usd":0,"usage":message["usage"],"modelUsage":{},"permission_denials":[]})
+            continue
         elif "fixture-reset-time" in prompt or "fixture-overloaded" in prompt:
             message["content"][0]["text"]="You've hit your session limit · resets at 10:10am" if "fixture-reset-time" in prompt else "API Error: 529 Overloaded"
             send(answer)

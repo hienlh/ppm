@@ -1,5 +1,5 @@
 mod report;
-pub(crate) use report::{format_preview, neutralize as neutralize_fences, transcript_content};
+pub(crate) use report::{format_preview, neutralize as neutralize_fences};
 use crate::{
     api::{self, bad, Failure, Reply},
     design_preview::slug_ok,

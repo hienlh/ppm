@@ -1724,6 +1724,18 @@ pub(crate) enum ApprovalAck {
 
 type AckMap = Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<ApprovalAck>>>>;
 
+/// The prompt a retry sends the new CLI, as TS's `buildRetryMsg` does: without the `uuid` (or `priority`) it was first
+/// sent with. The new CLI resumes a transcript that already holds that uuid and skips the message as a duplicate, so
+/// the turn would never run (ppm/56).
+fn retry_frame(frame: &Value) -> Value {
+    let mut frame = frame.clone();
+    if let Some(fields) = frame.as_object_mut() {
+        fields.remove("uuid");
+        fields.remove("priority");
+    }
+    frame
+}
+
 /// TS's answer to a `queue_take_back` it cannot honour: no such entry, or the AI started reading it.
 fn take_back_refused(id: &str) -> Value {
     json!({"type":"queue_taken_back","id":id,"error":"The AI has already started reading it"})
@@ -5247,7 +5259,9 @@ impl Turn {
         let mut last_assistant_uuid=None::<String>;
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
-        let mut ppm_mcp_calls=std::collections::HashSet::new();
+        // An API error the CLI closed with a `success` result still ended the turn in error (TS `turnEndedInError`):
+        // the result then reads `error_during_execution`. Reset at every result, so a steered turn starts clean.
+        let mut turn_ended_in_error=false;
         let mut auto_approved_readonly=std::collections::HashSet::<String>::new();
         struct PendingClaudeApproval {
             hook: bool,
@@ -5445,7 +5459,7 @@ impl Turn {
                     // start the turn over, so the CLI is asked to carry on instead.
                     if host_turns{super::prompt_turn_binder::forget(&self.id);if !progressed{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&last_frame),Some(&last_client));}}
                     if progressed {conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?;}
-                    else {conn.send(&last_frame).await?;}
+                    else {conn.send(&retry_frame(&last_frame)).await?;}
                     // Follow-ups pushed into the old CLI open no turn in the new one: the latest was sent
                     // again above (or, after output, nothing was), and its turn is the one now running.
                     if let Some((next_id,next))=steered.pop_back(){
@@ -5786,7 +5800,11 @@ impl Turn {
                 }},
                 frame=conn.receive(),if retry_at.is_none()=>{let f=frame?;
                     if !matches!(f["type"].as_str(),Some("control_request"|"control_response")){self.trace.lock().unwrap().heard();}
-                    if let Some((id,_))=account.clone(){
+                    // A turn with no PPM account (the CLI's own sign-in, a key) still waits out a rate limit or a server
+                    // error 15/30/60 s, as TS does whatever the account; there is just no account to switch to or mark.
+                    let unaccounted_wait=account.is_none() && f["type"]=="assistant"
+                        && matches!(crate::accounts::retry::classify(&f),Some(crate::accounts::retry::Failure::Transient|crate::accounts::retry::Failure::Overloaded));
+                    if let Some(id)=account.clone().map(|(id,_)|id).or_else(||unaccounted_wait.then(String::new)){
                         {
                             use crate::accounts::retry::{self,Failure};
                             // Another account takes the turn at once: the same message is sent again on it.
@@ -5821,7 +5839,7 @@ impl Turn {
                                     }
                                     Failure::Transient|Failure::Overloaded=>{
                                         // A server error is Anthropic's, not the account's: it waits on the same account.
-                                        if matches!(failure,Failure::Transient) {
+                                        if matches!(failure,Failure::Transient) && account.is_some() {
                                             retry::rate_limited(self.server.clone(),id.clone()).await.map_err(|e|io::Error::other(e.1))?;
                                             if !rate_limited.contains(&id){rate_limited.push(id.clone());}
                                             if switch_to!(rate_limited.clone(),"Rate limited — switching account"){continue 'frames;}
@@ -5838,7 +5856,7 @@ impl Turn {
                                     }
                                 };
                                 self.last_error=Some(message.clone());self.emit(json!({"type":"error","message":message}));
-                                if matches!(failure, Failure::Overloaded) && f["type"]=="assistant" { continue 'frames; }
+                                if matches!(failure, Failure::Overloaded) && f["type"]=="assistant" { turn_ended_in_error=true; continue 'frames; }
                                 let mut done=json!({"type":"done","sessionId":self.id});
                                 if !(matches!(failure,Failure::Transient) && f["type"]=="result") {done["resultSubtype"]=json!("error_during_execution");}
                                 self.record_provider_stop(&message,done["resultSubtype"].as_str()).await?;
@@ -6437,6 +6455,16 @@ impl Turn {
                         if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
                         if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
                         if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);self.preview.lock().unwrap().context.saw_call(&f);}
+                        // An API error the account path above did not take (`billing_error`, `invalid_request`, a
+                        // refusal, anything on a turn with no PPM account): TS shows its hint and ends the turn in
+                        // error, and skips the frame's own text.
+                        if let Some(code)=f["error"].as_str().filter(|c| kind=="assistant" && parent_id.is_none() && !c.is_empty()){
+                            let cwd=if self.cwd.exists(){self.cwd.clone()}else{std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()};
+                            let hint=crate::accounts::retry::api_error_hint(code,&f,&cwd,account.is_none() && login.token.is_none());
+                            self.last_error=Some(hint.clone());self.emit(json!({"type":"error","message":hint}));
+                            turn_ended_in_error=true;
+                            continue 'frames;
+                        }
                         for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
                         Some("tool_use")=>{
                             let name = block["name"].as_str().unwrap_or("");
@@ -6444,9 +6472,6 @@ impl Turn {
                             if parent_id.is_none() {
                                 if !name.is_empty() {
                                     tools.push(name.to_owned());
-                                    if name.starts_with("mcp__ppm-db__") || name.starts_with("mcp__ppm-sessions__") || name=="mcp__ppm-design__design_check"{
-                                        if !uid.is_empty(){ppm_mcp_calls.insert(uid.to_owned());}
-                                    }
                                 }
                                 if matches!(name, "Agent" | "Task") && !uid.is_empty() {
                                     if let Some(spy) = nested_spy.as_mut() { spy.start_card(uid); }
@@ -6460,14 +6485,12 @@ impl Turn {
                         },
                         Some("tool_result")=>{
                             let uid = block["tool_use_id"].as_str().unwrap_or("");
-                            let output = if parent_id.is_none() && ppm_mcp_calls.remove(uid) && block["content"].is_array(){
-                                crate::design_mcp::transcript_content(&block["content"])
-                            }else{
-                                block["content"].clone()
-                            };
+                            // As text, as TS sends it: an MCP tool's block array reached the tool card as an array.
+                            let output = crate::basic::jsonl_parse::tool_result_output(block);
                             if parent_id.is_none() && !uid.is_empty() {
-                                let out_text = output.as_str().map(str::to_owned).or_else(|| {
-                                    output.as_array().map(|arr| {
+                                let content = &block["content"];
+                                let out_text = content.as_str().map(str::to_owned).or_else(|| {
+                                    content.as_array().map(|arr| {
                                         arr.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("")
                                     })
                                 });
@@ -6487,6 +6510,7 @@ impl Turn {
                     }}},
                     Some("result")=>{
                         grace=None;background_request=None;progressed=false;
+                        let ended_in_error=std::mem::take(&mut turn_ended_in_error);
                         let queue_interrupt=std::mem::take(&mut interrupted_for_queue) && f["subtype"]=="error_during_execution";
                         // A turn the account served resets its refusal count, as the reference's onSuccess does.
                         if f["subtype"]=="success" {if let Some((id,_))=&account{self.server.account_retries.reset(id);}}
@@ -6522,6 +6546,11 @@ impl Turn {
                         }
                         if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                         let mut done=json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]});
+                        if f["subtype"]=="success" && (ended_in_error || f["is_error"]==true) {
+                            done["resultSubtype"]=json!("error_during_execution");
+                            let message=self.last_error.clone().unwrap_or_else(||"Agent encountered an error during execution.".into());
+                            self.record_provider_stop(&message,Some("error_during_execution")).await?;
+                        }
                         if let Some(usage) = turn_usage {
                             done["usage"] = usage;
                         }

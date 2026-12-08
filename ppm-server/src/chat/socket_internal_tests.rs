@@ -994,3 +994,15 @@ async fn a_reader_that_lags_past_a_followup_turns_start_never_reads_it() {
 async fn a_reader_that_lagged_before_a_followup_turn_began_never_reads_it() {
     a_reader_that_lags_into_the_clis_own_followup(6).await;
 }
+
+/// ppm/56: a retry resent the prompt with the uuid it was first sent with; the new CLI resumes a transcript holding that
+/// uuid, skips the message as a duplicate, and the turn waits forever. TS's `buildRetryMsg` sends it without one.
+#[test]
+fn a_retried_prompt_goes_without_its_uuid_or_priority() {
+    let sent = json!({"type":"user","uuid":"q-1","priority":"next","session_id":"s","parent_tool_use_id":null,"message":{"role":"user","content":"Okay em"}});
+    assert_eq!(
+        retry_frame(&sent),
+        json!({"type":"user","session_id":"s","parent_tool_use_id":null,"message":{"role":"user","content":"Okay em"}}),
+    );
+    assert_eq!(sent["uuid"], "q-1", "the frame kept for the turn is not changed");
+}

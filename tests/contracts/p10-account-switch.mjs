@@ -35,10 +35,10 @@ async function turn(c, session, content, provider = "claude", opts = {}) {
   const ws = new WebSocket("ws://127.0.0.1:" + c.port + "/ws/project/switch-test/chat/" + session + "?providerId=" + provider + "&token=" + encodeURIComponent(c.password));
   try {
     return await new Promise((resolve, reject) => {
-      const events = []; let sent = false, steered = false, answer = "", finish = null;
+      const events = [], toolOutputs = []; let sent = false, steered = false, answer = "", finish = null;
       // A follow-up sent with "Send now" during the turn, as the composer does.
       const steer = () => { if (opts.steer && !steered) { steered = true; ws.send(JSON.stringify({ type: "message", content: opts.steer, queued: true, sendNow: true, clientMessageId: crypto.randomUUID() })); } };
-      const end = () => { clearTimeout(timer); resolve({ events, answer, session }); };
+      const end = () => { clearTimeout(timer); resolve({ events, answer, session, toolOutputs }); };
       const timer = setTimeout(() => reject(Error("Timeout on " + c.port + " " + content + " " + JSON.stringify(events))), 60000);
       ws.onmessage = (e) => {
         const f = JSON.parse(e.data);
@@ -47,11 +47,12 @@ async function turn(c, session, content, provider = "claude", opts = {}) {
         if (f.type === "turn_started" && provider === "codex") events.push([f.type]);
         if (f.type === "session_state" && !sent) {
           sent = true;
-          ws.send(JSON.stringify({ type: "message", content, clientMessageId: crypto.randomUUID(), ...(opts.image ? { images: [{ mediaType: "image/png", data: PIXEL }] } : {}), ...(opts.mode ? { permissionMode: opts.mode } : {}) }));
+          ws.send(JSON.stringify({ type: "message", content, clientMessageId: crypto.randomUUID(), ...(opts.image ? { images: [{ mediaType: "image/png", data: PIXEL }] } : {}), ...(opts.mode ? { permissionMode: opts.mode } : {}), ...(opts.priority ? { priority: opts.priority } : {}) }));
           // The fake Claude CLI names no turn, so its follow-up goes after a pause.
           if (provider === "claude") setTimeout(steer, 500);
         }
         if (f.type === "turn_started" && provider === "codex") steer();
+        if (f.type === "tool_result") toolOutputs.push([typeof f.output, f.output]);
         if (f.type === "approval_request") events.push([f.type, f.tool]);
         if (f.type === "approval_resolved") events.push([f.type, f.approved]);
         if (f.type === "account_retry") events.push([f.type, f.reason, f.accountLabel]);
@@ -86,6 +87,8 @@ async function accounts(c, first) {
   for (const a of rows.data) await c("/api/accounts/" + a.id, "DELETE");
   await c("/api/accounts/settings", "PUT", { cooldownEnabled: true, strategy: "round-robin" });
   const ids = [];
+  // No PPM account at all: the CLI runs on its own sign-in.
+  if (first === "none") return ids;
   if (first === "oauth") {
     const [, url] = await c("/api/accounts/oauth/url", "GET");
     const [status, made] = await c("/api/accounts/oauth/exchange", "POST", { code: "fixture-code", state: url.data.state });
@@ -130,13 +133,15 @@ async function scenario(name, first, content, check) {
   const settled = await Promise.allSettled(clients.map(async (c) => {
     const ids = await accounts(c, first);
     const [, made] = await c(route, "POST", { providerId: provider, accountId: ids[0] });
-    const rejected = await turn(c, made.data.id, content, provider, check);
+    // A turn before the refused one: the retry's new CLI then resumes a transcript that already holds the prompt.
+    const warm = check.warmup ? await turn(c, made.data.id, check.warmup, provider) : null;
+    const rejected = await turn(c, warm?.session ?? made.data.id, content, provider, check);
     const after = await stored(c, provider);
     const next = check.next ? await turn(c, rejected.session, "ordinary next turn", provider) : null;
     // TS names a Codex turn from the `turn/start` reply only when that reply beats the turn's
     // error notification, so a turn refused at once may or may not be named there.
     const events = check.unnamedTurns ? rejected.events.filter((e) => e[0] !== "turn_started") : rejected.events;
-    return { rejected: { events, answer: rejected.answer }, after, next: next && { answer: next.answer, events: next.events } };
+    return { rejected: { events, answer: rejected.answer, ...(check.toolOutputs ? { toolOutputs: rejected.toolOutputs } : {}) }, after, next: next && { answer: next.answer, events: next.events } };
   }));
   console.log("switch transcript", name, JSON.stringify(settled.map((r) => r.value ?? String(r.reason))));
   try {
@@ -250,6 +255,51 @@ await scenario("Codex steered follow-up replayed on account 2", "codex", "fixtur
   assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry").map((e) => e[2]), ["next"]);
   assert.equal(t.rejected.answer, "next-steered");
 }, { next: true, steer: "steer-followup" }));
+
+// ppm/56: refused on a later turn, the prompt is sent again to a CLI resuming a transcript that already holds it. Sent
+// with the uuid it first had, the CLI skips it as a duplicate and the turn never ends; the reference sends it without.
+for (const priority of [undefined, "next"]) {
+  await scenario("401 on a later turn of a resumed session" + (priority ? " (priority " + priority + ")" : ""), "alice", "fixture-switch-401", Object.assign((t) => {
+    assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry"), [["account_retry", "Switching account", "bob"]]);
+    assert.equal(t.rejected.answer, "bob");
+    assert.deepEqual(t.rejected.events.at(-1), ["done", "success"]);
+    assert.equal(t.next.answer, "bob");
+  }, { next: true, warmup: "ordinary first turn", priority }));
+}
+
+// ppm/56: an MCP tool's block array reaches the chat as the reference's text, never as an array the tool card throws on.
+await scenario("MCP tool result reaches the chat as text", "single", "fixture-mcp-blocks", Object.assign((t) => {
+  assert.deepEqual(t.rejected.toolOutputs, [["string", '[{"type":"text","text":"MsgID,UserID\\n1,U1"},{"type":"text","text":"two"}]']]);
+  assert.equal(t.rejected.answer, "alice");
+  assert.deepEqual(t.rejected.events.at(-1), ["done", "success"]);
+}, { toolOutputs: true }));
+
+// ppm/57: an API error the CLI closes with a `success` result still ends the turn in error. A refusal shows the CLI's own
+// words, a billing error its hint; the done reads error_during_execution, and history keeps neither error row.
+const REFUSAL = "Claude Code is unable to respond to this request, which appears to violate our Usage Policy.";
+for (const [name, content, said] of [
+  ["refusal closed by a success result", "fixture-api-refusal", REFUSAL],
+  ["billing error closed by a success result", "fixture-api-billing", "Billing error on this account. Check your subscription status."],
+]) {
+  await scenario(name, "single", content, (t) => {
+    assert.deepEqual(t.rejected.events.filter((e) => e[0] === "error"), [["error", said]]);
+    assert.equal(t.rejected.answer, "");
+    assert.deepEqual(t.rejected.events.at(-1), ["done", "error_during_execution"]);
+  });
+}
+
+// ppm/57: with no PPM account (the CLI's own sign-in) a rate limit or a server error still waits and tries again, as
+// TS does whatever the account; it never ends the turn at once saying it had retried.
+for (const [name, content] of [
+  ["rate limit with no PPM account waits and retries", "fixture-assistant-rate-once"],
+  ["server error with no PPM account waits and retries", "fixture-assistant-overload-once"],
+]) {
+  await scenario(name, "none", content, (t) => {
+    assert.deepEqual(t.rejected.events.filter((e) => e[0] === "status_update"), [["status_update", "Đang thử lại (1/3)..."]]);
+    assert.equal(t.rejected.events.some((e) => e[0] === "error"), false);
+    assert.deepEqual(t.rejected.events.at(-1), ["done", "success"]);
+  });
+}
 
 if (failures.length) { console.log("FAILED", JSON.stringify(failures)); process.exit(1); }
 console.log("ALL PASS");
