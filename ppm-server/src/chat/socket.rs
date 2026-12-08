@@ -2313,17 +2313,23 @@ impl CommandInbox {
     /// An extension's or REST message is judged as it leaves the channel, after every message sent before it has been
     /// taken in: TS decides under the session lock, against the running turn and what is queued behind it. A refused
     /// message never reaches the actor; its sender hears the verdict either way.
-    fn admit(&self, cmd: &Value) -> bool {
+    /// A sender that stopped waiting (`BUSY_STARTING`) was told its message did not go in, so it never runs. A message let
+    /// in loses its id: one that still carries it never was.
+    fn admit(&self, cmd: &mut Value) -> bool {
         let (Some(id), Some(preview), Some(state)) = (cmd["_admitId"].as_u64(), &self.requests, &self.state) else {
             return true;
         };
         let running = state.lock().unwrap()["phase"] != "idle";
         let mut preview = preview.lock().unwrap();
+        let Some(tx) = preview.admissions.remove(&id) else { return false };
         let refusal = admission(&preview, cmd, running);
-        if let Some(tx) = preview.admissions.remove(&id) {
-            let _ = tx.send(refusal.map_or(Ok(()), |why| Err(why.into())));
+        if tx.send(refusal.map_or(Ok(()), |why| Err(why.into()))).is_err() || refusal.is_some() {
+            return false;
         }
-        refusal.is_none()
+        if let Some(fields) = cmd.as_object_mut() {
+            fields.remove("_admitId");
+        }
+        true
     }
     async fn recv(&mut self, idle: bool) -> Option<Value> {
         loop {
@@ -2373,7 +2379,7 @@ impl CommandInbox {
                         object.remove("_wakeContext");
                         object.remove("_watchTurn");
                     }
-                    if !self.admit(&command) {
+                    if !self.admit(&mut command) {
                         continue;
                     }
                     self.note_request(&command);
@@ -2749,10 +2755,22 @@ impl Handle {
         let queued = self.submit(msg).inspect_err(|_| {
             self.preview.lock().unwrap().admissions.remove(&id);
         })?;
-        match verdict.await {
-            Ok(Ok(())) => Ok(queued),
-            Ok(Err(why)) => Err(why.into()),
-            Err(_) => Err("Chat closed".into()),
+        let mut verdict = verdict;
+        let answer = tokio::select! {
+            answer = &mut verdict => Some(answer.unwrap_or_else(|_| Err("Chat closed".into()))),
+            _ = tokio::time::sleep(admit_wait(&self.project_path)) => {
+                // Closed first, so a verdict sent until now is read and none can follow.
+                verdict.close();
+                verdict.try_recv().ok()
+            }
+        };
+        match answer {
+            Some(Ok(())) => Ok(queued),
+            Some(Err(why)) => Err(why.into()),
+            None => {
+                self.preview.lock().unwrap().admissions.remove(&id);
+                Err(BUSY_STARTING.into())
+            }
         }
     }
     fn reserve_unread(&self) -> Option<crate::notifications::chat_notify::UnreadTicket> {
@@ -2890,6 +2908,26 @@ fn test_host_turns(folder: &std::path::Path) -> bool {
 #[cfg(not(test))]
 fn test_host_turns(_: &std::path::Path) -> bool {
     false
+}
+/// TS `LIVE_STREAM_WAIT_MS`: how long an extension's or REST message waits for the chat to take it in. TS waits that long
+/// for a consumer still starting or ending; the actor reads no message while it starts a CLI (up to the 60 s
+/// `initialize`, longer with startup hooks) or does other work between reads.
+const ADMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// TS `BUSY_STARTING`: the chat did not take the message in within `ADMIT_WAIT`; it never runs (REST answers 503).
+pub(crate) const BUSY_STARTING: &str = "BUSY_STARTING";
+/// Chats of one folder whose extension and REST senders wait for the actor's verdict this long, not `ADMIT_WAIT`.
+#[cfg(test)]
+static TEST_ADMIT_WAITS: Mutex<Vec<(PathBuf, std::time::Duration)>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn set_test_admit_wait(folder: &std::path::Path, wait: std::time::Duration) {
+    TEST_ADMIT_WAITS.lock().unwrap().push((folder.to_path_buf(), wait));
+}
+fn admit_wait(_folder: &std::path::Path) -> std::time::Duration {
+    #[cfg(test)]
+    if let Some((_, wait)) = TEST_ADMIT_WAITS.lock().unwrap().iter().rev().find(|(f, _)| f == _folder) {
+        return *wait;
+    }
+    ADMIT_WAIT
 }
 /// Chats of one folder where another thread's event lands right after `message_accepted`.
 #[cfg(test)]
@@ -4571,9 +4609,10 @@ impl Turn {
         let delivery = msg["clientMessageId"].as_str().unwrap_or("").to_owned();
         self.server.collab_unread.taken(&delivery);
         // A sender still waiting for its verdict hears it, and gives its place back itself.
-        let waiting = msg["_admitId"].as_u64().and_then(|n| self.preview.lock().unwrap().admissions.remove(&n));
-        if let Some(tx) = waiting {
-            let _ = tx.send(Err("Session was deleted".into()));
+        if let Some(n) = msg["_admitId"].as_u64() {
+            if let Some(tx) = self.preview.lock().unwrap().admissions.remove(&n) {
+                let _ = tx.send(Err("Session was deleted".into()));
+            }
         } else if let Some(owner) = msg["_extension"].as_str() {
             self.server.headless.release(owner, &self.id);
         }

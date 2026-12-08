@@ -72,7 +72,11 @@ pub(crate) async fn send_rest(s: Server, project: String, id: String, codex: boo
     }
     let admitted: Result<bool, api::Failure> = async {
         prepare_picks(&s, &id, codex, &mut msg).await?;
-        handle.submit_admitted(msg).await.map_err(|e| api::Failure(StatusCode::CONFLICT, e.to_string()))
+        handle.submit_admitted(msg).await.map_err(|e| {
+            let text = e.to_string();
+            let status = if text == socket::BUSY_STARTING { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::CONFLICT };
+            api::Failure(status, text)
+        })
     }
     .await;
     if admitted.is_err() {
