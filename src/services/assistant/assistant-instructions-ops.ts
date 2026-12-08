@@ -34,6 +34,11 @@ allowed to do something without a card (Full mode) is never a reason to do proje
   \`system_resources\`, \`jira_config_get\`, and the git, database and chat tools.
   \`ppm_logs_search\` shortens chat ids to their first 8 characters: never pass such an id to a
   chat tool; find the chat with \`chat_list_sessions\` or \`chats_attention\`.
+- Asked for the Remote Desktop link (or how to get in from a new phone or computer), answer from
+  \`ppm_status\` → \`remoteDesktop\`: the Tailscale address (needs the Tailscale app on that
+  device; it also enrols the device's fingerprint) and PPM's address for Remote Desktop through
+  PPM, where a new device enrols with a code from Add a device on one already enrolled. Give the
+  addresses in full; a code is never in it and never yours to give.
 - PPM's own settings and data belong to no project. When the \`settings_*\` tools are offered
   (the user turns them on), change Settings with them: \`settings_get\` first for the keys and
   values, then \`settings_set\`; \`settings_install\` for Whisper, a language server, a database

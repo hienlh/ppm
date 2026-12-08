@@ -622,7 +622,10 @@ session. The names, in order, are `ASSISTANT_TOOLS` in `src/shared/assistant-too
   `tunnels_status`; see [Git, schedules and tunnels](#git-schedules-and-tunnels)).
 - **Read PPM and the machine, never ask** (the `system` family,
   `src/services/assistant-mcp/assistant-system-*.ts`): `ppm_status` (version, install folder,
-  pid, uptime, last restart, database profile and file name, whether a supervisor runs it),
+  pid, uptime, last restart, database profile and file name, whether a supervisor runs it, and
+  `remoteDesktop`: the Console Host's Tailscale address and PPM's public address for Remote Desktop
+  through PPM, read live from the service's status and the tunnel, never a code; this is how "what
+  is the remote desktop link?" is answered in PPM and on Telegram — `console-host-links.ts`),
   `ppm_logs_search` (`ppm.log` through the Logs window's reader, every line redacted with the
   Logs switches on and cut to 500 characters; literal text by default, a checked regex on request),
   `ppm_memory_report` (`mem-diag*.log` thinned to 40 rows per window plus a summary per run and the

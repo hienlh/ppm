@@ -16,10 +16,11 @@ import type { Path } from "../transport/sealed-channel-format";
 import { localStoragePinStore, type ServicePinStore } from "../transport/service-key-pins";
 import { useConsoleHostConnection } from "./use-console-host-connection";
 import { consoleStatsExtra } from "./console-host-stats";
-import { ConsoleHostRelayCode } from "./console-host-relay-code";
+import { ADD_DEVICE_LABEL, ConsoleHostRelayCode } from "./console-host-relay-code";
 import { ConsoleHostEscape, escapeReasonFor, type ConsoleHostEscapeRoutes, type EscapeReason } from "./console-host-escape";
-import { KeyRound } from "@/lib/icons";
-import { ConsoleHostGate } from "./console-host-gate";
+import { MonitorSmartphone } from "@/lib/icons";
+import { ConsoleHostGate, embeddingOrigin } from "./console-host-gate";
+import { addDevicePpmOrigin } from "./console-host-add-device";
 import { ConsoleHostSessionControls, ConsoleHostSessionNotices, cappedControlHint, isCappedSession } from "./console-host-session-bar";
 import { useClickGuard, useFullscreenKeyboardLock } from "./use-click-guard";
 import { ConsoleHostFileButtons, ConsoleHostFileDrop, type ConsoleHostFileHandlers } from "./console-host-file-drop";
@@ -54,10 +55,13 @@ export interface ConsoleHostViewerProps {
   /** Where a capped session can send someone for what it may not do (PPM's status of the
    *  console host). Absent: only getting Tailscale is offered. */
   escapeRoutes?: ConsoleHostEscapeRoutes;
+  /** The PPM address a new device should open with an "Add a device" code. Left out, it is worked
+   *  out from where the viewer runs (`addDevicePpmOrigin`). */
+  addDeviceOrigin?: string | null;
 }
 
 export function ConsoleHostViewer({
-  url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays, escapeRoutes, belowBar = false,
+  url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays, escapeRoutes, belowBar = false, addDeviceOrigin,
 }: ConsoleHostViewerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -97,6 +101,13 @@ export function ConsoleHostViewer({
 
   const caps = ch.session?.caps;
   const capped = isCappedSession(ch.session);
+  // "Add a device": a session with full rights (direct or relay, never the tunnel door) may let
+  // another device in through PPM, when the service says it gives codes. An older service says
+  // `enrollCode: false` on the relay, so its viewers never see a button that would be refused.
+  const addDevice = (path === "direct" || path === "relay") && caps?.enrollCode ? ch.requestRelayCode : undefined;
+  // The PPM the new device should open; read once, the page's own address does not change.
+  const [ppmOrigin] = useState(() => addDeviceOrigin !== undefined ? addDeviceOrigin
+    : addDevicePpmOrigin({ path, embedded, pageOrigin: location.origin, embeddingOrigin: embeddingOrigin() }));
   const host: RemoteViewerHost = {
     display: ch.display,
     codecs: [],
@@ -112,11 +123,9 @@ export function ConsoleHostViewer({
     clipboardFix: null,
     statsExtra: consoleStatsExtra(ch.stats, ch.rttMs),
     menuNote: ch.passkeyId ? `This device's passkey: ${ch.passkeyId}` : null,
-    // Only a direct session may ask for a relay code, and only when the service says it gives them.
-    // A session with full rights may let another device in through PPM; an older service says
-    // `enrollCode: false` on the relay, so its viewers never see a button that would be refused.
-    menuActions: (path === "direct" || path === "relay") && caps?.enrollCode
-      ? [{ id: "relay-code", label: "Code for PPM (relay)", icon: <KeyRound className="size-3.5" />, onSelect: ch.requestRelayCode }]
+    // Also in the menu, under the same name as the strip's button.
+    menuActions: addDevice
+      ? [{ id: "relay-code", label: ADD_DEVICE_LABEL, icon: <MonitorSmartphone className="size-3.5" />, onSelect: addDevice }]
       : [],
   };
 
@@ -131,6 +140,7 @@ export function ConsoleHostViewer({
           onEnroll={ch.enroll}
           onReconnect={ch.reconnect}
           preferScan={embedded}
+          tailscaleOrigin={escapeRoutes?.directOrigin}
         />
       </div>
     );
@@ -158,6 +168,7 @@ export function ConsoleHostViewer({
       onApproveAction={actionConfirmOffered ? () => ch.requestConfirm("click") : undefined}
       controlHint={cappedControlHint(capped, ch.surface)}
       onControlBlocked={() => setEscape({ kind: escapeReasonFor(ch.surface), at: Date.now() })}
+      onAddDevice={addDevice}
     />
   );
   const fileButtons = files ? <ConsoleHostFileButtons {...files} compact={mobile} /> : null;
@@ -187,7 +198,7 @@ export function ConsoleHostViewer({
         />
       )}
       {files && <ConsoleHostFileDrop onSendFiles={files.onSendFiles} />}
-      <ConsoleHostRelayCode state={ch.relayCode} onRetry={ch.requestRelayCode} onScan={ch.scanForRelayCode} onClose={ch.dismissRelayCode} compact={mobile} />
+      <ConsoleHostRelayCode state={ch.relayCode} onRetry={ch.requestRelayCode} onScan={ch.scanForRelayCode} onClose={ch.dismissRelayCode} ppmOrigin={ppmOrigin} compact={mobile} />
       {escape && <ConsoleHostEscape reason={escape} path={path} routes={escapeRoutes} onClose={() => setEscape(null)} compact={mobile} />}
       {overlays}
     </>

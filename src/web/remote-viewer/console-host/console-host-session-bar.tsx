@@ -5,7 +5,7 @@
  * and the one-tap confirmation the click guard asks for (`ConsoleHostSessionNotices`).
  */
 import { useEffect, useState } from "react";
-import { Eye, Hand, Keyboard, Maximize, Minimize, ShieldAlert, ShieldCheck, Lock } from "@/lib/icons";
+import { Eye, Hand, Keyboard, Maximize, Minimize, MonitorSmartphone, ShieldAlert, ShieldCheck, Lock } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
@@ -85,11 +85,13 @@ export interface ConsoleHostSessionControlsProps {
   controlHint?: string | null;
   /** A tap on the dimmed Control: shows where it can be done instead. */
   onControlBlocked?: () => void;
+  /** "Add a device" (a relay code with its QR code); absent when this session may not give one. */
+  onAddDevice?: () => void;
 }
 
 /** The row of controls, laid out by its parent (the viewer's strip above the picture). */
 export function ConsoleHostSessionControls({
-  path, surface, controlEnabled, onSetControl, onSas, compact, onApproveAction, controlHint, onControlBlocked, onLock,
+  path, surface, controlEnabled, onSetControl, onSas, compact, onApproveAction, controlHint, onControlBlocked, onLock, onAddDevice,
 }: ConsoleHostSessionControlsProps) {
   const [fullscreen, setFullscreen] = useState(false);
   useEffect(() => {
@@ -144,6 +146,13 @@ export function ConsoleHostSessionControls({
       {onLock && (
         <Button variant="secondary" className={TEXT_BUTTON} onClick={onLock} data-testid="console-host-lock">
           <Lock className="size-3.5" /> Lock
+        </Button>
+      )}
+      {/* In the strip rather than only in the settings menu: it is how a new phone or computer gets
+          in without anyone remembering the Tailscale address. */}
+      {onAddDevice && (
+        <Button variant="secondary" className={TEXT_BUTTON} onClick={onAddDevice} data-testid="console-host-add-device">
+          <MonitorSmartphone className="size-3.5" /> {compact ? "Add device" : "Add a device"}
         </Button>
       )}
       {onSas && !compact && (

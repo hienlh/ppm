@@ -46,9 +46,12 @@ needs PPM's address: `.\install.ps1 ... -PpmUrl https://pc.example.com` (HTTPS o
 not change, as the relay itself requires). The code rides in the link's `#` part, which no server
 sees.
 
-A device already enrolled can also let another one in: "Code for PPM (relay)" in Remote Desktop's
-menu, over Tailscale or through PPM (three codes a session). The log says which passkey let which
-passkey in.
+A device already enrolled can also let another one in: **Add a device** above the picture (and in
+Remote Desktop's menu), over Tailscale or through PPM (three codes a session; through PPM each one
+needs a fresh fingerprint scan). It shows the code and, when it knows PPM's address, a QR code of
+the enrolment link for the new device's camera. The log says which passkey let which passkey in.
+The relay's enrol and error screens show this machine's Tailscale address with a QR code, so
+nobody has to remember it; the PPM Assistant's `ppm_status` reports both addresses.
 
 ## Every day
 

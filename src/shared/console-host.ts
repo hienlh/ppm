@@ -110,6 +110,18 @@ export interface ConsoleHostPathStats {
   last?: { path: ConsoleHostOpenPath; at: string; reason?: string };
 }
 
+/**
+ * Whether a passkey can stay bound to this hostname. A quick tunnel's name changes every start,
+ * so a passkey made on it is lost the next time; an IP address cannot be a WebAuthn RP ID.
+ */
+export function isStablePasskeyHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  if (!h || h === "localhost") return false;
+  if (h.endsWith(".trycloudflare.com")) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(":")) return false;
+  return h.includes(".");
+}
+
 /** `GET /api/console-host/status`. */
 export interface ConsoleHostOverview extends ConsoleHostStatus {
   paths: ConsoleHostPathStats;
