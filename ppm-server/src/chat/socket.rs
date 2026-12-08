@@ -5666,8 +5666,10 @@ impl Turn {
                     retry_at=None;
                     if std::mem::take(&mut strip_pending){
                         // The CLI is closed (and gone) before the file it appends to is rewritten: a rewrite under a
-                        // live CLI drops what it writes meanwhile and breaks the parentUuid chain.
+                        // live CLI drops what it writes meanwhile and breaks the parentUuid chain. A host's `cancel`
+                        // only sends `query.close`, so the close is waited for here (ppm/79).
                         let _ = conn.cancel().await;
+                        if host_options.is_some(){crate::claude_host::wait_for_close(&self.id).await;}
                         let mut last=None::<super::image_strip::Stripped>;
                         while strip_pass<super::image_strip::PASSES.len(){
                             let pass=&super::image_strip::PASSES[strip_pass];
@@ -6750,16 +6752,18 @@ impl Turn {
                     }
                     Some(kind@("assistant"|"user"))=>{
                         let parent_id = f["parent_tool_use_id"].as_str().filter(|s| !s.is_empty());
-                        if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
-                        if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
-                        if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);self.preview.lock().unwrap().context.saw_call(&f);}
                         // G20: the API refused an image the transcript replays every turn, so retrying the same bytes
                         // cannot succeed. The retry that follows closes the CLI, takes images out of the transcript pass
                         // by pass and sends the turn again (`image_strip`); when none can go it says so and ends the turn.
+                        // Checked before `progressed`: the refusal is no progress, so a turn it opens is sent again with
+                        // its prompt, not the nudge (TS `buildRetryMsg`, ppm/79).
                         if kind=="assistant" && crate::accounts::retry::is_image_limit_rejection(&f){
                             strip_pending=true;retry_at=Some(tokio::time::Instant::now());
                             continue 'frames;
                         }
+                        if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
+                        if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
+                        if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);self.preview.lock().unwrap().context.saw_call(&f);}
                         // An API error the account path above did not take (`billing_error`, `invalid_request`, a
                         // refusal, anything on a turn with no PPM account): TS shows its hint and ends the turn in
                         // error, and skips the frame's own text.

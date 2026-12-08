@@ -141,8 +141,9 @@ for line in sys.stdin:
         # ppm/68: an image the API refuses stays in the transcript the CLI replays, so the same refusal comes back on every
         # try until the server takes the image out of the file. `tool`: an oversized image in a tool result (the first strip
         # pass takes it); `attach`: a small attachment (only the last pass, which takes in-range images too); `none`: no
-        # image in the transcript, so no pass finds anything to remove.
-        image_marker=next((m for m in ("fixture-image-tool","fixture-image-attach","fixture-image-none") if m in prompt),None)
+        # image in the transcript, so no pass finds anything to remove. `bare`: as `tool`, but the refusal carries no `error`
+        # code, only `isApiErrorMessage` (ppm/79): it is still no progress, so the retry sends the prompt again, not the nudge.
+        image_marker=next((m for m in ("fixture-image-tool","fixture-image-attach","fixture-image-none","fixture-image-bare") if m in prompt),None)
         if image_marker:
             import base64, struct
             def png(w,h):
@@ -150,7 +151,7 @@ for line in sys.stdin:
             poisoned=base/("image-poisoned-"+session)
             if image_marker!="fixture-image-none" and not poisoned.exists():
                 poisoned.touch()
-                if image_marker=="fixture-image-tool":
+                if image_marker in ("fixture-image-tool","fixture-image-bare"):
                     held={"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"fixture-img","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":png(2500,100)}}]}]}}
                 else:
                     held={"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":png(40,30)}}]}}
@@ -163,7 +164,7 @@ for line in sys.stdin:
             replayed=any(has_image(json.loads(line)) for line in target.read_text().splitlines() if line.strip())
             if replayed or image_marker=="fixture-image-none":
                 message["content"][0]["text"]="An image in the conversation exceeds the dimension limit for many-image requests (2000px). Start a new session with fewer images."
-                answer["error"]="invalid_request"
+                if image_marker!="fixture-image-bare": answer["error"]="invalid_request"
                 answer["isApiErrorMessage"]=True
                 send(answer)
                 send({"type":"result","subtype":"success","session_id":session,"uuid":str(uuid.uuid4()),"is_error":False,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"result":message["content"][0]["text"],"total_cost_usd":0,"usage":message["usage"],"modelUsage":{},"permission_denials":[]})
