@@ -44,6 +44,7 @@ pub(crate) fn chat_fact(title: Option<&str>, session_id: &str) -> Value {
 }
 
 pub(crate) fn provider_label(provider_id: &str) -> &'static str {
+    // provider-lint: allow(TS assistant-approval-summary.ts:80 providerLabel is `providerId === "codex" ? "Codex" : "Claude"`, the label of every other provider included)
     if provider_id == "codex" { "Codex" } else { "Claude" }
 }
 

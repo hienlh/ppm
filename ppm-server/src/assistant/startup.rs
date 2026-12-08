@@ -254,21 +254,13 @@ fn main_session(s: &Server) -> Option<String> {
     sessions::main_id(&*open(s).ok()?).ok().flatten()
 }
 
-/// `codex` when a codex thread is behind the id, `claude` for any other chat the database knows, else nothing.
+/// The provider a chat runs on (`basic::sessions::chat_provider`), else nothing.
 fn provider_of(s: &Server, id: &str) -> Option<String> {
     if let Some(p) = s.chats.session_live(id).and_then(|l| l.provider_id) {
         return Some(p);
     }
     let db = open(s).ok()?;
-    let codex: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)", [id], |r| r.get(0)).ok()?;
-    if codex {
-        return Some("codex".into());
-    }
-    if let Ok(Some(p)) = db.query_row("SELECT provider FROM assistant_sessions WHERE id=?1", [id], |r| r.get::<_, String>(0)).optional() {
-        return Some(p);
-    }
-    let known: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1)", [id], |r| r.get(0)).ok()?;
-    known.then(|| "claude".into())
+    crate::basic::sessions::chat_provider(&db, id).map(str::to_owned)
 }
 
 fn title_of(s: &Server, id: &str) -> Option<String> {
