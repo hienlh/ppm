@@ -417,6 +417,51 @@ pub fn encode_task_refs(content: &str, refs: &[TaskReference]) -> Result<String,
     ))
 }
 
+/// TS `decodeTaskRefs`: a trailing `<ppm-taskref-v1>` block split off `content`. A block that does not rebuild exactly
+/// (its readable lines and its display data agree, every reference valid) stays text.
+pub fn decode_task_refs(content: &str) -> (&str, Option<Vec<TaskReference>>) {
+    let none = (content, None);
+    if !content.ends_with(TASK_REFS_BLOCK_END) {
+        return none;
+    }
+    let Some(at) = content.rfind(TASK_REFS_BLOCK_START) else { return none };
+    let (from, to) = (at + TASK_REFS_BLOCK_START.len(), content.len() - TASK_REFS_BLOCK_END.len());
+    if from > to {
+        return none;
+    }
+    let inner = &content[from..to];
+    let Some(b64) = inner[inner.rfind('\n').map_or(0, |i| i + 1)..].strip_prefix(TASK_REF_DISPLAY_PREFIX) else { return none };
+    use base64::Engine;
+    let Some(json) = base64::engine::general_purpose::STANDARD.decode(b64).ok().and_then(|b| String::from_utf8(b).ok()) else { return none };
+    let Some(items) = serde_json::from_str::<Value>(&json).ok().and_then(|v| v.as_array().cloned()) else { return none };
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    let mut refs = Vec::with_capacity(items.len());
+    for item in &items {
+        let due = match &item["due"] {
+            Value::Null => None,
+            Value::String(d) => Some(d.clone()),
+            _ => return none,
+        };
+        let (Some(task_id), Some(reference), Some(number), Some(project_name), Some(title), Some(status), Some(urgency), Some(link)) = (
+            text(&item["taskId"]),
+            text(&item["ref"]),
+            item["number"].as_i64(),
+            text(&item["projectName"]),
+            text(&item["title"]),
+            text(&item["status"]),
+            text(&item["urgency"]),
+            text(&item["link"]),
+        ) else {
+            return none;
+        };
+        refs.push(TaskReference { task_id, reference, number, project_name, title, status, urgency, due, link });
+    }
+    match encode_task_refs("", &refs) {
+        Ok(block) if !refs.is_empty() && block == content[at..] => (&content[..at], Some(refs)),
+        _ => none,
+    }
+}
+
 /// The user-words block, then either the card's block or the task references block (never both).
 pub fn encode_forwarded_with_tasks(
     content: &str,
@@ -589,6 +634,17 @@ mod tests {
             json_str,
             r#"[{"version":1,"taskId":"0f1e2d3c-4b5a-4968-8776-655443322110","ref":"alpha/12","number":12,"projectName":"alpha","title":"Fix <login> & timeout","status":"In progress","urgency":"today","due":null,"link":"http://localhost:8080/project/alpha/task/0f1e2d3c-4b5a-4968-8776-655443322110"}]"#
         );
+        // The block decodes back to its references; a block whose text no longer matches its data stays text.
+        // The id is written lowercased, so it reads back that way.
+        let written = TaskReference { task_id: task_ref.task_id.to_lowercase(), ..task_ref.clone() };
+        let (before, decoded) = decode_task_refs(&encoded);
+        assert!(before.starts_with("fix it now\n\n<ppm-user-words-v1>\n") && decoded == Some(vec![written.clone()]));
+        let alone = encode_task_refs("look", &[task_ref.clone()]).unwrap();
+        assert_eq!(decode_task_refs(&alone), ("look", Some(vec![written])));
+        let forged = alone.replace("Fix \\u003clogin\\u003e", "Fix \\u003clogout\\u003e");
+        assert_ne!(forged, alone);
+        assert_eq!(decode_task_refs(&forged), (forged.as_str(), None));
+        assert_eq!(decode_task_refs("look\n</ppm-taskref-v1>").1, None);
         // Rejects duplicate task_id and simultaneous card context + task refs.
         assert!(encode_task_refs("x", &[task_ref.clone(), task_ref.clone()]).is_err());
         let card = CardContext {

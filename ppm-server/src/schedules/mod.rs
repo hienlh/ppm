@@ -12,7 +12,7 @@ mod problem;
 pub(crate) mod proposals;
 mod providers;
 mod run;
-mod run_block;
+pub(crate) mod run_block;
 pub(crate) use run_block::neutralize_ppm_tags;
 pub(crate) mod scheduler;
 mod script;

@@ -3,12 +3,13 @@
 //! does with its own queue: a turn takes in every waiting prompt (`getTurnStartFoldCommands`), and the model reads them
 //! as one user message whose parts are separated by a blank line.
 //!
-//! A stored message ends in its own blocks (voice hints, turn references, then a reply), and a block decodes only at the
+//! A stored message ends in its own blocks (voice hints, tasks, turn references, then a reply), and a block decodes only at the
 //! end of a message, so the bodies are joined and the blocks written once more at the end. Where TS can drop something, this
 //! keeps it by ending the batch instead (`docs/deviations.md`, ppm/65).
 use serde_json::{json, Value};
 
 use crate::assistant::full_mode::MessagePriority;
+use crate::assistant::forward_blocks::decode_task_refs;
 use crate::assistant::provenance::{decode_reply, encode_reply, DecodedReply};
 use crate::speech::voice_hints::{decode_voice_hints, encode_voice_hints, own_voice_part, VoiceHints};
 use crate::tab_tools::{decode_turn_refs, encode_turn_refs, TurnRef};
@@ -25,7 +26,9 @@ struct Parts {
 fn parts(msg: &Value) -> Parts {
     let (content, reply) = decode_reply(msg["content"].as_str().unwrap_or(""));
     let (after_refs, refs) = decode_turn_refs(content);
-    let (body, hints) = decode_voice_hints(&after_refs);
+    // A task block is taken off and not written again: TS `mergeEntries` re-encodes the reply and turn references only.
+    let (after_tasks, _tasks) = decode_task_refs(&after_refs);
+    let (body, hints) = decode_voice_hints(after_tasks);
     Parts { voice: own_voice_part(body).is_some(), body: body.to_owned(), refs: refs.unwrap_or_default(), hints, reply }
 }
 
@@ -169,6 +172,29 @@ mod tests {
         b["replyTo"] = json!({"messageId":"m1"});
         let m = merge(&[typed("a"), b], "proj");
         assert_eq!(m["replyTo"], json!({"messageId":"m1"}));
+    }
+
+    /// TS `mergeEntries` decodes every block and writes back the reply and turn references only: a task block is dropped,
+    /// never left in the middle of the merged text (ppm/77).
+    #[test]
+    fn a_task_block_is_dropped_when_queued_messages_merge() {
+        use crate::assistant::forward_blocks::{encode_task_refs, TaskReference};
+        let task = TaskReference {
+            task_id: "0f1e2d3c-4b5a-4968-8776-655443322110".into(),
+            reference: "proj/1".into(),
+            number: 1,
+            project_name: "proj".into(),
+            title: "Fix it".into(),
+            status: "To do".into(),
+            urgency: "later".into(),
+            due: None,
+            link: "http://localhost:8080/project/proj/task/0f1e2d3c-4b5a-4968-8776-655443322110".into(),
+        };
+        let mut a = typed("a");
+        a["content"] = json!(encode_task_refs("a", &[task]).unwrap());
+        let q = [a, typed("b")];
+        assert_eq!(mergeable_prefix(&q.iter().collect::<Vec<_>>()), 2);
+        assert_eq!(merge(&q, "proj")["content"], json!("a\n\nb"));
     }
 
     /// TS `mergeEntries`: the bodies are joined and the blocks written once at the end, the reply last (ppm/71).

@@ -44,7 +44,7 @@ async function exercise(port,home,file,lookup){
     ["db_execute",{sql:"DELETE FROM items",reason:"Test the shared password lock",expected_rows:1}]
   ];
   const content=steps.map(([name,args])=>"DBTOOL: "+JSON.stringify({name,input:{connection:"scratch",...args}})).join("\n");
-  const outputs=[];let approved=0,tabs=0,started=false;
+  const outputs=[],origins=[];let approved=0,tabs=0,started=false;
   try{
     await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(Error("DB tools timed out on "+port+" outputs="+JSON.stringify(outputs))),60000);
@@ -54,6 +54,7 @@ async function exercise(port,home,file,lookup){
           if(f.type==="session_state"&&!started){started=true;ws.send(JSON.stringify({type:"message",content,permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));}
           if(f.type==="tab_open"){tabs++;if(tabs>1) {assert.equal(f.query.database,"approved");assert.equal(f.query.dbType,tabs===2?"postgres":"mysql");}assert.equal(f.query.sql,"SELECT 42");ws.send(JSON.stringify({type:"tab_open_result",requestId:f.requestId,opened:true}));}
           if(f.type==="approval_request"&&f.tool==="ppm:db_execute"){
+            origins.push(f.origin??null); // PPM's own card says so on the wire (TS `ppmApprovalEvent`)
             assert([1,2].includes(f.input.expectedRows));
             const path="db/ai-approvals/"+f.requestId;
             if (f.input.reason === "Test the shared password lock") {
@@ -82,7 +83,7 @@ async function exercise(port,home,file,lookup){
     try {
       const writes=audit.query("SELECT sql,status,error,row_count,params_json,caller_ua FROM query_log WHERE source='ai' AND (sql LIKE 'UPDATE %' OR sql LIKE 'DELETE %') ORDER BY id").all();
       assert.deepEqual(writes.map(w=>w.status),["error","ok","blocked"]);
-      return {outputs,writes:writes.map(({params_json,...row})=>({...row,params:JSON.parse(params_json)}))};
+      return {outputs,origins,writes:writes.map(({params_json,...row})=>({...row,params:JSON.parse(params_json)}))};
     } finally {audit.close();}
   }finally{ws.close();db.close();}
 }

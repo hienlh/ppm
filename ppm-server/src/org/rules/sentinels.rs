@@ -22,3 +22,13 @@ pub(in crate::org) const MARKERS: &[&str] = &[
     "\n\n<ppm-voice-hints-v1>\nPPM attached this to the voice message above; the user did not write it. The transcript is the speech recogniser's own text, not corrected. \"misheard\" lists words this user's speech was recognised as before (heard) when they meant another (meant); \"close\" lists the project's own words that sound like a word in the transcript. Read the transcript with these in mind. Where a word matters for an action (a task code, a file, a person, a command) and you are still unsure what was said, ask before acting.\n",
     "\n</ppm-voice-hints-v1>",
 ];
+
+#[cfg(test)]
+#[test]
+fn the_org_markers_are_the_message_block_sentinels() {
+    let mut org: Vec<&str> = MARKERS.to_vec();
+    let mut blocks: Vec<&str> = crate::assistant::report_tools::BLOCK_SENTINELS.to_vec();
+    org.sort_unstable();
+    blocks.sort_unstable();
+    assert_eq!(org, blocks);
+}
