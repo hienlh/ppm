@@ -5,7 +5,13 @@ use axum::{
     Router,
 };
 use serde_json::{json, Value};
-use std::{collections::HashSet, path::Path as FsPath};
+use futures_util::future::{BoxFuture, FutureExt, Shared};
+use std::{
+    collections::HashSet,
+    path::{Path as FsPath, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 pub fn routes() -> Router<Server> {
     Router::new().route(
         "/api/project/{name}/chat/providers/codex/models",
@@ -22,17 +28,100 @@ async fn models(State(s): State<Server>, Path(name): Path<String>) -> api::Reply
     }
     Ok(api::ok(json!(model_rows(&s2, path.as_ref()).await)))
 }
+/// How long a model list read is kept (TS `MODELS_CACHE_TTL`).
+const MODELS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// What one read of the model list came to (TS `loadModels`).
+pub(crate) enum Loaded {
+    /// The list as codex gave it. Kept for five minutes unless empty.
+    Read(Vec<Value>),
+    /// Nothing was read: no login to read it on, or the read failed. The last list kept stands.
+    Kept,
+}
+
+/// TS `CodexProvider.modelsCache` + `modelsPending`: one list for the whole server, whatever the project or login, the
+/// same 5 minutes, one read at a time.
+#[derive(Clone, Default)]
+pub(crate) struct ModelCache(Arc<Mutex<CacheState>>);
+#[derive(Default)]
+struct CacheState {
+    models: Option<(Vec<Value>, Instant)>,
+    pending: Option<Shared<BoxFuture<'static, Vec<Value>>>>,
+}
+impl ModelCache {
+    /// TS `listModels`: a fresh list is answered as it is; a stale one is answered at once while a read runs behind it;
+    /// with none, the caller waits for the read, which concurrent callers share.
+    pub(crate) async fn list<F>(&self, load: impl FnOnce() -> F) -> Vec<Value>
+    where
+        F: std::future::Future<Output = Loaded> + Send + 'static,
+    {
+        let (kept, pending) = {
+            let mut state = self.0.lock().unwrap();
+            if let Some((models, expiry)) = &state.models {
+                if Instant::now() < *expiry {
+                    return models.clone();
+                }
+            }
+            let pending = match &state.pending {
+                Some(pending) => pending.clone(),
+                None => {
+                    let cache = self.clone();
+                    let read = load();
+                    let pending = async move {
+                        let loaded = read.await;
+                        let mut state = cache.0.lock().unwrap();
+                        state.pending = None;
+                        match loaded {
+                            Loaded::Read(models) => {
+                                if !models.is_empty() {
+                                    state.models = Some((models.clone(), Instant::now() + MODELS_CACHE_TTL));
+                                }
+                                models
+                            }
+                            Loaded::Kept => state.models.as_ref().map(|(models, _)| models.clone()).unwrap_or_default(),
+                        }
+                    }
+                    .boxed()
+                    .shared();
+                    state.pending = Some(pending.clone());
+                    // The read finishes even when every caller was answered from the stale list.
+                    tokio::spawn(pending.clone());
+                    pending
+                }
+            };
+            (state.models.as_ref().map(|(models, _)| models.clone()), pending)
+        };
+        match kept {
+            Some(models) => models,
+            None => pending.await,
+        }
+    }
+    #[cfg(test)]
+    fn expire(&self) {
+        if let Some((_, expiry)) = &mut self.0.lock().unwrap().models {
+            *expiry = Instant::now();
+        }
+    }
+}
+
 /// The model list, read on the login a new chat would run on (TS `loadModels` → `codexLoginForListing`): the machine's
-/// own `~/.codex` only when no Codex account is on, and nothing at all while a new chat would be refused.
+/// own `~/.codex` only when no Codex account is on, and nothing at all while a new chat would be refused, in which case
+/// the last list kept is answered, as when the read fails.
 pub(crate) async fn model_rows(s:&Server,path:&FsPath)->Vec<Value>{
-    use crate::accounts::CodexListingLogin;
-    let home=match crate::accounts::codex_login_for_listing(s).await{
-        Ok(CodexListingLogin::Ambient)=>None,
-        Ok(CodexListingLogin::Account(home))=>Some(std::path::PathBuf::from(home)),
-        Ok(CodexListingLogin::None)|Err(_)=>return Vec::new(),
-    };
+    let (server,path)=(s.clone(),path.to_owned());
+    s.codex_models.list(move || async move {
+        use crate::accounts::CodexListingLogin;
+        let home=match crate::accounts::codex_login_for_listing(&server).await{
+            Ok(CodexListingLogin::Ambient)=>None,
+            Ok(CodexListingLogin::Account(home))=>Some(PathBuf::from(home)),
+            Ok(CodexListingLogin::None)|Err(_)=>return Loaded::Kept,
+        };
+        match read_models(&path,home.as_deref()).await{Ok(models)=>Loaded::Read(models),Err(_)=>Loaded::Kept}
+    }).await
+}
+async fn read_models(path:&FsPath,home:Option<&FsPath>)->std::io::Result<Vec<Value>>{
+    let mut client=Client::open_scoped(path,home,None,None,None,None,None).await?;
     let result=async {
-        let mut client=Client::open_scoped(path,home.as_deref(),None,None,None,None,None).await?;
         let mut out=vec![];let mut cursor=Value::Null;let mut seen=HashSet::new();
         loop{
             let page=client.request("model/list",json!({"cursor":cursor})).await?;
@@ -46,8 +135,9 @@ pub(crate) async fn model_rows(s:&Server,path:&FsPath)->Vec<Value>{
             if !seen.insert(next.to_owned()){break;}
             cursor=json!(next);
         }
-        client.close().await;Ok::<_,std::io::Error>(out)
-    }.await.unwrap_or_default();
+        Ok::<_,std::io::Error>(out)
+    }.await;
+    client.close().await;
     result
 }
 pub async fn skills(cwd: &FsPath, s: &Server) -> Vec<Value> {
@@ -112,4 +202,90 @@ fn icon(path: &FsPath, s: &Server) -> Option<String> {
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     ))
+}
+
+#[cfg(test)]
+mod model_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn rows(name: &str) -> Vec<Value> {
+        vec![json!({"value": name, "label": name})]
+    }
+    /// A loader that counts the reads started and answers `loaded` once `gate` lets it.
+    fn loader(
+        reads: &Arc<AtomicUsize>,
+        gate: &Arc<tokio::sync::Semaphore>,
+        loaded: fn() -> Loaded,
+    ) -> impl FnOnce() -> BoxFuture<'static, Loaded> {
+        let (reads, gate) = (reads.clone(), gate.clone());
+        move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            async move {
+                gate.acquire().await.unwrap().forget();
+                loaded()
+            }
+            .boxed()
+        }
+    }
+
+    /// TS `listModels`: with no list, callers wait for one read they share; a list read is answered without reading
+    /// again for five minutes; an empty list is never kept.
+    #[tokio::test]
+    async fn a_list_read_is_kept_five_minutes_and_shared_by_the_callers_waiting_for_it() {
+        let cache = ModelCache::default();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(tokio::sync::Semaphore::new(100));
+        let empty = cache.list(loader(&reads, &open, || Loaded::Read(vec![]))).await;
+        assert_eq!(empty, Vec::<Value>::new());
+        assert_eq!(cache.list(loader(&reads, &open, || Loaded::Read(rows("a")))).await, rows("a"));
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "an empty list is not kept");
+
+        assert_eq!(cache.list(loader(&reads, &open, || Loaded::Read(rows("b")))).await, rows("a"));
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "a fresh list is answered without a read");
+
+        let cache = ModelCache::default();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let shut = Arc::new(tokio::sync::Semaphore::new(0));
+        let first = tokio::spawn({
+            let (cache, load) = (cache.clone(), loader(&reads, &shut, || Loaded::Read(rows("a"))));
+            async move { cache.list(load).await }
+        });
+        let second = tokio::spawn({
+            let (cache, load) = (cache.clone(), loader(&reads, &shut, || Loaded::Read(rows("b"))));
+            async move { cache.list(load).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shut.add_permits(1);
+        assert_eq!(first.await.unwrap(), rows("a"));
+        assert_eq!(second.await.unwrap(), rows("a"), "the second caller shares the first read");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    /// TS `listModels` + `loadModels`: a stale list is answered at once while a read runs behind it; when that read has
+    /// no login to run on or fails, the stale list stands (and is read again next time), and with no list kept the
+    /// answer is empty.
+    #[tokio::test]
+    async fn a_stale_list_is_answered_while_a_read_runs_and_stands_when_none_can_run() {
+        let cache = ModelCache::default();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(tokio::sync::Semaphore::new(100));
+        assert_eq!(cache.list(loader(&reads, &open, || Loaded::Kept)).await, Vec::<Value>::new(), "nothing kept yet");
+        assert_eq!(cache.list(loader(&reads, &open, || Loaded::Read(rows("a")))).await, rows("a"));
+
+        cache.expire();
+        let shut = Arc::new(tokio::sync::Semaphore::new(0));
+        assert_eq!(cache.list(loader(&reads, &shut, || Loaded::Kept)).await, rows("a"), "stale, answered at once");
+        assert_eq!(cache.list(loader(&reads, &shut, || Loaded::Read(rows("b")))).await, rows("a"));
+        assert_eq!(reads.load(Ordering::SeqCst), 3, "one read behind the stale list, not one per caller");
+        shut.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(cache.0.lock().unwrap().pending.is_none(), "the read behind the stale list finished");
+
+        assert_eq!(cache.list(loader(&reads, &open, || Loaded::Read(rows("b")))).await, rows("a"), "still stale");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 4, "a list that could not be refreshed is read again");
+        assert_eq!(cache.list(loader(&reads, &open, || Loaded::Read(rows("c")))).await, rows("b"), "the new read is kept");
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+    }
 }
