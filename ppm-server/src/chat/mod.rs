@@ -36,6 +36,7 @@ pub(crate) mod internal_turn;
 pub(crate) mod claude_env;
 pub(crate) mod claude_live;
 pub(crate) mod live_tasks;
+pub(crate) mod session_worktree;
 pub(crate) mod background_shells;
 pub(crate) mod context_meter;
 pub(crate) mod claude_messages;

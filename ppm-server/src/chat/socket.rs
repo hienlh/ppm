@@ -1699,6 +1699,10 @@ struct Preview {
     /// The CLI's last `background_tasks_changed` list, what the footer's Tasks tab shows (TS `entry.liveTasks`): kept
     /// while that CLI lives, between turns too, and emptied once it is gone (`end_live_tasks`).
     live_tasks: Vec<Value>,
+    /// The git worktree the chat's CLI reported working in (TS `entry.worktree`), and the name a new Claude chat's first
+    /// message asked one under (`entry.worktreeRequest`), until the CLI reports it.
+    worktree: Option<Value>,
+    worktree_request: Option<String>,
     /// The chat's background commands for the shell bar (TS `backgroundShellRegistry`, one per chat): kept for the
     /// entry's life, each marked stopped once the CLI that ran it is gone.
     shells: super::background_shells::Shells,
@@ -3875,6 +3879,12 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                     eprintln!("[chat] session={session} could not save its message's picks: {}",e.1);
                                 }
                             }
+                            // A new Claude chat that should run in a worktree of its own; the provider honours it only on the
+                            // session's first turn, so a stale request on an old chat does nothing.
+                            if let Some(name)=v["worktree"].as_str().filter(|n|super::session_worktree::name_ok(n)){
+                                let mut p=h.preview.lock().unwrap();
+                                if h.provider==Provider::Claude && p.worktree.is_none(){p.worktree_request=Some(name.to_owned());}
+                            }
                         }
                         Some("ready"|"resync")=>{
                             // TS: `session_state` again (a tunnel may have lost the greeting), then the running turn so far.
@@ -3896,6 +3906,16 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             if let Some(frame)=shells{if ws.send(Message::Text(frame.to_string().into())).await.is_err(){return}}
                             let tasks=h.preview.lock().unwrap().live_tasks.clone();
                             if !tasks.is_empty() && ws.send(Message::Text(super::live_tasks::frame(&session,&tasks).to_string().into())).await.is_err(){return}
+                            // The worktree the chat runs in: the one its CLI reported, else the record PPM kept.
+                            let kept=h.preview.lock().unwrap().worktree.clone();
+                            let worktree=match kept{
+                                Some(wt)=>Some(wt),
+                                None=>{let id=session.clone();api::db(server.clone(),move|db|Ok(super::session_worktree::get(db,&id)?.map(|(wt,_)|wt))).await.ok().flatten()}
+                            };
+                            if let Some(wt)=worktree{
+                                h.preview.lock().unwrap().worktree=Some(wt.clone());
+                                if ws.send(Message::Text(super::session_worktree::frame(&session,&wt).to_string().into())).await.is_err(){return}
+                            }
                             continue;
                         }
                         Some("kill_background_shell")=>{
@@ -4203,6 +4223,10 @@ struct Turn {
 /// chat's live CLI as TS pushes it into an existing stream, and a CLI it opened stays usable to the chat's next turn.
 fn fingerprint_args(args: &[&str], limit: &str, provider_limit: &str) -> Vec<String> {
     let mut out: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    // `--worktree <name>` is on a session's first spawn only, and the CLI that took it stays usable to the chat's next turn.
+    if let Some(at) = out.iter().position(|a| a == "--worktree") {
+        out.drain(at..(at + 2).min(out.len()));
+    }
     if limit == provider_limit {
         return out;
     }
@@ -5144,9 +5168,10 @@ impl Turn {
                 self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":"error_session_missing"}));return Ok(());
             }
         }
+        let worktree_request=self.preview.lock().unwrap().worktree_request.clone();
         let spawn_plan=super::claude_spawn::plan(super::claude_spawn::Inputs{server:&self.server,project:&self.project,id:&self.id,started:self.started,
             mode,model:&effective_model,effort:effective_effort.as_deref(),binding:&binding,extension_turn:msg["_extension"].is_string(),
-            restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit,ppm_tools}).await?;
+            restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit,ppm_tools,worktree:worktree_request.as_deref()}).await?;
         let warm_paths:Vec<String>=spawn_plan.config_paths().into_iter().map(str::to_owned).collect();
         let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
         if let Some((account_id,_))=account.as_ref().filter(|_|opened_run){
@@ -6020,6 +6045,27 @@ impl Turn {
                             let mut init=json!({"type":"system","subtype":"init"});
                             if f["mcp_servers"].is_array(){init["mcpServers"]=f["mcp_servers"].clone();}
                             trace.observe(&init);
+                        }
+                        {
+                            // Working in one of the project's worktrees: record it (the transcript now lives under the worktree's
+                            // folder) and tell the chat which branch it is on. TS records for any run and says so to the chat's own.
+                            let project=self.cwd.to_string_lossy().into_owned();
+                            if let Some(wt)=super::session_worktree::of_cwd(&project,f["cwd"].as_str()){
+                                let (id,recorded,at)=(self.id.clone(),wt.clone(),project.clone());
+                                let first=api::db(self.server.clone(),move|db|{
+                                    if super::session_worktree::get(db,&id)?.is_some(){return Ok(false)}
+                                    super::session_worktree::record(db,&id,&at,&recorded)?;
+                                    Ok(true)
+                                }).await.unwrap_or(false);
+                                if first{
+                                    tokio::spawn({let project=project.clone();async move{super::session_worktree::exclude_from_git(&project).await}});
+                                    eprintln!("[chat] session={} runs in worktree {} ({})",self.id,wt["path"].as_str().unwrap_or(""),wt["branch"].as_str().unwrap_or(""));
+                                }
+                                if self.preview.lock().unwrap().origin!=Some(crate::assistant::full_mode::TurnOrigin::Internal){
+                                    {let mut p=self.preview.lock().unwrap();p.worktree=Some(wt.clone());p.worktree_request=None;}
+                                    let _=self.events.send(super::session_worktree::frame(&self.id,&wt));
+                                }
+                            }
                         }
                         {
                             // The window the CLI measures against can be set below the model's, and the meter has to
@@ -13957,3 +14003,19 @@ mod internal_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_suggestion_tests.rs"]
 mod suggestion_tests;
+
+#[cfg(test)]
+mod worktree_fingerprint_tests {
+    use super::fingerprint_args;
+
+    #[test]
+    fn a_first_spawns_worktree_flag_does_not_make_the_kept_cli_a_stranger_to_the_next_turn() {
+        let first = ["--resume", "id", "--worktree", "chat-1", "--max-turns", "5"];
+        let next = ["--resume", "id", "--max-turns", "5"];
+        assert_eq!(fingerprint_args(&first, "5", "5"), fingerprint_args(&next, "5", "5"));
+        // The same when a message's own turn limit is left out of the match.
+        assert_eq!(fingerprint_args(&first, "7", "5"), fingerprint_args(&next, "7", "5"));
+        // A worktree flag at the very end has no value to take along.
+        assert_eq!(fingerprint_args(&["--resume", "id", "--worktree"], "5", "5"), vec!["--resume".to_owned(), "id".to_owned()]);
+    }
+}

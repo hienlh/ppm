@@ -9,6 +9,9 @@
 - `get_context_usage` and `side_question` are answered with fixed data; a question `NULL` gets a
   null answer, `ERR` an error, `HANG` nothing (its `control_cancel_request` is logged to
   /scratch/warm-cancels.jsonl).
+- `--worktree <name>` (ppm/46, G12 c3): the process works in `<cwd>/.claude/worktrees/<name>` (a real `git worktree add` when
+  the project is a repository), reports that as its `init` cwd, writes its transcript under that folder and, resumed
+  later without the flag, goes back there by itself, as the real CLI does. Logged as `worktree` in warm-spawns.jsonl.
 - A push tagged with a `uuid` (a message queued behind the running turn) is reported `command_lifecycle started` when
   its turn begins, and `cancel_async_message` takes it back while it waits, unless its text's last line starts with
   `STARTED:` (the CLI has begun reading it); each answer is logged to /scratch/warm-async-cancels.jsonl (ppm/48).
@@ -38,6 +41,19 @@ def opt(name):
 
 session = next((args[args.index(k) + 1] for k in ("--session-id", "--resume") if k in args), "")
 pid = os.getpid()
+# ppm/46: the folder the CLI works in. `--worktree` makes (and remembers) one; a resume goes back to the one remembered.
+worktree_name = opt("--worktree")
+chat_cwd = os.getcwd()
+worktree_state = pathlib.Path(f"/scratch/warm-worktree-{session}")
+if worktree_name:
+    chat_cwd = os.path.join(os.getcwd(), ".claude", "worktrees", worktree_name)
+    made = subprocess.run(["git", "-C", os.getcwd(), "worktree", "add", "-q", "-b", "worktree-" + worktree_name, chat_cwd],
+                          capture_output=True)
+    if made.returncode != 0:
+        pathlib.Path(chat_cwd).mkdir(parents=True, exist_ok=True)
+    worktree_state.write_text(chat_cwd)
+elif worktree_state.exists():
+    chat_cwd = worktree_state.read_text()
 # The mode the process runs turns in: its `--permission-mode`, then whatever `set_permission_mode` last said (a warm
 # spare is started before its chat is known and told its mode afterwards).
 current_mode = opt("--permission-mode")
@@ -69,6 +85,9 @@ log("/scratch/warm-spawns.jsonl", {
     "maxThinking": opt("--max-thinking-tokens"),
     # ppm/31 G11: the effort the server's turn options put on the command line.
     "effort": opt("--effort"),
+    # ppm/46 G12(c3): the worktree the server's first spawn asked for, and where the process works.
+    "worktree": worktree_name,
+    "cwd": chat_cwd,
     "at": time.time(),
 })
 
@@ -77,7 +96,7 @@ def write_transcript(sid, user_text, assistant_text):
     global last_uuid
     base = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR", "/scratch/home/.claude"))
     assert str(base).startswith("/scratch/")
-    slug = "".join(c if c.isalnum() else "-" for c in os.getcwd())
+    slug = "".join(c if c.isalnum() else "-" for c in chat_cwd)
     target = base / "projects" / slug / f"{sid}.jsonl"
     target.parent.mkdir(parents=True, exist_ok=True)
     u_uuid, a_uuid = str(uuid.uuid4()), str(uuid.uuid4())
@@ -206,7 +225,7 @@ def run_turns():
             while not pathlib.Path(f"/scratch/warm-release-{name}").exists():
                 time.sleep(0.02)
         send({"type": "system", "subtype": "init", "session_id": session, "uuid": str(uuid.uuid4()),
-              "cwd": os.getcwd(), "tools": [], "mcp_servers": [], "model": "claude-fixture",
+              "cwd": chat_cwd, "tools": [], "mcp_servers": [], "model": "claude-fixture",
               "permissionMode": "default", "slash_commands": [], "apiKeySource": "none"})
         last = typed.rsplit("\n", 1)[-1]
         if last.startswith("REPLAY:"):

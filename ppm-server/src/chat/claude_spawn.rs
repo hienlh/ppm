@@ -89,6 +89,9 @@ pub(crate) struct Inputs<'a> {
     /// PPM's own MCP servers (tab, database, design, sessions/specs). Off for an agent proxy turn, which TS sends
     /// straight to the provider without `prepareSend` (`proxy-agent-turn.ts`); the user's own servers still load.
     pub(crate) ppm_tools: bool,
+    /// A new chat asked to run in a worktree of its own with this name (`--worktree`, TS `extraArgs.worktree`). The CLI
+    /// creates it and, from then on, resumes the session there by itself, so only the session's first spawn carries it.
+    pub(crate) worktree: Option<&'a str>,
 }
 
 /// The arguments, and the accesses that must live as long as the process they were minted for.
@@ -109,6 +112,8 @@ pub(crate) struct Plan {
     /// The session's own instructions (design or Assistant) and the extension binding's, in TS's order.
     pub(crate) session_instructions: Option<String>,
     pub(crate) extension_instructions: Option<String>,
+    /// The worktree the first spawn asked for, which the SDK host's options carry as `extraArgs` (the argv has `--worktree`).
+    pub(crate) worktree: Option<String>,
 }
 
 impl Plan {
@@ -142,7 +147,7 @@ pub(crate) fn settings_scope_args(assistant: bool, extension_policy: bool) -> &'
 }
 
 pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
-    let Inputs { server, project, id, started, mode, model, effort, binding, extension_turn, restricted, design, sessions_on, tabs_on, ai, assistant_cfg, limit, ppm_tools } = i;
+    let Inputs { server, project, id, started, mode, model, effort, binding, extension_turn, restricted, design, sessions_on, tabs_on, ai, assistant_cfg, limit, ppm_tools, worktree } = i;
     let provider = &ai["providers"]["claude"];
     let policy = binding.get("toolPolicy").filter(|v| !v.is_null());
     let mut args = vec![
@@ -229,11 +234,14 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
     if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
     if limit!="0"{args.extend(["--max-turns",limit]);}
+    let worktree=worktree.filter(|name|!started&&super::session_worktree::name_ok(name));
+    if let Some(name)=worktree{args.extend(["--worktree",name]);}
+    let worktree=worktree.map(str::to_owned);
     let session_instructions = assistant_instructions.clone().or_else(|| design_access.as_ref().map(|a| a.instructions.clone()));
     let extension_instructions = binding["instructions"].as_str().map(str::to_owned);
     let args = args.into_iter().map(str::to_owned).collect();
     Ok(Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, attached_ppm_mcp, design_policy, design_check_tool,
-        allowed_tools, disallowed_tools, session_instructions, extension_instructions })
+        allowed_tools, disallowed_tools, session_instructions, extension_instructions, worktree })
 }
 
 /// TS `resolveThinkingConfig` over the provider's `thinking_budget_tokens`: 0 turns thinking off, a budget enables it,
@@ -394,6 +402,9 @@ pub(crate) fn host_options(plan: &Plan, i: OptionInputs<'_>) -> io::Result<Value
     }
     o.insert("includePartialMessages".into(), json!(true));
     o.insert("promptSuggestions".into(), json!(true));
+    if let Some(name) = &plan.worktree {
+        o.insert("extraArgs".into(), json!({"worktree": name}));
+    }
     Ok(Value::Object(o))
 }
 

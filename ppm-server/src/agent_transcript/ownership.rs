@@ -2,6 +2,7 @@
 //! (`session-ownership.ts`). Everything a window reads is derived from this, never from a path the
 //! client sent.
 use super::Provider;
+use crate::chat::session_worktree::{is_within, norm, worktrees_root, Recorded};
 use std::path::{Path, PathBuf};
 
 pub(super) struct Owned {
@@ -16,6 +17,8 @@ pub(super) struct Owned {
     pub antigravity: Option<AgyOwned>,
     /// PPM's folder, for the managed accounts' sessions folders.
     pub home: PathBuf,
+    /// The worktree PPM recorded for the session, which the Claude pin falls back to.
+    pub worktree: Option<Recorded>,
 }
 
 pub(super) struct CodexOwned {
@@ -35,6 +38,8 @@ pub(crate) struct Ctx {
     pub home: PathBuf,
     /// `getSessionProjectPath`: the project PPM recorded for the session, the Antigravity check's second source.
     pub recorded_project_path: Option<String>,
+    /// `getSessionWorktree`: the worktree the session's CLI reported, for the project it was recorded for.
+    pub worktree: Option<Recorded>,
 }
 
 /// TS `isCodexRolloutPath`.
@@ -90,17 +95,28 @@ pub(super) fn realpath_contained(path: &Path, root: &Path) -> Option<PathBuf> {
     real.starts_with(&real_root).then_some(real)
 }
 
-/// TS `pinClaudeSessionDir`: the session's JSONL must sit directly under `<root>/<slug(project)>/`.
-/// The reference's two fallbacks are not here (docs/gaps.md G18): a chat in one of the project's session
-/// worktrees, and the database's recorded project path, which only differs from the asked one by case or
-/// drive letter on Windows.
-pub(super) fn pin_claude_session_dir(session_id: &str, project_path: &str) -> Option<PathBuf> {
-    let root = claude_projects_root();
-    let jsonl = root.join(claude_slug(project_path)).join(format!("{session_id}.jsonl"));
+/// TS `pinClaudeSessionDir`: the session's JSONL must sit directly under `<root>/<slug(project)>/`, or, for a chat
+/// running in one of the project's worktrees, under the worktree's slug — only when PPM recorded that worktree for this
+/// project. The reference's other fallback is not here (docs/gaps.md G18): the database's recorded project path, which
+/// only differs from the asked one by case or drive letter on Windows.
+pub(super) fn pin_claude_session_dir(session_id: &str, project_path: &str, worktree: Option<&Recorded>) -> Option<PathBuf> {
+    pin_in(&claude_projects_root(), session_id, project_path, worktree)
+}
+
+fn pin_in(root: &Path, session_id: &str, project_path: &str, worktree: Option<&Recorded>) -> Option<PathBuf> {
+    let mut jsonl = root.join(claude_slug(project_path)).join(format!("{session_id}.jsonl"));
     if !jsonl.exists() {
-        return None;
+        let project = Path::new(project_path);
+        let in_worktree = worktree
+            .filter(|w| {
+                norm(Path::new(&w.project_path)) == norm(project)
+                    && is_within(Path::new(&w.path), &worktrees_root(project_path))
+            })
+            .map(|w| root.join(claude_slug(&w.path)).join(format!("{session_id}.jsonl")))
+            .filter(|f| f.exists());
+        jsonl = in_worktree?;
     }
-    let real = realpath_contained(&jsonl, &root)?;
+    let real = realpath_contained(&jsonl, root)?;
     // The id is regex-checked (no separators, no ".."), so this cannot leave the slug folder.
     Some(real.parent()?.join(session_id))
 }
@@ -122,10 +138,11 @@ pub(super) fn assert_session_in_project(
         codex: None,
         antigravity: None,
         home: ctx.home.clone(),
+        worktree: ctx.worktree.clone(),
     };
     match provider {
         Provider::Claude => {
-            owned.claude_session_dir = Some(pin_claude_session_dir(session_id, project_path).ok_or(OwnershipError::SessionNotFound)?);
+            owned.claude_session_dir = Some(pin_claude_session_dir(session_id, project_path, ctx.worktree.as_ref()).ok_or(OwnershipError::SessionNotFound)?);
         }
         // The root rollout must have run in this project (`findRolloutByThreadId` is fail-closed on its cwd).
         Provider::Codex => {
@@ -144,4 +161,46 @@ pub(super) fn assert_session_in_project(
         }
     }
     Ok(owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROJECT: &str = "/workspace/project-a";
+    const ID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+
+    fn transcript(root: &Path, cwd: &str) {
+        let dir = root.join(claude_slug(cwd));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{ID}.jsonl")), "{}\n").unwrap();
+    }
+
+    fn recorded(path: &str, project: &str) -> Recorded {
+        Recorded { path: path.into(), project_path: project.into() }
+    }
+
+    #[test]
+    fn a_worktree_chats_transcript_is_found_only_once_ppm_recorded_that_worktree_for_this_project() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = "/workspace/project-a/.claude/worktrees/chat-1";
+        transcript(root.path(), wt);
+        assert_eq!(pin_in(root.path(), ID, PROJECT, None), None);
+        let pinned = pin_in(root.path(), ID, PROJECT, Some(&recorded(wt, PROJECT))).unwrap();
+        assert_eq!(pinned, std::fs::canonicalize(root.path()).unwrap().join(claude_slug(wt)).join(ID));
+        // Another project asking for the same session is still refused.
+        assert_eq!(pin_in(root.path(), ID, "/workspace/project-b", Some(&recorded(wt, PROJECT))), None);
+        // A record whose worktree is not under this project's `.claude/worktrees` proves nothing.
+        let elsewhere = "/workspace/project-a/src";
+        transcript(root.path(), elsewhere);
+        assert_eq!(pin_in(root.path(), ID, PROJECT, Some(&recorded(elsewhere, PROJECT))), None);
+    }
+
+    #[test]
+    fn the_projects_own_folder_still_wins() {
+        let root = tempfile::tempdir().unwrap();
+        transcript(root.path(), PROJECT);
+        let pinned = pin_in(root.path(), ID, PROJECT, None).unwrap();
+        assert_eq!(pinned, std::fs::canonicalize(root.path()).unwrap().join(claude_slug(PROJECT)).join(ID));
+    }
 }

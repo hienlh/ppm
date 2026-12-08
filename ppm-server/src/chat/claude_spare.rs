@@ -337,6 +337,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         assistant_cfg: &Value::Null,
         limit: &limit,
         ppm_tools: true,
+        worktree: None,
     })
     .await;
     let plan = match plan {

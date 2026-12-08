@@ -51,7 +51,14 @@ pub(crate) fn project_transcript_dir(path:&str)->Result<PathBuf,api::Failure>{
 }
 pub(crate) fn transcript_path(path:&str,id:&str)->Result<PathBuf,api::Failure>{
     if uuid::Uuid::parse_str(id).is_err(){return Err(api::bad("Invalid session id"))}
-    Ok(project_transcript_dir(path)?.join(format!("{id}.jsonl")))
+    let dir=project_transcript_dir(path)?;
+    let file=dir.join(format!("{id}.jsonl"));
+    // A chat that runs in one of the project's worktrees keeps its transcript under the worktree's folder (the reference
+    // reads it through the SDK, which looks there too).
+    if file.symlink_metadata().is_err(){
+        if let Some(found)=super::session_worktree::transcript_in_worktrees(&dir,id){return Ok(found)}
+    }
+    Ok(file)
 }
 pub(crate) fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
     if uuid::Uuid::parse_str(id).is_err() {
