@@ -1,7 +1,7 @@
 //! The background commands (Bash `run_in_background`) a chat's Claude CLI runs, for the shell bar above the composer:
 //! TS `services/background-shell-registry.ts` (the registry, one per chat) and the `.output` discovery half of
-//! `services/bash-output-spy.ts` (how a running background command's output file is found). Streaming that file as
-//! `bash_output` is not here (gaps.md G12 j, ppm/47).
+//! `services/bash-output-spy.ts` (how a running command's output file is found). Streaming that file as `bash_output`
+//! is `bash_output.rs`.
 
 use serde_json::{json, Value};
 
@@ -222,10 +222,10 @@ async fn output_file_of(pid: u32) -> Option<String> {
     None
 }
 
-/// Finds the `.output` file of a background command the CLI just started (TS `startSpy` with `onResolved`): on Linux and
-/// macOS the newest matching process's stdout (three tries 100 ms apart for the process), on Windows the project's task
-/// folders (thirty tries, as a background command can create its file late). `None` when it cannot be found.
-pub(crate) async fn find_output_file(command: &str, project: &str) -> Option<String> {
+/// Finds the `.output` file of a command the CLI just started (TS `startSpy`): on Linux and macOS the newest matching
+/// process's stdout (three tries 100 ms apart for the process), on Windows the project's task folders (five tries, thirty
+/// for a background command, which can create its file late). `None` when it cannot be found.
+pub(crate) async fn find_output_file(command: &str, project: &str, background: bool) -> Option<String> {
     #[cfg(windows)]
     {
         let since = jiff::Timestamp::now().as_millisecond();
@@ -233,11 +233,12 @@ pub(crate) async fn find_output_file(command: &str, project: &str) -> Option<Str
         if project.is_empty() {
             return None;
         }
-        for attempt in 0..30 {
+        let attempts = if background { 30 } else { 5 };
+        for attempt in 0..attempts {
             if let Some(p) = windows_output_file(std::path::Path::new(&base), project, since) {
                 return Some(p);
             }
-            if attempt < 29 {
+            if attempt + 1 < attempts {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
@@ -245,7 +246,7 @@ pub(crate) async fn find_output_file(command: &str, project: &str) -> Option<Str
     }
     #[cfg(unix)]
     {
-        let _ = project;
+        let _ = (project, background);
         let mut pid = None;
         for _ in 0..3 {
             pid = find_bash_pid(command).await;
@@ -357,10 +358,10 @@ mod tests {
             .stdout(std::fs::File::create(&out).unwrap())
             .spawn()
             .unwrap();
-        let found = find_output_file(&command, "").await;
+        let found = find_output_file(&command, "", false).await;
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(found.as_deref(), Some(out.to_string_lossy().as_ref()));
-        assert_eq!(find_output_file(&format!("no such command {marker}"), "").await, None);
+        assert_eq!(find_output_file(&format!("no such command {marker}"), "", true).await, None);
     }
 }

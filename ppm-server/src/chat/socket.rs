@@ -1559,12 +1559,14 @@ fn note_task_event(
 }
 
 /// The CLI that ran the chat's background work is gone, so none of it still runs (TS, when the consumer ends:
-/// `markAllStopped` and `broadcastBackgroundRegistry`, `clearBackgroundTasks` and `broadcastLiveTasks`). Each is said
-/// only when it changes what a tab shows: TS also sends both lists unchanged.
+/// `markAllStopped` and `broadcastBackgroundRegistry`, `clearBackgroundTasks` and `broadcastLiveTasks`, and
+/// `bashOutputSpy.stopAllForSession`). Each list is said only when it changes what a tab shows: TS also sends both
+/// unchanged.
 fn end_live_tasks(preview: &Mutex<Preview>, events: &broadcast::Sender<Value>, session_id: &str) {
     let (had, shells) = {
         let mut p = preview.lock().unwrap();
         let shells = p.shells.mark_all_stopped().then(|| super::background_shells::frame(session_id, &p.shells));
+        p.bash_spies.stop_all();
         (std::mem::take(&mut p.live_tasks), shells)
     };
     if let Some(frame) = shells {
@@ -1573,6 +1575,15 @@ fn end_live_tasks(preview: &Mutex<Preview>, events: &broadcast::Sender<Value>, s
     if !had.is_empty() {
         let _ = events.send(super::live_tasks::frame(session_id, &[]));
     }
+}
+
+/// TS `kill_background_shell` when the live CLI cannot stop the shell: an instruction for the model to call KillShell,
+/// read next (TS pushes it with `priority: "next"`, or starts a turn with it when no turn runs). PPM sends it, not a
+/// person (`_systemTurn`), and TS shows it on no device (`_noEcho`: no `user_message`, no queue entry); the transcript keeps
+/// it, so a reload shows it on both.
+fn kill_shell_turn(shell_id: &str) -> Value {
+    let instruction = format!("Call the KillShell tool with task_id \"{shell_id}\" to stop that background command, then reply with just \"Stopped.\".");
+    json!({"type":"message","content":instruction,"priority":"next","_systemTurn":true,"_noEcho":true})
 }
 
 /// TS `broadcastBackgroundRegistry`: the chat's shells as they stand now.
@@ -1709,6 +1720,8 @@ struct Preview {
     /// The chat's background commands for the shell bar (TS `backgroundShellRegistry`, one per chat): kept for the
     /// entry's life, each marked stopped once the CLI that ran it is gone.
     shells: super::background_shells::Shells,
+    /// The spies streaming the chat's running Bash/PowerShell commands as `bash_output` (TS `bashOutputSpy`).
+    bash_spies: super::bash_output::Spies,
     /// Set once a background task notification arrives after `done` until the follow-up turn ends.
     background_followup_active: bool,
     /// MCP servers the CLI last reported connected: one of them asking for a sign-in later lost it (`mcpConnected`).
@@ -2791,7 +2804,7 @@ pub(super) async fn open(s:Server,project:String,session:String,requested_codex:
 /// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options
 /// of PPM's own turns among them), and the mark that it came from a person's socket.
 pub(super) fn strip_server_fields(v: &mut Value) {
-    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
 }
 
 /// A fake Claude CLI for the chats of one folder, so a test drives the real actor without touching the process environment.
@@ -3985,9 +3998,9 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             continue;
                         }
                         Some("kill_background_shell")=>{
-                            // TS: only a running shell; it shows `stopping` at once, and the live CLI stops it (its task id is the
-                            // shell's) with no model turn. The CLI reports the end itself. TS asks the AI to call KillShell when
-                            // no live CLI can (gaps.md G12 k, ppm/47); Rust leaves the shell `stopping` then.
+                            // TS: only a running shell, so a second Stop asks nothing again; it shows `stopping` at once, and the
+                            // live CLI stops it (its task id is the shell's) with no model turn. The CLI reports the end itself.
+                            // With no live CLI, or one that cannot stop it, the model is asked to call KillShell (`kill_shell_turn`).
                             let shell_id=match &v["shellId"]{Value::String(s)=>s.clone(),other=>other.to_string()};
                             let controller={
                                 let mut p=h.preview.lock().unwrap();
@@ -3996,15 +4009,18 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 p.claude_control.clone()
                             };
                             send_shells(&h.preview,&h.events,&session);
-                            let session2=session.clone();
+                            let (h2,session2)=(h.clone(),session.clone());
                             tokio::spawn(async move {
-                                let Some(controller)=controller else {
-                                    eprintln!("[chat] session={session2} kill_background_shell shellId={shell_id}: no live CLI to stop it");
-                                    return;
-                                };
-                                match controller.request(json!({"subtype":"stop_task","task_id":shell_id}),false).await {
-                                    Ok(_)=>eprintln!("[chat] session={session2} kill_background_shell stopped directly shellId={shell_id}"),
-                                    Err(e)=>eprintln!("[chat] session={session2} kill_background_shell direct stop failed shellId={shell_id}: {e}"),
+                                match controller {
+                                    None=>eprintln!("[chat] session={session2} kill_background_shell shellId={shell_id}: no live CLI to stop it"),
+                                    Some(controller)=>match controller.request(json!({"subtype":"stop_task","task_id":shell_id}),false).await {
+                                        Ok(_)=>{eprintln!("[chat] session={session2} kill_background_shell stopped directly shellId={shell_id}");return;}
+                                        Err(e)=>eprintln!("[chat] session={session2} kill_background_shell direct stop failed shellId={shell_id}: {e}"),
+                                    },
+                                }
+                                match h2.submit(kill_shell_turn(&shell_id)) {
+                                    Ok(_)=>eprintln!("[chat] session={session2} kill_background_shell requested shellId={shell_id}"),
+                                    Err(e)=>eprintln!("[chat] session={session2} follow-up failed (kill_background_shell shellId={shell_id}): {e}"),
                                 }
                             });
                             continue;
@@ -4667,7 +4683,7 @@ impl Turn {
         }
     }
     fn announce_queue(&self) {
-        let entries: Vec<_> = self.queue.iter().map(|(_, entry)| entry).collect();
+        let entries: Vec<_> = self.queue.iter().filter(|(msg, _)| msg["_noEcho"] != true).map(|(_, entry)| entry).collect();
         self.emit(json!({"type":"queue_state","queue":entries}));
     }
     fn sync_next_origin(&self) {
@@ -4745,7 +4761,9 @@ impl Turn {
             let _ = self.events.send(json!({"type":"text","content":"stale"}));
             let _ = self.events.send(json!({"type":"done","sessionId":self.id,"resultSubtype":"success"}));
         }
-        self.emit(json!({"type":"user_message","content":msg["content"],"imageCount":entry["imageCount"],"clientMessageId":msg["clientMessageId"],"timestamp":jiff::Timestamp::now().to_string()}));
+        if msg["_noEcho"] != true {
+            self.emit(json!({"type":"user_message","content":msg["content"],"imageCount":entry["imageCount"],"clientMessageId":msg["clientMessageId"],"timestamp":jiff::Timestamp::now().to_string()}));
+        }
         // After the event: a reader that finds its id here knows that event is in the channel or was dropped.
         self.preview.lock().unwrap().taken=msg["clientMessageId"].as_str().map(str::to_owned);
         #[cfg(test)]
@@ -4790,11 +4808,12 @@ impl Turn {
         self.emit(event);
         self.note_turn_without_message();
     }
-    /// The shell bar's side of a Claude tool call (TS, the `tool_use` branch of the consumer), a subagent's too: a
-    /// background Bash or PowerShell command is registered once its `.output` file is found, and `KillShell` marks the
-    /// shell it names stopped.
+    /// The shell bar's and the output spy's side of a Claude tool call (TS, the `tool_use` branch of the consumer), a
+    /// subagent's too: every Bash or PowerShell command's `.output` file is looked for and, once found, streamed as
+    /// `bash_output`, and a background command is registered for the bar; `KillShell` marks the shell it names stopped and
+    /// ends its spy.
     fn note_background_shell(&self, tool: &str, tool_use_id: &str, input: &Value) {
-        if matches!(tool, "Bash" | "PowerShell") && !tool_use_id.is_empty() && input["run_in_background"] == true {
+        if matches!(tool, "Bash" | "PowerShell") && !tool_use_id.is_empty() {
             let command = match &input["command"] {
                 Value::Null => String::new(),
                 Value::String(s) => s.clone(),
@@ -4803,21 +4822,42 @@ impl Turn {
             if command.is_empty() {
                 return;
             }
-            let (preview, events, id, cwd, tool_use_id) =
+            let background = input["run_in_background"] == true;
+            // Held across the spawn, so a spy that ends at once is forgotten only after it was counted.
+            let mut p = self.preview.lock().unwrap();
+            if p.bash_spies.contains(tool_use_id) {
+                return;
+            }
+            let (preview, events, id, cwd, tool_use) =
                 (self.preview.clone(), self.events.clone(), self.id.clone(), self.cwd.to_string_lossy().into_owned(), tool_use_id.to_owned());
-            tokio::spawn(async move {
-                let Some(path) = super::background_shells::find_output_file(&command, &cwd).await else { return };
-                let shell_id = super::background_shells::shell_id_of(&path);
-                preview.lock().unwrap().shells.register(
-                    super::background_shells::NewShell { shell_id: &shell_id, command: &command, output_path: &path, tool_use_id: &tool_use_id },
-                    jiff::Timestamp::now().as_millisecond(),
-                );
-                eprintln!("[chat] session={id} registered background shell {shell_id}");
-                send_shells(&preview, &events, &id);
+            let task = tokio::spawn(async move {
+                if let Some(path) = super::background_shells::find_output_file(&command, &cwd, background).await {
+                    if background {
+                        let shell_id = super::background_shells::shell_id_of(&path);
+                        preview.lock().unwrap().shells.register(
+                            super::background_shells::NewShell { shell_id: &shell_id, command: &command, output_path: &path, tool_use_id: &tool_use },
+                            jiff::Timestamp::now().as_millisecond(),
+                        );
+                        eprintln!("[chat] session={id} registered background shell {shell_id}");
+                        send_shells(&preview, &events, &id);
+                    }
+                    super::bash_output::stream(&path, &tool_use, &events).await;
+                }
+                preview.lock().unwrap().bash_spies.forget(&tool_use);
             });
+            p.bash_spies.insert(tool_use_id, background, task.abort_handle());
         } else if tool == "KillShell" {
             let shell_id = super::background_shells::killed_shell_id(input);
-            if !shell_id.is_empty() && self.preview.lock().unwrap().shells.set_status(&shell_id, "stopped") {
+            let stopped = {
+                let mut p = self.preview.lock().unwrap();
+                let tool_use = p.shells.get(&shell_id).map(|s| s.tool_use_id.clone());
+                let stopped = !shell_id.is_empty() && p.shells.set_status(&shell_id, "stopped");
+                if let Some(tool_use) = tool_use.filter(|_| stopped) {
+                    p.bash_spies.stop(&tool_use);
+                }
+                stopped
+            };
+            if stopped {
                 send_shells(&self.preview, &self.events, &self.id);
             }
         }
@@ -6059,8 +6099,8 @@ impl Turn {
                                 p.background_followup_active = true;
                             }
                         }
-                        // TS: a task's end marks its shell stopped, and one the discovery missed is registered from the
-                        // event's output file; the bar is sent on every event that names a task.
+                        // TS: a task's end marks its shell stopped and ends its spy, and one the discovery missed is registered
+                        // from the event's output file; the bar is sent on every event that names a task.
                         if let Some(task_id)=task_id.filter(|t|!t.is_empty()) {
                             {
                                 let mut p=self.preview.lock().unwrap();
@@ -6069,7 +6109,10 @@ impl Turn {
                                     let tool_use_id=f["tool_use_id"].as_str().unwrap_or("");
                                     p.shells.register(super::background_shells::NewShell{shell_id:task_id,command:"",output_path:output_file,tool_use_id},jiff::Timestamp::now().as_millisecond());
                                 }
-                                if terminal { p.shells.set_status(task_id,"stopped"); }
+                                if terminal && p.shells.set_status(task_id,"stopped") {
+                                    // TS: the shell's spy ends with its task.
+                                    if let Some(tool_use)=p.shells.get(task_id).map(|s|s.tool_use_id.clone()) { p.bash_spies.stop(&tool_use); }
+                                }
                             }
                             send_shells(&self.preview,&self.events,&self.id);
                         }
@@ -6639,6 +6682,8 @@ impl Turn {
                                     }
                                 }
                             }
+                            // TS: a command's spy ends with its result, unless the command runs on in the background.
+                            if !uid.is_empty() { self.preview.lock().unwrap().bash_spies.stop_foreground(uid); }
                             let mut ev = json!({"type":"tool_result","output":output,"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]});
                             if let Some(pid) = parent_id { ev["parentToolUseId"] = json!(pid); }
                             if auto_approved_readonly.remove(uid) {
