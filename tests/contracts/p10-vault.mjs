@@ -265,7 +265,7 @@ async function runLiveCardFlow(side) {
 
   const runTurn = (targetSid, content, onCard) => new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${PORTS[side]}/ws/project/vaultdemo/chat/${targetSid}?providerId=claude&token=${encodeURIComponent(tokens[side])}`);
-    const out = { cards: [], toolResults: [], cancelled: false };
+    const out = { cards: [], origins: [], toolResults: [], cancelled: false };
     let started = false;
     let cardPromise = Promise.resolve();
     const finishTurn = async () => {
@@ -284,6 +284,8 @@ async function runLiveCardFlow(side) {
         }
         if (f.type === "approval_request" && f.tool === "ppm:vault") {
           out.cards.push(f.input);
+          // PPM's own card says so on the wire (TS `ppmApprovalEvent`).
+          out.origins.push(f.origin ?? null);
           cardPromise = Promise.resolve(onCard(f, ws, out));
           await cardPromise;
         }
@@ -428,6 +430,7 @@ async function runLiveCardFlow(side) {
 
   return {
     proposeCard: t1.cards[0],
+    cardOrigins: [t1, t2, t4, t5].flatMap((t) => t.origins),
     proposeChecks,
     proposeResult: t1.toolResults.map((s) => s.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "UUID")),
     declineChecks,

@@ -157,7 +157,8 @@ pub(super) async fn ask(
     if !s.chats.show_db_card(
         project,
         session,
-        json!({"type":"approval_request","requestId":id,"tool":"ppm:db_execute","input":input}),
+        // PPM's own card says so (TS `ppmApprovalEvent`); a provider's card carries no origin.
+        json!({"type":"approval_request","requestId":id,"tool":"ppm:db_execute","input":input,"origin":"ppm"}),
     ) {
         return Err(bad("This chat is not open in PPM's web UI, so the user cannot be asked to approve the change. Nothing ran; give the user the SQL to run themselves."));
     }

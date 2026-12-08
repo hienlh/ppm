@@ -318,6 +318,8 @@ impl VaultUnlockBroker {
             "requestId": request_id,
             "tool": VAULT_CARD_APPROVAL,
             "input": input.clone(),
+            // PPM's own card says so (TS `ppmApprovalEvent`).
+            "origin": "ppm",
         });
         if !s.chats.offer_card(project, session_id, event) {
             return CardOutcome::Refused(
