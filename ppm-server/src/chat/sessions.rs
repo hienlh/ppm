@@ -324,7 +324,7 @@ pub(crate) fn list_sessions_inner(
 
     let has_claude = db_rows.iter().any(|r| r.provider == "claude");
     let has_codex = db_rows.iter().any(|r| r.provider == "codex");
-    let list_claude_disk = matches!(provider_filter, None | Some("claude"));
+    let list_claude_disk = matches!(provider_filter, None | Some("claude")); // provider-lint: allow(only Claude chats are listed from transcripts on disk)
     let claude_base: Option<std::path::PathBuf> = if has_claude || list_claude_disk {
         claude_base_override
             .map(std::path::Path::to_path_buf)

@@ -189,7 +189,7 @@ fn canonical(db: &Connection, id: &str) -> String {
 /// resumed, the provider would start it fresh under the same id, and a schedule never creates a chat.
 fn delivery_target(db: &Connection, id: &str) -> Result<session::Target, String> {
     let target = session::resolve_target(db, id)?;
-    if target.provider == "claude" && !crate::chat::socket::transcript_exists(&target.project_path, &target.session_id) {
+    if target.provider == "claude" && !crate::chat::socket::transcript_exists(&target.project_path, &target.session_id) { // provider-lint: allow(only a Claude chat is lost when its transcript is gone)
         return Err("The chat's conversation is no longer on this machine.".into());
     }
     Ok(target)

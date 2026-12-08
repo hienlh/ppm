@@ -399,11 +399,11 @@ pub(crate) async fn session_login(
     let home = s.home.clone();
     let counts = s.account_retries.clone();
     let (mut bound,managed)=api::db(s.clone(),move|db|{
-        if provider=="claude"{claude_accounts::clear_expired_cooldowns(db,&home,&counts)?;}
+        if provider=="claude"{claude_accounts::clear_expired_cooldowns(db,&home,&counts)?;} // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         let id:Option<String>=db.query_row("SELECT account FROM managed_session_accounts WHERE provider=? AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?2),?2)",rusqlite::params![provider,key],|r|r.get(0)).optional()?;
         let rows=store::all(db,provider)?;
         let mut bound=id.filter(|id|rows.iter().any(|a|a["id"]==id.as_str() && a["status"]=="active" && a["reauthRequired"]!=true));
-        if provider=="claude"{
+        if provider=="claude"{ // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
             if let Some(id)=&bound{
                 let usage=claude_usage::latest(db,id)?;
                 let parked=settings_store::get(db,&format!("claude_limit_until/{id}"))?.and_then(|v|v.as_i64()).unwrap_or(0)>chrono::Utc::now().timestamp();
@@ -415,13 +415,13 @@ pub(crate) async fn session_login(
     if !managed {
         return Ok(None);
     }
-    if provider=="codex"{
+    if provider=="codex"{ // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         if bound.as_ref().is_some_and(|id|s.account_codex.refusal(id).is_some()){bound=None;}
     }
     // TS `resolveCodexAccountForSession`: an account held back by its daily guard lets go of its chats and is not picked;
     // with every usable account held back the turn is refused in the guard's words.
     let mut exclude: Vec<String> = Vec::new();
-    if provider == "codex" {
+    if provider == "codex" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         let rows = api::db(s.clone(), |db| store::all(db, "codex")).await?;
         let usable: Vec<&Value> = rows
             .iter()
@@ -456,7 +456,7 @@ pub(crate) async fn session_login(
     let id = match bound {
         Some(id) => id,
         None => {
-            let picked = if provider == "codex" {
+            let picked = if provider == "codex" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
                 codex_accounts::select_excluding(&s, None, &exclude).await?
             } else {
                 pick_account(s.clone(), provider).await?
@@ -467,7 +467,7 @@ pub(crate) async fn session_login(
     let home = s.home.clone();
     api::db(s, move |db| {
         bind(db, &session, provider, &id)?;
-        let value = if provider == "claude" {
+        let value = if provider == "claude" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
             store::tokens(db, &home, provider, &id)?.unwrap_or_default()["accessToken"].clone()
         } else {
             store::account(db, provider, &id)?.unwrap_or_default()["home"].clone()

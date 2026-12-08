@@ -649,7 +649,7 @@ pub(super) fn usage_summary(now: i64, accounts: &[Value]) -> Value {
         .iter()
         .map(|a| {
             let u = &a["usage"];
-            let alias = if a["provider"] == "codex" {
+            let alias = if a["provider"] == "codex" { // provider-lint: allow(account usage exists for Claude and Codex only)
                 codex += 1;
                 format!("Codex {codex}")
             } else {
