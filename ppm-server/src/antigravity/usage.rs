@@ -435,7 +435,7 @@ fn query_latest_snapshot(
     }
 }
 
-fn recompute_stored_bucket(util: f64, resets_at: &str, window_hours: u64) -> Value {
+pub(crate) fn recompute_stored_bucket(util: f64, resets_at: &str, window_hours: u64) -> Value {
     let diff_ms = if resets_at.is_empty() {
         0
     } else {

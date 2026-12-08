@@ -12,6 +12,7 @@ mod claude_accounts;
 pub(crate) mod claude_usage;
 pub(crate) use claude_usage::{fetch_for_token as claude_usage_for_token, latest as claude_usage_latest, legacy_access_token as claude_legacy_access_token, sample as claude_usage_sample};
 pub(crate) mod codex_accounts;
+pub(crate) mod codex_usage_cache;
 mod codex_daily_guard;
 pub(crate) mod oauth;
 pub(crate) mod store;
@@ -924,8 +925,8 @@ mod one_shot_pick_tests {
         assert_eq!(codex_turn_guard(server.clone(), "s1".into()).await.unwrap(), None);
         assert!(codex_one_shot_pick(server.clone(), None).await.unwrap().is_some());
         assert_eq!(server.account_codex.usage_reads(), 3, "the turn's check and the next picks read nothing again");
-        // A reset moves the usage: the next read goes back to the account.
-        server.account_codex.forget_usage("c0");
+        // A reset reads the account again (TS `refreshUsage`); the next check answers from that read.
+        codex_usage_cache::refresh(&server, "c0").await;
         assert_eq!(codex_turn_guard(server.clone(), "s1".into()).await.unwrap(), None);
         assert_eq!(server.account_codex.usage_reads(), 4);
     }
