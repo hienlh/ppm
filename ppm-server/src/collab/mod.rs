@@ -285,9 +285,53 @@ pub(crate) fn enabled(ai:&serde_json::Value, name:&str)->bool{
 
 pub(crate) fn any_enabled(ai:&serde_json::Value)->bool{["session_status","send_to_session","create_session","design_screenshot"].iter().any(|name|enabled(ai,name))}
 
+/// A number of `ai.session_collab` as the reference's `resolveSessionCollabSettings` reads it: a finite number rounded
+/// (half up, as `Math.round`) and held to its range, anything else its default. Saving clamps too, but a value stored
+/// before that or written by hand (`ppm config set`) must not give a wait of hours or a depth of 50.
+pub(crate) fn collab_setting(ai: &serde_json::Value, key: &str) -> i64 {
+    let (min, max, default) = match key {
+        "maxDepth" => (1, 5, 3),
+        "maxAutoMessagesPerPair" => (1, 200, 20),
+        "maxRunningSpawned" => (1, 20, 5),
+        "waitTimeoutMinutes" => (1, 60, 10),
+        _ => unreachable!("ai.session_collab has no number named {key}"),
+    };
+    match ai["session_collab"][key].as_f64().filter(|n| n.is_finite()) {
+        Some(n) => ((n + 0.5).floor() as i64).clamp(min, max),
+        None => default,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ai_text_read;
+
+    #[test]
+    fn collab_settings_are_rounded_and_held_to_the_ts_ranges() {
+        use super::collab_setting;
+        let at = |key: &str, v: serde_json::Value| collab_setting(&json!({"session_collab": {key: v}}), key);
+        // (key, min, max, default)
+        for (key, min, max, default) in [
+            ("maxDepth", 1, 5, 3),
+            ("maxAutoMessagesPerPair", 1, 200, 20),
+            ("maxRunningSpawned", 1, 20, 5),
+            ("waitTimeoutMinutes", 1, 60, 10),
+        ] {
+            assert_eq!(collab_setting(&json!({}), key), default, "{key} missing");
+            assert_eq!(collab_setting(&json!({"session_collab": []}), key), default, "{key} under a non-object");
+            assert_eq!(at(key, json!("4")), default, "{key} as a string");
+            assert_eq!(at(key, json!(true)), default, "{key} as a bool");
+            assert_eq!(at(key, json!(null)), default, "{key} null");
+            assert_eq!(at(key, json!(500)), max, "{key} above its range");
+            assert_eq!(at(key, json!(1e300)), max, "{key} far above its range");
+            assert_eq!(at(key, json!(0)), min, "{key} zero");
+            assert_eq!(at(key, json!(-3)), min, "{key} negative");
+            assert_eq!(at(key, json!(2.5)), 3, "{key} rounds half up");
+            assert_eq!(at(key, json!(2.4)), 2, "{key} rounds down");
+        }
+        assert_eq!(at("waitTimeoutMinutes", json!(10.6)), 11);
+        assert_eq!(at("maxRunningSpawned", json!(0.4)), 1);
+    }
     use serde_json::json;
 
     #[test]

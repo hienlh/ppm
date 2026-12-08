@@ -288,7 +288,7 @@ pub(crate) async fn call(
                 params![to.project_path, to.original, to.id],
                 |r| r.get::<_, bool>(0),
             )?;
-        Ok((from, to, ai["session_collab"]["maxAutoMessagesPerPair"].as_i64().unwrap_or(20), ai["session_collab"]["waitTimeoutMinutes"].as_u64().unwrap_or(10), replying, allowed, is_manager))
+        Ok((from, to, super::collab_setting(&ai, "maxAutoMessagesPerPair"), super::collab_setting(&ai, "waitTimeoutMinutes") as u64, replying, allowed, is_manager))
     })
     .await?;
     let key = if from.original < to.original {
