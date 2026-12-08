@@ -7,28 +7,7 @@
 // Run it with the SDK host off and on: run-p1.sh basic-chat-ws-answers, and PPM_RS_SDK_HOST=1 run-p1.sh … .
 import { mkdirSync } from "node:fs";
 import { call, check, HOMES } from "/contracts/basic-lib.mjs";
-import { SIDES, masks, view, same, verdict, finish, fixture, idle, open, make as makeIn, KNOWN } from "/contracts/basic-chat-ws-lib.mjs";
-
-// What ppm-rs does differently, found by these cases and reported to the manager (ppm/73); see basic-chat-ws-lib.mjs.
-const ORIGIN = "ppm-rs marks the provider's own cards (AskUserQuestion, a Bash command) `origin: \"ppm\"`; TS puts it only on PPM's own cards (TS chat.ts:1525 ppmApprovalEvent; RS ppm-server/src/chat/socket.rs:6451, 6579, 7912)";
-const QUESTIONS = "ppm-rs's AskUserQuestion card carries no `questions` (the normalized questions with allowsFreeText that TS adds: shared/approval-questions.ts); `rule` matches";
-Object.assign(KNOWN, {
-  "answersById: an unknown question id and a bad shape: the frames back": "approval_resolved: TS answers { question: \"9090\" } (a string taken as one answer), ppm-rs none (socket.rs:5810-5838 takes arrays only)",
-  "answersById: an unknown question id and a bad shape: what the model read back": "ppm-rs takes only arrays and joins every entry with ', ' (socket.rs:5810-5838); TS takes a string as one answer, drops unknown ids and keeps the first of a single-select (shared/approval-questions.ts:131-150, chat.ts:3073, 4464-4470): TS 'answered q1=9090', RS 'User skipped the question'",
-  "answersById: an unknown question id and a bad shape: the history": "same as what the model read back: ppm-rs records the question as skipped",
-  "answersById: a question skipped: the frames back": "approval_resolved of a skipped card (approved: false with answersById): TS sends no answers, ppm-rs echoes them",
-  "answersById: a choice per question: the card's questions and rule": QUESTIONS,
-  "answersById: a typed answer: the card's questions and rule": QUESTIONS,
-  "answersById: an unknown question id and a bad shape: the card's questions and rule": QUESTIONS,
-  "answersById: a question skipped: the card's questions and rule": QUESTIONS,
-  "answersById: a choice per question: the card's origin": ORIGIN,
-  "answersById: a typed answer: the card's origin": ORIGIN,
-  "answersById: an unknown question id and a bad shape: the card's origin": ORIGIN,
-  "answersById: a question skipped: the card's origin": ORIGIN,
-  "reason: beside a denied command: the card's origin": ORIGIN,
-  "reason and data: a denial with instructions: the card's origin": ORIGIN,
-  "reason: beside an allowed command: the card's origin": ORIGIN,
-});
+import { SIDES, masks, view, same, verdict, finish, fixture, idle, open, make as makeIn } from "/contracts/basic-chat-ws-lib.mjs";
 
 const roots = { ts: "/scratch/wsa/ts/proj", rs: "/scratch/wsa/rs/proj" };
 for (const p of Object.values(roots)) mkdirSync(p, { recursive: true });
@@ -40,7 +19,7 @@ for (const side of SIDES) {
 const make = (label) => makeIn(label, "proj", "Answers");
 
 const OUTCOME = new Set(["message_accepted", "message_rejected", "error", "approval_request", "approval_resolved", "approval_stale", "done"]);
-// A card's `questions` and `rule`, and its `origin`, are compared on their own (KNOWN: ppm-rs's origin differs), so
+// A card's `questions` and `rule`, and its `origin`, are compared on their own, so
 // the rest of the card still has to match.
 const outcome = (frames) => frames.filter((f) => OUTCOME.has(f.type)).map((f) => {
   if (f.type === "done") return { type: "done", resultSubtype: f.resultSubtype ?? null };

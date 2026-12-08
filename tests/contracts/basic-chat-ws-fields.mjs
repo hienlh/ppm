@@ -9,26 +9,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { PORTS, call, check, HOMES } from "/contracts/basic-lib.mjs";
-import { SIDES, masks, named, view, same, verdict, finish, fixture, idle, open, make as makeIn, KNOWN } from "/contracts/basic-chat-ws-lib.mjs";
-
-// What ppm-rs does differently, found by these cases and reported to the manager (ppm/73); see basic-chat-ws-lib.mjs.
-const TASK_REFS = "ppm-rs never reads a browser's taskRefs (RS socket.rs Some(\"message\") ~3988, tab_tools/turn_admission.rs:78 handles replyTo/turnRefs only)";
-const IMAGE_ORDER = "ppm-rs puts the text block before the images; TS puts images first and the text after (TS claude-agent-sdk.ts:228-246 buildMessageParam; RS socket.rs:5455-5458, ~5999-6001)";
-const ODD_MODE = "ppm-rs ends the turn with 'Invalid permission mode' and keeps no message; TS keeps the unknown mode in memory and runs the turn (TS chat.ts:4218-4229; RS socket.rs:5270-5276)";
-Object.assign(KNOWN, {
-  "taskRefs: one task of this project: the frames back": TASK_REFS + ": TS answers with the task's block in the user_message",
-  "taskRefs: one task of this project: what the model was asked": TASK_REFS + ": no <ppm-taskref-v1> block (TS chat.ts:4103-4117, 4250-4258)",
-  "taskRefs: one task of this project: the history": TASK_REFS + ": no task block in the stored message",
-  "taskRefs: an id that is no task is refused: the frames back": TASK_REFS + ": TS refuses it, message_rejected 'Invalid task reference' (chat.ts:4105-4116)",
-  "taskRefs: a malformed id is refused: the frames back": TASK_REFS + ": TS refuses it, message_rejected 'Invalid task reference' (chat.ts:4105-4116)",
-  "images: one picture with text: what the model was asked": IMAGE_ORDER,
-  "images: a picture and its uploaded path: what the model was asked": IMAGE_ORDER,
-  "images: an unknown type is refused: the frames back": "ppm-rs does not check a socket message's images; TS answers error 'Unsupported image type: image/bmp' (TS chat.ts:4195 messageImagesError; RS checks REST only: basic/chat_send.rs:65, chat/headless.rs:168)",
-  "permissionMode: a mode nobody has: the frames back": ODD_MODE,
-  "permissionMode: a mode nobody has: the model was asked on both": ODD_MODE,
-  "permissionMode: a mode nobody has: what the model was asked": ODD_MODE,
-  "permissionMode: a mode nobody has: the history": ODD_MODE,
-});
+import { SIDES, masks, named, view, same, verdict, finish, fixture, idle, open, make as makeIn } from "/contracts/basic-chat-ws-lib.mjs";
 
 const base = { ts: "/scratch/wsf/ts", rs: "/scratch/wsf/rs" };
 const roots = { ts: base.ts + "/proj", rs: base.rs + "/proj" };
@@ -76,9 +57,10 @@ const asked = (bodies, marker) => bodies
  * One case: on each side in turn, open the chat's socket, `send(sock, side)` (frames inline, `sock.send({ … })`, so
  * ws-client-fields-coverage.ts sees them), wait for the turn's end (or a refusal),
  * then compare the outcome frames, what the model was asked (calls whose user message holds `marker`) and the
- * newest user message of the history.
+ * newest user message of the history. A `deviation` case (docs/deviations.md) compares nothing: its caller checks each
+ * side's own outcome.
  */
-async function wsCase(label, ids, send, { project = "proj", marker, history = true, until = ended, settle = 400, between } = {}) {
+async function wsCase(label, ids, send, { project = "proj", marker, history = true, until = ended, settle = 400, between, deviation = false } = {}) {
   const got = {};
   for (const side of SIDES) {
     await fixture("/bodies?clear=1");
@@ -100,6 +82,7 @@ async function wsCase(label, ids, send, { project = "proj", marker, history = tr
   }
   // Never KNOWN (a plain check): a ppm-rs that hangs or crashes must be red.
   check(label + ": the turn ends on both", got.ts.ended && got.rs.ended, { ts: got.ts.ended, rs: got.rs.ended });
+  if (deviation) return got;
   same(label + ": the frames back", got.ts.frames, got.rs.frames);
   if (marker) {
     verdict(label + ": the model was asked on both", got.ts.asked.length > 0 && got.rs.asked.length > 0, { ts: got.ts.asked.length, rs: got.rs.asked.length });
@@ -183,7 +166,15 @@ const greeting = async (label, ids) => {
 await wsCase("permissionMode: plan", mode, (s) => s.send(msg("plan it mode-1", { permissionMode: "plan" })), { marker: "mode-1" });
 await greeting("permissionMode: the greeting after plan", mode);
 await wsCase("permissionMode: acceptEdits", mode, (s) => s.send(msg("edit it mode-2", { permissionMode: "acceptEdits" })), { marker: "mode-2" });
-await wsCase("permissionMode: a mode nobody has", mode, (s) => s.send(msg("mode-3", { permissionMode: "root" })), { marker: "mode-3" });
+// Deviation (docs/deviations.md): TS keeps a mode it does not know for the chat and hands it to the Claude CLI as the
+// turn's mode (TS chat.ts:3982, claude-agent-sdk.ts:1360, b22b8718); ppm-rs refuses it before the turn and keeps nothing.
+const odd = await wsCase("permissionMode: a mode nobody has", mode, (s) => s.send(msg("mode-3", { permissionMode: "root" })), { marker: "mode-3", deviation: true });
+check("deviation: permissionMode: a mode nobody has: TS runs the turn and keeps the message", odd.ts.asked.length > 0 && odd.ts.history?.content === "mode-3", { asked: odd.ts.asked.length, history: odd.ts.history });
+check(
+  "deviation: permissionMode: a mode nobody has: ppm-rs answers 'Invalid permission mode', asks the model nothing and keeps no message",
+  odd.rs.frames.some((f) => f.type === "error" && f.message === "Invalid permission mode") && !odd.rs.frames.some((f) => f.type === "turn_started") && odd.rs.asked.length === 0 && odd.rs.history?.content !== "mode-3",
+  { frames: odd.rs.frames, asked: odd.rs.asked.length, history: odd.rs.history },
+);
 await greeting("permissionMode: the greeting after a mode nobody has", mode);
 const settings = await make("SETTINGS");
 await wsCase("model, effort, thinking ride along on a message", settings, (s) => s.send(msg("settings-1", { model: "claude-haiku-5-5", effort: "low", thinking: false })), { marker: "settings-1" });
