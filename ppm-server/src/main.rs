@@ -538,6 +538,13 @@ async fn run() -> storage::Result<()> {
         Some(std::sync::Arc::new(move |id,frame|devices.deliver(id,frame,false))),
         Some(std::sync::Arc::new(move |id|chats.canonical_of(id))),
     );
+    // `list_tabs` / `close_tabs` ask every device showing the chat and hear from each.
+    let devices=root.devices.clone();
+    let chats=root.chats.clone();
+    tab_tools::tabs::tabs_broker().set_delivery(
+        Some(std::sync::Arc::new(move |id,frame,device|devices.deliver_each(id,frame,device))),
+        Some(std::sync::Arc::new(move |id|chats.canonical_of(id))),
+    );
     assistant::provenance::start((*root).clone());
     speech::voice_chat_learning::start((*root).clone());
     assistant::card_followup::start((*root).clone());

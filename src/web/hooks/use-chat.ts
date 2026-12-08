@@ -9,6 +9,8 @@ import { useStreamingStore } from "@/stores/streaming-store";
 import { usePanelStore } from "@/stores/panel-store";
 import { tabSessionId } from "@/lib/tab-session-id";
 import { answerTabOpen } from "@/lib/open-ai-tab";
+import { answerTabsRequest } from "@/lib/answer-tab-tabs";
+import { parseTabsRequest } from "../../shared/tab-tabs-protocol";
 import { answerAssistantUi, readUiSummary } from "@/lib/assistant-ui/answer-assistant-ui";
 import { playNotificationSound } from "@/lib/notification-sounds";
 import { toast } from "sonner";
@@ -1130,6 +1132,15 @@ export function useChat(
     if (data.type === "tab_open") {
       void answerTabOpen(data, { sessionId: sessionIdRef.current ?? "", projectName: projectNameRef.current || undefined },
         (message) => sendRef.current(message));
+      return;
+    }
+    // `list_tabs` / `close_tabs`: every device showing the chat answers for its own tabs.
+    if ((data as { type?: unknown }).type === "tabs_request") {
+      const req = parseTabsRequest(data);
+      if (req) {
+        void answerTabsRequest(req, { sessionId: sessionIdRef.current ?? "", projectName: projectNameRef.current || undefined },
+          (message) => sendRef.current(message));
+      }
       return;
     }
     // The same for a PPM Assistant UI tool; refused unless this chat is an Assistant session.

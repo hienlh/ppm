@@ -38,6 +38,14 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Open Branch Review",
     note: "Opens Branch Review on a branch it finished work on, so you review every changed file there. Changes nothing.",
   },
+  list_tabs: {
+    label: "List tabs",
+    note: "Reads which PPM tabs are open on each device showing the chat: type, title, project, file or chat. Changes nothing.",
+  },
+  close_tabs: {
+    label: "Close tabs",
+    note: "Closes PPM tabs it names. Never one with unsaved changes, a chat draft not sent or a terminal running a command, and never the chat itself.",
+  },
   open_url: {
     label: "Show running apps",
     note: "Opens a web server running on this machine, such as a dev server, in a PPM tab. On another device it goes through a private Tailscale forward; it never makes a public link.",
@@ -245,7 +253,7 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
 };
 
 const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }> = [
-  { title: "Tabs", intro: "On the device you are chatting from.", tools: ["open_file", "open_preview", "open_url", "open_branch_review"] },
+  { title: "Tabs", intro: "On the device you are chatting from.", tools: ["open_file", "open_preview", "open_url", "open_branch_review", "list_tabs", "close_tabs"] },
   { title: "Terminal", intro: "PPM's own terminals, on the machine PPM runs on.", tools: TERMINAL_TOOLS },
   {
     title: "Session history",

@@ -180,6 +180,9 @@ struct Session {
     cwd: PathBuf,
     /// When it started (ms since the epoch).
     created_at: u64,
+    /// The shell's own process id: a foreground process group other than it is a command running in the shell.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pid: u32,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Box<dyn Write + Send>>,
     shell: ShellHandle,
@@ -187,6 +190,17 @@ struct Session {
     events: broadcast::Sender<String>,
 }
 impl Session {
+    #[cfg(unix)]
+    fn running_command(&self) -> bool {
+        match self.master.lock().unwrap().as_ref().and_then(|m| m.process_group_leader()) {
+            Some(leader) => leader != self.pid as i32,
+            None => true,
+        }
+    }
+    #[cfg(not(unix))]
+    fn running_command(&self) -> bool {
+        true
+    }
     fn send(&self, text: String) {
         let mut out = self.state.lock().unwrap();
         out.replay.push_str(&text);
@@ -253,6 +267,7 @@ fn create(
     let session = Arc::new(Session {
         cwd,
         created_at: now_ms(),
+        pid,
         master: Mutex::new(Some(pair.master)),
         writer: Mutex::new(writer),
         shell,
@@ -542,6 +557,20 @@ impl Sessions {
         (!state.exited).then_some(state.last_output_at)
     }
 
+    /// The live terminals running a command: the PTY's foreground process group is not the shell itself (a shell waiting at
+    /// its prompt owns the terminal). Where that cannot be read (Windows, a PTY already gone) a live terminal counts as busy,
+    /// so a caller that keeps a busy terminal open never ends one it could not see into.
+    pub(crate) fn busy_ids(&self) -> Vec<String> {
+        let sessions: Vec<(String, Arc<Session>)> = self.0.lock().unwrap().iter().map(|(id, s)| (id.clone(), s.clone())).collect();
+        let mut busy: Vec<String> = sessions
+            .into_iter()
+            .filter(|(_, s)| !s.state.lock().unwrap().exited && s.running_command())
+            .map(|(id, _)| id)
+            .collect();
+        busy.sort();
+        busy
+    }
+
     /// Count of non-exited terminals that printed within `window_ms` (`server-activity-reporter.ts`).
     pub(crate) fn active_count(&self, now_ms: u64, window_ms: u64) -> usize {
         let map = self.0.lock().unwrap();
@@ -616,6 +645,35 @@ mod tests {
         assert_eq!(sessions.write(&id, "echo late"), Err(WriteFailed::NotSent("its shell exited")));
         sessions.kill(&id);
         assert_eq!(sessions.write(&id, "echo late"), Err(WriteFailed::NotSent("the terminal is gone")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_terminal_is_busy_while_a_command_runs_and_idle_at_its_prompt() {
+        let sessions = Sessions::default();
+        let home = tempfile::tempdir().unwrap();
+        let id = sessions.create_marked(home.path(), home.path().to_path_buf()).unwrap();
+        let until = |want: bool| {
+            let sessions = sessions.clone();
+            let id = id.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    while sessions.busy_ids().contains(&id) != want {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("the terminal never became {}", if want { "busy" } else { "idle" }));
+            }
+        };
+        // A login shell may run a few things while it starts; it settles at its prompt.
+        until(false).await;
+        assert_eq!(sessions.write(&id, "sleep 30\r"), Ok(()));
+        until(true).await;
+        assert_eq!(sessions.write(&id, "\x03"), Ok(()));
+        until(false).await;
+        sessions.kill(&id);
+        assert!(sessions.busy_ids().is_empty(), "a terminal that is gone is not busy");
     }
 
     #[tokio::test]

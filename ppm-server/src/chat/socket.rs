@@ -3752,7 +3752,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
             Some(frame)=device_rx.recv()=>{
                 if let Ok(value)=serde_json::from_str::<Value>(&frame){
                     if let Some(id)=value["requestId"].as_str(){
-                        offered.retain(|id|device_broker::assistant_ui_broker().owns(id)||device_broker::tab_open_broker().owns(id));
+                        offered.retain(|id|device_broker::assistant_ui_broker().owns(id)||device_broker::tab_open_broker().owns(id)||crate::tab_tools::tabs::tabs_broker().owns(id));
                         offered.insert(id.to_owned());
                     }
                 }
@@ -3771,6 +3771,17 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                         continue;
                     }
                     if let Some(obj)=v.as_object_mut(){obj.remove("_deviceSocket");if !non_viewer{obj.insert("_deviceSocket".into(),json!(socket_id));}}
+                    if v["type"]=="tabs_result"{
+                        // `list_tabs` / `close_tabs`: each device answers for its own tabs, only on the socket it was asked on.
+                        if !non_viewer{
+                            if let Some(result)=crate::tab_tools::tabs::parse_tabs_result(&v){
+                                if result["requestId"].as_str().is_some_and(|id|offered.remove(id)){
+                                    crate::tab_tools::tabs::tabs_broker().answer(&session,socket_id,&result);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if v["type"]=="tab_open_result"{
                         // A tab tool's answer settles its call only from the socket the request was offered to.
                         if !non_viewer{

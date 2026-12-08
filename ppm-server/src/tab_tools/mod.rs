@@ -13,6 +13,7 @@ mod open;
 mod open_branch_review;
 mod open_url;
 mod session_history;
+pub(crate) mod tabs;
 pub(crate) mod terminal;
 mod terminal_text;
 mod turn_admission;
@@ -56,8 +57,9 @@ const MAX_TOKEN_CHARS: usize = 200;
 /// The providers' own timeout for a call; it exceeds the longest wait of any tool here.
 const TOOLS_TIMEOUT_MS: u64 = 60_000;
 /// `TAB_TOOLS` of the pinned `ppm-tools.ts`, in its order: what a Codex thread is told it may use from this server.
-const TAB_TOOLS: [&str; 17] = [
-    "open_file", "open_preview", "open_url", "open_branch_review", "read_terminal", "run_in_terminal", "search_sessions", "list_session_turns",
+/// `list_tabs` and `close_tabs` are ppm-rs's own (`tabs.rs`) and come after the pinned build's tab tools.
+const TAB_TOOLS: [&str; 19] = [
+    "open_file", "open_preview", "open_url", "open_branch_review", "list_tabs", "close_tabs", "read_terminal", "run_in_terminal", "search_sessions", "list_session_turns",
     "read_session_turns", "memory_search", "memory_read", "memory_write", "memory_forget", "journal_append", "journal_read", "journal_write_section",
     "work_stats",
 ];
@@ -387,6 +389,9 @@ async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -
     }
     if terminal::TOOLS.contains(&tool) {
         return terminal::call(s, session, ai, tool, &args).await;
+    }
+    if tabs::TOOLS.contains(&tool) {
+        return tabs::call(s, session, tool, &args).await;
     }
     open::call(s, session, tool, &args).await
 }

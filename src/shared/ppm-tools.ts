@@ -6,6 +6,7 @@ import { DB_TOOLS } from "./db-ai-tools.ts";
 import {
   OPEN_BRANCH_REVIEW_TOOL, OPEN_FILE_TOOL, OPEN_PREVIEW_TOOL, OPEN_URL_TOOL, READ_TERMINAL_TOOL, RUN_IN_TERMINAL_TOOL,
 } from "./tab-open-protocol.ts";
+import { CLOSE_TABS_TOOL, LIST_TABS_TOOL } from "./tab-tabs-protocol.ts";
 import { SESSION_HISTORY_TOOLS } from "./session-history-tools.ts";
 import { MEMORY_TOOLS } from "./memory-tools.ts";
 import { JOURNAL_TOOLS } from "./journal.ts";
@@ -23,7 +24,7 @@ export const TERMINAL_TOOLS = [READ_TERMINAL_TOOL, RUN_IN_TERMINAL_TOOL] as cons
  * the session-history tools that read the project's other chats, the memory tools and the journal tools.
  */
 export const TAB_TOOLS = [
-  OPEN_FILE_TOOL, OPEN_PREVIEW_TOOL, OPEN_URL_TOOL, OPEN_BRANCH_REVIEW_TOOL, ...TERMINAL_TOOLS, ...SESSION_HISTORY_TOOLS, ...MEMORY_TOOLS,
+  OPEN_FILE_TOOL, OPEN_PREVIEW_TOOL, OPEN_URL_TOOL, OPEN_BRANCH_REVIEW_TOOL, LIST_TABS_TOOL, CLOSE_TABS_TOOL, ...TERMINAL_TOOLS, ...SESSION_HISTORY_TOOLS, ...MEMORY_TOOLS,
   ...JOURNAL_TOOLS,
 ] as const;
 /**
