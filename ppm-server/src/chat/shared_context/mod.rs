@@ -725,10 +725,21 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     let spec_block = if spec_mcp && !slash {
         if let Some((spec_project, slug, task_id)) = initial.spec_binding {
             let via = if input.provider_id == "cursor" { "cli" } else { "mcp" };
+            let named = spec_project.clone();
+            let manager_reviews = api::db(server.clone(), move |db| {
+                Ok(crate::specs::manager_hold::manager_reviews_project_in_db(db, &named))
+            })
+            .await
+            .unwrap_or(false);
             crate::specs::read::detail(server.clone(), spec_project, slug)
                 .await
                 .ok()
-                .map(|view| entries::build_spec_context(&view, via, task_id.as_deref()))
+                .map(|mut view| {
+                    if manager_reviews {
+                        view["managerReviews"] = Value::Bool(true);
+                    }
+                    entries::build_spec_context(&view, via, task_id.as_deref())
+                })
         } else {
             None
         }

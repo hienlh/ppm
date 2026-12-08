@@ -382,6 +382,12 @@ fn describe_spec(v: &Value, is_own: bool) -> Value {
     } else {
         None
     };
+    // ppm-rs improvement (docs/deviations.md): a drawing with files and no current approval waits
+    // for review too, ahead of design.md, which cannot be approved before it.
+    let drawing_waits = v["needsDrawing"] == true
+        && matches!(v["drawing"].as_str(), Some("draft" | "stale"))
+        && matches!(waiting, None | Some("design"));
+    let waiting = if drawing_waits { Some("drawing") } else { waiting };
 
     let mut phases_map = Map::new();
     for p in ["requirements", "design", "tasks"] {
@@ -449,7 +455,12 @@ fn describe_spec(v: &Value, is_own: bool) -> Value {
     out.insert("current".into(), v["current"].clone());
     out.insert("waitingForReview".into(), json!(waiting));
     if let Some(w) = waiting {
-        out.insert("file".into(), v["phases"][w]["file"].clone());
+        let file = if w == "drawing" {
+            json!(format!("designs/{}/", v["designSlug"].as_str().unwrap_or_default()))
+        } else {
+            v["phases"][w]["file"].clone()
+        };
+        out.insert("file".into(), file);
     }
     if v["needsDrawing"] == true {
         out.insert("drawing".into(), v["drawing"].clone());
@@ -462,7 +473,7 @@ fn describe_spec(v: &Value, is_own: bool) -> Value {
     if is_own {
         out.insert(
             "yours".into(),
-            json!("You drive this spec yourself: its documents are the user's to review."),
+            json!("You drive this spec yourself. You may still review its documents and drawing; the user can take an approval back."),
         );
     }
     Value::Object(out)
@@ -744,12 +755,6 @@ async fn handle_review(
             ),
             None,
         ));
-    }
-
-    if is_own_spec(s, &m, &view).await {
-        return Ok(ActionOutcome::no(format!(
-            "You drive \"{title}\" yourself, so its documents are the user's to review, not yours. Use decision leave_to_user."
-        )));
     }
 
     if decision == "request_changes" {
@@ -1578,7 +1583,7 @@ mod tests {
         let own = describe_spec(&view, true);
         assert_eq!(
             own["yours"],
-            "You drive this spec yourself: its documents are the user's to review."
+            "You drive this spec yourself. You may still review its documents and drawing; the user can take an approval back."
         );
     }
 

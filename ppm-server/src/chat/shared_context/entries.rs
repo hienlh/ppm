@@ -606,6 +606,14 @@ fn spec_step_now(v: &Value, via: &str) -> String {
                             "Now: the requirements say UI: yes. Call {} and draw the screens before design.md can be approved (when a design of this project already has them, pass its slug as `design` and draw nothing).",
                             spec_call(via, "spec_open_design", None)
                         )
+                    } else if v["managerReviews"] == true {
+                        // ppm-rs improvement (docs/deviations.md): the manager chat reviews drawings too.
+                        let slug = v["designSlug"].as_str().unwrap_or("null");
+                        format!(
+                            "Now: when the drawing (designs/{slug}/) is ready{}, submit it with {}: the project's manager chat or the user approves it. Write design.md meanwhile.",
+                            if drawing == "stale" { " again — it changed after it was approved" } else { "" },
+                            spec_call(via, "spec_submit", Some("{\"phase\":\"drawing\"}"))
+                        )
                     } else {
                         let slug = v["designSlug"].as_str().unwrap_or("null");
                         format!(
@@ -625,6 +633,12 @@ fn spec_step_now(v: &Value, via: &str) -> String {
         };
     }
     if needs_drawing && drawing != "approved" && drawing != "not-needed" {
+        if v["managerReviews"] == true {
+            return format!(
+                "Now: the UI drawing waits for approval by the project's manager chat or the user; submit it with {} if you have not.",
+                spec_call(via, "spec_submit", Some("{\"phase\":\"drawing\"}"))
+            );
+        }
         return "Now: the UI drawing waits for the user's approval.".into();
     }
     let open: Vec<&Value> = v["tasks"]

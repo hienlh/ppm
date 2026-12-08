@@ -61,7 +61,7 @@
   {
     "name": "spec_submit",
     "title": "Submit for approval",
-    "description": "Say a document is ready: PPM checks it parses and follows the rules, then shows it to the user to approve. On success stop and wait for the user — never continue to the next phase on your own. On failure fix what it names and submit again.",
+    "description": "Say a document is ready: PPM checks it parses and follows the rules, then shows it to the user to approve. On success stop and wait for the user — never continue to the next phase on your own. On failure fix what it names and submit again. Phase \"drawing\" says the UI drawing (UI: yes) is ready for approval; write design.md meanwhile.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -70,7 +70,8 @@
           "enum": [
             "requirements",
             "design",
-            "tasks"
+            "tasks",
+            "drawing"
           ]
         }
       },
@@ -87,7 +88,7 @@
   {
     "name": "spec_open_design",
     "title": "Draw the screens",
-    "description": "For a spec whose requirements say UI: yes: PPM creates the spec's PPM Design (designs/<slug>/) and opens it for the user. Draw the screens there as one self-contained HTML page (index.html), then tell the user; they approve the drawing in PPM before design.md. When the screens are already drawn in a design of this project, pass its slug as `design` instead: PPM links the spec to that design and nothing is drawn again. Tasks that build a screen name it with _Screen: <name>_.",
+    "description": "For a spec whose requirements say UI: yes: PPM creates the spec's PPM Design (designs/<slug>/) and opens it for the user. Draw the screens there as one self-contained HTML page (index.html), then submit it with spec_submit phase \"drawing\"; it is approved in PPM (by the user, or by the project's manager chat when it manages specs) before design.md. When the screens are already drawn in a design of this project, pass its slug as `design` instead: PPM links the spec to that design and nothing is drawn again. Tasks that build a screen name it with _Screen: <name>_.",
     "inputSchema": {
       "type": "object",
       "properties": {"design": {"type":"string","description":"Slug of an existing design (designs/<slug>/) that already holds these screens."}},

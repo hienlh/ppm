@@ -51,6 +51,42 @@ pub(super) async fn approve_and_tell(
     Ok(result)
 }
 
+/// ppm-rs improvement (docs/deviations.md): the spec chat says its UI drawing is ready. PPM holds
+/// it for the project's approving manager chat and wakes it, as for a submitted document, or tells
+/// the user when there is none. `Err` carries a refusal for the chat.
+pub(super) fn submit_drawing(
+    s: &Server,
+    name: &str,
+    path: &str,
+    slug: &str,
+) -> Result<Result<String, String>, Failure> {
+    let input = read::load(s, name, path, slug)?;
+    let view = tokio::runtime::Handle::current().block_on(read::view(input))?;
+    match view["drawing"].as_str() {
+        Some("not-needed") => {
+            return Ok(Err(
+                "The requirements do not say \"UI: yes\", so this spec has no drawing.".into(),
+            ))
+        }
+        Some("missing") => {
+            return Ok(Err(
+                "The drawing has no files yet: call spec_open_design and draw the screens first.".into(),
+            ))
+        }
+        Some("approved") => return Ok(Ok("The drawing is already approved.".into())),
+        _ => {}
+    }
+    super::manager_hold::on_spec_submitted(
+        s.clone(),
+        name.to_owned(),
+        path.to_owned(),
+        slug.to_owned(),
+        "drawing".to_owned(),
+        view,
+    );
+    Ok(Ok("The drawing is submitted: PPM shows it for approval. Write design.md meanwhile; it can be approved only after the drawing.".into()))
+}
+
 pub(super) fn apply(
     db: &mut rusqlite::Connection,
     s: &Server,
