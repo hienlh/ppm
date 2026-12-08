@@ -148,6 +148,9 @@ pub struct Target {
     pub provider: String,
 }
 
+/// The providers a schedule can run a prompt on (TS `SCHEDULE_PROVIDERS`).
+const SCHEDULE_PROVIDERS: [&str; 2] = ["claude", "codex"];
+
 /// `resolveScheduleTarget`: the chat a schedule aimed at `session` runs in now, or why it cannot run there.
 pub fn resolve_target(db: &Connection, session: &str) -> Result<Target, String> {
     if !chat_id(session) {
@@ -177,15 +180,12 @@ pub fn resolve_target(db: &Connection, session: &str) -> Result<Target, String> 
     }
     let Some((project, path)) = row else { return Err("The chat this schedule runs in no longer exists.".into()) };
     let Some(path) = path else { return Err("The chat's project is no longer registered in PPM.".into()) };
-    let other_provider: Option<String> = db
-        .query_row("SELECT provider FROM other_chat_providers WHERE id=?", [&id], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?;
-    if other_provider.as_deref().is_some_and(|p| p != "claude" && p != "codex") {
+    let provider = crate::basic::sessions::row_provider(db, &id);
+    if !SCHEDULE_PROVIDERS.contains(&provider) {
         return Err("The chat runs on a provider schedules cannot reach.".into());
     }
-    let codex: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)", [&id], |r| r.get(0)).map_err(|e| e.to_string())?;
-    let current_id: String = if codex {
+    let current_id: String = if provider == "codex" { // provider-lint: allow(TS session-schedule-target.ts:21 SCHEDULE_PROVIDERS is claude and codex, and only a Codex chat goes by a thread id)
+        
         db.query_row(
             "SELECT thread_id FROM codex_sessions WHERE id=? AND thread_id IS NOT NULL AND thread_id <> ''",
             [&id],
@@ -197,7 +197,7 @@ pub fn resolve_target(db: &Connection, session: &str) -> Result<Target, String> 
     } else {
         id
     };
-    Ok(Target { session_id: current_id, project_name: project, project_path: path, provider: if codex { "codex" } else { "claude" }.into() })
+    Ok(Target { session_id: current_id, project_name: project, project_path: path, provider: provider.into() })
 }
 
 fn count_for(db: &Connection, session: &str) -> rusqlite::Result<i64> {
@@ -432,18 +432,7 @@ mod tests {
         db1.execute_batch("DROP TABLE assistant_sessions;").unwrap();
         let err1 = resolve_target(&db1, ok_chat).err().expect("assistant_sessions error must propagate");
         assert!(err1.contains("assistant_sessions"), "unexpected error: {err1}");
-
-        let dir2 = tempfile::tempdir().unwrap();
-        let db2 = crate::storage::open(dir2.path()).unwrap();
-        let proj2 = dir2.path().to_string_lossy().into_owned();
-        db2.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj2]).unwrap();
-        db2.execute(
-            "INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Normal','2026-12-02T00:00:00.000Z')",
-            [ok_chat],
-        )
-        .unwrap();
-        db2.execute_batch("DROP TABLE other_chat_providers;").unwrap();
-        let err2 = resolve_target(&db2, ok_chat).err().expect("other_chat_providers error must propagate");
-        assert!(err2.contains("other_chat_providers"), "unexpected error: {err2}");
+        // The provider comes from `row_provider`, which reads a missing provider table as "no row" (ppm/70), so only the
+        // assistant check above still propagates a broken table.
     }
 }
