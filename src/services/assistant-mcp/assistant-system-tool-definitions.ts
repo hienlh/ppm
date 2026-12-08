@@ -89,7 +89,9 @@ export const SYSTEM_TOOL_DEFINITIONS: readonly AssistantToolDefinition[] = [
     name: PPM_STATUS_TOOL,
     title: "Show PPM's own status",
     description: "PPM's installed version and install folder, this server's pid, start time and uptime, the database "
-      + "profile, whether a supervisor runs it, the Bun/Node versions and the platform. Asks nothing.",
+      + "profile, whether a supervisor runs it, the Bun/Node versions and the platform, and the Remote Desktop "
+      + "links (`remoteDesktop`: the machine's own page over Tailscale, which also enrols a new device's "
+      + "fingerprint, and PPM's public address for Remote Desktop through PPM). Asks nothing.",
     inputSchema: object({}),
     annotations: READ_ONLY,
   },

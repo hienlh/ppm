@@ -26,6 +26,7 @@ import { ConsoleHostBar, type BarNote } from "./console-host-bar";
 import { parseFrameFileMessage, sendFilesToMachine } from "./console-host-file-actions";
 import { onToastHiddenOverConsoleHost, useConsoleHostFrameMark } from "./console-host-frame-presence";
 import { useRemoteDesktopWindowHandoff, type RemoteDesktopWindowHandoff } from "./use-remote-desktop-window-handoff";
+import { ConsoleHostTailscaleLink } from "@/remote-viewer/console-host/console-host-tailscale-link";
 
 /** Said when `window.open` gets no window back, which is how a pop-up blocker answers. */
 export const POPUP_BLOCKED_TEXT = "The browser blocked the new window. Allow pop-ups for this PPM address, then press the button again.";
@@ -178,6 +179,8 @@ function ConsoleHostBox({ legacy, onClose, onOpenWindow }: {
           <Button variant="secondary" className={TEXT_BUTTON} onClick={retry}>
             <RotateCw className="size-3.5" />Try again
           </Button>
+          {/* Every reason here comes down to "use a device on your tailnet": say where. */}
+          <ConsoleHostTailscaleLink origin={origin} title="On a device with Tailscale" className="w-full max-w-sm" />
         </Panel>
       )}
     </div>
@@ -220,7 +223,8 @@ function ElsewhereBox({ handoff, holderWindow, onClose }: {
 
 function Panel({ children }: { children: ReactNode }) {
   return (
-    <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-4 text-center text-sm text-white">
+    // Scrolls on a short phone screen; the auto margins keep it centred while it fits.
+    <div className="absolute inset-0 flex flex-col items-center gap-3 overflow-y-auto px-4 py-4 text-center text-sm text-white [&>:first-child]:mt-auto [&>:last-child]:mb-auto">
       {children}
     </div>
   );

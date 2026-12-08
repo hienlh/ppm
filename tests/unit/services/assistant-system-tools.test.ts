@@ -209,6 +209,20 @@ describe("ppm_status", () => {
     expect(json(await ppmStatus(deps({ status: () => ({ supervisorPid: 99 }) }))).supervisor).toEqual({ present: false });
   });
 
+  it("names the Remote Desktop links, and survives a service that cannot be read", async () => {
+    const links = {
+      consoleHost: "on" as const,
+      tailscale: { url: "https://hien-pc.tail1234.ts.net:8444/", listening: true, needs: "the Tailscale app" },
+      throughPpm: { url: "https://pc.example.com/", usable: true, needs: "sign in to PPM" },
+      addDevice: "Add a device",
+    };
+    expect(json(await ppmStatus(deps({ remoteDesktop: async () => links }))).remoteDesktop).toEqual(links);
+    const failing = json(await ppmStatus(deps({ remoteDesktop: async () => { throw new Error("pipe gone"); } })));
+    expect(failing.remoteDesktop).toEqual({ consoleHost: "error" });
+    expect(failing.version).toMatch(/^\d+\.\d+\.\d+/);
+    expect(json(await ppmStatus(deps())).remoteDesktop).toBeUndefined();
+  });
+
   it("names the install folder of a source install and of a compiled binary", () => {
     expect(installLocation(join("/opt", "ppm", "src", "services", "assistant-mcp"), "/x")).toEqual({ kind: "source", folder: resolve("/opt", "ppm") });
     expect(installLocation("B:/~BUN/root/src", join("/opt", "ppm", "ppm"))).toEqual({ kind: "binary", folder: join("/opt", "ppm") });

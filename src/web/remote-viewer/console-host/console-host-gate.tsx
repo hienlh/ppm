@@ -15,6 +15,7 @@ import type { TransportState } from "../transport/service-transport";
 import type { Path } from "../transport/sealed-channel-format";
 import { takeEnrolCode } from "./console-host-enrol-link";
 import { formatEnrollCode } from "../transport/enroll-code-format";
+import { ConsoleHostTailscaleLink } from "./console-host-tailscale-link";
 
 const BYE_TEXT: Record<string, string> = {
   closed: "The connection closed.",
@@ -68,9 +69,25 @@ export interface ConsoleHostGateProps {
   onReconnect: () => void;
   /** Offer the scan before enrolment when there is no pin: the viewer is inside another page. */
   preferScan?: boolean;
+  /** The service's own page over Tailscale (`directOrigin`). On the relay's enrol and error screens
+   *  it is shown with a QR code and Copy, so nobody has to remember it on a new device. */
+  tailscaleOrigin?: string | null;
 }
 
-export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onReconnect, preferScan }: ConsoleHostGateProps) {
+/** Closings that are not a problem with getting in: the person or another device ended it, or the
+ *  page only needs a reload. Those screens do not need another way in. */
+const PLAIN_CLOSE = new Set(["closed", "replaced", "version"]);
+
+/** Whether the relay's screen offers the Tailscale address: where it asks for a code or turned the
+ *  person away, not while connecting, waiting for a scan that should just work, or after an
+ *  ordinary close. */
+export function offersTailscaleLink(path: Path, state: TransportState, detail: string | null = null): boolean {
+  if (path !== "relay") return false;
+  if (state === "closed") return !PLAIN_CLOSE.has(detail ?? "closed");
+  return state === "needs-enroll" || state === "key-changed";
+}
+
+export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onReconnect, preferScan, tailscaleOrigin }: ConsoleHostGateProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const run = async (fn: () => Promise<void>) => {
@@ -118,7 +135,7 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
               <p className="text-muted-foreground">
                 {path === "direct"
                   ? "Enter the one-time code the installer showed at the machine, or run the console host's enroll-code command as an administrator."
-                  : "Enter a one-time code for Remote Desktop through PPM. Get one from a device already enrolled (Code for PPM in its Remote Desktop menu), or from the installer."}
+                  : "Enter a one-time code for Remote Desktop through PPM. Get one on a device already enrolled: Add a device in its Remote Desktop, then scan the QR code it shows with this device. Or ask the installer for one."}
               </p>
               <EnrollForm path={path} busy={busy} onSubmit={(code, name) => void run(() => onEnroll(code, name))} />
             </div>
@@ -164,6 +181,12 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
         )}
         {(error || ((state === "ready-to-scan" || state === "needs-enroll") && detail)) && (
           <p className="text-destructive" role="alert" data-testid="console-host-gate-error">{error ?? detail}</p>
+        )}
+        {offersTailscaleLink(path, state, detail) && (
+          <ConsoleHostTailscaleLink
+            origin={tailscaleOrigin}
+            title={state === "closed" ? "Another way in: over Tailscale" : "Or enrol over Tailscale"}
+          />
         )}
       </div>
     </div>

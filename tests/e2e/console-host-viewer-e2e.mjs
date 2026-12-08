@@ -17,9 +17,13 @@
 //                  measured round trip, and goes away when switched off;
 //   capped       — on a surface a capped session (capped:true, the tunnel door) can only watch,
 //                  Control and privacy mode are dimmed with what to do instead;
-//   relay code   — a direct session's menu ("Code for PPM (relay)") asks the machine for a relay
+//   relay code   — "Add a device" (in the strip and the settings menu) asks the machine for a relay
 //                  code, shows it with Copy and when it stops working, and that code enrols the
 //                  relay page; the relay's enrolment screen offers no scan without a relay passkey;
+//   Tailscale link — the relay's enrol and error screens show the machine's Tailscale address with
+//                  a QR code, Copy and Open, and say the device needs the Tailscale app;
+//   QR link      — on the relay (PPM standing in at an HTTPS name), the code comes with a QR code
+//                  of PPM's enrolment link; Copy link copies it, and that link enrols device B;
 //   second device — a relay session asks for codes too, each after a fresh fingerprint scan: the
 //                  request alone brings only the prompt, and a failed scan gives no code (three a
 //                  session, the fourth refused);
@@ -227,16 +231,22 @@ try {
     await shot(page, "desktop-1440-direct-lock-and-passkey");
     await page.keyboard.press("Escape").catch(() => {});
 
-    // ---- the relay code item ----
+    // ---- Add a device: in the strip, and in the settings menu under the same name ----
     await page.locator('[data-testid="remote-desktop-settings-trigger"]').click();
-    check("direct: the settings menu offers Code for PPM (relay)",
-      (await page.locator('[data-testid="remote-desktop-action-relay-code"]').innerText().catch(() => "")).includes("Code for PPM (relay)"));
-    await page.locator('[data-testid="remote-desktop-action-relay-code"]').dispatchEvent("click");
-    const desktopCode = await until(() => page.locator('[data-testid="console-host-relay-code-value"]').innerText(), 8000);
-    check("direct: choosing it shows the relay code", desktopCode === CODES.relay, desktopCode ?? "");
-    await shot(page, "desktop-1440-direct-relay-code");
-    await page.locator('[data-testid="console-host-relay-code"]').getByRole("button", { name: "Done" }).click();
+    check("direct: the settings menu offers Add a device",
+      (await page.locator('[data-testid="remote-desktop-action-relay-code"]').innerText().catch(() => "")).includes("Add a device"));
     await page.keyboard.press("Escape").catch(() => {});
+    const addButton = page.locator('[data-testid="console-host-add-device"]');
+    check("direct: Add a device sits in the strip above the picture", (await addButton.count()) === 1 && (await addButton.innerText()).includes("Add a device"));
+    check("buttons with text are 28px on desktop (Add a device)", (await height(page, "console-host-add-device")) === 28, `${await height(page, "console-host-add-device")}px`);
+    await addButton.click();
+    const desktopCode = await until(() => page.locator('[data-testid="console-host-relay-code-value"]').innerText(), 8000);
+    check("direct: pressing it shows the relay code", desktopCode === CODES.relay, desktopCode ?? "");
+    // The service's own page opened by itself knows no PPM address: the code, with what to do, no QR.
+    check("direct (standalone page): no PPM address, so the code comes with steps and no QR code",
+      (await page.locator('[data-testid="console-host-add-device-steps"]').count()) === 1 && (await page.locator('[data-testid="console-host-add-device-qr"]').count()) === 0);
+    await shot(page, "desktop-1440-direct-add-device-code");
+    await page.locator('[data-testid="console-host-relay-code"]').getByRole("button", { name: "Done" }).click();
 
     // ---- the stats box ----
     const statsButton = page.getByRole("button", { name: "Toggle stats overlay" });
@@ -365,6 +375,20 @@ try {
     check("relay: a new device is asked for a relay code", !!(await gateState(page, "needs-enroll")));
     check("relay: no scan is offered to a device with no relay passkey",
       (await page.locator('[data-testid="console-host-scan-enrolled"]').count()) === 0 && (await page.locator('[data-testid="console-host-scan"]').count()) === 0);
+    // Nobody has to remember the Tailscale address: the enrol screen shows it, with a QR code.
+    const tsCard = page.locator('[data-testid="console-host-tailscale-link"]');
+    check("relay: the enrol screen shows the Tailscale address with a QR code, Copy and Open",
+      (await tsCard.count()) === 1
+        && (await page.locator('[data-testid="console-host-tailscale-url"]').innerText()) === `${ORIGIN}/`
+        && (await page.locator('[data-testid="console-host-tailscale-qr"] svg').count()) === 1
+        && (await page.locator('[data-testid="console-host-tailscale-open"]').getAttribute("href")) === `${ORIGIN}/`
+        && (await page.locator('[data-testid="console-host-tailscale-copy"]').count()) === 1);
+    check("relay: it says the device needs Tailscale, and where to get it",
+      (await tsCard.innerText()).includes("Tailscale app") && (await page.locator('[data-testid="console-host-tailscale-get"]').getAttribute("href")) === "https://tailscale.com/download");
+    check("relay: the enrol screen says where a code comes from (Add a device)",
+      (await page.locator('[data-testid="console-host-gate"]').innerText()).includes("Add a device"));
+    check("buttons with text are 28px on desktop (Copy link)", (await height(page, "console-host-tailscale-copy")) === 28, `${await height(page, "console-host-tailscale-copy")}px`);
+    await shot(page, "desktop-1440-relay-enroll-tailscale-link");
     check("relay: enrolment with the relay code opens the session", !!(await enrol(page, CODES.relay)));
     await picture(page, "relay H.264 (WebCodecs)");
 
@@ -422,25 +446,34 @@ try {
     const iconSize = await page.locator('[data-testid="console-host-gate-status"] svg').first()
       .evaluate((el) => { const r = el.getBoundingClientRect(); return `${Math.round(r.width)}x${Math.round(r.height)}`; }).catch(() => "none");
     check("relay: the notice's icon keeps its size beside a long, wrapped message", iconSize === "20x20", iconSize);
+    check("relay: an error screen shows the Tailscale address too",
+      (await page.locator('[data-testid="console-host-tailscale-link"]').count()) === 1
+        && (await page.locator('[data-testid="console-host-tailscale-url"]').innerText()) === `${ORIGIN}/`);
     await shot(page, "desktop-1440-relay-no-console-user");
 
     // ---- a relay session lets a second device in ----
     // Device A is a browser profile of its own that enrols on the relay only (the mock names both
     // doors "localhost", so a profile holding a direct passkey too would scan with either one), and
     // asks for codes; device B, another profile, opens the link an enrolment QR code carries.
+    // PPM's public address stands in as `https://pc.ppm-e2e.test` (the mock serves no HTTPS name).
+    const PPM_PUBLIC = "https://pc.ppm-e2e.test";
     const first = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await first.grantPermissions(["clipboard-read", "clipboard-write"], { origin: ORIGIN });
     const firstPage = await first.newPage();
     const firstAuth = await authenticatorFor(first, firstPage);
-    await firstPage.goto(`${ORIGIN}/relay/`);
+    await firstPage.goto(`${ORIGIN}/relay/?ppmOrigin=${encodeURIComponent(PPM_PUBLIC)}`);
     await gateState(firstPage, "needs-enroll");
     check("relay: device A enrols on the relay", !!(await enrol(firstPage, CODES.relay)));
     const firstPasskey = await enrolledShortId("relay");
     const relayPanel = firstPage.locator('[data-testid="console-host-relay-code"]');
+    await firstPage.locator('[data-testid="remote-desktop-settings-trigger"]').click();
+    const relayMenuOffers = (await firstPage.locator('[data-testid="remote-desktop-action-relay-code"]').innerText().catch(() => "")).includes("Add a device");
+    await firstPage.keyboard.press("Escape").catch(() => {});
     const openRelayCode = async () => {
-      await firstPage.locator('[data-testid="remote-desktop-settings-trigger"]').click();
-      const item = firstPage.locator('[data-testid="remote-desktop-action-relay-code"]');
-      const offered = (await item.innerText().catch(() => "")).includes("Code for PPM (relay)");
-      await item.dispatchEvent("click");
+      // The strip's button, the way a person finds it.
+      const button = firstPage.locator('[data-testid="console-host-add-device"]');
+      const offered = (await button.count()) === 1;
+      await button.click();
       await until(async () => ["scan", "ready", "error"].includes(await relayPanel.getAttribute("data-status")), 8000);
       return { offered, status: await relayPanel.getAttribute("data-status") };
     };
@@ -455,10 +488,18 @@ try {
       const status = await panel.getAttribute("data-status");
       const text = await panel.innerText();
       const code = status === "ready" ? await firstPage.locator('[data-testid="console-host-relay-code-value"]').innerText() : null;
+      let link = null;
+      if (status === "ready" && (await firstPage.locator('[data-testid="console-host-add-device-copy-link"]').count())) {
+        await firstPage.locator('[data-testid="console-host-add-device-copy-link"]').click();
+        await until(async () => (await firstPage.locator('[data-testid="console-host-add-device-copy-link"]').getAttribute("data-copied")) === "yes", 3000);
+        link = await firstPage.evaluate(() => navigator.clipboard.readText());
+      }
+      const qr = (await firstPage.locator('[data-testid="console-host-add-device-qr"] svg').count()) === 1;
+      const linkHost = await firstPage.locator('[data-testid="console-host-add-device-link"]').getAttribute("data-link-host").catch(() => null);
       if (shotName) await shot(firstPage, shotName);
       await panel.getByRole("button", { name: "Close", exact: true }).click();
       await firstPage.keyboard.press("Escape").catch(() => {});
-      return { offered, status, code, text };
+      return { offered, status, code, text, link, qr, linkHost };
     };
     // The request alone gives nothing: a scan prompt, and the machine issues no code.
     const issuedBefore = await count("relay", "relay-code");
@@ -481,16 +522,24 @@ try {
     await shot(firstPage, "desktop-1440-relay-code-scan-failed");
     await firstAuth.setFingerprint(true);
     await relayPanel.getByRole("button", { name: "Close", exact: true }).click();
-    const issued = await askRelayCode("desktop-1440-relay-issues-relay-code");
+    const issued = await askRelayCode("desktop-1440-relay-add-device-qr");
     check("relay: after the scan the machine issues exactly one code", (await count("relay", "relay-code")) === issuedBefore + 1);
-    check("relay: the settings menu offers Code for PPM (relay) on a relay session", issued.offered);
+    check("relay: Add a device is in the strip and in the settings menu on a relay session", issued.offered && relayMenuOffers);
     check("relay: a relay session is given a relay code", issued.status === "ready" && /^[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}$/.test(issued.code ?? ""), issued.code ?? issued.text);
+    const issuedPlain = (issued.code ?? "").replace(/-/g, "");
+    check("relay: the code comes with a QR code of PPM's enrolment link",
+      issued.qr && issued.linkHost === "pc.ppm-e2e.test", JSON.stringify({ qr: issued.qr, host: issued.linkHost }));
+    check("relay: Copy link copies that link, the code in its fragment",
+      issued.link === `${PPM_PUBLIC}/?consoleHostEnrol=relay#code=${issuedPlain}`, issued.link ?? "nothing copied");
     const more = [await askRelayCode(), await askRelayCode(), await askRelayCode("desktop-1440-relay-fourth-code-refused")];
     check("relay: one session gets three codes; the fourth is refused, saying why",
       more[0].status === "ready" && more[1].status === "ready" && more[2].status === "error" && more[2].text.includes("three codes"), more[2].text.replace(/\s+/g, " "));
     check("relay: the refused code is not reported as dropped input", (await firstPage.locator('[data-testid="remote-desktop-input-blocked"]').count()) === 0);
 
-    const relayLink = `${ORIGIN}/relay/?consoleHostEnrol=relay#code=${(issued.code ?? "").replace(/-/g, "")}`;
+    // The copied link, pointed at the mock's relay page in place of the stand-in HTTPS name: what a
+    // second device's camera opens.
+    // No fallback: without a copied link the steps below must fail, not test a hand-built one.
+    const relayLink = (issued.link ?? "about:blank").replace(`${PPM_PUBLIC}/`, `${ORIGIN}/relay/`);
     const second = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const secondPage = await second.newPage();
     await authenticatorFor(second, secondPage);
@@ -630,7 +679,9 @@ try {
     // ---- a relay code from the phone's direct session ----
     await page.getByRole("button", { name: "More" }).tap();
     const item = page.locator('[data-testid="remote-desktop-mobile-action-relay-code"]');
-    check("phone: the More panel offers Code for PPM (relay)", !!(await until(() => item.count())) && (await item.innerText()).includes("Code for PPM (relay)"));
+    check("phone: the More panel offers Add a device", !!(await until(() => item.count())) && (await item.innerText()).includes("Add a device"));
+    check("phone: Add device is in the strip too, 26px", (await page.locator('[data-testid="console-host-add-device"]').count()) === 1
+      && (await height(page, "console-host-add-device")) === 26, `${await height(page, "console-host-add-device").catch(() => 0)}px`);
     const phoneNote = await page.locator('[data-testid="remote-desktop-mobile-menu-note"]').innerText().catch(() => "");
     check("phone: the More panel names this device's passkey", phoneNote === `This device's passkey: ${await enrolledShortId("direct")}`, phoneNote);
     check("buttons with text are 26px on a phone (Lock)", (await height(page, "console-host-lock")) === 26);
@@ -649,16 +700,42 @@ try {
     check("buttons with text in the relay code panel are 26px on a phone", (await height(page, "console-host-relay-code-copy")) === 26, `${await height(page, "console-host-relay-code-copy")}px`);
     await shot(page, "phone-390-direct-relay-code");
 
-    await page.goto(`${ORIGIN}/relay/`);
+    await page.goto(`${ORIGIN}/relay/?ppmOrigin=${encodeURIComponent("https://pc.ppm-e2e.test")}`);
     await gateState(page, "needs-enroll");
     check("phone relay: no scan is offered to a device with no relay passkey",
       (await page.locator('[data-testid="console-host-scan-enrolled"]').count()) === 0);
-    await shot(page, "phone-390-relay-enroll-no-scan");
+    check("phone relay: the enrol screen shows the Tailscale address with a QR code",
+      (await page.locator('[data-testid="console-host-tailscale-url"]').innerText().catch(() => "")) === `${ORIGIN}/`
+        && (await page.locator('[data-testid="console-host-tailscale-qr"] svg').count()) === 1);
+    await page.locator('[data-testid="console-host-tailscale-copy"]').tap();
+    check("phone relay: Copy link puts the Tailscale address on the clipboard",
+      !!(await until(async () => (await page.locator('[data-testid="console-host-tailscale-copy"]').getAttribute("data-copied")) === "yes", 3000))
+        && (await page.evaluate(() => navigator.clipboard.readText())) === `${ORIGIN}/`);
+    check("buttons with text are 26px on a phone (Copy link)", (await height(page, "console-host-tailscale-copy")) === 26, `${await height(page, "console-host-tailscale-copy")}px`);
+    await shot(page, "phone-390-relay-enroll-tailscale-link");
+    await page.locator('[data-testid="console-host-tailscale-link"]').scrollIntoViewIfNeeded();
+    await shot(page, "phone-390-relay-enroll-tailscale-link-scrolled");
     check("phone relay: the copied code enrols the relay page", !!(await enrol(page, phoneCode ?? CODES.relay)));
     await page.getByRole("button", { name: "More" }).tap();
     await until(() => page.locator('[data-testid="remote-desktop-mobile-settings"]').count());
-    check("phone relay: the More panel offers Code for PPM (relay) too (the relay has full rights)", (await page.locator('[data-testid="remote-desktop-mobile-action-relay-code"]').count()) === 1);
+    check("phone relay: the More panel offers Add a device too (the relay has full rights)", (await page.locator('[data-testid="remote-desktop-mobile-action-relay-code"]').count()) === 1);
     await page.getByRole("button", { name: "More" }).tap();
+    // Add a device from the phone: the scan first, then the QR code and the code for the new device.
+    await page.locator('[data-testid="console-host-add-device"]').tap();
+    const phonePanelState = page.locator('[data-testid="console-host-relay-code"]');
+    await until(async () => (await phonePanelState.getAttribute("data-status")) === "scan", 8000);
+    await shot(page, "phone-390-relay-add-device-scan");
+    await page.locator('[data-testid="console-host-relay-code-scan"]').tap();
+    await until(async () => ["ready", "error"].includes(await phonePanelState.getAttribute("data-status")), 15_000);
+    check("phone relay: Add device, after the scan, shows a QR code and the code",
+      (await phonePanelState.getAttribute("data-status")) === "ready"
+        && (await page.locator('[data-testid="console-host-add-device-qr"] svg').count()) === 1
+        && /^[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}$/.test(await page.locator('[data-testid="console-host-relay-code-value"]').innerText()));
+    const panelBox = await phonePanelState.boundingBox();
+    check("phone relay: the Add a device panel fits the screen", !!panelBox && panelBox.y >= 0 && panelBox.y + panelBox.height <= 844 && panelBox.width <= 390,
+      panelBox ? `${Math.round(panelBox.y)}..${Math.round(panelBox.y + panelBox.height)} x ${Math.round(panelBox.width)}` : "");
+    await shot(page, "phone-390-relay-add-device-qr");
+    await phonePanelState.getByRole("button", { name: "Done" }).tap();
     await picture(page, "phone relay H.264");
     await page.locator('[data-testid="console-host-control-toggle"]').tap();
     await surface("relay", "lock");

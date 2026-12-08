@@ -23,6 +23,11 @@ if (enrolLink) {
   history.replaceState(null, "", addressWithoutEnrolLink(location.href));
 }
 
+// PPM's public address as "Add a device" should give it, standing in for an HTTPS name the mock
+// cannot serve (`?ppmOrigin=https://…`). Without it the page's own localhost address is used, which
+// a passkey cannot be kept on, so the code is shown without a link.
+const ppmOrigin = new URLSearchParams(location.search).get("ppmOrigin") ?? undefined;
+
 function RelayPage() {
   const settings = useLocalViewerSettings();
   return (
@@ -30,6 +35,7 @@ function RelayPage() {
       url={`ws://${location.host}/ws/console-host-relay`}
       path="relay"
       escapeRoutes={{ directOrigin: location.origin }}
+      addDeviceOrigin={ppmOrigin}
       settings={settings}
       embedded={false}
       files={{
