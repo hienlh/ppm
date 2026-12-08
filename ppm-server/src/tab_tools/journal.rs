@@ -173,17 +173,7 @@ pub(super) fn range_args(args: &Value, today: &str, max_days: i64) -> Result<(St
 /// The chat's title and provider, for the link on its line.
 pub(super) fn chat_of(db: &Connection, session: &str) -> (Option<String>, Option<String>) {
     let title: Option<String> = db.query_row("SELECT title FROM session_titles WHERE session_id=?1", [session], |r| r.get(0)).optional().ok().flatten();
-    let provider = db
-        .query_row(
-            "SELECT coalesce(o.provider,CASE WHEN c.id IS NOT NULL THEN 'codex' WHEN ag.id IS NOT NULL THEN 'antigravity' WHEN cur.id IS NOT NULL THEN 'cursor' ELSE 'claude' END) \
-             FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id LEFT JOIN antigravity_sessions ag ON s.id=ag.id LEFT JOIN cursor_sessions cur ON s.id=cur.id LEFT JOIN other_chat_providers o ON o.id=s.id \
-             WHERE s.id=?1 OR c.thread_id=?1 OR ag.acp_id=?1 OR cur.cli_id=?1",
-            [session],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .ok()
-        .flatten();
+    let provider = crate::basic::sessions::chat_provider(db, session).map(str::to_owned);
     (title, provider)
 }
 

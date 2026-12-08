@@ -62,7 +62,7 @@ struct Session {
     id: String,
     project: String,
     path: String,
-    codex: bool,
+    provider: &'static str,
     provider_session: String,
     owner: Option<String>,
     title: String,
@@ -82,19 +82,20 @@ pub(super) fn request(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("extensionId is required")?;
-    let session=db.query_row("SELECT s.id,s.project,p.path,c.id IS NOT NULL,coalesce(c.thread_id,s.id),e.owner,s.title
+    let session=db.query_row("SELECT s.id,s.project,p.path,coalesce(c.thread_id,s.id),e.owner,s.title
         FROM chat_sessions s JOIN projects p ON p.name=s.project
         LEFT JOIN codex_sessions c ON s.id=c.id LEFT JOIN extension_sessions e ON s.id=e.id
         WHERE s.id=?1 OR c.thread_id=?1",[id],|r|Ok(Session{
-            id:r.get(0)?,project:r.get(1)?,path:r.get(2)?,codex:r.get(3)?,provider_session:r.get(4)?,owner:r.get(5)?,title:r.get(6)?
+            id:r.get(0)?,project:r.get(1)?,path:r.get(2)?,provider:"claude",provider_session:r.get(3)?,owner:r.get(4)?,title:r.get(5)?
         })).optional()?.ok_or("Session not found")?;
+    let session=Session{provider:crate::basic::sessions::row_provider(db,&session.id),..session};
     let server = ctx.server.upgrade().ok_or("Server stopped")?;
     if method == "chat:openTab" {
         let opened = server.extension_browser.open(
             owner,
             &session.project,
             &session.provider_session,
-            if session.codex { "codex" } else { "claude" },
+            session.provider,
             if session.title.is_empty() {
                 "Chat"
             } else {
@@ -118,7 +119,7 @@ pub(super) fn request(
         &server,
         &session.path,
         &session.provider_session,
-        session.codex,
+        session.provider,
     )
     .map_err(|e| e.1.into())
 }

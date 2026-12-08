@@ -49,13 +49,15 @@ pub fn worker(db: &mut Connection, generation: &str, method: &str, p: &Value) ->
             )? {
                 return Err(format!("Project \"{project}\" is not registered").into());
             }
-            if !matches!(provider, "claude" | "codex") {
+            // TS asks the provider registry (`providerRegistry.get`), which holds every provider a chat can run on.
+            if !matches!(provider, "claude" | "codex" | "antigravity" | "cursor" | "mock") {
                 return Err(format!("Provider \"{provider}\" not found").into());
             }
             if p.get("bindable").is_some_and(|v| !v.is_boolean()) {
                 return Err("bindable must be a boolean".into());
             }
             let bindable = p["bindable"] == true;
+            // provider-lint: allow(TS extension-chat-handlers.ts:77 providerSupportsBinding: only the Claude provider can be bound)
             if bindable && provider != "claude" {
                 return Err("Chỉ hỗ trợ Claude".into());
             }
@@ -70,9 +72,7 @@ pub fn worker(db: &mut Connection, generation: &str, method: &str, p: &Value) ->
                 "INSERT INTO chat_sessions VALUES(?,?,?,?)",
                 params![id, project, title, now],
             )?;
-            if provider == "codex" {
-                tx.execute("INSERT INTO codex_sessions(id) VALUES(?)", [&id])?;
-            }
+            crate::schedules::record_provider(&tx, &id, provider)?;
             tx.execute(
                 "INSERT INTO extension_sessions(id,owner,bindable,binding) VALUES(?,?,?,?)",
                 params![id, owner, bindable, b.to_string()],
