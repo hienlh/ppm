@@ -461,7 +461,7 @@ async fn a_spy_ends_with_the_actor_that_started_it() {
     std::fs::create_dir_all(&tasks).unwrap();
     let out = tasks.join("bspy-actor.output");
     let marker = format!("spy-actor-{}", uuid::Uuid::new_v4());
-    let command = format!("echo {marker}; sleep 30");
+    let command = format!("echo {marker}; sleep 30; echo end");
     let mut child = std::process::Command::new("bash")
         .args(["-c", &command])
         .stdout(std::fs::File::create(&out).unwrap())
