@@ -415,6 +415,81 @@ fn a_shell_the_cli_cannot_stop_is_handed_to_the_model_in_ts_words() {
     assert!(m.get("clientMessageId").is_none(), "no receipt: TS pushes it past the socket's message path");
 }
 
+/// ppm/47 review (a): a spy's task belongs to the chat's actor, so an actor that is gone (a panic or an abort drops it as a
+/// normal end does) stops every spy it started, a background command's included: nothing keeps the chat's state or reads
+/// the file on.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spy_ends_with_the_actor_that_started_it() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().join("home"));
+    let (events, mut rx) = broadcast::channel(64);
+    let preview: Arc<Mutex<Preview>> = Default::default();
+    let turn = Turn {
+        provider: Provider::Claude,
+        acp: None,
+        claude_warm: None,
+        cancel_origin: None,
+        last_error: None,
+        cards: Default::default(),
+        acks: Default::default(),
+        preview: preview.clone(),
+        project: "demo".into(),
+        server: server.clone(),
+        id: "spy-1".into(),
+        cwd: tmp.path().to_path_buf(),
+        events,
+        state: Arc::new(Mutex::new(json!({"sessionId":"spy-1","phase":"idle","pendingApproval":null}))),
+        deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        delete_scope: server.chats.begin_scope(),
+        started: true,
+        queue: Default::default(),
+        queue_paused: false,
+        send_now_batch: false,
+        held_cards: Vec::new(),
+        trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
+            (*server.home).clone(),
+            "spy-1".into(),
+            "claude",
+            server.vault.scrubber.clone(),
+            Box::new(Vec::new),
+        ))),
+        bash_spy_tasks: Default::default(),
+    };
+    let tasks = tmp.path().join("tasks");
+    std::fs::create_dir_all(&tasks).unwrap();
+    let out = tasks.join("bspy-actor.output");
+    let marker = format!("spy-actor-{}", uuid::Uuid::new_v4());
+    let command = format!("echo {marker}; sleep 30");
+    let mut child = std::process::Command::new("bash")
+        .args(["-c", &command])
+        .stdout(std::fs::File::create(&out).unwrap())
+        .spawn()
+        .unwrap();
+    turn.note_background_shell("Bash", "toolu_spy", &json!({"command": command, "run_in_background": true}));
+    let first = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("a frame").expect("recv");
+        if ev["type"] == "bash_output" {
+            break ev;
+        }
+    };
+    assert_eq!(first["content"], format!("{marker}\n"));
+    drop(turn);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = Arc::strong_count(&preview);
+    std::fs::OpenOptions::new().append(true).open(&out).unwrap().write_all(b"after\n").unwrap();
+    let mut late = Vec::new();
+    let end = tokio::time::Instant::now() + Duration::from_millis(700);
+    while let Ok(Ok(ev)) = tokio::time::timeout_at(end, rx.recv()).await {
+        late.push(ev);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(held, 1, "no spy task keeps the chat's state once its actor is gone");
+    assert!(late.iter().all(|ev| ev["type"] != "bash_output"), "a spy read on after its actor: {late:?}");
+}
+
 /// `OpenPolicy::Folder` is built only by the proxy and the schedule runner; `chat/socket.rs` only matches it.
 #[test]
 fn folder_policy_is_built_only_there() {

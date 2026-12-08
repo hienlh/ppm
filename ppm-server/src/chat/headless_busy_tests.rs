@@ -186,6 +186,22 @@ async fn an_extension_message_behind_a_next_turn_someone_else_holds_is_refused()
     dones(&mut events, 2).await;
 }
 
+/// ppm/47 review (b): PPM's KillShell instruction behind a running turn (`_noEcho`) is no one's next turn: TS pushes it into
+/// the CLI past its turn-origin bookkeeping, so a REST message behind it is let in rather than refused as `BUSY_QUEUED`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_kill_shell_instruction_behind_a_turn_holds_no_next_turn() {
+    let st = setup();
+    let sid = st.new_chat();
+    let chat = open_for_delivery(st.server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut events = chat.events();
+    person(&chat, "HOLD:k", json!({}));
+    st.wait_file("open-k").await;
+    chat.submit(super::socket::kill_shell_turn("sh-1")).unwrap();
+    assert_eq!(st.rest(&sid, json!({"content":"rest behind the instruction"})).await, Ok(true));
+    st.touch("release-k");
+    dones(&mut events, 1).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rest_message_with_its_own_picks_is_refused_while_the_cli_cannot_take_them() {
     let st = setup();

@@ -3,7 +3,9 @@
 //! discovery half). The CLI writes each command's stdout to `…/tasks/<id>.output`; a spy reads what was added every
 //! 100 ms and sends the complete lines, a partial last line waiting for its newline. A foreground command's spy ends with
 //! its tool result, a background one's with its task, its `KillShell` or the CLI (`Spies`); one whose file cannot be read
-//! ends by itself. There is no cap on the server, as in TS: the browser keeps the last 500,000 characters.
+//! ends by itself. The chat's actor owns the spies' tasks (`Turn::bash_spy_tasks`), so an actor that is gone, a panic or
+//! an abort included, takes every spy with it. There is no cap on the server, as in TS: the browser keeps the last
+//! 500,000 characters.
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -57,6 +59,16 @@ impl Tail {
     }
 }
 
+/// Starts a spy's task in the set its actor owns, first letting go of the ones that ended (a `JoinSet` keeps each until
+/// it is joined).
+pub(crate) fn spawn_in<F>(tasks: &mut tokio::task::JoinSet<()>, task: F) -> tokio::task::AbortHandle
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    while tasks.try_join_next().is_some() {}
+    tasks.spawn(task)
+}
+
 /// Sends `path`'s new lines as `bash_output` for `tool_use_id` every 100 ms, until the file cannot be read (TS: the spy
 /// stops itself) or the task running this is aborted (`Spies::stop`).
 pub(crate) async fn stream(path: &str, tool_use_id: &str, events: &broadcast::Sender<Value>) {
@@ -81,8 +93,8 @@ struct Spy {
     task: tokio::task::AbortHandle,
 }
 
-/// One chat's running spies by tool call (TS `activeSpies`, filtered by session). Every spy still running is stopped when
-/// the chat's entry goes.
+/// One chat's running spies by tool call (TS `activeSpies`, filtered by session): what stops one. Their tasks belong to
+/// the chat's actor, which ends any still running when it goes.
 #[derive(Default)]
 pub(crate) struct Spies(HashMap<String, Spy>);
 
@@ -123,12 +135,6 @@ impl Spies {
         for (_, spy) in self.0.drain() {
             spy.task.abort();
         }
-    }
-}
-
-impl Drop for Spies {
-    fn drop(&mut self) {
-        self.stop_all();
     }
 }
 
@@ -196,7 +202,19 @@ mod tests {
         assert!(spies.contains("bg") && !spies.contains("fg"));
         spies.stop("bg");
         assert!(bg.await.unwrap_err().is_cancelled());
-        drop(spies);
-        assert!(other.await.unwrap_err().is_cancelled(), "a chat's entry going stops what is left");
+        spies.stop_all();
+        assert!(other.await.unwrap_err().is_cancelled(), "the CLI going stops what is left");
+    }
+
+    #[tokio::test]
+    async fn the_set_lets_go_of_ended_spies_and_its_owner_going_ends_the_rest() {
+        let mut tasks = tokio::task::JoinSet::new();
+        spawn_in(&mut tasks, async {});
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let forever = spawn_in(&mut tasks, std::future::pending());
+        assert_eq!(tasks.len(), 1, "the ended task was let go of");
+        drop(tasks);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(forever.is_finished(), "dropping the set ends its tasks");
     }
 }
