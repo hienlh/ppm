@@ -1,10 +1,13 @@
-// Runs the card outbound gate (`createCardOutbound`, 62d8b6e2b at ~/Projects/ppm) with a fake store, clock and sink and prints, per
-// step, what went to the phone, what the gate wrote into the store, and how many timers it holds.
-// Usage: PPM_HOME=$(mktemp -d) bun card-outbound-trace.ts card-outbound-traces/<name>.json > card-outbound-traces/<name>.golden.json
+// Runs the card outbound gate (`createCardOutbound`) of a TypeScript checkout (PPM_TS_REF, else ~/Projects/ppm) with a fake store,
+// clock and sink and prints, per step, what went to the phone, what the gate wrote into the store, and how many timers it holds.
+// Usage: PPM_HOME=$(mktemp -d) PPM_TS_REF=<ts checkout> bun card-outbound-trace.ts card-outbound-traces/<name>.json \
+//   | grep -v -E '^\[[a-z-]+\] ' > card-outbound-traces/<name>.golden.json
+// (a newer reference's logger writes its `[assistant-cards] …` lines to stdout; they are not part of the golden).
 // The Rust gate (ppm-server/src/assistant/card_outbound.rs, `card_outbound_trace` tests) replays the same scenario and must print the same.
+// The goldens were re-recorded against main 2f33397f9 and came out unchanged.
 import { readFileSync } from "node:fs";
 
-const REF = "/home/thawngho/Projects/ppm";
+const REF = process.env.PPM_TS_REF ?? "/home/thawngho/Projects/ppm";
 await import(`${REF}/tests/test-setup.ts`);
 const { createCardOutbound } = await import(`${REF}/src/services/assistant-cards/card-outbound.ts`);
 
