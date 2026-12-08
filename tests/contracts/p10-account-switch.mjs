@@ -301,5 +301,27 @@ for (const [name, content] of [
   });
 }
 
+// ppm/68 (G20): an image the API refuses stays in the transcript the CLI replays, so the server closes the CLI, takes
+// images out of the transcript pass by pass and sends the turn again; with nothing left to remove it says so.
+const retrying = (t) => t.rejected.events.filter((e) => e[0] === "status_update").map((e) => e[1]);
+await scenario("a refused image in a tool result is stripped and the turn retried", "single", "fixture-image-tool", (t) => {
+  assert.deepEqual(retrying(t), ["Removing oversized images..."]);
+  assert.equal(t.rejected.events.some((e) => e[0] === "error"), false);
+  assert.equal(t.rejected.answer, "alice");
+  assert.deepEqual(t.rejected.events.at(-1), ["done", "success"]);
+});
+await scenario("an image within the cap goes only on the last pass", "single", "fixture-image-attach", (t) => {
+  assert.deepEqual(retrying(t), ["Removing oversized images...", "Removing attached images...", "Removing all images..."]);
+  assert.equal(t.rejected.events.some((e) => e[0] === "error"), false);
+  assert.equal(t.rejected.answer, "alice");
+  assert.deepEqual(t.rejected.events.at(-1), ["done", "success"]);
+});
+await scenario("a refused image that cannot be removed ends the turn with the reason", "single", "fixture-image-none", (t) => {
+  assert.deepEqual(retrying(t), ["Removing oversized images...", "Removing attached images...", "Removing all images..."]);
+  assert.deepEqual(t.rejected.events.filter((e) => e[0] === "error"), [["error", "The API refused an image in this conversation, but nothing could be removed automatically (no images left in the transcript). Open Session debug to remove images yourself, start a new session, or use /compact to summarise the history away."]]);
+  assert.equal(t.rejected.answer, "");
+  assert.deepEqual(t.rejected.events.at(-1), ["done", "error_during_execution"]);
+});
+
 if (failures.length) { console.log("FAILED", JSON.stringify(failures)); process.exit(1); }
 console.log("ALL PASS");

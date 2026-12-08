@@ -181,8 +181,9 @@ pub(crate) fn api_error_hint(code: &str, frame: &Value, cwd: &std::path::Path, c
     if frame["message"]["stop_reason"] == "refusal" && !text.is_empty() {
         return text;
     }
-    // TS strips a refused image out of the transcript and retries (`isImageLimitRejection`); ppm-rs does not yet (G20),
-    // so it keeps the API's own words, the only place that says an image is the cause.
+    // The turn loop takes an image refusal out of the transcript and retries before it gets here
+    // (`is_image_limit_rejection`); this keeps the API's own words, the only place that says an image is the cause,
+    // for a caller that reaches the hint without that step.
     if frame["isApiErrorMessage"] == true && IMAGE_REJECTION.is_match(&text) {
         return text;
     }
@@ -201,6 +202,19 @@ pub(crate) fn api_error_hint(code: &str, frame: &Value, cwd: &std::path::Path, c
         "unknown" => format!("API error in project \"{cwd}\". Debug:\n1. Run: `cd {cwd} && claude -p \"hi\"`\n2. Check env: `echo $ANTHROPIC_API_KEY $ANTHROPIC_BASE_URL` — stale/invalid keys cause this\n3. Try: `ANTHROPIC_API_KEY=\"\" ANTHROPIC_BASE_URL=\"\" claude -p \"hi\"`\n4. Refresh auth: `claude auth login`"),
         other => format!("API error: {other}"),
     }
+}
+
+/// TS `isImageLimitRejection` (`image-limit-detection.ts`): this assistant frame is the API refusing an image the
+/// replayed transcript keeps re-sending. The wording alone is not enough (a chat that merely talks about images says
+/// the same words), so only the synthetic error record the CLI writes, `isApiErrorMessage`, counts. It is `invalid_request`
+/// or has no code at all, so `error` is not looked at.
+pub(crate) fn is_image_limit_rejection(frame: &Value) -> bool {
+    if frame["isApiErrorMessage"] != true {
+        return false;
+    }
+    let Some(content) = frame["message"]["content"].as_array() else { return false };
+    let text = content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<String>();
+    !text.is_empty() && IMAGE_REJECTION.is_match(&text)
 }
 
 /// TS `IMAGE_REJECTION_WORDING` (`image-limit-detection.ts`).
@@ -419,6 +433,29 @@ mod tests {
         assert!(classify(&result(&["tool failed"])).is_none());
         // Only error_during_execution results count.
         assert!(classify(&json!({"type":"result","subtype":"success","errors":["429"]})).is_none());
+    }
+
+    #[test]
+    fn an_image_refusal_is_only_the_cli_error_record_with_the_image_wording() {
+        let refusal = |flag: Value, error: Value, text: &str| {
+            json!({"type":"assistant","isApiErrorMessage":flag,"error":error,"message":{"content":[{"type":"text","text":text}]}})
+        };
+        let big = "An image in the conversation exceeds the dimension limit for many-image requests (2000px). Start a new session with fewer images.";
+        // Both phrasings in use, with or without a code (the API reports it as invalid_request).
+        assert!(is_image_limit_rejection(&refusal(json!(true), json!("invalid_request"), big)));
+        assert!(is_image_limit_rejection(&refusal(json!(true), Value::Null, "The image could not be processed and was removed.")));
+        assert!(is_image_limit_rejection(&refusal(json!(true), json!("invalid_request"), "Image too large: 12 MB")));
+        assert!(is_image_limit_rejection(&refusal(json!(true), json!("invalid_request"), "Try again with fewer images")));
+        // Prose about an image is not a refusal: only the synthetic error record carries `isApiErrorMessage`.
+        assert!(!is_image_limit_rejection(&refusal(Value::Null, Value::Null, big)));
+        assert!(!is_image_limit_rejection(&refusal(json!(false), Value::Null, big)));
+        // Other API errors keep their own path, and an error with no text or no content is not one.
+        assert!(!is_image_limit_rejection(&refusal(json!(true), json!("billing_error"), "Credit balance is too low")));
+        assert!(!is_image_limit_rejection(&refusal(json!(true), json!("invalid_request"), "")));
+        assert!(!is_image_limit_rejection(&json!({"type":"assistant","isApiErrorMessage":true,"error":"invalid_request"})));
+        // The text blocks are read together, as TS joins them.
+        let split = json!({"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"image "},{"type":"tool_use"},{"type":"text","text":"is too large"}]}});
+        assert!(is_image_limit_rejection(&split));
     }
 
     #[test]

@@ -277,7 +277,7 @@ async fn side_question(State(s): State<Server>, Path((name, id)): Path<(String, 
 const IMAGE_LIMIT: u32 = 2000;
 
 #[derive(Default, Clone)]
-struct Audit {
+pub(crate) struct Audit {
     total: u64,
     oversized: u64,
     bytes: u64,
@@ -563,7 +563,7 @@ async fn strip(State(s): State<Server>, Path((name, id)): Path<(String, String)>
 }
 
 /// Rewrites a transcript with its images replaced, in the same inode, and says nothing changed when nothing did.
-fn strip_file(path: &std::path::Path, all: bool, attachments: bool) -> std::io::Result<(u64, u64, Audit)> {
+pub(crate) fn strip_file(path: &std::path::Path, all: bool, attachments: bool) -> std::io::Result<(u64, u64, Audit)> {
     let tmp = path.with_extension(format!("jsonl.strip-{}", std::process::id()));
     let before = std::fs::metadata(path)?;
     let (mut removed, mut freed) = (0u64, 0u64);

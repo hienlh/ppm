@@ -24,6 +24,7 @@ pub mod change_count;
 pub mod usage;
 pub mod effort;
 pub mod history;
+mod image_strip;
 pub(crate) mod sdk_host;
 pub(crate) mod session_picks;
 mod turn_replay;
