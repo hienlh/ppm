@@ -99,3 +99,94 @@ pub fn from_wire(raw: &Value) -> Option<Vec<Value>> {
     }
     Some(out)
 }
+
+/// Strings only, blank ones dropped; anything else is not an answer (`answerList`).
+fn answer_list(v: Option<&Value>) -> Vec<Value> {
+    let list: Vec<&Value> = match v {
+        Some(Value::Array(a)) => a.iter().collect(),
+        None | Some(Value::Null) => vec![],
+        Some(other) => vec![other],
+    };
+    list.into_iter()
+        .filter(|a| a.as_str().is_some_and(|s| !s.trim_matches(super::card_format::js_space).is_empty()))
+        .cloned()
+        .collect()
+}
+
+/// Answers to questions on the card only, as lists of non-blank strings, one for a single choice (`coerceAnswersById`).
+pub fn coerce_answers_by_id(qs: &[Value], raw: &Value) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(raw) = raw.as_object() else { return out };
+    for q in qs {
+        let mut list = answer_list(raw.get(id(q)));
+        if !multi_select(q) {
+            list.truncate(1);
+        }
+        if !list.is_empty() {
+            out.insert(id(q).to_owned(), Value::Array(list));
+        }
+    }
+    out
+}
+
+/// An older tab's answer (Claude's shape keyed by question text, or by id; an array by position) read back by id
+/// (`legacyAnswersToById`).
+pub fn legacy_answers_to_by_id(qs: &[Value], data: &Value) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (i, q) in qs.iter().enumerate() {
+        let raw = match data {
+            Value::Array(a) => a.get(i),
+            Value::Object(m) => m.get(question(q)).or_else(|| m.get(id(q))),
+            _ => None,
+        };
+        let list = answer_list(raw);
+        if !list.is_empty() {
+            out.insert(id(q).to_owned(), Value::Array(list));
+        }
+    }
+    out
+}
+
+/// Keyed by question text, choices joined with ", ": Claude's AskUserQuestion answer, and with `hide_secret` what every
+/// device is shown (`toProviderAnswers` for Claude, `answersForDisplay`).
+pub fn answers_by_text(qs: &[Value], by_id: &Map<String, Value>, hide_secret: bool) -> Value {
+    let mut out = Map::new();
+    for q in qs {
+        let Some(list) = by_id.get(id(q)).and_then(Value::as_array).filter(|a| !a.is_empty()) else { continue };
+        let joined = if hide_secret && secret(q) {
+            "(hidden)".to_owned()
+        } else {
+            list.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+        };
+        out.insert(question(q).to_owned(), json!(joined));
+    }
+    Value::Object(out)
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+
+    fn qs() -> Vec<Value> {
+        normalize_claude(&json!({"questions": [
+            {"question": "Port?", "options": [{"label": "8080"}]},
+            {"question": "Tools?", "multiSelect": true, "options": [{"label": "a"}, {"label": "b"}]},
+        ]}))
+    }
+
+    #[test]
+    fn a_string_is_one_answer_unknown_ids_go_and_a_single_choice_keeps_its_first() {
+        let by_id = coerce_answers_by_id(&qs(), &json!({"q1": "9090", "q9": ["x"], "q2": ["a", " ", "b", 3]}));
+        assert_eq!(Value::Object(by_id.clone()), json!({"q1": ["9090"], "q2": ["a", "b"]}));
+        assert_eq!(Value::Object(coerce_answers_by_id(&qs(), &json!({"q1": ["x", "y"]}))), json!({"q1": ["x"]}));
+        assert_eq!(answers_by_text(&qs(), &by_id, true), json!({"Port?": "9090", "Tools?": "a, b"}));
+        assert!(coerce_answers_by_id(&qs(), &json!(["9090"])).is_empty());
+    }
+
+    #[test]
+    fn an_older_tab_answers_by_text_by_id_or_by_position() {
+        assert_eq!(Value::Object(legacy_answers_to_by_id(&qs(), &json!({"Port?": "80", "q2": ["a"]}))), json!({"q1": ["80"], "q2": ["a"]}));
+        assert_eq!(Value::Object(legacy_answers_to_by_id(&qs(), &json!(["80"]))), json!({"q1": ["80"]}));
+        assert!(legacy_answers_to_by_id(&qs(), &Value::Null).is_empty());
+    }
+}

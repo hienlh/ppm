@@ -1,0 +1,4 @@
+{
+  "//": "Fields of ws-client-fields.json no paired suite sends yet, each with why. ws-client-fields-coverage.ts fails on a field missing from here that no suite sends, and on an entry here that a suite sends now. Shrink it; never add to it without a reason.",
+  "/ws/chat tab_open_result report": "A device's design-canvas check (CanvasCheckReport) answering an open_preview of an .html file that asked for `check`; tab-tools-mcp-endpoint.ts formats it for the model. The p8-tab-* suites answer opened/error/shownProject only; a case needs a scripted open_preview turn answered with a layout report (findings, counts, sizes, screenshot). Follow-up after ppm/73."
+}

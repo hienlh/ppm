@@ -364,6 +364,31 @@ impl Drop for AssistantDeleteLock {
 #[derive(Clone, Default)]
 pub struct Chats(Arc<Mutex<HashMap<String, Handle>>>, Arc<TurnDeleteGate>);
 
+/// What a Claude user message carries (TS `buildMessageParam`): the text alone, or the images first and then the text,
+/// which is left out when it is blank.
+fn claude_user_content(text: Value, images: &Value) -> Value {
+    let Some(images) = images.as_array().filter(|v| !v.is_empty()) else { return text };
+    let mut blocks: Vec<Value> = images
+        .iter()
+        .map(|img| json!({"type":"image","source":{"type":"base64","media_type":img["mediaType"],"data":img["data"]}}))
+        .collect();
+    if text.as_str().is_some_and(|t| !t.trim().is_empty()) {
+        blocks.push(json!({"type":"text","text":text}));
+    }
+    json!(blocks)
+}
+
+#[cfg(test)]
+#[test]
+fn a_claude_message_puts_its_images_before_its_text_and_drops_blank_text() {
+    let png = json!([{"data":"AA","mediaType":"image/png"}]);
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA"}});
+    assert_eq!(claude_user_content(json!("look"), &png), json!([image, {"type":"text","text":"look"}]));
+    assert_eq!(claude_user_content(json!("  "), &png), json!([image]));
+    assert_eq!(claude_user_content(json!("look"), &Value::Null), json!("look"));
+    assert_eq!(claude_user_content(json!("look"), &json!([])), json!("look"));
+}
+
 fn codex_turn_input(v: &Value, shared_context: Option<&str>) -> Value {
     let text = super::shared_context::with_shared_context(
         v["content"].as_str().unwrap_or(""),
@@ -3990,9 +4015,9 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 let _ = ws.send(Message::Text(json!({"type":"error","message":"Session was deleted"}).to_string().into())).await;
                                 return;
                             }
-                            // The reply and turn references the person attached: checked and written into the message; the references are granted to this
-                            // chat's AI (browser frames only).
-                            if let crate::tab_tools::Admitted::Reject(frame)=crate::tab_tools::admit_turn_refs(&server,&h.project,&session,h.provider.as_str(),&mut v,&grant_scope,has_query_origin).await{
+                            // The reply, turn and task references the person attached and the images: checked, the references written into the message,
+                            // the turn references granted to this chat's AI (browser frames only).
+                            if let crate::tab_tools::Admitted::Reject(frame)=crate::tab_tools::admit_turn_refs(&server,&h.project,&h.project_path.to_string_lossy(),&session,h.provider.as_str(),&mut v,&grant_scope,has_query_origin).await{
                                 if ws.send(Message::Text(frame.to_string().into())).await.is_err(){return}
                                 continue;
                             }
@@ -5452,11 +5477,7 @@ impl Turn {
         let mut turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
         let mut steered=std::collections::VecDeque::new();
-        if let Some(images)=msg["images"].as_array().filter(|v|!v.is_empty()){
-            let mut blocks=vec![json!({"type":"text","text":user_content})];
-            blocks.extend(images.iter().map(|img|json!({"type":"image","source":{"type":"base64","media_type":img["mediaType"],"data":img["data"]}})));
-            user_content=json!(blocks);
-        }
+        user_content=claude_user_content(user_content,&msg["images"]);
         let initial_frame=json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}});
         // With the SDK host the CLI names its turns (`UserPromptSubmit`): every push is remembered for the hook.
         let host_turns=conn.through_host() || test_host_turns(&self.cwd);
@@ -5807,35 +5828,19 @@ impl Turn {
                         };
                         if let Some(entry)=pending.remove(id){
                             let approved = v["approved"] == true;
-                            let answers = v
-                                .get("answers")
-                                .or_else(|| v.get("data"))
-                                .filter(|a| !a.is_null())
-                                .cloned()
-                                .or_else(|| {
-                                    if entry.tool != "AskUserQuestion" {
-                                        return None;
-                                    }
-                                    let by_id = v.get("answersById")?.as_object()?;
-                                    let qs = crate::assistant::telegram::questions::normalize_claude(&entry.input);
-                                    let mut out = serde_json::Map::new();
-                                    for q in &qs {
-                                        let id = q["id"].as_str()?;
-                                        let text = q["question"].as_str()?;
-                                        let list: Vec<&str> = by_id
-                                            .get(id)
-                                            .and_then(Value::as_array)
-                                            .into_iter()
-                                            .flatten()
-                                            .filter_map(Value::as_str)
-                                            .filter(|s| !s.trim().is_empty())
-                                            .collect();
-                                        if !list.is_empty() {
-                                            out.insert(text.to_owned(), json!(list.join(", ")));
-                                        }
-                                    }
-                                    (!out.is_empty()).then_some(Value::Object(out))
-                                });
+                            // A question card is answered by question id (an older tab still sends Claude's own shape); no
+                            // answer at all is a skip, and a skip shows no answers (`answerApprovalCore`).
+                            let answers = if entry.tool == "AskUserQuestion" {
+                                use crate::assistant::telegram::questions as q;
+                                let qs = q::normalize_claude(&entry.input);
+                                let by_id = match v.get("answersById").filter(|a| a.is_object() || a.is_array()) {
+                                    Some(raw) => q::coerce_answers_by_id(&qs, raw),
+                                    None => q::legacy_answers_to_by_id(&qs, v.get("answers").filter(|a| !a.is_null()).unwrap_or(&v["data"])),
+                                };
+                                (approved && !by_id.is_empty()).then(|| q::answers_by_text(&qs, &by_id, false))
+                            } else {
+                                v.get("answers").or_else(|| v.get("data")).filter(|a| !a.is_null()).cloned()
+                            };
                             let choice = super::approval_rules::approval_choice_from(answers.as_ref().unwrap_or(&Value::Null));
                             let answer = if entry.hook {
                                 if approved && entry.limit_hook {
@@ -5996,11 +6001,7 @@ impl Turn {
                                 next["content"].as_str().unwrap_or(""),
                                 steer_ctx.as_deref(),
                             ));
-                            if let Some(images) = next["images"].as_array().filter(|v| !v.is_empty()) {
-                                let mut blocks = vec![json!({"type":"text","text":content})];
-                                blocks.extend(images.iter().map(|img|json!({"type":"image","source":{"type":"base64","media_type":img["mediaType"],"data":img["data"]}})));
-                                content = json!(blocks);
-                            }
+                            content = claude_user_content(content, &next["images"]);
                             last_frame=json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}});
                             let mut frame=last_frame.clone();frame["priority"]=json!("next");
                             last_client=next["clientMessageId"].as_str().unwrap_or("").to_owned();
@@ -6448,7 +6449,11 @@ impl Turn {
                                 hard_limits: Vec::new(),
                                 limit_hook: false,
                             });
-                            let mut ev = json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"});
+                            // A provider's own card carries no `origin` (TS strips it); only PPM's own cards say "ppm".
+                            let mut ev = json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"]});
+                            if tool_name == "AskUserQuestion" {
+                                ev["questions"] = json!(crate::assistant::telegram::questions::normalize_claude(&f["request"]["input"]));
+                            }
                             if let Some(rem) = remember {
                                 ev["remember"] = rem;
                             }
@@ -6576,7 +6581,7 @@ impl Turn {
                             } else {
                                 None
                             };
-                            let mut ev = json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"});
+                            let mut ev = json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"]});
                             if let Some(ref r) = legacy_rule {
                                 ev["rule"] = json!({"label": r.label, "project": !cwd_str.is_empty()});
                             }
@@ -7909,7 +7914,7 @@ impl Turn {
                                     _ => super::remembered_approvals::codex_approval_input(method, p),
                                 };
                                 let key=uuid::Uuid::new_v4().to_string();
-                                let mut ev = json!({"type":"approval_request","requestId":key,"tool":tool_label,"input":card_input,"origin":"ppm"});
+                                let mut ev = json!({"type":"approval_request","requestId":key,"tool":tool_label,"input":card_input});
                                 // PPM's approval pipeline (`ws/chat.ts`), as for Claude: Smart first, then a
                                 // remembered rule, then the wider read check or the judge, then the card. A
                                 // watch turn and an extension's turn nobody watches are refused before Smart in
@@ -8845,7 +8850,6 @@ impl Turn {
                                 "requestId": key,
                                 "tool": tool,
                                 "input": input,
-                                "origin": "ppm",
                             });
                             if let Some(rem) = remember {
                                 ev["remember"] = rem;

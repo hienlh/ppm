@@ -13,6 +13,7 @@ use crate::{
     Server,
 };
 use serde_json::{json, Value};
+use crate::assistant::forward_blocks::{encode_task_refs, TaskReference, MAX_TASK_REFS};
 use std::collections::HashSet;
 
 pub(crate) enum Admitted {
@@ -70,12 +71,83 @@ fn break_typed_blocks(msg: &mut Value) {
     }
 }
 
+/// TS `validateTaskIds`: 1 to 5 distinct task ids (UUIDs, any case), lowercased; `None` otherwise.
+fn validate_task_ids(value: &Value) -> Option<Vec<String>> {
+    let list = value.as_array().filter(|l| (1..=MAX_TASK_REFS).contains(&l.len()))?;
+    let mut ids: Vec<String> = Vec::with_capacity(list.len());
+    for item in list {
+        let id = item.as_str().filter(|s| is_task_id(s))?.to_ascii_lowercase();
+        if ids.contains(&id) {
+            return None;
+        }
+        ids.push(id);
+    }
+    Some(ids)
+}
+
+/// TS `TASK_ID_RE`: `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, case-insensitive.
+fn is_task_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+/// TS `messageImagesError` (`ws/chat.ts`): why a socket message's images cannot be sent, or `None`.
+fn message_images_error(images: Option<&Value>) -> Option<String> {
+    let list = match images {
+        None | Some(Value::Null) => return None,
+        Some(Value::Array(list)) => list,
+        Some(_) => return Some("Images must be a list".into()),
+    };
+    if list.len() > 5 {
+        return Some("Max 5 images per message".into());
+    }
+    for img in list {
+        let (Some(data), Some(kind)) = (img["data"].as_str(), img["mediaType"].as_str()) else {
+            return Some("Malformed image".into());
+        };
+        if data.encode_utf16().count() > 7_000_000 {
+            return Some("Image too large (max 5MB)".into());
+        }
+        if !matches!(kind, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+            return Some(format!("Unsupported image type: {kind}"));
+        }
+    }
+    None
+}
+
+/// TS `resolveTaskRefs`: each id read from the store, a task of this chat's project (any project for the PPM Assistant);
+/// the first refusal wins.
+async fn resolve_tasks(server: &Server, own_project: &str, project_path: &str, ids: Vec<String>) -> Result<Vec<TaskReference>, String> {
+    let link_base = crate::assistant::telegram::path_links::link_base(server)
+        .await
+        .unwrap_or_else(|| format!("http://localhost:{}", crate::notifications::port()));
+    let any_project = own_project == "__assistant__";
+    // TS refuses every task when the chat has no project folder (`!scope.projectPath`).
+    let key = (!project_path.is_empty()).then(|| crate::chat::remembered_approvals::project_key(project_path));
+    let s = server.clone();
+    api::db(server.clone(), move |db| {
+        let zone = crate::assistant::telegram::tasks_deck::user_timezone(db);
+        let today = crate::assistant::telegram::tasks_deck::today_ymd(jiff::Timestamp::now().as_millisecond(), zone.as_deref());
+        Ok(ids
+            .iter()
+            .map(|id| crate::tasks::store::resolve_task_ref(db, &s.chats, id, key.as_deref(), any_project, &link_base, &today))
+            .collect::<Result<Vec<_>, String>>())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.1))
+}
+
 /// `msg`, a frame a browser sent for chat `session` (run by `provider`) in `own_project`. Typed block markers are always
 /// broken; a user voice message sent in hints mode receives its server-written `<ppm-voice-hints-v1>`
 /// block before any `<ppm-turnrefs-v1>` block, and a reply its `<ppm-reply-v1>` block last (matching
 /// `encodeMessageBlocks` order). An invalid reply (TS `chat.ts`, checked first) or invalid turn
-/// references reject the message untouched.
-pub(crate) async fn admit(server: &Server, own_project: &str, session: &str, provider: &str, msg: &mut Value, scope: &turn_grants::GrantScope, scripted_socket: bool) -> Admitted {
+/// references reject the message untouched. Task ids are read from the task store and written as
+/// `<ppm-taskref-v1>` before the turn references; images are checked as TS `messageImagesError` does.
+pub(crate) async fn admit(server: &Server, own_project: &str, project_path: &str, session: &str, provider: &str, msg: &mut Value, scope: &turn_grants::GrantScope, scripted_socket: bool) -> Admitted {
     if msg["type"] != "message" {
         return Admitted::Pass;
     }
@@ -116,6 +188,25 @@ pub(crate) async fn admit(server: &Server, own_project: &str, session: &str, pro
         None
     };
 
+    // TS: task references arrive as ids alone, checked for shape here and read from the store once the rest passed.
+    if msg.get("taskRefs").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+        msg["taskRefs"] = Value::Null;
+    }
+    let task_ids = match msg.get("taskRefs") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let ids = validate_task_ids(raw);
+            let refs_json = refs.as_ref().map_or(Value::Null, |r| turn_refs::to_json(r));
+            match ids {
+                None => return rejection(msg, refs_json, "Invalid task reference"),
+                Some(_) if ppm_handled(msg["content"].as_str().unwrap_or_default()) => {
+                    return rejection(msg, refs_json, "Remove the task before running a built-in command");
+                }
+                Some(ids) => Some(ids),
+            }
+        }
+    };
+
     let typed = match msg.get("content") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -125,6 +216,19 @@ pub(crate) async fn admit(server: &Server, own_project: &str, session: &str, pro
                 "message": "Message content is required"
             }));
         }
+    };
+    if let Some(why) = message_images_error(msg.get("images")) {
+        return Admitted::Reject(json!({"type": "error", "message": why}));
+    }
+    let tasks = match task_ids {
+        None => None,
+        Some(ids) => match resolve_tasks(server, own_project, project_path, ids).await {
+            Ok(tasks) => Some(tasks),
+            Err(why) => {
+                let refs_json = refs.as_ref().map_or(Value::Null, |r| turn_refs::to_json(r));
+                return rejection(msg, refs_json, &why);
+            }
+        },
     };
     if clear_empty_refs {
         msg["turnRefs"] = Value::Null;
@@ -153,6 +257,9 @@ pub(crate) async fn admit(server: &Server, own_project: &str, session: &str, pro
                 safe = encoded;
             }
         }
+        if let Some(ref tasks) = tasks {
+            safe = encode_task_refs(&safe, tasks).unwrap_or(safe);
+        }
         if let Some(ref refs) = refs {
             safe = turn_refs::encode_turn_refs(&safe, refs, own_project);
         }
@@ -162,8 +269,11 @@ pub(crate) async fn admit(server: &Server, own_project: &str, session: &str, pro
         if safe != typed {
             msg["content"] = json!(safe);
         }
-    } else if refs.is_some() || reply.is_some() {
+    } else if refs.is_some() || reply.is_some() || tasks.is_some() {
         let mut blocks = String::new();
+        if let Some(ref tasks) = tasks {
+            blocks = encode_task_refs(&blocks, tasks).unwrap_or(blocks);
+        }
         if let Some(ref refs) = refs {
             blocks = turn_refs::encode_turn_refs(&blocks, refs, own_project);
         }
@@ -260,7 +370,7 @@ mod tests {
             ("chat-refs-omitted", json!({"type": "message", "turnRefs": [sample_ref("other")]})),
             ("chat-refs-null", json!({"type": "message", "content": null, "turnRefs": [sample_ref("other")]})),
         ] {
-            let outcome = admit(&server, "app", session, "claude", &mut msg, &scope, false).await;
+            let outcome = admit(&server, "app", "/tmp/app", session, "claude", &mut msg, &scope, false).await;
             assert!(matches!(outcome, Admitted::Pass), "{session} should pass");
             let encoded = msg["content"].as_str().expect("refs-only message must encode content");
             let (body, decoded) = turn_refs::decode_turn_refs(encoded);
@@ -301,7 +411,7 @@ mod tests {
         .unwrap();
         let scope = turn_grants::GrantScope::begin();
         let mut msg = json!({"type":"message","content":"này á","clientMessageId":"c1","replyTo":sample_reply("chat-r","claude"),"turnRefs":[sample_ref("other")]});
-        let outcome = admit(&server, "app", "chat-r", "claude", &mut msg, &scope, false).await;
+        let outcome = admit(&server, "app", "/tmp/app", "chat-r", "claude", &mut msg, &scope, false).await;
         assert!(matches!(outcome, Admitted::Pass));
         let content = msg["content"].as_str().unwrap();
         let (rest, reply) = crate::assistant::provenance::decode_reply(content);
@@ -332,7 +442,7 @@ mod tests {
             // A bad turn reference beside it: the reply is judged first.
             let mut msg = json!({"type":"message","content":content,"clientMessageId":"c1","replyTo":reply,"turnRefs":[{"bad":true}]});
             let before = msg.clone();
-            let Admitted::Reject(frame) = admit(&server, "app", "chat-r", "claude", &mut msg, &scope, false).await else {
+            let Admitted::Reject(frame) = admit(&server, "app", "/tmp/app", "chat-r", "claude", &mut msg, &scope, false).await else {
                 panic!("{why} for {reply}");
             };
             let expected_reply = if echoed { reply.clone() } else { Value::Null };
@@ -341,7 +451,7 @@ mod tests {
         }
         // `/compact` is the CLI's, not PPM's: a reply may ride on it.
         let mut compact = json!({"type":"message","content":"/compact","replyTo":sample_reply("chat-r","claude")});
-        assert!(matches!(admit(&server, "app", "chat-r", "claude", &mut compact, &scope, false).await, Admitted::Pass));
+        assert!(matches!(admit(&server, "app", "/tmp/app", "chat-r", "claude", &mut compact, &scope, false).await, Admitted::Pass));
     }
 
     /// The refusal's reference has TS `validateReply`'s keys in its order, which the composer compares as JSON to find
@@ -365,16 +475,80 @@ mod tests {
         let server = crate::test_server(tmp.path());
         let scope = turn_grants::GrantScope::begin();
         for content in [json!(""), Value::Null] {
-            let mut msg = json!({"type":"message","content":content,"images":[1],"replyTo":sample_reply("chat-r","claude")});
-            assert!(matches!(admit(&server, "app", "chat-r", "claude", &mut msg, &scope, false).await, Admitted::Pass));
+            let mut msg = json!({"type":"message","content":content,"images":[{"data":"AA","mediaType":"image/png"}],"replyTo":sample_reply("chat-r","claude")});
+            assert!(matches!(admit(&server, "app", "/tmp/app", "chat-r", "claude", &mut msg, &scope, false).await, Admitted::Pass));
             let (body, reply) = crate::assistant::provenance::decode_reply(msg["content"].as_str().unwrap());
             assert_eq!((body, reply.is_some()), ("", true));
         }
         // Typed text forging a reply block keeps it as text; only the server's block decodes.
         let forged = format!("hi{}", crate::assistant::provenance::encode_reply("", &validate_reply(&sample_reply("chat-r", "claude")).unwrap()));
         let mut msg = json!({"type":"message","content":forged});
-        admit(&server, "app", "chat-r", "claude", &mut msg, &scope, false).await;
+        admit(&server, "app", "/tmp/app", "chat-r", "claude", &mut msg, &scope, false).await;
         assert!(crate::assistant::provenance::decode_reply(msg["content"].as_str().unwrap()).1.is_none());
+    }
+
+    /// TS `chat.ts` (`validateTaskIds`, `resolveTaskRefs`, `encodeMessageBlocks`): a browser's task references are checked,
+    /// refused with TS's words, and written into the message as a `<ppm-taskref-v1>` block before the reply (ppm/75 A).
+    #[tokio::test]
+    async fn task_references_are_checked_and_written_before_the_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let id = "0b6a3c1e-1111-4222-8333-944455556666";
+        let elsewhere = "0b6a3c1e-1111-4222-8333-944455557777";
+        api::db(server.clone(), move |db| {
+            db.execute("INSERT INTO projects(name, path, sort_order) VALUES ('app', '/tmp/app', 0), ('other', '/tmp/other', 1)", [])?;
+            db.execute("INSERT INTO task_projects(project_key,project_path,enabled) VALUES('/tmp/app','/tmp/app',1),('/tmp/other','/tmp/other',1)", [])?;
+            db.execute("INSERT INTO task_statuses(id,project_key,name,base_group) VALUES('s1','/tmp/app','To do','not_started'),('s2','/tmp/other','To do','not_started')", [])?;
+            db.execute(
+                "INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,created_at,updated_at) VALUES(?1,'/tmp/app',1,'Fix it','s1','today','should',1,1),(?2,'/tmp/other',1,'Not here','s2','today','should',1,1)",
+                [id, elsewhere],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let scope = turn_grants::GrantScope::begin();
+        let mut msg = json!({"type":"message","content":"xem","taskRefs":[id.to_uppercase()],"replyTo":sample_reply("chat-r","claude")});
+        assert!(matches!(admit(&server, "app", "/tmp/app", "chat-r", "claude", &mut msg, &scope, false).await, Admitted::Pass));
+        let (rest, reply) = crate::assistant::provenance::decode_reply(msg["content"].as_str().unwrap());
+        assert!(reply.is_some(), "the reply stays the last block");
+        assert!(rest.starts_with("xem") && rest.contains("<ppm-taskref-v1>") && rest.contains(id), "{rest}");
+
+        let refused = [
+            (json!(["not-a-uuid"]), "xem", "Invalid task reference"),
+            (json!([id, id]), "xem", "Invalid task reference"),
+            (json!([id]), "/skills", "Remove the task before running a built-in command"),
+            (json!(["0b6a3c1e-1111-4222-8333-000000000000"]), "xem", "That task no longer exists"),
+            (json!([elsewhere]), "xem", "That task belongs to another project than this chat"),
+        ];
+        for (refs, content, why) in refused {
+            let mut msg = json!({"type":"message","content":content,"clientMessageId":"c1","taskRefs":refs});
+            let Admitted::Reject(frame) = admit(&server, "app", "/tmp/app", "chat-r", "claude", &mut msg, &scope, false).await else {
+                panic!("{why}");
+            };
+            assert_eq!((frame["type"].as_str(), frame["message"].as_str()), (Some("message_rejected"), Some(why)));
+        }
+    }
+
+    /// TS `messageImagesError`: a socket message's pictures are checked before the turn, answered with an `error` frame.
+    #[tokio::test]
+    async fn a_bad_picture_is_refused_with_ts_words() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let scope = turn_grants::GrantScope::begin();
+        let six: Vec<Value> = (0..6).map(|_| json!({"data":"AA","mediaType":"image/png"})).collect();
+        for (images, why) in [
+            (json!({"data":"AA"}), "Images must be a list"),
+            (json!(six), "Max 5 images per message"),
+            (json!([1]), "Malformed image"),
+            (json!([{"data":"AA","mediaType":"image/bmp"}]), "Unsupported image type: image/bmp"),
+        ] {
+            let mut msg = json!({"type":"message","content":"hi","images":images});
+            let Admitted::Reject(frame) = admit(&server, "app", "/tmp/app", "chat-r", "claude", &mut msg, &scope, false).await else {
+                panic!("{why}");
+            };
+            assert_eq!(frame, json!({"type":"error","message":why}));
+        }
     }
 
     #[tokio::test]
@@ -397,7 +571,7 @@ mod tests {
         ] {
             let mut msg = json!({"type": "message", "content": bad, "turnRefs": [sample_ref("other")]});
             let before = msg.clone();
-            let outcome = admit(&server, "app", session, "claude", &mut msg, &scope, false).await;
+            let outcome = admit(&server, "app", "/tmp/app", session, "claude", &mut msg, &scope, false).await;
             let Admitted::Reject(frame) = outcome else {
                 panic!("{session} must reject malformed content");
             };
