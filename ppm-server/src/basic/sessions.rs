@@ -80,6 +80,28 @@ pub(crate) fn row_of_provider_id(c: &Connection, id: &str) -> Option<String> {
     PROVIDER_ID_MAPS.iter().find_map(|(table, column)| c.query_row(&format!("SELECT id FROM {table} WHERE {column}=?1"), [id], |r| r.get(0)).ok())
 }
 
+/// The provider a chat row runs on, as `open_session_inner` picks it: a Codex, Antigravity or Cursor row, else the
+/// provider `other_chat_providers` names (`mock`), else Claude. Every door that reports a chat's provider reads it here,
+/// so none can answer "claude" for a chat the opener runs on another provider.
+pub(crate) fn row_provider(c: &Connection, row: &str) -> &'static str {
+    let has = |sql: &str| c.query_row(sql, [row], |r| r.get::<_, bool>(0)).unwrap_or(false);
+    if has("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1)") {
+        return "codex";
+    }
+    if has("SELECT EXISTS(SELECT 1 FROM antigravity_sessions WHERE id=?1)") {
+        return "antigravity";
+    }
+    if has("SELECT EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?1)") {
+        return "cursor";
+    }
+    match c.query_row("SELECT provider FROM other_chat_providers WHERE id=?1", [row], |r| r.get::<_, String>(0)).optional().ok().flatten().as_deref() {
+        Some("antigravity") => "antigravity",
+        Some("cursor") => "cursor",
+        Some("mock") => "mock",
+        _ => "claude",
+    }
+}
+
 /// The row id a session is known by here: its own, or the one whose Codex/Antigravity/Cursor provider id it names.
 fn row_id(c: &Connection, id: &str) -> rusqlite::Result<Option<(String, bool, String)>> {
     if let Some(found) = c

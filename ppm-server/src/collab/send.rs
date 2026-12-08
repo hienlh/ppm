@@ -152,7 +152,7 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
     } else {
         owner_path.unwrap_or_default()
     };
-    let provider = if codex { "codex" } else { "claude" };
+    let provider = if codex { "codex" } else { crate::basic::sessions::row_provider(db, &original) };
     let title =
         title.unwrap_or_else(|| format!("Session {}", id.chars().take(8).collect::<String>()));
     // `effectivePermissionMode`: the chat's own mode, else its project's mode for new chats, else the provider's.

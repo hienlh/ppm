@@ -528,6 +528,7 @@ where
     let name = title.clone();
     let mode = perm_mode.clone();
     let codex = provider == "codex";
+    let row_provider = provider.clone();
     let approved_role=role.clone();
     let design_slug_for_tx = design.as_ref().map(|(slug, _)| slug.clone());
     api::db(s.clone(),move|db|{
@@ -536,6 +537,10 @@ where
         tx.execute("INSERT INTO session_titles(session_id,title) VALUES(?,?)",params![id,name])?;
         tx.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,?)",params![id,mode])?;
         if codex{tx.execute("INSERT INTO codex_sessions(id) VALUES(?)",[&id])?;}
+        // The rows `chat::sessions::create` writes: without them the opener (`open_session_inner`) runs the chat on Claude.
+        if matches!(row_provider.as_str(),"antigravity"|"cursor"|"mock"){tx.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?,?)",params![id,row_provider])?;}
+        if row_provider=="antigravity"{tx.execute("INSERT INTO antigravity_sessions(id) VALUES(?)",[&id])?;}
+        if row_provider=="cursor"{tx.execute("INSERT INTO cursor_sessions(id) VALUES(?)",[&id])?;}
         if let Some(slug) = design_slug_for_tx {
             tx.execute("INSERT INTO session_designs(session_id,design_slug) VALUES(?,?)", params![id, slug])?;
         }
@@ -546,7 +551,7 @@ where
             tx.execute("INSERT INTO chat_pairs(first,second,last_at) VALUES(?,?,?)",params![pair[0],pair[1],jiff::Timestamp::now().as_millisecond()])?;
             tx.execute("INSERT INTO collab_budget(first,second,used) VALUES(?,?,1)",params![pair[0],pair[1]])?;
         }
-        if let Some(role)=approved_role {role.insert(&tx,&scope,&id,if codex {"codex"}else{"claude"})?;}
+        if let Some(role)=approved_role {role.insert(&tx,&scope,&id,&row_provider)?;}
         tx.commit()?;Ok(())
     }).await?;
     if is_assistant {
@@ -933,5 +938,60 @@ mod tests {
         .err()
         .expect("open_for_delivery must reject design chats");
         assert_eq!(ordinary_err.1, "No ordinary project chat for this task");
+    }
+
+    /// ppm/67: `create_session { provider: "antigravity" }` made a chat with no provider rows, which the opener runs on Claude,
+    /// and `session_status` answered "claude" for any chat that was not Codex.
+    #[tokio::test]
+    async fn create_session_records_the_chosen_provider_and_status_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let server = crate::test_server(&home);
+        let caller_id = "22222222-2222-4222-8222-222222222222";
+        {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?,0)", [proj.to_str().unwrap()]).unwrap();
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'demo','Parent','2026-12-01T00:00:00.000Z')", [caller_id]).unwrap();
+            db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,'acceptEdits')", [caller_id]).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)",
+                [json!({"session_collab": {"askBeforeCreate": false}}).to_string()],
+            )
+            .unwrap();
+        }
+        let allow_providers = |p: &str| matches!(p, "claude" | "codex" | "antigravity");
+        for provider in ["antigravity", "codex", "claude"] {
+            let out = call_with_deliver(
+                server.clone(),
+                "demo".into(),
+                caller_id.into(),
+                json!({"title": format!("{provider} chat"), "task": "do it", "provider": provider}),
+                allow_providers,
+                |_, _, _, _, _, _, _, _| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+            assert_ne!(out["isError"], true, "{out}");
+            let created: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(created["providerId"], provider, "{created}");
+            assert_eq!(created["status"]["providerId"], provider, "{created}");
+            let child = created["sessionId"].as_str().unwrap();
+            let db = server._db_anchor.lock().unwrap();
+            let count = |table: &str| -> i64 {
+                db.query_row(&format!("SELECT count(*) FROM {table} WHERE id=?"), [child], |r| r.get(0)).unwrap()
+            };
+            assert_eq!(count("antigravity_sessions"), (provider == "antigravity") as i64, "{provider}");
+            assert_eq!(count("codex_sessions"), (provider == "codex") as i64, "{provider}");
+            assert_eq!(count("other_chat_providers"), (provider == "antigravity") as i64, "{provider}");
+            assert_eq!(crate::basic::sessions::row_provider(&db, child), provider);
+            drop(db);
+            // `session_status` on its own (the path the manager used) reports the same.
+            let status = super::super::status(server.clone(), "demo".into(), caller_id.into(), json!({"session_ids":[child]}), false).await.unwrap();
+            let status: Value = serde_json::from_str(status["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(status["sessions"][0]["providerId"], provider, "{status}");
+        }
     }
 }
