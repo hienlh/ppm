@@ -1719,6 +1719,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             canBeAgent={!designSlug && !assistant}
             contextPct={contextWindowPct}
             onCompact={isConnected && phase === "idle" ? () => sendMessage("/compact", { permissionMode }) : undefined}
+            model={shownModel}
           />
         </div>
 

@@ -40,3 +40,23 @@ export function currentAntigravityUsage(usage: UsageInfo, now = Date.now()): Usa
   if (usage.weeklyScoped) out.weeklyScoped = usage.weeklyScoped.map((b) => currentBucket(b, now));
   return out;
 }
+
+/**
+ * The quota group an Antigravity model draws on, and that group's two windows as they stand now.
+ * Gemini models (the Orchestrators included) share one group; Claude and GPT models share the
+ * other. No model yet means agy's default, a Gemini model.
+ */
+export function antigravityRingBuckets(
+  usage: UsageInfo,
+  model: string | null | undefined,
+  now = Date.now(),
+): { group: string; session?: LimitBucket; weekly?: LimitBucket } {
+  const u = currentAntigravityUsage(usage, now);
+  if (!model || !/claude|gpt/i.test(model)) return { group: "Gemini models", session: u.session, weekly: u.weekly };
+  const other = (u.weeklyScoped ?? []).filter((b) => !/gemini/i.test(b.group ?? b.label));
+  return {
+    group: other[0]?.group ?? "Claude and GPT models",
+    session: other.find((b) => b.windowHours === 5),
+    weekly: other.find((b) => b.windowHours === 168),
+  };
+}

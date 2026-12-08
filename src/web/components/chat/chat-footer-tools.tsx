@@ -31,6 +31,7 @@ import { canTurnIntoAgent } from "@/lib/org/org-agent-index";
 import { useIsManagerChat } from "@/hooks/use-manager-chats";
 import { useSwitchAccounts } from "@/hooks/use-switch-accounts";
 import { percent } from "@/lib/chat-account-switch";
+import { antigravityRingBuckets } from "@/lib/antigravity-usage-view";
 import { bucketResetsAt, formatResetCountdown } from "@/components/settings/accounts/account-usage-format";
 import type { SessionInfo, UsageInfo } from "../../../types/chat";
 import type { TeamMessageItem } from "@/hooks/use-chat";
@@ -94,12 +95,14 @@ export interface ChatFooterToolsProps {
   onTeamOpen?: () => void;
   /** False for a design or Assistant chat, which can never be an agent. */
   canBeAgent?: boolean;
+  /** The model the chat runs on: an Antigravity chat's ring shows that model's quota group. */
+  model?: string | null;
 }
 
 export function ChatFooterTools({
   tabId, projectName, usageInfo, usageLoading, lastFetchedAt, onRefreshUsage, sessionId, providerId, pickedAccountLabel, pickedAccountId, onSelectAccount,
   onSelectSession, historyFilter, isConnected, onReload, connectionTrouble, teamActivity, teamMessages, onTeamOpen, canBeAgent = true,
-  contextPct, onCompact,
+  contextPct, onCompact, model,
 }: ChatFooterToolsProps) {
   useOrgFeed();
   const orgView = useOrgStore((s) => s.view);
@@ -157,14 +160,20 @@ export function ChatFooterTools({
   const currentId = pickedAccountId ?? usageInfo.activeAccountId ?? null;
   const usageMatches = !pickedAccountId || pickedAccountId === usageInfo.activeAccountId;
   const listed = switcher.accounts.find((a) => a.id === currentId);
-  const fiveHourPct = usageMatches ? percent(usageInfo.fiveHour) : listed?.fiveHourPct ?? null;
-  const weekPct = usageMatches ? percent(usageInfo.sevenDay) : listed?.weekPct ?? null;
-  const fiveHourResetsAt = usageMatches
-    ? bucketResetsAt(usageInfo.session) ?? usageInfo.fiveHourResetsAt ?? null
-    : listed?.fiveHourResetsAt ?? null;
-  const weekResetsAt = usageMatches
-    ? bucketResetsAt(usageInfo.weekly) ?? usageInfo.sevenDayResetsAt ?? null
-    : listed?.weekResetsAt ?? null;
+  // Antigravity: the windows of the quota group this chat's model draws on, brought up to now.
+  const agyRing = isAntigravity ? antigravityRingBuckets(usageInfo, model) : null;
+  const fiveHourPct = agyRing ? percent(agyRing.session?.utilization)
+    : usageMatches ? percent(usageInfo.fiveHour) : listed?.fiveHourPct ?? null;
+  const weekPct = agyRing ? percent(agyRing.weekly?.utilization)
+    : usageMatches ? percent(usageInfo.sevenDay) : listed?.weekPct ?? null;
+  const fiveHourResetsAt = agyRing ? bucketResetsAt(agyRing.session)
+    : usageMatches
+      ? bucketResetsAt(usageInfo.session) ?? usageInfo.fiveHourResetsAt ?? null
+      : listed?.fiveHourResetsAt ?? null;
+  const weekResetsAt = agyRing ? bucketResetsAt(agyRing.weekly)
+    : usageMatches
+      ? bucketResetsAt(usageInfo.weekly) ?? usageInfo.sevenDayResetsAt ?? null
+      : listed?.weekResetsAt ?? null;
   const hasUsage = fiveHourPct != null || weekPct != null;
   // Reconnecting or offline on a narrow chat: the figures are stale, and their room goes to the
   // connection chip.
@@ -178,10 +187,12 @@ export function ChatFooterTools({
   const windowTitle = (label: string, pct: number | null, resetsAt: string | null) => {
     if (pct == null) return null;
     const reset = formatResetCountdown(resetsAt);
+    if (isAntigravity) return `${label} ${100 - pct}% left${reset ? ` (refills ${reset})` : ""}`;
     return `${label} ${pct}%${reset ? ` (resets ${reset})` : ""}`;
   };
   const ringTitle = [
     accountLabel,
+    agyRing?.group,
     windowTitle("5h", fiveHourPct, fiveHourResetsAt),
     windowTitle("Week", weekPct, weekResetsAt),
   ].filter(Boolean).join(" · ");
@@ -219,8 +230,8 @@ export function ChatFooterTools({
               data-usage-ring=""
               className={cn(FOOTER_GHOST, "gap-2 px-2 @max-[420px]/chat:gap-1.5 @max-[420px]/chat:px-1 max-md:gap-1.5 max-md:px-1", usageHidden)}
             >
-              <UsageWindow label="5h" pct={fiveHourPct} />
-              <UsageWindow label="Wk" pct={weekPct} />
+              <UsageWindow label="5h" pct={fiveHourPct} left={isAntigravity} />
+              <UsageWindow label="Wk" pct={weekPct} left={isAntigravity} />
             </button>
             <span aria-hidden="true" data-usage-divider="" className={cn("mx-0.5 h-3.5 w-px shrink-0 bg-border", usageHidden)} />
           </>

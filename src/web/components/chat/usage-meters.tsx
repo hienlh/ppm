@@ -14,8 +14,13 @@ const STROKE = { ok: "stroke-success", warn: "stroke-warning", error: "stroke-er
 const FILL = { ok: "bg-success", warn: "bg-warning", error: "bg-error" } as const;
 const TEXT = { ok: "text-text-2", warn: "text-warning", error: "text-error" } as const;
 
-export function UsageRing({ pct, className }: { pct: number | null; className?: string }) {
-  const tone = usageTone(pct);
+export function UsageRing({ pct, tonePct, className }: {
+  pct: number | null;
+  /** The share used, when the ring is filled with something else (what is left). */
+  tonePct?: number | null;
+  className?: string;
+}) {
+  const tone = usageTone(tonePct !== undefined ? tonePct : pct);
   const filled = (RING_LENGTH * Math.min(100, Math.max(0, pct ?? 0))) / 100;
   return (
     <svg viewBox="0 0 14 14" aria-hidden="true" className={cn("size-3.5 shrink-0 -rotate-90", className)}>
@@ -39,13 +44,21 @@ export function usagePctClass(pct: number | null): string {
  * not drawn at all. A narrow chat drops the ring and keeps the label, which is what tells the two
  * apart (and from the context window's own usage).
  */
-export function UsageWindow({ label, pct }: { label: string; pct: number | null }) {
+export function UsageWindow({ label, pct, left }: {
+  label: string;
+  /** The share used, 0-100. */
+  pct: number | null;
+  /** Say what is left instead ("97% left", the ring filled to it), as the Antigravity app does;
+   *  the colour still follows what is used. */
+  left?: boolean;
+}) {
   if (pct == null) return null;
+  const shown = left ? Math.max(0, 100 - pct) : pct;
   return (
     <span className="inline-flex items-center gap-1" data-usage-window={label}>
-      <UsageRing pct={pct} className="!size-3 @max-[420px]/chat:hidden max-md:hidden" />
+      <UsageRing pct={shown} tonePct={pct} className="!size-3 @max-[420px]/chat:hidden max-md:hidden" />
       <span className="text-text-3">{label}</span>
-      <span className={cn("font-medium tabular-nums", usagePctClass(pct))}>{pct}%</span>
+      <span className={cn("font-medium tabular-nums", usagePctClass(pct))}>{shown}%{left ? " left" : ""}</span>
     </span>
   );
 }

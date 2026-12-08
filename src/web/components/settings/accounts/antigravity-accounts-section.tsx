@@ -24,9 +24,9 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { UsageInfo } from "../../../../types/chat";
-import { AccountUsageBar } from "./account-bucket-row";
-import { formatLastUpdated, formatResetTime } from "./account-usage-format";
+import { formatLastUpdated } from "./account-usage-format";
 import { currentAntigravityUsage, isAntigravityUsageStale } from "@/lib/antigravity-usage-view";
+import { AntigravityBucketRows } from "./antigravity-bucket-rows";
 import {
   AccountCardRow,
   AccountCardShell,
@@ -51,10 +51,6 @@ const STRATEGIES: { value: AntigravityStrategy; label: string; hint: string }[] 
   { value: "fill-first", label: "Fill-first", hint: "Stay on one account until it runs out." },
   { value: "lowest-usage", label: "Lowest usage", hint: "Pick whichever has the most left." },
 ];
-
-function toPct(v?: number): number | null {
-  return v != null ? Math.round(v * 100) : null;
-}
 
 export function AntigravityAccountsSection() {
   const [accounts, setAccounts] = useState<AntigravityAccount[]>([]);
@@ -365,10 +361,6 @@ export function AntigravityAccountsSection() {
           <AccountCardRow>
             {accounts.map((a) => {
               const u = currentAntigravityUsage(usages[a.id] ?? {});
-              const unread =
-                u.session == null &&
-                u.weekly == null &&
-                (!u.weeklyScoped || u.weeklyScoped.length === 0);
               const isDefault = a.id === "default";
 
               return (
@@ -434,31 +426,7 @@ export function AntigravityAccountsSection() {
                   </div>
 
                   <div className="space-y-2 pt-1">
-                    {(unread || u.session != null) && (
-                      <AccountUsageBar
-                        label="Gemini · 5-Hour Session"
-                        pct={toPct(u.fiveHour)}
-                        reset={formatResetTime(u.session)}
-                        resetsAt={u.session?.resetsAt}
-                      />
-                    )}
-                    {(unread || u.weekly != null) && (
-                      <AccountUsageBar
-                        label="Gemini · Weekly"
-                        pct={toPct(u.sevenDay)}
-                        reset={formatResetTime(u.weekly)}
-                        resetsAt={u.weekly?.resetsAt}
-                      />
-                    )}
-                    {u.weeklyScoped?.map((bucket) => (
-                      <AccountUsageBar
-                        key={bucket.label}
-                        label={bucket.label}
-                        pct={toPct(bucket.utilization)}
-                        reset={formatResetTime(bucket)}
-                        resetsAt={bucket.resetsAt}
-                      />
-                    ))}
+                    <AntigravityBucketRows usage={u} showUnread />
                   </div>
                   {u.lastFetchedAt && isAntigravityUsageStale(u.lastFetchedAt) && (
                     <p className="text-[10px] text-warning">

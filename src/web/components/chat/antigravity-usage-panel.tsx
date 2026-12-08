@@ -3,7 +3,7 @@ import { Loader2 } from "@/lib/icons";
 import { api } from "@/lib/api-client";
 import { AccountCard } from "@/components/settings/accounts/account-card";
 import { AccountCardShell } from "@/components/settings/accounts/accounts-pane-header";
-import { AccountBucketRow } from "@/components/settings/accounts/account-bucket-row";
+import { AntigravityBucketRows } from "@/components/settings/accounts/antigravity-bucket-rows";
 import { formatLastUpdated, formatResetTime } from "@/components/settings/accounts/account-usage-format";
 import type { AccountUsageEntry } from "@/lib/api-settings";
 import type { AntigravityAccount } from "@/components/settings/accounts/antigravity-accounts-section";
@@ -171,11 +171,7 @@ export function AntigravityUsagePanel({
         )}
       </div>
       <div className="space-y-2">
-        <AccountBucketRow label="Gemini · 5-Hour" bucket={usage.session} />
-        <AccountBucketRow label="Gemini · Weekly" bucket={usage.weekly} />
-        {usage.weeklyScoped?.map((b) => (
-          <AccountBucketRow key={b.label} label={b.label} bucket={b} />
-        ))}
+        <AntigravityBucketRows usage={usage} />
         {!hasBuckets && (
           <p className="text-xs text-text-subtle">
             {parentLoading || loading
@@ -223,6 +219,7 @@ export function AntigravityUsagePanel({
               onToggle={handleToggle}
               toggling={togglingId === a.id}
               usageSourceName="Antigravity"
+              bucketRows={<AntigravityBucketRows usage={u} />}
               staleUsageHint={isAntigravityUsageStale(u.lastFetchedAt) ? STALE_HINT : null}
             />
           );

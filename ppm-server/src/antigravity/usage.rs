@@ -138,6 +138,9 @@ pub fn parse_antigravity_usage(quota_raw: Option<&Value>, status_raw: Option<&Va
                     };
                     let win_label = if is_weekly { "Weekly" } else { "5-Hour" };
                     bucket["label"] = json!(format!("{group_label} · {win_label}"));
+                    // The group and the window, so the footer can show the group a chat's model
+                    // draws on, and a stored reading rebuilds a 5-hour bucket as 5 hours.
+                    bucket["group"] = json!(group_label);
                     scoped.push(bucket);
                 }
             }
@@ -469,11 +472,18 @@ fn serialize_usage_extra(usage: &Value) -> Option<String> {
         let scoped: Vec<Value> = arr
             .iter()
             .filter_map(|b| {
-                Some(json!({
+                let mut kept = json!({
                     "label": b.get("label")?.as_str()?,
                     "utilization": b.get("utilization")?.as_f64()?,
                     "resetsAt": b.get("resetsAt").and_then(Value::as_str).unwrap_or(""),
-                }))
+                });
+                if let Some(h) = b.get("windowHours").and_then(Value::as_u64) {
+                    kept["windowHours"] = json!(h);
+                }
+                if let Some(g) = b.get("group").and_then(Value::as_str) {
+                    kept["group"] = json!(g);
+                }
+                Some(kept)
             })
             .collect();
         if !scoped.is_empty() {
@@ -581,8 +591,21 @@ fn snapshot_to_usage(row: &SnapshotRow) -> Value {
                     let label = b.get("label")?.as_str()?;
                     let util = b.get("utilization")?.as_f64()?;
                     let resets = b.get("resetsAt").and_then(Value::as_str).unwrap_or("");
-                    let mut bucket = recompute_stored_bucket(util, resets, 168);
+                    // A row stored before the window was kept says it only in its label.
+                    let window_hours = b
+                        .get("windowHours")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(if label.ends_with("5-Hour") { 5 } else { 168 });
+                    let mut bucket = recompute_stored_bucket(util, resets, window_hours);
                     bucket["label"] = json!(label);
+                    let group = b
+                        .get("group")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| label.rsplit_once(" · ").map(|(g, _)| g.to_owned()));
+                    if let Some(g) = group {
+                        bucket["group"] = json!(g);
+                    }
                     Some(bucket)
                 })
                 .collect();
@@ -670,7 +693,9 @@ fn write_stored_usage_db(db: &Connection, account_id: &str, usage: &Value) -> ru
     let last = query_latest_snapshot(db, id_opt)?;
     let extra_json = serialize_usage_extra(usage);
     if !has_snapshot_changed(usage, last.as_ref(), extra_json.as_deref()) {
-        if let Some(row) = last.filter(|_| id_opt.is_some()) {
+        // The ambient login's row too (TS `touchSnapshotTimestamp` needs an account id): an unchanged quota is
+        // still a fresh reading, or `get_or_fetch_usage` would take it for a stale one 11 minutes on.
+        if let Some(row) = last {
             db.execute(
                 "UPDATE claude_limit_snapshots SET recorded_at = datetime('now') WHERE id = ?1",
                 [row.id],
@@ -791,6 +816,10 @@ fn now_iso() -> String {
 }
 
 async fn fetch_source(s: &Server, account_id: &str) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(answer) = test_source::answer(&s.home, account_id) {
+        return answer;
+    }
     if account_id == AMBIENT_ACCOUNT_KEY {
         return match fetch_usage_live(None).await {
             Ok(usage) => Ok(usage),
@@ -933,7 +962,18 @@ pub async fn get_or_fetch_usage(s: &Server, account_id: &str) -> Value {
     }
     if let Some(stored) = read_stored_usage(s, account_id).await {
         if stored.as_object().is_some_and(|m| !m.is_empty()) {
-            set_memory_cached(&s.home, account_id, stored.clone());
+            // A reading older than two missed sweeps is answered at once, but not held as fresh:
+            // it is read again in the background (TS keeps it 5 minutes and waits for the sweep).
+            if is_stale_reading(&stored) {
+                if !is_recently_failed(&s.home, account_id) {
+                    let (s2, id) = (s.clone(), account_id.to_owned());
+                    tokio::spawn(async move {
+                        refresh_usage(&s2, &id).await;
+                    });
+                }
+            } else {
+                set_memory_cached(&s.home, account_id, stored.clone());
+            }
             return stored;
         }
     }
@@ -941,4 +981,323 @@ pub async fn get_or_fetch_usage(s: &Server, account_id: &str) -> Value {
         return json!({});
     }
     refresh_usage(s, account_id).await
+}
+
+/// TS `STALE_ANTIGRAVITY_USAGE_MS`: a reading older than two missed sweeps.
+const STALE_READING: Duration = Duration::from_secs(11 * 60);
+
+fn is_stale_reading(usage: &Value) -> bool {
+    let Some(at) = usage
+        .get("lastFetchedAt")
+        .and_then(Value::as_str)
+        .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+    else {
+        return false;
+    };
+    let age_ms = jiff::Timestamp::now().as_millisecond() - at.as_millisecond();
+    age_ms > STALE_READING.as_millis() as i64
+}
+
+// ── The background sweep (TS `startProviderUsagePolling` over `antigravityUsageSource`) ──
+
+/// TS `DEFAULT_POLL_INTERVAL_MS`.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(300);
+/// TS `ACCOUNT_STAGGER_MS`: the gap between two accounts in one sweep.
+const ACCOUNT_STAGGER: Duration = Duration::from_secs(1);
+
+/// One pass over the Antigravity accounts, in series; with none, the ambient login.
+pub(crate) async fn sweep(s: &Server) {
+    let ids: Vec<String> = match api::db(s.clone(), |db| super::accounts(db)).await {
+        Ok(rows) if !rows.is_empty() => rows
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(str::to_owned))
+            .collect(),
+        Ok(_) => vec![AMBIENT_ACCOUNT_KEY.to_owned()],
+        Err(_) => return,
+    };
+    for (i, id) in ids.iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(ACCOUNT_STAGGER).await;
+        }
+        refresh_usage(s, id).await;
+    }
+}
+
+/// Deliberately unlike TS, which sweeps regardless and lets the fetch fail: with neither agy nor an Antigravity
+/// brain dir there is nothing to read, so nothing is spawned (docs/deviations.md). Checked every pass, so an agy
+/// installed while the server runs is read at the next one.
+fn can_read_quota(s: &Server) -> bool {
+    #[cfg(test)]
+    if test_source::registered(&s.home) {
+        return true;
+    }
+    super::connection::is_available(Some(&s.home))
+}
+
+/// Sweep at once, then `interval` after each pass ends, so a slow pass never overlaps the next.
+/// An install with neither agy nor Antigravity is not asked.
+pub(crate) async fn poll(s: Server, interval: Duration) {
+    loop {
+        if can_read_quota(&s) {
+            sweep(&s).await;
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_source {
+    //! What `fetch_source` answers in tests: a recorded `agy -p /usage` reply per PPM home and account.
+    use super::*;
+
+    type Answers = HashMap<(PathBuf, String), Result<Value, String>>;
+    static ANSWERS: LazyLock<Mutex<Answers>> = LazyLock::new(Default::default);
+    static CALLS: LazyLock<Mutex<HashMap<(PathBuf, String), usize>>> = LazyLock::new(Default::default);
+
+    /// Answer reads of `account_id` with this `agy -p /usage --output-format json` reply.
+    pub(crate) fn set_agy_reply(home: &Path, account_id: &str, reply: &Value) {
+        let usage = agy_usage_to_quota(reply)
+            .map(|q| {
+                let mut u = parse_antigravity_usage(Some(&q), None);
+                u["lastFetchedAt"] = json!(now_iso());
+                u
+            })
+            .ok_or_else(|| "agy /usage returned no quota".to_string());
+        ANSWERS
+            .lock()
+            .unwrap()
+            .insert((home.to_path_buf(), account_id.to_owned()), usage);
+    }
+
+    pub(crate) fn calls(home: &Path, account_id: &str) -> usize {
+        CALLS
+            .lock()
+            .unwrap()
+            .get(&(home.to_path_buf(), account_id.to_owned()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn registered(home: &Path) -> bool {
+        ANSWERS.lock().unwrap().keys().any(|(h, _)| h == home)
+    }
+
+    pub(super) fn answer(home: &Path, account_id: &str) -> Option<Result<Value, String>> {
+        let key = (home.to_path_buf(), account_id.to_owned());
+        let found = ANSWERS.lock().unwrap().get(&key).cloned()?;
+        *CALLS.lock().unwrap().entry(key).or_default() += 1;
+        Some(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ops::AsyncFnMut;
+
+    /// `agy -p /usage --output-format json` on 2026-12-08, when the Antigravity app read
+    /// Gemini weekly 99% left (refills in 6 days 11 hours), Gemini 5-hour 97% left (40 minutes),
+    /// Claude and GPT 100% and 100%.
+    fn recorded_reply() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../tests/fixtures/antigravity/agy-usage-2026-12-08.json"
+        ))
+        .unwrap()
+    }
+
+    /// The same reply with the Gemini weekly bucket at `remaining`.
+    fn reply_with_gemini_weekly(remaining: f64) -> Value {
+        let mut r = recorded_reply();
+        r["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = json!(remaining);
+        r
+    }
+
+    fn parsed(reply: &Value) -> Value {
+        parse_antigravity_usage(Some(&agy_usage_to_quota(reply).unwrap()), None)
+    }
+
+    fn close(a: &Value, b: f64) -> bool {
+        a.as_f64().is_some_and(|a| (a - b).abs() < 1e-6)
+    }
+
+    async fn snapshots(s: &Server) -> Vec<(Option<f64>, String)> {
+        api::db(s.clone(), |db| {
+            ensure_snapshots_table(db)?;
+            let mut st = db.prepare(
+                "SELECT weekly_util, recorded_at FROM claude_limit_snapshots WHERE provider='antigravity' ORDER BY id",
+            )?;
+            let rows = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn until(what: &str, mut ok: impl AsyncFnMut() -> bool) {
+        let start = Instant::now();
+        while !ok().await {
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[test]
+    fn both_groups_and_both_windows_come_from_the_agy_reply() {
+        let u = parsed(&recorded_reply());
+        // Utilization is what is used: the app's 99% / 97% left.
+        assert!(close(&u["weekly"]["utilization"], 1.0 - 0.9910677075386047));
+        assert_eq!(u["weekly"]["windowHours"], 168);
+        assert_eq!(u["weekly"]["resetsAt"], "2026-12-14T18:17:25Z");
+        assert!(close(&u["session"]["utilization"], 1.0 - 0.970488429069519));
+        assert_eq!(u["session"]["windowHours"], 5);
+        assert_eq!(u["session"]["resetsAt"], "2026-12-08T07:22:42Z");
+        let scoped = u["weeklyScoped"].as_array().unwrap();
+        assert_eq!(scoped.len(), 2);
+        assert_eq!(scoped[0]["label"], "Claude and GPT models · Weekly");
+        assert_eq!(scoped[0]["group"], "Claude and GPT models");
+        assert_eq!(scoped[0]["windowHours"], 168);
+        assert_eq!(scoped[1]["label"], "Claude and GPT models · 5-Hour");
+        assert_eq!(scoped[1]["group"], "Claude and GPT models");
+        assert_eq!(scoped[1]["windowHours"], 5);
+        assert!(close(&scoped[0]["utilization"], 0.0) && close(&scoped[1]["utilization"], 0.0));
+    }
+
+    #[test]
+    fn a_stored_reading_keeps_each_scoped_window_and_group() {
+        let db = Connection::open_in_memory().unwrap();
+        let u = parsed(&recorded_reply());
+        write_stored_usage_db(&db, "default", &u).unwrap();
+        let back = snapshot_to_usage(&query_latest_snapshot(&db, Some("default")).unwrap().unwrap());
+        let scoped = back["weeklyScoped"].as_array().unwrap();
+        assert_eq!(scoped[0]["windowHours"], 168);
+        assert_eq!(scoped[1]["windowHours"], 5, "the 5-hour bucket came back as {}", scoped[1]);
+        assert_eq!(scoped[1]["group"], "Claude and GPT models");
+        assert!(close(&back["weekly"]["utilization"], 1.0 - 0.9910677075386047));
+    }
+
+    #[test]
+    fn an_unchanged_ambient_reading_refreshes_its_stored_time() {
+        let db = Connection::open_in_memory().unwrap();
+        let u = parsed(&recorded_reply());
+        write_stored_usage_db(&db, AMBIENT_ACCOUNT_KEY, &u).unwrap();
+        db.execute(
+            "UPDATE claude_limit_snapshots SET recorded_at = datetime('now', '-1 hours')",
+            [],
+        )
+        .unwrap();
+        // The next sweep reads the same quota: still one row, read just now, so not stale.
+        write_stored_usage_db(&db, AMBIENT_ACCOUNT_KEY, &u).unwrap();
+        let (rows, age_s): (i64, f64) = db
+            .query_row(
+                "SELECT count(*), max((julianday('now') - julianday(recorded_at)) * 86400) FROM claude_limit_snapshots",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert!(age_s < 60.0, "the stored reading is {age_s} s old");
+        let back = snapshot_to_usage(&query_latest_snapshot(&db, None).unwrap().unwrap());
+        assert!(!is_stale_reading(&back));
+    }
+
+    #[test]
+    fn a_row_stored_before_windows_were_kept_reads_the_window_off_its_label() {
+        let db = Connection::open_in_memory().unwrap();
+        ensure_snapshots_table(&db).unwrap();
+        db.execute(
+            "INSERT INTO claude_limit_snapshots (provider, account_id, weekly_util, extra_json) VALUES ('antigravity', 'default', 0.5, ?1)",
+            [r#"{"scoped":[{"label":"Claude and GPT models · Weekly","utilization":0,"resetsAt":""},{"label":"Claude and GPT models · 5-Hour","utilization":0.25,"resetsAt":""}]}"#],
+        )
+        .unwrap();
+        let back = snapshot_to_usage(&query_latest_snapshot(&db, Some("default")).unwrap().unwrap());
+        let scoped = back["weeklyScoped"].as_array().unwrap();
+        assert_eq!(scoped[0]["windowHours"], 168);
+        assert_eq!(scoped[1]["windowHours"], 5);
+        assert_eq!(scoped[1]["group"], "Claude and GPT models");
+    }
+
+    #[tokio::test]
+    async fn the_poller_reads_at_once_then_every_interval_and_stores_each_reading() {
+        assert_eq!(POLL_INTERVAL, Duration::from_secs(300));
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        test_source::set_agy_reply(&s.home, AMBIENT_ACCOUNT_KEY, &recorded_reply());
+        let poller = tokio::spawn(poll(s.clone(), Duration::from_millis(400)));
+
+        until("the first sweep", async || snapshots(&s).await.len() == 1).await;
+        assert_eq!(test_source::calls(&s.home, AMBIENT_ACCOUNT_KEY), 1);
+        let first = snapshots(&s).await;
+        assert!(first[0].0.is_some_and(|w| (w - (1.0 - 0.9910677075386047)).abs() < 1e-6));
+
+        // The quota moves; the next sweep, one interval later, stores the new reading.
+        test_source::set_agy_reply(&s.home, AMBIENT_ACCOUNT_KEY, &reply_with_gemini_weekly(0.5));
+        until("the second sweep", async || snapshots(&s).await.len() == 2).await;
+        assert_eq!(test_source::calls(&s.home, AMBIENT_ACCOUNT_KEY), 2);
+        assert!(snapshots(&s).await[1].0.is_some_and(|w| (w - 0.5).abs() < 1e-6));
+        // And what the panels read is that reading, not the first one.
+        let shown = get_or_fetch_usage(&s, AMBIENT_ACCOUNT_KEY).await;
+        assert!(close(&shown["weekly"]["utilization"], 0.5));
+        poller.abort();
+    }
+
+    #[tokio::test]
+    async fn the_server_starts_the_antigravity_poller() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        test_source::set_agy_reply(&s.home, AMBIENT_ACCOUNT_KEY, &recorded_reply());
+        crate::spawn_usage_pollers(&s);
+        until("a reading stored by the server's own poller", async || {
+            snapshots(&s).await.len() == 1
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_stale_stored_reading_is_answered_and_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        // What live held: the reading imported on 2026-12-05, Gemini weekly 99.8% used.
+        api::db(s.clone(), |db| {
+            ensure_snapshots_table(db)?;
+            db.execute(
+                "INSERT INTO claude_limit_snapshots (provider, account_id, weekly_util, weekly_resets_at, recorded_at)
+                 VALUES ('antigravity', NULL, 0.99814275337848812, '2099-01-01T00:00:00Z', datetime('now', '-3 days'))",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        test_source::set_agy_reply(&s.home, AMBIENT_ACCOUNT_KEY, &recorded_reply());
+
+        let first = get_or_fetch_usage(&s, AMBIENT_ACCOUNT_KEY).await;
+        assert!(close(&first["weekly"]["utilization"], 0.99814275337848812), "answered at once from the store");
+        until("the background read", async || snapshots(&s).await.len() == 2).await;
+        let now = get_or_fetch_usage(&s, AMBIENT_ACCOUNT_KEY).await;
+        assert!(close(&now["weekly"]["utilization"], 1.0 - 0.9910677075386047), "got {now}");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_stored_reading_is_not_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        api::db(s.clone(), |db| {
+            ensure_snapshots_table(db)?;
+            db.execute(
+                "INSERT INTO claude_limit_snapshots (provider, account_id, weekly_util, recorded_at)
+                 VALUES ('antigravity', NULL, 0.25, datetime('now', '-1 minutes'))",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        test_source::set_agy_reply(&s.home, AMBIENT_ACCOUNT_KEY, &recorded_reply());
+        let first = get_or_fetch_usage(&s, AMBIENT_ACCOUNT_KEY).await;
+        assert!(close(&first["weekly"]["utilization"], 0.25));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(test_source::calls(&s.home, AMBIENT_ACCOUNT_KEY), 0);
+    }
 }

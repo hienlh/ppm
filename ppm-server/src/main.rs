@@ -573,7 +573,7 @@ async fn run() -> storage::Result<()> {
     if serve_opts.is_some() || std::env::var_os("PPM_DB_BACKUP_ENABLE").is_some() {
         tokio::spawn(database::backup::schedule(db_path.clone()));
     }
-    tokio::spawn(accounts::poll_managed_usage((*root).clone()));
+    spawn_usage_pollers(&root);
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
     basic::settings_ai::bootstrap_codex_probe((*root).clone());
@@ -1105,6 +1105,15 @@ pub(crate) fn open_offline_server(
     let server = (*root).clone();
     server.assistant_provenance.install_live(server.clone());
     Ok((server, direct_token))
+}
+
+/// The background loops that keep each provider's quota warm (TS `startProviderUsagePolling`).
+pub(crate) fn spawn_usage_pollers(root: &Server) {
+    tokio::spawn(accounts::poll_managed_usage(root.clone()));
+    tokio::spawn(antigravity::usage::poll(
+        root.clone(),
+        antigravity::usage::POLL_INTERVAL,
+    ));
 }
 
 #[cfg(test)]
