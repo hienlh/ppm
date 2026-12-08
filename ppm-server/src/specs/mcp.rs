@@ -152,7 +152,7 @@ impl Access {
     pub(crate) fn sessions_config(&self) -> Value {
         let tools: Vec<Value> = serde_json::from_str(include_str!("../collab/tools.json")).unwrap();
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
-        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":names,"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
+        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":names,"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":SESSION_COLLAB_TOOLS_TIMEOUT_MS.div_ceil(1000)})
     }
     pub(crate) fn path(&self) -> &str {
         self.file.path().to_str().unwrap()
@@ -492,5 +492,20 @@ async fn call(
         ))
     } else {
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod codex_timeout_tests {
+    use super::*;
+
+    // Codex: `Math.ceil(SESSION_COLLAB_TOOLS_TIMEOUT_MS / 1000)` (codex-thread-params.ts:260), not 1800: a
+    // `send_to_session { wait: true }` holds the call for up to an hour after its card.
+    #[test]
+    fn codex_sessions_server_names_the_ts_tool_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let access = Access::new_scoped(&s, "p", "sess", false, true).unwrap();
+        assert_eq!(access.sessions_config()["tool_timeout_sec"], json!(7320));
     }
 }
