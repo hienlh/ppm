@@ -617,16 +617,23 @@ mod repos_tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    /// A `.git` directory git itself recognises (HEAD, objects, refs), as discovery now requires.
+    fn fake_git_dir(at: &std::path::Path) {
+        std::fs::create_dir_all(at.join("objects")).unwrap();
+        std::fs::create_dir_all(at.join("refs")).unwrap();
+        std::fs::write(at.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
     #[tokio::test]
     async fn repos_preserves_registered_symlink_path_while_confining_canonical_ppm_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let real_root = tmp.path().join("real-root");
-        std::fs::create_dir_all(real_root.join("child/.git")).unwrap();
+        fake_git_dir(&real_root.join("child/.git"));
         let link_root = tmp.path().join("link-root");
         symlink(&real_root, &link_root).unwrap();
 
         let ppm_target = tmp.path().join(".ppm/secret");
-        std::fs::create_dir_all(ppm_target.join("leaked/.git")).unwrap();
+        fake_git_dir(&ppm_target.join("leaked/.git"));
         let ppm_link = tmp.path().join("innocent-link");
         symlink(&ppm_target, &ppm_link).unwrap();
 
