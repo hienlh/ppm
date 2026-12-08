@@ -103,6 +103,57 @@
     }
   },
   {
+    "name": "list_tabs",
+    "title": "List the PPM tabs open on the user's devices",
+    "description": "List the PPM tabs open on each device (browser or app window) that has this chat open: for each tab its id, type (chat, editor, terminal, web-preview, …), title, project, file path or chat session id when it has one, and whether it is the active tab of its panel (`active`) and of the focused panel (`focused`). `thisChat` marks this chat's own tab. Use the ids with close_tabs. Reads only; changes nothing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "Only this device, by the `device` id an earlier list_tabs gave. Leave it out for every device."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "close_tabs",
+    "title": "Close PPM tabs on the user's devices",
+    "description": "Close PPM tabs by the ids list_tabs gave, on every device showing this chat or only on `device`. A tab that would lose something is left open and the answer says why: an editor or database tab with unsaved changes, a chat with a draft not sent, a terminal running a command, this chat's own tab, a tab that cannot be closed. The answer gives each id's outcome: closed, skipped with the reason, or not_found.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tabIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 50,
+          "description": "Tab ids from list_tabs."
+        },
+        "device": {
+          "type": "string",
+          "description": "Only on this device, by the `device` id list_tabs gave. Leave it out for every device."
+        }
+      },
+      "required": [
+        "tabIds"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "read_terminal",
     "title": "Read a PPM terminal",
     "description": "Read what a terminal open in PPM printed, as its screen shows it: a dev server's log, a test run, the error the user is looking at. Use it when the user mentions their terminal, instead of asking them to paste from it. It reads the terminals started in this chat's project folder and the ones run_in_terminal opened. Without `terminal`, a single terminal comes back whole and several come back as a list, each with its id and last lines. PPM keeps the last 1 MB of each terminal's output.",

@@ -147,6 +147,40 @@ impl Devices {
     }
 }
 
+/// One socket a frame went to, and the name a tool gives its device: the browser tab's own id, or `socket-<n>` for a
+/// tab that sends none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Reached {
+    pub socket: u64,
+    pub device: String,
+}
+
+pub(crate) fn device_name(client: &Client) -> String {
+    client.client_id.clone().filter(|id| !id.is_empty()).unwrap_or_else(|| format!("socket-{}", client.id))
+}
+
+impl Devices {
+    /// Hands `payload` to every socket showing `session` — or only the one(s) named `device` — and says which took it.
+    /// A tool that has to hear from each device (`list_tabs`, `close_tabs`) waits for exactly these.
+    pub(crate) fn deliver_each(&self, session: &str, payload: &Value, device: Option<&str>) -> Vec<Reached> {
+        let frame = payload.to_string();
+        let clients = self.0.lock().unwrap().get(session).map(|e| e.clients.clone()).unwrap_or_default();
+        let mut reached = Vec::new();
+        for client in clients.iter().filter(|c| !c.non_viewer) {
+            let name = device_name(client);
+            if device.is_some_and(|d| d != name) {
+                continue;
+            }
+            if client.socket.send(&frame) {
+                reached.push(Reached { socket: client.id, device: name });
+            } else if let Some(entry) = self.0.lock().unwrap().get_mut(session) {
+                evict(entry, client.id);
+            }
+        }
+        reached
+    }
+}
+
 fn evict(entry: &mut Entry, socket: u64) {
     if let Some(gone) = entry.clients.iter().find(|c| c.id == socket) {
         entry.departed.push((socket, gone.client_id.clone()));
@@ -300,6 +334,25 @@ mod tests {
         d.note_sender("s", Some(2), false);
         assert_eq!(d.deliver("s", &REQ(), false), 1, "falls back to the live device after evicting the dead one");
         assert_eq!(d.deliver("s", &REQ(), true), 0, "the dead sender is gone and its tab id has no live socket");
+    }
+
+    #[test]
+    fn every_showing_device_or_the_one_named_takes_a_frame_and_is_named_by_its_tab() {
+        let d = Devices::default();
+        let (laptop, phone, hidden, dead) = (Fake::new(), Fake::new(), Fake::new(), Fake::new());
+        d.connect("s", client(1, Some("tab-a"), true, &laptop));
+        d.connect("s", client(2, None, true, &phone));
+        d.connect("s", client(3, Some("cli"), false, &hidden));
+        d.connect("s", client(4, Some("gone"), true, &dead));
+        dead.dead.store(true, Ordering::SeqCst);
+        let all = d.deliver_each("s", &REQ(), None);
+        assert_eq!(all, vec![Reached { socket: 1, device: "tab-a".into() }, Reached { socket: 2, device: "socket-2".into() }]);
+        assert_eq!((laptop.got(), phone.got(), hidden.got()), (1, 1, 0));
+        // The dead socket was evicted: the next frame does not try it.
+        assert_eq!(d.deliver_each("s", &REQ(), Some("gone")), vec![]);
+        assert_eq!(d.deliver_each("s", &REQ(), Some("socket-2")), vec![Reached { socket: 2, device: "socket-2".into() }]);
+        assert_eq!(laptop.got(), 1, "a device not named is left alone");
+        assert_eq!(d.deliver_each("nobody", &REQ(), None), vec![]);
     }
 
     #[test]
