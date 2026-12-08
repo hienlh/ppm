@@ -264,11 +264,8 @@ async fn settle(s: Server, p: Settle, outcome: Outcome) -> Value {
                 "INSERT INTO session_titles(session_id,title) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title",
                 rusqlite::params![id, wanted],
             )?;
-            let codex: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1) OR EXISTS(SELECT 1 FROM assistant_sessions WHERE id=?1 AND provider='codex')",
-                [&id],
-                |r| r.get(0),
-            )?;
+            // provider-lint: allow(TS chat-session-admin.ts:19 renameChatSession: Claude's `renameSession` for every provider but Codex)
+            let codex = crate::basic::sessions::chat_provider(db, &id) == Some("codex");
             let named = if codex { Ok(()) } else { crate::chat::sdk_host::rename_session(&id, &wanted, &p.project.path) };
             match named {
                 Ok(()) => {
