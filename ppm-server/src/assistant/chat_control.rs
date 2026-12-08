@@ -80,7 +80,7 @@ impl ChatControl for Control {
         Box::pin(async move {
             let context = super::wake_context::render(&request.watch_events, &request.wake_news)
                 .ok_or_else(|| WakeError::Other("No wake notices".into()))?;
-            let chat = socket::open_assistant(server.clone(), request.session_id.clone(), request.provider_id == "codex")
+            let chat = socket::open_assistant(server.clone(), request.session_id.clone(), &request.provider_id)
                 .await.map_err(|e| WakeError::Other(e.1))?;
             chat.submit_wake(json!({
                 "type":"message", "clientMessageId":uuid::Uuid::new_v4().to_string(),
@@ -107,7 +107,7 @@ impl ChatControl for Control {
                 .map(|i| json!({"data":i.data,"mediaType":i.media_type}))
                 .collect();
             let chat =
-                socket::open_assistant(server.clone(), request.session_id.clone(), request.provider_id == "codex")
+                socket::open_assistant(server.clone(), request.session_id.clone(), &request.provider_id)
                     .await
                     .map_err(|e| e.1)?;
             let target_canon = server.chats.assistant_canonical(&request.session_id);
@@ -229,12 +229,9 @@ impl ChatControl for Control {
                 if crate::api::project_path(db, &name)? != path {
                     return Err(crate::api::bad("Project path changed"));
                 }
-                let codex = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",
-                    [session],
-                    |r| r.get::<_, bool>(0),
-                )?;
-                if provider != if codex { "codex" } else { "claude" } {
+                // A chat that PPM holds no row for has no recorded provider; it is taken as Claude's, as before.
+                let recorded = crate::basic::sessions::chat_provider(db, &session).unwrap_or("claude");
+                if provider != recorded {
                     return Err(crate::api::bad("Session provider changed"));
                 }
                 Ok(())

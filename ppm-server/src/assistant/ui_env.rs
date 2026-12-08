@@ -19,7 +19,7 @@ pub(crate) struct LiveEnv {
 fn session_facts(db: &Connection, id: &str) -> rusqlite::Result<Option<SessionFacts>> {
     let row = db
         .query_row(
-            "SELECT s.id, coalesce(c.thread_id, s.id), s.project, c.id IS NOT NULL, t.title FROM chat_sessions s \
+            "SELECT s.id, coalesce(c.thread_id, s.id), s.project, 0, t.title FROM chat_sessions s \
              LEFT JOIN codex_sessions c ON c.id = s.id LEFT JOIN session_titles t ON t.session_id = coalesce(c.thread_id, s.id) \
              WHERE s.id = ?1 OR c.thread_id = ?1",
             [id],
@@ -29,7 +29,7 @@ fn session_facts(db: &Connection, id: &str) -> rusqlite::Result<Option<SessionFa
     let assistant = |key: &str| -> rusqlite::Result<bool> {
         db.query_row("SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE id = ?1 OR id IN (SELECT id FROM codex_sessions WHERE thread_id = ?1))", [key], |r| r.get(0))
     };
-    let Some((original, current, project, codex, title)) = row else {
+    let Some((original, current, project, _, title)) = row else {
         // An Assistant chat PPM keeps outside the project tables is still refused by name.
         return Ok(assistant(id)?.then(|| SessionFacts { id: id.to_owned(), provider: None, project: super::ASSISTANT_PROJECT.to_owned(), assistant: true, design_slug: None, title: None }));
     };
@@ -40,7 +40,7 @@ fn session_facts(db: &Connection, id: &str) -> rusqlite::Result<Option<SessionFa
     Ok(Some(SessionFacts {
         assistant: project == super::ASSISTANT_PROJECT || assistant(&original)?,
         id: current,
-        provider: Some(if codex { "codex" } else { "claude" }.into()),
+        provider: Some(crate::basic::sessions::row_provider(db, &original).into()),
         project,
         design_slug,
         title,

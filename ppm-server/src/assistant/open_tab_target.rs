@@ -74,6 +74,7 @@ fn valid_session_id(id: &str) -> bool {
 
 async fn chat_target(env: &dyn Env, project: &Listed, t: &Map<String, Value>) -> Result<Value, String> {
     let provider = t.get("providerId");
+    // provider-lint: allow(TS assistant-open-tab-target.ts:21 PROVIDERS = ["claude","codex"]: the Assistant's chat target names only those two)
     let named = |v: &Value| matches!(v.as_str(), Some("claude" | "codex"));
     if matches!(t.get("sessionId"), None | Some(Value::Null)) || t.get("sessionId") == Some(&json!("")) {
         if provider.is_some_and(|p| !named(p)) {
@@ -98,11 +99,17 @@ async fn chat_target(env: &dyn Env, project: &Listed, t: &Map<String, Value>) ->
         return Err("That is a PPM Assistant chat, not one of the project's chats.".into());
     }
     let Some(facts) = facts.filter(|f| f.project == project.name) else { return Err(not_owned()) };
-    let recorded = facts.provider.as_deref().filter(|p| matches!(*p, "claude" | "codex"));
+    // TS `resolveAssistantSessionTarget` tries only claude and codex, so a chat recorded on any other provider
+    // (Antigravity, Cursor) is not found under either: it is "not a chat of the project", never a Claude chat.
+    let recorded = facts.provider.as_deref();
     let provider_id = match provider.and_then(Value::as_str) {
         Some(p) if recorded.is_some_and(|r| r != p) => return Err(not_owned()),
         Some(p) => p.to_owned(),
-        None => recorded.unwrap_or("claude").to_owned(),
+        None => match recorded {
+            Some(r) if r == "claude" || r == "codex" => r.to_owned(),
+            Some(_) => return Err(not_owned()),
+            None => "claude".to_owned(),
+        },
     };
     if let Some(design) = &facts.design_slug {
         return Err(format!("That chat belongs to the design \"{}\" and opens with it; ask the user to open the design.", cut(design, 100)));
@@ -260,6 +267,22 @@ mod tests {
         assert_eq!(open(&env, json!("terminal"), json!([1])).await.unwrap_err(), "`target` must be an object.");
         assert_eq!(open(&env, json!("terminal"), json!("x")).await.unwrap_err(), "`target` must be an object.");
         assert_eq!(open(&env, json!("terminal"), Value::Null).await.unwrap(), json!({"kind": "terminal"}));
+    }
+
+    /// ppm/70: a chat recorded on Antigravity or Cursor is not found under claude or codex (TS tries only those two), so it
+    /// is "not a chat of the project", not a Claude chat.
+    #[tokio::test]
+    async fn an_antigravity_or_cursor_chat_is_not_opened_as_a_claude_chat() {
+        let mut env = Fake::default();
+        env.sessions = vec![
+            SessionFacts { provider: Some("antigravity".into()), ..session("agychat001", "demo") },
+            SessionFacts { provider: Some("cursor".into()), ..session("curchat001", "demo") },
+        ];
+        for id in ["agychat001", "curchat001"] {
+            let not_owned = format!("Session {id} is not a chat of project \"demo\".");
+            assert_eq!(open(&env, json!("chat"), json!({"sessionId": id})).await.unwrap_err(), not_owned);
+            assert_eq!(open(&env, json!("chat"), json!({"sessionId": id, "providerId": "claude"})).await.unwrap_err(), not_owned);
+        }
     }
 
     #[tokio::test]

@@ -196,29 +196,7 @@ fn describe_chat(s: &Server, session_id: &str) -> DescribedChat {
             }
         }
         if provider_id.is_none() {
-            let from_other: Option<String> = db
-                .query_row("SELECT provider FROM other_chat_providers WHERE id=?1", [session_id], |r| r.get(0))
-                .optional()
-                .ok()
-                .flatten();
-            let from_asst: Option<String> = if from_other.is_none() {
-                db.query_row("SELECT provider FROM assistant_sessions WHERE id=?1", [session_id], |r| r.get(0))
-                    .optional()
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-            let is_codex = from_other.is_none()
-                && from_asst.is_none()
-                && db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",
-                        [session_id],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .unwrap_or(false);
-            provider_id = from_other.or(from_asst).or_else(|| is_codex.then(|| "codex".into()));
+            provider_id = crate::basic::sessions::chat_provider(&db, session_id).map(str::to_owned);
         }
     }
     DescribedChat { project, provider_id, title }
@@ -544,14 +522,7 @@ impl Bridge {
                     if from_mgr.is_some() {
                         return from_mgr;
                     }
-                    let is_codex: bool = db
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",
-                            [sid],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(false);
-                    Some(if is_codex { "codex".into() } else { "claude".into() })
+                    crate::basic::sessions::chat_provider(&db, sid).map(str::to_owned)
                 })),
                 desk: Some(desk.clone()),
                 reminders: Some(reminders.clone()),
@@ -629,14 +600,7 @@ impl Bridge {
             can_send: Arc::new(move |chat| b_can.can_send(chat)),
             provider_of: Arc::new(move |sid| {
                 let db = crate::storage::open_known(&prov_s.home, Some(prov_s.db_id)).ok()?;
-                let is_codex: bool = db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",
-                        [sid],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(false);
-                Some(if is_codex { "codex".into() } else { "claude".into() })
+                crate::basic::sessions::chat_provider(&db, sid).map(str::to_owned)
             }),
             silent: in_ppm_flag.clone().unwrap(),
             clock: Arc::new(SystemClock),

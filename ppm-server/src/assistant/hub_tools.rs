@@ -274,9 +274,9 @@ struct ChatMeta {
 fn recorded_meta_in_db(db: &Connection, ids: &[String]) -> HashMap<String, ChatMeta> {
     let mut out = HashMap::new();
     for id in ids {
-        let row: Option<(Option<String>, bool)> = db
+        let row: Option<(String, Option<String>)> = db
             .query_row(
-                "SELECT s.project, c.id IS NOT NULL
+                "SELECT s.id, s.project
                    FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id
                   WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats) LIMIT 1",
                 [id],
@@ -286,7 +286,7 @@ fn recorded_meta_in_db(db: &Connection, ids: &[String]) -> HashMap<String, ChatM
             .ok()
             .flatten();
         let (project, provider_id) = match row {
-            Some((proj, is_codex)) => (proj, Some(if is_codex { "codex" } else { "claude" }.to_owned())),
+            Some((row, proj)) => (proj, Some(crate::basic::sessions::row_provider(db, &row).to_owned())),
             None => (None, None),
         };
         let title = watched_chat_title_in_db(db, id);
