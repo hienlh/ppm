@@ -424,6 +424,16 @@ async fn call(
                 }
                 tx.commit()?;
                 let _=s.events.send(json!({"type":"spec:open-design","projectName":project,"slug":slug,"designSlug":drawing}).to_string());
+                // ppm-rs improvement (docs/deviations.md): with a manager chat that manages specs, the
+                // drawing goes to it like a document; an existing drawing is ready at once.
+                if super::manager_hold::approving_manager_for_path(db,&path).is_some() {
+                    if existing.is_some() {
+                        if let Ok(Ok(_))=super::submit::submit_drawing(&s,&project,&path,&slug) {
+                            return Ok(text_result(&format!("The spec's drawing is now the existing design designs/{drawing}/, open in PPM. Do not redraw it: PPM sent it for approval to the project's manager chat (or the user), and design.md waits for that."),false));
+                        }
+                    }
+                    return Ok(text_result(&if existing.is_some(){format!("The spec's drawing is now the existing design designs/{drawing}/, open in PPM. Do not redraw it; submit it with spec_submit {{\"phase\":\"drawing\"}} when it has its screens: the project's manager chat or the user approves it, and design.md waits for that.")}else{format!("The drawing is designs/{drawing}/ and is open in PPM for the user. Draw the screens in designs/{drawing}/index.html as one self-contained page (no network requests). When it is ready, submit it with spec_submit {{\"phase\":\"drawing\"}}: the project's manager chat or the user approves it, and design.md waits for that.")},false));
+                }
                 return Ok(text_result(&if existing.is_some(){format!("The spec's drawing is now the existing design designs/{drawing}/, open in PPM for the user. Do not redraw it; tell the user to approve the drawing in the Spec pane, and design.md waits for that.")}else{format!("The drawing is designs/{drawing}/ and is open in PPM for the user. Draw the screens in designs/{drawing}/index.html as one self-contained page (no network requests). When it is ready, tell the user: they approve the drawing in the Spec pane, and design.md waits for that.")},false));
             }
             if schedule {
@@ -459,7 +469,10 @@ async fn call(
             if submit {
                 if task.is_some() { return Ok(text_result("A task chat does not submit documents; the spec's own chat does.",true)); }
                 let phase=field(&args,"phase");
-                if !matches!(phase,"requirements"|"design"|"tasks") {return Ok(text_result(r#"phase must be "requirements", "design" or "tasks"."#,true));}
+                if phase=="drawing" {
+                    return Ok(match super::submit::submit_drawing(&s,&project,&path,&slug)? {Ok(m)=>text_result(&m,false),Err(m)=>text_result(&m,true)});
+                }
+                if !matches!(phase,"requirements"|"design"|"tasks") {return Ok(text_result(r#"phase must be "requirements", "design", "tasks" or "drawing"."#,true));}
                 let result=super::submit::apply(db,&s,&project,&slug,phase,false)?;
                 let message=result["message"].as_str().unwrap();
                 return Ok(if message==format!("{phase} approved.") {

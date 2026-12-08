@@ -389,8 +389,14 @@ await runPaired(
           reason: "Task breakdown is clean",
         }),
       );
+      // ppm/39 (docs/deviations.md, improve): Rust reports the drawing as waiting for review; TS reports nothing waiting.
+      const drawStatusAsTs = drawStatusBefore.results.map((r) => {
+        if (label !== "rust" || !r.includes('"waitingForReview"')) return r;
+        assert.ok(r.includes('"waitingForReview": "drawing"'), r);
+        return r.replace(/"waitingForReview": "drawing",\n\s*"file": "designs\/[^"]+\/",/, '"waitingForReview": null,');
+      });
       rec("drawing + design + tasks approvals", {
-        drawStatusBefore: drawStatusBefore.results,
+        drawStatusBefore: drawStatusAsTs,
         drawApprove: drawApprove.results,
         approveDesign: approveDesign.results,
         approveTasks: approveTasks.results,
@@ -454,20 +460,28 @@ await runPaired(
         deepMcp: deepMcp.results,
       });
 
-      // Own-spec refusal + leave_to_user.
+      // Own spec: status + leave_to_user. TS refuses approve/request_changes on a spec the manager drives;
+      // ppm-rs allows them (ppm/39, docs/deviations.md, improve; unit tests in specs/manager_review_tests.rs),
+      // so only the steps both agree on are paired here.
       assert.equal((await call("POST", "/api/project/demo/specs", { title: "Own Spec", sessionId: mgr }))[0], 201);
       const ownTurn = await runChat(
         "demo",
         mgr,
         [
           sessionLine("manager_spec_status", { slug: "own-spec" }),
-          sessionLine("manager_spec_review", { slug: "own-spec", phase: "requirements", decision: "approve", reason: "Try own approve" }),
-          sessionLine("manager_spec_review", { slug: "own-spec", phase: "requirements", decision: "request_changes", note: "Edit", reason: "Try own changes" }),
           sessionLine("manager_spec_review", { slug: "own-spec", phase: "requirements", decision: "leave_to_user", reason: "Product choice" }),
         ].join("\n"),
       );
       assertNoCard(ownTurn, "own spec review checks");
-      rec("own-spec status + review refusal + leave_to_user", ownTurn.results);
+      const ownAsTs = ownTurn.results.map((r) =>
+        label === "rust"
+          ? r.replace(
+              "You drive this spec yourself. You may still review its documents and drawing; the user can take an approval back.",
+              "You drive this spec yourself: its documents are the user's to review.",
+            )
+          : r,
+      );
+      rec("own-spec status + leave_to_user", ownAsTs);
 
       // Held non-own spec (`widget-2` driven by `specChat3`) left to user -> triggers `spec_review` feed item!
       await resetFixtureApi();

@@ -956,7 +956,7 @@
   {
     "name": "manager_spec_review",
     "title": "Spec mode: review a document for the user",
-    "description": "Only for a project's manager chat. Does what the user's Approve / Request changes buttons do on a spec document (requirements, design, tasks, or the UI drawing). Read the document first. `leave_to_user` when it holds a product, design or trade-off choice the user should make: they are notified at once (add report_to_assistant needs_decision if they need your view). Approving tasks.md of a Thorough spec makes PPM run the whole test suite at once for its baseline. You never review a spec you drive yourself. The first time you act on a spec, PPM asks the user once, on a card in this chat, to let you manage this project's specs; nothing is done until they allow it.",
+    "description": "Only for a project's manager chat. Does what the user's Approve / Request changes buttons do on a spec document (requirements, design, tasks, or the UI drawing), in every phase and also on a spec you drive yourself. Read the document first; for the drawing, design_screenshot shows its screens, and approve it before design.md when the requirements say UI: yes. `leave_to_user` when it holds a product, design or trade-off choice the user should make: they are notified at once (add report_to_assistant needs_decision if they need your view). Approving tasks.md of a Thorough spec makes PPM run the whole test suite at once for its baseline. The first time you act on a spec, PPM asks the user once, on a card in this chat, to let you manage this project's specs; nothing is done until they allow it.",
     "inputSchema": {
       "type": "object",
       "properties": {

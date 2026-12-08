@@ -6,6 +6,8 @@ mod tasks;
 pub(crate) mod testing;
 mod submit;
 pub(crate) mod scheduler;
+#[cfg(test)]
+mod manager_review_tests;
 use crate::{
     api::{self, Failure},
     files::project::Project,
