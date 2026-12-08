@@ -41,8 +41,12 @@ describe("what counts as sending a field", () => {
     const list = [F("tab_open_result", "(frame)", true), F("tab_open_result", "requestId", true), F("tab_open_result", "opened", true), F("tab_open_result", "error")];
     const sent = `ws.send(JSON.stringify({ type: "tab_open_result", requestId, ...a }));\n`;
     expect(coverage(ts, list, {}, [{ name: "s.mjs", text: sent + `run(() => ({ opened: false, error: "no" }));` }]).failures).toEqual([]);
-    // Without a required field of the frame, or with a key the frame does not have, a literal is not taken for it.
-    for (const other of [`run(() => ({ error: "no" }));`, `run(() => ({ opened: false, error: "no", extra: 1 }));`]) {
+    for (const answer of [`run(function () { return cond ? { opened: true } : { opened: false, error: "no" }; });`, `run(() => [{ opened: true }, { opened: false, error: "no" }][n++]);`, `run("refuses", { open_tab: { opened: false, error: "no" } });`]) {
+      expect(coverage(ts, list, {}, [{ name: "s.mjs", text: sent + answer }]).failures).toEqual([]);
+    }
+    // Without a required field of the frame, with a key the frame does not have, or not given back by a function, a
+    // literal is not taken for it.
+    for (const other of [`run(() => ({ error: "no" }));`, `run(() => ({ opened: false, error: "no", extra: 1 }));`, `const kept = { opened: false, error: "no" };`, `log({ opened: false, error: "no" });`]) {
       expect(coverage(ts, list, {}, [{ name: "s.mjs", text: sent + other }]).failures.sort()).toEqual([notCovered(key("error", "tab_open_result")), notCovered(key("opened", "tab_open_result"))]);
     }
   });

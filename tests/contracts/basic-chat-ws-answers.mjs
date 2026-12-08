@@ -6,7 +6,7 @@
 //   - `data`: a denial's instructions.
 // Run it with the SDK host off and on: run-p1.sh basic-chat-ws-answers, and PPM_RS_SDK_HOST=1 run-p1.sh … .
 import { mkdirSync } from "node:fs";
-import { call, HOMES } from "/contracts/basic-lib.mjs";
+import { call, check, HOMES } from "/contracts/basic-lib.mjs";
 import { SIDES, masks, view, same, verdict, finish, fixture, idle, open, make as makeIn, KNOWN } from "/contracts/basic-chat-ws-lib.mjs";
 
 // What ppm-rs does differently, found by these cases and reported to the manager (ppm/73); see basic-chat-ws-lib.mjs.
@@ -87,8 +87,9 @@ async function cardCase(label, prompt, answer, { mode = "default" } = {}) {
     };
   }
   console.log("RESULTS " + label + " " + JSON.stringify({ ts: got.ts.results, rs: got.rs.results }));
-  verdict(label + ": a card on both", got.ts.card && got.rs.card, { ts: got.ts.card, rs: got.rs.card });
-  verdict(label + ": the turn ends on both", got.ts.done && got.rs.done, { ts: got.ts.done, rs: got.rs.done });
+  // Never KNOWN (plain checks): a ppm-rs that shows no card, hangs or crashes must be red.
+  check(label + ": a card on both", got.ts.card && got.rs.card, { ts: got.ts.card, rs: got.rs.card });
+  check(label + ": the turn ends on both", got.ts.done && got.rs.done, { ts: got.ts.done, rs: got.rs.done });
   same(label + ": the frames back", got.ts.frames, got.rs.frames);
   same(label + ": the card's questions and rule", got.ts.extras, got.rs.extras);
   same(label + ": the card's origin", got.ts.origin, got.rs.origin);

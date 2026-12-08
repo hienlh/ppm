@@ -12,8 +12,13 @@
 //
 // A frame that spreads what the check cannot read (`{ type: "tab_open_result", requestId, ...a }`, `a` an answer a
 // callback gave) leaves its fields open; the same file is then credited with every object literal without a `type`
-// whose keys are all fields of that frame and include one of its required ones other than `requestId`
-// (`() => ({ opened: false, error: "no such panel" })`). Required comes from the TypeScript declaration.
+// that is an answer (given back by a function, or a value of an answer table passed to a call) and whose keys are all fields of that frame and include
+// one of its required ones other than `requestId` (`() => ({ opened: false, error: "no such panel" })`). Required
+// comes from the TypeScript declaration.
+//
+// Limits: the check proves a field is *sent* with a non-empty value by a paired suite, not that its effect is
+// compared; a case whose check is a KNOWN deviation still counts as covering its fields. Clients outside src/web are
+// out of scope of the list (ws-client-fields-gen.ts).
 //
 // tests/contracts/ws-client-fields-baseline.json names the fields no suite sends yet, each with its reason.
 // Red when: a field is sent by no suite and is not in the baseline; a baseline entry is sent by a suite now
@@ -208,8 +213,20 @@ export function sentFields(ts: typeof import("typescript"), fields: Field[], sou
     visit(file);
     if (open.size) {
       const keysOf = (lit: import("typescript").ObjectLiteralExpression) => lit.properties.map((p) => (ts.isSpreadAssignment(p) || !p.name ? null : p.name.getText(file).replace(/^["']|["']$/g, "")));
+      // Only an answer can be what the frame spreads: a literal a function gives back (an arrow's body or a `return`,
+      // through parentheses, `?:` and the elements of a returned list, `[a, b][n++]` included), or a value of an answer table handed to a call
+      // (`run(steps, { open_tab: { ok: false, error: "…" } })`). One kept in a variable or passed on its own is not.
+      const returned = (n: import("typescript").Node): boolean => {
+        const p = n.parent;
+        if (!p) return false;
+        if (ts.isParenthesizedExpression(p) || ts.isArrayLiteralExpression(p)) return returned(p);
+        if (ts.isConditionalExpression(p) && p.condition !== n) return returned(p);
+        if (ts.isElementAccessExpression(p) && p.expression === n) return returned(p);
+        if (ts.isPropertyAssignment(p) && p.initializer === n) return ts.isCallExpression(p.parent.parent) && p.parent.parent.arguments.includes(p.parent as import("typescript").Expression);
+        return (ts.isArrowFunction(p) && p.body === n) || ts.isReturnStatement(p);
+      };
       const answers = (n: import("typescript").Node) => {
-        if (ts.isObjectLiteralExpression(n)) {
+        if (ts.isObjectLiteralExpression(n) && returned(n)) {
           const keys = keysOf(n);
           if (keys.length && !keys.includes(null) && !keys.includes("type")) {
             for (const type of open) {

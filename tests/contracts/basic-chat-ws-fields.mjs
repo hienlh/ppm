@@ -12,14 +12,22 @@ import { PORTS, call, check, HOMES } from "/contracts/basic-lib.mjs";
 import { SIDES, masks, named, view, same, verdict, finish, fixture, idle, open, make as makeIn, KNOWN } from "/contracts/basic-chat-ws-lib.mjs";
 
 // What ppm-rs does differently, found by these cases and reported to the manager (ppm/73); see basic-chat-ws-lib.mjs.
+const TASK_REFS = "ppm-rs never reads a browser's taskRefs (RS socket.rs Some(\"message\") ~3988, tab_tools/turn_admission.rs:78 handles replyTo/turnRefs only)";
+const IMAGE_ORDER = "ppm-rs puts the text block before the images; TS puts images first and the text after (TS claude-agent-sdk.ts:228-246 buildMessageParam; RS socket.rs:5455-5458, ~5999-6001)";
+const ODD_MODE = "ppm-rs ends the turn with 'Invalid permission mode' and keeps no message; TS keeps the unknown mode in memory and runs the turn (TS chat.ts:4218-4229; RS socket.rs:5270-5276)";
 Object.assign(KNOWN, {
-  "taskRefs: one task of this project: ": "ppm-rs never reads a browser's taskRefs: no <ppm-taskref-v1> block (TS chat.ts:4103-4117, 4250-4258)",
-  "taskRefs: an id that is no task is refused: ": "ppm-rs never reads a browser's taskRefs: a bad id is not refused (TS chat.ts:4105-4116)",
-  "taskRefs: a malformed id is refused: ": "ppm-rs never reads a browser's taskRefs: a malformed id is not refused (TS chat.ts:4105-4116)",
-  "images: one picture with text: what the model was asked": "ppm-rs puts the text block before the images; TS puts images first and the text after (claude-agent-sdk.ts buildMessageParam)",
-  "images: a picture and its uploaded path: what the model was asked": "ppm-rs puts the text block before the images; TS puts images first and the text after (claude-agent-sdk.ts buildMessageParam)",
-  "images: an unknown type is refused: the frames back": "ppm-rs does not check a socket message's images (TS chat.ts:4195 messageImagesError: 'Unsupported image type')",
-  "permissionMode: a mode nobody has: ": "ppm-rs ends the turn with 'Invalid permission mode'; TS keeps the unknown mode in memory and runs the turn (chat.ts:4218-4229)",
+  "taskRefs: one task of this project: the frames back": TASK_REFS + ": TS answers with the task's block in the user_message",
+  "taskRefs: one task of this project: what the model was asked": TASK_REFS + ": no <ppm-taskref-v1> block (TS chat.ts:4103-4117, 4250-4258)",
+  "taskRefs: one task of this project: the history": TASK_REFS + ": no task block in the stored message",
+  "taskRefs: an id that is no task is refused: the frames back": TASK_REFS + ": TS refuses it, message_rejected 'Invalid task reference' (chat.ts:4105-4116)",
+  "taskRefs: a malformed id is refused: the frames back": TASK_REFS + ": TS refuses it, message_rejected 'Invalid task reference' (chat.ts:4105-4116)",
+  "images: one picture with text: what the model was asked": IMAGE_ORDER,
+  "images: a picture and its uploaded path: what the model was asked": IMAGE_ORDER,
+  "images: an unknown type is refused: the frames back": "ppm-rs does not check a socket message's images; TS answers error 'Unsupported image type: image/bmp' (TS chat.ts:4195 messageImagesError; RS checks REST only: basic/chat_send.rs:65, chat/headless.rs:168)",
+  "permissionMode: a mode nobody has: the frames back": ODD_MODE,
+  "permissionMode: a mode nobody has: the model was asked on both": ODD_MODE,
+  "permissionMode: a mode nobody has: what the model was asked": ODD_MODE,
+  "permissionMode: a mode nobody has: the history": ODD_MODE,
 });
 
 const base = { ts: "/scratch/wsf/ts", rs: "/scratch/wsf/rs" };
@@ -90,7 +98,8 @@ async function wsCase(label, ids, send, { project = "proj", marker, history = tr
       history: history ? view(side, await lastUser(side, project, ids[side])) : null,
     };
   }
-  verdict(label + ": the turn ends on both", got.ts.ended && got.rs.ended, { ts: got.ts.ended, rs: got.rs.ended });
+  // Never KNOWN (a plain check): a ppm-rs that hangs or crashes must be red.
+  check(label + ": the turn ends on both", got.ts.ended && got.rs.ended, { ts: got.ts.ended, rs: got.rs.ended });
   same(label + ": the frames back", got.ts.frames, got.rs.frames);
   if (marker) {
     verdict(label + ": the model was asked on both", got.ts.asked.length > 0 && got.rs.asked.length > 0, { ts: got.ts.asked.length, rs: got.rs.asked.length });

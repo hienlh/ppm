@@ -4,13 +4,17 @@
 //
 //   1. the declared unions: `ChatWsClientMessage` (src/types/api.ts) and `AgentTranscriptClientMsg`
 //      (src/shared/agent-transcript-protocol.ts), followed through imports (`TabOpenResult`, `AssistantUiResult`);
-//   2. the /ws/global handler (src/server/ws/global.ts): each `msg.type === X` it answers, with the fields it reads
-//      off `msg` there and the fields of the type it casts `msg` to;
+//   2. the handlers, src/server/ws/global.ts (`msg`) and src/server/ws/chat.ts (`parsed`): each frame type a branch
+//      answers (`v.type === X`, also inside `||` / `&&`, and `case X:` of `switch (v.type)`), with the fields that
+//      branch reads off the frame and the fields of a type it casts the frame to;
 //   3. what the web client really puts on the wire: every object literal with a known `type` inside a send call
 //      under src/web, its fields read from the checker (spreads such as `...turnSettings()` included). A field
 //      the browser sends but no type declares (`approval_response.answersById`) is listed too.
 //
-// Then it checks the chat handler (src/server/ws/chat.ts): a `parsed.type === X` with X in no list fails.
+// A frame the chat handler answers that no declared union has fails the run.
+//
+// Out of scope: clients other than src/web (the CLI, extensions, the Android and native apps, PPM's own server-side
+// sockets), and fields a handler reads only inside a function it hands the frame to.
 //
 //   bun tests/contracts/ws-client-fields-gen.ts [--reference <ppm checkout>] [--ref <git rev>] [--check]
 //
@@ -116,36 +120,56 @@ function generate(root: string) {
   fromUnion("/ws/chat", "src/types/api.ts", "ChatWsClientMessage");
   fromUnion("/ws/global", "src/shared/agent-transcript-protocol.ts", "AgentTranscriptClientMsg");
 
-  // The /ws/global handler: `if (msg.type === X) …` statements inside globalWebSocket.message.
-  const global = src("src/server/ws/global.ts");
+  // A handler's branches: inside its `message` method, each `if` whose condition compares `<variable>.type` with a
+  // literal — alone, in `a === "x" || a === "y"`, or beside other tests in `&&` — and each `case "x":` of a
+  // `switch (<variable>.type)`. A branch is its condition and its own body (never the `else` that follows, which is
+  // another branch), so the fields read there are that frame's.
   const handled = (file: import("typescript").SourceFile, method: string, variable: string) => {
-    const out: { type: string; statement: import("typescript").Node }[] = [];
+    const out: { type: string; parts: import("typescript").Node[] }[] = [];
+    const isTypeOf = (e: import("typescript").Expression) => ts.isPropertyAccessExpression(e) && e.expression.getText(file) === variable && e.name.text === "type";
+    const typesIn = (c: import("typescript").Expression): string[] => {
+      if (ts.isParenthesizedExpression(c)) return typesIn(c.expression);
+      if (!ts.isBinaryExpression(c)) return [];
+      const op = c.operatorToken.kind;
+      if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.AmpersandAmpersandToken) return [...typesIn(c.left), ...typesIn(c.right)];
+      if (op !== ts.SyntaxKind.EqualsEqualsEqualsToken) return [];
+      const value = isTypeOf(c.left) ? c.right : isTypeOf(c.right) ? c.left : undefined;
+      const lit = value ? literalOf(checker.getTypeAtLocation(value)) : undefined;
+      return lit ? [lit] : [];
+    };
     const visit = (n: import("typescript").Node, inside: boolean) => {
       const enter = inside || ((ts.isMethodDeclaration(n) || ts.isPropertyAssignment(n)) && n.name.getText(file) === method);
       if (enter && ts.isIfStatement(n)) {
-        const c = n.expression;
-        const sides = ts.isBinaryExpression(c) && c.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ? [c.left, c.right] : [];
-        const access = sides.find((s) => ts.isPropertyAccessExpression(s) && s.expression.getText(file) === variable && s.name.text === "type");
-        const value = sides.find((s) => s !== access);
-        const lit = access && value ? literalOf(checker.getTypeAtLocation(value)) : undefined;
-        if (lit) out.push({ type: lit, statement: n });
+        for (const type of new Set(typesIn(n.expression))) out.push({ type, parts: [n.expression, n.thenStatement] });
+      }
+      if (enter && ts.isSwitchStatement(n) && isTypeOf(n.expression)) {
+        for (const clause of n.caseBlock.clauses) {
+          if (!ts.isCaseClause(clause)) continue;
+          const lit = literalOf(checker.getTypeAtLocation(clause.expression));
+          if (lit) out.push({ type: lit, parts: [...clause.statements] });
+        }
       }
       n.forEachChild((c) => visit(c, enter));
     };
     visit(file, false);
     return out;
   };
-  for (const { type, statement } of handled(global, "message", "msg")) {
-    add("/ws/global", type, "(frame)", "handler:" + rel(global));
-    const visit = (n: import("typescript").Node) => {
-      if (ts.isPropertyAccessExpression(n) && n.expression.getText(global) === "msg" && n.name.text !== "type") add("/ws/global", type, n.name.text, "handler:" + rel(global));
-      if (ts.isAsExpression(n) && n.expression.getText(global) === "msg") {
-        for (const p of checker.getPropertiesOfType(checker.getTypeFromTypeNode(n.type))) if (p.name !== "type") add("/ws/global", type, p.name, "handler:" + rel(global));
-      }
-      n.forEachChild(visit);
-    };
-    visit(statement);
-  }
+  // The fields a handler branch reads off the frame: `<variable>.<x>`, and the fields of a type it casts it to.
+  const readFields = (socket: string, file: import("typescript").SourceFile, variable: string) => {
+    for (const { type, parts } of handled(file, "message", variable)) {
+      add(socket, type, "(frame)", "handler:" + rel(file));
+      const visit = (n: import("typescript").Node) => {
+        if (ts.isPropertyAccessExpression(n) && n.expression.getText(file) === variable && n.name.text !== "type") add(socket, type, n.name.text, "handler:" + rel(file));
+        if (ts.isAsExpression(n) && n.expression.getText(file) === variable) {
+          for (const p of checker.getPropertiesOfType(checker.getTypeFromTypeNode(n.type))) if (p.name !== "type") add(socket, type, p.name, "handler:" + rel(file));
+        }
+        n.forEachChild(visit);
+      };
+      for (const part of parts) visit(part);
+    }
+  };
+  const global = src("src/server/ws/global.ts");
+  readFields("/ws/global", global, "msg");
 
   // The names an object literal puts on the wire: its own properties, and those of what it spreads (followed through
   // `cond ? {…} : {}` and `x && {…}`; anything else is asked of the checker, e.g. `...turnSettings()`).
@@ -192,11 +216,12 @@ function generate(root: string) {
     visit(f);
   }
 
-  // Every frame the chat handler answers must be listed.
+  // The chat handler: every frame it answers must be declared, and the fields it reads off `parsed` are listed.
   const chat = src("src/server/ws/chat.ts");
   const chatTypes = typesOf("/ws/chat");
   const missing = handled(chat, "message", "parsed").map((h) => h.type).filter((t) => !chatTypes.has(t));
   if (missing.length) throw Error("src/server/ws/chat.ts answers frames no list declares: " + [...new Set(missing)].join(", "));
+  readFields("/ws/chat", chat, "parsed");
 
   const fields = [...entries.values()]
     .map((e) => ({ ...e, sources: e.sources.sort() }))

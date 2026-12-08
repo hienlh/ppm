@@ -20,13 +20,15 @@ export const view = (side, value) => {
 };
 
 /**
- * Deviations of ppm-rs these suites found and report (ppm/73), by the label of the check that shows them (a label
- * ending in ": " covers every check of that case). Such a check prints KNOWN instead of failing, so the gate stays
- * green while the fix is a ticket of its own; once ppm-rs matches, the suite fails until the entry is removed.
+ * Deviations of ppm-rs these suites found and report (ppm/73), by the exact label of the check that shows them. Such a
+ * check prints KNOWN instead of failing, so the gate stays green while the fix is a ticket of its own; once ppm-rs
+ * matches, the suite fails until the entry is removed. A label is matched whole, never as a prefix, so one entry
+ * cannot hide another check of the same case; and the checks that a turn ended or a card came (`check`, not
+ * `verdict`) can never be KNOWN: an entry naming one fails as never run, so a ppm-rs that hangs or crashes is red.
  */
 export const KNOWN = {};
 const knownSeen = new Map();
-const knownFor = (label) => Object.keys(KNOWN).find((k) => (k.endsWith(": ") ? label.startsWith(k) : label === k));
+const knownFor = (label) => (Object.hasOwn(KNOWN, label) ? label : undefined);
 export const verdict = (label, ok, detail) => {
   const known = knownFor(label);
   if (known) {

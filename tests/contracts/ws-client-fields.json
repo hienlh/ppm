@@ -8,6 +8,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -18,6 +19,7 @@
       "field": "answersById",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "web:src/web/hooks/use-chat.ts"
       ]
     },
@@ -27,6 +29,7 @@
       "field": "approved",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -37,6 +40,7 @@
       "field": "data",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -56,6 +60,7 @@
       "field": "remember",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -66,6 +71,7 @@
       "field": "requestId",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -76,6 +82,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage"
       ]
     },
@@ -121,6 +128,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -131,6 +139,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -141,6 +150,7 @@
       "field": "shellId",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -151,6 +161,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -161,6 +172,7 @@
       "field": "clientMessageId",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -171,6 +183,7 @@
       "field": "content",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -181,6 +194,7 @@
       "field": "effort",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -191,6 +205,7 @@
       "field": "imagePaths",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -201,6 +216,7 @@
       "field": "images",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -211,6 +227,7 @@
       "field": "model",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -221,6 +238,7 @@
       "field": "permissionMode",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -231,6 +249,7 @@
       "field": "queued",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -241,6 +260,7 @@
       "field": "replyTo",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -251,6 +271,7 @@
       "field": "sendNow",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -261,6 +282,7 @@
       "field": "taskRefs",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -271,6 +293,7 @@
       "field": "thinking",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -281,6 +304,7 @@
       "field": "turnRefs",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -291,6 +315,7 @@
       "field": "uiSummary",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -301,6 +326,7 @@
       "field": "worktree",
       "required": false,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -311,6 +337,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -321,6 +348,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -331,6 +359,7 @@
       "field": "id",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -341,6 +370,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/lib/ws-client.ts"
       ]
@@ -351,6 +381,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -361,6 +392,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -371,6 +403,7 @@
       "field": "effort",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -381,6 +414,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -391,6 +425,7 @@
       "field": "model",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -401,6 +436,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -411,6 +447,7 @@
       "field": "enabled",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -421,6 +458,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -431,6 +469,7 @@
       "field": "taskId",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage",
         "web:src/web/hooks/use-chat.ts"
       ]
@@ -441,6 +480,7 @@
       "field": "(frame)",
       "required": true,
       "sources": [
+        "handler:src/server/ws/chat.ts",
         "type:src/types/api.ts#ChatWsClientMessage"
       ]
     },
