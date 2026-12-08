@@ -14,7 +14,9 @@ import { Loader2 } from "@/lib/icons";
 import { ChatTab, type ChatForkRequest } from "@/components/chat/chat-tab";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { usePanelStore } from "@/stores/panel-store";
-import { isWindowPanelId } from "@/stores/panel-utils";
+import { isWindowPanelId, windowIdFromPanelId } from "@/stores/panel-utils";
+import { useWindowStore } from "@/components/floating-window/window-store";
+import { isAssistantDockWindow } from "@/lib/assistant-dock-window";
 import { useCardReplyStore } from "@/stores/assistant-card-reply-store";
 import { CardReplyBar } from "./cards/card-reply-bar";
 import { AssistantHead } from "./assistant-head";
@@ -27,13 +29,23 @@ import { useWaitingCardJump } from "./use-waiting-card-jump";
 export const ONE_OFF_LABEL = "One-off session";
 export const BACK_TO_MAIN_LABEL = "Back to main";
 
-function useInWindow(tabId: string): boolean {
-  return usePanelStore((s) => Object.values(s.panels).some((p) => isWindowPanelId(p.id) && p.tabs.some((t) => t.id === tabId)));
+/**
+ * Where the Assistant's tab is drawn: the side panel (a window the app shell draws as a column),
+ * a floating window the user popped out (its titlebar carries the head), or the grid.
+ */
+function usePlacement(tabId: string): "dock" | "window" | "grid" {
+  const windowId = usePanelStore((s) => {
+    const panel = Object.values(s.panels).find((p) => isWindowPanelId(p.id) && p.tabs.some((t) => t.id === tabId));
+    return panel ? windowIdFromPanelId(panel.id) : null;
+  });
+  const docked = useWindowStore((s) => (windowId ? isAssistantDockWindow(s.windows[windowId]) : false));
+  if (!windowId) return "grid";
+  return docked ? "dock" : "window";
 }
 
 export function AssistantWindowBody({ tabId, metadata }: { tabId: string; metadata: Record<string, unknown> }) {
   const isMobile = useIsMobile();
-  const inWindow = useInWindow(tabId);
+  const placement = usePlacement(tabId);
   const choice = useAssistantSessionChoice(tabId, metadata);
   const { providers, error, sessionId, providerId, epoch, swap, oneOff, backToMain, followBranch } = choice;
   const timeline = useAssistantStreamTimeline();
@@ -88,7 +100,9 @@ export function AssistantWindowBody({ tabId, metadata }: { tabId: string; metada
 
   return (
     <div ref={root} className="flex h-full min-h-0 flex-col" data-assistant-body="">
-      {(isMobile || !inWindow) && <AssistantHead sessionId={sessionId} />}
+      {(isMobile || placement !== "window") && (
+        <AssistantHead sessionId={sessionId} placement={isMobile ? "phone" : placement} />
+      )}
       <ManagerChipRow />
       {oneOff && (
         <div className="flex shrink-0 items-center gap-2 border-b border-border bg-accent-wash px-3 text-xs text-text-secondary" data-one-off="">

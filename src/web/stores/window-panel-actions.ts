@@ -99,6 +99,8 @@ export interface PopOutOptions {
   closeTabsOnClose?: boolean;
   /** Where the window opens; a cascaded default otherwise. */
   rect?: Rect;
+  /** More for the window's payload (the Assistant's side panel marks its window with it). */
+  payload?: Record<string, unknown>;
 }
 
 /**
@@ -125,6 +127,7 @@ export function makePopOutTab(set: Set, get: Get) {
         originPanelId: fromPanelId,
         title: tab.title,
         ...(options.closeTabsOnClose ? { closeTabsOnClose: true } : {}),
+        ...options.payload,
       },
       options.rect,
     );

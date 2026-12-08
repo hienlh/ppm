@@ -7,6 +7,7 @@ import { TabPool } from "@/components/layout/tab-pool";
 import { Sidebar } from "@/components/layout/sidebar";
 import { StatusBar } from "@/components/layout/status-bar";
 import { WindowLayer } from "@/components/floating-window/window-layer";
+import { AssistantSideDock } from "@/components/assistant/assistant-side-dock";
 import { useToastPositionClearOfConsoleHost } from "@/components/console-host/console-host-frame-presence";
 import { TaskSheetHost } from "@/components/ppm-tasks/mobile/task-sheet-host";
 import { CLOSE_NAVIGATION } from "@/lib/ppm-tasks/close-navigation";
@@ -463,6 +464,8 @@ export function App() {
       <CardFileViewer />
       <RulesChangeViewerHost />
           </div>
+          {/* The PPM Assistant's side panel: beside the working area, never over it (desktop only). */}
+          {!minimalMode && <AssistantSideDock />}
         </div>
 
         {/* Mobile bottom nav */}

@@ -1,4 +1,5 @@
 import { isMinimalTab } from "@/lib/minimal-mode";
+import { toggleAssistant } from "@/components/assistant/open-assistant";
 import { insideKeyboardOwner } from "@/lib/keyboard-owner";
 import { useEffect, useState, useCallback } from "react";
 import { useTabStore } from "@/stores/tab-store";
@@ -20,7 +21,7 @@ import { openSettings } from "@/components/settings/open-settings";
  * combo to two of them. The registry holds what each one does, so a shortcut and its palette
  * row cannot drift apart.
  */
-const COMMAND_BINDINGS_FIRST = ["new-file", "open-chat", "open-terminal", "open-settings", "open-assistant", "open-git-status", "voice-input"];
+const COMMAND_BINDINGS_FIRST = ["new-file", "open-chat", "open-terminal", "open-settings", "open-git-status", "voice-input"];
 const COMMAND_BINDINGS_COMPARE = ["compare-files"];
 const COMMAND_BINDINGS_LAST = ["open-problems"];
 
@@ -185,6 +186,13 @@ export function useGlobalKeybindings() {
           e.preventDefault();
           usePanelStore.getState().toggleDock();
         }
+        // Show/hide the Assistant from anywhere, the composer, an editor and a terminal included
+        // (the terminal hands the key over: see `use-terminal.ts`).
+        if (m(e, "open-assistant")) {
+          e.preventDefault();
+          toggleAssistant({ focusComposer: true });
+          return;
+        }
         // The composer holds focus for most of a chat session, so the transcript
         // jumps have to survive this early return or they are unreachable.
         dispatchChatNav(e, m);
@@ -225,6 +233,14 @@ export function useGlobalKeybindings() {
       if (match(e, "toggle-pin-tab")) { e.preventDefault(); togglePinActiveTab(); return; }
       if (match(e, "close-saved-tabs")) { e.preventDefault(); bulkCloseInFocusedPanel("saved"); return; }
       if (match(e, "close-all-tabs")) { e.preventDefault(); bulkCloseInFocusedPanel("all"); return; }
+
+      // Show/hide the Assistant's side panel. A toggle, unlike the palette's "PPM Assistant",
+      // which only ever opens it.
+      if (match(e, "open-assistant")) {
+        e.preventDefault();
+        toggleAssistant({ focusComposer: true });
+        return;
+      }
 
       // Tab cycling
       if (match(e, "next-tab") || match(e, "prev-tab")) {
