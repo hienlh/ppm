@@ -253,7 +253,7 @@ impl Handshake {
         let counts = self.path != Path::Tunnel;
         let hello = parse_plain_frame(frame).and_then(|json| parse_viewer(json.as_bytes()));
         let (v, path, client_eph) = match hello {
-            Ok(ViewerMsg::Hello { v, path, client_eph }) => (v, path, client_eph),
+            Ok(ViewerMsg::Hello { v, path, client_eph, .. }) => (v, path, client_eph),
             Ok(_) => return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, counts, "first frame was not hello")),
             Err(e) => return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, counts, e)),
         };

@@ -609,6 +609,12 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 pacer.keyframe_requested();
                 screen.keyframe();
             }
+            // Only ever the first message after a relay sign-in that asked for it (`relay_pipe`).
+            ViewerMsg::Reclaim {} => {
+                log("closing the viewer: reclaim inside a session");
+                out.msg(&ServiceMsg::Bye { reason: ByeReason::Protocol });
+                return ByeReason::Protocol;
+            }
             ViewerMsg::Hello { .. } | ViewerMsg::Auth { .. } | ViewerMsg::EnrollBegin { .. } | ViewerMsg::EnrollFinish { .. } | ViewerMsg::Resume { .. } => {
                 log("closing the viewer: handshake message inside a session");
                 out.msg(&ServiceMsg::Bye { reason: ByeReason::Protocol });
@@ -618,7 +624,8 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     }
 }
 
-fn open(g: &mut Grant, frame: &[u8]) -> Result<ViewerMsg, String> {
+/// One sealed control frame of `g`'s connection, parsed.
+pub fn open(g: &mut Grant, frame: &[u8]) -> Result<ViewerMsg, String> {
     if frame.len() > MAX_VIEWER_FRAME {
         return Err("frame too large".into());
     }

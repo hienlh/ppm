@@ -6,6 +6,7 @@ pub mod admin_pipe;
 pub mod audio_capture;
 pub mod capture;
 pub mod clipboard;
+pub mod console_reclaim;
 pub mod cursor;
 pub mod desktop;
 pub mod dev_mode;

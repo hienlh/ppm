@@ -6,6 +6,12 @@
 //! D8), held by `the_lock_exception_is_one_call_in_one_function` and
 //! `the_console_is_locked_only_when_a_viewer_sends_lock`.
 //!
+//! A second exception, pending the owner's decision (ppm/204, security design D8): the relay may
+//! bring the relay client's own session back to the console, from one function
+//! (`bring_session_to_console` in `windows/console_reclaim.rs`), reached only from a viewer's sealed
+//! `reclaim` after a fresh sign-in. Held by `the_reclaim_exception_is_one_call_in_one_function` and
+//! `a_session_is_moved_to_the_console_only_when_a_viewer_sends_reclaim`.
+//!
 //! The scripts get the same treatment: registry writes only of `SoftwareSASGeneration`, only in the scripts that set or restore it
 //! set or restored, start-mode changes only in the installers and `set-start-mode.ps1`, and service recovery
 //! actions only for the real install (`-Real`, an owner decision), in one shared helper.
@@ -59,11 +65,19 @@ fn runtime_code_never_touches_sessions_displays_registry_or_other_programs() {
         let text = fs::read_to_string(file).unwrap().to_ascii_lowercase();
         // The launcher starts the installed core; `the_launcher_starts_only_an_installed_core` holds it to that.
         let is_launcher = file.ends_with("src/windows/launcher.rs") || file.ends_with("src\\windows\\launcher.rs");
+        // The reclaim exception's own name contains "tscon": held by `reclaim_exception_holds`.
+        let text = text.replace("wtsconnectsessionw", "");
+        if let Err(e) = reclaim_exception_holds(file, &fs::read_to_string(file).unwrap()) {
+            hits.push(e);
+        }
         for word in FORBIDDEN_IN_RUNTIME {
             if is_launcher && matches!(*word, "std::process::Command" | "Command::new") {
                 continue;
             }
             // Held to one call in one function by `lock_exception_holds` below, file by file.
+            if *word == "WTSConnectSession" {
+                continue;
+            }
             if *word == "LockWorkStation" {
                 if let Err(e) = lock_exception_holds(file, &fs::read_to_string(file).unwrap()) {
                     hits.push(e);
@@ -239,6 +253,100 @@ fn lock_exception_holds(file: &Path, text: &str) -> Result<(), String> {
         return Err(format!("{}: LockWorkStation is called outside lock_workstation", file.display()));
     }
     Ok(())
+}
+
+/// `WTSConnectSessionW` stays forbidden everywhere but `src/windows/console_reclaim.rs`, where it is
+/// declared once and called exactly once, inside `bring_session_to_console` (security design D8,
+/// second exception, pending the owner's decision). The name appears nowhere else, not even in
+/// comments, and no other spelling of it (`WinStationConnect`, the command-line tool) anywhere.
+fn reclaim_exception_holds(file: &Path, text: &str) -> Result<(), String> {
+    let mentions = text.to_ascii_lowercase().matches("wtsconnectsession").count();
+    let is_home = file.ends_with("src/windows/console_reclaim.rs") || file.ends_with("src\\windows\\console_reclaim.rs");
+    if !is_home {
+        return if mentions == 0 { Ok(()) } else { Err(format!("{} mentions WTSConnectSession (only console_reclaim.rs may)", file.display())) };
+    }
+    let code = code_only(text);
+    let (declared, calls): (Vec<usize>, Vec<usize>) = word_positions(&code, "WTSConnectSessionW").into_iter().partition(|&i| is_definition(&code, i));
+    let declaration_ok = declared.len() == 1 && code[declared[0]..].starts_with("WTSConnectSessionW(LogonId: u32, TargetLogonId: u32, pPassword: *const u16, bWait: i32) -> i32;");
+    if mentions != 2 || !declaration_ok || calls.len() != 1 {
+        return Err(format!("{}: WTSConnectSessionW must be declared once and called once, and named nowhere else (mentions {mentions}, declared {}, called {})", file.display(), declared.len(), calls.len()));
+    }
+    let body = fn_body(&code, "bring_session_to_console").map_err(|e| format!("{}: bring_session_to_console: {e}", file.display()))?;
+    if !body.contains(&calls[0]) {
+        return Err(format!("{}: WTSConnectSessionW is called outside bring_session_to_console", file.display()));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_reclaim_exception_is_one_call_in_one_function() {
+    let home = crate_dir().join("src").join("windows").join("console_reclaim.rs");
+    assert_eq!(reclaim_exception_holds(&home, &fs::read_to_string(&home).unwrap()), Ok(()), "the real file");
+    let decl = "extern \"system\" {\n    fn WTSConnectSessionW(LogonId: u32, TargetLogonId: u32, pPassword: *const u16, bWait: i32) -> i32;\n}\n";
+    let good = format!("{decl}pub fn bring_session_to_console(s: u32, c: u32) -> Result<(), String> {{\n    if unsafe {{ WTSConnectSessionW(s, c, std::ptr::null(), 1) }} != 0 {{ Ok(()) }} else {{ Err(String::new()) }}\n}}\n");
+    assert_eq!(reclaim_exception_holds(&home, &good), Ok(()));
+    let elsewhere = format!("{decl}pub fn bring_session_to_console(s: u32, c: u32) -> Result<(), String> {{\n    Ok(())\n}}\nfn sneaky() {{\n    unsafe {{ WTSConnectSessionW(1, 2, std::ptr::null(), 1) }};\n}}\n");
+    assert!(reclaim_exception_holds(&home, &elsewhere).is_err(), "a call outside bring_session_to_console");
+    let twice = good.replace("Err(String::new())", "{ unsafe { WTSConnectSessionW(s, c, std::ptr::null(), 1) }; Err(String::new()) }");
+    assert!(reclaim_exception_holds(&home, &twice).is_err(), "a second call");
+    let other = crate_dir().join("src").join("windows").join("worker.rs");
+    assert!(reclaim_exception_holds(&other, "// calls WTSConnectSessionW\n").is_err(), "another file, even a comment");
+    assert_eq!(reclaim_exception_holds(&other, "fn nothing() {}\n"), Ok(()));
+}
+
+/// The chain from the viewer's `reclaim` to the console (ppm/204): `take_reclaim` (in the relay's
+/// door only) checks the first sealed message is `ViewerMsg::Reclaim` before it calls
+/// `host.bring_back()`, the one `bring_back` implementation calls `bring_session_to_console`, and
+/// none of the three is reached from anywhere else.
+fn reclaim_chain_holds(files: &[(String, String)]) -> Result<(), String> {
+    let find = |name: &str| -> Vec<(String, usize)> {
+        files.iter().flat_map(|(p, code)| word_positions(code, name).into_iter().filter(|&at| !is_definition(code, at)).map(move |at| (p.clone(), at))).collect()
+    };
+    let code_of = |path: &str| files.iter().find(|(p, _)| p == path).map(|(_, c)| c.as_str()).ok_or(format!("no {path}"));
+    // bring_session_to_console: once, inside relay_pipe's `bring_back`.
+    let uses = find("bring_session_to_console");
+    let uses: Vec<_> = uses.into_iter().filter(|(p, at)| !(p == "windows/relay_pipe.rs" && code_of(p).unwrap()[..*at].trim_end().ends_with("console_reclaim::{"))).collect();
+    let [(path, at)] = uses.as_slice() else { return Err(format!("bring_session_to_console is used {} times; only once, in relay_pipe's bring_back", uses.len())) };
+    if path != "windows/relay_pipe.rs" || !fn_body(code_of(path)?, "bring_back")?.contains(at) {
+        return Err(format!("bring_session_to_console is used in {path}, outside relay_pipe's bring_back"));
+    }
+    // bring_back: called once, in reclaim.rs, inside take_reclaim and after the Reclaim check.
+    let uses = find("bring_back");
+    let [(path, at)] = uses.as_slice() else { return Err(format!("bring_back is called {} times; only once, in take_reclaim", uses.len())) };
+    let code = code_of("reclaim.rs")?;
+    let body = fn_body(code, "take_reclaim")?;
+    if path != "reclaim.rs" || !body.contains(at) {
+        return Err(format!("bring_back is called in {path}, outside take_reclaim"));
+    }
+    let check = code[body.clone()].find("ViewerMsg::Reclaim").map(|n| body.start + n).ok_or("take_reclaim never checks for ViewerMsg::Reclaim")?;
+    if check > *at {
+        return Err("take_reclaim calls bring_back before checking for ViewerMsg::Reclaim".into());
+    }
+    // take_reclaim: called once, from the relay's door.
+    let uses = find("take_reclaim");
+    let uses: Vec<_> = uses.into_iter().filter(|(p, at)| !(p == "windows/relay_pipe.rs" && code_of(p).unwrap()[*at..].starts_with("take_reclaim, ReclaimHost"))).collect();
+    let [(path, _)] = uses.as_slice() else { return Err(format!("take_reclaim is called {} times; only once, from the relay", uses.len())) };
+    if path != "windows/relay_pipe.rs" {
+        return Err(format!("take_reclaim is called from {path}, not the relay"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_session_is_moved_to_the_console_only_when_a_viewer_sends_reclaim() {
+    let files = src_code();
+    assert_eq!(reclaim_chain_holds(&files), Ok(()), "the real crate");
+    let with = |path: &str, extra: &str| {
+        let mut f = files.clone();
+        f.iter_mut().find(|(p, _)| p == path).unwrap().1.push_str(extra);
+        f
+    };
+    // The service bringing a session back on its own, say when a viewer connects: refused.
+    assert!(reclaim_chain_holds(&with("windows/service.rs", "\nfn on_connect() { let _ = crate::windows::console_reclaim::bring_session_to_console(1, 2); }\n")).is_err());
+    // Another path into the host's bring_back: refused.
+    assert!(reclaim_chain_holds(&with("session_loop.rs", "\nfn on_timeout(h: &dyn ReclaimHost) { let _ = h.bring_back(); }\n")).is_err());
+    // take_reclaim reached from anywhere but the relay: refused.
+    assert!(reclaim_chain_holds(&with("windows/net.rs", "\nfn direct() { take_reclaim(); }\n")).is_err());
 }
 
 #[test]

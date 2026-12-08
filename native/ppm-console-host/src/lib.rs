@@ -42,6 +42,7 @@ pub mod path_lockout;
 pub mod peer;
 pub mod protocol;
 pub mod quality;
+pub mod reclaim;
 pub mod relay_framing;
 pub mod sealed_frame;
 pub mod service_messages;
