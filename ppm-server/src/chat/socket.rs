@@ -5474,6 +5474,11 @@ impl Turn {
         let mut progressed=false;
         let mut retries=0usize;
         let mut auth_retries=0usize;
+        // G20: the API refused an image the transcript replays. `strip_pass` is where the next attempt starts in
+        // `image_strip::PASSES` (kept across attempts, as TS keeps `stripPass`); `strip_pending` says the retry that is
+        // now due closes the CLI and rewrites the transcript first.
+        let mut strip_pass=0usize;
+        let mut strip_pending=false;
         // Accounts refused this turn, so a switch moves to one that has not said no yet.
         let mut usage_limited=Vec::<String>::new();
         let mut rate_limited=Vec::<String>::new();
@@ -5659,11 +5664,44 @@ impl Turn {
                 }
                 _=async {match retry_at{Some(at)=>tokio::time::sleep_until(at).await,None=>std::future::pending().await}}=>{
                     retry_at=None;
+                    if std::mem::take(&mut strip_pending){
+                        // The CLI is closed (and gone) before the file it appends to is rewritten: a rewrite under a
+                        // live CLI drops what it writes meanwhile and breaks the parentUuid chain.
+                        let _ = conn.cancel().await;
+                        let mut last=None::<super::image_strip::Stripped>;
+                        while strip_pass<super::image_strip::PASSES.len(){
+                            let pass=&super::image_strip::PASSES[strip_pass];
+                            strip_pass+=1;
+                            self.emit(super::image_strip::status_event(pass));
+                            let (cwd,id)=(self.cwd.to_string_lossy().into_owned(),self.id.clone());
+                            let done=tokio::task::spawn_blocking(move||super::image_strip::strip_session_images(&cwd,&id,pass)).await.map_err(io::Error::other)?;
+                            // A pass that removed nothing is not a retry. A refused rewrite says nothing about what the
+                            // file holds, so it stops here rather than escalate to delete more than the evidence justifies.
+                            let stop=done.removed>0||done.failed;
+                            last=Some(done);
+                            if stop{break;}
+                        }
+                        if !last.as_ref().is_some_and(|s|s.removed>0){
+                            let reason=last.map(|s|s.reason).filter(|r|!r.is_empty()).unwrap_or_else(||"no images left to remove".to_owned());
+                            let message=super::image_strip::nothing_removed_message(&reason);
+                            self.last_error=Some(message.clone());self.emit(json!({"type":"error","message":message}));
+                            self.record_provider_stop(&message,Some("error_during_execution")).await?;
+                            if !answer.is_empty() || !tools.is_empty() {
+                                let (id,user,recorded_turn,answer,tools)=(self.id.clone(),std::mem::take(&mut active_content),turn.clone(),std::mem::take(&mut answer),std::mem::take(&mut tools));
+                                api::db(self.server.clone(),move|db|{super::recovery::record(db,&id,&recorded_turn,&user,&answer,&tools)?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
+                            }
+                            if let Some(spy) = nested_spy.as_mut() {
+                                for child in spy.stop_all() { self.emit(child); }
+                            }
+                            self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":"error_during_execution"}));return Ok(())
+                        }
+                    } else {
+                        drop(conn);
+                    }
                     let mut args:Vec<&str>=retry_args.iter().map(String::as_str).collect();
                     if self.started && super::history::transcript_path(&self.cwd.to_string_lossy(),&self.id).is_ok_and(|p|p.is_file()){
                         if let Some(flag)=args.iter_mut().find(|arg|**arg=="--session-id"){*flag="--resume";}
                     }
-                    drop(conn);
                     let _ = gate_cancel.0.send(true);
                     let (next_cancel_tx, next_cancel_rx) = tokio::sync::watch::channel(false);
                     gate_cancel = GateCancelOnDrop(next_cancel_tx);
@@ -6715,6 +6753,13 @@ impl Turn {
                         if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
                         if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
                         if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);self.preview.lock().unwrap().context.saw_call(&f);}
+                        // G20: the API refused an image the transcript replays every turn, so retrying the same bytes
+                        // cannot succeed. The retry that follows closes the CLI, takes images out of the transcript pass
+                        // by pass and sends the turn again (`image_strip`); when none can go it says so and ends the turn.
+                        if kind=="assistant" && crate::accounts::retry::is_image_limit_rejection(&f){
+                            strip_pending=true;retry_at=Some(tokio::time::Instant::now());
+                            continue 'frames;
+                        }
                         // An API error the account path above did not take (`billing_error`, `invalid_request`, a
                         // refusal, anything on a turn with no PPM account): TS shows its hint and ends the turn in
                         // error, and skips the frame's own text.

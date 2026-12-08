@@ -138,6 +138,36 @@ for line in sys.stdin:
             send({"type":"assistant","session_id":session,"message":use,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None})
             blocks=[{"type":"text","text":"MsgID,UserID\n1,U1"},{"type":"text","text":"two"}]
             send({"type":"user","session_id":session,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"fixture-mcp","content":blocks,"is_error":False}]},"uuid":str(uuid.uuid4()),"parent_tool_use_id":None})
+        # ppm/68: an image the API refuses stays in the transcript the CLI replays, so the same refusal comes back on every
+        # try until the server takes the image out of the file. `tool`: an oversized image in a tool result (the first strip
+        # pass takes it); `attach`: a small attachment (only the last pass, which takes in-range images too); `none`: no
+        # image in the transcript, so no pass finds anything to remove.
+        image_marker=next((m for m in ("fixture-image-tool","fixture-image-attach","fixture-image-none") if m in prompt),None)
+        if image_marker:
+            import base64, struct
+            def png(w,h):
+                return base64.b64encode(b"\x89PNG\r\n\x1a\n"+struct.pack(">I",13)+b"IHDR"+struct.pack(">II",w,h)+bytes(12)).decode()
+            poisoned=base/("image-poisoned-"+session)
+            if image_marker!="fixture-image-none" and not poisoned.exists():
+                poisoned.touch()
+                if image_marker=="fixture-image-tool":
+                    held={"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"fixture-img","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":png(2500,100)}}]}]}}
+                else:
+                    held={"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":png(40,30)}}]}}
+                with target.open("a") as transcript:
+                    transcript.write(json.dumps(held)+"\n")
+            def has_image(node):
+                if isinstance(node,dict): return node.get("type")=="image" or any(has_image(v) for k,v in node.items() if k!="toolUseResult")
+                if isinstance(node,list): return any(has_image(v) for v in node)
+                return False
+            replayed=any(has_image(json.loads(line)) for line in target.read_text().splitlines() if line.strip())
+            if replayed or image_marker=="fixture-image-none":
+                message["content"][0]["text"]="An image in the conversation exceeds the dimension limit for many-image requests (2000px). Start a new session with fewer images."
+                answer["error"]="invalid_request"
+                answer["isApiErrorMessage"]=True
+                send(answer)
+                send({"type":"result","subtype":"success","session_id":session,"uuid":str(uuid.uuid4()),"is_error":False,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"result":message["content"][0]["text"],"total_cost_usd":0,"usage":message["usage"],"modelUsage":{},"permission_denials":[]})
+                continue
         switch=next((kind for kind in ("429","401","limit","mid","approval","steer","delta") if "fixture-switch-"+kind in prompt),None)
         if switch and key!="fixture-bob":
             if switch=="delta":
