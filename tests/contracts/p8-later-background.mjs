@@ -4,8 +4,8 @@
 // ended (socket.rs `if !live_tasks.is_empty(){continue;}`), so a chat showed "1 queued · sent when the AI is ready"
 // for as long as the task ran.
 // Also checked: the task's end still reaches the same chat once, after the queued messages ran.
-// And, apart from the comparison: TS refuses a REST message whose next turn already belongs to someone else
-// (`BUSY_QUEUED`), which Rust does not do yet (known gap G14, ppm/43).
+// And: a REST message whose next turn already belongs to someone else is refused (`BUSY_QUEUED`, G14), and so is one
+// asking for other picks while a background task lives in the CLI (`BUSY_BACKGROUND_WORK`, G16); both fixed in ppm/43.
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { PORTS, call, check, finish, tokens } from "/contracts/basic-lib.mjs";
 
@@ -98,7 +98,7 @@ for (const side of ["ts", "rs"]) {
   o.queueEmpty = !lastQueue || lastQueue.queue.length === 0;
   chat.ws.close();
 
-  // G14 (ppm/43): a REST message behind a running turn whose next turn a person's `later` message already holds.
+  // G14: a REST message behind a running turn whose next turn a person's `later` message already holds.
   const gtag = `g14-${side}`;
   for (const f of ["bg-open", "bg-turn-release", "bg-release"]) rmSync(`/scratch/${f}-${gtag}`, { force: true });
   const g = await openChat(side, "g14");
@@ -109,9 +109,9 @@ for (const side of ["ts", "rs"]) {
   writeFileSync(`/scratch/bg-turn-release-${gtag}`, "1");
   await waitFor(() => texts(g.frames).includes("ok:g14-person"), "g14 person ran", 8000);
   await waitFor(() => gap[side] !== 202 || texts(g.frames).includes("ok:g14-rest"), "g14 rest ran", 8000);
-  // G16 (ppm/43): the turn is over, its background task runs, and a REST message asks for another effort than the
-  // CLI was started with. TS refuses it (the CLI would have to restart, killing the task); Rust queues it.
-  await waitFor(() => g.dones() >= 3, "g14 turns done", 5000);
+  // G16: the turn is over, its background task runs, and a REST message asks for another effort than the CLI was
+  // started with. It is refused: the CLI would have to restart, killing the task.
+  await waitFor(() => g.dones() >= (gap[side] === 202 ? 3 : 2), "g14 turns done", 5000);
   gap16[side] = await g.rest("g16-picks", { effort: "low" });
   writeFileSync(`/scratch/bg-release-${gtag}`, "1");
   await waitFor(() => texts(g.frames).includes(`bg-followup:${gtag}`), "g14 followup", 8000);
@@ -154,8 +154,8 @@ for (const side of ["ts", "rs"]) {
 }
 check("ts and rs agree", JSON.stringify(outcome.ts) === JSON.stringify(outcome.rs), outcome.ts, outcome.rs);
 
-// Known gap G14 / ppm/43, kept out of the comparison until ppm/43 lands: then require gap.rs === gap.ts.
-check("ts: a REST message behind a turn already queued for a person is refused (BUSY_QUEUED)", gap.ts === "409 BUSY_QUEUED", gap.ts);
-console.log(`KNOWN GAP G14 / ppm/43: REST behind a person's queued turn — ts=${JSON.stringify(gap.ts)} rs=${JSON.stringify(gap.rs)}${gap.rs === gap.ts ? " (now agrees: drop this mark)" : ""}`);
-console.log(`KNOWN GAP G16 / ppm/43: REST with its own picks while a background task runs — ts=${JSON.stringify(gap16.ts)} rs=${JSON.stringify(gap16.rs)}${gap16.rs === gap16.ts ? " (now agrees: drop this mark)" : ""}`);
+for (const side of ["ts", "rs"]) {
+  check(`${side}: a REST message behind a turn already queued for a person is refused (G14)`, gap[side] === "409 BUSY_QUEUED", gap[side]);
+  check(`${side}: a REST message with its own picks while a background task runs is refused (G16)`, gap16[side] === "409 BUSY_BACKGROUND_WORK", gap16[side]);
+}
 finish("p8-later-background");

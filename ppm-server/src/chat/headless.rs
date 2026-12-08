@@ -70,13 +70,49 @@ pub(crate) async fn send_rest(s: Server, project: String, id: String, codex: boo
         let status = if text == "TOO_MANY_HEADLESS_TURNS" { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::CONFLICT };
         return Err(api::Failure(status, text));
     }
-    match handle.submit(msg) {
-        Ok(queued) => Ok(queued),
-        Err(e) => {
-            s.headless.release(OWNER, &id);
-            Err(api::Failure(StatusCode::CONFLICT, e.to_string()))
-        }
+    let admitted: Result<bool, api::Failure> = async {
+        prepare_picks(&s, &id, codex, &mut msg).await?;
+        handle.submit_admitted(msg).await.map_err(|e| api::Failure(StatusCode::CONFLICT, e.to_string()))
     }
+    .await;
+    if admitted.is_err() {
+        s.headless.release(OWNER, &id);
+    }
+    admitted
+}
+
+/// TS `overridesDiffer`: the message asks for a model, effort or thinking other than the chat's own.
+fn picks_differ(db: &rusqlite::Connection, id: &str, msg: &Value) -> rusqlite::Result<bool> {
+    let (model, effort) = super::session_picks::stored(db, id)?;
+    if super::session_picks::given_model(&msg["model"]).is_some_and(|m| Some(m) != model.as_deref())
+        || super::session_picks::valid_effort(&msg["effort"]).is_some_and(|e| Some(e) != effort.as_deref())
+    {
+        return Ok(true);
+    }
+    match msg["thinking"].as_bool() {
+        Some(on) => Ok(Some(super::session_thinking::budget_of(on)) != super::session_thinking::stored(db, id)?),
+        None => Ok(false),
+    }
+}
+
+/// TS `startHeadlessTurn` before delivery. A Claude chat's actor judges other picks as the message reaches it
+/// (`_picksDiffer`: refused while its CLI cannot take them) and keeps them only once the message is let in; a Codex chat
+/// keeps them now.
+async fn prepare_picks(s: &Server, id: &str, codex: bool, msg: &mut Value) -> Result<(), api::Failure> {
+    let row = id.to_owned();
+    let picks = json!({"model":msg["model"],"effort":msg["effort"],"thinking":msg["thinking"]});
+    let differ = api::db(s.clone(), move |db| {
+        if codex {
+            super::session_picks::store_from_message(db, &row, &picks)?;
+            return Ok(false);
+        }
+        Ok(picks_differ(db, &row, &picks)?)
+    })
+    .await?;
+    if differ {
+        msg["_picksDiffer"] = json!(true);
+    }
+    Ok(())
 }
 
 pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
@@ -161,16 +197,14 @@ pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
         }
     }
     // TS `persistHeadlessTurnOverrides`: an extension's model, effort and thinking picks are kept for the chat as the
-    // socket keeps a message's.
-    {
-        let row = id.clone();
-        let picks = json!({"model":p["model"],"effort":p["effort"],"thinking":p["thinking"]});
-        api::db(s.clone(), move |db| Ok(super::session_picks::store_from_message(db, &row, &picks)?))
-            .await
-            .map_err(|e| e.1)?;
-    }
+    // socket keeps a message's, once its place is taken and its picks are let in (`prepare_picks`).
     s.headless.reserve(&owner, &id)?;
-    let queued = match handle.submit(msg) {
+    let admitted: storage::Result<bool> = async {
+        prepare_picks(&s, &id, codex, &mut msg).await.map_err(|e| e.1)?;
+        handle.submit_admitted(msg).await
+    }
+    .await;
+    let queued = match admitted {
         Ok(q) => q,
         Err(e) => {
             s.headless.release(&owner, &id);
@@ -179,3 +213,7 @@ pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
     };
     Ok(json!({"sessionId":session,"queued":queued}))
 }
+
+#[cfg(test)]
+#[path = "headless_busy_tests.rs"]
+mod busy_tests;
