@@ -17,6 +17,7 @@ pub fn ensure(db: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_turn_usage_session ON turn_usage(session_id, id);
          CREATE TABLE IF NOT EXISTS approval_pattern_tallies(project_key TEXT NOT NULL, kind TEXT NOT NULL, pattern TEXT NOT NULL, approvals INTEGER NOT NULL DEFAULT 0, last_at INTEGER NOT NULL, PRIMARY KEY(project_key, kind, pattern));",
     )?;
+    crate::chat::session_worktree::ensure(db)?;
     if !db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='default_tag_id'")?.exists([])? {
         db.execute_batch("ALTER TABLE projects ADD COLUMN default_tag_id INTEGER REFERENCES project_tags(id) ON DELETE SET NULL;")?;
     }

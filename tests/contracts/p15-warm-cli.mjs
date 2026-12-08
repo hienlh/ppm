@@ -907,6 +907,128 @@ assert.deepEqual(qtRan.ts, ["HOLD:qt1"], `no message taken back ever ran: ${JSON
 for (const s of sides) { qt.chats[s.name].close(); qtOther[s.name].close(); }
 console.log("PASS no message taken back reaches the CLI as a turn on either server");
 
+// 7. A chat that runs in a git worktree of its own (ppm/46, G12 c3): the first message asks for one (`worktree`), the CLI is
+// started with `--worktree <name>` once, the chat is told where it works (`session_worktree`, again on `ready`), the
+// record is kept (`session_worktrees`) and the chat list carries it. Each server gets a name of its own, so the two
+// sides never meet in the one repository; frames and rows are compared with the name, folder and id masked.
+const wtProj = "/scratch/warm-wt-proj";
+mkdirSync(wtProj, { recursive: true });
+for (const args of [["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"]]) {
+  const r = Bun.spawnSync(["git", "-C", wtProj, ...args]);
+  assert.equal(r.exitCode, 0, r.stderr.toString());
+}
+for (const s of sides) assert.equal((await s.api("/api/projects", "POST", { name: "warmwt", path: wtProj }))[0], 201);
+const wtName = (s) => "chat-wt-" + s.name;
+const wtPath = (s) => wtProj + "/.claude/worktrees/" + wtName(s);
+const wtMasked = {};
+const mask = (s, v) => JSON.parse(JSON.stringify(v).replaceAll(wtProj, "<proj>").replaceAll(wtName(s), "<name>").replaceAll(wtMasked[s.name] ?? "-", "<id>"));
+const wtNew = async (label) => {
+  const made = await both(async (s) => {
+    const [st, body] = await s.api("/api/project/warmwt/chat/sessions", "POST", { providerId: "claude", title: label });
+    assert.equal(st, 201, JSON.stringify(body));
+    return body.data.id;
+  });
+  const opened = await both((s) => openChat(s, "warmwt", made[s.name]));
+  return { made, opened };
+};
+const wtFrames = (chat) => chat.events.filter((e) => e.type === "session_worktree");
+const wtSpawns = (id) => lines("/scratch/warm-spawns.jsonl").filter((r) => r.session === id);
+const WT_FRAME = { type: "session_worktree", sessionId: "<id>", worktree: { name: "<name>", path: "<proj>/.claude/worktrees/<name>", branch: "worktree-<name>" } };
+
+// 7a. A new chat asks for a worktree on its first message.
+const wt1 = await wtNew("worktree");
+for (const s of sides) wtMasked[s.name] = wt1.made[s.name];
+for (const s of sides) wt1.opened[s.name].send("first", { worktree: wtName(s) });
+await both((s) => wt1.opened[s.name].done(1));
+for (const s of sides) {
+  const spawn = wtSpawns(wt1.made[s.name]);
+  assert.equal(spawn.length, 1, s.name + ": " + JSON.stringify(spawn));
+  assert.equal(spawn[0].worktree, wtName(s), s.name + ": the first spawn did not carry --worktree");
+  assert.equal(spawn[0].cwd, wtPath(s), s.name + ": " + JSON.stringify(spawn[0]));
+}
+console.log("PASS both servers started the new chat's CLI with --worktree <name>");
+const frames1 = await both(async (s) => wtFrames(wt1.opened[s.name]).map((f) => mask(s, f)));
+assert.deepEqual(frames1.rs, frames1.ts, "session_worktree frames: rs " + JSON.stringify(frames1.rs) + " vs ts " + JSON.stringify(frames1.ts));
+assert.deepEqual(frames1.ts[0], WT_FRAME);
+console.log("PASS both servers told the chat which worktree it runs in");
+
+// 7b. The next turn goes into the same process, and a later message's `worktree` changes nothing.
+for (const s of sides) wt1.opened[s.name].send("second", { worktree: "chat-wt-late-" + s.name });
+await both((s) => wt1.opened[s.name].done(2));
+for (const s of sides) {
+  const id = wt1.made[s.name];
+  const p = lines("/scratch/warm-capture-" + id + ".jsonl").map((r) => r.pid);
+  assert.equal(p.length, 2, s.name + ": " + JSON.stringify(p));
+  assert.equal(p[1], p[0], s.name + ": the worktree flag made the kept CLI a stranger to the second turn");
+  assert.equal(wtSpawns(id).length, 1, s.name + ": a second CLI was started");
+}
+console.log("PASS both servers kept the worktree chat's process for its next turn");
+const frames2 = await both(async (s) => wtFrames(wt1.opened[s.name]).map((f) => mask(s, f)));
+assert.deepEqual(frames2.rs, frames2.ts, "session_worktree frames after turn 2: rs " + JSON.stringify(frames2.rs) + " vs ts " + JSON.stringify(frames2.ts));
+assert(frames2.ts.every((f) => f.worktree.name === "<name>"), JSON.stringify(frames2.ts));
+
+// 7c. A socket that joins later is told on `ready`.
+const wtLate = await both((s) => openChat(s, "warmwt", wt1.made[s.name]));
+for (const s of sides) wtLate[s.name].raw({ type: "ready" });
+await until("both greeted the late socket's ready", () => sides.every((s) => wtFrames(wtLate[s.name]).length >= 1));
+const lateFrames = await both(async (s) => wtFrames(wtLate[s.name]).map((f) => mask(s, f)));
+assert.deepEqual(lateFrames.rs, lateFrames.ts, "ready replay: rs " + JSON.stringify(lateFrames.rs) + " vs ts " + JSON.stringify(lateFrames.ts));
+assert.deepEqual(lateFrames.ts, [WT_FRAME]);
+for (const s of sides) wtLate[s.name].close();
+console.log("PASS both servers replayed the worktree on ready");
+
+// 7d. The chat list carries it (null for a chat with none), and the record is kept once.
+const wtPlain = await wtNew("no worktree");
+for (const s of sides) wtPlain.opened[s.name].send("plain");
+await both((s) => wtPlain.opened[s.name].done(1));
+const listed = await both(async (s) => {
+  const [st, body] = await s.api("/api/project/warmwt/chat/sessions");
+  assert.equal(st, 200, JSON.stringify(body));
+  const row = (id) => body.data.sessions.find((r) => r.id === id);
+  return { worktree: mask(s, row(wt1.made[s.name]).worktree), plain: row(wtPlain.made[s.name]).worktree };
+});
+assert.deepEqual(listed.rs, listed.ts, "chat list: rs " + JSON.stringify(listed.rs) + " vs ts " + JSON.stringify(listed.ts));
+assert.deepEqual(listed.ts, { worktree: WT_FRAME.worktree, plain: null });
+const wtRows = await both(async (s) => {
+  const db = new Database(join(s.home, s.dbFile), { readonly: true });
+  try {
+    return db.query("SELECT session_id, project_path, path, branch FROM session_worktrees ORDER BY session_id").all().map((r) => mask(s, r));
+  } finally { db.close(); }
+});
+assert.deepEqual(wtRows.rs, wtRows.ts, "session_worktrees: rs " + JSON.stringify(wtRows.rs) + " vs ts " + JSON.stringify(wtRows.ts));
+assert.deepEqual(wtRows.ts, [{ session_id: "<id>", project_path: "<proj>", path: "<proj>/.claude/worktrees/<name>", branch: "worktree-<name>" }]);
+console.log("PASS both servers listed the worktree and kept one row for it");
+
+// 7e. The chat's history is read from the worktree's folder.
+const wtHistory = await both(async (s) => {
+  const [st, body] = await s.api("/api/project/warmwt/chat/sessions/" + wt1.made[s.name] + "/messages?providerId=claude");
+  assert.equal(st, 200, JSON.stringify(body));
+  return body.data.messages.map((m) => [m.role, typeof m.content === "string" ? m.content : JSON.stringify(m.content).slice(0, 60)]);
+});
+assert.deepEqual(wtHistory.rs, wtHistory.ts, "history: rs " + JSON.stringify(wtHistory.rs) + " vs ts " + JSON.stringify(wtHistory.ts));
+assert(wtHistory.ts.length >= 4, "the worktree chat's two turns are read back: " + JSON.stringify(wtHistory.ts));
+console.log("PASS both servers read the worktree chat's history");
+
+// 7f. The project keeps its worktrees out of Source Control: one line in the repository's own exclude file, however many chats.
+const excludeFile = wtProj + "/.git/info/exclude";
+const excludeCount = () => readFileSync(excludeFile, "utf8").split("\n").filter((l) => l === "/.claude/worktrees/").length;
+await until("the exclude line", () => excludeCount() >= 1);
+assert.equal(excludeCount(), 1);
+console.log("PASS the project's worktrees are excluded from git once");
+
+// 7g. A name PPM does not make is ignored: no flag, no worktree.
+const wtBad = await wtNew("bad name");
+for (const s of sides) wtBad.opened[s.name].send("x", { worktree: "../evil" });
+await both((s) => wtBad.opened[s.name].done(1));
+for (const s of sides) {
+  const spawn = wtSpawns(wtBad.made[s.name]);
+  assert.equal(spawn.length, 1, s.name + ": " + JSON.stringify(spawn));
+  assert.equal(spawn[0].worktree, null, s.name + ": a refused name reached the CLI");
+  assert.deepEqual(wtFrames(wtBad.opened[s.name]), [], s.name + ": a refused name was reported as a worktree");
+}
+console.log("PASS both servers ignored a worktree name PPM does not make");
+for (const s of sides) for (const c of [wt1.opened[s.name], wtPlain.opened[s.name], wtBad.opened[s.name]]) c.close();
+
 // 6. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));

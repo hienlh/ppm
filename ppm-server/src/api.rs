@@ -430,7 +430,7 @@ pub fn upgrade_of(ws: MaybeUpgrade) -> Result<axum::extract::WebSocketUpgrade, R
 async fn agent_context(s: &Server, name: String, session: String) -> (Option<String>, crate::agent_transcript::Ctx) {
     let home = s.home.clone();
     let assistant = (name == crate::assistant::sessions::PROJECT).then(|| assistant_work_dir(&s.home).to_string_lossy().into_owned());
-    let (path, codex_dirs, recorded_project_path) = db(s.clone(), move |c| {
+    let (path, codex_dirs, recorded_project_path, worktree) = db(s.clone(), move |c| {
         let path = match assistant { Some(p) => Some(p), None => project_path(c, &name).ok() };
         let recorded: Option<String> = c
             .query_row(
@@ -439,11 +439,12 @@ async fn agent_context(s: &Server, name: String, session: String) -> (Option<Str
                 |r| r.get(0),
             )
             .ok();
-        Ok((path, crate::chat::codex_history::sessions_dirs(c, &session), recorded))
+        let worktree = crate::chat::session_worktree::get(c, &session).ok().flatten().map(|(_, r)| r);
+        Ok((path, crate::chat::codex_history::sessions_dirs(c, &session), recorded, worktree))
     })
     .await
     .unwrap_or_default();
-    (path, crate::agent_transcript::Ctx { codex_dirs, home: home.to_path_buf(), recorded_project_path })
+    (path, crate::agent_transcript::Ctx { codex_dirs, home: home.to_path_buf(), recorded_project_path, worktree })
 }
 
 pub async fn socket(

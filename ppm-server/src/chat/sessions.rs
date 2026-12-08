@@ -415,6 +415,12 @@ pub(crate) fn list_sessions_inner(
                         }
                     }
                 }
+                if found_jsonl.is_none() {
+                    // A chat that ran in one of the project's worktrees keeps its transcript under the worktree's folder.
+                    found_jsonl = resolve_claude_dir(&mut claude_dir_cache, &path)
+                        .and_then(|d| super::session_worktree::transcript_in_worktrees(&d, &row.live_id))
+                        .filter(exists);
+                }
                 let Some(jsonl) = found_jsonl else {
                     continue;
                 };
@@ -644,6 +650,12 @@ pub(crate) fn list_sessions_inner(
         .map(|r| r.json)
         .collect();
     add_spawn_links(db, name, &page_titles, &mut rows)?;
+    // The git worktree a chat runs in, null for one that has none (TS `getSessionWorktrees`).
+    let ids: Vec<String> = rows.iter().filter_map(|r| r["id"].as_str().map(str::to_owned)).collect();
+    let mut worktrees = super::session_worktree::get_many(db, &ids)?;
+    for row in &mut rows {
+        row["worktree"] = row["id"].as_str().and_then(|id| worktrees.remove(id)).unwrap_or(Value::Null);
+    }
     Ok(json!({"sessions": rows, "hasMore": more}))
 }
 

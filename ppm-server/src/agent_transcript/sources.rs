@@ -261,12 +261,16 @@ fn member(owned: &Owned, team: &str, member: &str) -> Resolved {
     if !short_name_ok(member, 64) {
         return Err(SourceError::InvalidMemberName);
     }
-    if pin_claude_session_dir(team, &owned.project_path).is_none() {
+    // A team is a session of its own; the recorded worktree is the owning session's, which is the team's in the usual case.
+    let worktree = owned.worktree.as_ref().filter(|_| team == owned.session_id);
+    let Some(pinned) = pin_claude_session_dir(team, &owned.project_path, worktree) else {
         return Err(SourceError::MemberNotFound);
-    }
-    // `resolveSessionDir`: the pinned JSONL sits at the project's own slug.
+    };
+    // `resolveSessionDir`: the pinned JSONL sits at the project's own slug, else in the worktree's.
     let root = claude_projects_root();
-    let dir = root.join(claude_slug(&owned.project_path)).join(team).join("subagents");
+    let at_project = root.join(claude_slug(&owned.project_path)).join(team);
+    let session_dir = if at_project.with_extension("jsonl").exists() { at_project } else { pinned };
+    let dir = session_dir.join("subagents");
     let Some((_, (entry, _))) = by_member(&dir).into_iter().find(|(n, _)| n == member) else {
         return Err(SourceError::MemberNotFound);
     };
