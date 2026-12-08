@@ -192,7 +192,7 @@ export function ChatFooterTools({
   };
   const ringTitle = [
     accountLabel,
-    agyRing && (model && /claude|gpt/i.test(model) ? "Claude and GPT models" : "Gemini models"),
+    agyRing?.group,
     windowTitle("5h", fiveHourPct, fiveHourResetsAt),
     windowTitle("Week", weekPct, weekResetsAt),
   ].filter(Boolean).join(" · ");

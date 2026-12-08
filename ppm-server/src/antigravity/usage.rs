@@ -693,7 +693,9 @@ fn write_stored_usage_db(db: &Connection, account_id: &str, usage: &Value) -> ru
     let last = query_latest_snapshot(db, id_opt)?;
     let extra_json = serialize_usage_extra(usage);
     if !has_snapshot_changed(usage, last.as_ref(), extra_json.as_deref()) {
-        if let Some(row) = last.filter(|_| id_opt.is_some()) {
+        // The ambient login's row too (TS `touchSnapshotTimestamp` needs an account id): an unchanged quota is
+        // still a fresh reading, or `get_or_fetch_usage` would take it for a stale one 11 minutes on.
+        if let Some(row) = last {
             db.execute(
                 "UPDATE claude_limit_snapshots SET recorded_at = datetime('now') WHERE id = ?1",
                 [row.id],
@@ -1021,6 +1023,9 @@ pub(crate) async fn sweep(s: &Server) {
     }
 }
 
+/// Deliberately unlike TS, which sweeps regardless and lets the fetch fail: with neither agy nor an Antigravity
+/// brain dir there is nothing to read, so nothing is spawned (docs/deviations.md). Checked every pass, so an agy
+/// installed while the server runs is read at the next one.
 fn can_read_quota(s: &Server) -> bool {
     #[cfg(test)]
     if test_source::registered(&s.home) {
@@ -1170,6 +1175,31 @@ mod tests {
         assert_eq!(scoped[1]["windowHours"], 5, "the 5-hour bucket came back as {}", scoped[1]);
         assert_eq!(scoped[1]["group"], "Claude and GPT models");
         assert!(close(&back["weekly"]["utilization"], 1.0 - 0.9910677075386047));
+    }
+
+    #[test]
+    fn an_unchanged_ambient_reading_refreshes_its_stored_time() {
+        let db = Connection::open_in_memory().unwrap();
+        let u = parsed(&recorded_reply());
+        write_stored_usage_db(&db, AMBIENT_ACCOUNT_KEY, &u).unwrap();
+        db.execute(
+            "UPDATE claude_limit_snapshots SET recorded_at = datetime('now', '-1 hours')",
+            [],
+        )
+        .unwrap();
+        // The next sweep reads the same quota: still one row, read just now, so not stale.
+        write_stored_usage_db(&db, AMBIENT_ACCOUNT_KEY, &u).unwrap();
+        let (rows, age_s): (i64, f64) = db
+            .query_row(
+                "SELECT count(*), max((julianday('now') - julianday(recorded_at)) * 86400) FROM claude_limit_snapshots",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert!(age_s < 60.0, "the stored reading is {age_s} s old");
+        let back = snapshot_to_usage(&query_latest_snapshot(&db, None).unwrap().unwrap());
+        assert!(!is_stale_reading(&back));
     }
 
     #[test]

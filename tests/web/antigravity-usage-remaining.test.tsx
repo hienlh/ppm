@@ -71,6 +71,7 @@ describe("the footer ring follows the chat's model", () => {
   it("a Gemini model, or none yet, reads the Gemini group", () => {
     for (const model of ["gemini-4-neon-high", "gemini-pro-orchestrator", null, undefined]) {
       const r = antigravityRingBuckets(usage(), model);
+      expect(r.group).toBe("Gemini models");
       expect(r.weekly?.utilization).toBeCloseTo(1 - 0.9910677075386047, 6);
       expect(r.session?.utilization).toBeCloseTo(1 - 0.970488429069519, 6);
     }
@@ -85,6 +86,7 @@ describe("the footer ring follows the chat's model", () => {
       const r = antigravityRingBuckets(u, model);
       expect(r.weekly?.utilization).toBe(0.4);
       expect(r.session?.utilization).toBe(0.1);
+      expect(r.group).toBe("Claude and GPT models");
     }
   });
 
