@@ -250,8 +250,12 @@ pub(crate) fn decode_reply(content: &str) -> (&str, Option<DecodedReply>) {
     }
 }
 
-/// Exact Rust twin of TS `chat-reply.ts::encodeReply`.
-pub(crate) fn encode_reply(content: &str, reply: &DecodedReply) -> String {
+/// The reference as TS `validateReply` returns it, keys in its order (a composer matches a refusal by this JSON).
+pub(crate) fn reply_json(reply: &DecodedReply) -> Value {
+    serde_json::from_str(&reply_fields(reply)).expect("reply fields are JSON")
+}
+
+fn reply_fields(reply: &DecodedReply) -> String {
     let mut fields = vec![
         "\"version\":1".to_owned(),
         format!("\"sessionId\":{}", serde_json::to_string(&reply.session_id).unwrap()),
@@ -265,7 +269,12 @@ pub(crate) fn encode_reply(content: &str, reply: &DecodedReply) -> String {
     fields.push(format!("\"timestamp\":{}", serde_json::to_string(&reply.timestamp).unwrap()));
     fields.push(format!("\"quote\":{}", serde_json::to_string(&reply.quote).unwrap()));
     fields.push(format!("\"truncated\":{}", reply.truncated));
-    let json = format!("{{{}}}", fields.join(","))
+    format!("{{{}}}", fields.join(","))
+}
+
+/// Exact Rust twin of TS `chat-reply.ts::encodeReply`.
+pub(crate) fn encode_reply(content: &str, reply: &DecodedReply) -> String {
+    let json = reply_fields(reply)
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
         .replace('&', "\\u0026");
