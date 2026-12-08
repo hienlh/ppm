@@ -236,6 +236,34 @@ mod tests {
         }
     }
 
+    fn sample_reply(session: &str, provider: &str) -> Value {
+        json!({"version":1,"sessionId":session,"providerId":provider,"messageId":"m-1","role":"assistant","timestamp":"2026-12-08T11:55:00.000Z","quote":"Muốn xem Messenger thì anh bấm Quay lại hai lần","truncated":false})
+    }
+
+    /// TS `deliverMessage` (`encodeMessageBlocks`): a browser's reply is written into the message as its last block, after
+    /// the turn references, so the AI reads what is being answered and `message_accepted` keeps the quote (ppm/71).
+    #[tokio::test]
+    async fn a_reply_is_written_into_the_message_as_its_last_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        api::db(server.clone(), |db| {
+            db.execute("INSERT INTO projects(name, path, sort_order) VALUES ('other', '/tmp/other', 0)", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let scope = turn_grants::GrantScope::begin();
+        let mut msg = json!({"type":"message","content":"này á","clientMessageId":"c1","replyTo":sample_reply("chat-r","claude"),"turnRefs":[sample_ref("other")]});
+        let outcome = admit(&server, "app", "chat-r", &mut msg, &scope, false).await;
+        assert!(matches!(outcome, Admitted::Pass));
+        let content = msg["content"].as_str().unwrap();
+        let (rest, reply) = crate::assistant::provenance::decode_reply(content);
+        let reply = reply.expect("the message must end in its reply block");
+        assert_eq!((reply.message_id.as_str(), reply.quote.as_str()), ("m-1", "Muốn xem Messenger thì anh bấm Quay lại hai lần"));
+        let (body, refs) = turn_refs::decode_turn_refs(rest);
+        assert_eq!((body.as_str(), refs.map(|r| r.len())), ("này á", Some(1)), "references sit before the reply");
+    }
+
     #[tokio::test]
     async fn malformed_non_string_content_is_rejected_without_recording_grants() {
         let tmp = tempfile::tempdir().unwrap();
