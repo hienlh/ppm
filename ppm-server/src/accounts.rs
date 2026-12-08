@@ -333,6 +333,42 @@ pub(crate) async fn poll_managed_usage(s:Server){
     }
 }
 
+/// Which login a session-less listing (the Codex model list) reads on (TS `CodexListingLogin`).
+#[derive(Debug, PartialEq)]
+pub(crate) enum CodexListingLogin {
+    /// No account is switched on: a new chat runs on the machine's own `~/.codex`, so the listing does too.
+    Ambient,
+    /// The `CODEX_HOME` of an account a new chat could get.
+    Account(String),
+    /// Accounts are on but a new chat would be refused (all signed out, or all held by their daily guard): nothing to
+    /// read on, and never the machine's own login.
+    None,
+}
+
+/// TS `codexLoginForListing`: the login a new chat would run on, without moving the round-robin cursor. An account
+/// with quota left is preferred; with every account out of quota a chat still gets one, and so does the listing.
+pub(crate) async fn codex_login_for_listing(s: &Server) -> Result<CodexListingLogin, api::Failure> {
+    let rows = api::db(s.clone(), |db| store::all(db, "codex")).await?;
+    if !rows.iter().any(|a| a["status"] != "disabled") {
+        return Ok(CodexListingLogin::Ambient);
+    }
+    let refusal = |a: &Value| s.account_codex.refusal(a["id"].as_str().unwrap_or(""));
+    let servable: Vec<&Value> = rows.iter().filter(|a| a["status"] != "disabled" && refusal(a) != Some(None)).collect();
+    if servable.is_empty() {
+        return Ok(CodexListingLogin::None);
+    }
+    let usable: Vec<&Value> = servable.iter().copied().filter(|a| refusal(a).is_none()).collect();
+    let mut candidates = if usable.is_empty() { servable } else { usable.clone() };
+    let blocked = codex_accounts::guard_blocked(s, &usable).await;
+    if !blocked.is_empty() {
+        if blocked.len() == usable.len() {
+            return Ok(CodexListingLogin::None);
+        }
+        candidates.retain(|a| !blocked.iter().any(|b| a["id"] == b.id.as_str()));
+    }
+    Ok(CodexListingLogin::Account(candidates[0]["home"].as_str().unwrap_or_default().to_owned()))
+}
+
 /// TS `dailyGuardError`, checked at every turn of a live Codex chat: the refusal when the account the chat is bound to
 /// opted into pacing and is over its cap. The chat does not move to another account, as it would on a connect.
 pub(crate) async fn codex_turn_guard(s: Server, session: String) -> Result<Option<String>, api::Failure> {
@@ -892,6 +928,45 @@ mod one_shot_pick_tests {
         server.account_codex.set_quota("c0", weekly_only(0.3));
         seed_codex_guarded(&server, "c0", std::path::Path::new("/homes/c0"), false);
         assert_eq!(check("s1").await.unwrap(), None);
+    }
+
+    /// TS `codexLoginForListing`: the machine's own login only with no account on; an account a new chat could get,
+    /// skipping one held by its daily guard; nothing while every account is signed out or held back; and with every
+    /// account out of quota, the first one, as a chat would still get one.
+    #[tokio::test]
+    async fn the_codex_model_list_reads_on_the_login_a_new_chat_would_get() {
+        use CodexListingLogin::*;
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[]);
+        assert_eq!(codex_login_for_listing(&server).await.unwrap(), Ambient);
+        {
+            let db = server._db_anchor.lock().unwrap();
+            let off = json!({"id":"c9","label":"c9","type":"chatgpt","home":"/homes/c9","status":"disabled","dailyGuardEnabled":true});
+            store::save(&db, &server.home, "codex", &off, &Value::Null).unwrap();
+        }
+        assert_eq!(codex_login_for_listing(&server).await.unwrap(), Ambient, "an account switched off does not count");
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[("c0", true, 0.3), ("c1", false, 0.5)]);
+        assert_eq!(codex_login_for_listing(&server).await.unwrap(), Account("/homes/c1".into()), "c0 is over its guard");
+        server.account_codex.set_quota("c0", weekly_only(0.1));
+        assert_eq!(codex_login_for_listing(&server).await.unwrap(), Account("/homes/c0".into()));
+        assert_eq!(round_robin_cursor(&server), Option::None, "a listing moves no cursor");
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[("c0", true, 0.3), ("c1", true, 0.4)]);
+        assert_eq!(codex_login_for_listing(&server).await.unwrap(), None, "every account is held by its guard");
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[("c0", false, 0.1), ("c1", false, 0.1)]);
+        let later = chrono::Utc::now().timestamp() + 3600;
+        server.account_codex.refuse("c0", Some(later));
+        assert_eq!(codex_login_for_listing(&server).await.unwrap(), Account("/homes/c1".into()), "c0 is parked");
+        server.account_codex.refuse("c1", Some(later));
+        assert_eq!(codex_login_for_listing(&server).await.unwrap(), Account("/homes/c0".into()), "every account out of quota");
+        server.account_codex.refuse("c0", Option::None);
+        server.account_codex.refuse("c1", Option::None);
+        assert_eq!(codex_login_for_listing(&server).await.unwrap(), None, "every account signed out");
     }
 
     /// A one-shot pick does not ask a signed-out account for its usage: it cannot answer, and no guard can hold it back.
