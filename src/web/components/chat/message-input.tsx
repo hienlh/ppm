@@ -369,7 +369,7 @@ export const MessageInput = memo(function MessageInput({
       requestAnimationFrame(() => { ta.selectionStart = ta.selectionEnd = text.length; });
       if (needsJsResize.current) {
         ta.style.height = "auto";
-        ta.style.height = Math.min(ta.scrollHeight, ta === mobileTextareaRef.current ? 80 : 160) + "px";
+        ta.style.height = Math.min(ta.scrollHeight, ta === mobileTextareaRef.current ? 128 : 160) + "px";
       }
       return true;
     },
@@ -972,7 +972,7 @@ export const MessageInput = memo(function MessageInput({
     ta.selectionStart = ta.selectionEnd = text.length;
     if (needsJsResize.current) {
       ta.style.height = "auto";
-      ta.style.height = Math.min(ta.scrollHeight, ta === mobileTextareaRef.current ? 80 : 160) + "px";
+      ta.style.height = Math.min(ta.scrollHeight, ta === mobileTextareaRef.current ? 128 : 160) + "px";
     }
   }, [suggestion, writeTextareas, onSuggestionUsed, onContentChange, attachments, getVisibleTextarea]);
 
@@ -1076,7 +1076,7 @@ export const MessageInput = memo(function MessageInput({
     resizeRafRef.current = requestAnimationFrame(() => {
       resizeRafRef.current = 0;
       el.style.height = "auto";
-      el.style.height = Math.min(el.scrollHeight, el === mobileTextareaRef.current ? 80 : 160) + "px";
+      el.style.height = Math.min(el.scrollHeight, el === mobileTextareaRef.current ? 128 : 160) + "px";
     });
   }, []);
 
