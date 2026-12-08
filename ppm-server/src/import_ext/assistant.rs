@@ -207,15 +207,6 @@ fn import_sessions_and_main(src: &Connection, tx: &Connection) -> Result<(usize,
              UNION SELECT id FROM cursor_sessions WHERE cli_id=?1
              LIMIT 1",
         )?;
-        let mut core_provider_stmt = tx.prepare(
-            "SELECT coalesce(
-                (SELECT provider FROM other_chat_providers WHERE id=?1),
-                CASE WHEN EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1) THEN 'codex'
-                     WHEN EXISTS(SELECT 1 FROM antigravity_sessions WHERE id=?1) THEN 'antigravity'
-                     WHEN EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?1) THEN 'cursor'
-                     ELSE NULL END
-            )",
-        )?;
         let mut existing_chat_stmt =
             tx.prepare("SELECT title, created FROM chat_sessions WHERE id=?1")?;
 
@@ -294,11 +285,10 @@ fn import_sessions_and_main(src: &Connection, tx: &Connection) -> Result<(usize,
                 .query_row([&resolved_live], |r| r.get(0))
                 .optional()?;
             let core_lookup_id = folded_from_core.as_deref().unwrap_or(&resolved_live);
-            let core_provider: Option<String> = core_provider_stmt
-                .query_row([core_lookup_id], |r| r.get::<_, Option<String>>(0))
-                .optional()?
-                .flatten()
-                .filter(|s| !s.is_empty());
+            // Only a provider the core tables record counts here; `claude` is the absence of one, and then the assistant
+            // row's own provider decides.
+            let recorded = crate::basic::sessions::row_provider(&tx, core_lookup_id);
+            let core_provider: Option<String> = (recorded != "claude").then(|| recorded.to_owned()); // provider-lint: allow(importer: "claude" is row_provider's answer for a chat the core tables record no provider for, so the assistant row's own provider decides; ppm-rs only, TS has no importer)
             let provider = core_provider
                 .or_else(|| g.live_provider.clone())
                 .or_else(|| g.alias_provider.clone())
