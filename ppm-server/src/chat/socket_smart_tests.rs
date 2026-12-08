@@ -94,6 +94,7 @@ async fn run_turn_in(project: &str, server: &Server, proj: &std::path::Path, dir
         started: false,
         queue: Default::default(),
         queue_paused: false,
+        send_now_batch: false,
         held_cards: Vec::new(),
         trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
             (*server.home).clone(),
