@@ -1679,6 +1679,13 @@ struct Preview {
     notify_on_done: bool,
     /// Who will own the next turn opened from the queue behind the running turn (`nextTurnOrigin`).
     next_origin: Option<crate::assistant::full_mode::TurnOrigin>,
+    /// The extension (or `rest`) whose turn is running, while `is_extension` (TS `entry.extensionId`).
+    extension_owner: Option<String>,
+    /// The extension of the first extension message waiting in the queue (TS `queuedExtensionTurn`).
+    queued_extension: Option<String>,
+    /// Extension and REST messages waiting for the actor's verdict as they leave the channel (`CommandInbox::admit`).
+    admissions: HashMap<u64, tokio::sync::oneshot::Sender<Result<(), String>>>,
+    next_admission: u64,
     /// The mode the provider's running turn started in (`entry.liveMode`); read only while the chat is not idle.
     live_mode: Option<String>,
     /// Whether this session has completed a turn and holds warm state (mirrors TS `hasStreamingSession`).
@@ -2219,10 +2226,17 @@ struct CommandInbox {
     delete_cancel_sent: bool,
     /// Where each message that reaches the chat is noted as its last request (`deliverMessage`).
     requests: Option<Arc<Mutex<Preview>>>,
+    /// The chat's state, whose phase says whether a turn runs when an extension's message arrives (`admit`).
+    state: Option<Arc<Mutex<Value>>>,
 }
 impl Drop for CommandInbox {
     fn drop(&mut self) {
         self.fail_all_acks();
+        if let Some(preview) = &self.requests {
+            for (_, tx) in preview.lock().unwrap().admissions.drain() {
+                let _ = tx.send(Err("Chat closed".into()));
+            }
+        }
     }
 }
 impl CommandInbox {
@@ -2232,7 +2246,7 @@ impl CommandInbox {
         deleted: tokio::sync::watch::Receiver<bool>,
         acks: AckMap,
     ) -> Self {
-        Self { commands, wakes, deleted, acks, deleted_open: true, delete_cancel_sent: false, requests: None }
+        Self { commands, wakes, deleted, acks, deleted_open: true, delete_cancel_sent: false, requests: None, state: None }
     }
     fn is_deleted(&self) -> bool {
         *self.deleted.borrow()
@@ -2247,6 +2261,28 @@ impl CommandInbox {
             let _ = tx.send(ApprovalAck::Failed);
         }
     }
+    /// Tells an extension's or REST sender its message was not taken in.
+    fn refuse_admission(&self, cmd: &Value, why: &str) {
+        let (Some(id), Some(preview)) = (cmd["_admitId"].as_u64(), &self.requests) else { return };
+        if let Some(tx) = preview.lock().unwrap().admissions.remove(&id) {
+            let _ = tx.send(Err(why.into()));
+        }
+    }
+    /// An extension's or REST message is judged as it leaves the channel, after every message sent before it has been
+    /// taken in: TS decides under the session lock, against the running turn and what is queued behind it. A refused
+    /// message never reaches the actor; its sender hears the verdict either way.
+    fn admit(&self, cmd: &Value) -> bool {
+        let (Some(id), Some(preview), Some(state)) = (cmd["_admitId"].as_u64(), &self.requests, &self.state) else {
+            return true;
+        };
+        let running = state.lock().unwrap()["phase"] != "idle";
+        let mut preview = preview.lock().unwrap();
+        let refusal = admission(&preview, cmd, running);
+        if let Some(tx) = preview.admissions.remove(&id) {
+            let _ = tx.send(refusal.map_or(Ok(()), |why| Err(why.into())));
+        }
+        refusal.is_none()
+    }
     async fn recv(&mut self, idle: bool) -> Option<Value> {
         loop {
             if self.is_deleted() {
@@ -2257,6 +2293,7 @@ impl CommandInbox {
                     if idle && dropped["type"] == "message" {
                         return Some(dropped);
                     }
+                    self.refuse_admission(&dropped, "Session was deleted");
                     send_ack(take_ack_from(&self.acks, &dropped), ApprovalAck::Failed);
                 }
                 self.fail_all_acks();
@@ -2286,12 +2323,16 @@ impl CommandInbox {
                         if idle && command["type"] == "message" {
                             return Some(command);
                         }
+                        self.refuse_admission(&command, "Session was deleted");
                         send_ack(take_ack_from(&self.acks, &command), ApprovalAck::Failed);
                         continue;
                     }
                     if let Some(object) = command.as_object_mut() {
                         object.remove("_wakeContext");
                         object.remove("_watchTurn");
+                    }
+                    if !self.admit(&command) {
+                        continue;
                     }
                     self.note_request(&command);
                     return Some(command);
@@ -2309,6 +2350,30 @@ impl CommandInbox {
             }
         }
     }
+}
+/// TS `startHeadlessTurn` then `deliverExtensionMessage`, for an extension's or REST message (`_extension`). A Claude CLI
+/// keeps the picks it was started with: other picks (`_picksDiffer`) are refused while a turn runs, and while a
+/// background task lives in the CLI a new one would end. Behind a running turn, the turn that opens next has one owner:
+/// a message is refused when that turn already belongs to someone else (a person's queued message, another extension),
+/// or when it would be the second message behind a turn that is not its own.
+fn admission(p: &Preview, msg: &Value, running: bool) -> Option<&'static str> {
+    use crate::assistant::full_mode::TurnOrigin;
+    if msg["_picksDiffer"] == true {
+        if running {
+            return Some("BUSY_DIFFERENT_MODEL");
+        }
+        if !p.running_tasks.is_empty() || p.background_followup_active {
+            return Some("BUSY_BACKGROUND_WORK");
+        }
+    }
+    let owner = msg["_extension"].as_str()?;
+    if !running {
+        return None;
+    }
+    let own_turn = p.origin == Some(TurnOrigin::Extension) && p.extension_owner.as_deref() == Some(owner);
+    let queued_for_other = p.next_origin.is_some_and(|o| o != TurnOrigin::Extension)
+        || p.queued_extension.as_deref().is_some_and(|queued| !own_turn || queued != owner);
+    queued_for_other.then_some("BUSY_QUEUED")
 }
 #[cfg(test)]
 #[tokio::test]
@@ -2627,6 +2692,27 @@ impl Handle {
         self.commands.try_send(msg)?;
         Ok(queued)
     }
+    /// An extension's or REST message: whether it waits (as `submit` says) once the actor took it in, or the refusal the
+    /// actor gave it as it left the channel (`CommandInbox::admit`).
+    pub(super) async fn submit_admitted(&self, mut msg: Value) -> crate::storage::Result<bool> {
+        let (tx, verdict) = tokio::sync::oneshot::channel();
+        let id = {
+            let mut p = self.preview.lock().unwrap();
+            p.next_admission += 1;
+            let n = p.next_admission;
+            p.admissions.insert(n, tx);
+            n
+        };
+        msg["_admitId"] = json!(id);
+        let queued = self.submit(msg).inspect_err(|_| {
+            self.preview.lock().unwrap().admissions.remove(&id);
+        })?;
+        match verdict.await {
+            Ok(Ok(())) => Ok(queued),
+            Ok(Err(why)) => Err(why.into()),
+            Err(_) => Err("Chat closed".into()),
+        }
+    }
     fn reserve_unread(&self) -> Option<crate::notifications::chat_notify::UnreadTicket> {
         self.server.upgrade().map(|s| s.unread_order.reserve())
     }
@@ -2705,7 +2791,7 @@ pub(super) async fn open(s:Server,project:String,session:String,requested_codex:
 /// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options
 /// of PPM's own turns among them), and the mark that it came from a person's socket.
 pub(super) fn strip_server_fields(v: &mut Value) {
-    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_admitId");obj.remove("_picksDiffer");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
 }
 
 /// A fake Claude CLI for the chats of one folder, so a test drives the real actor without touching the process environment.
@@ -4370,6 +4456,7 @@ impl Turn {
         {
             let mut p = self.preview.lock().unwrap();
             p.is_extension = owner.is_some();
+            p.extension_owner = owner.map(str::to_owned);
             p.notify_on_done = msg["_notifyOnDone"] == true;
         }
         if let Some(owner) = owner {
@@ -4384,7 +4471,11 @@ impl Turn {
     fn refuse_deleted_message(&self, msg: &Value) {
         let delivery = msg["clientMessageId"].as_str().unwrap_or("").to_owned();
         self.server.collab_unread.taken(&delivery);
-        if let Some(owner) = msg["_extension"].as_str() {
+        // A sender still waiting for its verdict hears it, and gives its place back itself.
+        let waiting = msg["_admitId"].as_u64().and_then(|n| self.preview.lock().unwrap().admissions.remove(&n));
+        if let Some(tx) = waiting {
+            let _ = tx.send(Err("Session was deleted".into()));
+        } else if let Some(owner) = msg["_extension"].as_str() {
             self.server.headless.release(owner, &self.id);
         }
         self.emit(json!({"type":"error","message":"Session was deleted"}));
@@ -4578,7 +4669,9 @@ impl Turn {
         self.emit(json!({"type":"queue_state","queue":entries}));
     }
     fn sync_next_origin(&self) {
-        self.preview.lock().unwrap().next_origin = compute_next_origin(&self.queue);
+        let mut p = self.preview.lock().unwrap();
+        p.next_origin = compute_next_origin(&self.queue);
+        p.queued_extension = self.queue.iter().find_map(|(m, _)| m["_extension"].as_str().map(str::to_owned));
     }
     fn enqueue(&mut self, msg: Value) {
         use crate::assistant::full_mode::MessagePriority;
@@ -5774,8 +5867,9 @@ impl Turn {
                             // extension's own, its message waits). Once the turn is over the CLI is idle and the message opens a
                             // turn of its own, unless it asks for other picks than the CLI was started with.
                             let owners_differ = is_extension_turn || candidate["_extension"].is_string();
-                            let own_picks = ["model","effort","thinking"].iter().any(|k| candidate.get(*k).is_some_and(|v| !v.is_null()));
-                            if requested!=selected_mode || (!ended && owners_differ) || (ended && candidate["_extension"].is_string() && own_picks) {break;}
+                            // Other picks than the chat's were let in only with nothing left in this CLI: it goes first.
+                            let own_picks = candidate["_picksDiffer"] == true;
+                            if requested!=selected_mode || (!ended && owners_differ) || (ended && own_picks) {break;}
                             let next=candidate.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
                             self.trace_message(&next);
@@ -6690,6 +6784,7 @@ async fn run(
         })))),
     };
     rx.requests = Some(turn.preview.clone());
+    rx.state = Some(turn.state.clone());
     loop {
         if rx.is_deleted() {
             turn.queue.clear();
@@ -6791,6 +6886,7 @@ async fn run(
                 let mut preview=turn.preview.lock().unwrap();
                 preview.origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
                 preview.is_extension=msg["_extension"].is_string();
+                preview.extension_owner=msg["_extension"].as_str().map(str::to_owned);
                 preview.notify_on_done=msg["_notifyOnDone"]==true;
                 preview.next_origin=None;
                 preview.turn_client_ids = if delivery.is_empty() { Vec::new() } else { vec![delivery.clone()] };
@@ -6807,7 +6903,12 @@ async fn run(
             let mut msg=msg;
             {
                 let id=turn.id.clone();
-                match api::db(turn.server.clone(),move|db|Ok(super::session_picks::stored(db,&id)?)).await{
+                // A Claude message whose own picks were let in keeps them for the chat now (TS `persistHeadlessTurnOverrides`).
+                let own=(msg["_picksDiffer"]==true).then(||msg.clone());
+                match api::db(turn.server.clone(),move|db|{
+                    if let Some(own)=own{super::session_picks::store_from_message(db,&id,&own)?;}
+                    Ok(super::session_picks::stored(db,&id)?)
+                }).await{
                     Ok((model,effort))=>super::session_picks::apply_to_turn(&mut msg,model,effort),
                     Err(e)=>eprintln!("[chat] session={} could not read its model and effort picks: {}",turn.id,e.1),
                 }
@@ -6872,6 +6973,7 @@ async fn run(
                 let mut preview = turn.preview.lock().unwrap();
                 let p = &mut *preview;
                 p.is_extension = false;
+                p.extension_owner = None;
                 p.notify_on_done = false;
                 if turn.queue_paused || turn.queue.is_empty() {
                     p.origin = None;
