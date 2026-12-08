@@ -1886,6 +1886,10 @@ mod router_fallback_tests {
             specs_cfg["mcpServers"]["ppm-sessions"]["url"],
             "http://127.0.0.1:3210/api/sessions-mcp"
         );
+        // Claude's per-call MCP timeout must match the TS PPM, or the CLI's 60 s default drops a
+        // long task_green/task_red/suite_check mid-run (2026-12-07, nesku).
+        assert_eq!(specs_cfg["mcpServers"]["ppm-specs"]["timeout"], 1_800_000);
+        assert_eq!(specs_cfg["mcpServers"]["ppm-sessions"]["timeout"], 7_320_000);
 
         let tabs = tab_tools::Access::new(&server, "s-port-3210").expect("tab tools mcp");
         let tabs_cfg: serde_json::Value =
@@ -1894,6 +1898,7 @@ mod router_fallback_tests {
             tabs_cfg["mcpServers"]["ppm-tabs"]["url"],
             "http://127.0.0.1:3210/api/tab-tools-mcp"
         );
+        assert_eq!(tabs_cfg["mcpServers"]["ppm-tabs"]["timeout"], 60_000);
 
         let ext = extensions::mcp::Access::new(&server, "s-port-3210", "demo", "chat")
             .expect("ext mcp");
@@ -1903,6 +1908,7 @@ mod router_fallback_tests {
             ext_cfg["mcpServers"]["ppm-ext"]["url"],
             "http://127.0.0.1:3210/api/ext-mcp"
         );
+        assert_eq!(ext_cfg["mcpServers"]["ppm-ext"]["timeout"], 630_000);
 
         // Seed an AI-accessible saved SQLite entry so `database::mcp::Access::offered` generates
         // its MCP config and we verify the callback URL hits 3210 too.
@@ -1924,6 +1930,7 @@ mod router_fallback_tests {
             dbm_cfg["mcpServers"]["ppm-db"]["url"],
             "http://127.0.0.1:3210/api/db-tools-mcp"
         );
+        assert_eq!(dbm_cfg["mcpServers"]["ppm-db"]["timeout"], 3_900_000);
 
         server
             ._db_anchor
@@ -1943,6 +1950,7 @@ mod router_fallback_tests {
             des_cfg["mcpServers"]["ppm-design"]["url"],
             "http://127.0.0.1:3210/api/design-mcp"
         );
+        assert_eq!(des_cfg["mcpServers"]["ppm-design"]["timeout"], 45_000);
     }
 
     #[test]

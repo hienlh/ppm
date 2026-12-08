@@ -268,6 +268,44 @@ impl Drop for RunTree {
         self.terminate();
     }
 }
+/// How much of a command's output `run_command` keeps.
+#[derive(Clone, Copy)]
+pub(crate) enum OutputCap {
+    /// A chat's Run: the first and last 16384 UTF-16 units, as the TS `BoundedBuffer` keeps.
+    ChatRun,
+    /// The first and last `n` bytes of UTF-8, cut on character boundaries.
+    Bytes(usize),
+}
+enum Captured {
+    Run(Capture),
+    Bytes(ByteCapture),
+}
+impl Captured {
+    fn new(cap: OutputCap) -> Self {
+        match cap {
+            OutputCap::ChatRun => Self::Run(Capture { first: Vec::new(), last: Default::default(), dropped: 0 }),
+            OutputCap::Bytes(cap) => Self::Bytes(ByteCapture { first: Vec::new(), last: Default::default(), dropped: 0, cap }),
+        }
+    }
+    fn push(&mut self, text: &str) {
+        match self {
+            Self::Run(c) => c.push(text),
+            Self::Bytes(c) => c.push(text),
+        }
+    }
+    fn finish(self) -> String {
+        match self {
+            Self::Run(c) => c.finish(),
+            Self::Bytes(c) => c.finish(),
+        }
+    }
+}
+fn strip_ansi(out: &str) -> String {
+    regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]")
+        .unwrap()
+        .replace_all(out, "")
+        .into_owned()
+}
 struct Capture {
     first: Vec<u16>,
     last: std::collections::VecDeque<u16>,
@@ -295,10 +333,63 @@ impl Capture {
         out.push_str(&String::from_utf16_lossy(
             &self.last.into_iter().collect::<Vec<_>>(),
         ));
-        regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]")
-            .unwrap()
-            .replace_all(&out, "")
-            .into_owned()
+        strip_ansi(&out)
+    }
+}
+/// Keeps the first and last `cap` bytes of UTF-8 output; neither end holds a partial character
+/// and `dropped` counts every byte left out.
+struct ByteCapture {
+    first: Vec<u8>,
+    last: std::collections::VecDeque<u8>,
+    dropped: usize,
+    cap: usize,
+}
+impl ByteCapture {
+    fn push(&mut self, mut text: &str) {
+        if self.last.is_empty() && self.first.len() < self.cap {
+            let mut end = text.len().min(self.cap - self.first.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let head = &text.as_bytes()[..end];
+            let need = self.first.len() + head.len();
+            if need > self.first.capacity() {
+                let target = (self.first.capacity() * 2).max(need).min(self.cap);
+                self.first.reserve_exact(target - self.first.len());
+            }
+            self.first.extend_from_slice(head);
+            text = &text[end..];
+        }
+        let mut bytes = text.as_bytes();
+        // Evict before extending, so the tail's buffer never grows past `cap`.
+        if bytes.len() >= self.cap {
+            self.dropped += self.last.len() + bytes.len() - self.cap;
+            self.last.clear();
+            bytes = &bytes[bytes.len() - self.cap..];
+        } else {
+            let over = (self.last.len() + bytes.len()).saturating_sub(self.cap);
+            self.last.drain(..over);
+            self.dropped += over;
+        }
+        let need = self.last.len() + bytes.len();
+        if need > self.last.capacity() {
+            let target = (self.last.capacity() * 2).max(need).min(self.cap);
+            self.last.reserve_exact(target - self.last.len());
+        }
+        self.last.extend(bytes);
+    }
+    fn finish(mut self) -> String {
+        // The tail may start inside a character: drop its continuation bytes too.
+        while self.last.front().is_some_and(|b| b & 0xC0 == 0x80) {
+            self.last.pop_front();
+            self.dropped += 1;
+        }
+        let mut out = String::from_utf8(self.first).expect("cut on a char boundary");
+        if self.dropped > 0 {
+            out.push_str(&format!("\n... [truncated {} bytes] ...\n", self.dropped));
+        }
+        out.push_str(&String::from_utf8(self.last.into_iter().collect()).expect("starts on a char boundary"));
+        strip_ansi(&out)
     }
 }
 pub(crate) async fn run(
@@ -327,7 +418,7 @@ pub(crate) async fn run(
         ),
         "/C",
     );
-    let output = run_command(&s, &cwd, cmd, flag, command, Duration::from_secs(120)).await?;
+    let output = run_command(&s, &cwd, cmd, flag, command, Duration::from_secs(120), OutputCap::ChatRun).await?;
     Ok(api::ok(output))
 }
 
@@ -346,7 +437,8 @@ fn windows_cmd_invocation(command: &str) -> ([&'static str; 3], String) {
     (["/d", "/s", "/c"], windows_cmd_raw_arg(command))
 }
 
-pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Command,option:&str,command:&str,timeout:Duration)->Result<Value,api::Failure>{
+/// `cap`: how much output to keep at each end (`OutputCap::ChatRun` for a chat's Run).
+pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Command,option:&str,command:&str,timeout:Duration,cap:OutputCap)->Result<Value,api::Failure>{
     let start = Instant::now();
     // A single pipe preserves the order in which the shell writes stdout and stderr.
     let (read, write) = std::io::pipe().map_err(|e| bad(e.to_string()))?;
@@ -394,11 +486,7 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
     };
     let pid = child.id().ok_or_else(|| bad("Shell PID unavailable"))?;
     let mut tree = RunTree::open(pid)?;
-    let mut capture = Capture {
-        first: Vec::new(),
-        last: Default::default(),
-        dropped: 0,
-    };
+    let mut capture = Captured::new(cap);
     #[cfg(unix)]
     let mut pipe = tokio::fs::File::from_std(std::fs::File::from(std::os::fd::OwnedFd::from(read)));
     #[cfg(windows)]
@@ -439,6 +527,37 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bytes(cap: usize) -> ByteCapture {
+        ByteCapture { first: Vec::new(), last: Default::default(), dropped: 0, cap }
+    }
+
+    #[test]
+    fn the_judge_capture_never_holds_more_than_its_cap_at_either_end() {
+        let cap = 4 * 1024 * 1024;
+        let mut c = bytes(cap);
+        let chunk = "a".repeat(8192);
+        for _ in 0..1025 {
+            c.push(&chunk);
+        }
+        // 512 chunks fill the head, 512 the tail, the 1025th evicts one chunk.
+        assert_eq!((c.first.len(), c.last.len(), c.dropped), (cap, cap, 8192));
+        assert!(c.first.capacity() <= cap, "head capacity {}", c.first.capacity());
+        assert!(c.last.capacity() <= cap, "tail capacity {}", c.last.capacity());
+    }
+
+    #[test]
+    fn a_chunk_larger_than_the_cap_keeps_only_its_own_last_bytes() {
+        let mut c = bytes(16);
+        c.push("0123456789abcdef");
+        c.push("tail");
+        let big = format!("{}LAST-SIXTEEN-BYT", "z".repeat(40));
+        c.push(&big);
+        assert_eq!(c.last.iter().copied().collect::<Vec<_>>(), b"LAST-SIXTEEN-BYT");
+        assert_eq!(c.dropped, 4 + 40);
+        assert!(c.last.capacity() <= 16);
+        assert_eq!(c.finish(), "0123456789abcdef\n... [truncated 44 bytes] ...\nLAST-SIXTEEN-BYT");
+    }
 
     #[test]
     fn windows_cmd_raw_arg_preserves_quoted_exe_with_spaces_and_args_verbatim() {
