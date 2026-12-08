@@ -110,20 +110,24 @@ async fn read(
     let route_project = project.clone();
     api::db(s.clone(), move |db| api::chat_project_path(db, &home, &project)).await?;
     if q.get("providerId").is_some_and(|v| v == "codex") {
-        use crate::accounts::codex_usage_cache::{get_or_fetch, refresh, AMBIENT};
+        use crate::accounts::codex_usage_cache::{refresh, AMBIENT};
         if q.get("refresh").is_some_and(|v| !v.is_empty()) {
             // TS: every Codex account (or the ambient login when none is managed) is read live, side by side, since
-            // dropping memory alone would answer the stored snapshot again. This route answers the ambient login, so
-            // that is read too.
+            // dropping memory alone would answer the stored snapshot again.
             let mut ids: Vec<String> = api::db(s.clone(), |db| crate::accounts::store::all(db, "codex"))
                 .await?
                 .iter()
                 .filter_map(|a| a["id"].as_str().map(str::to_owned))
                 .collect();
-            ids.push(AMBIENT.to_owned());
+            if ids.is_empty() {
+                ids.push(AMBIENT.to_owned());
+            }
             futures_util::future::join_all(ids.iter().map(|id| refresh(&s, id))).await;
         }
-        let value = get_or_fetch(&s, AMBIENT).await;
+        // TS `readUsageSnapshot` → `CodexProvider.getUsage`; a failure answers {}.
+        let session = q.get("session").map(String::as_str).filter(|v| !v.is_empty());
+        let account = q.get("accountId").map(String::as_str).filter(|v| !v.is_empty());
+        let value = crate::accounts::codex_accounts::chat_usage(&s, session, account).await.unwrap_or_else(|_| json!({}));
         return Ok(api::ok(if value.is_object() { value } else { json!({}) }));
     }
     if q.get("providerId").is_some_and(|v| v == "antigravity") {
@@ -444,5 +448,121 @@ mod tests {
             "INSERT INTO managed_session_accounts(session,provider,account) VALUES('D','claude','aaaaaaaa-0000-4000-8000-000000000001')",
         ]).await;
         assert_eq!(get(&s, "&session=U").await["activeAccountId"], B);
+    }
+
+    // ── Codex (TS `CodexProvider.getUsage` through `readUsageSnapshot`) ──
+
+    fn codex_quota(id: &str, week: f64) -> Value {
+        json!({"sevenDay":week,"weekly":{"utilization":week,"resetsAt":"2099-01-07T00:00:00.000Z","windowHours":168.0},"activeAccountId":id,"activeAccountLabel":"ChatGPT Plus"})
+    }
+    async fn codex_accounts(s: &Server, accounts: &[(&'static str, &'static str)]) {
+        let accounts = accounts.to_vec();
+        api::db(s.clone(), move |db| {
+            for (id, status) in &accounts {
+                let record = json!({"id":id,"label":format!("Label {id}"),"type":"chatgpt","home":format!("/homes/{id}"),"status":status,"dailyGuardEnabled":false});
+                db.execute("INSERT INTO managed_accounts(provider,id,metadata,credentials) VALUES('codex',?,?,'')", rusqlite::params![id, record.to_string()])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    async fn codex(s: &Server, query: &str) -> Value {
+        let uri = format!("/api/project/{}/chat/usage?providerId=codex{query}", crate::assistant::sessions::PROJECT);
+        let resp = routes().with_state(s.clone()).oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+        body["data"].clone()
+    }
+
+    /// A chat bound to an account reports that account's usage under its own label, never the `~/.codex` login's;
+    /// a binding stored under the chat's PPM id is found through its Codex thread id too.
+    #[tokio::test]
+    async fn codex_usage_reports_the_account_the_chat_is_bound_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        codex_accounts(&s, &[("c0", "active"), ("c1", "active")]).await;
+        s.account_codex.set_quota("c0", codex_quota("c0", 0.2));
+        s.account_codex.set_quota("c1", codex_quota("c1", 0.7));
+        s.account_codex.set_quota("", codex_quota("", 0.99));
+        exec(&s, &[
+            "INSERT INTO managed_session_accounts(session,provider,account) VALUES('S','codex','c1')",
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES('S',NULL,'t','2026-12-08T00:00:00Z')",
+            "INSERT INTO codex_sessions(id,thread_id) VALUES('S','T')",
+        ]).await;
+        for session in ["S", "T"] {
+            let usage = codex(&s, &format!("&session={session}")).await;
+            assert_eq!(usage["sevenDay"], 0.7, "{session}: {usage}");
+            assert_eq!(usage["activeAccountId"], "c1");
+            assert_eq!(usage["activeAccountLabel"], "Label c1");
+        }
+        // A session's binding wins over the tab's ?accountId; with no session the tab's pick is read.
+        assert_eq!(codex(&s, "&session=S&accountId=c0").await["activeAccountId"], "c1");
+        assert_eq!(codex(&s, "&accountId=c0").await["sevenDay"], 0.2);
+        // An id that names no account answers nothing, never another account or the login.
+        assert_eq!(codex(&s, "&accountId=gone").await, json!({}));
+        exec(&s, &["INSERT INTO managed_session_accounts(session,provider,account) VALUES('R','codex','removed')"]).await;
+        assert_eq!(codex(&s, "&session=R").await, json!({}));
+        assert_eq!(s.account_codex.usage_reads(), 2, "c1 and c0 once each; the login is never read");
+    }
+
+    /// TS `peekCodexAccount`: a chat not bound yet is told which account will answer without its quota being read —
+    /// the one servable account, or under fill-first the first; otherwise nothing.
+    #[tokio::test]
+    async fn an_unbound_codex_chat_is_told_its_account_without_reading_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        codex_accounts(&s, &[("c0", "disabled"), ("c1", "active")]).await;
+        s.account_codex.set_quota("", codex_quota("", 0.99));
+        let named = json!({"activeAccountId":"c1","activeAccountLabel":"Label c1"});
+        assert_eq!(codex(&s, "&session=new").await, named);
+        assert_eq!(codex(&s, "").await, named);
+        // Two servable accounts under round-robin: no one account can be named.
+        codex_accounts(&s, &[("c2", "active")]).await;
+        assert_eq!(codex(&s, "&session=new").await, json!({}));
+        // Fill-first names the first.
+        exec(&s, &[r#"INSERT OR REPLACE INTO settings(key,value) VALUES('ai','{"providers":{"codex":{"account_strategy":"fill-first"}}}')"#]).await;
+        assert_eq!(codex(&s, "").await, named);
+        // A signed-out account is never named; a parked one only when every servable account is parked.
+        s.account_codex.refuse("c1", None);
+        assert_eq!(codex(&s, "").await["activeAccountId"], "c2");
+        s.account_codex.clear_refusal("c1");
+        s.account_codex.refuse("c1", Some(chrono::Utc::now().timestamp() + 3600));
+        assert_eq!(codex(&s, "").await["activeAccountId"], "c2");
+        s.account_codex.refuse("c2", Some(chrono::Utc::now().timestamp() + 3600));
+        assert_eq!(codex(&s, "").await["activeAccountId"], "c1");
+        assert_eq!(s.account_codex.usage_reads(), 0, "a peek reads no quota");
+    }
+
+    /// The `~/.codex` login is reported only when no account is managed, or every one is switched off.
+    #[tokio::test]
+    async fn codex_usage_falls_back_to_the_codex_login_only_with_no_enabled_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        s.account_codex.set_quota("", codex_quota("", 0.3));
+        assert_eq!(codex(&s, "&session=new").await["sevenDay"], 0.3);
+        codex_accounts(&s, &[("c0", "disabled")]).await;
+        assert_eq!(codex(&s, "").await["sevenDay"], 0.3);
+        // A disabled account bound to the chat is still that chat's account.
+        exec(&s, &["INSERT INTO managed_session_accounts(session,provider,account) VALUES('S','codex','c0')"]).await;
+        s.account_codex.set_quota("c0", codex_quota("c0", 0.6));
+        assert_eq!(codex(&s, "&session=S").await["sevenDay"], 0.6);
+    }
+
+    /// TS `?refresh=1`: every managed account is read live — not the `~/.codex` login, which is read only when no
+    /// account is managed.
+    #[tokio::test]
+    async fn a_codex_refresh_reads_every_account_and_not_the_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        s.account_codex.set_quota("", codex_quota("", 0.3));
+        codex(&s, "&refresh=1").await;
+        assert_eq!(s.account_codex.usage_reads(), 1, "no account managed: the login is read");
+        codex_accounts(&s, &[("c0", "active"), ("c1", "active")]).await;
+        s.account_codex.set_quota("c0", codex_quota("c0", 0.2));
+        s.account_codex.set_quota("c1", codex_quota("c1", 0.4));
+        exec(&s, &["INSERT INTO managed_session_accounts(session,provider,account) VALUES('S','codex','c0')"]).await;
+        assert_eq!(codex(&s, "&session=S&refresh=1").await["sevenDay"], 0.2);
+        assert_eq!(s.account_codex.usage_reads(), 3, "c0 and c1 read once each, the login not again");
     }
 }
