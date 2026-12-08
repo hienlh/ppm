@@ -15,6 +15,9 @@ export interface FakeAnthropicApi {
   issued: string[];
   /** Every text block of the newest user message of each accepted `/v1/messages` call, joined. */
   prompts: string[];
+  /** With `keepBodies`: each accepted `/v1/messages` body, its conversation cut to the newest user message and its
+   *  system prompt and tools left out (what a test compares of what the model was asked). */
+  bodies: unknown[];
   stop: () => void;
 }
 
@@ -97,8 +100,9 @@ function streamReply(text: string, model: string, chunkDelayMs: number, thinking
   });
 }
 
-export function startFakeAnthropicApi(opts: { firstToken: string; slowChunkDelayMs?: number }): FakeAnthropicApi {
+export function startFakeAnthropicApi(opts: { firstToken: string; slowChunkDelayMs?: number; keepBodies?: boolean }): FakeAnthropicApi {
   const issued = [opts.firstToken];
+  const bodies: unknown[] = [];
   const requests: FakeAnthropicApi["requests"] = [];
   const prompts: string[] = [];
   const slowDelay = opts.slowChunkDelayMs ?? 1500;
@@ -130,6 +134,11 @@ export function startFakeAnthropicApi(opts: { firstToken: string; slowChunkDelay
         const body = await req.json().catch(() => ({}));
         const prompt = lastUserText(body);
         prompts.push(lastUserMessageText(body));
+        if (opts.keepBodies && body && typeof body === "object") {
+          const { system: _system, tools: _tools, messages, metadata: _metadata, ...rest } = body as Record<string, unknown>;
+          const users = Array.isArray(messages) ? messages.filter((m) => m?.role === "user") : [];
+          bodies.push({ ...rest, lastUser: users[users.length - 1] ?? null });
+        }
         note(200);
         const slow = /\bslow\b/i.test(prompt);
         const route = process.env.PPM_CONTRACT === "p8-group" && lastUserMessageText(body).includes("You route a group chat");
@@ -159,5 +168,5 @@ export function startFakeAnthropicApi(opts: { firstToken: string; slowChunkDelay
     },
   });
 
-  return { url: `http://127.0.0.1:${server.port}`, requests, issued, prompts, stop: () => server.stop(true) };
+  return { url: `http://127.0.0.1:${server.port}`, requests, issued, prompts, bodies, stop: () => server.stop(true) };
 }

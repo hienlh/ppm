@@ -8,7 +8,8 @@
 #      and a private locked-cargo.sh binary + ppm-server.build record).
 #   3. Executes suites sequentially through ppm-rs-heavy (default timeout 1500 s, >= 900 s for
 #      p8-assistant-tools-failed-card), writing a TSV (suite, status, steps, seconds) plus logs.
-#   4. Runs cargo test, Windows x86_64-pc-windows-gnu bin & test checks (with 8G-safe -j 2 /
+#   4. Checks the browser's WebSocket fields are all sent by a paired suite (ws-client-fields-gen.ts --check,
+#      ws-client-fields-coverage.ts), then runs cargo test, Windows x86_64-pc-windows-gnu bin & test checks (with 8G-safe -j 2 /
 #      codegen-units=256 / debug=1 flags), and Windows x86_64-pc-windows-msvc xwin check.
 #
 # Usage:
@@ -29,7 +30,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # Resolve repository checkout and main worktree root (for shared dist/web and node_modules).
@@ -780,6 +781,13 @@ run_check() {
 }
 
 if [ "$skip_checks" -eq 0 ]; then
+    # 0. The browser's /ws/chat and /ws/global fields (ppm/73): the list still matches the TypeScript, and every field
+    #    is sent with a value by a paired suite or waits in the baseline with its reason. Seconds, no cargo.
+    run_check "ws-client-fields-list" "check" \
+        bun "$repo/tests/contracts/ws-client-fields-gen.ts" --reference "$reference" --check
+    run_check "ws-client-fields-coverage" "check" \
+        env PPM_REFERENCE="$reference" bun "$repo/tests/contracts/ws-client-fields-coverage.ts"
+
     # Re-verify guards before heavy cargo checks.
     preflight_guards
 
