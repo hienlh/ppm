@@ -12,7 +12,8 @@ use std::time::Duration;
 
 /// A CLI that stays up across turns. A prompt naming `HOLD:<tag>` or `BG:<tag>` writes `open-<tag>` and answers only once
 /// `release-<tag>` exists; a `BG:` turn starts a background task first, which ends (and the CLI's own follow-up turn
-/// runs) once `bg-release-<tag>` exists. Every other prompt is answered at once. No wait outlives 60 s.
+/// runs) once `bg-release-<tag>` exists. Every other prompt is answered at once. While `init-hold` exists, the CLI answers
+/// its `initialize` only once `init-go` does. No wait outlives 60 s.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3
 import json, os, re, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
@@ -42,7 +43,10 @@ def answer(sid, n, text):
           "message": {"id": "m-%d" % n, "role": "assistant", "content": [{"type": "text", "text": text}]}})
     send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": text})
 
-ack(read())
+first = read()
+if os.path.exists(os.path.join(here, "init-hold")):
+    wait_file("init-go")
+ack(first)
 n = 0
 while True:
     m = read()
@@ -70,6 +74,7 @@ while True:
 struct Setup {
     _tmp: tempfile::TempDir,
     server: Server,
+    proj: PathBuf,
     cli_dir: PathBuf,
 }
 
@@ -86,7 +91,7 @@ fn setup() -> Setup {
     std::fs::write(&cli, FAKE_CLI).unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
     set_test_cli(&proj, cli.as_os_str());
-    Setup { _tmp: tmp, server, cli_dir }
+    Setup { _tmp: tmp, server, proj, cli_dir }
 }
 
 impl Setup {
@@ -223,4 +228,25 @@ async fn a_rest_message_with_its_own_picks_is_refused_while_the_cli_cannot_take_
     assert_eq!(st.rest(&sid, json!({"content":"low again","effort":"low"})).await, Ok(true));
     st.touch("release-s");
     dones(&mut events, 2).await;
+}
+
+/// TS `awaitLiveStreamOrNone`: a server's message waits for a consumer that is still starting at most 30 s, then is refused
+/// with `BUSY_STARTING` (503 on REST) and never runs. The Rust actor reads no message while its CLI starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rest_message_the_chat_cannot_take_in_time_is_refused_and_never_runs() {
+    let st = setup();
+    super::super::socket::set_test_admit_wait(&st.proj, Duration::from_secs(1));
+    st.touch("init-hold");
+    let sid = st.new_chat();
+    let chat = open_for_delivery(st.server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut events = chat.events();
+    person(&chat, "first", json!({}));
+    let sent = tokio::time::timeout(Duration::from_secs(5), st.rest(&sid, json!({"content":"too late"}))).await;
+    st.touch("init-go");
+    assert_eq!(sent.expect("the sender waits a bounded time"), Err("503 BUSY_STARTING".into()));
+    dones(&mut events, 1).await;
+    assert!(tokio::time::timeout(Duration::from_secs(2), dones(&mut events, 1)).await.is_err(), "the refused message never runs");
+    // Its place was given back: the next one runs.
+    assert!(st.rest(&sid, json!({"content":"in time"})).await.is_ok());
+    dones(&mut events, 1).await;
 }
