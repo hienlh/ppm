@@ -128,6 +128,7 @@ async function run(label, viewport, extra, buttonPx) {
   await shot(page, `${label}-reclaim-offer`);
 
   // ---- it asks first ----
+  const reclaimsAtStart = await count("reclaimed");
   await page.locator('[data-testid="console-host-reclaim"]').click();
   const confirm = await until(() => visible(page, "console-host-reclaim-confirm"), 3000);
   const confirmText = confirm ? await page.locator('[data-testid="console-host-reclaim-confirm"]').innerText() : "";
@@ -138,7 +139,7 @@ async function run(label, viewport, extra, buttonPx) {
   check(`${label}: the confirmation's buttons are ${buttonPx}px`, yesPx === buttonPx && (await heightOf(page, "console-host-reclaim-cancel")) === buttonPx, `${yesPx}px`);
   await shot(page, `${label}-reclaim-confirm`);
   await page.locator('[data-testid="console-host-reclaim-cancel"]').click();
-  check(`${label}: Cancel goes back, nothing brought back`, !(await visible(page, "console-host-reclaim-confirm")) && (await visible(page, "console-host-reclaim")) && (await count("reclaimed")) === 0);
+  check(`${label}: Cancel goes back, nothing brought back`, !(await visible(page, "console-host-reclaim-confirm")) && (await visible(page, "console-host-reclaim")) && (await count("reclaimed")) === reclaimsAtStart);
 
   // ---- a finger the reader does not know brings nothing back ----
   const reclaimedBefore = await count("reclaimed");
