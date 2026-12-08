@@ -1,4 +1,5 @@
 import { usePanelStore } from "@/stores/panel-store";
+import { useMountedTabsStore } from "@/stores/mounted-tabs-store";
 import { closeTabsAsked } from "@/stores/tab-close-confirm-store";
 import type { Tab } from "@/stores/tab-store";
 import { readUiState } from "./assistant-ui/answer-assistant-ui";
@@ -92,7 +93,10 @@ export function closeBlocker(
   }
   if (tab.type === "terminal") {
     const terminal = terminalSessionOf(tab);
-    return terminal && ctx.busyTerminals.has(terminal) ? "A command is running in this terminal." : null;
+    if (terminal) return ctx.busyTerminals.has(terminal) ? "A command is running in this terminal." : null;
+    // A mounted terminal holds a shell whose id this device could not read back (storage blocked): closing it ends that
+    // shell, which may be running something. One never mounted has no shell yet.
+    return useMountedTabsStore.getState().mounted.has(tab.id) ? "PPM could not tell whether a command runs in this terminal." : null;
   }
   return unsavedWorkReason(tab);
 }

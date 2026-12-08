@@ -15,7 +15,7 @@
 //! without waiting (a failed send evicts the socket, as in TS).
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -160,18 +160,22 @@ pub(crate) fn device_name(client: &Client) -> String {
 }
 
 impl Devices {
-    /// Hands `payload` to every socket showing `session` — or only the one(s) named `device` — and says which took it.
-    /// A tool that has to hear from each device (`list_tabs`, `close_tabs`) waits for exactly these.
+    /// Hands `payload` to one socket of every device showing `session` — or of the one named `device` — and says which
+    /// took it. A browser tab can hold two sockets of one chat (a reconnect not yet noticed, the chat in two panes);
+    /// they are one device, so only the first live one is asked and its tabs are listed once. A tool that has to hear
+    /// from each device (`list_tabs`, `close_tabs`) waits for exactly these.
     pub(crate) fn deliver_each(&self, session: &str, payload: &Value, device: Option<&str>) -> Vec<Reached> {
         let frame = payload.to_string();
         let clients = self.0.lock().unwrap().get(session).map(|e| e.clients.clone()).unwrap_or_default();
         let mut reached = Vec::new();
+        let mut asked = HashSet::new();
         for client in clients.iter().filter(|c| !c.non_viewer) {
             let name = device_name(client);
-            if device.is_some_and(|d| d != name) {
+            if device.is_some_and(|d| d != name) || asked.contains(&name) {
                 continue;
             }
             if client.socket.send(&frame) {
+                asked.insert(name.clone());
                 reached.push(Reached { socket: client.id, device: name });
             } else if let Some(entry) = self.0.lock().unwrap().get_mut(session) {
                 evict(entry, client.id);
@@ -353,6 +357,21 @@ mod tests {
         assert_eq!(d.deliver_each("s", &REQ(), Some("socket-2")), vec![Reached { socket: 2, device: "socket-2".into() }]);
         assert_eq!(laptop.got(), 1, "a device not named is left alone");
         assert_eq!(d.deliver_each("nobody", &REQ(), None), vec![]);
+    }
+
+    #[test]
+    fn two_sockets_of_one_browser_tab_are_one_device() {
+        // The same chat shown twice in one browser tab (a tab and a floating window, a split): one device, asked once.
+        let d = Devices::default();
+        let (first, second, other) = (Fake::new(), Fake::new(), Fake::new());
+        d.connect("s", client(1, Some("tab-a"), true, &first));
+        d.connect("s", client(2, Some("tab-a"), true, &second));
+        d.connect("s", client(3, Some("tab-b"), true, &other));
+        assert_eq!(d.deliver_each("s", &REQ(), None), vec![Reached { socket: 1, device: "tab-a".into() }, Reached { socket: 3, device: "tab-b".into() }]);
+        assert_eq!((first.got(), second.got(), other.got()), (1, 0, 1));
+        // The first one dead: the other socket of the same tab takes it.
+        first.dead.store(true, Ordering::SeqCst);
+        assert_eq!(d.deliver_each("s", &REQ(), Some("tab-a")), vec![Reached { socket: 2, device: "tab-a".into() }]);
     }
 
     #[test]

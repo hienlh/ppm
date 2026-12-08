@@ -15,6 +15,7 @@ const { registerTabLiveContent } = await import("../../src/web/lib/assistant-ui/
 const { chatDraftStorageKey } = await import("../../src/web/lib/new-chat-draft-discard");
 const { api } = await import("../../src/web/lib/api-client");
 const { parseTabsRequest } = await import("../../src/shared/tab-tabs-protocol");
+const { useMountedTabsStore } = await import("../../src/web/stores/mounted-tabs-store");
 type Tab = import("../../src/web/stores/tab-store").Tab;
 
 const tab = (id: string, type: string, extra: Partial<Tab> = {}): Tab =>
@@ -114,6 +115,16 @@ it("a new chat tab's stored draft holds it open too", () => {
   expect(closeBlocker(tab("chat:new", "chat", { metadata: { projectName: "demo" } }), ctx)).toBe("It has a draft message that was not sent.");
   expect(closeBlocker(tab("chat:other", "chat", { metadata: { projectName: "demo" } }), ctx)).toBeNull();
   expect(closeBlocker(tab("assistant", "assistant"), ctx)).toBe("It is the PPM Assistant's tab; only the user closes it.");
+});
+
+it("a mounted terminal whose shell it cannot name stays open; one never mounted closes", () => {
+  const ctx = { chatSessionId: "me", busyTerminals: new Set(["term-1"]), drafts: new Set<string>() };
+  const unnamed = tab("terminal:unnamed", "terminal", { metadata: { projectName: "demo" } });
+  expect(closeBlocker(unnamed, ctx)).toBeNull();
+  useMountedTabsStore.getState().mount("terminal:unnamed");
+  expect(closeBlocker(unnamed, ctx)).toBe("PPM could not tell whether a command runs in this terminal.");
+  // Its shell named in the tab's metadata is judged by the server's answer.
+  expect(closeBlocker(tab("terminal:unnamed", "terminal", { metadata: { sessionId: "term-1" } }), ctx)).toBe("A command is running in this terminal.");
 });
 
 it("a PPM Assistant chat's device refuses, and closes nothing", async () => {
