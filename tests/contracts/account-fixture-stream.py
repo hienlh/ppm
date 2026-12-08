@@ -182,6 +182,11 @@ for line in sys.stdin:
             send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":["API Error: 401 Unauthorized" if switch=="401" else "API Error: 429 rate limited"]})
             break
         if "fixture-401" in prompt and "fixture-401-rejected" not in prompt and oauth.endswith("-renewed"):
+            # The retry's CLI resumes a session whose background shell died with the old CLI: as CLI 2.1.332 does, it
+            # first reports that orphaned task in the transcript only, closing it with a result of its own that ran
+            # no turn (origin task-notification, num_turns 0), and only then answers the prompt (ppm/62).
+            if "fixture-401-orphan" in prompt:
+                send({"type":"result","subtype":"success","session_id":session,"uuid":str(uuid.uuid4()),"is_error":False,"duration_ms":0,"duration_api_ms":0,"num_turns":0,"result":"","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{},"permission_denials":[],"origin":{"kind":"task-notification"}})
             label="same-account-renewed"
             message["content"][0]["text"]=label
         elif "fixture-429" in prompt or "fixture-401" in prompt:

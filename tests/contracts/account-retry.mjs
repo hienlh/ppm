@@ -36,7 +36,9 @@ export async function retries(clients,ports){
     const [ts,rs]=await Promise.all(clients.map((_,i)=>run(i,scenario)));
     console.log("retry transcript",scenario,JSON.stringify([ts,rs]));
     assert.deepEqual(rs.events,ts.events);
-    if(scenario==="fixture-401"){
+    // ppm/62: the renewed token restarts the CLI, which first closes out an orphaned background task with an empty
+    // task-notification result; that is not the end of the turn, and the answer still arrives.
+    if(scenario==="fixture-401" || scenario==="fixture-401-orphan"){
       assert(ts.events.some(e=>e[0]==="account_retry"));
       assert.deepEqual([ts.answer,rs.answer],["same-account-renewed","same-account-renewed"]);
     }
@@ -55,6 +57,7 @@ export async function retries(clients,ports){
     }
   }
   await claude("fixture-401");
+  await claude("fixture-401-orphan");
   await claude("fixture-401-rejected");
   await claude("fixture-reset-time");
   const resets=[];

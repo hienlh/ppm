@@ -5262,6 +5262,9 @@ impl Turn {
         // An API error the CLI closed with a `success` result still ended the turn in error (TS `turnEndedInError`):
         // the result then reads `error_during_execution`. Reset at every result, so a steered turn starts clean.
         let mut turn_ended_in_error=false;
+        // The running turn was opened by a background task's notification (an ended turn the CLI carries on with),
+        // not by a prompt: its result is that turn's end, even an empty one.
+        let mut notification_turn=false;
         let mut auto_approved_readonly=std::collections::HashSet::<String>::new();
         struct PendingClaudeApproval {
             hook: bool,
@@ -5942,7 +5945,7 @@ impl Turn {
                                 }
                                 self.emit(json!({"type":"subagent_status","toolUseId":uid,"status":status}));
                             }
-                            if ended {self.note_turn_without_message(); turn=uuid::Uuid::new_v4().to_string(); ended=false;}
+                            if ended {self.note_turn_without_message(); turn=uuid::Uuid::new_v4().to_string(); ended=false; notification_turn=true;}
                         }
                     }
                     // Every live background task, replacing the last list (a level, not an edge): the footer's Tasks tab.
@@ -6509,6 +6512,15 @@ impl Turn {
                         },_=>{}
                     }}},
                     Some("result")=>{
+                        // TS (`claude-agent-sdk.ts`, "ignoring empty task-notification result"): a CLI closes a
+                        // background delivery that ran no turn with a result of its own, above all the orphaned tasks a
+                        // resumed CLI reports before it reads the prompt. Taken as the end of the user's turn, it sent
+                        // `done` with 0 turns, parked the CLI mid-answer and the answer was lost (ppm/62: a "Token
+                        // refreshed" retry of a chat whose background shell died with the old CLI).
+                        if !notification_turn && f["origin"]["kind"]=="task-notification" && f["num_turns"].as_u64().unwrap_or(0)==0 && answer.is_empty() {
+                            continue 'frames;
+                        }
+                        notification_turn=false;
                         grace=None;background_request=None;progressed=false;
                         let ended_in_error=std::mem::take(&mut turn_ended_in_error);
                         let queue_interrupt=std::mem::take(&mut interrupted_for_queue) && f["subtype"]=="error_during_execution";
