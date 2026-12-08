@@ -211,7 +211,7 @@ async fn spec_review_bodies(s: &Server, want: usize) -> Vec<String> {
         let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
         crate::notifications::feed::ensure(&db).unwrap();
         let mut st = db
-            .prepare("SELECT body FROM notification_feed WHERE kind='spec_review' ORDER BY id")
+            .prepare("SELECT body FROM notification_feed WHERE kind='approval' ORDER BY id")
             .unwrap();
         let rows: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         if rows.len() >= want {

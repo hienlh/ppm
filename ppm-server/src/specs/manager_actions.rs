@@ -734,7 +734,7 @@ async fn handle_review(
     };
 
     if decision == "leave_to_user" {
-        s.spec_holds.settle(s, &m.project_path, &slug, true);
+        s.spec_holds.settle(s, &m.project_path, &slug, phase, true);
         record_action(
             s,
             &m,
@@ -768,7 +768,7 @@ async fn handle_review(
             true,
         )
         .await?;
-        s.spec_holds.settle(s, &m.project_path, &slug, false);
+        s.spec_holds.settle(s, &m.project_path, &slug, phase, false);
         record_action(
             s,
             &m,
@@ -810,7 +810,7 @@ async fn handle_review(
         }
         Err(e) => return Err(e),
     };
-    s.spec_holds.settle(s, &m.project_path, &slug, false);
+    s.spec_holds.settle(s, &m.project_path, &slug, phase, false);
     record_action(
         s,
         &m,

@@ -39,7 +39,7 @@ struct Hold {
 #[derive(Default)]
 struct HoldInner {
     next_id: u64,
-    holds: HashMap<(String, String), Hold>,
+    holds: HashMap<(String, String, &'static str), Hold>,
     owed: HashSet<String>,
     hold_ms_override: Option<u64>,
 }
@@ -53,6 +53,20 @@ pub(crate) fn phase_file_name(kind: &str, phase: &str) -> String {
     } else {
         format!("{phase}.md")
     }
+}
+
+/// A spec holds at most one document and one drawing at a time: documents go one after another,
+/// while the drawing is reviewed beside design.md (ppm-rs improvement, docs/deviations.md).
+fn lane(phase: &str) -> &'static str {
+    if phase == "drawing" {
+        "drawing"
+    } else {
+        "document"
+    }
+}
+
+fn hold_key(project_path: &str, slug: &str, phase: &str) -> (String, String, &'static str) {
+    (project_path.to_owned(), slug.to_owned(), lane(phase))
 }
 
 /// How a held drawing is named to the manager and, when it falls through, to the user.
@@ -239,14 +253,20 @@ impl SpecHold {
         false
     }
 
-    /// Ends a hold when the manager reviews the document (`leave_to_user == false`) or leaves it
-    /// to the user (`leave_to_user == true`, notifying the user at once).
-    pub(crate) fn settle(&self, s: &Server, project_path: &str, slug: &str, leave_to_user: bool) {
+    /// Ends the hold of `phase` (a document, or the drawing) when the manager reviews it
+    /// (`leave_to_user == false`) or leaves it to the user (`leave_to_user == true`, notifying the
+    /// user at once). The other one's hold, if any, stands.
+    pub(crate) fn settle(
+        &self,
+        s: &Server,
+        project_path: &str,
+        slug: &str,
+        phase: &str,
+        leave_to_user: bool,
+    ) {
         let removed = {
             let mut inner = self.0.lock().unwrap();
-            inner
-                .holds
-                .remove(&(project_path.to_owned(), slug.to_owned()))
+            inner.holds.remove(&hold_key(project_path, slug, phase))
         };
         let Some(mut h) = removed else {
             return;
@@ -415,12 +435,13 @@ async fn handle_submitted(
     phase: String,
     view: Value,
 ) {
-    // Drop any previous hold for this spec, preserving `claimed` if a push was already held back.
+    // Drop any previous hold of this spec's document (or drawing), preserving `claimed` if a push
+    // was already held back.
     let prev_claimed = {
         let mut inner = s.spec_holds.0.lock().unwrap();
         inner
             .holds
-            .remove(&(project_path.clone(), slug.clone()))
+            .remove(&hold_key(&project_path, &slug, &phase))
             .map(|mut h| {
                 if let Some(t) = h.timer.take() {
                     t.abort();
@@ -494,12 +515,13 @@ async fn handle_submitted(
         let s_exp = s.clone();
         let path_exp = project_path.clone();
         let slug_exp = slug.clone();
+        let lane_exp = lane(&phase);
         let timer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(hold_ms)).await;
-            expire_hold(s_exp, path_exp, slug_exp, id).await;
+            expire_hold(s_exp, path_exp, slug_exp, lane_exp, id).await;
         });
         inner.holds.insert(
-            (project_path.clone(), slug.clone()),
+            hold_key(&project_path, &slug, &phase),
             Hold {
                 id,
                 project_path: project_path.clone(),
@@ -521,10 +543,16 @@ async fn handle_submitted(
     wake_manager(s, project_path, manager_session_id, mgr_project_name).await;
 }
 
-async fn expire_hold(s: Server, project_path: String, slug: String, expected_id: u64) {
+async fn expire_hold(
+    s: Server,
+    project_path: String,
+    slug: String,
+    phase: &'static str,
+    expected_id: u64,
+) {
     let expired = {
         let mut inner = s.spec_holds.0.lock().unwrap();
-        let key = (project_path.clone(), slug.clone());
+        let key = hold_key(&project_path, &slug, phase);
         match inner.holds.get(&key) {
             Some(h) if h.id == expected_id => inner.holds.remove(&key),
             _ => None,
@@ -665,7 +693,7 @@ mod tests {
         );
 
         // 2. Settling as reviewed drops the hold and lifts suppression.
-        s.spec_holds.settle(&s, &proj_str, "widget", false);
+        s.spec_holds.settle(&s, &proj_str, "widget", "requirements", false);
         assert!(s.spec_holds.held_snapshot().is_empty());
         assert!(!crate::notifications::chat_notify::done_suppressed(&s, "spec-chat-1"));
 
