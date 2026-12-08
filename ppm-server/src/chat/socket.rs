@@ -2705,7 +2705,7 @@ pub(super) async fn open(s:Server,project:String,session:String,requested_codex:
 /// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options
 /// of PPM's own turns among them), and the mark that it came from a person's socket.
 pub(super) fn strip_server_fields(v: &mut Value) {
-    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
 }
 
 /// A fake Claude CLI for the chats of one folder, so a test drives the real actor without touching the process environment.
@@ -4191,6 +4191,8 @@ struct Turn {
     started: bool,
     queue: std::collections::VecDeque<(Value, Value)>,
     queue_paused: bool,
+    /// Send now was pressed: the next message taken from the queue carries every message it can (`take_queued_batch`).
+    send_now_batch: bool,
     /// Cards a replaced CLI was waiting on when its turn moved to another account. Nothing will
     /// read their answer, but the reference leaves them shown, past the turn's end, until the user
     /// answers one or sends a message (which refuses them).
@@ -4659,6 +4661,22 @@ impl Turn {
                 let _ = self.events.send(json!({"type":"test_filler"}));
             }
         }
+        Some(msg)
+    }
+    /// Send now's take (TS `sendQueueNow`): every leading message that can go out together leaves the queue as one
+    /// message (`queue_merge`), shown once in the conversation on every device. One message is `take_queued`.
+    fn take_queued_batch(&mut self) -> Option<Value> {
+        let n = super::queue_merge::mergeable_prefix(&self.queue.iter().map(|(m, _)| m).collect::<Vec<_>>());
+        if n <= 1 {
+            return self.take_queued();
+        }
+        let (msgs, entries): (Vec<Value>, Vec<Value>) = self.queue.drain(..n).unzip();
+        self.sync_next_origin();
+        self.announce_queue();
+        let msg = super::queue_merge::merge(&msgs, &self.project);
+        let images: u64 = entries.iter().map(|e| e["imageCount"].as_u64().unwrap_or(0)).sum();
+        self.emit(json!({"type":"user_message","content":msg["content"],"imageCount":images,"clientMessageId":msg["clientMessageId"],"timestamp":jiff::Timestamp::now().to_string()}));
+        self.preview.lock().unwrap().taken = msg["clientMessageId"].as_str().map(str::to_owned);
         Some(msg)
     }
     fn emit(&self, event: Value) {
@@ -5731,6 +5749,7 @@ impl Turn {
                     Some("message"|"queue_send_now")=>{
                         use crate::assistant::full_mode::{MessagePriority, TurnOrigin};
                         let prio = if v["type"] == "message" { MessagePriority::of_message(&v) } else { Some(MessagePriority::Now) };
+                        let send_now = v["type"]=="queue_send_now";
                         if v["type"]=="message" {
                             if !self.accept(&v, true).await? {continue;}
                             let supersede = v["_supersedeApproval"] == true;
@@ -5763,6 +5782,8 @@ impl Turn {
                             if retry_at.is_some() || !pending.is_empty() || (!ended && !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next))) {continue;}
                         }
                         let expedite = !self.queue.is_empty() && !ended && prio == Some(MessagePriority::Now);
+                        // Whatever this turn cannot take in goes together once it ends.
+                        if send_now {self.send_now_batch=true;}
                         while let Some(steer_id)=self.queue.get(steered.len()).and_then(|(_,entry)|entry["id"].as_str()).map(str::to_owned){
                             let candidate = &self.queue[steered.len()].0;
                             // A `later` message waits for the running turn to end, never for its background tasks.
@@ -6680,6 +6701,7 @@ async fn run(
         started,
         queue: Default::default(),
         queue_paused:false,
+        send_now_batch: false,
         held_cards:Vec::new(),
         trace:Arc::new(Mutex::new(crate::session_trace::Recorder::new(trace_home,trace_session,provider.as_str(),trace_scrubber,Box::new(move||{
             crate::storage::open_known(&names_home,Some(names_db)).ok().and_then(|db|{
@@ -6701,7 +6723,8 @@ async fn run(
             break;
         }
         turn.drop_withdrawn(None);
-        let queued=if turn.queue_paused {None} else {turn.take_queued()};
+        let batch=std::mem::take(&mut turn.send_now_batch);
+        let queued=if turn.queue_paused {None} else if batch {turn.take_queued_batch()} else {turn.take_queued()};
         let mut accepted=queued.is_some();
         let msg=match queued {Some(msg)=>msg,None=>match turn.next_idle_command(&mut rx).await {Some(msg)=>msg,None=>break}};
         if msg["type"]=="message" && !accepted && turn.drop_withdrawn(Some(&msg)) {continue;}
@@ -6718,7 +6741,7 @@ async fn run(
             break;
         }
         if msg["_providerContinue"] == true { accepted = true; }
-        if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
+        if msg["type"]=="queue_send_now" {turn.queue_paused=false;turn.send_now_batch=true;continue;}
         // Between turns every entry is PPM's: a Stop paused them, and the CLI's own queue went with it (TS `pauseQueue`).
         if msg["type"]=="queue_take_back" {turn.take_back_held(&msg);continue;}
         if msg["type"]=="approval_response" {
@@ -6794,6 +6817,10 @@ async fn run(
                 preview.notify_on_done=msg["_notifyOnDone"]==true;
                 preview.next_origin=None;
                 preview.turn_client_ids = if delivery.is_empty() { Vec::new() } else { vec![delivery.clone()] };
+                // A Send now that carried several queued messages: each is part of this turn.
+                for id in msg["_mergedClientIds"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if !preview.turn_client_ids.iter().any(|c| c == id) { preview.turn_client_ids.push(id.to_owned()); }
+                }
                 preview.reset_answer();
             }
             {
@@ -6803,6 +6830,9 @@ async fn run(
                 cards.replay.client_message_id = (!delivery.is_empty()).then(|| delivery.clone());
             }
             turn.server.collab_unread.taken(&delivery);
+            for id in msg["_mergedClientIds"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|id| *id != delivery) {
+                turn.server.collab_unread.taken(id);
+            }
             // Every turn runs on the chat's picks (TS `entry.model`, `getSessionEffort`), whoever sent the message.
             let mut msg=msg;
             {
@@ -7229,7 +7259,14 @@ impl Turn {
             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&dir,&cwd,&id)).await.map_err(io::Error::other)??;
         }
         let codex_env = self.server.chat_child_env(&self.project);
-        let mut rpc=crate::codex::Client::open_scoped_with_env(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
+        #[cfg(test)]
+        let fake_cli=test_cli_for(&self.cwd);
+        #[cfg(not(test))]
+        let fake_cli:Option<std::ffi::OsString>=None;
+        let mut rpc=match fake_cli {
+            Some(cli)=>crate::codex::Client::open_with_cli_env(&cli,&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
+            None=>crate::codex::Client::open_scoped_with_env(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
+        };
         if self.project!="__assistant__" {
             if let Err(refused)=super::codex_mcp_approval::plan_prompts(&mut rpc,&self.cwd,&mut params).await {
                 rpc.close().await;
@@ -7422,6 +7459,8 @@ impl Turn {
                         use crate::assistant::full_mode::MessagePriority;
                         let explicit_now = cmd["type"] == "message" && cmd["priority"] == "now";
                         let prio = if cmd["type"] == "message" { MessagePriority::of_message(&cmd) } else { Some(MessagePriority::Now) };
+                        // Whatever this turn cannot take in goes together once it ends.
+                        if cmd["type"]=="queue_send_now" {self.send_now_batch=true;}
                         if cmd["type"]=="message" {
                             if let Err(error) = crate::codex::permission(cmd.get("permissionMode"), mode.as_deref(), self.project=="__assistant__", false) {
                                 self.emit(json!({"type":"error","message":error.1}));
@@ -7970,8 +8009,12 @@ impl Turn {
             );
 
             let agy_env = self.server.chat_child_env(&self.project);
+            #[cfg(test)]
+            let fake_cli = test_cli_for(&self.cwd).map(PathBuf::from);
+            #[cfg(not(test))]
+            let fake_cli: Option<PathBuf> = None;
             let mut client = match AcpClient::spawn_with_env(
-                None,
+                fake_cli.as_deref(),
                 &self.cwd,
                 acct_home.as_deref(),
                 acct_home.is_some(),
@@ -8840,6 +8883,7 @@ impl Turn {
                         Some("message" | "queue_send_now") => {
                             use crate::assistant::full_mode::MessagePriority;
                             let prio = if v["type"] == "message" { MessagePriority::of_message(&v) } else { Some(MessagePriority::Now) };
+                            let send_now = v["type"] == "queue_send_now";
                             if v["type"] == "message" {
                                 if !self.accept(&v, true).await? {
                                     continue;
@@ -8849,8 +8893,14 @@ impl Turn {
                                     continue;
                                 }
                             }
+                            if send_now {
+                                // What cannot go along now goes together once this turn ends.
+                                self.send_now_batch = true;
+                            }
                             if self.queue.front().is_some_and(|(m, _)| MessagePriority::of_message(m) != Some(MessagePriority::Later)) {
-                                if let Some(next) = self.take_queued() {
+                                // Send now hands over everything that can go together (TS `sendQueuedNow`), not one message.
+                                let next = if send_now { self.take_queued_batch() } else { self.take_queued() };
+                                if let Some(next) = next {
                                     self.trace_message(&next);
                                     let next_ctx = self.prepare_shared_context(&next, design, extension).await;
                                     let next_text = next["content"].as_str().unwrap_or("").to_owned();
@@ -12191,6 +12241,7 @@ async fn a_closed_chat_turn_emits_no_card_and_no_side_effect() {
             started: true,
             queue: Default::default(),
             queue_paused: false,
+            send_now_batch: false,
             held_cards: Vec::new(),
             trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
                 (*server.home).clone(),
@@ -12623,6 +12674,7 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
         started: true,
         queue: Default::default(),
         queue_paused: false,
+        send_now_batch: false,
         held_cards: Vec::new(),
         trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
             (*server.home).clone(),
@@ -13578,6 +13630,7 @@ send({"type": "result", "subtype": "success", "session_id": sid, "is_error": Fal
             started: false,
             queue: Default::default(),
             queue_paused: false,
+            send_now_batch: false,
             held_cards: Vec::new(),
             trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
                 (*server.home).clone(),
@@ -13957,3 +14010,7 @@ mod internal_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_suggestion_tests.rs"]
 mod suggestion_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_send_now_tests.rs"]
+mod send_now_tests;

@@ -95,6 +95,7 @@ async fn run_turn(cli: &str, host_turns: bool) -> Rig {
         started: false,
         queue: Default::default(),
         queue_paused: false,
+        send_now_batch: false,
         held_cards: Vec::new(),
         trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
             (*server.home).clone(),
