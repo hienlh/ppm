@@ -310,6 +310,13 @@ await scenario("a refused image in a tool result is stripped and the turn retrie
   assert.equal(t.rejected.answer, "alice");
   assert.deepEqual(t.rejected.events.at(-1), ["done", "success"]);
 });
+// The refusal is the turn's first assistant message: nothing has progressed, so the prompt goes again (TS buildRetryMsg),
+// not the continuation nudge, even when the frame carries no `error` code (ppm/79).
+await scenario("a refused image as the turn's first message sends the prompt again", "single", "fixture-image-bare", (t) => {
+  assert.deepEqual(retrying(t), ["Removing oversized images..."]);
+  assert.equal(t.rejected.answer, "alice");
+  assert.deepEqual(t.rejected.events.at(-1), ["done", "success"]);
+});
 await scenario("an image within the cap goes only on the last pass", "single", "fixture-image-attach", (t) => {
   assert.deepEqual(retrying(t), ["Removing oversized images...", "Removing attached images...", "Removing all images..."]);
   assert.equal(t.rejected.events.some((e) => e[0] === "error"), false);

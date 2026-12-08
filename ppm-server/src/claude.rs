@@ -603,7 +603,8 @@ impl Connection {
 
     pub async fn cancel(self) -> io::Result<()> {
         match self.proc {
-            // `abortQuery`: `query.close`, answered once the CLI has exited.
+            // `abortQuery`: sends `query.close` and returns without waiting for the CLI to exit; a caller that needs
+            // it gone waits with `claude_host::wait_for_close` (the session's next open does).
             Proc::Host(link) => link.close().await,
             #[cfg(windows)]
             Proc::Cli { mut child, mut tree } => {

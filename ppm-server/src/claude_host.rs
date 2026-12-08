@@ -78,7 +78,7 @@ fn close_in_background(host: SdkHost, session: String, q: String, args: Value, f
 }
 
 /// Waits (at most [`CLOSING_WAIT`]) for a close sent for `session` to be answered.
-async fn wait_for_close(session: &str) {
+pub(crate) async fn wait_for_close(session: &str) {
     let rx = CLOSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(session).cloned();
     if let Some(mut rx) = rx {
         let _ = tokio::time::timeout(CLOSING_WAIT, rx.wait_for(|done| *done)).await;
