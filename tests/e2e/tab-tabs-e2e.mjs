@@ -10,6 +10,7 @@
 //   CLAUDE_CLI=<claude> PORT=<free odd port> node tests/e2e/tab-tabs-e2e.mjs <out dir>
 //
 // Run it under `env -i` (only what the server needs reaches it) and inside a scope of its own; the scratch home is the out dir.
+// Needs Node 22.5+ (`node:sqlite`, a global `WebSocket`): it does not run in the `ppm-e2e-chromium` image, which has Node 20.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
