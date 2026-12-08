@@ -417,13 +417,6 @@ pub(crate) async fn session_login(
     }
     if provider=="codex"{
         if bound.as_ref().is_some_and(|id|s.account_codex.refusal(id).is_some()){bound=None;}
-        if let Some(key)=bound.clone(){
-            let record=api::db(s.clone(),move|db|store::account(db,"codex",&key)).await?;
-            if let Some(record)=record{
-                let q=codex_accounts::usage_of(&s,&record).await;
-                if ["fiveHour","sevenDay"].iter().any(|k|q[*k].as_f64().unwrap_or(0.)>=1.){bound=None;}
-            }
-        }
     }
     // TS `resolveCodexAccountForSession`: an account held back by its daily guard lets go of its chats and is not picked;
     // with every usable account held back the turn is refused in the guard's words.
@@ -435,7 +428,21 @@ pub(crate) async fn session_login(
             .filter(|a| a["status"] == "active" && s.account_codex.refusal(a["id"].as_str().unwrap_or("")).is_none())
             .collect();
         let guarded: Vec<&Value> = usable.iter().copied().filter(|a| a["dailyGuardEnabled"] != false).collect();
-        let blocked = codex_accounts::guard_blocked(&s, &guarded).await;
+        // The bound account's own quota check and every guarded account's read run together: one read per account at a
+        // time (`usage_of`), so the bound account, when guarded, is read once and both callers share it.
+        let record = bound.as_ref().and_then(|id| rows.iter().find(|a| a["id"] == id.as_str()));
+        let (bound_usage, blocked) = tokio::join!(
+            async {
+                match record {
+                    Some(record) => Some(codex_accounts::usage_of(&s, record).await),
+                    None => None,
+                }
+            },
+            codex_accounts::guard_blocked(&s, &guarded)
+        );
+        if bound_usage.is_some_and(|q| ["fiveHour", "sevenDay"].iter().any(|k| q[*k].as_f64().unwrap_or(0.) >= 1.)) {
+            bound = None;
+        }
         if !blocked.is_empty() {
             if bound.as_ref().is_some_and(|id| blocked.iter().any(|b| &b.id == id)) {
                 bound = None;
@@ -1004,6 +1011,40 @@ mod one_shot_pick_tests {
         codex_usage_cache::refresh(&server, "c0").await;
         assert_eq!(codex_turn_guard(server.clone(), "s1".into()).await.unwrap(), None);
         assert_eq!(server.account_codex.usage_reads(), 4);
+    }
+
+    /// A chat bound to an account reads that account's usage in the same beat as the others', not one beat before: on a
+    /// cold cache the three reads overlap and the chat's total wait is about one read, not two. The account kept is unchanged.
+    #[tokio::test]
+    async fn a_bound_codex_chat_reads_its_account_with_the_others_not_before_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[("c0", true, 0.1), ("c1", true, 0.1), ("c2", true, 0.1)]);
+        {
+            let db = server._db_anchor.lock().unwrap();
+            bind(&db, "s1", "codex", "c0").unwrap();
+        }
+        server.account_codex.set_read_delay(200);
+        let began = std::time::Instant::now();
+        assert_eq!(session_login(server.clone(), "s1".into(), "codex").await.unwrap(), Some(("c0".into(), "/homes/c0".into())));
+        let took = began.elapsed();
+        assert_eq!(server.account_codex.usage_reads(), 3, "each account is read once, the bound one too");
+        assert_eq!(server.account_codex.most_reads_at_once(), 3, "the bound account is read beside the others");
+        assert!(took < std::time::Duration::from_millis(350), "one beat of reads, not two: took {took:?}");
+
+        // A bound account with no guard is still read, beside the guarded ones, and its full window still moves the chat.
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[("c0", false, 0.1), ("c1", true, 0.1), ("c2", true, 0.1)]);
+        server.account_codex.set_quota("c0", json!({"fiveHour":1.0,"sevenDay":0.2}));
+        {
+            let db = server._db_anchor.lock().unwrap();
+            bind(&db, "s1", "codex", "c0").unwrap();
+        }
+        server.account_codex.set_read_delay(200);
+        let began = std::time::Instant::now();
+        let moved = session_login(server.clone(), "s1".into(), "codex").await.unwrap().unwrap();
+        assert_ne!(moved.0, "c0", "an account at its five-hour limit lets go of the chat");
+        assert_eq!(server.account_codex.most_reads_at_once(), 3);
+        assert!(began.elapsed() < std::time::Duration::from_millis(550), "the unguarded bound read did not run a beat ahead");
     }
 
     /// TS `assertSomeAccountSignedIn` + `codexSignedOutMessage`: with every enabled account signed out, the refusal
