@@ -93,6 +93,8 @@ pub(crate) async fn get_or_fetch(s: &Server, id: &str) -> Value {
 /// TS `refreshUsage`: read the account now, cache and store it. A failure is remembered for 30 s and answered with
 /// the last stored reading (or `{}`); concurrent callers share one read.
 pub(crate) async fn refresh(s: &Server, id: &str) -> Value {
+    #[cfg(test)]
+    s.account_codex.take_changed_quota(id);
     let asked = Instant::now();
     let slot = s.account_codex.usage.slot(id);
     let mut last = slot.lock().await;
@@ -460,6 +462,34 @@ mod tests {
         write_stored_db(&db, "c0", &json!({})).unwrap();
         let rows: i64 = db.query_row("SELECT count(*) FROM claude_limit_snapshots", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 2, "the spent credit is a row; an empty reading is not");
+    }
+
+    /// The table is shared: Claude and Antigravity rows are never read as Codex's, and a Codex row as TS wrote it (an
+    /// import) reads back with its reset credits and account.
+    #[test]
+    fn only_codex_rows_are_read_and_a_ts_row_reads_back() {
+        let db = Connection::open_in_memory().unwrap();
+        snapshots::ensure_snapshots_table(&db).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO claude_limit_snapshots(provider, account_id, weekly_util, recorded_at) VALUES
+                 ('claude', 'c0', 0.9, datetime('now')), ('antigravity', NULL, 0.8, datetime('now'));
+               INSERT INTO claude_limit_snapshots(provider, account_id, five_hour_util, five_hour_resets_at, weekly_util, weekly_resets_at, extra_json, recorded_at)
+               VALUES ('codex', 'c0', 0.05, '2099-01-01T05:00:00.000Z', 0.25, '2099-01-07T00:00:00.000Z',
+                 '{"resetCredits":{"available":1,"nextExpiresAt":"2099-02-01T00:00:00.000Z","title":"Reset","nextCreditId":"r1","credits":[{"id":"r1","title":"Reset","expiresAt":"2099-02-01T00:00:00.000Z"}]},"activeAccountId":"c0","activeAccountLabel":"Work"}',
+                 datetime('now', '-1 hour'));"#,
+        )
+        .unwrap();
+        let read = to_usage(&latest(&db, "c0").unwrap().unwrap());
+        assert_eq!(read["sevenDay"], 0.25, "the Codex row, not the newer Claude one");
+        assert_eq!(read["fiveHour"], 0.05);
+        assert!(read["lastFetchedAt"].as_str().is_some_and(|t| t.ends_with('Z') && t.contains('T')));
+        assert_eq!(read["resetCredits"]["credits"][0]["id"], "r1");
+        assert_eq!(read["activeAccountLabel"], "Work");
+        assert_eq!(to_usage(&latest(&db, AMBIENT).unwrap().unwrap())["sevenDay"], 0.25, "the login: Codex rows only");
+        // An unchanged reading as TS shaped it adds no row.
+        write_stored_db(&db, "c0", &read).unwrap();
+        let codex: i64 = db.query_row("SELECT count(*) FROM claude_limit_snapshots WHERE provider='codex'", [], |r| r.get(0)).unwrap();
+        assert_eq!(codex, 1);
     }
 
     /// TS `startProviderUsagePolling`: the server sweeps Codex at start, every account in turn, into the store.

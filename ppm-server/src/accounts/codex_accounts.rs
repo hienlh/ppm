@@ -630,6 +630,64 @@ pub(super) async fn quota(a: &Value) -> Result<Value, api::Failure> {
 pub(crate) async fn usage_of(s: &Server, a: &Value) -> Value {
     super::codex_usage_cache::get_or_fetch(s, a["id"].as_str().unwrap_or_default()).await
 }
+/// TS `CodexProvider.getUsage`: the usage a Codex chat shows. The chat's bound account (with no session, the account the
+/// tab claimed), read through the shared layer under the account's own label; with no binding, the account that will
+/// answer named without its quota being read (`peek`); `{}` while managed accounts exist or the binding names a
+/// removed account; the `~/.codex` login only when no account is enabled.
+pub(crate) async fn chat_usage(s: &Server, session: Option<&str>, picked: Option<&str>) -> Result<Value, api::Failure> {
+    use rusqlite::OptionalExtension;
+    let (session, picked) = (session.map(str::to_owned), picked.map(str::to_owned));
+    let (claimed, bound, accounts, strategy) = api::db(s.clone(), move |db| {
+        let claimed: Option<String> = match session {
+            Some(session) => db
+                .query_row(
+                    "SELECT account FROM managed_session_accounts WHERE provider='codex' AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1)",
+                    [&session],
+                    |r| r.get(0),
+                )
+                .optional()?,
+            None => picked,
+        };
+        let bound = match &claimed {
+            Some(id) => store::account(db, "codex", id)?,
+            None => None,
+        };
+        Ok((claimed, bound, store::all(db, "codex")?, super::stored_codex_strategy(db)?))
+    })
+    .await?;
+    if let Some(a) = bound {
+        let mut usage = usage_of(s, &a).await;
+        if !usage.is_object() {
+            usage = json!({});
+        }
+        usage["activeAccountId"] = a["id"].clone();
+        usage["activeAccountLabel"] = a["label"].clone();
+        return Ok(usage);
+    }
+    if claimed.is_none() {
+        if let Some(a) = peek(s, &accounts, &strategy) {
+            return Ok(json!({"activeAccountId":a["id"],"activeAccountLabel":a["label"]}));
+        }
+    }
+    if claimed.is_some() || accounts.iter().any(|a| a["status"] != "disabled") {
+        return Ok(json!({}));
+    }
+    Ok(super::codex_usage_cache::get_or_fetch(s, super::codex_usage_cache::AMBIENT).await)
+}
+/// TS `peekCodexAccount`: the account a new chat will run on when that is already certain without reading any quota —
+/// the only servable one (enabled, not signed out; one parked at its limit only when all are), or the first under
+/// fill-first.
+fn peek<'a>(s: &Server, accounts: &'a [Value], strategy: &Value) -> Option<&'a Value> {
+    let refusal = |a: &Value| s.account_codex.refusal(a["id"].as_str().unwrap_or(""));
+    let servable: Vec<&Value> = accounts.iter().filter(|a| a["status"] != "disabled" && refusal(a) != Some(None)).collect();
+    let left: Vec<&Value> = servable.iter().copied().filter(|a| refusal(a).is_none()).collect();
+    let usable = if left.is_empty() { servable } else { left };
+    match usable.len() {
+        0 => None,
+        1 => Some(usable[0]),
+        _ => (strategy == "fill-first").then(|| usable[0]),
+    }
+}
 /// Test seam for `codex_usage_cache`'s read of Codex: what `set_quota` seeded, counted, after the read delay.
 #[cfg(test)]
 pub(crate) async fn test_read(s: &Server, id: &str) -> Result<Value, String> {
