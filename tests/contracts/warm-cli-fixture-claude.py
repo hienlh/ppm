@@ -12,6 +12,8 @@
 - A push tagged with a `uuid` (a message queued behind the running turn) is reported `command_lifecycle started` when
   its turn begins, and `cancel_async_message` takes it back while it waits, unless its text's last line starts with
   `STARTED:` (the CLI has begun reading it); each answer is logged to /scratch/warm-async-cancels.jsonl (ppm/48).
+- `FGOUT:<name>` runs a foreground Bash whose output is written over two seconds; `BGSHELL:refuse<name>` a background
+  shell `stop_task` refuses to stop, which the model kills when asked to call KillShell (ppm/47).
 """
 import json
 import os
@@ -46,6 +48,9 @@ turns = queue.Queue()
 last_uuid = None
 # ppm/36 G12(c): set once `stop_task` stops this process's background shell (`BGLIST:<name>`).
 bg_stopped = threading.Event()
+# ppm/47 G12(k): background shells (`BGSHELL:refuse<name>`) this CLI refuses to stop with `stop_task`, by task id, left
+# running until the model's KillShell ends them.
+refused = {}
 
 
 def log(path, record):
@@ -139,6 +144,9 @@ def answer_control(frame):
         # error, as a CLI that holds no such task answers.
         tid = req.get("task_id")
         log("/scratch/warm-stops.jsonl", {"pid": pid, "session": session, "task_id": tid})
+        if tid in refused:
+            send({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": f"Task {tid} could not be stopped"}})
+            return
         if tid not in (f"bg-{pid}", f"sh-{pid}") or bg_stopped.is_set():
             send({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": f"No task {tid}"}})
             return
@@ -244,6 +252,49 @@ def run_turns():
             # ppm/36 G12 review: a background task the turn leaves running, so the chat is idle while its CLI is busy.
             send({"type": "system", "subtype": "task_started", "session_id": session, "uuid": str(uuid.uuid4()),
                   "task_id": f"bg-{pid}", "status": "running"})
+        if last.startswith('Call the KillShell tool with task_id "') and last.split('"')[1] in refused:
+            # ppm/47 G12(k): the server's instruction, after `stop_task` failed: the model stops the shell itself.
+            name, tid, tool_use, out_path, proc = refused.pop(last.split('"')[1])
+            send({"type": "assistant", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "message": {"id": str(uuid.uuid4()), "type": "message", "role": "assistant", "model": "claude-fixture",
+                              "content": [{"type": "tool_use", "id": f"toolu_kill_{pid}", "name": "KillShell",
+                                           "input": {"task_id": tid}}],
+                              "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}}})
+            proc.kill()
+            proc.wait()
+            send({"type": "system", "subtype": "task_notification", "session_id": session, "uuid": str(uuid.uuid4()),
+                  "task_id": tid, "tool_use_id": tool_use, "status": "killed", "output_file": out_path, "summary": "killed"})
+            send({"type": "user", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"toolu_kill_{pid}",
+                              "content": f"Successfully killed shell: {tid}"}]}})
+        if last.startswith("FGOUT:"):
+            # ppm/47 G12(j): a foreground command that writes its output over two seconds, a line split across two
+            # writes, while the tool card waits. A server streams it from its `.output` file (found through the process's
+            # stdout) until the result; a line written after the result is never sent.
+            name = last.split(":", 1)[1]
+            tasks_dir = pathlib.Path(f"/scratch/warm-shells/{session}/tasks")
+            tasks_dir.mkdir(parents=True, exist_ok=True)
+            out_path = tasks_dir / f"fg-{pid}.output"
+            command = (f"echo fgout-{name}-{pid}-1; sleep 0.5; echo two; sleep 0.5; printf par; sleep 0.5; echo tial; "
+                       f"while kill -0 {pid} 2>/dev/null; do sleep 0.1; done")
+            with open(out_path, "w") as out:
+                proc = subprocess.Popen(["bash", "-c", command], stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            tool_use = f"toolu_fg_{pid}"
+            send({"type": "assistant", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "message": {"id": str(uuid.uuid4()), "type": "message", "role": "assistant", "model": "claude-fixture",
+                              "content": [{"type": "tool_use", "id": tool_use, "name": "Bash",
+                                           "input": {"command": command, "description": "count"}}],
+                              "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}}})
+            time.sleep(2.2)
+            send({"type": "user", "session_id": session, "uuid": str(uuid.uuid4()), "parent_tool_use_id": None,
+                  "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use,
+                              "content": f"fgout-{name}-{pid}-1\ntwo\npartial"}]}})
+            time.sleep(0.3)
+            with open(out_path, "a") as out:
+                out.write("late\n")
+            time.sleep(0.6)
+            proc.kill()
+            proc.wait()
         shell = None
         if last.startswith("BGSHELL:"):
             # ppm/36 G12(c2): a real background command (`Bash` with `run_in_background`), writing to its own
@@ -297,6 +348,10 @@ def run_turns():
               "modelUsage": {"claude-fixture": {"inputTokens": 3, "outputTokens": 2, "cacheReadInputTokens": 0,
                                                 "cacheCreationInputTokens": 0, "contextWindow": 200000, "costUSD": 0.0001}},
               "uuid": str(uuid.uuid4())})
+        if shell is not None and shell[0].startswith("refuse"):
+            # ppm/47 G12(k): the shell runs on after the turn, and `stop_task` cannot stop it.
+            refused[shell[1]] = shell
+            shell = None
         if shell is not None:
             name, tid, tool_use, out_path, proc = shell
             if name.startswith("kill"):
