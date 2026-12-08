@@ -182,3 +182,115 @@ fn spec_chat_is_told_the_manager_reviews_its_drawing() {
     assert!(text.contains("spec_submit {\"phase\":\"drawing\"}"), "{text}");
     assert!(text.contains("the project's manager chat or the user approves it"), "{text}");
 }
+
+fn held_phases(s: &Server, slug: &str) -> Vec<String> {
+    let mut phases: Vec<String> = s
+        .spec_holds
+        .held_snapshot()
+        .into_iter()
+        .filter(|h| h.1 == slug)
+        .map(|h| h.2)
+        .collect();
+    phases.sort();
+    phases
+}
+
+async fn wait_for_phases(s: &Server, slug: &str, want: &[&str]) -> Vec<String> {
+    for _ in 0..100 {
+        let got = held_phases(s, slug);
+        if got == want {
+            return got;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    held_phases(s, slug)
+}
+
+async fn spec_review_bodies(s: &Server, want: usize) -> Vec<String> {
+    for _ in 0..100 {
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        crate::notifications::feed::ensure(&db).unwrap();
+        let mut st = db
+            .prepare("SELECT body FROM notification_feed WHERE kind='spec_review' ORDER BY id")
+            .unwrap();
+        let rows: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        if rows.len() >= want {
+            return rows;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Vec::new()
+}
+
+/// A design.md submitted while the drawing is held, as the spec chat is told to write it meanwhile.
+fn submit_design_doc(f: &Fixture, slug: &str, chat: &str) {
+    manager_hold::on_spec_submitted(
+        f.s.clone(),
+        "demo".into(),
+        f.proj_str.clone(),
+        slug.into(),
+        "design".into(),
+        json!({"title": slug, "kind": "feature", "sessionId": chat}),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_drawing_and_a_held_design_never_replace_each_other() {
+    let f = fixture();
+    {
+        let db = crate::storage::open_known(&f.s.home, Some(f.s.db_id)).unwrap();
+        crate::notifications::write(
+            &db,
+            "notifications",
+            &json!({"events": {"spec_review": true}, "delay_seconds": 0, "telegram": false, "ntfy": false}),
+        )
+        .unwrap();
+    }
+    f.s.sessions_tokens.insert_test("tok-mgr", "demo", "mgr-1");
+
+    // 1. Drawing submitted, then design.md: both stay held.
+    spec_with_drawing(&f, "widget", "spec-1", Some("widget-screens"));
+    draw(&f, "widget-screens");
+    f.s.spec_tokens.insert_test("tok-spec", "demo", "spec-1");
+    let (err, text) = call_tool(&f.s, false, "tok-spec", "spec_submit", json!({"phase":"drawing"})).await;
+    assert!(!err, "{text}");
+    assert_eq!(wait_for_phases(&f.s, "widget", &["drawing"]).await, ["drawing"]);
+    submit_design_doc(&f, "widget", "spec-1");
+    assert_eq!(wait_for_phases(&f.s, "widget", &["design", "drawing"]).await, ["design", "drawing"]);
+
+    // 2. The manager approves the drawing: design.md's hold stands.
+    let (err, text) = call_tool(
+        &f.s,
+        true,
+        "tok-mgr",
+        "manager_spec_review",
+        json!({"slug":"widget","phase":"drawing","decision":"approve","reason":"Matches the requirements."}),
+    )
+    .await;
+    assert!(!err, "{text}");
+    assert_eq!(held_phases(&f.s, "widget"), ["design"]);
+
+    // 3. Leaving the drawing to the user names the drawing, and design.md's hold stands.
+    spec_with_drawing(&f, "gadget", "spec-2", Some("gadget-screens"));
+    draw(&f, "gadget-screens");
+    f.s.spec_tokens.insert_test("tok-spec-2", "demo", "spec-2");
+    let (err, text) = call_tool(&f.s, false, "tok-spec-2", "spec_submit", json!({"phase":"drawing"})).await;
+    assert!(!err, "{text}");
+    assert_eq!(wait_for_phases(&f.s, "gadget", &["drawing"]).await, ["drawing"]);
+    submit_design_doc(&f, "gadget", "spec-2");
+    assert_eq!(wait_for_phases(&f.s, "gadget", &["design", "drawing"]).await, ["design", "drawing"]);
+    let (err, text) = call_tool(
+        &f.s,
+        true,
+        "tok-mgr",
+        "manager_spec_review",
+        json!({"slug":"gadget","phase":"drawing","decision":"leave_to_user","reason":"A visual choice for the user."}),
+    )
+    .await;
+    assert!(!err, "{text}");
+    let bodies = spec_review_bodies(&f.s, 1).await;
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert!(bodies[0].ends_with("the UI drawing (designs/gadget-screens/)"), "{bodies:?}");
+    assert_eq!(held_phases(&f.s, "gadget"), ["design"]);
+    f.s.spec_holds.stop_all();
+}
