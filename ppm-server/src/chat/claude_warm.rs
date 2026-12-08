@@ -88,6 +88,8 @@ pub(crate) enum Idle<T = Value> {
     Tick,
     /// The CLI cannot be handed to another turn; the reason is its teardown reason.
     Gone(&'static str),
+    /// A frame the chat shows between turns: the `prompt_suggestion` the CLI writes after a turn's `result`.
+    Frame(Value),
 }
 
 /// Waits for the chat's next command while reading the parked CLI, which is what delivers the answers to `/btw` and
@@ -99,6 +101,7 @@ pub(crate) async fn idle_wait<T>(parked: &mut Parked, command: impl Future<Outpu
         frame = parked.conn.receive() => match frame {
             Err(_) => Idle::Gone("stream_ended"),
             Ok(f) if matches!(f["type"].as_str(), Some("assistant" | "user" | "result" | "stream_event" | "control_request")) => Idle::Gone("idle_output"),
+            Ok(f) if f["type"] == "prompt_suggestion" => Idle::Frame(f),
             Ok(_) => Idle::Tick,
         },
         _ = tokio::time::sleep(Duration::from_secs(1)) => Idle::Tick,
@@ -427,6 +430,7 @@ for line in sys.stdin:
                     Idle::Tick => {}
                     Idle::Gone(why) => return Some(why),
                     Idle::Command(_) => unreachable!("no command was sent"),
+                    Idle::Frame(f) => unreachable!("the CLI wrote no suggestion: {f}"),
                 }
             }
             panic!("the parked CLI never settled");

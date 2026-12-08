@@ -1518,6 +1518,13 @@ async fn reconnect_mcp_server(controller: Option<crate::claude::Controller>, nam
     all["mcpServers"].as_array()?.iter().find(|s| s["name"] == name)?["status"].as_str().map(str::to_owned)
 }
 
+/// TS `claude-agent-sdk.ts` ("prompt_suggestion"): the CLI's guess at the next prompt (`promptSuggestions`), written
+/// after a turn's `result`, as the event `ws/chat.ts` broadcasts; a blank or missing one is none.
+fn prompt_suggestion_event(frame: &Value) -> Option<Value> {
+    let suggestion = crate::basic::appearance::js_trim(frame["suggestion"].as_str()?);
+    (!suggestion.is_empty()).then(|| json!({"type":"prompt_suggestion","suggestion":suggestion}))
+}
+
 /// Extracts `msg.status ?? msg.patch?.status` matching `claude-agent-sdk.ts:2218`.
 fn task_status(frame: &Value) -> Option<&str> {
     frame["status"]
@@ -6508,6 +6515,11 @@ impl Turn {
                             self.emit(ev);
                         },_=>{}
                     }}},
+                    // Arrives after the turn's `result`: read here while a background task keeps the loop going, and
+                    // from the parked CLI otherwise (`next_idle_command`). Shown, never a turn.
+                    Some("prompt_suggestion")=>{
+                        if let Some(ev)=prompt_suggestion_event(&f){self.emit(ev);}
+                    }
                     Some("result")=>{
                         grace=None;background_request=None;progressed=false;
                         let ended_in_error=std::mem::take(&mut turn_ended_in_error);
@@ -6944,6 +6956,12 @@ impl Turn {
                     Idle::Command(cmd) => return cmd,
                     Idle::Gone(why) => self.release_warm_claude(why, false),
                     Idle::Tick => self.check_warm_claude(),
+                    Idle::Frame(frame) => {
+                        if let Some(ev) = prompt_suggestion_event(&frame) {
+                            self.emit(ev);
+                        }
+                        self.check_warm_claude();
+                    }
                 }
                 continue;
             }
@@ -13909,3 +13927,7 @@ mod init_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_internal_tests.rs"]
 mod internal_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_suggestion_tests.rs"]
+mod suggestion_tests;

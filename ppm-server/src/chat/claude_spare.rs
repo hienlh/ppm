@@ -215,7 +215,8 @@ async fn run(
         let ask = tokio::select! {
             step = idle_wait(&mut parked, inbox.recv()) => match step {
                 Idle::Command(ask) => ask,
-                Idle::Tick => continue,
+                // A spare has run no turn of a chat, so there is nothing to show a suggestion in.
+                Idle::Tick | Idle::Frame(_) => continue,
                 Idle::Gone(why) => {
                     spares.forget(&spawned);
                     parked.close(session, why);
