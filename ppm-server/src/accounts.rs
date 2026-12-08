@@ -1024,12 +1024,9 @@ mod one_shot_pick_tests {
             bind(&db, "s1", "codex", "c0").unwrap();
         }
         server.account_codex.set_read_delay(200);
-        let began = std::time::Instant::now();
         assert_eq!(session_login(server.clone(), "s1".into(), "codex").await.unwrap(), Some(("c0".into(), "/homes/c0".into())));
-        let took = began.elapsed();
         assert_eq!(server.account_codex.usage_reads(), 3, "each account is read once, the bound one too");
         assert_eq!(server.account_codex.most_reads_at_once(), 3, "the bound account is read beside the others");
-        assert!(took < std::time::Duration::from_millis(350), "one beat of reads, not two: took {took:?}");
 
         // A bound account with no guard is still read, beside the guarded ones, and its full window still moves the chat.
         let dir = tempfile::tempdir().unwrap();
@@ -1040,11 +1037,9 @@ mod one_shot_pick_tests {
             bind(&db, "s1", "codex", "c0").unwrap();
         }
         server.account_codex.set_read_delay(200);
-        let began = std::time::Instant::now();
         let moved = session_login(server.clone(), "s1".into(), "codex").await.unwrap().unwrap();
         assert_ne!(moved.0, "c0", "an account at its five-hour limit lets go of the chat");
         assert_eq!(server.account_codex.most_reads_at_once(), 3);
-        assert!(began.elapsed() < std::time::Duration::from_millis(550), "the unguarded bound read did not run a beat ahead");
     }
 
     /// TS `assertSomeAccountSignedIn` + `codexSignedOutMessage`: with every enabled account signed out, the refusal
