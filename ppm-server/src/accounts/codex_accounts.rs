@@ -24,13 +24,17 @@ pub(crate) struct StateStore {
     flows: Arc<Mutex<HashMap<String, Flow>>>,
     cursor: Arc<AtomicUsize>,
     refusals: Arc<Mutex<HashMap<String, Option<i64>>>>,
-    /// TS's shared usage cache (`getOrFetchUsage`), kept short: each account's last read and when it was taken, so the
-    /// reads a chat's connect and each of its turns make share one app-server per account. One read per account at a
-    /// time: a caller arriving during a read waits for it rather than starting another (TS's `inflight`).
-    usage: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<(std::time::Instant, Value)>>>>>>,
+    /// TS's shared usage layer for Codex (`getOrFetchUsage`, `refreshUsage`): see `codex_usage_cache`.
+    pub(crate) usage: Arc<super::codex_usage_cache::Cache>,
     /// Test seam: the usage an account reports, instead of asking a Codex app-server for it.
     #[cfg(test)]
     quotas: Arc<Mutex<HashMap<String, Value>>>,
+    /// Test seam: accounts whose reads fail.
+    #[cfg(test)]
+    failing_reads: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Test seam: accounts whose next `get_or_fetch` skips the stored snapshot, because `set_quota` changed them.
+    #[cfg(test)]
+    changed_quotas: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Test seam: how many reads reached the source, how many at most ran at once, and how long each one takes.
     #[cfg(test)]
     reads: Arc<AtomicUsize>,
@@ -56,10 +60,28 @@ impl StateStore {
         }
         chrono::Utc::now().timestamp_millis()
     }
+    /// Test seam: the account reports `quota` from now on, and the next read reaches it (memory and the stored
+    /// snapshot are passed over once), as if Codex had been asked again.
     #[cfg(test)]
     pub(crate) fn set_quota(&self, id: &str, quota: Value) {
+        self.set_quota_quietly(id, quota);
+        self.failing_reads.lock().unwrap().remove(id);
+        self.usage.forget(id);
+        self.changed_quotas.lock().unwrap().insert(id.to_owned());
+    }
+    /// Test seam: the account reports `quota` from its next read on, which nothing forces.
+    #[cfg(test)]
+    pub(crate) fn set_quota_quietly(&self, id: &str, quota: Value) {
         self.quotas.lock().unwrap().insert(id.to_owned(), quota);
-        self.forget_usage(id);
+    }
+    /// Test seam: every read of this account fails from now on.
+    #[cfg(test)]
+    pub(crate) fn fail_reads(&self, id: &str) {
+        self.failing_reads.lock().unwrap().insert(id.to_owned());
+    }
+    #[cfg(test)]
+    pub(crate) fn take_changed_quota(&self, id: &str) -> bool {
+        self.changed_quotas.lock().unwrap().remove(id)
     }
     #[cfg(test)]
     pub(crate) fn usage_reads(&self) -> usize {
@@ -73,11 +95,6 @@ impl StateStore {
     pub(crate) fn set_read_delay(&self, ms: usize) {
         self.read_delay_ms.store(ms, Ordering::SeqCst);
     }
-    /// The next read of this account goes back to its app-server (TS `invalidateUsage`).
-    pub(crate) fn forget_usage(&self, id: &str) {
-        self.usage.lock().unwrap().remove(id);
-    }
-
     pub(super) fn refusal(&self, id: &str) -> Option<Option<i64>> {
         let mut entries=self.refusals.lock().unwrap();
         let value=*entries.get(id)?;
@@ -608,39 +625,26 @@ pub(super) async fn quota(a: &Value) -> Result<Value, api::Failure> {
     q["activeAccountLabel"] = a["label"].clone();
     Ok(q)
 }
-/// How long a usage read answers for. TS keeps a read 5 minutes (a failed one 30 s) behind a poller that refreshes it;
-/// with no poller here, a read is kept only long enough to serve one connect, its turns and their pickers.
-const USAGE_TTL: Duration = Duration::from_secs(30);
-/// An account's usage as `quota` shapes it, empty when it cannot be read (TS `getAllCodexUsages` yields `{}`), from the
-/// shared cache while it is fresh.
+/// TS `getCodexAccountUsage`: an account's usage through the shared layer (`getOrFetchUsage`), `{}` when nothing is
+/// known and it cannot be read.
 pub(crate) async fn usage_of(s: &Server, a: &Value) -> Value {
-    let id = a["id"].as_str().unwrap_or_default().to_owned();
-    let slot = s.account_codex.usage.lock().unwrap().entry(id).or_default().clone();
-    let mut held = slot.lock().await;
-    if let Some((_, usage)) = held.as_ref().filter(|(at, _)| at.elapsed() < USAGE_TTL) {
-        return usage.clone();
-    }
-    let usage = read_usage(s, a).await;
-    *held = Some((std::time::Instant::now(), usage.clone()));
-    usage
+    super::codex_usage_cache::get_or_fetch(s, a["id"].as_str().unwrap_or_default()).await
 }
-async fn read_usage(s: &Server, a: &Value) -> Value {
-    #[cfg(test)]
-    {
-        s.account_codex.reads.fetch_add(1, Ordering::SeqCst);
-        let at_once = s.account_codex.reads_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        s.account_codex.most_reads_at_once.fetch_max(at_once, Ordering::SeqCst);
-        let delay = s.account_codex.read_delay_ms.load(Ordering::SeqCst) as u64;
-        if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-        }
-        s.account_codex.reads_in_flight.fetch_sub(1, Ordering::SeqCst);
-        if let Some(q) = s.account_codex.quotas.lock().unwrap().get(a["id"].as_str().unwrap_or("")) {
-            return q.clone();
-        }
+/// Test seam for `codex_usage_cache`'s read of Codex: what `set_quota` seeded, counted, after the read delay.
+#[cfg(test)]
+pub(crate) async fn test_read(s: &Server, id: &str) -> Result<Value, String> {
+    s.account_codex.reads.fetch_add(1, Ordering::SeqCst);
+    let at_once = s.account_codex.reads_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    s.account_codex.most_reads_at_once.fetch_max(at_once, Ordering::SeqCst);
+    let delay = s.account_codex.read_delay_ms.load(Ordering::SeqCst) as u64;
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
     }
-    let _ = s;
-    quota(a).await.unwrap_or_default()
+    s.account_codex.reads_in_flight.fetch_sub(1, Ordering::SeqCst);
+    if s.account_codex.failing_reads.lock().unwrap().contains(id) {
+        return Err("codex refused the read".into());
+    }
+    s.account_codex.quotas.lock().unwrap().get(id).cloned().ok_or_else(|| format!("no test quota for {id:?}"))
 }
 /// Every account's usage at once (TS `Promise.all` over `getOrFetchUsage`), in `accounts`' order.
 async fn usages_of(s: &Server, accounts: &[&Value]) -> Vec<Value> {
@@ -672,13 +676,14 @@ pub(crate) async fn guard_refusal(s: &Server, a: &Value) -> Option<String> {
     let usage = usage_of(s, a).await;
     codex_daily_guard::verdict(&usage, s.account_codex.now_ms()).filter(|st| st.blocked).map(|st| codex_daily_guard::message(&st))
 }
+/// TS `getAllCodexUsages`: every account's usage through the shared layer, side by side; an account nothing is known of
+/// answers `{}`.
 pub(super) async fn usage(State(s): State<Server>) -> api::Reply {
-    let rows = api::db(s, |db| store::all(db, "codex")).await?;
+    let rows = api::db(s.clone(), |db| store::all(db, "codex")).await?;
+    let usages = usages_of(&s, &rows.iter().collect::<Vec<_>>()).await;
     let mut out = json!({});
-    for a in rows {
-        if let Ok(q) = quota(&a).await {
-            out[a["id"].as_str().unwrap_or_default()] = q;
-        }
+    for (a, usage) in rows.iter().zip(usages) {
+        out[a["id"].as_str().unwrap_or_default()] = usage;
     }
     Ok(api::ok(out))
 }
@@ -828,9 +833,8 @@ pub(super) async fn reset(
         .await
         .map_err(bad)?;
     c.close().await;
-    // The reset moved the account's usage: a pick must not go on reading the spent figures.
-    s.account_codex.forget_usage(a["id"].as_str().unwrap_or_default());
-    Ok(api::ok(
-        json!({"outcome":result["outcome"],"usage":quota(&a).await?}),
-    ))
+    // The reset moved the account's usage: read it again through the shared layer (TS `refreshUsage`), so a pick does
+    // not go on reading the spent figures.
+    let usage = super::codex_usage_cache::refresh(&s, a["id"].as_str().unwrap_or_default()).await;
+    Ok(api::ok(json!({"outcome":result["outcome"],"usage":usage})))
 }

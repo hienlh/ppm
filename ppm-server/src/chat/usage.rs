@@ -13,7 +13,6 @@ use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Clone, Default)]
 pub struct Usage {
-    codex: Arc<Mutex<Value>>,
     cost: Arc<Mutex<f64>>,
     cached: Arc<Mutex<Value>>,
     refresh: Arc<AsyncMutex<()>>,
@@ -111,19 +110,20 @@ async fn read(
     let route_project = project.clone();
     api::db(s.clone(), move |db| api::chat_project_path(db, &home, &project)).await?;
     if q.get("providerId").is_some_and(|v| v == "codex") {
-        let forced = q.get("refresh").is_some_and(|v| !v.is_empty());
-        let _guard = s.usage.refresh.lock().await;
-        if forced || s.usage.codex.lock().unwrap().is_null() {
-            let cwd = s.home.join("one-shot");
-            std::fs::create_dir_all(&cwd).map_err(|e| api::bad(&e.to_string()))?;
-            if let Ok(mut cli) = crate::codex::Client::open(&cwd).await {
-                if let Ok(result) = cli.request("account/rateLimits/read", json!({})).await {
-                    *s.usage.codex.lock().unwrap() = super::codex_usage::quota(&result);
-                }
-                cli.close().await;
-            }
+        use crate::accounts::codex_usage_cache::{get_or_fetch, refresh, AMBIENT};
+        if q.get("refresh").is_some_and(|v| !v.is_empty()) {
+            // TS: every Codex account (or the ambient login when none is managed) is read live, side by side, since
+            // dropping memory alone would answer the stored snapshot again. This route answers the ambient login, so
+            // that is read too.
+            let mut ids: Vec<String> = api::db(s.clone(), |db| crate::accounts::store::all(db, "codex"))
+                .await?
+                .iter()
+                .filter_map(|a| a["id"].as_str().map(str::to_owned))
+                .collect();
+            ids.push(AMBIENT.to_owned());
+            futures_util::future::join_all(ids.iter().map(|id| refresh(&s, id))).await;
         }
-        let value = s.usage.codex.lock().unwrap().clone();
+        let value = get_or_fetch(&s, AMBIENT).await;
         return Ok(api::ok(if value.is_object() { value } else { json!({}) }));
     }
     if q.get("providerId").is_some_and(|v| v == "antigravity") {

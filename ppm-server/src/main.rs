@@ -1114,6 +1114,10 @@ pub(crate) fn spawn_usage_pollers(root: &Server) {
         root.clone(),
         antigravity::usage::POLL_INTERVAL,
     ));
+    tokio::spawn(accounts::codex_usage_cache::poll(
+        root.clone(),
+        accounts::codex_usage_cache::POLL_INTERVAL,
+    ));
 }
 
 #[cfg(test)]
