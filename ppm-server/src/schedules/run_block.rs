@@ -6,9 +6,9 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
-const START: &str = "<ppm-schedule-run-v1>\n";
-const END: &str = "\n</ppm-schedule-run-v1>\n\n";
-const END_AFTER: &str = "\n</ppm-schedule-run-v1>";
+pub(crate) const START: &str = "<ppm-schedule-run-v1>\n";
+pub(crate) const END: &str = "\n</ppm-schedule-run-v1>\n\n";
+pub(crate) const END_AFTER: &str = "\n</ppm-schedule-run-v1>";
 const MAX_NAME: usize = 200;
 const MAX_CRON: usize = 200;
 /// Sent more than this after it came due counts as late.

@@ -18,7 +18,7 @@ pub(crate) mod terminal;
 mod terminal_text;
 mod turn_admission;
 mod turn_grants;
-mod turn_refs;
+pub(crate) mod turn_refs;
 pub(crate) mod turn_view;
 mod work_stats;
 pub(crate) use open::parse_tab_open_result;
