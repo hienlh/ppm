@@ -2805,6 +2805,33 @@ pub(super) async fn open(s:Server,project:String,session:String,requested_codex:
     open_session(s,project,session,if requested_codex { Provider::Codex } else { Provider::Claude },OpenPolicy::Any).await
 }
 
+/// The text `Lifecycle::UserMessage` carries for `msg`. A browser's message already ends in its reply block
+/// (`tab_tools::admit`, `_blocksEncoded`), so only other doors' replies are written here.
+fn lifecycle_text(msg: &Value, session_id: &str, provider: &str) -> String {
+    let encoded = msg["_blocksEncoded"] == true;
+    crate::assistant::provenance::encode_lifecycle_message_text(
+        msg["content"].as_str().unwrap_or_default(),
+        msg.get("replyTo").filter(|_| !encoded),
+        session_id,
+        provider,
+        msg["_fromUserSocket"] == true && !encoded,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn a_reply_reaches_the_lifecycle_text_once() {
+    use crate::assistant::provenance::{decode_reply, encode_reply, validate_reply};
+    let reply = json!({"version":1,"sessionId":"s1","providerId":"claude","messageId":"m-1","role":"assistant","timestamp":"2026-12-08T11:55:00.000Z","quote":"q","truncated":false});
+    let block = encode_reply("này á", &validate_reply(&reply).unwrap());
+    let browser = json!({"type":"message","content":block,"replyTo":reply,"_fromUserSocket":true,"_blocksEncoded":true});
+    assert_eq!(lifecycle_text(&browser, "s1", "claude"), block, "written once, by admit");
+    let other_door = json!({"type":"message","content":"này á","replyTo":reply});
+    assert_eq!(lifecycle_text(&other_door, "s1", "claude"), block);
+    let (rest, found) = decode_reply(&block);
+    assert_eq!((rest, found.is_some()), ("này á", true));
+}
+
 /// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options
 /// of PPM's own turns among them), and the mark that it came from a person's socket.
 pub(super) fn strip_server_fields(v: &mut Value) {
@@ -3963,8 +3990,9 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 let _ = ws.send(Message::Text(json!({"type":"error","message":"Session was deleted"}).to_string().into())).await;
                                 return;
                             }
-                            // Turn references the person attached: checked, written into the message and granted to this chat's AI (browser frames only).
-                            if let crate::tab_tools::Admitted::Reject(frame)=crate::tab_tools::admit_turn_refs(&server,&h.project,&session,&mut v,&grant_scope,has_query_origin).await{
+                            // The reply and turn references the person attached: checked and written into the message; the references are granted to this
+                            // chat's AI (browser frames only).
+                            if let crate::tab_tools::Admitted::Reject(frame)=crate::tab_tools::admit_turn_refs(&server,&h.project,&session,h.provider.as_str(),&mut v,&grant_scope,has_query_origin).await{
                                 if ws.send(Message::Text(frame.to_string().into())).await.is_err(){return}
                                 continue;
                             }
@@ -4477,7 +4505,7 @@ impl Turn {
         let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
         let trace_origin=msg["_traceOrigin"].as_str().map(str::to_owned);
         let lifecycle_origin: String = if trace_origin.is_some(){"ws".into()}else if msg["origin"].as_str()==Some("schedule") && msg["_fromUserSocket"]!=true{"schedule".into()}else{origin.channel().into()};
-        let text=crate::assistant::provenance::encode_lifecycle_message_text(msg["content"].as_str().unwrap_or_default(),msg.get("replyTo"),&session_id,self.provider.as_str(),msg["_fromUserSocket"]==true && msg["_blocksEncoded"]!=true);
+        let text=lifecycle_text(msg,&session_id,self.provider.as_str());
         if self.project=="__assistant__"{
             self.server.assistant_provenance.note_message_known_assistant(&session_id,&text,&lifecycle_origin,trace_origin.as_deref());
         }

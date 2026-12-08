@@ -3,12 +3,13 @@
 //! does with its own queue: a turn takes in every waiting prompt (`getTurnStartFoldCommands`), and the model reads them
 //! as one user message whose parts are separated by a blank line.
 //!
-//! A stored message ends in its own blocks (turn references, then voice hints), and a block decodes only at the end of a
-//! message, so the bodies are joined and the blocks written once more at the end. Where TS can drop something, this
+//! A stored message ends in its own blocks (voice hints, turn references, then a reply), and a block decodes only at the
+//! end of a message, so the bodies are joined and the blocks written once more at the end. Where TS can drop something, this
 //! keeps it by ending the batch instead (`docs/deviations.md`, ppm/65).
 use serde_json::{json, Value};
 
 use crate::assistant::full_mode::MessagePriority;
+use crate::assistant::provenance::{decode_reply, encode_reply, DecodedReply};
 use crate::speech::voice_hints::{decode_voice_hints, encode_voice_hints, own_voice_part, VoiceHints};
 use crate::tab_tools::{decode_turn_refs, encode_turn_refs, TurnRef};
 
@@ -18,13 +19,14 @@ struct Parts {
     refs: Vec<TurnRef>,
     hints: Option<VoiceHints>,
     voice: bool,
+    reply: Option<DecodedReply>,
 }
 
 fn parts(msg: &Value) -> Parts {
-    let content = msg["content"].as_str().unwrap_or("");
+    let (content, reply) = decode_reply(msg["content"].as_str().unwrap_or(""));
     let (after_refs, refs) = decode_turn_refs(content);
     let (body, hints) = decode_voice_hints(&after_refs);
-    Parts { voice: own_voice_part(body).is_some(), body: body.to_owned(), refs: refs.unwrap_or_default(), hints }
+    Parts { voice: own_voice_part(body).is_some(), body: body.to_owned(), refs: refs.unwrap_or_default(), hints, reply }
 }
 
 /// The settings a turn runs with: messages that differ in any of them never share a turn (a native push would run under
@@ -74,7 +76,7 @@ pub(crate) fn mergeable_prefix(queue: &[&Value]) -> usize {
 }
 
 /// The messages as one, sent with the first one's settings: bodies joined by a blank line (TS `joinQueuedContent`), then
-/// the last message's voice hints and every message's turn references; images and image paths in order. Pass what
+/// the last message's voice hints, every message's turn references and the one reply (TS `mergeEntries`); images and image paths in order. Pass what
 /// [`mergeable_prefix`] allows.
 pub(crate) fn merge(entries: &[Value], own_project: &str) -> Value {
     let [first, ..] = entries else { return Value::Null };
@@ -87,9 +89,13 @@ pub(crate) fn merge(entries: &[Value], own_project: &str) -> Value {
     if let Some(hints) = decoded.last().and_then(|p| p.hints.as_ref()) {
         content = encode_voice_hints(&content, Some(hints)).unwrap_or(content);
     }
+    let reply = decoded.iter().find_map(|p| p.reply.clone());
     let refs: Vec<TurnRef> = decoded.into_iter().flat_map(|p| p.refs).collect();
     if !refs.is_empty() {
         content = encode_turn_refs(&content, &refs, own_project);
+    }
+    if let Some(ref reply) = reply {
+        content = encode_reply(&content, reply);
     }
     let concat = |key: &str| -> Value {
         let all: Vec<Value> = entries.iter().flat_map(|m| m[key].as_array().cloned().unwrap_or_default()).collect();
@@ -163,5 +169,29 @@ mod tests {
         b["replyTo"] = json!({"messageId":"m1"});
         let m = merge(&[typed("a"), b], "proj");
         assert_eq!(m["replyTo"], json!({"messageId":"m1"}));
+    }
+
+    /// TS `mergeEntries`: the bodies are joined and the blocks written once at the end, the reply last (ppm/71).
+    #[test]
+    fn the_reply_block_of_a_queued_message_goes_once_at_the_end_of_the_merged_one() {
+        use crate::assistant::provenance::{decode_reply, encode_reply, validate_reply};
+        use crate::speech::voice_hints::{VoiceHintPair, VoiceHints};
+        let raw = json!({"version":1,"sessionId":"s","providerId":"claude","messageId":"m1","role":"assistant","timestamp":"2026-12-08T11:55:00.000Z","quote":"q","truncated":false});
+        let hints = VoiceHints { version: 1, misheard: vec![VoiceHintPair { heard: "bxq".into(), meant: "BXQ".into() }], close: vec![] };
+        let mut a = typed("a");
+        let mut b = typed("b");
+        b["content"] = json!(encode_reply(&encode_voice_hints("b", Some(&hints)).unwrap(), &validate_reply(&raw).unwrap()));
+        b["replyTo"] = raw.clone();
+        a["content"] = json!("a");
+        let q = [a, b];
+        assert_eq!(mergeable_prefix(&q.iter().collect::<Vec<_>>()), 2);
+        let m = merge(&q, "proj");
+        let content = m["content"].as_str().unwrap();
+        let (rest, reply) = decode_reply(content);
+        assert_eq!(reply.map(|r| r.message_id), Some("m1".into()));
+        assert_eq!(content.matches("<ppm-reply-v1>").count(), 1);
+        let (body, kept) = decode_voice_hints(rest);
+        assert_eq!((body, kept.is_some()), ("a\n\nb", true));
+        assert_eq!(m["replyTo"], raw);
     }
 }

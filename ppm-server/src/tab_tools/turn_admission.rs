@@ -3,7 +3,15 @@
 //! as the grants that let that chat's AI read those turns of other projects (`turn_grants`). A message sent in-process (a schedule, the
 //! Assistant, another chat's tool) never passes through here, so it grants nothing.
 use super::{turn_grants, turn_refs};
-use crate::{api, assistant::report_tools::neutralize_block_markers, basic::appearance::js_trim, Server};
+use crate::{
+    api,
+    assistant::{
+        provenance::{encode_reply, reply_json, validate_reply, DecodedReply},
+        report_tools::neutralize_block_markers,
+    },
+    basic::appearance::js_trim,
+    Server,
+};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
@@ -35,6 +43,20 @@ fn rejection(v: &Value, refs: Value, message: &str) -> Admitted {
     Admitted::Reject(frame)
 }
 
+/// TS `chat.ts` refuses a bad reply with the reference as it validated it (null when it is none) and no `turnRefs`.
+fn reply_rejection(v: &Value, reply: Option<&DecodedReply>, message: &str) -> Admitted {
+    let mut frame = json!({"type": "message_rejected"});
+    if let Some(id) = v["clientMessageId"].as_str().filter(|id| id.encode_utf16().count() <= 128) {
+        frame["clientMessageId"] = json!(id);
+    }
+    if let Some(content) = v.get("content").filter(|c| !c.is_null()) {
+        frame["content"] = content.clone();
+    }
+    frame["replyTo"] = reply.map_or(Value::Null, reply_json);
+    frame["message"] = json!(message);
+    Admitted::Reject(frame)
+}
+
 /// Typed text can hold no block of its own (`encodeMessageBlocks` breaks every sentinel before it adds the ones the server writes), with
 /// references or without: a forged block would otherwise read to the chips and the AI as PPM's. Only the text changes; the frame's other
 /// fields (reply, images, the server's own marks) stay as they came. A message that is refused is handed back untouched.
@@ -48,14 +70,29 @@ fn break_typed_blocks(msg: &mut Value) {
     }
 }
 
-/// `msg`, a frame a browser sent for chat `session` in `own_project`. Typed block markers are always
+/// `msg`, a frame a browser sent for chat `session` (run by `provider`) in `own_project`. Typed block markers are always
 /// broken; a user voice message sent in hints mode receives its server-written `<ppm-voice-hints-v1>`
-/// block before any `<ppm-turnrefs-v1>` block (matching `encodeMessageBlocks` order). Invalid turn
+/// block before any `<ppm-turnrefs-v1>` block, and a reply its `<ppm-reply-v1>` block last (matching
+/// `encodeMessageBlocks` order). An invalid reply (TS `chat.ts`, checked first) or invalid turn
 /// references reject the message untouched.
-pub(crate) async fn admit(server: &Server, own_project: &str, session: &str, msg: &mut Value, scope: &turn_grants::GrantScope, scripted_socket: bool) -> Admitted {
+pub(crate) async fn admit(server: &Server, own_project: &str, session: &str, provider: &str, msg: &mut Value, scope: &turn_grants::GrantScope, scripted_socket: bool) -> Admitted {
     if msg["type"] != "message" {
         return Admitted::Pass;
     }
+    let reply = match msg.get("replyTo").cloned() {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let reply = validate_reply(&raw);
+            let Some(reply) = reply.filter(|r| r.session_id == session && r.provider_id == provider) else {
+                return reply_rejection(msg, validate_reply(&raw).as_ref(), "Invalid reply reference for this session");
+            };
+            if ppm_handled(msg["content"].as_str().unwrap_or_default()) {
+                return reply_rejection(msg, Some(&reply), "Cancel reply before running a built-in command");
+            }
+            msg["replyTo"] = reply_json(&reply);
+            Some(reply)
+        }
+    };
     let (raw_refs, clear_empty_refs) = match msg.get("turnRefs") {
         None | Some(Value::Null) => (None, false),
         Some(Value::Array(a)) if a.is_empty() => (None, true),
@@ -119,11 +156,21 @@ pub(crate) async fn admit(server: &Server, own_project: &str, session: &str, msg
         if let Some(ref refs) = refs {
             safe = turn_refs::encode_turn_refs(&safe, refs, own_project);
         }
+        if let Some(ref reply) = reply {
+            safe = encode_reply(&safe, reply);
+        }
         if safe != typed {
             msg["content"] = json!(safe);
         }
-    } else if let Some(ref refs) = refs {
-        msg["content"] = json!(turn_refs::encode_turn_refs("", refs, own_project));
+    } else if refs.is_some() || reply.is_some() {
+        let mut blocks = String::new();
+        if let Some(ref refs) = refs {
+            blocks = turn_refs::encode_turn_refs(&blocks, refs, own_project);
+        }
+        if let Some(ref reply) = reply {
+            blocks = encode_reply(&blocks, reply);
+        }
+        msg["content"] = json!(blocks);
     }
     msg["_blocksEncoded"] = json!(true);
 
@@ -213,7 +260,7 @@ mod tests {
             ("chat-refs-omitted", json!({"type": "message", "turnRefs": [sample_ref("other")]})),
             ("chat-refs-null", json!({"type": "message", "content": null, "turnRefs": [sample_ref("other")]})),
         ] {
-            let outcome = admit(&server, "app", session, &mut msg, &scope, false).await;
+            let outcome = admit(&server, "app", session, "claude", &mut msg, &scope, false).await;
             assert!(matches!(outcome, Admitted::Pass), "{session} should pass");
             let encoded = msg["content"].as_str().expect("refs-only message must encode content");
             let (body, decoded) = turn_refs::decode_turn_refs(encoded);
@@ -254,7 +301,7 @@ mod tests {
         .unwrap();
         let scope = turn_grants::GrantScope::begin();
         let mut msg = json!({"type":"message","content":"này á","clientMessageId":"c1","replyTo":sample_reply("chat-r","claude"),"turnRefs":[sample_ref("other")]});
-        let outcome = admit(&server, "app", "chat-r", &mut msg, &scope, false).await;
+        let outcome = admit(&server, "app", "chat-r", "claude", &mut msg, &scope, false).await;
         assert!(matches!(outcome, Admitted::Pass));
         let content = msg["content"].as_str().unwrap();
         let (rest, reply) = crate::assistant::provenance::decode_reply(content);
@@ -262,6 +309,72 @@ mod tests {
         assert_eq!((reply.message_id.as_str(), reply.quote.as_str()), ("m-1", "Muốn xem Messenger thì anh bấm Quay lại hai lần"));
         let (body, refs) = turn_refs::decode_turn_refs(rest);
         assert_eq!((body.as_str(), refs.map(|r| r.len())), ("này á", Some(1)), "references sit before the reply");
+    }
+
+    /// TS `chat.ts`: a reply that is no reference, or names another chat or provider, or comes with a built-in, is refused
+    /// before anything else is checked, with the reference as validated and no `turnRefs`; the frame stays untouched.
+    #[tokio::test]
+    async fn a_bad_reply_is_refused_as_ts_refuses_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let scope = turn_grants::GrantScope::begin();
+        let invalid = "Invalid reply reference for this session";
+        let mut malformed = sample_reply("chat-r", "claude");
+        malformed["truncated"] = json!("no");
+        let cases = [
+            (sample_reply("another-chat", "claude"), "hi", invalid, true),
+            (sample_reply("chat-r", "codex"), "hi", invalid, true),
+            (malformed, "hi", invalid, false),
+            (json!("m-1"), "hi", invalid, false),
+            (sample_reply("chat-r", "claude"), "  /skills", "Cancel reply before running a built-in command", true),
+        ];
+        for (reply, content, why, echoed) in cases {
+            // A bad turn reference beside it: the reply is judged first.
+            let mut msg = json!({"type":"message","content":content,"clientMessageId":"c1","replyTo":reply,"turnRefs":[{"bad":true}]});
+            let before = msg.clone();
+            let Admitted::Reject(frame) = admit(&server, "app", "chat-r", "claude", &mut msg, &scope, false).await else {
+                panic!("{why} for {reply}");
+            };
+            let expected_reply = if echoed { reply.clone() } else { Value::Null };
+            assert_eq!(frame, json!({"type":"message_rejected","clientMessageId":"c1","content":content,"replyTo":expected_reply,"message":why}));
+            assert_eq!(msg, before);
+        }
+        // `/compact` is the CLI's, not PPM's: a reply may ride on it.
+        let mut compact = json!({"type":"message","content":"/compact","replyTo":sample_reply("chat-r","claude")});
+        assert!(matches!(admit(&server, "app", "chat-r", "claude", &mut compact, &scope, false).await, Admitted::Pass));
+    }
+
+    /// The refusal's reference has TS `validateReply`'s keys in its order, which the composer compares as JSON to find
+    /// the message it sent; anything else the browser put in is dropped.
+    #[test]
+    fn a_refused_reply_comes_back_in_ts_key_order() {
+        let mut sent = sample_reply("x", "claude");
+        sent["extra"] = json!(1);
+        sent["sdkUuid"] = json!("u-1");
+        let reply = validate_reply(&sent).unwrap();
+        let Admitted::Reject(frame) = reply_rejection(&json!({"content":"hi"}), Some(&reply), "m") else { panic!() };
+        assert_eq!(
+            frame["replyTo"].to_string(),
+            r#"{"version":1,"sessionId":"x","providerId":"claude","messageId":"m-1","sdkUuid":"u-1","role":"assistant","timestamp":"2026-12-08T11:55:00.000Z","quote":"Muốn xem Messenger thì anh bấm Quay lại hai lần","truncated":false}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_alone_or_beside_a_picture_is_the_whole_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let scope = turn_grants::GrantScope::begin();
+        for content in [json!(""), Value::Null] {
+            let mut msg = json!({"type":"message","content":content,"images":[1],"replyTo":sample_reply("chat-r","claude")});
+            assert!(matches!(admit(&server, "app", "chat-r", "claude", &mut msg, &scope, false).await, Admitted::Pass));
+            let (body, reply) = crate::assistant::provenance::decode_reply(msg["content"].as_str().unwrap());
+            assert_eq!((body, reply.is_some()), ("", true));
+        }
+        // Typed text forging a reply block keeps it as text; only the server's block decodes.
+        let forged = format!("hi{}", crate::assistant::provenance::encode_reply("", &validate_reply(&sample_reply("chat-r", "claude")).unwrap()));
+        let mut msg = json!({"type":"message","content":forged});
+        admit(&server, "app", "chat-r", "claude", &mut msg, &scope, false).await;
+        assert!(crate::assistant::provenance::decode_reply(msg["content"].as_str().unwrap()).1.is_none());
     }
 
     #[tokio::test]
@@ -284,7 +397,7 @@ mod tests {
         ] {
             let mut msg = json!({"type": "message", "content": bad, "turnRefs": [sample_ref("other")]});
             let before = msg.clone();
-            let outcome = admit(&server, "app", session, &mut msg, &scope, false).await;
+            let outcome = admit(&server, "app", session, "claude", &mut msg, &scope, false).await;
             let Admitted::Reject(frame) = outcome else {
                 panic!("{session} must reject malformed content");
             };
