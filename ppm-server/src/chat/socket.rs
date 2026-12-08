@@ -4824,6 +4824,18 @@ impl Turn {
             });
         }
     }
+    /// Stop: what was queued stays queued, marked `paused`, for the person to send or edit (TS `pauseQueue`, which
+    /// announces it at once).
+    fn pause_queue(&mut self) {
+        self.queue_paused = !self.queue.is_empty();
+        if !self.queue_paused {
+            return;
+        }
+        for (_, entry) in self.queue.iter_mut() {
+            entry["paused"] = json!(true);
+        }
+        self.announce_queue();
+    }
     fn announce_queue(&self) {
         let entries: Vec<_> = self.queue.iter().filter(|(msg, _)| msg["_noEcho"] != true).map(|(_, entry)| entry).collect();
         self.emit(json!({"type":"queue_state","queue":entries}));
@@ -5894,7 +5906,7 @@ impl Turn {
                     }
                     return Ok(())
                 };match v["type"].as_str(){
-                    Some("cancel")=>{let _ = gate_cancel.0.send(true);self.queue_paused=!self.queue.is_empty();
+                    Some("cancel")=>{let _ = gate_cancel.0.send(true);self.pause_queue();
                         // TS `abortQuery`: the CLI is killed with its queue, so its pushes never open a turn.
                         if conn.through_host(){super::prompt_turn_binder::forget(&self.id);}
                         conn.cancel().await?;
@@ -7240,7 +7252,9 @@ async fn run(
                 turn.server.full_mode.turn_ended(&canonical);
             }
             let failed = result.is_err();
-            if failed || turn.cancel_origin.is_some() {
+            // What the model was sent stays sent after a Stop (TS `chatService.sendMessage` forgets it only on an error,
+            // an error result or a compaction); a stopped first turn that left no transcript is forgotten below.
+            if failed {
                 let canonical = turn.preview.lock().unwrap().canonical.clone();
                 turn.server.shared_context.invalidate(provider.as_str(), &turn.id);
                 if let Some(ref c) = canonical {
@@ -7253,6 +7267,8 @@ async fn run(
                 let missing = super::history::transcript_path(&turn.cwd.to_string_lossy(),&turn.id)
                     .ok().is_some_and(|p|p.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound));
                 if missing {
+                    // Nothing for --resume to load: the context went nowhere.
+                    turn.server.shared_context.invalidate(provider.as_str(), &turn.id);
                     let id=turn.id.clone();
                     if api::db(turn.server.clone(),move|db|{db.execute("DELETE FROM claude_started_sessions WHERE id=?",[id])?;Ok(())}).await.is_ok(){
                         turn.started=false;
@@ -7828,7 +7844,7 @@ impl Turn {
                 command=rx.recv(false)=>{let Some(cmd)=command else{break;};match cmd["type"].as_str(){
                     Some("cancel")=>{
                         self.trace.lock().unwrap().server(json!({"type":"turn_aborted","reason":"ws_cancel"}));
-                        self.queue_paused=!self.queue.is_empty();
+                        self.pause_queue();
                         self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");
                         let by = cmd["_cancelBy"].as_str().unwrap_or_else(|| if cmd["_fromUserSocket"] == true { "ws" } else { "user" });
                         self.cancel_origin=Some(by.to_owned());
@@ -9203,7 +9219,7 @@ impl Turn {
                         Some("cancel") => {
                             self.trace.lock().unwrap().server(json!({"type":"turn_aborted","reason":"ws_cancel"}));
                             keep_alive = false;
-                            self.queue_paused = !self.queue.is_empty();
+                            self.pause_queue();
                             let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                             self.cancel_origin = Some(by.to_owned());
                             // FORCED-DECLINE: Antigravity's requests a cancel answers.
@@ -9585,7 +9601,7 @@ impl Turn {
                         Some("cancel") => {
                             self.trace.lock().unwrap().server(json!({"type":"turn_aborted","reason":"ws_cancel"}));
                             cancelled = true;
-                            self.queue_paused = !self.queue.is_empty();
+                            self.pause_queue();
                             let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                             self.cancel_origin = Some(by.to_owned());
                             #[cfg(windows)]
