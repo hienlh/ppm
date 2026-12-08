@@ -25,16 +25,37 @@ pub(crate) fn new_chat_draft_id(tab_id: Option<&str>) -> String {
     }
 }
 
-/// The new-chat rows of the reference's `draftService.deleteOrphaned`, which runs after a bulk delete of
-/// old chats: the project-wide `__new__` row, and a tab's draft whose tab is in no saved layout once it
-/// is `NEW_TAB_DRAFT_GRACE_DAYS` old (a tab in a floating window is saved only in its browser).
-pub(crate) fn delete_orphaned_new_chat(db: &rusqlite::Connection) -> rusqlite::Result<usize> {
+/// The row `git-commit` drafts have in the reference's `chat_drafts`: commit messages, not chat drafts, with no chat.
+pub(crate) const COMMIT_DRAFT_SESSION_ID: &str = "git-commit";
+
+/// The reference's `draftService.deleteOrphaned`, which runs once after a bulk delete of old chats (its only caller,
+/// `DELETE /chat/sessions?olderThanDays=`; not at start, not on a timer): deletes every draft whose `session_id` is no
+/// chat's id, except
+/// - `git-commit` rows (commit messages, which have no chat), and
+/// - a new chat tab's draft (`__new__:<tabId>`, which has no chat yet) while its tab is in a saved layout or it was
+///   written in the last `NEW_TAB_DRAFT_GRACE_DAYS` (a tab in a floating window is saved only in its browser, so the
+///   age is what keeps that draft). The project-wide `__new__` row from before per-tab drafts has no tab: it goes.
+///
+/// "A chat's id" is what the reference's `session_metadata.session_id` holds, which has a row for every id a chat
+/// went by: here the row id (`chat_sessions`), the id its provider gave it later (Codex thread, Antigravity ACP
+/// session, Cursor CLI session) and the PPM Assistant's own sessions (`assistant_sessions`). The provider ids are
+/// nullable, and one NULL in a `NOT IN` list would make it match nothing, so each is filtered.
+pub(crate) fn delete_orphaned(db: &rusqlite::Connection) -> rusqlite::Result<usize> {
     db.execute(
-        "DELETE FROM chat_drafts WHERE session_id=?1 OR (
-           substr(session_id,1,length(?2))=?2
-           AND updated_at <= datetime('now',?3)
-           AND NOT EXISTS(SELECT 1 FROM workspace w WHERE instr(w.layout,json_quote(substr(chat_drafts.session_id,length(?2)+1)))>0))",
-        params![NEW_CHAT_DRAFT_ID, NEW_CHAT_DRAFT_PREFIX, format!("-{NEW_TAB_DRAFT_GRACE_DAYS} days")],
+        "DELETE FROM chat_drafts
+         WHERE session_id <> ?1
+           AND session_id NOT IN (
+             SELECT id FROM chat_sessions
+             UNION SELECT thread_id FROM codex_sessions WHERE thread_id IS NOT NULL
+             UNION SELECT acp_id FROM antigravity_sessions WHERE acp_id IS NOT NULL
+             UNION SELECT cli_id FROM cursor_sessions WHERE cli_id IS NOT NULL
+             UNION SELECT id FROM assistant_sessions)
+           AND NOT (
+             substr(session_id,1,length(?2))=?2
+             AND (
+               updated_at > datetime('now',?3)
+               OR EXISTS(SELECT 1 FROM workspace w WHERE instr(w.layout,json_quote(substr(chat_drafts.session_id,length(?2)+1)))>0)))",
+        params![COMMIT_DRAFT_SESSION_ID, NEW_CHAT_DRAFT_PREFIX, format!("-{NEW_TAB_DRAFT_GRACE_DAYS} days")],
     )
 }
 
@@ -141,22 +162,97 @@ mod tests {
         assert_eq!(new_chat_draft_id(None), "__new__");
     }
 
-    #[test]
-    fn orphaned_new_chat_drafts_go_and_live_tabs_keep_theirs() {
+    fn scratch() -> (tempfile::TempDir, crate::storage::Db) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::storage::open(dir.path()).unwrap();
         db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo','/work/demo',0)", []).unwrap();
+        (dir, db)
+    }
+    fn chat(db: &rusqlite::Connection, id: &str) {
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','t','2026-12-01T00:00:00Z')", [id]).unwrap();
+    }
+
+    #[test]
+    fn orphaned_new_chat_drafts_go_and_live_tabs_keep_theirs() {
+        let (_dir, db) = scratch();
         db.execute(
             "INSERT INTO workspace VALUES('demo',?1,'now')",
             [r#"{"panels":{"p1":{"tabs":[{"id":"chat:default/in-layout","type":"chat"},{"id":"chat:default/longer-id","type":"chat"}]}}}"#],
         )
         .unwrap();
+        chat(&db, "session-1");
         draft(&db, "__new__", 0); // the project-wide row from before per-tab drafts
         draft(&db, "__new__:chat:default/in-layout", 30); // old, but its tab is open
         draft(&db, "__new__:chat:default/window", 0); // recent, in no saved layout (a floating window)
         draft(&db, "__new__:chat:default/longer", NEW_TAB_DRAFT_GRACE_DAYS + 1); // gone; a longer id does not keep it
-        draft(&db, "session-1", 30); // a conversation's draft is not this sweep's
-        assert_eq!(delete_orphaned_new_chat(&db).unwrap(), 2);
+        draft(&db, "session-1", 30); // a live conversation's draft is not this sweep's
+        assert_eq!(delete_orphaned(&db).unwrap(), 2);
         assert_eq!(ids(&db), ["__new__:chat:default/in-layout", "__new__:chat:default/window", "session-1"]);
+    }
+
+    #[test]
+    fn a_deleted_chats_draft_goes_and_a_live_chats_stays_whatever_its_age() {
+        let (_dir, db) = scratch();
+        chat(&db, "alive");
+        draft(&db, "alive", 400);
+        draft(&db, "deleted", 0); // no chat holds this id any more
+        draft(&db, "deleted-old", 400);
+        assert_eq!(delete_orphaned(&db).unwrap(), 2);
+        assert_eq!(ids(&db), ["alive"]);
+    }
+
+    #[test]
+    fn a_draft_is_kept_under_every_id_a_live_chat_goes_by() {
+        let (_dir, db) = scratch();
+        // A Codex chat: row id `cx-row`, the id its thread gave it `cx-thread`; the tab may hold either.
+        chat(&db, "cx-row");
+        db.execute("INSERT INTO codex_sessions VALUES('cx-row','cx-thread')", []).unwrap();
+        chat(&db, "ag-row");
+        db.execute("INSERT INTO antigravity_sessions VALUES('ag-row','ag-acp')", []).unwrap();
+        chat(&db, "cu-row");
+        db.execute("INSERT INTO cursor_sessions VALUES('cu-row','cu-cli')", []).unwrap();
+        db.execute("INSERT INTO assistant_sessions(id,provider,title,created) VALUES('asst','claude','Desk','2026-12-01T00:00:00Z')", []).unwrap();
+        for id in ["cx-row", "cx-thread", "ag-row", "ag-acp", "cu-row", "cu-cli", "asst", "gone-thread"] {
+            draft(&db, id, 30);
+        }
+        assert_eq!(delete_orphaned(&db).unwrap(), 1);
+        assert_eq!(ids(&db), ["ag-acp", "ag-row", "asst", "cu-cli", "cu-row", "cx-row", "cx-thread"]);
+    }
+
+    #[test]
+    fn a_chat_with_no_provider_id_yet_does_not_stop_the_sweep() {
+        // `thread_id` is nullable: one NULL in a `NOT IN` list would make the whole delete match nothing.
+        let (_dir, db) = scratch();
+        chat(&db, "cx-new");
+        db.execute("INSERT INTO codex_sessions VALUES('cx-new',NULL)", []).unwrap();
+        chat(&db, "ag-new");
+        db.execute("INSERT INTO antigravity_sessions VALUES('ag-new',NULL)", []).unwrap();
+        chat(&db, "cu-new");
+        db.execute("INSERT INTO cursor_sessions VALUES('cu-new',NULL)", []).unwrap();
+        draft(&db, "cx-new", 30);
+        draft(&db, "deleted", 30);
+        assert_eq!(delete_orphaned(&db).unwrap(), 1);
+        assert_eq!(ids(&db), ["cx-new"]);
+    }
+
+    #[test]
+    fn a_git_commit_draft_is_never_swept() {
+        let (_dir, db) = scratch();
+        db.execute("INSERT INTO chat_drafts VALUES('/repo/a','git-commit','fix: x','[]',NULL,datetime('now','-400 days'))", []).unwrap();
+        db.execute("INSERT INTO chat_drafts VALUES('/repo/b','git-commit','feat: y','[]',NULL,datetime('now'))", []).unwrap();
+        draft(&db, "deleted", 0);
+        assert_eq!(delete_orphaned(&db).unwrap(), 1);
+        assert_eq!(ids(&db), ["git-commit", "git-commit"]);
+    }
+
+    #[test]
+    fn the_sweep_ignores_the_project_a_draft_names_and_is_idempotent() {
+        let (_dir, db) = scratch();
+        chat(&db, "alive");
+        db.execute("INSERT INTO chat_drafts VALUES('/other/place','alive','x','[]',NULL,datetime('now','-90 days'))", []).unwrap();
+        db.execute("INSERT INTO chat_drafts VALUES('/work/demo','deleted','x','[]',NULL,datetime('now'))", []).unwrap();
+        assert_eq!(delete_orphaned(&db).unwrap(), 1);
+        assert_eq!(delete_orphaned(&db).unwrap(), 0);
+        assert_eq!(ids(&db), ["alive"]);
     }
 }
