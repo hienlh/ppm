@@ -723,6 +723,13 @@ const shReady = await both((s) => readyShells(sh.ids[s.name], s));
 assert.deepEqual(shReady.rs, shReady.ts, `the bar a ready socket gets: rs ${JSON.stringify(shReady.rs)} vs ts ${JSON.stringify(shReady.ts)}`);
 assert.deepEqual(shReady.ts, [shLive.ts], `TS replays the bar: ${JSON.stringify(shReady.ts)}`);
 console.log(`PASS a background command is found, shown and replayed alike on both servers (${JSON.stringify(shLive.ts)})`);
+// ppm/47 G12(j): its output is streamed as `bash_output` after its tool result too, as it runs on in the background.
+const bashOut = (chat, toolUseId) => chat.events.filter((e) => e.type === "bash_output" && e.toolUseId === toolUseId)
+  .map((e) => ({ content: e.content.replace(/-\d+(-|\n)/g, "-<pid>$1"), lineCount: e.lineCount }));
+const shOut = await both(async (s) => bashOut(sh.chats[s.name], `toolu_sh_${shPid(s)}`));
+assert.deepEqual(shOut.rs, shOut.ts, `a background command's output: rs ${JSON.stringify(shOut.rs)} vs ts ${JSON.stringify(shOut.ts)}`);
+assert.deepEqual(shOut.ts, [{ content: "bgshell-s1-<pid>\n", lineCount: 1 }], `TS streams it: ${JSON.stringify(shOut.ts)}`);
+console.log(`PASS a background command's output is streamed alike on both servers (${JSON.stringify(shOut.ts)})`);
 
 const shBefore = await both(async (s) => regFrames(sh.chats[s.name], sh.ids[s.name]).length);
 for (const s of sides) sh.chats[s.name].raw({ type: "kill_background_shell", shellId: `sh-${shPid(s)}` });
@@ -770,6 +777,61 @@ const sdReady = await both((s) => readyShells(sd.ids[s.name], s));
 assert.deepEqual(sdReady.rs, sdReady.ts, `the bar after the teardown: rs ${JSON.stringify(sdReady.rs)} vs ts ${JSON.stringify(sdReady.ts)}`);
 for (const s of sides) sd.chats[s.name].close();
 console.log("PASS a torn-down CLI's shells are marked stopped alike on both servers");
+
+// ppm/47 G12(j): a foreground command's output, streamed from its `.output` file while the card waits: complete lines
+// only (a line written in two parts goes out once, whole), the count running on, and nothing after the tool result.
+const fo = await newChat("Foreground command output");
+for (const s of sides) fo.chats[s.name].send("FGOUT:f1");
+await both((s) => fo.chats[s.name].done(1));
+await Bun.sleep(300);
+const foPid = (s) => lines(`/scratch/warm-capture-${fo.ids[s.name]}.jsonl`)[0].pid;
+const foOut = await both(async (s) => {
+  const events = fo.chats[s.name].events;
+  const result = events.findIndex((e) => e.type === "tool_result" && e.toolUseId === `toolu_fg_${foPid(s)}`);
+  return {
+    frames: bashOut(fo.chats[s.name], `toolu_fg_${foPid(s)}`),
+    afterResult: events.slice(result + 1).filter((e) => e.type === "bash_output").length,
+  };
+});
+assert.deepEqual(foOut.rs, foOut.ts, `a foreground command's output: rs ${JSON.stringify(foOut.rs)} vs ts ${JSON.stringify(foOut.ts)}`);
+assert.deepEqual(foOut.ts, { frames: [{ content: "fgout-f1-<pid>-1\n", lineCount: 1 }, { content: "two\n", lineCount: 2 },
+  { content: "partial\n", lineCount: 3 }], afterResult: 0 }, `TS streams it: ${JSON.stringify(foOut.ts)}`);
+for (const s of sides) fo.chats[s.name].close();
+console.log(`PASS a foreground command's output is streamed line by line until its result alike on both servers (${JSON.stringify(foOut.ts.frames)})`);
+
+// ppm/47 G12(k): the bar's Stop when the live CLI cannot stop the shell (`stop_task` fails): the model is asked to call
+// KillShell, in a turn of its own that no device shows as a message, once however often Stop is pressed.
+const kr = await newChat("Background shell the CLI cannot stop");
+const krPid = (s) => lines(`/scratch/warm-capture-${kr.ids[s.name]}.jsonl`)[0].pid;
+for (const s of sides) kr.chats[s.name].send("BGSHELL:refuse1");
+await both((s) => kr.chats[s.name].done(1));
+await Bun.sleep(300);
+const krBefore = await both(async (s) => regFrames(kr.chats[s.name], kr.ids[s.name]).length);
+for (const s of sides) kr.chats[s.name].raw({ type: "kill_background_shell", shellId: `sh-${krPid(s)}` });
+await Bun.sleep(100);
+for (const s of sides) kr.chats[s.name].raw({ type: "kill_background_shell", shellId: `sh-${krPid(s)}` });
+await both((s) => kr.chats[s.name].done(2));
+for (const s of sides) kr.chats[s.name].raw({ type: "kill_background_shell", shellId: `sh-${krPid(s)}` });
+await Bun.sleep(700);
+const krSeen = await both(async (s) => {
+  const events = kr.chats[s.name].events;
+  return {
+    stops: lines("/scratch/warm-stops.jsonl").filter((r) => r.session === kr.ids[s.name]).map((r) => r.task_id === `sh-${krPid(s)}`),
+    turns: lines(`/scratch/warm-capture-${kr.ids[s.name]}.jsonl`).map((r) => r.content.split("\n").at(-1).replace(/sh-\d+/g, "sh-<pid>")),
+    statuses: regFrames(kr.chats[s.name], kr.ids[s.name]).slice(krBefore[s.name]).map((f) => f.map((x) => x.status).join())
+      .filter((f, i, all) => f !== all[i - 1]),
+    shown: events.filter((e) => (e.type === "user_message" && String(e.content).includes("KillShell"))
+      || (e.type === "queue_state" && JSON.stringify(e.queue).includes("KillShell"))).length,
+    killShell: events.filter((e) => e.type === "tool_use" && e.tool === "KillShell").length,
+    dones: events.filter((e) => e.type === "done").length,
+  };
+});
+assert.deepEqual(krSeen.rs, krSeen.ts, `KillShell when stop_task fails: rs ${JSON.stringify(krSeen.rs)} vs ts ${JSON.stringify(krSeen.ts)}`);
+assert.deepEqual(krSeen.ts, { stops: [true], turns: ["BGSHELL:refuse1",
+  'Call the KillShell tool with task_id "sh-<pid>" to stop that background command, then reply with just "Stopped.".'],
+  statuses: ["stopping", "stopped"], shown: 0, killShell: 1, dones: 2 }, `TS asks the model once: ${JSON.stringify(krSeen.ts)}`);
+for (const s of sides) kr.chats[s.name].close();
+console.log(`PASS a shell the live CLI cannot stop is stopped by the model's KillShell alike on both servers (${JSON.stringify(krSeen.ts)})`);
 
 // ppm/48: the queue's edit and delete (`queue_take_back`). A message queued behind the running turn comes back to the
 // asking socket alone (`queue_taken_back` with its text, which its composer takes), and leaves every device's queue

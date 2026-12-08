@@ -391,14 +391,28 @@ async fn a_warm_cli_takes_a_schedule_message_without_restarting() {
 /// A browser frame cannot carry what only the server sets: `_internalOrigin` and the per-message options are dropped.
 #[test]
 fn a_ws_frame_reaches_the_actor_without_internal_origin_or_options() {
-    let mut frame = json!({"type":"message","content":"x","_internalOrigin":"scheduler","_maxTurns":3,"_oneMContext":false,"_noPpmTools":true});
+    let mut frame = json!({"type":"message","content":"x","_internalOrigin":"scheduler","_maxTurns":3,"_oneMContext":false,"_noPpmTools":true,"_noEcho":true});
     strip_server_fields(&mut frame);
     assert!(crate::assistant::full_mode::internal_origin(&frame).is_none());
-    for k in ["_internalOrigin", "_maxTurns", "_oneMContext", "_noPpmTools"] {
+    for k in ["_internalOrigin", "_maxTurns", "_oneMContext", "_noPpmTools", "_noEcho"] {
         assert!(frame.get(k).is_none(), "{k} survived");
     }
     assert_eq!(frame["_fromUserSocket"], true);
     assert_eq!(trace_origin(&frame), "ws");
+}
+
+/// ppm/47 G12(k): what TS sends when the live CLI cannot stop a shell, word for word: read next, sent by PPM, shown on no
+/// device.
+#[test]
+fn a_shell_the_cli_cannot_stop_is_handed_to_the_model_in_ts_words() {
+    let m = kill_shell_turn("b7x");
+    assert_eq!(
+        m["content"],
+        r#"Call the KillShell tool with task_id "b7x" to stop that background command, then reply with just "Stopped."."#
+    );
+    assert_eq!((m["type"].as_str(), m["priority"].as_str()), (Some("message"), Some("next")));
+    assert_eq!((m["_systemTurn"].as_bool(), m["_noEcho"].as_bool()), (Some(true), Some(true)));
+    assert!(m.get("clientMessageId").is_none(), "no receipt: TS pushes it past the socket's message path");
 }
 
 /// `OpenPolicy::Folder` is built only by the proxy and the schedule runner; `chat/socket.rs` only matches it.
