@@ -82,7 +82,7 @@ async fn set_main(State(s): State<Server>, raw: Bytes) -> Reply {
             None => return Err(api::bad("Not a PPM Assistant session")),
             Some(row) => row,
         };
-        if provider != "claude" {
+        if provider != "claude" { // provider-lint: allow(the Assistant's main session runs on Claude for now)
             return Err(api::bad("The main session runs on Claude for now"));
         }
         let prev = main_id(&tx)?;
@@ -124,7 +124,7 @@ pub(crate) async fn create(
         let id = uuid::Uuid::new_v4().to_string();
         let created = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         tx.execute("INSERT INTO assistant_sessions VALUES(?,?,?,?)", params![id, provider, title, created])?;
-        let adopted = provider == "claude" && tx.execute("INSERT OR IGNORE INTO assistant_main VALUES(1,?)", [&id])? == 1;
+        let adopted = provider == "claude" && tx.execute("INSERT OR IGNORE INTO assistant_main VALUES(1,?)", [&id])? == 1; // provider-lint: allow(the Assistant's main session runs on Claude for now)
         if adopted {
             write_main_setting(&tx, Some(&id))?;
         }

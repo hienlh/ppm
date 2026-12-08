@@ -193,7 +193,7 @@ fn chat_title_in_db(db: &Connection, session_id: &str, project_path: &str) -> Op
 }
 
 fn claude_last_activity_ms(session_id: &str, provider_id: &str, project_path: &str) -> Option<i64> {
-    if provider_id != "claude" {
+    if provider_id != "claude" { // provider-lint: allow(reads a Claude transcript; no other provider has one here)
         return None;
     }
     let path = claude_transcript_path(session_id, project_path)?;
@@ -245,7 +245,7 @@ fn check_assign_target(
     provider_id: Option<&Value>,
 ) -> Result<(String, &'static str, Option<String>), String> {
     let target = resolve_session_target(db, project, session_id, provider_id)?;
-    if target.provider_id != "claude" {
+    if target.provider_id != "claude" { // provider-lint: allow(a manager chat must be Claude)
         return Err(format!("{MANAGER_CLAUDE_ONLY}; that chat runs on Codex."));
     }
     managers::check_assign_in_db(db, &project.name, &project.path, &target.session_id)
@@ -265,7 +265,7 @@ async fn run_assign(s: &Server, caller: &str, args: Value) -> Result<Value, Refu
             Err(e) => return Ok(Err(e)),
         };
         if let Some(p) = args.get("providerId") {
-            if p.as_str() != Some("claude") {
+            if p.as_str() != Some("claude") { // provider-lint: allow(a manager chat must be Claude)
                 return Ok(Err(format!("Not assigned: {MANAGER_CLAUDE_ONLY}.")));
             }
         }

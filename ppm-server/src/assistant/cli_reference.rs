@@ -186,7 +186,7 @@ pub(crate) fn header(instance: &PpmInstance, provider: Option<&str>) -> String {
         "terminal (`--token-prompt`) or leaves it to the pane; every command shows a stored secret redacted.".into(),
         "".into(),
     ];
-    if provider == Some("codex") {
+    if provider == Some("codex") { // provider-lint: allow(Codex sandbox instructions; other providers need none)
         lines.extend([
             "Your shell runs in a read-only sandbox with no network, so a `ppm` command cannot reach PPM from inside it.".into(),
             "Run every `ppm` command with escalated permissions (`sandbox_permissions: \"require_escalated\"` and a".into(),

@@ -296,7 +296,7 @@ async fn run_completion_with_clis(server: &crate::Server, claude_cli: &Path, cod
     if let Err(e) = std::fs::create_dir_all(&cwd) { return failure("PROVIDER_ERROR",&e.to_string()); }
 
     let explicit = request["accountId"].as_str().map(str::to_owned);
-    let (result, account_id) = if request["provider"]=="codex" {
+    let (result, account_id) = if request["provider"]=="codex" { // provider-lint: allow(ppm.ai completions run on the Claude or Codex CLI only)
         let picked = match crate::accounts::codex_one_shot_pick(server.clone(), explicit).await {
             Ok(picked) => picked,
             Err(e) => return failure(e.code,&e.message),

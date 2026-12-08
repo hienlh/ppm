@@ -140,7 +140,7 @@ fn read_file(home: &Path, session: &str) -> Vec<Grant> {
         .filter_map(|g| {
             Some(Grant {
                 project: g["projectName"].as_str()?.to_owned(),
-                provider: g["providerId"].as_str().filter(|p| matches!(*p, "claude" | "codex"))?.to_owned(),
+                provider: g["providerId"].as_str().filter(|p| matches!(*p, "claude" | "codex"))?.to_owned(), // provider-lint: allow(turn references cover Claude and Codex transcripts only)
                 session: g["sessionId"].as_str().filter(|s| turn_refs::session_id_ok(s))?.to_owned(),
                 turn: g["turnId"].as_str().filter(|t| turn_refs::turn_id_ok(t))?.to_owned(),
                 granted_at: g["grantedAt"].as_str()?.to_owned(),

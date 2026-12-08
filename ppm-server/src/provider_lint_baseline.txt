@@ -1,8 +1,4 @@
-# file|pattern|function|count|reason  (provider_lint.rs: only ever shrinks; ppm/70 removes the rest)
-accounts/backup.rs|bool-to-provider|provider|1|accounts exist for claude and codex only (no agy/cursor accounts): not a chat row provider; keep two-way
-accounts/backup.rs|provider-two-way-compare|export_with|3|accounts exist for claude and codex only (no agy/cursor accounts): not a chat row provider; keep two-way
-accounts/backup.rs|provider-two-way-compare|import_with|2|accounts exist for claude and codex only (no agy/cursor accounts): not a chat row provider; keep two-way
-accounts.rs|provider-two-way-compare|session_login|6|accounts exist for claude and codex only (no agy/cursor accounts): not a chat row provider; keep two-way
+# file|pattern|function|count|reason  (provider_lint.rs: only ever shrinks; ppm/70 removes these. A deliberate two-way branch gets an inline `// provider-lint: allow(<reason>)` instead.)
 assistant/card_summary.rs|provider-two-way-compare|provider_label|1|ppm/70: route through basic::sessions::row_provider
 assistant/chat_control.rs|bool-to-provider|deliver_user_words|1|ppm/70: route through basic::sessions::row_provider
 assistant/chat_control.rs|provider-two-way-compare|send_user_message|1|ppm/70: route through basic::sessions::row_provider
@@ -13,12 +9,9 @@ assistant/hub_tools.rs|bool-to-provider|recorded_meta_in_db|1|ppm/70: route thro
 assistant/hub_tools.rs|sql-marker-left-join-null-test|recorded_meta_in_db|1|ppm/70: route through basic::sessions::row_provider
 assistant/managers.rs|sql-marker-left-join-null-test|check_assign_in_db|1|ppm/70: route through basic::sessions::row_provider
 assistant/managers.rs|sql-marker-left-join-null-test|validate_chat|1|ppm/70: route through basic::sessions::row_provider
-assistant/manager_tools.rs|provider-two-way-compare|check_assign_target|1|ppm/70: route through basic::sessions::row_provider
-assistant/manager_tools.rs|provider-two-way-compare|claude_last_activity_ms|1|ppm/70: route through basic::sessions::row_provider
+assistant/open_tab_target.rs|provider-matches-two-way|chat_target|2|ppm/70: route through basic::sessions::row_provider
 assistant/project_scope.rs|sql-marker-exists|resolve_session_target_in|1|ppm/70: route through basic::sessions::row_provider
 assistant/restart_scan.rs|sql-other-chat-providers-read|provider_of|1|ppm/70: route through basic::sessions::row_provider
-assistant/sessions.rs|provider-two-way-compare|create|1|ppm/70: route through basic::sessions::row_provider
-assistant/sessions.rs|provider-two-way-compare|set_main|1|ppm/70: route through basic::sessions::row_provider
 assistant/startup.rs|sql-marker-exists|provider_of|1|ppm/70: route through basic::sessions::row_provider
 assistant/telegram/bridge.rs|sql-marker-exists|describe_chat|1|ppm/70: route through basic::sessions::row_provider
 assistant/telegram/bridge.rs|sql-marker-exists|start_locked|2|ppm/70: route through basic::sessions::row_provider
@@ -48,6 +41,7 @@ basic/sessions.rs|sql-claude-default|delete_old|2|ppm/70: route through basic::s
 basic/sessions.rs|sql-marker-left-join-null-test|delete_old|1|ppm/70: route through basic::sessions::row_provider
 basic/sessions.rs|sql-marker-left-join-null-test|row_id|1|ppm/70: route through basic::sessions::row_provider
 basic/settings_ai.rs|bool-to-provider|install_skill|1|ppm/70: route through basic::sessions::row_provider
+basic/settings_ai.rs|provider-two-way-compare|install_skill|1|ppm/70: route through basic::sessions::row_provider
 basic/turns.rs|provider-two-way-compare|is_codex|1|ppm/70: route through basic::sessions::row_provider
 basic/turns.rs|provider-two-way-compare|resolve|2|ppm/70: route through basic::sessions::row_provider
 chat/headless.rs|sql-marker-left-join-null-test|send|1|ppm/70: route through basic::sessions::row_provider
@@ -67,28 +61,25 @@ chat/socket.rs|sql-other-chat-providers-read|open_session_inner|1|ppm/70: route 
 cli/slice_c/project_ctx.rs|sql-marker-exists|resolve_chat_target|3|ppm/70: route through basic::sessions::row_provider
 cli/slice_c/project_ctx.rs|sql-other-chat-providers-read|resolve_chat_target|1|ppm/70: route through basic::sessions::row_provider
 collab/create.rs|provider-two-way-compare|create_manager|1|ppm/70: route through basic::sessions::row_provider
-collab/create.rs|provider-two-way-compare|name_in_provider|1|ppm/70: route through basic::sessions::row_provider
 collab/create.rs|provider-two-way-compare|resolve_design|2|ppm/70: route through basic::sessions::row_provider
 collab/mod.rs|sql-marker-left-join-null-test|status|1|ppm/70: route through basic::sessions::row_provider
 collab/send.rs|bool-to-provider|resolve_caller|1|ppm/70: route through basic::sessions::row_provider
 collab/send.rs|provider-two-way-compare|resolve_caller|1|ppm/70: route through basic::sessions::row_provider
 collab/send.rs|sql-marker-left-join-null-test|session|1|ppm/70: route through basic::sessions::row_provider
+extensions/binding.rs|provider-matches-two-way|worker|1|ppm/70: route through basic::sessions::row_provider
 extensions/binding.rs|provider-two-way-compare|worker|2|ppm/70: route through basic::sessions::row_provider
 extensions/chat_tab.rs|bool-to-provider|request|1|ppm/70: route through basic::sessions::row_provider
 extensions/chat_tab.rs|sql-marker-left-join-null-test|request|1|ppm/70: route through basic::sessions::row_provider
-extensions/host.rs|provider-two-way-compare|run_completion_with_clis|1|one-shot completion/usage providers are claude|codex only by design; not a chat row provider
 extensions/notify.rs|bool-to-provider|prepare|1|ppm/70: route through basic::sessions::row_provider
 extensions/notify.rs|sql-marker-exists|prepare|1|ppm/70: route through basic::sessions::row_provider
-extensions/vscode_api.rs|provider-two-way-compare|usage_summary|1|one-shot completion/usage providers are claude|codex only by design; not a chat row provider
-git/message.rs|provider-two-way-compare|generate_with_clis|3|one-shot completion/usage providers are claude|codex only by design; not a chat row provider
 import_ext/assistant.rs|sql-claude-default|import_sessions_and_main|1|ppm/70: route through basic::sessions::row_provider
 import_ext/assistant.rs|sql-marker-exists|import_sessions_and_main|3|ppm/70: route through basic::sessions::row_provider
 import_ext/assistant.rs|sql-other-chat-providers-read|import_sessions_and_main|1|ppm/70: route through basic::sessions::row_provider
-jira/debug.rs|claude-default-fallback|resolve_default_provider|1|default-provider setting, an input default, not a read of a chat row
 memory_guard/waits.rs|sql-marker-exists|call_memory_wait_tool|2|ppm/70: route through basic::sessions::row_provider
 notifications/dispatcher.rs|sql-marker-exists|provider_of|1|ppm/70: route through basic::sessions::row_provider
 notifications/dispatcher.rs|sql-other-chat-providers-read|provider_of|1|ppm/70: route through basic::sessions::row_provider
 org/members.rs|bool-to-provider|create|1|ppm/70: route through basic::sessions::row_provider
+org/members.rs|provider-matches-two-way|create|1|ppm/70: route through basic::sessions::row_provider
 org/members.rs|provider-two-way-compare|create|1|ppm/70: route through basic::sessions::row_provider
 org/members.rs|sql-marker-left-join-null-test|create|1|ppm/70: route through basic::sessions::row_provider
 org/view.rs|bool-to-provider|children|1|ppm/70: route through basic::sessions::row_provider
@@ -97,8 +88,6 @@ proxy/agent.rs|provider-two-way-compare|forward_agent_chat|2|ppm/70: route throu
 proxy/agent.rs|provider-two-way-compare|forward_agent_messages|2|ppm/70: route through basic::sessions::row_provider
 proxy/agent.rs|provider-two-way-compare|list_provider_models|1|ppm/70: route through basic::sessions::row_provider
 proxy/agent.rs|provider-two-way-compare|refuse_image_provider|1|ppm/70: route through basic::sessions::row_provider
-schedules/dispatch.rs|provider-two-way-compare|delivery_target|1|ppm/70: route through basic::sessions::row_provider
-schedules/run_block.rs|provider-two-way-compare|encode|1|ppm/70: route through basic::sessions::row_provider
 schedules/run.rs|provider-two-way-compare|session_for|1|ppm/70: route through basic::sessions::row_provider
 schedules/script/chat.rs|provider-two-way-compare|chat|1|ppm/70: route through basic::sessions::row_provider
 schedules/script/chat.rs|sql-marker-exists|settle|1|ppm/70: route through basic::sessions::row_provider
@@ -108,6 +97,7 @@ schedules/session.rs|sql-other-chat-providers-read|resolve_target|1|ppm/70: rout
 specs/mcp.rs|bool-to-provider|call|1|ppm/70: route through basic::sessions::row_provider
 specs/mcp.rs|sql-marker-exists|call|1|ppm/70: route through basic::sessions::row_provider
 specs/scheduler.rs|bool-to-provider|start|1|ppm/70: route through basic::sessions::row_provider
+specs/scheduler.rs|provider-matches-two-way|start|1|ppm/70: route through basic::sessions::row_provider
 specs/scheduler.rs|provider-two-way-compare|step|1|ppm/70: route through basic::sessions::row_provider
 specs/scheduler.rs|sql-marker-exists|start|1|ppm/70: route through basic::sessions::row_provider
 speech/voice.rs|provider-two-way-compare|read_bounded_transcript_messages|3|ppm/70: route through basic::sessions::row_provider

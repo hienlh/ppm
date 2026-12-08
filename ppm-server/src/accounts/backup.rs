@@ -87,7 +87,7 @@ async fn guard(s: &Server, body: &Value) -> Result<(), api::Failure> {
     Ok(())
 }
 fn provider(uri: &OriginalUri) -> &'static str {
-    if uri.0.path().starts_with("/api/codex-accounts/") {
+    if uri.0.path().starts_with("/api/codex-accounts/") { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         "codex"
     } else {
         "claude"
@@ -200,7 +200,7 @@ async fn export_with(
         .ok_or_else(|| api::bad("Password required"))?
         .to_owned();
     let provider = provider(&uri);
-    if provider == "claude" && body["refreshBeforeExport"] == true {
+    if provider == "claude" && body["refreshBeforeExport"] == true { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         refresh_selected(&s, body["accountIds"].clone()).await?;
     }
     let home = s.home.clone();
@@ -209,11 +209,11 @@ async fn export_with(
         for a in selected(db,provider,&body["accountIds"])?{
             let id=a["id"].as_str().unwrap_or_default();
             let t=store::tokens(db,&home,provider,id)?.unwrap_or_default();
-            if provider=="claude"{rows.push(portable(&a,&t,body["includeRefreshToken"]==true))}else{
+            if provider=="claude"{rows.push(portable(&a,&t,body["includeRefreshToken"]==true))}else{ // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
                 rows.push(json!({"id":id,"label":a["label"],"type":a["type"],"planType":a["planType"],"dailyGuardEnabled":a["dailyGuardEnabled"],"authJson":read_auth(&home,id),"creds":t}));
             }
         }
-        let (data,filename)=if provider=="claude"{(json!(rows),"ppm-accounts-backup.json")}else{(json!({"magic":"ppm-codex-accounts-backup","accounts":rows}),"ppm-codex-accounts-backup.json")};
+        let (data,filename)=if provider=="claude"{(json!(rows),"ppm-accounts-backup.json")}else{(json!({"magic":"ppm-codex-accounts-backup","accounts":rows}),"ppm-codex-accounts-backup.json")}; // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         Ok(([(header::CONTENT_TYPE,"application/json".to_string()),(header::CONTENT_DISPOSITION,format!("attachment; filename={filename}"))],seal(&data,&password)?.to_string()).into_response())
     }).await
 }
@@ -282,7 +282,7 @@ async fn import_with(
         let mut refresh_ids=Vec::new();
         let mut imported=0;
         let mut skipped=0;
-        if provider=="codex" {
+        if provider=="codex" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
             let rows=payload["accounts"].as_array().ok_or_else(||api::bad("Invalid codex backup format"))?;
             for row in rows{
                 let id=row["id"].as_str().unwrap_or_default();
@@ -324,7 +324,7 @@ async fn import_with(
             refreshed += 1
         }
     }
-    if provider == "claude" {
+    if provider == "claude" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         answer["refreshed"] = json!(refreshed);
     }
     Ok(api::ok(answer))

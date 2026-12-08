@@ -640,7 +640,7 @@ where
 /// (`waitForTurnBinding`, two minutes at most, then it goes ahead anyway), the chat's title goes into Claude's transcript
 /// with `renameSession(id, title, { dir: projectPath })`. A failure is a warning, as in TS.
 fn name_in_provider(s: &Server, child: &str, provider: &str, project: &str, title: &str, delivery: &str) {
-    if provider != "claude" || !crate::chat::sdk_host::enabled() {
+    if provider != "claude" || !crate::chat::sdk_host::enabled() { // provider-lint: allow(the SDK host runs Claude only)
         return;
     }
     let (s, child, project, title, delivery) = (s.clone(), child.to_owned(), project.to_owned(), title.to_owned(), delivery.to_owned());

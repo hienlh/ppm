@@ -104,7 +104,7 @@ pub fn encode(content: &str, r: &Reference, provider: &str) -> Result<String, St
             ("coalesced", json!(r.coalesced)),
         ]),
     );
-    if provider == "claude" && starts_with_slash_command(content.trim_start()) {
+    if provider == "claude" && starts_with_slash_command(content.trim_start()) { // provider-lint: allow(slash commands are Claude's)
         let args = content.replace("</command-args>", "<\u{200b}/command-args>");
         return Ok(format!("{args}\n\n{START}{}\n{json}{END_AFTER}", header(r, true)));
     }

@@ -86,7 +86,7 @@ fn validate_ref(v: &Value, is_project: Option<&dyn Fn(&str) -> bool>) -> Option<
     if is_project.is_some_and(|f| !f(project)) {
         return None;
     }
-    let provider = o.get("providerId")?.as_str().filter(|p| matches!(*p, "claude" | "codex"))?;
+    let provider = o.get("providerId")?.as_str().filter(|p| matches!(*p, "claude" | "codex"))?; // provider-lint: allow(turn references cover Claude and Codex transcripts only)
     let session = o.get("sessionId")?.as_str().filter(|s| session_id_ok(s))?;
     let turn = o.get("turnId")?.as_str().filter(|t| turn_id_ok(t))?;
     let n = int_in(o.get("n")?, 1, 1_000_000)?;

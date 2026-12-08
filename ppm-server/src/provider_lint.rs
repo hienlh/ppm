@@ -12,7 +12,7 @@
 //!   An existence test on a provider table is "is it provider X", i.e. the guess itself. A plain `SELECT thread_id
 //!   FROM codex_sessions` (Codex-only data) is not flagged.
 //! - `sql-marker-in-subselect`: `id [NOT] IN (SELECT id FROM <marker table>)`, same reason, except when the subselect
-//!   maps a provider's own id (`WHERE thread_id|acp_id|cli_id = …`), which is alias resolution.
+//!   compares a provider's own id (`thread_id|acp_id|cli_id =`), which is alias resolution.
 //! - `sql-marker-left-join-null-test`: `LEFT JOIN <marker table> x` plus `x.<col> IS [NOT] NULL` in the same SQL string.
 //!   The join only exists to test membership.
 //! - `sql-other-chat-providers-read`: any `FROM|JOIN other_chat_providers` that is not a `DELETE FROM`. That table has
@@ -20,23 +20,40 @@
 //! - `sql-claude-default`: `THEN|ELSE 'codex'|'claude'` or `coalesce(…, 'claude')` in SQL, the two-way answer in SQL form.
 //! - `bool-to-provider`: `{ "codex" } else { "claude" }` (either order). A bool becoming a provider name has no room
 //!   for a third.
-//! - `claude-default-fallback`: a `_ => "claude"` match arm, "any provider I did not list is Claude". Not flagged:
+//! - `claude-default-fallback`: a `_ => "claude"` match arm, "any provider I did not list is Claude", unless the
+//!   block holding it (the match) names both antigravity and cursor: a match that lists every provider. A match
+//!   listing codex and antigravity but not cursor still sends a Cursor chat to Claude, so it stays flagged. Not flagged:
 //!   `.unwrap_or("claude")` on a request field, which is the default for a chat the caller did not give a provider
 //!   (an input, not a guess about an existing chat); the SQL readers that would feed one are caught above.
-//! - `provider-two-way-compare`: a line that mentions `provider`/`prov` and compares `== / != "codex"|"claude"`, in a
-//!   function that never names antigravity, cursor, mock, `row_provider` or `other_provider`. The function-level
-//!   exemption keeps out code that already handles every provider; a function mentioning one provider elsewhere
-//!   is trusted (a known gap: the lint cannot see whether that handling is complete).
+//! - `provider-two-way-compare`: `== / != "codex"|"claude"` on a line that mentions `provider`/`prov`, or
+//!   `== / != Some("codex"|"claude")` on any line (an `Option<&str>` equal to a provider name is a provider whatever
+//!   it is called: `recipient != Some("claude")`), in a function that never names antigravity, cursor, mock,
+//!   `row_provider` or `other_provider`.
+//! - `provider-matches-two-way`: `matches!(…, "claude" | "codex")` (or `Some("claude" | "codex")`, or one of the two)
+//!   on a line that mentions `provider`/`prov` or with an `Option` pattern, whose pattern names no other provider.
+//!   No function-level exemption: the pattern itself is the whole list of providers it accepts.
 //! - `provider-match-fallthrough`: `match <provider expr> { "codex"|"claude" … _ => … }` with no other provider arm.
 //!
-//! What it does not see: a lookup spelled another way (`SELECT thread_id FROM codex_sessions WHERE id=?` read for its
-//! `.is_some()`), a provider passed as a bool through several functions, and comparisons through a variable whose
-//! name has no `provider`/`prov` in it (`id == "codex"`). The test-code and `row_provider` body are exempt.
+//! What it does not see (blind spots, on purpose or for lack of a parser):
+//! - a lookup spelled another way: `SELECT thread_id FROM codex_sessions WHERE id=?` read for its `.is_some()`;
+//! - an inner `JOIN codex_sessions c ON …` (not `LEFT`) used as a filter, "only Codex chats": it reads like Codex data;
+//! - a provider passed as a bool through several functions;
+//! - a `== "codex"` through a variable whose name has no `provider`/`prov` in it (`id == "codex"`);
+//! - `provider-two-way-compare` exempts the whole function once it names antigravity, cursor or mock anywhere,
+//!   so a function that handles a third provider in one branch and falls back to Claude in another passes.
+//! The test code and the `row_provider` body are exempt.
+//!
+//! Allowing one site: `// provider-lint: allow(<reason>)` at the end of the line the site starts on, or alone on
+//! the line just above it (for a site inside a multi-line SQL string). The reason must not be empty. Use it for a
+//! deliberate two-way branch (accounts are Claude/Codex only, a manager chat must be Claude), so the baseline holds
+//! only ppm/70's debt. The marker is read from the original source, since the lexer blanks comments.
 //!
 //! Baseline: `provider_lint_baseline.txt` (`file|pattern|function|count|reason`) lists today's sites. A site beyond
 //! the baseline fails; a baseline entry that no longer matches also fails ("remove from baseline"), so the list only
-//! shrinks. To regenerate a draft after a refactor: `PPM_PROVIDER_LINT_PRINT=1 cargo test -p ppm-server
-//! provider_lint::repo_scan -- --nocapture`. That blesses everything it prints, so read the diff.
+//! shrinks. A function renamed shows as a STALE and a NEW entry with the same file, pattern and count; the message
+//! says so. To regenerate a draft after a refactor: `PPM_PROVIDER_LINT_PRINT=1 cargo test -p ppm-server
+//! provider_lint::tests::repo_scan -- --nocapture`. It keeps the reason of every key already listed and writes
+//! "ppm/70" for a new one, so it blesses everything it prints: read the diff.
 
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -200,6 +217,62 @@ fn next_open_brace(shape: &str, from: usize) -> Option<usize> {
     None
 }
 
+/// Index just past the `)` that closes the `(` at `open`.
+fn close_paren(shape: &str, open: usize) -> usize {
+    let mut depth = 0usize;
+    for (k, c) in shape.as_bytes().iter().enumerate().skip(open) {
+        match c {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return k;
+                }
+            }
+            _ => {}
+        }
+    }
+    shape.len()
+}
+
+/// The first `,` between `from` and `to` outside any nested `()`, `[]` or `{}`.
+fn top_level_comma(shape: &str, from: usize, to: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, c) in shape.as_bytes()[..to].iter().enumerate().skip(from) {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => return Some(k),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The innermost `{ … }` holding `off` (the whole file when none does).
+fn enclosing_block(shape: &str, off: usize) -> (usize, usize) {
+    let b = shape.as_bytes();
+    let mut depth = 0usize;
+    for k in (0..off).rev() {
+        match b[k] {
+            b'}' => depth += 1,
+            b'{' if depth == 0 => return (k, close_brace(shape, k)),
+            b'{' => depth -= 1,
+            _ => {}
+        }
+    }
+    (0, shape.len())
+}
+
+/// `// provider-lint: allow(<reason>)` with a reason, at the end of 1-based `line` or alone on the line above it.
+fn allowed_by_marker(lines: &[&str], line: usize) -> bool {
+    static MARK: OnceLock<Regex> = OnceLock::new();
+    let mark = re(&MARK, r"//\s*provider-lint:\s*allow\(\s*[^)\s][^)]*\)");
+    let here = lines.get(line - 1).is_some_and(|l| mark.is_match(l));
+    let above = line >= 2 && lines.get(line - 2).is_some_and(|l| l.trim_start().starts_with("//") && mark.is_match(l));
+    here || above
+}
+
 fn blank_range(v: &mut String, a: usize, z: usize) {
     let mut bytes = std::mem::take(v).into_bytes();
     for byte in &mut bytes[a..z] {
@@ -267,9 +340,13 @@ fn scan(rel: &str, src: &str) -> Vec<Hit> {
     let funcs = functions(&shape);
     let func_at = |off: usize| funcs.iter().filter(|f| f.start <= off && off < f.end).max_by_key(|f| f.start);
     let name_at = |off: usize| func_at(off).map_or("<top>".to_string(), |f| f.name.clone());
+    let lines: Vec<&str> = src.lines().collect();
     let mut hits = Vec::new();
     let mut add = |pattern: &'static str, off: usize| {
-        hits.push(Hit { file: rel.to_string(), pattern, func: name_at(off), line: line_of(src, off) });
+        let line = line_of(src, off);
+        if !allowed_by_marker(&lines, line) {
+            hits.push(Hit { file: rel.to_string(), pattern, func: name_at(off), line });
+        }
     };
 
     static EXISTS: OnceLock<Regex> = OnceLock::new();
@@ -279,9 +356,9 @@ fn scan(rel: &str, src: &str) -> Vec<Hit> {
 
     static IN_SUB: OnceLock<Regex> = OnceLock::new();
     for m in re(&IN_SUB, &format!(r"(?i)\bin\s*\(\s*select\s+\w+\s+from\s+(?:{MARKERS})\b")).find_iter(&raw) {
+        static ALIAS: OnceLock<Regex> = OnceLock::new();
         let tail: &str = raw[m.end()..].split([')', '"']).next().unwrap_or("");
-        let alias = ["thread_id", "acp_id", "cli_id"].iter().any(|c| tail.to_ascii_lowercase().contains(c));
-        if !alias {
+        if !re(&ALIAS, r"(?i)\b(?:thread_id|acp_id|cli_id)\s*=").is_match(tail) {
             add("sql-marker-in-subselect", m.start());
         }
     }
@@ -318,24 +395,54 @@ fn scan(rel: &str, src: &str) -> Vec<Hit> {
         add("bool-to-provider", m.start());
     }
 
-    static FALLBACK: OnceLock<Regex> = OnceLock::new();
-    for m in re(&FALLBACK, r#"_\s*=>\s*"claude""#).find_iter(&raw) {
-        add("claude-default-fallback", m.start());
-    }
-
     static OTHERS: OnceLock<Regex> = OnceLock::new();
     let handles_others = |text: &str| re(&OTHERS, r#""(?:antigravity|cursor|mock)"|antigravity|row_provider|other_provider"#).is_match(text);
     static PROV: OnceLock<Regex> = OnceLock::new();
     let mentions_provider = |text: &str| re(&PROV, r"(?i)provider|\bprov\b").is_match(text);
 
+    static FALLBACK: OnceLock<Regex> = OnceLock::new();
+    for m in re(&FALLBACK, r#"_\s*=>\s*"claude""#).find_iter(&raw) {
+        let (a, z) = enclosing_block(&shape, m.start());
+        let block = &raw[a..z];
+        if !(block.contains("antigravity") && block.contains("cursor")) {
+            add("claude-default-fallback", m.start());
+        }
+    }
+
     static CMP: OnceLock<Regex> = OnceLock::new();
-    for m in re(&CMP, r#"(?:==|!=)\s*"(?:codex|claude)"|"(?:codex|claude)"\s*(?:==|!=)"#).find_iter(&raw) {
-        if !mentions_provider(line_text(&raw, m.start())) {
+    let cmp = re(
+        &CMP,
+        r#"(?:==|!=)\s*(Some\(\s*)?"(?:codex|claude)"|(Some\(\s*)?"(?:codex|claude)"(\s*\))?\s*(?:==|!=)"#,
+    );
+    for c in cmp.captures_iter(&raw) {
+        let m = c.get(0).unwrap();
+        // `Some(` on the left needs its `)` and vice versa: `f("codex") == x` is not an Option compare.
+        if c.get(2).is_some() != c.get(3).is_some() {
+            continue;
+        }
+        let option = c.get(1).is_some() || c.get(2).is_some();
+        if !option && !mentions_provider(line_text(&raw, m.start())) {
             continue;
         }
         let covered = func_at(m.start()).is_some_and(|f| handles_others(&raw[f.start..f.end]));
         if !covered {
             add("provider-two-way-compare", m.start());
+        }
+    }
+
+    static MATCHES: OnceLock<Regex> = OnceLock::new();
+    static NAMES: OnceLock<Regex> = OnceLock::new();
+    static SOME_NAME: OnceLock<Regex> = OnceLock::new();
+    for m in re(&MATCHES, r"\bmatches!\s*\(").find_iter(&shape) {
+        let open = m.end() - 1;
+        let close = close_paren(&shape, open);
+        let Some(comma) = top_level_comma(&shape, open + 1, close) else { continue };
+        let pattern = &raw[comma + 1..close];
+        let names: BTreeSet<&str> = re(&NAMES, r#""(\w+)""#).captures_iter(pattern).map(|c| c.get(1).unwrap().as_str()).collect();
+        let two_way = !names.is_empty() && names.iter().all(|n| *n == "codex" || *n == "claude");
+        let option = re(&SOME_NAME, r#"Some\(\s*"(?:codex|claude)""#).is_match(pattern);
+        if two_way && (option || mentions_provider(line_text(&raw, m.start())) || mentions_provider(&raw[open..comma])) {
+            add("provider-matches-two-way", m.start());
         }
     }
 
@@ -436,12 +543,24 @@ fn judge(
     baseline: &BTreeMap<(String, String, String), (usize, String)>,
 ) -> Vec<String> {
     let mut problems = Vec::new();
+    // A baseline entry with no match left, by (file, pattern, count): a NEW key with the same three is most likely
+    // the same site in a renamed function.
+    let gone: Vec<(&String, &String, &String, usize)> = baseline
+        .iter()
+        .filter(|(k, _)| !found.contains_key(*k))
+        .map(|((f, p, func), (count, _))| (f, p, func, *count))
+        .collect();
     for ((file, pattern, func), lines) in found {
         let allowed = baseline.get(&(file.clone(), pattern.clone(), func.clone())).map_or(0, |b| b.0);
         if lines.len() > allowed {
+            let renamed = gone
+                .iter()
+                .filter(|(f, p, _, count)| *f == file && *p == pattern && *count == lines.len() && allowed == 0)
+                .map(|(_, _, old, _)| format!(" Renamed? `{old}` in the baseline has the same pattern and count: change its function name to `{func}`."))
+                .collect::<String>();
             problems.push(format!(
                 "NEW provider guess: {file}::{func} [{pattern}] x{} (baseline {allowed}), lines {lines:?}. Ask `crate::basic::sessions::row_provider` instead; \
-                 a deliberate two-way case goes in provider_lint_baseline.txt with a reason",
+                 a deliberate two-way branch gets `// provider-lint: allow(<reason>)` on its line.{renamed}",
                 lines.len()
             ));
         }
@@ -457,6 +576,22 @@ fn judge(
     problems
 }
 
+/// The baseline file's lines for `found`, keeping the reason of every key already listed.
+fn print_baseline(
+    found: &BTreeMap<(String, String, String), Vec<usize>>,
+    baseline: &BTreeMap<(String, String, String), (usize, String)>,
+) -> Vec<String> {
+    found
+        .iter()
+        .map(|(key, lines)| {
+            let reason = baseline.get(key).map_or(NEW_REASON, |b| b.1.as_str());
+            format!("{}|{}|{}|{}|{reason}", key.0, key.1, key.2, lines.len())
+        })
+        .collect()
+}
+
+const NEW_REASON: &str = "ppm/70: route through basic::sessions::row_provider";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,14 +603,14 @@ mod tests {
     #[test]
     fn repo_scan() {
         let found = scan_repo();
+        let baseline = parse_baseline(include_str!("provider_lint_baseline.txt")).unwrap();
         if std::env::var_os("PPM_PROVIDER_LINT_PRINT").is_some() {
             println!();
-            for ((file, pattern, func), lines) in &found {
-                println!("{file}|{pattern}|{func}|{}|ppm/70", lines.len());
+            for line in print_baseline(&found, &baseline) {
+                println!("{line}");
             }
             return;
         }
-        let baseline = parse_baseline(include_str!("provider_lint_baseline.txt")).unwrap();
         let problems = judge(&found, &baseline);
         assert!(problems.is_empty(), "provider lint:\n{}", problems.join("\n"));
     }
@@ -559,6 +694,52 @@ mod tests {
         assert_eq!(patterns("a.rs", src), ["provider-match-fallthrough"]);
         let or_pattern = r#"fn f(prov:&str){ match prov { "claude" | "codex" => a(), _ => b() } }"#;
         assert_eq!(patterns("a.rs", or_pattern), ["provider-match-fallthrough"]);
+    }
+
+    #[test]
+    fn catches_option_compares_whatever_the_variable_is_called() {
+        assert_eq!(patterns("a.rs", r#"fn f(provider:Option<&str>){ if provider == Some("codex") {} }"#), ["provider-two-way-compare"]);
+        assert_eq!(patterns("a.rs", r#"fn f(recipient:Option<&str>){ if recipient != Some("claude") {} }"#), ["provider-two-way-compare"]);
+        assert_eq!(patterns("a.rs", r#"fn f(r:Option<&str>){ if Some("codex") == r {} }"#), ["provider-two-way-compare"]);
+        assert!(patterns("a.rs", r#"fn f(r:&str){ if name("codex") == r {} }"#).is_empty(), "a call, not an Option");
+    }
+
+    #[test]
+    fn catches_matches_that_accept_only_claude_and_codex() {
+        assert_eq!(patterns("a.rs", r#"fn f(provider:&str){ if !matches!(provider, "claude" | "codex") {} }"#), ["provider-matches-two-way"]);
+        let filter = r#"fn f(o:&V){ o.get("providerId")?.as_str().filter(|p| matches!(*p, "claude" | "codex")); }"#;
+        assert_eq!(patterns("a.rs", filter), ["provider-matches-two-way"]);
+        assert_eq!(patterns("a.rs", r#"fn f(b:&V){ matches!(b["x"].as_str(), Some("claude" | "codex")); }"#), ["provider-matches-two-way"]);
+        assert!(patterns("a.rs", r#"fn f(provider:&str){ matches!(provider, "claude" | "codex" | "antigravity"); }"#).is_empty());
+        assert!(patterns("a.rs", r#"fn f(mode:&str){ matches!(mode, "claude" | "codex"); }"#).is_empty(), "not about a provider");
+    }
+
+    #[test]
+    fn a_marker_with_a_reason_allows_one_site() {
+        let same_line = "fn f(provider:&str){\n if provider != \"claude\" {} // provider-lint: allow(a manager chat is always Claude)\n}\n";
+        assert!(patterns("a.rs", same_line).is_empty());
+        let above = "fn f(){\n q(\"SELECT 1 FROM t WHERE\n // provider-lint: allow(Codex-only resume)\n EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)\");\n}\n";
+        assert!(patterns("a.rs", above).is_empty());
+        let empty = "fn f(provider:&str){\n if provider != \"claude\" {} // provider-lint: allow()\n}\n";
+        assert_eq!(patterns("a.rs", empty), ["provider-two-way-compare"], "a marker needs a reason");
+        let next_site = "fn f(provider:&str){\n if provider != \"claude\" {} // provider-lint: allow(one)\n if provider == \"codex\" {}\n}\n";
+        assert_eq!(patterns("a.rs", next_site), ["provider-two-way-compare"], "a marker covers its own line only");
+    }
+
+    #[test]
+    fn a_fallback_inside_a_match_that_lists_every_provider_is_quiet() {
+        let full = r#"fn f(p:&str)->&str{ match p { "codex" => "codex", "antigravity" => "antigravity", "cursor" => "cursor", _ => "claude" } }"#;
+        assert!(patterns("a.rs", full).is_empty());
+        let elsewhere = r#"fn f(p:&str)->&str{ let _ = ("antigravity", "cursor"); match p { "codex" => "codex", _ => "claude" } }"#;
+        assert_eq!(patterns("a.rs", elsewhere), ["claude-default-fallback"], "only the match's own block counts");
+        let partial = r#"fn f(p:&str)->&str{ match p { "codex" => "codex", "antigravity" => "antigravity", _ => "claude" } }"#;
+        assert_eq!(patterns("a.rs", partial), ["claude-default-fallback"], "Cursor still falls to Claude");
+    }
+
+    #[test]
+    fn subselect_alias_needs_a_comparison_on_the_alias_column() {
+        let guess = r#"fn f(){ q("SELECT id FROM chat_sessions WHERE id IN (SELECT id FROM codex_sessions WHERE thread_id IS NOT NULL)"); }"#;
+        assert_eq!(patterns("a.rs", guess), ["sql-marker-in-subselect"]);
     }
 
     // --- fixtures that must stay quiet ---
@@ -647,6 +828,28 @@ mod tests {
         found.insert(key("a.rs", "bool-to-provider", "f"), vec![3]);
         let fewer = judge(&found, &baseline);
         assert!(fewer[0].contains("lists 2 but 1 remain"), "{fewer:?}");
+    }
+
+    #[test]
+    fn judge_suggests_a_rename_when_a_stale_and_a_new_entry_line_up() {
+        let mut baseline = BTreeMap::new();
+        baseline.insert(key("a.rs", "bool-to-provider", "old_name"), (2, "ppm/70".to_string()));
+        let mut found = BTreeMap::new();
+        found.insert(key("a.rs", "bool-to-provider", "new_name"), vec![3, 7]);
+        let problems = judge(&found, &baseline);
+        assert!(problems.iter().any(|p| p.contains("Renamed? `old_name`") && p.contains("`new_name`")), "{problems:?}");
+        found.insert(key("a.rs", "bool-to-provider", "new_name"), vec![3]);
+        assert!(!judge(&found, &baseline).iter().any(|p| p.contains("Renamed?")), "a different count is not a rename");
+    }
+
+    #[test]
+    fn print_keeps_the_reason_of_a_listed_key() {
+        let mut baseline = BTreeMap::new();
+        baseline.insert(key("a.rs", "bool-to-provider", "f"), (1, "kept reason".to_string()));
+        let mut found = BTreeMap::new();
+        found.insert(key("a.rs", "bool-to-provider", "f"), vec![3, 4]);
+        found.insert(key("b.rs", "bool-to-provider", "g"), vec![5]);
+        assert_eq!(print_baseline(&found, &baseline), ["a.rs|bool-to-provider|f|2|kept reason".to_string(), format!("b.rs|bool-to-provider|g|1|{NEW_REASON}")]);
     }
 
     #[test]
