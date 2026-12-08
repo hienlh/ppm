@@ -116,7 +116,7 @@ async fn create_manager(
     if caller_project != crate::assistant::sessions::PROJECT {
         return Err(api::bad("Only PPM Assistant creates manager chats; leave out `manager`."));
     }
-    if args.get("provider").is_some_and(|v| v != "claude") {
+    if args.get("provider").is_some_and(|v| v != crate::assistant::managers::MANAGER_PROVIDER_ID) {
         return Err(api::bad("The manager chat runs on Claude for now."));
     }
     if args.get("model").is_some() {
@@ -284,6 +284,7 @@ fn resolve_design(
             "`design` must be a design's slug: the name of its folder under designs/.",
         ));
     };
+    // provider-lint: allow(TS collab-create.ts:75 `providerRunsDesign` = `supportsDesignInstructions`, which only the Claude and Codex providers set)
     if provider != "claude" && provider != "codex" {
         return Err(api::bad(format!(
             "{provider} cannot run a Design chat; leave `provider` out or pick another."
@@ -529,6 +530,8 @@ where
     let mode = perm_mode.clone();
     let codex = provider == "codex";
     let row_provider = provider.clone();
+    // TS `persistChild`: a model the creator named is the chat's own pick, so later turns and `session_status` keep it.
+    let picked_model = model.map(str::to_owned);
     let approved_role=role.clone();
     let design_slug_for_tx = design.as_ref().map(|(slug, _)| slug.clone());
     api::db(s.clone(),move|db|{
@@ -536,6 +539,7 @@ where
         tx.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,scope,name])?;
         tx.execute("INSERT INTO session_titles(session_id,title) VALUES(?,?)",params![id,name])?;
         tx.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,?)",params![id,mode])?;
+        if let Some(m)=picked_model.as_deref().filter(|m|!m.is_empty()){crate::chat::session_picks::store_model(&tx,&id,m)?;}
         if codex{tx.execute("INSERT INTO codex_sessions(id) VALUES(?)",[&id])?;}
         // The rows `chat::sessions::create` writes: without them the opener (`open_session_inner`) runs the chat on Claude.
         if matches!(row_provider.as_str(),"antigravity"|"cursor"|"mock"){tx.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?,?)",params![id,row_provider])?;}
@@ -950,7 +954,7 @@ mod tests {
             server.clone(),
             "demo".into(),
             caller_id.into(),
-            json!({"title":"Hero sketch","task":"draw a hero section","design":"hero"}),
+            json!({"title":"Hero sketch","task":"draw a hero section","design":"hero","model":"sonnet"}),
             allow_providers,
             move |_s, _proj, _child, _delivery, _sender, body, _mode, _model| {
                 *capture.lock().unwrap() = Some(body);
@@ -975,6 +979,8 @@ mod tests {
                 .query_row("SELECT mode FROM chat_permission_modes WHERE id=?", [child_id], |r| r.get(0))
                 .unwrap();
             assert_eq!(mode, "acceptEdits");
+            // TS `persistChild`: the model the creator named is the chat's own pick, so `session_status` and later turns keep it.
+            assert_eq!(crate::chat::session_picks::stored(&db, child_id).unwrap().0.as_deref(), Some("sonnet"));
         }
         // Verify open_for_delivery STILL refuses the Design chat (ordinary-only policy preserved).
         let ordinary_err = crate::chat::socket::open_for_delivery(
