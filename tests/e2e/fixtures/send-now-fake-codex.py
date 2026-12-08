@@ -1,13 +1,15 @@
 #!/usr/bin/python3
-import json, os, sys, uuid
+import json, os, sys, threading, uuid
 here = os.path.dirname(os.path.abspath(__file__))
 if "--version" in sys.argv:
     print("codex-cli 0.163.0-fake")
     sys.exit(0)
 thread = None
 held = None
+lock = threading.Lock()
 def emit(o):
-    print(json.dumps(o), flush=True)
+    with lock:
+        print(json.dumps(o), flush=True)
 def notice(method, params):
     emit({"method": method, "params": dict(threadId=thread, **params)})
 def record(items, kind):
@@ -39,6 +41,9 @@ for line in sys.stdin:
         notice("turn/started", {"turn": {"id": turn, "status": "inProgress", "items": []}})
         if "HOLD" in text:
             held = turn
+        elif "WAIT" in text:
+            # A turn that ends by itself a moment later, long enough to queue messages behind it.
+            threading.Timer(1.5, complete, (turn, "completed")).start()
         else:
             complete(turn, "completed")
     elif method == "turn/steer":

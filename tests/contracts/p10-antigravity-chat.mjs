@@ -359,8 +359,9 @@ await compareIds(
   },
 );
 
-// 5. Cancellation: SLOW_CANCEL -> WS cancel -> idle + session/cancel received by ACP peer
+// 5. Cancellation: SLOW_CANCEL -> WS cancel -> done, idle + session/cancel received by ACP peer
 rmSync("/scratch/agy-cancel.log", { force: true });
+const cancelEnds = {};
 for (const side of ["ts", "rs"]) {
   const created = await call(side, "/api/project/ag-chat/chat/sessions", "POST", {
     providerId: "antigravity",
@@ -371,18 +372,21 @@ for (const side of ["ts", "rs"]) {
   await waitSessionState(ws, `${side} cancel`);
   let cancelSent = false;
   let cancelSid = created.body.data.id;
+  const ends = [];
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${side} cancel timeout`)), 15000);
     ws.onmessage = (e) => {
       const f = JSON.parse(e.data);
       if (f.type === "session_migrated") cancelSid = f.newSessionId;
+      if (cancelSent && f.type === "done") ends.push({ type: "done", resultSubtype: f.resultSubtype ?? null });
+      if (cancelSent && f.type === "phase_changed") ends.push(f.phase);
       if (!cancelSent && f.type === "text" && f.content.includes("working")) {
         cancelSent = true;
         ws.send(JSON.stringify({ type: "cancel" }));
       }
-      if (cancelSent && (f.type === "done" || (f.type === "phase_changed" && f.phase === "idle"))) {
+      if (cancelSent && f.type === "phase_changed" && f.phase === "idle") {
         clearTimeout(timer);
-        resolve();
+        setTimeout(resolve, 300);
       }
     };
     ws.send(JSON.stringify({ type: "message", content: "SLOW_CANCEL", permissionMode: "default", clientMessageId: crypto.randomUUID() }));
@@ -396,7 +400,13 @@ for (const side of ["ts", "rs"]) {
   const cancelLog = existsSync("/scratch/agy-cancel.log") ? readFileSync("/scratch/agy-cancel.log", "utf-8") : "";
   assert.ok(cancelLog.includes(`CANCELLED:${cancelSid}`), `${side}: expected CANCELLED:${cancelSid} in ${JSON.stringify(cancelLog)}`);
   console.log(`PASS ${side} cancel delivered session/cancel`);
+  cancelEnds[side] = ends;
 }
+// ppm/49 (gaps.md G17 b): a Stop in the middle of a turn ends it alike on both servers: TS closes the session's channel
+// before the cancelled prompt answers, so no `done` reaches the chat, only idle.
+assert.deepEqual(cancelEnds.rs, cancelEnds.ts, `a stopped turn's end: rs ${JSON.stringify(cancelEnds.rs)} vs ts ${JSON.stringify(cancelEnds.ts)}`);
+assert.deepEqual(cancelEnds.ts, ["idle"], JSON.stringify(cancelEnds.ts));
+console.log(`PASS a stopped antigravity turn ends alike on both servers (${JSON.stringify(cancelEnds.ts)})`);
 
 // ppm/48: the queue's edit and delete. agy is never given a queued message before its turn (TS: not native), so one
 // taken back comes back at once, to the asking socket alone, leaves every socket's queue and never runs; an id the

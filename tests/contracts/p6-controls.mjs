@@ -67,13 +67,33 @@ for(const [port,home,file,sql] of [
           if(scenario==="queue"){
             if(!i && f.content==="queue open" && !acted){
               acted=true;
+              // ppm/49: two messages held behind the turn go out together when it ends (TS `dispatchQueued`); the
+              // fixture answers only a turn whose input ends with the second, so one turn per message never finishes.
+              send("message",{content:"queued first",permissionMode:"default",clientMessageId:crypto.randomUUID()});
               send("message",{content:"queued followup",permissionMode:"default",clientMessageId:crypto.randomUUID()});
             }
             if(!i && f.type==="done" && seen[0].some(x=>x.content==="queued answer")){
-              const frames=seen[0];
-              assert(frames.some(x=>x.type==="queue_state" && x.queue.some(y=>y.content==="queued followup")));
-              assert(frames.findIndex(x=>x.type==="done")<frames.findIndex(x=>x.content==="queued answer"));
-              clearTimeout(timer);resolve();
+              clearTimeout(timer);
+              // Both sockets have the second turn's end by now.
+              setTimeout(()=>{
+                try{
+                  const frames=seen[0];
+                  assert(frames.some(x=>x.type==="queue_state" && x.queue.length===2 && x.queue.some(y=>y.content==="queued followup")),port+" both held");
+                  assert(frames.findIndex(x=>x.type==="done")<frames.findIndex(x=>x.content==="queued answer"));
+                  assert(!frames.some(x=>x.content==="open turn"),port+" no message ran on its own");
+                  // ppm/49 (1): every open tab hears idle right after each Codex turn's done.
+                  for(const s of seen){
+                    const ends=s.flatMap((x,k)=>x.type==="done"?[k]:[]);
+                    assert.equal(ends.length,2,port+" two turns: "+JSON.stringify(s.map(x=>x.type==="phase_changed"?"phase/"+x.phase:x.type)));
+                    for(const k of ends){
+                      const next=s.slice(k+1).find(x=>x.type==="phase_changed");
+                      assert.equal(next?.phase,"idle",port+" idle after done "+JSON.stringify(s.slice(k,k+4).map(x=>x.type+"/"+(x.phase??""))));
+                    }
+                  }
+                  console.log(`PASS ${port} codex: two held messages go out as one turn, and every tab hears idle after done`);
+                  resolve();
+                }catch(error){reject(error)}
+              },500);
             }
             return;
           }

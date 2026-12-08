@@ -446,7 +446,6 @@ async fn a_spy_ends_with_the_actor_that_started_it() {
         started: true,
         queue: Default::default(),
         queue_paused: false,
-        send_now_batch: false,
         held_cards: Vec::new(),
         trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
             (*server.home).clone(),

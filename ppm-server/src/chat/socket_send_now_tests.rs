@@ -1,57 +1,25 @@
-//! ppm/65: Send now hands the model every queued message at once, in order, each with its images (TS `sendQueueNow`, the
-//! Claude CLI's own queue), and leaves the queue empty on every device. Run against fake Claude, Codex and Antigravity
-//! CLIs that write down every user input they receive.
+//! The queue and Stop as TS runs them, against fake Claude, Codex and Antigravity CLIs that write down every input the
+//! model would read (`tests/e2e/fixtures/send-now-fake-*.py`):
+//! - ppm/65: Send now hands the model every queued message at once, in order, each with its images (TS
+//!   `sendQueueNow`), and leaves the queue empty on every device;
+//! - ppm/49: a turn's end does the same with what PPM holds (TS `dispatchQueued`); a message typed during a Claude turn
+//!   goes into the CLI at once, which reads it with the rest when the turn ends (TS `enqueueMessage`, native); a turn
+//!   ends with `done` and then idle for the tabs already open, Codex included; a Stop in the middle of a turn ends it as
+//!   TS does: `done` only on a Claude CLI that has not finished a turn yet, then idle (gaps.md G17).
 
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-/// Claude (stream-json). A message holding `HOLD` streams a little and waits for an interrupt (or the CLI being
-/// killed); any other answers at once.
-const FAKE_CLAUDE: &str = r#"#!/usr/bin/python3
-import json, os, sys
-here = os.path.dirname(os.path.abspath(__file__))
-def send(o):
-    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
-def record(content):
-    if isinstance(content, str):
-        text, images = content, 0
-    else:
-        text = "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
-        images = sum(1 for b in content if b.get("type") == "image")
-    with open(os.path.join(here, "inputs.jsonl"), "a") as f:
-        f.write(json.dumps({"text": text, "images": images}) + "\n")
-    return text
-n = 0
-holding = None
-for line in sys.stdin:
-    m = json.loads(line)
-    if m.get("type") == "control_request":
-        send({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
-        if m["request"].get("subtype") == "interrupt" and holding:
-            send({"type": "result", "subtype": "error_during_execution", "session_id": holding, "is_error": True, "num_turns": 1})
-            holding = None
-        continue
-    if m.get("type") != "user":
-        continue
-    n += 1
-    sid = m["session_id"]
-    text = record(m["message"]["content"])
-    send({"type": "stream_event", "session_id": sid, "parent_tool_use_id": None,
-          "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "answer %d" % n}}})
-    if "HOLD" in text:
-        holding = sid
-        continue
-    send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "a-%d" % n,
-          "message": {"id": "m-%d" % n, "role": "assistant", "content": [{"type": "text", "text": "answer %d" % n}]}})
-    send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "answer %d" % n, "num_turns": 1})
-"#;
+/// Claude (stream-json) with the CLI's own queue: pushes during a turn wait and then run together.
+const FAKE_CLAUDE: &str = include_str!("../../../tests/e2e/fixtures/send-now-fake-claude.py");
 
-/// Codex app-server: `turn/start` holding `HOLD` stays open until `turn/interrupt`; every `turn/start` and `turn/steer`
-/// input is written down. Writes nothing under any Codex home.
+/// Codex app-server: `turn/start` holding `HOLD` stays open until `turn/interrupt`, `WAIT` ends after 1.5 s; every
+/// `turn/start` and `turn/steer` input is written down. Writes nothing under any Codex home.
 const FAKE_CODEX: &str = include_str!("../../../tests/e2e/fixtures/send-now-fake-codex.py");
 
-/// Antigravity (ACP). A prompt holding `HOLD` is answered on `session/cancel`, or when the next prompt arrives.
+/// Antigravity (ACP). A prompt holding `HOLD` is answered on `session/cancel` or when the next prompt arrives, `WAIT`
+/// after 1.5 s.
 const FAKE_AGY: &str = include_str!("../../../tests/e2e/fixtures/send-now-fake-agy.py");
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -87,23 +55,28 @@ async fn fixture(provider: &str) -> Fixture {
 }
 
 impl Fixture {
-    fn inputs(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.cli_dir.join("inputs.jsonl"))
+    fn lines(&self, name: &str) -> Vec<Value> {
+        std::fs::read_to_string(self.cli_dir.join(name))
             .unwrap_or_default()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
-    async fn until(&mut self, what: &str, mut done: impl FnMut(&Value) -> bool) -> Value {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    fn inputs(&self) -> Vec<Value> {
+        self.lines("inputs.jsonl")
+    }
+    async fn until(&mut self, what: &str, done: impl FnMut(&Value) -> bool) -> Value {
+        self.until_within(what, Duration::from_secs(30), done).await
+    }
+    async fn until_within(&mut self, what: &str, within: Duration, mut done: impl FnMut(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + within;
         let mut seen = Vec::new();
         loop {
-            let requests = std::fs::read_to_string(self.cli_dir.join("requests.log")).unwrap_or_default();
             let ev = tokio::time::timeout_at(deadline, self.events.recv())
                 .await
-                .unwrap_or_else(|_| panic!("timed out waiting for {what}; events {seen:?}; the CLI was asked {requests:?}"))
+                .unwrap_or_else(|_| panic!("timed out waiting for {what}; events {seen:?}; inputs {:?}", self.inputs()))
                 .expect("events");
-            seen.push(format!("{} {}", ev["type"], ev.get("phase").or(ev.get("message")).unwrap_or(&Value::Null)));
+            seen.push(format!("{} {}", ev["type"], ev.get("phase").or(ev.get("resultSubtype")).unwrap_or(&Value::Null)));
             if done(&ev) {
                 return ev;
             }
@@ -116,15 +89,15 @@ impl Fixture {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let requests = std::fs::read_to_string(self.cli_dir.join("requests.log")).unwrap_or_default();
-        panic!("the CLI got {} inputs, waited for {n}: {:?}; it was asked {requests:?}; chat {}", self.inputs().len(), self.inputs(), self.chat.state());
+        panic!("the CLI got {} inputs, waited for {n}: {:?}; chat {}", self.inputs().len(), self.inputs(), self.chat.state());
     }
     fn send(&self, msg: Value) {
         self.chat.submit(msg).unwrap();
     }
-    /// A running turn that waits, then three messages queued behind it, the second with an image.
-    async fn hold_and_queue_three(&mut self) {
-        self.send(json!({"type":"message","content":"HOLD first","permissionMode":"bypassPermissions","clientMessageId":"c-first","_fromUserSocket":true}));
+    /// A running turn (`first` says how it ends), then three messages queued behind it as the composer queues them, the
+    /// second with an image.
+    async fn run_and_queue_three(&mut self, first: &str) {
+        self.send(json!({"type":"message","content":first,"permissionMode":"bypassPermissions","clientMessageId":"c-first","_fromUserSocket":true}));
         self.until_inputs(1).await;
         for (i, n) in ["one", "two", "three"].iter().enumerate() {
             let mut msg = json!({"type":"message","content":format!("queued {n}"),"queued":true,"permissionMode":"bypassPermissions","clientMessageId":format!("c-{n}"),"_fromUserSocket":true});
@@ -135,12 +108,12 @@ impl Fixture {
         }
         self.until("three queued", |e| e["type"] == "queue_state" && e["queue"].as_array().is_some_and(|q| q.len() == 3)).await;
     }
-    /// Lets the chat settle, then checks that the CLI got the three messages as one input after the first, in order and
-    /// with the image, and that every listener saw the queue empty.
+    /// Lets the chat settle, then checks that the model got the three messages as one input after the first, in order
+    /// and with the image, and that every listener saw the queue empty.
     async fn assert_all_went_as_one(&mut self) {
         self.until_inputs(2).await;
-        // Long enough for a second turn to start if any message had been left behind.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // Long enough for another turn to start if any message had been left behind.
+        tokio::time::sleep(Duration::from_millis(2000)).await;
         let inputs = self.inputs();
         assert_eq!(inputs.len(), 2, "one input after the first carries every queued message: {inputs:?}");
         let text = inputs[1]["text"].as_str().unwrap();
@@ -156,12 +129,22 @@ impl Fixture {
         assert_eq!(last, Some(json!([])), "every device sees the queue empty");
         assert!(self.chat.state()["queue"].as_array().is_none_or(Vec::is_empty), "{}", self.chat.state());
     }
+    /// After the next `done`, the tabs already open are told the chat is idle (TS `setPhase(idle)` after every `done`).
+    async fn assert_done_then_idle(&mut self, what: &str) -> Value {
+        let done = self.until(&format!("{what}: done"), |e| e["type"] == "done").await;
+        self.until_within(&format!("{what}: idle after done"), Duration::from_secs(3), |e| {
+            assert!(!(e["type"] == "phase_changed" && e["phase"] != "idle"), "{what}: the phase moved on before idle: {e}");
+            e["type"] == "phase_changed" && e["phase"] == "idle"
+        })
+        .await;
+        done
+    }
 }
 
 /// Stop with three messages queued keeps them, held; Send now then sends all three in one turn.
 async fn send_now_after_stop(provider: &str) {
     let mut f = fixture(provider).await;
-    f.hold_and_queue_three().await;
+    f.run_and_queue_three("HOLD first").await;
     f.send(json!({"type":"cancel","_fromUserSocket":true}));
     f.until("the stopped turn's end", |e| e["type"] == "done" || (e["type"] == "phase_changed" && e["phase"] == "idle")).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -189,7 +172,116 @@ async fn antigravity_send_now_after_stop_sends_every_held_message_in_one_turn() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn antigravity_send_now_mid_turn_sends_every_queued_message() {
     let mut f = fixture("antigravity").await;
-    f.hold_and_queue_three().await;
+    f.run_and_queue_three("HOLD first").await;
     f.send(json!({"type":"queue_send_now","_fromUserSocket":true}));
     f.assert_all_went_as_one().await;
+}
+
+/// ppm/49 (2): a turn that ends by itself with three messages held sends them as one, as Send now does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_turn_end_sends_every_held_message_in_one_turn() {
+    let mut f = fixture("codex").await;
+    f.run_and_queue_three("WAIT first").await;
+    f.assert_all_went_as_one().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn antigravity_turn_end_sends_every_held_message_in_one_turn() {
+    let mut f = fixture("antigravity").await;
+    f.run_and_queue_three("WAIT first").await;
+    f.assert_all_went_as_one().await;
+}
+
+/// ppm/49 (a): each message typed during a Claude turn goes into the CLI at once, marked to be read next with its queue
+/// id, and the CLI reads all three together when the turn ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_messages_typed_during_a_turn_go_into_the_cli_at_once() {
+    let mut f = fixture("claude").await;
+    f.run_and_queue_three("WAIT first").await;
+    f.assert_all_went_as_one().await;
+    let pushed: Vec<Value> = f.lines("frames.jsonl").into_iter().filter(|fr| fr["text"].as_str().unwrap_or("").contains("queued")).collect();
+    assert_eq!(pushed.len(), 3, "one push per message: {pushed:?}");
+    for fr in &pushed {
+        assert_eq!(fr["duringTurn"], true, "given to the CLI while the turn ran: {pushed:?}");
+        assert_eq!(fr["priority"], "next", "{pushed:?}");
+        assert!(fr["uuid"].is_string(), "pushed with its queue id: {pushed:?}");
+    }
+}
+
+/// ppm/49 (1): every provider's turn end reaches the tabs already open as `done` and then idle.
+async fn turn_end_tells_open_tabs_idle(provider: &str) {
+    let mut f = fixture(provider).await;
+    f.send(json!({"type":"message","content":"hello","permissionMode":"bypassPermissions","clientMessageId":"c-hello","_fromUserSocket":true}));
+    f.assert_done_then_idle(provider).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_turn_end_tells_open_tabs_idle() {
+    turn_end_tells_open_tabs_idle("codex").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn antigravity_turn_end_tells_open_tabs_idle() {
+    turn_end_tells_open_tabs_idle("antigravity").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_turn_end_tells_open_tabs_idle() {
+    turn_end_tells_open_tabs_idle("claude").await;
+}
+
+/// ppm/49 (b): a Stop in the middle of a turn ends it as TS does (gaps.md G17 b). TS's Claude stream yields a closing
+/// `done` (no result) only while its CLI has not finished a turn (`!yieldedDone`); Codex and Antigravity close their
+/// channel first, so no `done` reaches the chat. Idle follows either way.
+async fn hold_then_stop(f: &mut Fixture, inputs_before: usize) {
+    f.send(json!({"type":"message","content":"HOLD stop me","permissionMode":"bypassPermissions","clientMessageId":"c-hold","_fromUserSocket":true}));
+    f.until_inputs(inputs_before + 1).await;
+    f.send(json!({"type":"cancel","_fromUserSocket":true}));
+}
+
+/// Idle after the Stop, and no `done` before it or for a while after.
+async fn assert_idle_without_done(f: &mut Fixture, what: &str) {
+    f.until(&format!("{what}: idle"), |e| {
+        assert!(e["type"] != "done", "{what}: a stopped turn sends no done: {e}");
+        e["type"] == "phase_changed" && e["phase"] == "idle"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    while let Ok(e) = f.events.try_recv() {
+        assert!(e["type"] != "done", "{what}: no done after the Stop either: {e}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_stop_on_a_fresh_cli_sends_done() {
+    let mut f = fixture("claude").await;
+    hold_then_stop(&mut f, 0).await;
+    let done = f.assert_done_then_idle("claude stopped").await;
+    // The killed CLI never answered with a result.
+    assert!(done["resultSubtype"].is_null(), "{done}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_stop_on_a_cli_that_finished_a_turn_sends_idle_alone() {
+    let mut f = fixture("claude").await;
+    f.send(json!({"type":"message","content":"hello","permissionMode":"bypassPermissions","clientMessageId":"c-hello","_fromUserSocket":true}));
+    f.assert_done_then_idle("claude first turn").await;
+    hold_then_stop(&mut f, 1).await;
+    assert_idle_without_done(&mut f, "claude stopped on a kept CLI").await;
+    let pids: Vec<_> = f.inputs().iter().map(|i| i["pid"].clone()).collect();
+    assert_eq!(pids[0], pids[1], "the stopped turn ran on the CLI that finished the first one: {pids:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_stop_mid_turn_sends_idle_alone() {
+    let mut f = fixture("codex").await;
+    hold_then_stop(&mut f, 0).await;
+    assert_idle_without_done(&mut f, "codex stopped").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn antigravity_stop_mid_turn_sends_idle_alone() {
+    let mut f = fixture("antigravity").await;
+    hold_then_stop(&mut f, 0).await;
+    assert_idle_without_done(&mut f, "antigravity stopped").await;
 }

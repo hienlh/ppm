@@ -4341,8 +4341,6 @@ struct Turn {
     started: bool,
     queue: std::collections::VecDeque<(Value, Value)>,
     queue_paused: bool,
-    /// Send now was pressed: the next message taken from the queue carries every message it can (`take_queued_batch`).
-    send_now_batch: bool,
     /// Cards a replaced CLI was waiting on when its turn moved to another account. Nothing will
     /// read their answer, but the reference leaves them shown, past the turn's end, until the user
     /// answers one or sends a message (which refuses them).
@@ -4830,8 +4828,9 @@ impl Turn {
         }
         Some(msg)
     }
-    /// Send now's take (TS `sendQueueNow`): every leading message that can go out together leaves the queue as one
-    /// message (`queue_merge`), shown once in the conversation on every device. One message is `take_queued`.
+    /// What PPM sends from its queue at a turn's end or on Send now (TS `dispatchQueued`, `sendQueueNow`): every leading
+    /// message that can go out together leaves the queue as one message (`queue_merge`), shown once in the conversation
+    /// on every device. One message is `take_queued`.
     fn take_queued_batch(&mut self) -> Option<Value> {
         let n = super::queue_merge::mergeable_prefix(&self.queue.iter().map(|(m, _)| m).collect::<Vec<_>>());
         if n <= 1 {
@@ -5102,6 +5101,41 @@ impl Turn {
         }
         let _ = self.events.send(event);
     }
+    /// A Stop in the middle of a turn whose stream ends with no `done` (TS: Codex and Antigravity close their channel,
+    /// a Claude CLI that already finished a turn has yielded its `done`): "Chat stopped", the turn's end, then idle.
+    fn stopped_idle(&self) {
+        let (canonical_id, final_text, is_extension, notify_on_done) = {
+            let p = self.preview.lock().unwrap();
+            (
+                p.canonical.clone().unwrap_or_else(|| self.id.clone()),
+                (!p.final_text.is_empty()).then(|| p.final_text.clone()),
+                p.is_extension,
+                p.notify_on_done,
+            )
+        };
+        crate::notifications::chat_notify::on_chat_done(
+            self.server.clone(),
+            self.project.clone(),
+            canonical_id,
+            self.provider.as_str().to_owned(),
+            final_text,
+            None,
+            is_extension,
+            notify_on_done,
+        );
+        self.publish_end("stopped", None);
+        self.emit(json!({"type":"phase_changed","phase":"idle"}));
+    }
+    /// A Stop in the middle of the first turn of a Claude CLI: TS's stream then ends with a `done` that has no result
+    /// (`!yieldedDone`), which says "Chat stopped" and publishes the turn's end (`emit`), then idle. A stopped turn has no
+    /// stop to show (TS `lastTurnStop` reads a cancel as none).
+    fn stopped_done(&self) {
+        self.state.lock().unwrap()["turnStop"] = Value::Null;
+        let session = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+        self.claude_done(json!({"type":"done","sessionId":session}));
+    }
+    /// A turn's `done`, then `phase_changed` idle for the tabs already open (TS sets the phase idle after every
+    /// provider's `done`). Every provider ends its turns here, not only Claude.
     fn claude_done(&self,event:Value) {
         self.emit(event);
         // emit(done) already updates the reconnect snapshot. Live clients also need the transition.
@@ -5401,7 +5435,10 @@ impl Turn {
         let kept_picks=self.claude_warm.as_ref().filter(|p|p.fingerprint!=warm_digest)
             .and_then(|p|super::claude_warm::with_kept_picks(&retry_args,&p.args))
             .map(|kept|{let print=print_of(&kept);let digest=print.digest(login.token.as_deref());(kept,print,digest)});
-        let adopted=match Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.events,&self.id,&warm_digest,kept_picks.as_ref().map(|(_,_,d)|d.as_str()),&retry_args) {
+        let kept=Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.events,&self.id,&warm_digest,kept_picks.as_ref().map(|(_,_,d)|d.as_str()),&retry_args);
+        // Whether this CLI has finished a turn (TS `yieldedDone`, per query): a kept CLI has, a new or prewarmed one not yet.
+        let mut cli_turn_done=kept.is_some();
+        let adopted=match kept {
             // A new chat's first turn takes over the CLI prewarmed for it, if that is exactly the process it would spawn.
             None if !self.started && !restricted => super::claude_spare::spares().adopt(&self.id,&warm_digest).await,
             kept => kept,
@@ -5733,28 +5770,7 @@ impl Turn {
                         self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");
                         let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                         self.cancel_origin=Some(by.to_owned());
-                        {
-                            let (canonical_id, final_text, is_extension, notify_on_done) = {
-                                let p = self.preview.lock().unwrap();
-                                (
-                                    p.canonical.clone().unwrap_or_else(|| self.id.clone()),
-                                    (!p.final_text.is_empty()).then(|| p.final_text.clone()),
-                                    p.is_extension,
-                                    p.notify_on_done,
-                                )
-                            };
-                            crate::notifications::chat_notify::on_chat_done(
-                                self.server.clone(),
-                                self.project.clone(),
-                                canonical_id,
-                                self.provider.as_str().to_owned(),
-                                final_text,
-                                None,
-                                is_extension,
-                                notify_on_done,
-                            );
-                        }
-                        self.publish_end("stopped",None);
+                        // "Chat stopped" and the turn's end go out below (`stopped_idle`, `stopped_done`).
                         // The status route reads a stopped turn from here: the transcript does not say who stopped it.
                         {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
                         {let mut state=self.state.lock().unwrap();self.cards.lock().unwrap().clear_all(&mut state,&self.events,"cancelled",true);}
@@ -5763,7 +5779,9 @@ impl Turn {
                             for child in spy.stop_all() { self.emit(child); }
                         }
                         self.held_cards.clear();
-                        self.emit(json!({"type":"phase_changed","phase":"idle"}));
+                        // TS: the killed CLI's stream ends with a `done` that has no result only while the CLI has not
+                        // finished a turn yet (`!yieldedDone`); otherwise it just ends.
+                        if cli_turn_done || ended {self.stopped_idle();} else {self.stopped_done();}
                         return Ok(());}
                     // `release_warm_beside`: a pick changed while the answered turn still reads its background work, or
                     // while the CLI's own follow-up turn has not written yet. TS's `abortQuery` ends that stream and the
@@ -5939,7 +5957,6 @@ impl Turn {
                     Some("message"|"queue_send_now")=>{
                         use crate::assistant::full_mode::{MessagePriority, TurnOrigin};
                         let prio = if v["type"] == "message" { MessagePriority::of_message(&v) } else { Some(MessagePriority::Now) };
-                        let send_now = v["type"]=="queue_send_now";
                         if v["type"]=="message" {
                             if !self.accept(&v, true).await? {continue;}
                             let supersede = v["_supersedeApproval"] == true;
@@ -5968,12 +5985,13 @@ impl Turn {
                                 self.emit(json!({"type":"error","message":"Invalid permission mode"}));
                                 continue;
                             }
+                            // A person's message from a PPM tab goes into the CLI at once, which reads it at the turn's next
+                            // step, even behind a card (TS `enqueueMessage`: Claude queues it natively). Others wait as before.
+                            let typed = v["_fromUserSocket"] == true && prio.is_none();
                             self.enqueue(v);
-                            if retry_at.is_some() || !pending.is_empty() || (!ended && !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next))) {continue;}
+                            if retry_at.is_some() || (!typed && !pending.is_empty()) || (!ended && !typed && !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next))) {continue;}
                         }
                         let expedite = !self.queue.is_empty() && !ended && prio == Some(MessagePriority::Now);
-                        // Whatever this turn cannot take in goes together once it ends.
-                        if send_now {self.send_now_batch=true;}
                         while let Some(steer_id)=self.queue.get(steered.len()).and_then(|(_,entry)|entry["id"].as_str()).map(str::to_owned){
                             let candidate = &self.queue[steered.len()].0;
                             // A `later` message waits for the running turn to end, never for its background tasks.
@@ -6836,6 +6854,7 @@ impl Turn {
                         // The last top-level assistant message of the turn, as the reference's done names it.
                         if let Some(uuid)=last_assistant_uuid.take(){done["lastMessageUuid"]=json!(uuid);}
                         self.claude_done(done);
+                        cli_turn_done=true;
                         turn_budget=None;
                         drop(first_slot.take());
                         if let Some((next_id,next))=steered.pop_front(){
@@ -6918,7 +6937,6 @@ async fn run(
         started,
         queue: Default::default(),
         queue_paused:false,
-        send_now_batch: false,
         held_cards:Vec::new(),
         trace:Arc::new(Mutex::new(crate::session_trace::Recorder::new(trace_home,trace_session,provider.as_str(),trace_scrubber,Box::new(move||{
             crate::storage::open_known(&names_home,Some(names_db)).ok().and_then(|db|{
@@ -6942,8 +6960,8 @@ async fn run(
             break;
         }
         turn.drop_withdrawn(None);
-        let batch=std::mem::take(&mut turn.send_now_batch);
-        let queued=if turn.queue_paused {None} else if batch {turn.take_queued_batch()} else {turn.take_queued()};
+        // What PPM holds goes out as one message when a turn ends (TS `dispatchQueued`); a Stop holds it until Send now.
+        let queued=if turn.queue_paused {None} else {turn.take_queued_batch()};
         let mut accepted=queued.is_some();
         let msg=match queued {Some(msg)=>msg,None=>match turn.next_idle_command(&mut rx).await {Some(msg)=>msg,None=>break}};
         if msg["type"]=="message" && !accepted && turn.drop_withdrawn(Some(&msg)) {continue;}
@@ -6960,7 +6978,7 @@ async fn run(
             break;
         }
         if msg["_providerContinue"] == true { accepted = true; }
-        if msg["type"]=="queue_send_now" {turn.queue_paused=false;turn.send_now_batch=true;continue;}
+        if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
         // Between turns every entry is PPM's: a Stop paused them, and the CLI's own queue went with it (TS `pauseQueue`).
         if msg["type"]=="queue_take_back" {turn.take_back_held(&msg);continue;}
         if msg["type"]=="approval_response" {
@@ -7119,7 +7137,7 @@ async fn run(
                 turn.last_error=Some(e.to_string());
                 turn.emit(json!({"type":"error","message":e.to_string()}));
                 let done=json!({"type":"done","sessionId":turn.id,"resultSubtype":"error"});
-                if provider==Provider::Codex {turn.emit(done);} else {turn.claude_done(done);}
+                turn.claude_done(done);
             } else {
                 turn.trace.lock().unwrap().end_if_unfinished();
             }
@@ -7454,7 +7472,7 @@ impl Turn {
                 self.last_error = Some(message.clone());
                 self.emit(json!({"type":"error","message":message}));
                 self.record_provider_stop(&message, Some("error_during_execution")).await?;
-                self.emit(json!({"type":"done","sessionId":session,"resultSubtype":"error_during_execution"}));
+                self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":"error_during_execution"}));
                 return Ok(());
             }
         }
@@ -7587,6 +7605,8 @@ impl Turn {
         // Follow-ups steered into this turn, which a replay on another account is steered again, and
         // the turn/steer calls still waiting for an answer (the message, prepared input, and whether it is a replay).
         let mut steered_inputs=Vec::<(Value,Value)>::new();
+        // A Stop was asked for: the interrupted turn ends with no `done` (TS kills the app-server and closes the channel).
+        let mut stopped=false;
         let mut steer_calls=HashMap::<u64,(Value,Value,bool)>::new();
         // An `error` notification that is neither a refusal nor a retry notice is shown as the reference's mapper shows it.
         // `turn_error` is the error standing as the turn's last word (output after it clears it): the turn's stop at
@@ -7653,7 +7673,7 @@ impl Turn {
                         self.last_error=Some(message.clone());
                         self.emit(json!({"type":"error","message":message}));
                         self.record_provider_stop(&message,Some("error_during_execution")).await?;
-                        self.emit(json!({"type":"done","sessionId":canonical,"resultSubtype":"error_during_execution"}));
+                        self.claude_done(json!({"type":"done","sessionId":canonical,"resultSubtype":"error_during_execution"}));
                         break;
                     }
                 }
@@ -7679,14 +7699,13 @@ impl Turn {
                         {let mut state=self.state.lock().unwrap();self.cards.lock().unwrap().clear_all(&mut state,&self.events,"cancelled",true);}
                         pending.clear();
                         smart_waiting.clear();
+                        stopped=true;
                         rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
                     }
                     Some("message"|"queue_send_now")=>{
                         use crate::assistant::full_mode::MessagePriority;
                         let explicit_now = cmd["type"] == "message" && cmd["priority"] == "now";
                         let prio = if cmd["type"] == "message" { MessagePriority::of_message(&cmd) } else { Some(MessagePriority::Now) };
-                        // Whatever this turn cannot take in goes together once it ends.
-                        if cmd["type"]=="queue_send_now" {self.send_now_batch=true;}
                         if cmd["type"]=="message" {
                             if let Err(error) = crate::codex::permission(cmd.get("permissionMode"), mode.as_deref(), self.project=="__assistant__", false) {
                                 self.emit(json!({"type":"error","message":error.1}));
@@ -8036,7 +8055,7 @@ impl Turn {
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
                             if let Some(value)=usage.take(){done["usage"]=value;}
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
-                            self.emit(done);
+                            if stopped {self.stopped_idle();} else {self.claude_done(done);}
                             self.preview.lock().unwrap().warm = true;
                             self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
                             let codex_canonical = canonical.clone();
@@ -9064,28 +9083,7 @@ impl Turn {
                                 prompt_rx.recv(),
                             )
                             .await;
-                            {
-                            let (canonical_id, final_text, is_extension, notify_on_done) = {
-                                let p = self.preview.lock().unwrap();
-                                (
-                                    p.canonical.clone().unwrap_or_else(|| self.id.clone()),
-                                    (!p.final_text.is_empty()).then(|| p.final_text.clone()),
-                                    p.is_extension,
-                                    p.notify_on_done,
-                                )
-                            };
-                            crate::notifications::chat_notify::on_chat_done(
-                                self.server.clone(),
-                                self.project.clone(),
-                                canonical_id,
-                                self.provider.as_str().to_owned(),
-                                final_text,
-                                None,
-                                is_extension,
-                                notify_on_done,
-                            );
-                        }
-                        self.publish_end("stopped",None);
+                            // "Chat stopped" and the turn's end go out below (`stopped_idle`).
                             {
                                 let id_c = self.id.clone();
                                 let _ = api::db(self.server.clone(), move |db| {
@@ -9101,7 +9099,8 @@ impl Turn {
                                 let mut state = self.state.lock().unwrap();
                                 self.cards.lock().unwrap().clear_all(&mut state, &self.events, "cancelled", true);
                             }
-                            self.emit(json!({"type": "phase_changed", "phase": "idle"}));
+                            // TS closes the session's channel first, so the cancelled prompt's `done` never reaches the chat.
+                            self.stopped_idle();
                             break 'turn;
                         }
                         // Like Codex, an agy entry stays PPM's until it is sent (TS: not native).
@@ -9118,10 +9117,6 @@ impl Turn {
                                 if !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next)) {
                                     continue;
                                 }
-                            }
-                            if send_now {
-                                // What cannot go along now goes together once this turn ends.
-                                self.send_now_batch = true;
                             }
                             if self.queue.front().is_some_and(|(m, _)| MessagePriority::of_message(m) != Some(MessagePriority::Later)) {
                                 // Send now hands over everything that can go together (TS `sendQueuedNow`), not one message.
@@ -12467,7 +12462,6 @@ async fn a_closed_chat_turn_emits_no_card_and_no_side_effect() {
             started: true,
             queue: Default::default(),
             queue_paused: false,
-            send_now_batch: false,
             held_cards: Vec::new(),
             trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
                 (*server.home).clone(),
@@ -12902,7 +12896,6 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
         started: true,
         queue: Default::default(),
         queue_paused: false,
-        send_now_batch: false,
         held_cards: Vec::new(),
         trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
             (*server.home).clone(),
@@ -13859,7 +13852,6 @@ send({"type": "result", "subtype": "success", "session_id": sid, "is_error": Fal
             started: false,
             queue: Default::default(),
             queue_paused: false,
-            send_now_batch: false,
             held_cards: Vec::new(),
             trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
                 (*server.home).clone(),
