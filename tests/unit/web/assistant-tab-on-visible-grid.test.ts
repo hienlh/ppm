@@ -18,6 +18,9 @@ afterAll(() => {
 });
 const { openAssistant, ASSISTANT_TAB_ID } = await import("../../../src/web/components/assistant/open-assistant");
 const { relocateTab, isPanelOnScreen, projectOwningPanel } = await import("../../../src/web/stores/singleton-tab-relocation");
+const { isWindowPanelId, windowIdFromPanelId } = await import("../../../src/web/stores/panel-utils");
+const { useWindowStore } = await import("../../../src/web/components/floating-window/window-store");
+const { isAssistantDockWindow } = await import("../../../src/web/lib/assistant-dock-window");
 
 const assistantTab = (sessionId?: string) => ({
   id: ASSISTANT_TAB_ID, type: "assistant" as const, title: "PPM Assistant", projectId: null, closable: true,
@@ -51,6 +54,8 @@ describe("reopening the Assistant after a project switch", () => {
   for (const mobile of [true, false]) {
     it(`brings it from the hidden project's grid onto the visible one (${mobile ? "phone" : "desktop"})`, () => {
       seed(mobile, "hidden");
+      // A desktop user who keeps the Assistant as a grid tab ("Move to editor group").
+      if (!mobile) localStorage.setItem("ppm-assistant-placement", "grid");
       const id = openAssistant();
       expect(id).toBe(ASSISTANT_TAB_ID);
       expect(panel("b1").activeTabId).toBe(ASSISTANT_TAB_ID);
@@ -61,6 +66,18 @@ describe("reopening the Assistant after a project switch", () => {
       expect(panel("b1").tabs.find((t) => t.id === ASSISTANT_TAB_ID)!.metadata!.sessionId).toBe("s1");
     });
   }
+
+  it("moves it into the side panel on a desktop whose user keeps it there (the default)", () => {
+    seed(false, "hidden");
+    openAssistant();
+    const holder = Object.values(usePanelStore.getState().panels).find((p) => p.tabs.some((t) => t.id === ASSISTANT_TAB_ID))!;
+    expect(isWindowPanelId(holder.id)).toBe(true);
+    const win = useWindowStore.getState().windows[windowIdFromPanelId(holder.id)!];
+    expect(isAssistantDockWindow(win)).toBe(true);
+    expect(panel("b1").tabs.map((t) => t.id)).not.toContain(ASSISTANT_TAB_ID);
+    expect(assistantCount()).toBe(1);
+    expect(holder.tabs.find((t) => t.id === ASSISTANT_TAB_ID)!.metadata!.sessionId).toBe("s1");
+  });
 
   it("keeps the hidden project's panel, so its remembered grid still names a real panel", () => {
     seed(true, "hidden");
