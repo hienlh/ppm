@@ -83,6 +83,8 @@ export interface AccountCardProps {
   /** Set when the last reading is too old to trust, explaining why; the last-read time then
    *  shows as a warning. Without it an old reading looks exactly like a fresh one. */
   staleUsageHint?: string | null;
+  /** The usage rows, when the provider lays its quota out its own way (Antigravity). */
+  bucketRows?: ReactNode;
 }
 
 // Fixed widths so a row scrolls instead of squeezing. Two of them: a read-only card holds a
@@ -94,7 +96,7 @@ export function AccountCard({
   entry, isActive, accountInfo, onToggle, toggling, onDelete, onRename, onExport, onViewProfile, flash,
   onSelect, unselectableReason, selecting, planLabel, dailyGuard, onDailyGuardToggle, dailyGuardToggling,
   reauthHint, onReauth, resetCredits, resetCreditAction, layout = "list",
-  usageSourceName = "Anthropic", staleUsageHint,
+  usageSourceName = "Anthropic", staleUsageHint, bucketRows,
 }: AccountCardProps) {
   const { usage } = entry;
   const hasBuckets = usage.session || usage.weekly || usage.weeklyOpus || usage.weeklySonnet || usage.weeklyScoped?.length;
@@ -299,11 +301,15 @@ export function AccountCard({
 
       {hasBuckets ? (
         <div className="space-y-2">
-          <AccountBucketRow label="5-Hour Session" bucket={usage.session} />
-          <AccountBucketRow label="Weekly" bucket={usage.weekly} />
-          <AccountBucketRow label="Weekly (Opus)" bucket={usage.weeklyOpus} />
-          <AccountBucketRow label="Weekly (Sonnet)" bucket={usage.weeklySonnet} />
-          <ScopedBucketRows buckets={usage.weeklyScoped} />
+          {bucketRows ?? (
+            <>
+              <AccountBucketRow label="5-Hour Session" bucket={usage.session} />
+              <AccountBucketRow label="Weekly" bucket={usage.weekly} />
+              <AccountBucketRow label="Weekly (Opus)" bucket={usage.weeklyOpus} />
+              <AccountBucketRow label="Weekly (Sonnet)" bucket={usage.weeklySonnet} />
+              <ScopedBucketRows buckets={usage.weeklyScoped} />
+            </>
+          )}
         </div>
       ) : (
         <p className="text-xs text-text-subtle">

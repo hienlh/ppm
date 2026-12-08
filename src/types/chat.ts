@@ -454,6 +454,8 @@ export interface UsageInfo {
 /** A weekly limit that applies to one model only, named as the provider names it. */
 export interface ScopedLimitBucket extends LimitBucket {
   label: string;
+  /** Antigravity: the quota group the bucket belongs to ("Claude and GPT models"). */
+  group?: string;
 }
 
 /** Free "reset my rate limits" credits Codex grants an account. */
