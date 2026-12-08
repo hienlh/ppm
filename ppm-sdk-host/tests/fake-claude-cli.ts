@@ -63,6 +63,8 @@ async function turn(text: string) {
   }
   write({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: JSON.stringify({ text, replies, hookMs }) }] } });
   write({ type: "result", subtype: "success", session_id: sessionId, num_turns: 1, total_cost_usd: 0, is_error: false, result: "ok" });
+  // `promptSuggestions`: the CLI's guess at the next prompt comes after the turn's result.
+  if (process.env.FAKE_CLI_SUGGESTION) write({ type: "prompt_suggestion", suggestion: process.env.FAKE_CLI_SUGGESTION, uuid: "s-1", session_id: sessionId });
 }
 
 let buffer = "";

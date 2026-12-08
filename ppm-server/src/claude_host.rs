@@ -746,6 +746,42 @@ mod tests {
         fake.host.shutdown().await;
     }
 
+    /// `promptSuggestions`: the pinned SDK hands the CLI's `prompt_suggestion`, written after the turn's `result`, to the
+    /// stream the turn loop and the parked CLI read (`chat/socket.rs`), as TS's `for await` over the query gets it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sdk_passes_a_prompt_suggestion_after_the_result() {
+        use std::time::Duration;
+        let fake = FakeCli::start().await;
+        let env = json!({"PATH": std::env::var("PATH").unwrap(), "HOME": fake.dir.path().join("ppm"), "FAKE_CLI_LOG": fake.log(),
+            "FAKE_CLI_SUGGESTION": "Run the tests", "ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_BASE_URL": ""});
+        let options = json!({"pathToClaudeCodeExecutable": fake.dir.path().join("claude"), "cwd": fake.dir.path().join("project"),
+            "env": env, "settingSources": [], "permissionMode": "default", "promptSuggestions": true, "sessionId": uuid::Uuid::new_v4().to_string()});
+        let open = Open { host: fake.host.clone(), session: format!("suggest:{}", uuid::Uuid::new_v4()), options, hooks_init: Some(json!({})), prompt: None };
+        let mut conn = crate::claude::Connection::open_host(open).await.unwrap();
+        conn.initialize().await.unwrap();
+        conn.send(&json!({"type": "user", "message": {"role": "user", "content": "hi"}, "parent_tool_use_id": null, "session_id": ""})).await.unwrap();
+        let mut types = Vec::new();
+        let suggestion = loop {
+            let frame = match tokio::time::timeout(Duration::from_secs(10), conn.receive()).await {
+                Ok(frame) => frame.unwrap(),
+                Err(_) => panic!("no prompt_suggestion after {types:?}"),
+            };
+            types.push(frame["type"].as_str().unwrap_or("").to_owned());
+            if frame["type"] == "control_request" {
+                // The turn's hook calls, answered as the chat's turn loop does.
+                conn.send(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": frame["request_id"], "response": {}}})).await.unwrap();
+            }
+            if frame["type"] == "prompt_suggestion" {
+                break frame;
+            }
+        };
+        assert_eq!(suggestion["suggestion"], "Run the tests", "{suggestion}");
+        assert_eq!(types.iter().rev().nth(1).map(String::as_str), Some("result"), "right after the result: {types:?}");
+        let _ = conn.finish().await;
+        fake.host.shutdown().await;
+    }
+
     /// A Stop returns at once, as TS `abortQuery` does, and a CLI that ignores SIGTERM is gone at the SDK's 7 s (its
     /// SIGKILL and the host's group kill), not the host's 20 s, and not before.
     #[cfg(unix)]
