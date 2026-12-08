@@ -103,6 +103,7 @@ async fn run_turn_in(project: &str, server: &Server, proj: &std::path::Path, dir
             server.vault.scrubber.clone(),
             Box::new(Vec::new),
         ))),
+        bash_spy_tasks: Default::default(),
     };
     server.chats.0.lock().unwrap().insert(
         format!("{project}/{sid}"),

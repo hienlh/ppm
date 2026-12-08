@@ -1581,7 +1581,7 @@ fn end_live_tasks(preview: &Mutex<Preview>, events: &broadcast::Sender<Value>, s
 /// read next (TS pushes it with `priority: "next"`, or starts a turn with it when no turn runs). PPM sends it, not a
 /// person (`_systemTurn`), and TS shows it on no device (`_noEcho`: no `user_message`, no queue entry); the transcript keeps
 /// it, so a reload shows it on both.
-fn kill_shell_turn(shell_id: &str) -> Value {
+pub(super) fn kill_shell_turn(shell_id: &str) -> Value {
     let instruction = format!("Call the KillShell tool with task_id \"{shell_id}\" to stop that background command, then reply with just \"Stopped.\".");
     json!({"type":"message","content":instruction,"priority":"next","_systemTurn":true,"_noEcho":true})
 }
@@ -4302,6 +4302,9 @@ struct Turn {
     /// What this chat's runs write into `session-trace.db`. Shared with the task that writes a card's decision to the
     /// provider, which records the answer (Hold 11).
     trace: Arc<Mutex<crate::session_trace::Recorder>>,
+    /// The tasks of the chat's `bash_output` spies (`Preview::bash_spies` stops one): dropped with the actor, whatever
+    /// ends it, so no spy outlives the actor that started it.
+    bash_spy_tasks: Mutex<tokio::task::JoinSet<()>>,
 }
 /// The arguments a kept CLI is matched by: a message's own `maxTurns` is left out, so a schedule's message goes into a
 /// chat's live CLI as TS pushes it into an existing stream, and a CLI it opened stays usable to the chat's next turn.
@@ -4437,7 +4440,8 @@ impl Turn {
         {
             let mut preview=self.preview.lock().unwrap();
             let p=&mut *preview;
-            TurnOrigin::claim_on_arrive(&mut p.origin,&mut p.next_origin,running,origin,priority);
+            // TS pushes PPM's KillShell instruction past its turn-origin bookkeeping (`claimTurnOrigin`).
+            if msg["_noEcho"] != true { TurnOrigin::claim_on_arrive(&mut p.origin,&mut p.next_origin,running,origin,priority); }
         }
         if origin.is_user() && msg["_providerContinue"] != true {
             if self.project == "__assistant__" {
@@ -4830,7 +4834,7 @@ impl Turn {
             }
             let (preview, events, id, cwd, tool_use) =
                 (self.preview.clone(), self.events.clone(), self.id.clone(), self.cwd.to_string_lossy().into_owned(), tool_use_id.to_owned());
-            let task = tokio::spawn(async move {
+            let task = super::bash_output::spawn_in(&mut self.bash_spy_tasks.lock().unwrap(), async move {
                 if let Some(path) = super::background_shells::find_output_file(&command, &cwd, background).await {
                     if background {
                         let shell_id = super::background_shells::shell_id_of(&path);
@@ -4845,7 +4849,7 @@ impl Turn {
                 }
                 preview.lock().unwrap().bash_spies.forget(&tool_use);
             });
-            p.bash_spies.insert(tool_use_id, background, task.abort_handle());
+            p.bash_spies.insert(tool_use_id, background, task);
         } else if tool == "KillShell" {
             let shell_id = super::background_shells::killed_shell_id(input);
             let stopped = {
@@ -6849,6 +6853,7 @@ async fn run(
                 Some(names)
             }).unwrap_or_default()
         })))),
+        bash_spy_tasks: Default::default(),
     };
     rx.requests = Some(turn.preview.clone());
     rx.state = Some(turn.state.clone());
@@ -12397,6 +12402,7 @@ async fn a_closed_chat_turn_emits_no_card_and_no_side_effect() {
                 server.vault.scrubber.clone(),
                 Box::new(Vec::new),
             ))),
+            bash_spy_tasks: Default::default(),
         };
         if closed {
             let closing = Closing { state: state.clone(), events: events.clone(), reason: "cancelled" };
@@ -12701,7 +12707,8 @@ async fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrate
 fn compute_next_origin(queue: &std::collections::VecDeque<(Value, Value)>) -> Option<crate::assistant::full_mode::TurnOrigin> {
     use crate::assistant::full_mode::TurnOrigin;
     let mut next: Option<TurnOrigin> = None;
-    for (queued_msg, _) in queue {
+    // PPM's KillShell instruction (`_noEcho`) is no one's next turn: TS pushes it past `noteQueuedTurnOrigin`.
+    for (queued_msg, _) in queue.iter().filter(|(m, _)| m["_noEcho"] != true) {
         TurnOrigin::note_queued(&mut next, true, TurnOrigin::of_message(queued_msg));
     }
     next
@@ -12830,6 +12837,7 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
             server.vault.scrubber.clone(),
             Box::new(Vec::new),
         ))),
+        bash_spy_tasks: Default::default(),
     };
 
     // Park a slow broadcast subscriber behind a barrier so it processes ZERO events while MCP runs.
@@ -13786,6 +13794,7 @@ send({"type": "result", "subtype": "success", "session_id": sid, "is_error": Fal
                 server.vault.scrubber.clone(),
                 Box::new(Vec::new),
             ))),
+            bash_spy_tasks: Default::default(),
         };
         server.chats.0.lock().unwrap().insert(
             format!("demo/{sid}"),
