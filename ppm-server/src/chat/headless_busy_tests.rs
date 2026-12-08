@@ -113,7 +113,7 @@ impl Setup {
         std::fs::write(self.cli_dir.join(name), "1").unwrap();
     }
     async fn rest(&self, sid: &str, body: Value) -> Result<bool, String> {
-        super::send_rest(self.server.clone(), "demo".into(), sid.into(), false, body)
+        super::send_rest(self.server.clone(), "demo".into(), sid.into(), "claude", body)
             .await
             .map_err(|e| format!("{} {}", e.0.as_u16(), e.1))
     }

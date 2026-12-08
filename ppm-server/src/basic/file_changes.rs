@@ -85,7 +85,8 @@ struct Session {
     id: String,
     chain: Vec<String>,
     home: PathBuf,
-    codex: bool,
+    /// The provider the chat runs on, as TS `getSessionProvider(id) ?? "claude"`.
+    provider: &'static str,
 }
 
 /// The session as this project's, or the refusal: invalid id 400, another project's 404, and one PPM has no record of passes only
@@ -132,8 +133,8 @@ fn session(c: &rusqlite::Connection, home: &FsPath, name: &str, id: &str) -> Res
         None if chain.iter().any(|i| keeps_writes(home, i)) => return Err(missing()),
         _ => (),
     }
-    let codex: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)", [id], |r| r.get(0))?;
-    Ok(Session { project_path, id: id.to_string(), chain, home: home.to_path_buf(), codex })
+    let provider = super::sessions::chat_provider(c, id).unwrap_or("claude");
+    Ok(Session { project_path, id: id.to_string(), chain, home: home.to_path_buf(), provider })
 }
 
 fn resolve_in(project: &str, raw: &str) -> PathBuf {
@@ -382,7 +383,7 @@ async fn turns(State(server): State<Server>, Path((name, id)): Path<(String, Str
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
             let query = super::query_first(raw.as_deref());
-            let provider = query.get("providerId").filter(|p| !p.is_empty()).cloned().unwrap_or_else(|| (if s.codex { "codex" } else { "claude" }).to_string());
+            let provider = query.get("providerId").filter(|p| !p.is_empty()).cloned().unwrap_or_else(|| s.provider.to_string());
             let messages=match provider.as_str() {
                 // As the chat tab reads its history: the conversation, stamped with the server's turns.
                 "claude"=>match super::turns::session_file(&s.project_path,&s.id) {
@@ -394,6 +395,7 @@ async fn turns(State(server): State<Server>, Path((name, id)): Path<(String, Str
                     Err(_)=>Vec::new(),
                 },
                 "codex"=>crate::chat::rollout::read_stamped(&shared,&s.project_path,&s.id)?,
+                "antigravity"|"cursor"=>crate::chat::history::load_project_messages(&shared,&s.project_path,&super::sessions::live_id(c,&s.id),&provider)?,
                 _=>Vec::new(),
             };
             let limit=query.get("limit").and_then(|s|s.trim().parse::<f64>().ok())
