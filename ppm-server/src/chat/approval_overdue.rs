@@ -34,7 +34,9 @@ pub(crate) struct Deps {
 
 struct Shared {
     deps: Deps,
-    timers: Mutex<HashMap<String, u64>>,
+    /// The timer of each card on a screen: (timer handle, its generation).
+    timers: Mutex<HashMap<String, (u64, u64)>>,
+    next_gen: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone)]
@@ -42,28 +44,31 @@ pub(crate) struct OverdueTimers(Arc<Shared>);
 
 impl OverdueTimers {
     pub(crate) fn new(deps: Deps) -> Self {
-        Self(Arc::new(Shared { deps, timers: Mutex::default() }))
+        Self(Arc::new(Shared { deps, timers: Mutex::default(), next_gen: Default::default() }))
     }
 
-    /// The card `request_id` is now on `session_id`'s screen. Arming it again keeps the first timer.
+    /// The card `request_id` is now on `session_id`'s screen. Arming it again keeps the first timer. The check and the
+    /// timer are one step under the lock, so two arms racing set one timer.
     pub(crate) fn arm(&self, session_id: &str, request_id: &str) {
-        if self.0.timers.lock().unwrap().contains_key(request_id) {
+        let mut timers = self.0.timers.lock().unwrap();
+        if timers.contains_key(request_id) {
             return;
         }
         let shown_at = self.0.deps.clock.now();
         let first = (self.0.deps.delay_ms)();
         let mut at = vec![first];
         at.extend((self.0.deps.repeats_ms)().into_iter().filter(|&ms| ms > first));
-        schedule(&self.0, Arc::new(Card { session: session_id.to_owned(), request: request_id.to_owned(), shown_at, at }), 0);
+        let card = Arc::new(Card { session: session_id.to_owned(), request: request_id.to_owned(), shown_at, at });
+        schedule(&self.0, &mut timers, card, 0);
     }
 
-    /// The card left the screen.
+    /// The card left the screen. Also while its reminder is being told: the next round is then never set.
     pub(crate) fn cancel(&self, request_id: &str) {
-        let Some(handle) = self.0.timers.lock().unwrap().remove(request_id) else { return };
+        let Some((handle, _)) = self.0.timers.lock().unwrap().remove(request_id) else { return };
         self.0.deps.clock.clear_timer(handle);
     }
 
-    /// For tests and shutdown.
+    /// For tests and shutdown. A card counts until its last round has been told.
     pub(crate) fn size(&self) -> usize {
         self.0.timers.lock().unwrap().len()
     }
@@ -76,24 +81,36 @@ struct Card {
     at: Vec<u64>,
 }
 
-fn schedule(shared: &Arc<Shared>, card: Arc<Card>, round: usize) {
+/// Sets `card`'s timer for `round`, with the timers' lock held, so a timer that runs at once waits until its entry is
+/// recorded. Each timer carries a generation: it acts only while its entry is still its own, so a card cancelled (or
+/// cancelled and shown again) between its timer running and the next round being set is never told again — the server
+/// runs timers on many threads, where TS has one.
+fn schedule(shared: &Arc<Shared>, timers: &mut HashMap<String, (u64, u64)>, card: Arc<Card>, round: usize) {
     let elapsed = u64::try_from(shared.deps.clock.now() - card.shown_at).unwrap_or(0);
     let wait = card.at[round].saturating_sub(elapsed);
+    let generation = shared.next_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (me, this) = (Arc::downgrade(shared), card.clone());
-    // Held while the timer is set and recorded, so a timer that runs at once finds its own entry to remove.
-    let mut timers = shared.timers.lock().unwrap();
     let handle = shared.deps.clock.set_timer(
         Box::new(move || {
             let Some(me) = me.upgrade() else { return };
-            me.timers.lock().unwrap().remove(&this.request);
+            let ours = |timers: &HashMap<String, (u64, u64)>| timers.get(&this.request).is_some_and(|e| e.1 == generation);
+            if !ours(&me.timers.lock().unwrap()) {
+                return;
+            }
             (me.deps.fire)(&this.session, &this.request, this.shown_at, round as u32);
+            let mut timers = me.timers.lock().unwrap();
+            if !ours(&timers) {
+                return;
+            }
             if round + 1 < this.at.len() {
-                schedule(&me, this, round + 1);
+                schedule(&me, &mut timers, this, round + 1);
+            } else {
+                timers.remove(&this.request);
             }
         }),
         wait,
     );
-    timers.insert(card.request.clone(), handle);
+    timers.insert(card.request.clone(), (handle, generation));
 }
 
 /// The server's clock: wall-clock milliseconds, timers on the tokio runtime. With no runtime a timer never runs.
@@ -239,6 +256,44 @@ pub(crate) mod tests {
         let rounds: Vec<u32> = fired.lock().unwrap().iter().map(|f| f.3).collect();
         assert_eq!(rounds, vec![0, 1], "round 1 is the 20-minute reminder; 60 s and the duplicate 180 s are dropped");
         assert_eq!(t.size(), 0);
+    }
+
+    /// A card answered while its reminder is being told is never told again, and leaves nothing behind (the server's
+    /// timers run on many threads, so `cancel` can land between a timer running and the next round being set).
+    #[test]
+    fn a_card_cancelled_while_its_reminder_is_told_gets_no_next_round() {
+        let clock = Arc::new(FakeClock::default());
+        let fired: Fired = Arc::default();
+        let slot: Arc<Mutex<Option<OverdueTimers>>> = Arc::default();
+        let (log, at, me) = (fired.clone(), clock.clone(), slot.clone());
+        let t = OverdueTimers::new(Deps {
+            delay_ms: Arc::new(|| 180_000),
+            repeats_ms: Arc::new(|| vec![1_200_000, 3_600_000]),
+            clock: clock.clone(),
+            fire: Arc::new(move |s, r, shown, round| {
+                log.lock().unwrap().push((s.into(), r.into(), shown, round, at.now()));
+                // The card is answered at this very moment.
+                me.lock().unwrap().as_ref().unwrap().cancel(r);
+            }),
+        });
+        *slot.lock().unwrap() = Some(t.clone());
+        t.arm("chat", "req");
+        clock.advance(180_000);
+        assert_eq!(fired.lock().unwrap().len(), 1);
+        assert_eq!(t.size(), 0, "no timer is left for the next round");
+        assert!(clock.timers.lock().unwrap().is_empty());
+        clock.advance(3_600_000);
+        assert_eq!(fired.lock().unwrap().len(), 1);
+        // Shown again later, it is a card of its own with a timer of its own.
+        *slot.lock().unwrap() = None;
+        let (t2, fired2) = timers(&clock, vec![1_200_000]);
+        t2.arm("chat", "req");
+        t2.cancel("req");
+        t2.arm("chat", "req");
+        assert_eq!(t2.size(), 1);
+        clock.advance(180_000);
+        assert_eq!(fired2.lock().unwrap().len(), 1, "the cleared first timer never runs; the new one does once");
+        drop(t);
     }
 
     /// The server's clock runs a timer on the runtime, and a cleared one never.

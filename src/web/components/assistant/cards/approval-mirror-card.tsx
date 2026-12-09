@@ -46,6 +46,7 @@ const IN_PPM_LABELS: Record<NonNullable<AssistantCard["payload"]["answerInPpm"]>
   vault: "Needs you in PPM",
   design: "Needs you in the design",
   mcp_sign_in: "Needs a sign-in",
+  review_in_ppm: "Allow it in the chat in PPM",
 };
 
 /** "21:09": a deadline as the person reads a clock. */
