@@ -1816,11 +1816,13 @@ export class ClaudeAgentSdkProvider implements AIProvider {
 
       /**
        * What the crashed subprocess was doing, read off its session entry before that entry is
-       * deleted. Undefined until a crash. `awaiting` false means no turn was in flight, and a
-       * retry must then push nothing at all: the session is only being rebuilt so the next real
-       * message has somewhere to go.
+       * deleted. Undefined until a crash. `awaiting` false means no message of PPM's was waiting
+       * for a reply; `turnOpen` that the CLI was running a turn anyway, one it opened by itself (a
+       * task notification), which the retry resumes with the nudge. With neither, a retry must push
+       * nothing at all: the session is only being rebuilt so the next real message has somewhere
+       * to go.
        */
-      let crashed: { content: string; images?: Array<{ data: string; mediaType: string }>; clientMessageId?: string; awaiting: boolean } | undefined;
+      let crashed: { content: string; images?: Array<{ data: string; mediaType: string }>; clientMessageId?: string; awaiting: boolean; turnOpen: boolean } | undefined;
 
       // Once the turn has produced output (top-level assistant text/tool_use), the user
       // message + any tool_results are persisted to JSONL. Mid-turn retries must resume and
@@ -1906,7 +1908,8 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       // A crash with no turn in flight pushes NOTHING: the subprocess is replaced so the next real
       // message has somewhere to go, and re-sending a finished instruction runs it a second time.
       const initRetry = crashRetryCount > 0 ? buildRetryMsg() : null;
-      const resendOnCrash = crashRetryCount > 0 && crashed?.awaiting === true;
+      // A turn the CLI opened by itself gets the nudge (`buildRetryMsg`), never PPM's older message.
+      const resendOnCrash = crashRetryCount > 0 && (crashed?.awaiting === true || crashed?.turnOpen === true);
       if (crashRetryCount === 0) {
         this.turnBinder.register(sessionId, modelInput, opts?.clientMessageId);
         initialCtrl.push(firstMsg);
@@ -1932,7 +1935,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       log.info(`query: session=${sessionId} isFirst=${isFirstMessage} fork=${shouldFork} cwd=${effectiveCwd} platform=${process.platform} accountMode=${!!account} permissionMode=${permissionMode} isBypass=${isBypass}`
         + ` cli=${spare ? `warm ageMs=${spare.ageMs}` : "cold"}${crashRetryCount > 0 ? ` crashRetry=${crashRetryCount}` : ""} mcp=${Object.keys(mcpServers).join(",") || "none"}`);
       const streamStartedAt = Date.now();
-      this.streamingSessions.set(sessionId, { meta, query: initialQuery, controller: initialCtrl, lastUserContent: initContent, lastUserImages: initImages, lastClientMessageId: initRetry ? initRetry.lastClientMessageId : opts?.clientMessageId, awaitingReply: crashRetryCount === 0 || resendOnCrash, turnOpen: crashRetryCount === 0 || resendOnCrash, credential: queryCredential, startedAt: streamStartedAt });
+      this.streamingSessions.set(sessionId, { meta, query: initialQuery, controller: initialCtrl, lastUserContent: initContent, lastUserImages: initImages, lastClientMessageId: initRetry ? initRetry.lastClientMessageId : opts?.clientMessageId, awaitingReply: crashRetryCount === 0 || crashed?.awaiting === true, turnOpen: crashRetryCount === 0 || resendOnCrash, credential: queryCredential, startedAt: streamStartedAt });
       this.activeQueries.set(sessionId, initialQuery);
       let eventSource: AsyncIterable<any> = initialQuery;
       log.debug(`session=${sessionId} query() created, waiting for first SDK event...`);
@@ -2933,10 +2936,10 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       this.activeQueries.delete(sessionId);
       const ss = this.streamingSessions.get(sessionId);
       if (ss) {
-        crashed = { content: ss.lastUserContent, images: ss.lastUserImages, clientMessageId: ss.lastClientMessageId, awaiting: ss.awaitingReply === true };
+        crashed = { content: ss.lastUserContent, images: ss.lastUserImages, clientMessageId: ss.lastClientMessageId, awaiting: ss.awaitingReply === true, turnOpen: ss.turnOpen === true };
         ss.controller.done(); ss.query.close(); this.streamingSessions.delete(sessionId);
       } else {
-        crashed = { content: modelInput, images: opts?.images, clientMessageId: opts?.clientMessageId, awaiting: false };
+        crashed = { content: modelInput, images: opts?.images, clientMessageId: opts?.clientMessageId, awaiting: false, turnOpen: false };
       }
       log.debug(`session=${sessionId} streaming session ended`);
       // The subprocess died with whatever it still had queued, so none of those pushes will open

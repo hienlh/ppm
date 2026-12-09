@@ -41,18 +41,22 @@ function scripted() {
   const queue: any[] = [];
   let wake: (() => void) | undefined;
   let closed = false;
+  let crash: Error | undefined;
   const stream = {
     close() { closed = true; wake?.(); },
     [Symbol.asyncIterator]() { return this; },
     async next(): Promise<IteratorResult<any>> {
-      while (!closed && queue.length === 0) await new Promise<void>((r) => { wake = r; });
+      while (!closed && !crash && queue.length === 0) await new Promise<void>((r) => { wake = r; });
       if (closed) return { done: true, value: undefined };
+      if (crash && queue.length === 0) throw crash;
       return { done: false, value: queue.shift() };
     },
   };
   return {
     stream,
     emit(msg: any) { queue.push(msg); wake?.(); },
+    /** The CLI process dies, the way a killed one does. */
+    die(message = "Claude Code process exited with code 9") { crash = new Error(message); wake?.(); },
   };
 }
 
@@ -177,6 +181,44 @@ describe("a turn the CLI opens by itself", () => {
     rebuilt.stream.emit(ASSISTANT("answering the notification"));
     rebuilt.stream.emit(RESULT);
     await tick();
+    expect(provider.isTurnInFlight(session.id)).toBe(false);
+
+    provider.abortQuery(session.id, "test");
+    await Promise.race([run, tick(500)]);
+  });
+
+  it("a crash in that turn resumes it with the nudge, so the notification is still answered", async () => {
+    const { session, run, first } = await wokenSession();
+
+    await first.submit(NOTIFICATION);
+    first.stream.die();
+    // The crash retry waits a second before it respawns.
+    for (let i = 0; i < 300 && clis.length < 2; i++) await tick(10);
+    expect(clis).toHaveLength(2);
+    await tick();
+
+    const rebuilt = clis[1]!;
+    expect(rebuilt.pushed).not.toContain(WAKE);
+    expect(rebuilt.pushed).toEqual([CONTINUE_NUDGE]);
+    expect(provider.isTurnInFlight(session.id)).toBe(true);
+
+    rebuilt.stream.emit(ASSISTANT("answering the notification"));
+    rebuilt.stream.emit(RESULT);
+    await tick();
+    expect(provider.isTurnInFlight(session.id)).toBe(false);
+
+    provider.abortQuery(session.id, "test");
+    await Promise.race([run, tick(500)]);
+  });
+
+  it("a crash between turns still re-sends nothing", async () => {
+    const { session, run, first } = await wokenSession();
+
+    first.stream.die();
+    for (let i = 0; i < 300 && clis.length < 2; i++) await tick(10);
+    expect(clis).toHaveLength(2);
+    await tick();
+    expect(clis[1]!.pushed).toEqual([]);
     expect(provider.isTurnInFlight(session.id)).toBe(false);
 
     provider.abortQuery(session.id, "test");
