@@ -769,7 +769,7 @@ pub(crate) async fn open(settings: &Settings, target: &Target) -> Result<TunnelS
         let live = match slot.live.get_or_try_init(|| async { open_session(settings, target).await.map(Arc::new) }).await {
             Ok(l) => l.clone(),
             Err(e) => {
-                log_info!("db", "SSH tunnel {} failed ({:?}): {}", route_label(settings, target), e.kind, e.message);
+                log_warn!("db", "SSH tunnel {} failed ({:?}): {}", route_label(settings, target), e.kind, e.message);
                 close_slot(&slot).await;
                 return Err(e);
             }

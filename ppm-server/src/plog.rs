@@ -123,7 +123,8 @@ pub(crate) fn record_line(ms: i64, level: Level, tag: &str, msg: fmt::Arguments)
         line.push_str(tag);
         line.push_str("] ");
     }
-    let _ = line.write_fmt(msg);
+    // Secrets are masked in the file's copy only, as `formatLogLine` does with `redactSecrets` (the same rules).
+    line.push_str(&crate::basic::system_procs::redact_secrets(&msg.to_string()));
     line.push('\n');
     line
 }
@@ -203,6 +204,19 @@ mod tests {
         assert_eq!(record_line(ms, Level::Warn, "notify", format_args!("delivery of {kind} failed: {}", "boom")), "[2025-12-09T03:20:31.466Z] [WARN] [notify] delivery of approval failed: boom\n");
         assert_eq!(record_line(ms, Level::Error, "", format_args!("x")), "[2025-12-09T03:20:31.466Z] [ERROR] x\n");
         assert_eq!(console_line("[notify] ", format_args!("delivery of {kind} failed")), "[notify] delivery of approval failed\n");
+    }
+
+    #[test]
+    fn a_record_masks_secrets_in_its_message_as_the_reference_does() {
+        // `formatLogLine` runs `redactSecrets` over the message; the console copy stays as it was.
+        let ms = 1_765_250_431_466;
+        let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
+        assert_eq!(
+            record_line(ms, Level::Warn, "proxy", format_args!("retry token={key} with Bearer abc.def via postgres://me:hunter2@db")),
+            "[2025-12-09T03:20:31.466Z] [WARN] [proxy] retry token=[REDACTED] with Bearer [REDACTED] via postgres://me:[REDACTED]@db\n"
+        );
+        assert_eq!(record_line(ms, Level::Info, "Token", format_args!("plain")), "[2025-12-09T03:20:31.466Z] [INFO] [Token] plain\n", "only the message");
+        assert_eq!(console_line("[proxy] ", format_args!("token={key}")), format!("[proxy] token={key}\n"));
     }
 
     #[test]

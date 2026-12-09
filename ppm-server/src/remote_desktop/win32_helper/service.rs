@@ -416,7 +416,7 @@ impl HelperService {
             let late = Self::await_answer(sys, last_run, name.clone(), started, LATE_ANSWER_MS).await;
             match &late {
                 Some(_) => *me.cached_status.lock().unwrap() = None,
-                None => log_info!("remote-desktop", "headless helper {name}: never answered"),
+                None => log_warn!("remote-desktop", "headless helper {name}: never answered"),
             }
             late
         }

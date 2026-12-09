@@ -967,7 +967,7 @@ where
     if db_path.exists() {
         let pool = backup_vault_files_dir(bdir, db_file);
         if let Err(e) = collect_vault_files(db_path, db_path, Some(&pool), true) {
-            log_info!("backup", "vault files of replaced database not kept: {e}");
+            log_warn!("backup", "vault files of replaced database not kept: {e}");
         }
     }
 
@@ -1201,8 +1201,8 @@ async fn run_backup_tick(db_path: PathBuf, reason: BackupReason) {
                 r.ms
             );
         }
-        Ok(Err(e)) => log_warn!("backup", "DB snapshot ({}) failed: {e}", reason.as_str()),
-        Err(e) => log_warn!("backup", "DB snapshot ({}) panicked: {e}", reason.as_str()),
+        Ok(Err(e)) => log_error!("backup", "DB snapshot ({}) failed: {e}", reason.as_str()),
+        Err(e) => log_error!("backup", "DB snapshot ({}) panicked: {e}", reason.as_str()),
     }
 
     let age = tokio::task::spawn_blocking(move || newest_backup_age_ms(&bdir, &stem, Utc::now()))

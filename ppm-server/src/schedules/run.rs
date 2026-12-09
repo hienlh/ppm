@@ -144,7 +144,7 @@ async fn execute_with_provider_clis(
     })
     .await;
     if let Err(e) = saved {
-        plog!(Warn, "scheduler", "", "Schedule {id} run {run_id} could not be recorded: {}", e.1);
+        plog!(Error, "scheduler", "", "Schedule {id} run {run_id} could not be recorded: {}", e.1);
     }
 }
 

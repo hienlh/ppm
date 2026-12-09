@@ -260,7 +260,7 @@ async fn forget(target: StoreTarget<'_>, id: &str) {
 /// Logged when the error changes: the one stored last time says whether it did.
 fn warn_changed(label: &str, id: &str, before: Option<&str>, now: &str, what: &str) {
     if before != Some(now) {
-        log_info!("web-push", "Device \"{label}\" id={id}: {what}");
+        log_warn!("web-push", "Device \"{label}\" id={id}: {what}");
     }
 }
 

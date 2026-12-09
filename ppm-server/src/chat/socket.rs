@@ -4155,7 +4155,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 }
                                 match h2.submit(kill_shell_turn(&shell_id)) {
                                     Ok(_)=>log_info!("chat", "session={session2} kill_background_shell requested shellId={shell_id}"),
-                                    Err(e)=>log_warn!("chat", "session={session2} follow-up failed (kill_background_shell shellId={shell_id}): {e}"),
+                                    Err(e)=>log_error!("chat", "session={session2} follow-up failed (kill_background_shell shellId={shell_id}): {e}"),
                                 }
                             });
                             continue;
@@ -4184,7 +4184,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 if let Some(controller)=controller {
                                     match controller.request(json!({"subtype":"stop_task","task_id":task_id}),false).await {
                                         Ok(_)=>{log_info!("chat", "session={session2} stop_background_task taskId={task_id}");return;}
-                                        Err(e)=>log_info!("chat", "session={session2} stop_background_task taskId={task_id} failed: {e}"),
+                                        Err(e)=>log_warn!("chat", "session={session2} stop_background_task taskId={task_id} failed: {e}"),
                                     }
                                 }
                                 let tasks={

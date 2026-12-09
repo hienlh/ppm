@@ -269,7 +269,7 @@ async fn deliver(
     };
     let (push_result, telegram_result, ntfy_result) = tokio::join!(push_part, telegram_part, ntfy_part);
     // Never the title or the body.
-    log_debug!("notify", "Notification {kind} session={} → push {push_result}, telegram {telegram_result}, ntfy {ntfy_result}",
+    log_info!("notify", "Notification {kind} session={} → push {push_result}, telegram {telegram_result}, ntfy {ntfy_result}",
         if event.session_id.is_empty() { "-" } else { &event.session_id }
     );
 }
