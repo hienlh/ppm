@@ -168,9 +168,7 @@ impl HeldInput {
 }
 
 const LINK_WINDOW_MS: i64 = 2000;
-/// Below this many full-size pictures a second while scrolling, the picture is made smaller.
-/// TS uses 12; 8 keeps the full picture on more links (ppm/90).
-const SCROLL_TARGET_FPS: f64 = 8.0;
+const SCROLL_TARGET_FPS: f64 = 12.0;
 
 #[derive(Default)]
 pub(crate) struct LinkMonitor {
