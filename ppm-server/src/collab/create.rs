@@ -598,6 +598,10 @@ where
         return Err(api::bad(format!("Session {child} (\"{title}\") was created, but its task was not delivered: {} Send it again with send_to_session.",e.1)));
     }
     slot.handed_off = true;
+    // A Codex chat is named while its turn still runs: RS keeps no app-server between turns (see `name_in_provider`).
+    if provider != "claude" { // provider-lint: allow(name_in_provider takes only Claude and Codex and ignores any other provider)
+        name_in_provider(&s, &child, &provider, &target_project, &title, &delivery);
+    }
     let reply = match wait {
         Some(w) => {
             let mut r = w
@@ -612,7 +616,9 @@ where
         }
         None => None,
     };
-    name_in_provider(&s, &child, &provider, &target_project, &title, &delivery);
+    if provider == "claude" { // provider-lint: allow(Claude is named after the wait, as TS does; a Codex chat before it, see name_in_provider)
+        name_in_provider(&s, &child, &provider, &target_project, &title, &delivery);
+    }
     let view = super::status(s.clone(), project.clone(), parent.original.clone(), json!({"session_ids":[child]}),reply.is_some()).await?;
     let data: Value = serde_json::from_str(view["content"][0]["text"].as_str().unwrap_or("{}"))?;
     super::note_ai_text_read(&s, &project, &parent.original, &[data["sessions"][0].clone()], reply.as_ref());
@@ -636,16 +642,51 @@ where
     Ok(text_result(&serde_json::to_string_pretty(&result)?, false))
 }
 
-/// TS `nameInProvider` (`collab-env.ts:105-116`) for a Claude chat, with the SDK host on: once the task's turn is named
-/// (`waitForTurnBinding`, two minutes at most, then it goes ahead anyway), the chat's title goes into Claude's transcript
-/// with `renameSession(id, title, { dir: projectPath })`. A failure is a warning, as in TS.
+/// TS `nameInProvider` (`collab-env.ts:105-116`): once the task's turn is named (`waitForTurnBinding`, two minutes at most,
+/// then it goes ahead anyway), the chat's title goes where its provider keeps one. A failure is a warning, as in TS.
+/// - Claude, with the SDK host on: `renameSession(id, title, { dir: projectPath })` into the transcript.
+/// - Codex: the chat's id may have become its thread's (`resolveMigratedSession`), and the title follows it
+///   (`setSessionTitle`); then `provider.setThreadName` is `thread/name/set` on the app-server a running turn of the chat
+///   holds (`Chats::name_codex_thread`). Between turns RS holds no app-server (TS keeps one warm), so a Codex chat is
+///   named before the caller waits for the turn to end, not after it.
+/// - Antigravity has no `setThreadName` in TS either: nothing.
 fn name_in_provider(s: &Server, child: &str, provider: &str, project: &str, title: &str, delivery: &str) {
-    if provider != "claude" || !crate::chat::sdk_host::enabled() { // provider-lint: allow(the SDK host runs Claude only)
+    // Only Claude and Codex keep a title of their own for TS to set (`renameSession`, `setThreadName`); Antigravity has none.
+    let claude = match provider {
+        "claude" => true,
+        "codex" => false,
+        "antigravity" | "cursor" => return,
+        _ => return,
+    };
+    if claude && !crate::chat::sdk_host::enabled() {
         return;
     }
     let (s, child, project, title, delivery) = (s.clone(), child.to_owned(), project.to_owned(), title.to_owned(), delivery.to_owned());
     tokio::spawn(async move {
         crate::chat::turn_bindings::wait(&delivery, NAME_WAIT).await;
+        if !claude {
+            let (id, named) = (child.clone(), title.clone());
+            let migrated = api::db(s.clone(), move |db| {
+                let now = crate::assistant::hub_tools::resolve_migrated_in_db(db, &id);
+                if now != id {
+                    db.execute(
+                        "INSERT INTO session_titles(session_id,title) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title",
+                        rusqlite::params![now, named],
+                    )?;
+                }
+                Ok(now)
+            })
+            .await;
+            match migrated {
+                Ok(id) => {
+                    if !(s.chats.name_codex_thread(&project, &id, &title) || s.chats.name_codex_thread(&project, &child, &title)) {
+                        eprintln!("[WARN] session={child} could not be named in codex: no live app-server holds its thread");
+                    }
+                }
+                Err(e) => eprintln!("[WARN] session={child} could not be named in codex: {}", e.1),
+            }
+            return;
+        }
         let home = s.home.clone();
         let named = match api::db(s, move |db| api::chat_project_path(db, &home, &project)).await {
             Ok(path) => {
@@ -993,5 +1034,72 @@ mod tests {
             let status: Value = serde_json::from_str(status["content"][0]["text"].as_str().unwrap()).unwrap();
             assert_eq!(status["sessions"][0]["providerId"], provider, "{status}");
         }
+    }
+
+    /// ppm/76: TS `nameInProvider` gives a Codex child's title to codex itself (`provider.setThreadName`, `thread/name/set`
+    /// on the app-server holding the thread). A fake app-server records what it is asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn create_session_names_a_codex_thread_with_thread_name_set() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        let cli_dir = dir.path().join("cli");
+        for d in [&home, &proj, &cli_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let cli = cli_dir.join("fake-codex.py");
+        std::fs::write(&cli, include_str!("../../../tests/e2e/fixtures/name-thread-fake-codex.py")).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::chat::socket::set_test_cli(&proj, cli.as_os_str());
+        let server = crate::test_server(&home);
+        let caller_id = "33333333-3333-4333-8333-333333333333";
+        {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?,0)", [proj.to_str().unwrap()]).unwrap();
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'demo','Parent','2026-12-01T00:00:00.000Z')", [caller_id]).unwrap();
+            db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,'acceptEdits')", [caller_id]).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)",
+                [json!({"session_collab": {"askBeforeCreate": false}}).to_string()],
+            )
+            .unwrap();
+        }
+        // HOLD keeps the child's turn open, so its app-server is live when the name is sent.
+        let out = call_with_deliver(
+            server.clone(),
+            "demo".into(),
+            caller_id.into(),
+            json!({"title": "Codex worker", "task": "HOLD", "provider": "codex"}),
+            |p: &str| p == "codex",
+            |s, project, child, delivery, sender, body, mode, model| async move {
+                crate::chat::socket::deliver_collab(s, project, child, &delivery, &sender, body, &mode, model.as_deref()).await.map(|_| ())
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(out["isError"], true, "{out}");
+        let created: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        let child = created["sessionId"].as_str().unwrap().to_owned();
+        let names = cli_dir.join("names.jsonl");
+        let mut asked = Vec::new();
+        for _ in 0..300 {
+            asked = std::fs::read_to_string(&names).unwrap_or_default().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect();
+            if !asked.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let requests = std::fs::read_to_string(cli_dir.join("requests.log")).unwrap_or_default();
+        assert_eq!(asked.len(), 1, "codex is asked to name the thread once; it was asked {requests:?}");
+        assert_eq!(asked[0]["name"], "Codex worker", "{asked:?}");
+        let thread = asked[0]["threadId"].as_str().unwrap();
+        assert!(!thread.is_empty(), "{asked:?}");
+        // The thread the title names is the chat the creator was told about.
+        let db = server._db_anchor.lock().unwrap();
+        let held: Option<String> = db.query_row("SELECT thread_id FROM codex_sessions WHERE id=?", [&child], |r| r.get(0)).ok();
+        assert!(held.as_deref().is_none_or(|t| t == thread), "child {child} holds {held:?}, codex named {thread}");
+        drop(db);
+        let _ = server.chats.cancel_by("demo", &child, "ppm");
     }
 }

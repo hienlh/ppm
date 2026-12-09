@@ -789,6 +789,17 @@ impl Chats {
         let controller = handle.preview.lock().unwrap().claude_control.clone();
         controller
     }
+    /// TS `provider.setThreadName(id, name)` for Codex: `thread/name/set` on the app-server a running turn of this chat
+    /// holds. False when the chat has none (no turn running, or not Codex), as TS answers false without a live app-server;
+    /// the title PPM shows stands either way.
+    pub(crate) fn name_codex_thread(&self, project: &str, id: &str, name: &str) -> bool {
+        let Some(handle) = self.live_handle(project, id) else { return false };
+        if handle.provider != Provider::Codex || handle.is_deleted() {
+            return false;
+        }
+        let tx = handle.preview.lock().unwrap().codex_name.clone();
+        tx.is_some_and(|tx| tx.send(name.to_owned()).is_ok())
+    }
     pub(crate) fn cancel_by(&self, project: &str, id: &str, by: &str) -> crate::storage::Result<()> {
         let handle = self.live_handle(project, id);
         if let Some(handle) = handle {
@@ -1764,6 +1775,19 @@ struct Preview {
     /// The sockets waiting for their `queue_take_back` answer, which TS sends the asking socket alone (`_replyId`).
     take_back_replies: HashMap<u64, tokio::sync::oneshot::Sender<Value>>,
     next_take_back: u64,
+    /// Names the Codex thread through the app-server a running Codex turn holds (TS `setThreadName`, which needs a live
+    /// app-server with the thread). Set while that turn's loop runs, so a name sent between turns finds nobody.
+    codex_name: Option<mpsc::UnboundedSender<String>>,
+}
+
+/// Clears `Preview::codex_name` when the Codex turn that set it ends, however it ends.
+struct CodexNameSlot(Arc<Mutex<Preview>>);
+impl Drop for CodexNameSlot {
+    fn drop(&mut self) {
+        if let Ok(mut preview) = self.0.lock() {
+            preview.codex_name = None;
+        }
+    }
 }
 
 /// The turn loop decides whether a wake can start. It must never enqueue one behind a user turn.
@@ -7617,6 +7641,11 @@ impl Turn {
         self.preview.lock().unwrap().model=effective_codex_model.clone().or_else(||response["model"].as_str().map(str::to_owned));
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
         self.preview.lock().unwrap().canonical=Some(canonical.clone());
+        // From here this turn's app-server holds the thread: a name sent to the chat reaches `thread/name/set` (`setThreadName`).
+        let (name_tx,mut name_rx)=mpsc::unbounded_channel::<String>();
+        self.preview.lock().unwrap().codex_name=Some(name_tx);
+        let _name_slot=CodexNameSlot(self.preview.clone());
+        let mut name_calls=std::collections::HashSet::<u64>::new();
         if self.id!=canonical{
             self.server.devices.rekey(&self.id,&canonical);
             if self.project=="__assistant__"{
@@ -7662,6 +7691,8 @@ impl Turn {
             Ok(start)=>{
                 turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
                 self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
+                // TS `rememberTurnBinding` runs on every provider's `turn_started`: `waitForTurnBinding` resolves.
+                super::turn_bindings::bound(client);
             }
             Err(e)=>refusal=Some((json!({"error":{"message":e.to_string()}}),true)),
         }
@@ -7726,7 +7757,7 @@ impl Turn {
                                 }
                             }
                             account=Some((next,dir));
-                            pending.clear();steer_calls.clear();smart_waiting.clear();turn_error=None;
+                            pending.clear();steer_calls.clear();name_calls.clear();smart_waiting.clear();turn_error=None;
                             params["threadId"]=json!(canonical);
                             rpc.request("thread/resume",params.clone()).await?;
                             let mut turn_params = json!({"threadId":canonical,"input":initial_input.clone()});
@@ -7751,6 +7782,8 @@ impl Turn {
                                 Ok(start)=>{
                                     turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
                                     self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
+                                    // TS `rememberTurnBinding` runs on every provider's `turn_started`: `waitForTurnBinding` resolves.
+                                    super::turn_bindings::bound(client);
                                     // What was steered into the refused turn is steered into its replay.
                                     for (next, next_input) in std::mem::take(&mut steered_inputs){
                                         let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":next_input.clone()})).await?;
@@ -7905,6 +7938,12 @@ impl Turn {
                         }
                     },_=>{}
                 }},
+                Some(name)=name_rx.recv()=>{
+                    match rpc.call("thread/name/set",json!({"threadId":canonical,"name":name})).await{
+                        Ok(call)=>{name_calls.insert(call);}
+                        Err(e)=>eprintln!("[WARN] thread={canonical} could not be named: {e}"),
+                    }
+                }
                 Some((mut request, outcome))=smart_rx.recv()=>{
                     let key = request["requestId"].as_str().unwrap_or("").to_owned();
                     // The turn that asked is gone (cancelled, or its app-server replaced): nothing to answer.
@@ -8163,11 +8202,19 @@ impl Turn {
                         "error"=>refusal=Some((p.clone(),false)),
                         // A steered message joins the running turn once Codex takes it: the turn is named
                         // for it, as for a message of its own. A replay's steer names nothing.
+                        // `thread/name/set`'s answer: a codex build that lacks the method is a warning, never a chat error.
+                        "" if f["id"].as_u64().is_some_and(|id|name_calls.contains(&id))=>{
+                            name_calls.remove(&f["id"].as_u64().unwrap());
+                            if let Some(error)=f.get("error"){eprintln!("[WARN] thread={canonical} could not be named: {}",error["message"].as_str().unwrap_or("Codex request failed"));}
+                        }
                         "" if f["id"].as_u64().is_some_and(|id|steer_calls.contains_key(&id))=>{
                             let (next,next_input,replay)=steer_calls.remove(&f["id"].as_u64().unwrap()).unwrap();
                             if let Some(error)=f.get("error"){self.emit(json!({"type":"error","message":error["message"]}));}
                             else{
-                                if !replay{self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));}
+                                if !replay{
+                                    self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
+                                    if let Some(client)=next["clientMessageId"].as_str(){super::turn_bindings::bound(client);}
+                                }
                                 steered_inputs.push((next,next_input));
                             }
                         }
