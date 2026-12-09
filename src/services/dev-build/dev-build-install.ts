@@ -231,6 +231,11 @@ async function buildAndInstall(checkoutArg: string, env: DevChannelEnv): Promise
   return { ok: true, value: { build, notes } };
 }
 
+/** "v90", or "v90–v92" when it spans several. */
+function schemaRange(from: number, to: number): string {
+  return from === to ? `v${from}` : `v${from}–v${to}`;
+}
+
 function maxOf(a: number | null, b: number | null): number | null {
   if (a === null) return b;
   if (b === null) return a;
@@ -277,7 +282,7 @@ async function reinstallRelease(explicitVersion: string | undefined, env: DevCha
   const releaseSchema = readCheckoutSchemaVersion(env.installRoot);
   const schemaNote = devSchema !== null && releaseSchema !== null && devSchema > releaseSchema
     ? `Dev builds migrated the database to schema v${devSchema}; v${target} knows v${releaseSchema}. It starts on the newer ` +
-      `schema, and a later release skips any migration numbered v${releaseSchema + 1}–v${devSchema}. Unless those migrations ` +
+      `schema, and a later release skips any migration numbered ${schemaRange(releaseSchema + 1, devSchema)}. Unless those migrations ` +
       "are on main and will ship unchanged, `ppm restore` the snapshot taken before them (`ppm restore --list`)."
     : null;
   clearDevChannelState(env.ppmDir);

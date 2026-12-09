@@ -265,6 +265,14 @@ describe("rollbackToRelease", () => {
     expect(r.ok && r.value.schemaNote).toContain("v91–v93");
   });
 
+  test("one migration past the release is named alone, not as a range", async () => {
+    writeFileSync(resolve(pkgRoot, DEV_BUILD_FILE), JSON.stringify(marker({ schemaVersion: 91 })));
+    writeDevChannelState(ppmDir, { rollbackVersion: "0.27.0-beta.4", rollbackSchemaVersion: 90, since: "x", maxDevSchemaVersion: 91 });
+    const { run } = fakeRunner({ onInstall: installsRelease("0.27.0-beta.4") });
+    const r = await rollbackToRelease(undefined, env(run));
+    expect(r.ok && r.value.schemaNote).toContain("migration numbered v91.");
+  });
+
   test("a named version is checked before anything runs", async () => {
     const { run, calls } = fakeRunner();
     const r = await rollbackToRelease("latest; rm -rf /", env(run));
