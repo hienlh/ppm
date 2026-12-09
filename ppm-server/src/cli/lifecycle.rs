@@ -1026,8 +1026,9 @@ pub(crate) async fn cmd_stop(ctx: &CliContext, args: &[String], force_kill: bool
         }
         // TS counts every recorded process it tried to stop, not only the ones that were alive. Only
         // a pid that is still the process the files recorded is stopped: one the OS has since given
-        // to another program is not ours. (When the OS cannot say when a process started, it counts as
-        // the recorded one, as for `restart`.) Read before killing: a dying supervisor rewrites them.
+        // to another program is not ours. (When the OS cannot say when a process started — always on
+        // Linux, whose lookup reads no start time — a live pid counts as the recorded one, as for
+        // `restart`.) Read before killing: a dying supervisor rewrites them.
         let written_at = state::status_written_at(&ctx.home);
         let mut killed = 0u32;
         for (p, label) in stop_all_targets(&status) {
@@ -2497,11 +2498,18 @@ mod tests {
         let mut child = Command::new("sleep").arg("31338").spawn().unwrap();
         let pid = child.id();
         // Recorded long before this process started: the pid has been reused, so it is not ours.
-        assert!(!kill_recorded_pid(pid, "test", Some(1)));
-        assert!(child.try_wait().unwrap().is_none(), "the unrelated process must still run");
+        // Only where the OS reports a start time (macOS here); Linux's lookup reads none, so there
+        // a live pid always counts as the recorded one.
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!kill_recorded_pid(pid, "test", Some(1)));
+            assert!(child.try_wait().unwrap().is_none(), "the unrelated process must still run");
+        }
         // With no record time to compare against it counts as the recorded one.
         assert!(kill_recorded_pid(pid, "test", None));
         let _ = child.wait();
+        // A pid that is gone is never stopped (nor counted as stopped).
+        assert!(!kill_recorded_pid(pid, "test", None));
     }
 
     #[test]
