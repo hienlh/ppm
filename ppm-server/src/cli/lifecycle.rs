@@ -390,6 +390,12 @@ async fn start_daemon(
     share: bool,
     minimal: bool,
 ) {
+    // A machine that ran PPM 0.27 brings its data along on the first start, before this home exists.
+    match crate::supervisor::ts_upgrade::first_start(home) {
+        Ok(Some(summary)) => println!("  Imported PPM 0.27's data: {summary}"),
+        Ok(None) => {}
+        Err(e) => fail(&e),
+    }
     if let Err(e) = storage::platform_win::create_private_dir_all(home) {
         fail(&e.to_string());
     }

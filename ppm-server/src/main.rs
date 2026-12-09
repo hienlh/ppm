@@ -253,6 +253,7 @@ pub(crate) fn process_uptime_secs() -> f64 {
 
 fn main() -> storage::Result<()> {
     let _ = PROCESS_STARTED.set(std::time::Instant::now());
+    supervisor::sd_notify::capture_shim_launch();
     if std::env::args().nth(1).as_deref() == Some("__memory__") {
         return memory::host::run_stdio_worker();
     }
@@ -301,6 +302,13 @@ async fn run() -> storage::Result<()> {
     }
     if cli::is_cli_subcommand(&parsed_argv.argv) || cli::is_extension_alias(&parsed_argv) {
         return cli::run_parsed(parsed_argv).await;
+    }
+    if supervisor::parse_supervise_args(&args).is_some() {
+        // The first start on a machine that ran PPM 0.27 imports its data before anything creates this home.
+        if let Err(e) = supervisor::ts_upgrade::first_start(&storage::data_home_path()?) {
+            eprintln!("✗ {e}");
+            std::process::exit(1);
+        }
     }
     let home = storage::data_home()?;
     // Every mode from here on (supervisor, edge, share host, server) has `ppm.log` as its stderr.

@@ -32,6 +32,7 @@ mod core_projects;
 mod disk_dirs;
 mod settings_config;
 mod specs;
+pub(crate) use disk_dirs::copy_with_wal;
 
 use crate::storage::{self, platform_win, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
@@ -1074,13 +1075,13 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{database::secret_box, protected::Protected, schedules::secrets};
     use serde_json::json;
     use std::sync::{Arc, Barrier};
 
-    fn make_full_source(src_db: &Path, src_home: &Path) {
+    pub(crate) fn make_full_source(src_db: &Path, src_home: &Path) {
         fs::create_dir_all(src_home.join("codex-accounts/cx-1")).unwrap();
         fs::create_dir_all(src_home.join("memory/global")).unwrap();
         fs::create_dir_all(src_home.join("avatars")).unwrap();

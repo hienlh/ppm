@@ -168,7 +168,9 @@ process.exit(result.status === null ? 1 : result.status);
  * - `NOTIFY_SOCKET` passes through, and `PPM_SHIM_PID` names the launcher: the supervisor sends `MAINPID=<its pid>`
  *   with `READY=1` when its parent is that launcher (`supervisor/sd_notify.rs` `ready_state`), so systemd watches and
  *   signals the binary, not bun.
- * - `PPM_SHIM_ENTRY` is the file that was run, for the binary to recognise a TS-era unit and rewrite it (ppm/95 T3).
+ * - `PPM_SHIM_ENTRY` is the file that was run, for diagnosis. Being started by the launcher (`launched_by_shim`) is
+ *   what lets the supervisor rewrite a TS-era unit or plist to run the binary itself (ppm/95 T3); the binary reads both
+ *   variables once at start and removes them, so none of its children inherits them.
  */
 export function tsEntryLauncher(name: string, platforms: Platform[], entry: string): string {
   const table = Object.fromEntries(platforms.map((p) => [`${PLATFORMS[p].os} ${PLATFORMS[p].cpu}`, [`${name}-${p}`, `ppm${PLATFORMS[p].exe}`]]));

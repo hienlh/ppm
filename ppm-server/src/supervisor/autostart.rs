@@ -1057,6 +1057,28 @@ pub fn is_autostart_unit_stale(user_home: &Path, platform: AutoStartPlatform) ->
     !content.contains("Type=notify") || content.contains("Restart=on-failure")
 }
 
+/// The files a TS 0.27 autostart entry runs with bun (`autostart-generator.ts`): systemd and launchd run the
+/// supervisor, the Windows task the CLI entry. In the npm package of this build both are the launcher that starts
+/// this binary (`scripts/npm-packages.ts`).
+const TS_ENTRY_SUFFIXES: [&str; 2] = ["/src/services/supervisor.ts", "/src/index.ts"];
+
+/// True when a unit or plist runs one of TS 0.27's entry files rather than this binary.
+pub fn runs_ts_entry(content: &str) -> bool {
+    content
+        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+        .any(|tok| TS_ENTRY_SUFFIXES.iter().any(|s| tok.replace('\\', "/").ends_with(s)))
+}
+
+/// True when this machine's autostart entry for `platform` was written by TS 0.27 (`runs_ts_entry`).
+pub fn autostart_runs_ts_entry(user_home: &Path, platform: AutoStartPlatform) -> bool {
+    let path = match platform {
+        AutoStartPlatform::Linux => get_service_path(user_home),
+        AutoStartPlatform::Darwin => get_plist_path(user_home),
+        AutoStartPlatform::Win32 => return false,
+    };
+    fs::read_to_string(path).is_ok_and(|content| runs_ts_entry(&content))
+}
+
 /// Return the config of a Windows task registered with an older `taskVersion`, or `None`.
 pub fn stale_windows_task_config(user_home: &Path) -> Option<AutoStartConfig> {
     let meta = load_metadata(user_home)?;
@@ -1269,6 +1291,47 @@ fn shell_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A unit or plist TS 0.27 wrote (the generator's own output, with an npm global path) is told apart from one
+    /// this binary wrote, so the supervisor rewrites the first and leaves the second alone (ppm/95 T3).
+    #[test]
+    fn a_ts_autostart_entry_is_told_apart_from_one_this_binary_wrote() {
+        let pkg = "/home/u/.bun/install/global/node_modules/@hienlh/ppm";
+        let ts_unit = format!(
+            "[Service]\nType=notify\nNotifyAccess=all\nExecStart=/home/u/.bun/bin/bun run {pkg}/src/services/supervisor.ts \
+             __supervise__ 8080 0.0.0.0 --share\nRestart=always\n"
+        );
+        assert!(runs_ts_entry(&ts_unit));
+        let ts_plist = format!(
+            "<key>ProgramArguments</key>\n    <array>\n        <string>/opt/homebrew/bin/bun</string>\n        \
+             <string>run</string>\n        <string>{pkg}/src/services/supervisor.ts</string>\n        \
+             <string>__supervise__</string>\n    </array>"
+        );
+        assert!(runs_ts_entry(&ts_plist));
+        assert!(runs_ts_entry("ExecStart=\"/home/my user/.bun/bin/bun\" run \"/home/my user/lib/node_modules/@hienlh/ppm/src/index.ts\" __ensure_supervisor__"));
+        assert!(runs_ts_entry(r"C:\Users\u\.bun\bin\bun.exe run C:\Users\u\node_modules\@hienlh\ppm\src\index.ts"));
+
+        let home = Path::new("/home/u");
+        let cfg = AutoStartConfig { port: 8080, host: "0.0.0.0".into(), share: true, profile: None, minimal: false };
+        let exe = Path::new("/home/u/.bun/install/global/node_modules/@hienlh/ppm-linux-x64/ppm");
+        assert!(!runs_ts_entry(&generate_systemd_service(&cfg, home, exe, Some("/usr/bin"))));
+        assert!(!runs_ts_entry(&generate_plist(&cfg, home, exe, Some("/usr/bin"))));
+        // A project of the user's own named like the file is not an entry: the whole path must end with it.
+        assert!(!runs_ts_entry("ExecStart=/usr/bin/ppm __supervise__ 8080 0.0.0.0\n# see /src/services/supervisor.ts.bak"));
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!autostart_runs_ts_entry(dir.path(), AutoStartPlatform::Linux));
+        let unit = get_service_path(dir.path());
+        fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        fs::write(&unit, &ts_unit).unwrap();
+        assert!(autostart_runs_ts_entry(dir.path(), AutoStartPlatform::Linux));
+        assert!(!autostart_runs_ts_entry(dir.path(), AutoStartPlatform::Darwin));
+        let plist = get_plist_path(dir.path());
+        fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        fs::write(&plist, &ts_plist).unwrap();
+        assert!(autostart_runs_ts_entry(dir.path(), AutoStartPlatform::Darwin));
+        assert!(!autostart_runs_ts_entry(dir.path(), AutoStartPlatform::Win32));
+    }
 
     /// `autostart enable` without `--port` registers the port the server is configured with, as TS does, never 8080
     /// (ppm/95 C2): a unit on the wrong port starts a PPM nobody can reach at its usual address.

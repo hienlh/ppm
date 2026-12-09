@@ -16,6 +16,7 @@ pub mod start_reason;
 pub mod state;
 pub mod stopped_page;
 pub mod tunnel;
+pub mod ts_upgrade;
 pub mod watchdog;
 
 use crate::{
@@ -2780,6 +2781,40 @@ impl Supervisor {
 }
 
 /// Main supervisor entry point (`<bin> __supervise__ <port> <host> [profile] [--share] [--minimal]`).
+/// Rewrites a TS 0.27 autostart entry (`autostart::autostart_runs_ts_entry`) to run `exe` with the same port, host,
+/// profile and switches this supervisor was started with, which are the entry's own (`__supervise__ <port> <host>
+/// [profile] [--share] [--minimal]`). Only under the service manager that owns the entry, and never for an isolated
+/// `PPM_RS_HOME`: the files are machine-global. Windows keeps its task (0.28 does not install there).
+fn take_over_ts_autostart(home: &Path, exe: &Path, opts: &SupervisorOpts) {
+    let platform = match self_replace::service_manager_kind() {
+        Some("systemd") => autostart::AutoStartPlatform::Linux,
+        Some("launchd") => autostart::AutoStartPlatform::Darwin,
+        _ => return,
+    };
+    let Ok(user_home) = autostart::user_home_dir() else { return };
+    if autostart::is_isolated_home(&user_home) || !autostart::autostart_runs_ts_entry(&user_home, platform) {
+        return;
+    }
+    let cfg = autostart::AutoStartConfig {
+        port: opts.port,
+        host: opts.host.clone(),
+        share: opts.share,
+        profile: opts.profile.clone(),
+        minimal: opts.minimal,
+    };
+    match autostart::enable_autostart(&user_home, exe, platform, &cfg, true) {
+        Ok(path) => write_log_line(
+            home,
+            "INFO",
+            &format!(
+                "Autostart entry {path} ran PPM 0.27's TS entry through bun; it now runs {} directly (from the next start)",
+                exe.display()
+            ),
+        ),
+        Err(e) => write_log_line(home, "WARN", &format!("Could not rewrite PPM 0.27's autostart entry (non-fatal): {e}")),
+    }
+}
+
 pub async fn run_supervisor(
     home: PathBuf,
     opts: SupervisorOpts,
@@ -2840,6 +2875,14 @@ pub async fn run_supervisor(
                 }
             }
         }
+    }
+
+    // An autostart entry TS 0.27 wrote (ppm/95 T3): systemd or launchd started this binary through the npm
+    // package's TS entry launcher, so point the entry at this binary itself and nothing runs through bun from the
+    // next start on. No restart: this run carries on under the launcher, which forwards signals and exit codes, and
+    // READY names this process the unit's main PID (`sd_notify::ready_state`).
+    if sd_notify::launched_by_shim().is_some() {
+        take_over_ts_autostart(&home, &exe_path, &opts);
     }
 
     // Windows task self-heal: re-register tasks created by an older definition so they carry

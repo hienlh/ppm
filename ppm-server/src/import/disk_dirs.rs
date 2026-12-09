@@ -8,7 +8,11 @@
 use super::{copy_dir_recursive, copy_file_if_missing, ImportReport};
 use crate::storage::{platform_win, Result};
 use rusqlite::{Connection, OpenFlags};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
 /// Directories copied recursively with standard permissions (preserves `+x`
 /// for downloaded binaries in `lsp-servers/`, `whisper/`, `mediamtx/`).
@@ -39,8 +43,41 @@ const CORE_FILES: &[(&str, bool)] = &[
     ("android-ownership.json", false),
 ];
 
-/// Safely snapshots a read-only SQLite WAL database into `dst` using SQLite's
-/// `VACUUM INTO` so live WAL writers on `src` never cause torn pages.
+/// Copies a SQLite database and its `-wal` side by side into `dir` (never the `-shm`), so a reader of the copy sees
+/// everything committed while the source folder is left exactly as it was: even a read-only open of a WAL database
+/// creates `-wal` and `-shm` beside it, and writes read marks into an `-shm` that is there. A copy taken while either
+/// file changed is taken again (three times, half a second apart), then refused, since something is writing.
+pub(crate) fn copy_with_wal(src: &Path, dir: &Path) -> std::result::Result<PathBuf, String> {
+    fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    }
+    let name = src.file_name().ok_or_else(|| format!("not a file: {}", src.display()))?;
+    let mut wal_name = name.to_os_string();
+    wal_name.push("-wal");
+    let wal = src.with_file_name(&wal_name);
+    let dst = dir.join(name);
+    let dst_wal = dir.join(&wal_name);
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let before = (stamp(src), stamp(&wal));
+        fs::copy(src, &dst).map_err(|e| format!("cannot copy {}: {e}", src.display()))?;
+        let _ = fs::remove_file(&dst_wal);
+        if before.1.is_some() {
+            fs::copy(&wal, &dst_wal).map_err(|e| format!("cannot copy {}: {e}", wal.display()))?;
+        }
+        if (stamp(src), stamp(&wal)) == before {
+            return Ok(dst);
+        }
+    }
+    Err(format!("{} kept changing while it was copied; something is writing to it", src.display()))
+}
+
+/// Snapshots a SQLite WAL database into `dst` with SQLite's `VACUUM INTO`, read from a copy (`copy_with_wal`) so the
+/// source folder gains no `-shm`/`-wal`. Only when the source keeps changing — a live writer, whose `-wal` and `-shm`
+/// are there already — is it read in place, where `VACUUM INTO` still never sees a torn page.
 fn snapshot_sqlite_file(src: &Path, dst: &Path) -> Result<bool> {
     let meta = match fs::symlink_metadata(src) {
         Ok(m) => m,
@@ -55,7 +92,9 @@ fn snapshot_sqlite_file(src: &Path, dst: &Path) -> Result<bool> {
         let _ = fs::remove_file(format!("{}-wal", dst.display()));
         let _ = fs::remove_file(format!("{}-shm", dst.display()));
     }
-    let conn = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let scratch = tempfile::tempdir()?;
+    let read_from = copy_with_wal(src, scratch.path()).unwrap_or_else(|_| src.to_path_buf());
+    let conn = Connection::open_with_flags(&read_from, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch("PRAGMA trusted_schema=OFF;")?;
     conn.execute("VACUUM INTO ?1", [dst.to_string_lossy().as_ref()])?;
