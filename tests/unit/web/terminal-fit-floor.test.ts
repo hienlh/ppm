@@ -38,6 +38,7 @@ function mountTerminal(cols: number, rows: number): { fits: number; resizes: str
       loadAddon(addon) { addon.activate?.(this); }
       open() {}
       onData() {}
+      attachCustomKeyEventHandler() {}
       resize(cols, rows) { this.cols = cols; this.rows = rows; }
       clear() {} write() {} dispose() {} refresh() {} clearTextureAtlas() {}
     }
