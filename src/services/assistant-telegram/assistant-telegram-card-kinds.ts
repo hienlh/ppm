@@ -16,7 +16,7 @@
  * buttons of a card that offers choices (one per choice, numbered as the text lists them);
  * "Approve change" meets the same bar on the rules diff. None ever stands for text the user did not see.
  */
-import { cardWithdrawal, type AssistantCard, type CardFile, type CardOption } from "../../shared/assistant-cards.ts";
+import { cardTaskClosedText, cardWithdrawal, type AssistantCard, type CardFile, type CardOption } from "../../shared/assistant-cards.ts";
 import { TELEGRAM_UPLOAD_MAX_BYTES, cardFileAppPath, formatFileSize } from "../../shared/card-files.ts";
 import {
   DIGEST_NO_ANSWER, DIGEST_NOTHING_NEW, DIGEST_RESURFACED_HEADING, DIGEST_VOICE_LEARNED_HINT, digestVoiceLearnedHeading,
@@ -274,6 +274,9 @@ function renderCard(card: CardForTelegram, detail: CardDetail, offerWhole: boole
   const lines = [`${look.icon} <b>${look.label}</b>${project}`];
   if (card.provenance) lines.push(`<i>${escapeTelegramHtml(card.provenance)}</i>`);
   lines.push(`<b>${clean(oneLine(card.title), counter)}</b>`);
+  // A report sent after its task closed (held for the morning, say) says so, at every detail level.
+  const taskClosed = cardTaskClosedText(card);
+  if (taskClosed) lines.push(`<i>${escapeTelegramHtml(taskClosed)}</i>`);
   const buttons: FormattedManagerCard["buttons"] = [];
   const full = detail === "full";
 

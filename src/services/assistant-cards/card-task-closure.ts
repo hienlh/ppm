@@ -2,11 +2,14 @@
  * Cards about a task, when the task closes or opens again (card withdrawal on only). A manager
  * names the task a card is about with `report_to_assistant`'s `task`; then:
  *
- * - a `done` or `failed` card about it is cleared when the task closes: it only carried news, and
- *   the task's own state now says it;
- * - a card that waits on the user (`needs_decision`, `urgent`) is NOT closed — a closed task does
- *   not mean the question was answered (a merge waiting on the user's OK, say) — it only says the
- *   task was closed, so the user can dismiss it, and the manager's task-close answer lists it;
+ * - no card about it is closed when the task closes; each only says the task was closed, and stays
+ *   until the user dismisses it (or its author withdraws it);
+ * - a `done` or `failed` card stays because the user has not read it yet: a manager files its report
+ *   and closes the task a second later, so clearing it on close took nearly every report away
+ *   unseen (and one held for the morning never went out at all);
+ * - a card that waits on the user (`needs_decision`, `urgent`) stays because a closed task does not
+ *   mean the question was answered (a merge waiting on the user's OK, say); the manager's
+ *   task-close answer lists it;
  * - the task opening again takes that line away.
  *
  * Driven by the task store's change events (every door: the page, the AI's task tools, Telegram),
@@ -24,7 +27,7 @@ import { cardWithdrawOn } from "./card-withdraw-env.ts";
 const log = createLogger("assistant-cards");
 
 export interface TaskClosureDeps {
-  cards: Pick<AssistantCards, "transition" | "patchPayload">;
+  cards: Pick<AssistantCards, "patchPayload">;
   now(): number;
   on(): boolean;
   /** A task's state: closed (and how), open, or gone. */
@@ -54,13 +57,7 @@ export function settleTaskCards(taskIds: readonly string[], deps: TaskClosureDep
     const task = deps.task(about.taskId);
     // A deleted task says nothing about the question; the card is left as it was.
     if (!task) continue;
-    const waits = WAITING_CARD_KINDS.includes(row.kind);
-    if (task.closed && !waits) {
-      const moved = deps.cards.transition(row.id, "dismissed", {
-        by: "ppm", channel: "ppm", at: deps.now(), note: `Task ${about.ref} was closed`,
-      });
-      if (moved.ok) { changed++; log.info(`card ${row.id} cleared: task ${about.ref} was closed`); }
-    } else if (task.closed && waits && !row.payload.taskClosed) {
+    if (task.closed && !row.payload.taskClosed) {
       if (deps.cards.patchPayload(row.id, { taskClosed: { closedAs: task.closedAs, at: deps.now() } }, "changed")) changed++;
     } else if (!task.closed && row.payload.taskClosed) {
       if (deps.cards.patchPayload(row.id, { taskClosed: undefined }, "changed")) changed++;

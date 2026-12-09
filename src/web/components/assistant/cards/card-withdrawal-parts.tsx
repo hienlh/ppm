@@ -4,14 +4,14 @@
  * - under a card its author withdrew: the card that replaced it ("Show new card", while that one
  *   waits) and Restore, which brings the withdrawn card back to "Waiting on you";
  * - on the card that replaced others: one line naming what it replaces;
- * - on a waiting card whose task was closed: a line saying so (Dismiss is the card's own button).
+ * - on an open card whose task was closed: a line saying so (Dismiss is the card's own button).
  *
  * The buttons are the cards' own `CardButton`s (28px, 26px on a phone: design guidelines rule 3).
  */
 import { ArrowRight, RotateCcw } from "@/lib/icons";
 import { restoreAssistantCard } from "@/lib/assistant-cards-api";
 import { focusWaitingCards, useOpenCards } from "@/stores/assistant-open-cards-store";
-import { cardWithdrawal, type AssistantCard } from "../../../../shared/assistant-cards";
+import { cardTaskClosedText, cardWithdrawal, type AssistantCard } from "../../../../shared/assistant-cards";
 import { CardButton } from "./card-shell";
 import { useCardAction } from "./use-card-action";
 
@@ -53,14 +53,13 @@ export function CardReplacesLine({ card }: { card: AssistantCard }) {
   );
 }
 
-/** "Task ppm/76 was closed (done)" on a card that still waits. */
+/** "Task ppm/76 was closed (done)" on an open card: a report not yet read, or one that still waits. */
 export function CardTaskClosedLine({ card }: { card: AssistantCard }) {
-  const closed = card.payload.taskClosed;
-  const task = card.payload.aboutTask;
-  if (card.status !== "open" || !closed || !task) return null;
+  const text = cardTaskClosedText(card);
+  if (!text) return null;
   return (
     <p className="rounded-md bg-panel-2 px-2.5 py-1.5 text-xs text-text-secondary" data-card-task-closed="">
-      Task {task.ref} was closed{closed.closedAs ? ` (${closed.closedAs})` : ""}. If this no longer needs you, dismiss it.
+      {text} If this no longer needs you, dismiss it.
     </p>
   );
 }

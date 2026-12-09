@@ -1493,10 +1493,12 @@ in `assistant_cards` (migration 65) and announced on `/ws/global` as `assistant:
   `MANAGER_WITHDRAW_RULE`; the digest ask gains `DIGEST_ASK_WITHDRAW_TEXT` (fixed text — the manager
   looks its cards up with `report_withdraw`, no model text is pasted into the ask). A report may name
   the task it is about (`task`, stored as `payload.aboutTask`); when that task closes
-  (`card-task-closure.ts`, on `ppmTasksEvents`) its `done`/`failed` cards are cleared by PPM, a card
-  that waits only gets `payload.taskClosed` ("Task … was closed"), and the close tool's answer lists
-  those waiting cards for the closer to withdraw if settled. PPM never closes a card that waits on
-  the user by itself.
+  (`card-task-closure.ts`, on `ppmTasksEvents`) every open card about it only gets
+  `payload.taskClosed` ("Task … was closed", shown in PPM and on a Telegram copy sent after it), and
+  the close tool's answer lists the waiting ones for the closer to withdraw if settled. PPM never
+  closes such a card by itself: a `done`/`failed` report stays until the user dismisses it, because a
+  manager files its report and closes the task a second later, and clearing the report then took it
+  away unseen (one held for quiet hours never went out at all).
 - **Answering.** `POST /api/assistant/cards/:id/answer` answers the exact request an approval or
   question card mirrors, through `chatControl().answerApproval` with origin `assistant_card`; Allow
   is refused when the card does not show everything that would run. A question card is answered with

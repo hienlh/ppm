@@ -262,19 +262,28 @@ describe("cards about a task", () => {
   };
   const about = { aboutTask: { taskId: "task-7", ref: "api/7" } };
 
-  it("clears a done card, marks a waiting one, and takes the mark away when the task opens again", () => {
+  it("marks every card about the task, clears none, and takes the marks away when the task opens again", () => {
     closed = true;
+    // A manager often files its done report and closes the task a second later: the report stays
+    // until the user has seen it, saying the task was closed.
     const news = card({ kind: "done", payload: about });
+    const failure = card({ kind: "failed", payload: about });
     const ask = card({ kind: "needs_decision", payload: about });
-    expect(settleTaskCards(["task-7"], deps)).toBe(2);
-    expect(cards.get(news.id)!.status).toBe("dismissed");
-    expect(cards.get(news.id)!.answer?.note).toBe("Task api/7 was closed");
-    expect(cards.get(ask.id)!.status).toBe("open");
-    expect(cards.get(ask.id)!.payload.taskClosed).toMatchObject({ closedAs: "done" });
-    expect(waitingCardsAboutClosedTask("task-7", "report_withdraw", deps)).toContain(ask.id);
+    expect(settleTaskCards(["task-7"], deps)).toBe(3);
+    for (const id of [news.id, failure.id, ask.id]) {
+      expect(cards.get(id)!.status).toBe("open");
+      expect(cards.get(id)!.answer).toBeFalsy();
+      expect(cards.get(id)!.payload.taskClosed).toMatchObject({ closedAs: "done" });
+    }
+    // Settling again changes nothing: the mark is written once.
+    expect(settleTaskCards(["task-7"], deps)).toBe(0);
+    // Only the cards that wait on the user are offered to the closer to withdraw.
+    const offered = waitingCardsAboutClosedTask("task-7", "report_withdraw", deps)!;
+    expect(offered).toContain(ask.id);
+    expect(offered).not.toContain(news.id);
     closed = false;
-    settleTaskCards(["task-7"], deps);
-    expect(cards.get(ask.id)!.payload.taskClosed).toBeUndefined();
+    expect(settleTaskCards(["task-7"], deps)).toBe(3);
+    for (const id of [news.id, failure.id, ask.id]) expect(cards.get(id)!.payload.taskClosed).toBeUndefined();
   });
 
   it("does nothing while card withdrawal is off", () => {

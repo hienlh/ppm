@@ -59,6 +59,21 @@ describe("a needs-decision card on Telegram", () => {
   });
 });
 
+describe("a card whose task was closed", () => {
+  const closedTask = { aboutTask: { taskId: "t-530", ref: "Nxsys/530" }, taskClosed: { closedAs: "done" as const, at: 2 } };
+
+  it("says so on a done report, which stays to be read (a card held overnight goes out with it)", () => {
+    const text = visible(formatManagerCard(card({ kind: "done", title: "Fix shipped", payload: closedTask }), "full").html);
+    expect(text).toContain("Task Nxsys/530 was closed (done).");
+  });
+
+  it("says so at the title level too, and not once the card has ended or the task is open", () => {
+    expect(visible(formatManagerCard(card({ kind: "failed", payload: closedTask }), "title").html)).toContain("Task Nxsys/530 was closed");
+    expect(visible(formatManagerCard(card({ kind: "done", status: "dismissed", payload: closedTask }), "full").html)).not.toContain("was closed");
+    expect(visible(formatManagerCard(card({ kind: "done", payload: { aboutTask: closedTask.aboutTask } }), "full").html)).not.toContain("was closed");
+  });
+});
+
 describe("a rules change on Telegram", () => {
   const rules = (added: string[], complete = true) => card({
     kind: "rules_change", provenance: null, body: "", title: "Rules change waiting",

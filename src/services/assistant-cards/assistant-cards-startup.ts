@@ -143,7 +143,7 @@ export function startAssistantCards(): void {
   ];
   // An answer whose words never reached its manager chat opens its card again (now, for a restart).
   stops.push(startCardDelivery());
-  // A card about a task follows the task: news cleared, a waiting card told it was closed.
+  // A card about a task follows the task: told it was closed, and kept until the user dismisses it.
   stops.push(startCardTaskClosure());
   // The manager's answer to a reply on a card goes back to where the user replied.
   stops.push(startCardReplyFollowups());
