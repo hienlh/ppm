@@ -1,5 +1,61 @@
 # Changelog
 
+## [0.27.0] - 2026-12-09
+
+### Added
+
+- **Update channels**: choose Stable or Beta per machine in Settings → General; beta machines get a one-line note for each beta.
+- **A chat left quiet for 10 minutes frees its memory**, and a chat can wait for memory (`memory_wait`) without holding its CLI.
+- **The PPM Assistant opens as a side panel on the right** (Ctrl+J), and can be moved into an editor group.
+- **Rewind code to a message**, with a preview, Undo, and rewind-and-fork.
+- **Suggested next message** (off by default; asked on the new-features screen): grey text that Tab or → takes, a chip on a phone, a button on Telegram; one Claude Haiku call per answer, capped at $0.50 a day.
+- **Pin tabs and close tabs in bulk**, as in VS Code.
+- **Remote Desktop reaches the sign-in screen, the lock screen, administrator prompts and Ctrl+Alt+Del (Windows, beta)** through an optional Console Host service an administrator installs; it acts only with your own account's rights, and each device is approved once with a passkey.
+- **A Console Host session brings H.264 video, sound, display switching, a privacy mode, a text clipboard, Send file / Get copied files, Restart and a Lock button**; Settings → Remote Desktop and `ppm console-host status|off` show and stop the service.
+- **Over the relay a Console Host session has full rights**; the viewer's menu shows a relay code and this device's passkey id, and a refused action explains why with **Open over Tailscale**.
+- **Add a device to the Console Host from one already enrolled**, with a QR link that fills in the code; the service lists and removes single passkeys, and `update.ps1 -Relay|-Ui` changes it without reinstalling.
+- **Remote Desktop offers to bring your session back when an RDP connection took it**, and locks it again when you leave.
+- **Remote Desktop can open in a separate browser window**, and Use desktop / touch controls switches the viewer by hand, remembered per device.
+- **Voice replies**: Listen on every answer, Auto-listen (off by default), with the engine installed from Settings → Voice.
+- **Voice messages are transcribed in the language you speak** (new Language setting; existing installs keep Vietnamese).
+- **Card files open in PPM**: Markdown rendered, code coloured, in a tab or a floating window, with Download kept.
+- **The PPM Assistant knows which cards you answered** (`card_lookup`), and cards show your reply above the manager's answer.
+- **Telegram**: the Assistant's bot takes documents up to 20 MB, a card press is confirmed with "You chose: …", a card's files arrive grouped, and "Bring the card down here" moves a card to the bottom.
+- **The Schedules window opens each run where it happened in its chat.**
+- **The page offers a reload when the server runs a newer PPM.**
+- **`ppm upgrade --from-local <checkout>`** installs a build of a local checkout, with a rollback to the release.
+- **Logs name lines from the native apps** ("PPM app·Android", "PPM app·Mac").
+
+### Changed
+
+- **A new install is asked nothing about new features**; an upgrade answers all open ones on one screen, and the guided tour only asks what you want to do.
+- **A script schedule proposal no longer holds the chat's turn**; it waits as a card for up to a day.
+- **A real message withdraws a PPM card the chat is waiting on**, a message held behind your card tells its sender why, and an unanswered card reminds you at 20 minutes and at an hour.
+- **The touch Remote Desktop toolbar uses the app's button sizes** and scrolls sideways when it is too wide.
+
+### Fixed
+
+- **PPM keeps to one instance per database**: two starts after a reboot no longer fight over the public port, and each Telegram update runs once.
+- **Remote Desktop keeps the session through UAC, the lock screen and the sign-in screen**, and the picture comes back by itself.
+- **A foldable opened flat (Galaxy Z Fold) can control Remote Desktop**, and a fold keeps the session.
+- **Nothing of PPM's covers the Remote Desktop page**, and keys typed into it stay with the machine.
+- **Remote Desktop no longer starts ffmpeg twice**, and waiting at the enrol screen no longer ends in "The connection closed".
+- **The Console Host installer accepts the signed viewer package.**
+- **Telegram sends Ogg, FLAC and WAV card files as documents** instead of an audio group Telegram refused, and the card desk lists every waiting card.
+- **PPM's token is compared in constant time** on every HTTP request and socket.
+- **A project folder that is not a git repository** no longer fills the log with errors, and PPM stops polling it.
+- **Scrolling up fast through older chat pages** no longer jumps back or freezes.
+- **The chat's context meter shows the last call's context**, and long approval cards stay answerable.
+- **The phone message box starts at two lines and grows.**
+- **The memory guard holds `tsc` started with node options.**
+- **Manager chats' tool calls fail less**: card drafts and `supersedes` are read as text, and tasks understand the usual ways of naming you.
+- **Schedules**: a long last-run error stays in its column, and a recovered script schedule stops showing as failed.
+- **Recent projects** keep every device's newest open time.
+- **On Linux, a file a shell command moves into place** shows in the session review.
+- **Antigravity rules are shared from every folder agy reads them from.**
+- **"Do you have a domain on Cloudflare?" is asked only while a public link runs.**
+- **An extension can no longer take the name `ppm console-host`.**
+
 ## [0.27.0-beta.4] - 2026-12-07
 
 ### Added
