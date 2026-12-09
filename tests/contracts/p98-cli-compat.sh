@@ -76,7 +76,7 @@ eq "status --json: pid is the server" "$(json "$OUT" pid)" "$SERVE"
 eq "status --json: port" "$(json "$OUT" port)" "$PORT"
 eq "status --json: supervisorPid stays null" "$(json "$OUT" supervisorPid)" None
 eq "status --json: healthy" "$(json "$OUT" healthy)" True
-eq "status --json: running first" "$(python3 -c 'import json,sys; print(list(json.loads(sys.argv[1]))[:2])' "$OUT")" "['running', 'minimalMode']"
+eq "status --json: keys in the order TS gives a process it found by pid file" "$(python3 -c 'import json,sys; print(list(json.loads(sys.argv[1]))[:2])' "$OUT")" "['minimalMode', 'running']"
 run status
 has "status human: server running" "$OUT" "Server:  running (PID: $SERVE)"
 has "status human: says there is no supervisor" "$OUT" "no supervisor"
@@ -138,7 +138,7 @@ has "report keeps info lines" "$OUT" "hello-info"
 lacks "report drops DEBUG lines" "$OUT" "SECRETDEBUGPAYLOAD"
 printf '%s\n' '[2026-12-09T10:00:01.000Z] [DEBUG] only-debug' >"$S/rs/ppm.log"
 run report
-has "report says (empty) when nothing is at info or above" "$OUT" "%28empty%29"
+has "report says (empty) when nothing is at info or above" "$OUT" "(empty)"
 
 echo "== T10d PPM_HOME"
 A="$S/alias"

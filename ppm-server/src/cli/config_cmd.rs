@@ -93,9 +93,10 @@ fn check_arguments(args: &[String]) -> Vec<String> {
     argv.extend(args.iter().cloned());
     match cmdr::parse(&root, &argv) {
         Ok(matched) => {
-            let mut path = matched.path.clone();
-            path.extend(matched.args.iter().cloned());
-            path
+            // `path` is [config, <subcommand>]; the operands follow.
+            let mut parsed = vec![matched.path[1].clone()];
+            parsed.extend(matched.args.iter().cloned());
+            parsed
         }
         Err(exit) => exit.emit(),
     }
@@ -217,6 +218,12 @@ mod tests {
                 "  \x1b[36mport\x1b[0m".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn accepted_arguments_come_back_as_subcommand_then_operands() {
+        assert_eq!(check_arguments(&strings(&["get", "port"])), strings(&["get", "port"]));
+        assert_eq!(check_arguments(&strings(&["set", "port", "9090"])), strings(&["set", "port", "9090"]));
     }
 
     fn refused(args: &[&str]) -> cmdr::Exit {
