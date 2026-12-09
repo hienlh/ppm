@@ -9,6 +9,10 @@ import type { WebBrowserClientMessage } from "../../../shared/web-browser-protoc
 type Wheel = Extract<WebBrowserClientMessage, { type: "wheel" }>;
 type Pointer = Extract<WebBrowserClientMessage, { type: "pointer" }>;
 
+/** The server's bound on a wheel delta (`protocol.rs` refuses the whole message past it). */
+const WHEEL_LIMIT = 10_000;
+const clampDelta = (v: number) => Math.max(-WHEEL_LIMIT, Math.min(WHEEL_LIMIT, v));
+
 export interface InputCoalescer {
   /** A wheel or a mouse move (`pointer` with `down: null`): sent on the next frame, merged. */
   later(msg: Wheel | Pointer): void;
@@ -23,22 +27,28 @@ export function createInputCoalescer(
   schedule: (cb: () => void) => number = (cb) => requestAnimationFrame(cb),
   cancel: (id: number) => void = (id) => cancelAnimationFrame(id),
 ): InputCoalescer {
-  let pending: Wheel | Pointer | null = null;
+  // One slot per kind, so scrolling while the mouse moves still sends one of each per frame. Each
+  // wheel carries its own position, so the two are independent; the move goes first.
+  let move: Pointer | null = null;
+  let wheel: Wheel | null = null;
   let frame = 0;
   const flush = () => {
     if (frame) cancel(frame);
     frame = 0;
-    const m = pending;
-    pending = null;
+    const m = move, w = wheel;
+    move = null;
+    wheel = null;
     if (m) send(m);
+    if (w) send(w);
   };
   return {
     later(msg) {
-      if (pending?.type === "wheel" && msg.type === "wheel") {
-        pending = { ...msg, dx: pending.dx + msg.dx, dy: pending.dy + msg.dy };
+      if (msg.type === "wheel") {
+        wheel = wheel
+          ? { ...msg, dx: clampDelta(wheel.dx + msg.dx), dy: clampDelta(wheel.dy + msg.dy) }
+          : { ...msg, dx: clampDelta(msg.dx), dy: clampDelta(msg.dy) };
       } else {
-        if (pending && pending.type !== msg.type) flush();
-        pending = msg;
+        move = msg;
       }
       if (!frame) frame = schedule(() => { frame = 0; flush(); });
     },

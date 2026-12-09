@@ -7,7 +7,9 @@
 //! viewer's `frame.ack`s, the pacer held Chrome for want of acks, and a 120 Hz scroll fell to 2 fps
 //! with seconds of lag (ppm/90). So the reader hands input here and keeps reading, and while one
 //! message waits on Chrome the next wheels are summed and the next mouse moves keep only the last
-//! position. Only a message at the tail is merged into, so nothing ever moves past a click or a key.
+//! position. A wheel or move merges only within the run of wheels and moves at the tail, so nothing
+//! ever moves past a click or a key; within that run each wheel carries its own position, so a
+//! scroll and a hover at once still make at most one of each.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -18,6 +20,10 @@ use super::protocol::ClientMessage;
 
 /// The protocol's own bound on a wheel delta (`protocol.rs`), kept for a sum of them.
 const WHEEL_LIMIT: f64 = 10_000.0;
+/// Input a viewer may have waiting. Wheels and moves merge, so only clicks, keys and text can pile
+/// up, and only while Chrome does not answer (a stuck renderer waits 30 s per call); past this the
+/// socket is closed rather than replaying minutes of input late. The viewer reconnects.
+pub const MAX_PENDING: usize = 1024;
 
 #[derive(Default)]
 pub struct InputQueue {
@@ -38,20 +44,24 @@ pub fn handled_by_reader(msg: &ClientMessage) -> bool {
 }
 
 impl InputQueue {
-    pub fn push(&self, msg: ClientMessage) {
+    /// False when the queue no longer takes input: closed (its worker ended) or full. The reader
+    /// then closes the socket.
+    pub fn push(&self, msg: ClientMessage) -> bool {
         {
             let mut g = self.state.lock().unwrap();
             if g.closed {
-                return;
+                return false;
             }
-            if let Some(last) = g.items.back_mut() {
-                if merge_into(last, &msg) {
-                    return;
-                }
+            if merge_into_tail_run(&mut g.items, &msg) {
+                return true;
+            }
+            if g.items.len() >= MAX_PENDING {
+                return false;
             }
             g.items.push_back(msg);
         }
         self.ready.notify_one();
+        true
     }
 
     /// Drops what has not been handled and ends `next`; the message being handled finishes.
@@ -83,6 +93,36 @@ impl InputQueue {
     fn pending(&self) -> Vec<ClientMessage> {
         self.state.lock().unwrap().items.iter().cloned().collect()
     }
+}
+
+/// Closes the queue when dropped: held by the worker, so a worker that ends for any reason (a panic
+/// included) stops taking input instead of leaving the reader pushing into a queue nobody reads.
+pub struct CloseOnDrop(pub std::sync::Arc<InputQueue>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+fn is_wheel_or_move(m: &ClientMessage) -> bool {
+    matches!(m, ClientMessage::Wheel { .. } | ClientMessage::Pointer { down: None, .. })
+}
+
+/// Folds a wheel or move into one of its kind within the run of wheels and moves at the tail.
+fn merge_into_tail_run(items: &mut VecDeque<ClientMessage>, next: &ClientMessage) -> bool {
+    if !is_wheel_or_move(next) {
+        return false;
+    }
+    for item in items.iter_mut().rev() {
+        if !is_wheel_or_move(item) {
+            return false;
+        }
+        if merge_into(item, next) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Folds `next` into `last` when both are wheels (deltas summed, latest position) or both are
@@ -187,6 +227,39 @@ mod tests {
     }
 
     #[test]
+    fn a_scroll_and_a_hover_at_once_keep_one_of_each() {
+        let q = InputQueue::default();
+        for i in 0..20 {
+            q.push(wheel(0.5, 10.0));
+            q.push(mv(i as f64 / 100.0));
+        }
+        match q.pending().as_slice() {
+            [ClientMessage::Wheel { dy, .. }, ClientMessage::Pointer { x_frac, down: None, .. }] => {
+                assert_eq!(*dy, 200.0);
+                assert!((*x_frac - 0.19).abs() < 1e-9);
+            }
+            other => panic!("one wheel and one move expected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_full_queue_refuses_input_but_still_merges() {
+        let q = InputQueue::default();
+        for _ in 0..MAX_PENDING {
+            assert!(q.push(ClientMessage::Text { text: "a".into() }));
+        }
+        assert!(!q.push(ClientMessage::Text { text: "b".into() }));
+        assert!(!q.push(wheel(0.5, 1.0)), "no wheel run at the tail to merge into");
+        let q = InputQueue::default();
+        for _ in 0..MAX_PENDING - 1 {
+            q.push(ClientMessage::Text { text: "a".into() });
+        }
+        assert!(q.push(wheel(0.5, 1.0)));
+        assert!(q.push(wheel(0.5, 1.0)), "merged, so it fits");
+        assert!(!q.push(mv(0.5)));
+    }
+
+    #[test]
     fn only_acks_and_visibility_skip_the_queue() {
         assert!(handled_by_reader(&ClientMessage::FrameAck { seq: 1 }));
         assert!(handled_by_reader(&ClientMessage::Visibility { visible: true }));
@@ -209,8 +282,22 @@ mod tests {
         q.push(click(false));
         q.close();
         assert!(q.next().await.is_none());
-        q.push(click(true));
+        assert!(!q.push(click(true)), "a closed queue refuses input");
         assert!(q.pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_panics_closes_its_queue() {
+        let q = Arc::new(InputQueue::default());
+        let q2 = q.clone();
+        let worker = tokio::spawn(async move {
+            let _closer = CloseOnDrop(q2.clone());
+            let _ = q2.next().await;
+            panic!("handler failed");
+        });
+        assert!(q.push(click(true)));
+        assert!(worker.await.unwrap_err().is_panic());
+        assert!(!q.push(click(false)), "the reader sees the worker is gone");
     }
 
     #[tokio::test]

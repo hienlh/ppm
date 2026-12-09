@@ -70,6 +70,7 @@ try {
     ["scroll, wheel 60 Hz", "/scroll", "wheel", 16],
     ["scroll, wheel 120 Hz", "/scroll", "wheel", 8],
     ["mouse 120 Hz over an animation", "/anim", "move", 8],
+    ["scroll and mouse at once, 120 Hz each", "/scroll", "both", 8],
   ]) {
     const r = await runCase(pagesBase + path, kind, everyMs);
     results.push({ name, ...r });
@@ -114,8 +115,8 @@ async function runCase(url, kind, everyMs) {
   await sleep(3000);
   const from = frames.length, t0 = performance.now(), end = t0 + 8000;
   for (let i = 0; performance.now() < end; i++) {
-    if (kind === "wheel") send({ type: "wheel", xFrac: 0.5, yFrac: 0.5, dx: 0, dy: (Math.floor(i / 60) % 2 ? -1 : 1) * 40 });
-    else send({ type: "pointer", xFrac: 0.3 + 0.4 * Math.abs(Math.sin(i / 50)), yFrac: 0.5, button: "none", down: null });
+    if (kind !== "move") send({ type: "wheel", xFrac: 0.5, yFrac: 0.5, dx: 0, dy: (Math.floor(i / 60) % 2 ? -1 : 1) * 40 });
+    if (kind !== "wheel") send({ type: "pointer", xFrac: 0.3 + 0.4 * Math.abs(Math.sin(i / 50)), yFrac: 0.5, button: "none", down: null });
     await sleep(everyMs);
   }
   const secs = (performance.now() - t0) / 1000;

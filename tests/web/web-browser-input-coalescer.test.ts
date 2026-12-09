@@ -34,7 +34,7 @@ it("keeps only the last mouse move of a frame", () => {
   expect(h.sent).toEqual([move(0.5)]);
 });
 
-it("sends what is waiting before a click, a key or a change of kind", () => {
+it("sends what is waiting before a click or a key", () => {
   const h = harness();
   h.c.later(move(0.1));
   h.c.later(move(0.2));
@@ -44,7 +44,7 @@ it("sends what is waiting before a click, a key or a change of kind", () => {
   h.c.now({ type: "text", text: "a" });
   h.tick();
   expect(h.sent.map((m) => m.type === "pointer" ? `${m.down === null ? "move" : "down"}${m.xFrac}` : m.type === "wheel" ? `wheel${m.dy}` : m.type))
-    .toEqual(["move0.2", "down0.2", "wheel10", "move0.3", "text"]);
+    .toEqual(["move0.2", "down0.2", "move0.3", "wheel10", "text"]);
   expect(h.frames.length).toBe(0);
 });
 
@@ -54,4 +54,23 @@ it("flush sends what is waiting and a later frame sends nothing twice", () => {
   h.c.flush();
   h.tick();
   expect(h.sent).toEqual([wheel(5)]);
+});
+
+it("scrolling while the mouse moves sends one wheel and one move per frame", () => {
+  const h = harness();
+  for (let i = 1; i <= 10; i++) { h.c.later(wheel(10)); h.c.later(move(i / 100)); }
+  expect(h.sent).toEqual([]);
+  h.tick();
+  expect(h.sent).toEqual([move(0.1), wheel(100)]);
+});
+
+it("keeps a summed wheel within the server's bound", () => {
+  const h = harness();
+  for (let i = 0; i < 5; i++) h.c.later(wheel(4000));
+  h.c.later(wheel(-30000));
+  h.tick();
+  expect(h.sent).toEqual([wheel(-10000)]);
+  h.c.later(wheel(25000));
+  h.tick();
+  expect(h.sent.at(-1)).toEqual(wheel(10000));
 });

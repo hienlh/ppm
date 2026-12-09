@@ -582,6 +582,9 @@ pub async fn ws_upgrade(
                                         let queue = std::sync::Arc::new(input_queue::InputQueue::default());
                                         let (s_in, v_in, q_in) = (s.clone(), handle.clone(), queue.clone());
                                         let worker = tokio::spawn(async move {
+                                            // Closes the queue however the worker ends, a panic included,
+                                            // so the reader's next push fails and the socket closes.
+                                            let _closer = input_queue::CloseOnDrop(q_in.clone());
                                             while let Some(msg) = q_in.next().await {
                                                 s_in.web_browser.on_client_message(&s_in.home, &v_in, msg).await;
                                             }
@@ -610,7 +613,14 @@ pub async fn ws_upgrade(
                                 if input_queue::handled_by_reader(&msg) {
                                     s.web_browser.on_client_message(&s.home, v, msg).await;
                                 } else if let Some((queue, _)) = input.as_ref() {
-                                    queue.push(msg);
+                                    if !queue.push(msg) {
+                                        log_warn!("web-browser", "viewer input stopped being handled (backlog of {} or its task ended); closing the socket", input_queue::MAX_PENDING);
+                                        let _ = socket.send(Message::Close(Some(CloseFrame {
+                                            code: 1011,
+                                            reason: "input backlog".into(),
+                                        }))).await;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -623,7 +633,11 @@ pub async fn ws_upgrade(
         if let Some((queue, worker)) = input {
             // Unsent input is dropped; the message in hand finishes before the viewer goes, as when the loop awaited it.
             queue.close();
-            let _ = worker.await;
+            if let Err(e) = worker.await {
+                if e.is_panic() {
+                    log_error!("web-browser", "viewer input task panicked: {e}");
+                }
+            }
         }
         if let Some(v) = viewer {
             s.web_browser.remove_viewer(&v.id);
