@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   claimSupervisorInstance, dbFileForProfile, handOffSupervisorInstance, holdStartLock,
-  reclaimSupervisorInstance, startLockPath, supervisorLockPath,
+  reclaimSupervisorInstance, startLockPath, supervisorLockHolder, supervisorLockPath,
 } from "../../../src/services/ppm-instance-locks.ts";
 import { processLockHeld, tryHoldProcessLock } from "../../../src/services/process-lock.ts";
 import { killHard, startDriver } from "../../helpers/instance-lock-processes.ts";
@@ -67,6 +67,17 @@ describe("one PPM per database", () => {
     expect(back?.status).toBe("held");
     expect(processLockHeld(supervisorLockPath("ppm.db", dir)).holderPid).toBe(process.pid);
     handOffSupervisorInstance();
+  });
+
+  it("ppm stop --kill finds a supervisor status.json does not name, by the lock it holds", async () => {
+    const own = mkdtempSync(join(dir, "stray-"));
+    expect(await supervisorLockHolder("ppm.db", own)).toBeNull();
+    const stray = startDriver(["supervisor", own, "ppm.db", "0"], own);
+    expect((await stray.line).status).toBe("held");
+    expect(await supervisorLockHolder("ppm.db", own)).toBe(stray.proc.pid);
+    // The pid file beside the lock is only a hint: with no holder, nothing is named, whatever it says.
+    await killHard(stray.proc);
+    expect(await supervisorLockHolder("ppm.db", own)).toBeNull();
   });
 
   it("start lock: the watchdog that took it may call startServer, which asks again; a second starter may not", async () => {

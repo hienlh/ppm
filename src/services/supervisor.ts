@@ -1951,14 +1951,24 @@ async function reapOrphanedTunnels(keepPid: number | null): Promise<void> {
  * supervisor gives back memory a leaking runtime kept (`why` = "memory recycle"): the same handoff,
  * with the same code.
  */
-/** After a failed self-replace this supervisor carries on, holding the one-supervisor lock again. */
+/**
+ * After a failed self-replace this supervisor carries on, holding the one-supervisor lock again.
+ * If a supervisor still holds it (the replacement outlived the kill), that one runs the database:
+ * carrying on beside it would be the two-PPMs case the lock exists to prevent, so this one exits.
+ */
 async function reclaimSupervisorLock(): Promise<void> {
+  let r: Awaited<ReturnType<typeof import("./ppm-instance-locks.ts").reclaimSupervisorInstance>> = null;
   try {
     const { reclaimSupervisorInstance } = await import("./ppm-instance-locks.ts");
-    const r = await reclaimSupervisorInstance();
-    if (r && r.status !== "held") log("WARN", `Could not take the supervisor lock back after a failed self-replace (${r.status === "busy" ? `held by PID ${r.holderPid ?? "unknown"}` : r.message})`);
+    r = await reclaimSupervisorInstance();
   } catch (e) {
     log("WARN", `Could not take the supervisor lock back after a failed self-replace: ${(e as Error).message}`);
+    return;
+  }
+  if (r?.status === "error") log("WARN", `Could not take the supervisor lock back after a failed self-replace (${r.message})`);
+  if (r?.status === "busy") {
+    log("ERROR", `Self-replace: supervisor PID ${r.holderPid ?? "unknown"} holds this database after all — leaving it to run PPM and exiting (PID ${process.pid})`);
+    process.exit(0);
   }
 }
 
@@ -1972,6 +1982,8 @@ async function selfReplace(why: "upgrade" | "memory recycle" = "upgrade"): Promi
   const underLaunchd =
     process.platform === "darwin" && process.env.XPC_SERVICE_NAME === PLIST_LABEL;
   const currentSupervisorPid = process.pid;
+  /** The replacement, once spawned: a failure after that must not leave it running beside this one. */
+  let replacementPid: number | null = null;
 
   try {
     // Prevent spawnServer crash-restart loop from respawning killed children
@@ -2100,6 +2112,7 @@ async function selfReplace(why: "upgrade" | "memory recycle" = "upgrade"): Promi
       env: { ...process.env, [STDIO_IS_LOG_ENV]: "1" } as NodeJS.ProcessEnv,
       windowsHide: true,
     }));
+    replacementPid = proc.pid ?? null;
     const killNewChild = () => { try { if (proc.pid) process.kill(proc.pid); } catch {} };
     let newChildExit: { code: number | null } | null = null;
     proc.once("exit", (code) => { newChildExit = { code }; });
@@ -2146,6 +2159,7 @@ async function selfReplace(why: "upgrade" | "memory recycle" = "upgrade"): Promi
     return { success: false, error };
   } catch (e) {
     log("ERROR", `Self-replace error: ${e}`);
+    if (replacementPid) { try { process.kill(replacementPid); } catch { /* already gone */ } }
     await reclaimSupervisorLock();
     try { unlinkSync(restartingFlag()); } catch {}
     shuttingDown = false;
@@ -2484,7 +2498,23 @@ export async function runSupervisor(opts: {
   {
     const { claimSupervisorInstance, dbFileForProfile } = await import("./ppm-instance-locks.ts");
     const dbFile = dbFileForProfile(opts.profile);
-    const claim = await claimSupervisorInstance(dbFile);
+    let claim = await claimSupervisorInstance(dbFile);
+    // Under systemd or launchd, exiting only makes the manager start this again every few seconds
+    // for as long as the other one runs (Restart=always, KeepAlive). Wait for the lock instead,
+    // holding nothing, and take over when the other supervisor goes.
+    const underServiceManager = (process.platform === "linux" && !!process.env.INVOCATION_ID)
+      || (process.platform === "darwin" && process.env.XPC_SERVICE_NAME === PLIST_LABEL);
+    if (claim.status === "busy" && underServiceManager) {
+      log("WARN", `Another supervisor${claim.holderPid ? ` (PID ${claim.holderPid})` : ""} already runs PPM on ${dbFile} — waiting for it to exit before starting`);
+      while (claim.status === "busy") {
+        // Type=notify gives a start 60 s (TimeoutStartSec): each wait asks for more, so systemd
+        // does not kill and restart this while it waits. No-op off systemd.
+        await sdNotify(`EXTEND_TIMEOUT_USEC=${90_000_000}`);
+        await sdNotify("STATUS=Waiting for another PPM supervisor on this database to exit");
+        claim = await claimSupervisorInstance(dbFile, 60_000);
+      }
+      log("INFO", `The other supervisor exited — this one (PID ${process.pid}) starts PPM on ${dbFile}`);
+    }
     if (claim.status === "busy") {
       log("ERROR", `Another supervisor${claim.holderPid ? ` (PID ${claim.holderPid})` : ""} already runs PPM on ${dbFile} — this one (PID ${process.pid}) exits without starting anything`);
       process.exit(0);

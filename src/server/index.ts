@@ -572,12 +572,28 @@ export async function startServer(options: {
     // 09/12/2026, which `ppm stop` could not see): starting would make a second PPM.
     {
       const { processLockHeld } = await import("../services/process-lock.ts");
-      let recordedSupervisor: unknown = null;
-      try { recordedSupervisor = JSON.parse(readFileSync(statusFile, "utf-8")).supervisorPid; } catch { /* none */ }
-      const sup = processLockHeld(supervisorLockPath(dbFile));
-      if (sup.held && (sup.holderPid === null || sup.holderPid !== recordedSupervisor)) {
+      const { SUPERVISOR_LOCK_WAIT_MS } = await import("../services/ppm-instance-locks.ts");
+      const recorded = (): { supervisorPid?: unknown; state?: unknown } => {
+        try { return JSON.parse(readFileSync(statusFile, "utf-8")); } catch { return {}; }
+      };
+      const unnamed = () => {
+        const sup = processLockHeld(supervisorLockPath(dbFile));
+        return sup.held && (sup.holderPid === null || sup.holderPid !== recorded().supervisorPid) ? sup : null;
+      };
+      // A supervisor just stopped (`ppm down && ppm start`) or just handed over in a self-replace
+      // is gone, or named in status.json, within moments.
+      let sup = unnamed();
+      for (const until = Date.now() + SUPERVISOR_LOCK_WAIT_MS; sup && Date.now() < until;) {
+        await Bun.sleep(500);
+        sup = unnamed();
+      }
+      if (sup && recorded().state === "upgrading") {
+        console.log(`\n  PPM is being upgraded (new supervisor${sup.holderPid ? ` PID ${sup.holderPid}` : ""}). Check 'ppm status' in a moment.\n`);
+        process.exit(0);
+      }
+      if (sup) {
         console.error(`\n  ✗  A PPM supervisor${sup.holderPid ? ` (PID ${sup.holderPid})` : ""} is already running on ${dbFile}, but status.json does not name it.`);
-        console.error(`     Stop that process first; starting another would run PPM twice on one database.\n`);
+        console.error(`     Starting another would run PPM twice on one database. 'ppm stop --kill' stops it too.\n`);
         process.exit(1);
       }
     }

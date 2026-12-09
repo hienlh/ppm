@@ -16,6 +16,8 @@ import { commitExhausted, describeCommit, type SystemCommit } from "../system-co
  */
 
 const STATE_FILE = "watchdog-state.json";
+/** The longest one watchdog run may take (it holds the start lock meanwhile). */
+const WATCHDOG_RUN_LIMIT_MS = 5 * 60_000;
 /** Image names a live supervisor runs under: Bun from source, the compiled `ppm` binary. */
 const SUPERVISOR_IMAGES = new Set(["bun", "ppm"]);
 
@@ -162,6 +164,12 @@ async function startPpm(dir: string, status: Record<string, unknown> | null, dec
 
 /** The process entry: one run, then exit (a start leaves PPM running detached, as `ppm start` does). */
 export async function ensureSupervisorMain(): Promise<never> {
+  // A run holds the start lock until it exits: one that hung would keep every later run from
+  // starting PPM. A real start takes under a minute (`startServer` waits 10 s, then 35 s for a URL).
+  setTimeout(() => {
+    try { logLine(getPpmDir(), "ERROR", "watchdog run did not finish within 5 minutes — exiting so the next run can start PPM"); } catch { /* none */ }
+    process.exit(1);
+  }, WATCHDOG_RUN_LIMIT_MS).unref();
   try {
     await runEnsureSupervisor();
     process.exit(0);

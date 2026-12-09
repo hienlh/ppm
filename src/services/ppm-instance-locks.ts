@@ -59,6 +59,25 @@ export function handOffSupervisorInstance(): void {
   supervisorLock = null;
 }
 
+/** Image names a live supervisor runs under: Bun from source, the compiled `ppm` binary. */
+const SUPERVISOR_IMAGES = new Set(["bun", "ppm"]);
+
+/**
+ * The supervisor holding `dbFile`'s lock, when it is a live process under a supervisor's image —
+ * the one `ppm stop --kill` must also stop when status.json names another (or none). Null when
+ * nobody holds the lock, the holder is this process, or its pid cannot be confirmed (a pid file
+ * left by an earlier holder must never get an unrelated process killed).
+ */
+export async function supervisorLockHolder(dbFile: string, dir?: string): Promise<number | null> {
+  const { processLockHeld } = await import("./process-lock.ts");
+  const h = processLockHeld(supervisorLockPath(dbFile, dir));
+  if (!h.held || !h.holderPid || h.holderPid === process.pid) return null;
+  try { process.kill(h.holderPid, 0); } catch { return null; }
+  const { readProcessList } = await import("./process-tree-memory.ts");
+  const p = (await readProcessList(h.holderPid))?.find((x) => x.pid === h.holderPid);
+  return p && SUPERVISOR_IMAGES.has(p.name) ? h.holderPid : null;
+}
+
 /**
  * Self-replace failed and this supervisor carries on: it takes the lock back, waiting for the
  * replacement it just killed to let go of it. Null when it never let go.
