@@ -49,7 +49,7 @@ export function AccountUsageBar({ label, pct, reset, resetsAt }: {
             />
           )}
         </div>
-        <span className={`text-xs font-medium tabular-nums text-right w-10${pct != null ? pctColor(pct) : "text-text-subtle"}`}>
+        <span className={`text-xs font-medium tabular-nums w-10 text-right ${pct != null ? pctColor(pct) : "text-text-subtle"}`}>
           {pct != null ? `${pct}%` : "—"}
         </span>
       </div>

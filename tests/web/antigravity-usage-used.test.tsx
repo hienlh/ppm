@@ -80,6 +80,13 @@ describe("Antigravity rows read what is used", () => {
       "bg-warning", "bg-success", "bg-error", "bg-error",
     ]);
     expect(fills.map((f) => f.style.width)).toEqual(["70%", "69%", "90%", "100%"]);
+    // The figure beside each bar: a fixed width, and the same colour as the bar.
+    const figures = [...view.container.querySelectorAll<HTMLElement>("[data-testid=account-usage-bar] span.tabular-nums")];
+    expect(figures.map((f) => f.textContent)).toEqual(["70%", "69%", "90%", "100%"]);
+    for (const f of figures) expect(f.classList.contains("w-10")).toBe(true);
+    expect(figures.map((f) => [...f.classList].find((c) => /^text-(success|warning|error)$/.test(c)))).toEqual([
+      "text-warning", "text-success", "text-error", "text-error",
+    ]);
   });
 });
 
