@@ -1,9 +1,9 @@
 /**
- * Antigravity's quota as the Antigravity app shows it: what is LEFT of each group's weekly and
- * five-hour window, with when it refills. Before, PPM showed what was used under the same labels,
- * so a Gemini week 1% used read "1%" where the app reads "99%". And the chat footer's ring follows
- * the quota group of the model the chat runs on: a chat on Claude Opus reads "Claude and GPT
- * models", not Gemini's.
+ * Antigravity's quota reads the way Claude's and Codex's do: the share USED, the bar filling up,
+ * green below 70%, yellow from 70%, red from 90%, with when it refills. (It used to say "99% left"
+ * with a bar that shrank, beside two panels that fill.) And the chat footer's ring follows the
+ * quota group of the model the chat runs on: a chat on Claude Opus reads "Claude and GPT models",
+ * not Gemini's.
  */
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { installDom, mount, uninstallDom, type Mounted } from "./helpers/react-dom";
@@ -41,29 +41,52 @@ function rows(container: HTMLElement): string[] {
     (el.textContent ?? "").replace(/\s+/g, " ").trim());
 }
 
-describe("Antigravity rows read what is left", () => {
+describe("Antigravity rows read what is used", () => {
   it("shows both groups, each week and five hours, as the app does", async () => {
     view = await mount(<TooltipProvider><AntigravityBucketRows usage={usage()} /></TooltipProvider>);
     const r = rows(view.container);
     expect(r).toHaveLength(4);
     expect(r[0]).toContain("Gemini · Weekly");
-    expect(r[0]).toContain("99% left");
+    expect(r[0]).toMatch(/[^\d]1%$/);
     expect(r[0]).toContain("6d 11h");
     expect(r[1]).toContain("Gemini · 5-Hour");
-    expect(r[1]).toContain("97% left");
+    expect(r[1]).toMatch(/[^\d]3%$/);
     expect(r[1]).toContain("40m");
     expect(r[2]).toContain("Claude and GPT models · Weekly");
-    expect(r[2]).toContain("100% left");
+    expect(r[2]).toMatch(/[^\d]0%$/);
     expect(r[3]).toContain("Claude and GPT models · 5-Hour");
-    expect(r[3]).toContain("100% left");
+    expect(r[3]).toMatch(/[^\d]0%$/);
+    for (const row of r) expect(row).not.toContain("left");
     // A window nobody has used has not started: no refill time, as in the app.
     expect(r[2]).not.toContain("↻");
   });
 
-  it("fills the bar with what is left", async () => {
+  it("fills the bar with what is used", async () => {
     view = await mount(<TooltipProvider><AntigravityBucketRows usage={usage()} /></TooltipProvider>);
     const fill = view.container.querySelector<HTMLElement>("[data-testid=account-usage-bar] [style]");
-    expect(fill?.style.width).toBe("99%");
+    expect(fill?.style.width).toBe("1%");
+  });
+
+  it("colours like Claude and Codex: green, yellow from 70%, red from 90%", async () => {
+    const u = usage();
+    u.session = bucket(0.69, at(40 * MIN), 5);
+    u.weekly = bucket(0.7, at(40 * MIN), 168);
+    u.weeklyScoped[0] = { ...u.weeklyScoped[0], utilization: 0.9, resetsAt: at(40 * MIN) };
+    u.weeklyScoped[1] = { ...u.weeklyScoped[1], utilization: 1, resetsAt: at(40 * MIN) };
+    view = await mount(<TooltipProvider><AntigravityBucketRows usage={u} /></TooltipProvider>);
+    const fills = [...view.container.querySelectorAll<HTMLElement>("[data-testid=account-usage-bar] [style]")];
+    // Weekly first, then 5-Hour, per group.
+    expect(fills.map((f) => f.className.match(/bg-(success|warning|error)/)?.[0])).toEqual([
+      "bg-warning", "bg-success", "bg-error", "bg-error",
+    ]);
+    expect(fills.map((f) => f.style.width)).toEqual(["70%", "69%", "90%", "100%"]);
+    // The figure beside each bar: a fixed width, and the same colour as the bar.
+    const figures = [...view.container.querySelectorAll<HTMLElement>("[data-testid=account-usage-bar] span.tabular-nums")];
+    expect(figures.map((f) => f.textContent)).toEqual(["70%", "69%", "90%", "100%"]);
+    for (const f of figures) expect(f.classList.contains("w-10")).toBe(true);
+    expect(figures.map((f) => [...f.classList].find((c) => /^text-(success|warning|error)$/.test(c)))).toEqual([
+      "text-warning", "text-success", "text-error", "text-error",
+    ]);
   });
 });
 
@@ -90,8 +113,8 @@ describe("the footer ring follows the chat's model", () => {
     }
   });
 
-  it("the ring says what is left", async () => {
-    view = await mount(<UsageWindow label="5h" pct={3} left />);
-    expect(view.container.textContent).toBe("5h97% left");
+  it("the ring says what is used", async () => {
+    view = await mount(<UsageWindow label="5h" pct={3} />);
+    expect(view.container.textContent).toBe("5h3%");
   });
 });
