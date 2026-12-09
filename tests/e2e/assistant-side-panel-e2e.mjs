@@ -188,7 +188,8 @@ try {
       assert.equal(headLine, editorLine, `the head's line continues the tab bar's (${headLine} vs ${editorLine})`);
       pass("desktop", "the head's line meets the tab bar's", `y=${headLine}`);
       const g = await chipRowGaps(page);
-      assert.deepEqual([g.above, g.below], [8, 8], `8px above and below the row's chip on a desktop (${JSON.stringify(g)})`);
+      assert.deepEqual([g.chipHeight, g.above, g.below], [28, 8, 8], `a 28px chip, 8px above and below it on a desktop (${JSON.stringify(g)})`);
+      pass("desktop", "the manager chip row's chip is 28px, 8px off both lines", JSON.stringify(g));
     }
 
     await page.locator(COMPOSER).press(`${MOD}+j`);
