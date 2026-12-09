@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
+import { windowsCommandLine } from "./windows-command-line-quote.ts";
 
 export interface AutoStartConfig {
   port: number;
@@ -202,14 +203,27 @@ export function buildWatchdogCommand(): string[] {
 /** Bumped whenever the task's definition changes; a task registered by an older one is re-registered. */
 export const WINDOWS_TASK_VERSION = 2;
 
-/** Windows VBScript wrapper: runs the watchdog check hidden (no console window flashes every 2 minutes). */
+/**
+ * Windows VBScript wrapper: runs the watchdog check hidden (no console window flashes every 2 minutes).
+ * Each argument is quoted for the child: an npm install under a user name with a space puts
+ * `index.ts` at `C:\Users\Games Room\…`, which unquoted reached bun as `C:\Users\Games`.
+ */
 export function generateVbsWrapper(cmd: string[] = buildWatchdogCommand()): string {
   const exe = cmd[0]!;
-  const args = cmd.slice(1).join(" ");
+  const args = windowsCommandLine(cmd.slice(1));
   return `Set objShell = CreateObject("WScript.Shell")
 objShell.Run """${exe.replace(/\\/g, "\\\\")}""` +
     ` ${args.replace(/"/g, '""')}", 0, False
 `;
+}
+
+/**
+ * The wrapper's bytes as Windows Script Host reads them: UTF-16LE with a BOM. A file without a
+ * BOM is read in the ANSI code page, so a path with a character outside it (`C:\Users\Hiền`,
+ * `O’Brien`, an emoji) reached wscript mangled, and the task never started PPM, silently.
+ */
+export function encodeVbsFile(text: string): Buffer {
+  return Buffer.from(`\ufeff${text}`, "utf16le");
 }
 
 export function getVbsPath(): string {
@@ -233,8 +247,16 @@ export function buildRegDeleteCommand(): string[] {
 /**
  * The account the task runs as, and whose logon fires it — `DOMAIN\user`, or
  * bare user name when the machine reports no domain.
+ *
+ * `accountName` is the name Windows itself gives the signed-in account
+ * (`readWindowsAccountName`), and wins whenever it is known. The environment is
+ * only the fallback, because it can name a domain the account is not in: over
+ * SSH on a machine in a workgroup, `USERDOMAIN` is the workgroup ("WORKGROUP"),
+ * and schtasks refuses `WORKGROUP\user` with "No mapping between account names
+ * and security IDs" — the account is `<COMPUTERNAME>\user`.
  */
-export function getCurrentWindowsUserId(): string {
+export function getCurrentWindowsUserId(accountName?: string): string {
+  if (accountName?.includes("\\")) return accountName;
   const user = process.env.USERNAME ?? "";
   const domain = process.env.USERDOMAIN ?? process.env.COMPUTERNAME ?? "";
   return domain ? `${domain}\\${user}` : user;

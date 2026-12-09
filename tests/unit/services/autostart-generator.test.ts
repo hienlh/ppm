@@ -3,6 +3,7 @@ import {
   generatePlist,
   generateSystemdService,
   generateVbsWrapper,
+  encodeVbsFile,
   buildWatchdogCommand,
   buildRegDeleteCommand,
   buildSchtasksCreateCommand,
@@ -21,7 +22,9 @@ import {
   isCompiledBinary,
   resolveBunPath,
 } from "../../../src/services/autostart-generator.ts";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 
 const isWindows = process.platform === "win32";
 
@@ -235,6 +238,45 @@ describe("generateVbsWrapper", () => {
     const vbs = generateVbsWrapper(["C:\\b\\bun.exe", "run", "C:\\p\\index.ts", "__ensure_supervisor__"]);
     expect(vbs).toContain('objShell.Run """C:\\\\b\\\\bun.exe"" run C:\\p\\index.ts __ensure_supervisor__", 0, False');
   });
+
+  test("quotes an argument with a space (an npm install under a user name like 'Games Room')", () => {
+    const vbs = generateVbsWrapper([
+      "C:\\Users\\Games Room\\.bun\\bin\\bun.exe", "run",
+      "C:\\Users\\Games Room\\.bun\\install\\global\\node_modules\\@hienlh\\ppm\\src\\index.ts",
+      "__ensure_supervisor__",
+    ]);
+    // VBScript doubles each quote inside its string literal.
+    expect(vbs).toContain(
+      ' run ""C:\\Users\\Games Room\\.bun\\install\\global\\node_modules\\@hienlh\\ppm\\src\\index.ts"" __ensure_supervisor__", 0, False',
+    );
+  });
+
+  test("is written as UTF-16LE with a BOM, which Windows Script Host reads whatever the code page", () => {
+    const bytes = encodeVbsFile("Run \"C:\\Users\\Hiền\"");
+    expect([...bytes.subarray(0, 2)]).toEqual([0xff, 0xfe]);
+    expect(bytes.subarray(2).toString("utf16le")).toBe("Run \"C:\\Users\\Hiền\"");
+  });
+
+  // A user folder with a space ("Games Room"), and one outside the ANSI code page ("Hiền",
+  // "O’Brien", an emoji): a wrapper read without a BOM handed wscript a mangled path.
+  test.skipIf(process.platform !== "win32").each([["ppm vbs test "], ["ppm vbs Hiền O’Brien 😀 "]])(
+    "on Windows, the wrapper hands bun the script path intact (%s)", async (prefix) => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const script = join(dir, "probe script.ts");
+    const out = join(dir, "argv.json");
+    const vbsPath = join(dir, "run-ppm.vbs");
+    writeFileSync(script, `require("node:fs").writeFileSync(process.argv[2], JSON.stringify(process.argv.slice(3)));\n`);
+    try {
+      writeFileSync(vbsPath, encodeVbsFile(generateVbsWrapper([process.execPath, "run", script, out, "__ensure_supervisor__"])));
+      const r = Bun.spawnSync({ cmd: ["wscript.exe", "//B", "//Nologo", vbsPath], stdout: "ignore", stderr: "ignore" });
+      expect(r.exitCode).toBe(0);
+      const deadline = Date.now() + 20_000;
+      while (!existsSync(out) && Date.now() < deadline) await Bun.sleep(100);
+      expect(JSON.parse(readFileSync(out, "utf8"))).toEqual(["__ensure_supervisor__"]);
+    } finally {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* bun may still be exiting */ }
+    }
+  }, 30_000);
 });
 
 describe("buildWatchdogCommand", () => {
@@ -344,6 +386,22 @@ describe("getCurrentWindowsUserId", () => {
     process.env.USERNAME = "alice";
     process.env.USERDOMAIN = "MYPC";
     expect(getCurrentWindowsUserId()).toBe("MYPC\\alice");
+  });
+
+  test("prefers the account name Windows reports over a workgroup in USERDOMAIN (SSH on a workgroup machine)", () => {
+    process.env.USERNAME = "Games Room";
+    process.env.USERDOMAIN = "WORKGROUP";
+    process.env.COMPUTERNAME = "MININT-HQAFGNS";
+    expect(getCurrentWindowsUserId("MININT-HQAFGNS\\Games Room")).toBe("MININT-HQAFGNS\\Games Room");
+    expect(generateTaskXml("C:\\x\\run-ppm.vbs", getCurrentWindowsUserId("MININT-HQAFGNS\\Games Room")))
+      .not.toContain("WORKGROUP");
+  });
+
+  test("falls back to the environment when the account name is unknown", () => {
+    process.env.USERNAME = "alice";
+    process.env.USERDOMAIN = "MYPC";
+    expect(getCurrentWindowsUserId(undefined)).toBe("MYPC\\alice");
+    expect(getCurrentWindowsUserId("alice")).toBe("MYPC\\alice");
   });
 
   test("falls back to the computer name when no domain is set", () => {

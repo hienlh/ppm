@@ -810,8 +810,11 @@ export async function startServer(options: {
       process.exit(1);
     }
 
-    // Pre-download cloudflared if --share (so supervisor doesn't need to)
-    if (options.share) {
+    // Pre-download cloudflared when this start will run a tunnel (so the supervisor doesn't need
+    // to). With `tunnel.enabled` off nothing runs it, so nothing is downloaded; switching the
+    // tunnel on later downloads it then (`spawnTunnel` in the supervisor).
+    const { tunnelSharingWanted } = await import("../services/named-tunnel/named-tunnel-config.ts");
+    if (tunnelSharingWanted(options.share, configService.get("tunnel"))) {
       console.log("  Ensuring cloudflared is available...");
       const { ensureCloudflared } = await import("../services/cloudflared.service.ts");
       await ensureCloudflared();

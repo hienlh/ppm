@@ -4,6 +4,31 @@ set -e
 REPO="hienlh/ppm"
 INSTALL_DIR="${PPM_INSTALL_DIR:-$HOME/.ppm/bin}"
 
+# Fails unless the archive's SHA-256 is the one SHA256SUMS lists for its name.
+# A missing entry is a failure too: an archive nothing vouches for is never installed.
+# Usage: ppm_verify_sha256 <archive> <SHA256SUMS file> <file name>
+ppm_verify_sha256() {
+  expected=$(tr -d '\r' < "$2" | awk -v f="$3" '
+    { n = $2; sub(/^\*/, "", n) }
+    n == f && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ { print tolower($1); exit }
+  ')
+  if [ -z "$expected" ]; then
+    echo "SHA256SUMS has no entry for $3"; return 1
+  fi
+  # Hashed from stdin: given a file name with a backslash, sha256sum prefixes the hash with "\".
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum < "$1" | cut -d' ' -f1)
+  elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 < "$1" | cut -d' ' -f1)
+  else
+    echo "Neither sha256sum nor shasum is available to verify the download"; return 1
+  fi
+  actual=$(echo "$actual" | tr 'A-F' 'a-f')
+  if [ "$actual" != "$expected" ]; then
+    echo "checksum mismatch for $3: expected $expected, got $actual"; return 1
+  fi
+}
+
 # Detect OS
 OS="$(uname -s)"
 case "$OS" in
@@ -55,6 +80,21 @@ echo "Downloading ${ARTIFACT}.tar.gz..."
 mkdir -p "$INSTALL_DIR"
 TMPFILE=$(mktemp)
 curl -fSL# -o "$TMPFILE" "$URL"
+# Verify the archive against the release's SHA256SUMS before anything is extracted
+SUMSFILE=$(mktemp)
+if ! curl -fsSL -o "$SUMSFILE" "https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS"; then
+  rm -f "$TMPFILE" "$SUMSFILE"
+  echo "Could not download SHA256SUMS for ${TAG}. Nothing was installed."
+  exit 1
+fi
+if ! VERIFY_MSG=$(ppm_verify_sha256 "$TMPFILE" "$SUMSFILE" "${ARTIFACT}.tar.gz"); then
+  rm -f "$TMPFILE" "$SUMSFILE"
+  echo "Checksum verification failed: ${VERIFY_MSG}"
+  echo "Nothing was installed."
+  exit 1
+fi
+rm -f "$SUMSFILE"
+echo "Checksum OK"
 # Extract binary + web/ into install dir
 tar -xzf "$TMPFILE" -C "$INSTALL_DIR"
 rm -f "$TMPFILE"

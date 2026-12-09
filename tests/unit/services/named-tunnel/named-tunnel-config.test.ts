@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test";
-import { resolveTunnelConfig, maskToken } from "../../../../src/services/named-tunnel/named-tunnel-config.ts";
+import { resolveTunnelConfig, maskToken, tunnelSharingWanted } from "../../../../src/services/named-tunnel/named-tunnel-config.ts";
 
 const FULL_NAMED = {
   mode: "named",
@@ -95,5 +95,35 @@ describe("resolveTunnelConfig — master switch", () => {
   test("a non-boolean `enabled` is ignored rather than coerced", () => {
     expect(resolveTunnelConfig({ mode: "quick", enabled: "false" }).enabled).toBe(true);
     expect(resolveTunnelConfig({ mode: "quick", enabled: 0 }).enabled).toBe(true);
+  });
+});
+
+describe("tunnelSharingWanted", () => {
+  test("is false with the tunnel switched off, so `ppm start` downloads no cloudflared", () => {
+    expect(tunnelSharingWanted(true, { mode: "quick", enabled: false })).toBe(false);
+    expect(tunnelSharingWanted(true, JSON.stringify({ mode: "quick", enabled: false }))).toBe(false);
+    expect(tunnelSharingWanted(true, { ...FULL_NAMED, enabled: false })).toBe(false);
+  });
+
+  test("is true with the tunnel on, and for a row older than the switch", () => {
+    expect(tunnelSharingWanted(true, { mode: "quick", enabled: true })).toBe(true);
+    expect(tunnelSharingWanted(true, { ...FULL_NAMED, enabled: true })).toBe(true);
+    expect(tunnelSharingWanted(true, undefined)).toBe(true);
+  });
+
+  test("is false without the share flag", () => {
+    expect(tunnelSharingWanted(false, { mode: "quick", enabled: true })).toBe(false);
+    expect(tunnelSharingWanted(undefined, { mode: "quick", enabled: true })).toBe(false);
+  });
+
+  test("gates the cloudflared download in `ppm start`", async () => {
+    // startServer cannot run in a unit test; this pins that its download sits behind the check.
+    const src = await Bun.file(new URL("../../../../src/server/index.ts", import.meta.url)).text();
+    const gate = src.indexOf("if (tunnelSharingWanted(options.share, configService.get(\"tunnel\"))) {");
+    const download = src.indexOf("await ensureCloudflared();");
+    expect(gate).toBeGreaterThan(-1);
+    expect(download).toBeGreaterThan(gate);
+    // No block closes between the check and the download.
+    expect(src.slice(gate, download)).not.toMatch(/^\s*}\s*$/m);
   });
 });

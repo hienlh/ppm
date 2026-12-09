@@ -7,6 +7,21 @@ $Repo = "hienlh/ppm"
 $InstallDir = if ($env:PPM_INSTALL_DIR) { $env:PPM_INSTALL_DIR } else { "$env:USERPROFILE\.ppm\bin" }
 $Artifact = "ppm-windows-x64.exe"
 
+# Throws unless the archive's SHA-256 is the one the release's SHA256SUMS lists for $FileName.
+# A missing entry is a failure too: an archive nothing vouches for is never installed.
+function Assert-PpmChecksum([string]$ArchivePath, [string]$SumsText, [string]$FileName) {
+    $Expected = $null
+    foreach ($Line in $SumsText -split "`r?`n") {
+        if ($Line.Trim() -match '^([0-9a-fA-F]{64})\s+\*?(.+)$' -and $Matches[2].Trim() -eq $FileName) {
+            $Expected = $Matches[1].ToLower()
+            break
+        }
+    }
+    if (-not $Expected) { throw "SHA256SUMS has no entry for $FileName" }
+    $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $ArchivePath).Hash.ToLower()
+    if ($Actual -ne $Expected) { throw "checksum mismatch for ${FileName}: expected $Expected, got $Actual" }
+}
+
 Write-Host "Detected: windows/x64"
 
 # Check current version
@@ -45,6 +60,24 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Try installing via: bunx @hienlh/ppm start"
     exit 1
 }
+# Verify the archive against the release's SHA256SUMS before anything is extracted
+$TmpSums = "$env:TEMP\ppm-install-SHA256SUMS"
+& curl.exe -fsSL --ssl-no-revoke -o $TmpSums "https://github.com/$Repo/releases/download/$Tag/SHA256SUMS"
+if ($LASTEXITCODE -ne 0) {
+    Remove-Item $TmpZip, $TmpSums -ErrorAction SilentlyContinue
+    Write-Host "Could not download SHA256SUMS for $Tag. Nothing was installed."
+    exit 1
+}
+try {
+    Assert-PpmChecksum $TmpZip (Get-Content -Raw -LiteralPath $TmpSums) "${Archive}.zip"
+} catch {
+    Remove-Item $TmpZip, $TmpSums -ErrorAction SilentlyContinue
+    Write-Host "Checksum verification failed: $($_.Exception.Message)"
+    Write-Host "Nothing was installed."
+    exit 1
+}
+Remove-Item $TmpSums -ErrorAction SilentlyContinue
+Write-Host "Checksum OK"
 # Extract ppm.exe + web/ into install dir
 $TmpDir = "$env:TEMP\ppm-extract"
 Remove-Item $TmpDir -Recurse -ErrorAction SilentlyContinue
