@@ -99,22 +99,31 @@ if (listed.exitCode !== 0 || !out.includes("Hello from the install test") || /WA
 if (!existsSync("/scratch/home/ppm-rs/sdk-host-cli/sdk-host/bunfig.toml")) fail("the CLI started no SDK host of its own");
 console.log("PASS the SDK host runs from the installed app/ with the npm-installed SDK; ppm chat list goes through it");
 
-// 3. A released build has updates off however it is started: PPM_RS_TEST_NPM_PACKAGE is set and every HTTPS request
-// goes through this recorder, yet the check asks nothing and the upgrade is refused before any download.
-let proxied = 0;
+// 3. A released build reads its own package and nothing else, however it is started: PPM_RS_TEST_NPM_PACKAGE is set
+// and every HTTPS request goes through this recorder, which answers none of them. The check asks registry.npmjs.org
+// only, finds nothing, and the upgrade stops there, before any download or install.
+const asked = [];
 const recorder = Bun.listen({
   hostname: "127.0.0.1",
   port: Number(process.env.PROXY_PORT),
-  socket: { open(s) { proxied++; s.end(); }, data() {} },
+  socket: {
+    data(s, chunk) {
+      asked.push(chunk.toString().split("\r\n")[0]);
+      s.end();
+    },
+  },
 });
 const check = await fetch(`${base}/api/upgrade?refresh=1`, { headers: auth });
 const status = await check.json();
 const answer = status.data ?? status;
 if (check.status !== 200 || answer.availableVersion !== null) fail("the update check found something", status);
+if (answer.installMethod !== "npm") fail("an npm install does not say so", answer);
 const applied = await fetch(`${base}/api/upgrade/apply`, { method: "POST", headers: auth });
 const refusal = await applied.json();
-if (applied.status === 200 || !String(refusal.error).startsWith("Updates are off")) fail("the upgrade was not refused as off", refusal);
+if (applied.status === 200 || refusal.error !== "Already on latest version") fail("the upgrade went past the check", refusal);
 await Bun.sleep(200);
 recorder.stop(true);
-if (proxied !== 0) fail(`the server made ${proxied} outbound HTTPS connection(s)`);
-console.log("PASS updates stay off in a released build even with PPM_RS_TEST_NPM_PACKAGE set");
+if (asked.length === 0) fail("the update check asked nothing");
+const elsewhere = asked.filter((line) => !line.startsWith("CONNECT registry.npmjs.org:443 "));
+if (elsewhere.length) fail("the server reached past registry.npmjs.org", elsewhere);
+console.log(`PASS a released build asks only registry.npmjs.org (${asked.length} connection(s)), even with PPM_RS_TEST_NPM_PACKAGE set`);

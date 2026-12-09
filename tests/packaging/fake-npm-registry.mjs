@@ -3,12 +3,17 @@
 // <name>` resolves the main package, its platform package and its dependencies the way it does against the real
 // registry, with no network. Anything it does not hold is a 404 (npm skips an optional dependency it cannot get).
 //
-//   bun tests/packaging/fake-npm-registry.mjs <tarball dir> <port>
+//   bun tests/packaging/fake-npm-registry.mjs <tarball dir> <port> [--writable]
+//
+// `--writable` (npm-publish.sh's test) also takes `npm publish`: a PUT with a bearer token adds the version and moves
+// the dist-tag it names, a version it already has is refused as the real registry refuses it (403), and every publish
+// is logged as `published <name>@<version> <tag>` on stdout, in order.
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const [dir, port] = process.argv.slice(2);
+const [dir, port, mode] = process.argv.slice(2);
+const writable = mode === "--writable";
 const packuments = new Map();
 const tarballs = new Map();
 
@@ -33,8 +38,9 @@ for (const file of readdirSync(dir).filter((f) => f.endsWith(".tgz"))) {
 Bun.serve({
   hostname: "127.0.0.1",
   port: Number(port),
-  fetch(req) {
+  async fetch(req) {
     const path = decodeURIComponent(new URL(req.url).pathname);
+    if (req.method === "PUT" && writable) return publish(path.slice(1), req);
     if (tarballs.has(path)) return new Response(tarballs.get(path), { headers: { "content-type": "application/octet-stream" } });
     const doc = packuments.get(path.slice(1));
     if (doc) return Response.json(doc);
@@ -42,3 +48,32 @@ Bun.serve({
   },
 });
 console.log(`fake registry on ${port}: ${[...packuments.keys()].join(", ")}`);
+
+async function publish(name, req) {
+  const refuse = (status, error) => Response.json({ error }, { status });
+  if (!/^Bearer \S+$/.test(req.headers.get("authorization") ?? "")) return refuse(401, "no token");
+  const body = await req.json();
+  const [tag, version] = Object.entries(body["dist-tags"] ?? {})[0] ?? [];
+  const manifest = body.versions?.[version];
+  const [file, attachment] = Object.entries(body._attachments ?? {})[0] ?? [];
+  if (body.name !== name || !manifest || !attachment) return refuse(400, "not a publish");
+  const doc = packuments.get(name) ?? { name, versions: {}, "dist-tags": {} };
+  if (doc.versions[version]) return refuse(403, `You cannot publish over the previously published versions: ${version}.`);
+  const bytes = Buffer.from(attachment.data, "base64");
+  const tarball = `/-/${file.replace(/^.*\//, "")}`;
+  tarballs.set(tarball, bytes);
+  doc.versions[version] = {
+    ...manifest,
+    dist: {
+      ...manifest.dist,
+      tarball: `http://127.0.0.1:${port}${tarball}`,
+      integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+    },
+  };
+  doc["dist-tags"][tag] = version;
+  // The registry gives a package its `latest` on its first publish, whatever tag that publish named.
+  doc["dist-tags"].latest ??= version;
+  packuments.set(name, doc);
+  console.log(`published ${name}@${version} ${tag}`);
+  return Response.json({ ok: true }, { status: 201 });
+}

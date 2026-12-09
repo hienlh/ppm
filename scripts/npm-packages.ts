@@ -23,7 +23,10 @@
 // scratch folder with an empty npm user config. Publishing waits for anh's OK on a card.
 //
 //   bun scripts/npm-packages.ts --bin linux-x64=target/release/ppm-server \
-//       [--walk linux-x64=target/release/ppm-walk] [--bin win32-x64=…] [--web dist/web] [--out DIR] [--dry-run]
+//       [--walk linux-x64=target/release/ppm-walk] [--bin win32-x64=…] [--web dist/web] [--out DIR] [--dry-run | --pack]
+//
+// `--pack` (with `--out`) packs the packages into `<out>/tarballs` as `--dry-run` does: the tarballs the publish
+// workflow publishes, with `scripts/npm-publish.sh`.
 //
 // `--stage` (with `--out`, never with `--dry-run`) makes each platform folder a release folder that runs as it is, the
 // way one is staged under ~/.local/share/ppm-rs-release/: npm is not there to install the main package's dependency,
@@ -91,6 +94,7 @@ function parseArgs(argv: string[]) {
   let out: string | null = null;
   let dryRun = false;
   let stage = false;
+  let packOut = false;
   const pair = (flag: string, value: string | undefined): [Platform, string] => {
     const m = value?.match(/^([a-z0-9]+-[a-z0-9]+)=(.+)$/);
     if (!m || !(m[1] in PLATFORMS)) {
@@ -105,6 +109,7 @@ function parseArgs(argv: string[]) {
     else if (a === "--web") web = resolve(argv[++i]);
     else if (a === "--out") out = resolve(argv[++i]);
     else if (a === "--dry-run") dryRun = true;
+    else if (a === "--pack") packOut = true;
     else if (a === "--stage") stage = true;
     else throw new Error(`unknown argument ${a}`);
   }
@@ -113,7 +118,8 @@ function parseArgs(argv: string[]) {
   for (const [p, bin] of bins) requireReleasableBinary(bin, `--bin ${p}`);
   if (!out && !dryRun) throw new Error("--out is required unless --dry-run (which packs into a scratch folder)");
   if (stage && (dryRun || !out)) throw new Error("--stage lays out release folders: it needs --out and cannot be a --dry-run (packages never carry the SDK)");
-  return { bins, walks, web, out, dryRun, stage };
+  if (packOut && (!out || stage)) throw new Error("--pack packs the packages into <out>/tarballs: it needs --out and cannot be a --stage");
+  return { bins, walks, web, out, dryRun, stage, pack: packOut };
 }
 
 function requireFile(path: string, what: string) {
@@ -355,6 +361,11 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
     version,
     license: "SEE LICENSE IN LICENSE",
     homepage: "https://github.com/hienlh/ppm",
+    // npm checks a provenance statement against this: the publish workflow runs in hienlh/ppm, and a package whose
+    // `repository.url` names another repository (or none) is refused (E422).
+    repository: { type: "git", url: "git+https://github.com/hienlh/ppm.git" },
+    // A scoped package is private on its first publish unless told otherwise.
+    publishConfig: { access: "public" },
   };
 
   for (const p of platforms) {
@@ -460,9 +471,9 @@ if (import.meta.main) {
     if (laid.missing.length) console.log(`not built (left out of optionalDependencies): ${laid.missing.join(", ")}`);
     if (laid.noWalk.length) console.log(`no ppm-walk given for: ${laid.noWalk.join(", ")}`);
     if (opts.stage) console.log(`staged: ${SDK_PACKAGE} ${readSdkVersion()} beside app/ in each platform folder; its SDK host loads it`);
-    if (opts.dryRun) {
+    if (opts.dryRun || opts.pack) {
       pack(laid.dirs, join(root, "tarballs"));
-      console.log(`dry run: tarballs in ${join(root, "tarballs")}: ${readdirSync(join(root, "tarballs")).filter((f) => f.endsWith(".tgz")).join(", ")}`);
+      console.log(`${opts.dryRun ? "dry run" : "packed"}: tarballs in ${join(root, "tarballs")}: ${readdirSync(join(root, "tarballs")).filter((f) => f.endsWith(".tgz")).join(", ")}`);
     }
     console.log("Nothing was published. Publishing waits for anh's OK.");
   } catch (e) {

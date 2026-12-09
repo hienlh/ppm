@@ -50,8 +50,8 @@ function baseEnv(extra = {}) {
     PPM_HOME: HOMES.ts,
     PPM_RS_HOME: HOMES.rs,
     PPM_START_TUNNEL_WAIT_MS: process.env.PPM_START_TUNNEL_WAIT_MS || "500",
-    // ppm-rs reads no package until its first release is published (NPM_PACKAGE_OWNED); the fake registry is opted in
-    // under the package's own name, so the scoped name's escaping is exercised.
+    // ppm-rs reads `@hienlh/ppm` itself since NPM_PACKAGE_OWNED is true; naming the same package here keeps the
+    // suite reading the fake registry with the flag set back to false, and exercises the scoped name's escaping.
     PPM_RS_TEST_NPM_PACKAGE: "@hienlh/ppm",
     CURL_CA_BUNDLE: process.env.CURL_CA_BUNDLE || "/scratch/upgrade-peer.pem",
     NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS || "/scratch/upgrade-peer.pem",

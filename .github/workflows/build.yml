@@ -1,0 +1,175 @@
+# Builds a release of the Rust build of PPM (ppm/95 T6): the Linux binaries here, `ppm-server` (shipped as `ppm`) and
+# `ppm-walk` with the ordinary features (never `contract-tests`, which scripts/npm-packages.ts refuses); the macOS ones
+# are built on anh's Mac by scripts/release-darwin.sh and taken from the tag's draft GitHub release. Once, the web UI
+# and app/; then the npm tarballs scripts/npm-packages.ts --pack lays out, uploaded as the `npm-tarballs` artifact.
+# Nothing is published here: publish.yml calls this and publishes what it made. Details: docs/release-ci.md.
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit or tag to build (empty = the triggering ref)
+        type: string
+        default: ''
+      darwin_release:
+        description: The tag whose draft GitHub release holds the darwin archives (empty = Linux packages only)
+        type: string
+        default: ''
+  workflow_dispatch:
+    inputs:
+      darwin_release:
+        description: The tag whose draft GitHub release holds the darwin archives (empty = Linux packages only)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  # The toolchain and Bun every local build and gate uses (rustc 1.100.1, bun 1.3.11); scripts/release-darwin.sh too.
+  RUST_TOOLCHAIN: 1.100.1
+  BUN_VERSION: 1.3.11
+  # The oldest glibc the Linux binaries may need. TS 0.27's binary runs on glibc 2.25 and its npm install on whatever
+  # Bun runs on; a Rust build linked on the runner's glibc (2.35 on ubuntu-22.04) would not start after an upgrade on
+  # Ubuntu 20.04, Debian 11 or RHEL 8. cargo-zigbuild links against this version's symbols instead.
+  GLIBC_FLOOR: '2.17'
+  ZIG_VERSION: 0.17.1
+  CARGO_ZIGBUILD_VERSION: 0.24.1
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+
+jobs:
+  binary:
+    name: binary (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - platform: linux-arm64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}-release
+          save-if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
+
+      - name: Install zig and cargo-zigbuild
+        # cargo-zigbuild runs zig as `python3 -m ziglang` when no `zig` is on PATH.
+        run: |
+          python3 -m pip install --user "ziglang==$ZIG_VERSION"
+          python3 -m ziglang version
+          cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
+
+      # [profile.release] is fat LTO with one codegen unit. Its link peaked at 10.6 GiB of anonymous memory on the
+      # shared PC (docs/release-ci.md); a standard Linux runner has 16 GB.
+      - name: Build (glibc ${{ env.GLIBC_FLOOR }})
+        run: cargo zigbuild --locked --release -p ppm-server -p ppm-walk --target "$TARGET.$GLIBC_FLOOR"
+
+      - name: Check and stage the binaries
+        run: |
+          set -euo pipefail
+          out="target/$TARGET/release"
+          mkdir -p staged
+          cp "$out/ppm-server" staged/ppm
+          cp "$out/ppm-walk" staged/ppm-walk
+          chmod 755 staged/ppm staged/ppm-walk
+          # A release never carries the contract-test door (scripts/npm-packages.ts refuses it too).
+          if grep -aqF PPM_RS_TEST_NPM_PACKAGE staged/ppm; then echo "a contract-tests build" >&2; exit 1; fi
+          want=$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\(.*\)"$/\1/p' ppm-server/Cargo.toml)
+          got=$(staged/ppm --version)
+          echo "ppm --version: $got"
+          [ "$got" = "$want" ] || { echo "expected $want" >&2; exit 1; }
+          need=$(objdump -T staged/ppm staged/ppm-walk | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "newest glibc symbol: $need"
+          [ "$(printf '%s\n%s\n' "${need#GLIBC_}" "$GLIBC_FLOOR" | sort -V | tail -1)" = "$GLIBC_FLOOR" ] \
+            || { echo "needs $need, above the floor $GLIBC_FLOOR" >&2; exit 1; }
+          ls -l staged
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.platform }}
+          path: staged/
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    needs: binary
+    runs-on: ubuntu-22.04
+    # The darwin archives may still be building on the Mac when the Linux ones are done: this job waits for them.
+    timeout-minutes: 240
+    permissions:
+      contents: write   # a draft release is visible only to a token that can push
+    env:
+      DARWIN_RELEASE: ${{ inputs.darwin_release }}
+      # How long to wait for scripts/release-darwin.sh --upload on the Mac.
+      DARWIN_WAIT_MINUTES: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      # First, and the only step given the token: it can write to the repository, and `bun install` and the web
+      # build below run third-party code that could otherwise use it to replace the darwin archives on the draft.
+      - name: Take the darwin binaries from the draft release
+        if: env.DARWIN_RELEASE != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/fetch-darwin-release.sh "$DARWIN_RELEASE" bins "$DARWIN_WAIT_MINUTES"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: bun install --frozen-lockfile
+
+      # vite build, then Monaco staged and .br/.gz written beside every asset (package.json `build:web`).
+      - run: bun run build:web
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: bins
+
+      - name: Lay out and pack the npm packages
+        run: |
+          set -euo pipefail
+          args=()
+          platforms=(linux-x64 linux-arm64)
+          [ -z "$DARWIN_RELEASE" ] || platforms+=(darwin-arm64 darwin-x64)
+          for p in "${platforms[@]}"; do
+            chmod 755 "bins/bin-$p/ppm" "bins/bin-$p/ppm-walk"
+            args+=(--bin "$p=bins/bin-$p/ppm" --walk "$p=bins/bin-$p/ppm-walk")
+          done
+          bun scripts/npm-packages.ts "${args[@]}" --web dist/web --out npm --pack
+          ls -l npm/tarballs/*.tgz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarballs
+          path: npm/tarballs/*.tgz
+          if-no-files-found: error
+          retention-days: 30

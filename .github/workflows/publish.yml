@@ -1,0 +1,131 @@
+# Publishes a release of the Rust build of PPM to npm (ppm/95 T9): `@hienlh/ppm-<platform>` first, then `@hienlh/ppm`,
+# with provenance; a prerelease version (0.28.0-beta.N) goes to the `next` dist-tag, which the beta channel reads, and
+# a release to `latest`. Runs only for a pushed `v*` tag or by hand (dry run by default). The Linux binaries are built
+# here; the macOS ones come from the tag's draft GitHub release, where scripts/release-darwin.sh on anh's Mac puts
+# them, and the build waits for them. Details and the secrets it needs: docs/release-ci.md.
+name: Publish
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag to publish, e.g. v0.28.0-beta.2
+        required: true
+        type: string
+      dry_run:
+        description: Build and pack everything, then run `npm publish --dry-run` (nothing is uploaded, the release stays a draft)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - id: v
+        name: The tag must name the version being built
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\(.*\)"$/\1/p' ppm-server/Cargo.toml)
+          pkg=$(node -p 'require("./package.json").version')
+          [ "$TAG" = "v$version" ] || { echo "tag $TAG does not name ppm-server/Cargo.toml's version $version" >&2; exit 1; }
+          [ "$pkg" = "$version" ] || { echo "package.json says $pkg, Cargo.toml $version" >&2; exit 1; }
+          case "$version" in *-*) prerelease=true ;; *) prerelease=false ;; esac
+          { echo "tag=$TAG"; echo "version=$version"; echo "prerelease=$prerelease"; } >> "$GITHUB_OUTPUT"
+          echo "publishing $version (prerelease: $prerelease)"
+
+  build:
+    needs: version
+    permissions:
+      contents: write   # reading the draft release that holds the darwin archives
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.version.outputs.tag }}
+      darwin_release: ${{ needs.version.outputs.tag }}
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    # Settings → Environments → npm: add required reviewers to hold every publish for a person's OK.
+    environment: npm
+    permissions:
+      contents: write   # the GitHub release
+      id-token: write   # npm provenance (and trusted publishing)
+    env:
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing (OIDC, no token) needs npm 11.5.1 or later; provenance needs 9.5.
+      - run: npm install -g npm@11 && npm --version
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-tarballs
+          path: tarballs
+
+      - name: Every platform is in the release
+        run: |
+          set -euo pipefail
+          for p in linux-x64 linux-arm64 darwin-arm64 darwin-x64; do
+            ls tarballs/*-"$p"-"$VERSION".tgz >/dev/null 2>&1 || { echo "no $p package for $VERSION" >&2; ls tarballs >&2; exit 1; }
+          done
+
+      - name: npm publish
+        env:
+          # A granular token for the first publish; empty once each package trusts this workflow (docs/release-ci.md).
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_PUBLISH_PROVENANCE: '1'
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = true ]; then
+            bash scripts/npm-publish.sh tarballs --dry-run
+          else
+            bash scripts/npm-publish.sh tarballs
+          fi
+
+      # The draft scripts/release-darwin.sh made (it already holds the darwin archives) gets the npm tarballs and is
+      # published.
+      - name: GitHub release
+        if: env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="The Rust build of PPM, $VERSION.
+
+              npm install -g @hienlh/ppm@$VERSION
+
+          Linux (glibc 2.17+, x64 and arm64) and macOS 11+ (Apple silicon and Intel). Bun must be on PATH."
+          gh release upload "$TAG" tarballs/*.tgz --clobber
+          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --title "PPM $VERSION" --notes "$notes"

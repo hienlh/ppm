@@ -37,10 +37,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `scripts/npm-packages.ts` reads the name from this line.
 pub const NPM_PACKAGE: &str = "@hienlh/ppm";
 /// Whether this build may read `NPM_PACKAGE` from the registry. Only the `@hienlh` scope's owner can publish
-/// `@hienlh/ppm` and every `@hienlh/ppm-<platform>`, so the name is the project's; what is missing is a Rust release
-/// under it. While this is false the update check asks the registry nothing and an upgrade is refused. Set it to true
-/// in the change that publishes the first Rust release, together with the platform packages (ppm/95 T9).
-pub const NPM_PACKAGE_OWNED: bool = false;
+/// `@hienlh/ppm` and every `@hienlh/ppm-<platform>`, so the name is the project's. True since the change that added
+/// the publish workflow (ppm/95 T9, `.github/workflows/publish.yml`), which puts the platform packages on the registry
+/// before the main package that names them. Set back to false, the update check asks the registry nothing and an
+/// upgrade is refused.
+pub const NPM_PACKAGE_OWNED: bool = true;
 /// Contract-test builds only (`--features contract-tests`): the package to read while `NPM_PACKAGE_OWNED` is false
 /// (the paired suites' fake registry). An ordinary build does not contain this name, so no environment can make it ask
 /// a registry; `scripts/npm-packages.ts` refuses to package a binary that does. Ignored once the name is owned.
@@ -460,6 +461,162 @@ fn npm_install_refusal(package: &str, version: &str) -> String {
     format!("This PPM was installed with npm: update it with `npm install -g {package}@{version}`")
 }
 
+/// How long the package manager may take to install a release (TS waits without a limit).
+const NPM_INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// A global install of this build by a package manager, read from where its binary sits. Measured with npm 11 and
+/// bun 1.3.11 (tests/packaging/npm-upgrade-in-app.sh):
+/// - `npm install -g`: `<prefix>/lib/node_modules/<NPM_PACKAGE>/node_modules/<NPM_PACKAGE>-<platform>/ppm`;
+/// - `bun install -g`: `<BUN_INSTALL>/install/global/node_modules/<NPM_PACKAGE>-<platform>/ppm`.
+///
+/// Both replace the platform package's folder while its binary runs (the old one stays mapped), and the new binary
+/// lands at the same path, so the supervisor's self-replace starts the new release. Anything else (a project-local
+/// install, a custom bun `globalDir`, Windows, where the running `ppm.exe` cannot be replaced until 0.28.x) is not
+/// recognised, and the upgrade is refused with the command to run instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NpmInstall {
+    Npm { prefix: PathBuf },
+    Bun { root: PathBuf },
+}
+
+impl NpmInstall {
+    /// TS's `installMethod` for the same install (`getInstallMethod`).
+    fn method(&self) -> &'static str {
+        match self {
+            NpmInstall::Npm { .. } => "npm",
+            NpmInstall::Bun { .. } => "bun",
+        }
+    }
+
+    /// The command that installs `spec` over this install, as TS's `buildUpgradeCommand` does, but pinned to the
+    /// same location: npm to the same `--prefix`, bun to the same `BUN_INSTALL`, so a second npm or bun found on
+    /// `PATH` cannot install somewhere else and leave this one as it is. The package manager is the one beside the
+    /// install when there is one, because an autostart unit's `PATH` often lacks it. Program, arguments, environment.
+    fn command(&self, spec: &str) -> (PathBuf, Vec<String>, Vec<(String, String)>) {
+        match self {
+            NpmInstall::Npm { prefix } => {
+                let bin = prefix.join("bin");
+                let npm = Some(bin.join("npm")).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("npm"));
+                // npm starts with `#!/usr/bin/env node`: the node of the same prefix comes first.
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let args = ["install", "-g", "--prefix"]
+                    .map(String::from)
+                    .into_iter()
+                    .chain([prefix.to_string_lossy().into_owned(), "--no-audit".into(), "--no-fund".into(), spec.into()])
+                    .collect();
+                (npm, args, vec![("PATH".into(), path)])
+            }
+            NpmInstall::Bun { root } => {
+                let bun = Some(root.join("bin/bun")).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("bun"));
+                // `--no-cache`: a cached manifest may not list the version the check just found (TS, same flag).
+                let args = ["install", "-g", "--no-cache", spec].map(String::from).to_vec();
+                (bun, args, vec![("BUN_INSTALL".into(), root.to_string_lossy().into_owned())])
+            }
+        }
+    }
+}
+
+/// The install `exe` (this binary) belongs to, if a package manager made it; `platform` is npm's name for this
+/// machine (`npm_platform`).
+pub(crate) fn npm_install_for(exe: &Path, package: &str, platform: &str) -> Option<NpmInstall> {
+    if cfg!(windows) {
+        return None;
+    }
+    let platform_package = format!("{package}-{platform}");
+    let pkg_dir = exe.parent()?;
+    if !pkg_dir.ends_with(&platform_package) {
+        return None;
+    }
+    let up = |dir: &Path, n: usize| dir.ancestors().nth(n).map(Path::to_path_buf);
+    let modules = up(pkg_dir, Path::new(&platform_package).components().count())?;
+    if modules.file_name()? != "node_modules" {
+        return None;
+    }
+    let holder = modules.parent()?;
+    if holder.ends_with("install/global") {
+        return Some(NpmInstall::Bun { root: up(holder, 2)? });
+    }
+    if holder.ends_with(package) {
+        let global = up(holder, Path::new(package).components().count())?;
+        if global.ends_with("lib/node_modules") {
+            return Some(NpmInstall::Npm { prefix: up(&global, 2)? });
+        }
+    }
+    None
+}
+
+/// The install this running binary belongs to.
+fn this_npm_install(package: &str) -> Option<(NpmInstall, PathBuf)> {
+    let exe = EXEC_PATH.get().cloned().or_else(|| std::env::current_exe().ok())?;
+    let install = npm_install_for(&exe, package, npm_platform().ok()?)?;
+    Some((install, exe))
+}
+
+/// The version in the platform package's `package.json` beside `exe`.
+fn installed_platform_version(exe: &Path) -> Option<String> {
+    let raw = fs::read(exe.parent()?.join("package.json")).ok()?;
+    let manifest: Value = serde_json::from_slice(&raw).ok()?;
+    manifest["version"].as_str().map(str::to_owned)
+}
+
+/// Installs `package@version` over `install` with its own package manager, then checks that the platform package
+/// beside `exe` is that version: `bun install -g` exits 0 when it skips a package whose `os` leaves this system out
+/// (tests/packaging/npm-main-os-refusal.sh), which would otherwise read as a success that restarts into the same
+/// release.
+async fn upgrade_npm_install(install: &NpmInstall, exe: &Path, package: &str, version: &str) -> Result<(), String> {
+    let (program, args, env) = install.command(&format!("{package}@{version}"));
+    let started = Instant::now();
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(&args)
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Install failed: could not run {}: {e}", program.display()))?;
+    let out = match tokio::time::timeout(NPM_INSTALL_TIMEOUT, child.wait_with_output()).await {
+        Err(_) => {
+            return Err(format!(
+                "Install failed: {} did not finish in {} minutes",
+                install.method(),
+                NPM_INSTALL_TIMEOUT.as_secs() / 60
+            ))
+        }
+        Ok(Err(e)) => return Err(format!("Install failed: {e}")),
+        Ok(Ok(out)) => out,
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = stderr.trim();
+        // The end of npm's output names the error; its start is progress and warnings.
+        let tail: String = stderr.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+        let code = out.status.code().map_or_else(|| "signal".to_owned(), |c| c.to_string());
+        return Err(format!("Install failed (exit {code}): {tail}"));
+    }
+    match installed_platform_version(exe) {
+        Some(found) if found == version => {
+            log_info!(
+                "upgrade",
+                "Upgrade installed via {}: v{VERSION} → v{version} in {}ms",
+                install.method(),
+                started.elapsed().as_millis()
+            );
+            Ok(())
+        }
+        found => Err(format!(
+            "{} install exited 0 but {} is {} — nothing was upgraded",
+            install.method(),
+            exe.parent().unwrap_or(exe).display(),
+            found.map_or_else(|| "missing".to_owned(), |v| format!("still v{v}"))
+        )),
+    }
+}
+
 /// The package updates come from, or none while the name is not the project's (`NPM_PACKAGE_OWNED`).
 fn update_package() -> Option<String> {
     update_package_from(NPM_PACKAGE_OWNED, test_package())
@@ -532,7 +689,7 @@ async fn status(State(s): State<Server>, Query(q): Query<HashMap<String, String>
     ok(json!({
         "currentVersion": VERSION,
         "availableVersion": available,
-        "installMethod": "binary",
+        "installMethod": this_npm_install(NPM_PACKAGE).map_or("binary", |(install, _)| install.method()),
         "channel": channel.as_str(),
     }))
 }
@@ -1248,9 +1405,13 @@ pub(crate) async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) ->
         return Err("Already on latest version".into());
     };
     // npm owns an npm install: swapping the binary and web/ here would leave its app/ (the extension host and the
-    // converters) on the old version.
+    // converters) on the old version, so the package manager that made it installs the release, as TS does.
     if crate::app_files::installed_app_dir().is_some() {
-        return Err(npm_install_refusal(&package, &new_version));
+        let Some((install, exe)) = this_npm_install(&package) else {
+            return Err(npm_install_refusal(&package, &new_version));
+        };
+        upgrade_npm_install(&install, &exe, &package, &new_version).await?;
+        return Ok(new_version);
     }
     // The platform package's metadata names its tarball and the tarball's integrity.
     let platform_package = format!("{package}-{}", npm_platform()?);
@@ -1704,25 +1865,17 @@ mod tests {
         srv.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn updates_are_off_until_the_first_rust_release() {
-        assert!(!NPM_PACKAGE_OWNED, "no Rust release is published under the name yet (ppm/95 T9 turns this on)");
+    #[test]
+    fn updates_read_the_project_package_once_it_is_published() {
+        assert!(NPM_PACKAGE_OWNED, "the publish workflow releases the Rust build under the name (ppm/95 T9)");
+        assert_eq!(update_package().as_deref(), Some(NPM_PACKAGE));
+        // Before the first release, nothing was read but a contract-test build's fake package.
         assert_eq!(update_package_from(false, None), None);
         assert_eq!(update_package_from(false, Some(String::new())), None);
         assert_eq!(update_package_from(false, Some("fake".into())).as_deref(), Some("fake"));
         // Once the name is owned, the test override can no longer redirect an install.
         assert_eq!(update_package_from(true, Some("fake".into())).as_deref(), Some(NPM_PACKAGE));
         assert_eq!(update_package_from(true, None).as_deref(), Some(NPM_PACKAGE));
-        if test_package().is_none() {
-            // No registry is reachable from a unit test, so an answer here proves nothing was asked.
-            for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
-                let check = check_for_update(channel).await;
-                assert_eq!((check.available, check.latest), (false, None));
-            }
-            let tmp = tempfile::tempdir().unwrap();
-            assert_eq!(apply_binary_upgrade(tmp.path(), UpdateChannel::Stable).await.unwrap_err(), UPDATES_OFF);
-            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0, "a refused upgrade writes nothing");
-        }
     }
 
     #[test]
@@ -1733,6 +1886,118 @@ mod tests {
         );
         // The test binary has no app/ beside it, so the in-place upgrade stays available to a release folder.
         assert!(crate::app_files::installed_app_dir().is_none());
+    }
+
+    /// The layouts npm 11 and bun 1.3.11 produced for a global install (tests/packaging/npm-upgrade-in-app.sh).
+    #[cfg(unix)]
+    #[test]
+    fn a_global_npm_or_bun_install_is_recognised_by_where_its_binary_sits() {
+        let p = "@hienlh/ppm";
+        let npm = Path::new("/usr/local/lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-linux-x64/ppm");
+        assert_eq!(npm_install_for(npm, p, "linux-x64"), Some(NpmInstall::Npm { prefix: "/usr/local".into() }));
+        let nvm = Path::new("/home/u/.nvm/versions/node/v22.1.0/lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-darwin-arm64/ppm");
+        assert_eq!(
+            npm_install_for(nvm, p, "darwin-arm64"),
+            Some(NpmInstall::Npm { prefix: "/home/u/.nvm/versions/node/v22.1.0".into() })
+        );
+        let bun = Path::new("/home/u/.bun/install/global/node_modules/@hienlh/ppm-linux-x64/ppm");
+        assert_eq!(npm_install_for(bun, p, "linux-x64"), Some(NpmInstall::Bun { root: "/home/u/.bun".into() }));
+        // Unscoped names (the old working name) nest one folder less.
+        let plain = Path::new("/opt/n/lib/node_modules/ppm-rs/node_modules/ppm-rs-linux-arm64/ppm");
+        assert_eq!(npm_install_for(plain, "ppm-rs", "linux-arm64"), Some(NpmInstall::Npm { prefix: "/opt/n".into() }));
+
+        for other in [
+            // another platform's package, a project-local install, a release folder, a checkout
+            "/usr/local/lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-linux-arm64/ppm",
+            "/home/u/app/node_modules/@hienlh/ppm-linux-x64/ppm",
+            "/home/u/app/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-linux-x64/ppm",
+            "/home/u/.local/share/ppm-rs-release/abc/ppm",
+            "/home/u/ppm-rs/target/release/ppm-server",
+            "/ppm",
+        ] {
+            assert_eq!(npm_install_for(Path::new(other), p, "linux-x64"), None, "{other}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_install_command_stays_on_the_same_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("prefix");
+        let (program, args, env) = NpmInstall::Npm { prefix: prefix.clone() }.command("@hienlh/ppm@0.28.1");
+        // No npm beside the install: the one on PATH, still told where to install.
+        assert_eq!(program, PathBuf::from("npm"));
+        let prefix_s = prefix.to_string_lossy().into_owned();
+        assert_eq!(args, ["install", "-g", "--prefix", prefix_s.as_str(), "--no-audit", "--no-fund", "@hienlh/ppm@0.28.1"]);
+        assert_eq!(env[0].0, "PATH");
+        assert!(env[0].1.starts_with(&format!("{}:", prefix.join("bin").display())), "{}", env[0].1);
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        fs::write(prefix.join("bin/npm"), "").unwrap();
+        assert_eq!(NpmInstall::Npm { prefix: prefix.clone() }.command("x").0, prefix.join("bin/npm"));
+
+        let root = dir.path().join(".bun");
+        let (program, args, env) = NpmInstall::Bun { root: root.clone() }.command("@hienlh/ppm@0.28.1");
+        assert_eq!(program, PathBuf::from("bun"));
+        assert_eq!(args, ["install", "-g", "--no-cache", "@hienlh/ppm@0.28.1"]);
+        assert_eq!(env, [("BUN_INSTALL".to_owned(), root.to_string_lossy().into_owned())]);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin/bun"), "").unwrap();
+        assert_eq!(NpmInstall::Bun { root: root.clone() }.command("x").0, root.join("bin/bun"));
+    }
+
+    /// A stand-in npm in `<prefix>/bin` that runs `script` (sh) after recording its arguments.
+    #[cfg(unix)]
+    fn fake_npm_install(dir: &Path, script: &str) -> (NpmInstall, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let prefix = dir.join("prefix");
+        let pkg = prefix.join("lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-linux-x64");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("package.json"), r#"{"name":"@hienlh/ppm-linux-x64","version":"0.28.0"}"#).unwrap();
+        fs::write(pkg.join("ppm"), "").unwrap();
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        let npm = prefix.join("bin/npm");
+        let manifest = pkg.join("package.json");
+        fs::write(
+            &npm,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nM='{}'\n{script}\n", dir.join("args").display(), manifest.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+        let exe = pkg.join("ppm");
+        assert_eq!(npm_install_for(&exe, "@hienlh/ppm", "linux-x64"), Some(NpmInstall::Npm { prefix: prefix.clone() }));
+        (NpmInstall::Npm { prefix }, exe)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_npm_install_upgrades_itself_with_its_own_npm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (install, exe) = fake_npm_install(
+            dir.path(),
+            r#"printf '{"name":"@hienlh/ppm-linux-x64","version":"0.28.1"}' > "$M""#,
+        );
+        upgrade_npm_install(&install, &exe, "@hienlh/ppm", "0.28.1").await.unwrap();
+        let args = fs::read_to_string(dir.path().join("args")).unwrap();
+        let prefix = dir.path().join("prefix");
+        assert_eq!(args, format!("install\n-g\n--prefix\n{}\n--no-audit\n--no-fund\n@hienlh/ppm@0.28.1\n", prefix.display()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_or_skipped_install_is_reported_not_restarted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (install, exe) = fake_npm_install(dir.path(), "echo 'npm error code EBADPLATFORM' >&2; exit 1");
+        let err = upgrade_npm_install(&install, &exe, "@hienlh/ppm", "0.28.1").await.unwrap_err();
+        assert_eq!(err, "Install failed (exit 1): npm error code EBADPLATFORM");
+
+        // bun skips a package whose `os` leaves this system out and still exits 0: the version on disk decides.
+        let dir = tempfile::tempdir().unwrap();
+        let (install, exe) = fake_npm_install(dir.path(), "exit 0");
+        let err = upgrade_npm_install(&install, &exe, "@hienlh/ppm", "0.28.1").await.unwrap_err();
+        assert_eq!(
+            err,
+            format!("npm install exited 0 but {} is still v0.28.0 — nothing was upgraded", exe.parent().unwrap().display())
+        );
     }
 
     /// The Rust build is released as the package the TS build was (Victor, 2026-12-09): a TS install upgrades onto
