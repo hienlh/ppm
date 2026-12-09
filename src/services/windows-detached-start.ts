@@ -16,8 +16,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { windowsCommandLine } from "./windows-command-line-quote.ts";
 
-/** A PowerShell single-quoted string literal. */
-export const psQuote = (s: string): string => `'${s.replace(/'/g, "''")}'`;
+/**
+ * A PowerShell single-quoted string literal. PowerShell also ends one at the typographic quotes
+ * ‘ ’ ‚ ‛, so each of those is doubled too: a user folder like `C:\Users\O’Brien` otherwise cut the
+ * string short and ran the rest as code.
+ */
+export const psQuote = (s: string): string => `'${s.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
 
 export interface DetachedStartOptions {
   exe: string;
