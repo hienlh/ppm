@@ -76,7 +76,7 @@ fn is_isolated_runtime() -> bool {
     }
 }
 
-fn read_db_host(home: &Path, db_file: &str) -> Result<String, String> {
+pub(crate) fn read_db_host(home: &Path, db_file: &str) -> Result<String, String> {
     let path = home.join(db_file);
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok("0.0.0.0".into()),

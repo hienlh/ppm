@@ -1106,8 +1106,8 @@ pub fn run_autostart_cli(args: &[String], chosen_profile: Option<&str>) -> stora
     let rest = expanded.as_slice();
 
     let mut platform_override: Option<AutoStartPlatform> = None;
-    let mut port: u16 = 8080;
-    let mut host: String = "0.0.0.0".into();
+    let mut port: Option<u16> = None;
+    let mut host: Option<String> = None;
     let mut share = false;
     let mut profile: Option<String> = None;
     let mut minimal = false;
@@ -1120,11 +1120,11 @@ pub fn run_autostart_cli(args: &[String], chosen_profile: Option<&str>) -> stora
             "-p" | "--port" => {
                 i += 1;
                 let v = rest.get(i).ok_or("--port requires a value")?;
-                port = v.parse::<u16>().map_err(|_| format!("Invalid port: {v}"))?;
+                port = Some(v.parse::<u16>().map_err(|_| format!("Invalid port: {v}"))?);
             }
             "--host" => {
                 i += 1;
-                host = rest.get(i).ok_or("--host requires a value")?.clone();
+                host = Some(rest.get(i).ok_or("--host requires a value")?.clone());
             }
             "-s" | "--share" => share = true,
             "--profile" => {
@@ -1156,6 +1156,14 @@ pub fn run_autostart_cli(args: &[String], chosen_profile: Option<&str>) -> stora
         "enable" => {
             let profile = match crate::cli::profile_argv::command_profile(profile.as_deref(), chosen_profile) {
                 Ok(p) => p,
+                Err(e) => {
+                    eprintln!("  ✗  {e}");
+                    std::process::exit(1);
+                }
+            };
+            let ctx = crate::cli::client::CliContext::from_profile(profile.clone(), None)?;
+            let (port, host) = match enable_port_and_host(port, host, &ctx) {
+                Ok(v) => v,
                 Err(e) => {
                     eprintln!("  ✗  {e}");
                     std::process::exit(1);
@@ -1221,6 +1229,25 @@ pub fn run_autostart_cli(args: &[String], chosen_profile: Option<&str>) -> stora
     }
 }
 
+/// The port and host `autostart enable` registers: the flags, else what the chosen profile's database is configured
+/// with, as TS reads them (`configService.get("port")`, `configService.get("host") ?? "0.0.0.0"`). A database not
+/// made yet gives TS's defaults, 8080 and 0.0.0.0. Read-only: enabling autostart never creates or migrates it.
+fn enable_port_and_host(
+    port: Option<u16>,
+    host: Option<String>,
+    ctx: &crate::cli::client::CliContext,
+) -> Result<(u16, String), String> {
+    let port = match port {
+        Some(p) => p,
+        None => ctx.read_db_auth_and_port()?.2,
+    };
+    let host = match host {
+        Some(h) => h,
+        None => crate::cli::lifecycle::read_db_host(&ctx.home, &ctx.db_file)?,
+    };
+    Ok((port, host))
+}
+
 // ─── Escaping helpers ────────────────────────────────────────────────────────
 
 fn escape_xml(s: &str) -> String {
@@ -1242,6 +1269,43 @@ fn shell_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `autostart enable` without `--port` registers the port the server is configured with, as TS does, never 8080
+    /// (ppm/95 C2): a unit on the wrong port starts a PPM nobody can reach at its usual address.
+    #[test]
+    fn enable_takes_port_and_host_from_the_profile_config_unless_given() {
+        use crate::{basic::settings_store, cli::client::CliContext};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ppm-rs");
+        let ctx = |db_file: &str| CliContext {
+            home: home.clone(),
+            profile: None,
+            db_file: db_file.into(),
+            db_path: home.join(db_file),
+            strict_instance: None,
+        };
+        // No database yet: TS's defaults, and nothing is created.
+        assert_eq!(enable_port_and_host(None, None, &ctx("ppm-rs.db")).unwrap(), (8080, "0.0.0.0".into()));
+        assert!(!home.join("ppm-rs.db").exists());
+
+        storage::platform_win::create_private_dir_all(&home).unwrap();
+        {
+            let db = storage::open_db_file(&home, "ppm-rs.db", None).unwrap();
+            settings_store::put(&db, "port", &json!(8531)).unwrap();
+            settings_store::put(&db, "host", &json!("127.0.0.1")).unwrap();
+            let dev = storage::open_db_file(&home, "ppm.dev.db", None).unwrap();
+            settings_store::put(&dev, "port", &json!(8533)).unwrap();
+        }
+        assert_eq!(enable_port_and_host(None, None, &ctx("ppm-rs.db")).unwrap(), (8531, "127.0.0.1".into()));
+        // Each profile reads its own database; a profile with no host set listens on 0.0.0.0.
+        assert_eq!(enable_port_and_host(None, None, &ctx("ppm.dev.db")).unwrap(), (8533, "0.0.0.0".into()));
+        // The flags win.
+        assert_eq!(
+            enable_port_and_host(Some(8541), Some("0.0.0.0".into()), &ctx("ppm-rs.db")).unwrap(),
+            (8541, "0.0.0.0".into())
+        );
+        assert_eq!(enable_port_and_host(Some(8541), None, &ctx("ppm-rs.db")).unwrap(), (8541, "127.0.0.1".into()));
+    }
 
     #[test]
     fn inline_option_values_follow_commander() {

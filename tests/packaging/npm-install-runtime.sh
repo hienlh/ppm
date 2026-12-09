@@ -48,7 +48,7 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --setenv npm_config_registry "http://127.0.0.1:$((port + 2))/" --setenv REGISTRY_PORT "$((port + 2))" \
     --setenv PPM_NPM_NAME "$name" \
     --setenv PPM_PORT "$port" \
-    --setenv PPM_RS_TEST_NPM_PACKAGE ppm-rs --setenv PROXY_PORT "$((port + 1))" \
+    --setenv PPM_RS_TEST_NPM_PACKAGE @hienlh/ppm --setenv PROXY_PORT "$((port + 1))" \
     --setenv HTTPS_PROXY "http://127.0.0.1:$((port + 1))" --setenv https_proxy "http://127.0.0.1:$((port + 1))" \
     --setenv NO_PROXY localhost,127.0.0.1 --setenv no_proxy localhost,127.0.0.1 \
     /bin/bash -c '

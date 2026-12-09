@@ -527,7 +527,7 @@ fi
       # ppm-rs reads no package while NPM_PACKAGE_OWNED is false; opt in to the fake registry.
       # Only a build with --features contract-tests reads this variable.
       grep -aqF PPM_RS_TEST_NPM_PACKAGE /tools/ppm-server || { echo "p10-upgrade needs a ppm-server built with --features contract-tests" >&2; exit 1; }
-      export PPM_RS_TEST_NPM_PACKAGE=ppm-rs
+      export PPM_RS_TEST_NPM_PACKAGE=@hienlh/ppm
       bun /contracts/upgrade-fake-peer.mjs &
       fake=$!
       for i in $(seq 1 100); do curl -fs https://registry.npmjs.org/health >/dev/null && break; sleep .05; done

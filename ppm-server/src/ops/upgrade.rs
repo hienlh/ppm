@@ -25,27 +25,28 @@ use std::{
 };
 
 /// The one version this build reports everywhere (`--version`, the banner, `/api/info`, the upgrade check, cloud,
-/// bug reports): the crate version in `ppm-server/Cargo.toml`. The release candidate is `0.28.0-rc.1`, above every
-/// TS release on npm, so neither channel offers it a TS build to "upgrade" to (see `docs/deviations.md`).
+/// bug reports): the crate version in `ppm-server/Cargo.toml`. The Rust build is the 0.28 line (`0.28.0-beta.N`, then
+/// `0.28.0`) while TS stays on 0.27.x, so it sorts above every TS release on npm and neither channel offers it a TS
+/// build to "upgrade" to (see `docs/deviations.md`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The npm package this build is released as (anh, card 7cc8d315), esbuild-style: a main package whose
-/// `optionalDependencies` name one package per platform, `<NPM_PACKAGE>-<platform>` (`linux-x64`, `win32-x64`, …),
-/// each holding the binary as `ppm[.exe]`, `ppm-walk[.exe]` and `web/`. The update check reads this package's
-/// dist-tags (stable → `latest`, beta → `next`) and an upgrade installs its platform package; the TS build's
-/// `@hienlh/ppm` is never read (`docs/deviations.md`). `scripts/npm-packages.ts` reads the name from this line.
-/// The name is a placeholder until anh picks one.
-pub const NPM_PACKAGE: &str = "ppm-rs";
-/// Whether the project controls `NPM_PACKAGE` and every `<NPM_PACKAGE>-<platform>` on npm. A registry's metadata and
-/// `dist.integrity` only prove a tarball is what its publisher uploaded, not who that publisher is, so while this is
-/// false the name is a placeholder anyone could publish under: the update check asks the registry nothing and an
-/// upgrade is refused. Set it to true in the same change that sets the chosen name.
+/// The npm package this build is released as: `@hienlh/ppm`, the package the TS build was released as, so a TS
+/// install upgrades onto it with the same command (Victor, 2026-12-09). It is published esbuild-style (anh, card
+/// 7cc8d315): a main package whose `optionalDependencies` name one package per platform, `<NPM_PACKAGE>-<platform>`
+/// (`@hienlh/ppm-linux-x64`, …), each holding the binary as `ppm[.exe]`, `ppm-walk[.exe]` and `web/`. The update check
+/// reads this package's dist-tags (stable → `latest`, beta → `next`) and an upgrade installs its platform package.
+/// `scripts/npm-packages.ts` reads the name from this line.
+pub const NPM_PACKAGE: &str = "@hienlh/ppm";
+/// Whether this build may read `NPM_PACKAGE` from the registry. Only the `@hienlh` scope's owner can publish
+/// `@hienlh/ppm` and every `@hienlh/ppm-<platform>`, so the name is the project's; what is missing is a Rust release
+/// under it. While this is false the update check asks the registry nothing and an upgrade is refused. Set it to true
+/// in the change that publishes the first Rust release, together with the platform packages (ppm/95 T9).
 pub const NPM_PACKAGE_OWNED: bool = false;
 /// Contract-test builds only (`--features contract-tests`): the package to read while `NPM_PACKAGE_OWNED` is false
 /// (the paired suites' fake registry). An ordinary build does not contain this name, so no environment can make it ask
 /// a registry; `scripts/npm-packages.ts` refuses to package a binary that does. Ignored once the name is owned.
 #[cfg(feature = "contract-tests")]
 const TEST_PACKAGE_ENV: &str = "PPM_RS_TEST_NPM_PACKAGE";
-const UPDATES_OFF: &str = "Updates are off until PPM's npm package name is chosen";
+const UPDATES_OFF: &str = "Updates are off until the Rust build of PPM is published on npm";
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
 const LATEST_VERSION_CACHE_TTL: Duration = Duration::from_secs(300);
 const FETCH_TIMEOUT_SECS: u64 = 10;
@@ -490,7 +491,12 @@ pub async fn check_for_update(channel: UpdateChannel) -> UpdateCheck {
             channel,
         };
     };
-    check_for_update_at(channel, &format!("{NPM_REGISTRY}/-/package/{package}/dist-tags")).await
+    check_for_update_at(channel, &dist_tags_url(&package)).await
+}
+
+/// The registry's dist-tags of `package`; a scoped name's `/` is escaped as npm escapes it (`@hienlh%2fppm`).
+fn dist_tags_url(package: &str) -> String {
+    format!("{NPM_REGISTRY}/-/package/{}/dist-tags", package.replace('/', "%2f"))
 }
 
 async fn get_latest_published_version(force: bool, channel: UpdateChannel) -> Option<String> {
@@ -1401,17 +1407,24 @@ mod tests {
         assert_eq!(package["version"], VERSION);
     }
 
-    /// npm's dist-tags when the rc was cut (latest 0.26.52, next 0.27.0-beta.2), and the TS releases still to come
-    /// on those lines: neither channel may offer the rc a TS build, while a real 0.28.0 is offered.
+    /// TS stays on 0.27.x (bug fixes only) and the Rust build is 0.28, both under `@hienlh/ppm`: no TS release on
+    /// either dist-tag (latest 0.26.52 when the line was set, the 0.27.x still to come, `next` on 0.27.0-beta.N) is
+    /// offered over this build, while a later Rust beta is offered on beta only and 0.28.0 on both.
     #[test]
-    fn neither_channel_offers_the_rc_a_ts_release() {
-        for (latest, next) in [("0.26.52", "0.27.0-beta.2"), ("0.26.99", "0.27.0-beta.9"), ("0.27.0", "0.28.0-beta.3")] {
+    fn neither_channel_offers_a_ts_release() {
+        assert!(VERSION.starts_with("0.28."), "the Rust build is the 0.28 line, got {VERSION}");
+        let ts_tags = [("0.26.52", "0.27.0-beta.2"), ("0.27.0", "0.27.1-beta.3"), ("0.27.99", "0.27.100-beta.9")];
+        for (latest, next) in ts_tags {
             for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
                 let target = channel_target(channel, Some(latest), Some(next)).unwrap();
                 assert!(compare_semver(&target, VERSION) < 0, "{channel:?} offered {target} over {VERSION}");
             }
         }
-        let target = channel_target(UpdateChannel::Beta, Some("0.28.0"), Some("0.28.0-beta.3")).unwrap();
+        let later_beta = "0.28.0-beta.999";
+        assert!(compare_semver(later_beta, VERSION) > 0);
+        assert_eq!(channel_target(UpdateChannel::Beta, Some("0.27.5"), Some(later_beta)).as_deref(), Some(later_beta));
+        assert_eq!(channel_target(UpdateChannel::Stable, Some("0.27.5"), Some(later_beta)).as_deref(), Some("0.27.5"));
+        let target = channel_target(UpdateChannel::Beta, Some("0.28.0"), Some(later_beta)).unwrap();
         assert!(compare_semver(&target, VERSION) > 0);
     }
 
@@ -1692,8 +1705,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn updates_are_off_while_the_package_name_is_a_placeholder() {
-        assert!(!NPM_PACKAGE_OWNED, "the placeholder name must not be a live update source");
+    async fn updates_are_off_until_the_first_rust_release() {
+        assert!(!NPM_PACKAGE_OWNED, "no Rust release is published under the name yet (ppm/95 T9 turns this on)");
         assert_eq!(update_package_from(false, None), None);
         assert_eq!(update_package_from(false, Some(String::new())), None);
         assert_eq!(update_package_from(false, Some("fake".into())).as_deref(), Some("fake"));
@@ -1715,21 +1728,24 @@ mod tests {
     #[test]
     fn an_npm_install_is_updated_by_npm() {
         assert_eq!(
-            npm_install_refusal("ppm-rs", "0.28.1"),
-            "This PPM was installed with npm: update it with `npm install -g ppm-rs@0.28.1`"
+            npm_install_refusal(NPM_PACKAGE, "0.28.1"),
+            "This PPM was installed with npm: update it with `npm install -g @hienlh/ppm@0.28.1`"
         );
         // The test binary has no app/ beside it, so the in-place upgrade stays available to a release folder.
         assert!(crate::app_files::installed_app_dir().is_none());
     }
 
+    /// The Rust build is released as the package the TS build was (Victor, 2026-12-09): a TS install upgrades onto
+    /// it, and the command it installs stays `ppm` (`BIN_NAME` in scripts/npm-packages.ts).
     #[test]
-    fn the_updater_reads_only_its_own_package() {
-        assert!(!NPM_PACKAGE.is_empty());
-        assert_ne!(NPM_PACKAGE, "ppm");
-        assert_ne!(NPM_PACKAGE, "@hienlh/ppm");
+    fn the_updater_reads_the_hienlh_ppm_package() {
+        assert_eq!(NPM_PACKAGE, "@hienlh/ppm");
         // The packaging script reads the name from the constant's line in this file.
         let src = include_str!("upgrade.rs");
         assert!(src.contains(&format!("pub const NPM_PACKAGE: &str = \"{NPM_PACKAGE}\";")));
+        // The registry wants a scoped name's `/` escaped, in both the dist-tags and the platform package's metadata.
+        assert_eq!(dist_tags_url(NPM_PACKAGE), "https://registry.npmjs.org/-/package/@hienlh%2fppm/dist-tags");
+        assert_eq!(format!("{NPM_PACKAGE}-{}", npm_platform_for("linux", "x86_64").unwrap()), "@hienlh/ppm-linux-x64");
     }
 
     #[cfg(unix)]
