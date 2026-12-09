@@ -1011,7 +1011,7 @@ fn turn_provenance(s: &Server, project: &str, session: &str) -> (bool, String, b
     } else {
         None
     };
-    let unattended = is_assistant && turn_origin == Some(TurnOrigin::Watch);
+    let unattended = is_assistant && turn_origin.is_some_and(TurnOrigin::is_unattended);
     let via = if is_assistant && !unattended && turn_origin == Some(TurnOrigin::Telegram) {
         "telegram"
     } else {

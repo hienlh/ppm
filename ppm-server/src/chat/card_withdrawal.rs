@@ -1,0 +1,473 @@
+//! A chat waiting on one of PPM's own cards (a session tool's card, a `db_execute` change, a vault unlock) reads nothing:
+//! its tool call holds until the card is answered, for up to an hour. So when a real message reaches such a chat — the
+//! user's words from Telegram or the Assistant, the PPM Assistant, another chat — the card is withdrawn: settled as not
+//! allowed with nothing done, the call returns, and the chat reads the message. It asks again if it still needs to
+//! (TS `src/server/ws/chat-ppm-card-withdrawal.ts`).
+//!
+//! Rules (decided 03/12/2026 with the manager):
+//! - Only a real message withdraws. PPM's own messages (news, a schedule, restart news, the digest) never do, or a card
+//!   could be withdrawn over and over with the user never in time to answer. Callers pass only those doors.
+//! - A loop guard: the same request in the same chat (same tool, same input) withdrawn [`WITHDRAW_LIMIT`] times within
+//!   [`WITHDRAW_WINDOW_MS`] is kept the next time, and the message waits behind it with the reason said. Only other AIs'
+//!   messages are held back so: the user's own words always withdraw.
+//! - Withdrawing is never answering: nothing runs, and the result tells the AI so in those words.
+//! - A late press on a withdrawn card (in PPM or on Telegram) does nothing and says the card was replaced, naming the card
+//!   that replaced it when the same request is waiting again.
+//!
+//! A provider's own card (a Bash approval, a question) is never withdrawn: answering it either way would be deciding for
+//! the user. Neither is a deferred card (`collab::deferred`): it holds no call.
+
+use crate::Server;
+use serde_json::{Map, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+
+/// How many times one request may be withdrawn within [`WITHDRAW_WINDOW_MS`] before it is kept.
+pub(crate) const WITHDRAW_LIMIT: usize = 2;
+pub(crate) const WITHDRAW_WINDOW_MS: i64 = 10 * 60_000;
+/// Withdrawn cards remembered for a late press; the oldest go first.
+const MAX_REMEMBERED: usize = 500;
+
+/// Who sent the message that withdraws a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum By {
+    User,
+    Assistant,
+    Session,
+}
+impl By {
+    fn sender(self) -> &'static str {
+        match self {
+            Self::User => "The user wrote to this chat",
+            Self::Assistant => "The PPM Assistant sent this chat a message",
+            Self::Session => "Another chat sent this chat a message",
+        }
+    }
+}
+
+/// What the AI reads in place of an answer. `queued`: the message joins only once this turn is over, so the turn has to
+/// end for it to be read.
+pub(crate) fn interrupted_message(by: By, queued: bool) -> String {
+    let then = if queued {
+        "the message is delivered when this turn ends. End this turn now (say briefly what you were about to do), read it, "
+    } else {
+        "read that message first (it is next in this chat), "
+    };
+    format!(
+        "Interrupted: {} while this card waited, so the card was withdrawn and NOTHING was done — {then}then, if this is still needed, ask again with exactly the same request.",
+        by.sender()
+    )
+}
+
+/// Fields that change between two asks of the same request: the AI's own words for why (reworded each time) and the
+/// card's countdowns. Left out of a request's identity, or a chatty sender could withdraw the same card forever.
+const VOLATILE_FIELDS: [&str; 7] = ["reason", "purpose", "attemptsLeft", "lockedUntil", "retryAfterMs", "expiresAt", "shownAt"];
+
+fn stable_input(value: &Value, depth: usize) -> Value {
+    if depth > 8 {
+        return value.clone();
+    }
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(|v| stable_input(v, depth + 1)).collect()),
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().filter(|k| !VOLATILE_FIELDS.contains(&k.as_str())).collect();
+            keys.sort();
+            let mut out = Map::new();
+            for k in keys {
+                out.insert(k.clone(), stable_input(&map[k], depth + 1));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// A request's identity in a chat: its tool and what it asks for, whatever the request id.
+pub(crate) fn request_key(session: &str, tool: &str, input: &Value) -> String {
+    let text = serde_json::to_string(&stable_input(input, 0)).unwrap_or_default();
+    format!("{session}\n{tool}\n{}", crate::schedules::proposals::sha256_of(text.as_bytes()))
+}
+
+/// One of PPM's own cards a chat waits on.
+pub(crate) struct PendingCard {
+    pub request_id: String,
+    pub tool: &'static str,
+    pub input: Value,
+    /// The user is answering it this moment (a vault password being checked).
+    pub answering: bool,
+    broker: Broker,
+}
+#[derive(Clone, Copy)]
+enum Broker {
+    Db,
+    Collab,
+    Vault,
+}
+
+/// Every PPM card `ids` (one chat's original and canonical ids) waits on, from every broker (TS `ppmApprovals.pendingCards`).
+pub(crate) fn pending_cards(s: &Server, ids: &[&str]) -> Vec<PendingCard> {
+    let mut out: Vec<PendingCard> = Vec::new();
+    for id in ids {
+        for (request_id, input) in s.db_approvals.pending_cards(id) {
+            out.push(PendingCard { request_id, tool: "ppm:db_execute", input, answering: false, broker: Broker::Db });
+        }
+        for (request_id, input) in s.collab_approvals.pending_cards(id) {
+            out.push(PendingCard { request_id, tool: "ppm:session_collab", input, answering: false, broker: Broker::Collab });
+        }
+        for (request_id, input, answering) in s.vault.broker.pending_cards(id) {
+            out.push(PendingCard { request_id, tool: crate::vault::broker::VAULT_CARD_APPROVAL, input, answering, broker: Broker::Vault });
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|c| seen.insert(c.request_id.clone()));
+    out
+}
+
+fn cancel(s: &Server, card: &PendingCard, message: &str) -> bool {
+    match card.broker {
+        Broker::Db => s.db_approvals.withdraw(&card.request_id, message),
+        Broker::Collab => s.collab_approvals.withdraw(&card.request_id, message),
+        Broker::Vault => s.vault.broker.withdraw(&card.request_id, message),
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    /// When each request was withdrawn lately, by [`request_key`].
+    withdrawals: HashMap<String, Vec<i64>>,
+    /// Withdrawn cards by request id, for a late press: (the chat's ids, key).
+    withdrawn: HashMap<String, (Vec<String>, String)>,
+    order: VecDeque<String>,
+}
+
+/// The server's memory of withdrawn cards.
+#[derive(Clone, Default)]
+pub(crate) struct Withdrawals(Arc<Mutex<Inner>>);
+
+/// A card kept by the loop guard (or because the user is answering it): the message waits behind it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Kept {
+    pub request_id: String,
+    pub tool: String,
+    pub reason: String,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Withdrawn {
+    /// Request ids withdrawn.
+    pub withdrawn: Vec<String>,
+    pub kept: Vec<Kept>,
+}
+impl Withdrawn {
+    /// What a sender is told when its message waits behind a kept card (TS `waitingBehindCard`).
+    pub(crate) fn waiting_behind_card(&self) -> Option<String> {
+        self.kept.first().map(|k| format!("The chat waits on a card ({}) the user has not answered; {}.", k.tool, k.reason))
+    }
+}
+
+/// Why a message sent to a chat waits: the chat stands on a card the user has not answered (a provider's own approval
+/// or question, which PPM never answers for the user). Said back to the sender — the PPM Assistant, another chat — so
+/// it can tell the user which card holds the chat and where it can be answered (TS `waitingCardReason`). Only the
+/// tool's name is given, never the request's content: the sender is another AI.
+pub(crate) fn waiting_card_reason(card: &Value, shown_at: Option<i64>) -> String {
+    let question = card["isQuestion"] == true;
+    let what = if question { "a question".to_owned() } else { format!("an approval for {}", card["tool"].as_str().unwrap_or("")) };
+    let since = shown_at.filter(|&at| at != 0).map(|at| format!(" since {}", crate::assistant::chat_tools::iso_ms(at))).unwrap_or_default();
+    // The same rule Telegram applies before it offers Allow: the whole request, fitting, nothing hidden.
+    let allowable = question || crate::assistant::telegram::approval_format::format_approval_card(card, "").allow;
+    let place = if allowable {
+        "The user can answer it in PPM or from Telegram, where it was sent with a link."
+    } else {
+        "It can be allowed only in PPM (Telegram can only deny it, and links to the chat)."
+    };
+    format!(
+        "The chat waits on the user's answer to {what}{since}, so your message is read once the user answers it. {place} Do not send the message again: tell the user which card holds the chat."
+    )
+}
+
+/// What a late press on a withdrawn card is told.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WithdrawnNote {
+    pub message: String,
+    /// The card asking the same thing now, when there is one.
+    pub replaced_by: Option<String>,
+}
+
+impl Withdrawals {
+    fn remember(inner: &mut Inner, request_id: &str, ids: &[&str], key: &str, at: i64) {
+        inner.withdrawn.insert(request_id.to_owned(), (ids.iter().map(|i| (*i).to_owned()).collect(), key.to_owned()));
+        inner.order.push_back(request_id.to_owned());
+        while inner.order.len() > MAX_REMEMBERED {
+            if let Some(old) = inner.order.pop_front() {
+                inner.withdrawn.remove(&old);
+            }
+        }
+        if inner.withdrawals.len() > MAX_REMEMBERED {
+            inner.withdrawals.retain(|_, times| times.iter().any(|t| at - t < WITHDRAW_WINDOW_MS));
+        }
+    }
+
+    /// Withdraws the PPM cards the chat `ids` names waits on, because a real message from `by` reached it. Call only
+    /// after the message is in (a refused message withdraws nothing). `ids[0]` is the id the chat goes by.
+    pub(crate) fn withdraw_for_message(&self, s: &Server, ids: &[&str], by: By, queued: bool, now: i64) -> Withdrawn {
+        let session = ids.first().copied().unwrap_or_default();
+        let mut result = Withdrawn::default();
+        for card in pending_cards(s, ids) {
+            let key = request_key(session, card.tool, &card.input);
+            // The user is answering it this moment (a vault password being checked): withdrawing it would throw away
+            // an answer they already gave. It settles in a moment either way.
+            if card.answering {
+                result.kept.push(Kept {
+                    request_id: card.request_id.clone(),
+                    tool: card.tool.into(),
+                    reason: "the user is answering it right now, so it settles in a moment".into(),
+                });
+                continue;
+            }
+            let recent: Vec<i64> = {
+                let inner = self.0.lock().unwrap();
+                inner.withdrawals.get(&key).map(|t| t.iter().copied().filter(|t| now - t < WITHDRAW_WINDOW_MS).collect()).unwrap_or_default()
+            };
+            if by != By::User && recent.len() >= WITHDRAW_LIMIT {
+                let reason = format!(
+                    "the same request was already withdrawn {} times in the last {} minutes, so this time its card stays and the message waits until the user answers it",
+                    recent.len(),
+                    WITHDRAW_WINDOW_MS / 60_000
+                );
+                plog!(Info, "chat", "", "session={session} card {} ({}) kept: {reason}", card.request_id, card.tool);
+                self.0.lock().unwrap().withdrawals.insert(key, recent);
+                result.kept.push(Kept { request_id: card.request_id.clone(), tool: card.tool.into(), reason });
+                continue;
+            }
+            // Remembered before the cancel: a late press racing it is told the card was withdrawn.
+            Self::remember(&mut self.0.lock().unwrap(), &card.request_id, ids, &key, now);
+            if !cancel(s, &card, &interrupted_message(by, queued)) {
+                self.0.lock().unwrap().withdrawn.remove(&card.request_id);
+                continue;
+            }
+            let mut times = recent;
+            times.push(now);
+            self.0.lock().unwrap().withdrawals.insert(key, times);
+            plog!(Info, "chat", "", "session={session} card {} ({}) withdrawn: a message from {by:?} arrived", card.request_id, card.tool);
+            result.withdrawn.push(card.request_id);
+        }
+        result
+    }
+
+    /// What a late press on `request_id` is told, or None for a card that was not withdrawn.
+    pub(crate) fn note(&self, s: &Server, request_id: &str) -> Option<WithdrawnNote> {
+        let (ids, key) = self.0.lock().unwrap().withdrawn.get(request_id).cloned()?;
+        let session = ids.first().cloned().unwrap_or_default();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let again = pending_cards(s, &refs)
+            .into_iter()
+            .find(|c| c.request_id != request_id && request_key(&session, c.tool, &c.input) == key);
+        Some(match again {
+            Some(c) => WithdrawnNote {
+                message: "This card was replaced: a new message reached the chat, so it was withdrawn and nothing was done. The chat asked again — see the new card.".into(),
+                replaced_by: Some(c.request_id),
+            },
+            None => WithdrawnNote {
+                message: "This card was withdrawn when a new message reached the chat, so nothing was done. If the chat still needs it, it asks again with a new card.".into(),
+                replaced_by: None,
+            },
+        })
+    }
+}
+
+/// A 409 for a late press on a withdrawn card (`{error, replacedBy?}`), or None for a card that was not withdrawn.
+pub(crate) fn late_press(s: &Server, request_id: &str) -> Option<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let note = s.card_withdrawals.note(s, request_id)?;
+    let mut body = serde_json::json!({"ok": false, "error": note.message});
+    if let Some(id) = note.replaced_by {
+        body["replacedBy"] = Value::String(id);
+    }
+    Some((axum::http::StatusCode::CONFLICT, axum::Json(body)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_interrupted_message_says_who_wrote_and_what_to_do() {
+        assert_eq!(
+            interrupted_message(By::User, false),
+            "Interrupted: The user wrote to this chat while this card waited, so the card was withdrawn and NOTHING was done — read that message first (it is next in this chat), then, if this is still needed, ask again with exactly the same request."
+        );
+        assert!(interrupted_message(By::Session, true).contains("Another chat sent this chat a message while this card waited"));
+        assert!(interrupted_message(By::Assistant, true).contains("End this turn now"));
+    }
+
+    /// TS `tests/unit/services/waiting-card-reason.test.ts`.
+    #[test]
+    fn the_waiting_card_reason_names_the_card_and_where_to_answer_it_never_its_content() {
+        let at = 1_796_284_800_000; // 2026-12-03T08:00:00.000Z
+        let text = waiting_card_reason(&json!({"requestId": "r1", "tool": "Bash", "input": {"command": "rm -rf build"}, "isQuestion": false}), Some(at));
+        assert_eq!(
+            text,
+            "The chat waits on the user's answer to an approval for Bash since 2026-12-03T08:00:00.000Z, so your message is read once the user answers it. The user can answer it in PPM or from Telegram, where it was sent with a link. Do not send the message again: tell the user which card holds the chat."
+        );
+        assert!(!text.contains("rm -rf"));
+        let long = json!({"requestId": "r2", "tool": "Bash", "input": {"command": format!("echo {}", "x".repeat(10_000))}, "isQuestion": false});
+        let text = waiting_card_reason(&long, None);
+        assert!(text.contains("only in PPM") && !text.contains(" since "), "{text}");
+        assert!(!text.contains("xxxx"));
+        let question = waiting_card_reason(&json!({"requestId": "r3", "tool": "AskUserQuestion", "input": {"questions": []}, "isQuestion": true}), None);
+        assert!(question.contains("answer to a question, so") && question.contains("from Telegram"), "{question}");
+    }
+
+    #[test]
+    fn a_request_is_the_same_whatever_its_wording_or_countdown_and_key_order() {
+        let a = json!({"sql": "DELETE FROM t", "reason": "clean up", "expiresAt": 1, "nested": {"b": 1, "a": [{"purpose": "x", "z": 2}]}});
+        let b = json!({"nested": {"a": [{"z": 2, "purpose": "y"}], "b": 1}, "reason": "tidy", "sql": "DELETE FROM t", "expiresAt": 2});
+        assert_eq!(request_key("s", "ppm:db_execute", &a), request_key("s", "ppm:db_execute", &b));
+        assert_ne!(request_key("s", "ppm:db_execute", &a), request_key("s", "ppm:db_execute", &json!({"sql": "DELETE FROM u"})));
+        assert_ne!(request_key("s", "ppm:db_execute", &a), request_key("s", "ppm:vault", &a));
+        assert_ne!(request_key("s", "ppm:db_execute", &a), request_key("other", "ppm:db_execute", &a));
+    }
+
+    async fn first_pending(s: &Server, session: &str) -> String {
+        for _ in 0..500 {
+            if let Some(id) = s.collab_approvals.pending_id_for(session) {
+                return id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("no card appeared for {session}");
+    }
+
+    #[tokio::test]
+    async fn a_message_withdraws_a_ppm_card_and_the_loop_guard_keeps_the_third_from_an_ai_never_from_the_user() {
+        use crate::collab::approvals::{request, Outcome};
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let _chat = s.chats.insert_test_handle(&s, "proj", proj.clone(), "chat-1", "thinking");
+        let ask = |reason: &str| {
+            let (s2, input) = (s.clone(), json!({"kind": "pair_limit", "target": "other", "reason": reason}));
+            tokio::spawn(async move { request(&s2, "proj", "chat-1", input, false).await })
+        };
+        let withdrawn = |by, queued| Outcome::Refused { reason: "withdrawn", message: interrupted_message(by, queued) };
+        let w = &s.card_withdrawals;
+        let mut now = 1_000_000_000_i64;
+
+        // 1. Another chat's message withdraws the card: nothing is allowed, the AI reads why. A late press is refused.
+        let task = ask("first wording");
+        let first = first_pending(&s, "chat-1").await;
+        let out = w.withdraw_for_message(&s, &["chat-1"], By::Session, false, now);
+        assert_eq!(out.withdrawn, vec![first.clone()]);
+        assert!(out.kept.is_empty() && out.waiting_behind_card().is_none());
+        assert_eq!(task.await.unwrap(), withdrawn(By::Session, false));
+        assert!(!s.collab_approvals.has(&first));
+        let note = w.note(&s, &first).unwrap();
+        assert!(note.message.starts_with("This card was withdrawn") && note.replaced_by.is_none(), "{note:?}");
+        assert!(w.note(&s, "never-withdrawn").is_none());
+        assert!(late_press(&s, "never-withdrawn").is_none());
+
+        // 2. The chat asks again (reworded): a late press on the old card names the new one, with a 409.
+        let task = ask("second wording");
+        let second = first_pending(&s, "chat-1").await;
+        assert_eq!(w.note(&s, &first).unwrap().replaced_by.as_deref(), Some(second.as_str()));
+        let late = late_press(&s, &first).unwrap();
+        assert_eq!(late.status(), axum::http::StatusCode::CONFLICT);
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(late.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["replacedBy"], second.as_str());
+        assert!(body["error"].as_str().unwrap().starts_with("This card was replaced"));
+        now += 60_000;
+        let out = w.withdraw_for_message(&s, &["chat-1"], By::Assistant, true, now);
+        assert_eq!(out.withdrawn, vec![second.clone()]);
+        assert_eq!(task.await.unwrap(), withdrawn(By::Assistant, true));
+
+        // 3. The same request a third time within ten minutes: an AI's message is held behind it, the card stays.
+        let task = ask("third wording");
+        let third = first_pending(&s, "chat-1").await;
+        now += 60_000;
+        let out = w.withdraw_for_message(&s, &["chat-1"], By::Session, false, now);
+        assert!(out.withdrawn.is_empty());
+        assert_eq!(out.kept.len(), 1);
+        assert_eq!(out.kept[0].request_id, third);
+        let behind = out.waiting_behind_card().unwrap();
+        assert!(behind.contains("already withdrawn 2 times in the last 10 minutes"), "{behind}");
+        assert!(s.collab_approvals.has(&third), "the kept card still waits");
+        assert!(!task.is_finished());
+
+        // 4. The user's own words always withdraw, whatever the count.
+        let out = w.withdraw_for_message(&s, &["chat-1"], By::User, false, now);
+        assert_eq!(out.withdrawn, vec![third.clone()]);
+        assert_eq!(task.await.unwrap(), withdrawn(By::User, false));
+
+        // 5. Once the window has passed, an AI's message withdraws it again.
+        let task = ask("fourth wording");
+        let fourth = first_pending(&s, "chat-1").await;
+        now += WITHDRAW_WINDOW_MS + 1;
+        let out = w.withdraw_for_message(&s, &["chat-1"], By::Session, false, now);
+        assert_eq!(out.withdrawn, vec![fourth]);
+        assert_eq!(task.await.unwrap(), withdrawn(By::Session, false));
+
+        // 6. A different request has a count of its own.
+        let (s2, input) = (s.clone(), json!({"kind": "pair_limit", "target": "someone-else"}));
+        let task = tokio::spawn(async move { request(&s2, "proj", "chat-1", input, false).await });
+        let other = first_pending(&s, "chat-1").await;
+        assert_eq!(w.withdraw_for_message(&s, &["chat-1"], By::Session, false, now).withdrawn, vec![other.clone()]);
+        assert!(!s.collab_approvals.has(&other));
+        assert_eq!(task.await.unwrap(), withdrawn(By::Session, false));
+    }
+
+    #[tokio::test]
+    async fn a_card_being_answered_is_kept_and_provider_cards_are_never_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let w = &s.card_withdrawals;
+        // The chat waits on a database change, on a vault card whose password is being checked, and on its provider's
+        // own Bash approval.
+        let mut db_rx = s.db_approvals.register_for_test("db-1", "chat-2", json!({"sql": "DELETE FROM t"}));
+        let _vault_rx = s.vault.broker.register_card_for_test("vault-1", "chat-2", json!({"name": "key"}), true);
+        let (_commands, state) = s.chats.insert_test_handle(&s, "proj", proj.clone(), "chat-2", "thinking");
+        state.lock().unwrap()["pendingApproval"] = json!({"requestId": "bash-1", "tool": "Bash", "input": {"command": "ls"}});
+
+        let out = w.withdraw_for_message(&s, &["chat-2"], By::User, false, 0);
+        assert_eq!(out.withdrawn, vec!["db-1".to_owned()]);
+        assert_eq!(out.kept.len(), 1);
+        assert_eq!(out.kept[0].request_id, "vault-1");
+        assert!(out.kept[0].reason.contains("answering it right now"));
+        assert_eq!(format!("{:?}", db_rx.try_recv().unwrap()), format!("Withdrawn({:?})", interrupted_message(By::User, false)));
+        assert!(!s.db_approvals.has("db-1"));
+        assert!(!s.vault.broker.pending_cards("chat-2").is_empty(), "the card being answered stays");
+        assert_eq!(state.lock().unwrap()["pendingApproval"]["requestId"], "bash-1", "a provider's card is never withdrawn");
+
+        // A vault card nobody is answering is withdrawn, and its call reads why.
+        let mut vault_rx = s.vault.broker.register_card_for_test("vault-2", "chat-3", json!({"name": "other"}), false);
+        let out = w.withdraw_for_message(&s, &["chat-3"], By::Assistant, false, 0);
+        assert_eq!(out.withdrawn, vec!["vault-2".to_owned()]);
+        match vault_rx.try_recv().unwrap() {
+            crate::vault::broker::CardOutcome::Cancelled(m) => assert_eq!(m, interrupted_message(By::Assistant, false)),
+            other => panic!("{other:?}"),
+        }
+
+        // Two database changes waiting in one chat are both withdrawn, each call told why; another chat's stays.
+        let mut a_rx = s.db_approvals.register_for_test("db-a", "chat-4", json!({"sql": "DELETE FROM a"}));
+        let mut b_rx = s.db_approvals.register_for_test("db-b", "chat-4", json!({"sql": "DELETE FROM b"}));
+        let _other_rx = s.db_approvals.register_for_test("db-c", "chat-5", json!({"sql": "DELETE FROM c"}));
+        let mut out = w.withdraw_for_message(&s, &["chat-4"], By::Session, false, 0);
+        out.withdrawn.sort();
+        assert_eq!(out.withdrawn, vec!["db-a".to_owned(), "db-b".to_owned()]);
+        let told = format!("Withdrawn({:?})", interrupted_message(By::Session, false));
+        assert_eq!(format!("{:?}", a_rx.try_recv().unwrap()), told);
+        assert_eq!(format!("{:?}", b_rx.try_recv().unwrap()), told);
+        assert!(s.db_approvals.pending_cards("chat-4").is_empty());
+        assert!(s.db_approvals.has("db-c"), "another chat's card stays");
+
+        // A chat with no PPM card: nothing happens.
+        let out = w.withdraw_for_message(&s, &["nobody"], By::User, false, 0);
+        assert!(out.withdrawn.is_empty() && out.kept.is_empty());
+    }
+}

@@ -28,9 +28,22 @@ pub(crate) enum DbAttentionEvent {
     },
 }
 
+/// How a waiting change ended for the tool call holding it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Approved,
+    Declined,
+    /// Withdrawn because a real message reached the chat (`chat::card_withdrawal`): nothing ran, and the AI reads why.
+    Withdrawn(String),
+}
+struct Write {
+    session: String,
+    input: Value,
+    reply: oneshot::Sender<Decision>,
+}
 #[derive(Default)]
 struct Pending {
-    writes: HashMap<String, (String, oneshot::Sender<bool>)>,
+    writes: HashMap<String, Write>,
     login_told: HashMap<String, i64>,
 }
 #[derive(Clone)]
@@ -57,7 +70,23 @@ impl Broker {
             .lock()
             .unwrap()
             .writes
-            .retain(|_, (s, _)| s != session);
+            .retain(|_, w| w.session != session);
+    }
+    /// Every change `session` waits on, as its card shows it: (request id, input).
+    pub(crate) fn pending_cards(&self, session: &str) -> Vec<(String, Value)> {
+        let store = self.pending.lock().unwrap();
+        store.writes.iter().filter(|(_, w)| w.session == session).map(|(id, w)| (id.clone(), w.input.clone())).collect()
+    }
+    /// Settles the waiting change `id` as not allowed with `message` for the AI; false once it no longer waits.
+    pub(crate) fn withdraw(&self, id: &str, message: &str) -> bool {
+        let Some(w) = self.pending.lock().unwrap().writes.remove(id) else { return false };
+        w.reply.send(Decision::Withdrawn(message.to_owned())).is_ok()
+    }
+    #[cfg(test)]
+    pub(crate) fn register_for_test(&self, id: &str, session: &str, input: Value) -> oneshot::Receiver<Decision> {
+        let (reply, rx) = oneshot::channel();
+        self.pending.lock().unwrap().writes.insert(id.to_owned(), Write { session: session.to_owned(), input, reply });
+        rx
     }
     pub(crate) fn subscribe_attention(&self) -> broadcast::Receiver<DbAttentionEvent> {
         self.attention.subscribe()
@@ -134,12 +163,17 @@ pub(super) async fn ask(
     }
     let id = uuid::Uuid::new_v4().to_string();
     let (send, recv) = oneshot::channel();
+    let mut input = json!({"connectionId":conn["id"],"connectionName":conn["name"],"dbType":conn["type"],"group":conn["group_name"],"color":conn["color"],"readonly":conn["readonly"]==1,"sql":sql,"reason":reason,"passwordRequired":!s.token.is_empty()});
+    if let Some(database)=params.get("database") {input["database"]=database.clone();}
+    if let Some(n) = expected {
+        input["expectedRows"] = json!(n);
+    }
     {
         let mut store = s.db_approvals.pending.lock().unwrap();
-        if store.writes.values().any(|(key, _)| key == session) {
+        if store.writes.values().any(|w| w.session == session) {
             return Err(bad("Another change is already waiting for the user's approval in this chat; wait for its answer, then call again."));
         }
-        store.writes.insert(id.clone(), (session.to_owned(), send));
+        store.writes.insert(id.clone(), Write { session: session.to_owned(), input: input.clone(), reply: send });
     }
     let mut guard = Slot {
         approved: false,
@@ -149,11 +183,6 @@ pub(super) async fn ask(
         id: id.clone(),
         reminder: None,
     };
-    let mut input = json!({"connectionId":conn["id"],"connectionName":conn["name"],"dbType":conn["type"],"group":conn["group_name"],"color":conn["color"],"readonly":conn["readonly"]==1,"sql":sql,"reason":reason,"passwordRequired":!s.token.is_empty()});
-    if let Some(database)=params.get("database") {input["database"]=database.clone();}
-    if let Some(n) = expected {
-        input["expectedRows"] = json!(n);
-    }
     if !s.chats.show_db_card(
         project,
         session,
@@ -194,13 +223,14 @@ pub(super) async fn ask(
             .abort_handle(),
         );
     }
-    let message = match tokio::time::timeout(Duration::from_millis(DB_APPROVAL_WAIT_MS), recv).await {
-        Ok(Ok(true)) => {
+    let message: String = match tokio::time::timeout(Duration::from_millis(DB_APPROVAL_WAIT_MS), recv).await {
+        Ok(Ok(Decision::Approved)) => {
             guard.approved = true;
             return Ok(());
         }
-        Ok(Ok(false)) => "The user declined the change, so nothing ran.",
-        Err(_) => "The user did not answer within 30 minutes, so nothing ran.",
+        Ok(Ok(Decision::Declined)) => "The user declined the change, so nothing ran.".into(),
+        Ok(Ok(Decision::Withdrawn(why))) => why,
+        Err(_) => "The user did not answer within 30 minutes, so nothing ran.".into(),
         _ => return Err(bad(
             "The call was cancelled before the user answered, so nothing ran.",
         )),
@@ -211,10 +241,11 @@ pub(super) async fn ask(
     let sql = sql.to_owned();
     let params = params.clone();
     let kind=conn["type"].as_str().unwrap().to_owned();
+    let logged = message.clone();
     tokio::task::spawn_blocking(move || {
         if let Err(e) = audit::record_ai(&home,id,&name,&kind,audit::Entry {
             sql:&sql, source:"ai", operation:audit::operation(&sql), params:Some(params),
-            status:"blocked", error:Some(message), count:None, duration:0, result:None,
+            status:"blocked", error:Some(&logged), count:None, duration:0, result:None,
         }) { plog!(Warn, "db-ai-tools", "", "Database tool audit write failed: {}",e.1); }
     }).await.map_err(|e| bad(e.to_string()))?;
     Err(bad(message))
@@ -224,7 +255,18 @@ pub(crate) async fn answer(
     State(s): State<Server>,
     axum::extract::Path(id): axum::extract::Path<String>,
     raw: axum::body::Bytes,
-) -> Reply {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match answer_write(&s, &id, &raw).await {
+        // A late press on a card withdrawn when a message reached its chat (409, naming the card that replaced it).
+        Err(Failure(StatusCode::NOT_FOUND, error)) => crate::chat::card_withdrawal::late_press(&s, &id)
+            .unwrap_or_else(|| Failure(StatusCode::NOT_FOUND, error).into_response()),
+        other => other.into_response(),
+    }
+}
+
+async fn answer_write(s: &Server, id: &str, raw: &[u8]) -> Reply {
+    let id = id.to_owned();
     let body = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
     let required = crate::api::auth_enabled(&s).await;
     let mut store = s.db_approvals.pending.lock().unwrap();
@@ -252,8 +294,8 @@ pub(crate) async fn answer(
             });
         }
     }
-    let (_, reply) = store.writes.remove(&id).ok_or_else(gone)?;
-    reply.send(approved).map_err(|_| gone())?;
+    let w = store.writes.remove(&id).ok_or_else(gone)?;
+    w.reply.send(if approved { Decision::Approved } else { Decision::Declined }).map_err(|_| gone())?;
     Ok(api::ok(json!({"approved":approved})))
 }
 pub(super) async fn open_tab(

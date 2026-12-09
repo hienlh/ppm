@@ -5,7 +5,7 @@
 //! A change to a design's files takes the design's lock (shared with comments, snapshots and restore)
 //! before any database transaction, and finishes an interrupted restore before it reads anything.
 pub(crate) mod json;
-mod jsdate;
+pub(crate) mod jsdate;
 pub(crate) mod manifest;
 mod starter;
 pub(crate) mod store;

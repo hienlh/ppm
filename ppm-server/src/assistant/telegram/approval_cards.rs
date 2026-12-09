@@ -69,7 +69,11 @@ pub struct Deps {
     pub reminders: Option<Arc<CardReminders>>,
     /// Link that opens the card's chat in PPM (`(project, provider, session_id)`).
     pub chat_link: Option<Arc<dyn Fn(&str, Option<&str>, &str) -> Option<String> + Send + Sync>>,
+    /// Why a card was withdrawn when a message reached its chat (TS `withdrawnCardNote`), for its end line and a late press.
+    pub withdrawn: Option<WithdrawnNote>,
 }
+
+pub type WithdrawnNote = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// A card of a chat other than the Assistant's own.
 pub struct Relayed {
@@ -245,7 +249,7 @@ impl ApprovalCards {
     /// The cards of one running bridge: the chat engine from the installed ports, the name, zone and quiet hours from `backend`.
     #[cfg(test)]
     pub fn for_backend(queue: SendQueue, codes: Arc<Codes<Action>>, state: Store, backend: Arc<dyn super::backend::Backend>, now: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
-        Self::for_backend_with(queue, codes, state, backend, now, None, None, None, None)
+        Self::for_backend_with(queue, codes, state, backend, now, None, None, None, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -259,6 +263,7 @@ impl ApprovalCards {
         desk: Option<Arc<CardsDesk>>,
         reminders: Option<Arc<CardReminders>>,
         chat_link: Option<Arc<dyn Fn(&str, Option<&str>, &str) -> Option<String> + Send + Sync>>,
+        withdrawn: Option<WithdrawnNote>,
     ) -> Self {
         let (name, zone, quiet) = (backend.clone(), backend.clone(), backend);
         Self::new(Deps {
@@ -274,6 +279,7 @@ impl ApprovalCards {
             desk,
             reminders,
             chat_link,
+            withdrawn,
         })
     }
 
@@ -548,7 +554,10 @@ impl ApprovalCards {
                 }
                 s.done = true;
                 let resolved = json!({"approved": approved, "reason": reason, "by": by, "answers": answers.map(|a| ordered_answers(a, &s.questions))});
-                s.end_line = Some(resolution_line(&resolved, s.is_question));
+                s.end_line = Some(match self.withdrawn_note(request_id) {
+                    Some(note) => format!("<i>{}</i>", escape_html(&note)),
+                    None => resolution_line(&resolved, s.is_question),
+                });
                 self.0.deps.codes.drop_group(&s.group);
                 reason == "expired"
             };
@@ -588,6 +597,18 @@ impl ApprovalCards {
         self.0.cards.lock().unwrap().get(&key_of(chat, request_id)).cloned()
     }
 
+    fn withdrawn_note(&self, request_id: &str) -> Option<String> {
+        self.0.deps.withdrawn.as_ref().and_then(|f| f(request_id))
+    }
+
+    /// The toast for a press on a card that no longer waits: why it was withdrawn, when it was.
+    fn stale_toast(&self, request_id: &str) -> String {
+        match self.withdrawn_note(request_id) {
+            Some(note) => note.chars().take(190).collect(),
+            None => "This card is no longer waiting.".into(),
+        }
+    }
+
     /// A press on a card button. Returns what to tell the user in the toast.
     pub async fn press(&self, chat: &str, p: &ApprovalPress, group: &str) -> String {
         let deps = &self.0.deps;
@@ -597,7 +618,7 @@ impl ApprovalCards {
         });
         let Some(card) = card else {
             deps.codes.drop_group(group);
-            return "This card is no longer waiting.".into();
+            return self.stale_toast(&p.request_id);
         };
         let op = p.press.op.as_str();
         let key = key_of(chat, &p.request_id);
@@ -650,7 +671,7 @@ impl ApprovalCards {
             }
         };
         match self.answer(&card, &answer, WaitEnded::Ended).await {
-            AnswerOutcome::Stale => return "This card is no longer waiting.".into(),
+            AnswerOutcome::Stale => return self.stale_toast(&p.request_id),
             AnswerOutcome::Busy => return "Already sending an answer for this request.".into(),
             AnswerOutcome::Failed => return "Could not deliver the answer to the chat. Please try again.".into(),
             AnswerOutcome::Answered => {}
@@ -724,7 +745,10 @@ impl ApprovalCards {
                 s.answering = false;
                 if !s.done {
                     s.done = true;
-                    s.end_line = Some("<i>No longer waiting.</i>".into());
+                    s.end_line = Some(match self.withdrawn_note(&request) {
+                        Some(note) => format!("<i>{}</i>", escape_html(&note)),
+                        None => "<i>No longer waiting.</i>".into(),
+                    });
                     drop(s);
                     self.finish(card);
                 }
@@ -1077,6 +1101,8 @@ mod tests {
         quiet: Arc<Mutex<bool>>,
         /// `false`: the chat engine has installed no ports.
         engine: Arc<Mutex<bool>>,
+        /// Why a card was withdrawn, by request id (`chat::card_withdrawal`).
+        notes: Arc<Mutex<std::collections::HashMap<String, String>>>,
     }
 
     fn rig() -> Rig {
@@ -1090,6 +1116,7 @@ mod tests {
         })));
         let control = Arc::new(Control { result: Mutex::new(Some("answered".into())), ..Default::default() });
         let (quiet, engine) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(true)));
+        let notes: Arc<Mutex<std::collections::HashMap<String, String>>> = Default::default();
         let cards = ApprovalCards::new(Deps {
             queue: queue.clone(),
             codes: codes.clone(),
@@ -1109,8 +1136,12 @@ mod tests {
             desk: None,
             reminders: None,
             chat_link: None,
+            withdrawn: Some(Arc::new({
+                let notes = notes.clone();
+                move |id: &str| notes.lock().unwrap().get(id).cloned()
+            })),
         });
-        Rig { fake, queue, cards, codes, control, now, quiet, engine }
+        Rig { fake, queue, cards, codes, control, now, quiet, engine, notes }
     }
 
     fn bash(id: &str, command: &str) -> Value {
@@ -1256,6 +1287,43 @@ mod tests {
         r.cards.shown("5", "s1", &bash("r1", "ls"));
         r.settle().await;
         assert_eq!(r.press(&Rig::code(&r.sent_buttons(0), "Deny")).await, "This card is no longer waiting.");
+    }
+
+    /// TS `withdrawnCardNote`: a card withdrawn because a message reached its chat says so, both when it closes and to a
+    /// late press; any other card that left reads as before.
+    #[tokio::test]
+    async fn a_withdrawn_card_says_why_when_it_closes_and_to_a_late_press() {
+        let note = "This card was withdrawn when a new message reached the chat, so nothing was done. If the chat still needs it, it asks again with a new card.";
+        // Closed by the chat engine (`ApprovalResolved` after the withdrawal).
+        let r = rig();
+        r.cards.shown("5", "s1", &bash("r1", "ls"));
+        r.settle().await;
+        let allow = Rig::code(&r.sent_buttons(0), "Allow");
+        r.notes.lock().unwrap().insert("r1".into(), note.into());
+        r.cards.resolved("r1", false, "denied", None, None);
+        r.settle().await;
+        assert!(r.last_edit()["text"].as_str().unwrap().ends_with(&format!("\n\n<i>{note}</i>")), "{}", r.last_edit());
+        assert_eq!(r.press(&allow).await, "This button is no longer valid.");
+        assert_eq!(
+            r.cards.press("5", &ApprovalPress { session_id: "s1".into(), request_id: "r1".into(), press: Press::op("allow") }, "card:5|r1").await,
+            note
+        );
+        // Pressed before the close reached Telegram: the chat no longer waits on it, and the toast and the card say why.
+        let r = rig();
+        *r.control.result.lock().unwrap() = Some("stale".into());
+        r.cards.shown("5", "s1", &bash("r2", "ls"));
+        r.settle().await;
+        r.notes.lock().unwrap().insert("r2".into(), "Replaced <new card> & withdrawn".into());
+        assert_eq!(r.press(&Rig::code(&r.sent_buttons(0), "Allow")).await, "Replaced <new card> & withdrawn");
+        r.settle().await;
+        assert!(r.last_edit()["text"].as_str().unwrap().ends_with("<i>Replaced &lt;new card&gt; &amp; withdrawn</i>"), "{}", r.last_edit());
+        // Not withdrawn: the usual line.
+        let r = rig();
+        r.cards.shown("5", "s1", &bash("r3", "ls"));
+        r.settle().await;
+        r.cards.resolved("r3", false, "denied", None, None);
+        r.settle().await;
+        assert!(!r.last_edit()["text"].as_str().unwrap().contains("withdrawn"));
     }
 
     #[tokio::test]

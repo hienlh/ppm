@@ -363,6 +363,10 @@ impl Bridge {
         Some(desk.clone()),
         Some(reminders.clone()),
         chat_link_fn.clone(),
+        s.map(|s| -> super::approval_cards::WithdrawnNote {
+            let s = s.clone();
+            Arc::new(move |id| s.card_withdrawals.note(&s, id).map(|n| n.message))
+        }),
     );
     let tasks_bridge = s.map(|s| {
         let tasks = TelegramTasks::new(s.clone(), queue.clone(), codes.clone());

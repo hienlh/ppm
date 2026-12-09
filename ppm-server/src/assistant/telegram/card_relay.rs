@@ -71,7 +71,7 @@ fn waits_on_user(card: &Value) -> bool {
 pub fn is_link_only_card(card: &Value) -> bool {
     matches!(
         card["payload"]["answerInPpm"].as_str(),
-        Some("design" | "mcp_sign_in")
+        Some("design" | "mcp_sign_in" | "review_in_ppm")
     )
 }
 
@@ -105,6 +105,13 @@ pub fn waiting_notice_html(card: &Value, kind: &str, zone: Option<&str>) -> Stri
     if kind == "design" {
         return format!(
             "🎨 <b>A Design chat waits for you</b>\n{}: <b>{title}</b>\nAnswer it in the design in PPM.",
+            notice_asker(card)
+        );
+    }
+    if kind == "review_in_ppm" {
+        // Said first, before anything else: this one cannot be allowed from the phone, and the chat is not stopped by it.
+        return format!(
+            "🖥 <b>Only in PPM: a script schedule waits for your approval</b>\n{}: <b>{title}</b>\nIt runs code unattended, so it is allowed only in PPM, where the whole script is shown. The chat goes on meanwhile; PPM tells it your answer.",
             notice_asker(card)
         );
     }

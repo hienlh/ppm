@@ -21,8 +21,8 @@ fn refused_in_watch_turn() -> String {
 
 fn is_watch_turn(s: &Server, caller: &str) -> bool {
     let canon = s.chats.assistant_canonical(caller);
-    s.chats.turn_origin(super::sessions::PROJECT, caller) == Some(TurnOrigin::Watch)
-        || s.chats.turn_origin(super::sessions::PROJECT, &canon) == Some(TurnOrigin::Watch)
+    s.chats.turn_origin(super::sessions::PROJECT, caller).is_some_and(TurnOrigin::is_unattended)
+        || s.chats.turn_origin(super::sessions::PROJECT, &canon).is_some_and(TurnOrigin::is_unattended)
 }
 
 pub(crate) async fn call(s: &Server, caller: &str, name: &str, args: &Value) -> Result<Value, String> {

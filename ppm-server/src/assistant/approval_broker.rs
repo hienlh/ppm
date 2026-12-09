@@ -241,7 +241,7 @@ pub(crate) async fn try_full_mode(
 /// theirs again); in Full mode a card PPM may answer itself is approved without being shown, after that check.
 pub(crate) async fn request(s: &Server, project: &str, session: &str, ask: Ask) -> Verdict {
     let origin = s.chats.turn_origin(project, session);
-    if origin == Some(TurnOrigin::Watch) {
+    if origin.is_some_and(TurnOrigin::is_unattended) {
         return Verdict::Unavailable(UNATTENDED_REFUSAL.into());
     }
     let action = FullModeAction {

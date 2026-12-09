@@ -189,8 +189,7 @@ pub(super) async fn call(
         let unattended = s
             .chats
             .turn_origin(&project, &orig_id)
-            .or_else(|| s.chats.any_turn_origin(session))
-            == Some(crate::assistant::full_mode::TurnOrigin::Watch);
+            .or_else(|| s.chats.any_turn_origin(session)).is_some_and(crate::assistant::full_mode::TurnOrigin::is_unattended);
         if unattended {
             return Ok(text_result(crate::assistant::full_mode::UNATTENDED_REFUSAL, true));
         }

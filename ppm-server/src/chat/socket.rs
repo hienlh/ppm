@@ -505,6 +505,16 @@ impl Chats {
         }
         None
     }
+    /// [`Self::live_card`] as card listeners see it, and since when it is on the screen (TS `liveState().cardShownAt`).
+    pub(crate) fn live_card_since(&self,id:&str)->Option<(Value,Option<i64>)>{
+        for handle in &self.handles(){
+            let state=handle.state.lock().unwrap();
+            if state["sessionId"]!=id && handle.preview.lock().unwrap().canonical.as_deref()!=Some(id){continue}
+            if state["pendingApproval"].is_null() || internal_turn_locked(handle){return None}
+            return Some((crate::assistant::waiting_cards::live_card(&state["pendingApproval"]),handle.cards.lock().unwrap().shown_since()));
+        }
+        None
+    }
     /// Count of chats with work that a server restart would cut (`busyChatCount`).
     pub(crate) fn busy_chat_count(&self) -> usize {
         let mut busy = 0usize;
@@ -2902,7 +2912,7 @@ fn a_reply_reaches_the_lifecycle_text_once() {
 /// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options
 /// of PPM's own turns among them), and the mark that it came from a person's socket.
 pub(super) fn strip_server_fields(v: &mut Value) {
-    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_unattendedTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
 }
 
 /// A fake Claude CLI for the chats of one folder, so a test drives the real actor without touching the process environment.
@@ -6720,7 +6730,7 @@ impl Turn {
                             // turn nobody watches are refused before Smart in the reference, so Smart never
                             // runs a call for them.
                             let smart = super::smart::smart_decision_for(&self.server, &smart_chat, tool_name, &tool["tool_input"]);
-                            let acting = turn_origin != crate::assistant::full_mode::TurnOrigin::Watch
+                            let acting = !turn_origin.is_unattended()
                                 && !internal
                                 && !(is_extension_turn && self.events.receiver_count() == 0);
                             if acting {
@@ -8080,7 +8090,7 @@ impl Turn {
                                 } else {
                                     super::smart::smart_decision_for(&self.server, &smart_chat, tool_label, &card_input)
                                 };
-                                let acting = codex_turn_origin != crate::assistant::full_mode::TurnOrigin::Watch
+                                let acting = !codex_turn_origin.is_unattended()
                                     && !(is_extension_turn && self.events.receiver_count() == 0);
                                 if acting {
                                     if let Some(crate::smart_approval::decision::SmartDecision::Allow { source, reason }) = &smart {

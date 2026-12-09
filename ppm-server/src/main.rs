@@ -97,6 +97,8 @@ pub struct Server {
     languages:lsp::catalog::Running,
     extension_changes:std::sync::Arc<tokio::sync::Mutex<()>>,
     collab_approvals:collab::approvals::Approvals,
+    deferred:collab::deferred::Deferred,
+    card_withdrawals:chat::card_withdrawal::Withdrawals,
     schedule_notice_limit:collab::schedules::NoticeLimit,
     collab_unread:collab::unread::Unread,
     collab_waits:collab::waits::Waits,
@@ -411,6 +413,8 @@ async fn run() -> storage::Result<()> {
         languages:Default::default(),
         extension_changes:Default::default(),
         collab_approvals:Default::default(),
+        deferred:Default::default(),
+        card_withdrawals:Default::default(),
         schedule_notice_limit:Default::default(),
         collab_unread:Default::default(),
         collab_waits:Default::default(),
@@ -558,6 +562,8 @@ async fn run() -> storage::Result<()> {
     speech::voice_chat_learning::start((*root).clone());
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
+    // Deferred cards (a script schedule waiting to be allowed in PPM): armed again, overdue ones expire.
+    collab::deferred_live::start(&root);
     specs::manager_hold::start((*root).clone());
     memory_guard::start((*root).clone());
     basic::mcp_auth::start_chat_sync((*root).clone());
@@ -1034,6 +1040,8 @@ pub(crate) fn open_offline_server(
         languages: Default::default(),
         extension_changes: Default::default(),
         collab_approvals: Default::default(),
+        deferred: Default::default(),
+        card_withdrawals: Default::default(),
         schedule_notice_limit: Default::default(),
         chat_approval_rules: Default::default(),
         task_write_limiter: Default::default(),
@@ -1155,6 +1163,8 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         languages: Default::default(),
         extension_changes: Default::default(),
         collab_approvals: Default::default(),
+        deferred: Default::default(),
+        card_withdrawals: Default::default(),
         schedule_notice_limit: Default::default(),
         chat_approval_rules: Default::default(),
         task_write_limiter: Default::default(),

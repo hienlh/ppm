@@ -141,7 +141,7 @@ fn now_ms() -> i64 {
 }
 
 /// JS `new Date(ms).toISOString()` exact format (`YYYY-MM-DDTHH:MM:SS.sssZ`).
-fn iso_ms(ms: i64) -> String {
+pub(crate) fn iso_ms(ms: i64) -> String {
     let ts = jiff::Timestamp::from_millisecond(ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
     let dt = ts.to_zoned(jiff::tz::TimeZone::UTC).datetime();
     let millis = (dt.subsec_nanosecond() / 1_000_000).rem_euclid(1000);
@@ -179,7 +179,7 @@ fn plural(n: usize, one: &str) -> String {
 }
 
 fn is_unattended_turn(s: &Server, caller: &str) -> bool {
-    s.chats.any_turn_origin(caller) == Some(TurnOrigin::Watch)
+    s.chats.any_turn_origin(caller).is_some_and(TurnOrigin::is_unattended)
 }
 
 fn watched_chat_title_checked(db: &Connection, session_id: &str) -> rusqlite::Result<Option<String>> {

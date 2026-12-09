@@ -69,6 +69,9 @@ pub(crate) enum TurnOrigin {
     PpmUi,
     /// A watch report or wake-up: nobody asked, so nothing in the turn asks anybody.
     Watch,
+    /// PPM's own message that is news rather than the user's choice (a deferred card's outcome, TS `markTurnUnattended`):
+    /// `ppm_ui` to every reader, but unattended like a watch turn, so nothing in it asks anybody either.
+    Unattended,
     /// Another chat's message.
     Session,
     /// An extension or headless REST turn (`_extension`).
@@ -92,11 +95,18 @@ impl TurnOrigin {
             Self::Extension
         } else if internal_origin(msg).is_some() {
             Self::Internal
+        } else if msg["_systemTurn"] == true && msg["_unattendedTurn"] == true {
+            Self::Unattended
         } else if msg["_systemTurn"] == true || msg["_traceOrigin"].is_string() {
             Self::PpmUi
         } else {
             Self::Session
         }
+    }
+    /// PPM opened this turn on its own with nobody in it (TS `isUnattendedTurn`): a watch report or a deferred card's
+    /// outcome. Nothing in it asks the user for anything.
+    pub(crate) fn is_unattended(self) -> bool {
+        matches!(self, Self::Watch | Self::Unattended)
     }
     /// The user opened this turn.
     pub(crate) fn is_user(self) -> bool {
@@ -108,7 +118,7 @@ impl TurnOrigin {
             Self::Telegram => "telegram",
             Self::Watch => "watch",
             Self::Session => "session",
-            Self::PpmUi => "ppm",
+            Self::PpmUi | Self::Unattended => "ppm",
             Self::Extension => "extension",
             Self::Internal => "internal",
         }
@@ -132,7 +142,7 @@ impl TurnOrigin {
         incoming: Self,
         priority: Option<MessagePriority>,
     ) {
-        let joins_running = !matches!(incoming, Self::Extension | Self::Watch | Self::Internal) && priority != Some(MessagePriority::Later);
+        let joins_running = !matches!(incoming, Self::Extension | Self::Watch | Self::Unattended | Self::Internal) && priority != Some(MessagePriority::Later);
         if !running {
             *active = Some(incoming);
             *next = None;

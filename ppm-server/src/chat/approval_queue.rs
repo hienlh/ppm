@@ -228,7 +228,7 @@ impl Cards {
         {
             // A `db_execute` or vault card takes a password typed into PPM: listeners only hear that the chat waits.
             let _ = ports.lifecycle.send(match password_kind(&card) {
-                Some(kind) => Lifecycle::PpmOnlyCardShown { session_id: session.into(), request_id: request.into(), kind },
+                Some(kind) => Lifecycle::PpmOnlyCardShown { session_id: session.into(), request_id: request.into(), kind, title: None },
                 None => Lifecycle::ApprovalShown { session_id: session.into(), request_id: request.into(), card: card.clone() },
             });
         }

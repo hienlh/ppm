@@ -24,6 +24,7 @@ pub(crate) const GET: &str = "schedule_get";
 pub(crate) const SAVE: &str = "schedule_save";
 pub(crate) const DELETE: &str = "schedule_delete";
 pub(crate) const RUN_NOW: &str = "schedule_run_now";
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PROPOSE_SCRIPT: &str = "schedule_propose_script";
 
 /// This family's whole reach into PPM's routes: the `/api/schedules` routes the Settings → Schedules section uses.
@@ -849,75 +850,59 @@ async fn propose_script(ctx: &Ctx<'_>, args: &Value) -> Answer {
     )
     .map_err(Refusal::Text)?;
 
+    // A turn PPM started with nobody in it (a watch report) proposes nothing.
+    let canon = ctx.s.chats.assistant_canonical(ctx.session);
+    let unattended = [ctx.session, canon.as_str()].iter().any(|id| {
+        ctx.s.chats.turn_origin(super::sessions::PROJECT, id).is_some_and(crate::assistant::full_mode::TurnOrigin::is_unattended)
+    });
+    if unattended {
+        return text(crate::assistant::full_mode::UNATTENDED_REFUSAL);
+    }
+
     let chat_ids = proposals::named_chat_ids(&proposal.script, &proposal.inputs, &proposal.input_values);
     let deps = proposals::live_card_deps_for(ctx.s, chat_ids).await;
     let summary = proposals::script_proposal_summary(&proposal, &provider, &deps);
-    let mut input = json!({"project": proposal.project.name, "name": proposal.name});
-    if let Some(ref f) = proposal.file {
-        input["file"] = json!(f.path);
-        input["sha256"] = json!(f.sha256);
-    }
-    ctx.approve(PROPOSE_SCRIPT, input, summary).await?;
-
-    let live_projects = ctx.registered_projects().await;
-    let live_roots: Vec<String> = live_projects.iter().map(|p| p.path.clone()).collect();
-    let now_provider = provider_now(ctx.s).await;
-    if let Some(reason) = proposals::proposal_stale_reason_in(&proposal, &provider, &now_provider, &live_roots) {
-        return Err(Refusal::NotApproved(json!({
-            "outcome": "stale",
-            "action": PROPOSE_SCRIPT,
-            "reason": reason,
-            "note": "Nothing was created. Propose it again only if it is still what the user wants.",
-        })));
-    }
-    // Named as its creator, so this Assistant chat's footer chip lists the schedule.
-    if !crate::schedules::owner::chat_id(ctx.session) {
-        return text("Not created: created_by_session_id must be a chat id");
-    }
-    let home = ctx.s.home.clone();
-    let live = ctx.s.schedules.live();
+    let card = json!({"kind": "schedule", "action": "create_script", "summary": summary});
+    // The card is allowed only in PPM (`reviewInPpm`), never from Telegram — the channel the user talks to the Assistant
+    // on most — so the call never waits on it: it is kept as a deferred card, the tool answers `pending` at once, and the
+    // outcome reaches this Assistant chat later as a message from PPM.
+    // The provider the Assistant session runs on, as its own row records it (the outcome message reopens it there).
     let session = ctx.session.to_owned();
-    let provider_for_db = provider.clone();
-    let proposal_for_db = proposal.clone();
-    let created = api::db(ctx.s.clone(), move |db| {
-        let row = match proposals::create_proposed_schedule(
-            db,
-            &home,
-            &proposal_for_db,
-            &provider_for_db,
-            Some(&session),
-        ) {
-            Ok(row) => row,
-            Err(e) => return Ok(Err(e)),
-        };
-        // Once committed, a fallible overview read (e.g. `store::last_run`) must never turn a
-        // persisted schedule into "Not created": fall back to the committed row directly so
-        // announce/rearm and the `created: true` answer still match SQLite.
-        let overview = crate::schedules::view::overviews(db, &home, &live, vec![row.clone()])
-            .ok()
-            .and_then(|mut views| views.pop())
-            .unwrap_or(row);
-        Ok(Ok(overview))
+    let provider_id = api::db(ctx.s.clone(), move |db| {
+        use rusqlite::OptionalExtension;
+        Ok(db
+            .query_row(
+                "SELECT a.provider FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1 LIMIT 1",
+                [&session],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
     })
-    .await;
-    let created = match created {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return text(e),
-        Err(e) => return text(format!("Not created: {}", e.1)),
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| "claude".into());
+    let deferred = crate::collab::deferred_live::propose_script(
+        ctx.s,
+        ctx.session,
+        super::sessions::PROJECT,
+        "",
+        &provider_id,
+        card,
+        &proposal,
+        &provider,
+    );
+    let (id, existing, expires_at) = match deferred {
+        crate::collab::deferred::Proposed::Made { id, existing, expires_at } => (id, existing, expires_at),
+        crate::collab::deferred::Proposed::Refused(why) => return text(why),
     };
-    crate::schedules::announce(ctx.s);
-    ctx.s.schedules.rearm();
-    let mut sched = view(&created, Some(project), &machine_zone());
-    if let Some(obj) = sched.as_object_mut() {
-        obj.remove("prompt");
-        if let Some(mode) = created.get("mode").cloned() {
-            obj.insert("mode".into(), mode);
-        }
-    }
     Ok(json!({
-        "created": true,
-        "schedule": sched,
-        "note": "The user allowed it. It runs at its next fire; schedule_get reads its runs, and schedule_save with enabled: false pauses it.",
+        "pending": true,
+        "card": id,
+        "project": project.name,
+        "expiresAt": crate::design_crud::jsdate::iso(expires_at),
+        "note": format!("{}Nothing is created yet. The card waits in PPM (in this Assistant chat), the only place it can be allowed: tell the user so in one line — it cannot be allowed from Telegram. Do not wait for it and do not propose it again. PPM tells you in a message when the user allows or denies it, or after a day with no answer.",
+            if existing { "This proposal already waits for the user; no second card was made. " } else { "" }),
     }))
 }
 
@@ -1160,7 +1145,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn b_hold_propose_script_succeeds_and_rearms_when_overview_fails() {
+    async fn propose_script_answers_pending_at_once_and_allowing_in_ppm_creates_and_rearms() {
         let dir = tempfile::tempdir().unwrap();
         let proj_dir = dir.path().join("alpha");
         std::fs::create_dir_all(&proj_dir).unwrap();
@@ -1172,73 +1157,76 @@ mod tests {
             let proj_path = proj_path.clone();
             move |db| {
                 db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha',?1,0)", [&proj_path])?;
+                // Full mode approves no deferred card: a script schedule is allowed only in PPM, whatever the mode.
                 db.execute(
                     "INSERT OR REPLACE INTO settings(key,value) VALUES('assistant', '{\"permission_mode\":\"full\"}')",
                     [],
                 )?;
-                // Break `view::overviews` (`store::last_run` reads `schedule_runs`) AFTER `create_proposed_schedule` commits.
+                // `view::overviews` (`store::last_run` reads `schedule_runs`) broken: carrying the card out must not need it.
                 db.execute("DROP TABLE schedule_runs", [])?;
                 Ok(())
             }
         })
         .await
         .unwrap();
-        s.chats.set_test_origin("__assistant__", sess, Some(super::super::full_mode::TurnOrigin::Ws));
-
-        let mut events_rx = s.events.subscribe();
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(10), s.schedules.notified())
-                .await
-                .is_err(),
-            "no wake permit should be pending before propose_script"
-        );
-
-        let res = call(
-            &s,
-            sess,
-            PROPOSE_SCRIPT,
-            json!({
-                "project": "alpha",
-                "name": "Overview Fail Watch",
-                "cron": "0 */5 * * * *",
-                "script": "export default async function main(ctx) { ctx.log(1); }\n"
-            }),
-            true,
-        )
-        .await;
-
-        let out = match res {
-            Ok(v) => v,
-            Err(Refusal::Text(e)) => panic!("committed schedule must report created=true even when overview fails, got text refusal: {e}"),
-            Err(Refusal::NotApproved(v)) => panic!("unexpected not-approved refusal: {v}"),
-        };
-        assert_eq!(out["created"], true);
-        let created_id = out["schedule"]["id"].as_i64().expect("committed schedule id present");
-        assert_eq!(out["schedule"]["name"], "Overview Fail Watch");
-        assert_eq!(out["schedule"]["kind"], "script");
-        assert_eq!(out["schedule"]["mode"], "tick");
-        assert_eq!(out["schedule"]["project"], "alpha");
-        assert_eq!(out["schedule"]["enabled"], true);
-        assert!(out["schedule"].get("prompt").is_none());
-
-        // Persisted DB state matches the returned outcome: exactly 1 schedule with the same id.
-        let ids: Vec<i64> = api::db(s.clone(), |db| {
-            let mut st = db.prepare("SELECT id FROM schedules ORDER BY id")?;
-            let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
+        api::db(s.clone(), move |db| {
+            db.execute("INSERT INTO assistant_sessions VALUES(?1, 'claude', 'Assistant', '2026-12-09T00:00:00Z')", [sess])?;
+            Ok(())
         })
         .await
         .unwrap();
-        assert_eq!(ids, vec![created_id], "DB must hold exactly the 1 committed schedule");
+        let proposal = json!({
+            "project": "alpha",
+            "name": "Overview Fail Watch",
+            "cron": "0 */5 * * * *",
+            "script": "export default async function main(ctx) { ctx.log(1); }\n"
+        });
 
-        // Both announce and scheduler timer rearm must still fire.
-        let ev = events_rx.try_recv().expect("schedules:changed event must be announced");
-        assert!(ev.contains("schedules:changed"), "unexpected event: {ev}");
+        // A turn PPM started with nobody in it proposes nothing, not even a card left for later.
+        s.chats.set_test_origin("__assistant__", sess, Some(super::super::full_mode::TurnOrigin::Unattended));
+        let refused = call(&s, sess, PROPOSE_SCRIPT, proposal.clone(), true).await;
+        assert!(matches!(refused, Err(Refusal::Text(ref m)) if m == crate::assistant::full_mode::UNATTENDED_REFUSAL), "unattended turn must refuse");
+        let env = crate::collab::deferred_live::LiveEnv::arc(&s);
+        assert!(s.deferred.list_for_session(env.as_ref(), sess).is_empty());
+
+        s.chats.set_test_origin("__assistant__", sess, Some(super::super::full_mode::TurnOrigin::Ws));
+        let out = match call(&s, sess, PROPOSE_SCRIPT, proposal, true).await {
+            Ok(v) => v,
+            Err(Refusal::Text(e)) => panic!("unexpected text refusal: {e}"),
+            Err(Refusal::NotApproved(v)) => panic!("unexpected not-approved refusal: {v}"),
+        };
+        assert_eq!(out["pending"], true);
+        assert_eq!(out["project"], "alpha");
+        assert!(out.get("created").is_none());
+        let card = out["card"].as_str().unwrap().to_owned();
+        let count = |s: crate::Server| async move {
+            api::db(s, |db| Ok(db.query_row("SELECT COUNT(*) FROM schedules", [], |r| r.get::<_, i64>(0))?)).await.unwrap()
+        };
+        assert_eq!(count(s.clone()).await, 0, "nothing is created before the user allows it");
+        assert_eq!(s.deferred.list_for_session(env.as_ref(), sess).len(), 1);
+
+        // The chat is open and idle by the time the user answers (`set_test_origin` stood in for it until now).
+        let (mut commands, _state) = s.chats.insert_test_handle(&s, super::super::sessions::PROJECT, s.home.join("assistant/ppm"), sess, "idle");
+        let mut events_rx = s.events.subscribe();
+        let allowed = crate::collab::deferred_live::answer(&s, &card, &json!({"answer": "allow_once"})).await.unwrap().0["data"].clone();
+        assert_eq!(allowed["status"], "allowed", "{allowed}");
+        assert_eq!(count(s.clone()).await, 1);
+        let mut events = Vec::new();
+        while let Ok(ev) = events_rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.iter().any(|e| e.contains("schedules:changed")), "{events:?}");
+        assert!(events.iter().any(|e| e.contains(crate::collab::deferred::CHANGED_EVENT)), "{events:?}");
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(200), s.schedules.notified())
                 .await
                 .is_ok(),
-            "scheduler timer must be re-armed even when overview enrichment fails"
+            "the scheduler is re-armed"
         );
+        // The Assistant chat hears the outcome as PPM's own message, in a turn with nobody in it.
+        let told = commands.try_recv().expect("the Assistant chat is told");
+        assert!(told["content"].as_str().unwrap().contains("Overview Fail Watch"), "{told}");
+        assert_eq!(told["_unattendedTurn"], true);
+        assert!(s.deferred.list_for_session(env.as_ref(), sess).is_empty());
     }
 }

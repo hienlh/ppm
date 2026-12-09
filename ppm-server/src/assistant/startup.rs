@@ -772,6 +772,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         })
     };
     let (mp, cm, oc, sh, ex, rs) = (s.clone(), s.clone(), s.clone(), s.clone(), s.clone(), s.clone());
+    let overdue_test_ms = std::env::var("PPM_APPROVAL_OVERDUE_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&ms| ms > 0);
     let signals = ManagerSignals::new(SignalDeps {
         manager_for: Arc::new(move |id| manager_project(&mp, id)),
         chat_for: Arc::new(move |id| ordinary_chat(&oc, id)),
@@ -781,7 +782,9 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         // An end-to-end test shortens the wait (`PPM_APPROVAL_OVERDUE_MS`); nothing else sets it.
         reports_since: Arc::new(move |id, since| reports_since(&rs, id, since)),
         grace_ms: manager_signals::FAILED_CARD_GRACE_MS,
-        overdue_ms: std::env::var("PPM_APPROVAL_OVERDUE_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&ms| ms > 0).unwrap_or(manager_signals::APPROVAL_OVERDUE_MS),
+        overdue_ms: overdue_test_ms.unwrap_or(manager_signals::APPROVAL_OVERDUE_MS),
+        // Told again at 20 minutes and an hour: the test's shortened first wait keeps only the first.
+        overdue_repeats_ms: if overdue_test_ms.is_some() { Vec::new() } else { crate::chat::approval_overdue::APPROVAL_OVERDUE_REPEATS_MS.to_vec() },
         canon: Arc::new(move |id| cm.chats.canonical_of(id)),
         now: Arc::new(now_ms),
         answers_card_reply: Arc::new(|id| card_followup::tracker().is_some_and(|t| !t.answering(Some(id)).is_empty())),

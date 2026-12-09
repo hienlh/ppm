@@ -164,8 +164,10 @@ pub enum Lifecycle {
     /// A card waits behind another of its chat (a provider card, or a session tool's card held in its broker).
     ApprovalQueued { session_id: String, card: Value },
     /// A `db_execute` or vault card reached the front: answered with a password typed into PPM, so listeners only hear
-    /// that the chat waits (`ppm_only_card_shown`); never an `ApprovalShown`.
-    PpmOnlyCardShown { session_id: String, request_id: String, kind: &'static str },
+    /// that the chat waits (`ppm_only_card_shown`); never an `ApprovalShown`. Also a deferred card (`review_in_ppm`: a
+    /// script schedule, read whole and allowed only in PPM; the chat does not wait on it), whose `title` is the server's
+    /// own headline, never the request itself.
+    PpmOnlyCardShown { session_id: String, request_id: String, kind: &'static str, title: Option<String> },
     /// MCP servers that were connected in this chat now need a sign-in (`mcp_sign_in_needed`).
     McpSignInNeeded { session_id: String, servers: Vec<String> },
     /// `by`: who answered (`telegram`, `assistant`, `ws`…); `answers`: a question card's answers, in question order.

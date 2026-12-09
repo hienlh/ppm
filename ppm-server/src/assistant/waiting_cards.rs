@@ -136,14 +136,17 @@ pub fn promote_queued(card: &Value, session_id: &str, ops: &dyn CardOps) -> bool
     true
 }
 
-/// A card unanswered past `APPROVAL_OVERDUE_MS`: its mirror says since when, and rings once more.
-pub fn mark_overdue(session_id: &str, request_id: &str, shown_at: i64, scheduled: bool, ops: &dyn CardOps) {
+/// A card unanswered past `APPROVAL_OVERDUE_MS`, and again at each later reminder: its mirror says since when, and rings
+/// once more each time. A round already told is not told twice (TS `markOverdueCard`).
+pub fn mark_overdue(session_id: &str, request_id: &str, shown_at: i64, scheduled: bool, round: u32, ops: &dyn CardOps) {
     let Some(row) = ops.open_request_card(Some(session_id), request_id) else { return };
-    if !row["payload"]["waitingSince"].is_null() {
+    // A later reminder (20 minutes, an hour) rings again; a round already told is not told twice.
+    if !row["payload"]["waitingSince"].is_null() && u64::from(round) <= row["payload"]["overdueRound"].as_u64().unwrap_or(0) {
         return;
     }
     let mut patch = Map::new();
     patch.insert("waitingSince".into(), json!(shown_at));
+    patch.insert("overdueRound".into(), json!(round));
     if scheduled {
         patch.insert("scheduledTurn".into(), json!(true));
     }
@@ -175,20 +178,29 @@ pub fn raise_mcp_sign_in(owner: Option<&CardOwner>, servers: &[String], ops: &dy
     }
 }
 
-/// A `db_execute` or vault card: only that the chat waits, never what it asks (`onPpmOnlyCardShown`).
-pub fn ppm_only_shown(owner: Option<&CardOwner>, session_id: &str, request_id: &str, kind: &str, ops: &dyn CardOps) {
+/// Why a deferred card (a script schedule) is allowed only in PPM (TS `REVIEW_IN_PPM_REASON`).
+pub const REVIEW_IN_PPM_REASON: &str = "Allow it only in the chat in PPM, where the whole script is shown. The chat is not stopped: it goes on, and PPM tells it your answer.";
+
+/// A `db_execute` or vault card, or a deferred card (`review_in_ppm`): only that the chat waits, never what it asks
+/// (`onPpmOnlyCardShown`). `title` is a deferred card's server-made headline.
+pub fn ppm_only_shown(owner: Option<&CardOwner>, session_id: &str, request_id: &str, kind: &str, title: Option<&str>, ops: &dyn CardOps) {
     if ops.open_request_card(Some(session_id), request_id).is_some() {
         return;
     }
     let Some(owner) = owner else { return };
-    let title = match kind {
-        "db_execute" => "A database change waits for your approval",
-        "vault" => "A vault item waits to be unlocked",
+    let (fallback, reason) = match kind {
+        "db_execute" => ("A database change waits for your approval", PPM_ONLY_REASON),
+        "vault" => ("A vault item waits to be unlocked", PPM_ONLY_REASON),
+        "review_in_ppm" => ("A script schedule waits for your approval in PPM", REVIEW_IN_PPM_REASON),
         _ => return,
+    };
+    let title = match title {
+        Some(t) => super::report_tools::clean_card_title(t, fallback),
+        None => fallback.to_owned(),
     };
     let mut payload = json!({
         "requestId": request_id, "answerInPpm": kind,
-        "deciding": {"kind": kind, "title": title, "facts": [], "text": "", "complete": false, "incompleteReason": PPM_ONLY_REASON},
+        "deciding": {"kind": kind, "title": title, "facts": [], "text": "", "complete": false, "incompleteReason": reason},
     });
     if let Some((t, p)) = &owner.chat {
         payload["chat"] = json!({"title": t, "providerId": p});
@@ -196,7 +208,7 @@ pub fn ppm_only_shown(owner: Option<&CardOwner>, session_id: &str, request_id: &
     if let Some(slug) = &owner.design {
         payload["design"] = json!({"slug": slug});
     }
-    ops.create(NewCard { kind: "approval", project_name: owner.project_name.clone(), project_key: owner.project_key.clone(), session_id: owner.session_id.clone(), title: title.into(), body: String::new(), payload });
+    ops.create(NewCard { kind: "approval", project_name: owner.project_name.clone(), project_key: owner.project_key.clone(), session_id: owner.session_id.clone(), title, body: String::new(), payload });
 }
 
 /// The request ended anywhere but on the card itself: its mirror is resolved, saying how (`onApprovalResolved`).
@@ -348,10 +360,19 @@ pub(crate) mod tests {
     fn overdue_marks_once_and_resolution_says_how() {
         let store = Store::default();
         store.create(mirror_card_input(&owner(true), &bash("r1"), "s1", &store, Map::new()));
-        mark_overdue("s1", "r1", 5_000, true, &store);
-        mark_overdue("s1", "r1", 9_000, false, &store);
+        mark_overdue("s1", "r1", 5_000, true, 0, &store);
+        mark_overdue("s1", "r1", 9_000, false, 0, &store);
         let payload = store.cards.lock().unwrap()[0]["payload"].clone();
-        assert_eq!((payload["waitingSince"].as_i64(), payload["scheduledTurn"].as_bool()), (Some(5_000), Some(true)));
+        assert_eq!((payload["waitingSince"].as_i64(), payload["overdueRound"].as_u64(), payload["scheduledTurn"].as_bool()), (Some(5_000), Some(0), Some(true)));
+        let overdue = || store.changes.lock().unwrap().iter().filter(|(_, c)| *c == "overdue").count();
+        assert_eq!(overdue(), 1);
+        // A later reminder (20 minutes, an hour) rings again; the same one twice does not (TS `markOverdueCard`).
+        mark_overdue("s1", "r1", 5_000, true, 1, &store);
+        mark_overdue("s1", "r1", 5_000, true, 1, &store);
+        assert_eq!(overdue(), 2);
+        assert_eq!(store.cards.lock().unwrap()[0]["payload"]["overdueRound"], 1);
+        mark_overdue("s1", "r1", 5_000, true, 2, &store);
+        assert_eq!(overdue(), 3);
         resolved("s1", "r1", true, "answered", Some("assistant_card"), 7, &store);
         assert_eq!(store.cards.lock().unwrap()[0]["status"], "open");
         resolved("s1", "r1", true, "answered", Some("ws"), 7, &store);
@@ -380,7 +401,7 @@ pub(crate) mod tests {
         assert!(promote_queued(&bash("r1"), "s2", &store));
         assert!(!promote_queued(&bash("r1"), "s3", &store));
         // Each goes overdue and is resolved on its own.
-        mark_overdue("s2", "r1", 5_000, false, &store);
+        mark_overdue("s2", "r1", 5_000, false, 0, &store);
         resolved("s1", "r1", true, "answered", Some("ws"), 7, &store);
         let cards = store.cards.lock().unwrap().clone();
         assert_eq!(cards.len(), 2);
@@ -397,8 +418,8 @@ pub(crate) mod tests {
     #[test]
     fn ppm_only_and_mcp_cards_name_the_wait_and_never_repeat() {
         let store = Store::default();
-        ppm_only_shown(Some(&owner(true)), "s1", "db1", "db_execute", &store);
-        ppm_only_shown(Some(&owner(true)), "s1", "db1", "db_execute", &store);
+        ppm_only_shown(Some(&owner(true)), "s1", "db1", "db_execute", None, &store);
+        ppm_only_shown(Some(&owner(true)), "s1", "db1", "db_execute", None, &store);
         raise_mcp_sign_in(Some(&owner(false)), &["linear".into(), "slack".into()], &store);
         raise_mcp_sign_in(Some(&owner(false)), &["linear".into()], &store);
         let cards = store.cards.lock().unwrap().clone();
