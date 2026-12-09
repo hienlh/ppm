@@ -1951,6 +1951,17 @@ async function reapOrphanedTunnels(keepPid: number | null): Promise<void> {
  * supervisor gives back memory a leaking runtime kept (`why` = "memory recycle"): the same handoff,
  * with the same code.
  */
+/** After a failed self-replace this supervisor carries on, holding the one-supervisor lock again. */
+async function reclaimSupervisorLock(): Promise<void> {
+  try {
+    const { reclaimSupervisorInstance } = await import("./ppm-instance-locks.ts");
+    const r = await reclaimSupervisorInstance();
+    if (r && r.status !== "held") log("WARN", `Could not take the supervisor lock back after a failed self-replace (${r.status === "busy" ? `held by PID ${r.holderPid ?? "unknown"}` : r.message})`);
+  } catch (e) {
+    log("WARN", `Could not take the supervisor lock back after a failed self-replace: ${(e as Error).message}`);
+  }
+}
+
 async function selfReplace(why: "upgrade" | "memory recycle" = "upgrade"): Promise<{ success: boolean; error?: string }> {
   log("INFO", `Starting self-replace for ${why}`);
   const underSystemd = !!process.env.INVOCATION_ID && process.platform === "linux";
@@ -2078,6 +2089,9 @@ async function selfReplace(why: "upgrade" | "memory recycle" = "upgrade"): Promi
     // launchd/systemd tears the replacement down along with our process group
     // the moment we exit — it dies seconds after adopting the tunnel.
     const { spawn: nodeSpawn } = require("node:child_process") as typeof import("node:child_process");
+    // The replacement takes the one-supervisor lock before anything else; it waits for this hand-over.
+    const { handOffSupervisorInstance } = await import("./ppm-instance-locks.ts");
+    handOffSupervisorInstance();
     // Gated: never spawn while a port probe is open (see gate).
     const proc = await withProbeSpawnGate(() => nodeSpawn(cmd[0]!, cmd.slice(1), {
       detached: true,
@@ -2123,6 +2137,7 @@ async function selfReplace(why: "upgrade" | "memory recycle" = "upgrade"): Promi
       : "New supervisor failed to start within 30s";
     log("ERROR", `Self-replace failed: ${error} — keeping this supervisor`);
     killNewChild();
+    await reclaimSupervisorLock();
     try { unlinkSync(restartingFlag()); } catch {}
     shuttingDown = false;
     notifyStateChange("upgrading", "running", "upgrade_failed");
@@ -2131,6 +2146,7 @@ async function selfReplace(why: "upgrade" | "memory recycle" = "upgrade"): Promi
     return { success: false, error };
   } catch (e) {
     log("ERROR", `Self-replace error: ${e}`);
+    await reclaimSupervisorLock();
     try { unlinkSync(restartingFlag()); } catch {}
     shuttingDown = false;
     notifyStateChange("upgrading", "running", "upgrade_failed");
@@ -2462,6 +2478,19 @@ export async function runSupervisor(opts: {
 }) {
   const ppmDir = getPpmDir();
   if (!existsSync(ppmDir)) mkdirSync(ppmDir, { recursive: true });
+
+  // One supervisor per database, taken before this process touches status.json or spawns anything
+  // (`ppm-instance-locks.ts`). The lock dies with the process, so a crash never leaves it behind.
+  {
+    const { claimSupervisorInstance, dbFileForProfile } = await import("./ppm-instance-locks.ts");
+    const dbFile = dbFileForProfile(opts.profile);
+    const claim = await claimSupervisorInstance(dbFile);
+    if (claim.status === "busy") {
+      log("ERROR", `Another supervisor${claim.holderPid ? ` (PID ${claim.holderPid})` : ""} already runs PPM on ${dbFile} — this one (PID ${process.pid}) exits without starting anything`);
+      process.exit(0);
+    }
+    if (claim.status === "error") log("WARN", `Could not take the supervisor lock for ${dbFile} (${claim.message}); starting without it`);
+  }
 
   // Clean up flags from previous upgrade/restart
   try { unlinkSync(restartingFlag()); } catch {}

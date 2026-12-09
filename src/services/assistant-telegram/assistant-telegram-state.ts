@@ -4,11 +4,17 @@
  *
  * - `offset`: the first update not yet handed on. Telegram forgets an update once a poll asks
  *   past it, so the bridge never asks past one still waiting in its debounce.
+ * - `handled`: updates at or past `offset` that were handed on already. The offset cannot pass
+ *   them while an older one still waits, so after a restart Telegram returns them again; without
+ *   this list each would reach the Assistant a second time. Dropped once the offset passes them.
+ * - `messages`: `<chat>:<message id>` of the last messages handed on, so the same message
+ *   arriving under another update id is not handled twice either.
  * - per chat, the messages it was still writing (`render`) and the cards whose buttons were
  *   live (`cards`). After a restart nothing will finish them: the answers are marked as cut off
  *   and the buttons taken away, rather than left looking alive.
  */
 import { getConfigValue, setConfigValue } from "../db.service.ts";
+import type { TelegramUpdate } from "../telegram/telegram-types.ts";
 import { createLogger } from "../logger.ts";
 
 const log = createLogger("assistant-telegram");
@@ -17,6 +23,10 @@ export const BRIDGE_STATE_ROW = "assistant_telegram_state";
 
 /** Bounds a corrupt or runaway row: no chat has this many messages in flight. */
 const MAX_IDS_PER_CHAT = 200;
+/** Handed-on updates kept past the offset; past this the oldest go (the offset passes them soon). */
+export const MAX_HANDLED_UPDATES = 500;
+/** Handed-on messages remembered by chat and message id. */
+export const MAX_HANDLED_MESSAGES = 200;
 
 export interface ChatMessages {
   render: number[];
@@ -31,6 +41,18 @@ export interface BridgeState {
   botId?: string;
   offset: number;
   chats: Record<string, ChatMessages>;
+  /** Update ids at or past `offset` already handed on, ascending. */
+  handled?: number[];
+  /** `<chat>:<message id>` of the messages handed on most recently, oldest first. */
+  messages?: string[];
+}
+
+const MESSAGE_KEY_RE = /^-?\d+:\d+$/;
+
+/** The key a message is remembered by, or null for an update that carries no new message. */
+export function messageKeyOf(update: TelegramUpdate): string | null {
+  const m = update.message;
+  return m ? `${m.chat.id}:${m.message_id}` : null;
 }
 
 const ids = (value: unknown): number[] =>
@@ -59,7 +81,15 @@ export function readBridgeState(botId?: string): BridgeState {
     }
     const offset = Number.isSafeInteger(parsed.offset) && (parsed.offset as number) >= 0 ? parsed.offset as number : 0;
     const owner = botId ?? stored;
-    return { ...(owner ? { botId: owner } : {}), offset, chats };
+    const handled = [...new Set(Array.isArray(parsed.handled) ? parsed.handled : [])]
+      .filter((n): n is number => Number.isSafeInteger(n) && (n as number) >= offset)
+      .sort((a, b) => a - b).slice(-MAX_HANDLED_UPDATES);
+    const messages = (Array.isArray(parsed.messages) ? parsed.messages : [])
+      .filter((k): k is string => typeof k === "string" && MESSAGE_KEY_RE.test(k)).slice(-MAX_HANDLED_MESSAGES);
+    return {
+      ...(owner ? { botId: owner } : {}), offset, chats,
+      ...(handled.length ? { handled } : {}), ...(messages.length ? { messages } : {}),
+    };
   } catch {
     log.warn(`${BRIDGE_STATE_ROW} is not valid JSON; starting from an empty state`);
     return empty();
@@ -81,6 +111,26 @@ export class BridgeStateStore {
   setOffset(offset: number): void {
     if (offset === this.state.offset) return;
     this.state.offset = offset;
+    // The offset confirms everything before it to Telegram: nothing there comes back to skip.
+    if (this.state.handled?.length) this.state.handled = this.state.handled.filter((id) => id >= offset);
+    this.save();
+  }
+
+  /** Whether this update, or the message it carries, was handed on already (before a restart too). */
+  wasHandled(update: TelegramUpdate): boolean {
+    if (this.state.handled?.includes(update.update_id)) return true;
+    const key = messageKeyOf(update);
+    return key !== null && !!this.state.messages?.includes(key);
+  }
+
+  /** The update was handed on: never hand it on again. Both lists are bounded. */
+  markHandled(updateId: number, messageKey: string | null): void {
+    if (updateId >= this.state.offset && !this.state.handled?.includes(updateId)) {
+      this.state.handled = [...(this.state.handled ?? []), updateId].sort((a, b) => a - b).slice(-MAX_HANDLED_UPDATES);
+    }
+    if (messageKey && !this.state.messages?.includes(messageKey)) {
+      this.state.messages = [...(this.state.messages ?? []), messageKey].slice(-MAX_HANDLED_MESSAGES);
+    }
     this.save();
   }
 

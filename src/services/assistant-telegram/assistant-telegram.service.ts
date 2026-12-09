@@ -49,6 +49,7 @@ import { AssistantTelegramDbNotices } from "./assistant-telegram-db-notices.ts";
 import type { RelayedCard } from "./assistant-telegram-cards.ts";
 import type { TypedAnswerMessage } from "./assistant-telegram-typed-answers.ts";
 import { AssistantTelegramPoller } from "./assistant-telegram-poller.ts";
+import { telegramReadLease } from "./assistant-telegram-read-lease.ts";
 import { AssistantTelegramSendQueue, EDIT_INTERVAL_MS, outcomeOf, sendMessageTask } from "./assistant-telegram-send-queue.ts";
 import { BridgeStateStore, readBridgeState } from "./assistant-telegram-state.ts";
 import { AssistantTelegramManagerCards } from "./assistant-telegram-manager-cards.ts";
@@ -297,7 +298,7 @@ export class AssistantTelegramBridge {
       boundSessionOf: (chatId) => boundSession(chatId)?.sessionId ?? null,
       voice: opts.voice ?? defaultTelegramVoiceDeps,
     });
-    poller = new AssistantTelegramPoller(client, state, (update) => inbound.dispatch(update));
+    poller = new AssistantTelegramPoller(client, state, (update) => inbound.dispatch(update), undefined, telegramReadLease(client.botId));
     const offs = [
       // A chat just connected or bound: a manager chat's card made before it could be reached goes now.
       onBindingChanged(() => { mirror.invalidate(); cardOutbound.catchUp(); }),

@@ -54,7 +54,8 @@ export interface EnsureFacts {
 }
 
 export type EnsureAction =
-  | { action: "none"; reason: "running" | "not-wanted" | "gave-up" | "upgrading" }
+  /** `starting`: another start of PPM holds the start lock (`ppm-instance-locks.ts`); not decided here. */
+  | { action: "none"; reason: "running" | "not-wanted" | "gave-up" | "upgrading" | "starting" }
   | { action: "wait"; reason: "low-memory"; waitedMs: number }
   | { action: "give-up"; starts: number }
   | { action: "start"; why: "boot" | "died"; afterWaitMs?: number };

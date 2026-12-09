@@ -549,21 +549,38 @@ export async function startServer(options: {
     const { resolve } = await import("node:path");
     const { writeFileSync, readFileSync, mkdirSync, existsSync, openSync } = await import("node:fs");
     const { isCompiledBinary } = await import("../services/autostart-generator.ts");
-    const { writeCmd, acquireLock, releaseLock } = await import("../services/supervisor-state.ts");
+    const { writeCmd } = await import("../services/supervisor-state.ts");
     const { getPpmDir } = await import("../services/ppm-dir.ts");
+    const { dbFileForProfile, holdStartLock, supervisorLockPath } = await import("../services/ppm-instance-locks.ts");
 
     const ppmDir = getPpmDir();
     if (!existsSync(ppmDir)) mkdirSync(ppmDir, { recursive: true });
     const pidFile = resolve(ppmDir, "ppm.pid");
     const statusFile = resolve(ppmDir, "status.json");
+    const dbFile = dbFileForProfile(options.profile);
 
-    // Prevent concurrent ppm start races
-    if (!acquireLock()) {
-      console.log("\n  Another 'ppm start' is already in progress. Exiting.\n");
+    // One start at a time per database, held until this process exits (the OS lets go of it).
+    const startLock = holdStartLock(dbFile);
+    if (startLock.status === "busy") {
+      const by = startLock.holderPid ? ` (PID ${startLock.holderPid})` : "";
+      console.log(`\n  Another start of PPM is already in progress${by}. Exiting.\n`);
       process.exit(1);
     }
-    // Release lock on exit (normal or error)
-    process.on("exit", releaseLock);
+    if (startLock.status === "error") console.warn(`  ⚠  Could not take the start lock (${startLock.message}); starting anyway.`);
+
+    // A supervisor status.json does not name still holds this database (the second tree of
+    // 09/12/2026, which `ppm stop` could not see): starting would make a second PPM.
+    {
+      const { processLockHeld } = await import("../services/process-lock.ts");
+      let recordedSupervisor: unknown = null;
+      try { recordedSupervisor = JSON.parse(readFileSync(statusFile, "utf-8")).supervisorPid; } catch { /* none */ }
+      const sup = processLockHeld(supervisorLockPath(dbFile));
+      if (sup.held && (sup.holderPid === null || sup.holderPid !== recordedSupervisor)) {
+        console.error(`\n  ✗  A PPM supervisor${sup.holderPid ? ` (PID ${sup.holderPid})` : ""} is already running on ${dbFile}, but status.json does not name it.`);
+        console.error(`     Stop that process first; starting another would run PPM twice on one database.\n`);
+        process.exit(1);
+      }
+    }
 
     // ── Check for existing supervisor ──────────────────────────────────
     if (existsSync(statusFile)) {
