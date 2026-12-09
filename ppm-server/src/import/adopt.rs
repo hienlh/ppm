@@ -402,39 +402,8 @@ fn link_tree(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether PPM 0.27's server or supervisor, as its `status.json` in `home` names them, is still running.
-/// Temporary: `supervisor::ts_upgrade::ts_still_running` (ppm/97b) replaces it when the branches meet.
-pub(crate) fn ts_still_running(home: &Path) -> Option<String> {
-    let raw = fs::read_to_string(home.join("status.json")).ok()?;
-    let status: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
-    let own = std::process::id();
-    let own_exe = std::env::current_exe().ok();
-    for (key, mode, what) in [("pid", "__serve__", "server"), ("supervisorPid", "__supervise__", "supervisor")] {
-        let Some(pid) = status.get(key).and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok()) else { continue };
-        if pid <= 1 || pid == own || !crate::supervisor::is_pid_running(pid) {
-            continue;
-        }
-        if process_runs(pid, mode, own_exe.as_deref()) {
-            return Some(format!("PPM 0.27's {what} is still running (PID {pid})"));
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn process_runs(pid: u32, mode: &str, own_exe: Option<&Path>) -> bool {
-    let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else { return false };
-    let has_mode = raw.split(|b| *b == 0).any(|a| a == mode.as_bytes());
-    has_mode && fs::read_link(format!("/proc/{pid}/exe")).ok().as_deref() != own_exe
-}
-
-#[cfg(not(target_os = "linux"))]
-fn process_runs(pid: u32, mode: &str, _own_exe: Option<&Path>) -> bool {
-    std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().any(|w| w == mode))
-}
+/// Whether PPM 0.27's server or supervisor still runs in a folder (`supervisor::ts_upgrade`, ppm/97).
+pub(crate) use crate::supervisor::ts_upgrade::ts_still_running;
 
 #[cfg(test)]
 mod tests {

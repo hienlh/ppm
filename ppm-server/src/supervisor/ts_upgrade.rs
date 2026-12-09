@@ -120,16 +120,14 @@ fn is_ts_home_in(
 }
 
 /// Why nothing may use 0.27's data in `ts_home` yet: its server or supervisor is still running (read from its
-/// `status.json`, which is not written). `None` when neither is. For the other doors to 0.27's database: ppm/100's
-/// import (`storage::ts_adopt`) calls it when the Rust database is first opened outside the supervisor.
+/// `status.json`, which is not written). `None` when neither is. ppm/100's import (`storage::ts_adopt`) and every `ppm`
+/// command (`CliContext`) ask it before taking 0.27's data.
 #[cfg(unix)]
-#[allow(dead_code)] // its caller arrives with ppm/100
 pub(crate) fn ts_still_running(ts_home: &Path) -> Option<String> {
     still_running(&read_status(&ts_home.join("status.json")), &here(ts_home))
 }
 
 #[cfg(not(unix))]
-#[allow(dead_code)]
 pub(crate) fn ts_still_running(_ts_home: &Path) -> Option<String> {
     None
 }
