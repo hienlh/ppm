@@ -76,6 +76,8 @@ const m = require(main), p = require(plat);
 const want = (c, msg) => { if (!c) { console.error("FAIL: " + msg); process.exit(1); } };
 want(m.name === name && m.version === version, "main name/version");
 want(m.bin && m.bin.ppm === "bin/ppm.js", "main bin");
+// The launcher runs under bun, as the ppm of TS 0.27 did: nothing in the package asks for node.
+want(m.engines === undefined, "main engines " + JSON.stringify(m.engines));
 // Windows waits for 0.28.x: npm must refuse the main package there, even with a win32 platform package built.
 want(JSON.stringify(m.os) === JSON.stringify(["darwin", "linux"]), "main os " + JSON.stringify(m.os));
 want(m.files.includes("src"), "main files lack src/");
@@ -88,8 +90,14 @@ want(JSON.stringify(p.os) === JSON.stringify(["linux"]) && JSON.stringify(p.cpu)
 ' "$scratch/inst/node_modules/$name/package.json" "$scratch/inst/node_modules/$name-$here/package.json" "$name" "$here" "$version"
 [ -x "$scratch/inst/node_modules/$name-$here/ppm" ] || fail "binary lost its mode in the tarball"
 
+# The shim runs by its own shebang with bun and no node anywhere on PATH.
+shim="$scratch/inst/node_modules/$name/bin/ppm.js"
+[ "$(head -1 "$shim")" = "#!/usr/bin/env bun" ] || fail "shim shebang: $(head -1 "$shim")"
+mkdir -p "$scratch/bun-only"
+ln -s "$(readlink -f "$(command -v bun)")" "$scratch/bun-only/bun"
+for d in /usr/bin /bin; do [ ! -e "$d/node" ] || fail "$d/node exists: this check needs a PATH without node"; done
 set +e
-got=$(node "$scratch/inst/node_modules/$name/bin/ppm.js" one "two words")
+got=$(env PATH="$scratch/bun-only:/usr/bin:/bin" "$shim" one "two words")
 code=$?
 set -e
 [ "$got" = "fake-ppm args:one two words" ] || fail "shim output: $got"

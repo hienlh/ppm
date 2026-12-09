@@ -28,13 +28,44 @@ pub fn ready_state(shim_pid: Option<&str>, parent_pid: u32, own_pid: u32) -> Str
     }
 }
 
+/// The variables the TS entry launcher sets for its child.
+const SHIM_VARS: [&str; 2] = ["PPM_SHIM_PID", "PPM_SHIM_ENTRY"];
+
+static SHIM_PID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Called once at the top of `main`, before any other thread exists: remembers `PPM_SHIM_PID` and takes the
+/// launcher's variables out of this process's environment, so no child (server, edge, tunnel, a chat's CLI, a
+/// terminal's shell) inherits them and mistakes itself for the launcher's child.
+pub fn capture_shim_launch() {
+    let _ = SHIM_PID.set(std::env::var(SHIM_VARS[0]).ok());
+    for var in SHIM_VARS {
+        std::env::remove_var(var);
+    }
+}
+
+fn parent_pid() -> u32 {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::parent_id()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// The TS entry launcher's PID when it is this process's parent (an autostart unit or `selfReplace` of TS 0.27
+/// started this binary through it), else `None`. Compared with the parent now, so a launcher that died since start
+/// no longer counts.
+pub fn launched_by_shim() -> Option<u32> {
+    let shim = SHIM_PID.get()?.as_deref()?.trim().parse::<u32>().ok()?;
+    (shim == parent_pid() && shim != std::process::id()).then_some(shim)
+}
+
 /// `ready_state` for this process.
 pub fn ready_state_here() -> String {
-    #[cfg(unix)]
-    let parent = std::os::unix::process::parent_id();
-    #[cfg(not(unix))]
-    let parent = 0;
-    ready_state(std::env::var("PPM_SHIM_PID").ok().as_deref(), parent, std::process::id())
+    let shim = SHIM_PID.get().cloned().flatten();
+    ready_state(shim.as_deref(), parent_pid(), std::process::id())
 }
 
 /// Sends a notification datagram to `$NOTIFY_SOCKET` when set (Linux/Unix only).

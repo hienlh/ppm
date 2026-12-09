@@ -255,6 +255,7 @@ pub(crate) fn process_uptime_secs() -> f64 {
 
 fn main() -> storage::Result<()> {
     let _ = PROCESS_STARTED.set(std::time::Instant::now());
+    supervisor::sd_notify::capture_shim_launch();
     if std::env::args().nth(1).as_deref() == Some("__memory__") {
         return memory::host::run_stdio_worker();
     }

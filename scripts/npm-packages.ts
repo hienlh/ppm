@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 // Lays out the npm packages the Rust build is released as (anh, card 7cc8d315), esbuild-style:
 //
-//   <NPM_PACKAGE>             bin/ppm.js, a shim that runs the binary of this machine's platform package;
+//   <NPM_PACKAGE>             bin/ppm.js, a shim run by bun (as TS 0.27's `ppm` was; node is not needed) that runs
+//                             the binary of this machine's platform package;
 //                             src/services/supervisor.ts and src/index.ts, the TS build's entry files, which
 //                             autostart units written by TS 0.27 still run under bun: both start the same binary
 //                             (`tsEntryLauncher`); `os` limited to the systems a release supports (`MAIN_OS`);
@@ -139,7 +140,7 @@ function requireReleasableBinary(path: string, what: string) {
 
 function shim(name: string, platforms: Platform[]): string {
   const table = Object.fromEntries(platforms.map((p) => [`${PLATFORMS[p].os} ${PLATFORMS[p].cpu}`, [`${name}-${p}`, `ppm${PLATFORMS[p].exe}`]]));
-  return `#!/usr/bin/env node
+  return `#!/usr/bin/env bun
 "use strict";
 // Runs the ppm binary from this machine's platform package (an optionalDependency of ${name}).
 const { spawnSync } = require("node:child_process");
@@ -174,7 +175,9 @@ process.exit(result.status === null ? 1 : result.status);
  * - `NOTIFY_SOCKET` passes through, and `PPM_SHIM_PID` names the launcher: the supervisor sends `MAINPID=<its pid>`
  *   with `READY=1` when its parent is that launcher (`supervisor/sd_notify.rs` `ready_state`), so systemd watches and
  *   signals the binary, not bun.
- * - `PPM_SHIM_ENTRY` is the file that was run, for the binary to recognise a TS-era unit and rewrite it (ppm/95 T3).
+ * - `PPM_SHIM_ENTRY` is the file that was run, for diagnosis. Being started by the launcher (`launched_by_shim`) is
+ *   what lets the supervisor rewrite a TS-era unit or plist to run the binary itself (ppm/95 T3); the binary reads both
+ *   variables once at start and removes them, so none of its children inherits them.
  */
 export function tsEntryLauncher(name: string, platforms: Platform[], entry: string): string {
   const table = Object.fromEntries(platforms.map((p) => [`${PLATFORMS[p].os} ${PLATFORMS[p].cpu}`, [`${name}-${p}`, `ppm${PLATFORMS[p].exe}`]]));
@@ -419,7 +422,6 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
     // the main one (or, installed in a project, hoists both), so `node_modules` up its tree has it.
     dependencies: { [SDK_PACKAGE]: sdkVersion },
     optionalDependencies: Object.fromEntries(platforms.map((p) => [`${name}-${p}`, version])),
-    engines: { node: ">=18" },
   }, null, 2)}\n`);
   dirs.unshift(main);
 
