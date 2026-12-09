@@ -1,6 +1,12 @@
 //! "Allow for this chat" and "Always allow in this project" on an ordinary Claude chat's
 //! approval card (`PreToolUse` hook).
-//! Exact port of `src/services/approval-rules.ts` (pin `b22b8718`).
+//! Port of `src/services/approval-rules.ts` (pin `b22b8718`), with one deviation (ppm/88, hienlh's
+//! review of PR #107): a command that "Allow & remember"'s denylist refuses (`command_refusal`) is
+//! only ever ruled as that exact command, and a `bash:` prefix rule — one already saved in
+//! `approval-rules.json` included — never covers it, so `rm a.txt` cannot let `rm -rf src` through.
+//! The denylist also refuses a command behind a wrapper (`timeout`, `flock`, `nice`…) or a leading
+//! `NAME=value`, whose real program a prefix rule cannot see.
+use super::remembered_approvals::{command_refusal, command_words};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{
@@ -65,6 +71,12 @@ fn command_prefix(command: &str) -> String {
     program.to_owned()
 }
 
+/// A command no prefix rule may cover: one the denylist refuses, or one it cannot read as words.
+fn refused_command(command: &str) -> bool {
+    command_words(Some(&Value::String(command.to_owned())))
+        .is_none_or(|words| command_refusal(&words).is_some())
+}
+
 /// The rule a card offers for this call, or `None` when it offers none.
 pub(crate) fn approval_rule_for(tool_name: &str, input: &Value) -> Option<ApprovalRule> {
     if is_never_ruled(tool_name) {
@@ -72,7 +84,7 @@ pub(crate) fn approval_rule_for(tool_name: &str, input: &Value) -> Option<Approv
     }
     if tool_name == "Bash" {
         let command = shell_command(input)?;
-        if has_shell_composition(command) {
+        if has_shell_composition(command) || refused_command(command) {
             return Some(ApprovalRule {
                 key: format!("bash-exact:{command}"),
                 label: "this exact command".into(),
@@ -116,7 +128,7 @@ pub(crate) fn rule_covers(key: &str, tool_name: &str, input: &Value) -> bool {
     let Some(prefix) = key.strip_prefix("bash:") else {
         return false;
     };
-    if has_shell_composition(command) {
+    if has_shell_composition(command) || refused_command(command) {
         return false;
     }
     let words: Vec<&str> = command.split_whitespace().collect();
@@ -485,6 +497,51 @@ mod tests {
         assert!(!rule_covers("edits", "Bash", &bash("ls")));
         assert!(rule_covers("tool:WebFetch", "WebFetch", &json!({})));
         assert!(!rule_covers("tool:WebFetch", "WebSearch", &json!({})));
+    }
+
+    /// ppm/88: a denylisted command is ruled only as itself, and no prefix rule (new, in memory or
+    /// already on disk) lets a denylisted command through without a card.
+    #[test]
+    fn denylisted_commands_are_ruled_exactly_and_never_covered_by_a_prefix() {
+        for (first, old_key, second) in [
+            ("rm a.txt", "bash:rm", "rm -rf src"),
+            ("bash x.sh", "bash:bash", "bash -c \"rm -rf src\""),
+            ("python t.py", "bash:python", "python -c \"__import__('shutil').rmtree('src')\""),
+            ("git checkout main", "bash:git checkout", "git checkout -- ."),
+            ("git push", "bash:git push", "git push --force"),
+            ("timeout 600 cargo test", "bash:timeout", "timeout 5 rm -r src"),
+            ("RUST_LOG=debug cargo test", "bash:RUST_LOG=debug", "RUST_LOG=debug rm -r src"),
+            ("RUST_LOG=debug cargo test", "bash:RUST_LOG=debug", "RUST_LOG=debug git push origin x"),
+            ("flock /tmp/l cargo test", "bash:flock", "flock /tmp/l rm -r src"),
+            ("systemd-run --user cargo test", "bash:systemd-run", "systemd-run --user rm -r src"),
+        ] {
+            let rule = approval_rule_for("Bash", &bash(first)).unwrap();
+            if first != "python t.py" {
+                assert_eq!(rule.key, format!("bash-exact:{first}"), "{first}");
+                assert_eq!(rule.label, "this exact command");
+            }
+            assert!(!rule_covers(&rule.key, "Bash", &bash(second)), "{first} -> {second}");
+            assert!(!rule_covers(old_key, "Bash", &bash(second)), "{old_key} -> {second}");
+            assert!(rule_covers(&rule.key, "Bash", &bash(first)), "{first} covers itself");
+        }
+        // Commands the denylist allows keep their prefix rule.
+        assert!(rule_covers("bash:python", "Bash", &bash("python t.py --fast")));
+        assert!(rule_covers("bash:git status", "Bash", &bash("git status --short")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rules = ChatRules::default();
+        rules.allow_for_chat("chat-a", "bash:rm");
+        assert_eq!(rules.saved_approval(tmp.path(), "chat-a", None, "Bash", &bash("rm -rf src")), None);
+        let old = ApprovalRule { key: "bash:rm".into(), label: "`rm` commands".into() };
+        rules.allow_for_project(tmp.path(), "/p/one", &old).unwrap();
+        assert_eq!(
+            rules.saved_approval(tmp.path(), "any", Some("/p/one"), "Bash", &bash("rm -rf src")),
+            None
+        );
+        assert_eq!(
+            rules.saved_approval(tmp.path(), "any", Some("/p/one"), "Bash", &bash("rm a.txt")),
+            None
+        );
     }
 
     #[test]
