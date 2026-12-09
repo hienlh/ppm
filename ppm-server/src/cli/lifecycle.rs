@@ -1077,11 +1077,15 @@ async fn restart_without_supervisor(ctx: &CliContext, status: &Value) -> ! {
     println!("\n  Restarting PPM server...");
     println!("  If you're using PPM terminal, wait a few seconds for auto-reconnect.\n");
 
-    if let Some(p) = ProcessId::from_u32(old_pid) {
-        let _ = platform::terminate_pid(p);
+    // Only a process that is still the one `status.json` recorded: a pid the OS has since given to
+    // another program is not ours to stop.
+    if is_live_recorded_pid(old_pid, state::status_written_at(home)) {
+        if let Some(p) = ProcessId::from_u32(old_pid) {
+            let _ = platform::terminate_pid(p);
+        }
+        append_ppm_log(home, "INFO", &format!("Restart: killed old server PID {old_pid}"));
+        wait_pid_exit(old_pid, Duration::from_secs(5)).await;
     }
-    append_ppm_log(home, "INFO", &format!("Restart: killed old server PID {old_pid}"));
-    wait_pid_exit(old_pid, Duration::from_secs(5)).await;
 
     let mut args = vec![
         "__serve__".to_owned(),
