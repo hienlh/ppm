@@ -83,6 +83,11 @@ pub fn is_extension_alias(parsed: &ProfileArgv) -> bool {
     let Some(first) = parsed.argv.get(1) else {
         return false;
     };
+    // No alias has the shape of a mode word (`__supervise__`, `__serve__`…), and asking would build a `CliContext`,
+    // which imports 0.27's database (ppm/100): the supervisor must do that itself, after its takeover, and log it.
+    if !slice_d::extension_alias_name_shape(first) {
+        return false;
+    }
     let env_profile = env::var(PROFILE_ENV).ok();
     let Ok(profile) = resolve_cli_profile(parsed.profile.as_deref(), env_profile.as_deref()) else {
         return false;

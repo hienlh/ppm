@@ -40,7 +40,7 @@ pub(super) struct CliAlias {
 }
 
 /// `CLI_ALIAS_NAME`: `^[a-z][a-z0-9-]{1,30}$`.
-pub(super) fn name_shape(name: &str) -> bool {
+pub(crate) fn name_shape(name: &str) -> bool {
     let b = name.as_bytes();
     (2..=31).contains(&b.len())
         && b[0].is_ascii_lowercase()
