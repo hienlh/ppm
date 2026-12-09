@@ -12,6 +12,7 @@ import { api } from "@/lib/api-client";
 import { AUTO_FPS_CAP, WEB_BROWSER_QUALITY_PRESETS, type WebBrowserSettings } from "../../../shared/web-browser-settings";
 import { refreshWebBrowserAvailable } from "@/components/web-browser/use-web-browser-available";
 import { openWebBrowser } from "@/components/web-browser/open-web-browser";
+import { setVideoPreferred, videoDecodingAvailable, videoPreferred } from "@/lib/web-browser/video-renderer";
 
 interface Caps {
   available: boolean;
@@ -38,6 +39,7 @@ const warn = "flex gap-2 rounded-md bg-warning/10 px-3 py-2 text-xs leading-rela
 
 export function WebBrowserSettingsSection() {
   const [caps, setCaps] = useState<Caps | null>(null);
+  const [video, setVideo] = useState(videoPreferred);
   const load = useCallback(async () => {
     try { setCaps(await api.get<Caps>("/api/web-browser/capabilities")); } catch {}
   }, []);
@@ -109,6 +111,11 @@ export function WebBrowserSettingsSection() {
             {preset === "custom" && <option value="custom">Custom ({s.fpsCap} fps)</option>}
           </select>
         </label>
+        <Row title="Video on this device" checked={video}
+          body={videoDecodingAvailable()
+            ? "Pictures come as H.264 video when the host can encode it: sharp at a fraction of the bandwidth. Off: JPEG pictures. Takes effect when the browser view reconnects."
+            : "This page has no video decoder (it needs HTTPS or localhost), so pictures come as JPEG here."}
+          onChange={(v) => { setVideoPreferred(v); setVideo(v); }} />
         <Row title="Sound" body="Pages' sound plays on the device you view from; the host's speakers stay silent." checked={s.audio} onChange={(v) => void save({ audio: v })} />
       </section>
 

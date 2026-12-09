@@ -47,7 +47,7 @@ function parseFields(r: Raw): WebBrowserClientMessage | null {
       return url !== null ? { type: "navigate", url } : null;
     }
     case "back": case "forward": case "reload": case "stop": case "releaseAll":
-    case "clipboard.copyRequest": case "takeover": case "ai.release": case "ai.return":
+    case "clipboard.copyRequest": case "takeover": case "ai.release": case "ai.return": case "video.key":
       return { type: r.type } as WebBrowserClientMessage;
     case "tab.open": {
       if (r.url === undefined) return { type: "tab.open" };
@@ -95,6 +95,8 @@ function parseFields(r: Raw): WebBrowserClientMessage | null {
       }
       return { type: "touch", phase, points };
     }
+    case "video":
+      return typeof r.h264 === "boolean" ? { type: "video", h264: r.h264 } : null;
     case "frame.ack": {
       const seq = num(r.seq, 0, 2 ** 32);
       return seq !== null ? { type: "frame.ack", seq } : null;
