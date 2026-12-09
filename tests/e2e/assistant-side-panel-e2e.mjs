@@ -117,6 +117,19 @@ async function newDevice(viewport, extraInit) {
 const pushWaiting = (page, total) => page.evaluate((t) => window.dispatchEvent(new CustomEvent("assistant:waiting_changed", { detail: { total: t, byProject: { alpha: t } } })), total);
 const activeInComposer = (page) => page.evaluate((sel) => !!document.activeElement?.matches?.(sel), COMPOSER_CSS);
 const box = async (locator) => { const b = await locator.boundingBox(); assert(b, "element has no box"); return b; };
+/** Where an element's bottom border is drawn, measured on the page. */
+const borderLine = (page, sel) => page.locator(sel).first().evaluate((el) => {
+  const r = el.getBoundingClientRect();
+  return Math.round(r.bottom - parseFloat(getComputedStyle(el).borderBottomWidth));
+});
+/** The bottom border of the editor's tab bar, found under the point (x, 20). */
+const tabBarLine = (page, x) => page.evaluate((px) => {
+  for (let el = document.elementFromPoint(px, 20); el; el = el.parentElement) {
+    const cs = getComputedStyle(el);
+    if (parseFloat(cs.borderBottomWidth) > 0 && cs.borderBottomStyle !== "none") return Math.round(el.getBoundingClientRect().bottom - parseFloat(cs.borderBottomWidth));
+  }
+  return null;
+}, x);
 const shot = (page, name) => page.screenshot({ path: join(shots, `${name}.png`) });
 
 try {
@@ -160,6 +173,12 @@ try {
     const mode = page.locator('[data-assistant-head-placement="dock"] [data-assistant-mode]');
     if (await mode.count()) assert.equal(Math.round((await box(mode.first())).height), 28, "the Full/Ask chip is 28px");
     pass("desktop", "head controls follow the 24/28px standard");
+    {
+      const editorLine = await tabBarLine(page, dockBox.x - 30);
+      const headLine = await borderLine(page, '[data-assistant-head-placement="dock"]');
+      assert.equal(headLine, editorLine, `the head's line continues the tab bar's (${headLine} vs ${editorLine})`);
+      pass("desktop", "the head's line meets the tab bar's", `y=${headLine}`);
+    }
 
     await page.locator(COMPOSER).press(`${MOD}+j`);
     await page.locator(STRIP).waitFor({ timeout: 10000 });
@@ -170,6 +189,12 @@ try {
     await until("the strip counts 3", async () => (await page.locator("[data-assistant-dock-count]").innerText()).trim() === "3", 5000);
     await until("the pill counts 3", async () => (await page.locator("[data-assistant-status]").getAttribute("data-waiting")) === "3", 5000);
     assert.equal(Math.round((await box(page.locator("[data-assistant-dock-show]"))).height), 24, "the strip's button is 24px");
+    {
+      const stripBox = await box(page.locator(STRIP));
+      const editorLine = await tabBarLine(page, stripBox.x - 30);
+      const stripLine = await borderLine(page, "[data-assistant-dock-strip-head]");
+      assert.equal(stripLine, editorLine, `the strip's line continues the tab bar's (${stripLine} vs ${editorLine})`);
+    }
     await shot(page, "desktop-2-hidden");
     pass("desktop", "Ctrl+J hides it to a 36px strip with the count; the status pill counts too");
 

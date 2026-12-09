@@ -23,6 +23,7 @@ import { useKeybindingsStore } from "@/stores/keybindings-store";
 import { formatShortcut } from "@/lib/commands/format-shortcut";
 import { ASSISTANT_DOCK_WIDTH_KEY, DOCK_STRIP_WIDTH, clampDockWidth, findAssistantDockWindow } from "@/lib/assistant-dock-window";
 import { toggleAssistant } from "./open-assistant";
+import { HEAD_HEIGHT } from "./assistant-head";
 
 export function AssistantSideDock() {
   const isMobile = useIsMobile();
@@ -116,28 +117,31 @@ function DockStrip() {
   return (
     <aside
       aria-label="PPM Assistant, hidden"
-      className="flex shrink-0 flex-col items-center gap-2 border-l border-border bg-rail pt-2"
+      className="flex shrink-0 flex-col items-center gap-2 border-l border-border bg-rail"
       style={{ width: DOCK_STRIP_WIDTH }}
       data-assistant-dock-strip=""
     >
-      <button
-        type="button"
-        onClick={() => toggleAssistant()}
-        aria-label={waiting ? `${label} · ${waiting} waiting` : label}
-        title={waiting ? `${label} · ${waiting} waiting` : label}
-        className="relative grid size-6 place-items-center rounded-md text-primary hover:bg-surface-elevated"
-        data-assistant-dock-show=""
-      >
-        <Bot className="size-4" />
-        {waiting > 0 && (
-          <span
-            className="absolute -right-2 -top-1.5 grid h-4 min-w-4 place-items-center rounded-full bg-error px-1 text-[10px] font-semibold leading-none text-white shadow-[0_0_0_1.5px_var(--rail)]"
-            data-assistant-dock-count=""
-          >
-            {waiting}
-          </span>
-        )}
-      </button>
+      {/* Head-tall, so the tab bar's line runs on across the strip as it does across the panel. */}
+      <div className={cn("grid w-full shrink-0 place-items-center border-b border-border", HEAD_HEIGHT)} data-assistant-dock-strip-head="">
+        <button
+          type="button"
+          onClick={() => toggleAssistant()}
+          aria-label={waiting ? `${label} · ${waiting} waiting` : label}
+          title={waiting ? `${label} · ${waiting} waiting` : label}
+          className="relative grid size-6 place-items-center rounded-md text-primary hover:bg-surface-elevated"
+          data-assistant-dock-show=""
+        >
+          <Bot className="size-4" />
+          {waiting > 0 && (
+            <span
+              className="absolute -right-2 -top-1.5 grid h-4 min-w-4 place-items-center rounded-full bg-error px-1 text-[10px] font-semibold leading-none text-white shadow-[0_0_0_1.5px_var(--rail)]"
+              data-assistant-dock-count=""
+            >
+              {waiting}
+            </span>
+          )}
+        </button>
+      </div>
       {urgent && <span role="img" aria-label="An urgent card waits" className="size-2 rounded-full bg-error" data-assistant-dock-urgent="" />}
     </aside>
   );
