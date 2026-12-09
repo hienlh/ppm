@@ -19,6 +19,8 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/ppm-ts-adopt.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 date=$(date -u +%Y%m%d)
 fail() { echo "FAIL: $*" >&2; exit 1; }
+# `config get` prints `port = 488`, with colours from TS's CLI: keep the value only.
+plain() { sed 's/\x1b\[[0-9;]*m//g; s/^port = //'; }
 
 # A clean environment: nothing of the caller's PPM (PPM_RS_HOME, PPM_PROFILE, an instance id) leaks in.
 run_in() { home=$1; shift; env -i HOME="$work/user" PATH="$PATH" PPM_HOME="$home" "$@"; }
@@ -47,7 +49,7 @@ for pair in v0.26.52:88 v0.27.0-beta.4:89 v0.27.0:90; do
     backup="ppm.db.bak-v$schema-$date"
     [ -f "$home/$backup" ] || fail "$tag: no $backup ($(ls -a "$home" | tr '\n' ' '))"
     [ "$(cat "$home/$backup" | sha256sum)" = "$before" ] || fail "$tag: the backup differs from what TS left"
-    port=$(run_in "$home" "$bin" config get port 2>&1 | tail -1)
+    port=$(run_in "$home" "$bin" config get port 2>&1 | tail -1 | plain)
     [ "$port" = "4$schema" ] || fail "$tag: ppm-rs reads port '$port'"
 
     # The way back to 0.27, as docs/upgrade-from-0.27.md says.
@@ -55,7 +57,7 @@ for pair in v0.26.52:88 v0.27.0-beta.4:89 v0.27.0:90; do
     for s in "" -wal -shm; do [ ! -e "$home/$backup$s" ] || mv "$home/$backup$s" "$home/ppm.db$s"; done
     back=$(ts "$home" projects list --json 2>&1) || fail "$tag: TS cannot read its data after the way back: $back"
     echo "$back" | grep -q "\"alpha-$schema\"" || fail "$tag: TS lost its project after the way back: $back"
-    port=$(ts "$home" config get port 2>&1 | tail -1)
+    port=$(ts "$home" config get port 2>&1 | tail -1 | plain)
     [ "$port" = "4$schema" ] || fail "$tag: TS reads port '$port' after the way back"
     echo "ok $tag (v$schema): imported, kept as $backup, and read again by TS after the way back"
 done

@@ -63,9 +63,15 @@ pub enum HomeKind {
 
 static HOME_KIND: OnceLock<HomeKind> = OnceLock::new();
 
-/// The kind of data folder this process runs in. Unset (tests, and any code that never resolved the data home) means
-/// `RsHome`, i.e. the names every caller had before `TsHome` existed.
+/// The kind of data folder this process runs in, resolved from the environment on first use. In tests, and when the
+/// environment names no valid folder, `RsHome`: the names every caller had before `TsHome` existed.
 pub fn home_kind() -> HomeKind {
+    #[cfg(not(test))]
+    if HOME_KIND.get().is_none() {
+        if let Ok((_, kind)) = resolve_data_home() {
+            let _ = HOME_KIND.set(kind);
+        }
+    }
     HOME_KIND.get().copied().unwrap_or(HomeKind::RsHome)
 }
 

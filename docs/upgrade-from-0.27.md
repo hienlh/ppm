@@ -12,8 +12,9 @@ Code: `ppm-server/src/import/adopt.rs` (`storage::ts_adopt`). Test against the r
 
 ## What the first start does
 
-It runs before anything opens this version's database: from the supervisor at start (logged in `ppm.log`), and from
-any first open of the database (a `ppm` command run before the server ever started).
+It runs before anything opens this version's database: from the supervisor at start (logged in `ppm.log`), from any
+`ppm` command (except while 0.27 still runs, so `ppm stop` and `ppm status` work then), and from any first open of
+the database.
 
 1. If `ppm-rs.db` exists, or `ppm.db` does not (a new install), there is nothing to do.
 2. If PPM 0.27's server or supervisor still runs (its `status.json`), it stops with "stop it first". The upgrade

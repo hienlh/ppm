@@ -388,7 +388,7 @@ fn link_tree(src: &Path, dst: &Path) -> Result<()> {
 
 /// Whether PPM 0.27's server or supervisor, as its `status.json` in `home` names them, is still running.
 /// Temporary: `supervisor::ts_upgrade::ts_still_running` (ppm/97b) replaces it when the branches meet.
-fn ts_still_running(home: &Path) -> Option<String> {
+pub(crate) fn ts_still_running(home: &Path) -> Option<String> {
     let raw = fs::read_to_string(home.join("status.json")).ok()?;
     let status: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let own = std::process::id();
