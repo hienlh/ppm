@@ -396,14 +396,15 @@ try {
     await answeredBothWays(v, size, shot);
   }
 
-  // ---- Desktop 1440: the Assistant's window maximized ----
+  // ---- Desktop 1440: the Assistant moved into the editor group, as wide as the editor ----
   await page.goto(`${web}/project/alpha/assistant`);
-  const win = page.locator('[aria-roledescription="window"]', { has: page.locator("[data-assistant-body]") }).first();
-  await win.waitFor({ timeout: 30000 });
-  await win.locator('[role="toolbar"][aria-label$="title bar"]').dblclick({ position: { x: 120, y: 12 } });
-  await page.waitForTimeout(400);
-  const wide = await win.boundingBox();
-  assert.ok(wide.width >= 1100, `the window fills the desktop (${wide.width}px)`);
+  const panel = page.locator("aside[data-assistant-dock]");
+  await panel.waitFor({ timeout: 30000 });
+  await panel.locator('[data-assistant-move="grid"]').click();
+  const gridBody = page.locator('[data-assistant-head-placement="grid"]').locator("xpath=..");
+  await gridBody.waitFor({ timeout: 30000 });
+  const wide = await gridBody.boundingBox();
+  assert.ok(wide.width >= 1000, `the Assistant fills the editor area (${wide.width}px)`);
   const desk1440 = view(page);
   const { body, dock, set, shown } = desk1440;
   await shootSize(desk1440, "1440", (name) => page.screenshot({ path: join(shotsDir, `b-1440-${name}.png`) }));
@@ -413,20 +414,20 @@ try {
   await body().locator("[data-decision-set][data-highlighted]").waitFor({ timeout: 5000 });
   ok("1440: alpha's red count jumps the stream to the set, on alpha's first waiting card");
 
-  // ---- A floating window 800 px wide ----
-  await win.locator('[role="toolbar"][aria-label$="title bar"]').dblclick({ position: { x: 120, y: 12 } });
-  await page.waitForTimeout(400);
+  // ---- The side panel at its widest (720 px) ----
+  await page.locator('[data-assistant-head-placement="grid"] [data-assistant-move="side"]').click();
+  await panel.waitFor({ timeout: 30000 });
   await page.evaluate(() => {
     const saved = JSON.parse(localStorage.getItem("ppm-windows") ?? "[]");
-    for (const w of saved) if (w.kind === "tab-host") { w.state = "normal"; delete w.restoreTo; w.rect = { ...w.rect, w: 800, h: 840, y: 8, x: Math.max(0, w.rect.x + w.rect.w - 800) }; }
+    for (const w of saved) if (w.payload?.assistantDock) w.payload = { ...w.payload, dockWidth: 720 };
     localStorage.setItem("ppm-windows", JSON.stringify(saved));
   });
   await page.reload();
-  await win.waitFor({ timeout: 30000 });
+  await panel.waitFor({ timeout: 30000 });
   await body().locator("[data-waiting-dock]").waitFor({ timeout: 30000 });
-  const floating = await win.boundingBox();
-  assert.ok(Math.abs(floating.width - 800) <= 16, `the floating window is about 800px wide (${floating.width})`);
-  await shootSize(view(page), "800", (name) => win.screenshot({ path: join(shotsDir, `b-800-${name}.png`) }));
+  const side = await panel.boundingBox();
+  assert.ok(Math.abs(side.width - 720) <= 2, `the side panel is 720px wide (${side.width})`);
+  await shootSize(view(page), "720", (name) => panel.screenshot({ path: join(shotsDir, `b-720-${name}.png`) }));
 
   // ---- Phone 390, then 320 for overflow ----
   const phoneCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, serviceWorkers: "block" });

@@ -51,8 +51,8 @@ export async function step11(k, s) {
   assert.equal(note.unverified, true, "written in a turn nobody started");
   await k.idle(s.main);
 
-  // The gear sits in the Assistant window's titlebar, outside its body.
-  await k.page.locator('[aria-roledescription="window"][aria-label="Assistant"] button[aria-label="PPM Assistant settings"]').first().click();
+  // The gear sits in the Assistant's own head (the side panel, or the grid tab).
+  await k.page.locator('[data-assistant-head] button[aria-label="PPM Assistant settings"]:visible').first().click();
   const settings = k.page.locator('[aria-roledescription="window"][aria-label="Settings"]');
   await settings.waitFor({ timeout: 15000 });
   await settings.locator("[data-testid=assistant-settings-tab-notebook]").first().click();

@@ -105,6 +105,9 @@ const env = {
   PPM_ASSISTANT_FIXTURE_STATE: join(sandbox, "scripted-provider-state.json"),
   PPM_ASSISTANT_APPROVAL_TIMEOUT_MS: String(APPROVAL_TIMEOUT_MS),
   PPM_ASSISTANT_FAKE_CLOUDFLARED: "1",
+  // Unanswered, "PPM has new features" opens over the right edge of the screen, which is where the
+  // Assistant's side panel and its cards are; every feature it asks about stays off, as unanswered.
+  PPM_ASSISTANT_ANSWER_INTROS: "1",
 };
 delete env.PPM_ALLOW_PROD_DB;
 delete env.PPM_ASSISTANT_FIXTURE_RESUME;
