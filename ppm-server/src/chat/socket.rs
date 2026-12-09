@@ -4880,6 +4880,10 @@ impl Turn {
     fn unpaused_at(&self, n: usize) -> Option<&(Value, Value)> {
         self.queue.iter().filter(|(_, e)| e["paused"] != true).nth(n)
     }
+    /// The first entry no Stop paused that is not in the Claude CLI already (`steered`).
+    fn unsteered(&self, steered: &std::collections::VecDeque<(String, Value)>) -> Option<usize> {
+        self.queue.iter().position(|(_, e)| e["paused"] != true && !steered.iter().any(|(id, _)| e["id"] == id.as_str()))
+    }
     /// Whether anything is queued that a turn's end may send by itself.
     fn queue_ready(&self) -> bool {
         self.unpaused_at(0).is_some()
@@ -4961,6 +4965,15 @@ impl Turn {
     }
     fn take_queued(&mut self) -> Option<Value> {
         let at = self.queue.iter().position(|(_, e)| e["paused"] != true)?;
+        self.take_queued_at(at)
+    }
+    /// The message pushed into the CLI under `id`, once the CLI starts reading it. Steering goes by id: an entry a Stop
+    /// paused can sit ahead of it in the queue.
+    fn take_queued_id(&mut self, id: &str) -> Option<Value> {
+        let at = self.queue.iter().position(|(_, e)| e["id"] == id)?;
+        self.take_queued_at(at)
+    }
+    fn take_queued_at(&mut self, at: usize) -> Option<Value> {
         let (msg,entry) = self.queue.remove(at)?;
         self.sync_next_origin();
         self.announce_queue();
@@ -5642,7 +5655,7 @@ impl Turn {
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
-        let mut steered=std::collections::VecDeque::new();
+        let mut steered=std::collections::VecDeque::<(String,Value)>::new();
         user_content=claude_user_content(user_content,&msg["images"]);
         let initial_frame=json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}});
         // With the SDK host the CLI names its turns (`UserPromptSubmit`): every push is remembered for the hook.
@@ -5922,8 +5935,8 @@ impl Turn {
                     // Follow-ups pushed into the old CLI open no turn in the new one: the latest was sent
                     // again above (or, after output, nothing was), and its turn is the one now running.
                     if let Some((next_id,next))=steered.pop_back(){
-                        for _ in 0..=steered.len(){self.take_queued();}
-                        steered.clear();
+                        for (id,_) in steered.drain(..){self.take_queued_id(&id);}
+                        self.take_queued_id(&next_id);
                         if !progressed{
                             self.store_mode(&next).await?;
                             (is_extension_turn, turn_budget) = self.steered_turn_owner(&next);
@@ -6167,8 +6180,10 @@ impl Turn {
                             if retry_at.is_some() || (!typed && !pending.is_empty()) || (!ended && !typed && !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next))) {continue;}
                         }
                         let expedite = self.queue_ready() && !ended && prio == Some(MessagePriority::Now);
-                        while let Some(steer_id)=self.unpaused_at(steered.len()).and_then(|(_,entry)|entry["id"].as_str()).map(str::to_owned){
-                            let candidate = &self.unpaused_at(steered.len()).expect("an unpaused entry").0;
+                        // By id, not by position: after Send now, entries a Stop paused stand ahead of ones already pushed.
+                        while let Some(at)=self.unsteered(&steered){
+                            let Some(steer_id)=self.queue[at].1["id"].as_str().map(str::to_owned) else {break};
+                            let candidate = &self.queue[at].0;
                             // A `later` message waits for the running turn to end, never for its background tasks.
                             if !ended && MessagePriority::of_message(candidate) == Some(MessagePriority::Later) { break; }
                             // A native push inherits this CLI's permission mode. Start a fresh
@@ -6319,7 +6334,7 @@ impl Turn {
                             grace=None;background_request=None;
                             if !interrupted_for_queue || ended {
                                 let (id,msg)=steered.pop_front().unwrap();
-                                self.take_queued();
+                                self.take_queued_id(&id);
                                 self.queued_turn_started();
                                 self.store_mode(&msg).await?;
                                 (is_extension_turn, turn_budget) = self.steered_turn_owner(&msg);
@@ -7043,7 +7058,7 @@ impl Turn {
                         turn_budget=None;
                         drop(first_slot.take());
                         if let Some((next_id,next))=steered.pop_front(){
-                            self.take_queued();
+                            self.take_queued_id(&next_id);
                             self.queued_turn_started();
                             self.store_mode(&next).await?;
                             (is_extension_turn, turn_budget) = self.steered_turn_owner(&next);

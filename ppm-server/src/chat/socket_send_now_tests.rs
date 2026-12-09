@@ -323,3 +323,49 @@ async fn claude_send_now_shows_thinking_as_soon_as_the_queued_turn_starts() {
     assert_eq!(f.chat.state()["phase"], "thinking", "a tab opened now sees it too: {}", f.chat.state());
     f.assert_done_then_idle("the queued turn").await;
 }
+
+/// ppm/83 (review): Send now in a Claude turn, with two messages a Stop paused queued ahead of one already pushed into
+/// the CLI, pushes each message into the CLI exactly once and loses none: the CLI is steered by queue id, never by a
+/// position in the queue, which the paused entries ahead of the pushed one shift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_send_now_mid_turn_pushes_each_paused_and_typed_message_once() {
+    let mut f = fixture("claude").await;
+    f.send(json!({"type":"message","content":"HOLD first","permissionMode":"bypassPermissions","clientMessageId":"c-first","_fromUserSocket":true}));
+    f.until_inputs(1).await;
+    let queued = |n: &str| json!({"type":"message","content":format!("queued {n}"),"queued":true,"permissionMode":"bypassPermissions","clientMessageId":format!("c-{n}"),"_fromUserSocket":true});
+    f.send(queued("one"));
+    f.send(queued("two"));
+    f.until("two queued", |e| e["type"] == "queue_state" && e["queue"].as_array().is_some_and(|q| q.len() == 2)).await;
+    f.send(json!({"type":"cancel","_fromUserSocket":true}));
+    f.until("the stopped turn's end", |e| e["type"] == "phase_changed" && e["phase"] == "idle").await;
+    // A new turn; the two the Stop paused stay held behind it.
+    f.send(json!({"type":"message","content":"HOLD again","permissionMode":"bypassPermissions","clientMessageId":"c-again","_fromUserSocket":true}));
+    f.until_inputs(2).await;
+    f.send(queued("three"));
+    f.until("three queued", |e| e["type"] == "queue_state" && e["queue"].as_array().is_some_and(|q| q.len() == 3)).await;
+    let ids: Vec<String> = f.chat.state()["queue"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(ids.len(), 3, "{}", f.chat.state());
+    for _ in 0..100 {
+        if f.lines("frames.jsonl").iter().any(|fr| fr["text"] == "queued three") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    f.send(json!({"type":"queue_send_now","_fromUserSocket":true}));
+    f.until_inputs(3).await;
+    // Long enough for a message left behind, or pushed twice, to open another turn.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let frames = f.lines("frames.jsonl");
+    let since = frames.iter().position(|fr| fr["text"] == "HOLD again").expect("the second turn's frame");
+    let pushed: Vec<String> = frames[since..].iter().filter_map(|fr| fr["uuid"].as_str()).filter(|u| ids.iter().any(|i| i == u)).map(str::to_owned).collect();
+    for id in &ids {
+        assert_eq!(pushed.iter().filter(|u| *u == id).count(), 1, "each queued message is pushed once: ids {ids:?}, pushed {pushed:?}");
+    }
+    let inputs = f.inputs();
+    assert_eq!(inputs.len(), 3, "the three go into one turn after the second: {inputs:?}");
+    let text = inputs[2]["text"].as_str().unwrap();
+    for n in ["one", "two", "three"] {
+        assert_eq!(text.matches(&format!("queued {n}")).count(), 1, "{n} is read once: {text:?}");
+    }
+    assert!(f.chat.state()["queue"].as_array().is_none_or(Vec::is_empty), "nothing is left queued: {}", f.chat.state());
+}
