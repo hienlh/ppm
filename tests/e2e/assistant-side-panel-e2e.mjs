@@ -130,6 +130,15 @@ const tabBarLine = (page, x) => page.evaluate((px) => {
   }
   return null;
 }, x);
+/** Space between the manager chip row's first chip and the lines above (the head's) and below (its own). */
+const chipRowGaps = (page) => page.evaluate(() => {
+  const visible = (sel) => [...document.querySelectorAll(sel)].find((e) => e.getBoundingClientRect().height > 0);
+  const row = visible("[data-manager-chip-row]");
+  const head = visible("[data-assistant-head]");
+  const r = row.getBoundingClientRect(), c = row.querySelector("button").getBoundingClientRect(), h = head.getBoundingClientRect();
+  const line = r.bottom - parseFloat(getComputedStyle(row).borderBottomWidth);
+  return { chipHeight: Math.round(c.height), above: Math.round(c.top - h.bottom), below: Math.round(line - c.bottom) };
+});
 const shot = (page, name) => page.screenshot({ path: join(shots, `${name}.png`) });
 
 try {
@@ -178,6 +187,8 @@ try {
       const headLine = await borderLine(page, '[data-assistant-head-placement="dock"]');
       assert.equal(headLine, editorLine, `the head's line continues the tab bar's (${headLine} vs ${editorLine})`);
       pass("desktop", "the head's line meets the tab bar's", `y=${headLine}`);
+      const g = await chipRowGaps(page);
+      assert.deepEqual([g.above, g.below], [8, 8], `8px above and below the row's chip on a desktop (${JSON.stringify(g)})`);
     }
 
     await page.locator(COMPOSER).press(`${MOD}+j`);
@@ -299,6 +310,13 @@ try {
     assert.equal(await page.locator(DOCK).count(), 0, "no side panel on a phone");
     await shot(page, "phone-assistant");
     pass("phone", "no panel on a phone; the menu button carries the waiting count");
+    {
+      const g = await chipRowGaps(page);
+      assert.equal(g.chipHeight, 26, `the row's chip is 26px on a phone (${g.chipHeight})`);
+      assert.equal(g.above, 6, `6px between the head's line and the chip (${g.above})`);
+      assert.equal(g.below, 6, `6px between the chip and the row's line (${g.below})`);
+      pass("phone", "the manager chip row pads its chip off both lines", JSON.stringify(g));
+    }
     assert.deepEqual(dev.errors, [], `no page errors: ${dev.errors.join("\n")}`);
     await dev.context.close();
   }
