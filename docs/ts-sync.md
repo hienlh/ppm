@@ -5,8 +5,8 @@ ppm-rs follows `hienlh/ppm` `main` through `local/test` in `~/Projects/ppm`: mai
 ## Synced
 
 - `main_synced`: `677f457df` — origin/main 2026-12-07 (v0.27.0-beta.4). Every main commit up to here is ported, or listed under Open below with its batch.
-- `local_test_synced`: `378c46f64` — the local/test the web was last taken from (to become the `rebase/261209` tip, local/test rebased onto `677f457df`).
-- `web_base`: `ts-web` at `6bf0a5b5` (TS-Ref `378c46f64`). It holds the TS web UI as TS has it; `p89-ts-sync` merged it at `0c0f224d`.
+- `local_test_synced`: `62d8b6e2b` — local/test rebased onto `677f457df` (2026-12-09; previous tip kept as `backup/local-test-20261209-prerebase` = `378c46f64`).
+- `web_base`: `ts-web` at `514cf1c2` (TS-Ref `62d8b6e2b`). It holds the TS web UI as TS has it; `p89-ts-sync` merged it at `5cffe229`. This web may reach `main` only after Batch 1a: see `plans/261209-ppm89-route-gate.md`.
 - Server reference: TS `76b70b9d1` (local/test 2026-12-02, which contains main up to `18a54bb24`, v0.27.0-beta.2) for most families. A few families are still at `b22b8718`; see the coverage docs.
 
 ## How a sync runs
@@ -44,7 +44,7 @@ So TS clashes such as local 84-86 under main's 87-88, or the feed moving to 91 o
 | C | ppm/171: f5b0bc1c2, 5be4b1810; 9adc07422 | A card's files go to Telegram as a group, audio plays in place; the card desk lists held cards | server only | 1b | open |
 | D | ppm/167 (21 commits, 1db13b669..55874137c) | Deferred and withdrawn cards: a manager chat never stands still on a card | `GET /api/sessions-collab/deferred`; withdrawal and overdue logic in the chat socket | 2 | open |
 | E | ppm/175: 3d73c58b6, 39d72fb17 | Remote Desktop waits out a secure screen | server (Windows) | 1d | open |
-| F | ppm/173 | Touch viewer chosen by input | web only, comes with the web sync | web | arrives with `rebase/261209` |
+| F | ppm/173 | Touch viewer chosen by input | web only, comes with the web sync | web | in `ts-web` `514cf1c2` |
 | G | ppm/109 (~150 commits), ppm/176, ppm/177 | Console Host (Windows service, relay, viewer) | `PUT /api/console-host/files`, `ws/console-host-relay`, the relay and the service; `build:console-host-ui` | 4 (last, Opus) | **later**, not skipped |
 | H | ppm/161, 179, 180 (~30 commits) | Voice replies: sherpa-onnx TTS, Listen / Auto-listen, streamed sentences, Telegram voice | `/api/speech/tts/{status,install,uninstall,preview}`, `/api/speech/voice-reply-settings` (GET/PUT), `/api/speech/voice-replies` (GET, `/speak`, `/stream/:id`) | 3 | open |
 | small | a0f3b7b19, 2f5e290b0, 8f8f74782, f79a204d9 | session-review sees a file a shell command moves into place on Linux; Assistant Web Browser wording; the tour counts a chat once its provider resolves | server | 1c | open |
