@@ -283,13 +283,13 @@ try {
   await mob.locator("[data-card-file-tab=image]:visible img").waitFor({ timeout: 15000 });
   await mob.waitForTimeout(400);
   await mob.screenshot({ path: join(shotsDir, "390-viewer-picture.png") });
-  await mob.locator("[data-card-file-close]").tap();
   ok(`390: the Telegram link opens the viewer on Smooth, Original switches; both play, seek, pause; one tap = ${changes} play/pause change; the choice is remembered; buttons 26 px`);
 
   // 6. The File Explorer: Original in the browser's own player, Smooth through the live transcode.
   const name = clip.split(/[\\/]/).pop();
-  // An explorer row (a span), never the card's own row for the same file (a div) behind the sheet.
-  const explorerRow = (pg) => pg.locator("span.truncate").filter({ hasText: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`) }).first();
+  // A row of the explorer's own list, never the card's row for the same file behind the sheet nor
+  // the label of the card file's tab (opened above), which carry the same name.
+  const explorerRow = (pg) => pg.locator('[data-testid="explorer-list"] span.truncate:visible').filter({ hasText: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`) }).first();
   const explorerVideo = async (pg, label, copy) => {
     const pane = pg.locator(`[data-video-preview="${copy}"]:visible`).first();
     await pane.waitFor({ timeout: 60000 });
