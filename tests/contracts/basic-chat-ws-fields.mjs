@@ -49,8 +49,6 @@ const userContent = (m) => {
   const blocks = m.content.map(({ cache_control: _c, ...b }) => b);
   return { ...m, content: blocks.every((b) => b.type === "text") ? blocks.map((b) => b.text).join("") : blocks };
 };
-/** A user message without the leading `<ppm-shared-context>` block (only text content carries one). */
-const withoutContext = (m) => typeof m?.content === "string" ? { ...m, content: m.content.replace(/^<ppm-shared-context>[\s\S]*?<\/ppm-shared-context>\n\n/, "") } : m;
 const asked = (bodies, marker) => bodies
   .filter((b) => JSON.stringify(b.lastUser ?? "").includes(marker))
   .map((b) => ({ model: b.model ?? null, thinking: b.thinking ?? null, output_config: b.output_config ?? null, lastUser: userContent(b.lastUser) }));
@@ -62,7 +60,7 @@ const asked = (bodies, marker) => bodies
  * newest user message of the history. A `deviation` case (docs/deviations.md) compares nothing: its caller checks each
  * side's own outcome.
  */
-async function wsCase(label, ids, send, { project = "proj", marker, history = true, until = ended, settle = 400, between, deviation = false, framesFrom, bare = false } = {}) {
+async function wsCase(label, ids, send, { project = "proj", marker, history = true, until = ended, settle = 400, between, deviation = false, framesFrom } = {}) {
   const got = {};
   for (const side of SIDES) {
     await fixture("/bodies?clear=1");
@@ -78,7 +76,7 @@ async function wsCase(label, ids, send, { project = "proj", marker, history = tr
     got[side] = {
       ended: !!end,
       frames: view(side, outcome(sock.frames.slice(framesFrom ? framesFrom() : from))),
-      asked: marker ? view(side, asked((await fixture("/bodies")).bodies, marker).map((a) => bare ? { ...a, lastUser: withoutContext(a.lastUser) } : a)) : null,
+      asked: marker ? view(side, asked((await fixture("/bodies")).bodies, marker)) : null,
       history: history ? view(side, await lastUser(side, project, ids[side])) : null,
     };
   }
@@ -216,11 +214,11 @@ await idle("after the queue");
 // block and writes back the reply and turn references only, so the task block is dropped, never left mid-text.
 const merge = await make("MERGE");
 // The merged turn's own end: the stopped turn's `done` comes first (the sides run one after the other).
-// Compared from Send now on: before it, the queue's frames around the Stop differ (TS announces the queue paused and
-// ends the stopped turn with a `done`; ppm-rs announces it after each message), which docs/deviations.md (ppm/65)
-// covers and this case is not about. The merged message is compared without the shared-context block: ppm-rs forgets
-// what it sent once a turn is stopped (chat/socket.rs, the turn's end), TS keeps it, so ppm-rs sends it again.
-const merged = { sock: null, from: 0 };
+// Compared from the Stop on (ppm/78): the queue announced paused, the stopped turn's final `done`, then the merged turn;
+// the model is asked the merged message alone, the shared context it was sent before the Stop not again. Before the
+// Stop, TS announces the queue only once Claude has taken each message (a native push), so its order beside the
+// `message_accepted` frames is a race.
+const merged = { sock: null, stop: 0, from: 0 };
 await wsCase("queue_send_now: two held messages, one about a task, go as one", merge, (s) => s.send(msg("slow fixture answer merge-1")), {
   marker: "merge-",
   between: async (sock, side) => {
@@ -229,17 +227,17 @@ await wsCase("queue_send_now: two held messages, one about a task, go as one", m
     sock.send(msg("first held merge-2", { queued: true, taskRefs: [taskIds[side]] }));
     sock.send(msg("second held merge-3", { queued: true }));
     await sock.until((f) => f.type === "queue_state" && f.queue?.length === 2, 5000);
-    sock.send({ type: "cancel" });
     const stopped = sock.frames.length;
-    await sock.until((f) => f.type === "done" || (f.type === "phase_changed" && f.phase === "idle"), 15000);
+    merged.stop = stopped;
+    sock.send({ type: "cancel" });
+    await sock.until((f) => f.type === "done" || (f.type === "phase_changed" && f.phase === "idle"), 15000, stopped);
     await sock.until((f) => f.type === "phase_changed" && f.phase === "idle", 5000, stopped);
     await Bun.sleep(400);
     Object.assign(merged, { sock, from: sock.frames.length });
     sock.send({ type: "queue_send_now" });
   },
   until: (f) => f.type === "done" && merged.sock.frames.indexOf(f) >= merged.from,
-  framesFrom: () => merged.from,
-  bare: true,
+  framesFrom: () => merged.stop,
 });
 await idle("after the merged queue");
 
