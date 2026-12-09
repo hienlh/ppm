@@ -71,6 +71,57 @@ fn base(project: &str) -> String {
     format!("/project/{}/specs", encode_uri_component(project))
 }
 
+fn reset_task_path(project: &str, slug: &str, task_id: &str) -> Result<String, String> {
+    if slug.is_empty() {
+        return Err("Invalid spec name".to_owned());
+    }
+    if task_id.is_empty() {
+        return Err("Unknown task".to_owned());
+    }
+    Ok(format!(
+        "{}/{}/tasks/{}/reset",
+        base(project),
+        encode_uri_component(slug),
+        encode_uri_component(task_id),
+    ))
+}
+
+fn reset_result_message(view: &Value, task_id: &str) -> Result<String, String> {
+    let Some(task) = view["tasks"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|t| t["id"].as_str() == Some(task_id)))
+    else {
+        return Err(format!("Unknown task: {task_id}"));
+    };
+    if js_truthy(&task["done"]) {
+        if js_field(view, "checks") == "standard" {
+            Ok(format!(
+                "Task {task_id} reset. In Standard a ticked box in tasks.md still counts it as done: untick it to run it again."
+            ))
+        } else {
+            Ok(format!(
+                "Task {task_id} reset. It was already ticked in tasks.md when approved, so it still counts as done."
+            ))
+        }
+    } else {
+        Ok(format!("Task {task_id} is back to not started."))
+    }
+}
+
+async fn reset_task_via_client(
+    client: &mut CliClient,
+    project: &str,
+    slug: &str,
+    task_id: &str,
+) -> Result<String, String> {
+    let path = reset_task_path(project, slug, task_id)?;
+    let view = client
+        .request("POST", &path, None, DEFAULT_TIMEOUT)
+        .await
+        .map_err(|e| e.to_string())?;
+    reset_result_message(&view, task_id)
+}
+
 async fn api(client: &mut CliClient, method: &str, path: &str, body: Option<Value>) -> Value {
     match client.request(method, path, body, DEFAULT_TIMEOUT).await {
         Ok(v) => v,
@@ -255,6 +306,10 @@ pub(super) fn family() -> Cmd {
             Cmd::new("stop <slug>", "Stop a run; running tasks go back to not started")
                 .opt(named.0, named.1),
         )
+        .sub(
+            Cmd::new("reset <slug> <task-id>", "Put one task back to not started")
+                .opt(named.0, named.1),
+        )
         .sub(Cmd::new(
             "call <tool> [json]",
             "For an AI chat without MCP: call a spec tool (spec_status, spec_submit, task_start, task_done, task_red, task_green, suite_check)",
@@ -267,8 +322,8 @@ pub(super) async fn run(ctx: CliContext, m: &Matches) {
         return call_tool(m.arg(0).unwrap_or_default(), m.arg(1)).await;
     }
     let slug = m.arg(0).unwrap_or_default().to_owned();
-    // `approve` and `checks` are the user's: refused from an AI chat before anything else.
-    if leaf == "approve" || leaf == "checks" {
+    // `approve`, `checks` and `reset` are the user's: refused from an AI chat before anything else.
+    if leaf == "approve" || leaf == "checks" || leaf == "reset" {
         user_only();
     }
     let project = project_name(&ctx, m.value("--project"));
@@ -337,6 +392,362 @@ pub(super) async fn run(ctx: CliContext, m: &Matches) {
             let r = api(c, "POST", &format!("{slug_path}/stop"), None).await;
             println!("{C_GREEN}✓{C_RESET} {}", js_field(&r, "message"));
         }
+        "reset" => {
+            let task_id = m.arg(1).unwrap_or_default();
+            let msg = reset_task_via_client(c, &project, &slug, task_id)
+                .await
+                .unwrap_or_else(|e| fail(&e));
+            println!("{C_GREEN}✓{C_RESET} {msg}");
+        }
         other => unreachable!("cmdr matched a spec path no handler owns: {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cli::slice_d::cmdr,
+        ops::{
+            cli_hello::start_cli_hello_listener,
+            endpoint_file::{publish_server_endpoint_for_pid, PublishEndpointInfo},
+            upgrade::VERSION,
+        },
+    };
+    use axum::{
+        extract::OriginalUri,
+        http::{HeaderMap, Method},
+        routing::any,
+        Json, Router,
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        net::SocketAddr,
+        sync::{Arc, Mutex},
+    };
+    use tokio::net::TcpListener;
+
+    fn parse_spec(args: &[&str]) -> Result<Matches, cmdr::Exit> {
+        let root = Cmd::program("ppm", "Personal Project Manager", VERSION).sub(family());
+        let mut argv = vec!["spec".to_owned()];
+        argv.extend(args.iter().map(|s| (*s).to_owned()));
+        cmdr::parse(&root, &argv)
+    }
+
+    fn cli_ctx(home: &std::path::Path, instance_id: Option<&str>) -> CliContext {
+        CliContext {
+            home: home.to_path_buf(),
+            profile: None,
+            db_file: "ppm-rs.db".into(),
+            db_path: home.join("ppm-rs.db"),
+            strict_instance: instance_id.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn spec_reset_help_and_usage_errors() {
+        let group_help = parse_spec(&["--help"]).expect_err("help exits");
+        assert_eq!(group_help.code, 0);
+        assert!(
+            group_help
+                .stdout
+                .contains("  reset [options] <slug> <task-id>  Put one task back to not started\n"),
+            "{}",
+            group_help.stdout
+        );
+
+        let help = parse_spec(&["reset", "--help"]).expect_err("help exits");
+        assert_eq!(help.code, 0);
+        assert!(help.stdout.contains("Usage: ppm spec reset [options] <slug> <task-id>\n"), "{}", help.stdout);
+        assert!(help.stdout.contains("Put one task back to not started"), "{}", help.stdout);
+        assert!(help.stdout.contains("--project <name>"), "{}", help.stdout);
+
+        let no_slug = parse_spec(&["reset"]).expect_err("missing slug");
+        assert_eq!(no_slug.code, 1);
+        assert!(no_slug.stderr.contains("missing required argument 'slug'"), "{}", no_slug.stderr);
+
+        let no_task = parse_spec(&["reset", "my-spec"]).expect_err("missing task-id");
+        assert_eq!(no_task.code, 1);
+        assert!(no_task.stderr.contains("missing required argument 'task-id'"), "{}", no_task.stderr);
+
+        let extra = parse_spec(&["reset", "my-spec", "1", "extra"]).expect_err("too many args");
+        assert_eq!(extra.code, 1);
+        assert!(extra.stderr.contains("too many arguments for 'reset'"), "{}", extra.stderr);
+
+        let matched = parse_spec(&["reset", "my-spec", "3", "--project", "demo"]).expect("parses");
+        assert_eq!(matched.path.last().map(String::as_str), Some("reset"));
+        assert_eq!(matched.arg(0), Some("my-spec"));
+        assert_eq!(matched.arg(1), Some("3"));
+        assert_eq!(matched.value("--project"), Some("demo"));
+    }
+
+    #[test]
+    fn reset_task_path_encodes_segments_and_refuses_empty_inputs() {
+        assert_eq!(
+            reset_task_path("my proj", "dark-mode", "2").unwrap(),
+            "/project/my%20proj/specs/dark-mode/tasks/2/reset"
+        );
+        assert_eq!(
+            reset_task_path("demo", "dark-mode", "bad/id").unwrap(),
+            "/project/demo/specs/dark-mode/tasks/bad%2Fid/reset"
+        );
+        assert_eq!(reset_task_path("demo", "", "1").unwrap_err(), "Invalid spec name");
+        assert_eq!(reset_task_path("demo", "dark-mode", "").unwrap_err(), "Unknown task");
+    }
+
+    #[test]
+    fn reset_result_message_reports_unknown_task_and_done_caveats() {
+        let todo = json!({
+            "checks": "thorough",
+            "tasks": [{"id": "1", "status": "todo", "done": false}]
+        });
+        assert_eq!(
+            reset_result_message(&todo, "1").unwrap(),
+            "Task 1 is back to not started."
+        );
+        assert_eq!(reset_result_message(&todo, "99").unwrap_err(), "Unknown task: 99");
+
+        let standard_ticked = json!({
+            "checks": "standard",
+            "tasks": [{"id": "1", "status": "done", "done": true}]
+        });
+        assert!(reset_result_message(&standard_ticked, "1")
+            .unwrap()
+            .contains("In Standard a ticked box in tasks.md still counts it as done"));
+
+        let thorough_predone = json!({
+            "checks": "thorough",
+            "tasks": [{"id": "1", "status": "done", "done": true}]
+        });
+        assert!(reset_result_message(&thorough_predone, "1")
+            .unwrap()
+            .contains("already ticked in tasks.md when approved"));
+    }
+
+    #[tokio::test]
+    async fn reset_task_via_client_calls_exact_reset_route() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let s = crate::test_server(&home);
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        db.execute("UPDATE auth SET token = 'test-token'", []).unwrap();
+
+        let recorded: Arc<Mutex<Vec<(String, String, Option<String>, Option<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = recorded.clone();
+        let app = Router::new().fallback(any(move |method: Method, uri: OriginalUri, headers: HeaderMap| {
+            let rec_clone = rec_clone.clone();
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let xreq = headers
+                    .get("x-ppm-request")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                rec_clone
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), uri.0.to_string(), auth, xreq));
+                Json(json!({
+                    "ok": true,
+                    "data": {
+                        "checks": "standard",
+                        "tasks": [{"id": "2", "status": "todo", "done": false}]
+                    }
+                }))
+            }
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hello_port = start_cli_hello_listener(s.clone(), port)
+            .await
+            .expect("hello listener");
+        let _ep = publish_server_endpoint_for_pid(
+            &home,
+            std::process::id(),
+            &PublishEndpointInfo {
+                port,
+                host: "127.0.0.1",
+                db_file: "ppm-rs.db",
+                version: VERSION,
+                instance_id: &s.instance_id,
+                hello_port: Some(hello_port),
+            },
+        )
+        .unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut client = CliClient::new(cli_ctx(&home, Some(&s.instance_id)));
+        let msg = reset_task_via_client(&mut client, "my proj", "my-spec", "2")
+            .await
+            .unwrap();
+        assert_eq!(msg, "Task 2 is back to not started.");
+
+        let calls = recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[0].1, "/api/project/my%20proj/specs/my-spec/tasks/2/reset");
+        assert_eq!(calls[0].2.as_deref(), Some("Bearer test-token"));
+        assert_eq!(calls[0].3.as_deref(), Some("1"));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn reset_task_via_client_resets_live_spec_task_and_rejects_bad_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let s = crate::test_server(&home);
+        let proj_str = proj.to_string_lossy().into_owned();
+        let free_port = {
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        {
+            let s_init = s.clone();
+            let proj_init = proj_str.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut db = crate::storage::open_known(&s_init.home, Some(s_init.db_id)).unwrap();
+                db.execute("UPDATE auth SET token = 'test-token'", []).unwrap();
+                db.execute(
+                    "INSERT OR REPLACE INTO settings(key, value) VALUES('port', ?1)",
+                    [free_port.to_string()],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)",
+                    [&proj_init],
+                )
+                .unwrap();
+                crate::specs::create_in_project(
+                    &mut db,
+                    &s_init,
+                    "demo",
+                    &proj_init,
+                    &json!({"kind": "quick"}),
+                    "Reset CLI Spec",
+                )
+                .unwrap();
+            })
+            .await
+            .unwrap();
+        }
+
+        let slug = "reset-cli-spec";
+        let state_file = home
+            .join("specs")
+            .join(&format!("{:x}", Sha256::digest(proj_str.as_bytes()))[..16])
+            .join(format!("{slug}.json"));
+        let mut state: Value = serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        state["tasks"]["1"] = json!({"status": "running"});
+        std::fs::write(&state_file, state.to_string()).unwrap();
+
+        // Offline: refuses when no PPM server runs and does not touch the spec state file.
+        {
+            let mut offline = CliClient::new(cli_ctx(&home, None));
+            let err = reset_task_via_client(&mut offline, "demo", slug, "1")
+                .await
+                .unwrap_err();
+            assert!(err.contains("No PPM is running"), "{err}");
+            let unchanged: Value =
+                serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+            assert_eq!(unchanged["tasks"]["1"]["status"], "running");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hello_port = start_cli_hello_listener(s.clone(), port)
+            .await
+            .expect("hello listener");
+        let _ep = publish_server_endpoint_for_pid(
+            &home,
+            std::process::id(),
+            &PublishEndpointInfo {
+                port,
+                host: "127.0.0.1",
+                db_file: "ppm-rs.db",
+                version: VERSION,
+                instance_id: &s.instance_id,
+                hello_port: Some(hello_port),
+            },
+        )
+        .unwrap();
+        let app = crate::build_app(s.clone(), s.instance_id.clone(), false);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let mut client = CliClient::new(cli_ctx(&home, Some(&s.instance_id)));
+
+        // Non-numeric, path-like, empty, and out-of-range task ids all fail clearly and leave task 1 running.
+        assert_eq!(
+            reset_task_via_client(&mut client, "demo", slug, "bad")
+                .await
+                .unwrap_err(),
+            "Unknown task"
+        );
+        assert_eq!(
+            reset_task_via_client(&mut client, "demo", slug, "..")
+                .await
+                .unwrap_err(),
+            "Unknown task"
+        );
+        assert_eq!(
+            reset_task_via_client(&mut client, "demo", slug, "")
+                .await
+                .unwrap_err(),
+            "Unknown task"
+        );
+        assert_eq!(
+            reset_task_via_client(&mut client, "demo", slug, "99")
+                .await
+                .unwrap_err(),
+            "Unknown task: 99"
+        );
+        assert_eq!(
+            reset_task_via_client(&mut client, "demo", "no-such", "1")
+                .await
+                .unwrap_err(),
+            "Spec not found: no-such"
+        );
+        let still_running: Value = client
+            .request("GET", &format!("/project/demo/specs/{slug}"), None, DEFAULT_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(still_running["tasks"][0]["status"], "running");
+
+        // Valid reset clears task 1 back to not started (`todo`) and persists on disk.
+        let msg = reset_task_via_client(&mut client, "demo", slug, "1")
+            .await
+            .unwrap();
+        assert_eq!(msg, "Task 1 is back to not started.");
+        let after: Value = client
+            .request("GET", &format!("/project/demo/specs/{slug}"), None, DEFAULT_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(after["tasks"][0]["status"], "todo");
+        assert!(after["tasks"][0]["run"].is_null());
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert_eq!(saved["tasks"], json!({}));
+
+        // Repeated reset on an already not-started task still succeeds.
+        assert_eq!(
+            reset_task_via_client(&mut client, "demo", slug, "1")
+                .await
+                .unwrap(),
+            "Task 1 is back to not started."
+        );
+        handle.abort();
     }
 }

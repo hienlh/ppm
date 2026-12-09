@@ -453,7 +453,7 @@ Global options (root program): `--profile <name>` (pre-subcommand), `--instance 
 | `ppm schedule set-state <id> <file>` | `server` | — | PUT /api/schedules/:id/state (direct fallback) |
 | `ppm schedule owners` | `server` | `--dry-run — Only list what would be linked` | GET/POST /api/schedules/owners (server-only) |
 
-### ppm spec — Spec mode: requirements → design → tasks, approved step by step (8)
+### ppm spec — Spec mode: requirements → design → tasks, approved step by step (8 TS + 1 RS-only)
 
 | Command | Routing | Flags | Route / Execution |
 |---|---|---|---|
@@ -464,6 +464,7 @@ Global options (root program): `--profile <name>` (pre-subcommand), `--instance 
 | `ppm spec checks <slug> <level>` | `server` | `--project <name> — Project name` | PUT /api/project/:project/specs/:slug/checks (direct fallback) |
 | `ppm spec run <slug>` | `server` | `--project <name> — Project name`, `--provider <id> — Provider for the task chats (default: the spec chat's)` | POST /api/project/:project/specs/:slug/run (server-only) |
 | `ppm spec stop <slug>` | `server` | `--project <name> — Project name` | POST /api/project/:project/specs/:slug/stop (server-only) |
+| `ppm spec reset <slug> <task-id>` *(ppm-rs only, ppm/102)* | `server` | `--project <name> — Project name` | POST /api/project/:project/specs/:slug/tasks/:id/reset (server-only) |
 | `ppm spec call <tool> [json]` | `server` | — | POST $PPM_SPEC_URL (/api/specs-mcp JSON-RPC with $PPM_SPEC_TOKEN) |
 
 ### ppm export — Export PPM metadata for external tools (AI agents, editors) (1)
