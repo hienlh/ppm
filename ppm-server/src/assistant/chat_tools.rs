@@ -141,7 +141,7 @@ fn now_ms() -> i64 {
 }
 
 /// JS `new Date(ms).toISOString()` exact format (`YYYY-MM-DDTHH:MM:SS.sssZ`).
-fn iso_ms(ms: i64) -> String {
+pub(crate) fn iso_ms(ms: i64) -> String {
     let ts = jiff::Timestamp::from_millisecond(ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
     let dt = ts.to_zoned(jiff::tz::TimeZone::UTC).datetime();
     let millis = (dt.subsec_nanosecond() / 1_000_000).rem_euclid(1000);

@@ -39,9 +39,9 @@ impl Approvals {
     pub(crate) fn has(&self, id: &str) -> bool {
         self.0.lock().unwrap().contains_key(id)
     }
-    /// The card `session` waits on, as it shows it: (request id, input).
-    pub(crate) fn pending_card(&self, session: &str) -> Option<(String, Value)> {
-        self.0.lock().unwrap().iter().find(|(_, p)| p.session == session).map(|(id, p)| (id.clone(), p.input.clone()))
+    /// Every card `session` waits on, as each shows it: (request id, input).
+    pub(crate) fn pending_cards(&self, session: &str) -> Vec<(String, Value)> {
+        self.0.lock().unwrap().iter().filter(|(_, p)| p.session == session).map(|(id, p)| (id.clone(), p.input.clone())).collect()
     }
     /// Settles the waiting card `id` as not allowed with `message` for the AI; false once it no longer waits.
     pub(crate) fn withdraw(&self, id: &str, message: &str) -> bool {

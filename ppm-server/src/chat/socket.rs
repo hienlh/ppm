@@ -505,6 +505,16 @@ impl Chats {
         }
         None
     }
+    /// [`Self::live_card`] as card listeners see it, and since when it is on the screen (TS `liveState().cardShownAt`).
+    pub(crate) fn live_card_since(&self,id:&str)->Option<(Value,Option<i64>)>{
+        for handle in &self.handles(){
+            let state=handle.state.lock().unwrap();
+            if state["sessionId"]!=id && handle.preview.lock().unwrap().canonical.as_deref()!=Some(id){continue}
+            if state["pendingApproval"].is_null() || internal_turn_locked(handle){return None}
+            return Some((crate::assistant::waiting_cards::live_card(&state["pendingApproval"]),handle.cards.lock().unwrap().shown_since()));
+        }
+        None
+    }
     /// Count of chats with work that a server restart would cut (`busyChatCount`).
     pub(crate) fn busy_chat_count(&self) -> usize {
         let mut busy = 0usize;

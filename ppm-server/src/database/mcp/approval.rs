@@ -72,10 +72,10 @@ impl Broker {
             .writes
             .retain(|_, w| w.session != session);
     }
-    /// The change `session` waits on, as its card shows it: (request id, input).
-    pub(crate) fn pending_card(&self, session: &str) -> Option<(String, Value)> {
+    /// Every change `session` waits on, as its card shows it: (request id, input).
+    pub(crate) fn pending_cards(&self, session: &str) -> Vec<(String, Value)> {
         let store = self.pending.lock().unwrap();
-        store.writes.iter().find(|(_, w)| w.session == session).map(|(id, w)| (id.clone(), w.input.clone()))
+        store.writes.iter().filter(|(_, w)| w.session == session).map(|(id, w)| (id.clone(), w.input.clone())).collect()
     }
     /// Settles the waiting change `id` as not allowed with `message` for the AI; false once it no longer waits.
     pub(crate) fn withdraw(&self, id: &str, message: &str) -> bool {

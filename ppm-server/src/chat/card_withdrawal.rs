@@ -106,17 +106,17 @@ enum Broker {
     Vault,
 }
 
-/// The PPM cards `ids` (one chat's original and canonical ids) wait on, one per broker (TS `ppmApprovals.pendingCards`).
+/// Every PPM card `ids` (one chat's original and canonical ids) waits on, from every broker (TS `ppmApprovals.pendingCards`).
 pub(crate) fn pending_cards(s: &Server, ids: &[&str]) -> Vec<PendingCard> {
     let mut out: Vec<PendingCard> = Vec::new();
     for id in ids {
-        if let Some((request_id, input)) = s.db_approvals.pending_card(id) {
+        for (request_id, input) in s.db_approvals.pending_cards(id) {
             out.push(PendingCard { request_id, tool: "ppm:db_execute", input, answering: false, broker: Broker::Db });
         }
-        if let Some((request_id, input)) = s.collab_approvals.pending_card(id) {
+        for (request_id, input) in s.collab_approvals.pending_cards(id) {
             out.push(PendingCard { request_id, tool: "ppm:session_collab", input, answering: false, broker: Broker::Collab });
         }
-        if let Some((request_id, input, answering)) = s.vault.broker.pending_card(id) {
+        for (request_id, input, answering) in s.vault.broker.pending_cards(id) {
             out.push(PendingCard { request_id, tool: crate::vault::broker::VAULT_CARD_APPROVAL, input, answering, broker: Broker::Vault });
         }
     }
@@ -165,6 +165,26 @@ impl Withdrawn {
     pub(crate) fn waiting_behind_card(&self) -> Option<String> {
         self.kept.first().map(|k| format!("The chat waits on a card ({}) the user has not answered; {}.", k.tool, k.reason))
     }
+}
+
+/// Why a message sent to a chat waits: the chat stands on a card the user has not answered (a provider's own approval
+/// or question, which PPM never answers for the user). Said back to the sender — the PPM Assistant, another chat — so
+/// it can tell the user which card holds the chat and where it can be answered (TS `waitingCardReason`). Only the
+/// tool's name is given, never the request's content: the sender is another AI.
+pub(crate) fn waiting_card_reason(card: &Value, shown_at: Option<i64>) -> String {
+    let question = card["isQuestion"] == true;
+    let what = if question { "a question".to_owned() } else { format!("an approval for {}", card["tool"].as_str().unwrap_or("")) };
+    let since = shown_at.filter(|&at| at != 0).map(|at| format!(" since {}", crate::assistant::chat_tools::iso_ms(at))).unwrap_or_default();
+    // The same rule Telegram applies before it offers Allow: the whole request, fitting, nothing hidden.
+    let allowable = question || crate::assistant::telegram::approval_format::format_approval_card(card, "").allow;
+    let place = if allowable {
+        "The user can answer it in PPM or from Telegram, where it was sent with a link."
+    } else {
+        "It can be allowed only in PPM (Telegram can only deny it, and links to the chat)."
+    };
+    format!(
+        "The chat waits on the user's answer to {what}{since}, so your message is read once the user answers it. {place} Do not send the message again: tell the user which card holds the chat."
+    )
 }
 
 /// What a late press on a withdrawn card is told.
@@ -281,6 +301,24 @@ mod tests {
         );
         assert!(interrupted_message(By::Session, true).contains("Another chat sent this chat a message while this card waited"));
         assert!(interrupted_message(By::Assistant, true).contains("End this turn now"));
+    }
+
+    /// TS `tests/unit/services/waiting-card-reason.test.ts`.
+    #[test]
+    fn the_waiting_card_reason_names_the_card_and_where_to_answer_it_never_its_content() {
+        let at = 1_796_284_800_000; // 2026-12-03T08:00:00.000Z
+        let text = waiting_card_reason(&json!({"requestId": "r1", "tool": "Bash", "input": {"command": "rm -rf build"}, "isQuestion": false}), Some(at));
+        assert_eq!(
+            text,
+            "The chat waits on the user's answer to an approval for Bash since 2026-12-03T08:00:00.000Z, so your message is read once the user answers it. The user can answer it in PPM or from Telegram, where it was sent with a link. Do not send the message again: tell the user which card holds the chat."
+        );
+        assert!(!text.contains("rm -rf"));
+        let long = json!({"requestId": "r2", "tool": "Bash", "input": {"command": format!("echo {}", "x".repeat(10_000))}, "isQuestion": false});
+        let text = waiting_card_reason(&long, None);
+        assert!(text.contains("only in PPM") && !text.contains(" since "), "{text}");
+        assert!(!text.contains("xxxx"));
+        let question = waiting_card_reason(&json!({"requestId": "r3", "tool": "AskUserQuestion", "input": {"questions": []}, "isQuestion": true}), None);
+        assert!(question.contains("answer to a question, so") && question.contains("from Telegram"), "{question}");
     }
 
     #[test]
@@ -403,7 +441,7 @@ mod tests {
         assert!(out.kept[0].reason.contains("answering it right now"));
         assert_eq!(format!("{:?}", db_rx.try_recv().unwrap()), format!("Withdrawn({:?})", interrupted_message(By::User, false)));
         assert!(!s.db_approvals.has("db-1"));
-        assert!(s.vault.broker.pending_card("chat-2").is_some(), "the card being answered stays");
+        assert!(!s.vault.broker.pending_cards("chat-2").is_empty(), "the card being answered stays");
         assert_eq!(state.lock().unwrap()["pendingApproval"]["requestId"], "bash-1", "a provider's card is never withdrawn");
 
         // A vault card nobody is answering is withdrawn, and its call reads why.
@@ -414,6 +452,19 @@ mod tests {
             crate::vault::broker::CardOutcome::Cancelled(m) => assert_eq!(m, interrupted_message(By::Assistant, false)),
             other => panic!("{other:?}"),
         }
+
+        // Two database changes waiting in one chat are both withdrawn, each call told why; another chat's stays.
+        let mut a_rx = s.db_approvals.register_for_test("db-a", "chat-4", json!({"sql": "DELETE FROM a"}));
+        let mut b_rx = s.db_approvals.register_for_test("db-b", "chat-4", json!({"sql": "DELETE FROM b"}));
+        let _other_rx = s.db_approvals.register_for_test("db-c", "chat-5", json!({"sql": "DELETE FROM c"}));
+        let mut out = w.withdraw_for_message(&s, &["chat-4"], By::Session, false, 0);
+        out.withdrawn.sort();
+        assert_eq!(out.withdrawn, vec!["db-a".to_owned(), "db-b".to_owned()]);
+        let told = format!("Withdrawn({:?})", interrupted_message(By::Session, false));
+        assert_eq!(format!("{:?}", a_rx.try_recv().unwrap()), told);
+        assert_eq!(format!("{:?}", b_rx.try_recv().unwrap()), told);
+        assert!(s.db_approvals.pending_cards("chat-4").is_empty());
+        assert!(s.db_approvals.has("db-c"), "another chat's card stays");
 
         // A chat with no PPM card: nothing happens.
         let out = w.withdraw_for_message(&s, &["nobody"], By::User, false, 0);

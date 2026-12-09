@@ -423,14 +423,28 @@ pub(crate) async fn call(
         // is withdrawn (nothing done) and the chat asks again if it must. Never a provider's own card, and never a card
         // the loop guard keeps (said back to the sender).
         let mut delivered = if queued { "queued" } else { "started" };
-        if !started_by_ppm {
+        // `queued` is false for the withdrawal (TS `queuedForNextTurn`): a session message goes with priority "next",
+        // so it is never held for a turn of its own.
+        let withdrawal = if started_by_ppm {
+            crate::chat::card_withdrawal::Withdrawn::default()
+        } else {
             let who = if is_assistant { crate::chat::card_withdrawal::By::Assistant } else { crate::chat::card_withdrawal::By::Session };
-            let withdrawal = s.card_withdrawals.withdraw_for_message(&s, &[&to.id, &to.original], who, false, crate::notifications::now_ms());
-            // Queued only behind the card just withdrawn: the chat reads it at its next step after all.
-            if queued && !withdrawal.withdrawn.is_empty() && withdrawal.kept.is_empty() {
-                delivered = "inserted";
+            s.card_withdrawals.withdraw_for_message(&s, &[&to.id, &to.original], who, false, crate::notifications::now_ms())
+        };
+        waiting_behind_card = withdrawal.waiting_behind_card();
+        // Queued behind a card nothing withdraws (the provider's own: a Bash approval, a question): the sender is told
+        // which, and where the user can answer it.
+        // A PPM card just withdrawn leaves the screen once its call has read why (TS announces its end at once).
+        let live_card = if queued { s.chats.live_card_since(&to.original).or_else(|| s.chats.live_card_since(&to.id)) } else { None }
+            .filter(|(card, _)| !withdrawal.withdrawn.iter().any(|id| card["requestId"] == id.as_str()));
+        if waiting_behind_card.is_none() {
+            if let Some((card, shown_at)) = &live_card {
+                waiting_behind_card = Some(crate::chat::card_withdrawal::waiting_card_reason(card, *shown_at));
             }
-            waiting_behind_card = withdrawal.waiting_behind_card();
+        }
+        // Queued only behind the card just withdrawn: the chat reads it at its next step after all.
+        if queued && !withdrawal.withdrawn.is_empty() && withdrawal.kept.is_empty() && live_card.is_none() {
+            delivered = "inserted";
         }
         Ok::<_, Failure>((delivered, wait))
     }
@@ -582,6 +596,7 @@ mod card_withdrawal_tests {
             let card = pending(&s, target).await;
             let out = send("look at this").await;
             assert!(out.get("waitingBehindCard").is_none(), "round {round}: {out}");
+            assert_eq!(out["delivered"], "inserted", "round {round}: queued only behind the card just withdrawn");
             assert!(commands.try_recv().is_ok());
             assert!(!s.collab_approvals.has(&card), "round {round}: the card is withdrawn");
             match task.await.unwrap() {
@@ -603,5 +618,69 @@ mod card_withdrawal_tests {
         assert!(!task.is_finished());
         assert!(s.collab_approvals.settle_test(&card, "deny"));
         let _ = task.await;
+    }
+
+    /// TS `deliverToSession`: a message queued behind the provider's own card (nothing withdraws it) tells the sender
+    /// which card holds the chat and where the user can answer it, and is never reported `inserted`, even when a PPM
+    /// card was withdrawn beside it.
+    #[tokio::test]
+    async fn a_message_queued_behind_a_providers_card_says_so_and_is_never_inserted() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let s = crate::test_server(dir.path());
+        let (sender, target) = ("aaaaaaaa-0000-4000-8000-000000000011", "bbbbbbbb-0000-4000-8000-000000000012");
+        let path = proj.to_string_lossy().into_owned();
+        crate::api::db(s.clone(), move |db| {
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('proj',?1,0)", [&path])?;
+            for id in [sender, target] {
+                db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'proj','Chat','2026-12-09T00:00:00Z')", [id])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (mut commands, state) = s.chats.insert_test_handle(&s, "proj", proj.clone(), target, "thinking");
+        let send = |text: &'static str| {
+            let s2 = s.clone();
+            async move {
+                let out = super::call(s2, "proj".into(), sender.into(), json!({"session_id": target, "message": text})).await.unwrap();
+                assert_ne!(out["isError"], true, "{out}");
+                serde_json::from_str::<Value>(out["content"][0]["text"].as_str().unwrap()).unwrap()
+            }
+        };
+        let bash = json!({"type": "approval_request", "requestId": "bash-1", "tool": "Bash", "input": {"command": "rm -rf build"}});
+        let reason = crate::chat::card_withdrawal::waiting_card_reason(&crate::assistant::waiting_cards::live_card(&bash), None);
+        assert!(reason.contains("an approval for Bash") && reason.contains("from Telegram"), "{reason}");
+
+        // The provider's Bash approval alone: queued, and the sender hears which card and where — never its command.
+        state.lock().unwrap()["pendingApproval"] = bash.clone();
+        let out = send("first").await;
+        assert!(commands.try_recv().is_ok(), "the message reached the chat");
+        assert_eq!(out["delivered"], "queued", "{out}");
+        assert_eq!(out["waitingBehindCard"], reason.as_str(), "{out}");
+        assert!(!out.to_string().contains("rm -rf"));
+        assert_eq!(state.lock().unwrap()["pendingApproval"]["requestId"], "bash-1", "a provider's card is never withdrawn");
+
+        // A PPM card is withdrawn beside it: still queued behind the provider's card, which the sender is told about.
+        let mut db_rx = s.db_approvals.register_for_test("db-1", target, json!({"sql": "DELETE FROM t"}));
+        let out = send("second").await;
+        assert!(commands.try_recv().is_ok());
+        assert!(db_rx.try_recv().is_ok(), "the PPM card was withdrawn");
+        assert_eq!(out["delivered"], "queued", "{out}");
+        assert_eq!(out["waitingBehindCard"], reason.as_str(), "{out}");
+
+        // The provider's card answered: a busy chat with no card queues the message and says nothing about cards.
+        state.lock().unwrap()["pendingApproval"] = Value::Null;
+        let out = send("third").await;
+        assert!(commands.try_recv().is_ok());
+        assert_eq!(out["delivered"], "queued", "{out}");
+        assert!(out.get("waitingBehindCard").is_none(), "{out}");
+
+        // An idle chat starts the message at once: nothing is said about a card.
+        state.lock().unwrap()["phase"] = json!("idle");
+        let out = send("fourth").await;
+        assert_eq!(out["delivered"], "started", "{out}");
+        assert!(out.get("waitingBehindCard").is_none(), "{out}");
     }
 }

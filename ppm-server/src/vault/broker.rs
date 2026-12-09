@@ -213,10 +213,10 @@ impl VaultUnlockBroker {
             .and_then(|p| p.prefill.clone())
     }
 
-    /// The card `session_id` waits on: (request id, input, whether the user's answer is being checked right now).
-    pub fn pending_card(&self, session_id: &str) -> Option<(String, Value, bool)> {
+    /// Every card `session_id` waits on: (request id, input, whether the user's answer is being checked right now).
+    pub fn pending_cards(&self, session_id: &str) -> Vec<(String, Value, bool)> {
         let map = self.pending.lock().unwrap();
-        map.iter().find(|(_, p)| p.session_id == session_id).map(|(id, p)| (id.clone(), p.input.clone(), p.answering))
+        map.iter().filter(|(_, p)| p.session_id == session_id).map(|(id, p)| (id.clone(), p.input.clone(), p.answering)).collect()
     }
 
     /// Settles the waiting card `request_id` as cancelled with `message` for the AI. Never one whose answer is being
