@@ -4,10 +4,12 @@
 pub(crate) mod client;
 pub(crate) mod direct;
 pub(crate) mod discovery;
+mod config_cmd;
 mod export;
 mod family_help;
 pub(crate) mod http_loopback;
 pub(crate) mod lifecycle;
+mod lifecycle_gate;
 mod leaf_help;
 mod logs;
 pub(crate) mod profile_argv;
@@ -17,20 +19,21 @@ mod root_help;
 mod skills;
 mod slice_c;
 mod status_runs;
+mod status_state;
 pub(crate) mod slice_d;
 mod strict_args;
 pub(crate) mod unknown_command;
 
 use crate::{
-    basic::{settings_config, system_procs::redact_secrets},
+    basic::system_procs::redact_secrets,
     ops::upgrade::VERSION,
     storage,
 };
-use client::{in_ai_chat, note_direct_write, CliClient, CliContext, ClientError};
+use client::{in_ai_chat, CliContext};
 use profile_argv::{resolve_cli_profile, ProfileArgv, PROFILE_ENV};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{env, fs, path::Path, process::Command, time::Duration};
+use std::{env, path::Path, process::Command, time::Duration};
 
 /// Returns true when `stripped_argv` (after leading `--profile`/`--instance` extraction) names a
 /// user-facing CLI subcommand (or empty invocation of the `ppm` binary name).
@@ -102,12 +105,6 @@ fn root_help_text(aliases: &[(String, String)], to_stderr: bool) -> String {
 
 fn print_banner() {
     println!("  PPM v{VERSION}\n");
-}
-
-fn print_banner_unless_help(args: &[String]) {
-    if !args.iter().any(|a| a == "-h" || a == "--help") {
-        print_banner();
-    }
 }
 
 fn fail(msg: &str) -> ! {
@@ -205,7 +202,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            cmd_config(ctx, &cmd_args[1..]).await;
+            config_cmd::run(ctx, &cmd_args[1..]).await;
             return Ok(());
         }
         "start" => {
@@ -213,7 +210,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("start", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_start(&ctx, &cmd_args[1..]).await;
             return Ok(());
         }
@@ -222,7 +220,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("stop", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_stop(&ctx, &cmd_args[1..], false).await;
             return Ok(());
         }
@@ -231,7 +230,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("down", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_stop(&ctx, &cmd_args[1..], true).await;
             return Ok(());
         }
@@ -240,7 +240,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("restart", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_restart(&ctx, &cmd_args[1..]).await;
             return Ok(());
         }
@@ -249,7 +250,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("init", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_init(&ctx, &cmd_args[1..]).await;
             return Ok(());
         }
@@ -258,7 +260,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("open", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_open(&ctx, &cmd_args[1..]);
             return Ok(());
         }
@@ -267,7 +270,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("upgrade", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_upgrade(&ctx, &cmd_args[1..]).await;
             return Ok(());
         }
@@ -276,7 +280,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("report", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_report(&ctx, &cmd_args[1..]);
             return Ok(());
         }
@@ -578,59 +583,32 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
         print_banner();
     }
 
-    let mut running = false;
-    let mut minimal_mode = false;
-    let mut pid: Option<u32> = None;
-    let mut port: Option<u16> = None;
-    let mut host: Option<String> = None;
-    let mut share_url: Option<String> = None;
-    let mut tunnel_pid: Option<u32> = None;
-    let mut tunnel_alive = false;
-    let mut supervisor_pid: Option<u32> = None;
-    let mut supervisor_alive = false;
-    let mut state: Option<String> = None;
-    let mut paused_at: Option<String> = None;
-    let mut pause_reason: Option<String> = None;
-    let mut last_crash_error: Option<String> = None;
-
-    if let Some(data) = ctx.read_supervisor_status() {
-        pid = data["pid"].as_u64().and_then(|n| u32::try_from(n).ok());
-        running = pid.is_some_and(crate::supervisor::is_pid_running);
-        minimal_mode = data["minimalMode"] == true;
-        port = data["port"].as_u64().and_then(|n| u16::try_from(n).ok());
-        host = data["host"].as_str().map(str::to_owned);
-        share_url = data["shareUrl"].as_str().map(str::to_owned);
-        tunnel_pid = data["tunnelPid"].as_u64().and_then(|n| u32::try_from(n).ok());
-        tunnel_alive = tunnel_pid.is_some_and(crate::supervisor::is_pid_running);
-        supervisor_pid = data["supervisorPid"].as_u64().and_then(|n| u32::try_from(n).ok());
-        supervisor_alive = supervisor_pid.is_some_and(crate::supervisor::is_pid_running);
-        state = data["state"].as_str().map(str::to_owned);
-        paused_at = data["pausedAt"].as_str().map(str::to_owned);
-        pause_reason = data["pauseReason"].as_str().map(str::to_owned);
-        last_crash_error = data["lastCrashError"].as_str().map(str::to_owned);
-    } else if let Ok(raw) = fs::read_to_string(ctx.home.join("ppm.pid")) {
-        if let Ok(p) = raw.trim().parse::<u32>() {
-            pid = Some(p);
-            running = crate::supervisor::is_pid_running(p);
-        }
-    }
-
-    let tracked = json!({
-        "minimalMode": minimal_mode,
-        "running": running,
-        "pid": pid,
-        "port": port,
-        "host": host,
-        "shareUrl": share_url,
-        "tunnelPid": tunnel_pid,
-        "tunnelAlive": tunnel_alive,
-        "supervisorPid": supervisor_pid,
-        "supervisorAlive": supervisor_alive,
-        "state": state,
-        "pausedAt": paused_at,
-        "pauseReason": pause_reason,
-        "lastCrashError": last_crash_error,
+    let daemon = status_state::read_daemon(&ctx.home, &crate::supervisor::is_pid_running, &|| {
+        crate::ops::endpoint_file::read_server_endpoints(&ctx.db_file, &ctx.home)
+            .into_iter()
+            .filter(|e| e.alive)
+            .find_map(|e| {
+                http_loopback::parse_loopback_url(&e.endpoint.base_url).map(|t| (e.endpoint.pid, t.port))
+            })
     });
+    let tracked = Value::Object(daemon.to_json());
+    let status_state::Daemon {
+        running,
+        minimal_mode,
+        pid,
+        port,
+        share_url,
+        tunnel_pid,
+        tunnel_alive,
+        supervisor_pid,
+        supervisor_alive,
+        state,
+        paused_at,
+        pause_reason,
+        last_crash_error,
+        no_supervisor,
+        ..
+    } = daemon;
 
     if show_all {
         let ppm_procs = find_system_processes("ppm");
@@ -713,6 +691,9 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
             if supervisor_alive { "running" } else { "stopped" }
         );
     }
+    if no_supervisor {
+        println!("  Note:    no supervisor (started with __serve__) — found through its endpoint file");
+    }
     println!(
         "  Mode:    {}",
         if minimal_mode {
@@ -769,105 +750,6 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
         }
     }
     println!();
-}
-
-async fn cmd_config(ctx: CliContext, args: &[String]) {
-    let Some(sub) = args.first().map(String::as_str) else {
-        print!("{}", family_help::config());
-        return;
-    };
-    match sub {
-        "-h" | "--help" | "help" => {
-            print!("{}", family_help::config());
-        }
-        "get" => {
-            let Some(key) = args.get(1).map(String::as_str) else {
-                fail("missing required argument 'key'");
-            };
-            print_banner();
-            if settings_config::is_secret_key(key) {
-                println!("(secret — use the API's masked status endpoint)");
-                return;
-            }
-            let value = match fs::symlink_metadata(&ctx.db_path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    settings_config::read_default_key(key)
-                }
-                Err(e) => fail(&format!("Failed to inspect {}: {e}", ctx.db_path.display())),
-                Ok(_) => {
-                    let db = storage::open_db_file_readonly(&ctx.home, &ctx.db_file)
-                        .unwrap_or_else(|e| fail(&e.to_string()));
-                    settings_config::read_key(&db, key).unwrap_or_else(|e| fail(&e.1))
-                }
-            };
-            let Some(val) = value else {
-                fail(&format!("Config key \"{key}\" not found"));
-            };
-            let redacted = settings_config::redact_secret_value(key, &val);
-            if redacted.is_object() {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&redacted).unwrap_or_else(|_| redacted.to_string())
-                );
-            } else {
-                println!("{key} = {}", settings_config::js_string(&redacted));
-            }
-        }
-        "set" => {
-            let (Some(key), Some(raw_val)) = (args.get(1).map(String::as_str), args.get(2).map(String::as_str)) else {
-                fail("missing required arguments '<key> <value>'");
-            };
-            print_banner();
-            let ai_chat = in_ai_chat();
-            if let Some(why) = settings_config::refusal_for(key, ai_chat) {
-                fail(&why);
-            }
-            let mut cli = CliClient::new(ctx);
-            match cli
-                .request(
-                    "PUT",
-                    "/settings/config-key",
-                    Some(json!({"key": key, "value": raw_val})),
-                    Duration::from_secs(30),
-                )
-                .await
-            {
-                Ok(data) => {
-                    let k = data["key"].as_str().unwrap_or(key);
-                    let v = settings_config::js_string(&data["value"]);
-                    println!("Updated: {k} = {v}");
-                    if let Some(note) = data["note"].as_str().filter(|s| !s.is_empty()) {
-                        println!("Note: {note}");
-                    }
-                }
-                Err(ClientError::ServerDown(_)) => {
-                    let ctx = cli.context();
-                    if let Err(e) = note_direct_write(&ctx.db_path) {
-                        fail(&e.to_string());
-                    }
-                    if let Err(e) = storage::platform_win::create_private_dir_all(&ctx.home) {
-                        fail(&e.to_string());
-                    }
-                    let db = storage::open_db_file(&ctx.home, &ctx.db_file, None)
-                        .unwrap_or_else(|e| fail(&e.to_string()));
-                    let (val, note) = settings_config::write_key_direct(
-                        &db,
-                        key,
-                        &Value::String(raw_val.to_owned()),
-                        ai_chat,
-                    )
-                    .unwrap_or_else(|e| fail(&e.1));
-                    println!("Updated: {key} = {}", settings_config::js_string(&val));
-                    println!("Saved to: {}", ctx.db_path.display());
-                    if let Some(n) = note {
-                        println!("Note: {n}");
-                    }
-                }
-                Err(other) => fail(&other.to_string()),
-            }
-        }
-        other => fail(&format!("unknown config subcommand '{other}'")),
-    }
 }
 
 #[cfg(test)]
