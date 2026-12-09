@@ -1,12 +1,13 @@
-// End-to-end check of Antigravity's quota (ppm/66) in a real browser against a scratch ppm-rs server. A fake Antigravity
+// End-to-end check of Antigravity's quota (ppm/66, ppm/101) in a real browser against a scratch ppm-rs server. A fake Antigravity
 // language server answers `RetrieveUserQuotaSummary` with the reading the Antigravity app showed on 2026-12-08
 // (tests/fixtures/antigravity/agy-usage-2026-12-08.json): Gemini weekly 99% left (refills in 6 days 11 hours), Gemini
 // 5-hour 97% left (40 minutes), Claude and GPT 100% and 100%. Its refill times are moved to "now + the same distance",
 // so the pictures read like the app's. Nothing reaches Google; no agy runs (a stand-in prints the same fixture).
 //
 // It checks that the server's own poller stores the reading, that Settings → Accounts → Antigravity and the chat footer
-// say what is LEFT for both groups and both windows, and that the footer ring of a chat on a Claude model shows the
-// Claude and GPT group. Pictures go to the out dir.
+// say what is USED for both groups and both windows, as Claude's and Codex's panels do (ppm/101; ppm/66 said what was
+// left), and that the footer ring of a chat on a Claude model shows the Claude and GPT group. Pictures go to the out
+// dir, desktop and a 390px phone.
 //
 //   PPM_RS_BINARY=<ppm-server> PPM_RS_WEB=<dist/web> PLAYWRIGHT_MODULE=<playwright-core>/index.mjs CHROME=<chrome> \
 //   PORT=<free odd port> node tests/e2e/agy-usage-e2e.mjs <out dir>
@@ -146,10 +147,10 @@ const rows = async (scope) => (await scope.locator("[data-testid=account-usage-b
 const settingsRows = await rows(card);
 console.log("settings rows:", settingsRows);
 assert.equal(settingsRows.length, 4);
-assert.match(settingsRows[0], /^Gemini·Weekly↻6d11h(\d+m)?99%left$/);
-assert.match(settingsRows[1], /^Gemini·5-Hour↻(39|4\d)m97%left$/);
-assert.equal(settingsRows[2], "ClaudeandGPTmodels·Weekly100%left");
-assert.equal(settingsRows[3], "ClaudeandGPTmodels·5-Hour100%left");
+assert.match(settingsRows[0], /^Gemini·Weekly↻6d11h(\d+m)?1%$/);
+assert.match(settingsRows[1], /^Gemini·5-Hour↻(39|4\d)m3%$/);
+assert.equal(settingsRows[2], "ClaudeandGPTmodels·Weekly0%");
+assert.equal(settingsRows[3], "ClaudeandGPTmodels·5-Hour0%");
 await card.screenshot({ path: join(out, "settings-antigravity.png") });
 await page.screenshot({ path: join(out, "settings-antigravity-page.png") });
 
@@ -171,12 +172,30 @@ async function footer(sessionId, name) {
 }
 const onGemini = await footer(gemini, "footer-gemini");
 console.log("gemini chat ring:", onGemini);
-assert.equal(onGemini.text, "5h97%leftWk99%left");
-assert.match(onGemini.title, /Gemini models · 5h 97% left \(refills in (39|4\d)m\) · Week 99% left \(refills in 6d 11h\)/);
+assert.equal(onGemini.text, "5h3%Wk1%");
+assert.match(onGemini.title, /Gemini models · 5h 3% \(resets in (39|4\d)m\) · Week 1% \(resets in 6d 11h\)/);
 const onClaude = await footer(claude, "footer-claude");
 console.log("claude chat ring:", onClaude);
-assert.equal(onClaude.text, "5h100%leftWk100%left");
-assert.match(onClaude.title, /Claude and GPT models · 5h 100% left · Week 100% left/);
+assert.equal(onClaude.text, "5h0%Wk0%");
+assert.match(onClaude.title, /Claude and GPT models · 5h 0% · Week 0%/);
+
+// The same on a 390px phone: Settings → Accounts, then the Gemini chat's footer panel.
+await page.setViewportSize({ width: 390, height: 844 });
+await page.goto(base + "/?openSettings=accounts");
+await answerFirstRun();
+await page.getByTestId("accounts-tab-antigravity").click();
+await card.getByText("Gemini · Weekly").waitFor({ timeout: 15_000 });
+assert.deepEqual(await rows(card), settingsRows);
+await page.waitForTimeout(500);
+await page.screenshot({ path: join(out, "phone-settings-antigravity.png") });
+await page.goto(`${base}/project/app/chat/antigravity/${gemini}`);
+await answerFirstRun();
+await ring.waitFor({ timeout: 20_000 });
+assert.equal((await ring.textContent()).replace(/\s+/g, ""), "5h3%Wk1%");
+await ring.click();
+await page.getByText("Antigravity Usage").waitFor();
+await page.waitForTimeout(500);
+await page.screenshot({ path: join(out, "phone-footer-gemini-panel.png") });
 
 await browser.close();
 console.log("agy usage e2e: OK");
