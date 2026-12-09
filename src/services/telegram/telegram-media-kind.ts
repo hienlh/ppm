@@ -74,23 +74,22 @@ export function pictureSendAs(size: PictureSize | null, bytes: number): "photo" 
 }
 
 /**
- * The audio formats sent with `sendAudio`, so the phone plays them in Telegram's own player:
- * MP3, M4A/M4B (AAC in MP4, by its brand), Ogg (Vorbis or Opus), FLAC and WAV. The Bot API
- * documents only MP3 and M4A for `sendAudio`; a call Telegram refuses for any of the others is sent
- * again as a document (`assistant-telegram-media-batches.ts`), so nothing is lost.
+ * The audio formats sent with `sendAudio`, so the phone plays them in Telegram's own player: MP3
+ * and M4A/M4B (AAC in MP4, by its brand), the two the Bot API documents for `sendAudio` and
+ * `InputMediaAudio`. Anything else goes as a document, byte for byte.
+ *
+ * Ogg, FLAC and WAV are left out on purpose. A group of Ogg/Opus clips sent as audio was refused
+ * by Telegram every time (08-09/12/2026: "failed to send message #1 with the error message
+ * \"Wrong file identifier/HTTP URL specified\"", which is how the Bot API words the server's
+ * MEDIA_EMPTY for an album item), so each such card cost one refused upload before the files went
+ * as documents anyway. FLAC and WAV are outside the documented formats in the same way. The
+ * refused-audio fallback in `assistant-telegram-media-batches.ts` stays for anything Telegram
+ * still refuses.
  */
 export function telegramAudio(b: Uint8Array): { mime: string } | null {
   if (ascii(b, 0, 3) === "ID3") return { mime: "audio/mpeg" };
   // An MPEG audio frame: 11 sync bits, then layer III (MP3). A bare AAC (ADTS) stream is left out.
   if (b.length >= 2 && b[0] === 0xff && (b[1]! & 0xe0) === 0xe0 && (b[1]! & 0x06) === 0x02) return { mime: "audio/mpeg" };
   if (ascii(b, 4, 4) === "ftyp" && /^M4[AB] $/.test(ascii(b, 8, 4))) return { mime: "audio/mp4" };
-  if (ascii(b, 0, 4) === "OggS") {
-    // The first page names its codec; Theora is video.
-    const head = ascii(b, 28, 8);
-    if (head.startsWith("OpusHead") || head.slice(1, 7) === "vorbis") return { mime: "audio/ogg" };
-    return null;
-  }
-  if (ascii(b, 0, 4) === "fLaC") return { mime: "audio/flac" };
-  if (ascii(b, 0, 4) === "RIFF" && ascii(b, 8, 4) === "WAVE") return { mime: "audio/wav" };
   return null;
 }

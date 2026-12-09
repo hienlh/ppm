@@ -27,6 +27,18 @@ import type {
 
 export const FAKE_BOT_TOKEN = `987654321:${"F".repeat(35)}`;
 
+/**
+ * Audio Telegram groups as music: MP3 (an ID3 tag or an MPEG layer III frame) or M4A/M4B, the two
+ * formats the Bot API names for `sendAudio`. Written apart from PPM's own detection, so the fake
+ * does not agree with PPM by construction.
+ */
+function isAlbumAudio(head: Uint8Array): boolean {
+  const text = (at: number, len: number) => String.fromCharCode(...head.subarray(at, at + len));
+  if (text(0, 3) === "ID3") return true;
+  if (head[0] === 0xff && ((head[1] ?? 0) & 0xe6) === 0xe2) return true;
+  return text(4, 4) === "ftyp" && (text(8, 4) === "M4A " || text(8, 4) === "M4B ");
+}
+
 export interface FakeTelegramCall {
   method: string;
   body: Record<string, unknown>;
@@ -419,24 +431,44 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
         // Telegram's rule: photos and videos may share an album; audio and documents only their own kind.
         const families = new Set(media.map((m) => (m.type === "photo" || m.type === "video" ? "visual" : m.type)));
         if (families.size > 1) return refuse(400, "Bad Request: MEDIA_INVALID: audio and documents can't be mixed with other media types");
-        const album = nextAlbum++;
-        const silent = body.disable_notification === "true";
-        const replyTo = replyToOf(body.reply_parameters);
-        const made: FakeSentMessage[] = [];
-        for (const item of media) {
+        const partOf = (item: { media?: string }) => {
           const ref = /^attach:\/\/(\w+)$/.exec(item.media ?? "");
-          if (!ref || !["photo", "video", "audio", "document"].includes(item.type ?? "")) return refuse(400, "Bad Request: wrong media");
-          const part = body[ref[1]!];
-          const sent = item.type === "photo"
-            ? photoMessage(chatId, part, item.caption, silent, album)
-            : fileMessage(chatId, item.type === "video" ? "sendVideo" : item.type === "audio" ? "sendAudio" : "sendDocument",
-              part, item.caption, item.parse_mode === "HTML", silent, item.supports_streaming === true, album);
-          if (sent instanceof Response) return sent;
-          if (replyTo) sent.reply_to = replyTo;
-          made.push(sent);
-        }
-        messages.set(chatId, [...(messages.get(chatId) ?? []), ...made]);
-        return ok(made.map(botMessage));
+          return ref ? body[ref[1]!] : undefined;
+        };
+        const build = (): Response => {
+          const album = nextAlbum++;
+          const silent = body.disable_notification === "true";
+          const replyTo = replyToOf(body.reply_parameters);
+          const made: FakeSentMessage[] = [];
+          for (const item of media) {
+            const part = partOf(item);
+            if (part === undefined || !["photo", "video", "audio", "document"].includes(item.type ?? "")) return refuse(400, "Bad Request: wrong media");
+            const sent = item.type === "photo"
+              ? photoMessage(chatId, part, item.caption, silent, album)
+              : fileMessage(chatId, item.type === "video" ? "sendVideo" : item.type === "audio" ? "sendAudio" : "sendDocument",
+                part, item.caption, item.parse_mode === "HTML", silent, item.supports_streaming === true, album);
+            if (sent instanceof Response) return sent;
+            if (replyTo) sent.reply_to = replyTo;
+            made.push(sent);
+          }
+          messages.set(chatId, [...(messages.get(chatId) ?? []), ...made]);
+          return ok(made.map(botMessage));
+        };
+        if (!media.some((m) => m.type === "audio")) return build();
+        // An album's audio must be MP3 or M4A, as `sendAudio` documents. Anything else uploaded as
+        // `InputMediaAudio` (an Ogg/Opus voice clip, seen live on 08-09/12/2026) is refused by
+        // Telegram's server with MEDIA_EMPTY, which the Bot API reports in exactly these words, for
+        // the first such item. The whole group is refused, nothing is sent.
+        return (async () => {
+          for (const [i, item] of media.entries()) {
+            const part = partOf(item);
+            if (item.type !== "audio" || !(part instanceof File)) continue;
+            if (!isAlbumAudio(new Uint8Array(await part.slice(0, 16).arrayBuffer()))) {
+              return refuse(400, `Bad Request: failed to send message #${i + 1} with the error message "Wrong file identifier/HTTP URL specified"`);
+            }
+          }
+          return build();
+        })();
       }
       case "copyMessages": {
         const chatId = Number(body.chat_id);

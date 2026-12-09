@@ -5,8 +5,9 @@
  * as Telegram allows (`groupTelegramMedia`): one group per kind, of up to ten files, each group a
  * queue task of its own (`mediaBatchTask`).
  *
- * - **Audio** (MP3, M4A, Ogg, FLAC, WAV, read from the bytes by `telegramAudio`) goes as audio, so
- *   the phone plays it in Telegram's own player with one tap.
+ * - **Audio** (MP3 and M4A, read from the bytes by `telegramAudio`) goes as audio, so the phone
+ *   plays it in Telegram's own player with one tap. Ogg, FLAC and WAV go as documents: Telegram
+ *   refuses an audio group of Ogg/Opus clips.
  * - **Everything else goes as a document**, pictures and videos included: a document reaches the
  *   phone byte for byte, where `sendPhoto` would re-encode a picture and shrink a screenshot until
  *   its text blurs. The user asked for the original quality, so a file stays a file.
