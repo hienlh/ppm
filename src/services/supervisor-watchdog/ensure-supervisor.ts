@@ -16,6 +16,8 @@ import { commitExhausted, describeCommit, type SystemCommit } from "../system-co
  */
 
 const STATE_FILE = "watchdog-state.json";
+/** The longest one watchdog run may take (it holds the start lock meanwhile). */
+const WATCHDOG_RUN_LIMIT_MS = 5 * 60_000;
 /** Image names a live supervisor runs under: Bun from source, the compiled `ppm` binary. */
 const SUPERVISOR_IMAGES = new Set(["bun", "ppm"]);
 
@@ -65,6 +67,28 @@ export interface EnsureRunOptions {
 export async function runEnsureSupervisor(opts: EnsureRunOptions = {}): Promise<EnsureAction> {
   const dir = opts.ppmDir ?? getPpmDir();
   const statusFile = resolve(dir, "status.json");
+  const { dbFileForProfile, holdStartLock, supervisorLockPath } = await import("../ppm-instance-locks.ts");
+  const dbFile = dbFileForProfile(profileOf(readJson<Record<string, unknown>>(statusFile), dir));
+  // Taken before deciding anything: a run that starts PPM spends ~20 s getting there after a boot,
+  // and on 09/12/2026 the next run, finding the old status.json still unanswered, started a second
+  // PPM beside it. That run now finds the lock held and leaves the start to the first.
+  const startLock = holdStartLock(dbFile, dir);
+  if (startLock.status === "busy") return { action: "none", reason: "starting" };
+  try {
+    return await decideAndAct(opts, dir, statusFile, supervisorLockPath(dbFile, dir));
+  } finally {
+    if (startLock.status === "held") startLock.lock.release();
+  }
+}
+
+/** The profile PPM runs under: the running one's, else the one autostart was set up with. */
+function profileOf(status: Record<string, unknown> | null, dir: string): string | undefined {
+  if (typeof status?.profile === "string" && status.profile) return status.profile;
+  const auto = readJson<{ config?: { profile?: string } }>(resolve(dir, "autostart.json"))?.config;
+  return auto?.profile || undefined;
+}
+
+async function decideAndAct(opts: EnsureRunOptions, dir: string, statusFile: string, supervisorLock: string): Promise<EnsureAction> {
   const status = readJson<Record<string, unknown>>(statusFile);
   let statusAgeMs: number | null = null;
   try { statusAgeMs = Date.now() - statSync(statusFile).mtimeMs; } catch { /* none */ }
@@ -73,7 +97,10 @@ export async function runEnsureSupervisor(opts: EnsureRunOptions = {}): Promise<
   const now = Date.now();
   let bootAt: number | null = null;
   try { bootAt = now - osUptime() * 1000; } catch { /* unknown */ }
-  const supervisorAlive = await supervisorRuns(status?.supervisorPid, statusAgeMs === null ? null : now - statusAgeMs);
+  // A supervisor status.json does not name (one just starting, or a stray) still holds the database.
+  const { processLockHeld } = await import("../process-lock.ts");
+  const supervisorAlive = await supervisorRuns(status?.supervisorPid, statusAgeMs === null ? null : now - statusAgeMs)
+    || processLockHeld(supervisorLock).held;
 
   // The common run, PPM up: no memory read, no config, no database.
   let commit: SystemCommit | null = null;
@@ -137,6 +164,12 @@ async function startPpm(dir: string, status: Record<string, unknown> | null, dec
 
 /** The process entry: one run, then exit (a start leaves PPM running detached, as `ppm start` does). */
 export async function ensureSupervisorMain(): Promise<never> {
+  // A run holds the start lock until it exits: one that hung would keep every later run from
+  // starting PPM. A real start takes under a minute (`startServer` waits 10 s, then 35 s for a URL).
+  setTimeout(() => {
+    try { logLine(getPpmDir(), "ERROR", "watchdog run did not finish within 5 minutes — exiting so the next run can start PPM"); } catch { /* none */ }
+    process.exit(1);
+  }, WATCHDOG_RUN_LIMIT_MS).unref();
   try {
     await runEnsureSupervisor();
     process.exit(0);

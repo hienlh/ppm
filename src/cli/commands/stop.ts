@@ -229,7 +229,7 @@ async function hardStop() {
     }
   } catch {}
 
-  let status: { pid?: number; tunnelPid?: number; supervisorPid?: number; edgePid?: number } | null = null;
+  let status: { pid?: number; tunnelPid?: number; supervisorPid?: number; edgePid?: number; profile?: string } | null = null;
 
   if (existsSync(statusFile())) {
     try { status = JSON.parse(readFileSync(statusFile(), "utf-8")); } catch {}
@@ -244,8 +244,14 @@ async function hardStop() {
   const tunnelPid = status?.tunnelPid ?? null;
   const edgePid = status?.edgePid ?? null;
   const fallbackPid = isNaN(pidFromFile) ? null : pidFromFile;
+  // A supervisor holding this database that status.json does not name (two started side by side
+  // before the one-supervisor lock, or one whose status was overwritten): nothing else stops it.
+  const { dbFileForProfile, supervisorLockHolder } = await import("../../services/ppm-instance-locks.ts");
+  const dbFile = dbFileForProfile(status?.profile);
+  const unnamedHolder = await supervisorLockHolder(dbFile);
+  const straySupervisor = unnamedHolder !== null && unnamedHolder !== supervisorPid ? unnamedHolder : null;
 
-  if (!supervisorPid && !serverPid && !tunnelPid && !edgePid && !fallbackPid) {
+  if (!supervisorPid && !serverPid && !tunnelPid && !edgePid && !fallbackPid && !straySupervisor) {
     console.log("No PPM daemon running.");
     cleanup();
     return;
@@ -263,6 +269,11 @@ async function hardStop() {
     await Bun.sleep(2000);
   } else if (fallbackPid) {
     killPid(fallbackPid, "supervisor/server (pidfile)");
+    await Bun.sleep(1000);
+  }
+
+  if (straySupervisor) {
+    killPid(straySupervisor, `supervisor status.json does not name, holding ${dbFile}`);
     await Bun.sleep(1000);
   }
 

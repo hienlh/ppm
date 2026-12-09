@@ -4,7 +4,7 @@
  */
 import { resolve } from "node:path";
 import {
-  readFileSync, writeFileSync, existsSync, unlinkSync, renameSync, openSync, closeSync, statSync,
+  readFileSync, writeFileSync, existsSync, unlinkSync, renameSync, statSync,
 } from "node:fs";
 import { constants } from "node:fs";
 import { getPpmDir } from "./ppm-dir.ts";
@@ -15,7 +15,6 @@ const log = createLogger("supervisor");
 export const CMD_FILE = () => resolve(getPpmDir(), ".supervisor-cmd");
 export const STATUS_FILE = () => resolve(getPpmDir(), "status.json");
 export const PID_FILE = () => resolve(getPpmDir(), "ppm.pid");
-export const LOCK_FILE = () => resolve(getPpmDir(), ".start-lock");
 
 // ─── State ─────────────────────────────────────────────────────────────
 export type SupervisorState = "running" | "paused" | "stopped" | "upgrading";
@@ -185,30 +184,4 @@ function requestReload(action: "retunnel" | "reshare"): "sent" | "busy" | "no-su
     try { process.kill(pid, "SIGUSR2"); } catch { /* best-effort; poll loop is the fallback path */ }
   }
   return "sent";
-}
-
-// ─── Lockfile ──────────────────────────────────────────────────────────
-export function acquireLock(): boolean {
-  try {
-    // Try exclusive create — fails if file already exists (atomic)
-    const fd = openSync(LOCK_FILE(), "wx");
-    writeFileSync(fd, String(process.pid));
-    closeSync(fd);
-    return true;
-  } catch {
-    // File exists — check if holding process is alive
-    try {
-      const pid = parseInt(readFileSync(LOCK_FILE(), "utf-8").trim(), 10);
-      if (!isNaN(pid)) {
-        try { process.kill(pid, 0); return false; } catch {} // stale lock
-      }
-      // Stale lock — overwrite
-      writeFileSync(LOCK_FILE(), String(process.pid));
-      return true;
-    } catch { return false; }
-  }
-}
-
-export function releaseLock() {
-  try { unlinkSync(LOCK_FILE()); } catch {}
 }
