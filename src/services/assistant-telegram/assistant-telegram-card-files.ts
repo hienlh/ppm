@@ -51,6 +51,8 @@ export interface CardFileTaskDeps {
   compress?: (input: string, output: string) => Promise<CompressResult>;
   read?: (path: string) => Promise<Uint8Array | null>;
   exists?: (path: string) => Promise<boolean>;
+  /** The messages the files became, as each group is sent. */
+  onSent?: (messageIds: number[]) => void;
 }
 
 /** How one file goes to Telegram, once decided (and, for a large video, once compressed). */
@@ -185,7 +187,7 @@ export function cardFileSends(chatId: string, card: AssistantCard, deps: CardFil
   const files = card.payload.files ?? [];
   const canCompress = (deps.canCompress ?? canCompressVideo)();
   const read = deps.read ?? defaultRead;
-  const opts: MediaBatchOptions = { label: `${card.kind} card files`, replyTo: deps.replyTo, silent: true };
+  const opts: MediaBatchOptions = { label: `${card.kind} card files`, replyTo: deps.replyTo, silent: true, ...(deps.onSent ? { onSent: deps.onSent } : {}) };
   const items: MediaBatchItem[] = [];
   const refused: Array<{ file: CardFile; why: string }> = [];
   const later: CardFileSend[] = [];

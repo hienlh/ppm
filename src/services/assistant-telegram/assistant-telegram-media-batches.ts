@@ -45,6 +45,8 @@ export interface MediaBatchOptions {
   replyTo?: () => number | undefined;
   /** Read once, on the first run. */
   silent: boolean | (() => boolean);
+  /** The messages Telegram made of it, once it is sent (an album is several). */
+  onSent?: (messageIds: number[]) => void;
 }
 
 const METHOD: Record<TelegramMediaAs, "sendPhoto" | "sendVideo" | "sendAudio" | "sendDocument"> = {
@@ -85,7 +87,13 @@ export function mediaBatchTask(chatId: string, batch: MediaBatch, opts: MediaBat
         attempts++;
         const replyTo = opts.replyTo?.();
         const res = await send(client, chatId, current, { ...(replyTo ? { replyTo } : {}), ...(silent ? { silent: true } : {}) });
-        if (res === "empty" || res.ok) return { kind: "done" };
+        if (res === "empty") return { kind: "done" };
+        if (res.ok) {
+          const sent = (Array.isArray(res.result) ? res.result : [res.result]) as Array<{ message_id?: number }>;
+          const ids = sent.map((m) => m?.message_id).filter((id): id is number => typeof id === "number");
+          try { if (ids.length) opts.onSent?.(ids); } catch (e) { log.warn(`${opts.label}: ${(e as Error).message}`); }
+          return { kind: "done" };
+        }
         if ("maybeSent" in res && res.maybeSent) {
           if (maybeDelivered) return { kind: "failed", why: `Telegram did not answer (${res.description}); it may have arrived, so it is not sent again` };
           maybeDelivered = true;

@@ -115,7 +115,9 @@ export interface InboundDeps {
    * the desk's message (`pressedOn`, true for the desk), after which it is drawn again (`redraw`).
    */
   desk?: {
-    press(chatId: string, press: DeskPress, group: string): string;
+    press(chatId: string, press: DeskPress, group: string): string | Promise<string>;
+    /** Where a card's old message went after the desk moved the card down; null when it never moved. */
+    movedMessage?(chatId: string, messageId: number): number | null;
     replyFor(chatId: string, messageId: number, input: { sentAt: number; text: string; quote?: string | null }): DeskReplyRoute | null;
     cardMessage(chatId: string, key: string): number | null;
     resend(chatId: string): string | null;
@@ -268,8 +270,17 @@ export class AssistantTelegramInbound {
   }
 
   private throughDesk(chatId: string, message: TelegramMessage): { message: TelegramMessage } | Extract<DeskReplyRoute, { ask: unknown }> {
-    const replied = message.reply_to_message;
+    let replied = message.reply_to_message;
     if (!replied || !this.deps.desk) return { message };
+    // A reply to a card's old message (sent while the card moved down, or to one Telegram would not
+    // delete) is a reply to the card where it is now.
+    let moved: number | null = null;
+    try { moved = this.deps.desk.movedMessage?.(chatId, replied.message_id) ?? null; } catch { /* as it was */ }
+    if (moved !== null) {
+      log.info(`Telegram chat ${chatId}: reply to card message ${replied.message_id} goes to ${moved}, where the card moved`);
+      replied = { ...replied, message_id: moved };
+      message = { ...message, reply_to_message: replied } as TelegramMessage;
+    }
     let to: DeskReplyRoute | null = null;
     try {
       to = this.deps.desk.replyFor(chatId, replied.message_id, {
@@ -829,7 +840,7 @@ export class AssistantTelegramInbound {
       return;
     }
     if (action.kind === "desk") {
-      const toast = this.deps.desk ? this.deps.desk.press(chatId, action, found.group) : "This button is no longer valid.";
+      const toast = this.deps.desk ? await this.deps.desk.press(chatId, action, found.group) : "This button is no longer valid.";
       await this.deps.client.answerCallbackQuery(cq.id, toast);
       return;
     }

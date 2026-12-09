@@ -10,7 +10,7 @@
  *   <the current card, whole, exactly as its own message shows it>
  *   [the card's own answer buttons]
  *   [1] [• 2 •] [3]           (or ‹ 2 / 12 › past eight cards)
- *   [↩ Go to the card's message]
+ *   [⬇️ Bring the card down here]
  *
  * The card part is the card's own view, its HTML and its buttons untouched: the buttons are the
  * card's own codes, so pressing one here is pressing it on the card, and Allow is on the desk only
@@ -38,8 +38,18 @@ export interface DeskEntry {
   since: number;
   /** An urgent card goes to the top of the list. */
   urgent?: boolean;
-  /** The card's own message in this chat, which "Go to the card" replies to; null when unknown. */
+  /**
+   * The card's own message in this chat; null when it has none yet. "Bring the card down here" sends the card
+   * again at the bottom of the chat and then sets this to the new message.
+   */
   messageId: number | null;
+  /**
+   * The card was sent again as `newId` (moved to the bottom): the source names `newId` wherever it
+   * named `oldId` (its record, its refs, its reminder). Called before the old message is deleted.
+   */
+  moved?(oldId: number, newId: number): void;
+  /** The old message after a move: deleted (true), or left saying the card moved down (false). */
+  retired?(oldId: number, deleted: boolean): void;
   /** Read at every draw: a card that stopped waiting leaves the desk even if nobody said so. */
   stillWaiting(): boolean;
   /** The card as its own message shows it now: its HTML and its buttons (its own codes). */
@@ -158,11 +168,7 @@ function navRows(entries: DeskEntry[], index: number, key: DeskKeyMaker): Inline
   return [[key("‹", { op: "prev" }), key(`${index + 1} / ${total}`, { op: "show", key: entries[index]!.key }), key("›", { op: "next" })]];
 }
 
+/** "Bring the card down here" moves the card to the bottom of the chat (`assistant-telegram-card-move.ts`). */
 function jumpRow(current: DeskEntry, key: DeskKeyMaker): InlineKeyboardButton[][] {
-  return current.messageId !== null ? [[key("↩ Go to the card's message", { op: "jump", key: current.key })]] : [];
-}
-
-/** The short line sent under a card's own message, so a tap on its quote scrolls there. */
-export function jumpHtml(e: DeskEntry): string {
-  return `↑ ${e.icon} ${clean(e.title, TITLE_MAX) || "This card"}`;
+  return current.messageId !== null ? [[key("⬇️ Bring the card down here", { op: "jump", key: current.key })]] : [];
 }

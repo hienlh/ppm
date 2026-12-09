@@ -10,7 +10,7 @@
  * - **Redraws** go through the chat's send lane under one key, so a burst of changes is one edit,
  *   drawn from the cards as they are when it runs. A draw identical to the last one is skipped.
  * - **Buttons**: a card's answer buttons are its own codes (kept alive while listed, past their
- *   usual day); the desk's own buttons (numbers, ‹ ›, Go to the card) are minted per draw and the
+ *   usual day); the desk's own buttons (numbers, ‹ ›, Bring the card down here) are minted per draw and the
  *   previous draw's are dropped, so a press on an older version says it is no longer valid.
  * - **Restarts**: the message id is kept (`assistant-telegram-cards-desk-store.ts`); on start the
  *   cards that survive a restart are put back (`restore`) and the same message is edited. A desk
@@ -39,11 +39,14 @@ import type { TelegramBotClient } from "../telegram/telegram-bot-client.ts";
 import type { BridgeAction, DeskPress } from "./assistant-telegram-actions.ts";
 import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
 import {
-  drawDesk, jumpHtml, MOVED_DESK_HTML, OFF_DESK_HTML, sortEntries, type DeskEntry,
+  drawDesk, MOVED_DESK_HTML, OFF_DESK_HTML, sortEntries, type DeskEntry,
 } from "./assistant-telegram-cards-desk-draw.ts";
 import { cardDeskEnabled, memoryCardDeskStore, type CardDeskStore } from "./assistant-telegram-cards-desk-store.ts";
-import { BUTTON_URL_INVALID, outcomeOf, sendMessageTask, type AssistantTelegramSendQueue, type TaskOutcome } from "./assistant-telegram-send-queue.ts";
+import { BUTTON_URL_INVALID, outcomeOf, type AssistantTelegramSendQueue, type TaskOutcome } from "./assistant-telegram-send-queue.ts";
 import { createLogger } from "../logger.ts";
+import {
+  CARD_DONE_TOAST, CARD_MOVE_FAILED_TOAST, CARD_MOVED_TOAST, CARD_MOVING_TOAST, moveCardToBottom, type CardMoveResult,
+} from "./assistant-telegram-card-move.ts";
 import { resolveDeskReply, type DeskReplyInput, type DeskSnapshot } from "./assistant-telegram-cards-desk-reply.ts";
 import { entryLine } from "./assistant-telegram-cards-desk-draw.ts";
 import { stripTelegramHtml } from "../telegram/telegram-html-format.ts";
@@ -61,6 +64,15 @@ const EDIT_REFUSED = /message can't be edited/i;
 /** Desk versions kept per desk message, and desk messages kept per process (oldest dropped first). */
 const SNAPSHOTS_PER_DESK = 40;
 const DESKS_REMEMBERED = 200;
+/**
+ * How long a press waits for its move before the popup says it is on its way (a rate limit). Short:
+ * the chat's next messages are handled only after the press.
+ */
+const MOVE_TOAST_WAIT_MS = 3_000;
+/** A second press of the same card this soon after a move is the same tap twice: it moves nothing. */
+const MOVE_LOCK_AFTER_MS = 10_000;
+/** Old card messages remembered after a move, per process (oldest dropped first). */
+const MOVES_REMEMBERED = 1000;
 /** Versions older than this cannot be what a reply arriving now was written against. */
 const SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60_000;
 
@@ -139,6 +151,13 @@ export class AssistantTelegramCardsDesk {
   /** Chats whose surviving cards were put back since this process started. */
   private readonly restored = new Set<string>();
   private known: string[] = [];
+  /** Moves under way, by `chat:card key`: a second press waits for the first instead of moving again. */
+  private readonly moving = new Map<string, Promise<CardMoveResult>>();
+  /**
+   * Where a card's old message went, `chat:old` → new: a reply to the old message (sent while the
+   * card moved, or to an old one Telegram would not delete) is a reply to the card.
+   */
+  private readonly movedTo = new Map<string, number>();
 
   constructor(private readonly deps: CardsDeskDeps) {
     this.store = deps.store ?? memoryCardDeskStore();
@@ -270,6 +289,7 @@ export class AssistantTelegramCardsDesk {
     d?.timer?.();
     if (d?.group) this.deps.codes.dropGroup(d.group);
     for (const key of [...this.history.keys()]) if (key.startsWith(`${chatId}:`)) this.history.delete(key);
+    for (const key of [...this.movedTo.keys()]) if (key.startsWith(`${chatId}:`)) this.movedTo.delete(key);
     this.desks.delete(chatId);
     this.entries.delete(chatId);
     this.store.set(chatId, null);
@@ -349,7 +369,7 @@ export class AssistantTelegramCardsDesk {
   }
 
   /** A press on one of the desk's own buttons; the toast to show. */
-  press(chatId: string, press: DeskPress, group: string): string {
+  async press(chatId: string, press: DeskPress, group: string): Promise<string> {
     const d = this.desks.get(chatId);
     if (!d || d.group !== group) return "This list has changed — use the newest one.";
     d.pressPending = this.clock.now();
@@ -357,11 +377,8 @@ export class AssistantTelegramCardsDesk {
     const at = list.findIndex((e) => e.key === d.current);
     if (press.op === "jump") {
       const e = list.find((x) => x.key === press.key);
-      if (!e || e.messageId === null) return "This card is no longer waiting.";
-      this.deps.queue.enqueue(chatId, sendMessageTask(this.deps.queue, chatId, {
-        html: `👆 ${jumpHtml(e)}`, replyTo: e.messageId,
-      }, { label: "card desk jump", silent: true, ifMaybeSent: "drop" }));
-      return "Tap the quote to go to the card.";
+      if (!e || e.messageId === null) return CARD_DONE_TOAST;
+      return this.moveDown(chatId, e);
     }
     if (!list.length) return "Nothing is waiting.";
     let next: number;
@@ -373,6 +390,61 @@ export class AssistantTelegramCardsDesk {
     d.index = next;
     this.changed(chatId, { now: true });
     return `${next + 1} of ${list.length}`;
+  }
+
+  /**
+   * "Bring the card down here": the card is sent again at the bottom of the chat, where the user
+   * is, and its old message goes (`assistant-telegram-card-move.ts`). One move per card at a time.
+   */
+  private async moveDown(chatId: string, e: DeskEntry): Promise<string> {
+    const lock = `${chatId}:${e.key}`;
+    let move = this.moving.get(lock);
+    if (!move) {
+      // Answered already: said at once, without waiting behind the chat's other sends.
+      if (!this.stillListed(chatId, e)) return CARD_DONE_TOAST;
+      move = moveCardToBottom(this.deps.queue, chatId, {
+        key: e.key, messageId: e.messageId!, stillWaiting: () => this.stillListed(chatId, e), view: () => e.view(),
+      }, {
+        moved: (oldId, newId) => {
+          // The card's own records first: if they cannot follow, the desk keeps naming the old message too.
+          e.moved?.(oldId, newId);
+          this.movedTo.set(`${chatId}:${oldId}`, newId);
+          if (this.movedTo.size > MOVES_REMEMBERED) this.movedTo.delete(this.movedTo.keys().next().value!);
+          e.messageId = newId;
+        },
+        retired: (oldId, deleted) => e.retired?.(oldId, deleted),
+      });
+      this.moving.set(lock, move);
+      // Presses are handled one after another, so a double tap's second press arrives once the
+      // first move is done: the lock outlives it a little, and that press gets the same answer.
+      const held = move;
+      // A failed move frees the card at once, so the next press tries again.
+      const release = () => { if (this.moving.get(lock) === held) this.moving.delete(lock); };
+      void move.then((r) => { if (r === "moved") this.clock.setTimer(release, MOVE_LOCK_AFTER_MS); else release(); });
+    }
+    let cancel: Cancel | null = null;
+    const late = new Promise<"late">((resolve) => { cancel = this.clock.setTimer(() => resolve("late"), MOVE_TOAST_WAIT_MS); });
+    const result = await Promise.race([move, late]);
+    (cancel as Cancel | null)?.();
+    if (result === "late") return CARD_MOVING_TOAST;
+    return result === "moved" ? CARD_MOVED_TOAST : result === "ended" ? CARD_DONE_TOAST : CARD_MOVE_FAILED_TOAST;
+  }
+
+  /** Whether this entry is still the card the desk lists under its key, and still waiting. */
+  private stillListed(chatId: string, e: DeskEntry): boolean {
+    if (this.entries.get(chatId)?.get(e.key) !== e) return false;
+    try { return e.stillWaiting(); } catch { return false; }
+  }
+
+  /** Where a card's old message went after a move (followed through several moves); null if it never moved. */
+  movedMessage(chatId: string, messageId: number): number | null {
+    let id = messageId;
+    for (let hops = 0; hops < 50; hops++) {
+      const next = this.movedTo.get(`${chatId}:${id}`);
+      if (next === undefined) break;
+      id = next;
+    }
+    return id === messageId ? null : id;
   }
 
   /**

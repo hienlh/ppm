@@ -134,6 +134,18 @@ export class CardReminders {
     this.arm(req.chatId, dueAt);
   }
 
+  /** The card was sent again as `newId` (moved to the bottom): its reminder replies to the new message. */
+  moved(chatId: string, oldId: number, newId: number): void {
+    const oldKey = `${chatId}:${oldId}`;
+    const newKey = `${chatId}:${newId}`;
+    this.seen.add(newKey);
+    const chat = this.due.get(chatId);
+    const due = chat?.get(oldKey);
+    if (!chat || !due) return;
+    chat.delete(oldKey);
+    chat.set(newKey, { ...due, req: { ...due.req, messageId: newId } });
+  }
+
   /** Drops every pending reminder (the bridge stopped). */
   clear(): void {
     for (const t of this.timers.values()) t.cancel();

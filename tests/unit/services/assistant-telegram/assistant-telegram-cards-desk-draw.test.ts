@@ -35,7 +35,7 @@ describe("drawDesk", () => {
     expect(d.current?.key).toBe("card:2");
     // The card's own buttons first, untouched, then the numbers, then the way to its message.
     expect(d.rows[0]).toEqual([allow, deny]);
-    expect(texts(d.rows.slice(1))).toEqual([["1", "• 2 •", "3"], ["↩ Go to the card's message"]]);
+    expect(texts(d.rows.slice(1))).toEqual([["1", "• 2 •", "3"], ["⬇️ Bring the card down here"]]);
     expect(JSON.parse(d.rows[1]![2]!.callback_data!)).toEqual({ op: "show", key: "card:1" });
   });
 
@@ -64,7 +64,7 @@ describe("drawDesk", () => {
     const d = drawDesk(six, null, 0, NOW, key);
     expect(texts(d.rows.slice(1, 3))).toEqual([["• 1 •", "2", "3"], ["4", "5", "6"]]);
     const one = drawDesk([entry(1)], null, 0, NOW, key);
-    expect(texts(one.rows)).toEqual([["Allow", "Deny"], ["↩ Go to the card's message"]]);
+    expect(texts(one.rows)).toEqual([["Allow", "Deny"], ["⬇️ Bring the card down here"]]);
     expect(texts(drawDesk([entry(1, { messageId: null })], null, 0, NOW, key).rows)).toEqual([["Allow", "Deny"]]);
   });
 

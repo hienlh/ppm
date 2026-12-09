@@ -46,6 +46,17 @@ export interface TelegramCardRef {
    * under as one of the card's copies.
    */
   followUp?: true;
+  /**
+   * With `followUp`: the card's own message before the pinned desk moved the card down (one
+   * Telegram would not delete). Kept apart from the manager's answers, so a move never pushes one
+   * of those out of the few that are kept.
+   */
+  movedFrom?: true;
+  /**
+   * With `followUp`: one of the card's pictures or files in that chat. Kept so they can follow the
+   * card when the pinned desk moves it down, after a restart too; a reply to one reaches the card.
+   */
+  media?: true;
 }
 
 interface Raw {
@@ -61,7 +72,12 @@ function parseRefs(json: string | null): TelegramCardRef[] {
     if (!Array.isArray(value)) return [];
     return value.filter((r): r is TelegramCardRef =>
       !!r && typeof r === "object" && typeof r.chatId === "string" && Number.isInteger(r.messageId))
-      .map((r) => ({ chatId: r.chatId, messageId: r.messageId, ...(r.followUp === true ? { followUp: true as const } : {}) }));
+      .map((r) => ({
+        chatId: r.chatId, messageId: r.messageId,
+        ...(r.followUp === true ? { followUp: true as const } : {}),
+        ...(r.followUp === true && r.movedFrom === true ? { movedFrom: true as const } : {}),
+        ...(r.followUp === true && r.media === true ? { media: true as const } : {}),
+      }));
   } catch {
     return [];
   }

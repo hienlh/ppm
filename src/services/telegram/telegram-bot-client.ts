@@ -418,6 +418,21 @@ export class TelegramBotClient {
   }
 
   /**
+   * Copy messages of this chat to its bottom, in order, without uploading anything again (an album
+   * stays an album). The answer is the new messages' ids, in the same order; a message that could not
+   * be copied (deleted meanwhile) is left out, so the count may be smaller.
+   */
+  async copyMessages(chatId: number | string, messageIds: number[], options: { silent?: boolean } = {}): Promise<TelegramCallResult<number[]>> {
+    const res = await this.call<Array<{ message_id: number }>>("copyMessages", {
+      chat_id: chatId,
+      from_chat_id: chatId,
+      message_ids: messageIds,
+      ...(options.silent ? { disable_notification: true } : {}),
+    });
+    return res.ok ? { ok: true, result: res.result.map((m) => m.message_id) } : res;
+  }
+
+  /**
    * Delete one of the bot's messages. A message already gone counts as deleted: the caller wanted
    * it gone. Telegram refuses other deletions (a message over 48 hours old, say), and the caller
    * then has to say what the message became some other way.
