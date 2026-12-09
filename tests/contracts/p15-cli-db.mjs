@@ -8,6 +8,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
+import { dropRustOnlyHelp } from "./rust-only-help.mjs";
 
 const PORTS = {
   ts: Number(process.env.PPM_TS_PORT || 8521),
@@ -35,7 +36,8 @@ function check(label, ok, detail) {
 const fx = (side) => `/scratch/fx/${side}`;
 
 function norm(side, text) {
-  return String(text ?? "")
+  // `ppm db history` is Rust-only (docs/deviations.md): its help line is checked one-sided below.
+  return (side === "rs" ? dropRustOnlyHelp(text, "db") : String(text ?? ""))
     .replaceAll(fx(side), "<FX>")
     .replace(/PPM v\d+\.\d+\.\d+\S*/g, "PPM v<V>")
     .replaceAll("/scratch/reference", "<HOME>")
@@ -479,6 +481,22 @@ for (let i = 0; i < Math.min(audit.ts.length, audit.rs.length); i++) {
   }
 }
 check("audit: TS == RS row for row", firstDifference === null, firstDifference);
+
+// `ppm db history` is Rust-only (ppm/85, docs/deviations.md): it reads back the audit rows the commands above wrote.
+{
+  const ts = await runCli("ts", ["db", "history", "ro"]);
+  check("the reference has no `db history`", ts.exitCode !== 0 && /unknown command 'history'/.test(ts.stderr), ts);
+  const rows = await runCli("rs", ["db", "history", "ro", "--json", "--limit", "500"]);
+  let parsed = [];
+  try { parsed = JSON.parse(rows.stdout); } catch {}
+  check("`db history ro --json` lists that connection's statements, source cli", rows.exitCode === 0 && parsed.length > 0 && parsed.every((r) => r.source === "cli"), rows);
+  const one = await runCli("rs", ["db", "history", "ro", "-n", "1"]);
+  check("`db history -n 1` prints one statement", one.exitCode === 0 && one.stdout.replace(/\x1b\[[0-9;]*m/g, "").split("\n").filter((l) => /^\d{4}-/.test(l)).length === 1, one);
+  const ghost = await runCli("rs", ["db", "history", "ghost"]);
+  check("`db history` of an unknown connection exits 1", ghost.exitCode === 1 && ghost.stderr.includes("Connection not found:"), ghost);
+  const bad = await runCli("rs", ["db", "history", "ro", "--limit", "501"]);
+  check("`db history --limit 501` is refused", bad.exitCode === 1 && bad.stderr.includes("--limit takes a whole number from 1 to 500"), bad);
+}
 
 console.log(`p15-cli-db: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

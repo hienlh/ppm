@@ -11,6 +11,7 @@
 mod conn;
 mod data;
 mod drivers;
+mod history;
 
 use crate::cli::{
     client::{CliClient, CliContext},
@@ -76,6 +77,12 @@ pub(super) fn family() -> Cmd {
         .sub(Cmd::new("query <name> <sql>", "Execute a SQL query against a saved connection").opt("--json", "Output as JSON"))
         .sub(drivers::family())
         .sub(Cmd::new("run <name> <file>", "Execute a SQL file against a saved connection"))
+        .sub(
+            Cmd::new("history <name>", "Show the statements PPM recorded for a saved connection, newest first, secrets masked")
+                .opt_default("-n, --limit <n>", "How many (at most 500)", "\"20\"")
+                .opt("--search <text>", "Only statements that contain this text")
+                .opt("--json", "Output as JSON"),
+        )
 }
 
 pub(super) async fn run(ctx: CliContext, m: &Matches) {
@@ -95,6 +102,7 @@ pub(super) async fn run(ctx: CliContext, m: &Matches) {
         Some("query") => data::query(client, m).await,
         Some("driver") => drivers::run(client, m).await,
         Some("run") => data::run_file(client, m).await,
+        Some("history") => history::history(client, m),
         other => unreachable!("cmdr matched a db path no handler owns: {other:?}"),
     }
 }

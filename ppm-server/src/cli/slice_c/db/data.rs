@@ -153,13 +153,13 @@ fn clamp_i64(n: f64) -> i64 {
     n as i64
 }
 
-fn load_or_fail(client: &CliClient) -> Vec<Conn> {
+pub(super) fn load_or_fail(client: &CliClient) -> Vec<Conn> {
     let ctx = client.context();
     access::load(&ctx.home, &ctx.db_file).unwrap_or_else(|e| fail(&e))
 }
 
 /// `resolveConnection`, and the message for a name that is none.
-fn find<'a>(list: &'a [Conn], name_or_id: &str) -> &'a Conn {
+pub(super) fn find<'a>(list: &'a [Conn], name_or_id: &str) -> &'a Conn {
     access::resolve(list, name_or_id).unwrap_or_else(|| {
         eprintln!("{C_RED}Connection not found:{C_RESET} {name_or_id}");
         std::process::exit(1);
@@ -167,11 +167,11 @@ fn find<'a>(list: &'a [Conn], name_or_id: &str) -> &'a Conn {
 }
 
 /// `hiddenFromAi`.
-fn hidden_from_ai(conn: &Conn) -> bool {
+pub(super) fn hidden_from_ai(conn: &Conn) -> bool {
     !conn.ai_access && in_ai_chat()
 }
 
-fn hidden_from_ai_message(conn: &Conn) -> String {
+pub(super) fn hidden_from_ai_message(conn: &Conn) -> String {
     format!(
         "Connection \"{}\" is not available to the AI chat: \"Available to the AI chat\" is off in its settings in PPM. Ask the user to run this command themselves, or to turn that setting on.",
         conn.name

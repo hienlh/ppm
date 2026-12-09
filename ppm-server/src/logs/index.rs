@@ -52,6 +52,14 @@ fn area_of_tag(tag: &str) -> u8 {
 pub enum Format {
     Ppm,
     Cloudflared,
+    /// `cloudflared-share.log`: the review address's own connector (`supervisor/share_host.rs`), in cloudflared's format.
+    CloudflaredShare,
+}
+
+impl Format {
+    fn is_cloudflared(self) -> bool {
+        matches!(self, Format::Cloudflared | Format::CloudflaredShare)
+    }
 }
 
 static PPM_HEAD: LazyLock<Regex> = LazyLock::new(|| {
@@ -98,7 +106,7 @@ fn parse_head(format: Format, line: &str) -> Option<Head> {
                 head_bytes: m.get(0).unwrap().end(),
             })
         }
-        Format::Cloudflared => {
+        Format::Cloudflared | Format::CloudflaredShare => {
             let m = CLOUDFLARED_HEAD.captures(line)?;
             let lv = match &m[2] {
                 "DBG" => 0,
@@ -107,7 +115,8 @@ fn parse_head(format: Format, line: &str) -> Option<Head> {
                 "FTL" => 4,
                 _ => 1,
             };
-            Some(Head { ts: parse_iso_ms(&m[1]), lv, src: 6, tag: "cloudflared".into(), head_bytes: m.get(0).unwrap().end() })
+            let tag = if format == Format::CloudflaredShare { "cloudflared-share" } else { "cloudflared" };
+            Some(Head { ts: parse_iso_ms(&m[1]), lv, src: 6, tag: tag.into(), head_bytes: m.get(0).unwrap().end() })
         }
     }
 }
@@ -119,6 +128,12 @@ pub fn ppm_record_start(line: &str) -> Option<(f64, u8, u8)> {
         return Some((h.ts, h.lv, h.src));
     }
     STDERR_START.is_match(line).then(|| (f64::NAN, if STDERR_WARN.is_match(line) { LV_WARN } else { LV_ERROR }, 2))
+}
+
+/// How a cloudflared log line that starts a record reads: its time, level and area (always `tunnel`). `None` for a line
+/// that continues the record before it.
+pub fn cloudflared_record_start(line: &str) -> Option<(f64, u8, u8)> {
+    parse_head(Format::Cloudflared, line).map(|h| (h.ts, h.lv, h.src))
 }
 
 /// The generation a file's ids carry, from its first line: its first record's time in base 36.
@@ -165,10 +180,10 @@ impl FileIndex {
     }
 
     fn prefix(&self) -> char {
-        if self.format == Format::Ppm {
-            'p'
-        } else {
-            'c'
+        match self.format {
+            Format::Ppm => 'p',
+            Format::Cloudflared => 'c',
+            Format::CloudflaredShare => 's',
         }
     }
 
@@ -223,7 +238,7 @@ impl FileIndex {
             Some(h) => first[h.head_bytes..].to_string(),
             None => first.to_string(),
         };
-        if self.format == Format::Cloudflared {
+        if self.format.is_cloudflared() {
             msg = redact_secrets(&msg);
         }
         if js_len(&msg) > MAX_MESSAGE_CHARS {
@@ -232,7 +247,7 @@ impl FileIndex {
         let r = &self.recs[i];
         let mut more = None;
         if let Some(rest) = rest {
-            let mut lines: Vec<String> = rest.split('\n').map(|l| if self.format == Format::Cloudflared { redact_secrets(l) } else { l.to_string() }).collect();
+            let mut lines: Vec<String> = rest.split('\n').map(|l| if self.format.is_cloudflared() { redact_secrets(l) } else { l.to_string() }).collect();
             if lines.len() > MAX_MORE_LINES {
                 let cut = lines.len() - MAX_MORE_LINES;
                 lines.truncate(MAX_MORE_LINES);

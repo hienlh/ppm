@@ -70,6 +70,7 @@ const DIRECT_ALLOWED_COMMANDS: &[&str] = &[
     "chat list", "chat send", "chat resume",
     "db list", "db tables", "db schema", "db data", "db query", "db run",
     "schedule list", "schedule runs", "schedule logs",
+    "chat trace", "notify feed", "db history",
 ];
 
 const TOOLS_INSTEAD_OF_CLI: &[(&str, &[&str])] = &[
@@ -352,6 +353,22 @@ mod tests {
         let group = render(&sample_instance(), Some("claude"), Some("schedule"));
         assert!(group.contains("ppm schedule logs <id>\n  Show what a schedule's runs printed, secrets masked\n  --run <runId> — Only this run\n"));
         assert!(!group.contains("ppm schedule logs <id>\n  Show what a schedule's runs printed, secrets masked. Refused"));
+    }
+
+    #[test]
+    fn the_trace_feed_history_and_run_log_reads_are_ones_an_ai_chat_may_run() {
+        for path in ["chat trace", "notify feed", "db history", "status"] {
+            assert!(DIRECT_ALLOWED_COMMANDS.contains(&path), "{path}");
+            assert!(!SERVER_COMMANDS.contains(&path), "{path}");
+        }
+        let chat = render(&sample_instance(), Some("claude"), Some("chat"));
+        assert!(chat.contains("ppm chat trace <session-id>\n  Show what a chat's runs recorded in the session trace, newest last, secrets masked\n"), "{chat}");
+        let notify = render(&sample_instance(), Some("claude"), Some("notify"));
+        assert!(notify.contains("ppm notify feed\n  Show the notifications PPM sent, newest first, secrets masked\n"), "{notify}");
+        let db = render(&sample_instance(), Some("claude"), Some("db"));
+        assert!(db.contains("ppm db history <name>\n  Show the statements PPM recorded for a saved connection, newest first, secrets masked\n"), "{db}");
+        let core = render(&sample_instance(), Some("claude"), Some("core"));
+        assert!(core.contains("  --runs — Show the server's recent runs"), "{core}");
     }
 
     #[test]

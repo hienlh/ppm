@@ -8,6 +8,7 @@
 // not run (an unknown command would start a server), and the root help is compared with their rows taken out of
 // the TS page. PPM_HELP_STRICT=1 fails the run while any family is pending (the final rc must run with it).
 import { mkdirSync } from "node:fs";
+import { dropRustOnlyHelp } from "./rust-only-help.mjs";
 
 const STRICT = process.env.PPM_HELP_STRICT === "1";
 const TIMEOUT_MS = 30_000;
@@ -91,8 +92,10 @@ for (const args of [[], ["help"], ["--help"], ["-h"], ["help", "no-such-command"
 
 for (const name of tsNames) {
   if (pending.includes(name)) continue;
-  same(`ppm ${name} --help`, run("ts", [name, "--help"]), run("rs", [name, "--help"]));
-  same(`ppm help ${name}`, run("ts", ["help", name]), run("rs", ["help", name]));
+  // A family page drops the lines of commands and options only ppm-rs has (docs/deviations.md, ppm/85).
+  const rsPage = (r) => ({ ...r, stdout: dropRustOnlyHelp(r.stdout, name) });
+  same(`ppm ${name} --help`, run("ts", [name, "--help"]), rsPage(run("rs", [name, "--help"])));
+  same(`ppm help ${name}`, run("ts", ["help", name]), rsPage(run("rs", ["help", name])));
 }
 
 console.log(`PENDING (${pending.length}, not dispatched by ppm-rs yet; root rows and pages not compared): ${pending.join(", ") || "none"}`);

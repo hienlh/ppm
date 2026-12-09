@@ -16,6 +16,7 @@ pub(crate) mod qr;
 mod root_help;
 mod skills;
 mod slice_c;
+mod status_runs;
 pub(crate) mod slice_d;
 mod strict_args;
 pub(crate) mod unknown_command;
@@ -539,10 +540,12 @@ fn find_system_processes(name: &str) -> Vec<ProcessInfo> {
 async fn cmd_status(ctx: &CliContext, args: &[String]) {
     let mut as_json = false;
     let mut show_all = false;
+    let mut show_runs = false;
     for a in args {
         match a.as_str() {
             "--json" => as_json = true,
             "-a" | "--all" => show_all = true,
+            "--runs" => show_runs = true,
             "-h" | "--help" => {
                 print!("{}", family_help::status());
                 return;
@@ -566,6 +569,10 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
                 std::process::exit(1);
             }
         }
+    }
+    if show_runs {
+        status_runs::run(ctx, as_json);
+        return;
     }
     if !as_json {
         print_banner();

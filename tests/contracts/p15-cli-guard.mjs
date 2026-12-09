@@ -8,6 +8,7 @@
 // The binary is bound as /tools/ppm so the "no argument" and "option first" rules of a binary named
 // `ppm` apply; a few cases use /tools/ppm-server to prove the word check does not depend on the name.
 import { mkdirSync, writeFileSync } from "node:fs";
+import { dropRustOnlyHelp, helpFamily } from "./rust-only-help.mjs";
 
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const strip = (s) => String(s ?? "").replace(ANSI_RE, "");
@@ -64,7 +65,11 @@ async function runCli(side, args, { bin = "/tools/ppm", env = {} } = {}) {
     proc.exited,
   ]);
   clearTimeout(timer);
-  return { exitCode, stdout: quiet(stdout), stderr: quiet(stderr), timedOut, ms: Date.now() - started };
+  // On a help page (`--help`, `-h`, or a short cluster holding h), `ppm status --runs` and the other Rust-only help
+  // lines of that family (docs/deviations.md) are left out of what is compared.
+  const asksHelp = args.some((a) => a === "--help" || /^-[^-]*h/.test(a)) || args[0] === "help";
+  const page = (t) => (side === "rs" && asksHelp ? dropRustOnlyHelp(quiet(t), helpFamily(args)) : quiet(t));
+  return { exitCode, stdout: page(stdout), stderr: page(stderr), timedOut, ms: Date.now() - started };
 }
 
 // The root help is a table the Rust CLI prints from its own text until the root-help table lands, so its
@@ -346,6 +351,18 @@ for (const { path, group, page } of leafPaths) {
   );
 }
 console.log("(" + compared + " pages compared)");
+
+// `ppm status --runs` is Rust-only (ppm/85, docs/deviations.md): the reference's `status` has no such option.
+{
+  const ts = await runCli("ts", ["status", "--runs"]);
+  check("the reference has no `status --runs`", ts.exitCode === 1 && ts.stderr.includes("unknown option '--runs'"), ts);
+  const text = await runCli("rs", ["status", "--runs"]);
+  check("`status --runs` reads the run log", text.exitCode === 0 && /No server runs recorded yet\.|Server runs \(\d+\), oldest first:/.test(text.stdout), text);
+  const json = await runCli("rs", ["status", "--runs", "--json"]);
+  let runs = null;
+  try { runs = JSON.parse(json.stdout).runs; } catch {}
+  check("`status --runs --json` prints the runs", json.exitCode === 0 && Array.isArray(runs), json);
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

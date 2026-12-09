@@ -6,15 +6,29 @@
 import assert from "node:assert/strict";
 import { assertNoCard, runPaired } from "./p8-assistant-tools-lib.mjs";
 
-/** The schedule group's count in a group list, without the Rust-only `schedule logs`. */
-function scheduleCountWithoutLogs(text) {
-  return text.replace(/(- schedule: [^\n]*\()(\d+)( commands\))/, (_, a, n, b) => a + (Number(n) - 1) + b);
+/** Commands only ppm-rs has (ppm/85, docs/deviations.md), as group and subcommand. */
+const RUST_ONLY = [["schedule", "logs"], ["chat", "trace"], ["notify", "feed"], ["db", "history"]];
+
+/** A group list's counts without the Rust-only commands. */
+function countsWithoutRustOnly(text) {
+  for (const [group] of RUST_ONLY) {
+    const re = new RegExp("(- " + group + ": [^\\n]*\\()(\\d+)( commands\\))");
+    text = text.replace(re, (_, a, n, b) => a + (Number(n) - 1) + b);
+  }
+  return text;
 }
 
-/** The routing list and the schedule group's count without the Rust-only `schedule logs`. */
-function withoutScheduleLogs(text) {
+/** The routing list and the group counts without the Rust-only commands. */
+function withoutRustOnly(text) {
   if (!text.includes(", ppm schedule logs")) return text;
-  return scheduleCountWithoutLogs(text.replace(", ppm schedule logs", ""));
+  for (const [group, sub] of RUST_ONLY) text = text.replace(", ppm " + group + " " + sub, "");
+  return countsWithoutRustOnly(text);
+}
+
+/** A group's page without the entry of a Rust-only command (it runs to the next blank line). */
+function withoutRustOnlyEntry(text) {
+  for (const [group, sub] of RUST_ONLY) text = text.replace(new RegExp("\\n\\nppm " + group + " " + sub + "\\b[^]*?(?=\\n\\n|\\n```)"), "");
+  return text;
 }
 
 await runPaired("p15 assistant cli reference", async (kit) => {
@@ -32,17 +46,22 @@ await runPaired("p15 assistant cli reference", async (kit) => {
     return text.slice(at);
   };
 
-  // ppm/85: `ppm schedule logs` exists only in ppm-rs (docs/deviations.md). Rust lists it among the direct-allowed
-  // commands and counts it in the schedule group; that is checked here, then taken out so the rest still reads the same.
+  // ppm/85: `ppm schedule logs`, `chat trace`, `notify feed` and `db history` exist only in ppm-rs (docs/deviations.md).
+  // Rust lists them among the direct-allowed commands and counts them in their groups; that is checked here, then they
+  // are taken out so the rest still reads the same.
   const index = await reference({}, "## Use the Assistant's tools instead");
   if (kit.label === "rust") {
-    assert.ok(index.includes(", ppm schedule logs"), "rust routes schedule logs as a direct-allowed read");
+    for (const [group, sub] of RUST_ONLY) {
+      assert.ok(index.includes(", ppm " + group + " " + sub), "rust routes " + group + " " + sub + " as a direct-allowed read");
+    }
   }
-  rec("index, routing lists and group counts", withoutScheduleLogs(index));
+  rec("index, routing lists and group counts", withoutRustOnly(index));
   for (const group of ["chat", "projects", "console-host", "vault"]) {
-    rec("group " + group, await reference({ group }, "## ppm " + group));
+    const page = await reference({ group }, "## ppm " + group);
+    if (kit.label === "rust" && group === "chat") assert.ok(page.includes("\nppm chat trace <session-id>\n"), "rust documents chat trace");
+    rec("group " + group, kit.label === "rust" ? withoutRustOnlyEntry(page) : page);
   }
   const unknown = await reference({ group: "nope" }, "No command group");
-  rec("unknown group", kit.label === "rust" ? scheduleCountWithoutLogs(unknown) : unknown);
+  rec("unknown group", kit.label === "rust" ? countsWithoutRustOnly(unknown) : unknown);
   return kit.log;
 });

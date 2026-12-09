@@ -5,6 +5,7 @@
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { dropRustOnlyHelp } from "./rust-only-help.mjs";
 
 const PORTS = {
   ts: Number(process.env.PPM_TS_PORT || 8529),
@@ -35,6 +36,8 @@ function check(label, ok, detail) {
 function norm(side, s, keepAnsi = false) {
   let t = String(s ?? "");
   if (!keepAnsi) t = t.replace(ANSI_RE, "");
+  // `ppm chat trace` is Rust-only (docs/deviations.md): its help line is checked one-sided below.
+  if (side === "rs") t = dropRustOnlyHelp(t, "chat");
   return t
     // TS prints its logger's `[db] …` / `[config] …` lines on stderr while it opens or creates the
     // database; the Rust CLI reads read-only and logs nothing (approved in slice (a)).
@@ -434,6 +437,23 @@ try {
 } finally {
   for (const side of SIDES) servers[side]?.kill();
   await Promise.all(SIDES.map((side) => servers[side]?.exited));
+}
+
+// `ppm chat trace` is Rust-only (ppm/85, docs/deviations.md): the reference has no such command.
+{
+  const ts = await runCli("ts", ["chat", "trace", "abcdef"]);
+  check("the reference has no `chat trace`", ts.exitCode !== 0 && /unknown command 'trace'/.test(ts.stderr), ts);
+  const help = await runCli("rs", ["chat", "trace", "--help"]);
+  check("`chat trace --help` lists --limit, --turn, --kind and --json", help.exitCode === 0 && ["--limit <n>", "--turn <turnId>", "--kind <types>", "--json"].every((o) => help.stdout.includes(o)), help);
+  const read = await runCli("rs", ["chat", "trace", "abcdef"]);
+  check("`chat trace` of a chat with no events says so", read.exitCode === 0 && /No session trace yet|No trace events for chat abcdef/.test(read.stdout), read);
+  const json = await runCli("rs", ["chat", "trace", "abcdef", "--json"]);
+  check("`chat trace --json` prints JSON", json.exitCode === 0 && (() => { try { JSON.parse(json.stdout); return true; } catch { return false; } })(), json);
+  const bad = await runCli("rs", ["chat", "trace", "abcdef", "--limit", "0"]);
+  check("`chat trace --limit 0` is refused", bad.exitCode === 1 && bad.stderr.includes("--limit takes a whole number from 1 to 1000"), bad);
+  // From an AI chat, a trace is read only for a chat PPM records under the project the command runs in.
+  const ai = await runCli("rs", ["chat", "trace", "abcdef"], { env: { PPM_AI_CHAT: "1" } });
+  check("`chat trace` from an AI chat of a chat it cannot place in its project is refused", ai.exitCode === 1 && ai.stderr.includes("Not run: ") && ai.stdout.indexOf("Session trace") < 0, ai);
 }
 
 console.log(`p15-cli-chat: ${passed} passed, ${failed} failed`);

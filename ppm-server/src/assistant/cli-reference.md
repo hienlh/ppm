@@ -24,6 +24,7 @@ ppm restart
 ppm status
   Show PPM daemon status
   -a, --all — Show all PPM and cloudflared processes (including untracked)
+  --runs — Show the server's recent runs: each start, and how it stopped or crashed
   --json — Output as JSON
 
 ppm open
@@ -66,7 +67,7 @@ ppm logs
   -n, --tail <lines> — Number of lines to show [default: 50]
   -f, --follow — Follow log output
   -l, --level <level> — Only this level and above: debug, info, warn, error, fatal
-  --source <area> — Only one area's records: ai, shell, server, ext, files, auto, tunnel
+  --source <area> — Only one area's records: ai, shell, server, ext, files, auto, tunnel (tunnel also reads cloudflared's logs)
   --since <time> — Only records from this time on: an ISO time, or an age like 30m, 2h, 1d
   --grep <text> — Only records that contain this text (any case)
   --clear — Clear log file
@@ -466,6 +467,15 @@ ppm chat revert-turn <session-id> <n>
   Put back what one turn changed: prints the preview, and writes only with --yes
   -p, --project <name> — The chat's project (default: the one PPM recorded for it)
   --yes — Write the changes the preview shows
+
+ppm chat trace <session-id>
+  Show what a chat's runs recorded in the session trace, newest last, secrets masked
+  -n, --limit <n> — Events to show, the newest (at most 1000) [default: 50]
+  --turn <turnId> — Only this turn's events
+  --kind <types> — Only these event types, comma-separated (e.g. user_message,tool_use,error)
+  -p, --project <name> — The project the command runs in (default: this folder's); an AI chat reads only its chats
+  --json — Print JSON
+  From an AI chat it reads only a chat of the project it runs in: never the PPM Assistant's chats, another project's, or one an extension runs. Ask the user to run it for those.
 ```
 ## ppm tags — Manage a project's chat tags
 ```
@@ -639,6 +649,13 @@ ppm notify telegram connect
 ppm notify push test
   Send a test push to every subscribed browser, or one
   --device <id> — Only this browser (see `ppm notify get --json`)
+
+ppm notify feed
+  Show the notifications PPM sent, newest first, secrets masked
+  -n, --limit <n> — How many (at most 200) [default: 20]
+  --unread — Only the ones not read yet
+  -p, --project <name> — Only this project's (an AI chat sees only the project it runs in)
+  --json — Print JSON
 ```
 ## ppm telegram-bot — The Telegram bot notifications are sent through
 ```
@@ -990,6 +1007,12 @@ ppm db driver remove <id>
 
 ppm db run <name> <file>
   Execute a SQL file against a saved connection
+
+ppm db history <name>
+  Show the statements PPM recorded for a saved connection, newest first, secrets masked
+  -n, --limit <n> — How many (at most 500) [default: 20]
+  --search <text> — Only statements that contain this text
+  --json — Output as JSON
 ```
 ## ppm jira — Jira watcher utilities
 ```
