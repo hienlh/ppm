@@ -149,6 +149,8 @@ JSON responses are wrapped: `{ "ok": true, "data": … }` or `{ "ok": false, "er
 ## /api/card-files
 
 - `GET    /api/card-files/:id/info`
+- `GET    /api/card-files/:id/xlsx-sheet`
+- `GET    /api/card-files/:id/docx-html`
 - `GET    /api/card-files/:id`
 
 ## /api/chat
@@ -760,6 +762,8 @@ JSON responses are wrapped: `{ "ok": true, "data": … }` or `{ "ok": false, "er
 - `PUT    /api/settings/auth/password`
 - `GET    /api/settings/query-audit`
 - `PUT    /api/settings/query-audit`
+- `GET    /api/settings/next-message-suggestions`
+- `PUT    /api/settings/next-message-suggestions`
 - `DELETE /api/settings/query-audit/logs`
 - `GET    /api/settings/storage`
 - `PUT    /api/settings/session-trace`
@@ -973,4 +977,4 @@ Authenticate with `?token=<token>` (see Authentication).
 - `/ws/android`
 - `/ws/project/<project>/<type>/<id>` — `<type>`: `terminal`, `chat`, `group`, `lsp` (for `chat`, `<id>` is the session id)
 
-<!-- Generated from src/server/routes/ for PPM v0.27.0-beta.4 -->
+<!-- Generated from src/server/routes/ for PPM v0.27.0 -->
