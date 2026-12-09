@@ -7,6 +7,11 @@ of 0.27's `ppm.db` the first time it starts. 0.27's database is then renamed to 
 `PPM_RS_HOME` still names a folder only ppm-rs uses (this machine's `~/.ppm-rs`), with the names it always had
 (`ppm-rs.db`, `ppm.<profile>.db`). Nothing below happens there.
 
+Trying this build from a 0.27 chat: 0.27's Assistant shell sets `PPM_HOME` to the folder 0.27 runs in, so a `ppm`
+of this build typed there works on the real `~/.ppm`. While 0.27 runs it refuses to import ("stop it first"); once
+0.27 is stopped, it imports and renames `ppm.db` as below. Set `PPM_RS_HOME` (or a scratch `PPM_HOME`) to try it
+without touching 0.27's data.
+
 Code: `ppm-server/src/import/adopt.rs` (`storage::ts_adopt`). Test against the real TS builds:
 `tests/packaging/ts-adopt-real.sh <ppm-server binary>`.
 
