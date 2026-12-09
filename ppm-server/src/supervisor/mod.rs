@@ -2793,7 +2793,8 @@ fn take_over_ts_autostart(home: &Path, exe: &Path, opts: &SupervisorOpts, share:
         _ => return,
     };
     let Ok(user_home) = autostart::user_home_dir() else { return };
-    if autostart::is_isolated_home(&user_home) || !autostart::autostart_runs_ts_entry(&user_home, platform) {
+    // Only the build that took 0.27's folder over (see `ts_upgrade::is_ts_home`) takes over its autostart entry.
+    if !ts_upgrade::is_ts_home(home) || !autostart::autostart_runs_ts_entry(&user_home, platform) {
         return;
     }
     let cfg = autostart::AutoStartConfig {
@@ -2826,6 +2827,21 @@ pub async fn run_supervisor(
     }
     let _ = fs::remove_file(restarting_flag(&home));
     let _ = fs::remove_file(server_shutdown_file(&home));
+
+    // The first start after PPM 0.27 (ppm/95 T4): hand over from its supervisor and stop the edge, share host and
+    // tunnels it left running, before anything here binds the port. Once per data home.
+    match ts_upgrade::take_over(&home) {
+        Ok(lines) => {
+            for line in lines {
+                write_log_line(&home, "INFO", &line);
+            }
+        }
+        Err(e) => {
+            write_log_line(&home, "ERROR", &format!("Not starting: {e}"));
+            eprintln!("✗ {e}");
+            std::process::exit(1);
+        }
+    }
 
     let exe_path = std::env::current_exe()?;
     let cfg = SupervisorConfig::from_env();

@@ -47,7 +47,7 @@ const CORE_FILES: &[(&str, bool)] = &[
 /// everything committed while the source folder is left exactly as it was: even a read-only open of a WAL database
 /// creates `-wal` and `-shm` beside it, and writes read marks into an `-shm` that is there. A copy taken while either
 /// file changed is taken again (three times, half a second apart), then refused, since something is writing.
-pub(crate) fn copy_with_wal(src: &Path, dir: &Path) -> std::result::Result<PathBuf, String> {
+fn copy_with_wal(src: &Path, dir: &Path) -> std::result::Result<PathBuf, String> {
     fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
         let meta = fs::metadata(path).ok()?;
         Some((meta.len(), meta.modified().ok()?))
@@ -160,4 +160,72 @@ pub(crate) fn stage(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every file under `dir` with its bytes and modification time.
+    fn files_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>, Option<SystemTime>)> {
+        let mut out: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let p = e.unwrap().path();
+                let mtime = fs::metadata(&p).unwrap().modified().ok();
+                (p.clone(), fs::read(&p).unwrap(), mtime)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn read_v(db: &Path) -> String {
+        let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        c.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap()
+    }
+
+    /// A WAL database closed cleanly is one file; reading it in place, even read-only, used to leave `-wal` and
+    /// `-shm` beside it in the source home.
+    #[test]
+    fn a_snapshot_adds_no_wal_or_shm_beside_a_closed_wal_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let db = src.join("query-audit.db");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v TEXT); INSERT INTO t VALUES('closed');")
+            .unwrap();
+        let before = files_of(&src);
+        assert_eq!(before.len(), 1);
+        let dst = tmp.path().join("query-audit.db");
+        assert!(snapshot_sqlite_file(&db, &dst).unwrap());
+        assert_eq!(files_of(&src), before);
+        assert_eq!(read_v(&dst), "closed");
+    }
+
+    /// A process killed with its last writes still in the WAL (its handle kept open here, so SQLite never
+    /// checkpoints): the snapshot carries them, and not a byte beside the source changes, `-shm` included.
+    #[test]
+    fn a_snapshot_carries_what_only_the_wal_holds_and_leaves_the_source_as_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let db = src.join("ppm.db");
+        let writer = Connection::open(&db).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE t(v TEXT); INSERT INTO t VALUES('in the wal');",
+            )
+            .unwrap();
+        assert!(src.join("ppm.db-wal").metadata().unwrap().len() > 0);
+        let before = files_of(&src);
+        let dst = tmp.path().join("ppm.db");
+        assert!(snapshot_sqlite_file(&db, &dst).unwrap());
+        assert_eq!(files_of(&src), before);
+        assert_eq!(read_v(&dst), "in the wal");
+        std::mem::forget(writer);
+    }
 }

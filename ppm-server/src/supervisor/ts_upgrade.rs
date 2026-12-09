@@ -1,48 +1,37 @@
-//! The first start of this build on a machine that ran PPM 0.27, the TS build (ppm/95 T4).
+//! Taking over from PPM 0.27, the TS build, on the first start of this build's supervisor (ppm/95 T3 + T4).
 //!
-//! 0.27 kept its data in `~/.ppm`; this build keeps its own in `~/.ppm-rs` (`storage::data_home_path`). When
-//! `__supervise__` or `ppm start` finds no data home of this build yet and a 0.27 database exists, it imports
-//! that database before anything creates the home (`import::run_import`: reads only, builds in a temp folder,
-//! publishes with a no-replace rename), then stops what 0.27 left running on PPM's ports — its edge forwarder, its
-//! share host and their cloudflared — each by the PID 0.27's `status.json` names, and only once that PID is shown to be
-//! such a process. Nothing is stopped by name or pattern.
+//! An upgrade from 0.27 leaves 0.27's processes running: under systemd and launchd its supervisor exits for the
+//! restart and keeps its edge forwarder, share host and their cloudflared alive for the next supervisor to adopt,
+//! which this build cannot do (their code is gone from disk, and they forward to 0.27's server). So the first start
+//! of a data home stops each process 0.27's `~/.ppm/status.json` names as one of those — by that PID, and only once
+//! the PID is shown to be such a process; nothing is stopped by name or pattern — and records that it ran in
+//! `<home>/ts-handover.json`, so it never runs again for that home. Where the data lives, and reading 0.27's
+//! database, is not this module's (ppm/100).
 //!
-//! Nothing here writes into 0.27's folder, with one exception, the handoff. A 0.27 supervisor that runs without
-//! systemd or launchd upgrades by starting its entry again (now the launcher of this binary,
-//! `scripts/npm-packages.ts`) and waiting 30 s for its `status.json` to name another supervisor; when none does it
-//! kills the launcher and carries on, on code npm has already replaced. So when this process is that launcher's child
-//! and the 0.27 supervisor waiting is the launcher's parent, it writes its own PID as `supervisorPid` there — the one
-//! signal 0.27 waits for — and changes no other key.
+//! The handoff. A 0.27 supervisor that runs without systemd or launchd upgrades by starting its entry again (now the
+//! launcher of this binary, `scripts/npm-packages.ts`) and waiting 30 s for its `status.json` to name another
+//! supervisor; when none does, it kills the launcher and carries on, on code npm has already replaced. So when this
+//! process is that launcher's child and the 0.27 supervisor waiting is the launcher's parent, it writes its own PID as
+//! `supervisorPid` there — the one signal 0.27 waits for — and changes no other key. Nothing else here writes into
+//! 0.27's folder.
 //!
-//! Only the real homes take part: an isolated `PPM_RS_HOME` (a test, a second instance) never imports and never stops
-//! anything, and `PPM_HOME` is not read — 0.27's autostart never set it, and the paired suites point it at the
-//! reference's own folder beside a fresh `PPM_RS_HOME`, whose running edge this must never take for a leftover.
-//!
-//! A start that cannot import (0.27 still running, a database that does not read) exits non-zero before creating the
-//! data home, so the next start tries again and 0.27's data stays where it was. Creating an empty `~/.ppm-rs` folder
-//! skips the import for good.
+//! A live 0.27 server or supervisor (not one handing over) stops the start: two PPMs would fight over the port and the
+//! data. Nothing happens unless this build's data home is 0.27's own folder (`is_ts_home`: `PPM_HOME`, else
+//! `~/.ppm`), as it is for the released build (ppm/100): a build on `~/.ppm-rs` or any other `PPM_RS_HOME` (the live
+//! side-by-side instance, a test, the paired suites beside the reference's `PPM_HOME`) never stops anything.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use super::{sd_notify, self_replace};
-use crate::{
-    assistant::restart_news::StartReason,
-    import::{self, ImportOptions},
-};
-use rusqlite::Connection;
 use serde_json::{Map, Value};
 use std::{
     fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
     thread,
     time::{Duration, Instant},
 };
 
-const TS_DB: &str = "ppm.db";
+/// Written into the data home once the takeover has run.
+pub const DONE_MARKER: &str = "ts-handover.json";
 /// How long the 0.27 supervisor that was handed over to may take to exit (it polls once a second, then waits 300 ms).
 const HANDOFF_EXIT_WAIT: Duration = Duration::from_secs(10);
 /// SIGTERM, then this long, then SIGKILL.
@@ -64,11 +53,11 @@ enum Identity {
     Cloudflared,
 }
 
-/// Where a first start looks and what it may do.
-pub struct FirstStart {
+/// Where the takeover looks and what it may do.
+pub struct Handover {
     /// 0.27's data folder.
     pub ts_home: PathBuf,
-    /// This build's data home, which must not exist yet.
+    /// This build's data home, which holds the marker.
     pub rs_home: PathBuf,
     /// The TS entry launcher's PID when it is this process's parent (`sd_notify::launched_by_shim`).
     pub shim: Option<u32>,
@@ -79,182 +68,144 @@ pub struct FirstStart {
     pub own_exe: Option<PathBuf>,
 }
 
-/// Runs the first-start import for `rs_home` when it is due (`due`). `Ok(None)` when there was nothing to do.
-pub fn first_start(rs_home: &Path) -> Result<Option<String>, String> {
+/// Runs the takeover for the supervisor of `rs_home` when it has not run there yet. Returns the log lines of what it
+/// did; `Err` when 0.27 is still running, and the supervisor must not start.
+pub fn take_over(rs_home: &Path) -> Result<Vec<String>, String> {
     #[cfg(unix)]
     {
-        let Ok(user_home) = super::autostart::user_home_dir() else { return Ok(None) };
-        if super::autostart::is_isolated_home(&user_home) {
-            return Ok(None);
+        if !is_ts_home(rs_home) {
+            return Ok(Vec::new());
         }
-        let fs = FirstStart {
-            ts_home: user_home.join(".ppm"),
-            rs_home: rs_home.to_path_buf(),
-            shim: sd_notify::launched_by_shim(),
-            managed: self_replace::service_manager_kind().is_some(),
-            own_pid: std::process::id(),
-            own_exe: std::env::current_exe().ok(),
-        };
-        if !due(&fs.rs_home, &fs.ts_home) {
-            return Ok(None);
-        }
-        run(&fs).map(Some)
+        take_over_once(&here(rs_home))
     }
     #[cfg(not(unix))]
     {
-        // 0.28 does not install on Windows (the npm package's `os`); its first start would need the leftover checks
+        // 0.28 does not install on Windows (the npm package's `os`); its takeover would need the leftover checks
         // written for Windows' process table.
         let _ = rs_home;
-        Ok(None)
+        Ok(Vec::new())
     }
 }
 
-/// A first start: this build has no data home yet and 0.27 left a database.
-pub fn due(rs_home: &Path, ts_home: &Path) -> bool {
-    if fs::symlink_metadata(rs_home).map_or_else(|e| e.kind() != ErrorKind::NotFound, |_| true) {
-        return false;
-    }
-    fs::symlink_metadata(ts_home.join(TS_DB)).is_ok_and(|m| m.is_file())
+/// True when `home` is 0.27's data folder: `PPM_HOME` when set, else `~/.ppm` (compared by their real paths).
+pub(crate) fn is_ts_home(home: &Path) -> bool {
+    let ts_home = match std::env::var_os("PPM_HOME").filter(|v| !v.is_empty()) {
+        Some(v) => PathBuf::from(v),
+        None => match super::autostart::user_home_dir() {
+            Ok(user_home) => user_home.join(".ppm"),
+            Err(_) => return false,
+        },
+    };
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    real(home) == real(&ts_home)
+}
+
+/// Why nothing may use 0.27's data in `ts_home` yet: its server or supervisor is still running (read from its
+/// `status.json`, which is not written). `None` when neither is. For the other doors to 0.27's database: ppm/100's
+/// import (`storage::ts_adopt`) calls it when the Rust database is first opened outside the supervisor.
+#[cfg(unix)]
+#[allow(dead_code)] // its caller arrives with ppm/100
+pub(crate) fn ts_still_running(ts_home: &Path) -> Option<String> {
+    still_running(&read_status(&ts_home.join("status.json")), &here(ts_home))
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+pub(crate) fn ts_still_running(_ts_home: &Path) -> Option<String> {
+    None
 }
 
 #[cfg(unix)]
-fn run(fs_: &FirstStart) -> Result<String, String> {
-    let status_path = fs_.ts_home.join("status.json");
-    let status = read_status(&status_path);
-    say(&format!(
-        "First start of this build: importing PPM 0.27's data from {} into {}",
-        fs_.ts_home.display(),
-        fs_.rs_home.display()
-    ));
+fn here(home: &Path) -> Handover {
+    Handover {
+        ts_home: home.to_path_buf(),
+        rs_home: home.to_path_buf(),
+        shim: sd_notify::launched_by_shim(),
+        managed: self_replace::service_manager_kind().is_some(),
+        own_pid: std::process::id(),
+        own_exe: std::env::current_exe().ok(),
+    }
+}
 
-    if let Some(ts_supervisor) = handoff_target(&status, fs_) {
-        write_supervisor_pid(&status_path, fs_.own_pid)?;
-        say(&format!("Told PPM 0.27's supervisor (PID {ts_supervisor}) that this one takes over"));
+#[cfg(unix)]
+fn take_over_once(h: &Handover) -> Result<Vec<String>, String> {
+    let marker = h.rs_home.join(DONE_MARKER);
+    if marker.exists() {
+        return Ok(Vec::new());
+    }
+    let lines = run(h)?;
+    let record = serde_json::json!({
+        "at": super::start_reason::now_ms(),
+        "from": h.ts_home.to_string_lossy(),
+        "did": lines,
+    });
+    fs::write(&marker, format!("{record:#}\n")).map_err(|e| format!("cannot write {}: {e}", marker.display()))?;
+    Ok(lines)
+}
+
+#[cfg(unix)]
+fn run(h: &Handover) -> Result<Vec<String>, String> {
+    let status_path = h.ts_home.join("status.json");
+    let status = read_status(&status_path);
+    let mut lines = Vec::new();
+    if status.is_empty() {
+        return Ok(lines);
+    }
+    if let Some(ts_supervisor) = handoff_target(&status, h) {
+        write_supervisor_pid(&status_path, h.own_pid)?;
+        lines.push(format!("Told PPM 0.27's supervisor (PID {ts_supervisor}) that this one takes over"));
         if !wait_exit(ts_supervisor, HANDOFF_EXIT_WAIT) {
-            return Err(format!(
-                "PPM 0.27's supervisor (PID {ts_supervisor}) did not exit after the handoff; nothing was imported"
-            ));
+            return Err(format!("PPM 0.27's supervisor (PID {ts_supervisor}) did not exit after the handoff"));
         }
     }
-    if let Some(why) = still_running(&status, fs_) {
-        return Err(format!("{why}; stop it first. Nothing was imported, and {} was not created", fs_.rs_home.display()));
+    if let Some(why) = still_running(&status, h) {
+        return Err(format!("{why}; stop it first"));
     }
-
-    let keep_alive = ExtendStartTimeout::start();
-    let imported = import_snapshot(fs_);
-    drop(keep_alive);
-    let report = imported?;
-
-    let summary = summarize(&report);
-    let log = |level: &str, msg: &str| super::write_log_line(&fs_.rs_home, level, msg);
-    log("INFO", &format!("Imported PPM 0.27's data from {}: {summary}", fs_.ts_home.display()));
-    for warning in &report.warnings {
-        log("WARN", &format!("Import: {warning}"));
-    }
-    let profile_dbs = other_ts_databases(&fs_.ts_home);
-    if !profile_dbs.is_empty() {
-        log(
-            "WARN",
-            &format!(
-                "Not imported: PPM 0.27's profile database(s) {} (only {TS_DB} is; `ppm import-snapshot` reads one into a new folder)",
-                profile_dbs.join(", ")
-            ),
-        );
-    }
-    let record = serde_json::json!({
-        "at": now_ms(),
-        "from": fs_.ts_home.to_string_lossy(),
-        "report": report,
-    });
-    let _ = fs::write(fs_.rs_home.join("ts-import.json"), format!("{record:#}\n"));
-    let reason = StartReason {
-        kind: "upgrade".into(),
-        detail: Some(format!("from PPM 0.27; its data was imported ({summary})")),
-        requested_by: None,
-    };
-    if let Err(e) = super::start_reason::write_restart_request(&fs_.rs_home, &reason, now_ms()) {
-        log("WARN", &format!("Could not record the start reason: {e}"));
-    }
-
-    for line in stop_leftovers(&status, fs_) {
-        log("INFO", &line);
-    }
-    Ok(summary)
+    lines.extend(stop_leftovers(&status, h));
+    Ok(lines)
 }
 
 /// The 0.27 supervisor waiting for this process to take over, when there is one (see the module comment).
 #[cfg(unix)]
-fn handoff_target(status: &Map<String, Value>, fs_: &FirstStart) -> Option<u32> {
-    if fs_.managed || status.get("state").and_then(Value::as_str) != Some("upgrading") {
+fn handoff_target(status: &Map<String, Value>, h: &Handover) -> Option<u32> {
+    if h.managed || status.get("state").and_then(Value::as_str) != Some("upgrading") {
         return None;
     }
-    let shim = fs_.shim?;
+    let shim = h.shim?;
     let ts_supervisor = pid_at(status, "supervisorPid")?;
-    let ok = ts_supervisor != fs_.own_pid
-        && parent_of(shim) == Some(ts_supervisor)
+    let ok = ts_supervisor != h.own_pid
+        && proc_info::parent(shim) == Some(ts_supervisor)
         && proc_info::args(ts_supervisor).is_some_and(|a| a.iter().any(|t| t == "__supervise__"));
     ok.then_some(ts_supervisor)
 }
 
-/// Why the import cannot run yet: 0.27's server or supervisor is still alive. Its database is in use then, and its
-/// supervisor would start a server again on code npm has replaced.
+/// Why this supervisor cannot start yet: 0.27's server or supervisor is still alive.
 #[cfg(unix)]
-fn still_running(status: &Map<String, Value>, fs_: &FirstStart) -> Option<String> {
+fn still_running(status: &Map<String, Value>, h: &Handover) -> Option<String> {
     for (key, mode, what) in [("pid", "__serve__", "server"), ("supervisorPid", "__supervise__", "supervisor")] {
         let Some(pid) = pid_at(status, key) else { continue };
-        if pid == fs_.own_pid || Some(pid) == fs_.shim || !super::is_pid_running(pid) {
+        if pid == h.own_pid || Some(pid) == h.shim || !super::is_pid_running(pid) {
             continue;
         }
-        if is_ts_mode(pid, mode, fs_.own_exe.as_deref()) {
+        if is_ts_mode(pid, mode, h.own_exe.as_deref()) {
             return Some(format!("PPM 0.27's {what} is still running (PID {pid})"));
         }
     }
     None
 }
 
-#[cfg(unix)]
-fn import_snapshot(fs_: &FirstStart) -> Result<import::ImportReport, String> {
-    let scratch = tempfile::tempdir().map_err(|e| format!("cannot create a temp folder for the import: {e}"))?;
-    let snapshot = snapshot_db(&fs_.ts_home.join(TS_DB), scratch.path())?;
-    import::run_import(&ImportOptions {
-        source_db: snapshot,
-        source_home: Some(fs_.ts_home.clone()),
-        dest_home: fs_.rs_home.clone(),
-        json: false,
-        include_large_dbs: false,
-    })
-    .map_err(|e| format!("importing PPM 0.27's data failed: {e}"))
-}
-
-/// A consistent copy of 0.27's database in `dir`, with whatever only its WAL holds folded in (0.27 checkpoints
-/// lazily, and a server that was killed leaves its last writes there). Only the copy is opened
-/// (`import::copy_with_wal`), so not even an `-shm` appears beside the source.
-pub fn snapshot_db(src: &Path, dir: &Path) -> Result<PathBuf, String> {
-    let dst = import::copy_with_wal(src, dir)?;
-    let db = Connection::open(&dst).map_err(|e| format!("cannot open the copy of {}: {e}", src.display()))?;
-    let check: String = db
-        .query_row("PRAGMA quick_check", [], |r| r.get(0))
-        .map_err(|e| format!("cannot read the copy of {}: {e}", src.display()))?;
-    if check != "ok" {
-        return Err(format!("{} does not read as a sound database ({check})", src.display()));
-    }
-    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")
-        .map_err(|e| format!("cannot fold the WAL of the copy of {}: {e}", src.display()))?;
-    Ok(dst)
-}
-
 /// Stops each process 0.27's status names as its edge, share host or their tunnel, once it is shown to be one.
 /// Returns a log line per process it found.
 #[cfg(unix)]
-fn stop_leftovers(status: &Map<String, Value>, fs_: &FirstStart) -> Vec<String> {
+fn stop_leftovers(status: &Map<String, Value>, h: &Handover) -> Vec<String> {
     let mut lines = Vec::new();
     for (key, identity) in LEFTOVERS {
         let Some(pid) = pid_at(status, key) else { continue };
-        if pid == fs_.own_pid || Some(pid) == fs_.shim || !super::is_pid_running(pid) {
+        if pid == h.own_pid || Some(pid) == h.shim || !super::is_pid_running(pid) {
             continue;
         }
         let matches = match identity {
-            Identity::Arg(mode) => is_ts_mode(pid, mode, fs_.own_exe.as_deref()),
+            Identity::Arg(mode) => is_ts_mode(pid, mode, h.own_exe.as_deref()),
             Identity::Cloudflared => proc_info::is_cloudflared(pid),
         };
         if !matches {
@@ -324,7 +275,9 @@ pub fn write_supervisor_pid(status_path: &Path, pid: u32) -> Result<(), String> 
     let mut status: Map<String, Value> =
         serde_json::from_str(&raw).map_err(|e| format!("cannot parse {}: {e}", status_path.display()))?;
     status.insert("supervisorPid".into(), Value::from(pid));
-    let tmp = sibling(status_path, &format!(".{}.tmp", std::process::id()));
+    let mut tmp_name = status_path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = status_path.with_file_name(tmp_name);
     let body = serde_json::to_string_pretty(&Value::Object(status)).map_err(|e| e.to_string())?;
     let written = fs::write(&tmp, body).and_then(|_| {
         if let Ok(meta) = fs::metadata(status_path) {
@@ -352,77 +305,6 @@ fn read_status(path: &Path) -> Map<String, Value> {
 
 fn pid_at(status: &Map<String, Value>, key: &str) -> Option<u32> {
     status.get(key)?.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&p| p > 1)
-}
-
-/// 0.27's databases other than `ppm.db` (`ppm.<profile>.db`), which the import leaves out.
-fn other_ts_databases(ts_home: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(ts_home)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-        .filter(|n| n.starts_with("ppm.") && n.ends_with(".db") && n != TS_DB)
-        .collect();
-    names.sort();
-    names
-}
-
-fn summarize(report: &import::ImportReport) -> String {
-    let count = |k: &str| report.counts.get(k).copied().unwrap_or(0);
-    format!("{} project(s), {} chat(s)", count("projects"), count("chat_sessions"))
-}
-
-fn sibling(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(suffix);
-    path.with_file_name(name)
-}
-
-fn now_ms() -> i64 {
-    super::start_reason::now_ms()
-}
-
-/// Before the supervisor exists there is no `ppm.log` of this build: say it on stderr (the journal under systemd,
-/// 0.27's `ppm.log` when 0.27 started this process).
-fn say(msg: &str) {
-    eprintln!("[ppm] {msg}");
-}
-
-/// Keeps systemd from failing the start while a large database imports (`TimeoutStartSec=60` in 0.27's unit and in
-/// this build's): `EXTEND_TIMEOUT_USEC` every 20 s until dropped. Nothing is sent without `NOTIFY_SOCKET`.
-struct ExtendStartTimeout(Arc<AtomicBool>);
-
-impl ExtendStartTimeout {
-    fn start() -> Self {
-        let done = Arc::new(AtomicBool::new(false));
-        if std::env::var_os("NOTIFY_SOCKET").is_some() {
-            let flag = done.clone();
-            thread::spawn(move || {
-                let _ = sd_notify::sd_notify("STATUS=Importing PPM 0.27's data");
-                while !flag.load(Ordering::Relaxed) {
-                    let _ = sd_notify::sd_notify("EXTEND_TIMEOUT_USEC=60000000");
-                    for _ in 0..200 {
-                        if flag.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            });
-        }
-        Self(done)
-    }
-}
-
-impl Drop for ExtendStartTimeout {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
-#[cfg(unix)]
-fn parent_of(pid: u32) -> Option<u32> {
-    proc_info::parent(pid)
 }
 
 /// What the process table says about one PID.
@@ -486,75 +368,6 @@ mod proc_info {
 mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
-    use std::time::SystemTime;
-
-    /// Every entry under `dir`, with each file's bytes, mode and modification time.
-    fn files_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>, u32, Option<SystemTime>)> {
-        use std::os::unix::fs::PermissionsExt;
-        fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>, u32, Option<SystemTime>)>) {
-            for e in fs::read_dir(dir).unwrap().flatten() {
-                let meta = fs::symlink_metadata(e.path()).unwrap();
-                let bytes = if meta.is_file() { fs::read(e.path()).unwrap() } else { Vec::new() };
-                out.push((e.path(), bytes, meta.permissions().mode(), meta.modified().ok()));
-                if meta.is_dir() {
-                    walk(&e.path(), out);
-                }
-            }
-        }
-        let mut out = Vec::new();
-        walk(dir, &mut out);
-        out.sort();
-        out
-    }
-
-    /// 0.27 leaves its last writes in the WAL when it is killed. The snapshot carries them, and neither a file nor a
-    /// byte appears or changes beside the source, though the source is held open by its writer the whole time.
-    #[test]
-    fn a_snapshot_carries_what_only_the_wal_holds_and_leaves_the_source_as_it_was() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ts = tmp.path().join("ts");
-        fs::create_dir(&ts).unwrap();
-        let writer = Connection::open(ts.join(TS_DB)).unwrap();
-        writer
-            .execute_batch(
-                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
-                 CREATE TABLE t(v TEXT); INSERT INTO t VALUES('in the wal');",
-            )
-            .unwrap();
-        assert!(ts.join("ppm.db-wal").metadata().unwrap().len() > 0);
-        let before = files_of(&ts);
-
-        let scratch = tmp.path().join("scratch");
-        fs::create_dir(&scratch).unwrap();
-        let snap = snapshot_db(&ts.join(TS_DB), &scratch).unwrap();
-        assert_eq!(files_of(&ts), before);
-
-        let copy = Connection::open_with_flags(&snap, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let v: String = copy.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, "in the wal");
-        let mode: String = copy.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
-        assert_eq!(mode, "delete");
-        assert!(!scratch.join("ppm.db-wal").exists());
-        drop(writer);
-    }
-
-    #[test]
-    fn a_first_start_needs_no_home_of_this_build_and_a_027_database() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ts = tmp.path().join(".ppm");
-        let rs = tmp.path().join(".ppm-rs");
-        assert!(!due(&rs, &ts));
-        fs::create_dir(&ts).unwrap();
-        assert!(!due(&rs, &ts));
-        fs::write(ts.join(TS_DB), b"").unwrap();
-        assert!(due(&rs, &ts));
-        // An empty folder of this build's own is the way to skip the import.
-        fs::create_dir(&rs).unwrap();
-        assert!(!due(&rs, &ts));
-        fs::remove_dir(&rs).unwrap();
-        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), &rs).unwrap();
-        assert!(!due(&rs, &ts), "a dangling link in its place is not a missing home");
-    }
 
     #[test]
     fn the_handoff_changes_supervisor_pid_and_nothing_else() {
@@ -621,8 +434,8 @@ mod tests {
         settled(Proc(Command::new(&bin).arg("60").spawn().unwrap()))
     }
 
-    fn first(tmp: &Path) -> FirstStart {
-        FirstStart {
+    fn handover(tmp: &Path) -> Handover {
+        Handover {
             ts_home: tmp.join(".ppm"),
             rs_home: tmp.join(".ppm-rs"),
             shim: None,
@@ -630,6 +443,10 @@ mod tests {
             own_pid: std::process::id(),
             own_exe: std::env::current_exe().ok(),
         }
+    }
+
+    fn status_of(v: Value) -> Map<String, Value> {
+        serde_json::from_value(v).unwrap()
     }
 
     /// Each leftover is stopped only once its PID is shown to be what 0.27's status calls it: a PID now held by
@@ -642,14 +459,13 @@ mod tests {
         let mut tunnel = fake_cloudflared(tmp.path());
         let stranger = Proc(Command::new("sleep").arg("60").spawn().unwrap());
         let edge_as_tunnel = ts_mode("__edge__");
-        let status: Map<String, Value> = serde_json::from_value(serde_json::json!({
+        let status = status_of(serde_json::json!({
             "edgePid": edge.pid(),
             "tunnelPid": tunnel.pid(),
             "shareHostPid": stranger.pid(),
             "shareHostTunnelPid": edge_as_tunnel.pid(),
-        }))
-        .unwrap();
-        let lines = stop_leftovers(&status, &first(tmp.path()));
+        }));
+        let lines = stop_leftovers(&status, &handover(tmp.path()));
         assert!(edge.reaped() && tunnel.reaped(), "{lines:?}");
         assert!(super::super::is_pid_running(stranger.pid()));
         assert!(super::super::is_pid_running(edge_as_tunnel.pid()));
@@ -658,34 +474,23 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains(&format!("shareHostPid {} is now another process", stranger.pid()))));
     }
 
-    /// A live 0.27 server or supervisor stops the import (its database is in use); a dead PID, or one that is no
-    /// longer 0.27's, does not.
+    /// A live 0.27 server or supervisor stops the start; a dead PID, or one that is no longer 0.27's, does not.
     #[test]
-    fn a_running_027_server_or_supervisor_stops_the_import() {
+    fn a_running_027_server_or_supervisor_stops_the_start() {
         let tmp = tempfile::tempdir().unwrap();
-        let fs_ = first(tmp.path());
+        let h = handover(tmp.path());
         let server = ts_mode("__serve__");
-        let status: Map<String, Value> =
-            serde_json::from_value(serde_json::json!({ "pid": server.pid(), "supervisorPid": 2_000_000 })).unwrap();
-        assert_eq!(
-            still_running(&status, &fs_),
-            Some(format!("PPM 0.27's server is still running (PID {})", server.pid()))
-        );
+        let status = status_of(serde_json::json!({ "pid": server.pid(), "supervisorPid": 2_000_000 }));
+        assert_eq!(still_running(&status, &h), Some(format!("PPM 0.27's server is still running (PID {})", server.pid())));
         let supervisor = ts_mode("__supervise__");
-        let status: Map<String, Value> =
-            serde_json::from_value(serde_json::json!({ "supervisorPid": supervisor.pid() })).unwrap();
-        let why = still_running(&status, &fs_);
-        assert!(
-            why.as_deref().is_some_and(|w| w.contains("supervisor is still running")),
-            "{why:?}: args {:?}, exe {:?}, running {}",
-            proc_info::args(supervisor.pid()),
-            proc_info::exe(supervisor.pid()),
-            super::super::is_pid_running(supervisor.pid())
+        let status = status_of(serde_json::json!({ "supervisorPid": supervisor.pid() }));
+        assert_eq!(
+            still_running(&status, &h),
+            Some(format!("PPM 0.27's supervisor is still running (PID {})", supervisor.pid()))
         );
         let stranger = Proc(Command::new("sleep").arg("60").spawn().unwrap());
-        let status: Map<String, Value> =
-            serde_json::from_value(serde_json::json!({ "pid": stranger.pid(), "supervisorPid": 2_000_000 })).unwrap();
-        assert_eq!(still_running(&status, &fs_), None);
+        let status = status_of(serde_json::json!({ "pid": stranger.pid(), "supervisorPid": 2_000_000 }));
+        assert_eq!(still_running(&status, &h), None);
     }
 
     /// The handoff is only for the 0.27 supervisor that started this process's launcher, outside a service manager,
@@ -695,15 +500,14 @@ mod tests {
     fn the_handoff_is_only_for_the_027_supervisor_that_started_the_launcher() {
         let tmp = tempfile::tempdir().unwrap();
         let me = std::process::id();
-        let parent = parent_of(me).unwrap();
-        let mut fs_ = first(tmp.path());
-        fs_.managed = false;
-        fs_.shim = Some(me);
-        fs_.own_pid = 1_999_999;
-        let status: Map<String, Value> =
-            serde_json::from_value(serde_json::json!({ "state": "upgrading", "supervisorPid": parent })).unwrap();
+        let parent = proc_info::parent(me).unwrap();
+        let mut h = handover(tmp.path());
+        h.managed = false;
+        h.shim = Some(me);
+        h.own_pid = 1_999_999;
+        let status = status_of(serde_json::json!({ "state": "upgrading", "supervisorPid": parent }));
         // The parent is not a 0.27 supervisor.
-        assert_eq!(handoff_target(&status, &fs_), None);
+        assert_eq!(handoff_target(&status, &h), None);
 
         // A launcher whose parent is a 0.27 supervisor: `sh -c` with `__supervise__` as `$0`, starting a child.
         let mut child = Command::new("sh")
@@ -716,57 +520,71 @@ mod tests {
         std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut out).unwrap();
         let launcher_parent = settled(Proc(child));
         let launcher: u32 = out.trim().parse().unwrap();
-        fs_.shim = Some(launcher);
-        let status: Map<String, Value> = serde_json::from_value(
-            serde_json::json!({ "state": "upgrading", "supervisorPid": launcher_parent.pid() }),
-        )
-        .unwrap();
-        assert_eq!(handoff_target(&status, &fs_), Some(launcher_parent.pid()));
+        h.shim = Some(launcher);
+        let status = status_of(serde_json::json!({ "state": "upgrading", "supervisorPid": launcher_parent.pid() }));
+        assert_eq!(handoff_target(&status, &h), Some(launcher_parent.pid()));
         // Not mid-upgrade, under a service manager, or not started by the launcher: no handoff.
         let mut running = status.clone();
         running.insert("state".into(), "running".into());
-        assert_eq!(handoff_target(&running, &fs_), None);
-        fs_.managed = true;
-        assert_eq!(handoff_target(&status, &fs_), None);
-        fs_.managed = false;
-        fs_.shim = None;
-        assert_eq!(handoff_target(&status, &fs_), None);
+        assert_eq!(handoff_target(&running, &h), None);
+        h.managed = true;
+        assert_eq!(handoff_target(&status, &h), None);
+        h.managed = false;
+        h.shim = None;
+        assert_eq!(handoff_target(&status, &h), None);
         let _ = Command::new("kill").arg(launcher.to_string()).status();
     }
 
-    /// The whole first start on a 0.27 folder with a real 0.27-shaped database: imported into a home that did not
-    /// exist, the start reason recorded, the edge stopped, and 0.27's folder byte for byte as it was.
+    /// The takeover runs once per data home: it stops 0.27's edge and records that it ran, and a later start leaves
+    /// an edge the same status names alone. 0.27's folder is not written.
     #[test]
-    fn a_first_start_imports_027_and_leaves_its_folder_untouched() {
+    fn the_takeover_runs_once_per_home_and_writes_nothing_into_027s_folder() {
         let tmp = tempfile::tempdir().unwrap();
-        let fs_ = first(tmp.path());
-        crate::import::tests::make_full_source(&fs_.ts_home.join(TS_DB), &fs_.ts_home);
+        let h = handover(tmp.path());
+        fs::create_dir_all(&h.ts_home).unwrap();
+        fs::create_dir_all(&h.rs_home).unwrap();
         let mut edge = ts_mode("__edge__");
-        fs::write(
-            fs_.ts_home.join("status.json"),
-            serde_json::json!({ "state": "upgrading", "supervisorPid": 2_000_000, "edgePid": edge.pid() }).to_string(),
-        )
-        .unwrap();
-        fs::write(fs_.ts_home.join("ppm.dev.db"), b"").unwrap();
-        let before = files_of(&fs_.ts_home);
+        let status_path = h.ts_home.join("status.json");
+        fs::write(&status_path, serde_json::json!({ "state": "upgrading", "supervisorPid": 2_000_000, "edgePid": edge.pid() }).to_string())
+            .unwrap();
+        let before = fs::read(&status_path).unwrap();
 
-        assert!(due(&fs_.rs_home, &fs_.ts_home));
-        let summary = run(&fs_).unwrap();
-        assert!(summary.starts_with("1 project(s)"), "{summary}");
-        assert_eq!(files_of(&fs_.ts_home), before);
-        assert!(edge.reaped());
+        let lines = take_over_once(&h).unwrap();
+        assert!(edge.reaped(), "{lines:?}");
+        assert_eq!(lines, vec![format!("Stopped PPM 0.27's edge forwarder (PID {})", edge.pid())]);
+        let record: Value = serde_json::from_str(&fs::read_to_string(h.rs_home.join(DONE_MARKER)).unwrap()).unwrap();
+        assert_eq!(record["did"][0], lines[0].as_str());
+        assert_eq!(fs::read(&status_path).unwrap(), before);
+        assert_eq!(fs::read_dir(&h.ts_home).unwrap().count(), 1);
 
-        let db = crate::storage::open(&fs_.rs_home).unwrap();
-        let path: String = db.query_row("SELECT path FROM projects WHERE name='demo'", [], |r| r.get(0)).unwrap();
-        assert_eq!(path, "/work/demo");
-        let log = fs::read_to_string(fs_.rs_home.join("ppm.log")).unwrap();
-        assert!(log.contains("Imported PPM 0.27's data from"), "{log}");
-        assert!(log.contains("Stopped PPM 0.27's edge forwarder"), "{log}");
-        assert!(log.contains("Not imported: PPM 0.27's profile database(s) ppm.dev.db"), "{log}");
-        let reason: Value =
-            serde_json::from_str(&fs::read_to_string(fs_.rs_home.join(".restart-reason")).unwrap()).unwrap();
-        assert_eq!(reason["kind"], "upgrade");
-        assert!(fs_.rs_home.join("ts-import.json").exists());
-        assert!(!due(&fs_.rs_home, &fs_.ts_home), "a second start imports nothing");
+        let second = ts_mode("__edge__");
+        fs::write(&status_path, serde_json::json!({ "edgePid": second.pid() }).to_string()).unwrap();
+        assert_eq!(take_over_once(&h).unwrap(), Vec::<String>::new());
+        assert!(super::super::is_pid_running(second.pid()));
+    }
+
+    /// `ts_still_running` reads 0.27's status in the folder it is given and names a live server.
+    #[test]
+    fn ts_still_running_names_a_live_027_server_from_its_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(ts_still_running(tmp.path()), None);
+        let server = ts_mode("__serve__");
+        fs::write(tmp.path().join("status.json"), serde_json::json!({ "pid": server.pid() }).to_string()).unwrap();
+        assert_eq!(ts_still_running(tmp.path()), Some(format!("PPM 0.27's server is still running (PID {})", server.pid())));
+    }
+
+    /// With 0.27 still running the start is refused and nothing is recorded, so the next start tries again.
+    #[test]
+    fn a_refused_takeover_records_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = handover(tmp.path());
+        fs::create_dir_all(&h.ts_home).unwrap();
+        fs::create_dir_all(&h.rs_home).unwrap();
+        let server = ts_mode("__serve__");
+        fs::write(h.ts_home.join("status.json"), serde_json::json!({ "pid": server.pid() }).to_string()).unwrap();
+        let err = take_over_once(&h).unwrap_err();
+        assert_eq!(err, format!("PPM 0.27's server is still running (PID {}); stop it first", server.pid()));
+        assert!(!h.rs_home.join(DONE_MARKER).exists());
+        assert!(super::super::is_pid_running(server.pid()));
     }
 }
