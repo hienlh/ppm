@@ -976,6 +976,12 @@ Shell (bash/zsh) receives SIGWINCH signal
 Terminal state updated
 ```
 
+Ctrl+J (`Mod+J`, the `open-assistant` keybinding) never reaches the shell: `use-terminal.ts`
+returns false for it from xterm's `attachCustomKeyEventHandler`, so the app's handler shows or hides
+the Assistant's side panel instead. A program in the terminal that uses Ctrl+J itself (nano's
+Justify, moving down in fzf) does not get it; rebind `open-assistant` in Settings → Keybindings to
+give it back (Settings → Keyboard Shortcuts).
+
 A terminal with no layout is never fitted. That covers the dock's active tab while the dock is hidden, which on a phone is every restore because the dock comes back collapsed, and any tab parked off-screen. FitAddon would propose its 2x1 floor for such a terminal, and zsh with a themed prompt aborts on the next keystroke after being redrawn that narrow. The server also drops any size below 20x2 (`src/shared/terminal-size.ts`). Until the terminal is shown, the shell keeps its last real size, or 80x24.
 
 ### Terminal selection to chat
@@ -1273,6 +1279,17 @@ same `ExplorerBody` component inside a full-screen bottom sheet instead (`varian
 Drag and resize share a `gestureAbandoned()` guard (`use-window-gesture-context.ts`) for the
 pointer-up that still arrives after a mid-gesture window close (e.g. dragging by a titlebar button
 that closes the frame).
+
+**The Assistant's side panel is a window record the layer does not draw.** On a desktop the PPM
+Assistant is a `tab-host` window whose payload says `assistantDock: true`
+(`lib/assistant-dock-window.ts`). `window-layer.tsx`, the dock list and `frontWindowId` skip it, and
+the app shell draws it as a right-hand column beside the editor area (`AssistantSideDock`), never
+over it. Ctrl+J shows and hides it; hidden is `minimized`, which leaves a 36 px strip. It takes no
+slot of the eight-window cap (`floatingWindowCount`): `open()`, `popOutTab` and
+`openTabInNewWindow` count floating windows only, `open()` at the cap raises the oldest floating
+window and never the panel, and a restore keeps the panel beside eight saved windows. Minimize all
+leaves it alone. Move to editor group / Move to side panel, the per-device placement and the phone
+tab are in [PPM Assistant → The UI](ppm-assistant.md).
 
 **One chrome, every kind.** `WindowSkinChrome` (`window-skin-chrome.tsx`) is the titlebar every
 window kind — explorer, agent-session, system monitor, detached tab — renders: it resolves
