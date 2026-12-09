@@ -404,7 +404,24 @@ for line in sys.stdin:
             if server["url"].split(":")[-1].startswith("8303/"):
                 record.write_text(json.dumps(specs,sort_keys=True))
             else:
-                assert json.loads(record.read_text())==specs
+                # A mismatch is reported as the turn's answer: an exception here would end the fixture and leave the turn hanging.
+                rust_specs=json.loads(record.read_text())
+                # ppm-rs only (docs/deviations.md, ppm/39): spec_submit takes phase "drawing" too. Compare the rest, and check it is there.
+                submit=rust_specs.get("spec_submit") or {}
+                phases=submit.get("inputSchema",{}).get("properties",{}).get("phase",{}).get("enum",[])
+                drawing=' Phase "drawing" says the UI drawing (UI: yes) is ready for approval; write design.md meanwhile.'
+                if "drawing" in phases and submit.get("description","").endswith(drawing):
+                    phases.remove("drawing")
+                    submit["description"]=submit["description"][:-len(drawing)]
+                else:
+                    rust_specs["spec_submit"]={"missing":"the drawing phase ppm-rs adds"}
+                if rust_specs!=specs:
+                    differ=sorted(n for n in set(rust_specs)|set(specs) if rust_specs.get(n)!=specs.get(n))
+                    notice("item/agentMessage/delta",{"delta":"spec definitions differ: "+",".join(differ),"itemId":"a","turnId":turn})
+                    for name in differ:
+                        notice("item/agentMessage/delta",{"delta":"\n"+name+" rs="+json.dumps(rust_specs.get(name),sort_keys=True)+" ts="+json.dumps(specs.get(name),sort_keys=True),"itemId":"a","turnId":turn})
+                    done()
+                    continue
             try:
                 sessions=config["mcp_servers.ppm_sessions"]
                 assert "session_status" in sessions["enabled_tools"]
@@ -523,10 +540,17 @@ for line in sys.stdin:
             for tool,args,expected in [("spec_create",{"title":"Codex plan"},"started in specs/codex-plan/"),("spec_status",{},"Phase: requirements."),("spec_submit",{"phase":"requirements"},"requirements is submitted"),("task_start",{"task":"1"},"Tasks start once every phase is approved"),("task_done",{"task":"1"},"is not running"),("suite_check",{},"There is no approved suite command"),("task_red",{"task":"1"},"there is no red step"),("task_green",{"task":"1"},"not waiting for its green check"),("spec_run_sessions",{},"Approve requirements first.")]:
                 body={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}
                 req=urllib.request.Request(server["url"],data=json.dumps(body).encode(),headers=headers)
-                with urllib.request.urlopen(req,timeout=5) as response:
-                    result=json.load(response)["result"]
-                    assert expected in result["content"][0]["text"]
-            notice("item/agentMessage/delta",{"delta":"spec tools verified","itemId":"a","turnId":turn})
+                try:
+                    with urllib.request.urlopen(req,timeout=5) as response:
+                        result=json.load(response)["result"]
+                    answer=result["content"][0]["text"]
+                except Exception as error:
+                    answer=type(error).__name__+": "+str(error)
+                if expected not in answer:
+                    notice("item/agentMessage/delta",{"delta":"spec tool "+tool+" answered "+json.dumps(answer[:400]),"itemId":"a","turnId":turn})
+                    break
+            else:
+                notice("item/agentMessage/delta",{"delta":"spec tools verified","itemId":"a","turnId":turn})
             done()
         elif scenario.endswith("tab tools fixture"):
             # The tab-tools server as the thread was given it: its registration, the token in the environment, tools/list and two
