@@ -3,10 +3,15 @@
 //! (filtered by turn or type inside SQLite, each payload cut to its head there), never the whole file, which runs to
 //! hundreds of MB. The file is opened read-only with `busy_timeout` set before anything else, because the running server
 //! writes it. Payloads have their secrets masked as `ppm logs` masks its lines.
+//!
+//! A trace holds the whole conversation, so from an AI chat only a chat of the project the command runs in (its folder,
+//! or `-p`) is read: never the PPM Assistant's chats (the user's Telegram messages and notebook), another project's, or
+//! a chat an extension runs. Like every "refused from an AI chat" in the CLI this is advisory (`PPM_AI_CHAT` can be
+//! dropped); the shell's approval card is the control.
 
-use super::project_ctx::{fail, C_DIM, C_RESET};
+use super::project_ctx::{current_project_name, fail, is_assistant_project, open_db_readonly_if_present, resolve_chat_target, table_exists, C_DIM, C_RESET};
 use crate::cli::{
-    client::CliContext,
+    client::{in_ai_chat, CliContext},
     slice_d::cmdr::{Cmd, Matches},
 };
 use chrono::TimeZone;
@@ -27,6 +32,7 @@ pub(super) fn command() -> Cmd {
         .opt_default("-n, --limit <n>", "Events to show, the newest (at most 1000)", "\"50\"")
         .opt("--turn <turnId>", "Only this turn's events")
         .opt("--kind <types>", "Only these event types, comma-separated (e.g. user_message,tool_use,error)")
+        .opt("-p, --project <name>", "The project the command runs in (default: this folder's); an AI chat reads only its chats")
         .opt("--json", "Print JSON")
 }
 
@@ -59,9 +65,12 @@ pub(super) enum Trace {
 }
 
 pub(super) async fn run(ctx: CliContext, m: &Matches) {
-    let session = m.arg(0).unwrap_or_default().trim().to_owned();
+    let mut session = m.arg(0).unwrap_or_default().trim().to_owned();
     if session.is_empty() {
         fail("Give the chat's session id");
+    }
+    if in_ai_chat() {
+        session = ai_chat_target(&ctx, &session, m.value("--project")).unwrap_or_else(|why| fail(&why));
     }
     let raw = m.value("--limit").unwrap_or("50");
     let limit = super::schedule::js_num(raw);
@@ -79,6 +88,42 @@ pub(super) async fn run(ctx: CliContext, m: &Matches) {
     } else {
         print!("{}", render(&q, &trace));
     }
+}
+
+/// The chat an AI chat may read the trace of: one PPM records under the project the command runs in (`project_flag`, else
+/// the folder), and neither the PPM Assistant's nor one an extension runs. `Err` says why not and what to do instead.
+pub(super) fn ai_chat_target(ctx: &CliContext, session: &str, project_flag: Option<&str>) -> Result<String, String> {
+    const ASK: &str = "Give the user the command to run themselves.";
+    let here = current_project_name(ctx, project_flag)
+        .map_err(|e| format!("Not run: {e}. From an AI chat, `ppm chat trace` reads only chats of the project it runs in."))?;
+    let assistant = format!("Not run: an AI chat does not read the PPM Assistant's chats, which hold the user's Telegram messages and notes. {ASK}");
+    if is_assistant_project(&here) {
+        return Err(assistant);
+    }
+    let target = resolve_chat_target(ctx, session, None)
+        .map_err(|e| format!("Not run: {e}. From an AI chat, `ppm chat trace` reads only chats PPM records under this project (\"{here}\")."))?;
+    if is_assistant_project(&target.project) {
+        return Err(assistant);
+    }
+    if target.project != here {
+        return Err(format!(
+            "Not run: chat {} belongs to project \"{}\", and from an AI chat `ppm chat trace` reads only chats of this project (\"{here}\"). {ASK}",
+            target.id, target.project
+        ));
+    }
+    if let Some(owner) = extension_owner(ctx, &target.id)? {
+        return Err(format!("Not run: chat {} is run by the extension {owner}, and an AI chat does not read its trace. {ASK}", target.id));
+    }
+    Ok(target.id)
+}
+
+/// The extension that runs this chat, if one does (`extension_sessions`).
+fn extension_owner(ctx: &CliContext, id: &str) -> Result<Option<String>, String> {
+    let Some(db) = open_db_readonly_if_present(ctx)? else { return Ok(None) };
+    if !table_exists(&db, "extension_sessions")? {
+        return Ok(None);
+    }
+    db.query_row("SELECT owner FROM extension_sessions WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(|e| e.to_string())
 }
 
 /// Read-only, `busy_timeout` first: the running server writes this file. `query_only` keeps even a mistake from writing.
@@ -215,6 +260,43 @@ pub(super) fn trace_json(q: &TraceQuery, trace: &Trace) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PPM database with two projects and chats of each, the Assistant's, and one an extension runs.
+    fn ownership_ctx() -> (tempfile::TempDir, CliContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = CliContext { home: dir.path().to_path_buf(), profile: None, db_file: "ppm.db".into(), db_path: dir.path().join("ppm.db"), strict_instance: None };
+        let db = Connection::open(&ctx.db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE projects(name TEXT, path TEXT, sort_order INTEGER);
+             INSERT INTO projects VALUES('app', '/w/app', 0), ('other', '/w/other', 1);
+             CREATE TABLE internal_chats(id TEXT PRIMARY KEY);
+             CREATE TABLE chat_sessions(id TEXT PRIMARY KEY, project TEXT);
+             INSERT INTO chat_sessions VALUES('chat-app-1', 'app'), ('chat-other-1', 'other'), ('chat-asst-1', NULL), ('chat-ext-1', 'app');
+             CREATE TABLE extension_sessions(id TEXT PRIMARY KEY, owner TEXT NOT NULL, bindable INTEGER NOT NULL, binding TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO extension_sessions VALUES('chat-ext-1', 'acme.bot', 1, '{}', 0);",
+        )
+        .unwrap();
+        (dir, ctx)
+    }
+
+    #[test]
+    fn an_ai_chat_reads_only_its_own_projects_chats() {
+        let (_dir, ctx) = ownership_ctx();
+        assert_eq!(ai_chat_target(&ctx, "chat-app-1", Some("app")).unwrap(), "chat-app-1");
+        assert_eq!(ai_chat_target(&ctx, "chat-app", Some("app")).unwrap(), "chat-app-1", "a prefix reads the chat it names");
+        let other = ai_chat_target(&ctx, "chat-other-1", Some("app")).unwrap_err();
+        assert!(other.contains("belongs to project \"other\"") && other.contains("Give the user the command"), "{other}");
+        let asst = ai_chat_target(&ctx, "chat-asst-1", Some("app")).unwrap_err();
+        assert!(asst.contains("PPM Assistant's chats"), "{asst}");
+        let from_asst = ai_chat_target(&ctx, "chat-asst-1", Some("__assistant__")).unwrap_err();
+        assert!(from_asst.contains("PPM Assistant's chats"), "{from_asst}");
+        let ext = ai_chat_target(&ctx, "chat-ext-1", Some("app")).unwrap_err();
+        assert!(ext.contains("run by the extension acme.bot"), "{ext}");
+        let unknown = ai_chat_target(&ctx, "zzzz-none", Some("app")).unwrap_err();
+        assert!(unknown.starts_with("Not run: ") && unknown.contains("chats PPM records under this project (\"app\")"), "{unknown}");
+        let nowhere = ai_chat_target(&ctx, "chat-app-1", Some("nope")).unwrap_err();
+        assert!(nowhere.contains("Project not found: nope"), "{nowhere}");
+    }
 
     fn strip_ansi(s: &str) -> String {
         regex::Regex::new("\x1b\\[[0-9;]*m").unwrap().replace_all(s, "").into_owned()

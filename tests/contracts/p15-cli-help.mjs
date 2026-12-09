@@ -93,7 +93,7 @@ for (const args of [[], ["help"], ["--help"], ["-h"], ["help", "no-such-command"
 for (const name of tsNames) {
   if (pending.includes(name)) continue;
   // A family page drops the lines of commands and options only ppm-rs has (docs/deviations.md, ppm/85).
-  const rsPage = (r) => ({ ...r, stdout: dropRustOnlyHelp(r.stdout) });
+  const rsPage = (r) => ({ ...r, stdout: dropRustOnlyHelp(r.stdout, name) });
   same(`ppm ${name} --help`, run("ts", [name, "--help"]), rsPage(run("rs", [name, "--help"])));
   same(`ppm help ${name}`, run("ts", ["help", name]), rsPage(run("rs", ["help", name])));
 }

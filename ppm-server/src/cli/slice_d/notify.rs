@@ -159,6 +159,7 @@ fn notify_family() -> Cmd {
             Cmd::new("feed", "Show the notifications PPM sent, newest first, secrets masked")
                 .opt_default("-n, --limit <n>", "How many (at most 200)", "\"20\"")
                 .opt("--unread", "Only the ones not read yet")
+                .opt("-p, --project <name>", "Only this project's (an AI chat sees only the project it runs in)")
                 .opt("--json", "Print JSON"),
         )
 }
@@ -767,9 +768,18 @@ fn notify_feed(client: &mut CliClient, m: &Matches) {
     if !(n.fract() == 0.0 && (1.0..=FEED_MAX as f64).contains(&n)) {
         fail(&format!("--limit takes a whole number from 1 to {FEED_MAX} (got \"{raw}\")"));
     }
+    // An AI chat sees only the notifications of the project it runs in (its folder, or `-p`): another project's titles
+    // and bodies are another project's chats. Advisory, like every AI-chat refusal in the CLI.
+    let project = if crate::cli::client::in_ai_chat() || m.value("--project").is_some() {
+        let name = crate::cli::slice_c::project_ctx::current_project_name(client.context(), m.value("--project"))
+            .unwrap_or_else(|e| fail(&format!("{e}. From an AI chat, `ppm notify feed` shows only the notifications of the project it runs in.")));
+        Some(name)
+    } else {
+        None
+    };
     let db = crate::cli::slice_c::project_ctx::open_db_readonly_if_present(client.context()).unwrap_or_else(|e| fail(&e));
     let rows = match db {
-        Some(db) => read_feed(&db, n as i64, m.flag("--unread")).unwrap_or_else(|e| fail(&e)),
+        Some(db) => read_feed(&db, n as i64, m.flag("--unread"), project.as_deref()).unwrap_or_else(|e| fail(&e)),
         None => Vec::new(),
     };
     if m.flag("--json") {
@@ -780,19 +790,19 @@ fn notify_feed(client: &mut CliClient, m: &Matches) {
 }
 
 /// The newest `limit` rows, title and body with their secrets masked; none when the table was never made.
-pub(super) fn read_feed(db: &rusqlite::Connection, limit: i64, unread_only: bool) -> Result<Vec<Value>, String> {
+pub(super) fn read_feed(db: &rusqlite::Connection, limit: i64, unread_only: bool, project: Option<&str>) -> Result<Vec<Value>, String> {
     if !crate::cli::slice_c::project_ctx::table_exists(db, "notification_feed")? {
         return Ok(Vec::new());
     }
-    let unread = if unread_only { " WHERE read_at IS NULL" } else { "" };
+    let unread = if unread_only { " AND read_at IS NULL" } else { "" };
     let mut st = db
         .prepare(&format!(
-            "SELECT id, kind, project, session_id, schedule_id, title, body, created_at, read_at FROM notification_feed{unread} ORDER BY created_at DESC, id DESC LIMIT ?1"
+            "SELECT id, kind, project, session_id, schedule_id, title, body, created_at, read_at FROM notification_feed WHERE (?2 IS NULL OR project = ?2){unread} ORDER BY created_at DESC, id DESC LIMIT ?1"
         ))
         .map_err(|e| e.to_string())?;
     let redact = crate::logs::redact::redact_secrets_only;
     let rows = st
-        .query_map([limit], |r| {
+        .query_map(rusqlite::params![limit, project], |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "kind": r.get::<_, String>(1)?,
@@ -836,7 +846,7 @@ mod tests {
     #[test]
     fn the_feed_reads_the_newest_rows_with_their_secrets_masked() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
-        assert!(read_feed(&db, 20, false).unwrap().is_empty(), "no table yet: nothing, and nothing created");
+        assert!(read_feed(&db, 20, false, None).unwrap().is_empty(), "no table yet: nothing, and nothing created");
         crate::notifications::feed::ensure(&db).unwrap();
         for (kind, title, body, at, read) in [
             ("done", "Chat finished", "deploy ok", 1_765_252_800_000_i64, Some(1)),
@@ -849,14 +859,18 @@ mod tests {
             )
             .unwrap();
         }
-        let rows = read_feed(&db, 2, false).unwrap();
+        let rows = read_feed(&db, 2, false, None).unwrap();
         assert_eq!(rows.iter().map(|r| r["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["schedule", "approval"]);
         assert_eq!(rows[0]["createdAt"], "2025-12-09T04:02:00Z");
-        let text = feed_text(&read_feed(&db, 20, false).unwrap());
+        let text = feed_text(&read_feed(&db, 20, false, None).unwrap());
         assert!(!text.contains("abc.def") && !text.contains("s3cr3tvalue9"), "{text}");
         assert!(text.contains("• \x1b[2m2025-12-09T04:01:00Z\x1b[0m approval [ppm] Needs approval — Run: curl"), "{text}");
         assert!(text.ends_with("  \x1b[2m2025-12-09T04:00:00Z\x1b[0m done     [ppm] Chat finished — deploy ok\n"), "{text}");
-        assert_eq!(read_feed(&db, 20, true).unwrap().len(), 2, "--unread leaves out the read one");
+        assert_eq!(read_feed(&db, 20, true, None).unwrap().len(), 2, "--unread leaves out the read one");
+        db.execute("INSERT INTO notification_feed(kind, project, title, body, created_at) VALUES('done', 'other', 'Theirs', '', 1765252980000)", []).unwrap();
+        assert_eq!(read_feed(&db, 20, false, None).unwrap().len(), 4);
+        assert_eq!(read_feed(&db, 20, false, Some("ppm")).unwrap().len(), 3, "one project's rows only");
+        assert_eq!(read_feed(&db, 20, true, Some("other")).unwrap().iter().map(|r| r["title"].as_str().unwrap()).collect::<Vec<_>>(), ["Theirs"]);
         assert_eq!(feed_text(&[]), "\x1b[2mNo notifications.\x1b[0m\n");
     }
 

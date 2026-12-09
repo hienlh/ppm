@@ -2,7 +2,7 @@
 // page, usage error, `-V` and "Did you mean" hint of Commander (14.0.3) must come out of the Rust
 // binary byte for byte (stdout, stderr and exit code), for every family declared in
 // `ppm-server/src/cli/slice_d/`. Nothing here reaches a server: each case ends in Commander.
-import { dropRustOnlyHelp } from "./rust-only-help.mjs";
+import { dropRustOnlyHelp, helpFamily } from "./rust-only-help.mjs";
 
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const strip = (s) => String(s ?? "").replace(ANSI_RE, "");
@@ -28,8 +28,8 @@ async function runCli(side, args) {
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
-  // `ppm notify feed` is Rust-only (docs/deviations.md): its help line is left out of what is compared.
-  const page = (t) => (side === "rs" ? dropRustOnlyHelp(strip(t)) : strip(t));
+  // `ppm notify feed` is Rust-only (docs/deviations.md): its line on the notify help page is left out of what is compared.
+  const page = (t) => (side === "rs" ? dropRustOnlyHelp(strip(t), helpFamily(args)) : strip(t));
   return { exitCode, stdout: page(stdout), stderr: page(stderr) };
 }
 

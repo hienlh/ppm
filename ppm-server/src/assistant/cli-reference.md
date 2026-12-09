@@ -473,7 +473,9 @@ ppm chat trace <session-id>
   -n, --limit <n> — Events to show, the newest (at most 1000) [default: 50]
   --turn <turnId> — Only this turn's events
   --kind <types> — Only these event types, comma-separated (e.g. user_message,tool_use,error)
+  -p, --project <name> — The project the command runs in (default: this folder's); an AI chat reads only its chats
   --json — Print JSON
+  From an AI chat it reads only a chat of the project it runs in: never the PPM Assistant's chats, another project's, or one an extension runs. Ask the user to run it for those.
 ```
 ## ppm tags — Manage a project's chat tags
 ```
@@ -652,6 +654,7 @@ ppm notify feed
   Show the notifications PPM sent, newest first, secrets masked
   -n, --limit <n> — How many (at most 200) [default: 20]
   --unread — Only the ones not read yet
+  -p, --project <name> — Only this project's (an AI chat sees only the project it runs in)
   --json — Print JSON
 ```
 ## ppm telegram-bot — The Telegram bot notifications are sent through

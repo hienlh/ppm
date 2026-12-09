@@ -37,7 +37,7 @@ const fx = (side) => `/scratch/fx/${side}`;
 
 function norm(side, text) {
   // `ppm db history` is Rust-only (docs/deviations.md): its help line is checked one-sided below.
-  return (side === "rs" ? dropRustOnlyHelp(text) : String(text ?? ""))
+  return (side === "rs" ? dropRustOnlyHelp(text, "db") : String(text ?? ""))
     .replaceAll(fx(side), "<FX>")
     .replace(/PPM v\d+\.\d+\.\d+\S*/g, "PPM v<V>")
     .replaceAll("/scratch/reference", "<HOME>")

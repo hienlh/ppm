@@ -37,7 +37,7 @@ function norm(side, s, keepAnsi = false) {
   let t = String(s ?? "");
   if (!keepAnsi) t = t.replace(ANSI_RE, "");
   // `ppm chat trace` is Rust-only (docs/deviations.md): its help line is checked one-sided below.
-  if (side === "rs") t = dropRustOnlyHelp(t);
+  if (side === "rs") t = dropRustOnlyHelp(t, "chat");
   return t
     // TS prints its logger's `[db] …` / `[config] …` lines on stderr while it opens or creates the
     // database; the Rust CLI reads read-only and logs nothing (approved in slice (a)).
@@ -451,6 +451,9 @@ try {
   check("`chat trace --json` prints JSON", json.exitCode === 0 && (() => { try { JSON.parse(json.stdout); return true; } catch { return false; } })(), json);
   const bad = await runCli("rs", ["chat", "trace", "abcdef", "--limit", "0"]);
   check("`chat trace --limit 0` is refused", bad.exitCode === 1 && bad.stderr.includes("--limit takes a whole number from 1 to 1000"), bad);
+  // From an AI chat, a trace is read only for a chat PPM records under the project the command runs in.
+  const ai = await runCli("rs", ["chat", "trace", "abcdef"], { env: { PPM_AI_CHAT: "1" } });
+  check("`chat trace` from an AI chat of a chat it cannot place in its project is refused", ai.exitCode === 1 && ai.stderr.includes("Not run: ") && ai.stdout.indexOf("Session trace") < 0, ai);
 }
 
 console.log(`p15-cli-chat: ${passed} passed, ${failed} failed`);

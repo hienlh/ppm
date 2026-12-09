@@ -8,7 +8,7 @@
 // The binary is bound as /tools/ppm so the "no argument" and "option first" rules of a binary named
 // `ppm` apply; a few cases use /tools/ppm-server to prove the word check does not depend on the name.
 import { mkdirSync, writeFileSync } from "node:fs";
-import { dropRustOnlyHelp } from "./rust-only-help.mjs";
+import { dropRustOnlyHelp, helpFamily } from "./rust-only-help.mjs";
 
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const strip = (s) => String(s ?? "").replace(ANSI_RE, "");
@@ -65,8 +65,10 @@ async function runCli(side, args, { bin = "/tools/ppm", env = {} } = {}) {
     proc.exited,
   ]);
   clearTimeout(timer);
-  // `ppm status --runs` and the other Rust-only help lines (docs/deviations.md) are left out of what is compared.
-  const page = (t) => (side === "rs" ? dropRustOnlyHelp(quiet(t)) : quiet(t));
+  // On a help page (`--help`, `-h`, or a short cluster holding h), `ppm status --runs` and the other Rust-only help
+  // lines of that family (docs/deviations.md) are left out of what is compared.
+  const asksHelp = args.some((a) => a === "--help" || /^-[^-]*h/.test(a)) || args[0] === "help";
+  const page = (t) => (side === "rs" && asksHelp ? dropRustOnlyHelp(quiet(t), helpFamily(args)) : quiet(t));
   return { exitCode, stdout: page(stdout), stderr: page(stderr), timedOut, ms: Date.now() - started };
 }
 
