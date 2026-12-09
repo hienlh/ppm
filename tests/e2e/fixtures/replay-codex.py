@@ -427,7 +427,10 @@ for line in sys.stdin:
                 assert "session_status" in sessions["enabled_tools"]
                 session_headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]}
                 session_defs=advertised(sessions,session_headers)
-                defs={n:session_defs[n] for n in ["send_to_session","session_status","create_session"]}
+                for name in ["send_to_session","session_status","create_session"]:
+                    session_defs[name]
+                # Every tool the server advertises is compared, so a tool one side has and the other lacks fails too.
+                defs=session_defs
                 record=Path("/scratch/paired-session-definitions")
                 if sessions["url"].split(":")[-1].startswith("8303/"):
                     record.write_text(json.dumps(defs,sort_keys=True))
