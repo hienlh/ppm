@@ -19,8 +19,9 @@ export function DevBuildNote({ build }: { build: DevBuild }) {
   return (
     <div className="mb-2 rounded-md border border-warning/40 bg-warning/10 px-2 py-1.5 text-[11.5px] text-text-2" data-testid="dev-build-note">
       <div className="font-medium text-warning-ink">Dev build, not a release</div>
-      <div className="font-mono break-all">
-        {build.branch} @ {shortCommit(build)}
+      {/* A long branch may wrap anywhere; the commit never splits. */}
+      <div className="font-mono [overflow-wrap:anywhere]">
+        {build.branch} @ <span className="whitespace-nowrap">{shortCommit(build)}</span>
       </div>
       <div className="text-text-3">
         Built {Number.isNaN(built.getTime()) ? build.builtAt : built.toLocaleString()} on top of v{build.baseVersion}.
