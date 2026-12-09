@@ -9,6 +9,30 @@ pub(crate) mod create;
 mod send;
 pub(crate) mod waits;
 pub(crate) mod approvals;
+
+/// How long a session-tool call from an Antigravity chat may take (TS `AGY_ANSWER_WITHIN_MS`): agy ends
+/// every MCP call after 3 minutes and ACP cannot lengthen it, so its cards and waits give up before that.
+pub(crate) const AGY_ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_millis(165_000);
+
+tokio::task_local! {
+    /// The caller's deadline (TS `caller.answerBy`), set by `/api/sessions-mcp` around one call from an
+    /// Antigravity chat; unset for every other caller, which waits the full time.
+    pub(crate) static ANSWER_BY: Option<tokio::time::Instant>;
+}
+
+/// The caller's deadline, when the running call has one.
+pub(crate) fn answer_by() -> Option<tokio::time::Instant> {
+    ANSWER_BY.try_with(|v| *v).ok().flatten()
+}
+
+/// `wait` capped to what is left before the caller's deadline.
+pub(crate) fn capped_wait(wait: std::time::Duration) -> std::time::Duration {
+    match answer_by() {
+        Some(by) => wait.min(by.saturating_duration_since(tokio::time::Instant::now())),
+        None => wait,
+    }
+}
+
 use crate::{
     api::{self, Failure, Reply},
     Server,
@@ -305,6 +329,21 @@ pub(crate) fn collab_setting(ai: &serde_json::Value, key: &str) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::ai_text_read;
+
+    /// ppm/88: an Antigravity caller's waits end by its deadline; every other caller's keep their length.
+    #[tokio::test]
+    async fn waits_are_capped_only_inside_an_antigravity_call() {
+        use super::{capped_wait, ANSWER_BY};
+        use std::time::Duration;
+        let hour = Duration::from_secs(3600);
+        assert_eq!(capped_wait(hour), hour);
+        let by = tokio::time::Instant::now() + Duration::from_secs(2);
+        let capped = ANSWER_BY.scope(Some(by), async { capped_wait(hour) }).await;
+        assert!(capped <= Duration::from_secs(2), "{capped:?}");
+        let gone = ANSWER_BY.scope(Some(tokio::time::Instant::now()), async { capped_wait(hour) }).await;
+        assert_eq!(gone, Duration::ZERO);
+        assert_eq!(ANSWER_BY.scope(None, async { capped_wait(hour) }).await, hour);
+    }
 
     #[test]
     fn collab_settings_are_rounded_and_held_to_the_ts_ranges() {

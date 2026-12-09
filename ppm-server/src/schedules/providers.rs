@@ -457,6 +457,7 @@ pub(super) async fn drive_antigravity(
                 specs_on,
                 sessions_on,
             ) {
+                sa.mark_antigravity();
                 mcp_list.extend(sa.acp_descriptors());
                 spec_access = Some(sa);
             }

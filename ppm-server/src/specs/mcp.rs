@@ -5,20 +5,30 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     sync::{Arc, Mutex},
 };
 
+/// Token → (project, session), and the tokens handed to an Antigravity chat (ppm/88): such a caller
+/// gets no vault tools and a deadline on its cards and waits (`crate::collab::ANSWER_BY`).
 #[derive(Clone, Default)]
-pub(crate) struct Tokens(Arc<Mutex<HashMap<String, (String, String)>>>);
+pub(crate) struct Tokens(Arc<Mutex<HashMap<String, (String, String)>>>, Arc<Mutex<HashSet<String>>>);
 
 #[cfg(test)]
 impl Tokens {
     pub(crate) fn insert_test(&self, token: &str, project: &str, session: &str) {
         self.0.lock().unwrap().insert(token.to_owned(), (project.to_owned(), session.to_owned()));
     }
+    pub(crate) fn insert_antigravity_test(&self, token: &str, project: &str, session: &str) {
+        self.insert_test(token, project, session);
+        self.1.lock().unwrap().insert(token.to_owned());
+    }
 }
+
+/// What an Antigravity chat reads for a vault tool: PPM cannot yet remove a handed-out value from
+/// agy's own history (its transcripts and conversation database), so the vault is not offered there.
+pub(crate) const VAULT_NOT_FOR_ANTIGRAVITY: &str = "The vault is not available in Antigravity chats: PPM cannot remove a vault value from Antigravity's own history afterwards. Ask the user to run this in a Claude or Codex chat.";
 
 pub(crate) fn any_spec_enabled(ai: &Value) -> bool {
     let defs: Vec<Value> = serde_json::from_str(include_str!("mcp-tools.json")).unwrap();
@@ -123,6 +133,13 @@ impl Access {
             }
         }
     }
+    /// Marks this chat's session-tools token as an Antigravity caller's. Call it before handing the
+    /// descriptors to agy.
+    pub(crate) fn mark_antigravity(&self) {
+        if self.sessions_on {
+            self.sessions_store.1.lock().unwrap().insert(self.sessions_token.clone());
+        }
+    }
     pub(crate) fn has_specs(&self) -> bool {
         self.specs_on
     }
@@ -161,6 +178,7 @@ impl Access {
 impl Drop for Access {
     fn drop(&mut self) {
         self.sessions_store.0.lock().unwrap().remove(&self.sessions_token);
+        self.sessions_store.1.lock().unwrap().remove(&self.sessions_token);
         self.approvals.cancel(&self.session);
         self.vault_broker.cancel_session(&self.session, "The call was cancelled before the user answered.");
         self.waits.settle(&self.session,None,json!({"replied":false,"reason":"cancelled"}));
@@ -181,6 +199,9 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
     };
     let store=if sessions { &s.sessions_tokens } else { &s.spec_tokens };
     let binding = token.and_then(|t| store.0.lock().unwrap().get(t).cloned());
+    let antigravity = sessions && token.is_some_and(|t| store.1.lock().unwrap().contains(t));
+    // agy ends the call after 3 minutes: its cards and waits must answer before that (TS `answerBy`).
+    let answer_by = antigravity.then(|| tokio::time::Instant::now() + crate::collab::AGY_ANSWER_WITHIN);
     let Some((project, session)) = binding else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -279,7 +300,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                 } else if crate::collab::schedules::is_tool(name) {
                     !is_assistant && crate::collab::enabled(&ai, name)
                 } else if crate::vault::tools::is_vault_tool(name) {
-                    crate::vault::tools::tool_enabled(&ai, name, is_assistant, bound)
+                    !antigravity && crate::vault::tools::tool_enabled(&ai, name, is_assistant, bound)
                 } else if name == crate::memory_guard::config::MEMORY_WAIT_TOOL {
                     crate::memory_guard::config::memory_wait_tool_on(&ai)
                 } else if name == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
@@ -322,12 +343,14 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         )
                     } else if sessions && tool == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
                         text_result(&crate::collab::set_mode::off_message(&ai, is_assistant, is_manager), true)
+                    } else if antigravity && crate::vault::tools::is_vault_tool(tool) {
+                        text_result(VAULT_NOT_FOR_ANTIGRAVITY, true)
                     } else {
                         text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."),true)
                     }
                 } else {
                     let args=params["arguments"].clone();
-                    let result=if sessions {
+                    let result=if sessions { crate::collab::ANSWER_BY.scope(answer_by, async {
                         if crate::vault::tools::is_vault_tool(tool) {
                             crate::vault::tools::call(s,project,session,tool,args).await
                         } else if let Some(leaked) = s.vault.scrubber.find_in(&args, None) {
@@ -354,7 +377,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         } else {
                             crate::collab::call(s,project,session,tool,args).await
                         }
-                    } else {call(s,project,session,tool,args).await};
+                    }).await } else {call(s,project,session,tool,args).await};
                     match result {
                         Ok(v) => v,
                         Err(Failure(status, reason)) if status.is_client_error() => {
@@ -520,5 +543,86 @@ mod codex_timeout_tests {
         let s = crate::test_server(dir.path());
         let access = Access::new_scoped(&s, "p", "sess", false, true).unwrap();
         assert_eq!(access.sessions_config()["tool_timeout_sec"], json!(7320));
+    }
+}
+
+#[cfg(test)]
+mod antigravity_vault_tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        routing::post,
+        Router,
+    };
+    use tower::ServiceExt;
+
+    async fn post_mcp(app: &Router, token: &str, body: Value) -> Value {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/sessions-mcp")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    fn tool_names(list: &Value) -> Vec<String> {
+        list["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{list}"))
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// ppm/88: PPM cannot remove a vault value from agy's own history, so an Antigravity chat is never
+    /// offered the vault tools and is refused when it calls one; a Claude chat of the same project is.
+    #[tokio::test]
+    async fn an_antigravity_chat_gets_no_vault_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            let path = s.home.join("alpha").to_string_lossy().into_owned();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha',?,0)", [path]).unwrap();
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES('ai',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [r#"{"ppm_tools":{"vault_list":true,"vault_read":true,"vault_propose":true,"send_to_session":true}}"#],
+            )
+            .unwrap();
+        }
+        s.sessions_tokens.insert_test("tok-claude", "alpha", "claude-1");
+        s.sessions_tokens.insert_antigravity_test("tok-agy", "alpha", "agy-1");
+        let app = Router::new().route("/api/sessions-mcp", post(sessions)).with_state(s.clone());
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+
+        let claude = tool_names(&post_mcp(&app, "tok-claude", list.clone()).await);
+        for tool in ["vault_list", "vault_read", "vault_propose"] {
+            assert!(claude.iter().any(|n| n == tool), "claude lacks {tool}: {claude:?}");
+        }
+        let agy = tool_names(&post_mcp(&app, "tok-agy", list).await);
+        assert!(!agy.iter().any(|n| n.starts_with("vault_")), "agy offered {agy:?}");
+        assert!(agy.iter().any(|n| n == "send_to_session"), "agy keeps its session tools: {agy:?}");
+
+        for tool in ["vault_list", "vault_read", "vault_propose"] {
+            let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":{"names":["X"]}}});
+            let refused = post_mcp(&app, "tok-agy", call).await;
+            assert_eq!(refused["result"]["isError"], true, "{refused}");
+            assert_eq!(refused["result"]["content"][0]["text"], VAULT_NOT_FOR_ANTIGRAVITY, "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_antigravity_mark_ends_with_the_chats_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let access = Access::new_scoped(&s, "p", "sess", false, true).unwrap();
+        access.mark_antigravity();
+        assert!(s.sessions_tokens.1.lock().unwrap().contains(&access.sessions_token));
+        drop(access);
+        assert!(s.sessions_tokens.1.lock().unwrap().is_empty());
     }
 }
