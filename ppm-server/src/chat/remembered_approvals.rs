@@ -23,7 +23,8 @@ const MAX_PATTERN: usize = 200;
 const MAX_WAIVER_PATTERN: usize = 2000;
 const CHANGED_EVENT: &str = "approvals:rules_changed";
 
-// ---- Denylist (exact port of src/shared/remembered-approval-denylist.ts) ----
+// ---- Denylist (port of src/shared/remembered-approval-denylist.ts; COMMAND_WRAPPERS and
+// ENV_ASSIGNMENT are ppm/88 additions the TS pin lacks) ----
 
 static DENIED_COMMANDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
@@ -132,6 +133,23 @@ static DENIED_MCP_WORDS: LazyLock<Regex> = LazyLock::new(|| {
 static DENIED_PATH_PARTS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(^|/)(\.git|\.ppm|\.ssh|\.aws|\.gnupg|\.cloudflared|node_modules)(/|$)|(^|/)\.env(\.|$)|(^|/)(id_rsa|id_ed25519|credentials|secrets?)(\.|/|$)|\.(pem|key|p12|pfx|kdbx)$").unwrap()
 });
+
+/// Programs that run another command taken from their own arguments (ppm/88, review of #107): a rule
+/// on `timeout 600 cargo test` would otherwise be the rule `timeout`, which covers `timeout 5 rm -r src`.
+/// A command starting with one is never remembered as a kind, only ever as itself.
+static COMMAND_WRAPPERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "timeout", "nice", "renice", "time", "watch", "stdbuf", "ionice", "setsid", "flock",
+        "systemd-run", "chronic", "caffeinate", "script", "unbuffer", "parallel", "strace",
+        "ltrace", "taskset", "chrt", "numactl", "prlimit", "cgexec", "chroot", "unshare",
+        "nsenter", "runuser", "setpriv", "firejail", "bwrap", "fakeroot", "faketime", "command",
+        "builtin", "busybox", "valgrind", "perf", "hyperfine", "entr", "watchexec", "nodemon",
+        "concurrently", "retry", "with-contenv", "dbus-run-session", "xvfb-run", "ppm-rs-heavy",
+    ])
+});
+
+/// A leading `NAME=value`: the command it sets up is the next word, so it is judged as a wrapper.
+static ENV_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").unwrap());
 
 static DENIED_COMMAND_NAME_WORDS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)deploy|publish|release|push|upload|send").unwrap());
@@ -383,7 +401,13 @@ fn command_name(word: &str) -> String {
 
 /// Whether a command, as a whole, is one a rule could ever approve.
 pub(crate) fn command_refusal(words: &[String]) -> Option<String> {
+    if ENV_ASSIGNMENT.is_match(words.first()?) {
+        return Some("a command that sets variables first is never approved without a card".into());
+    }
     let first = command_name(words.first()?);
+    if COMMAND_WRAPPERS.contains(first.as_str()) {
+        return Some(format!("{first} runs another command, which is not on the card"));
+    }
     let second = words.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     if DENIED_COMMANDS.contains(first.as_str()) {
         return Some(format!("{first} is never approved without a card"));
@@ -1164,8 +1188,20 @@ mod tests {
             "pwsh -Command Get-Date",
             "deploy.sh",
             "find . -exec rm {} ;",
+            // ppm/88: wrappers and leading variables run a command that is not the rule's kind.
+            "timeout 600 cargo test",
+            "flock /tmp/l cargo test",
+            "nice -n 10 cargo build",
+            "systemd-run --user --scope cargo test",
+            "RUST_LOG=debug cargo test",
+            "CARGO_INCREMENTAL=0 flock /tmp/l cargo test",
         ] {
             assert_eq!(pat("Bash", json!({"command": bad})), None, "must deny: {bad}");
+        }
+        // An old "timeout"/variable rule on disk never covers a call either.
+        for cmd in ["timeout 5 rm -r src", "RUST_LOG=debug rm -r src", "RUST_LOG=debug git push origin x"] {
+            let words = command_words(Some(&json!(cmd))).unwrap();
+            assert!(command_refusal(&words).is_some(), "must refuse: {cmd}");
         }
 
         // File edits: inside project vs secrets vs outside

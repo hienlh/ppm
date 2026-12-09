@@ -8495,6 +8495,7 @@ impl Turn {
                 mcp_list.push(db_acc.acp_descriptor());
             }
             if let Some(ref spec_acc) = spec_access {
+                spec_acc.mark_antigravity();
                 mcp_list.extend(spec_acc.acp_descriptors());
             }
             let mcp_servers = Value::Array(mcp_list);

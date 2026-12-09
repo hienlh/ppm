@@ -9,6 +9,11 @@ use std::{
 use tokio::sync::oneshot;
 
 const GONE: &str = "This request is no longer waiting: it was answered, cancelled or timed out.";
+/// How long a card waits for the user (TS `COLLAB_APPROVAL_WAIT_MS`).
+const APPROVAL_WAIT: Duration = Duration::from_secs(3600);
+/// What the AI reads when its card gave up because Antigravity was about to end the call (TS
+/// `CALLER_DEADLINE_CARD_EXPIRED`).
+pub(crate) const CALLER_DEADLINE_CARD_EXPIRED: &str = "The user did not answer in time: Antigravity ends a tool call after 3 minutes, so the card was withdrawn before that and nothing was done. This is not a refusal. Call the tool again to ask the user again, or ask them in your reply first.";
 struct Pending {
     session: String,
     project: String,
@@ -211,6 +216,16 @@ pub(crate) async fn request(
         project,
     )
     .await;
+    // An Antigravity caller's card gives up before agy ends the call (TS `askUser`), so it can never be
+    // approved after the tool has already answered; with no time left it is never shown.
+    let wait = super::capped_wait(APPROVAL_WAIT);
+    let caller_deadline = wait < APPROVAL_WAIT;
+    if wait.is_zero() {
+        return Outcome::Refused {
+            reason: "timeout",
+            message: CALLER_DEADLINE_CARD_EXPIRED.into(),
+        };
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
     {
@@ -229,7 +244,7 @@ pub(crate) async fn request(
                 project_path,
                 input: input.clone(),
                 allow_session,
-                expires_at: crate::assistant::startup::now_ms() + 3_600_000,
+                expires_at: crate::assistant::startup::now_ms() + wait.as_millis() as i64,
                 answer: tx,
             },
         );
@@ -251,7 +266,13 @@ pub(crate) async fn request(
             message: "This chat is not open in PPM, so the user cannot be asked. Nothing was done.".into(),
         };
     }
-    let answer = match tokio::time::timeout(Duration::from_secs(3600), rx).await {
+    let answer = match tokio::time::timeout(wait, rx).await {
+        Err(_) if caller_deadline => {
+            return Outcome::Refused {
+                reason: "timeout",
+                message: CALLER_DEADLINE_CARD_EXPIRED.into(),
+            }
+        }
         Err(_) => {
             return Outcome::Refused {
                 reason: "timeout",
@@ -346,5 +367,61 @@ mod tests {
             assert_eq!(full_mode_session_tool(&json!({"kind": kind})), None, "{kind}");
         }
         assert_eq!(full_mode_session_tool(&json!({})), None);
+    }
+
+    async fn first_pending(s: &Server, session: &str) -> String {
+        for _ in 0..500 {
+            if let Some(id) = s.collab_approvals.pending_id_for(session) {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no card appeared for {session}");
+    }
+
+    /// ppm/88 (hienlh's review of PR #104): agy ends every MCP call after 3 minutes, so a card asked
+    /// by an Antigravity caller gives up before that, is withdrawn (a late answer finds nothing), and
+    /// the AI reads why; with no time left no card is shown at all. Any other caller waits the full hour.
+    #[tokio::test]
+    async fn an_antigravity_callers_card_gives_up_at_its_deadline_and_is_withdrawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let _agy = s.chats.insert_test_handle(&s, "proj", proj.clone(), "agy-1", "thinking");
+        let _claude = s.chats.insert_test_handle(&s, "proj", proj.clone(), "claude-1", "thinking");
+        let card = json!({"kind": "pair_limit", "target": "other"});
+
+        // 1. A deadline 1.5 s away: the card is shown, then withdrawn when the deadline comes.
+        let (s2, input) = (s.clone(), card.clone());
+        let by = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let task = tokio::spawn(super::super::ANSWER_BY.scope(Some(by), async move {
+            request(&s2, "proj", "agy-1", input, false).await
+        }));
+        let id = first_pending(&s, "agy-1").await;
+        let expires = s.collab_approvals.expires_at(&id).unwrap();
+        assert!(expires <= crate::assistant::startup::now_ms() + 2_000, "card waits past the deadline: {expires}");
+        assert_eq!(
+            task.await.unwrap(),
+            Outcome::Refused { reason: "timeout", message: CALLER_DEADLINE_CARD_EXPIRED.into() }
+        );
+        assert!(!s.collab_approvals.has(&id), "the card is withdrawn");
+        assert!(!s.collab_approvals.settle_test(&id, "allow_once"), "a late answer finds nothing");
+
+        // 2. No time left: refused at once, and no card is ever shown.
+        let outcome = super::super::ANSWER_BY
+            .scope(Some(tokio::time::Instant::now()), request(&s, "proj", "agy-1", card.clone(), false))
+            .await;
+        assert_eq!(outcome, Outcome::Refused { reason: "timeout", message: CALLER_DEADLINE_CARD_EXPIRED.into() });
+        assert_eq!(s.collab_approvals.pending_id_for("agy-1"), None);
+
+        // 3. Any other caller's card waits the full hour and is answered as before.
+        let (s2, input) = (s.clone(), card.clone());
+        let task = tokio::spawn(async move { request(&s2, "proj", "claude-1", input, false).await });
+        let id = first_pending(&s, "claude-1").await;
+        let expires = s.collab_approvals.expires_at(&id).unwrap();
+        assert!(expires >= crate::assistant::startup::now_ms() + 3_500_000, "{expires}");
+        assert!(s.collab_approvals.settle_test(&id, "allow_once"));
+        assert_eq!(task.await.unwrap(), Outcome::Allowed("allow_once".into()));
     }
 }

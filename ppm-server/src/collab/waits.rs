@@ -33,8 +33,10 @@ impl Drop for Wait {
     }
 }
 impl Wait {
+    /// Waits at most `timeout`, and never past an Antigravity caller's deadline (`super::capped_wait`):
+    /// a later reply still reaches the caller as a new message.
     pub(crate) async fn outcome(mut self, timeout: Duration) -> Value {
-        match tokio::time::timeout(timeout, &mut self.rx).await {
+        match tokio::time::timeout(super::capped_wait(timeout), &mut self.rx).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => json!({"replied":false,"reason":"cancelled"}),
             Err(_) => json!({"replied":false,"reason":"timeout"}),
