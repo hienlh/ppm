@@ -1,6 +1,7 @@
 import { CLAUDE_MODEL_IDS } from "./claude-models.ts";
 import { DEFAULT_NOTIFICATION_SETTINGS, type NotificationSettings } from "../shared/notification-settings.ts";
 import { DEFAULT_LOG_LEVEL, type LogLevel } from "../shared/log-levels.ts";
+import { DEFAULT_UPDATE_CHANNEL, type UpdateChannel } from "../shared/update-channel.ts";
 import { DEFAULT_ASSISTANT_SETTINGS, type AssistantSettings } from "../shared/assistant-settings.ts";
 import type { PpmToolSwitches } from "../shared/ppm-tools.ts";
 import type { FeatureIntroStates } from "../shared/feature-intros.ts";
@@ -102,6 +103,12 @@ export interface PpmConfig {
   /** Lowest level written to ppm.log. `PPM_LOG_LEVEL` overrides it; see `services/logger.ts`. */
   log_level?: LogLevel;
   /**
+   * This machine's update channel; missing means `stable`. Like `log_level`, it is not in
+   * `CONFIG_TABLE_KEYS`: Settings and `ppm config set` write the row from whichever process,
+   * and the upgrade check reads it straight from the database (`readUpdateChannel`).
+   */
+  update_channel?: UpdateChannel;
+  /**
    * Which new features the tour has asked about, install-wide. Read through
    * `readFeatureIntroStates` (`services/feature-intros.service.ts`), which drops malformed entries.
    */
@@ -112,11 +119,26 @@ export interface PpmConfig {
    */
   remembered_approvals?: { enabled?: boolean };
   /**
+   * Smart approvals' upgrade answer (`smart-approvals-upgrade.ts`): set once the install has said
+   * whether its Ask chats move to Smart and Smart becomes the default. A new install starts with it on.
+   */
+  smart_approvals?: { enabled?: boolean };
+  /**
+   * Whether the always-ask limits also ask in Bypass (Settings → Approvals). Off by default: Bypass
+   * runs every tool with no card, as before Smart approvals. A key of its own, because the two
+   * writers of `smart_approvals` replace that whole object.
+   */
+  hard_limits_in_bypass?: boolean;
+  /**
    * The agent org chart (`services/org/`): off until the user turns it on. The team itself lives
    * in `org_members` and `org_departments`; this is only the switch.
    */
-  /** `rulesAnnounced`: project keys whose "rules now apply to the team" note was filed, once per project. */
-  agent_org?: { enabled?: boolean; rulesAnnounced?: string[] };
+  /**
+   * `managerOnlyAnnounced`: project keys whose "project rules now reach only the manager chat" note
+   * was filed, once per project. `rulesAnnounced` was the old "rules now apply to the team" note's,
+   * no longer read or written.
+   */
+  agent_org?: { enabled?: boolean; rulesAnnounced?: string[]; managerOnlyAnnounced?: string[] };
   /**
    * Voice messages: on/off, review before send, and the word lists. Read through
    * `readVoiceSettings` (`services/voice-message/voice-settings.ts`), which validates the shape.
@@ -338,7 +360,7 @@ export const DEFAULT_CONFIG: PpmConfig = {
         model: "claude-opus-5-5",
         effort: "high",
         max_turns: 1000,
-        permission_mode: "bypassPermissions",
+        permission_mode: "acceptEdits",
         inherit_claude_mcp: true,
       },
     },
@@ -371,6 +393,8 @@ export const DEFAULT_CONFIG: PpmConfig = {
     mode: "quick",
   },
   log_level: DEFAULT_LOG_LEVEL,
+  // Read back by `ppm config get` and the generic setter; never written by `save()`.
+  update_channel: DEFAULT_UPDATE_CHANNEL,
   feature_intros: {},
   voice_message: {
     review_before_send: true, transcript_fix: { ...DEFAULT_TRANSCRIPT_FIX }, learn_auto_vocabulary: true, learn_from_cleanup: true, learn_from_chat: true,
@@ -378,6 +402,25 @@ export const DEFAULT_CONFIG: PpmConfig = {
   },
   web_browser: { ...DEFAULT_WEB_BROWSER_SETTINGS },
 };
+
+/**
+ * Every top-level key of `PpmConfig`: the config rows `load()` reads into it. Not `DEFAULT_CONFIG`'s
+ * keys, which leave out the switches that stay absent until the user decides (`agent_org`,
+ * `smart_approvals`…) — loading only those dropped every such choice at each restart. `satisfies`
+ * makes a key added to `PpmConfig` without an entry here, or an entry that is no key of it, a type error.
+ */
+export const PPM_CONFIG_KEYS = {
+  device_name: true, port: true, host: true, theme: true, auth: true, projects: true, ai: true,
+  telegram: true, ntfy: true, clawbot: true, notifications: true, cloud_url: true, query_audit: true,
+  session_trace: true, tunnel: true, share_host: true, android: true, assistant: true, log_level: true,
+  update_channel: true, feature_intros: true, remembered_approvals: true, smart_approvals: true,
+  hard_limits_in_bypass: true, agent_org: true, voice_message: true, web_browser: true,
+} as const satisfies Record<keyof PpmConfig, true>;
+
+/** Whether a config row's key is a key of `PpmConfig` (own keys only: never `toString` and the like). */
+export function isPpmConfigKey(key: string): key is keyof PpmConfig {
+  return Object.hasOwn(PPM_CONFIG_KEYS, key);
+}
 
 const VALID_TYPES = ["agent-sdk", "cli", "mock"] as const;
 const VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -534,19 +577,19 @@ export function sanitizeConfig(config: PpmConfig): boolean {
       config.ai.providers.codex = {
         type: "cli",
         cli_command: "codex",
-        permission_mode: "bypassPermissions",
+        permission_mode: "acceptEdits",
       };
     } else if (config.ai.default_provider === "antigravity") {
       config.ai.providers.antigravity = {
         type: "cli",
         cli_command: "agy",
-        permission_mode: "bypassPermissions",
+        permission_mode: "acceptEdits",
       };
     } else if (config.ai.default_provider === "cursor") {
       config.ai.providers.cursor = {
         type: "cli",
         cli_command: "cursor-agent",
-        permission_mode: "bypassPermissions",
+        permission_mode: "acceptEdits",
       };
     } else {
       config.ai.providers[config.ai.default_provider] =

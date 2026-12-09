@@ -29,7 +29,7 @@ export function managerTableRows(projects: ReadonlyArray<{ name: string }>, mana
 const MODE_LABELS: Record<string, string> = {
   plan: "Plan",
   default: "Ask",
-  acceptEdits: "Accept edits",
+  acceptEdits: "Smart",
   bypassPermissions: "Bypass permissions",
 };
 
@@ -41,7 +41,7 @@ export function managerModeLabel(mode: string): string {
 export const MANAGER_MODE_OPTIONS: ReadonlyArray<{ id: ManagerMode; label: string }> = [
   { id: "plan", label: "Plan" },
   { id: "default", label: "Ask" },
-  { id: "acceptEdits", label: "Accept edits" },
+  { id: "acceptEdits", label: "Smart" },
   { id: "bypassPermissions", label: "Bypass permissions" },
 ];
 

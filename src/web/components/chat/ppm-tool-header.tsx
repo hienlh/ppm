@@ -6,7 +6,7 @@
  */
 import { useRef, useState } from "react";
 import { toast } from "sonner";
-import { BookOpen, CalendarClock, ClipboardList, History, ListTodo, Loader2, Palette, Search, Send, Sparkles, Users, Wrench } from "@/lib/icons";
+import { BookOpen, CalendarClock, ClipboardList, History, ListTodo, Loader2, Palette, Search, Send, ShieldCheck, Sparkles, Users, Wrench } from "@/lib/icons";
 import { openJournal } from "@/lib/journal/open-journal";
 import { cn } from "@/lib/utils";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
@@ -28,6 +28,7 @@ const CHIPS: Record<PpmToolIcon, { Icon: React.ElementType; cls: string }> = {
   assistant: { Icon: Sparkles, cls: "bg-accent-2/15 text-accent-2" },
   design: { Icon: Palette, cls: "bg-accent-2/15 text-accent-2" },
   org: { Icon: Users, cls: "bg-accent-2/15 text-accent-2" },
+  mode: { Icon: ShieldCheck, cls: "bg-warning/15 text-warning" },
   journal: { Icon: BookOpen, cls: "bg-accent-wash text-primary" },
   spec: { Icon: ClipboardList, cls: "bg-accent-wash text-primary" },
   tool: { Icon: Wrench, cls: "bg-panel-2 text-text-2" },

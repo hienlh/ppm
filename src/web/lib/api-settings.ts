@@ -155,8 +155,9 @@ export function exchangeOAuthCode(code: string, state: string): Promise<AccountI
   return api.post<AccountInfo>("/api/accounts/oauth/exchange", { code, state });
 }
 
-export function getAllAccountUsages(): Promise<AccountUsageEntry[]> {
-  return api.get<AccountUsageEntry[]>("/api/accounts/usage");
+/** `refresh` asks Anthropic for every account before answering (Settings' refresh button); otherwise the stored readings. */
+export function getAllAccountUsages(opts?: { refresh?: boolean }): Promise<AccountUsageEntry[]> {
+  return api.get<AccountUsageEntry[]>(opts?.refresh ? "/api/accounts/usage?refresh=1" : "/api/accounts/usage");
 }
 
 export interface UsageSnapshot {

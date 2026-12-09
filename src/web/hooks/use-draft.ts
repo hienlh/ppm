@@ -4,7 +4,9 @@ import type { ReplyReference } from "../../shared/chat-reply";
 import type { TurnReference } from "../../shared/chat-turn-ref";
 import { decodeMessageBlocks, encodeMessageBlocks } from "../../shared/chat-message-blocks";
 import { getPrepare } from "@/lib/new-chat-prepare-client";
+import { chatDraftStorageKey } from "@/lib/new-chat-draft-discard";
 import { parseStoredVoiceDraft, type StoredVoiceDraft } from "../../shared/voice-draft";
+import { isNewChatDraftId, newChatDraftId } from "../../shared/new-chat-draft";
 
 export interface DraftAttachment {
   name: string;
@@ -47,7 +49,7 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
   // The server save is debounced and can fail while offline. Keep the visible
   // composer's draft in this browser tab too, including across a recovery reload.
   const keyForSession = useCallback((id: string | null) =>
-    `ppm-chat-draft:${JSON.stringify([projectName, tabId ?? null, id ?? "__new__"])}`, [projectName, tabId]);
+    chatDraftStorageKey(projectName, tabId ?? null, id), [projectName, tabId]);
   const localKey = keyForSession(sessionId);
   const readLocalDraft = (key: string): DraftState | null => {
     try {
@@ -70,7 +72,9 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
   const editRevision = useRef(0);
   sessionRef.current = sessionId;
 
-  const effectiveId = sessionId ?? "__new__";
+  // A tab with no session keeps a draft of its own on the server (`new-chat-draft.ts`).
+  const newDraftId = newChatDraftId(tabId);
+  const effectiveId = sessionId ?? newDraftId;
 
   // Load draft on mount / session change
   useEffect(() => {
@@ -99,7 +103,7 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
     const fetchFromServer = () => api.get<DraftResult | null>(
       `${projectUrl(projectName)}/chat/drafts/${encodeURIComponent(effectiveId)}`,
     );
-    // A sessionless tab's `/chat/prepare` already read the `__new__` draft; joining it
+    // A sessionless tab's `/chat/prepare` already read the tab's new-chat draft; joining it
     // (rather than also GETting) only falls back to the plain fetch when the prepare
     // request itself failed — a `draft: null` inside a settled response means "no draft"
     // and is used as-is, the same as the GET path's own null case below.
@@ -137,7 +141,7 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
         sessionStorage.setItem(localKeyRef.current, JSON.stringify({ content: storedContent, attachments: attachments ?? [], voice }));
       } catch { /* Storage may be unavailable; the server draft still applies. */ }
       if (timerRef.current) clearTimeout(timerRef.current);
-      const id = sessionRef.current ?? "__new__";
+      const id = sessionRef.current ?? newDraftId;
       timerRef.current = setTimeout(() => {
         api
           .put(
@@ -147,7 +151,7 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
           .catch(() => {});
       }, 1000);
     },
-    [projectName],
+    [projectName, newDraftId],
   );
 
   /**
@@ -161,6 +165,20 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
   const cancelPendingSave = useCallback(() => {
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = undefined;
+  }, []);
+
+  /**
+   * Let go of the loaded draft, leaving the server row and this tab's stored copy as they are.
+   *
+   * Called when a new tab's first send takes the composer's text. That send clears its draft
+   * only once the message reaches a socket, so until then the loaded draft would still be
+   * handed back as the composer's `initialValue` — and a failed send refilled the emptied
+   * composer with it before giving the message back, which put the text in twice (ppm/45).
+   */
+  const forgetLoaded = useCallback(() => {
+    ++editRevision.current;
+    recoveryRef.current.draft = null;
+    setDraft(null);
   }, []);
 
   // Only explicit create/fork transitions move the unsent draft. Picking an
@@ -184,8 +202,8 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
    * `draftId` names the draft the message was composed under. The first send of a
    * new tab creates the session and only then sends, so by the time the send
    * happens `sessionRef` already points at the new session while the draft still
-   * lives under `__new__` — deleting by the current session id would leave it
-   * behind and restore it into the next new tab.
+   * lives under the tab's new-chat id (`__new__:<tabId>`) — deleting by the current
+   * session id would leave it behind and restore it if the tab is opened again.
    */
   const clear = useCallback((draftId?: string) => {
     ++editRevision.current;
@@ -193,15 +211,15 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
     recoveryRef.current.draft = null;
     try {
       sessionStorage.removeItem(localKeyRef.current);
-      if (draftId) sessionStorage.removeItem(keyForSession(draftId === "__new__" ? null : draftId));
+      if (draftId) sessionStorage.removeItem(keyForSession(isNewChatDraftId(draftId) ? null : draftId));
     } catch { /* Storage unavailable. */ }
     if (timerRef.current) clearTimeout(timerRef.current);
-    const id = draftId ?? sessionRef.current ?? "__new__";
+    const id = draftId ?? sessionRef.current ?? newDraftId;
     api
       .del(`${projectUrl(projectName)}/chat/drafts/${encodeURIComponent(id)}`)
       .catch(() => {});
     setDraft(null);
-  }, [projectName, keyForSession]);
+  }, [projectName, keyForSession, newDraftId]);
 
   // Cleanup timer on unmount
   useEffect(() => {
@@ -210,5 +228,5 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
     };
   }, []);
 
-  return { draft: draftKey === localKey ? draft : null, draftLoading: loading || draftKey !== localKey, saveDraft: save, clearDraft: clear, cancelPendingSave, moveDraft };
+  return { draft: draftKey === localKey ? draft : null, draftLoading: loading || draftKey !== localKey, saveDraft: save, clearDraft: clear, cancelPendingSave, moveDraft, forgetLoadedDraft: forgetLoaded };
 }

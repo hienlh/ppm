@@ -5,10 +5,24 @@
  */
 import type { OrgRuleChange, OrgRuleScopeKind } from "./org.ts";
 
-/** A layer holds at most this many bytes of text; a save past it is refused. */
+/** A layer holds at most this many bytes of text; a save past it is refused. The project layer is larger (below). */
 export const ORG_RULES_LAYER_MAX_BYTES = 4 * 1024;
-/** What one chat receives, merged, is at most this many bytes; a save that would push any chat past it is refused. */
-export const ORG_RULES_MERGED_MAX_BYTES = 16 * 1024;
+/**
+ * The project layer holds up to 16 KB: it is also the project's `.ppm/manager.md`, which allowed
+ * 16 KB before the org chart existed, so a manager's rules are never cut to fit.
+ */
+export const ORG_RULES_PROJECT_LAYER_MAX_BYTES = 16 * 1024;
+/**
+ * What one chat receives, merged, is at most this many bytes; a save that would push any chat past
+ * it is refused. Room for one full 16 KB layer (the manager's project layer, or the manager's
+ * reports layer an agent receives) and the four 4 KB layers around it.
+ */
+export const ORG_RULES_MERGED_MAX_BYTES = 32 * 1024;
+
+/** The most a layer of this kind may hold. */
+export function orgRulesLayerMaxBytes(kind: OrgRuleScopeKind): number {
+  return kind === "project" ? ORG_RULES_PROJECT_LAYER_MAX_BYTES : ORG_RULES_LAYER_MAX_BYTES;
+}
 /** History rows kept per layer; older ones are dropped as new ones are written. */
 export const ORG_RULES_HISTORY_KEEP = 200;
 /** History rows an answer carries. */
@@ -61,6 +75,8 @@ export interface OrgRulesLayerView {
   accepted: string;
   lines: number;
   bytes: number;
+  /** The most this layer may hold (16 KB for the project layer and the manager's reports layer, else 4 KB). */
+  maxBytes: number;
   held: OrgRulesHeldChange | null;
   lastChange: OrgRulesLastChange | null;
 }

@@ -16,13 +16,16 @@ import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { CURSOR_SIZES, type RemoteDesktopCursorSize } from "./remote-desktop-cursor-size";
 import { fitLocalMode, localScreenSize, resolutionChoices } from "./remote-desktop-resolution-list";
-import type { HostMode } from "./use-remote-desktop-readiness";
+import type { HostMode } from "./remote-viewer-host-types";
+import type { RemoteViewerMenuAction } from "./remote-viewer-contract";
 
 export interface RemoteDesktopMobileSettingsProps {
   statsVisible: boolean;
   onToggleStats: () => void;
   showCursor: boolean;
   onSetShowCursor: (show: boolean) => void;
+  /** False when the host cannot switch its pointer: the row is not offered. */
+  cursorToggle?: boolean;
   /** Size of the virtual cursor drawn in Mouse mode. */
   cursorSize: RemoteDesktopCursorSize;
   onSetCursorSize: (size: RemoteDesktopCursorSize) => void;
@@ -50,10 +53,16 @@ export interface RemoteDesktopMobileSettingsProps {
   recordingSupported: boolean;
   onToggleRecording: () => void;
   onScreenshot: () => void;
+  /** The host's own items, after the screenshot and recording ones. */
+  menuActions?: RemoteViewerMenuAction[];
+  /** See `RemoteViewerHost.onPrivacyUnavailable`. */
+  onPrivacyUnavailable?: () => void;
+  /** See `RemoteViewerHost.menuNote`. */
+  menuNote?: string | null;
 }
 
 function SettingRow({
-  icon, label, hint, checked, onToggle, testId, disabled,
+  icon, label, hint, checked, onToggle, testId, disabled, dimmed,
 }: {
   icon: React.ReactNode;
   label: string;
@@ -62,6 +71,8 @@ function SettingRow({
   onToggle: () => void;
   testId: string;
   disabled?: boolean;
+  /** Looks disabled but still answers a tap (the host explains why it is unavailable). */
+  dimmed?: boolean;
 }) {
   return (
     <button
@@ -69,9 +80,13 @@ function SettingRow({
       role="switch"
       aria-checked={checked}
       disabled={disabled}
+      aria-disabled={dimmed ? true : undefined}
       onClick={onToggle}
       data-testid={testId}
-      className="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-white/80 active:bg-white/10 disabled:opacity-50"
+      className={cn(
+        "flex min-h-11 w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-white/80 active:bg-white/10 disabled:opacity-50",
+        dimmed && "opacity-50",
+      )}
     >
       <span className="shrink-0 opacity-80">{icon}</span>
       <span className="min-w-0 flex-1">
@@ -98,12 +113,12 @@ function SettingRow({
 }
 
 export function RemoteDesktopMobileSettings({
-  statsVisible, onToggleStats, showCursor, onSetShowCursor, cursorSize, onSetCursorSize,
+  statsVisible, onToggleStats, showCursor, onSetShowCursor, cursorToggle = true, cursorSize, onSetCursorSize,
   clipboardEnabled, onSetClipboardEnabled,
   audioOn, audioReason, onSetAudioOn,
   privacyOn, privacyReason, onSetPrivacyOn,
   hostModes, hostModeId, hostOriginalModeId, onSetHostMode, canResizeHost, resolutionError,
-  recording, recordingSupported, onToggleRecording, onScreenshot,
+  recording, recordingSupported, onToggleRecording, onScreenshot, menuActions, onPrivacyUnavailable, menuNote,
 }: RemoteDesktopMobileSettingsProps) {
   const resolutions = useMemo(() => resolutionChoices(hostModes), [hostModes]);
   const localScreen = useMemo(() => localScreenSize(), []);
@@ -123,14 +138,14 @@ export function RemoteDesktopMobileSettings({
         onToggle={onToggleStats}
         testId="remote-desktop-mobile-stats-toggle"
       />
-      <SettingRow
+      {cursorToggle && <SettingRow
         icon={<MousePointer2 className="size-4" />}
         label="Show remote cursor"
         hint="Restarts the stream"
         checked={showCursor}
         onToggle={() => onSetShowCursor(!showCursor)}
         testId="remote-desktop-mobile-cursor-toggle"
-      />
+      />}
       <div className="flex items-center gap-3 px-3 py-1.5 text-white/80" data-testid="remote-desktop-mobile-cursor-size">
         <span className="min-w-0 flex-1 truncate text-xs">Pointer size (Mouse mode)</span>
         <div className="flex shrink-0 gap-1" role="radiogroup" aria-label="Pointer size">
@@ -177,8 +192,9 @@ export function RemoteDesktopMobileSettings({
         label="Privacy mode"
         hint={privacyReason ?? "Blocks the host's own keyboard and mouse"}
         checked={privacyOn}
-        disabled={privacyReason !== null && !privacyOn}
-        onToggle={() => onSetPrivacyOn(!privacyOn)}
+        disabled={privacyReason !== null && !privacyOn && !onPrivacyUnavailable}
+        dimmed={privacyReason !== null && !privacyOn && !!onPrivacyUnavailable}
+        onToggle={() => (privacyReason !== null && !privacyOn && onPrivacyUnavailable ? onPrivacyUnavailable() : onSetPrivacyOn(!privacyOn))}
         testId="remote-desktop-mobile-privacy-toggle"
       />
       {/* A scrolling list of chips rather than a select: a native `<select>` on a phone opens
@@ -253,6 +269,20 @@ export function RemoteDesktopMobileSettings({
             ? <><Square className="size-4 text-red-500" /> Stop recording</>
             : <><Circle className="size-4 opacity-80" /> Start recording</>}
         </button>
+      )}
+      {menuActions?.map((a) => (
+        <button
+          key={a.id}
+          type="button"
+          onClick={a.onSelect}
+          data-testid={`remote-desktop-mobile-action-${a.id}`}
+          className="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-xs text-white/80 active:bg-white/10"
+        >
+          <span className="opacity-80">{a.icon}</span> {a.label}
+        </button>
+      ))}
+      {menuNote && (
+        <p className="px-3 py-1.5 text-[11px] text-white/50" data-testid="remote-desktop-mobile-menu-note">{menuNote}</p>
       )}
     </div>
   );

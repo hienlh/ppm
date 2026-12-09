@@ -27,7 +27,11 @@ export interface AccountsData {
   refreshing: boolean;
   /** Accounts whose utilisation changed on the last refresh — briefly highlighted. */
   flashIds: Set<string>;
-  reload: () => Promise<void>;
+  /**
+   * Read what the server has. `refresh` (the refresh button) has it ask Anthropic for every account first, and
+   * shows as refreshing until those numbers are in, however long that takes.
+   */
+  reload: (opts?: { refresh?: boolean }) => Promise<void>;
   /** Switch an account on or off, reloading when it lands. Resolves to an error message, or null. */
   toggle: (id: string, status: string) => Promise<string | null>;
   /** Account whose switch is mid-flight, or null. */
@@ -65,8 +69,9 @@ export function useAccountsData(enabled = true): AccountsData {
   const prevUsages = useRef<AccountUsageEntry[]>(lastLoaded.usages ?? []);
   const flashTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
-  const reload = useCallback(async () => {
-    const isRefresh = prevUsages.current.length > 0;
+  const reload = useCallback(async (opts?: { refresh?: boolean }) => {
+    const askAnthropic = opts?.refresh === true;
+    const isRefresh = askAnthropic || prevUsages.current.length > 0;
     if (isRefresh) setRefreshing(true);
     else setInitialLoading(true);
 
@@ -88,16 +93,21 @@ export function useAccountsData(enabled = true): AccountsData {
     };
 
     const landed = Promise.all([
-      getAllAccountUsages().then(applyUsages),
+      getAllAccountUsages({ refresh: askAnthropic }).then(applyUsages),
       getAccounts().then((a) => { lastLoaded.accounts = a; setAccounts(a); }),
       getActiveAccount().then((active) => {
         lastLoaded.activeAccountId = active?.id ?? null;
         setActiveAccountId(lastLoaded.activeAccountId);
       }),
     ].map((p) => p.catch(() => {})));
-    let waited: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([landed, new Promise<void>((done) => { waited = setTimeout(done, LOAD_WAIT_MS); })]);
-    clearTimeout(waited);
+    if (askAnthropic) {
+      // The person asked for new numbers: keep spinning until they are in (or the request fails).
+      await landed;
+    } else {
+      let waited: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([landed, new Promise<void>((done) => { waited = setTimeout(done, LOAD_WAIT_MS); })]);
+      clearTimeout(waited);
+    }
 
     setInitialLoading(false);
     setRefreshing(false);

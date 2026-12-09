@@ -20,6 +20,8 @@ import { TURN_ID_RE } from "../../shared/session-turn-ids";
 import { fileBrowserPathFromLocation } from "../../shared/file-browser-target";
 import { cardFileIdFromLocation } from "../../shared/card-files";
 import { useCardFileViewer } from "@/stores/card-file-viewer-store";
+import { useRulesChangeViewer } from "@/stores/rules-change-viewer-store";
+import { rulesChangeCardIdFromLocation } from "../../shared/rules-change-review";
 import { openFileBrowserAt } from "@/lib/file-browser-locate";
 
 // ---------------------------------------------------------------------------
@@ -50,6 +52,8 @@ export interface UrlState {
   filesPath?: string | null;
   /** `/card-file/<id>` (a report card's file, from Telegram or the card): the viewer opens over the app. */
   cardFileId?: string | null;
+  /** `/rules-change/<card id>` (a Telegram rules card too long to approve there): that card opens over the app. */
+  rulesChangeCardId?: string | null;
 }
 
 /** A task id as the server mints them (`TASK_ID_PATTERN` in the task routes). */
@@ -97,6 +101,8 @@ export function parseUrlState(location: Pick<Location, "pathname" | "search"> = 
   if (filesPath) return { projectName: null, tabType: null, tabIdentifier: null, openChat: null, assistant: null, filesPath };
   const cardFileId = cardFileIdFromLocation(path);
   if (cardFileId) return { projectName: null, tabType: null, tabIdentifier: null, openChat: null, assistant: null, cardFileId };
+  const rulesChangeCardId = rulesChangeCardIdFromLocation(path);
+  if (rulesChangeCardId) return { projectName: null, tabType: null, tabIdentifier: null, openChat: null, assistant: null, rulesChangeCardId };
 
   const match = path.match(/^\/project\/([^/]+)(?:\/([^/]+)(\/.*)?)?/);
   if (!match) return { projectName: null, tabType: null, tabIdentifier: null, openChat, assistant: null };
@@ -339,6 +345,16 @@ export function openFileBrowserFromAddress(path: string): void {
 export function openCardFileFromAddress(id: string): void {
   window.history.replaceState(null, "", "/");
   useCardFileViewer.getState().open(id);
+}
+
+/**
+ * Opens the rules card a `/rules-change/<card id>` address names (the link on a Telegram card whose
+ * change is too long to approve there): the card with the whole change and Approve / Revert, over
+ * the app. The address names no workspace, so it is dropped once the card is open.
+ */
+export function openRulesChangeFromAddress(cardId: string): void {
+  window.history.replaceState(null, "", "/");
+  useRulesChangeViewer.getState().open(cardId);
 }
 
 /** Auto-open or focus a tab based on URL state */

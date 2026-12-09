@@ -1,13 +1,16 @@
 /**
  * Settings → PPM Assistant → Manager chats: one row per project — its manager chat, mode, rules,
  * Telegram detail and digest switch — the default mode for new manager chats, and the template
- * new rules files start from. A chat's own mode is changed in its composer; only the default
- * for new ones is set here. The list follows `assistant:managers_changed`.
+ * new rules files start from, and whether every rule change an AI makes waits for the user. A
+ * chat's own mode is changed in its composer; only the default for new ones is set here. The list
+ * follows `assistant:managers_changed`.
  */
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Loader2, Pencil, Users } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
+import { TEXT_BUTTON } from "@/lib/control-size";
+import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { refreshManagerChats, useManagerChats } from "@/hooks/use-manager-chats";
 import { useProjectStore } from "@/stores/project-store";
@@ -25,12 +28,17 @@ import { MANAGER_GRID, ManagerChatRow, type ManagerRowActions } from "./manager-
 import { AssignManagerDialog } from "./assign-manager-dialog";
 import { ManagerRulesDialog } from "./manager-rules-dialog";
 import { ManagerTemplateDialog } from "./manager-template-dialog";
+import { useAssistantSettingsTab } from "../assistant-settings-tab-store";
 import { ManagerSpecHistoryDialog } from "./manager-spec-history-dialog";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const HEAD = "hidden px-3.5 py-2 text-[11px] font-semibold uppercase tracking-wider text-text-subtle";
 
-interface Defaults { mode: ManagerMode; template: string; builtIn: string }
+interface Defaults { mode: ManagerMode; template: string; builtIn: string; rulesWait: boolean }
+
+export const RULES_APPROVAL_LABEL = "AI rule changes wait for my approval";
+const RULES_APPROVAL_ON = "Every change an AI makes to rules (a manager's rules file, an agent's layers, a new agent's first rules) waits for you on a card, here and on Telegram. Nothing changes until you approve it.";
+const RULES_APPROVAL_OFF = "Off: PPM judges each change itself. With the agent team on, a change is in force at once and you get a note; only a new line that orders an action in rules other chats read waits for you.";
 
 export function AssistantManagerChatsSection() {
   const managers = useManagerChats();
@@ -45,15 +53,42 @@ export function AssistantManagerChatsSection() {
   const [editingTemplate, setEditingTemplate] = useState(false);
   const [specHistory, setSpecHistory] = useState<string | null>(null);
 
+  // A rules card asked for one project's rules: open its dialog, where the held change waits.
+  const rulesProject = useAssistantSettingsTab((s) => s.rulesProject);
+  useEffect(() => {
+    if (!rulesProject) return;
+    setEditingRules(rulesProject);
+    useAssistantSettingsTab.getState().setRulesProject(null);
+  }, [rulesProject]);
+
   useEffect(() => {
     // Each visit asks again: whether a chat's tools still wait for its next start is not announced.
     void refreshManagerChats();
     let live = true;
     getAssistantSettings()
-      .then((r) => { if (live) setDefaults({ mode: r.settings.manager_default_mode, template: r.settings.manager_template, builtIn: r.managerTemplateBuiltIn ?? "" }); })
+      .then((r) => {
+        if (live) {
+          setDefaults({
+            mode: r.settings.manager_default_mode, template: r.settings.manager_template, builtIn: r.managerTemplateBuiltIn ?? "",
+            rulesWait: r.settings.rule_changes_need_approval !== false,
+          });
+        }
+      })
       .catch((e) => toast.error("Could not load the Assistant's settings", { description: errorText(e) }));
     return () => { live = false; };
   }, []);
+
+  const saveRulesWait = async (on: boolean) => {
+    setBusy("rules-approval");
+    try {
+      const r = await patchAssistantSettings({ rule_changes_need_approval: on });
+      setDefaults((d) => (d ? { ...d, rulesWait: r.settings.rule_changes_need_approval !== false } : d));
+    } catch (e) {
+      toast.error("Could not save the setting", { description: errorText(e) });
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const saveMode = async (mode: ManagerMode) => {
     try {
@@ -110,12 +145,18 @@ export function AssistantManagerChatsSection() {
         ))}
         <SettingLine
           label="Template for new manager rules"
-          note="Copied into .ppm/manager.md when a project gets a manager chat. The manager may tighten its rules; loosening them waits for you."
+          note="Copied into .ppm/manager.md when a project gets a manager chat. The manager may propose changes to its rules; the switch below decides whether they wait for you."
         >
-          <Button variant="outline" size="sm" className="min-h-11 gap-1 md:min-h-8" disabled={!defaults} onClick={() => setEditingTemplate(true)}>
+          <Button variant="outline" size="sm" className={TEXT_BUTTON} disabled={!defaults} onClick={() => setEditingTemplate(true)}>
             <Pencil className="size-3.5" />Edit template
           </Button>
         </SettingLine>
+        <div data-testid="assistant-rules-approval">
+          <SettingLine label={RULES_APPROVAL_LABEL} note={defaults?.rulesWait === false ? RULES_APPROVAL_OFF : RULES_APPROVAL_ON}>
+            <Switch aria-label={RULES_APPROVAL_LABEL} checked={defaults?.rulesWait !== false} disabled={!defaults || busy === "rules-approval"}
+              onCheckedChange={(on) => void saveRulesWait(on)} />
+          </SettingLine>
+        </div>
       </SettingsCard>
       <p className="px-1 text-xs text-text-subtle">{RULES_GUARD_HINT}</p>
 

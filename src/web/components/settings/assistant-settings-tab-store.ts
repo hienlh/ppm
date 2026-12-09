@@ -23,9 +23,17 @@ export const ASSISTANT_SETTINGS_TABS: { id: AssistantSettingsTabId; label: strin
 export const useAssistantSettingsTab = create<{
   tab: AssistantSettingsTabId;
   setTab: (tab: AssistantSettingsTabId) => void;
+  /**
+   * A project whose manager rules dialog the Manager chats sub-tab should open (a rules card's
+   * link to its held change). The sub-tab takes it and clears it.
+   */
+  rulesProject: string | null;
+  setRulesProject: (project: string | null) => void;
 }>((set) => ({
   tab: "general",
   setTab: (tab) => set({ tab }),
+  rulesProject: null,
+  setRulesProject: (rulesProject) => set({ rulesProject }),
 }));
 
 /** Ids no longer in the rail, and the pane plus sub-tab each one moved to. */

@@ -5,6 +5,7 @@
  * Mounted only while open. A search starts afresh each time it opens; the list itself comes from
  * the project's shared session store, so opening it costs no request of its own.
  */
+import { insideKeyboardOwner } from "@/lib/keyboard-owner";
 import { usePanelStore } from "@/stores/panel-store";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Loader2, RefreshCw, Search, Pencil, Check, X, Pin, PinOff, Trash2, Bot, Tags, CalendarX2 } from "@/lib/icons";
@@ -238,6 +239,8 @@ export function ChatHistoryPanel({ tabId, projectName, sessionId, onSelectSessio
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      // A digit typed into a remote desktop viewer is the machine's, not a tag.
+      if (insideKeyboardOwner(e.target)) return;
       const num = parseInt(e.key);
       if (num >= 1 && num <= projectTags.length && sessionId) {
         const tag = projectTags[num - 1];

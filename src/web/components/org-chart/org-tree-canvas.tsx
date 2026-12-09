@@ -13,9 +13,10 @@ import {
 import { OrgTreeView, type NodeDragProps } from "./org-tree-view";
 import type { OrgNode, OrgTreeModel } from "@/lib/org/org-tree";
 
-export function OrgTreeCanvas({ model, showChats, selectedId, onSelect, fitKey, dragPropsFor }: {
+export function OrgTreeCanvas({ model, openChats, onToggleChats, selectedId, onSelect, fitKey, dragPropsFor }: {
   model: OrgTreeModel;
-  showChats: boolean;
+  openChats: ReadonlySet<string>;
+  onToggleChats: (id: string) => void;
   selectedId: string | null;
   onSelect: (id: string | null) => void;
   fitKey: string;
@@ -70,7 +71,7 @@ export function OrgTreeCanvas({ model, showChats, selectedId, onSelect, fitKey, 
 
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || (e.target as HTMLElement).closest("[data-org-node], [data-org-controls]")) return;
+    if (e.button !== 0 || (e.target as HTMLElement).closest("[data-org-node], [data-org-controls], [data-org-chats-pill]")) return;
     drag.current = { x: e.clientX, y: e.clientY, moved: false };
     e.currentTarget.setPointerCapture(e.pointerId);
   };
@@ -112,7 +113,7 @@ export function OrgTreeCanvas({ model, showChats, selectedId, onSelect, fitKey, 
         className="absolute left-0 top-0 w-max origin-top-left p-1"
         style={{ transform: `translate(${t.x}px, ${t.y}px) scale(${t.scale})` }}
       >
-        <OrgTreeView model={model} showChats={showChats} selectedId={selectedId} onSelect={onSelect} dragPropsFor={dragPropsFor} />
+        <OrgTreeView model={model} openChats={openChats} onToggleChats={onToggleChats} selectedId={selectedId} onSelect={onSelect} dragPropsFor={dragPropsFor} />
       </div>
       <div data-org-controls="" className="absolute bottom-3 right-3 flex items-center gap-0.5 rounded-full border border-border bg-panel px-1 py-0.5 shadow-sm">
         <button type="button" className={ICON_BUTTON} aria-label="Zoom out" onClick={() => zoomFromCenter(1 / ZOOM_STEP)}><ZoomOut /></button>
