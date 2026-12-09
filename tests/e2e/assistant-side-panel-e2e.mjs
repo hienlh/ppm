@@ -189,6 +189,15 @@ try {
       pass("desktop", "the head's line meets the tab bar's", `y=${headLine}`);
       const g = await chipRowGaps(page);
       assert.deepEqual([g.chipHeight, g.above, g.below], [28, 8, 8], `a 28px chip, 8px above and below it on a desktop (${JSON.stringify(g)})`);
+      // "PPM has new features" (no answers seeded here) opens beside the panel, never over it.
+      const tour = page.locator('aside[aria-label="PPM guided tour"]');
+      await tour.waitFor({ timeout: 15000 });
+      await until("the tour card sits left of the panel", async () => {
+        const t = await tour.boundingBox(), d = await page.locator(DOCK).boundingBox();
+        return !!t && !!d && t.x + t.width <= d.x + 0.5;
+      }, 5000);
+      await shot(page, "desktop-1b-tour-beside-panel");
+      pass("desktop", "the new-features card opens left of the side panel, not over it");
       pass("desktop", "the manager chip row's chip is 28px, 8px off both lines", JSON.stringify(g));
     }
 
@@ -206,6 +215,10 @@ try {
       const editorLine = await tabBarLine(page, stripBox.x - 30);
       const stripLine = await borderLine(page, "[data-assistant-dock-strip-head]");
       assert.equal(stripLine, editorLine, `the strip's line continues the tab bar's (${stripLine} vs ${editorLine})`);
+      await until("the tour card sits left of the strip", async () => {
+        const t = await page.locator('aside[aria-label="PPM guided tour"]').boundingBox();
+        return !t || t.x + t.width <= stripBox.x + 0.5;
+      }, 5000);
     }
     await shot(page, "desktop-2-hidden");
     pass("desktop", "Ctrl+J hides it to a 36px strip with the count; the status pill counts too");
