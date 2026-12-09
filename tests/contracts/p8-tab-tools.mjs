@@ -139,7 +139,15 @@ await runPaired("AI tab tools",async kit=>{
   assert.ok(first.migrated,"a new Codex chat is renamed to its thread during the first turn");
   // Only the tools ppm-rs serves so far are compared (the rest land with their own slices and this list widens with them).
   const SERVED=["open_file","open_preview","open_url","open_branch_review","read_terminal","run_in_terminal","list_session_turns","read_session_turns"];
-  const only=r=>({...r,listed:r.listed.filter(n=>SERVED.includes(n))});
+  // Tools only ppm-rs has (docs/deviations.md: list_tabs and close_tabs, ppm/64; ppm_logs_search, ppm/85) are left out of the
+  // registration the two sides compare; Rust is checked to register every one of them.
+  const RUST_ONLY=["list_tabs","close_tabs","ppm_logs_search"];
+  const only=r=>{
+    const enabled=r.registration?.enabled_tools;
+    if(label==="rust")assert.ok(Array.isArray(enabled)&&RUST_ONLY.every(n=>enabled.includes(n)),"ppm-rs registers its own tab tools: "+JSON.stringify(enabled));
+    const registration=Array.isArray(enabled)?{...r.registration,enabled_tools:enabled.filter(n=>!RUST_ONLY.includes(n))}:r.registration;
+    return {...r,registration,listed:r.listed.filter(n=>SERVED.includes(n))};
+  };
   const reported=only(JSON.parse(first.text));
   rec("codex: registration, listing and calls across the rename",{reported,asked:first.asked,renamed:first.migrated!==codexChat});
   assert.equal(reported.calls.length,3,first.text);

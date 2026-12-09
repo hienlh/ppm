@@ -504,9 +504,9 @@ async function runMcpTurn(side, line, onCard = () => true) {
   return normalized;
 }
 
-async function compareMcp(label, line, onCard = () => true) {
-  const ts = await runMcpTurn("ts", line, onCard);
-  const rs = await runMcpTurn("rs", line, onCard);
+async function compareMcp(label, line, onCard = () => true, adjust = (r) => r) {
+  const ts = adjust(await runMcpTurn("ts", line, onCard), "ts");
+  const rs = adjust(await runMcpTurn("rs", line, onCard), "rs");
   const okMcp = ts.results.length > 0 && rs.results.length > 0 && ts.errors.length === 0 && rs.errors.length === 0
     && JSON.stringify(ts) === JSON.stringify(rs);
   check(
@@ -519,7 +519,24 @@ async function compareMcp(label, line, onCard = () => true) {
 
 // settings_get on entire "voice" and "tools" areas matches TS==Rust byte-for-byte
 await compareMcp("MCP settings_get area=voice TS==Rust", `get ${JSON.stringify({ area: "voice" })}`);
-await compareMcp("MCP settings_get area=tools TS==Rust", `get ${JSON.stringify({ area: "tools" })}`);
+// Tools only ppm-rs has (docs/deviations.md: list_tabs and close_tabs, ppm/64; ppm_logs_search, ppm/85) are left out of the
+// area the two sides compare; Rust is checked to list every one of them.
+const RUST_ONLY_TOOL_KEYS = ["list_tabs", "close_tabs", "ppm_logs_search"].map((t) => "ai.ppm_tools." + t);
+await compareMcp("MCP settings_get area=tools TS==Rust", `get ${JSON.stringify({ area: "tools" })}`, undefined, (r, side) => {
+  const results = r.results.map((text) => {
+    let answer;
+    try { answer = JSON.parse(text); } catch { return text; }
+    if (!Array.isArray(answer.settings)) return text;
+    if (side === "rs") {
+      const keys = answer.settings.map((x) => x.key);
+      check("ppm-rs lists its own tab tools in area=tools", RUST_ONLY_TOOL_KEYS.every((k) => keys.includes(k)), keys);
+    }
+    return JSON.stringify({ ...answer, settings: answer.settings.filter((x) => !RUST_ONLY_TOOL_KEYS.includes(x.key)) }, null, 1);
+  });
+  const out = { ...r, results };
+  Object.defineProperty(out, "_debug", { value: r._debug, enumerable: false });
+  return out;
+});
 
 // settings_get on all reconciled catalog keys (voice.cleanup_enabled, voice.learned/learning, ai.ppm_tools.*, accounts.strategy, design.instructions)
 await compareMcp(
