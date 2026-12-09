@@ -427,12 +427,32 @@ for line in sys.stdin:
                 assert "session_status" in sessions["enabled_tools"]
                 session_headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]}
                 session_defs=advertised(sessions,session_headers)
-                defs={n:session_defs[n] for n in ["send_to_session","session_status","create_session"]}
+                for name in ["send_to_session","session_status","create_session"]:
+                    session_defs[name]
+                # Every tool the server advertises is compared, so a tool one side has and the other lacks fails too.
+                defs=session_defs
                 record=Path("/scratch/paired-session-definitions")
                 if sessions["url"].split(":")[-1].startswith("8303/"):
                     record.write_text(json.dumps(defs,sort_keys=True))
                 else:
-                    assert json.loads(record.read_text())==defs
+                    rust_defs=json.loads(record.read_text())
+                    # The reference (76b70b9d1) predates ppm/96, which added to `wait` of both tools what a message does to a card of PPM's own
+                    # (withdrawn, or kept: waitingBehindCard). Compare the rest, and check the text is there, so a tool that lost it still fails.
+                    withdrawn=" When that card is one of PPM's own (a session tool's card, a database change, a vault unlock), your message withdraws it instead: nothing it asked for is done, and that session reads you and asks again if it still must. `waitingBehindCard` in the result says why your message waits instead: the card was kept (the same request was already withdrawn twice in ten minutes). Then tell the user which card holds that chat and where to answer it."
+                    for tool in ("send_to_session","create_session"):
+                        wait=rust_defs.get(tool,{}).get("inputSchema",{}).get("properties",{}).get("wait",{})
+                        if wait.get("description","").endswith(withdrawn):
+                            wait["description"]=wait["description"][:-len(withdrawn)]
+                        else:
+                            rust_defs[tool]={"missing":"the withdrawn-card text ppm-rs adds to wait"}
+                    if rust_defs!=defs:
+                        # Reported as the turn's answer: an exception here would end the fixture and leave the turn hanging.
+                        differ=sorted(n for n in set(rust_defs)|set(defs) if rust_defs.get(n)!=defs.get(n))
+                        notice("item/agentMessage/delta",{"delta":"session definitions differ: "+",".join(differ),"itemId":"a","turnId":turn})
+                        for name in differ:
+                            notice("item/agentMessage/delta",{"delta":"\n"+name+" rs="+json.dumps(rust_defs.get(name),sort_keys=True)+" ts="+json.dumps(defs.get(name),sort_keys=True),"itemId":"a","turnId":turn})
+                        done()
+                        continue
                 for arguments, expected_error in [({},False),({"session_ids":["bad!"]},True),({"session_ids":[thread]},True)]:
                     message={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_status","arguments":arguments}}
                     wire=json.dumps(message).encode()
