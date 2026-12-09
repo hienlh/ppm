@@ -13,6 +13,11 @@
 export async function answerFeatureIntrosAtStartup(answer: "on" | "off" = "off"): Promise<void> {
   const { answerFeatureIntro } = await import("../../../src/services/feature-intros.service");
   const { FEATURE_INTROS } = await import("../../../src/shared/feature-intros");
+  // Some answers ("telegram card desk", "agent org") load the Telegram bridge with a fire-and-forget
+  // import. A fixture that imports the bridge right after then got the module half-evaluated under
+  // Bun ("Cannot access 'assistantTelegramBridge' before initialization"); loaded whole first, every
+  // later import finds it done.
+  await import("../../../src/services/assistant-telegram/assistant-telegram.service");
   // PPM_FIXTURE_LEAVE_INTROS (comma-separated ids) keeps those questions unanswered, so a run can
   // show them on the "PPM has new features" screen. Only an install with a chat is asked: record
   // one before the app's first read, or that read gives them their recommended answers instead.

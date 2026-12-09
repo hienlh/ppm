@@ -16,6 +16,7 @@ import { startFakeTelegram } from "../../../helpers/fake-telegram-bot-api.ts";
 import { quoteCard, quoteTelegramMessage } from "../../../../src/services/assistant-telegram/assistant-telegram-reply-quote.ts";
 import { vaultNoticeHtml } from "../../../../src/services/assistant-telegram/assistant-telegram-db-notices.ts";
 import { deliverCardFollowup } from "../../../../src/services/assistant-cards/card-reply-followup.ts";
+import { formatCardFollowup } from "../../../../src/services/assistant-telegram/assistant-telegram-followup-format.ts";
 
 afterEach(() => turnSecretScrubber.clear());
 
@@ -164,15 +165,15 @@ describe("card follow-ups", () => {
     expect(JSON.stringify(handed)).not.toContain("CANARY");
   });
 
-  it("keep a value out of the user's reply kept beside the answer, and never hand the reply on", () => {
+  it("keep a value out of the user's reply kept beside the answer, on the card and in the Telegram quote", () => {
     turnSecretScrubber.hold("m1", [{ name: "NI", value: "CANARY-T2-reply" }]);
     let stored: unknown = null;
-    let handed: unknown = null;
+    let handed: { reply?: string; stored: { reply?: string } } | null = null;
     const card = { id: "c1", status: "answered" } as never;
     deliverCardFollowup({
       cards: { get: () => card, setFollowUp: (_id, f) => { stored = f; return true; } },
       now: () => 1,
-      sink: () => ({ send: (d) => { handed = d; } }),
+      sink: () => ({ send: (d) => { handed = d as never; } }),
     }, {
       cardId: "c1", origin: { channel: "telegram", chatId: "1" }, sessionId: "m1", text: "Done.", overflow: false, newCards: [], repliedAt: 1,
       reply: "Use NI CANARY-T2-reply for the filing",
@@ -181,7 +182,19 @@ describe("card follow-ups", () => {
     expect(stored).toMatchObject({ reply: "Use NI [vault:NI] for the filing" });
     expect(JSON.stringify(handed)).not.toContain("CANARY");
     // The words as typed stay behind; only the card's scrubbed copy travels with it.
-    expect((handed as { reply?: string }).reply).toBeUndefined();
+    expect(handed!.reply).toBeUndefined();
+    expect(handed!.stored.reply).toBe("Use NI [vault:NI] for the filing");
+    // Quoted on Telegram from that copy, and a token the user pasted (no vault value) is redacted too.
+    const html = formatCardFollowup({
+      text: "Done.", overflow: false, detail: "full", projectName: "ppm", url: null,
+      reply: `${handed!.stored.reply} and token ghp_${"a".repeat(36)}`,
+    }).html;
+    expect(html).toContain("<blockquote>Use NI [vault:NI] for the filing");
+    expect(html).not.toContain("CANARY");
+    expect(html).not.toContain(`ghp_${"a".repeat(36)}`);
+    // A title-only project keeps the user's words in PPM, as it keeps the answer.
+    const titleOnly = formatCardFollowup({ text: "Done.", overflow: false, detail: "title", projectName: "ppm", url: null, reply: "my words" }).html;
+    expect(titleOnly).not.toContain("my words");
   });
 
   it("keep a value out of the title of a new card the manager answered with, stored and handed on", () => {

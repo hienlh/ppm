@@ -197,7 +197,7 @@ and Open chat / Dismiss on another, above them on a phone. A decision that no lo
 `WAITING_CARD_KINDS` card answered, dismissed, resolved elsewhere or gone) folds to one line
 in the stream (`cards/answered-card-fold.tsx`, a list row sized by its content): title, project, how it ended ("Chose …", "OK given
 in PPM", "You replied in PPM", "Dismissed") and when, plus "manager answered" once a reply got its
-answer. Such a card also shows, folded, one line of the reply ("You: …", `followUp.reply`) and at
+answer. Such a card also shows, folded, one line of the latest reply ("You: …", `followUp.reply`) and at
 most two lines of the answer ("Manager: …", or the new card it answered with), both as plain text
 (`src/shared/plain-text-preview.ts`, built by `cards/answered-card-preview.ts`); a press opens the card whole and read-only (its status line, no buttons), scrolling just
 enough to show its last line above the footer, a second press folds it, and which ones are open is kept by card id so a card re-placed among new messages stays
@@ -2232,11 +2232,26 @@ answer used to stay in the manager chat, which a user on their phone never opens
   It is kept on the card as `card.followUp` (beside `answer`, never in a made-up one: a done report
   nobody answered keeps `answer: null`), cut to `CARD_FOLLOWUP_MAX_CHARS` = 1500, and shown under
   it in PPM. Nothing is kept or sent when the card waits again (its words were reported lost).
-  Beside it, `followUp.reply` keeps the start of the user's reply for the folded card's preview:
-  the words go from `forwardUserWords` to the tracker with the reply, are scrubbed whole by the
-  vault scrubber, then cut to plain text of `CARD_REPLY_PREVIEW_CHARS` = 160; they are never handed
-  to the Telegram bridge. The Telegram copy of the card is not edited to add the answer: the answer
-  already goes there as its own message under the card, and editing a message makes no sound.
+  Beside it, `followUp.reply` keeps the user's reply the answer is to, and `followUp.repliedAt`
+  when it was sent: the words go from `forwardUserWords` to the tracker with the reply, are
+  scrubbed whole by the vault scrubber, then cut to `CARD_FOLLOWUP_REPLY_MAX_CHARS` = 1000 (ending
+  in "…"). Each reply is a round in `card.followUps`, in the order the replies were sent and at
+  most `CARD_FOLLOWUP_ROUNDS_MAX` = 10 (`setCardFollowUp`, one transaction, keyed by the reply's
+  `clientMessageId`). The round is written the moment the reply is sent (`state: "waiting"`, from
+  the tracker's `onWaiting`), so the user sees their words before the manager has said anything;
+  the answer replaces it in place. A reply whose send failed is taken off again; one whose turn
+  stopped keeps the reply as `stopped`; one whose turn wrote nothing or that aged out becomes
+  `unanswered` (`onDropped`), and a round still `waiting` when PPM starts is set to `unanswered`,
+  since the tracker is in memory. `followUp` stays the latest answered round, so "manager
+  answered" and Telegram are unchanged by waiting rounds; a card stored before rounds were kept
+  reads its one `followUp` as its one round (`followUpRounds`). Opened, a card draws each round as
+  one box, the reply on top ("Your reply · time", plus "waiting for the manager's answer" while it
+  waits) and the answer or the note under it (`cards/card-followup-thread.tsx`); folded, it
+  previews one line of the latest reply and the answer, or "Waiting for the manager's answer". The Telegram answer quotes the card's copy of the reply above itself, at the `full`
+  detail level only, redacted again for Telegram and cut to `FOLLOWUP_REPLY_QUOTE_CHARS` = 400:
+  the words as typed never leave the tracker, only the scrubbed copy the card keeps. The Telegram
+  copy of the card is not edited to add the answer: the answer already goes there as its own
+  message under the card, and editing a message makes no sound.
 - **A turn that is stopped or fails** has no answer: its partial text is never sent or kept. That
   includes a Stop reported as a normal end: on the first turn of a fresh Claude subprocess an
   aborted turn ends with `done`, so `turn_ended` carries `outcome: "done"` with `cancelledBy` set,

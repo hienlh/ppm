@@ -18,6 +18,7 @@ import {
 } from "../../shared/assistant-cards.ts";
 import {
   casCardStatus, getCardRow, insertCardRow, listCardRows, listOpenCardRows, patchOpenCardPayload, setAnsweredCardAnswer, setCardFollowUp, setCardWake,
+  dropCardFollowUpRound,
   type CardRow, type CardWake,
 } from "./assistant-cards-db.ts";
 import { cardOkOffered } from "./card-ok-rule.ts";
@@ -78,11 +79,13 @@ export function createAssistantCards(env: CardsEnv = realEnv) {
     const { projectName: _stored, ...payload } = row.payload;
     const projectName = nameOf(row, projects);
     // The stored answer carries the follow-up for rewrites to keep; a card shows it on its own.
-    const { followUp: _inAnswer, ...answer } = (row.answer ?? {}) as AssistantCardAnswer & { followUp?: unknown };
+    const { followUp: _inAnswer, followUps: _roundsInAnswer, ...answer } =
+      (row.answer ?? {}) as AssistantCardAnswer & { followUp?: unknown; followUps?: unknown };
     const card: AssistantCard = {
       id: row.id, kind: row.kind, projectName, projectKey: row.projectKey, sessionId: row.sessionId,
       title: row.title, body: row.body, payload, status: row.status, answer: row.answer ? answer : null,
       ...(row.followUp ? { followUp: row.followUp } : {}),
+      ...(row.followUps?.length ? { followUps: row.followUps } : {}),
       provenance: reportProvenanceLine(row.kind, projectName, payload.subagent === true, payload.detected === true, payload.byAssistant === true),
       outbound: row.outbound,
       createdAt: row.createdAt, updatedAt: row.updatedAt,
@@ -108,6 +111,12 @@ export function createAssistantCards(env: CardsEnv = realEnv) {
       if (card.projectName) byProject[card.projectName] = (byProject[card.projectName] ?? 0) + 1;
     }
     return { total: cards.length, byProject };
+  }
+
+  /** Shows every PPM tab the card as it is now (what is under it changed, not whether it waits). */
+  function announceRow(id: string): void {
+    const row = getCardRow(id);
+    if (row) env.announce(toCard(row), waiting(), false);
   }
 
   function tell(row: CardRow, change: CardChange, waitingMoved: boolean): AssistantCard {
@@ -183,14 +192,20 @@ export function createAssistantCards(env: CardsEnv = realEnv) {
       return { ok: true, card: tell(after, "restored", isWaiting(after)) };
     },
     /**
-     * Puts the manager's answer to a reply under the card and tells every PPM tab. Card listeners
-     * are not told: nothing about whether the card waits changed, and its Telegram copies were
-     * answered in place by the follow-up itself.
+     * Keeps a round of reply and answer under the card (the reply as it is sent, then its answer
+     * in the same round) and tells every PPM tab. Card listeners are not told: nothing about
+     * whether the card waits changed, and its Telegram copies were answered in place by the
+     * follow-up itself.
      */
     setFollowUp(id: string, followUp: CardFollowUp): boolean {
       if (!setCardFollowUp(id, followUp, env.now())) return false;
-      const row = getCardRow(id);
-      if (row) env.announce(toCard(row), waiting(), false);
+      announceRow(id);
+      return true;
+    },
+    /** Takes a reply's round off the card (its words never reached the manager chat). */
+    dropFollowUpRound(id: string, roundId: string): boolean {
+      if (!dropCardFollowUpRound(id, roundId, env.now())) return false;
+      announceRow(id);
       return true;
     },
     /**

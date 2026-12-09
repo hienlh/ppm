@@ -26,7 +26,8 @@
  * ({@link isConfirmationBlock}), short asides dropped only beside a longer real block
  * ({@link isThrowawayBlock}); a turn that wrote nothing but confirmations gets no follow-up. Each reply gets at
  * most one. Listeners on the chat lifecycle run on its hot path, so everything here only updates
- * memory; `deliver` is handed the result and must not block.
+ * memory; `deliver`, `onWaiting` and `onDropped` are handed the reply and must not block (the card
+ * tracker's write one row of `assistant_cards` each).
  */
 import { CARD_FOLLOWUP_MAX_CHARS, CARD_REPLY_MAX_CHARS } from "../../shared/assistant-limits.ts";
 import { REPORT_KINDS } from "../../shared/assistant-cards.ts";
@@ -74,6 +75,8 @@ export interface AnsweredReply {
 
 export interface FollowupResult {
   cardId: string;
+  /** The id the reply was sent under: the round on the card this answer belongs to. */
+  clientMessageId?: string;
   origin: FollowupOrigin;
   /** The manager chat, as the turn's events named it. */
   sessionId: string;
@@ -118,7 +121,22 @@ export interface FollowupTrackerDeps {
    * `turn_started` that may never come and says nothing; with it, it is given up and reported.
    */
   onUnanswered?(reply: { cardId: string; origin: FollowupOrigin; sessionId: string; repliedAt: number }): void;
+  /**
+   * A reply is being sent: the card can show it at once, waiting for its answer. Called from
+   * `expect`, before the send, with the words as typed (not yet scrubbed or cut).
+   */
+  onWaiting?(reply: { cardId: string; clientMessageId: string; reply?: string; repliedAt: number }): void;
+  /**
+   * No answer is delivered for a reply, for now or for good: the send failed (`abandoned`), its
+   * turn wrote nothing (`no-answer`), another turn ran first (`unanswered`), or it aged out
+   * (`expired`). Only `unanswered` without `onUnanswered` keeps the reply followed: its own turn
+   * may still be named later, and its answer then comes through `deliver` all the same. A stopped
+   * turn is not one of these: it is delivered, with `stopped`.
+   */
+  onDropped?(reply: { cardId: string; clientMessageId: string; why: FollowupDropReason }): void;
 }
+
+export type FollowupDropReason = "abandoned" | "no-answer" | "unanswered" | "expired";
 
 /** What `expect` hands back: how the words went in, or that they never did. */
 export interface FollowupHandle {
@@ -163,6 +181,8 @@ interface Pending {
   newCards: Array<{ id: string; title: string }>;
   /** The user's words, for the preview kept with the answer. */
   reply?: string;
+  /** Cancels the reply's age-out timer, once it no longer needs one. */
+  cancelExpiry?: Cancel;
 }
 
 /**
@@ -286,7 +306,15 @@ export function createFollowupTracker(deps: FollowupTrackerDeps) {
   const live = (p: Pending): boolean => pending.get(p.clientMessageId) === p;
   /** The replies followed in a chat. */
   const inSession = (session: string): Pending[] => [...pending.values()].filter((p) => p.sessionId === session);
-  const forget = (p: Pending): void => { if (live(p)) { pending.delete(p.clientMessageId); rewatch(); } };
+  const forget = (p: Pending): void => {
+    if (!live(p)) return;
+    pending.delete(p.clientMessageId);
+    p.cancelExpiry?.();
+    rewatch();
+  };
+  const dropped = (p: Pending, why: FollowupDropReason): void => {
+    deps.onDropped?.({ cardId: p.cardId, clientMessageId: p.clientMessageId, why });
+  };
   /**
    * The replies a turn of this chat is answering now: gathering their turn — named and running, or
    * pushed into the running turn and not judged yet. Never a reply queued behind it, so a card a
@@ -300,8 +328,13 @@ export function createFollowupTracker(deps: FollowupTrackerDeps) {
 
   function prune(): void {
     const now = deps.now();
-    for (const [id, p] of pending) if (now - p.at > maxAgeMs) pending.delete(id);
-    while (pending.size > MAX_PENDING) pending.delete(pending.keys().next().value!);
+    for (const [id, p] of pending) if (now - p.at > maxAgeMs) { pending.delete(id); p.cancelExpiry?.(); dropped(p, "expired"); }
+    while (pending.size > MAX_PENDING) {
+      const oldest = pending.values().next().value!;
+      pending.delete(oldest.clientMessageId);
+      oldest.cancelExpiry?.();
+      dropped(oldest, "expired");
+    }
     rewatch();
   }
 
@@ -309,13 +342,13 @@ export function createFollowupTracker(deps: FollowupTrackerDeps) {
     if (!live(p)) return;
     forget(p);
     const base = {
-      cardId: p.cardId, origin: p.origin, sessionId: session, newCards: p.newCards, repliedAt: p.at,
+      cardId: p.cardId, clientMessageId: p.clientMessageId, origin: p.origin, sessionId: session, newCards: p.newCards, repliedAt: p.at,
       ...(p.reply ? { reply: p.reply } : {}),
     };
     if (buffer?.stopped) { deps.deliver({ ...base, text: "", overflow: false, stopped: true, ...(buffer.error ? { error: buffer.error } : {}) }); return; }
     const text = buffer?.text.trim() ?? "";
     // A turn that answered with a card and wrote nothing else still answered.
-    if (!text && p.newCards.length === 0 && !deps.deliverEmpty) return;
+    if (!text && p.newCards.length === 0 && !deps.deliverEmpty) { dropped(p, "no-answer"); return; }
     deps.deliver({ ...base, text, overflow: buffer!.overflow });
   }
 
@@ -335,6 +368,11 @@ export function createFollowupTracker(deps: FollowupTrackerDeps) {
       else if (deps.onUnanswered) {
         forget(p);
         deps.onUnanswered({ cardId: p.cardId, origin: p.origin, sessionId: session, repliedAt: p.at });
+        dropped(p, "unanswered");
+      } else {
+        // Without that hook the reply keeps waiting for its own turn to be named (or to age out),
+        // but whoever shows it is told no answer is coming from the turn that just ended.
+        dropped(p, "unanswered");
       }
     }, graceMs);
   }
@@ -355,6 +393,14 @@ export function createFollowupTracker(deps: FollowupTrackerDeps) {
       };
       pending.set(p.clientMessageId, p);
       rewatch();
+      // Aged out on a timer of its own, so a reply nobody answers is given up even when no other
+      // reply comes to prune it. Judged on the clock when it fires, not merely on firing.
+      if (deps.onDropped) {
+        p.cancelExpiry = deps.setTimer(() => {
+          if (live(p) && deps.now() - p.at >= maxAgeMs) { forget(p); dropped(p, "expired"); }
+        }, maxAgeMs);
+      }
+      deps.onWaiting?.({ cardId: p.cardId, clientMessageId: p.clientMessageId, repliedAt: p.at, ...(input.reply ? { reply: input.reply } : {}) });
       return {
         attach(delivered) {
           if (!live(p)) return;
@@ -377,7 +423,9 @@ export function createFollowupTracker(deps: FollowupTrackerDeps) {
           }
         },
         abandon() {
+          if (!live(p)) return;
           forget(p);
+          dropped(p, "abandoned");
         },
       };
     },
