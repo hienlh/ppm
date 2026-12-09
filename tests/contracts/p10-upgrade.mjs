@@ -152,9 +152,8 @@ const missingAsset = await call("rs", "/api/upgrade/apply", "POST", {});
 check("a release not on npm yet returns 500 naming the platform package and leaves binary untouched",
   missingAsset.status === 500
     && typeof missingAsset.body.error === "string"
-    && /^Release \S+-(linux|darwin|win32)-(x64|arm64)@/.test(missingAsset.body.error)
+    && /^Release @hienlh\/ppm-(linux|darwin|win32)-(x64|arm64)@/.test(missingAsset.body.error)
     && missingAsset.body.error.endsWith(`@${ver(1, "100")} not yet available on npm — try again shortly`)
-    && !missingAsset.body.error.startsWith("Release @hienlh/ppm-")
     && Buffer.compare(readFileSync(stageBin).subarray(0, 16), origBinHead) === 0
     && readFileSync(stageWeb, "utf8") === origWeb
     && !hasLeftovers(),

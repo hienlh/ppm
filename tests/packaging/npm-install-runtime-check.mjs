@@ -10,7 +10,10 @@ const base = `http://127.0.0.1:${process.env.PPM_PORT}`;
 const pkg = realpathSync("/scratch/prefix/lib/node_modules");
 const mainDir = `${pkg}/${process.env.PPM_NPM_NAME}`;
 // `npm install -g <name>` nests the platform package and the SDK under the main package.
-const nested = existsSync(`${mainDir}/node_modules`) ? readdirSync(`${mainDir}/node_modules`) : [];
+// A scoped name (`@hienlh/ppm-linux-x64`) sits one folder deeper, under its scope.
+const nested = (existsSync(`${mainDir}/node_modules`) ? readdirSync(`${mainDir}/node_modules`) : []).flatMap((n) =>
+  n.startsWith("@") ? readdirSync(`${mainDir}/node_modules/${n}`).map((m) => `${n}/${m}`) : [n],
+);
 const platformDir = nested.map((n) => `${mainDir}/node_modules/${n}`).find((d) => /-(linux|darwin|win32)-(x64|arm64)$/.test(d));
 if (!platformDir) fail("no platform package installed under the main package", nested);
 const sdkPackage = JSON.parse(readFileSync(`${mainDir}/node_modules/@anthropic-ai/claude-agent-sdk/package.json`, "utf8"));
