@@ -27,14 +27,20 @@ export function usePpmRemoteViewerSettings(): RemoteViewerSettings {
   const setCustomQualityMore = useSettingsStore((s) => s.setRemoteDesktopCustomQualityMore);
   const cursorSize = useSettingsStore((s) => s.remoteDesktopCursorSize);
   const setCursorSize = useSettingsStore((s) => s.setRemoteDesktopCursorSize);
+  const touchInputMode = useSettingsStore((s) => s.remoteDesktopTouchInputMode);
+  const setTouchInputMode = useSettingsStore((s) => s.setRemoteDesktopTouchInputMode);
+  const viewerScreen = useSettingsStore((s) => s.remoteDesktopViewerScreen);
+  const setViewerScreen = useSettingsStore((s) => s.setRemoteDesktopViewerScreen);
   return useMemo(() => ({
     statsVisible, toggleStats, viewStyle, setViewStyle, customScale, setCustomScale,
     clipboardSync, setClipboardSync, qualityChoice, customQualityPercent, customFps,
     customQualityMore, setCustomQualityMore, cursorSize, setCursorSize,
+    touchInputMode, setTouchInputMode, viewerScreen, setViewerScreen,
   }), [
     statsVisible, toggleStats, viewStyle, setViewStyle, customScale, setCustomScale,
     clipboardSync, setClipboardSync, qualityChoice, customQualityPercent, customFps,
     customQualityMore, setCustomQualityMore, cursorSize, setCursorSize,
+    touchInputMode, setTouchInputMode, viewerScreen, setViewerScreen,
   ]);
 }
 

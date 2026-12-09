@@ -18,6 +18,7 @@ import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { ReleaseNotesEntry } from "@/components/release-notes/release-notes-entry";
 import { ReleaseNotesView } from "@/components/release-notes/release-notes-view";
 import { openReleaseNotesWindow } from "@/components/release-notes/open-release-notes";
+import { clearCachesAndReload } from "@/lib/reload-app";
 
 const POLL_INTERVAL_MS = 60_000;
 const DISMISS_KEY_PREFIX = "ppm-upgrade-dismissed-";
@@ -65,14 +66,6 @@ function nextMinor(v: string): string {
   return `${maj}.${min + 1}.0`;
 }
 
-/** Clear browser/SW caches and reload the page */
-async function clearCachesAndReload() {
-  if ("caches" in window) {
-    const keys = await caches.keys();
-    await Promise.all(keys.map((k) => caches.delete(k)));
-  }
-  window.location.reload();
-}
 
 /**
  * Wait until the upgraded server is listening again before reloading.

@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { defineConfig, searchForWorkspaceRoot } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
@@ -7,7 +7,12 @@ import { resolve } from "path";
 import { monacoDevAssets } from "./scripts/vite-monaco-dev-assets.ts";
 import { glideEagerEditors } from "./scripts/vite-glide-eager-editors.ts";
 
+/** The version this bundle was built from, so a page left open across an upgrade can tell it is
+ *  older than the server (`src/web/lib/stale-web-version.ts`). */
+const WEB_VERSION = (JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as { version: string }).version;
+
 export default defineConfig({
+  define: { __PPM_WEB_VERSION__: JSON.stringify(WEB_VERSION) },
   plugins: [
     react(),
     // Without this the editor never paints under `bun dev:web` — see the plugin's own comment.

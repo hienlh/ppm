@@ -6,6 +6,7 @@ import { DEFAULT_ASSISTANT_SETTINGS, type AssistantSettings } from "../shared/as
 import type { PpmToolSwitches } from "../shared/ppm-tools.ts";
 import type { FeatureIntroStates } from "../shared/feature-intros.ts";
 import { DEFAULT_TRANSCRIPT_FIX, type VoiceMessageConfig } from "../shared/voice-message.ts";
+import { DEFAULT_VOICE_REPLY_CONFIG, type VoiceReplyConfig } from "../shared/voice-reply-settings.ts";
 import type { SessionCollabSettings } from "../shared/session-collab-settings.ts";
 import { isValidLeftoverIdleMinutes } from "../shared/leftover-processes.ts";
 import { DEFAULT_WEB_BROWSER_SETTINGS, type WebBrowserSettings } from "../shared/web-browser-settings.ts";
@@ -144,6 +145,11 @@ export interface PpmConfig {
    * `readVoiceSettings` (`services/voice-message/voice-settings.ts`), which validates the shape.
    */
   voice_message?: VoiceMessageConfig;
+  /**
+   * Voice replies: the answer to a voice message also read aloud on this host. Read through
+   * `readVoiceReplySettings` (`services/voice-reply/voice-reply-settings.ts`).
+   */
+  voice_reply?: VoiceReplyConfig;
   /**
    * PPM's own web browser (a Chrome on this host, streamed into a window or a phone tab). Read
    * through `parseWebBrowserSettings` (`shared/web-browser-settings.ts`); `enabled` stays absent
@@ -398,8 +404,11 @@ export const DEFAULT_CONFIG: PpmConfig = {
   feature_intros: {},
   voice_message: {
     review_before_send: true, transcript_fix: { ...DEFAULT_TRANSCRIPT_FIX }, learn_auto_vocabulary: true, learn_from_cleanup: true, learn_from_chat: true,
-    weekly_summary: true, vietnamese_fixes: true, words: [], projects: {},
+    weekly_summary: true, vietnamese_fixes: true, words: [], projects: {}, language: "auto",
   },
+  // Present so `load()` reads the stored row back: it only takes keys this object has, and a key
+  // missing here made every restart forget Auto-listen, the voice and the speed.
+  voice_reply: { ...DEFAULT_VOICE_REPLY_CONFIG },
   web_browser: { ...DEFAULT_WEB_BROWSER_SETTINGS },
 };
 
@@ -414,7 +423,7 @@ export const PPM_CONFIG_KEYS = {
   telegram: true, ntfy: true, clawbot: true, notifications: true, cloud_url: true, query_audit: true,
   session_trace: true, tunnel: true, share_host: true, android: true, assistant: true, log_level: true,
   update_channel: true, feature_intros: true, remembered_approvals: true, smart_approvals: true,
-  hard_limits_in_bypass: true, agent_org: true, voice_message: true, web_browser: true,
+  hard_limits_in_bypass: true, agent_org: true, voice_message: true, voice_reply: true, web_browser: true,
 } as const satisfies Record<keyof PpmConfig, true>;
 
 /** Whether a config row's key is a key of `PpmConfig` (own keys only: never `toString` and the like). */

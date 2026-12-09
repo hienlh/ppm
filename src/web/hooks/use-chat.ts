@@ -1,4 +1,6 @@
 import { useState, useCallback, useRef, useEffect, useMemo, startTransition } from "react";
+import { autoListenReady, noteMessageSent } from "@/lib/voice-reply-client";
+import { primeVoiceReplyAudio } from "@/lib/voice-reply-store";
 import type { LiveBackgroundTask } from "../../shared/background-tasks";
 import { newWorktreeName, type SessionWorktree } from "../../shared/session-worktree";
 import { ChatAttemptLifecycle, type ChatAttemptEvent } from "@/lib/chat-attempt-lifecycle";
@@ -1886,6 +1888,10 @@ export function useChat(
       setPendingApproval(null);
       if (approvalToastRef.current != null) { toast.dismiss(approvalToastRef.current); approvalToastRef.current = null; }
 
+      // With Auto-listen, the reply to a message sent from this tab plays here by itself. The send is
+      // a tap; the reply comes 5-20 s later, so the audio is unlocked now, while the tap still counts.
+      if (sessionIdRef.current) noteMessageSent(sessionIdRef.current);
+      if (autoListenReady()) primeVoiceReplyAudio();
       send(JSON.stringify({
         type: "message",
         clientMessageId: optimisticId,

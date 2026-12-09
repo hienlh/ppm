@@ -10,6 +10,8 @@ import { clampCustomFps, clampCustomQualityPercent } from "../../../shared/remot
 import { clampCustomScale, parseViewStyle, type ViewStyle } from "../remote-desktop-view-style";
 import { parseCursorSize, type RemoteDesktopCursorSize } from "../remote-desktop-cursor-size";
 import type { RemoteViewerSettings } from "../remote-viewer-contract";
+import type { RemoteDesktopInputMode } from "../remote-desktop-touch-gesture-tracker";
+import { parseTouchInputMode, parseViewerScreenChoice, type ViewerScreenChoice } from "../remote-viewer-screen-choice";
 
 const KEY = "ppm-console-host.viewer-settings";
 
@@ -23,6 +25,8 @@ interface Stored {
   customFps: number;
   customQualityMore: boolean;
   cursorSize: RemoteDesktopCursorSize;
+  touchInputMode: RemoteDesktopInputMode;
+  viewerScreen: ViewerScreenChoice;
 }
 
 function load(): Stored {
@@ -38,6 +42,8 @@ function load(): Stored {
     customFps: clampCustomFps(typeof raw.customFps === "number" ? raw.customFps : 30),
     customQualityMore: raw.customQualityMore === true,
     cursorSize: parseCursorSize(raw.cursorSize),
+    touchInputMode: parseTouchInputMode(raw.touchInputMode),
+    viewerScreen: parseViewerScreenChoice(raw.viewerScreen),
   };
 }
 
@@ -61,6 +67,8 @@ export function useLocalViewerSettings(): RemoteViewerSettings & {
     setClipboardSync: (clipboardSync) => update({ clipboardSync }),
     setCustomQualityMore: (customQualityMore) => update({ customQualityMore }),
     setCursorSize: (cursorSize) => update({ cursorSize }),
+    setTouchInputMode: (touchInputMode) => update({ touchInputMode }),
+    setViewerScreen: (viewerScreen) => update({ viewerScreen }),
     setQualityChoice: (qualityChoice) => update({ qualityChoice }),
     setCustomQuality: (percent, fps) => update({
       qualityChoice: "custom",

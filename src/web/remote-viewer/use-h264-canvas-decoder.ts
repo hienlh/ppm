@@ -130,7 +130,10 @@ export function useH264CanvasDecoder(
             // Inside the size guard, so this is one setState per resolution change, not per frame.
             setFrameSize({ width: frame.displayWidth, height: frame.displayHeight });
           }
-          if (!ctxRef.current) ctxRef.current = canvas.getContext("2d");
+          // Per canvas, not once: the viewer swaps its touch and desktop screens on the same
+          // connection, and each brings a canvas of its own. A context kept from the old one would
+          // go on painting a canvas no longer on the page.
+          if (ctxRef.current?.canvas !== canvas) ctxRef.current = canvas.getContext("2d");
           ctxRef.current?.drawImage(frame, 0, 0, canvas.width, canvas.height);
         }
         frame.close();

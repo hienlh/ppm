@@ -171,6 +171,10 @@ function schedule(ctx: PpmToolContext): PpmToolSummary | null {
     case "session_schedule_propose_script": {
       const s = scheduleOf(answer?.schedule);
       if (answer?.created === true) return { label: "Created script schedule", detail: named(s) };
+      // The card waits in PPM; the call returned at once (a deferred card).
+      if (answer?.pending === true) {
+        return { label: "Proposed script schedule", detail: joinParts(str(args.name) && `“${oneLine(str(args.name)!, 50)}”`), badge: "waiting in PPM" };
+      }
       const declined = answer?.done === false ? str(answer.outcome) : undefined;
       return { label: "Propose script schedule", detail: joinParts(str(args.name) && `“${oneLine(str(args.name)!, 50)}”`), badge: declined && oneLine(declined.replace(/_/g, " "), 20) };
     }

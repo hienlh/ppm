@@ -23,6 +23,8 @@ import { useCardFileViewer } from "@/stores/card-file-viewer-store";
 import { useRulesChangeViewer } from "@/stores/rules-change-viewer-store";
 import { rulesChangeCardIdFromLocation } from "../../shared/rules-change-review";
 import { openFileBrowserAt } from "@/lib/file-browser-locate";
+import { openRemoteDesktop } from "@/components/remote-desktop/open-remote-desktop";
+import { addressWithoutEnrolLink, holdEnrolCode, type EnrolLink } from "@/remote-viewer/console-host/console-host-enrol-link";
 
 // ---------------------------------------------------------------------------
 // URL state types
@@ -320,6 +322,17 @@ export function openSettingsFromAddress(link: SettingsDeepLink): void {
   const tab = ASSISTANT_SETTINGS_TABS.find((t) => t.id === link.assistantTab);
   if (category === "assistant" && tab) useAssistantSettingsTab.getState().setTab(tab.id);
   onceWindowLayerIsReady(() => openSettings(category));
+}
+
+/**
+ * Opens Remote Desktop for a relay enrolment QR code's link (`/?consoleHostEnrol=relay#code=…`):
+ * the code waits for the relay enrol form, and the path chooser takes the relay even where
+ * Tailscale is up, since the code is for the relay. The address loses the link first.
+ */
+export function openConsoleHostEnrolFromAddress(link: EnrolLink): void {
+  window.history.replaceState(null, "", addressWithoutEnrolLink(window.location.href));
+  holdEnrolCode(link);
+  onceWindowLayerIsReady(openRemoteDesktop);
 }
 
 export function openAssistantFromAddress(link: AssistantDeepLink): void {

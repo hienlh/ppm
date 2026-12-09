@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Sparkles } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { useOnboardingStore } from "@/stores/onboarding-store";
+import { useFirstRunPopupStore } from "@/stores/first-run-popup-store";
 import { useProjectStore } from "@/stores/project-store";
 import { useTabStore } from "@/stores/tab-store";
 import { useSettingsStore, type SidebarActiveTab } from "@/stores/settings-store";
@@ -40,6 +41,8 @@ export function OnboardingRoot({ openProjects, openNavigation, closeNavigation, 
   // user who never started it, after the tour is finished or dismissed for everyone else.
   const featurePart = useFeaturePartVisible(state.status);
   const tourOfferHidden = useTourOfferHidden();
+  // Another first-run popup (the named-tunnel question) is open: wait for it, never stack on it.
+  const otherPopupOpen = useFirstRunPopupStore((s) => s.tunnelSetupOpen);
   useEffect(() => {
     const receive = (event: Event) => useOnboardingStore.getState().observe((event as CustomEvent<OnboardingEvent>).detail);
     window.addEventListener(ONBOARDING_EVENT, receive);
@@ -113,7 +116,7 @@ export function OnboardingRoot({ openProjects, openNavigation, closeNavigation, 
       else setNotice("Open the chat you used, then choose its history menu. You can skip if no conversation was created.");
     }
   }
-  if (paletteOpen) return null;
+  if (paletteOpen || otherPopupOpen) return null;
   // Keep every drawer row reachable, including the first file under the header.
   // Closing the drawer restores the guide; completed tours still show their summary.
   if (mobile && navigationOpen && collapsed && state.status === "active") return null;
