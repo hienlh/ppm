@@ -4891,6 +4891,14 @@ impl Turn {
         };
         self.reply_take_back(cmd, reply);
     }
+    /// TS `queuedMessageStarted`: a message the CLI starts reading once the turn before it is over opens the next turn,
+    /// so the tabs show the AI working again at once (an idle phase becomes `thinking`), not when the model's first token
+    /// arrives, which can be seconds later (ppm/84).
+    fn queued_turn_started(&self) {
+        if self.state.lock().unwrap()["phase"] == "idle" {
+            self.emit(json!({"type":"phase_changed","phase":"thinking"}));
+        }
+    }
     fn take_queued(&mut self) -> Option<Value> {
         let (msg,entry) = self.queue.pop_front()?;
         self.sync_next_origin();
@@ -6253,6 +6261,7 @@ impl Turn {
                             if !interrupted_for_queue || ended {
                                 let (id,msg)=steered.pop_front().unwrap();
                                 self.take_queued();
+                                self.queued_turn_started();
                                 self.store_mode(&msg).await?;
                                 (is_extension_turn, turn_budget) = self.steered_turn_owner(&msg);
                                 turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
@@ -6976,6 +6985,7 @@ impl Turn {
                         drop(first_slot.take());
                         if let Some((next_id,next))=steered.pop_front(){
                             self.take_queued();
+                            self.queued_turn_started();
                             self.store_mode(&next).await?;
                             (is_extension_turn, turn_budget) = self.steered_turn_owner(&next);
                             turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
