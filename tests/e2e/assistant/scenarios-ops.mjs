@@ -52,11 +52,12 @@ export function plan(ctx) {
    * that label's text (the Assistant's window may sit over it).
    */
   async function sidebar(dev, label) {
-    const button = dev.page.locator("aside button").filter({ has: dev.page.getByText(label, { exact: true }) }).first();
+    const button = dev.page.locator("aside:not([data-assistant-dock]) button").filter({ has: dev.page.getByText(label, { exact: true }) }).first();
     await button.click({ timeout: 5000 }).catch(() => button.dispatchEvent("click"));
   }
   /** Text shown in the sidebar — on screen, not a copy some hidden element keeps. */
-  const inSidebar = (dev, text) => dev.page.locator(`aside :text(${JSON.stringify(text)}):visible`);
+  // Not the Assistant's side panel, an <aside> too, where the chat quotes the same file names.
+  const inSidebar = (dev, text) => dev.page.locator(`aside:not([data-assistant-dock]) :text(${JSON.stringify(text)}):visible`);
   /** A schedule's row in Settings → Schedules: a button with its name and its Enabled/Disabled chip. */
   const settingsRow = (dev, name) => dev.page.locator("button", { hasText: name }).filter({ hasText: /Enabled|Disabled/ });
   const noCard = async (dev, what) => assert.equal(await card(dev).count(), 0, `${what}: no card`);
