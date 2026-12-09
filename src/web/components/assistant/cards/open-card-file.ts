@@ -4,7 +4,9 @@
  * chats stay on screen while it is read.
  *
  * Read opens it as a tab. On a desktop it can open in a floating window instead (`inWindow`), which
- * can be moved and resized beside the Assistant's; below `md`, where the window layer does not
+ * can be moved and resized. The window layer is the editor area, beside the Assistant's side panel,
+ * so no window can cover that panel; only an Assistant the user popped out into a floating window
+ * of its own is stepped around (`beside`). Below `md`, where the window layer does not
  * render, it is always a tab (`popOutTab` refuses there). One tab per file: opening it again
  * focuses that tab, or brings its window forward.
  *
@@ -16,7 +18,8 @@ import { usePanelStore } from "@/stores/panel-store";
 import { windowIdFromPanelId } from "@/stores/panel-utils";
 import { useWindowStore } from "@/components/floating-window/window-store";
 import { cascadeSpawnRect, clampRect, type Bounds, type Rect } from "@/components/floating-window/window-geometry";
-import { assistantWindowId } from "@/components/assistant/open-assistant";
+import { ASSISTANT_TAB_ID } from "@/components/assistant/open-assistant";
+import { isAssistantDockWindow } from "@/lib/assistant-dock-window";
 
 export interface OpenCardFileInput {
   id: string;
@@ -48,13 +51,20 @@ export function openCardFile({ id, name, inWindow }: OpenCardFileInput): string 
   }
   if (inWindow) {
     const windows = useWindowStore.getState();
-    const assistantId = assistantWindowId();
-    const assistant = assistantId ? windows.windows[assistantId] : undefined;
+    const assistant = floatingAssistantWindow();
     const rect = (assistant && assistant.state !== "minimized" && beside(assistant.rect, windows.bounds))
       || cascadeSpawnRect(Object.values(windows.windows).map((w) => w.rect), windows.bounds, CARD_FILE_WINDOW_SIZE);
     usePanelStore.getState().popOutTab(tabId, panelId, { closeTabsOnClose: true, rect });
   }
   return tabId;
+}
+
+/** The Assistant's window when the user popped it out to float; never the side panel. */
+function floatingAssistantWindow() {
+  const panelId = usePanelStore.getState().getPanelForTab(ASSISTANT_TAB_ID)?.id;
+  const windowId = panelId ? windowIdFromPanelId(panelId) : null;
+  const win = windowId ? useWindowStore.getState().windows[windowId] : undefined;
+  return win && !isAssistantDockWindow(win) ? win : undefined;
 }
 
 const WINDOW_MARGIN = 16;

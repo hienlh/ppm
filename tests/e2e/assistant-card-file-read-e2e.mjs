@@ -353,7 +353,8 @@ try {
     const box = await win.boundingBox();
     assert.ok(box && box.width < 1440 && box.height < 900, `the window is smaller than the screen (${JSON.stringify(box)})`);
     assert.ok(await page.locator("[data-card-files]:visible").count() > 0, "the cards are still on screen");
-    const cards = await page.locator("[aria-roledescription=window]").filter({ has: page.locator("[data-card-files]") }).first().boundingBox();
+    // The cards live in the Assistant's side panel; the window layer is the editor area beside it.
+    const cards = await page.locator("[data-card-files]:visible").first().boundingBox();
     assert.ok(cards && box.x + box.width <= cards.x, `the file's window opens beside the cards, not over them (${JSON.stringify({ box, cards })})`);
     await page.waitForTimeout(500);
     await page.screenshot({ path: join(shotsDir, "1440-xlsx-in-window.png") });
