@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 // Lays out the npm packages the Rust build is released as (anh, card 7cc8d315), esbuild-style:
 //
-//   <NPM_PACKAGE>             bin/ppm.js, a shim that runs the binary of this machine's platform package;
+//   <NPM_PACKAGE>             bin/ppm.js, a shim run by bun (as TS 0.27's `ppm` was; node is not needed) that runs
+//                             the binary of this machine's platform package;
 //                             src/services/supervisor.ts and src/index.ts, the TS build's entry files, which
 //                             autostart units written by TS 0.27 still run under bun: both start the same binary
 //                             (`tsEntryLauncher`); `os` limited to the systems a release supports (`MAIN_OS`);
@@ -133,7 +134,7 @@ function requireReleasableBinary(path: string, what: string) {
 
 function shim(name: string, platforms: Platform[]): string {
   const table = Object.fromEntries(platforms.map((p) => [`${PLATFORMS[p].os} ${PLATFORMS[p].cpu}`, [`${name}-${p}`, `ppm${PLATFORMS[p].exe}`]]));
-  return `#!/usr/bin/env node
+  return `#!/usr/bin/env bun
 "use strict";
 // Runs the ppm binary from this machine's platform package (an optionalDependency of ${name}).
 const { spawnSync } = require("node:child_process");
@@ -410,7 +411,6 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
     // the main one (or, installed in a project, hoists both), so `node_modules` up its tree has it.
     dependencies: { [SDK_PACKAGE]: sdkVersion },
     optionalDependencies: Object.fromEntries(platforms.map((p) => [`${name}-${p}`, version])),
-    engines: { node: ">=18" },
   }, null, 2)}\n`);
   dirs.unshift(main);
 

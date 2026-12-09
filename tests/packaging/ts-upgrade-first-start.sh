@@ -27,7 +27,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 [ -f "$ts_repo/src/services/db.service.ts" ] || fail "no TS reference at $ts_repo"
 
 # 0.27's data, written by 0.27's own code.
-mkdir -p "$scratch/seed/.ppm" "$scratch/bin"
+# Seeded outside any HOME's .ppm: the reference's prod-db guard refuses a PPM_HOME that is $HOME/.ppm.
+mkdir -p "$scratch/seed" "$scratch/seedhome" "$scratch/bin"
 cat >"$scratch/seed.ts" <<EOF
 import { getDb } from "$ts_repo/src/services/db.service.ts";
 const db = getDb();
@@ -35,10 +36,10 @@ db.run("INSERT INTO projects(path,name) VALUES(?,?)", ["/scratch/proj", "seeded"
 db.run("INSERT INTO session_metadata(session_id,project_name,project_path,provider_id) VALUES(?,?,?,'claude')",
   ["11111111-1111-4111-8111-111111111111", "seeded", "/scratch/proj"]);
 EOF
-(cd "$ts_repo" && env -i PATH="$PATH" HOME="$scratch/seed" PPM_HOME="$scratch/seed/.ppm" bun "$scratch/seed.ts" >/dev/null) \
+(cd "$ts_repo" && env -i PATH="$PATH" HOME="$scratch/seedhome" PPM_HOME="$scratch/seed" bun "$scratch/seed.ts" >/dev/null) \
   || fail "seeding 0.27's database"
 # A row only the WAL holds: written with checkpoints off, and the process gone without closing the database.
-python3 -I - "$scratch/seed/.ppm/ppm.db" <<'EOF'
+python3 -I - "$scratch/seed/ppm.db" <<'EOF'
 import os, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.execute("PRAGMA wal_autocheckpoint=0")
@@ -46,7 +47,7 @@ db.execute("INSERT INTO projects(path,name) VALUES('/scratch/wal','walonly')")
 db.commit()
 os._exit(0)
 EOF
-[ -s "$scratch/seed/.ppm/ppm.db-wal" ] || fail "the seed left nothing in the WAL"
+[ -s "$scratch/seed/ppm.db-wal" ] || fail "the seed left nothing in the WAL"
 
 # Stand-ins for the service manager: they record what they were asked and do nothing.
 for tool in systemctl loginctl systemd-run; do
@@ -84,9 +85,9 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
       gone() { for i in $(seq 1 100); do [ -e "/proc/$1" ] || return 0; sleep 0.1; done; return 1; }
       # Every entry under a folder: path, mode, size, mtime, and each file'"'"'s sha256.
       tree() { (cd "$1" && find . -printf "%p %m %s %T@\n" | sort && find . -type f -exec sha256sum {} + | sort -k2); }
-      projects() { sqlite3 "file:$1/ppm-rs.db?mode=ro" "SELECT group_concat(name, \",\") FROM (SELECT name FROM projects ORDER BY name)"; }
+      projects() { sqlite3 "file:$1/ppm-rs.db?mode=ro" "SELECT group_concat(name) FROM (SELECT name FROM projects ORDER BY name)"; }
       new_home() { # <home>: a copy of the seeded 0.27 folder
-        mkdir -p "$1"; cp -a /scratch/seed/.ppm "$1/.ppm"
+        mkdir -p "$1"; cp -a /scratch/seed "$1/.ppm"
       }
       # A process named as one of 0.27'"'"'s modes: `$0` is the mode word, and `wait` keeps sh from exec'"'"'ing sleep.
       ts_mode() { sh -c "sleep 600 & wait" "$@" & pids+=($!); }
@@ -108,7 +109,7 @@ UNIT
       python3 -I -c "
 import socket, time
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind((\"127.0.0.1\", int(__import__(\"sys\").argv[3]))); s.listen(); time.sleep(600)
+s.bind((\"127.0.0.1\", int(__import__(\"sys\").argv[2]))); s.listen(); time.sleep(600)
 " __edge__ "$PORT" &
       edge=$!; pids+=($edge)
       /scratch/bin/cloudflared 600 & tunnel=$!; pids+=($tunnel)
@@ -198,7 +199,7 @@ got = json.load(open(sys.argv[1]))
 assert got[\"supervisorPid\"] == int(sys.argv[2]) and got[\"state\"] == \"upgrading\" and got[\"port\"] == int(sys.argv[3]) and len(got) == 3, got
 " $H/.ppm/status.json $rs $PB || fail "B: 0.27'"'"'s status.json changed beyond supervisorPid"
       (cd $H/.ppm && find . -mindepth 1 ! -name status.json -printf "%p %m %s\n" | sort && find . -type f ! -name status.json -exec sha256sum {} + | sort -k2) >/scratch/b.after
-      (cd /scratch/seed/.ppm && find . -mindepth 1 -printf "%p %m %s\n" | sort && find . -type f -exec sha256sum {} + | sort -k2) >/scratch/b.before
+      (cd /scratch/seed && find . -mindepth 1 -printf "%p %m %s\n" | sort && find . -type f -exec sha256sum {} + | sort -k2) >/scratch/b.before
       diff /scratch/b.before /scratch/b.after >&2 || fail "B: 0.27'"'"'s folder changed beyond status.json"
       kill -TERM $rs; gone $rs || fail "B: the supervisor did not stop"
       echo "PASS B: outside a service manager 0.27 is told through supervisorPid alone, and the data is imported"

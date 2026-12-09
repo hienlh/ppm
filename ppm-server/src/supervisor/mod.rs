@@ -2783,9 +2783,10 @@ impl Supervisor {
 /// Main supervisor entry point (`<bin> __supervise__ <port> <host> [profile] [--share] [--minimal]`).
 /// Rewrites a TS 0.27 autostart entry (`autostart::autostart_runs_ts_entry`) to run `exe` with the same port, host,
 /// profile and switches this supervisor was started with, which are the entry's own (`__supervise__ <port> <host>
-/// [profile] [--share] [--minimal]`). Only under the service manager that owns the entry, and never for an isolated
-/// `PPM_RS_HOME`: the files are machine-global. Windows keeps its task (0.28 does not install there).
-fn take_over_ts_autostart(home: &Path, exe: &Path, opts: &SupervisorOpts) {
+/// [profile] [--share] [--minimal]`); `share` is whether the entry carried `--share` (`opts.share` is always on).
+/// Only under the service manager that owns the entry, and never for an isolated `PPM_RS_HOME`: the files are
+/// machine-global. Windows keeps its task (0.28 does not install there).
+fn take_over_ts_autostart(home: &Path, exe: &Path, opts: &SupervisorOpts, share: bool) {
     let platform = match self_replace::service_manager_kind() {
         Some("systemd") => autostart::AutoStartPlatform::Linux,
         Some("launchd") => autostart::AutoStartPlatform::Darwin,
@@ -2798,7 +2799,7 @@ fn take_over_ts_autostart(home: &Path, exe: &Path, opts: &SupervisorOpts) {
     let cfg = autostart::AutoStartConfig {
         port: opts.port,
         host: opts.host.clone(),
-        share: opts.share,
+        share,
         profile: opts.profile.clone(),
         minimal: opts.minimal,
     };
@@ -2882,7 +2883,7 @@ pub async fn run_supervisor(
     // next start on. No restart: this run carries on under the launcher, which forwards signals and exit codes, and
     // READY names this process the unit's main PID (`sd_notify::ready_state`).
     if sd_notify::launched_by_shim().is_some() {
-        take_over_ts_autostart(&home, &exe_path, &opts);
+        take_over_ts_autostart(&home, &exe_path, &opts, original_argv.iter().any(|a| a == "--share"));
     }
 
     // Windows task self-heal: re-register tasks created by an older definition so they carry
