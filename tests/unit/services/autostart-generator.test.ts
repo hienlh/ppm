@@ -3,6 +3,7 @@ import {
   generatePlist,
   generateSystemdService,
   generateVbsWrapper,
+  encodeVbsFile,
   buildWatchdogCommand,
   buildRegDeleteCommand,
   buildSchtasksCreateCommand,
@@ -250,14 +251,23 @@ describe("generateVbsWrapper", () => {
     );
   });
 
-  test.skipIf(process.platform !== "win32")("on Windows, the wrapper hands bun a script path with a space intact", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "ppm vbs test "));
+  test("is written as UTF-16LE with a BOM, which Windows Script Host reads whatever the code page", () => {
+    const bytes = encodeVbsFile("Run \"C:\\Users\\Hiền\"");
+    expect([...bytes.subarray(0, 2)]).toEqual([0xff, 0xfe]);
+    expect(bytes.subarray(2).toString("utf16le")).toBe("Run \"C:\\Users\\Hiền\"");
+  });
+
+  // A user folder with a space ("Games Room"), and one outside the ANSI code page ("Hiền",
+  // "O’Brien", an emoji): a wrapper read without a BOM handed wscript a mangled path.
+  test.skipIf(process.platform !== "win32").each([["ppm vbs test "], ["ppm vbs Hiền O’Brien 😀 "]])(
+    "on Windows, the wrapper hands bun the script path intact (%s)", async (prefix) => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
     const script = join(dir, "probe script.ts");
     const out = join(dir, "argv.json");
     const vbsPath = join(dir, "run-ppm.vbs");
     writeFileSync(script, `require("node:fs").writeFileSync(process.argv[2], JSON.stringify(process.argv.slice(3)));\n`);
     try {
-      writeFileSync(vbsPath, generateVbsWrapper([process.execPath, "run", script, out, "__ensure_supervisor__"]));
+      writeFileSync(vbsPath, encodeVbsFile(generateVbsWrapper([process.execPath, "run", script, out, "__ensure_supervisor__"])));
       const r = Bun.spawnSync({ cmd: ["wscript.exe", "//B", "//Nologo", vbsPath], stdout: "ignore", stderr: "ignore" });
       expect(r.exitCode).toBe(0);
       const deadline = Date.now() + 20_000;
