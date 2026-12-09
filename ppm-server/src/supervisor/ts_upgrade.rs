@@ -90,16 +90,17 @@ pub fn take_over(rs_home: &Path) -> Result<Vec<String>, String> {
 }
 
 /// True when `home` is 0.27's data folder: `PPM_HOME` when set, else `~/.ppm` (compared by their real paths). Never
-/// while `PPM_RS_HOME` or `PPM_LIVE_HOME` is set: the first names a home of this build's own, and this build's own
-/// shells (the PPM Assistant's, `assistant_shell_env`) set both beside a `PPM_HOME` that is this build's home, so a
-/// `ppm start` typed there must not take its own edge and tunnel for 0.27's.
+/// while `PPM_RS_HOME` is set, which names a home of this build's own (ppm/100's `HomeKind::RsHome`): this build's
+/// Assistant shell on such a home sets `PPM_HOME` to it too, and a `ppm start` typed there must not take its own edge
+/// and tunnel for 0.27's. `PPM_LIVE_HOME` is not a reason: 0.27's own Assistant shell sets it, and 0.28 started from
+/// there must still refuse while 0.27 runs.
 pub(crate) fn is_ts_home(home: &Path) -> bool {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     let user_home = super::autostart::user_home_dir().ok();
-    is_ts_home_in(home, var("PPM_HOME"), var("PPM_RS_HOME").or_else(|| var("PPM_LIVE_HOME")), user_home.as_deref())
+    is_ts_home_in(home, var("PPM_HOME"), var("PPM_RS_HOME"), user_home.as_deref())
 }
 
-/// `is_ts_home` on given values: `own_home` is `PPM_RS_HOME` or `PPM_LIVE_HOME` when either is set.
+/// `is_ts_home` on given values: `own_home` is `PPM_RS_HOME` when set.
 fn is_ts_home_in(
     home: &Path,
     ppm_home: Option<std::ffi::OsString>,
@@ -585,8 +586,8 @@ mod tests {
         assert!(super::super::is_pid_running(second.pid()));
     }
 
-    /// 0.27's folder is `PPM_HOME`, else `~/.ppm`, and never while this build names a home of its own: the PPM
-    /// Assistant's shell sets `PPM_HOME` and `PPM_RS_HOME` (and `PPM_LIVE_HOME`) all to this build's home.
+    /// 0.27's folder is `PPM_HOME`, else `~/.ppm`, and never while this build names a home of its own: its PPM
+    /// Assistant's shell on `~/.ppm-rs` sets `PPM_HOME` and `PPM_RS_HOME` both to that home.
     #[test]
     fn is_ts_home_is_0_27s_folder_unless_this_build_names_its_own() {
         let tmp = tempfile::tempdir().unwrap();
