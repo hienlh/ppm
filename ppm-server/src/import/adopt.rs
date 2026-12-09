@@ -161,7 +161,7 @@ pub(crate) fn adopt(home: &Path, rust_db: &str, running: &dyn Fn(&Path) -> Optio
 }
 
 /// A test or contract run never renames the user's real `~/.ppm`, whatever environment it forgot to scrub.
-fn refuse_real_folder_under_test(home: &Path) -> Result<()> {
+pub(crate) fn refuse_real_folder_under_test(home: &Path) -> Result<()> {
     match test_harness_marker() {
         Some(marker) if is_users_real_ppm(home) => Err(format!(
             "refusing to take over {}: it is your real PPM folder and this is a test run ({marker}); point the run at a \

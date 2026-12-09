@@ -27,7 +27,8 @@ the database.
    A test run never gets past this step in the user's real `~/.ppm` (`$HOME`'s or `/etc/passwd`'s): under
    `cargo test`, with `CARGO_MANIFEST_DIR`, `PPM_RS_BINARY` or any `PPM_CONTRACT*` set, or from a binary still in
    cargo's target folder (`target/…`, `CARGO_TARGET_DIR`, `~/.cache/ppm-rs-target`), it refuses instead. A copy of
-   the binary elsewhere (the npm package, a release folder) is the real thing and is not refused.
+   the binary elsewhere (the npm package, a release folder) is the real thing and is not refused. The same test run
+   does not take over 0.27 either: it leaves 0.27's unit, edge and tunnel alone and logs `Not taking over PPM 0.27`.
 3. It copies `ppm.db` and `ppm.db-wal` into a private folder `~/.ppm/.ppm-rs.db.importing-<pid>-<random>/`, and stops
    if either changed during the copy. SQLite never opens 0.27's own file: closing a connection to it could
    checkpoint the WAL into it.
