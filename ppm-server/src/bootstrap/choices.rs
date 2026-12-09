@@ -122,6 +122,38 @@ pub(crate) fn settle_decided_in_settings(db: &mut rusqlite::Connection) -> Resul
 }
 
 const MAX_SKIPS: u64 = 3;
+
+/// `parseState`: one stored entry in the shape every reader can trust, or `None` for anything malformed.
+fn parse_state(raw: &Value) -> Option<Value> {
+    let o = raw.as_object()?;
+    let mut state = json!({
+        "answer": match o.get("answer").and_then(Value::as_str) { Some(a @ ("on" | "off")) => json!(a), _ => Value::Null },
+        "skips": o.get("skips").and_then(Value::as_u64).unwrap_or(0),
+    });
+    if let Some(at) = o.get("answeredAt").and_then(Value::as_str) {
+        state["answeredAt"] = json!(at);
+    }
+    if let Some(via @ ("tour" | "skips" | "settings" | "install")) = o.get("via").and_then(Value::as_str) {
+        state["via"] = json!(via);
+    }
+    if o.get("seenInSettings") == Some(&json!(true)) {
+        state["seenInSettings"] = json!(true);
+    }
+    if let Some(at) = o.get("lastSkipAt").and_then(Value::as_str).filter(|at| at.parse::<jiff::Timestamp>().is_ok()) {
+        state["lastSkipAt"] = json!(at);
+    }
+    Some(state)
+}
+/// `readFeatureIntroStates`: the stored record, unknown ids and malformed entries dropped.
+fn parse_states(stored: &Value) -> serde_json::Map<String, Value> {
+    catalog()
+        .iter()
+        .filter_map(|item| {
+            let id = item["id"].as_str()?;
+            Some((id.to_owned(), parse_state(stored.get(id)?)?))
+        })
+        .collect()
+}
 const SKIP_WINDOW_SECS: i64 = 12 * 60 * 60;
 const VOICE_MESSAGES_INTRO: &str = "voice-messages-2026-11";
 
@@ -145,16 +177,26 @@ pub(crate) enum InstallUse {
     InUse,
     Unknown,
 }
-pub(crate) fn install_use(db: &rusqlite::Connection) -> InstallUse {
-    let chatted: rusqlite::Result<bool> = db.query_row(
+/// `chatHistory`: whether a chat was ever recorded (a chat row, or the `first_chat` milestone deleting chats leaves behind);
+/// `None` when the database cannot say.
+pub(crate) fn chat_history(db: &rusqlite::Connection) -> Option<bool> {
+    match db.query_row(
         "SELECT EXISTS(SELECT 1 FROM chat_sessions) OR EXISTS(SELECT 1 FROM install_milestones WHERE name='first_chat')",
         [],
-        |r| r.get(0),
-    );
-    match chatted {
-        Err(_) => return InstallUse::Unknown,
-        Ok(true) => return InstallUse::InUse,
-        Ok(false) => {}
+        |r| r.get::<_, bool>(0),
+    ) {
+        Ok(chatted) => Some(chatted),
+        Err(e) => {
+            log_warn!("feature-intros", "Could not read whether this install ever had a chat: {e}");
+            None
+        }
+    }
+}
+pub(crate) fn install_use(db: &rusqlite::Connection) -> InstallUse {
+    match chat_history(db) {
+        None => return InstallUse::Unknown,
+        Some(true) => return InstallUse::InUse,
+        Some(false) => {}
     }
     let (Ok(record), Ok(ai)) = (read(db, "feature_intros"), read(db, "ai")) else { return InstallUse::Unknown };
     let asked = record.as_object().is_some_and(|o| !o.is_empty());
@@ -166,7 +208,11 @@ pub(crate) fn install_use(db: &rusqlite::Connection) -> InstallUse {
 /// config already holds (Smart and remembered approvals) keeps that value. Returns the ids whose value was written here.
 /// `None` when the install is not new, or cannot be read.
 pub(crate) fn settle_new_install_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<Option<Vec<String>>, api::Failure> {
-    if install_use(tx) != InstallUse::New {
+    let use_ = install_use(tx);
+    if use_ != InstallUse::New {
+        if use_ == InstallUse::Unknown {
+            log_warn!("feature-intros", "Could not tell whether this install is new; its new features are left as they are");
+        }
         return Ok(None);
     }
     let mut states = read(tx, "feature_intros")?;
@@ -263,11 +309,8 @@ pub(crate) fn view_settle(db: &mut rusqlite::Connection) -> Result<(Value, Settl
         }
     }
     tx.commit()?;
-    let existing: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM chat_sessions) OR EXISTS(SELECT 1 FROM install_milestones WHERE name='first_chat')",
-        [],
-        |r| r.get(0),
-    )?;
+    // `isExistingUser`: a read that fails counts as new here, as in TS (it only decides whether the basic tour is offered).
+    let existing = chat_history(db) == Some(true);
     Ok((
         json!({"pending":pending,"isExistingUser":existing,"newInSettings":marked,"newInSettingsAnswers":marked_answers}),
         settled,
@@ -355,50 +398,60 @@ async fn skip(State(s): State<Server>, body: Bytes) -> api::Reply {
     let Some(ids) = ids else { return Err(api::bad("ids must be a non-empty list of feature ids")) };
     batch(s, "skip", ids, None).await
 }
+/// What one Save or Later did, for the route to announce once the transaction has committed.
+struct BatchOut {
+    changed: Vec<String>,
+    states: Value,
+    saved: Option<(Value, Value)>,
+    moved: Vec<String>,
+    smart_on: bool,
+    card_desk: bool,
+}
+/// `answerFeatureIntros` / `skipFeatureIntros` in one transaction.
+fn batch_in(db: &mut rusqlite::Connection, kind: &str, ids: &[String], answers: Option<&serde_json::Map<String, Value>>) -> Result<BatchOut, api::Failure> {
+    let items = catalog();
+    // Nothing is written when any id is unknown.
+    if let Some(bad) = ids.iter().find(|id| !items.iter().any(|i| i["id"] == **id)) {
+        return Err(unknown(bad));
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // An answer first lets a switch already set in Settings decide, so a late answer cannot overwrite it
+    // (`answerFeatureIntro`). A skip does not (`skipFeatureIntro`): the next read settles such a feature.
+    if answers.is_some() {
+        settle_decided_in_tx(&tx)?;
+    }
+    let mut states = Value::Object(parse_states(&read(&tx, "feature_intros")?));
+    let before = crate::assistant::current_settings(&tx)?;
+    let mut changed = vec![];
+    let mut moved = vec![];
+    let mut touched = false;
+    let order: Vec<&Value> = match answers {
+        Some(_) => items.iter().filter(|i| ids.iter().any(|id| i["id"] == *id)).collect(),
+        None => ids.iter().filter_map(|id| items.iter().find(|i| i["id"] == *id)).collect(),
+    };
+    for item in order {
+        let id = item["id"].as_str().unwrap();
+        let answer = answers.map(|a| a[id] == "on");
+        let was = states[id].clone();
+        let out = apply_one(&tx, &mut states, item, kind, answer)?;
+        if out.state != was {
+            changed.push(id.to_owned());
+        }
+        touched |= out.saved.is_some();
+        moved.extend(out.moved);
+    }
+    save(&tx, "feature_intros", &states)?;
+    let after = crate::assistant::current_settings(&tx)?;
+    tx.commit()?;
+    let on = |id: &str| changed.iter().any(|c| c == id) && states[id]["answer"] == "on" && states[id]["via"] == "tour";
+    let smart_on = on("smart-approvals-2026-11");
+    let card_desk = touched && changed.iter().any(|c| c == "telegram-card-desk-2026-11");
+    Ok(BatchOut { states: Value::Object(parse_states(&states)), saved: touched.then_some((before, after)), moved, smart_on, card_desk, changed })
+}
 async fn batch(s: Server, kind: &'static str, ids: Vec<String>, answers: Option<serde_json::Map<String, Value>>) -> api::Reply {
     let announce_ids = ids.clone();
-    let (changed, states, saved, moved, smart_on, card_desk) = api::db(s.clone(), move |db| {
-        let items = catalog();
-        // Nothing is written when any id is unknown.
-        if let Some(bad) = ids.iter().find(|id| !items.iter().any(|i| i["id"] == **id)) {
-            return Err(unknown(bad));
-        }
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // A switch already set in Settings decides first, so a late answer cannot overwrite it.
-        settle_decided_in_tx(&tx)?;
-        let mut states = read(&tx, "feature_intros")?;
-        let before = crate::assistant::current_settings(&tx)?;
-        let mut changed = vec![];
-        let mut moved = vec![];
-        let mut touched = false;
-        let order: Vec<&Value> = match &answers {
-            Some(_) => items.iter().filter(|i| ids.iter().any(|id| i["id"] == *id)).collect(),
-            None => ids.iter().filter_map(|id| items.iter().find(|i| i["id"] == *id)).collect(),
-        };
-        for item in order {
-            let id = item["id"].as_str().unwrap();
-            let answer = answers.as_ref().map(|a| a[id] == "on");
-            let was = states[id].clone();
-            let out = apply_one(&tx, &mut states, item, kind, answer)?;
-            if out.state != was {
-                changed.push(id.to_owned());
-            }
-            touched |= out.saved.is_some();
-            moved.extend(out.moved);
-        }
-        save(&tx, "feature_intros", &states)?;
-        let after = crate::assistant::current_settings(&tx)?;
-        tx.commit()?;
-        let on = |id: &str| changed.iter().any(|c| c == id) && states[id]["answer"] == "on" && states[id]["via"] == "tour";
-        let smart_on = on("smart-approvals-2026-11");
-        let card_desk = touched && changed.iter().any(|c| c == "telegram-card-desk-2026-11");
-        let catalog_states: serde_json::Map<String, Value> = items
-            .iter()
-            .filter_map(|i| i["id"].as_str().filter(|id| states.get(*id).is_some_and(|v| !v.is_null())).map(|id| (id.to_owned(), states[id].clone())))
-            .collect();
-        Ok((changed, Value::Object(catalog_states), touched.then_some((before, after)), moved, smart_on, card_desk))
-    })
-    .await?;
+    let BatchOut { changed, states, saved, moved, smart_on, card_desk } =
+        api::db(s.clone(), move |db| batch_in(db, kind, &ids, answers.as_ref())).await?;
     if let Some((before, after)) = &saved {
         s.assistant_saves.notify(before, after);
         if card_desk {
@@ -598,5 +651,68 @@ mod tests {
         tx.commit().unwrap();
         // Settings has no `voice_message.enabled` row, so the question is still hidden.
         assert!(!ids(&view_in(&mut db).unwrap()["pending"]).contains(&learning.to_owned()));
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn an_unreadable_chat_history_settles_nothing_and_reads_as_not_existing_rather_than_failing() {
+        let (_dir, mut db) = fresh();
+        db.execute_batch("DROP TRIGGER install_milestone_first_chat; DROP TABLE install_milestones;").unwrap();
+        let (view, settled) = view_settle(&mut db).expect("a failed chat read is not a 500");
+        assert!(!settled.new_install, "not knowing is never a reason to turn a feature on");
+        assert_eq!(view["isExistingUser"], false, "TS isExistingUser: chatHistory() === 'chatted'");
+        assert_eq!(chat_history(&db), None);
+        let states = read(&db, "feature_intros").unwrap();
+        assert!(states.as_object().unwrap().values().all(|s| s["via"] != "install"));
+    }
+
+    #[test]
+    fn later_counts_a_skip_even_for_a_feature_whose_switch_is_set_in_settings_as_ts_does() {
+        let (_dir, mut db) = fresh();
+        add_chat(&db);
+        save(&db, "ai", &json!({"ppm_tools": {"send_to_session": true}})).unwrap();
+        let out = batch_in(&mut db, "skip", &strs(&["session-tools-2026-11"]), None).unwrap();
+        assert_eq!(out.changed, strs(&["session-tools-2026-11"]));
+        assert_eq!(out.states["session-tools-2026-11"]["skips"], 1);
+        assert!(out.states["session-tools-2026-11"]["answer"].is_null());
+        // The next read settles it from the switch.
+        let view = view_in(&mut db).unwrap();
+        assert!(!ids(&view["pending"]).contains(&"session-tools-2026-11".to_owned()));
+        assert_eq!(read(&db, "feature_intros").unwrap()["session-tools-2026-11"]["via"], "settings");
+        // Save still lets a switch set in Settings decide first: no "changed" for it.
+        let (_dir2, mut db2) = fresh();
+        add_chat(&db2);
+        save(&db2, "ai", &json!({"ppm_tools": {"send_to_session": true}})).unwrap();
+        let answers = json!({"session-tools-2026-11": "off"});
+        let out = batch_in(&mut db2, "answer", &strs(&["session-tools-2026-11"]), answers.as_object()).unwrap();
+        assert!(out.changed.is_empty());
+        assert_eq!(out.states["session-tools-2026-11"]["answer"], "on");
+    }
+
+    #[test]
+    fn save_and_later_answer_with_parsed_states_dropping_malformed_and_unknown_entries() {
+        let (_dir, mut db) = fresh();
+        add_chat(&db);
+        save(&db, "feature_intros", &json!({
+            "session-tools-2026-11": {"answer": "maybe", "skips": -1, "via": "elsewhere", "seenInSettings": "yes", "lastSkipAt": "not a date", "extra": 1},
+            "voice-messages-2026-11": "garbage",
+            "nope-2026-11": {"answer": "on", "skips": 0},
+            "agent-org-2026-11": {"answer": "on", "skips": 0, "via": "tour", "answeredAt": "2026-12-01T00:00:00.000Z"},
+        })).unwrap();
+        let out = batch_in(&mut db, "skip", &strs(&["session-schedules-2026-11"]), None).unwrap();
+        let states = out.states.as_object().unwrap();
+        assert_eq!(states["session-tools-2026-11"], json!({"answer": null, "skips": 0}));
+        assert!(!states.contains_key("voice-messages-2026-11"));
+        assert!(!states.contains_key("nope-2026-11"));
+        assert_eq!(states["agent-org-2026-11"]["via"], "tour");
+        assert_eq!(states["session-schedules-2026-11"]["skips"], 1);
+        // A malformed answer is no answer: Save decides it.
+        let answers = json!({"session-tools-2026-11": "on"});
+        let out = batch_in(&mut db, "answer", &strs(&["session-tools-2026-11"]), answers.as_object()).unwrap();
+        assert_eq!(out.changed, strs(&["session-tools-2026-11"]));
+        assert_eq!(out.states["session-tools-2026-11"]["via"], "tour");
     }
 }
