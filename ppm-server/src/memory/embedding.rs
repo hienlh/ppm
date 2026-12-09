@@ -1,6 +1,6 @@
 use super::{
     embedder::{redact_secrets, ApiEmbedder, EmbedKind},
-    merge_embedding,
+    merge_embedding, moves_url_without_key,
 };
 use crate::{api, chat::prepare, Server};
 use axum::{body::Bytes, extract::State};
@@ -21,6 +21,12 @@ pub(super) async fn test(State(s): State<Server>, raw: Bytes) -> api::Reply {
     let dir = s.home.join("memory-embed");
     let ai = api::db(s.clone(), |db| Ok(prepare::config(db)?)).await?;
     let stored = ai["memory"]["embedding"].clone();
+    let has_stored_key = stored["api_key"].as_str().is_some_and(|k| !k.is_empty());
+    if has_stored_key && moves_url_without_key(&stored, &fields) {
+        return Err(api::bad(
+            "Enter the API key to test another URL: the saved key is only sent to the saved URL",
+        ));
+    }
     let config = merge_embedding(&stored, &fields)?;
     match config["source"].as_str() {
         Some("off") => Err(api::bad("Choose Local model or API to test")),
