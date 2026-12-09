@@ -2576,7 +2576,13 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
         firstEventReceived = false;
         startTime = Date.now();
         // After the idle transition, so a listener reading the chat's state sees it finished.
-        emitTurnEnded(sessionId, entry, turnEnd?.stop ? "stopped" : "done", {
+        // A release already told the chat this turn did not finish: its `done` (the provider's
+        // closing one, or a turn a retry carried on regardless) ends it as that, once, and leaves
+        // nothing for the consumer's end to announce a second time.
+        const released = entry.releasedMidTurn;
+        entry.releasedMidTurn = undefined;
+        if (released) emitTurnEnded(sessionId, entry, "failed", released);
+        else emitTurnEnded(sessionId, entry, turnEnd?.stop ? "stopped" : "done", {
           ...(turnEnd?.finalText ? { finalText: turnEnd.finalText } : {}),
           ...(turnEnd?.stop ? { stop: turnEnd.stop } : {}),
         });
