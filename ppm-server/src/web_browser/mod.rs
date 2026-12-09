@@ -5,6 +5,7 @@ pub mod cdp;
 pub mod egress;
 pub mod files;
 pub mod host;
+pub mod input_queue;
 pub mod locate;
 pub mod protocol;
 pub mod settings;
@@ -524,6 +525,8 @@ pub async fn ws_upgrade(
         let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(host::MAX_QUEUED_FRAMES);
         let mut authed = false;
         let mut viewer: Option<host::ViewerHandle> = None;
+        // Input waits on Chrome; this task handles it in order while the loop keeps reading (input_queue.rs).
+        let mut input: Option<(std::sync::Arc<input_queue::InputQueue>, tokio::task::JoinHandle<()>)> = None;
         let auth_deadline = tokio::time::sleep(WS_AUTH_DEADLINE);
         tokio::pin!(auth_deadline);
 
@@ -576,6 +579,14 @@ pub async fn ws_upgrade(
                                         };
                                         s.web_browser.add_viewer(handle.clone(), &initial_settings);
                                         viewer = Some(handle.clone());
+                                        let queue = std::sync::Arc::new(input_queue::InputQueue::default());
+                                        let (s_in, v_in, q_in) = (s.clone(), handle.clone(), queue.clone());
+                                        let worker = tokio::spawn(async move {
+                                            while let Some(msg) = q_in.next().await {
+                                                s_in.web_browser.on_client_message(&s_in.home, &v_in, msg).await;
+                                            }
+                                        });
+                                        input = Some((queue, worker));
                                         let s_c = s.clone();
                                         tokio::spawn(async move {
                                             if let Err(err) = s_c.web_browser.ensure_started(&s_c).await {
@@ -596,7 +607,11 @@ pub async fn ws_upgrade(
                                     }
                                 }
                             } else if let (Some(msg), Some(v)) = (parsed, viewer.as_ref()) {
-                                s.web_browser.on_client_message(&s.home, v, msg).await;
+                                if input_queue::handled_by_reader(&msg) {
+                                    s.web_browser.on_client_message(&s.home, v, msg).await;
+                                } else if let Some((queue, _)) = input.as_ref() {
+                                    queue.push(msg);
+                                }
                             }
                         }
                         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -604,6 +619,11 @@ pub async fn ws_upgrade(
                     }
                 }
             }
+        }
+        if let Some((queue, worker)) = input {
+            // Unsent input is dropped; the message in hand finishes before the viewer goes, as when the loop awaited it.
+            queue.close();
+            let _ = worker.await;
         }
         if let Some(v) = viewer {
             s.web_browser.remove_viewer(&v.id);

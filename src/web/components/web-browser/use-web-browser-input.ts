@@ -13,6 +13,7 @@ import { useEffect, useRef } from "react";
 import type { WebBrowserClientMessage } from "../../../shared/web-browser-protocol";
 import { fractionFromPoint } from "@/components/remote-desktop/remote-desktop-coords";
 import { beforeInputMessages, isCopyKey, keyMessage } from "@/lib/web-browser/web-browser-keyboard";
+import { createInputCoalescer } from "@/lib/web-browser/input-coalescer";
 
 type Send = (msg: WebBrowserClientMessage) => void;
 
@@ -38,7 +39,9 @@ export function useWebBrowserInput(
     const surface = surfaceRef.current;
     const field = fieldRef.current;
     if (!surface || !field || !opts.enabled) return;
-    const send = (m: WebBrowserClientMessage) => optsRef.current.send(m);
+    // Wheels and mouse moves go at most once a frame (input-coalescer.ts); everything else after them.
+    const coalescer = createInputCoalescer((m) => optsRef.current.send(m));
+    const send = coalescer.now;
     const frac = (e: { clientX: number; clientY: number }) => fractionFromPoint(e.clientX, e.clientY, surface.getBoundingClientRect());
     const touches = new Map<number, { xFrac: number; yFrac: number }>();
     const touchList = () => [...touches].map(([id, p]) => ({ id, ...p }));
@@ -60,7 +63,7 @@ export function useWebBrowserInput(
         touches.set(e.pointerId, frac(e));
         send({ type: "touch", phase: "move", points: touchList() });
       } else {
-        send({ type: "pointer", ...frac(e), button: "none", down: null });
+        coalescer.later({ type: "pointer", ...frac(e), button: "none", down: null });
       }
     };
     const onPointerUp = (e: PointerEvent) => {
@@ -75,7 +78,7 @@ export function useWebBrowserInput(
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const scale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? surface.clientHeight : 1;
-      send({ type: "wheel", ...frac(e), dx: e.deltaX * scale, dy: e.deltaY * scale });
+      coalescer.later({ type: "wheel", ...frac(e), dx: e.deltaX * scale, dy: e.deltaY * scale });
     };
     const onContextMenu = (e: Event) => e.preventDefault();
 
@@ -123,6 +126,7 @@ export function useWebBrowserInput(
     field.addEventListener("paste", onPaste);
     field.addEventListener("blur", onBlur);
     return () => {
+      coalescer.flush();
       surface.removeEventListener("pointerdown", onPointerDown);
       surface.removeEventListener("pointermove", onPointerMove);
       surface.removeEventListener("pointerup", onPointerUp);
