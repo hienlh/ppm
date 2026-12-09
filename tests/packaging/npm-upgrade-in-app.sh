@@ -98,7 +98,7 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
         # The registry has no such version: the package manager says so, and nothing moves.
         printf "{\"latest\":\"0.27.9\",\"next\":\"%s\"}" "${A%-*}-beta.998" >/scratch/dist-tags.json
         answer=$(curl -s -X POST -H "$auth" "$base/api/upgrade/apply")
-        echo "$answer" | grep -q "\"error\":\"Install failed (exit [1-9]" || { tail -5 "$log"; fail "$how: a missing version was not reported as a failed install: $answer"; }
+        echo "$answer" | grep -q "\"error\":\"Install failed (exit [1-9]" || { grep -i -e registry -e upgrade -e npm "$log" | tail -8; cat /scratch/peer.log /scratch/asked.log 2>/dev/null | tail -8; fail "$how: a missing version was not reported as a failed install: $answer"; }
         grep -q "\"version\": \"$A\"" "$pkg/package.json" || fail "$how: a failed install changed the platform package"
         kill -0 "$server" || fail "$how: the server died on a failed install"
         echo "PASS $how: a version the registry lacks fails with ${how}'"'"'s error and leaves $A: $(echo "$answer" | head -c 160)"
@@ -124,7 +124,7 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
       [ -L /scratch/bun/bin/ppm ] || fail "bun installed no ppm command"
       run bun "/scratch/bun/install/global/node_modules/@hienlh/ppm-$HERE" "$((PORT + 4))"
 
-      others=$(grep -v -e "^CONNECT registry.npmjs.org:443 " -e "^GET /-/package/@hienlh%2fppm/dist-tags$" /scratch/asked.log || true)
+      others=$(grep -vi -e "^CONNECT registry.npmjs.org:443 " -e "^GET /-/package/@hienlh%2fppm/dist-tags$" /scratch/asked.log || true)
       [ -z "$others" ] || fail "the server asked the HTTPS peer for something else: $others"
     '
 echo "PASS in-app upgrade of npm and bun installs ($a -> $b, offline)"

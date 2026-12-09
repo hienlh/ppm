@@ -18,7 +18,8 @@ Bun.serve({
   fetch(req) {
     const url = new URL(req.url);
     log(`GET ${url.pathname}`);
-    if (url.pathname === "/-/package/@hienlh%2fppm/dist-tags") return new Response(readFileSync(process.env.DIST_TAGS_FILE), { headers: { "content-type": "application/json" } });
+    // A percent-escape is case-insensitive, and curl sends `%2F`.
+    if (decodeURIComponent(url.pathname) === "/-/package/@hienlh/ppm/dist-tags") return new Response(readFileSync(process.env.DIST_TAGS_FILE), { headers: { "content-type": "application/json" } });
     return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
   },
 });
