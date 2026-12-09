@@ -14,6 +14,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { windowsCommandLine } from "./windows-command-line-quote.ts";
 
 /** A PowerShell single-quoted string literal. */
 export const psQuote = (s: string): string => `'${s.replace(/'/g, "''")}'`;
@@ -28,11 +29,14 @@ export interface DetachedStartOptions {
 
 /** The PowerShell script: start the child, then write its PID, or the error, to a file. */
 export function detachedStartScript(opts: DetachedStartOptions, pidFile: string, errFile: string): string {
-  // Start-Process rejects an empty argument, which is why callers pass "_" for a blank slot.
-  const argList = opts.args.map((a) => psQuote(a || "_")).join(",");
+  // One string, quoted for the child: Windows PowerShell 5.1 joins an -ArgumentList array with
+  // spaces and quotes nothing, so a path with a space arrived split ("Module not found
+  // C:\Users\Games"). An empty slot becomes "_", which the supervisor reads as blank.
+  // Start-Process rejects an empty -ArgumentList, so none is passed when there are no arguments.
+  const argList = opts.args.length ? ` -ArgumentList ${psQuote(windowsCommandLine(opts.args.map((a) => a || "_")))}` : "";
   return [
     "try {",
-    `$p = Start-Process -PassThru -WindowStyle Hidden -FilePath ${psQuote(opts.exe)} -ArgumentList ${argList}`,
+    `$p = Start-Process -PassThru -WindowStyle Hidden -FilePath ${psQuote(opts.exe)}${argList}`,
     `-RedirectStandardOutput ${psQuote(opts.stdoutPath)} -RedirectStandardError ${psQuote(opts.stderrPath)};`,
     `Set-Content -LiteralPath ${psQuote(pidFile)} -Value $p.Id -Encoding ascii`,
     "} catch {",

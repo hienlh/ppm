@@ -21,7 +21,9 @@ import {
   isCompiledBinary,
   resolveBunPath,
 } from "../../../src/services/autostart-generator.ts";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 
 const isWindows = process.platform === "win32";
 
@@ -235,6 +237,36 @@ describe("generateVbsWrapper", () => {
     const vbs = generateVbsWrapper(["C:\\b\\bun.exe", "run", "C:\\p\\index.ts", "__ensure_supervisor__"]);
     expect(vbs).toContain('objShell.Run """C:\\\\b\\\\bun.exe"" run C:\\p\\index.ts __ensure_supervisor__", 0, False');
   });
+
+  test("quotes an argument with a space (an npm install under a user name like 'Games Room')", () => {
+    const vbs = generateVbsWrapper([
+      "C:\\Users\\Games Room\\.bun\\bin\\bun.exe", "run",
+      "C:\\Users\\Games Room\\.bun\\install\\global\\node_modules\\@hienlh\\ppm\\src\\index.ts",
+      "__ensure_supervisor__",
+    ]);
+    // VBScript doubles each quote inside its string literal.
+    expect(vbs).toContain(
+      ' run ""C:\\Users\\Games Room\\.bun\\install\\global\\node_modules\\@hienlh\\ppm\\src\\index.ts"" __ensure_supervisor__", 0, False',
+    );
+  });
+
+  test.skipIf(process.platform !== "win32")("on Windows, the wrapper hands bun a script path with a space intact", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ppm vbs test "));
+    const script = join(dir, "probe script.ts");
+    const out = join(dir, "argv.json");
+    const vbsPath = join(dir, "run-ppm.vbs");
+    writeFileSync(script, `require("node:fs").writeFileSync(process.argv[2], JSON.stringify(process.argv.slice(3)));\n`);
+    try {
+      writeFileSync(vbsPath, generateVbsWrapper([process.execPath, "run", script, out, "__ensure_supervisor__"]));
+      const r = Bun.spawnSync({ cmd: ["wscript.exe", "//B", "//Nologo", vbsPath], stdout: "ignore", stderr: "ignore" });
+      expect(r.exitCode).toBe(0);
+      const deadline = Date.now() + 20_000;
+      while (!existsSync(out) && Date.now() < deadline) await Bun.sleep(100);
+      expect(JSON.parse(readFileSync(out, "utf8"))).toEqual(["__ensure_supervisor__"]);
+    } finally {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* bun may still be exiting */ }
+    }
+  }, 30_000);
 });
 
 describe("buildWatchdogCommand", () => {
