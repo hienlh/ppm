@@ -155,7 +155,7 @@ impl WatchRelay {
             self.relay_decision(item);
         }
         if !items.is_empty() {
-            eprintln!("[telegram] quiet hours over: {sent} of {} held watched-chat card(s) still waiting, sent", items.len());
+            log_info!("telegram", "quiet hours over: {sent} of {} held watched-chat card(s) still waiting, sent", items.len());
         }
     }
 

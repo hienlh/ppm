@@ -265,7 +265,7 @@ pub(super) async fn execute(
         conn["type"].as_str().unwrap(),
         entry,
     ) {
-        eprintln!("Database tool audit write failed: {}", e.1);
+        plog!(Warn, "db-ai-tools", "", "Database tool audit write failed: {}", e.1);
     }
     Ok(text_result(&text, error.is_some()))
 }

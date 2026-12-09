@@ -237,7 +237,7 @@ pub fn deliver_card_followup(deps: &dyn CardDeps, input: FollowupResult) {
     if result.stopped {
         // Nothing to keep under the card: partial text is not an answer. A reply typed in PPM has the manager chat a click
         // away; one typed on Telegram is told, since the user waits there.
-        eprintln!("[assistant] card {id}: the manager's turn was stopped before it answered the user's {} reply", result.origin.channel());
+        log_info!("assistant", "card {id}: the manager's turn was stopped before it answered the user's {} reply", result.origin.channel());
         if result.origin.channel() != "telegram" || card["status"] == "open" {
             return;
         }
@@ -278,14 +278,14 @@ pub fn deliver_card_followup(deps: &dyn CardDeps, input: FollowupResult) {
     if !deps.set_follow_up(&id, &stored) {
         // The card waits again ("your answer did not reach the manager chat; send it again"): an answer on the phone would
         // contradict it, and the user would send the same words twice.
-        eprintln!("[assistant] card {id}: the manager's answer is not sent (the card waits again)");
+        log_info!("assistant", "card {id}: the manager's answer is not sent (the card waits again)");
         return;
     }
     if answered_with_card {
         let ids: Vec<&str> = new_cards.iter().map(|c| c.id.as_str()).collect();
-        eprintln!("[assistant] card {id}: the manager answered the user's {} reply with {} new card(s) ({}); its text is not passed on", result.origin.channel(), new_cards.len(), ids.join(", "));
+        log_info!("assistant", "card {id}: the manager answered the user's {} reply with {} new card(s) ({}); its text is not passed on", result.origin.channel(), new_cards.len(), ids.join(", "));
     } else {
-        eprintln!("[assistant] card {id}: the manager answered the user's {} reply ({} chars{})", result.origin.channel(), text.chars().count(), if truncated { ", cut" } else { "" });
+        log_info!("assistant", "card {id}: the manager answered the user's {} reply ({} chars{})", result.origin.channel(), text.chars().count(), if truncated { ", cut" } else { "" });
     }
     let card = deps.get(&id).unwrap_or(card);
     hand_on(
@@ -303,7 +303,7 @@ fn hand_on(deps: &dyn CardDeps, delivery: CardFollowupDelivery) {
     let Some(sink) = deps.sink() else { return };
     let id = delivery.card["id"].as_str().unwrap_or_default().to_owned();
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.send(delivery))).is_err() {
-        eprintln!("[assistant] card {id}: the manager's answer could not be handed on");
+        log_warn!("assistant", "card {id}: the manager's answer could not be handed on");
     }
 }
 

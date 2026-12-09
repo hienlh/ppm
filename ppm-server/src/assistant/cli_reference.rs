@@ -69,7 +69,7 @@ const DIRECT_ALLOWED_COMMANDS: &[&str] = &[
     "config get", "projects list", "accounts add",
     "chat list", "chat send", "chat resume",
     "db list", "db tables", "db schema", "db data", "db query", "db run",
-    "schedule list", "schedule runs",
+    "schedule list", "schedule runs", "schedule logs",
 ];
 
 const TOOLS_INSTEAD_OF_CLI: &[(&str, &[&str])] = &[
@@ -343,6 +343,15 @@ mod tests {
 
         let unknown = render(&sample_instance(), Some("claude"), Some("bogus"));
         assert!(unknown.contains("No command group \"bogus\". ## Command groups"));
+    }
+
+    #[test]
+    fn schedule_logs_is_a_read_an_ai_chat_may_run() {
+        assert!(DIRECT_ALLOWED_COMMANDS.contains(&"schedule logs"));
+        assert!(!SERVER_COMMANDS.contains(&"schedule logs"));
+        let group = render(&sample_instance(), Some("claude"), Some("schedule"));
+        assert!(group.contains("ppm schedule logs <id>\n  Show what a schedule's runs printed, secrets masked\n  --run <runId> — Only this run\n"));
+        assert!(!group.contains("ppm schedule logs <id>\n  Show what a schedule's runs printed, secrets masked. Refused"));
     }
 
     #[test]

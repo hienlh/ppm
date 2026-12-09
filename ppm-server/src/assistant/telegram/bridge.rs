@@ -417,7 +417,7 @@ impl Bridge {
             let _ = client.set_my_commands(&bot_commands(backend.org_enabled())).await;
         });
     }
-    eprintln!("[telegram] Reading Telegram bot {}", client.bot_id());
+    log_info!("telegram", "Reading Telegram bot {}", client.bot_id());
     let handle = poller.start(poll_timeout_s);
     // Settings shows why the bot cannot be read; follow the poller's own account of it.
     let health = {
@@ -830,7 +830,7 @@ impl Bridge {
         }
         publish_health(false, None);
         let _ = (run.token, run.state, run.codes, run.client);
-        eprintln!("[telegram] Stopped reading Telegram");
+        log_info!("telegram", "Stopped reading Telegram");
     }
 
     async fn sync_env(&self, env: &dyn SyncEnv, restart: bool) {

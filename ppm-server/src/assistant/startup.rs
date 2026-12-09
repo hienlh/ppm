@@ -54,7 +54,7 @@ impl Row {
             db.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [self.key, json]).map_err(|e| e.to_string())
         });
         if let Err(e) = saved {
-            eprintln!("[assistant-startup] could not save {}: {e}", self.key);
+            log_warn!("assistant-startup", "could not save {}: {e}", self.key);
         }
     }
 }
@@ -196,10 +196,10 @@ impl CardOps for LiveCards {
         );
         match stored {
             Ok(_) => {
-                eprintln!("[assistant-cards] card {id} {} project={}", card.kind, card.project_name);
+                log_info!("assistant-cards", "card {id} {} project={}", card.kind, card.project_name);
                 self.tell(&db, &id, None, "created");
             }
-            Err(e) => eprintln!("[assistant-cards] could not store a {} card: {e}", card.kind),
+            Err(e) => log_warn!("assistant-cards", "could not store a {} card: {e}", card.kind),
         }
     }
 
@@ -514,7 +514,7 @@ impl WakeSource for CardWakeSource {
             if n >= CARD_WAKE_MAX_ATTEMPTS {
                 attempts.remove(&item.key);
                 self.mark_delivered(&item.key);
-                eprintln!("[assistant-wake] card {}: the Assistant could not be told after {n} tries; the card stands", item.key);
+                log_warn!("assistant-wake", "card {}: the Assistant could not be told after {n} tries; the card stands", item.key);
             } else {
                 attempts.insert(item.key.clone(), n);
                 retry = true;
@@ -678,7 +678,7 @@ fn scan_restart(s: &Server, start: &restart_news::ServerStart) -> Result<Scans, 
     let previous = start.previous.as_ref();
     let (cut_off, background) = restart_scan::scan(&trace, &deps, previous.map_or(0, |p| p.started_at), start.run.started_at, previous.and_then(|p| p.stopped_at))
         .map_err(|e| e.to_string())?;
-    eprintln!("[restart-news] {} chat(s) cut off, {} chat(s) with background work stopped", cut_off.chats.len() as u64 + cut_off.more, background.chats.len() as u64 + background.more);
+    log_info!("restart-news", "{} chat(s) cut off, {} chat(s) with background work stopped", cut_off.chats.len() as u64 + cut_off.more, background.chats.len() as u64 + background.more);
     Ok(Scans { cut_off, background })
 }
 
@@ -834,26 +834,26 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         Ok(mut db) => {
             let now = now_ms();
             match card_store::prune_old_card_rows(&db, now.saturating_sub(card_store::CARD_RETENTION_MS)) {
-                Ok(n) if n > 0 => eprintln!("[assistant-cards] {n} card(s) older than 90 days and no longer waiting removed"),
+                Ok(n) if n > 0 => log_info!("assistant-cards", "{n} card(s) older than 90 days and no longer waiting removed"),
                 Ok(_) => {}
-                Err(e) => eprintln!("[assistant-cards] could not prune old cards: {e}"),
+                Err(e) => log_warn!("assistant-cards", "could not prune old cards: {e}"),
             }
             match card_store::sweep_gone_request_cards(&mut db, now, |sid| s.chats.live_card_state(sid)) {
                 Ok(swept) if !swept.is_empty() => {
-                    eprintln!("[assistant-cards] {} approval or question card(s) no longer waiting after a restart", swept.len());
+                    log_info!("assistant-cards", "{} approval or question card(s) no longer waiting after a restart", swept.len());
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("[assistant-cards] could not settle the cards a restart left: {e}"),
+                Err(e) => log_warn!("assistant-cards", "could not settle the cards a restart left: {e}"),
             }
             match crate::org::sweep_stale_rules_cards_in_db(&mut db, now) {
                 Ok(swept) if !swept.is_empty() => {
-                    eprintln!("[assistant-cards] {} rules card(s) closed: their layer no longer holds the change", swept.len());
+                    log_info!("assistant-cards", "{} rules card(s) closed: their layer no longer holds the change", swept.len());
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("[assistant-cards] could not check the open rules cards: {e}"),
+                Err(e) => log_warn!("assistant-cards", "could not check the open rules cards: {e}"),
             }
         }
-        Err(e) => eprintln!("[assistant-cards] could not open database for startup sweep: {e}"),
+        Err(e) => log_warn!("assistant-cards", "could not open database for startup sweep: {e}"),
     }
     queue.tick();
 
@@ -909,7 +909,7 @@ fn stop_on_signals(s: Server) {
     use tokio::signal::unix::{signal, SignalKind};
     tokio::spawn(async move {
         let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
-            eprintln!("[assistant-startup] could not listen for SIGTERM; a stop will read as a crash");
+            log_warn!("assistant-startup", "could not listen for SIGTERM; a stop will read as a crash");
             return;
         };
         let trigger = tokio::select! { _ = term.recv() => "SIGTERM", _ = int.recv() => "SIGINT" };
@@ -941,7 +941,7 @@ fn stop_on_signals(s: Server) {
         let mut sig_close = ctrl_close().ok();
         let mut sig_shutdown = ctrl_shutdown().ok();
         if sig_int.is_none() && sig_break.is_none() && sig_close.is_none() && sig_shutdown.is_none() {
-            eprintln!("[assistant-startup] could not install Windows console control handlers; relying on .server-shutdown polling");
+            log_warn!("assistant-startup", "could not install Windows console control handlers; relying on .server-shutdown polling");
         }
         let shutdown_file = s.home.join(".server-shutdown");
         let mut poll = tokio::time::interval(Duration::from_millis(200));

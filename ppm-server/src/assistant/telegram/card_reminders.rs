@@ -243,13 +243,13 @@ impl CardReminders {
             }
         };
         if !(self.deps.settings)().enabled {
-            eprintln!("[telegram] Telegram chat {chat_id}: card reminders are off, {count} pending dropped");
+            log_info!("telegram", "Telegram chat {chat_id}: card reminders are off, {count} pending dropped");
             self.state.lock().unwrap().due.remove(chat_id);
             return;
         }
         let now = self.deps.clock.now();
         if let Some(quiet) = (self.deps.quiet_end)() {
-            eprintln!("[telegram] Telegram chat {chat_id}: {count} card reminder(s) held until quiet hours end");
+            log_info!("telegram", "Telegram chat {chat_id}: {count} card reminder(s) held until quiet hours end");
             // Never sooner than a minute: a window that says it ends now must not spin the timer.
             self.arm(chat_id, quiet.max(now + 60_000));
             return;

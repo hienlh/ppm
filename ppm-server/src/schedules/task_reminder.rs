@@ -139,12 +139,12 @@ pub fn drop_finished(db: &Connection) -> rusqlite::Result<Vec<i64>> {
 pub async fn sweep(s: &Server) {
     match api::db(s.clone(), |db| Ok(drop_finished(db)?)).await {
         Ok(gone) if !gone.is_empty() => {
-            eprintln!("deleted {} reminder(s) of finished task(s)", gone.len());
+            plog!(Info, "scheduler", "", "deleted {} reminder(s) of finished task(s)", gone.len());
             announce(s);
             s.schedules.rearm();
         }
         Ok(_) => {}
-        Err(e) => eprintln!("could not delete reminders of finished tasks: {}", e.1),
+        Err(e) => plog!(Warn, "scheduler", "", "could not delete reminders of finished tasks: {}", e.1),
     }
 }
 

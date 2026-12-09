@@ -126,7 +126,7 @@ impl CardFollowups {
                     return Vec::new();
                 }
                 if (self.deps.quiet)() {
-                    eprintln!("[telegram] card {card_id}: the manager's answer stays in PPM (quiet hours)");
+                    log_info!("telegram", "card {card_id}: the manager's answer stays in PPM (quiet hours)");
                     return Vec::new();
                 }
                 let mut seen: Vec<&str> = Vec::new();
@@ -157,7 +157,7 @@ impl CardFollowups {
             targets.retain(|t| {
                 let left = self.unthreaded_cards(d, &t.chat_id);
                 if left.is_empty() {
-                    eprintln!("[telegram] card {card_id}: the manager answered with a new card, sent under the user's reply; no follow-up");
+                    log_info!("telegram", "card {card_id}: the manager answered with a new card, sent under the user's reply; no follow-up");
                     return false;
                 }
                 pointers.insert(t.chat_id.clone(), left);

@@ -304,6 +304,6 @@ pub(crate) async fn after_turn(s:Server, project:String, slug:String, session:St
         take(db,&path,&design,&root,&tree,"turn",Some(&session))
     }).await;
     drop(guard);
-    if let Err(e)=snapshot {eprintln!("Design turn snapshot failed: {}", e.1);}
+    if let Err(e)=snapshot {plog!(Warn, "design-share", "", "Design turn snapshot failed: {}", e.1);}
     crate::design_crud::after_turn(&s,&project,&slug).await;
 }

@@ -417,7 +417,7 @@ impl Pump {
                     break;
                 }
                 QueryEvent::TooLarge => {
-                    eprintln!("[sdk-host] a Claude message over 1 GiB was dropped (q {})", self.q);
+                    log_warn!("sdk-host", "a Claude message over 1 GiB was dropped (q {})", self.q);
                 }
                 QueryEvent::Spawned { .. } | QueryEvent::Stderr(_) => {}
             }
@@ -451,7 +451,7 @@ impl Pump {
             match frame["type"].as_str() {
                 Some("user") => {
                     if let Err(e) = self.host.request("query.send", json!({"q": self.q, "message": frame})).await {
-                        eprintln!("[sdk-host] a message to Claude was not delivered: {e}");
+                        log_warn!("sdk-host", "a message to Claude was not delivered: {e}");
                     }
                 }
                 Some("control_response") => {

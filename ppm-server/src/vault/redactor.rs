@@ -216,8 +216,7 @@ pub(crate) fn redact_jsonl_file_with_limit(
             Ok(LineRead::Oversized) => {
                 drop(dst);
                 let _ = fs::remove_file(&tmp);
-                eprintln!(
-                    "[vault] redact {fname}: line exceeds {max_line_bytes} bytes; original preserved untouched"
+                log_warn!("vault", "redact {fname}: line exceeds {max_line_bytes} bytes; original preserved untouched"
                 );
                 return RedactOutcome::Oversized;
             }
@@ -280,8 +279,7 @@ pub(crate) fn redact_jsonl_file_with_limit(
     drop(dst);
 
     if unredacted_mentions > 0 {
-        eprintln!(
-            "[vault] redact {fname}: {unredacted_mentions} line(s) still held an issued vault value after rewrite"
+        log_warn!("vault", "redact {fname}: {unredacted_mentions} line(s) still held an issued vault value after rewrite"
         );
     }
 

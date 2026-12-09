@@ -126,13 +126,13 @@ fn cli_from(override_cli: Option<OsString>, path_env: Option<&OsStr>, cwd: Optio
             if first {
                 let path = path.clone();
                 // Off the caller's thread: a version that hangs must not hold up the chat that is starting.
-                std::thread::spawn(move || eprintln!("[codex] runs {} (from {source}): {}", path.display(), version(&path)));
+                std::thread::spawn(move || log_info!("codex", "runs {} (from {source}): {}", path.display(), version(&path)));
             }
             Ok(path.into_os_string())
         }
         Err(why) => {
             if first {
-                eprintln!("[codex] {why}");
+                log_info!("codex", "{why}");
             }
             Err(std::io::Error::new(std::io::ErrorKind::NotFound, why))
         }

@@ -46,7 +46,7 @@ fn base(env: &str, fallback: &str) -> String {
         let mut warned = WARNED.lock().unwrap();
         if !warned.iter().any(|w| w == env) {
             warned.push(env.to_owned());
-            eprintln!("[fcm] {env} ignored: only http(s)://127.0.0.1, localhost or [::1] with a port is accepted");
+            log_warn!("fcm", "{env} ignored: only http(s)://127.0.0.1, localhost or [::1] with a port is accepted");
         }
         fallback.into()
     })

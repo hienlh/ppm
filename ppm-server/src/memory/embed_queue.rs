@@ -167,7 +167,7 @@ impl EmbedQueue {
         let mut st = self.state.lock().await;
         if let Some(msg) = next.as_ref() {
             if st.last_error_logged.as_deref() != Some(msg.as_str()) {
-                eprintln!("[memory-embed-queue] memory embedding: {msg}");
+                log_warn!("memory-embed-queue", "memory embedding: {msg}");
                 st.last_error_logged = Some(msg.clone());
             }
         } else {
@@ -360,8 +360,7 @@ pub(crate) fn adopt_model(root: &Path, model: &str) -> Result<usize, String> {
     let mut removed = 0usize;
     if let Some(prev) = previous {
         removed = index::delete_vectors_by_model(root, &prev).map_err(|e| e.to_string())?;
-        eprintln!(
-            "[memory-embed-queue] memory embedding model changed from {prev} to {model}; dropped {removed} vectors"
+        log_info!("memory-embed-queue", "memory embedding model changed from {prev} to {model}; dropped {removed} vectors"
         );
     }
     let tmp = root.join(format!("{MODEL_FILE}.{}.tmp", std::process::id()));

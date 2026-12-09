@@ -605,7 +605,7 @@ impl WakeSource for RestartNewsSource {
         let managers: Vec<Value> = match (self.0.managers)() {
             Ok(list) => list.into_iter().filter(|(p, _)| projects.contains(&p.as_str())).map(|(p, s)| json!({"projectName": p, "sessionId": s})).collect(),
             Err(e) => {
-                eprintln!("[assistant-wake] restart news: the manager chats could not be read: {e}");
+                log_warn!("assistant-wake", "restart news: the manager chats could not be read: {e}");
                 vec![]
             }
         };
@@ -631,7 +631,7 @@ impl WakeSource for RestartNewsSource {
             return;
         }
         if self.switched_off() {
-            eprintln!("[assistant-wake] restart news is switched off: dropping the {} restart(s) still waiting to be told", news.restarts.len());
+            log_info!("assistant-wake", "restart news is switched off: dropping the {} restart(s) still waiting to be told", news.restarts.len());
             write_news(&*self.0.store, &News::default());
             return;
         }
@@ -659,7 +659,7 @@ impl WakeSource for RestartNewsSource {
         }
         news.attempts += 1;
         if news.attempts >= MAX_ATTEMPTS {
-            eprintln!("[assistant-wake] restart news: the Assistant could not be told after {} tries; dropping it", news.attempts);
+            log_warn!("assistant-wake", "restart news: the Assistant could not be told after {} tries; dropping it", news.attempts);
             self.clear(items);
             return false;
         }
@@ -683,7 +683,7 @@ pub fn queue_start(start: &ServerStart, store: &dyn RowStore, enabled: impl Fn()
         return false;
     }
     let scans = scan(start).unwrap_or_else(|e| {
-        eprintln!("[restart-news] could not read which chats the restart cut off: {e}");
+        log_warn!("restart-news", "could not read which chats the restart cut off: {e}");
         Scans { cut_off: Scan::default(), background: Scan::default() }
     });
     add_restart_news(store, &start.restart, &scans.cut_off, &scans.background);

@@ -157,7 +157,7 @@ async fn q<T: Send + 'static>(s: &Server, f: impl FnOnce(&Connection) -> rusqlit
     match api::db(s.clone(), move |db| Ok(f(db)?)).await {
         Ok(v) => Some(v),
         Err(e) => {
-            eprintln!("schedule delivery: database error: {}", e.1);
+            plog!(Warn, "scheduler", "", "schedule delivery: database error: {}", e.1);
             None
         }
     }
@@ -517,7 +517,7 @@ async fn look(s: &Server, asked: &str) {
     match phase {
         Phase::Started => {
             if idle {
-                eprintln!("session={session}: a schedule's turn ended unheard; the run is closed");
+                plog!(Warn, "scheduler", "", "session={session}: a schedule's turn ended unheard; the run is closed");
                 end_flight(s, session, End { outcome: "stopped".into(), error: Some("PPM did not hear how this turn ended.".into()), ..Default::default() }, true).await;
             } else {
                 watch(s, session, FLIGHT_CHECK);
@@ -544,7 +544,7 @@ async fn look(s: &Server, asked: &str) {
                 return watch(s, session, FLIGHT_CHECK);
             }
             s.schedules.dispatch().0.lock().unwrap().flights.remove(session);
-            eprintln!("session={session}: a schedule's queued message was dropped before its turn opened; it stays pending");
+            plog!(Info, "scheduler", "", "session={session}: a schedule's queued message was dropped before its turn opened; it stays pending");
             wake_soon(s, session);
         }
         Phase::Sending => {}
@@ -760,7 +760,7 @@ async fn failed(s: &Server, session: &str, schedule: Value, chat: Chat, reason: 
             }
         }
         Some(delay) => {
-            eprintln!("session={session} schedule {} ({}) failure {failures} in a row: {reason} Trying the chat again in {}", schedule["id"], schedule["name"].as_str().unwrap_or(""), describe_wait(delay));
+            plog!(Warn, "scheduler", "", "session={session} schedule {} ({}) failure {failures} in a row: {reason} Trying the chat again in {}", schedule["id"], schedule["name"].as_str().unwrap_or(""), describe_wait(delay));
             let (server, key) = (s.clone(), session.to_owned());
             let timer = tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
@@ -798,7 +798,7 @@ async fn failed_partway(s: &Server, session: &str, schedule: &Value, chat: &Chat
     if !recurring {
         pause(s, schedule, &format!("The scheduled turn failed partway ({why}); resume it to try again.")).await;
     } else {
-        eprintln!("Schedule {} ({}) failed partway: {why}. Not sent again; it waits for its next fire", schedule["id"], schedule["name"].as_str().unwrap_or(""));
+        plog!(Warn, "scheduler", "", "Schedule {} ({}) failed partway: {why}. Not sent again; it waits for its next fire", schedule["id"], schedule["name"].as_str().unwrap_or(""));
     }
     let after = if recurring { "It runs again at its next time." } else { "It is paused; turn it back on to run it again." };
     notify(
@@ -865,7 +865,7 @@ async fn take_all(s: &Server, session: &str) -> Vec<Value> {
 /// Stop the schedule firing until someone turns it back on; its pending fire is given up.
 async fn pause(s: &Server, schedule: &Value, reason: &str) {
     let (id, reason) = (schedule["id"].as_i64().unwrap_or(0), reason.to_owned());
-    eprintln!("Schedule {id} ({}) paused: {reason}", schedule["name"].as_str().unwrap_or(""));
+    plog!(Warn, "scheduler", "", "Schedule {id} ({}) paused: {reason}", schedule["name"].as_str().unwrap_or(""));
     q(s, move |db| {
         db.execute("UPDATE schedules SET paused_reason=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![reason, id])?;
         db.execute("UPDATE schedules SET pending_since=NULL, updated_at=datetime('now') WHERE id=?", [id])?;

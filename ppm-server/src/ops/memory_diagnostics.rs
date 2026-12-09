@@ -944,7 +944,7 @@ pub(crate) fn start(s: Server) {
             let _ = tokio::task::spawn_blocking(move || {
                 for rec in records {
                     if let Err(e) = append_diag_line(&lp, &rec, MAX_LOG_BYTES) {
-                        eprintln!("[mem-diag] sample write failed: {e}");
+                        log_warn!("mem-diag", "sample write failed: {e}");
                         break;
                     }
                 }

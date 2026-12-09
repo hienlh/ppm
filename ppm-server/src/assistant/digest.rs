@@ -172,7 +172,7 @@ impl StateStore for RowState {
         let text = self.0.load();
         let run = parse_run(text.as_deref());
         if text.is_some() && run.is_none() {
-            eprintln!("[assistant-digest] {DIGEST_STATE_ROW} is not a digest run; treating it as none");
+            log_warn!("assistant-digest", "{DIGEST_STATE_ROW} is not a digest run; treating it as none");
         }
         run
     }
@@ -411,7 +411,7 @@ struct Inner {
 pub struct Digest(Arc<Inner>);
 
 fn warn(msg: &str) {
-    eprintln!("[assistant-digest] morning digest: {msg}");
+    log_warn!("assistant-digest", "morning digest: {msg}");
 }
 
 impl Digest {
@@ -538,7 +538,7 @@ impl Digest {
             st.pending.remove(&delivered.client_message_id);
         }
         drop(st);
-        eprintln!("[assistant-digest] morning digest {}: card {id}, {} of {} answered", run.date, run.answers.0.len(), run.asked.0.len());
+        log_info!("assistant-digest", "morning digest {}: card {id}, {} of {} answered", run.date, run.answers.0.len(), run.asked.0.len());
         Ok(())
     }
 
@@ -646,7 +646,7 @@ impl Digest {
         }
         let managers: Vec<Manager> = (d.managers)().into_iter().filter(|m| m.digest).collect();
         if managers.is_empty() {
-            return eprintln!("[assistant-digest] morning digest {date}: no manager chat has it on");
+            return log_info!("assistant-digest", "morning digest {date}: no manager chat has it on");
         }
         if (d.main_session)().is_none() {
             return warn(&format!("{date} skipped: there is no main Assistant session"));
@@ -672,7 +672,7 @@ impl Digest {
         if let Err(e) = d.state.write(&run) {
             return warn(&e);
         }
-        eprintln!("[assistant-digest] morning digest {date}: asking {} manager chat(s)", managers.len());
+        log_info!("assistant-digest", "morning digest {date}: asking {} manager chat(s)", managers.len());
         self.arm_deadline(&run);
         self.ask(run.asked.keys(), false).await;
     }

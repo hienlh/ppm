@@ -109,7 +109,7 @@ impl BridgeDeps {
         let Some(sink) = self.deps.sink() else { return };
         let task_ref = delivery.context.task_ref.reference.clone();
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.send(delivery))).is_err() {
-            eprintln!("[assistant] task {task_ref}: the chat's answer could not be handed on");
+            log_warn!("assistant", "task {task_ref}: the chat's answer could not be handed on");
         }
     }
 
@@ -153,8 +153,7 @@ impl Deps for BridgeDeps {
             }
         } else {
             let text = self.deps.scrub(&result.text);
-            eprintln!(
-                "[assistant] task {}: the chat answered the user's Telegram message ({} chars)",
+            log_info!("assistant", "task {}: the chat answered the user's Telegram message ({} chars)",
                 f.context.task_ref.reference,
                 text.chars().count()
             );
@@ -172,8 +171,7 @@ impl Deps for BridgeDeps {
     }
     fn on_unanswered(&self, reply: Unanswered) {
         let Some(f) = self.take_followed(&reply.card_id) else { return };
-        eprintln!(
-            "[assistant] task {}: another turn ran before the chat's answer could be told apart; pointing at the chat",
+        log_info!("assistant", "task {}: another turn ran before the chat's answer could be told apart; pointing at the chat",
             f.context.task_ref.reference
         );
         self.hand_on(TaskFollowupDelivery {
@@ -242,7 +240,7 @@ impl TaskWordsFollowups {
         let Some(sink) = self.deps.sink() else { return };
         let task_ref = delivery.context.task_ref.reference.clone();
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.send(delivery))).is_err() {
-            eprintln!("[assistant] task {task_ref}: the chat's answer could not be handed on");
+            log_warn!("assistant", "task {task_ref}: the chat's answer could not be handed on");
         }
     }
 

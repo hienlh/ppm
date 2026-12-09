@@ -88,12 +88,12 @@ pub(super) async fn archive_session(s: &Server, group: &Value, session: &str) {
     let name = group["name"].as_str().unwrap_or("");
     match copy_transcript(root.as_deref(), &s.home, name, session) {
         Archived::NoTranscript => {}
-        Archived::Kept(reason) => eprintln!("[group-chat] WARN archive failed session={session} reason={reason}"),
+        Archived::Kept(reason) => log_warn!("group-chat", "WARN archive failed session={session} reason={reason}"),
         Archived::Copied(_) => {
             let project = group["projectName"].as_str().unwrap_or("");
             let path = group["projectPath"].as_str().unwrap_or("");
             if let Err(e) = crate::basic::sessions::delete_owned_chat(s, project, path, session).await {
-                eprintln!("[group-chat] WARN archived session={session} was not deleted: {}", e.1);
+                log_warn!("group-chat", "WARN archived session={session} was not deleted: {}", e.1);
             }
         }
     }
@@ -152,7 +152,7 @@ pub(super) async fn delete_router(s: &Server, group: &Value, session: &str) {
     let project = group["projectName"].as_str().unwrap_or("");
     let path = group["projectPath"].as_str().unwrap_or("");
     if let Err(e) = crate::basic::sessions::delete_owned_chat(s, project, path, session).await {
-        eprintln!("[group-chat] WARN router session cleanup failed session={session}: {}", e.1);
+        log_warn!("group-chat", "WARN router session cleanup failed session={session}: {}", e.1);
     }
 }
 

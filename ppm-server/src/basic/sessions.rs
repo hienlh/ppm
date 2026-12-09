@@ -972,7 +972,7 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
                     deleted += 1;
                 }
                 Err(e) => {
-                    eprintln!("[chat] bulk-delete skipped session {row} ({shown}): {}", e.1);
+                    log_warn!("chat", "bulk-delete skipped session {row} ({shown}): {}", e.1);
                 }
             }
         }

@@ -248,7 +248,7 @@ fn record_after(db: &Connection, home: &Path, caller: &str, refs: &[TurnRef], sc
         .map(|(_, g)| json!({"projectName":g.project,"providerId":g.provider,"sessionId":g.session,"turnId":g.turn,"grantedAt":g.granted_at}))
         .collect();
     if let Err(e) = write_atomically(home, &owner, &json!({"version":1,"grants":list}).to_string()) {
-        eprintln!("[ppm-tabs] could not record turn grants for session={owner}: {e}");
+        log_warn!("ppm-tabs", "could not record turn grants for session={owner}: {e}");
     }
 }
 
@@ -306,7 +306,7 @@ pub(crate) fn delete(home: &Path, ids: &[String]) {
         if turn_refs::session_id_ok(id) {
             if let Err(e) = std::fs::remove_file(file(home, id)) {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("[ppm-tabs] could not delete turn grants for session={id}: {e}");
+                    log_warn!("ppm-tabs", "could not delete turn grants for session={id}: {e}");
                 }
             }
         }

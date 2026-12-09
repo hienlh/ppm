@@ -809,8 +809,7 @@ fn enable_linux(
         ]);
         if let Some(r) = start {
             if r.exit_code != 0 {
-                eprintln!(
-                    "[autostart] systemctl --user start ppm.service failed (exit {}): {}",
+                log_error!("autostart", "systemctl --user start ppm.service failed (exit {}): {}",
                     r.exit_code,
                     r.stderr.trim()
                 );
@@ -824,8 +823,7 @@ fn enable_linux(
         if r.exit_code != 0 {
             let reason = r.stderr.trim();
             let who = if user.is_empty() { "this user" } else { &user };
-            eprintln!(
-                "[autostart] loginctl enable-linger failed (exit {}) — PPM will not start until {who} logs in{}",
+            log_warn!("autostart", "loginctl enable-linger failed (exit {}) — PPM will not start until {who} logs in{}",
                 r.exit_code,
                 if reason.is_empty() {
                     String::new()

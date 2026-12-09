@@ -200,7 +200,7 @@ async fn send_with_target(
         Ok(Some(v)) => v,
         Ok(None) => return SendResult::default(),
         Err(err) => {
-            eprintln!("[web-push] push not sent: {err}");
+            log_warn!("web-push", "push not sent: {err}");
             return SendResult::default();
         }
     };
@@ -235,7 +235,7 @@ async fn record(target: StoreTarget<'_>, id: &str, outcome: store::Outcome) {
     })
     .await
     {
-        eprintln!("[web-push] could not record a delivery: {err}");
+        log_warn!("web-push", "could not record a delivery: {err}");
     }
 }
 
@@ -253,14 +253,14 @@ async fn forget(target: StoreTarget<'_>, id: &str) {
     })
     .await
     {
-        eprintln!("[web-push] could not remove a device: {err}");
+        log_warn!("web-push", "could not remove a device: {err}");
     }
 }
 
 /// Logged when the error changes: the one stored last time says whether it did.
 fn warn_changed(label: &str, id: &str, before: Option<&str>, now: &str, what: &str) {
     if before != Some(now) {
-        eprintln!("[web-push] Device \"{label}\" id={id}: {what}");
+        log_warn!("web-push", "Device \"{label}\" id={id}: {what}");
     }
 }
 
@@ -269,7 +269,7 @@ async fn deliver_fcm(target: StoreTarget<'_>, sub: &store::Fcm, message: &Messag
     match fcm::send(config, &sub.token, &payload_for(message, &url)).await {
         fcm::Sent::Removed(status) => {
             forget(target, &sub.id).await;
-            eprintln!("[web-push] Firebase device removed (HTTP {status}): \"{}\" id={}", sub.label, sub.id);
+            log_info!("web-push", "Firebase device removed (HTTP {status}): \"{}\" id={}", sub.label, sub.id);
             Outcome::Removed
         }
         fcm::Sent::Failed(error) => {
@@ -321,7 +321,7 @@ async fn deliver_web(target: StoreTarget<'_>, sub: &store::Web, message: &Messag
         // 404/410: the browser unsubscribed or the subscription expired. It will never work again.
         Ok(r) if r.status == 404 || r.status == 410 => {
             forget(target, &sub.id).await;
-            eprintln!("[web-push] Subscription removed (HTTP {}): device \"{}\" id={}", r.status, sub.label, sub.id);
+            log_info!("web-push", "Subscription removed (HTTP {}): device \"{}\" id={}", r.status, sub.label, sub.id);
             Outcome::Removed
         }
         Ok(r) if !(200..300).contains(&r.status) => {

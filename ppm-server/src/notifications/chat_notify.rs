@@ -689,8 +689,7 @@ async fn run_approval_shown_inner(
     {
         Ok(title) => title,
         Err(err) => {
-            eprintln!(
-                "[notify] failed to increment unread for session {session_id} ({n_type}): {}",
+            log_warn!("notify", "failed to increment unread for session {session_id} ({n_type}): {}",
                 err.1
             );
             return Outcome::Off;
@@ -872,8 +871,7 @@ async fn run_chat_done_inner(
     {
         Ok(v) => v,
         Err(err) => {
-            eprintln!(
-                "[notify] failed to increment unread for session {session_id} (done): {}",
+            log_warn!("notify", "failed to increment unread for session {session_id} (done): {}",
                 err.1
             );
             return Outcome::Off;

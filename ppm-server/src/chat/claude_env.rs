@@ -70,7 +70,7 @@ fn build(
     let shell_base = shell_var("ANTHROPIC_BASE_URL");
     let self_proxy = shell_base.contains("/proxy");
     if self_proxy {
-        eprintln!("[WARN] Ignoring self-referencing ANTHROPIC_BASE_URL from shell: {shell_base}");
+        plog!(Warn, "sdk", "[WARN] ", "Ignoring self-referencing ANTHROPIC_BASE_URL from shell: {shell_base}");
     }
     let settings_base = provider["base_url"].as_str().unwrap_or("");
     let base_url = if !settings_base.is_empty() {
@@ -83,7 +83,7 @@ fn build(
     if self_proxy && settings_key.is_empty() && token.is_none() && shell.get("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty()) {
         api_key.clear();
         oauth.clear();
-        eprintln!("[WARN] Clearing shell ANTHROPIC_API_KEY (paired with self-referencing proxy)");
+        plog!(Warn, "sdk", "[WARN] ", "Clearing shell ANTHROPIC_API_KEY (paired with self-referencing proxy)");
     }
     env.insert("ANTHROPIC_API_KEY".into(), api_key);
     env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), oauth);

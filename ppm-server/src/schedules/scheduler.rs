@@ -157,7 +157,7 @@ fn announce(s: &Server) {
 /// Boot hygiene and the timer. Runs for the life of the server.
 pub async fn serve(s: Server) {
     if let Err(e) = start(&s).await {
-        eprintln!("Scheduler start failed: {}", e.1);
+        plog!(Error, "scheduler", "", "Scheduler start failed: {}", e.1);
     }
     super::task_reminder::sweep(&s).await;
     let wakes = s.schedules.dispatch().start();
@@ -215,7 +215,7 @@ fn catch_up(db: &rusqlite::Connection, schedule: &Value) {
         if due {
             let following = following_fire(schedule, now);
             db.execute("UPDATE schedules SET pending_since=COALESCE(pending_since,?), next_fire_at=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![schedule["next_fire_at"].as_str(), following, id])?;
-            eprintln!("Schedule {id} ({}) came due while PPM was off; it is delivered once", schedule["name"].as_str().unwrap_or(""));
+            plog!(Info, "scheduler", "", "Schedule {id} ({}) came due while PPM was off; it is delivered once", schedule["name"].as_str().unwrap_or(""));
         } else if schedule["recurring"].as_i64() == Some(1) {
             let next = cron::next_fire_at(schedule["cron_expr"].as_str().unwrap_or(""), schedule["timezone"].as_str(), now).unwrap_or(None);
             store::update(db, id, &[("next_fire_at", next.map_or(Sql::Null, Sql::Text))])?;
@@ -223,7 +223,7 @@ fn catch_up(db: &rusqlite::Connection, schedule: &Value) {
         Ok(())
     })();
     if let Err(e) = result {
-        eprintln!("failed to reschedule schedule {id}: {e}");
+        plog!(Warn, "scheduler", "", "failed to reschedule schedule {id}: {e}");
     }
 }
 
@@ -235,7 +235,7 @@ fn following_fire(schedule: &Value, from: chrono::DateTime<chrono::Utc>) -> Opti
     match cron::next_fire_at(schedule["cron_expr"].as_str().unwrap_or(""), schedule["timezone"].as_str(), from) {
         Ok(n) => n,
         Err(e) => {
-            eprintln!("invalid cron for schedule {} ({}): {e}", schedule["id"], schedule["name"].as_str().unwrap_or(""));
+            plog!(Warn, "scheduler", "", "invalid cron for schedule {} ({}): {e}", schedule["id"], schedule["name"].as_str().unwrap_or(""));
             None
         }
     }
@@ -253,9 +253,9 @@ async fn mark_due(s: &Server, schedule: &Value) {
     })
     .await;
     if let Err(e) = recorded {
-        return eprintln!("failed to record the fire of schedule {id}: {}", e.1);
+        return plog!(Warn, "scheduler", "", "failed to record the fire of schedule {id}: {}", e.1);
     }
-    eprintln!("Schedule {id} ({}) came due for session {}", schedule["name"].as_str().unwrap_or(""), schedule["target_session_id"].as_str().unwrap_or(""));
+    plog!(Info, "scheduler", "", "Schedule {id} ({}) came due for session {}", schedule["name"].as_str().unwrap_or(""), schedule["target_session_id"].as_str().unwrap_or(""));
     announce(s);
     super::dispatch::due(s, id).await;
 }
@@ -288,7 +288,7 @@ async fn start(s: &Server) -> Result<(), api::Failure> {
             let id = row["id"].as_i64().unwrap_or(0);
             match cron::next_fire_at(row["cron_expr"].as_str().unwrap_or(""), row["timezone"].as_str(), chrono::Utc::now()) {
                 Ok(next) => store::update(db, id, &[("next_fire_at", next.map_or(Sql::Null, Sql::Text))])?,
-                Err(e) => eprintln!("invalid cron for schedule {id} ({}): {e}", row["name"].as_str().unwrap_or("")),
+                Err(e) => plog!(Warn, "scheduler", "", "invalid cron for schedule {id} ({}): {e}", row["name"].as_str().unwrap_or("")),
             }
         }
         Ok(())
@@ -313,7 +313,7 @@ async fn next_delay(s: &Server) -> i64 {
         }
         Ok(None) => MAX_SLEEP_MS,
         Err(e) => {
-            eprintln!("could not read when the next schedule is due: {}", e.1);
+            plog!(Warn, "scheduler", "", "could not read when the next schedule is due: {}", e.1);
             MAX_SLEEP_MS
         }
     }
@@ -331,7 +331,7 @@ async fn tick(s: &Server) {
     .await;
     let due = match due {
         Ok(d) => d,
-        Err(e) => return eprintln!("tick query failed: {}", e.1),
+        Err(e) => return plog!(Warn, "scheduler", "", "tick query failed: {}", e.1),
     };
     for schedule in due {
         // Delivered into its chat once that chat is idle, never run here.
@@ -349,7 +349,7 @@ async fn tick(s: &Server) {
             if schedule["kind"] == "script" {
                 continue;
             }
-            eprintln!("skipped {id} ({}): previous run still active", schedule["name"].as_str().unwrap_or(""));
+            plog!(Info, "scheduler", "", "skipped {id} ({}): previous run still active", schedule["name"].as_str().unwrap_or(""));
             let _ = api::db(s.clone(), move |db| {
                 let run = store::insert_run(db, id, None, "skipped")?;
                 db.execute("UPDATE schedule_runs SET ended_at=? WHERE id=?", rusqlite::params![store::iso_now(), run])?;
@@ -369,12 +369,12 @@ async fn advance(s: &Server, schedule: &Value) {
     let next = if schedule["mode"] != "tick" { None } else { match cron::next_fire_at(schedule["cron_expr"].as_str().unwrap_or(""), schedule["timezone"].as_str(), chrono::Utc::now()) {
         Ok(n) => n,
         Err(e) => {
-            eprintln!("invalid cron for schedule {id}: {e}");
+            plog!(Warn, "scheduler", "", "invalid cron for schedule {id}: {e}");
             None
         }
     } };
     if let Err(e) = api::db(s.clone(), move |db| Ok(store::update(db, id, &[("next_fire_at", next.map_or(Sql::Null, Sql::Text))])?)).await {
-        eprintln!("failed to advance schedule {id}: {}", e.1);
+        plog!(Warn, "scheduler", "", "failed to advance schedule {id}: {}", e.1);
     }
 }
 
@@ -383,7 +383,7 @@ async fn fire(s: &Server, schedule: Value, trigger: &str) -> Option<i64> {
     let id = schedule["id"].as_i64().unwrap_or(0);
     if schedule["kind"] == "script" {
         s.schedules.begin(id);
-        eprintln!("Schedule {id} ({}) fired ({trigger})", schedule["name"].as_str().unwrap_or(""));
+        plog!(Debug, "scheduler", "", "Schedule {id} ({}) fired ({trigger})", schedule["name"].as_str().unwrap_or(""));
         let server = s.clone();
         tokio::spawn(async move {
             server.schedules.wait_ready().await;
@@ -396,12 +396,12 @@ async fn fire(s: &Server, schedule: Value, trigger: &str) -> Option<i64> {
     let run_id = match api::db(s.clone(), move |db| Ok(store::insert_run(db, id, session.as_deref(), "running")?)).await {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("Schedule {id} could not start a run: {}", e.1);
+            plog!(Warn, "scheduler", "", "Schedule {id} could not start a run: {}", e.1);
             return None;
         }
     };
     s.schedules.begin(id);
-    eprintln!("Schedule {id} ({}) fired: run {run_id} ({trigger})", schedule["name"].as_str().unwrap_or(""));
+    plog!(Info, "scheduler", "", "Schedule {id} ({}) fired: run {run_id} ({trigger})", schedule["name"].as_str().unwrap_or(""));
     let server = s.clone();
     tokio::spawn(async move {
         run::execute(&server, &schedule, run_id).await;
@@ -425,7 +425,7 @@ async fn after_run(s: &Server, id: i64) {
     })
     .await;
     if let Err(e) = result {
-        eprintln!("failed to advance schedule {id}: {}", e.1);
+        plog!(Warn, "scheduler", "", "failed to advance schedule {id}: {}", e.1);
     }
     s.schedules.rearm();
     announce(s);
@@ -457,7 +457,7 @@ pub async fn run_now(s: &Server, id: i64) -> Result<Value, Failure> {
         })
         .await
         .map_err(|e| Failure::Plain(e.1))?;
-        eprintln!("Schedule {id} ({}) queued by hand for session {session}", schedule["name"].as_str().unwrap_or(""));
+        plog!(Info, "scheduler", "", "Schedule {id} ({}) queued by hand for session {session}", schedule["name"].as_str().unwrap_or(""));
         let server = s.clone();
         tokio::spawn(async move { super::dispatch::due(&server, id).await });
         return Ok(json!({"runId":Value::Null,"wasRunning":false}));
@@ -471,7 +471,7 @@ pub async fn run_now(s: &Server, id: i64) -> Result<Value, Failure> {
         tokio::spawn(async move {
             server.schedules.wait_ready().await;
             if let Err(e) = super::script::always_on::restart(&server, id).await {
-                eprintln!("Schedule {id} could not be restarted: {e}");
+                plog!(Warn, "scheduler", "", "Schedule {id} could not be restarted: {e}");
             }
         });
         return Ok(json!({"runId":Value::Null,"wasRunning":was_running}));

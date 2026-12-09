@@ -122,12 +122,12 @@ impl Poller {
                     *self.last_error.lock().unwrap() =
                         Some(if f.error_code == Some(409) { "Another program is reading this bot's messages.".into() } else { f.description.clone() });
                     if matches!(f.error_code, Some(401) | Some(404)) {
-                        eprintln!("[telegram] Telegram refused the bot token ({}); stopped reading", f.error_code.unwrap());
+                        log_error!("telegram", "Telegram refused the bot token ({}); stopped reading", f.error_code.unwrap());
                         *self.stopped_by_token.lock().unwrap() = true;
                         return;
                     }
                     if f.error_code != Some(409) || !conflict_logged {
-                        eprintln!("[telegram] getUpdates failed: {} {}", f.error_code.map(|c| c.to_string()).unwrap_or("network".into()), f.description);
+                        log_warn!("telegram", "getUpdates failed: {} {}", f.error_code.map(|c| c.to_string()).unwrap_or("network".into()), f.description);
                     }
                     conflict_logged |= f.error_code == Some(409);
                     self.sleep(retry_delay(f.error_code, f.retry_after)).await;

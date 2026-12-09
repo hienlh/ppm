@@ -40,6 +40,11 @@ function norm(side, s, keepAnsi = false) {
     // database; the Rust CLI reads read-only and logs nothing (approved in slice (a)).
     .split("\n")
     .filter((line) => !/^\[(db|config)\] /.test(line))
+    // `ppm schedule logs` is Rust-only (docs/deviations.md): its line in Rust's command list is
+    // taken out so the rest of the help page still has to match the reference's.
+    .filter((line, i, all) => side !== "rs" || !(/^  logs \[options\] <id> /.test(line) || (/^ {20,}\S/.test(line) && /^  logs \[options\] <id> /.test(all[i - 1] ?? ""))))
+    // …and Commander's "did you mean" may name it for a mistyped command the reference answers without a suggestion.
+    .filter((line) => side !== "rs" || line !== "(Did you mean logs?)")
     .join("\n")
     .replaceAll(HOMES[side], "<HOME>")
     .replaceAll(work(side), "<WORK>")
@@ -328,6 +333,32 @@ check(
   runsOut.rs,
 );
 await same("runs --limit 2", ["schedule", "runs", "1", "--limit", "2"]);
+
+// `ppm schedule logs` is Rust-only (docs/deviations.md): the reference has no such command.
+{
+  const dbFile = readdirSync(HOMES.rs).find((f) => /^ppm(-rs)?\.db$/.test(f));
+  const db = new Database(join(HOMES.rs, dbFile));
+  const first = db.prepare("SELECT MIN(id) AS id FROM schedule_runs WHERE schedule_id = 1").get().id;
+  db.prepare("UPDATE schedule_runs SET output_truncated = ? WHERE id = ?").run("checked 4 feeds\nAuthorization: Bearer sk-ant-abcdefghijklmnopqrstuvwxyz0123\n", first);
+  db.close();
+  const ts = await runCli("ts", ["schedule", "logs", "1"], { cwd: app("ts") });
+  check("the reference has no `schedule logs`", ts.exitCode !== 0 && /unknown command 'logs'/.test(ts.stderr), ts);
+  const help = await runCli("rs", ["schedule", "logs", "--help"], { cwd: app("rs") });
+  check("`schedule logs --help` lists --run, --live and --limit", help.exitCode === 0 && ["--run <runId>", "--live", "--limit <n>"].every((o) => help.stdout.includes(o)), help);
+  const one = await runCli("rs", ["schedule", "logs", "1", "--run", String(first)], { cwd: app("rs") });
+  check(
+    "`schedule logs --run` prints that run's output with the token masked",
+    one.exitCode === 0 && one.stdout.includes("\n#" + first + " ") && one.stdout.includes("  checked 4 feeds\n") &&
+      one.stdout.includes("Authorization: [REDACTED]") && !one.rawStdout.includes("sk-ant-") && !one.stdout.includes("Live log"),
+    one,
+  );
+  const recent = await runCli("rs", ["schedule", "logs", "1", "--limit", "2"], { cwd: app("rs") });
+  check("`schedule logs --limit 2` shows two runs", recent.exitCode === 0 && (recent.stdout.match(/^#\d+ /gm) ?? []).length === 2, recent);
+  const missing = await runCli("rs", ["schedule", "logs", "1", "--run", "999999"], { cwd: app("rs") });
+  check("`schedule logs --run` of another run says so", missing.exitCode === 1 && missing.stderr.includes("Run #999999 of schedule #1 not found"), missing);
+  const live = await runCli("rs", ["schedule", "logs", "1", "--live"], { cwd: app("rs") });
+  check("`schedule logs --live` with no PPM running says to start it", live.exitCode === 1 && live.stderr.includes("ppm start"), live);
+}
 await same("runs --limit 0 reads as 20", ["schedule", "runs", "1", "--limit", "0"]);
 await same("runs --limit abc reads as 20", ["schedule", "runs", "1", "--limit", "abc"]);
 await same("runs --limit -1 is every run", ["schedule", "runs", "1", "--limit", "-1"]);

@@ -386,8 +386,7 @@ async fn wake_manager(
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
-                "[manager-specs] could not wake the manager of {project_name}: {}",
+            log_warn!("manager-specs", "could not wake the manager of {project_name}: {}",
                 e.1
             );
             s.spec_holds.record_wake_outcome(&manager_session_id, false);
@@ -404,7 +403,7 @@ async fn wake_manager(
         Ok(()) => s.spec_holds.record_wake_outcome(&manager_session_id, false),
         Err(WakeError::Busy) => s.spec_holds.record_wake_outcome(&manager_session_id, true),
         Err(WakeError::Other(err)) => {
-            eprintln!("[manager-specs] could not wake the manager of {project_name}: {err}");
+            log_warn!("manager-specs", "could not wake the manager of {project_name}: {err}");
             s.spec_holds.record_wake_outcome(&manager_session_id, false);
         }
     }
@@ -583,8 +582,7 @@ async fn expire_hold(
             }
         }
         Err(e) => {
-            eprintln!(
-                "[manager-specs] spec {}: could not read it when its hold ended: {}",
+            log_warn!("manager-specs", "spec {}: could not read it when its hold ended: {}",
                 h.slug, e.1
             );
         }

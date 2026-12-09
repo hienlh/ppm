@@ -353,7 +353,7 @@ impl HelperService {
             }
             *job = Some(HelperJob { kind, state: "running", message: None });
         }
-        eprintln!("[remote-desktop] headless helper {kind} requested");
+        log_info!("remote-desktop", "headless helper {kind} requested");
         let me = self.clone();
         tokio::spawn(async move {
             let r = me.elevate(kind).await.unwrap_or_else(|e| HelperRunResult::new(false, e));
@@ -363,7 +363,7 @@ impl HelperService {
                 job.message = Some(r.message.clone());
             }
             *me.cached_status.lock().unwrap() = None;
-            eprintln!("[remote-desktop] headless helper {kind} {state}: {}", r.message);
+            log_info!("remote-desktop", "headless helper {kind} {state}: {}", r.message);
         });
         Ok(self.job_json())
     }
@@ -384,7 +384,7 @@ impl HelperService {
                 let timing = start_delay.map_or(String::new(), |d| {
                     format!(" (started {d} ms after the request, ran {} ms, lock wait {} ms)", last["ms"], last["lockMs"])
                 });
-                eprintln!("[remote-desktop] headless helper {action}: ok={ok} {message}{timing}");
+                log_info!("remote-desktop", "headless helper {action}: ok={ok} {message}{timing}");
                 return Some(HelperRunResult::new(ok, message));
             }
         }
@@ -409,14 +409,14 @@ impl HelperService {
             return answer;
         }
         // Not a failure: the task is running and may still do what it was asked. Keep watching.
-        eprintln!("[remote-desktop] headless helper {action}: no answer within {} s; still watching", ANSWER_WAIT_MS / 1000);
+        log_warn!("remote-desktop", "headless helper {action}: no answer within {} s; still watching", ANSWER_WAIT_MS / 1000);
         let me = self.clone();
         let (sys, name) = (self.sys.clone(), action.to_string());
         let late: LateAnswer = async move {
             let late = Self::await_answer(sys, last_run, name.clone(), started, LATE_ANSWER_MS).await;
             match &late {
                 Some(_) => *me.cached_status.lock().unwrap() = None,
-                None => eprintln!("[remote-desktop] headless helper {name}: never answered"),
+                None => log_warn!("remote-desktop", "headless helper {name}: never answered"),
             }
             late
         }

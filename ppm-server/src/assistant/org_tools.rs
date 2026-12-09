@@ -397,7 +397,7 @@ fn answers_on_telegram(db: &Connection, s: &Server, session: Option<&str>) -> bo
     let bound = match binding::chats_bound_to(db, session) {
         Ok(chats) => chats,
         Err(e) => {
-            eprintln!("[assistant-org] org_overview: could not tell whether {session} answers on Telegram, so title projects stay hidden: {e}");
+            log_warn!("assistant-org", "org_overview: could not tell whether {session} answers on Telegram, so title projects stay hidden: {e}");
             return true;
         }
     };

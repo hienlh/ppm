@@ -285,7 +285,7 @@ pub(crate) fn caller(s: Server, rules: &'static [Rule]) -> CallRoute {
             .iter()
             .filter(|r| match rule_problem(r) {
                 Some(problem) => {
-                    eprintln!("route rule {} {} dropped: {problem}", r.method, r.path);
+                    plog!(Error, "assistant-route-call", "", "route rule {} {} dropped: {problem}", r.method, r.path);
                     false
                 }
                 None => true,
@@ -299,7 +299,7 @@ pub(crate) fn caller(s: Server, rules: &'static [Rule]) -> CallRoute {
             let checked = match check_call(&valid, method, &path, body.as_ref()) {
                 Ok(c) => c,
                 Err(refused) => {
-                    eprintln!("refused {method} {}: {}", path.chars().take(200).collect::<String>(), refused.error_text());
+                    plog!(Warn, "assistant-route-call", "", "refused {method} {}: {}", path.chars().take(200).collect::<String>(), refused.error_text());
                     return refused;
                 }
             };

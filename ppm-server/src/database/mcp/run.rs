@@ -245,7 +245,7 @@ pub(super) fn script(
             result: None,
         },
     ) {
-        eprintln!("Database tool audit write failed: {}", e.1);
+        plog!(Warn, "db-ai-tools", "", "Database tool audit write failed: {}", e.1);
     }
     if !write {
         if let Some(e) = err {

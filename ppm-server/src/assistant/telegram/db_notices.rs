@@ -294,7 +294,7 @@ impl DbNotices {
             }
             DbAttentionEvent::ApprovalReminder { session_id, request_id, input, expires_at } => {
                 if (self.deps.quiet_end)().is_some() {
-                    eprintln!("[telegram] db approval {request_id}: reminder not sent in quiet hours");
+                    log_info!("telegram", "db approval {request_id}: reminder not sent in quiet hours");
                     return;
                 }
                 let now = self.deps.clock.now();
@@ -308,7 +308,7 @@ impl DbNotices {
             }
             DbAttentionEvent::LoginNeeded { session_id, connection_id, connection_name } => {
                 if (self.deps.quiet_end)().is_some() {
-                    eprintln!("[telegram] db login for connection {connection_id}: notice not sent in quiet hours");
+                    log_info!("telegram", "db login for connection {connection_id}: notice not sent in quiet hours");
                     return;
                 }
                 self.spawn_deliver(
@@ -324,7 +324,7 @@ impl DbNotices {
 
     pub fn handle_vault(self: &Arc<Self>, event: VaultCardShown) {
         if (self.deps.quiet_end)().is_some() {
-            eprintln!("[telegram] vault card: notice not sent in quiet hours");
+            log_info!("telegram", "vault card: notice not sent in quiet hours");
             return;
         }
         let item_id = vault_notice_item(&event.input);
@@ -423,7 +423,7 @@ impl DbNotices {
             self.send_approval(item);
         }
         if sent > 0 {
-            eprintln!("[telegram] quiet hours over: {sent} held database approval notice(s) still waiting, sent");
+            log_info!("telegram", "quiet hours over: {sent} held database approval notice(s) still waiting, sent");
         }
     }
 

@@ -165,7 +165,7 @@ async fn run_cleanup_once(s: &Server) {
     let (days, mb) = match limits {
         Ok(pair) => pair,
         Err(e) => {
-            eprintln!("[session-trace] cleanup failed reading settings: {}", e.1);
+            log_warn!("session-trace", "cleanup failed reading settings: {}", e.1);
             return;
         }
     };
@@ -176,7 +176,7 @@ async fn run_cleanup_once(s: &Server) {
         let removed = res.deleted_by_age + res.deleted_by_size;
         if removed > 0 {
             let freed_mb = res.freed_bytes as f64 / (1024.0 * 1024.0);
-            eprintln!("[session-trace] pruned {removed} rows ({freed_mb:.1} MB freed)");
+            log_info!("session-trace", "pruned {removed} rows ({freed_mb:.1} MB freed)");
         }
     }
 }
@@ -1151,7 +1151,7 @@ fn warn(message: &str) {
     let mut last = LAST.lock().unwrap();
     if now - *last >= 60_000 {
         *last = now;
-        eprintln!("[session-trace] {message}");
+        log_warn!("session-trace", "{message}");
     }
 }
 

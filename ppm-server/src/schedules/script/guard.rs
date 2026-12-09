@@ -111,7 +111,7 @@ async fn settle(id: i64, pid: u32, token: Option<&str>, kill_wait: Duration, unk
         Ownership::NotOurs => true,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Ownership::Ours => {
-            eprintln!("Schedule {id}: killing child {pid}, left running by the previous server");
+            plog!(Warn, "schedule-script", "", "Schedule {id}: killing child {pid}, left running by the previous server");
             if let Some(p) = crate::platform::ProcessId::from_u32(pid) {
                 let _ = crate::platform::kill_pid(p);
             }
@@ -144,7 +144,7 @@ pub async fn reconcile_leftovers(s: &Server) {
             s.schedules.unblock(id);
         } else {
             s.schedules.block(id, pid);
-            eprintln!("Schedule {id} will not start: its previous child {pid} is still running and could not be stopped");
+            plog!(Error, "schedule-script", "", "Schedule {id} will not start: its previous child {pid} is still running and could not be stopped");
         }
     }
 }

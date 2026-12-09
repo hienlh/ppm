@@ -680,10 +680,10 @@ fn name_in_provider(s: &Server, child: &str, provider: &str, project: &str, titl
             match migrated {
                 Ok(id) => {
                     if !(s.chats.name_codex_thread(&project, &id, &title) || s.chats.name_codex_thread(&project, &child, &title)) {
-                        eprintln!("[WARN] session={child} could not be named in codex: no live app-server holds its thread");
+                        plog!(Warn, "session-collab", "[WARN] ", "session={child} could not be named in codex: no live app-server holds its thread");
                     }
                 }
-                Err(e) => eprintln!("[WARN] session={child} could not be named in codex: {}", e.1),
+                Err(e) => plog!(Warn, "session-collab", "[WARN] ", "session={child} could not be named in codex: {}", e.1),
             }
             return;
         }
@@ -696,7 +696,7 @@ fn name_in_provider(s: &Server, child: &str, provider: &str, project: &str, titl
             Err(e) => Err(e.1),
         };
         if let Err(e) = named {
-            eprintln!("[WARN] session={child} could not be named in claude: {e}");
+            plog!(Warn, "session-collab", "[WARN] ", "session={child} could not be named in claude: {e}");
         }
     });
 }

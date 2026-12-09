@@ -88,10 +88,10 @@ fn guest_fail(method: &str, r: Refusal, link_id: &str) -> Response {
         return json_error(r.status, &r.message, Some(r.code));
     }
     if r.plain && (r.status == 403 || r.status == 404) {
-        eprintln!("[design-share] {method} link={link_id}: refused a file not in the shared version ({})", r.code);
+        log_warn!("design-share", "{method} link={link_id}: refused a file not in the shared version ({})", r.code);
         return json_error(400, "That page is not part of the shared version", Some("EBADFILE"));
     }
-    eprintln!("[design-share] {method} link={link_id}: {} (status {})", r.code, r.status);
+    log_info!("design-share", "{method} link={link_id}: {} (status {})", r.code, r.status);
     json_error(500, "Something went wrong; try again", None)
 }
 

@@ -209,7 +209,7 @@ pub(super) fn update(project: &str, text: &str, change: &str) -> Result<(), Fail
                 "Could not write .ppm/manager.md".into(),
             ));
         }
-        eprintln!("Could not synchronize manager rules file: {e}");
+        plog!(Warn, "org-rules", "", "Could not synchronize manager rules file: {e}");
     }
     Ok(())
 }

@@ -660,7 +660,7 @@ pub(crate) async fn call_install(s: &Server, session: &str, args: &Value) -> Ans
                 "The {happened}, but PPM could not record it in Settings → Changes history: {}",
                 err.1
             );
-            eprintln!("assistant settings_install history write failed ({key}): {}", err.1);
+            plog!(Warn, "assistant-settings", "", "assistant settings_install history write failed ({key}): {}", err.1);
             let change = json!({
                 "changeId": Value::Null,
                 "key": key,

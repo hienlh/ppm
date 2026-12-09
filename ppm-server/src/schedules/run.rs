@@ -122,7 +122,7 @@ async fn execute_with_provider_clis(
         ),
         Err(e) => ("error", String::new(), None, Some(e), None, None),
     };
-    eprintln!("Schedule {id} run {run_id} {status} in {}ms{}", started.elapsed().as_millis(), error.as_deref().map(|e| format!(": {}", e.chars().take(300).collect::<String>())).unwrap_or_default());
+    plog!(Info, "scheduler", "", "Schedule {id} run {run_id} {status} in {}ms{}", started.elapsed().as_millis(), error.as_deref().map(|e| format!(": {}", e.chars().take(300).collect::<String>())).unwrap_or_default());
     let mut notify_schedule = schedule.clone();
     if let Some(sid) = resolved_sid {
         notify_schedule["session_id"] = json!(sid);
@@ -144,7 +144,7 @@ async fn execute_with_provider_clis(
     })
     .await;
     if let Err(e) = saved {
-        eprintln!("Schedule {id} run {run_id} could not be recorded: {}", e.1);
+        plog!(Error, "scheduler", "", "Schedule {id} run {run_id} could not be recorded: {}", e.1);
     }
 }
 
@@ -167,7 +167,7 @@ fn rotate(db: &rusqlite::Connection, schedule: &Value) -> Option<String> {
     match made {
         Ok(session) => session,
         Err(e) => {
-            eprintln!("session rotation failed for {id}: {e}");
+            plog!(Warn, "scheduler", "", "session rotation failed for {id}: {e}");
             None
         }
     }
@@ -200,7 +200,7 @@ async fn session_for(
                 target.project_name = project;
                 return Ok(target);
             }
-            eprintln!("Schedule {id}: chat {existing} is gone; created a new one");
+            plog!(Info, "scheduler", "", "Schedule {id}: chat {existing} is gone; created a new one");
         }
         let (session, in_chat_sessions) = match &project {
             Some(name) => {

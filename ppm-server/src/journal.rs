@@ -330,7 +330,7 @@ pub(crate) async fn schedule(server: Server) {
         let settings = match api::db(server.clone(), |db| load_settings(db)).await {
             Ok(settings) => settings,
             Err(e) => {
-                eprintln!("Journal schedule: {}", e.1);
+                plog!(Warn, "journal", "", "Journal schedule: {}", e.1);
                 return;
             }
         };

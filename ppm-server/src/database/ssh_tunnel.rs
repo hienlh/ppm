@@ -679,7 +679,7 @@ async fn open_session(s: &Settings, target: &Target) -> Result<Live, SshError> {
         }
     }
     let label = route_label(s, target);
-    eprintln!("[db] SSH tunnel up {label} in {}ms", started.elapsed().as_millis());
+    log_info!("db", "SSH tunnel up {label} in {}ms", started.elapsed().as_millis());
     Ok(Live { label, handles, hops, channels: AtomicUsize::new(0), epoch: AtomicU64::new(0), closed: AtomicBool::new(false) })
 }
 
@@ -731,7 +731,7 @@ impl Drop for TunnelStream {
         rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(IDLE_CLOSE_MS.load(Ordering::Relaxed))).await;
             if live.channels.load(Ordering::SeqCst) == 0 && live.epoch.load(Ordering::SeqCst) == epoch && !live.closed.load(Ordering::SeqCst) {
-                eprintln!("[db] SSH tunnel {} closed (idle {}s)", live.label, IDLE_CLOSE_MS.load(Ordering::Relaxed) / 1000);
+                log_info!("db", "SSH tunnel {} closed (idle {}s)", live.label, IDLE_CLOSE_MS.load(Ordering::Relaxed) / 1000);
                 close_slot(&slot).await;
             }
         });
@@ -769,7 +769,7 @@ pub(crate) async fn open(settings: &Settings, target: &Target) -> Result<TunnelS
         let live = match slot.live.get_or_try_init(|| async { open_session(settings, target).await.map(Arc::new) }).await {
             Ok(l) => l.clone(),
             Err(e) => {
-                eprintln!("[db] SSH tunnel {} failed ({:?}): {}", route_label(settings, target), e.kind, e.message);
+                log_warn!("db", "SSH tunnel {} failed ({:?}): {}", route_label(settings, target), e.kind, e.message);
                 close_slot(&slot).await;
                 return Err(e);
             }
@@ -831,7 +831,7 @@ pub(crate) async fn close_settings(settings: &Settings) {
     let slots: Vec<Arc<Slot>> = SLOTS.lock().unwrap().values().filter(|s| s.scope.is_empty() && s.fingerprint == settings.fingerprint).cloned().collect();
     for s in slots {
         if let Some(live) = s.live.get() {
-            eprintln!("[db] SSH tunnel {} closed (disconnected)", live.label);
+            log_info!("db", "SSH tunnel {} closed (disconnected)", live.label);
         }
         close_slot(&s).await;
     }

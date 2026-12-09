@@ -718,8 +718,7 @@ pub fn backup_db_sync(reason: BackupReason, opts: BackupOptions<'_>) -> Result<B
     let vault_res = match collect_vault_files(&final_path, db_path, None, false) {
         Ok(r) => {
             if !r.missing.is_empty() {
-                eprintln!(
-                    "[backup] {} vault file(s) named by {} were not found to keep",
+                log_warn!("backup", "{} vault file(s) named by {} were not found to keep",
                     r.missing.len(),
                     final_path.file_name().and_then(|n| n.to_str()).unwrap_or("")
                 );
@@ -727,7 +726,7 @@ pub fn backup_db_sync(reason: BackupReason, opts: BackupOptions<'_>) -> Result<B
             Some(r)
         }
         Err(e) => {
-            eprintln!("[backup] vault files for {} not kept: {e}", final_path.display());
+            log_warn!("backup", "vault files for {} not kept: {e}", final_path.display());
             None
         }
     };
@@ -783,13 +782,12 @@ pub(crate) fn backup_before_migrations(
     match backup_db_sync(BackupReason::Premigrate, opts) {
         Ok(res) => {
             let mb = res.bytes as f64 / 1_048_576.0;
-            eprintln!(
-                "[db] Pre-migration snapshot: {} ({mb:.1} MB)",
+            log_info!("db", "Pre-migration snapshot: {} ({mb:.1} MB)",
                 res.path.display()
             );
         }
         Err(e) => {
-            eprintln!("[db] Pre-migration snapshot FAILED (continuing): {e}");
+            log_error!("db", "Pre-migration snapshot FAILED (continuing): {e}");
         }
     }
 }
@@ -969,7 +967,7 @@ where
     if db_path.exists() {
         let pool = backup_vault_files_dir(bdir, db_file);
         if let Err(e) = collect_vault_files(db_path, db_path, Some(&pool), true) {
-            eprintln!("[backup] vault files of replaced database not kept: {e}");
+            log_warn!("backup", "vault files of replaced database not kept: {e}");
         }
     }
 
@@ -1019,7 +1017,7 @@ where
     let vault_files = match restore_vault_files(backup_path, db_path) {
         Ok(r) => Some((r.kept, r.missing.len())),
         Err(e) => {
-            eprintln!("[backup] vault files not restored: {e}");
+            log_warn!("backup", "vault files not restored: {e}");
             None
         }
     };
@@ -1197,15 +1195,14 @@ async fn run_backup_tick(db_path: PathBuf, reason: BackupReason) {
             } else {
                 format!(", pruned {}", r.pruned.len())
             };
-            eprintln!(
-                "[backup] DB snapshot ({}): {} {mb:.1}MB in {}ms{pruned}",
+            log_info!("backup", "DB snapshot ({}): {} {mb:.1}MB in {}ms{pruned}",
                 reason.as_str(),
                 r.path.display(),
                 r.ms
             );
         }
-        Ok(Err(e)) => eprintln!("[backup] DB snapshot ({}) failed: {e}", reason.as_str()),
-        Err(e) => eprintln!("[backup] DB snapshot ({}) panicked: {e}", reason.as_str()),
+        Ok(Err(e)) => log_error!("backup", "DB snapshot ({}) failed: {e}", reason.as_str()),
+        Err(e) => log_error!("backup", "DB snapshot ({}) panicked: {e}", reason.as_str()),
     }
 
     let age = tokio::task::spawn_blocking(move || newest_backup_age_ms(&bdir, &stem, Utc::now()))
@@ -1213,11 +1210,9 @@ async fn run_backup_tick(db_path: PathBuf, reason: BackupReason) {
         .ok()
         .flatten();
     match age {
-        None => eprintln!(
-            "[backup] WARN: no backups exist yet — the database is currently unrecoverable"
+        None => log_warn!("backup", "WARN: no backups exist yet — the database is currently unrecoverable"
         ),
-        Some(ms) if ms > DB_BACKUP_STALE_WARN_MS => eprintln!(
-            "[backup] WARN: newest backup is {}h old — recovery point is degraded",
+        Some(ms) if ms > DB_BACKUP_STALE_WARN_MS => log_warn!("backup", "WARN: newest backup is {}h old — recovery point is degraded",
             (ms as f64 / 3_600_000.0).round() as i64
         ),
         Some(_) => {}

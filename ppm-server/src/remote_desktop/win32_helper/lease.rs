@@ -84,7 +84,7 @@ impl LeaseDeps for RealLeaseDeps {
         let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let text = serde_json::json!({ "on": on, "at": at }).to_string();
         if let Err(e) = self.helper.sys().write_text(&self.marker_path(), &text) {
-            eprintln!("[remote-desktop] could not write the virtual display marker: {e}");
+            log_warn!("remote-desktop", "could not write the virtual display marker: {e}");
         }
     }
     fn set_timer(&self, id: u64, fire: Box<dyn FnOnce() + Send>, ms: u64) {
@@ -143,7 +143,7 @@ impl VirtualDisplayLease {
             let late = self.deps.late_answer("DisplayOn");
             tokio::spawn(async move {
                 if late.await.is_some_and(|l| l.ok) {
-                    eprintln!("[remote-desktop] virtual display came on after the request stopped waiting");
+                    log_info!("remote-desktop", "virtual display came on after the request stopped waiting");
                     me.adopt().await;
                 }
             });
@@ -220,7 +220,7 @@ impl VirtualDisplayLease {
                 return;
             }
             let result = me.deps.run("DisplayOff").await;
-            eprintln!("[remote-desktop] virtual display off ({why}): ok={} {}", result.ok, result.message);
+            log_info!("remote-desktop", "virtual display off ({why}): ok={} {}", result.ok, result.message);
             if result.ok {
                 me.deps.write_marker(false);
                 return;

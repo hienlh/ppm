@@ -135,7 +135,7 @@ pub fn list(s: &Server, project: &str) -> Result<Vec<Value>, Refusal> {
         }
         match load(&dir, &name).and_then(|(m, _, _)| summarize(&dir, &name, &m)) {
             Ok(v) => out.push(v),
-            Err(e) => eprintln!("[design] skipping {}: {}", dir.display(), e.message),
+            Err(e) => log_warn!("design", "skipping {}: {}", dir.display(), e.message),
         }
     }
     out.sort_by(|a, b| b.0.cmp(&a.0));

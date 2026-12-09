@@ -1244,6 +1244,12 @@ ppm schedule runs <id>
   Show recent runs for a schedule
   --limit <n> — Max rows [default: 20]
 
+ppm schedule logs <id>
+  Show what a schedule's runs printed, secrets masked
+  --run <runId> — Only this run
+  --live — Also the running PPM's live log of the schedule (kept since PPM started)
+  --limit <n> — Recent runs to show [default: 3]
+
 ppm schedule export <id>
   Write a schedule as a shareable template — never its secrets, state or history
   -o, --output <file> — Write to this file instead of standard output

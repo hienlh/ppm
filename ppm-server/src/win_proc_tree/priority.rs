@@ -205,8 +205,7 @@ mod imp {
         if !outcome.changed {
             return;
         }
-        eprintln!(
-            "[priority] {role} started below normal priority ({}), raised to {}",
+        log_info!("priority", "{role} started below normal priority ({}), raised to {}",
             describe_priority(&outcome.before),
             describe_priority(&outcome.after),
         );

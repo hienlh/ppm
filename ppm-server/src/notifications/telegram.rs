@@ -51,7 +51,7 @@ pub fn api_base() -> String {
         let mut warned = WARNED.lock().unwrap();
         if !*warned {
             *warned = true;
-            eprintln!("[telegram] {API_BASE_ENV} ignored: only http(s)://127.0.0.1, localhost or [::1] with a port is accepted");
+            log_warn!("telegram", "{API_BASE_ENV} ignored: only http(s)://127.0.0.1, localhost or [::1] with a port is accepted");
         }
         DEFAULT_BASE.into()
     })
@@ -159,7 +159,7 @@ static LAST_SKIP: Mutex<Option<String>> = Mutex::new(None);
 fn skipped(reason: &str, misconfigured: bool) -> String {
     let mut last = LAST_SKIP.lock().unwrap();
     if misconfigured && last.as_deref() != Some(reason) {
-        eprintln!("[telegram] Notification skipped: {reason}");
+        log_warn!("telegram", "Notification skipped: {reason}");
     }
     *last = Some(reason.to_owned());
     format!("skipped ({reason})")
@@ -183,11 +183,11 @@ pub async fn deliver(token: &str, chats: &[Value], payload: &Payload, device: &s
         match send_message(token, id, &text).await {
             Ok(v) if v["ok"] == true => true,
             Ok(v) => {
-                eprintln!("[telegram] sendMessage to chat {id} failed: {} {}", v["error_code"], v["description"].as_str().unwrap_or("(no description)"));
+                log_error!("telegram", "sendMessage to chat {id} failed: {} {}", v["error_code"], v["description"].as_str().unwrap_or("(no description)"));
                 false
             }
             Err(e) => {
-                eprintln!("[telegram] send to chat {id} error: {}", scrub(&e, token));
+                log_error!("telegram", "send to chat {id} error: {}", scrub(&e, token));
                 false
             }
         }

@@ -733,12 +733,11 @@ mod imp {
                                 publish_input_block(notice_for(reason, foreground.as_ref()));
                                 match reason {
                                     None if was_blocked => {
-                                        eprintln!("[remote-desktop] input reaches the input desktop again");
+                                        log_info!("remote-desktop", "input reaches the input desktop again");
                                     }
                                     None => {}
                                     Some(r) => {
-                                        eprintln!(
-                                            "[remote-desktop] {}",
+                                        log_warn!("remote-desktop", "{}",
                                             describe_input_block(r, sent, count, foreground.as_ref())
                                         );
                                     }

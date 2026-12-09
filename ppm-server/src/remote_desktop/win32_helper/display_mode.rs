@@ -100,7 +100,7 @@ mod native {
 
     pub(crate) fn apply() -> bool {
         let Some(device) = find_attached() else {
-            eprintln!("[remote-desktop] virtual display mode: no attached Virtual Display Driver device");
+            log_warn!("remote-desktop", "virtual display mode: no attached Virtual Display Driver device");
             return false;
         };
         let name = wide(&device);
@@ -114,7 +114,7 @@ mod native {
             modes.push(DisplayMode { width: u32_at(&dm, DM_WIDTH), height: u32_at(&dm, DM_HEIGHT), refresh: u32_at(&dm, DM_FREQUENCY) });
         }
         let Some(target) = choose_virtual_display_mode(&modes) else {
-            eprintln!("[remote-desktop] virtual display mode: nothing suitable among {} modes", modes.len());
+            log_warn!("remote-desktop", "virtual display mode: nothing suitable among {} modes", modes.len());
             return false;
         };
         let mut dm = new_devmode();
@@ -131,7 +131,7 @@ mod native {
         let result = unsafe {
             ChangeDisplaySettingsExW(name.as_ptr(), dm.as_mut_ptr().cast(), std::ptr::null_mut(), MODE_CHANGE_FLAGS, std::ptr::null_mut())
         };
-        eprintln!("[remote-desktop] virtual display mode {device} -> {}x{}@{}: result={result}", target.width, target.height, target.refresh);
+        log_info!("remote-desktop", "virtual display mode {device} -> {}x{}@{}: result={result}", target.width, target.height, target.refresh);
         result == 0
     }
 }

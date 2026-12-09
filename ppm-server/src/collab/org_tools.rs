@@ -185,7 +185,7 @@ async fn call_rules_propose(
         Ok(outcome) => Ok(propose_answer(outcome)),
         Err(ProposeError::Refusal(msg)) => Ok(fail(&msg)),
         Err(ProposeError::Internal(err)) => {
-            eprintln!("org_rules_propose from {caller} failed: {err}");
+            plog!(Warn, "org", "", "org_rules_propose from {caller} failed: {err}");
             Ok(fail(
                 "The rules could not be changed: PPM hit an error. Nothing was changed; tell the user.",
             ))

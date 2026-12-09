@@ -65,7 +65,7 @@ impl Parked {
 
     /// Ends the CLI off the caller's task: the actor never waits on a process it is giving up.
     pub(crate) fn close(self, session: &str, reason: &str) {
-        eprintln!("[sdk] session={session} warm CLI closed reason={reason} ageMs={}", self.started.elapsed().as_millis());
+        log_info!("sdk", "session={session} warm CLI closed reason={reason} ageMs={}", self.started.elapsed().as_millis());
         let Parked { conn, keep, .. } = self;
         let task = async move {
             let _ = conn.cancel().await;

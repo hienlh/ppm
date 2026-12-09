@@ -722,16 +722,14 @@ pub async fn ensure_service_on_startup_with(
             StartupAction::Retry => continue,
             StartupAction::Ok => return "ok",
             StartupAction::Foreign => {
-                eprintln!(
-                    "[tailscale] svc:{} now serves {}; leaving it alone",
+                log_warn!("tailscale", "svc:{} now serves {}; leaving it alone",
                     current.name,
                     state.service_target.as_deref().unwrap_or("")
                 );
                 return "foreign";
             }
             StartupAction::Unavailable => {
-                eprintln!(
-                    "[tailscale] svc:{} not re-applied at startup: {}",
+                log_warn!("tailscale", "svc:{} not re-applied at startup: {}",
                     current.name,
                     state.missing_for_service().unwrap_or("unavailable")
                 );
@@ -746,8 +744,7 @@ pub async fn ensure_service_on_startup_with(
                     target.clone(),
                 ];
                 if let Err(err) = run_serve(&args).await {
-                    eprintln!(
-                        "[tailscale] Could not point svc:{} at {target}: {}",
+                    log_error!("tailscale", "Could not point svc:{} at {target}: {}",
                         current.name, err.message
                     );
                     return "failed";
@@ -767,8 +764,7 @@ pub async fn ensure_service_on_startup_with(
             }
         }
     }
-    eprintln!(
-        "[tailscale] svc:{} not re-applied at startup: tailscaled not Running after {} checks (last state: {})",
+    log_warn!("tailscale", "svc:{} not re-applied at startup: tailscaled not Running after {} checks (last state: {})",
         setting.name,
         attempts,
         last_backend.as_deref().unwrap_or("unknown")

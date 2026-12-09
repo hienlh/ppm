@@ -215,7 +215,7 @@ pub(super) async fn ask(
         if let Err(e) = audit::record_ai(&home,id,&name,&kind,audit::Entry {
             sql:&sql, source:"ai", operation:audit::operation(&sql), params:Some(params),
             status:"blocked", error:Some(message), count:None, duration:0, result:None,
-        }) { eprintln!("Database tool audit write failed: {}",e.1); }
+        }) { plog!(Warn, "db-ai-tools", "", "Database tool audit write failed: {}",e.1); }
     }).await.map_err(|e| bad(e.to_string()))?;
     Err(bad(message))
 }

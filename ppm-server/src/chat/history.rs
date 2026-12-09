@@ -103,7 +103,7 @@ fn claude_history_from_host(path: &std::path::Path, id: &str) -> Vec<Value> {
             finish_claude_history(path, &messages, file.as_ref(), from_byte)
         }
         Err(e) => {
-            eprintln!("[ERROR] session={id} getMessages failed: {e}");
+            plog!(Error, "sdk", "[ERROR] ", "session={id} getMessages failed: {e}");
             Vec::new()
         }
     }
@@ -169,7 +169,7 @@ pub(crate) fn claude_full_messages(s: &Server, path: &std::path::Path, id: &str)
     }
     let from = meta.len().saturating_sub(FULL_PARSE_MAX_BYTES);
     if from > 0 {
-        eprintln!("[WARN] getFullMessages: {id} transcript is over the full-parse bound — indexing from byte {from} on, older segments stay out of the index");
+        plog!(Warn, "sdk", "[WARN] ", "getFullMessages: {id} transcript is over the full-parse bound — indexing from byte {from} on, older segments stay out of the index");
     }
     let session_dir = path.with_extension("");
     let options = crate::basic::jsonl_parse::Options { before_uuid: None, one_segment: false, session_dir: Some(&session_dir) };
@@ -428,7 +428,7 @@ pub(crate) fn claude_transcript_title(dir: Option<&str>, path: &std::path::Path)
         Ok(Some(info)) => Some(super::sdk_host::info_title(&info).unwrap_or_else(|| "Chat".into())),
         Ok(None) => (dir.is_some() && path.is_file()).then(|| super::sdk_host::missing_session_title(path)),
         Err(e) => {
-            eprintln!("[WARN] session={id} getSessionInfo failed: {e}");
+            plog!(Warn, "sdk", "[WARN] ", "session={id} getSessionInfo failed: {e}");
             None
         }
     }
@@ -623,7 +623,7 @@ pub(crate) fn list_project_claude_sessions(project: &str, transcripts: &std::pat
     let listed = match super::sdk_host::list_all_sessions(project) {
         Ok(listed) => listed,
         Err(e) => {
-            eprintln!("[WARN] listSessions failed dir={project}: {e}");
+            plog!(Warn, "sdk", "[WARN] ", "listSessions failed dir={project}: {e}");
             return Vec::new();
         }
     };

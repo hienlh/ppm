@@ -309,7 +309,7 @@ fn git(top: &Path, args: &[&str], stdin: &[u8], max: Option<usize>) -> GitRun {
 fn pause(top: &Path, why: &str) {
     let mut t = TRACKER.lock().unwrap();
     if !t.paused.contains_key(top) {
-        eprintln!("[session-baselines] not tracking shell changes in {} for 10 min: {why}", top.display());
+        log_warn!("session-baselines", "not tracking shell changes in {} for 10 min: {why}", top.display());
     }
     t.paused.insert(top.to_path_buf(), Instant::now() + SLOW_REPO_PAUSE);
 }

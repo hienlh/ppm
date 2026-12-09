@@ -419,8 +419,7 @@ mod imp {
                 }
             }
             if ended > 0 {
-                eprintln!(
-                    "[cli-reaper] session={session_label} ended {ended} process(es) its released CLI left running"
+                log_info!("cli-reaper", "session={session_label} ended {ended} process(es) its released CLI left running"
                 );
             }
             ended

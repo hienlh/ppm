@@ -447,16 +447,16 @@ impl TelegramTasks {
                     }
                     Ok(WakeOutcome::Nothing) => {}
                     Ok(WakeOutcome::NoSession) => {
-                        eprintln!("[telegram] /tasks: the {project_name} manager was not woken (no_manager)");
+                        log_info!("telegram", "/tasks: the {project_name} manager was not woken (no_manager)");
                     }
                     Ok(WakeOutcome::Budget(err)) => {
-                        eprintln!("[telegram] /tasks: the {project_name} manager was not woken (budget: {err})");
+                        log_info!("telegram", "/tasks: the {project_name} manager was not woken (budget: {err})");
                     }
                     Ok(WakeOutcome::Error(err)) => {
-                        eprintln!("[telegram] /tasks: the {project_name} manager was not woken (error: {err})");
+                        log_info!("telegram", "/tasks: the {project_name} manager was not woken (error: {err})");
                     }
                     Err(e) => {
-                        eprintln!("[telegram] /tasks: the {project_name} manager was not woken ({})", e.1);
+                        log_info!("telegram", "/tasks: the {project_name} manager was not woken ({})", e.1);
                     }
                 }
             }

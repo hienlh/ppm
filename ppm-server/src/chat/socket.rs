@@ -1547,8 +1547,8 @@ async fn reconnect_mcp_server(controller: Option<crate::claude::Controller>, nam
     let limit = std::time::Duration::from_secs(60);
     match tokio::time::timeout(limit, controller.request(json!({"subtype": "mcp_reconnect", "serverName": name}), false)).await {
         Ok(Ok(_)) => {}
-        Ok(Err(e)) => eprintln!("[mcp-sign-in] reconnect of {name} failed: {e}"),
-        Err(_) => eprintln!("[mcp-sign-in] reconnect of {name} timed out"),
+        Ok(Err(e)) => log_warn!("mcp-sign-in", "reconnect of {name} failed: {e}"),
+        Err(_) => log_warn!("mcp-sign-in", "reconnect of {name} timed out"),
     }
     let all = tokio::time::timeout(limit, controller.request(json!({"subtype": "mcp_status"}), false)).await.ok()?.ok()?;
     all["mcpServers"].as_array()?.iter().find(|s| s["name"] == name)?["status"].as_str().map(str::to_owned)
@@ -2211,12 +2211,12 @@ async fn write_answered_card(
                 return;
             }
             Err(e) => {
-                eprintln!("[approvals] the card write for {id} failed after the provider took the answer: {e}");
+                log_warn!("approvals", "the card write for {id} failed after the provider took the answer: {e}");
                 end_live(&id);
             }
         }
         if started.elapsed() > PERSIST_GIVE_UP {
-            eprintln!("[approvals] gave up writing the approval card for {id}, which the provider already answered");
+            log_warn!("approvals", "gave up writing the approval card for {id}, which the provider already answered");
             cards.lock().unwrap().end_persist(&id);
             return;
         }
@@ -3777,11 +3777,11 @@ async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Pr
     initial["aiApproved"] = match marks {
         Ok(Ok(marks)) => json!(marks),
         Ok(Err((session, e))) => {
-            eprintln!("[chat] session={session} could not read its AI-approved marks: {e}");
+            log_warn!("chat", "session={session} could not read its AI-approved marks: {e}");
             json!([])
         }
         Err(e) => {
-            eprintln!("[chat] could not read AI-approved marks: {e}");
+            log_warn!("chat", "could not read AI-approved marks: {e}");
             json!([])
         }
     };
@@ -4044,7 +4044,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                     if let Some(c) = canonical.filter(|c| !c.is_empty() && c != &session) {
                                         ids.push(c);
                                     }
-                                    if let Err(e) = crate::assistant::card_store::resolve_open_request_card(&server, &ids, &id, approved, "answered", Some("ws")).await { eprintln!("[approvals] the card of {id} could not be resolved: {e}"); }
+                                    if let Err(e) = crate::assistant::card_store::resolve_open_request_card(&server, &ids, &id, approved, "answered", Some("ws")).await { log_warn!("approvals", "the card of {id} could not be resolved: {e}"); }
                                 } else {
                                     let stale = json!({"type":"approval_stale","requestId":&id,"message":APPROVAL_NO_LONGER_VALID_MESSAGE});
                                     if ws.send(Message::Text(stale.to_string().into())).await.is_err() { return; }
@@ -4090,7 +4090,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 let id=session.clone();
                                 let msg=json!({"model":v["model"],"effort":v["effort"],"thinking":v["thinking"]});
                                 if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_from_message(db,&id,&msg)?)).await{
-                                    eprintln!("[chat] session={session} could not save its message's picks: {}",e.1);
+                                    log_warn!("chat", "session={session} could not save its message's picks: {}",e.1);
                                 }
                             }
                             // A new Claude chat that should run in a worktree of its own; the provider honours it only on the
@@ -4147,15 +4147,15 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             let (h2,session2)=(h.clone(),session.clone());
                             tokio::spawn(async move {
                                 match controller {
-                                    None=>eprintln!("[chat] session={session2} kill_background_shell shellId={shell_id}: no live CLI to stop it"),
+                                    None=>log_info!("chat", "session={session2} kill_background_shell shellId={shell_id}: no live CLI to stop it"),
                                     Some(controller)=>match controller.request(json!({"subtype":"stop_task","task_id":shell_id}),false).await {
-                                        Ok(_)=>{eprintln!("[chat] session={session2} kill_background_shell stopped directly shellId={shell_id}");return;}
-                                        Err(e)=>eprintln!("[chat] session={session2} kill_background_shell direct stop failed shellId={shell_id}: {e}"),
+                                        Ok(_)=>{log_info!("chat", "session={session2} kill_background_shell stopped directly shellId={shell_id}");return;}
+                                        Err(e)=>log_warn!("chat", "session={session2} kill_background_shell direct stop failed shellId={shell_id}: {e}"),
                                     },
                                 }
                                 match h2.submit(kill_shell_turn(&shell_id)) {
-                                    Ok(_)=>eprintln!("[chat] session={session2} kill_background_shell requested shellId={shell_id}"),
-                                    Err(e)=>eprintln!("[chat] session={session2} follow-up failed (kill_background_shell shellId={shell_id}): {e}"),
+                                    Ok(_)=>log_info!("chat", "session={session2} kill_background_shell requested shellId={shell_id}"),
+                                    Err(e)=>log_error!("chat", "session={session2} follow-up failed (kill_background_shell shellId={shell_id}): {e}"),
                                 }
                             });
                             continue;
@@ -4183,8 +4183,8 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             tokio::spawn(async move {
                                 if let Some(controller)=controller {
                                     match controller.request(json!({"subtype":"stop_task","task_id":task_id}),false).await {
-                                        Ok(_)=>{eprintln!("[chat] session={session2} stop_background_task taskId={task_id}");return;}
-                                        Err(e)=>eprintln!("[chat] session={session2} stop_background_task taskId={task_id} failed: {e}"),
+                                        Ok(_)=>{log_info!("chat", "session={session2} stop_background_task taskId={task_id}");return;}
+                                        Err(e)=>log_warn!("chat", "session={session2} stop_background_task taskId={task_id} failed: {e}"),
                                     }
                                 }
                                 let tasks={
@@ -4203,10 +4203,10 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             let on=crate::assistant::card_store::truthy(&v["enabled"]);
                             let id=session.clone();
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_thinking::store(db,&id,super::session_thinking::budget_of(on))?)).await{
-                                eprintln!("[chat] session={session} could not save its thinking pick: {}",e.1);
+                                log_warn!("chat", "session={session} could not save its thinking pick: {}",e.1);
                             }
                             if h.provider==Provider::Claude{release_warm_for_pick(&server,&h,"set_thinking");}
-                            eprintln!("[chat] session={session} thinking {}",if on {"on"} else {"off"});
+                            log_info!("chat", "session={session} thinking {}",if on {"on"} else {"off"});
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
                             continue;
@@ -4220,12 +4220,12 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             };
                             let (id,m)=(session.clone(),model.clone());
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_model(db,&id,&m)?)).await{
-                                eprintln!("[chat] session={session} could not save its model: {}",e.1);
+                                log_warn!("chat", "session={session} could not save its model: {}",e.1);
                             }
                             // Its levels and limits were the old model's; the settings files stand in until the next turn asks.
                             h.preview.lock().unwrap().effort_status=None;
                             if h.provider==Provider::Claude{release_warm_for_pick(&server,&h,"set_model");}
-                            eprintln!("[chat] session={session} model switched to {model}");
+                            log_info!("chat", "session={session} model switched to {model}");
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
                             continue;
@@ -4240,10 +4240,10 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             };
                             let (id,e)=(session.clone(),effort.clone());
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_effort(db,&id,&e)?)).await{
-                                eprintln!("[chat] session={session} could not save its effort: {}",e.1);
+                                log_warn!("chat", "session={session} could not save its effort: {}",e.1);
                             }
                             if h.provider==Provider::Claude{release_warm_for_pick(&server,&h,"set_effort");}
-                            eprintln!("[chat] session={session} effort switched to {effort}");
+                            log_info!("chat", "session={session} effort switched to {effort}");
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
                             continue;
@@ -4989,7 +4989,7 @@ impl Turn {
                             super::background_shells::NewShell { shell_id: &shell_id, command: &command, output_path: &path, tool_use_id: &tool_use },
                             jiff::Timestamp::now().as_millisecond(),
                         );
-                        eprintln!("[chat] session={id} registered background shell {shell_id}");
+                        log_info!("chat", "session={id} registered background shell {shell_id}");
                         send_shells(&preview, &events, &id);
                     }
                     super::bash_output::stream(&path, &tool_use, &events).await;
@@ -6380,7 +6380,7 @@ impl Turn {
                                 }).await.unwrap_or(false);
                                 if first{
                                     tokio::spawn({let project=project.clone();async move{super::session_worktree::exclude_from_git(&project).await}});
-                                    eprintln!("[chat] session={} runs in worktree {} ({})",self.id,wt["path"].as_str().unwrap_or(""),wt["branch"].as_str().unwrap_or(""));
+                                    log_info!("chat", "session={} runs in worktree {} ({})",self.id,wt["path"].as_str().unwrap_or(""),wt["branch"].as_str().unwrap_or(""));
                                 }
                                 if self.preview.lock().unwrap().origin!=Some(crate::assistant::full_mode::TurnOrigin::Internal){
                                     {let mut p=self.preview.lock().unwrap();p.worktree=Some(wt.clone());p.worktree_request=None;}
@@ -6421,7 +6421,7 @@ impl Turn {
                                     changed.then_some(status)
                                 };
                                 if let Some(status)=changed{
-                                    if let Some(line)=super::effort::override_log_line(&status){eprintln!("[chat] session={session} {line}");}
+                                    if let Some(line)=super::effort::override_log_line(&status){log_info!("chat", "session={session} {line}");}
                                     let _=events.send(json!({"type":"effort_status","status":status}));
                                 }
                             });
@@ -7209,7 +7209,7 @@ async fn run(
                     Ok(super::session_picks::stored(db,&id)?)
                 }).await{
                     Ok((model,effort))=>super::session_picks::apply_to_turn(&mut msg,model,effort),
-                    Err(e)=>eprintln!("[chat] session={} could not read its model and effort picks: {}",turn.id,e.1),
+                    Err(e)=>log_warn!("chat", "session={} could not read its model and effort picks: {}",turn.id,e.1),
                 }
             }
             let owner=msg["_extension"].as_str().map(str::to_owned);
@@ -7951,7 +7951,7 @@ impl Turn {
                 Some(name)=name_rx.recv()=>{
                     match rpc.call("thread/name/set",json!({"threadId":canonical,"name":name})).await{
                         Ok(call)=>{name_calls.insert(call);}
-                        Err(e)=>eprintln!("[WARN] thread={canonical} could not be named: {e}"),
+                        Err(e)=>plog!(Warn, "codex", "[WARN] ", "thread={canonical} could not be named: {e}"),
                     }
                 }
                 Some((mut request, outcome))=smart_rx.recv()=>{
@@ -8215,7 +8215,7 @@ impl Turn {
                         // `thread/name/set`'s answer: a codex build that lacks the method is a warning, never a chat error.
                         "" if f["id"].as_u64().is_some_and(|id|name_calls.contains(&id))=>{
                             name_calls.remove(&f["id"].as_u64().unwrap());
-                            if let Some(error)=f.get("error"){eprintln!("[WARN] thread={canonical} could not be named: {}",error["message"].as_str().unwrap_or("Codex request failed"));}
+                            if let Some(error)=f.get("error"){plog!(Warn, "codex", "[WARN] ", "thread={canonical} could not be named: {}",error["message"].as_str().unwrap_or("Codex request failed"));}
                         }
                         "" if f["id"].as_u64().is_some_and(|id|steer_calls.contains_key(&id))=>{
                             let (next,next_input,replay)=steer_calls.remove(&f["id"].as_u64().unwrap()).unwrap();

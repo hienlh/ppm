@@ -111,7 +111,7 @@ fn start(setup: &Setup) -> Result<Running, String> {
         .build()
         .map_err(|e| format!("the SDK host's runtime did not start: {e}"))?;
     let mut config = Config::new(script, setup.home.clone());
-    config.log = std::sync::Arc::new(|line: &str| eprintln!("[sdk-host] {line}"));
+    config.log = std::sync::Arc::new(|line: &str| sdk_host_stderr_line(line));
     // A server stopped or upgraded within the 3 s grace after a query closes (on Windows the supervisor always
     // hard-kills) would leave its CLI's MCP servers running for good: recorded first, they are reaped with the server's
     // other descendants (`reap_tracked_descendants`, at the supervisor's stop and the server's next start).
@@ -135,7 +135,7 @@ pub(crate) fn start_if_on() {
     if enabled() {
         std::thread::spawn(|| {
             if let Err(e) = running() {
-                eprintln!("[sdk-host] {e}");
+                log_warn!("sdk-host", "{e}");
             }
         });
     }
@@ -572,3 +572,47 @@ mod tests {
     }
 }
 
+/// One line of the SDK host's stderr. A line that starts a message is a record of its own, at WARN for a Node warning
+/// and ERROR for an error; an indented one (a stack frame, the rest of an object) goes out as before, so the Logs
+/// window keeps it with the message above it.
+fn sdk_host_stderr_line(line: &str) {
+    let level = sdk_host_line_level(line);
+    match level {
+        None => eprintln!("[sdk-host] {line}"),
+        Some(crate::plog::Level::Warn) => log_warn!("sdk-host", "{line}"),
+        Some(crate::plog::Level::Error) => log_error!("sdk-host", "{line}"),
+        Some(_) => log_info!("sdk-host", "{line}"),
+    }
+}
+
+fn sdk_host_line_level(line: &str) -> Option<crate::plog::Level> {
+    use crate::plog::Level;
+    if line.is_empty() || line.starts_with(char::is_whitespace) || line.starts_with('}') {
+        return None;
+    }
+    let head = line.trim_start_matches("(node:").trim_start_matches(|c: char| c.is_ascii_digit() || c == ')' || c == ' ');
+    if head.starts_with("Warning") || head.contains("Warning: ") {
+        Some(Level::Warn)
+    } else if head.starts_with("Error") || head.contains("Error: ") || head.starts_with("Uncaught") || head.starts_with("Unhandled") {
+        Some(Level::Error)
+    } else {
+        Some(Level::Info)
+    }
+}
+
+#[cfg(test)]
+mod stderr_line_tests {
+    use super::sdk_host_line_level;
+    use crate::plog::Level;
+
+    #[test]
+    fn a_message_is_leveled_and_its_stack_stays_with_it() {
+        assert_eq!(sdk_host_line_level("Warning: canUseTool will not be called"), Some(Level::Warn));
+        assert_eq!(sdk_host_line_level("(node:123) Warning: something"), Some(Level::Warn));
+        assert_eq!(sdk_host_line_level("TypeError: boom"), Some(Level::Error));
+        assert_eq!(sdk_host_line_level("Claude Agent SDK loaded"), Some(Level::Info));
+        assert_eq!(sdk_host_line_level("      at openQuery (/x.js:1:2)"), None);
+        assert_eq!(sdk_host_line_level(" code: \"X\""), None);
+        assert_eq!(sdk_host_line_level(""), None);
+    }
+}

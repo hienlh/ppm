@@ -119,7 +119,7 @@ pub fn quiet_status_html(on: bool, reminder: &str) -> String {
 }
 
 pub async fn run_command(cmd: &Parsed, ctx: &Ctx<'_>, backend: &dyn Backend) {
-    eprintln!("[telegram] /{} from Telegram chat {}", cmd.name, ctx.chat_id);
+    log_info!("telegram", "/{} from Telegram chat {}", cmd.name, ctx.chat_id);
     let reply = |html: String| (ctx.reply)(html, None);
     match cmd.name.as_str() {
         "start" | "help" => reply(help_text(&backend.assistant_name(), backend.org_enabled())),

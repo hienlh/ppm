@@ -489,7 +489,7 @@ mod imp {
         if let Some(procs) = list_processes_win() {
             let plan = plan_tracked_reap(&tracked, &procs, protect, std::process::id());
             for msg in plan.skipped_messages {
-                eprintln!("[win-proc-tree] {msg}");
+                log_info!("win-proc-tree", "{msg}");
             }
             for (root_pid, tree) in plan.trees {
                 let verified: Vec<(u32, u64)> = tree
@@ -510,12 +510,11 @@ mod imp {
                 kill_verified_targets(&verified);
                 killed += 1;
                 if tree.len() > 1 {
-                    eprintln!(
-                        "[win-proc-tree] Reaped orphaned server descendant (PID: {root_pid} and {} below it)",
+                    log_info!("win-proc-tree", "Reaped orphaned server descendant (PID: {root_pid} and {} below it)",
                         tree.len() - 1
                     );
                 } else {
-                    eprintln!("[win-proc-tree] Reaped orphaned server descendant (PID: {root_pid})");
+                    log_info!("win-proc-tree", "Reaped orphaned server descendant (PID: {root_pid})");
                 }
             }
         }

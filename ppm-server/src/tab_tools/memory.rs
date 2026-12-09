@@ -381,7 +381,7 @@ pub(super) async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args
                     .written(s, ai, scope, project.as_deref())
                     .await
                 {
-                    eprintln!("[memory-tools] after a memory write: {e}");
+                    log_warn!("memory-tools", "after a memory write: {e}");
                     let _ = s.events.send(
                         json!({"type": "memory:changed", "projectPath": project.as_deref().unwrap_or(""), "scopes": [scope]})
                             .to_string(),

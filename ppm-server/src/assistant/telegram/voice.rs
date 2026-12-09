@@ -208,7 +208,7 @@ impl Pending {
         if let (false, Some(p)) = (keep_audio, path) {
             if let Err(e) = std::fs::remove_file(&p) {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("[telegram] Could not delete an unsent voice message's audio: {e}");
+                    log_warn!("telegram", "Could not delete an unsent voice message's audio: {e}");
                 }
             }
         }
@@ -439,7 +439,7 @@ impl Voice {
         if job.st.lock().unwrap().state != State::Processing {
             return;
         }
-        eprintln!("[telegram] Telegram chat {}: voice message not read: {}", job.chat, e.message);
+        log_info!("telegram", "Telegram chat {}: voice message not read: {}", job.chat, e.message);
         host.release(&job.chat, &job.bundle);
         self.pending.finish(&job, false);
         self.show(host, &job, voice_error_html(&e), None);
@@ -496,7 +496,7 @@ impl Voice {
                     me.show(&host, &job, html, None);
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("[telegram] Telegram chat {}: learning from a corrected transcript failed: {e}", job.chat),
+                Err(e) => log_warn!("telegram", "Telegram chat {}: learning from a corrected transcript failed: {e}", job.chat),
             }
         });
     }

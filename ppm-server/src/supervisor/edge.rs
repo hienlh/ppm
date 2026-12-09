@@ -173,8 +173,8 @@ pub async fn run_edge(home: PathBuf, public_port: u16, host: String) -> storage:
     let listener = TcpListener::bind(SocketAddr::new(ip, public_port)).await?;
     let limit_mb = edge_recycle_limit_mb();
     match limit_mb {
-        Some(lim) => eprintln!("[edge] Listening on {host}:{public_port} (recycles above {lim}MB private)"),
-        None => eprintln!("[edge] Listening on {host}:{public_port}"),
+        Some(lim) => log_info!("edge", "Listening on {host}:{public_port} (recycles above {lim}MB private)"),
+        None => log_info!("edge", "Listening on {host}:{public_port}"),
     }
 
     let open_conns = Arc::new(AtomicUsize::new(0));
@@ -193,8 +193,7 @@ pub async fn run_edge(home: PathBuf, public_port: u16, host: String) -> storage:
                 interval.tick().await;
                 let cur = conns.load(Ordering::Relaxed);
                 if let Some(private_mb) = hook.on_tick(cur) {
-                    eprintln!(
-                        "[edge] Recycling: private {private_mb}MB >= {lim}MB with {cur} open connection(s) — releasing the port for a fresh edge"
+                    log_warn!("edge", "Recycling: private {private_mb}MB >= {lim}MB with {cur} open connection(s) — releasing the port for a fresh edge"
                     );
                     let _ = rtx.send(true);
                     break;

@@ -110,7 +110,7 @@ pub(crate) fn record_baseline(home:&Path,session:&str,path:&str,source:&Source)-
     if !super::valid(session){return false;}
     let dir=home.join("session-baselines").join(session);
     persist(&dir,&record_name(path),&of_source(path,source).0).unwrap_or_else(|e|{
-        eprintln!("[session-baselines] record failed for {path}: {e}");
+        log_warn!("session-baselines", "record failed for {path}: {e}");
         false
     })
 }
@@ -125,7 +125,7 @@ pub(crate) fn observe_state(server:&Server,session:&str,path:&str,call:&str,befo
     };
     let dir=server.home.join("session-baselines").join(session);
     if let Err(e)=append(&dir,&record_name(path),path,call,before,state){
-        eprintln!("[session-history] observation failed: {e}");
+        log_warn!("session-history", "observation failed: {e}");
     }
 }
 

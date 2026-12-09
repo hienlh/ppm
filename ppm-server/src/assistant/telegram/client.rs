@@ -293,7 +293,7 @@ impl Client {
         }
         if let Err(f) = &res {
             if f.error_code.is_some() && method != "getUpdates" {
-                eprintln!("[telegram] {method} failed: {} {}", f.error_code.unwrap(), f.description);
+                log_warn!("telegram", "{method} failed: {} {}", f.error_code.unwrap(), f.description);
             }
         }
         res
@@ -304,7 +304,7 @@ impl Client {
         let res = self.call(method, body.clone(), timeout_s).await;
         if let Err(f) = &res {
             if f.error_code == Some(400) && f.description.to_ascii_lowercase().contains("can't parse entities") {
-                eprintln!("[telegram] {method}: Telegram could not parse the HTML; sending it as plain text");
+                log_warn!("telegram", "{method}: Telegram could not parse the HTML; sending it as plain text");
                 body["text"] = json!(strip_html(body["text"].as_str().unwrap_or("")));
                 body.as_object_mut().unwrap().remove("parse_mode");
                 return self.call(method, body, timeout_s).await;
@@ -478,7 +478,7 @@ impl Client {
         }
         if let Err(f) = &res {
             if let Some(code) = f.error_code {
-                eprintln!("[telegram] sendDocument failed: {code} {}", f.description);
+                log_warn!("telegram", "sendDocument failed: {code} {}", f.description);
             }
         }
         res

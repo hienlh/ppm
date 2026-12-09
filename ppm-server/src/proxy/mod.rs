@@ -93,10 +93,10 @@ pub(crate) async fn schedule_cleanup(s: Server) {
         tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
         match api::db(s.clone(), |db| Ok(cleanup_old_requests(db, 30)?)).await {
             Ok(deleted) if deleted > 0 => {
-                eprintln!("[proxy] cleaned up {deleted} proxy request logs older than 30 days");
+                log_info!("proxy", "cleaned up {deleted} proxy request logs older than 30 days");
             }
             Ok(_) => {}
-            Err(e) => eprintln!("[proxy] cleanup failed: {}", e.1),
+            Err(e) => log_error!("proxy", "cleanup failed: {}", e.1),
         }
     }
 }

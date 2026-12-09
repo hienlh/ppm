@@ -809,7 +809,7 @@ mod linux_real {
                 }
                 let set_io_exit = sym::<XSetIOErrorExitHandlerFn>(x11, "XSetIOErrorExitHandler");
                 if set_io_exit.is_none() {
-                    eprintln!("[remote-desktop] libX11 < 1.7: losing the X server will terminate PPM");
+                    log_warn!("remote-desktop", "libX11 < 1.7: losing the X server will terminate PPM");
                 }
                 let xtst = open_lib(&["libXtst.so.6", "libXtst.so"]);
                 let xrandr = open_lib(&["libXrandr.so.2", "libXrandr.so"]);
@@ -2004,7 +2004,7 @@ mod linux_real {
             };
             if let Some(rt) = started.restore_token {
                 if let Err(e) = write_private_token_atomic(&tok_path, &rt) {
-                    eprintln!("[remote-desktop] could not save portal restore token: {e}");
+                    log_warn!("remote-desktop", "could not save portal restore token: {e}");
                 }
             }
             let Some(node_id) = started.node_id else {

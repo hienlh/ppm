@@ -43,7 +43,7 @@ pub fn read(raw: Option<&str>, bot_id: Option<&str>) -> State {
     let stored = parsed["botId"].as_str();
     if let (Some(mine), Some(theirs)) = (bot_id, stored) {
         if mine != theirs {
-            eprintln!("[telegram] {ROW} belongs to another bot; starting this one from an empty state");
+            log_info!("telegram", "{ROW} belongs to another bot; starting this one from an empty state");
             return empty();
         }
     }

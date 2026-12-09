@@ -99,7 +99,7 @@ impl CardOutbound {
         match self.deps.quiet_end() {
             Ok(end) => end,
             Err(e) => {
-                eprintln!("quiet hours unreadable, sending: {e}");
+                plog!(Warn, "assistant-cards", "", "quiet hours unreadable, sending: {e}");
                 None
             }
         }
@@ -247,7 +247,7 @@ impl CardOutbound {
         let Some(rows) = self.deps.unsent_waiting() else { return };
         let rows = match rows {
             Ok(rows) => rows,
-            Err(e) => return eprintln!("unsent cards unreadable: {e}"),
+            Err(e) => return plog!(Warn, "assistant-cards", "", "unsent cards unreadable: {e}"),
         };
         if rows.is_empty() {
             return;

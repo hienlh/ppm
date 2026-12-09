@@ -258,7 +258,7 @@ pub async fn plan_prompts(rpc: &mut crate::codex::Client, cwd: &std::path::Path,
         return Ok(());
     }
     let names = read_server_names(rpc, cwd).await.inspect_err(|e| {
-        eprintln!("[codex] refusing a codex chat: {}", super::codex_redact::redact_truncate(&json!(e.refusal()), 300));
+        log_warn!("codex", "refusing a codex chat: {}", super::codex_redact::redact_truncate(&json!(e.refusal()), 300));
     })?;
     let prompts = prompt_config(&names);
     if !prompts.is_empty() {
