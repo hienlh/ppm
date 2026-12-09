@@ -16,10 +16,13 @@ export const MAX_QUOTED_CHARS = 200;
 
 /**
  * What a finding is about: a handed-off task's state (the checker's own), or a chat of the
- * manager's that `child-chat-alerts.ts` found in trouble — its turn failed, or it has waited long
- * for free memory.
+ * manager's that `child-chat-alerts.ts` found in trouble — its turn failed, it has waited long
+ * for free memory, or a wake of it went unanswered.
  */
-export type FindingState = ChildCheckState | "turn_failed" | "memory_wait";
+export type FindingState = ChildCheckState | "turn_failed" | "memory_wait" | "wake_unanswered";
+
+/** The kinds `child-chat-alerts.ts` finds about a chat, as opposed to a task's own states. */
+const CHAT_STATES: ReadonlySet<FindingState> = new Set(["turn_failed", "memory_wait", "wake_unanswered"]);
 
 export interface Finding {
   /** The task the chat works on; null for a chat finding about a chat that works on none. */
@@ -62,7 +65,7 @@ export function quotableLines(lines: ReadonlyArray<{ text: string; quotable: boo
  * when it names a task (the task's own look clears its key whenever it finds nothing to tell).
  */
 export const findingKey = (f: Pick<Finding, "task" | "sessionId" | "state">): string =>
-  (f.task && f.state !== "turn_failed" && f.state !== "memory_wait" ? f.task.id : `chat:${f.state}:${f.sessionId}`);
+  (f.task && !CHAT_STATES.has(f.state) ? f.task.id : `chat:${f.state}:${f.sessionId}`);
 
 /** A finding's error or note, cut and cleaned for a line: redacted, PPM tags defused, quotes made single. */
 export const cleanedDetail = (text: string, max = MAX_QUOTED_CHARS): string =>
@@ -72,7 +75,8 @@ function what(f: Finding, now: number): string {
   switch (f.state) {
     case "stalled": return `stalled, no new output for ${minutes(now - f.since)} min`;
     case "turn_failed": return `its turn failed (${f.reason}); it stopped there and nothing will restart it`;
-    case "memory_wait": return f.reason;
+    case "memory_wait":
+    case "wake_unanswered": return f.reason;
     default: return `finished without a result (${f.reason})`;
   }
 }

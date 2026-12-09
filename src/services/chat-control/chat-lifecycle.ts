@@ -102,6 +102,16 @@ export interface ChatLifecycleEvents {
     projectName: string;
     providerId: string;
   };
+  /**
+   * The chat was handed news it should answer with a turn, with nobody at it: the memory guard's
+   * wake reached it (`memory`), or a background task it started ended (`background`; the task's
+   * notification goes to the CLI, which opens a turn for it). `detail` says which, in a few words.
+   * `queued`: the news waits behind a running turn, so that turn's end does not answer it.
+   */
+  woken: {
+    sessionId: string; kind: "memory" | "background"; detail: string; queued?: true;
+    projectName: string; providerId: string;
+  };
   /** The provider renamed the session; every later event uses `newSessionId`. */
   migrated: { oldSessionId: string; newSessionId: string };
 }

@@ -12,7 +12,7 @@ import { createTask, updateTask } from "../../../../../src/services/ppm-tasks/pp
 import { enableOnManagerAssigned } from "../../../../../src/services/ppm-tasks/ppm-tasks-projects.service.ts";
 import { createChildCheckRunner, type ChildCheckEnv } from "../../../../../src/services/ppm-tasks/child-check/child-check-runner.ts";
 import {
-  MEMORY_WAIT_ALERT_MS, MEMORY_WAIT_REPEAT_MS, type ChatTarget, type MemoryWaitNews,
+  MEMORY_WAIT_ALERT_MS, MEMORY_WAIT_REPEAT_MS, WAKE_ANSWER_MS, type ChatTarget, type MemoryWaitNews,
 } from "../../../../../src/services/ppm-tasks/child-check/child-chat-alerts.ts";
 import { liveChatTarget } from "../../../../../src/services/ppm-tasks/child-check/child-chat-target.ts";
 import { recordSpawn } from "../../../../../src/services/session-collab/session-links.service.ts";
@@ -308,6 +308,85 @@ describe("a memory wait that lasts", () => {
     await tickAt(T0 + 33 * MIN);
     expect(wakes).toHaveLength(1);
     expect(wakes[0]!.lines[0]).toContain("finished without a result (went idle)");
+  });
+});
+
+describe("a wake no turn answers", () => {
+  const woken = (o: Partial<ChatLifecycleEvents["woken"]> = {}) =>
+    lifecycle.emit("woken", { sessionId: CHILD, kind: "memory", detail: "memory came back (12 GB free asked)", projectName: "demo", providerId: "claude", ...o });
+
+  it("is told to the manager once, 5 minutes after the wake", async () => {
+    start();
+    woken();
+    await tickAt(T0 + WAKE_ANSWER_MS - MIN);
+    expect(wakes).toEqual([]);
+    await tickAt(T0 + WAKE_ANSWER_MS);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]!.lines[0]).toBe(
+      `- chat "Build the release" (${CHILD}): PPM woke it 5 min ago (memory came back (12 GB free asked)) and no turn has answered; it may be stuck`,
+    );
+    for (let at = T0 + WAKE_ANSWER_MS + MIN; at < T0 + 60 * MIN; at += 5 * MIN) await tickAt(at);
+    woken();
+    await tickAt(T0 + 70 * MIN);
+    expect(wakes).toHaveLength(1);
+  });
+
+  it("is answered by the turn that ends after it, a card, or a turn still running at the deadline", async () => {
+    start();
+    woken();
+    turnEnded({ outcome: "done" });
+    woken({ sessionId: "other-chat-1" });
+    targets.set("other-chat-1", target());
+    lifecycle.emit("approval_shown", { sessionId: "other-chat-1", card: { requestId: "r1", tool: "AskUserQuestion", input: {}, isQuestion: true } as never, projectName: "demo", providerId: "claude" });
+    await tickAt(T0 + 6 * MIN);
+    expect(wakes).toEqual([]);
+    woken();
+    live = { phase: "streaming", running: true, projectName: "demo", providerId: "claude", queuedCards: 0 };
+    await tickAt(T0 + 12 * MIN);
+    expect(wakes).toEqual([]);
+    live = null;
+    turnEnded({ outcome: "done" });
+    await tickAt(T0 + 13 * MIN);
+    expect(wakes).toEqual([]);
+  });
+
+  it("queued behind a running turn is not answered by that turn's end", async () => {
+    start();
+    woken({ queued: true });
+    turnEnded({ outcome: "done" });
+    await tickAt(T0 + 5 * MIN);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]!.lines[0]).toContain("no turn has answered");
+  });
+
+  it("of a background task is told too, except right after the user stopped the chat", async () => {
+    start();
+    turnEnded({ outcome: "stopped", cancelledBy: "ws" });
+    woken({ kind: "background", detail: "its background task `sleep 7200` ended (killed)" });
+    await tickAt(T0 + 6 * MIN);
+    expect(wakes).toEqual([]);
+    clock = T0 + 10 * MIN;
+    woken({ kind: "background", detail: "its background task `sleep 7200` ended (killed)" });
+    await tickAt(T0 + 15 * MIN);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]!.lines[0]).toContain("its background task `sleep 7200` ended (killed) 5 min ago and no turn has answered; it may be stuck");
+  });
+
+  it("of a chat the manager did not hand work to is not told", async () => {
+    targets.set(CHILD, target({ managed: false }));
+    start();
+    woken();
+    await tickAt(T0 + 10 * MIN);
+    expect(wakes).toEqual([]);
+  });
+
+  it("a turn that fails after the wake is told as the failure, not twice", async () => {
+    start();
+    woken();
+    turnEnded();
+    await tickAt(T0 + 6 * MIN);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]!.lines[0]).toContain("its turn failed");
   });
 });
 

@@ -49,7 +49,10 @@ const maxOrNull = (...values: Array<number | null | undefined>): number | null =
 };
 
 export function createChildCheckRunner(env: ChildCheckEnv = liveChildCheckEnv) {
-  const alerts = createChatAlerts({ now: () => env.now(), target: (id) => env.chatTarget?.(id) ?? null, resolve: resolveMigratedSession });
+  const alerts = createChatAlerts({
+    now: () => env.now(), target: (id) => env.chatTarget?.(id) ?? null, resolve: resolveMigratedSession,
+    busy: (id) => { const live = env.liveState(id); return !!(live?.running || live?.card); },
+  });
   const { tell, retry } = createFindingTeller(env, (f) => alerts.told(f));
   let ticking = false;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -180,6 +183,8 @@ export function createChildCheckRunner(env: ChildCheckEnv = liveChildCheckEnv) {
         offLifecycle = [
           env.lifecycle.on("turn_ended", (p) => alerts.turnEnded(p)),
           env.lifecycle.on("user_message", (p) => alerts.userMessage(p.sessionId)),
+          env.lifecycle.on("woken", (p) => alerts.woken(p)),
+          env.lifecycle.on("approval_shown", (p) => alerts.cardShown(p.sessionId)),
         ];
       }
       timer = setInterval(() => { void tick().catch((e) => log.warn(`task checks failed: ${(e as Error).message}`)); }, CHECK_TICK_MS);

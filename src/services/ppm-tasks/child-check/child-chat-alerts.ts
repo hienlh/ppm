@@ -11,6 +11,8 @@
  *   there and wakes it, so a wait that lasts is PPM's to say: what the chat waits to run, how much it
  *   asked for and how much is free. Told to the manager (when the chat is one of its) and, as one
  *   news line, to the PPM Assistant, whatever chat waits.
+ * - `wake_unanswered`: PPM woke the chat, or a background task it started ended, and no turn has
+ *   answered (`child-wake-debts.ts`).
  *
  * A manager hears of a chat only when it handed that chat work: it opened the chat (directly or
  * through its children), or the chat works on an open task of the project. A chat the user opened
@@ -33,6 +35,9 @@ import { isTransientStop } from "../../assistant-cards/manager-signals.ts";
 import type { MemoryWait } from "../../memory-guard/memory-waits.ts";
 import { describeTurnStop } from "../../../shared/turn-stop.ts";
 import { cleanedDetail, type Finding } from "./child-check-findings.ts";
+import { createWakeDebts } from "./child-wake-debts.ts";
+
+export { WAKE_ANSWER_MS } from "./child-wake-debts.ts";
 
 /** How long a memory wait goes untold. The thresholds are proposals, not yet tuned on real data. */
 export const MEMORY_WAIT_ALERT_MS = 30 * 60_000;
@@ -69,6 +74,8 @@ export interface ChatAlertsDeps {
   target(sessionId: string): ChatTarget | null;
   /** The id a session goes by now (a provider may migrate it). */
   resolve(sessionId: string): string;
+  /** Whether a turn runs or a card is on screen in the chat now; never when left out. */
+  busy?(sessionId: string): boolean;
 }
 
 interface FailedEpisode {
@@ -101,8 +108,10 @@ function bounded<K, V>(map: Map<K, V>): void {
 export function createChatAlerts(deps: ChatAlertsDeps) {
   const episodes = new Map<string, FailedEpisode>();
   const chains = new Map<string, MemoryChain>();
+  const wakes = createWakeDebts({ now: deps.now, resolve: deps.resolve, busy: (id) => deps.busy?.(id) ?? false });
 
   function turnEnded(p: ChatLifecycleEvents["turn_ended"]): void {
+    wakes.turnEnded(p);
     if (p.turnStillRunning) return;
     const ends = p.outcome === "done" || !!p.cancelledBy;
     if (ends && episodes.size === 0) return;
@@ -153,6 +162,11 @@ export function createChatAlerts(deps: ChatAlertsDeps) {
         state: "turn_failed", reason: ep.pending.reason, since: ep.pending.at, quoted: [],
       });
     }
+    for (const w of wakes.due()) {
+      const t = deps.target(w.sessionId);
+      if (!t?.managed) { wakes.drop(w.sessionId); continue; }
+      findings.push({ task: t.task, projectKey: t.projectKey, sessionId: w.sessionId, chatTitle: t.chatTitle, state: "wake_unanswered", reason: w.reason, since: w.since, quoted: [] });
+    }
     let free: number | null | undefined;
     const waiting = new Set<string>();
     for (const w of waits) {
@@ -187,16 +201,18 @@ export function createChatAlerts(deps: ChatAlertsDeps) {
     if (f.state === "turn_failed") {
       const ep = episodes.get(f.sessionId);
       if (ep) { ep.pending = null; ep.told++; ep.quiet = true; }
+    } else if (f.state === "wake_unanswered") {
+      wakes.told(f.sessionId);
     } else if (f.state === "memory_wait") {
       const chain = chains.get(f.sessionId);
       if (chain) chain.managerLevel = Math.max(chain.managerLevel, chain.dueLevel);
     }
   }
 
-  /** A failure of this chat was told and nobody has written to it since: its idleness is not news. */
-  const covers = (sessionId: string): boolean => episodes.get(sessionId)?.quiet ?? false;
+  /** A failure or an unanswered wake of this chat was told and is still why it is idle: its idleness is not news. */
+  const covers = (sessionId: string): boolean => (episodes.get(sessionId)?.quiet ?? false) || wakes.covers(sessionId);
 
-  return { turnEnded, userMessage, collect, told, covers };
+  return { turnEnded, userMessage, collect, told, covers, woken: wakes.woken, cardShown: wakes.cardShown };
 }
 
 export type ChatAlerts = ReturnType<typeof createChatAlerts>;

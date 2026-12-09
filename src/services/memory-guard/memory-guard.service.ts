@@ -5,6 +5,8 @@ import { describeCommit } from "../system-commit.ts";
 import { lowMemoryMessage, nextAlertLevel, type AlertLevel } from "./low-memory-alert.ts";
 import type { MemoryPressure, ReleasePick } from "./idle-subprocess-release.ts";
 import { memoryWakeMessage, type MemoryWaits, type WakeDecision } from "./memory-waits.ts";
+import type { ChatControl } from "../chat-control/chat-control.ts";
+import type { ChatLifecycle } from "../chat-control/chat-lifecycle.ts";
 
 const log = createLogger("memory-guard");
 
@@ -83,6 +85,33 @@ export function pressureOf(freeMB: number | null, s: Pick<MemoryGuardSettings, "
 }
 
 /**
+ * Sends a woken chat its message: `ppm_ui`, PPM's own message in the chat's own mode, which answers
+ * no card and waits behind a running turn instead of steering it. Once the chat has it, says so on
+ * the lifecycle bus (`woken`), so a wake no turn ever answers is told to its manager. Never throws.
+ */
+export async function sendMemoryWake(
+  control: Pick<ChatControl, "sendUserMessage">, lifecycle: Pick<ChatLifecycle, "emit">, d: WakeDecision, message: string,
+): Promise<void> {
+  const w = d.wait;
+  try {
+    const r = await control.sendUserMessage(w.sessionId, message, { origin: "ppm_ui", projectName: w.projectName, providerId: w.providerId });
+    if (!r.ok) {
+      log.warn(`session=${w.sessionId} could not be woken (${d.why}): ${r.error}`);
+      return;
+    }
+    log.info(`session=${w.sessionId} woken (${d.why}) after waiting for ${w.freeGB} GB free`);
+    lifecycle.emit("woken", {
+      sessionId: r.sessionId, kind: "memory",
+      detail: d.why === "free" ? `memory came back (${w.freeGB} GB free asked)` : `its memory wait ran out (${w.freeGB} GB free asked)`,
+      ...(r.delivered === "queued" ? { queued: true as const } : {}),
+      projectName: w.projectName, providerId: w.providerId,
+    });
+  } catch (e) {
+    log.warn(`session=${w.sessionId} could not be woken (${d.why}): ${(e as Error).message}`);
+  }
+}
+
+/**
  * Wire the guard to the live server: the watchdog's readings, the chat registry, notifications.
  * `subscribe` replaces the watchdog as the source of readings; only an e2e fixture passes one, to
  * feed the guard commit readings the machine it runs on cannot be made to give.
@@ -94,23 +123,16 @@ export async function startMemoryGuard(opts: { subscribe?: (onPulse: (sample: Pu
   const { getSessionTitle, getSessionProjectName } = await import("../db.service.ts");
   const { notificationService } = await import("../notification.service.ts");
   const { chatControl } = await import("../chat-control/chat-control.ts");
+  const { chatLifecycle } = await import("../chat-control/chat-lifecycle.ts");
   const { liveMemoryWaits } = await import("./memory-waits.ts");
   const waits = await liveMemoryWaits();
   const guard = new MemoryGuard({
     settings: () => memoryGuardSettings(configService.get("ai") as never),
     release: (opts) => releaseQuietSubprocesses({ ...opts, waits }),
     waits,
-    // `ppm_ui`: PPM's own message, in the chat's own mode; it answers no card and waits behind a
-    // running turn instead of steering it.
     wake: (d, message) => {
       const control = chatControl();
-      if (!control) return;
-      void control.sendUserMessage(d.wait.sessionId, message, { origin: "ppm_ui", projectName: d.wait.projectName, providerId: d.wait.providerId })
-        .then((r) => {
-          if (r.ok) log.info(`session=${d.wait.sessionId} woken (${d.why}) after waiting for ${d.wait.freeGB} GB free`);
-          else log.warn(`session=${d.wait.sessionId} could not be woken (${d.why}): ${r.error}`);
-        })
-        .catch((e) => log.warn(`session=${d.wait.sessionId} could not be woken (${d.why}): ${(e as Error).message}`));
+      if (control) void sendMemoryWake(control, chatLifecycle, d, message);
     },
     chatInfo: (sessionId) => {
       try {
