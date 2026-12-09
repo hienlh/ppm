@@ -176,7 +176,6 @@ pub fn isolated_home_override(user_home: &Path) -> Option<String> {
     }
 }
 
-#[allow(dead_code)]
 pub fn is_isolated_home(user_home: &Path) -> bool {
     isolated_home_override(user_home).is_some()
 }

@@ -2793,9 +2793,12 @@ fn take_over_ts_autostart(home: &Path, exe: &Path, opts: &SupervisorOpts, share:
         _ => return,
     };
     let Ok(user_home) = autostart::user_home_dir() else { return };
-    // Only the build that took 0.27's folder over (see `ts_upgrade::is_ts_home`) takes over its autostart entry. That
-    // also rules out an isolated `PPM_RS_HOME`, for which `enable_autostart` would answer a "skipped" line, not a path.
-    if !ts_upgrade::is_ts_home(home) || !autostart::autostart_runs_ts_entry(&user_home, platform) {
+    // Only the build that took 0.27's folder over (see `ts_upgrade::is_ts_home`) takes over its autostart entry, and
+    // never from an isolated home, for which `enable_autostart` answers a "skipped" line rather than the entry's path.
+    if !ts_upgrade::is_ts_home(home)
+        || autostart::is_isolated_home(&user_home)
+        || !autostart::autostart_runs_ts_entry(&user_home, platform)
+    {
         return;
     }
     let cfg = autostart::AutoStartConfig {
