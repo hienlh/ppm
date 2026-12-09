@@ -234,6 +234,8 @@ async fn status(State(s): State<Server>) -> api::Reply {
         "login": s.network.named_tunnel.login_snapshot().to_json(),
         "tunnelWarning": tunnel_warning,
         "authEnabled": auth_on,
+        // The first-run popup asks about a Cloudflare domain only while a public link exists; `shareUrl` is cleared when the tunnel stops.
+        "tunnelRunning": live.get("shareUrl").and_then(|v| v.as_str()).is_some_and(|u| !u.is_empty()),
     })))
 }
 

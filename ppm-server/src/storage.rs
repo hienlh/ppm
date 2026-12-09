@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -383,6 +383,15 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
         for sql in objects { db.execute_batch(&sql)?; }
         db.execute_batch("COMMIT; PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON")?;
     }
+    // Facts that must outlive the rows they were learned from (TS migration 89). `first_chat` is written the first time a chat is
+    // recorded and never removed: deleting every chat must not make the install look new to the feature-intros settle.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS install_milestones(name TEXT PRIMARY KEY, at TEXT NOT NULL);
+         CREATE TRIGGER IF NOT EXISTS install_milestone_first_chat AFTER INSERT ON chat_sessions BEGIN
+           INSERT OR IGNORE INTO install_milestones(name, at) VALUES('first_chat', datetime('now'));
+         END;
+         INSERT OR IGNORE INTO install_milestones(name, at) SELECT 'first_chat', datetime('now') WHERE EXISTS(SELECT 1 FROM chat_sessions);",
+    )?;
     // `chat_branches` began as (child, parent); the edit-version tree needs the rest. A row from before them keeps NULLs:
     // no `kind` reads as an explicit fork (never collapsed) and no `fork_ordinal` is skipped by the version map, as in the reference.
     for (column, definition) in [("fork_msg_id", "TEXT"), ("fork_ordinal", "INTEGER"), ("root_id", "TEXT"), ("kind", "TEXT"), ("created_at", "TEXT")] {
