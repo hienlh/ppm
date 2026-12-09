@@ -315,6 +315,8 @@ export class AssistantTelegramDbNotices {
             this.deps.desk?.put(chatId, {
               key: desk.key, icon: "🗄", project: chat.project, title: desk.title(chat), since: this.quiet.clock.now(),
               messageId: sent.message_id, stillWaiting: desk.stillWaiting,
+              // Sent again at the bottom of the chat: its reminder replies to the new message.
+              moved: (oldId, newId) => this.deps.reminders?.moved(chatId, oldId, newId),
               view: () => ({ html, rows: buttons.map((b) => [b]) }), groups: [],
             });
           }

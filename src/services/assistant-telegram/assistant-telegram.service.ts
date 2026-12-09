@@ -281,6 +281,7 @@ export class AssistantTelegramBridge {
       showTeam: (chatId, args, reply) => team.show(chatId, args, reply),
       desk: {
         press: (chatId, press, group) => desk.press(chatId, press, group),
+        movedMessage: (chatId, messageId) => desk.movedMessage(chatId, messageId),
         replyFor: (chatId, messageId, input) => desk.replyFor(chatId, messageId, input),
         cardMessage: (chatId, key) => desk.cardMessage(chatId, key),
         resend: (chatId) => desk.resend(chatId),

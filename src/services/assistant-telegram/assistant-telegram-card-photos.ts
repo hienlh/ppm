@@ -61,6 +61,8 @@ export function cardPhotoTasks(chatId: string, card: AssistantCard, opts: {
   silent: () => boolean;
   read?: (id: string) => Promise<Uint8Array | null>;
   facts?: (id: string) => PictureFacts | null;
+  /** The messages the pictures became, as each group is sent. */
+  onSent?: (messageIds: number[]) => void;
 }): SendTask[] {
   const images = (card.payload.images ?? []).slice(0, MAX_TELEGRAM_ALBUM);
   const read = opts.read ?? defaultRead;
@@ -78,5 +80,5 @@ export function cardPhotoTasks(chatId: string, card: AssistantCard, opts: {
     });
   }
   return groupTelegramMedia(items).map((group) =>
-    mediaBatchTask(chatId, { kind: "media", items: group }, { label: `${card.kind} card pictures`, silent: opts.silent }));
+    mediaBatchTask(chatId, { kind: "media", items: group }, { label: `${card.kind} card pictures`, silent: opts.silent, ...(opts.onSent ? { onSent: opts.onSent } : {}) }));
 }

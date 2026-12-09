@@ -67,6 +67,10 @@ export interface RelayedCard {
   titleOnly?: string;
   /** Called with the message id once the card is on the phone (replies to it are matched by it). */
   onSent?: (messageId: number) => void;
+  /** The pinned desk sent the card again at the bottom as `newId`: replies to it are matched by it now. */
+  onMoved?: (oldId: number, newId: number) => void;
+  /** The old message after that move: deleted (true), or left saying the card moved down (false). */
+  onRetired?: (oldId: number, deleted: boolean) => void;
   /**
    * Shown because the user asked for it on this phone (`/status`): they are holding it, so it goes
    * out as before — with a sound, and no reminder — whether or not they are also at PPM.
@@ -90,6 +94,8 @@ interface CardPresentation {
   link: () => Promise<string>;
   titleOnly?: string;
   onSent?: (messageId: number) => void;
+  onMoved?: (oldId: number, newId: number) => void;
+  onRetired?: (oldId: number, deleted: boolean) => void;
   /** Never silent: the user asked for it on the phone. */
   askedOnPhone?: boolean;
   /** The project the card's chat is in, for its line on the pinned card desk; none for the Assistant's own. */
@@ -205,6 +211,8 @@ export class AssistantTelegramCards implements BridgeCards {
       project: p.targetProject, chatTitle: p.targetTitle,
       ...(p.titleOnly !== undefined ? { titleOnly: p.titleOnly } : {}),
       ...(p.onSent ? { onSent: p.onSent } : {}),
+      ...(p.onMoved ? { onMoved: p.onMoved } : {}),
+      ...(p.onRetired ? { onRetired: p.onRetired } : {}),
       ...(p.askedOnPhone ? { askedOnPhone: true } : {}),
     });
   }
@@ -338,6 +346,19 @@ ${rememberLine(remember)}`;
             title: deskTitle(p.card, how.titleOnly, how.chatTitle), since: this.deps.now(), messageId: sent.message_id,
             stillWaiting: () => !card.done && this.cards.get(key) === card,
             view: () => card.view(), groups: [group],
+            // Sent again at the bottom of the chat: every later edit, end line and reply uses the new message.
+            moved: (oldId, newId) => {
+              card.messageId = newId;
+              this.deps.state.add(chatId, "cards", newId);
+              this.deps.reminders?.moved(chatId, oldId, newId);
+              how.onMoved?.(oldId, newId);
+            },
+            // The old message leaves the saved list only once it is gone or has no buttons left:
+            // a restart in between still clears its buttons.
+            retired: (oldId, deleted) => {
+              this.deps.state.remove(chatId, "cards", oldId);
+              how.onRetired?.(oldId, deleted);
+            },
             // A one-question card's choices: words that are exactly one of them answer this card.
             ...(card.isQuestion && questions.length === 1 && how.titleOnly === undefined ? { answers: questions[0]!.options.map((o) => o.label) } : {}),
           });
@@ -573,8 +594,7 @@ ${rememberLine(remember)}`;
    * faster than Telegram takes edits become one edit, drawn from the card as it is when it runs.
    */
   private redraw(card: ShownCard): void {
-    const messageId = card.messageId;
-    if (messageId === null) return;
+    if (card.messageId === null) return;
     // The desk shows the same step, with the same buttons.
     this.deps.desk?.changed(card.chatId);
     let attempts = 0;
@@ -582,6 +602,9 @@ ${rememberLine(remember)}`;
       key: `step:${card.group}`, final: true, label: "question step",
       run: async (client: TelegramBotClient) => {
         if (card.done) return { kind: "done" };
+        // Read when it runs: the pinned desk may have moved the card to a new message meanwhile.
+        const messageId = card.messageId;
+        if (messageId === null) return { kind: "done" };
         const view = card.view();
         const res = await client.editMessageText(card.chatId, messageId, view.html, { replyMarkup: { inline_keyboard: view.rows } });
         if (!res.ok && !("throttled" in res) && res.errorCode === 400 && BUTTON_URL_INVALID.test(res.description) && !card.linkRefused) {

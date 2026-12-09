@@ -15,7 +15,7 @@ import { getSessionProvider, getSessionTitle } from "../db.service.ts";
 import { projectTelegramDetail } from "../assistant-managers/manager-chats-db.ts";
 import { getMainSession } from "../assistant/assistant-main-session.ts";
 import { getAssistantSettings } from "../assistant/assistant-settings.service.ts";
-import { addCardTelegramRef, setCardOutboundError } from "../assistant-cards/assistant-cards-outbound-db.ts";
+import { addCardTelegramRef, dropCardTelegramRef, moveCardTelegramRef, setCardOutboundError } from "../assistant-cards/assistant-cards-outbound-db.ts";
 import type { CardOutboundSink } from "../assistant-cards/card-outbound.ts";
 import type { AssistantCard } from "../../shared/assistant-cards.ts";
 import type { InlineKeyboardButton } from "../telegram/telegram-types.ts";
@@ -95,6 +95,8 @@ function deskListable(card: AssistantCard): boolean {
 /** Kinds whose card, sent silently, rings once more if it is still open later. */
 const REMINDED_KINDS: readonly AssistantCard["kind"][] = ["needs_decision", "rules_change"];
 const MAX_THREADED = 500;
+/** Cards whose pictures and files are remembered per chat, so they can follow a moved card. */
+const MEDIA_REMEMBERED = 500;
 
 /**
  * A project's detail level outlives its manager chat. A card of a project PPM has no setting for
@@ -127,6 +129,8 @@ export class AssistantTelegramManagerCards implements CardOutboundSink {
    * whether the follow-up has asked about it already (it then sent nothing, counting on the card).
    */
   private readonly threaded = new Map<string, { asked: boolean }>();
+  /** A card's pictures and files in a chat (keyed by card id and chat): the message ids they went out as. */
+  private readonly media = new Map<string, number[]>();
   /**
    * PPM's address for a link from the phone, as last asked: each file on a card links to its
    * viewer under it. Asked before a card with files is sent; an edit later reuses it.
@@ -281,15 +285,18 @@ export class AssistantTelegramManagerCards implements CardOutboundSink {
         targetSessionId: card.sessionId!, targetProject: card.projectName ?? "project",
         targetProvider: chat?.providerId ?? getSessionProvider(card.sessionId!) ?? "claude",
         targetTitle: chat ? chat.title : getSessionTitle(card.sessionId!) || "Manager",
-        card: live, onSent: record, ...(chat ? {} : { manager: true }), ...(detail === "title" ? { titleOnly: card.title } : {}),
+        card: live, onSent: record, onMoved: (oldId, newId) => moveCardTelegramRef(card.id, chatId, oldId, newId),
+        onRetired: (oldId, deleted) => { if (deleted) dropCardTelegramRef(card.id, chatId, oldId); },
+        ...(chat ? {} : { manager: true }), ...(detail === "title" ? { titleOnly: card.title } : {}),
       });
       return;
     }
     const formatted = formatManagerCard({ ...cardForTelegram(card), fileLinkBase: this.fileLinkBase }, detail);
     const group = groupOf(card.id, chatId);
     // The pictures first, so the card to answer them on comes last; never for a title-only project.
+    const keepMedia = (ids: number[]) => this.noteMedia(card.id, chatId, ids);
     const photos = detail === "full"
-      ? cardPhotoTasks(chatId, card, { silent: () => card.kind !== "urgent" && this.silent() })
+      ? cardPhotoTasks(chatId, card, { silent: () => card.kind !== "urgent" && this.silent(), onSent: keepMedia })
       : [];
     for (const task of photos) this.deps.queue.enqueue(chatId, task);
     const { html, rows, link } = this.message(chatId, card, formatted, url, extras);
@@ -297,7 +304,7 @@ export class AssistantTelegramManagerCards implements CardOutboundSink {
     let cardMessageId: number | undefined;
     const base = this.fileLinkBase;
     const files = detail === "full"
-      ? cardFileSends(chatId, card, { replyTo: () => cardMessageId, viewLink: base ? (id) => `${base}${cardFileAppPath(id)}` : undefined })
+      ? cardFileSends(chatId, card, { replyTo: () => cardMessageId, viewLink: base ? (id) => `${base}${cardFileAppPath(id)}` : undefined, onSent: keepMedia })
       : [];
     this.deps.queue.enqueue(chatId, sendMessageTask(this.deps.queue, chatId, {
       html,
@@ -479,11 +486,60 @@ export class AssistantTelegramManagerCards implements CardOutboundSink {
       view: () => ({ html: shown.html, rows: shown.rows }),
       answers: (card.payload.options ?? []).map((o) => o.label),
       groups: shown.group ? [shown.group] : [],
+      // Sent again at the bottom of the chat: the new message is a copy of the card (rewritten when
+      // it ends), the old one a follow-up until it is gone, so a reply to it still reaches the card.
+      moved: (oldId, newId) => {
+        moveCardTelegramRef(card.id, chatId, oldId, newId);
+        this.deps.reminders?.moved(chatId, oldId, newId);
+        this.moveMedia(card.id, chatId);
+      },
+      retired: (oldId, deleted) => { if (deleted) dropCardTelegramRef(card.id, chatId, oldId); },
+    });
+  }
+
+  /** The pictures and files a card's message came with in a chat, so they can follow it when it moves. */
+  private noteMedia(cardId: string, chatId: string, ids: number[]): void {
+    const key = `${cardId}\n${chatId}`;
+    // Read before it is moved to the end of the map: each group (pictures, then files) adds to it.
+    const earlier = this.media.get(key) ?? [];
+    this.media.delete(key);
+    this.media.set(key, [...earlier, ...ids]);
+    if (this.media.size > MEDIA_REMEMBERED) this.media.delete(this.media.keys().next().value!);
+  }
+
+  /**
+   * The card moved to the bottom of the chat: its pictures and files are copied under it (no new
+   * upload; an album stays an album), and the old ones deleted once the copies are there. Unknown
+   * after a restart, when they stay where they were.
+   */
+  private moveMedia(cardId: string, chatId: string): void {
+    const key = `${cardId}\n${chatId}`;
+    const old = this.media.get(key);
+    if (!old?.length) return;
+    let attempts = 0;
+    this.deps.queue.enqueue(chatId, {
+      final: true, label: "card move: pictures and files",
+      run: async (client) => {
+        const res = await client.copyMessages(chatId, old, { silent: true });
+        if (!res.ok) {
+          const outcome = outcomeOf(res, ++attempts);
+          if (outcome.kind === "failed") log.warn(`card ${cardId} in chat ${chatId}: pictures and files not moved (${outcome.why}); they stay where they were`);
+          return outcome;
+        }
+        this.media.set(key, res.result);
+        for (const id of old) {
+          const del = await client.deleteMessage(chatId, id);
+          if (!del.ok) log.info(`card ${cardId} in chat ${chatId}: old picture/file ${id} not deleted (${del.description})`);
+        }
+        return { kind: "done" };
+      },
     });
   }
 
   changed(card: AssistantCard): void {
     this.deps.desk?.removeEverywhere(mcardDeskKey(card.id));
+    // Ended: it will not move again, so its pictures and files need not be remembered.
+    for (const key of [...this.media.keys()]) if (key.startsWith(`${card.id}\n`)) this.media.delete(key);
     // The relay's own cards end themselves when their request does; a notice is rewritten below.
     if ((card.kind === "approval" || card.kind === "question") && !isLinkOnlyCard(card)) return;
     // A follow-up message is the manager's answer to a reply, not a copy of the card: left as it is.

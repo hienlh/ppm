@@ -11,12 +11,15 @@ import { TELEGRAM_API_BASE_ENV } from "../../src/services/telegram/telegram-api-
 import { AssistantTelegramSendQueue } from "../../src/services/assistant-telegram/assistant-telegram-send-queue.ts";
 import { ButtonCodes, CODE_TTL_MS } from "../../src/services/assistant-telegram/assistant-telegram-button-codes.ts";
 import type { BridgeAction, DeskPress } from "../../src/services/assistant-telegram/assistant-telegram-actions.ts";
-import { AssistantTelegramCardsDesk, DESK_TICK_MS, DESK_TIMING, JUMP_GONE_TOAST, JUMP_SENT_TOAST } from "../../src/services/assistant-telegram/assistant-telegram-cards-desk.ts";
+import { AssistantTelegramCardsDesk, DESK_TICK_MS, DESK_TIMING } from "../../src/services/assistant-telegram/assistant-telegram-cards-desk.ts";
 import { memoryCardDeskStore, type CardDeskStore } from "../../src/services/assistant-telegram/assistant-telegram-cards-desk-store.ts";
 import { MOVED_DESK_HTML, OFF_DESK_HTML, type DeskEntry } from "../../src/services/assistant-telegram/assistant-telegram-cards-desk-draw.ts";
 import { stripTelegramHtml } from "../../src/services/telegram/telegram-html-format.ts";
 import type { AssistantClock } from "../../src/services/assistant-wake/assistant-clock.ts";
 import { startFakeTelegram } from "../helpers/fake-telegram-bot-api.ts";
+import {
+  CARD_DONE_TOAST, CARD_MOVE_FAILED_TOAST, CARD_MOVED_TOAST,
+} from "../../src/services/assistant-telegram/assistant-telegram-card-move.ts";
 
 const fake = startFakeTelegram();
 process.env[TELEGRAM_API_BASE_ENV] = fake.url;
@@ -98,19 +101,11 @@ async function sendCardMessage(r: Rig, text: string): Promise<number> {
   return res.result.message_id;
 }
 
-/** The code group of the desk's own buttons as the phone shows them now. */
-function deskGroup(r: Rig, id: number): string {
-  const data = fake.buttons(r.chat, id).flat().find((b) => b.text.startsWith("•") || b.text === "↩ Go to the card's message" || b.text === "›")?.callback_data;
-  const found = r.codes.peek(data, r.chatId);
-  if (!found.ok) throw new Error("no desk button");
-  return found.group;
-}
-
 /** Presses one of the desk's own buttons the way the inbound router does. */
-function pressDesk(r: Rig, id: number, text: string): string {
+function pressDesk(r: Rig, id: number, text: string): Promise<string> {
   const data = fake.buttons(r.chat, id).flat().find((b) => b.text === text)?.callback_data;
   const found = r.codes.peek(data, r.chatId);
-  if (!found.ok || found.action.kind !== "desk") return "This button is no longer valid.";
+  if (!found.ok || found.action.kind !== "desk") return Promise.resolve("This button is no longer valid.");
   return r.desk.press(r.chatId, found.action as DeskPress, found.group);
 }
 
@@ -144,7 +139,7 @@ describe("the pinned card desk", () => {
     await r.idle();
     const id = deskMessages(r)[0]!.message_id;
     const stale = fake.buttons(r.chat, id).flat().find((b) => b.text === "2")!.callback_data;
-    expect(pressDesk(r, id, "2")).toBe("2 of 2");
+    expect(await pressDesk(r, id, "2")).toBe("2 of 2");
     await r.idle();
     expect(visible(r, id).text).toContain("Allow deploy 1?");
     expect(buttonTexts(r, id)[1]).toEqual(["1", "• 2 •"]);
@@ -212,48 +207,102 @@ describe("the pinned card desk", () => {
     expect(r.desk.replyFor(r.chatId, id + 1000, { sentAt: r.clock.now(), text: "go" })).toBeNull();
   });
 
-  it("goes to the card's own message with a line quoting it, and says the line is at the bottom", async () => {
-    const cardMessage = await sendCardMessage(r, "🔐 Allow deploy 1?");
-    r.desk.put(r.chatId, card(r, 1, { messageId: cardMessage }));
+  it("moves the card to the bottom: sent again with its live buttons, re-keyed, and only then the old one deleted", async () => {
+    const old = await sendCardMessage(r, "🔐 Allow deploy 1?");
+    const events: string[] = [];
+    r.desk.put(r.chatId, card(r, 1, {
+      messageId: old,
+      moved: (from, to) => events.push(`moved ${from}->${to} old-still-there=${fake.sent(r.chat).some((m) => m.message_id === from)}`),
+      retired: (from, deleted) => events.push(`retired ${from} deleted=${deleted}`),
+    }));
     await r.idle();
     const id = deskMessages(r)[0]!.message_id;
-    // The user is looking at the pinned desk, far above the bottom: the toast says where the line went.
-    expect(pressDesk(r, id, "↩ Go to the card's message")).toBe(JUMP_SENT_TOAST);
+    const allow = fake.buttons(r.chat, id).flat().find((b) => b.text === "Allow")!.callback_data;
+    expect(await pressDesk(r, id, "↩ Go to the card's message")).toBe(CARD_MOVED_TOAST);
     await r.idle();
-    const line = fake.sent(r.chat).at(-1)!;
-    expect(line.reply_to).toBe(cardMessage);
-    expect(line.quoteMissing).toBeUndefined();
-    expect(line.text).toContain("Tap the quote");
-    expect(line.text).toContain("Deploy 1");
-    // The button stays: the card's message is still there.
-    expect(buttonTexts(r, id).flat()).toContain("↩ Go to the card's message");
+    const moved = fake.sent(r.chat).at(-1)!;
+    expect(moved.message_id).toBeGreaterThan(id);
+    expect(moved.text).toBe("🔐 Allow deploy 1?");
+    // The same codes: Allow on the moved copy answers the same card.
+    expect(fake.buttons(r.chat, moved.message_id).flat().find((b) => b.text === "Allow")?.callback_data).toBe(allow);
+    expect(moved.silent).toBe(true);
+    // Re-keyed while the old message was still there, then the old one deleted.
+    expect(events).toEqual([`moved ${old}->${moved.message_id} old-still-there=true`, `retired ${old} deleted=true`]);
+    expect(fake.sent(r.chat).some((m) => m.message_id === old)).toBe(false);
+    expect(r.desk.cardMessage(r.chatId, "card:req-1")).toBe(moved.message_id);
+    // A reply to the old message is a reply to the card where it is now.
+    expect(r.desk.movedMessage(r.chatId, old)).toBe(moved.message_id);
+    expect(r.desk.movedMessage(r.chatId, moved.message_id)).toBeNull();
   });
 
-  it("a card's message the user deleted: the line says so instead of quoting nothing, and the button goes", async () => {
-    const cardMessage = await sendCardMessage(r, "🔐 Allow deploy 1?");
-    r.desk.put(r.chatId, card(r, 1, { messageId: cardMessage }));
-    // A newer second card, so the desk keeps buttons of its own once the jump button goes.
+  it("a copy Telegram refuses leaves the card where it was, and the next press tries again", async () => {
+    const old = await sendCardMessage(r, "🔐 Allow deploy 1?");
+    let moves = 0;
+    r.desk.put(r.chatId, card(r, 1, { messageId: old, moved: () => { moves++; } }));
+    await r.idle();
+    const id = deskMessages(r)[0]!.message_id;
+    const before = fake.sent(r.chat).length;
+    fake.failNext("sendMessage", { code: 400, description: "Bad Request: chat is unavailable" });
+    expect(await pressDesk(r, id, "↩ Go to the card's message")).toBe(CARD_MOVE_FAILED_TOAST);
+    await r.idle();
+    expect(fake.sent(r.chat).length).toBe(before);
+    expect(fake.sent(r.chat).some((m) => m.message_id === old)).toBe(true);
+    expect(moves).toBe(0);
+    expect(r.desk.cardMessage(r.chatId, "card:req-1")).toBe(old);
+    expect(r.desk.movedMessage(r.chatId, old)).toBeNull();
+    // Not locked by the failure.
+    expect(await pressDesk(r, id, "↩ Go to the card's message")).toBe(CARD_MOVED_TOAST);
+    await r.idle();
+    expect(moves).toBe(1);
+  });
+
+  it("an old message Telegram will not delete says the card moved down, with no buttons left", async () => {
+    const old = await sendCardMessage(r, "🔐 Allow deploy 1?");
+    const retired: Array<[number, boolean]> = [];
+    r.desk.put(r.chatId, card(r, 1, { messageId: old, retired: (from, deleted) => retired.push([from, deleted]) }));
+    await r.idle();
+    const id = deskMessages(r)[0]!.message_id;
+    fake.failNext("deleteMessage", { code: 400, description: "Bad Request: message can't be deleted for everyone" });
+    expect(await pressDesk(r, id, "↩ Go to the card's message")).toBe(CARD_MOVED_TOAST);
+    await r.idle();
+    const now = r.desk.cardMessage(r.chatId, "card:req-1")!;
+    expect(now).not.toBe(old);
+    expect(visible(r, old).text).toBe("⬇️ Thẻ đã chuyển xuống dưới.");
+    expect(fake.buttons(r.chat, old)).toEqual([]);
+    expect(retired).toEqual([[old, false]]);
+    expect(r.desk.movedMessage(r.chatId, old)).toBe(now);
+  });
+
+  it("a double tap moves the card once", async () => {
+    const old = await sendCardMessage(r, "🔐 Allow deploy 1?");
+    let moves = 0;
+    r.desk.put(r.chatId, card(r, 1, { messageId: old, moved: () => { moves++; } }));
+    await r.idle();
+    const id = deskMessages(r)[0]!.message_id;
+    const before = fake.sent(r.chat).length;
+    // Two presses at once, and a third once the first has finished: the inbound lane handles them in turn.
+    const both = await Promise.all([pressDesk(r, id, "↩ Go to the card's message"), pressDesk(r, id, "↩ Go to the card's message")]);
+    expect(both).toEqual([CARD_MOVED_TOAST, CARD_MOVED_TOAST]);
+    expect(await pressDesk(r, id, "↩ Go to the card's message")).toBe(CARD_MOVED_TOAST);
+    await r.idle();
+    expect(moves).toBe(1);
+    expect(fake.sent(r.chat).length).toBe(before);
+    expect(fake.sent(r.chat).filter((m) => m.text === "🔐 Allow deploy 1?").length).toBe(1);
+  });
+
+  it("an answered card is not moved", async () => {
+    const old = await sendCardMessage(r, "🔐 Allow deploy 1?");
+    const waiting = { value: true };
+    r.desk.put(r.chatId, card(r, 1, { messageId: old, waiting }));
     r.desk.put(r.chatId, card(r, 2, { messageId: await sendCardMessage(r, "🔐 Allow deploy 2?"), since: r.clock.now() }));
     await r.idle();
     const id = deskMessages(r)[0]!.message_id;
-    expect(buttonTexts(r, id)).toEqual([["Allow"], ["• 1 •", "2"], ["↩ Go to the card's message"]]);
-    fake.userDeletes(r.chat, cardMessage);
-    pressDesk(r, id, "↩ Go to the card's message");
+    // Answered in PPM a moment before the press reached the desk.
+    waiting.value = false;
+    expect(await pressDesk(r, id, "↩ Go to the card's message")).toBe(CARD_DONE_TOAST);
     await r.idle();
-    await r.idle();
-    // Telegram sent it with no quote (allow_sending_without_reply): nothing to tap, so it is rewritten.
-    const line = fake.sent(r.chat).find((m) => m.reply_to === cardMessage)!;
-    expect(line.quoteMissing).toBe(true);
-    expect(line.text).toContain("no longer in this chat");
-    expect(line.text).not.toContain("Tap the quote");
-    // The desk drops the button for that card, and an old press of it sends nothing more.
-    expect(buttonTexts(r, id).flat()).not.toContain("↩ Go to the card's message");
-    const before = fake.sent(r.chat).length;
-    expect(r.desk.press(r.chatId, { kind: "desk", op: "jump", key: "card:req-1" }, deskGroup(r, id))).toBe(JUMP_GONE_TOAST);
-    await r.idle();
-    expect(fake.sent(r.chat).length).toBe(before);
-    // Replies to the desk still reach the card by its message id, which the card's module keys on.
-    expect(r.desk.cardMessage(r.chatId, "card:req-1")).toBe(cardMessage);
+    expect(fake.sent(r.chat).some((m) => m.text === "🔐 Allow deploy 1?" && m.message_id > old)).toBe(false);
+    expect(fake.sent(r.chat).some((m) => m.message_id === old)).toBe(true);
   });
 
   it("/cards moves it to the bottom: the old one unpinned and pointing down, the new one pinned", async () => {
@@ -318,7 +367,7 @@ describe("the pinned card desk, after review", () => {
     await r.idle();
     const id = deskMessages(r)[0]!.message_id;
     r.desk.pressedOn(r.chatId, id);
-    expect(pressDesk(r, id, "2")).toBe("2 of 2");
+    expect(await pressDesk(r, id, "2")).toBe("2 of 2");
     await r.idle();
     expect(r.desk.replyFor(r.chatId, id, { sentAt: r.clock.now(), text: "ok" })).toMatchObject({ to: 51 });
     expect(r.desk.resend(r.chatId)).toBeNull();
@@ -358,7 +407,7 @@ describe("the pinned card desk, after review", () => {
     await r.idle();
     const id = deskMessages(r)[0]!.message_id;
     expect(visible(r, id).text).toContain("cannot be shown here");
-    expect(pressDesk(r, id, "2")).toBe("2 of 2");
+    expect(await pressDesk(r, id, "2")).toBe("2 of 2");
     await r.idle();
     expect(visible(r, id).text).toContain("Allow deploy 1?");
   });
@@ -520,7 +569,7 @@ describe("the pinned card desk, paced", () => {
 
   it("draws at once what the user does on the list", async () => {
     const { r, id } = await deskWith(2);
-    expect(pressDesk(r, id, "2")).toBe("2 of 2");
+    expect(await pressDesk(r, id, "2")).toBe("2 of 2");
     await r.idle();
     expect(visible(r, id).text).toContain("Allow deploy 1?");
   });
@@ -603,7 +652,7 @@ describe("the pinned card desk, over time", () => {
     expect(arrived.length).toBe(1);
     expect(r.store.get(r.chatId)).toBeNull();
     expect(fake.pins(r.chat)).toEqual([]);
-    expect(pressDesk(r, arrived[0]!.message_id, "↩ Go to the card's message")).toBe("This button is no longer valid.");
+    expect(await pressDesk(r, arrived[0]!.message_id, "↩ Go to the card's message")).toBe("This button is no longer valid.");
     r.desk.put(r.chatId, card(r, 2));
     await r.idle();
     const desks = deskMessages(r);

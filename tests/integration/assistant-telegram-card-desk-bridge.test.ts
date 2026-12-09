@@ -220,6 +220,40 @@ describe("the card desk on a phone", () => {
     expect(fake.sent(other).slice(before).some((m) => m.text.startsWith("❓ Which card"))).toBe(false);
   });
 
+  it("moves a card to the bottom from the desk, and a reply to its old message still answers it", async () => {
+    const assistant = `asst-${crypto.randomUUID()}`;
+    setSessionAssistant(assistant);
+    setSessionProvider(assistant, P);
+    const t = targetChat("Pick a colour");
+    service.watch({ assistantSessionId: assistant, targetSessionId: t, targetProject: PROJECT, targetProvider: P, notifyOn: ["done"] });
+    await ctl().sendUserMessage(t, "ask:Which colour?", { origin: "telegram", projectName: PROJECT, providerId: P });
+    await until(() => desk()?.text.includes("Which colour?"));
+    const cardCopies = () => fake.sent(me).filter((m) => m.text.includes("Which colour?") && !m.text.startsWith("🔔"));
+    const old = cardCopies()[0]!;
+    const d = desk()!;
+    const toasts = fake.answers.length;
+
+    fake.pressButton(me, me, d.message_id, button(d.message_id, "↩ Go to the card's message")!);
+    await until(() => fake.answers.slice(toasts).some((a) => a.text === "Đã chuyển thẻ xuống cuối chat"));
+    // The card is at the bottom of the chat, and its old message is gone.
+    await until(() => !byId(old.message_id));
+    const moved = cardCopies().at(-1)!;
+    expect(moved.message_id).toBeGreaterThan(d.message_id);
+    expect(moved.text).toBe(old.text);
+    // Its buttons as they were (the same codes, so either copy answers the same card).
+    const texts = (rows: Array<Array<{ text: string; callback_data?: string }>>) => rows.map((r) => r.map((b) => `${b.text}|${b.callback_data ?? ""}`));
+    expect(texts(fake.buttons(me, moved.message_id))).toEqual(texts(old.reply_markup?.inline_keyboard ?? []));
+
+    // A reply to the old message, sent while the card moved: it is the card's answer.
+    fake.pushText(me, me, "teal, like the logo", "private", {
+      reply_to_message: { message_id: old.message_id, date: Math.floor(Date.now() / 1000), chat: { id: me, type: "private" } },
+    });
+    const answered = await until(() => outcomes.find((o) => o.sessionId === t));
+    expect(JSON.stringify(answered.data)).toContain("teal, like the logo");
+    // The end is written on the card where it is now, which keeps no buttons.
+    await until(() => fake.buttons(me, moved.message_id).length === 0 && byId(moved.message_id)!.text !== old.text);
+  });
+
   it("/cards brings the desk to the bottom of the chat", async () => {
     const target = targetChat("Release notes");
     await ctl().sendUserMessage(target, "approve:git push --tags", { origin: "telegram", projectName: PROJECT, providerId: P });

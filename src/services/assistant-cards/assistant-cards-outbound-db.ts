@@ -37,6 +37,14 @@ export function getCardOutboundError(id: string): string | null {
   return row?.outbound_error ?? null;
 }
 
+/** The card's copies, its old messages after moves and the manager's answers, each capped on its own. */
+function capRefs(refs: TelegramCardRef[]): TelegramCardRef[] {
+  const copies = refs.filter((r) => !r.followUp).slice(-MAX_REFS);
+  const moved = refs.filter((r) => r.followUp && r.movedFrom).slice(-MAX_REFS);
+  const followUps = refs.filter((r) => r.followUp && !r.movedFrom).slice(-MAX_FOLLOWUP_REFS);
+  return [...copies, ...moved, ...followUps];
+}
+
 /** Records that `ref` shows the card; the same pair twice is kept once. */
 export function addCardTelegramRef(id: string, ref: TelegramCardRef): void {
   const db = getDb();
@@ -45,9 +53,34 @@ export function addCardTelegramRef(id: string, ref: TelegramCardRef): void {
     if (!row) return;
     const refs = rowFromDb(row).telegramRefs.filter((r) => !(r.chatId === ref.chatId && r.messageId === ref.messageId));
     refs.push({ chatId: ref.chatId, messageId: ref.messageId, ...(ref.followUp ? { followUp: true as const } : {}) });
-    const copies = refs.filter((r) => !r.followUp).slice(-MAX_REFS);
-    const followUps = refs.filter((r) => r.followUp).slice(-MAX_FOLLOWUP_REFS);
-    db.query("UPDATE assistant_cards SET telegram_refs_json = ? WHERE id = ?").run(JSON.stringify([...copies, ...followUps]), id);
+    db.query("UPDATE assistant_cards SET telegram_refs_json = ? WHERE id = ?").run(JSON.stringify(capRefs(refs)), id);
+  })();
+}
+
+/**
+ * The card was sent again at the bottom of the chat as `newId` (the pinned desk's "Go to the
+ * card"): `newId` becomes one of its copies, and `oldId` is kept as a follow-up, so a reply to the
+ * old message still reaches the card, across a restart too, while it is never rewritten as the card.
+ */
+export function moveCardTelegramRef(id: string, chatId: string, oldId: number, newId: number): void {
+  const db = getDb();
+  db.transaction(() => {
+    const row = db.query(`SELECT ${CARD_COLUMNS} FROM assistant_cards WHERE id = ?`).get(id);
+    if (!row) return;
+    const refs = rowFromDb(row).telegramRefs.filter((r) => !(r.chatId === chatId && (r.messageId === oldId || r.messageId === newId)));
+    refs.push({ chatId, messageId: newId }, { chatId, messageId: oldId, followUp: true, movedFrom: true });
+    db.query("UPDATE assistant_cards SET telegram_refs_json = ? WHERE id = ?").run(JSON.stringify(capRefs(refs)), id);
+  })();
+}
+
+/** The message is gone from the chat (deleted after the card moved): nothing can reply to it any more. */
+export function dropCardTelegramRef(id: string, chatId: string, messageId: number): void {
+  const db = getDb();
+  db.transaction(() => {
+    const row = db.query(`SELECT ${CARD_COLUMNS} FROM assistant_cards WHERE id = ?`).get(id);
+    if (!row) return;
+    const refs = rowFromDb(row).telegramRefs.filter((r) => !(r.chatId === chatId && r.messageId === messageId));
+    db.query("UPDATE assistant_cards SET telegram_refs_json = ? WHERE id = ?").run(JSON.stringify(refs), id);
   })();
 }
 

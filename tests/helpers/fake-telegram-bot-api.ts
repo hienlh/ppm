@@ -438,6 +438,34 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
         messages.set(chatId, [...(messages.get(chatId) ?? []), ...made]);
         return ok(made.map(botMessage));
       }
+      case "copyMessages": {
+        const chatId = Number(body.chat_id);
+        if (!Number.isFinite(chatId) || Number(body.from_chat_id) !== chatId) return refuse(400, "Bad Request: chat not found");
+        const ids = Array.isArray(body.message_ids) ? (body.message_ids as unknown[]).map(Number) : [];
+        if (!ids.length || ids.length > 100) return refuse(400, "Bad Request: message identifiers are not specified");
+        // Telegram copies what is still there, in order, an album as an album; a copy has no keyboard and quotes nothing.
+        const albums = new Map<number, number>();
+        const made: FakeSentMessage[] = [];
+        for (const id of [...ids].sort((a, b) => a - b)) {
+          const source = find(chatId, id);
+          if (!source || !inChat(chatId, id)) continue;
+          const { reply_markup: _markup, reply_to: _reply, quoteMissing: _missing, history: _history, ...rest } = source;
+          const album = source.photo?.album ?? source.file?.album;
+          let copiedAlbum: number | undefined;
+          if (album !== undefined) {
+            copiedAlbum = albums.get(album) ?? nextAlbum++;
+            albums.set(album, copiedAlbum);
+          }
+          made.push({
+            ...rest, message_id: messageId(chatId), history: [], silent: body.disable_notification === true,
+            ...(rest.photo ? { photo: { ...rest.photo, ...(copiedAlbum !== undefined ? { album: copiedAlbum } : {}) } } : {}),
+            ...(rest.file ? { file: { ...rest.file, ...(copiedAlbum !== undefined ? { album: copiedAlbum } : {}) } } : {}),
+          });
+        }
+        if (!made.length) return refuse(400, "Bad Request: there are no messages to forward");
+        messages.set(chatId, [...(messages.get(chatId) ?? []), ...made]);
+        return ok(made.map((m) => ({ message_id: m.message_id })));
+      }
       case "getMe":
         return ok(bot);
       case "getUpdates":
