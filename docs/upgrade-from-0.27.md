@@ -24,6 +24,8 @@ the database.
 1. If `ppm-rs.db` exists, or `ppm.db` does not (a new install), there is nothing to do.
 2. If PPM 0.27's server or supervisor still runs (its `status.json`), it stops with "stop it first". The upgrade
    stops 0.27's edge and tunnel before this (`supervisor/ts_upgrade.rs`, ppm/97).
+   A test run never gets past this step in the user's real `~/.ppm` (`$HOME`'s or `/etc/passwd`'s): under
+   `cargo test`, or with `CARGO_MANIFEST_DIR`, `PPM_RS_BINARY` or any `PPM_CONTRACT*` set, it refuses instead.
 3. It copies `ppm.db` and `ppm.db-wal` into a private folder `~/.ppm/.ppm-rs.db.importing-<pid>-<random>/`, and stops
    if either changed during the copy. SQLite never opens 0.27's own file: closing a connection to it could
    checkpoint the WAL into it.

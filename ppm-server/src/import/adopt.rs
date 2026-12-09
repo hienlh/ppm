@@ -121,6 +121,8 @@ pub(crate) fn adopt(home: &Path, rust_db: &str, running: &dyn Fn(&Path) -> Optio
         return Err(both_present(home, rust_db, &ts_db).into());
     }
 
+    // Past this point TS's files get renamed (an import, or finishing one).
+    refuse_real_folder_under_test(home)?;
     if !exists(&rust_path) {
         if let Some(why) = running(home) {
             return Err(format!("cannot take over PPM 0.27's data while it runs: {why}; stop it first").into());
@@ -156,6 +158,55 @@ pub(crate) fn adopt(home: &Path, rust_db: &str, running: &dyn Fn(&Path) -> Optio
     let stage_base = format!(".{rust_db}");
     cleanup_recorded_stale_temp_dir(&mut lock, home, &stage_base, &canon_ts, None)?;
     import(home, rust_db, &ts_db, &mut lock)
+}
+
+/// A test or contract run never renames the user's real `~/.ppm`, whatever environment it forgot to scrub.
+fn refuse_real_folder_under_test(home: &Path) -> Result<()> {
+    match test_harness_marker() {
+        Some(marker) if is_users_real_ppm(home) => Err(format!(
+            "refusing to take over {}: it is your real PPM folder and this is a test run ({marker}); point the run at a \
+             scratch PPM_HOME or set PPM_RS_HOME",
+            home.display()
+        )
+        .into()),
+        _ => Ok(()),
+    }
+}
+
+/// Why this process counts as a test run: `cargo test` itself, a process cargo started (`CARGO_MANIFEST_DIR`, which
+/// cargo sets for what it runs), or a contract suite (`PPM_CONTRACT*`, `PPM_RS_BINARY`). An installed `ppm` has none.
+fn test_harness_marker() -> Option<&'static str> {
+    if cfg!(test) {
+        return Some("cargo test");
+    }
+    for var in ["CARGO_MANIFEST_DIR", "PPM_RS_BINARY"] {
+        if std::env::var_os(var).is_some() {
+            return Some(var);
+        }
+    }
+    std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(|k| k.starts_with("PPM_CONTRACT"))).then_some("PPM_CONTRACT")
+}
+
+/// Whether `home` is `.ppm` in the user's home: `$HOME`/`%USERPROFILE%`, or the account's home in `/etc/passwd` (a
+/// test may have moved `$HOME`). Compared after resolving symlinks; nothing is created.
+fn is_users_real_ppm(home: &Path) -> bool {
+    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let here = real(home);
+    account_homes().iter().any(|h| real(&h.join(".ppm")) == here)
+}
+
+fn account_homes() -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> =
+        ["HOME", "USERPROFILE"].iter().filter_map(|v| std::env::var_os(v)).filter(|v| !v.is_empty()).map(PathBuf::from).collect();
+    #[cfg(unix)]
+    if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+        let uid = rustix::process::getuid().as_raw().to_string();
+        homes.extend(passwd.lines().filter_map(|line| {
+            let f: Vec<&str> = line.split(':').collect();
+            (f.len() >= 7 && f[2] == uid).then(|| PathBuf::from(f[5]))
+        }));
+    }
+    homes
 }
 
 fn both_present(home: &Path, rust_db: &str, ts_db: &str) -> String {
@@ -574,6 +625,24 @@ mod tests {
         let c = Connection::open_with_flags(h.join("ppm.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let n: i64 = c.query_row("SELECT count(*) FROM projects", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 3, "TS's write is still in its own database");
+    }
+
+    #[test]
+    fn a_test_run_never_takes_over_the_users_real_ppm_folder() {
+        // Reads only: nothing under the real home is created, opened or renamed.
+        let homes = account_homes();
+        assert!(!homes.is_empty());
+        for h in &homes {
+            let real = h.join(".ppm");
+            assert!(is_users_real_ppm(&real), "{}", real.display());
+            let err = refuse_real_folder_under_test(&real).unwrap_err().to_string();
+            assert!(err.contains("real PPM folder") && err.contains("cargo test"), "{err}");
+        }
+        assert_eq!(test_harness_marker(), Some("cargo test"));
+        let scratch = tempfile::tempdir().unwrap();
+        let dot = scratch.path().join(".ppm");
+        assert!(!is_users_real_ppm(&dot));
+        assert!(refuse_real_folder_under_test(&dot).is_ok());
     }
 
     #[test]
