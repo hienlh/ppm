@@ -270,6 +270,11 @@ pub fn fit_json(payload: &Value, limit: usize) -> String {
 /// base64url. The cut comes first, so the encrypted string is within [`MAX_FCM_DATA_BYTES`] whatever the payload.
 pub fn encrypted_ppm(payload: &Value, p256dh: &[u8], auth: &[u8]) -> Result<String, String> {
     let plaintext = fit_json(payload, MAX_ENCRYPTED_PLAINTEXT_BYTES);
+    // Only the body and the title are cut: a long url, tag or project can leave it over the budget even then. Better no
+    // content than a body FCM refuses (HTTP 400) or a cut one, so the caller sends a push with no content.
+    if plaintext.len() > MAX_ENCRYPTED_PLAINTEXT_BYTES {
+        return Err(format!("payload is {} bytes with its body and title cut away; the budget is {MAX_ENCRYPTED_PLAINTEXT_BYTES}", plaintext.len()));
+    }
     crypto::encrypt(plaintext.as_bytes(), p256dh, auth, None, None).map(|body| b64_encode(&body))
 }
 
@@ -502,6 +507,26 @@ mod tests {
         // The largest one really does fill the budget, so the test is not passing on a short payload.
         let fills = message_body("tok", &json!({"title":"t","body":"b".repeat(9000)}), Some((&public, &auth)));
         assert!(fills["message"]["data"]["ppm"].as_str().unwrap().len() > MAX_FCM_DATA_BYTES - 8);
+    }
+
+    #[test]
+    fn a_payload_still_too_big_with_its_text_cut_away_is_a_push_with_no_content() {
+        let (secret, public, auth) = receiver();
+        // A long url or tag is not cut, so no amount of cutting the body and the title makes this fit.
+        for long in [json!({"url":"/".repeat(3000)}), json!({"tag":"t".repeat(3000)})] {
+            let mut payload = json!({"title":"secret title","body":"secret body"});
+            payload.as_object_mut().unwrap().extend(long.as_object().unwrap().clone());
+            assert!(fit_json(&payload, MAX_ENCRYPTED_PLAINTEXT_BYTES).len() > MAX_ENCRYPTED_PLAINTEXT_BYTES);
+            assert!(encrypted_ppm(&payload, &public, &auth).unwrap_err().contains("budget"));
+            let message = message_body("tok", &payload, Some((&public, &auth)));
+            assert_eq!(message["message"]["data"], json!({"generic":"1"}));
+            assert!(!message.to_string().contains("secret"));
+        }
+        // Just inside the budget with the text cut away still encrypts, so the check is not a blanket refusal.
+        let fits = json!({"title":"t","body":"b".repeat(9000),"url":"/".repeat(2300)});
+        let ppm = encrypted_ppm(&fits, &public, &auth).unwrap();
+        let plain = crypto::decrypt(&crypto::b64_decode(&ppm), &secret, &auth).unwrap();
+        assert!(plain.len() <= MAX_ENCRYPTED_PLAINTEXT_BYTES);
     }
 
     #[test]
