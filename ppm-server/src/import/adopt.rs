@@ -167,6 +167,12 @@ fn both_present(home: &Path, rust_db: &str, ts_db: &str) -> String {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs just before the last check of TS's files (tests: a write landing during the import).
+    static BEFORE_COMMIT: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> = const { std::cell::RefCell::new(None) };
+}
+
 fn import(home: &Path, rust_db: &str, ts_db: &str, lock: &mut DestImportLock) -> Result<Adopted> {
     let stage_name = format!(".{rust_db}.importing-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
     let stage = home.join(&stage_name);
@@ -218,7 +224,15 @@ fn import(home: &Path, rust_db: &str, ts_db: &str, lock: &mut DestImportLock) ->
     }
     sync_tree(&stage)?;
 
-    // 4. Record, publish (the commit point), then rename TS's files to their backups.
+    // 4. Nothing wrote to TS's files since they were copied: a 0.27 command writes without a server, which
+    //    `ts_still_running` cannot see, and its rows would land only in the backup.
+    #[cfg(test)]
+    BEFORE_COMMIT.with(|hook| if let Some(f) = hook.borrow().as_ref() { f(home) });
+    if fingerprint(home, ts_db) != before {
+        return Err(format!("{ts_db} changed during the import: stop every PPM 0.27 command and start again; nothing was changed").into());
+    }
+
+    // 5. Record, publish (the commit point), then rename TS's files to their backups.
     let date = chrono::Utc::now().format("%Y%m%d").to_string();
     let (backup, vault_backup) = backup_names(home, ts_db, &vault_dir, ts_schema, &date, has_vault);
     let rec = AdoptRecord {
@@ -233,6 +247,8 @@ fn import(home: &Path, rust_db: &str, ts_db: &str, lock: &mut DestImportLock) ->
         at_ms: chrono::Utc::now().timestamp_millis(),
     };
     write_record(&home.join(record_name(rust_db)), &rec)?;
+    // The record must reach the disk before the database it describes, or a power cut could keep the database alone.
+    sync_dir(home)?;
     if let Err(e) = rename_noreplace(&built, &home.join(rust_db)) {
         let _ = fs::remove_file(home.join(record_name(rust_db)));
         return Err(format!("publishing {rust_db} failed, nothing was changed: {e}").into());
@@ -563,6 +579,32 @@ mod tests {
         let after: Vec<_> = names(h).into_iter().filter(|n| !n.ends_with(".adopt.lock")).collect();
         assert_eq!(after, before_names, "no ppm-rs.db, no stage folder, no record");
         assert!(h.join("vault-files").join(VAULT_FILE).exists());
+    }
+
+    #[test]
+    fn a_write_to_ts_database_during_the_import_stops_it_before_the_commit_point() {
+        let home = ts_home(90);
+        let h = home.path();
+        let before_names = names(h);
+        BEFORE_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|home: &Path| {
+                // What a 0.27 CLI does with no server running: write straight into its database.
+                let c = Connection::open(home.join("ppm.db")).unwrap();
+                c.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
+                c.execute("INSERT INTO projects(path,name,sort_order) VALUES('/work/gamma','gamma',2)", []).unwrap();
+                std::mem::forget(c); // keep the WAL as 0.27 would while it runs
+            }))
+        });
+        let err = adopt(h, "ppm-rs.db", &not_running);
+        BEFORE_COMMIT.with(|hook| *hook.borrow_mut() = None);
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("changed during the import") && err.contains("nothing was changed"), "{err}");
+        let after: Vec<_> = names(h).into_iter().filter(|n| !n.ends_with(".adopt.lock") && !n.ends_with("-shm")).collect();
+        let before: Vec<_> = before_names.into_iter().filter(|n| !n.ends_with("-shm")).collect();
+        assert_eq!(after, before, "no ppm-rs.db, no stage folder, no record, nothing renamed");
+        let c = Connection::open_with_flags(h.join("ppm.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let n: i64 = c.query_row("SELECT count(*) FROM projects", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3, "TS's write is still in its own database");
     }
 
     #[test]
