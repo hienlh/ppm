@@ -74,8 +74,10 @@ function newsLine(n: WakeNewsNotice): string {
 export function wakeNewsEntry(all: readonly WakeNewsNotice[] | undefined): string | undefined {
   if (!all?.length) return undefined;
   const restart = restartNewsEntry(all.flatMap((n) => (n.kind === "restart" && n.restart ? [n.restart] : [])));
-  const memory = all.filter((n) => n.kind === "memory_wait").slice(0, MAX_NEWS_LISTED).map((n) =>
+  const waits = all.filter((n) => n.kind === "memory_wait");
+  const memory = waits.slice(0, MAX_NEWS_LISTED).map((n) =>
     `- ${cleanEventText(n.text, NEWS_QUOTE_MAX)} (project ${quote(cleanEventText(n.project, 100))}, at ${new Date(n.at).toISOString()})`);
+  if (waits.length > memory.length) memory.push(`- And ${waits.length - memory.length} more chats waiting for memory.`);
   const memoryText = memory.length ? [MEMORY_WAIT_HEADING, ...memory].join("\n") : undefined;
   const news = all.filter((n) => n.kind !== "restart" && n.kind !== "memory_wait");
   let managerText: string | undefined;

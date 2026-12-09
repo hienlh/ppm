@@ -4,7 +4,7 @@
  * time, on the checker's tick — never from a lifecycle listener.
  */
 import { basename } from "node:path";
-import { getDb, getSessionDesignSlug, getSessionProjectPath, getSessionTitle, resolveMigratedSession } from "../../db.service.ts";
+import { getDb, getSessionDesignSlug, getSessionProjectPath, getSessionTitle, resolveMigratedSession, sessionIdAliases } from "../../db.service.ts";
 import { isAssistantSession } from "../../assistant/assistant-session.ts";
 import { parentOf } from "../../session-collab/session-links.service.ts";
 import { projectKey, projectNameForPath } from "../../project-name-for-path.ts";
@@ -24,14 +24,15 @@ function descendsFrom(sessionId: string, ancestor: string): boolean {
   return false;
 }
 
-/** The newest open task of the project this chat works on, or null. */
-function openTaskWorkedBy(key: string, sessionId: string, raw: string): ChatTarget["task"] {
+/** The newest open task of the project this chat works on (under any id it went by), or null. */
+function openTaskWorkedBy(key: string, sessionId: string): ChatTarget["task"] {
+  const ids = sessionIdAliases(sessionId);
   const row = getDb().query(
     `SELECT t.id, t.number, t.title, t.project_key FROM tasks t LEFT JOIN task_statuses s ON s.id = t.status_id
-     WHERE t.project_key = ? AND t.deleted_at IS NULL AND t.working_session_id IN (?, ?)
+     WHERE t.project_key = ? AND t.deleted_at IS NULL AND t.working_session_id IN (${ids.map(() => "?").join(", ")})
        AND (s.base_group IS NULL OR s.base_group <> 'closed')
      ORDER BY t.number DESC LIMIT 1`,
-  ).get(key, sessionId, raw) as { id: string; number: number; title: string; project_key: string } | null;
+  ).get(key, ...ids) as { id: string; number: number; title: string; project_key: string } | null;
   return row ? { id: row.id, number: row.number, title: row.title, projectKey: row.project_key } : null;
 }
 
@@ -42,7 +43,7 @@ export function liveChatTarget(raw: string): ChatTarget | null {
   if (!path) return null;
   const key = projectKey(path);
   const manager = managerSessionFor(key);
-  const task = openTaskWorkedBy(key, sessionId, raw);
+  const task = openTaskWorkedBy(key, sessionId);
   // A Design chat lives in its design's tab and takes no nudges; the manager's own chat is not its child.
   const managed = manager !== null && manager !== sessionId && !getSessionDesignSlug(sessionId)
     && (task !== null || descendsFrom(sessionId, manager));

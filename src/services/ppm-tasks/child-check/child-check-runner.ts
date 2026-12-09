@@ -19,7 +19,7 @@ import { createLogger } from "../../logger.ts";
 import { getDb, resolveMigratedSession } from "../../db.service.ts";
 import { listTasksNeedingCheck } from "../ppm-tasks-read.ts";
 import type { ChildCheckState, TaskView } from "../../../shared/ppm-tasks.ts";
-import { checkDue, classifyChildCheck, shouldAlert, storedCheckState, type CheckMemory } from "./child-check-classifier.ts";
+import { checkDue, classifyChildCheck, shouldAlert, storedCheckState, WENT_IDLE, type CheckMemory } from "./child-check-classifier.ts";
 import { judgeProgress, parseRecentForms, readAppended } from "./transcript-progress-reader.ts";
 import { findingKey, quotableLines, type Finding } from "./child-check-findings.ts";
 import { liveChildCheckEnv, type ChildCheckEnv } from "./child-check-env.ts";
@@ -148,8 +148,9 @@ export function createChildCheckRunner(env: ChildCheckEnv = liveChildCheckEnv) {
   }
 
   /**
-   * The chat alerts' findings join their project's. A task finding about a chat they speak for (a
-   * failure told before, or told now) is dropped, so the manager hears of one stopped chat once.
+   * The chat alerts' findings join their project's. A task's "went idle" about a chat they speak
+   * for (a failure told now, or told before with nobody writing to the chat since) is dropped, so
+   * the manager hears of one stopped chat once; a stall or a deleted chat is still told.
    */
   async function addChatFindings(findings: Map<string, Finding[]>, waits: readonly MemoryWait[]): Promise<void> {
     const chat = await alerts.collect(waits, () => env.freeMB?.() ?? Promise.resolve(null));
@@ -157,8 +158,13 @@ export function createChildCheckRunner(env: ChildCheckEnv = liveChildCheckEnv) {
       try { env.tellAssistant?.(chat.news); } catch (e) { log.warn(`telling the Assistant about memory waits failed: ${(e as Error).message}`); }
     }
     const spoken = new Set(chat.findings.map((f) => f.sessionId));
+    const repeats = (f: Finding): boolean => {
+      if (f.state !== "finished_no_report" || f.reason !== WENT_IDLE) return false;
+      const id = resolveMigratedSession(f.sessionId);
+      return spoken.has(id) || alerts.covers(id);
+    };
     for (const [projectKey, list] of findings) {
-      const kept = list.filter((f) => !spoken.has(f.sessionId) && !alerts.covers(f.sessionId));
+      const kept = list.filter((f) => !repeats(f));
       if (kept.length) findings.set(projectKey, kept); else findings.delete(projectKey);
     }
     const keys = new Set(chat.findings.map(findingKey));

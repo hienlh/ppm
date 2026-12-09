@@ -3,7 +3,7 @@ import "../../../../test-setup.ts";
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getDb } from "../../../../../src/services/db.service.ts";
+import { getDb, setSessionMigratedTo } from "../../../../../src/services/db.service.ts";
 import { createChatLifecycle, type ChatLifecycle, type ChatLifecycleEvents } from "../../../../../src/services/chat-control/chat-lifecycle.ts";
 import type { LiveChatState } from "../../../../../src/services/chat-control/chat-control.ts";
 import type { MemoryWait } from "../../../../../src/services/memory-guard/memory-waits.ts";
@@ -75,6 +75,16 @@ function turnEnded(o: Partial<ChatLifecycleEvents["turn_ended"]> = {}): void {
 const wait = (o: Partial<MemoryWait> = {}): MemoryWait => ({
   sessionId: CHILD, projectName: "demo", providerId: "claude", freeGB: 12, note: "run the full tsc", since: T0, expiresAt: T0 + 4 * 60 * MIN, ...o,
 });
+
+/** A task handed off to the child at T0, its transcript last written a minute later. */
+function handOff(title: string) {
+  const t = createTask({ projectKey: f.projectKey, title }, USER);
+  const task = updateTask(t.id, { workingSessionId: chatOf(CHILD) }, t.revision, USER);
+  getDb().query("UPDATE tasks SET handed_off_at = ? WHERE id = ?").run(T0, task.id);
+  writeFileSync(file, `${JSON.stringify({ type: "assistant", timestamp: new Date(T0 + MIN).toISOString(), message: { content: [{ type: "text", text: "Working." }] } })}\n`);
+  utimesSync(file, (T0 + MIN) / 1000, (T0 + MIN) / 1000);
+  return task;
+}
 
 async function tickAt(at: number): Promise<void> {
   clock = at;
@@ -176,12 +186,8 @@ describe("a failed turn of a manager's chat", () => {
   });
 
   it("of a handed-off task is told with the task, and the checker then says nothing more about it", async () => {
-    const t = createTask({ projectKey: f.projectKey, title: "Ship 0.27.2" }, USER);
-    const task = updateTask(t.id, { workingSessionId: chatOf(CHILD) }, t.revision, USER);
-    getDb().query("UPDATE tasks SET handed_off_at = ? WHERE id = ?").run(T0, task.id);
+    const task = handOff("Ship 0.27.2");
     targets.set(CHILD, target({ task: { id: task.id, number: task.number, title: task.title, projectKey: f.projectKey } }));
-    writeFileSync(file, `${JSON.stringify({ type: "assistant", timestamp: new Date(T0 + MIN).toISOString(), message: { content: [{ type: "text", text: "Building." }] } })}\n`);
-    utimesSync(file, (T0 + MIN) / 1000, (T0 + MIN) / 1000);
     start();
     turnEnded();
     await tickAt(T0 + 2 * MIN);
@@ -191,6 +197,21 @@ describe("a failed turn of a manager's chat", () => {
     // Idle with no result: the checker would say "went idle" from here, about the same stop.
     for (let at = T0 + 3 * MIN; at <= T0 + 4 * 60 * MIN; at += MIN) await tickAt(at);
     expect(wakes).toHaveLength(1);
+  });
+
+  it("stays quiet about 'went idle' after it, but not about a stall once the manager nudged it", async () => {
+    const task = handOff("Ship 0.27.2");
+    start();
+    turnEnded();
+    await tickAt(T0 + 2 * MIN);
+    expect(wakes).toHaveLength(1);
+    // The manager nudges; the new turn runs and then writes nothing for a whole interval.
+    lifecycle.emit("user_message", { sessionId: CHILD, text: "retry", origin: "session", imageCount: 0, projectName: "demo", providerId: "claude" });
+    live = { phase: "streaming", running: true, projectName: "demo", providerId: "claude", queuedCards: 0 };
+    for (let at = T0 + 3 * MIN; at <= T0 + 40 * MIN; at += MIN) await tickAt(at);
+    expect(wakes).toHaveLength(2);
+    expect(wakes[1]!.lines[0]).toContain(`demo/${task.number}`);
+    expect(wakes[1]!.lines[0]).toContain("stalled, no new output");
   });
 
   it("goes on a card when the manager cannot be woken", async () => {
@@ -244,6 +265,18 @@ describe("a memory wait that lasts", () => {
     expect(news).toHaveLength(2);
   });
 
+  it("of a handed-off task's chat goes on a card after the manager stayed busy for 15 ticks", async () => {
+    const task = handOff("Run the tests");
+    targets.set(CHILD, target({ task: { id: task.id, number: task.number, title: task.title, projectKey: f.projectKey } }));
+    wakeAnswer = { ok: false, reason: "busy", error: "busy" };
+    waits = [wait()];
+    start();
+    for (let at = T0 + 30 * MIN; at <= T0 + 46 * MIN; at += MIN) await tickAt(at);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.body).toContain("busy for 15 minutes");
+    expect(cards[0]!.body).toContain("waiting for free memory");
+  });
+
   it("of a chat that is not the manager's is news for the Assistant only", async () => {
     targets.set(CHILD, target({ managed: false }));
     waits = [wait({ note: undefined })];
@@ -255,11 +288,7 @@ describe("a memory wait that lasts", () => {
   });
 
   it("keeps a handed-off chat from being reported as 'went idle' while it waits", async () => {
-    const t = createTask({ projectKey: f.projectKey, title: "Run the tests" }, USER);
-    const task = updateTask(t.id, { workingSessionId: chatOf(CHILD) }, t.revision, USER);
-    getDb().query("UPDATE tasks SET handed_off_at = ? WHERE id = ?").run(T0, task.id);
-    writeFileSync(file, `${JSON.stringify({ type: "assistant", timestamp: new Date(T0 + MIN).toISOString(), message: { content: [{ type: "text", text: "Waiting for memory." }] } })}\n`);
-    utimesSync(file, (T0 + MIN) / 1000, (T0 + MIN) / 1000);
+    const task = handOff("Run the tests");
     // The wait is short: the chat alerts say nothing yet, and the checker must not either.
     waits = [wait({ since: T0 + 2 * MIN })];
     start();
@@ -297,5 +326,14 @@ describe("liveChatTarget", () => {
     updateTask(t.id, { workingSessionId: "user-chat-1" }, t.revision, USER);
     expect(liveChatTarget("user-chat-1")).toMatchObject({ managed: true, task: { id: t.id, title: "Fix it" } });
     expect(liveChatTarget("unknown-chat-9")).toBeNull();
+  });
+
+  it("finds the task of a chat that was renamed after the task named it", () => {
+    chatOf("draft-chat-01");
+    const t = createTask({ projectKey: f.projectKey, title: "Port it" }, USER);
+    updateTask(t.id, { workingSessionId: "draft-chat-01" }, t.revision, USER);
+    chatOf("thread-chat-01");
+    setSessionMigratedTo("draft-chat-01", "thread-chat-01");
+    expect(liveChatTarget("thread-chat-01")).toMatchObject({ managed: true, task: { id: t.id } });
   });
 });

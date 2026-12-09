@@ -25,6 +25,8 @@ export type ChildVerdictState = ChildCheckState | "waiting_memory";
 export const storedCheckState = (s: ChildVerdictState): ChildCheckState => (s === "waiting_memory" ? "running" : s);
 
 export const FINISHED_GRACE_MS = 5 * 60_000;
+/** The reason of a chat that worked after the hand-off and has been idle since. */
+export const WENT_IDLE = "went idle";
 export const MAX_ALERTS_PER_HANDOFF = 4;
 const REPEAT_AFTER_INTERVALS = 3;
 
@@ -65,7 +67,7 @@ export function classifyChildCheck(o: ChildObservation): ChildVerdict {
   const started = o.lastActivityAt !== null && o.lastActivityAt >= o.handedOffAt;
   if (started) {
     return o.now - o.lastActivityAt! >= FINISHED_GRACE_MS
-      ? { state: "finished_no_report", since: progressSince, reason: "went idle" }
+      ? { state: "finished_no_report", since: progressSince, reason: WENT_IDLE }
       : { state: "running", since: progressSince, reason: "just finished a turn" };
   }
   return o.now - o.handedOffAt >= o.intervalMs

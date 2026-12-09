@@ -19,6 +19,8 @@
  * Duplicates: a chat's failures form an episode that ends with a turn that ends normally or that
  * someone stopped; an episode is told at most {@link MAX_FAILED_ALERTS_PER_EPISODE} times, each time
  * for a new failure (the first, and one more if the chat fails again after the manager nudged it).
+ * Until someone writes to the chat after a failure was told, the checker does not also call it
+ * "went idle" (`covers`); once someone has, a stall of the turn that follows is the checker's again.
  * A memory wait — or several asked one after another, at most {@link MEMORY_WAIT_CHAIN_GAP_MS}
  * apart — is told once when it reaches {@link MEMORY_WAIT_ALERT_MS}, and once more at
  * {@link MEMORY_WAIT_REPEAT_MS} only if the chat asked for a new wait in between. Everything is kept
@@ -69,7 +71,12 @@ export interface ChatAlertsDeps {
   resolve(sessionId: string): string;
 }
 
-interface FailedEpisode { pending: { at: number; reason: string } | null; told: number }
+interface FailedEpisode {
+  pending: { at: number; reason: string } | null;
+  told: number;
+  /** Told, and nobody has written to the chat since: its idleness is that failure's. */
+  quiet: boolean;
+}
 interface MemoryChain {
   since: number; chainStart: number; lastSeenAt: number;
   /** The wait the first telling was about: the second needs a new one. */
@@ -97,10 +104,12 @@ export function createChatAlerts(deps: ChatAlertsDeps) {
 
   function turnEnded(p: ChatLifecycleEvents["turn_ended"]): void {
     if (p.turnStillRunning) return;
+    const ends = p.outcome === "done" || !!p.cancelledBy;
+    if (ends && episodes.size === 0) return;
     const id = deps.resolve(p.sessionId);
-    if (p.outcome === "done" || p.cancelledBy) { episodes.delete(id); return; }
+    if (ends) { episodes.delete(id); return; }
     if (p.outcome !== "failed" || isTransientStop(p)) return;
-    const ep = episodes.get(id) ?? { pending: null, told: 0 };
+    const ep = episodes.get(id) ?? { pending: null, told: 0, quiet: false };
     if (ep.told >= MAX_FAILED_ALERTS_PER_EPISODE) return;
     const why = p.stop ? describeTurnStop(p.stop).title : "an error";
     ep.pending = { at: deps.now(), reason: cleanedDetail([why, p.error].filter(Boolean).join(": ")) };
@@ -108,10 +117,11 @@ export function createChatAlerts(deps: ChatAlertsDeps) {
     bounded(episodes);
   }
 
-  /** Someone wrote to the chat: a failure not told yet is theirs to see now. */
+  /** Someone wrote to the chat: a failure not told yet is theirs to see now, and what follows is new. */
   function userMessage(sessionId: string): void {
+    if (episodes.size === 0) return;
     const ep = episodes.get(deps.resolve(sessionId));
-    if (ep) ep.pending = null;
+    if (ep) { ep.pending = null; ep.quiet = false; }
   }
 
   function chainOf(w: MemoryWait, now: number): MemoryChain {
@@ -176,15 +186,15 @@ export function createChatAlerts(deps: ChatAlertsDeps) {
   function told(f: Finding): void {
     if (f.state === "turn_failed") {
       const ep = episodes.get(f.sessionId);
-      if (ep) { ep.pending = null; ep.told++; }
+      if (ep) { ep.pending = null; ep.told++; ep.quiet = true; }
     } else if (f.state === "memory_wait") {
       const chain = chains.get(f.sessionId);
       if (chain) chain.managerLevel = Math.max(chain.managerLevel, chain.dueLevel);
     }
   }
 
-  /** A failure of this chat was told and it has not run a turn to its end since: the checker stays quiet about it. */
-  const covers = (sessionId: string): boolean => (episodes.get(sessionId)?.told ?? 0) > 0;
+  /** A failure of this chat was told and nobody has written to it since: its idleness is not news. */
+  const covers = (sessionId: string): boolean => episodes.get(sessionId)?.quiet ?? false;
 
   return { turnEnded, userMessage, collect, told, covers };
 }

@@ -57,9 +57,12 @@ export function quotableLines(lines: ReadonlyArray<{ text: string; quotable: boo
   return out;
 }
 
-/** The retry and dedupe key of a finding: its task, or its chat and kind. */
+/**
+ * The retry key of a finding: a task's state by its task, a chat finding by its chat and kind even
+ * when it names a task (the task's own look clears its key whenever it finds nothing to tell).
+ */
 export const findingKey = (f: Pick<Finding, "task" | "sessionId" | "state">): string =>
-  (f.task ? f.task.id : `chat:${f.state}:${f.sessionId}`);
+  (f.task && f.state !== "turn_failed" && f.state !== "memory_wait" ? f.task.id : `chat:${f.state}:${f.sessionId}`);
 
 /** A finding's error or note, cut and cleaned for a line: redacted, PPM tags defused, quotes made single. */
 export const cleanedDetail = (text: string, max = MAX_QUOTED_CHARS): string =>
