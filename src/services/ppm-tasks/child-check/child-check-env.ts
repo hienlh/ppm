@@ -1,7 +1,10 @@
 /**
  * What the handed-off work checker reads and does, behind one interface so tests replay it on a
  * fake clock. The live version only looks at the child (its live state and its files) and only ever
- * talks to the manager or posts an Assistant card.
+ * talks to the manager, posts an Assistant card, or hands the Assistant a line of news.
+ *
+ * The chat alerts' members (`lifecycle` to `tellAssistant`) are optional: left out, a test of the
+ * task checks alone sees no failed turns and no memory waits.
  */
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -12,6 +15,12 @@ import { wakeManager, type DeliverOutcome } from "../ppm-tasks-deliver.ts";
 import { ppmTasksEvents } from "../ppm-tasks-events.ts";
 import { createTranscriptLocator, type TranscriptLocation } from "./child-transcript-locator.ts";
 import type { AssistantCardPayload } from "../../../shared/assistant-cards.ts";
+import { chatLifecycle, type ChatLifecycle } from "../../chat-control/chat-lifecycle.ts";
+import { liveMemoryWaits, loadedMemoryWaits, type MemoryWait } from "../../memory-guard/memory-waits.ts";
+import { readSystemCommit } from "../../system-commit.ts";
+import { memoryWaitNews } from "../../assistant-wake/memory-wait-news-source.ts";
+import type { ChatTarget, MemoryWaitNews } from "./child-chat-alerts.ts";
+import { liveChatTarget } from "./child-chat-target.ts";
 
 export type CardTask = NonNullable<AssistantCardPayload["tasks"]>[number];
 
@@ -29,6 +38,18 @@ export interface ChildCheckEnv {
   /** `tasks`: which tasks the card is about and the chat on each, for an "Open chat" per task. */
   postCard(projectKey: string, projectName: string, managerSessionId: string | null, title: string, body: string, tasks: CardTask[]): void;
   emit(projectKeys: string[]): void;
+  /** Where failed turns and messages are heard from (`start` subscribes). */
+  lifecycle?: ChatLifecycle;
+  /** Whose a chat is (`child-chat-target.ts`); null for an Assistant session or an unknown chat. */
+  chatTarget?(sessionId: string): ChatTarget | null;
+  /** The chats waiting for free memory now. */
+  memoryWaits?(): Promise<MemoryWait[]>;
+  /** Woken from a memory wait moments ago: its wake message may not have started its turn yet. */
+  recentlyWoken?(sessionId: string): boolean;
+  /** Free commit in MB now; null when it cannot be read. */
+  freeMB?(): Promise<number | null>;
+  /** Lines of news for the PPM Assistant's main session. */
+  tellAssistant?(news: MemoryWaitNews[]): void;
 }
 
 /** Newest mtime of the `*.jsonl` files in `dir`, read without blocking; null when there are none. */
@@ -61,4 +82,10 @@ export const liveChildCheckEnv: ChildCheckEnv = {
     assistantCards.create({ kind: "needs_decision", projectName, projectPath: null, projectKey, sessionId: managerSessionId, title, body, payload: { detected: true, tasks } });
   },
   emit: (projectKeys) => ppmTasksEvents.emit({ type: "link_states", projectKeys }),
+  lifecycle: chatLifecycle,
+  chatTarget: liveChatTarget,
+  memoryWaits: async () => (await liveMemoryWaits()).list(),
+  recentlyWoken: (id) => loadedMemoryWaits()?.recentlyWoken(id) ?? false,
+  freeMB: async () => (await readSystemCommit())?.freeMB ?? null,
+  tellAssistant: (news) => memoryWaitNews.add(news),
 };

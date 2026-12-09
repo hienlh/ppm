@@ -8,11 +8,21 @@
  * - `stalled`: a turn runs and nothing new was written for a whole interval.
  * - `finished_no_report`: no turn runs, the last one ended at least five minutes ago, and the task
  *   has no result; or the chat never started (one interval after the hand-off), or it was deleted.
+ * - `waiting_memory`: no turn runs and the chat waits for free memory (`memory_wait`). PPM put it
+ *   there and wakes it, so it is not "went idle"; a wait that lasts is told by the chat alerts
+ *   (`child-chat-alerts.ts`) instead. Never stored: the column holds the four states the UI shows,
+ *   so it is kept as `running` ({@link storedCheckState}) and the task is looked at every tick.
  *
  * Alerts back off: one when a state starts, one more after three intervals if nothing changed,
  * then silence until the state changes or progress resumes; never more than four per hand-off.
  */
 import type { ChildCheckState } from "../../../shared/ppm-tasks.ts";
+
+/** What a look decides: a stored state, or `waiting_memory`, which is only ever decided. */
+export type ChildVerdictState = ChildCheckState | "waiting_memory";
+
+/** The state a verdict is stored as (`task_child_checks.state` takes the four the UI shows). */
+export const storedCheckState = (s: ChildVerdictState): ChildCheckState => (s === "waiting_memory" ? "running" : s);
 
 export const FINISHED_GRACE_MS = 5 * 60_000;
 export const MAX_ALERTS_PER_HANDOFF = 4;
@@ -23,6 +33,8 @@ export interface ChildObservation {
   exists: boolean;
   card: boolean;
   running: boolean;
+  /** The chat waits for free memory (`memory_wait`); absent when not known. */
+  memoryWait?: boolean;
   /** The last progress seen (a new line), null when none since the hand-off. */
   lastProgressAt: number | null;
   /** The chat's last write to its transcript, null when it has none. */
@@ -33,7 +45,7 @@ export interface ChildObservation {
 }
 
 export interface ChildVerdict {
-  state: ChildCheckState;
+  state: ChildVerdictState;
   /** When this state's episode began: alerts back off from here. */
   since: number;
   /** For the manager: why, in a few words. */
@@ -49,6 +61,7 @@ export function classifyChildCheck(o: ChildObservation): ChildVerdict {
       ? { state: "stalled", since: progressSince, reason: "no new output" }
       : { state: "running", since: progressSince, reason: "working" };
   }
+  if (o.memoryWait) return { state: "waiting_memory", since: o.now, reason: "waiting for free memory" };
   const started = o.lastActivityAt !== null && o.lastActivityAt >= o.handedOffAt;
   if (started) {
     return o.now - o.lastActivityAt! >= FINISHED_GRACE_MS
@@ -60,7 +73,7 @@ export function classifyChildCheck(o: ChildObservation): ChildVerdict {
     : { state: "running", since: o.handedOffAt, reason: "not started yet" };
 }
 
-export const isAlertState = (s: ChildCheckState): boolean => s === "stalled" || s === "finished_no_report";
+export const isAlertState = (s: ChildVerdictState): boolean => s === "stalled" || s === "finished_no_report";
 
 export interface AlertMemory {
   alerts: number;

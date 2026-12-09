@@ -14,11 +14,21 @@ import { normalizeLine } from "./transcript-line-normalizer.ts";
 export const MAX_QUOTED_LINES = 3;
 export const MAX_QUOTED_CHARS = 200;
 
+/**
+ * What a finding is about: a handed-off task's state (the checker's own), or a chat of the
+ * manager's that `child-chat-alerts.ts` found in trouble — its turn failed, or it has waited long
+ * for free memory.
+ */
+export type FindingState = ChildCheckState | "turn_failed" | "memory_wait";
+
 export interface Finding {
-  task: Pick<Task, "id" | "number" | "title" | "projectKey">;
+  /** The task the chat works on; null for a chat finding about a chat that works on none. */
+  task: Pick<Task, "id" | "number" | "title" | "projectKey"> | null;
+  projectKey: string;
   sessionId: string;
   chatTitle: string | null;
-  state: ChildCheckState;
+  state: FindingState;
+  /** Why, in a few words; for a chat finding, already cleaned (it may carry an error or a note). */
   reason: string;
   /** When the state's episode began (stalled: the last progress). */
   since: number;
@@ -42,18 +52,33 @@ export function quotableLines(lines: ReadonlyArray<{ text: string; quotable: boo
     const form = normalizeLine(line.text);
     if (!form || forms.has(form)) continue;
     forms.add(form);
-    out.unshift(clean(redactLogText(line.text, DEFAULT_REDACT), MAX_QUOTED_CHARS).replace(/"/g, "'"));
+    out.unshift(cleanedDetail(line.text));
   }
   return out;
 }
 
-/** "ppm/12 "Fix login" — chat "Login fix" (abc…): stalled, no new output for 40 min". */
+/** The retry and dedupe key of a finding: its task, or its chat and kind. */
+export const findingKey = (f: Pick<Finding, "task" | "sessionId" | "state">): string =>
+  (f.task ? f.task.id : `chat:${f.state}:${f.sessionId}`);
+
+/** A finding's error or note, cut and cleaned for a line: redacted, PPM tags defused, quotes made single. */
+export const cleanedDetail = (text: string, max = MAX_QUOTED_CHARS): string =>
+  clean(redactLogText(text, DEFAULT_REDACT), max).replace(/"/g, "'");
+
+function what(f: Finding, now: number): string {
+  switch (f.state) {
+    case "stalled": return `stalled, no new output for ${minutes(now - f.since)} min`;
+    case "turn_failed": return `its turn failed (${f.reason}); it stopped there and nothing will restart it`;
+    case "memory_wait": return f.reason;
+    default: return `finished without a result (${f.reason})`;
+  }
+}
+
+/** "ppm/12 "Fix login" — chat "Login fix" (abc…): stalled, no new output for 40 min"; a chat finding has no task part. */
 export function findingHeadline(f: Finding, projectName: string, now: number): string {
-  const what = f.state === "stalled"
-    ? `stalled, no new output for ${minutes(now - f.since)} min`
-    : `finished without a result (${f.reason})`;
   const chat = f.chatTitle ? `chat "${clean(f.chatTitle, 100)}" (${f.sessionId})` : `chat ${f.sessionId}`;
-  return `- ${formatTaskRef(f.task.number, projectName)} "${clean(f.task.title, 200)}" — ${chat}: ${what}`;
+  const task = f.task ? `${formatTaskRef(f.task.number, projectName)} "${clean(f.task.title, 200)}" — ` : "";
+  return `- ${task}${chat}: ${what(f, now)}`;
 }
 
 /** The lines a wake carries for these findings. */
@@ -108,8 +133,9 @@ export function checkerCardWakeLines(card: CheckerCard, channel: "ppm" | "telegr
 /** The fallback card: no quoted output, only which tasks need a look and why. */
 export function cardText(findings: readonly Finding[], projectName: string, now: number, why: string): { title: string; body: string } {
   const n = findings.length;
+  const what = findings.every((f) => f.task) ? "handed-off task" : "handed-off chat";
   return {
-    title: `${n} handed-off task${n === 1 ? " needs" : "s need"} a look`,
+    title: `${n} ${what}${n === 1 ? " needs" : "s need"} a look`,
     body: [...findings.map((f) => findingHeadline(f, projectName, now).replace(/^- /, "")), "", why].join("\n"),
   };
 }
