@@ -15,6 +15,9 @@ const onWindows = process.platform === "win32";
 describe("detachedStartScript", () => {
   it("passes one command line, quoted for the child and for PowerShell, and stands in for an empty argument", () => {
     expect(psQuote("it's")).toBe("'it''s'");
+    // PowerShell also closes a single-quoted string at ‘ ’ ‚ ‛.
+    expect(psQuote("C:\\Users\\O’Brien")).toBe("'C:\\Users\\O’’Brien'");
+    expect(psQuote("‘a‚b‛")).toBe("'‘‘a‚‚b‛‛'");
     const script = detachedStartScript(
       { exe: "C:\\b\\bun.exe", args: ["run", "C:\\x y\\s.ts", "", "it's"], stdoutPath: "C:\\o.log", stderrPath: "C:\\e.log" },
       "C:\\t\\pid.txt", "C:\\t\\error.txt",
@@ -30,22 +33,24 @@ describe("detachedStartScript", () => {
 describe.skipIf(!onWindows)("startDetachedOnWindows (Windows)", () => {
   it("hands the child a script path with a space, and every other argument, intact", async () => {
     // The npm install under the user "Games Room" ran `bun run C:\Users\Games Room\…\supervisor.ts`
-    // through here and the supervisor died with `Module not found "C:\Users\Games"`.
-    const dir = mkdtempSync(join(tmpdir(), "ppm detached test "));
+    // through here and the supervisor died with `Module not found "C:\Users\Games"`. The folder
+    // also holds the log paths, which is where a typographic quote (O’Brien) broke the script.
+    const dir = mkdtempSync(join(tmpdir(), "ppm detached Hiền O’Brien & it's "));
     const script = join(dir, "probe script.ts");
     const out = join(dir, "argv.json");
     writeFileSync(script, `require("node:fs").writeFileSync(process.argv[2], JSON.stringify(process.argv.slice(3)));\n`);
+    const args = ["8080", "", 'say "hi"', "C:\\Games Room\\", "it’s 100% $(x) `y`"];
     try {
       const started = startDetachedOnWindows({
         exe: process.execPath,
-        args: ["run", script, out, "8080", "", 'say "hi"', "C:\\Games Room\\"],
+        args: ["run", script, out, ...args],
         stdoutPath: join(dir, "out.log"),
         stderrPath: join(dir, "err.log"),
       });
-      expect("pid" in started).toBe(true);
+      expect(started).toHaveProperty("pid");
       const deadline = Date.now() + 20_000;
       while (!existsSync(out) && Date.now() < deadline) await Bun.sleep(100);
-      expect(JSON.parse(readFileSync(out, "utf8"))).toEqual(["8080", "_", 'say "hi"', "C:\\Games Room\\"]);
+      expect(JSON.parse(readFileSync(out, "utf8"))).toEqual(args.map((a) => a || "_"));
     } finally {
       try { rmSync(dir, { recursive: true, force: true }); } catch { /* child may still hold its logs */ }
     }
