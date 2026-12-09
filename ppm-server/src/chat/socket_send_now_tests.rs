@@ -22,6 +22,9 @@ const FAKE_CODEX: &str = include_str!("../../../tests/e2e/fixtures/send-now-fake
 /// after 1.5 s.
 const FAKE_AGY: &str = include_str!("../../../tests/e2e/fixtures/send-now-fake-agy.py");
 
+/// cursor-agent (`-p … --output-format stream-json`): prints nothing and holds the turn open until it is killed.
+const FAKE_CURSOR: &str = "#!/bin/sh\nexec sleep 60\n";
+
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 struct Fixture {
@@ -40,13 +43,13 @@ async fn fixture(provider: &str) -> Fixture {
     let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
     db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy()]).unwrap();
     let sid = crate::chat::sessions::insert_session(&db, "demo", "t", provider == "codex").unwrap().0;
-    if provider == "antigravity" {
-        db.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?1,'antigravity')", [&sid]).unwrap();
+    if provider == "antigravity" || provider == "cursor" {
+        db.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?1,?2)", rusqlite::params![sid, provider]).unwrap();
     }
     let cli_dir = tmp.path().join("cli");
     std::fs::create_dir_all(&cli_dir).unwrap();
     let cli = cli_dir.join("fake-cli.py");
-    std::fs::write(&cli, match provider { "codex" => FAKE_CODEX, "antigravity" => FAKE_AGY, _ => FAKE_CLAUDE }).unwrap();
+    std::fs::write(&cli, match provider { "codex" => FAKE_CODEX, "antigravity" => FAKE_AGY, "cursor" => FAKE_CURSOR, _ => FAKE_CLAUDE }).unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
     set_test_cli(&proj, cli.as_os_str());
     let chat = open_for_delivery_provider(server, "demo".into(), sid, provider).await.unwrap();
@@ -166,6 +169,20 @@ async fn codex_send_now_after_stop_sends_every_held_message_in_one_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn antigravity_send_now_after_stop_sends_every_held_message_in_one_turn() {
     send_now_after_stop("antigravity").await;
+}
+
+/// ppm/103: as for Antigravity (ppm/81), TS `rememberTurnBinding` runs on a Cursor turn's `turn_started` too, so a
+/// delivery to a Cursor chat is bound when its turn begins instead of waiting out the whole 120 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cursor_turn_start_records_its_turn_binding() {
+    let mut f = fixture("cursor").await;
+    let client = "session-p103-cursor-binding";
+    f.send(json!({"type":"message","content":"HOLD first","permissionMode":"bypassPermissions","clientMessageId":client,"_fromUserSocket":true}));
+    f.until("the turn's start", |e| e["type"] == "turn_started" && e["clientMessageId"] == client).await;
+    let started = tokio::time::Instant::now();
+    assert!(crate::chat::turn_bindings::wait(client, Duration::from_secs(5)).await, "the cursor turn was never bound");
+    assert!(started.elapsed() < Duration::from_secs(2), "the binding came after {:?}", started.elapsed());
+    f.send(json!({"type":"cancel","_fromUserSocket":true}));
 }
 
 /// Antigravity mid-turn: Send now hands every queued message to the running session at once.

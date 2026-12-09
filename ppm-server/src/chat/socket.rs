@@ -9480,7 +9480,11 @@ impl Turn {
             None
         };
 
-        let Some(exe) = resolve_cursor_exe() else {
+        #[cfg(test)]
+        let fake_cli = test_cli_for(&self.cwd).map(PathBuf::from);
+        #[cfg(not(test))]
+        let fake_cli: Option<PathBuf> = None;
+        let Some(exe) = fake_cli.or_else(resolve_cursor_exe) else {
             let message = "spawn cursor-agent ENOENT".to_owned();
             self.last_error = Some(message.clone());
             self.emit(json!({"type": "error", "message": message}));
@@ -9545,6 +9549,8 @@ impl Turn {
 
         let turn_id = uuid::Uuid::new_v4().to_string();
         self.emit(json!({"type": "turn_started", "turnId": turn_id, "clientMessageId": client_id}));
+        // TS `rememberTurnBinding` runs on every provider's `turn_started`: `waitForTurnBinding` resolves (ppm/103).
+        super::turn_bindings::bound(&client_id);
         self.emit(json!({"type": "phase_changed", "phase": "thinking"}));
 
         let mut captured_id: Option<String> = is_resume.then(|| target_id.clone());
