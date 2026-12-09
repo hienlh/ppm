@@ -19,7 +19,7 @@ fn forbidden(name: &str) -> Failure {
     Failure(StatusCode::FORBIDDEN, format!("Access denied: {name}"))
 }
 
-fn denied_part(name: &OsStr) -> bool {
+pub(crate) fn denied_part(name: &OsStr) -> bool {
     const DENIED: [&str; 5] = [
         ".ppm",
         ".ppm-rs",

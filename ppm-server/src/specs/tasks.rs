@@ -308,13 +308,68 @@ pub(super) fn finish_in_project(
     Ok(json!({"message":format!("Task {id} done."),"spec":view}))
 }
 
+/// Where TS `join(projectPath, file)` lands: an absolute `file` nests inside the project and `..`
+/// collapses lexically, so a task may name a sibling repository (`../ppm-gpui/src/x.rs`).
+fn test_file_path(project: &std::path::Path, file: &str) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = project.to_path_buf();
+    for part in std::path::Path::new(file).components() {
+        match part {
+            Component::Normal(p) => out.push(p),
+            Component::ParentDir => {
+                out.pop();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// TS `hashFile(join(projectPath, f))`: the file is followed wherever it lives, and anything that
+/// cannot be read (missing, a directory, no permission) is `null`. TS has no further guard; ppm-rs
+/// keeps one: PPM's own folders and its credential files are refused, never hashed.
+fn hash_test_file(
+    s: &Server,
+    project: &std::path::Path,
+    file: &str,
+) -> Result<Value, Failure> {
+    let forbidden = || Failure(StatusCode::FORBIDDEN, format!("Access denied: {file}"));
+    let path = test_file_path(project, file);
+    let Ok(real) = std::fs::canonicalize(&path) else {
+        return Ok(Value::Null);
+    };
+    let private: &std::path::Path = &s.home;
+    let private_real = std::fs::canonicalize(private).unwrap_or_else(|_| private.to_path_buf());
+    if path.starts_with(private)
+        || real.starts_with(private)
+        || real.starts_with(&private_real)
+        || real
+            .components()
+            .any(|c| crate::files::project::denied_part(c.as_os_str()))
+    {
+        return Err(forbidden());
+    }
+    let Ok(mut source) = std::fs::File::open(&real) else {
+        return Ok(Value::Null);
+    };
+    if !source.metadata().is_ok_and(|m| m.is_file()) {
+        return Ok(Value::Null);
+    }
+    if s.protected.refuses_file(&source).map_err(|_| forbidden())? {
+        return Err(forbidden());
+    }
+    let mut hash = Sha256::new();
+    std::io::copy(&mut source, &mut hash).map_err(internal)?;
+    Ok(json!(format!("{:x}", hash.finalize())))
+}
+
 pub(super) fn hash_tests(
     s: &Server,
-    name: &str,
+    _name: &str,
     path: &str,
     task: &Value,
 ) -> Result<Value, Failure> {
-    let project = Project::open(path.into(), &s.home, name, s.protected.clone())?.confined();
+    let project = std::path::Path::new(path);
     let mut hashes = json!({});
     for file in task["tests"]
         .as_array()
@@ -322,15 +377,7 @@ pub(super) fn hash_tests(
         .flatten()
         .filter_map(Value::as_str)
     {
-        hashes[file] = match project.file(file) {
-            Ok(mut source) => {
-                let mut hash = Sha256::new();
-                std::io::copy(&mut source, &mut hash).map_err(internal)?;
-                json!(format!("{:x}", hash.finalize()))
-            }
-            Err(Failure(StatusCode::NOT_FOUND, _)) => Value::Null,
-            Err(e) => return Err(e),
-        };
+        hashes[file] = hash_test_file(s, project, file)?;
     }
     Ok(hashes)
 }
