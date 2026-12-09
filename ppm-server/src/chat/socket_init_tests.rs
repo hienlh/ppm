@@ -70,7 +70,6 @@ async fn frames_before_the_handshake_answer_neither_fail_the_turn_nor_get_lost()
         delete_scope: delete_scope.clone(),
         started: false,
         queue: Default::default(),
-        queue_paused: false,
         held_cards: Vec::new(),
         trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
             (*server.home).clone(),

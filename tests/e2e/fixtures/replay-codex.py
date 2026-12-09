@@ -596,6 +596,10 @@ for line in sys.stdin:
         assert p["turnId"]==turn
         reply({})
         notice("turn/completed",{"turn":{"id":turn,"status":"interrupted","items":[]}})
+    elif method=="thread/name/set":
+        # ppm/82: what codex is told to call a thread, in the order it is told (the scratch folder is the thread's project).
+        with open(Path.cwd()/"names.jsonl","a") as names: names.write(json.dumps(p,sort_keys=True)+"\n")
+        reply({})
     elif method=="account/rateLimits/read":reply({"rateLimits":limits})
     elif method=="skills/list":reply({"data":[]})
     elif method=="mcpServerStatus/list":reply({"data":[]})

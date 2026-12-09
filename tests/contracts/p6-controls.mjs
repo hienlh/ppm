@@ -261,6 +261,31 @@ for(const [port,home,file,sql] of [
     const delivery=JSON.parse(readFileSync(root+"/assistant-delivery.json","utf8"));
     assert.deepEqual(delivery,{kind:"assistant",projectName:"__assistant__",sessionId:thread});
     assert.ok(existsSync(other+"/assistant-created-thread"));
+    // ppm/82: a Codex agent an AI created is named in codex itself (`thread/name/set`), however short its first turn was.
+    // TS names it on the app-server it keeps warm; ppm-rs opens one per turn and holds a name no running turn can take
+    // until the next turn starts. So the time it is named differs, and this case compares what is true once the agent's
+    // next turn has run: its thread was named, once, with the title it was created under.
+    {
+      const created=readFileSync(other+"/assistant-created-thread","utf8").trim();
+      await new Promise((resolve,reject)=>{
+        const s=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/other-controls/chat/"+created+"?providerId=codex&token="+encodeURIComponent(token));
+        const t=setTimeout(()=>{s.close();reject(Error(port+" naming follow-up timeout"));},15000);
+        s.onerror=e=>{clearTimeout(t);reject(e);};
+        s.onmessage=e=>{
+          const f=JSON.parse(e.data);
+          if(f.type==="session_state")s.send(JSON.stringify({type:"message",content:"naming fixture takeback followup",clientMessageId:crypto.randomUUID()}));
+          if(f.type==="done"){clearTimeout(t);s.close();resolve();}
+        };
+      });
+      let named=[];
+      for(let i=0;i<150;i++){
+        named=existsSync(other+"/names.jsonl")?readFileSync(other+"/names.jsonl","utf8").trim().split("\n").filter(Boolean).map(l=>JSON.parse(l)).filter(n=>n.threadId===created):[];
+        if(named.length)break;
+        await new Promise(r=>setTimeout(r,100));
+      }
+      assert.equal(named.length,1,port+" the created agent's thread is named once: "+JSON.stringify(named));
+      assert.ok(["Assistant opened","Assistant Scout"].includes(named[0].name),port+" named with its title: "+JSON.stringify(named));
+    }
     const mgrs=(await (await fetch("http://127.0.0.1:"+port+"/api/assistant/managers",{headers:{Authorization:"Bearer "+token}})).json()).data.managers;
     assert.deepEqual(mgrs.map(m=>m.projectName).sort(),["controls","other-controls"]);
 

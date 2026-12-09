@@ -799,16 +799,22 @@ impl Chats {
         let controller = handle.preview.lock().unwrap().claude_control.clone();
         controller
     }
-    /// TS `provider.setThreadName(id, name)` for Codex: `thread/name/set` on the app-server a running turn of this chat
-    /// holds. False when the chat has none (no turn running, or not Codex), as TS answers false without a live app-server;
-    /// the title PPM shows stands either way.
-    pub(crate) fn name_codex_thread(&self, project: &str, id: &str, name: &str) -> bool {
-        let Some(handle) = self.live_handle(project, id) else { return false };
+    /// TS `provider.setThreadName(id, name)` for Codex: `thread/name/set` on the app-server that holds the thread. TS keeps
+    /// one warm; RS opens one per turn, so the name is kept in the chat's `Preview` (`codex_name_held`) and sent by the
+    /// running turn at once (`Named::Sent`) or, with none running or one ending before it reads the name, at the start of
+    /// the chat's next turn (`Named::Held`). `Named::No`: not a Codex chat with a live actor, so nothing can carry it; the
+    /// title PPM shows stands either way.
+    pub(crate) fn name_codex_thread(&self, project: &str, id: &str, name: &str) -> Named {
+        let Some(handle) = self.live_handle(project, id) else { return Named::No };
         if handle.provider != Provider::Codex || handle.is_deleted() {
-            return false;
+            return Named::No;
         }
-        let tx = handle.preview.lock().unwrap().codex_name.clone();
-        tx.is_some_and(|tx| tx.send(name.to_owned()).is_ok())
+        let mut preview = handle.preview.lock().unwrap();
+        preview.codex_name_held = Some(name.to_owned());
+        match preview.codex_name.as_ref() {
+            Some(tx) if tx.send(()).is_ok() => Named::Sent,
+            _ => Named::Held,
+        }
     }
     pub(crate) fn cancel_by(&self, project: &str, id: &str, by: &str) -> crate::storage::Result<()> {
         let handle = self.live_handle(project, id);
@@ -1787,7 +1793,21 @@ struct Preview {
     next_take_back: u64,
     /// Names the Codex thread through the app-server a running Codex turn holds (TS `setThreadName`, which needs a live
     /// app-server with the thread). Set while that turn's loop runs, so a name sent between turns finds nobody.
-    codex_name: Option<mpsc::UnboundedSender<String>>,
+    codex_name: Option<mpsc::UnboundedSender<()>>,
+    /// The name waiting for an app-server that holds the thread: set by `Chats::name_codex_thread`, taken by whichever
+    /// comes first of the running turn's loop and the next turn's start (after `thread/resume`).
+    codex_name_held: Option<String>,
+}
+
+/// What became of a name given to a Codex chat (`Chats::name_codex_thread`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Named {
+    /// A running turn was told to send it now.
+    Sent,
+    /// Kept for the chat's next turn.
+    Held,
+    /// Nothing can carry it.
+    No,
 }
 
 /// Clears `Preview::codex_name` when the Codex turn that set it ends, however it ends.
@@ -4437,7 +4457,6 @@ struct Turn {
 
     started: bool,
     queue: std::collections::VecDeque<(Value, Value)>,
-    queue_paused: bool,
     /// Cards a replaced CLI was waiting on when its turn moved to another account. Nothing will
     /// read their answer, but the reference leaves them shown, past the turn's end, until the user
     /// answers one or sends a message (which refuses them).
@@ -4556,7 +4575,7 @@ impl Turn {
                 preview.origin == Some(crate::assistant::full_mode::TurnOrigin::Internal),
             )
         };
-        let turn_still_running=!self.queue_paused && !self.queue.is_empty();
+        let turn_still_running=self.queue_ready();
         if self.project=="__assistant__" && !turn_still_running{
             self.server.assistant_provenance.turn_ended(&session_id);
             self.server.task_unattended.flush(&self.server, &session_id, Some(&self.id));
@@ -4837,14 +4856,33 @@ impl Turn {
     /// Stop: what was queued stays queued, marked `paused`, for the person to send or edit (TS `pauseQueue`, which
     /// announces it at once).
     fn pause_queue(&mut self) {
-        self.queue_paused = !self.queue.is_empty();
-        if !self.queue_paused {
+        if self.queue.is_empty() {
             return;
         }
         for (_, entry) in self.queue.iter_mut() {
             entry["paused"] = json!(true);
         }
         self.announce_queue();
+    }
+    /// Send now: what a Stop paused goes out with the rest. TS takes the longest prefix of the held entries that can go as
+    /// one message, paused or not (`sendQueuedNow`, `dispatchQueued` with `paused`), and leaves the rest paused; the queue
+    /// is announced once, when they leave it, so nothing is announced here.
+    fn resume_queue(&mut self) {
+        let n = super::queue_merge::mergeable_prefix(&self.queue.iter().map(|(m, _)| m).collect::<Vec<_>>());
+        for (_, entry) in self.queue.iter_mut().take(n) {
+            if let Some(o) = entry.as_object_mut() {
+                o.remove("paused");
+            }
+        }
+    }
+    /// The `n`th entry nothing has paused: a Stop pauses what was queued then, and a message queued during a later turn
+    /// is not held back by it (TS marks `paused` on each entry, `pauseQueue`).
+    fn unpaused_at(&self, n: usize) -> Option<&(Value, Value)> {
+        self.queue.iter().filter(|(_, e)| e["paused"] != true).nth(n)
+    }
+    /// Whether anything is queued that a turn's end may send by itself.
+    fn queue_ready(&self) -> bool {
+        self.unpaused_at(0).is_some()
     }
     fn announce_queue(&self) {
         let entries: Vec<_> = self.queue.iter().filter(|(msg, _)| msg["_noEcho"] != true).map(|(_, entry)| entry).collect();
@@ -4922,7 +4960,8 @@ impl Turn {
         }
     }
     fn take_queued(&mut self) -> Option<Value> {
-        let (msg,entry) = self.queue.pop_front()?;
+        let at = self.queue.iter().position(|(_, e)| e["paused"] != true)?;
+        let (msg,entry) = self.queue.remove(at)?;
         self.sync_next_origin();
         self.announce_queue();
         #[cfg(test)]
@@ -4950,11 +4989,20 @@ impl Turn {
     /// message that can go out together leaves the queue as one message (`queue_merge`), shown once in the conversation
     /// on every device. One message is `take_queued`.
     fn take_queued_batch(&mut self) -> Option<Value> {
-        let n = super::queue_merge::mergeable_prefix(&self.queue.iter().map(|(m, _)| m).collect::<Vec<_>>());
+        // Only what no Stop paused: those wait for Send now, which has unpaused them.
+        let ready: Vec<usize> = (0..self.queue.len()).filter(|&i| self.queue[i].1["paused"] != true).collect();
+        let n = super::queue_merge::mergeable_prefix(&ready.iter().map(|&i| &self.queue[i].0).collect::<Vec<_>>());
         if n <= 1 {
             return self.take_queued();
         }
-        let (msgs, entries): (Vec<Value>, Vec<Value>) = self.queue.drain(..n).unzip();
+        let (mut msgs, mut entries) = (Vec::new(), Vec::new());
+        for &i in ready[..n].iter().rev() {
+            let (m, e) = self.queue.remove(i).expect("a queued entry");
+            msgs.push(m);
+            entries.push(e);
+        }
+        msgs.reverse();
+        entries.reverse();
         self.sync_next_origin();
         self.announce_queue();
         let msg = super::queue_merge::merge(&msgs, &self.project);
@@ -5222,35 +5270,23 @@ impl Turn {
     /// A Stop in the middle of a turn whose stream ends with no `done` (TS: Codex and Antigravity close their channel,
     /// a Claude CLI that already finished a turn has yielded its `done`): "Chat stopped", the turn's end, then idle.
     fn stopped_idle(&self) {
-        let (canonical_id, final_text, is_extension, notify_on_done) = {
-            let p = self.preview.lock().unwrap();
-            (
-                p.canonical.clone().unwrap_or_else(|| self.id.clone()),
-                (!p.final_text.is_empty()).then(|| p.final_text.clone()),
-                p.is_extension,
-                p.notify_on_done,
-            )
-        };
-        crate::notifications::chat_notify::on_chat_done(
-            self.server.clone(),
-            self.project.clone(),
-            canonical_id,
-            self.provider.as_str().to_owned(),
-            final_text,
-            None,
-            is_extension,
-            notify_on_done,
-        );
+        // No notification: TS says "Chat completed" or "Chat stopped" from a `done` only (`ws/chat.ts`), and this stream
+        // ended without one.
         self.publish_end("stopped", None);
         self.emit(json!({"type":"phase_changed","phase":"idle"}));
     }
     /// A Stop in the middle of the first turn of a Claude CLI: TS's stream then ends with a `done` that has no result
     /// (`!yieldedDone`), which says "Chat stopped" and publishes the turn's end (`emit`), then idle. A stopped turn has no
     /// stop to show (TS `lastTurnStop` reads a cancel as none).
-    fn stopped_done(&self) {
+    fn stopped_done(&self, last_message_uuid: Option<String>) {
         self.state.lock().unwrap()["turnStop"] = Value::Null;
         let session = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
-        self.claude_done(json!({"type":"done","sessionId":session}));
+        let mut done = json!({"type":"done","sessionId":session});
+        // As the reference's done names the turn's last top-level assistant message (`lastMessageUuid: lastAssistantUuid`).
+        if let Some(uuid) = last_message_uuid {
+            done["lastMessageUuid"] = json!(uuid);
+        }
+        self.claude_done(done);
     }
     /// A turn's `done`, then `phase_changed` idle for the tabs already open (TS sets the phase idle after every
     /// provider's `done`). Every provider ends its turns here, not only Claude.
@@ -5935,7 +5971,7 @@ impl Turn {
                         self.held_cards.clear();
                         // TS: the killed CLI's stream ends with a `done` that has no result only while the CLI has not
                         // finished a turn yet (`!yieldedDone`); otherwise it just ends.
-                        if cli_turn_done || ended {self.stopped_idle();} else {self.stopped_done();}
+                        if cli_turn_done || ended {self.stopped_idle();} else {self.stopped_done(last_assistant_uuid.take());}
                         return Ok(());}
                     // `release_warm_beside`: a pick changed while the answered turn still reads its background work, or
                     // while the CLI's own follow-up turn has not written yet. TS's `abortQuery` ends that stream and the
@@ -6094,6 +6130,7 @@ impl Turn {
                     }
                     Some("message"|"queue_send_now")=>{
                         use crate::assistant::full_mode::{MessagePriority, TurnOrigin};
+                        if v["type"]=="queue_send_now"{self.resume_queue();}
                         let prio = if v["type"] == "message" { MessagePriority::of_message(&v) } else { Some(MessagePriority::Now) };
                         if v["type"]=="message" {
                             if !self.accept(&v, true).await? {continue;}
@@ -6129,9 +6166,9 @@ impl Turn {
                             self.enqueue(v);
                             if retry_at.is_some() || (!typed && !pending.is_empty()) || (!ended && !typed && !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next))) {continue;}
                         }
-                        let expedite = !self.queue.is_empty() && !ended && prio == Some(MessagePriority::Now);
-                        while let Some(steer_id)=self.queue.get(steered.len()).and_then(|(_,entry)|entry["id"].as_str()).map(str::to_owned){
-                            let candidate = &self.queue[steered.len()].0;
+                        let expedite = self.queue_ready() && !ended && prio == Some(MessagePriority::Now);
+                        while let Some(steer_id)=self.unpaused_at(steered.len()).and_then(|(_,entry)|entry["id"].as_str()).map(str::to_owned){
+                            let candidate = &self.unpaused_at(steered.len()).expect("an unpaused entry").0;
                             // A `later` message waits for the running turn to end, never for its background tasks.
                             if !ended && MessagePriority::of_message(candidate) == Some(MessagePriority::Later) { break; }
                             // A native push inherits this CLI's permission mode. Start a fresh
@@ -7025,7 +7062,7 @@ impl Turn {
                             p.warm = true;
                             p.background_followup_active = false;
                         }
-                        if !live_tasks.is_empty(){send_queued=!self.queue_paused && !self.queue.is_empty();continue;}
+                        if !live_tasks.is_empty(){send_queued=self.queue_ready();continue;}
                         if let Some(spy) = nested_spy.as_mut() {
                             for child in spy.stop_all() { self.emit(child); }
                         }
@@ -7085,7 +7122,6 @@ async fn run(
         project,
         started,
         queue: Default::default(),
-        queue_paused:false,
         held_cards:Vec::new(),
         trace:Arc::new(Mutex::new(crate::session_trace::Recorder::new(trace_home,trace_session,provider.as_str(),trace_scrubber,Box::new(move||{
             crate::storage::open_known(&names_home,Some(names_db)).ok().and_then(|db|{
@@ -7110,7 +7146,7 @@ async fn run(
         }
         turn.drop_withdrawn(None);
         // What PPM holds goes out as one message when a turn ends (TS `dispatchQueued`); a Stop holds it until Send now.
-        let queued=if turn.queue_paused {None} else {turn.take_queued_batch()};
+        let queued=turn.take_queued_batch();
         let mut accepted=queued.is_some();
         let msg=match queued {Some(msg)=>msg,None=>match turn.next_idle_command(&mut rx).await {Some(msg)=>msg,None=>break}};
         if msg["type"]=="message" && !accepted && turn.drop_withdrawn(Some(&msg)) {continue;}
@@ -7127,7 +7163,7 @@ async fn run(
             break;
         }
         if msg["_providerContinue"] == true { accepted = true; }
-        if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
+        if msg["type"]=="queue_send_now" {turn.resume_queue();continue;}
         // Between turns every entry is PPM's: a Stop paused them, and the CLI's own queue went with it (TS `pauseQueue`).
         if msg["type"]=="queue_take_back" {turn.take_back_held(&msg);continue;}
         if msg["type"]=="approval_response" {
@@ -7300,7 +7336,7 @@ async fn run(
                 p.is_extension = false;
                 p.extension_owner = None;
                 p.notify_on_done = false;
-                if turn.queue_paused || turn.queue.is_empty() {
+                if !turn.queue_ready() {
                     p.origin = None;
                     p.next_origin = None;
                 } else {
@@ -7678,10 +7714,18 @@ impl Turn {
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
         self.preview.lock().unwrap().canonical=Some(canonical.clone());
         // From here this turn's app-server holds the thread: a name sent to the chat reaches `thread/name/set` (`setThreadName`).
-        let (name_tx,mut name_rx)=mpsc::unbounded_channel::<String>();
+        let (name_tx,mut name_rx)=mpsc::unbounded_channel::<()>();
         self.preview.lock().unwrap().codex_name=Some(name_tx);
         let _name_slot=CodexNameSlot(self.preview.clone());
         let mut name_calls=std::collections::HashSet::<u64>::new();
+        // A name given while no turn held the thread (or one that ended before reading it) goes now: the thread exists
+        // here, and the app-server is the one this turn runs on.
+        let held_name=self.preview.lock().unwrap().codex_name_held.take();
+        if let Some(name)=held_name{
+            if let Err(e)=rpc.request("thread/name/set",json!({"threadId":canonical,"name":name})).await{
+                plog!(Warn, "codex", "[WARN] ", "thread={canonical} could not be named: {e}");
+            }
+        }
         if self.id!=canonical{
             self.server.devices.rekey(&self.id,&canonical);
             if self.project=="__assistant__"{
@@ -7866,6 +7910,7 @@ impl Turn {
                     }
                     Some("message"|"queue_send_now")=>{
                         use crate::assistant::full_mode::MessagePriority;
+                        if cmd["type"]=="queue_send_now"{self.resume_queue();}
                         let explicit_now = cmd["type"] == "message" && cmd["priority"] == "now";
                         let prio = if cmd["type"] == "message" { MessagePriority::of_message(&cmd) } else { Some(MessagePriority::Now) };
                         if cmd["type"]=="message" {
@@ -7893,7 +7938,7 @@ impl Turn {
                                 continue;
                             }
                         }
-                        while let Some((next,_))=self.queue.front(){
+                        while let Some((next,_))=self.unpaused_at(0){
                             if MessagePriority::of_message(next) == Some(MessagePriority::Later) { break; }
                             if next["_extension"].is_string() || msg["_extension"].is_string() || next["permissionMode"].as_str().is_some_and(|m|m!=active_mode){
                                 rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
@@ -7974,10 +8019,13 @@ impl Turn {
                         }
                     },_=>{}
                 }},
-                Some(name)=name_rx.recv()=>{
-                    match rpc.call("thread/name/set",json!({"threadId":canonical,"name":name})).await{
-                        Ok(call)=>{name_calls.insert(call);}
-                        Err(e)=>plog!(Warn, "codex", "[WARN] ", "thread={canonical} could not be named: {e}"),
+                Some(())=name_rx.recv()=>{
+                    let held_name=self.preview.lock().unwrap().codex_name_held.take();
+                    if let Some(name)=held_name{
+                        match rpc.call("thread/name/set",json!({"threadId":canonical,"name":name})).await{
+                            Ok(call)=>{name_calls.insert(call);}
+                            Err(e)=>plog!(Warn, "codex", "[WARN] ", "thread={canonical} could not be named: {e}"),
+                        }
                     }
                 }
                 Some((mut request, outcome))=smart_rx.recv()=>{
@@ -9285,6 +9333,9 @@ impl Turn {
                         Some("queue_take_back") => self.take_back_held(&v),
                         Some("message" | "queue_send_now") => {
                             use crate::assistant::full_mode::MessagePriority;
+                            if v["type"] == "queue_send_now" {
+                                self.resume_queue();
+                            }
                             let prio = if v["type"] == "message" { MessagePriority::of_message(&v) } else { Some(MessagePriority::Now) };
                             let send_now = v["type"] == "queue_send_now";
                             if v["type"] == "message" {
@@ -9296,7 +9347,7 @@ impl Turn {
                                     continue;
                                 }
                             }
-                            if self.queue.front().is_some_and(|(m, _)| MessagePriority::of_message(m) != Some(MessagePriority::Later)) {
+                            if self.unpaused_at(0).is_some_and(|(m, _)| MessagePriority::of_message(m) != Some(MessagePriority::Later)) {
                                 // Send now hands over everything that can go together (TS `sendQueuedNow`), not one message.
                                 let next = if send_now { self.take_queued_batch() } else { self.take_queued() };
                                 if let Some(next) = next {
@@ -12639,7 +12690,6 @@ async fn a_closed_chat_turn_emits_no_card_and_no_side_effect() {
             delete_scope: server.chats.begin_scope(),
             started: true,
             queue: Default::default(),
-            queue_paused: false,
             held_cards: Vec::new(),
             trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
                 (*server.home).clone(),
@@ -13073,7 +13123,6 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
         delete_scope,
         started: true,
         queue: Default::default(),
-        queue_paused: false,
         held_cards: Vec::new(),
         trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
             (*server.home).clone(),
@@ -14029,7 +14078,6 @@ send({"type": "result", "subtype": "success", "session_id": sid, "is_error": Fal
             delete_scope: delete_scope.clone(),
             started: false,
             queue: Default::default(),
-            queue_paused: false,
             held_cards: Vec::new(),
             trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
                 (*server.home).clone(),
@@ -14398,6 +14446,10 @@ async fn the_mode_route_takes_the_listed_id_of_an_antigravity_or_cursor_chat() {
 #[cfg(all(test, unix))]
 #[path = "socket_smart_tests.rs"]
 mod smart_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_stop_queue_tests.rs"]
+mod stop_queue_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_init_tests.rs"]

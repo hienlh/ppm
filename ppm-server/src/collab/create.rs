@@ -647,8 +647,8 @@ where
 /// - Claude, with the SDK host on: `renameSession(id, title, { dir: projectPath })` into the transcript.
 /// - Codex: the chat's id may have become its thread's (`resolveMigratedSession`), and the title follows it
 ///   (`setSessionTitle`); then `provider.setThreadName` is `thread/name/set` on the app-server a running turn of the chat
-///   holds (`Chats::name_codex_thread`). Between turns RS holds no app-server (TS keeps one warm), so a Codex chat is
-///   named before the caller waits for the turn to end, not after it.
+///   holds (`Chats::name_codex_thread`). Between turns RS holds no app-server (TS keeps one warm), so the name is kept in
+///   the chat and sent at the start of its next turn when no running turn can take it (ppm/82).
 /// - Antigravity has no `setThreadName` in TS either: nothing.
 fn name_in_provider(s: &Server, child: &str, provider: &str, project: &str, title: &str, delivery: &str) {
     // Only Claude and Codex keep a title of their own for TS to set (`renameSession`, `setThreadName`); Antigravity has none.
@@ -679,8 +679,15 @@ fn name_in_provider(s: &Server, child: &str, provider: &str, project: &str, titl
             .await;
             match migrated {
                 Ok(id) => {
-                    if !(s.chats.name_codex_thread(&project, &id, &title) || s.chats.name_codex_thread(&project, &child, &title)) {
-                        plog!(Warn, "session-collab", "[WARN] ", "session={child} could not be named in codex: no live app-server holds its thread");
+                    // A name no running turn can take is kept for the chat's next one (`Named::Held`), so only a chat with
+                    // no live actor at all goes unnamed.
+                    use crate::chat::socket::Named;
+                    let named = match s.chats.name_codex_thread(&project, &id, &title) {
+                        Named::No => s.chats.name_codex_thread(&project, &child, &title),
+                        named => named,
+                    };
+                    if named == Named::No {
+                        plog!(Warn, "session-collab", "[WARN] ", "session={child} could not be named in codex: no live chat holds its thread");
                     }
                 }
                 Err(e) => plog!(Warn, "session-collab", "[WARN] ", "session={child} could not be named in codex: {}", e.1),
@@ -1100,6 +1107,88 @@ mod tests {
         let held: Option<String> = db.query_row("SELECT thread_id FROM codex_sessions WHERE id=?", [&child], |r| r.get(0)).ok();
         assert!(held.as_deref().is_none_or(|t| t == thread), "child {child} holds {held:?}, codex named {thread}");
         drop(db);
+        let _ = server.chats.cancel_by("demo", &child, "ppm");
+    }
+
+    /// ppm/82: RS opens a Codex app-server per turn, so a name that reaches a chat between turns (its turn was short and
+    /// ended first) used to be lost with one WARN. It is kept in the chat and sent at the start of the next turn, after
+    /// `thread/resume`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_name_given_between_turns_reaches_codex_when_the_next_turn_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        let cli_dir = dir.path().join("cli");
+        for d in [&home, &proj, &cli_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let cli = cli_dir.join("fake-codex.py");
+        std::fs::write(&cli, include_str!("../../../tests/e2e/fixtures/name-thread-fake-codex.py")).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::chat::socket::set_test_cli(&proj, cli.as_os_str());
+        let server = crate::test_server(&home);
+        let caller_id = "44444444-4444-4444-8444-444444444444";
+        {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?,0)", [proj.to_str().unwrap()]).unwrap();
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'demo','Parent','2026-12-01T00:00:00.000Z')", [caller_id]).unwrap();
+            db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,'acceptEdits')", [caller_id]).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)",
+                [json!({"session_collab": {"askBeforeCreate": false}}).to_string()],
+            )
+            .unwrap();
+        }
+        // No HOLD: the child's turn completes at once.
+        let out = call_with_deliver(
+            server.clone(),
+            "demo".into(),
+            caller_id.into(),
+            json!({"title": "Quick worker", "task": "quick", "provider": "codex"}),
+            |p: &str| p == "codex",
+            |s, project, child, delivery, sender, body, mode, model| async move {
+                crate::chat::socket::deliver_collab(s, project, child, &delivery, &sender, body, &mode, model.as_deref()).await.map(|_| ())
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(out["isError"], true, "{out}");
+        let created: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        let child = created["sessionId"].as_str().unwrap().to_owned();
+        // Wait for the turn to end: its app-server is closed, nothing holds the thread.
+        for _ in 0..200 {
+            let turns = std::fs::read_to_string(cli_dir.join("requests.log")).unwrap_or_default().matches("turn/start").count();
+            let idle = server.chats.running(Some("demo")).is_empty();
+            if turns >= 1 && idle {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let named = server.chats.name_codex_thread("demo", &child, "Late name");
+        assert_ne!(named, crate::chat::socket::Named::No, "the chat is live, so something carries the name");
+        // The next turn names the thread before it starts.
+        crate::chat::socket::deliver_collab(server.clone(), "demo".into(), child.clone(), "second-delivery", caller_id, "again".into(), "acceptEdits", None)
+            .await
+            .unwrap();
+        let names = cli_dir.join("names.jsonl");
+        let mut asked: Vec<Value> = Vec::new();
+        for _ in 0..200 {
+            asked = std::fs::read_to_string(&names).unwrap_or_default().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect();
+            if asked.iter().any(|a| a["name"] == "Late name") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let requests = std::fs::read_to_string(cli_dir.join("requests.log")).unwrap_or_default();
+        assert_eq!(asked.iter().filter(|a| a["name"] == "Late name").count(), 1, "named once, by the next turn; asked {asked:?}, requests {requests:?}");
+        // Before `turn/start` of that turn, right after the thread was resumed.
+        let lines: Vec<&str> = requests.lines().collect();
+        let name_at = lines.iter().rposition(|l| *l == "thread/name/set").expect("a naming request");
+        let resume_at = lines.iter().rposition(|l| *l == "thread/resume").expect("the next turn resumes the thread");
+        let start_at = lines.iter().rposition(|l| *l == "turn/start").expect("the next turn starts");
+        assert!(resume_at < name_at && name_at < start_at, "name goes after thread/resume and before turn/start: {lines:?}");
         let _ = server.chats.cancel_by("demo", &child, "ppm");
     }
 }

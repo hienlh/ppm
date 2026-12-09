@@ -445,7 +445,6 @@ async fn a_spy_ends_with_the_actor_that_started_it() {
         delete_scope: server.chats.begin_scope(),
         started: true,
         queue: Default::default(),
-        queue_paused: false,
         held_cards: Vec::new(),
         trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
             (*server.home).clone(),
