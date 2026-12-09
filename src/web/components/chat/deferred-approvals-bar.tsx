@@ -6,6 +6,11 @@
  *
  * The list is read when the chat opens and again whenever the server says it changed
  * (`deferred-approvals:changed` on `/ws/global`), so a card answered on another device leaves here too.
+ *
+ * It sits outside the transcript's scroller, so it scrolls itself: capped at a share of the chat's
+ * height (the chat is a flex column of definite height), and a card's answer row sticks to its
+ * bottom. Uncapped, a script schedule with a long script pushed the transcript to nothing and its
+ * own Allow/Deny below the window's edge, where only zooming the page out reached them.
  */
 import { useCallback, useEffect, useState } from "react";
 import { Clock } from "@/lib/icons";
@@ -44,9 +49,14 @@ export function DeferredApprovalsBar({ sessionId }: { sessionId: string | null }
 
   if (!sessionId || cards.length === 0) return null;
   return (
-    <div className="flex flex-col gap-2 px-2 md:px-3" data-deferred-approvals="">
+    <div
+      className="flex max-h-[60%] min-h-0 shrink-0 flex-col gap-2 overflow-y-auto overscroll-contain px-2 md:px-3"
+      data-deferred-approvals=""
+    >
       {cards.map((card) => (
-        <div key={card.id} className="overflow-hidden rounded-xl border border-border shadow-sm">
+        // `overflow-clip`, not `hidden`: rounds the corners without becoming the scroller the
+        // card's sticky answer row would stick to.
+        <div key={card.id} className="shrink-0 overflow-clip rounded-xl border border-border shadow-sm">
           <p className="flex items-center gap-1.5 border-b border-border px-3 py-1.5 text-xs text-text-subtle">
             <Clock className="size-3.5 shrink-0" />
             Asked at {clockTime(card.createdAt)}, waits until {dayTime(card.expiresAt)}. The chat goes on meanwhile; PPM tells it your answer.
