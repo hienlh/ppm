@@ -257,6 +257,13 @@ interface StreamingSession {
    * user gave hours earlier ran a second time as a real turn.
    */
   awaitingReply?: boolean;
+  /**
+   * The CLI is running a turn: it submitted a prompt (its `UserPromptSubmit` hook ran) or a retry
+   * pushed one, and that turn's result has not arrived. Unlike `awaitingReply` this covers turns
+   * the CLI opens by itself, for a task notification, which PPM sent nothing for and which show
+   * no phase change in the chat until their first content arrives (`isTurnInFlight`).
+   */
+  turnOpen?: boolean;
   /** The sign-in this subprocess was started with — see `SubprocessCredential`. */
   credential: SubprocessCredential;
   /** When the query options (MCP servers included) were built; a rebuilt query keeps them. */
@@ -937,6 +944,11 @@ export class ClaudeAgentSdkProvider implements AIProvider {
     return this.streamingSessions.has(sessionId);
   }
 
+  /** Whether the session's CLI is running a turn right now, including one it opened by itself. */
+  isTurnInFlight(sessionId: string): boolean {
+    return this.streamingSessions.get(sessionId)?.turnOpen === true;
+  }
+
   /**
    * A push stays with the turn binder until the CLI submits it (`UserPromptSubmit`), and the
    * binder forgets a session's pushes when its CLI is stopped with them still queued.
@@ -1261,6 +1273,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       existingStream.lastUserContent = modelInput;
       existingStream.lastUserImages = opts?.images;
       existingStream.lastClientMessageId = opts?.clientMessageId;
+      existingStream.awaitingReply = true;
       log.debug(`sendMessage follow-up: session=${sessionId} pushed to generator`);
       return; // Events flow through first-message's consumer loop
     }
@@ -1579,6 +1592,9 @@ export class ClaudeAgentSdkProvider implements AIProvider {
      * `prompt_id` is the `promptId` the transcript records on that prompt, i.e. the turn id.
      */
     const userPromptSubmitHook = async (hookInput: any) => {
+      // Any prompt opens a turn, a task notification the CLI submits by itself included.
+      const live = this.streamingSessions.get(sessionId);
+      if (live) live.turnOpen = true;
       const bound = this.turnBinder.bind(sessionId, hookInput?.prompt_id, hookInput?.prompt);
       if (bound) approvals.push({ type: "turn_started", ...bound });
       return {};
@@ -1851,22 +1867,30 @@ export class ClaudeAgentSdkProvider implements AIProvider {
         const content = ss?.lastUserContent ?? crashed?.content ?? modelInput;
         const images = ss?.lastUserImages ?? crashed?.images;
         const clientMessageId = ss ? ss.lastClientMessageId ?? opts?.clientMessageId : crashed?.clientMessageId ?? opts?.clientMessageId;
-        const retryContent = turnProgressed ? CONTINUE_NUDGE : content;
+        const awaitingReply = ss ? ss.awaitingReply === true : crashed?.awaiting === true;
+        // With no message of PPM's waiting for a reply, the turn being retried is one the CLI
+        // opened by itself (a task notification). Its prompt is already in the transcript the
+        // resume loads, so the nudge is what gets it answered; `content` is an older message whose
+        // turn ended long ago, and sending it again runs a stale instruction as a new one.
+        const nudge = turnProgressed || !awaitingReply;
+        const retryContent = nudge ? CONTINUE_NUDGE : content;
         // A retry runs in a new subprocess, and only what is sent here reaches it: anything the
         // old one still had queued will never open a turn, so its pending pushes go. The prompt
         // sent again opens the turn the browser is waiting on; the nudge opens none.
         this.turnBinder.forget(sessionId);
-        if (!turnProgressed) this.turnBinder.register(sessionId, content, clientMessageId);
+        if (!nudge) this.turnBinder.register(sessionId, content, clientMessageId);
         return {
           msg: {
             type: 'user' as const,
-            message: buildMessageParam(retryContent, turnProgressed ? undefined : images),
+            message: buildMessageParam(retryContent, nudge ? undefined : images),
             parent_tool_use_id: null,
             session_id: sessionId,
           },
           lastUserContent: content,
           lastUserImages: images,
           lastClientMessageId: clientMessageId,
+          /** What a rebuilt stream carries over: the message it answers, and that a turn runs in it. */
+          state: { lastUserContent: content, lastUserImages: images, lastClientMessageId: clientMessageId, awaitingReply, turnOpen: true },
         };
       };
 
@@ -1908,7 +1932,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       log.info(`query: session=${sessionId} isFirst=${isFirstMessage} fork=${shouldFork} cwd=${effectiveCwd} platform=${process.platform} accountMode=${!!account} permissionMode=${permissionMode} isBypass=${isBypass}`
         + ` cli=${spare ? `warm ageMs=${spare.ageMs}` : "cold"}${crashRetryCount > 0 ? ` crashRetry=${crashRetryCount}` : ""} mcp=${Object.keys(mcpServers).join(",") || "none"}`);
       const streamStartedAt = Date.now();
-      this.streamingSessions.set(sessionId, { meta, query: initialQuery, controller: initialCtrl, lastUserContent: initContent, lastUserImages: initImages, lastClientMessageId: initRetry ? initRetry.lastClientMessageId : opts?.clientMessageId, awaitingReply: crashRetryCount === 0 || resendOnCrash, credential: queryCredential, startedAt: streamStartedAt });
+      this.streamingSessions.set(sessionId, { meta, query: initialQuery, controller: initialCtrl, lastUserContent: initContent, lastUserImages: initImages, lastClientMessageId: initRetry ? initRetry.lastClientMessageId : opts?.clientMessageId, awaitingReply: crashRetryCount === 0 || resendOnCrash, turnOpen: crashRetryCount === 0 || resendOnCrash, credential: queryCredential, startedAt: streamStartedAt });
       this.activeQueries.set(sessionId, initialQuery);
       let eventSource: AsyncIterable<any> = initialQuery;
       log.debug(`session=${sessionId} query() created, waiting for first SDK event...`);
@@ -1936,7 +1960,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
           prompt: generator,
           options: { ...opts, hooks: queryHooks, canUseTool } as any,
         });
-        this.streamingSessions.set(sessionId, { meta, query: rq, controller, lastUserContent: retry.lastUserContent, lastUserImages: retry.lastUserImages, lastClientMessageId: retry.lastClientMessageId, credential: credentialOf(env, acc?.id), startedAt: streamStartedAt });
+        this.streamingSessions.set(sessionId, { meta, query: rq, controller, ...retry.state, credential: credentialOf(env, acc?.id), startedAt: streamStartedAt });
         this.activeQueries.set(sessionId, rq);
         return rq;
       };
@@ -2017,7 +2041,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
                 // `sessionId`, not `resume`: there is no transcript under this id for the CLI to load.
                 options: { ...queryOptions, sessionId, resume: undefined, forkSession: undefined, env: recoverEnv, hooks: queryHooks, canUseTool } as any,
               });
-              this.streamingSessions.set(sessionId, { meta, query: rq, controller: recoverCtrl, lastUserContent: content, lastUserImages: retryM.lastUserImages, lastClientMessageId: retryM.lastClientMessageId, credential: credentialOf(recoverEnv, account?.id), startedAt: streamStartedAt });
+              this.streamingSessions.set(sessionId, { meta, query: rq, controller: recoverCtrl, ...retryM.state, lastUserContent: content, credential: credentialOf(recoverEnv, account?.id), startedAt: streamStartedAt });
               this.activeQueries.set(sessionId, rq);
               eventSource = rq;
               yield { type: "session_recovered", turns: handoff.turns, omittedTurns: handoff.omittedTurns, entries: handoff.entries };
@@ -2051,7 +2075,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
               prompt: retryGen,
               options: { ...retryOpts, hooks: queryHooks, canUseTool } as any,
             });
-            this.streamingSessions.set(sessionId, { meta, query: rq, controller: retryCtrl, lastUserContent: retry1.lastUserContent, lastUserImages: retry1.lastUserImages, lastClientMessageId: retry1.lastClientMessageId, credential: queryCredential, startedAt: streamStartedAt });
+            this.streamingSessions.set(sessionId, { meta, query: rq, controller: retryCtrl, ...retry1.state, credential: queryCredential, startedAt: streamStartedAt });
             this.activeQueries.set(sessionId, rq);
             eventSource = rq;
             continue retryLoop;
@@ -2142,7 +2166,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
                 prompt: earlyAuthGen,
                 options: { ...retryOpts, hooks: queryHooks, canUseTool } as any,
               });
-              this.streamingSessions.set(sessionId, { meta, query: rq, controller: earlyAuthCtrl, lastUserContent: retry2.lastUserContent, lastUserImages: retry2.lastUserImages, lastClientMessageId: retry2.lastClientMessageId, credential: credentialOf(retryEnv, account?.id), startedAt: streamStartedAt });
+              this.streamingSessions.set(sessionId, { meta, query: rq, controller: earlyAuthCtrl, ...retry2.state, credential: credentialOf(retryEnv, account?.id), startedAt: streamStartedAt });
               this.activeQueries.set(sessionId, rq);
               eventSource = rq;
               continue retryLoop;
@@ -2380,7 +2404,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
                   prompt: authRetryGen,
                   options: { ...retryOpts, hooks: queryHooks, canUseTool } as any,
                 });
-                this.streamingSessions.set(sessionId, { meta, query: rq, controller: authRetryCtrl, lastUserContent: retry3.lastUserContent, lastUserImages: retry3.lastUserImages, lastClientMessageId: retry3.lastClientMessageId, credential: credentialOf(retryEnv, account?.id), startedAt: streamStartedAt });
+                this.streamingSessions.set(sessionId, { meta, query: rq, controller: authRetryCtrl, ...retry3.state, credential: credentialOf(retryEnv, account?.id), startedAt: streamStartedAt });
                 this.activeQueries.set(sessionId, rq);
                 eventSource = rq;
                 continue retryLoop;
@@ -2418,7 +2442,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
                   prompt: ulRetryGen,
                   options: { ...retryOpts, hooks: queryHooks, canUseTool } as any,
                 });
-                this.streamingSessions.set(sessionId, { meta, query: rq, controller: ulRetryCtrl, lastUserContent: retryU.lastUserContent, lastUserImages: retryU.lastUserImages, lastClientMessageId: retryU.lastClientMessageId, credential: credentialOf(ulRetryEnv, account?.id), startedAt: streamStartedAt });
+                this.streamingSessions.set(sessionId, { meta, query: rq, controller: ulRetryCtrl, ...retryU.state, credential: credentialOf(ulRetryEnv, account?.id), startedAt: streamStartedAt });
                 this.activeQueries.set(sessionId, rq);
                 eventSource = rq;
                 continue retryLoop;
@@ -2652,7 +2676,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
                   prompt: authRetryGen2,
                   options: { ...retryOpts, hooks: queryHooks, canUseTool } as any,
                 });
-                this.streamingSessions.set(sessionId, { meta, query: rq, controller: authRetryCtrl2, lastUserContent: retry6.lastUserContent, lastUserImages: retry6.lastUserImages, lastClientMessageId: retry6.lastClientMessageId, credential: credentialOf(retryEnv, account?.id), startedAt: streamStartedAt });
+                this.streamingSessions.set(sessionId, { meta, query: rq, controller: authRetryCtrl2, ...retry6.state, credential: credentialOf(retryEnv, account?.id), startedAt: streamStartedAt });
                 this.activeQueries.set(sessionId, rq);
                 eventSource = rq;
                 continue retryLoop;
@@ -2715,6 +2739,9 @@ export class ClaudeAgentSdkProvider implements AIProvider {
             && !assistantContent
           ) {
             log.info(`session=${sessionId} ignoring empty task-notification result (no turn ran)`);
+            // A turn the CLI opened for it is over, or it would count as running for good.
+            const ended = this.streamingSessions.get(sessionId);
+            if (ended && !ended.awaitingReply) ended.turnOpen = false;
             continue;
           }
           // Remembered so the SDK's copy of it, thrown when the CLI exits, is not shown a second time.
@@ -2849,7 +2876,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
           // The turn is over: a crash from here on has nothing to resume, and must not re-send
           // this instruction. `turnProgressed` goes with it, so the next turn starts clean.
           const finished = this.streamingSessions.get(sessionId);
-          if (finished) finished.awaitingReply = false;
+          if (finished) { finished.awaitingReply = false; finished.turnOpen = false; }
           turnProgressed = false;
 
           // Streaming input: yield done for this turn, then continue for next turn
