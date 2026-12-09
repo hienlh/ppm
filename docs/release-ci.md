@@ -71,7 +71,9 @@ Ubuntu 20.04.
   platform package it lacks; it refuses a folder where the main package names a platform package that is not there;
 - uses one dist-tag for all of them: `next` for a prerelease (`0.28.0-beta.N`, the beta channel), `latest` for a
   release (the stable channel);
-- skips a version the registry already has, so re-running the job after a partial publish finishes it;
+- skips a version the registry already has, so re-running the job after a partial publish finishes it; a package
+  already published from *another* build (different integrity) stops the run before anything more goes up, so one
+  version never mixes two builds;
 - adds `--provenance` (the job has `id-token: write`) and `--access public` (a scoped package is private on its first
   publish otherwise). npm checks provenance against `repository.url`, which `npm-packages.ts` sets to
   `git+https://github.com/hienlh/ppm.git` in every package.

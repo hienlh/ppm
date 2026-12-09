@@ -91,8 +91,12 @@ if [ -z "$upload" ]; then
     echo "Built $version for darwin-arm64 and darwin-x64 in $out. Nothing was uploaded (add --upload)."
     exit 0
 fi
-gh release view "$tag" -R "$gh_repo" >/dev/null 2>&1 \
-    || gh release create "$tag" -R "$gh_repo" --draft --verify-tag --title "PPM $version" \
+if draft=$(gh release view "$tag" -R "$gh_repo" --json isDraft -q .isDraft 2>/dev/null); then
+    # A published release's archives are the ones its npm packages were made from: never replace them.
+    [ "$draft" = true ] || die "the $tag release is already published; its darwin archives stay as they are"
+else
+    gh release create "$tag" -R "$gh_repo" --draft --verify-tag --title "PPM $version" \
         --notes "Draft: the release workflow publishes it once every platform's binaries are here."
+fi
 gh release upload "$tag" -R "$gh_repo" --clobber "$out"/ppm-rs-darwin-*.tar.gz "$out"/ppm-rs-darwin-*.tar.gz.sha256
 echo "Uploaded the darwin binaries of $version to the draft release $tag on $gh_repo."

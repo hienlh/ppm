@@ -55,6 +55,14 @@ done
 mkdir -p "$scratch/partial"
 cp "$scratch/beta/tarballs"/*.tgz "$scratch/partial/"
 rm "$scratch/partial/"*"-$other-"*.tgz
+# The same beta built again: the other platform's binary differs by one byte.
+mkdir -p "$scratch/rebuilt"
+cp "$scratch/beta/tarballs"/*.tgz "$scratch/rebuilt/"
+rm "$scratch/rebuilt/"*"-$other-"*.tgz
+cp -r "$scratch/beta/packages/ppm-$other" "$scratch/rebuilt-other"
+printf 'x' >>"$scratch/rebuilt-other/ppm"
+(cd "$scratch/rebuilt-other" && NPM_CONFIG_USERCONFIG=/dev/null npm pack --offline --ignore-scripts --pack-destination "$scratch/rebuilt" >/dev/null 2>&1) \
+    || fail "packing the rebuilt platform package"
 # The SDK and its peers, which `npm install -g` of the main package fetches.
 bash "$repo/tests/packaging/fake-registry-sdk.sh" "$scratch/sdk" || fail "packing the SDK"
 mkdir -p "$scratch/home" "$scratch/prefix"
@@ -107,6 +115,11 @@ published @hienlh/ppm@$BETA next"
       [ "$(grep -c "already published: skipped" /scratch/again.log)" = 3 ] || { cat /scratch/again.log; fail "a re-run did not skip all three"; }
       [ "$(published | wc -l)" = 3 ] || fail "a re-run published again"
       echo "PASS a re-run skips what is published"
+
+      bash /tools/npm-publish.sh /scratch/rebuilt >/scratch/rebuilt.log 2>&1 && { cat /scratch/rebuilt.log; fail "another build of a published version went on"; }
+      grep -q "@hienlh/ppm-$OTHER@$BETA is already published from another build" /scratch/rebuilt.log || { cat /scratch/rebuilt.log; fail "the other build was not named"; }
+      [ "$(published | wc -l)" = 3 ] || fail "another build published something"
+      echo "PASS another build of a published version stops the run"
 
       npm install -g --prefix /scratch/prefix --legacy-peer-deps --no-audit --no-fund "@hienlh/ppm@$BETA" >/scratch/install.log 2>&1 || { cat /scratch/install.log; fail "installing the published beta"; }
       [ "$(/scratch/prefix/lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-$HERE/ppm)" = stand-in-ppm ] || fail "the installed platform binary"

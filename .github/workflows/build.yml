@@ -120,7 +120,6 @@ jobs:
       contents: write   # a draft release is visible only to a token that can push
     env:
       DARWIN_RELEASE: ${{ inputs.darwin_release }}
-      GH_TOKEN: ${{ github.token }}
       # How long to wait for scripts/release-darwin.sh --upload on the Mac.
       DARWIN_WAIT_MINUTES: 180
     steps:
@@ -128,6 +127,14 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+
+      # First, and the only step given the token: it can write to the repository, and `bun install` and the web
+      # build below run third-party code that could otherwise use it to replace the darwin archives on the draft.
+      - name: Take the darwin binaries from the draft release
+        if: env.DARWIN_RELEASE != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/fetch-darwin-release.sh "$DARWIN_RELEASE" bins "$DARWIN_WAIT_MINUTES"
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -146,10 +153,6 @@ jobs:
         with:
           pattern: bin-*
           path: bins
-
-      - name: Take the darwin binaries from the draft release
-        if: env.DARWIN_RELEASE != ''
-        run: bash scripts/fetch-darwin-release.sh "$DARWIN_RELEASE" bins "$DARWIN_WAIT_MINUTES"
 
       - name: Lay out and pack the npm packages
         run: |

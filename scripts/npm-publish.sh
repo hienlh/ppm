@@ -4,9 +4,9 @@
 # package it does not have. All of them go to one dist-tag: `next` for a prerelease (0.28.0-beta.N), `latest`
 # otherwise, which is what the updater reads for the beta and stable channels (`ops/upgrade.rs` `channel_target`).
 #
-# A version the registry already has is skipped, so a re-run after a partial publish finishes the rest; a skipped
-# tarball whose integrity differs from the published one (another build of the same version) is named, not replaced:
-# npm never lets a version be published twice.
+# A version the registry already has is skipped, so a re-run after a partial publish finishes the rest. A tarball whose
+# integrity differs from the published one (another build of the same version) stops the run before anything more is
+# published: npm never lets a version be published twice, and the rest would mix two builds under one version.
 #
 #   bash scripts/npm-publish.sh <tarball dir> [--dry-run]
 #
@@ -65,7 +65,10 @@ publish() {
         if [ "$published" = "$want" ]; then
             echo "  $name@$version is already published: skipped"
         else
-            echo "  $name@$version is already published from another build ($published, this one $want): skipped" >&2
+            # Going on would put two builds under one version (and the main package over the other build's binary).
+            echo "  $name@$version is already published from another build ($published, this one $want): stopping," \
+                "nothing more is published; release a new version" >&2
+            exit 1
         fi
         return
     fi
