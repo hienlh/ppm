@@ -101,7 +101,7 @@ export function AssistantWindowBody({ tabId, metadata }: { tabId: string; metada
   return (
     <div ref={root} className="flex h-full min-h-0 flex-col" data-assistant-body="">
       {(isMobile || placement !== "window") && (
-        <AssistantHead sessionId={sessionId} placement={isMobile ? "phone" : placement} />
+        <AssistantHead sessionId={sessionId} placement={isMobile ? "phone" : placement === "dock" ? "dock" : "grid"} />
       )}
       <ManagerChipRow />
       {oneOff && (
