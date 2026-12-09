@@ -2,7 +2,8 @@
 # A stand-in for the Claude CLI (stream-json) with the CLI's own queue: a message pushed while a turn runs waits in
 # the CLI (`command_lifecycle` once it is read), can be asked back (`cancel_async_message`), and everything waiting
 # runs together, one input joined by blank lines, as soon as the turn ends (CLI 2.1.332 `getTurnStartFoldCommands`).
-# A message holding HOLD runs until an interrupt; WAIT ends by itself after 1.5 s. Every input the model would read is
+# A message holding HOLD runs until an interrupt; WAIT ends by itself after 1.5 s; SLOW says nothing for 2 s, as a
+# model does before its first token. Every input the model would read is
 # written to inputs.jsonl, every user frame the CLI is given to frames.jsonl, both beside this file.
 import json, os, sys, threading
 here = os.path.dirname(os.path.abspath(__file__))
@@ -37,6 +38,13 @@ def run_turn(sid, text, images):
         state["n"] += 1
         state["running"] = True
         log("inputs.jsonl", {"text": text, "images": images, "pid": os.getpid()})
+        if "SLOW" in text:
+            threading.Timer(2.0, speak, (sid, text)).start()
+            return
+        speak(sid, text)
+
+def speak(sid, text):
+    with lock:
         send({"type": "stream_event", "session_id": sid, "parent_tool_use_id": None,
               "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "answer %d" % state["n"]}}})
         if "HOLD" in text:

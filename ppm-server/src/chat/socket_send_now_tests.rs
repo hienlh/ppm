@@ -285,3 +285,26 @@ async fn antigravity_stop_mid_turn_sends_idle_alone() {
     hold_then_stop(&mut f, 0).await;
     assert_idle_without_done(&mut f, "antigravity stopped").await;
 }
+
+/// ppm/84: Send now on a Claude turn with nothing to move to the background interrupts it; the turn ends (`done`, idle)
+/// and the CLI starts on what was queued. From that moment the tabs show the AI working again, before the model says
+/// anything (TS `queuedMessageStarted`: an idle phase becomes `thinking`), not an idle composer until its first token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_send_now_shows_thinking_as_soon_as_the_queued_turn_starts() {
+    let mut f = fixture("claude").await;
+    f.send(json!({"type":"message","content":"HOLD first","permissionMode":"bypassPermissions","clientMessageId":"c-first","_fromUserSocket":true}));
+    f.until_inputs(1).await;
+    f.send(json!({"type":"message","content":"SLOW queued one","queued":true,"permissionMode":"bypassPermissions","clientMessageId":"c-one","_fromUserSocket":true}));
+    f.until("one queued", |e| e["type"] == "queue_state" && e["queue"].as_array().is_some_and(|q| q.len() == 1)).await;
+    f.send(json!({"type":"queue_send_now","_fromUserSocket":true}));
+    f.until("the interrupted turn's done", |e| e["type"] == "done").await;
+    f.until("the queued message shown", |e| e["type"] == "user_message" && e["clientMessageId"] == "c-one").await;
+    // The model is silent for 2 s: the phase has to move before its first word, not with it.
+    f.until_within("thinking before the model's first output", Duration::from_millis(1000), |e| {
+        assert!(!matches!(e["type"].as_str(), Some("text" | "done")), "the model spoke before the tabs saw the turn: {e}");
+        e["type"] == "phase_changed" && e["phase"] == "thinking"
+    })
+    .await;
+    assert_eq!(f.chat.state()["phase"], "thinking", "a tab opened now sees it too: {}", f.chat.state());
+    f.assert_done_then_idle("the queued turn").await;
+}
