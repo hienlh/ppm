@@ -2,6 +2,9 @@
 // Lays out the npm packages the Rust build is released as (anh, card 7cc8d315), esbuild-style:
 //
 //   <NPM_PACKAGE>             bin/ppm.js, a shim that runs the binary of this machine's platform package;
+//                             src/services/supervisor.ts and src/index.ts, the TS build's entry files, which
+//                             autostart units written by TS 0.27 still run under bun: both start the same binary
+//                             (`tsEntryLauncher`); `os` limited to the systems a release supports (`MAIN_OS`);
 //                             one optionalDependency per platform built, so npm installs only the matching one;
 //                             and the Claude Agent SDK, pinned exactly, as a dependency the SDK host loads
 //   <NPM_PACKAGE>-<platform>  `os`/`cpu` set; ppm[.exe], ppm-walk[.exe] and web/ — the layout the updater
@@ -30,7 +33,7 @@
 
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 const repo = resolve(import.meta.dir, "..");
 
@@ -44,8 +47,24 @@ export const PLATFORMS = {
 } as const;
 type Platform = keyof typeof PLATFORMS;
 
-/** The command the main package installs. */
+/** The command the main package installs: the TS build's, so scripts and habits keep working (anh, 2026-12-09). */
 const BIN_NAME = "ppm";
+
+/**
+ * The systems the main package installs on. Windows waits for 0.28.x (Victor, 2026-12-09): without it here, a TS 0.27
+ * machine on Windows following the beta channel would be offered 0.28 and install a package with no binary for it.
+ * npm refuses the install (EBADPLATFORM) and leaves the TS install in place; `bun install -g` skips the package, also
+ * leaving it in place, but exits 0 (tests/packaging/npm-main-os-refusal.sh).
+ */
+export const MAIN_OS = ["darwin", "linux"];
+
+/**
+ * The TS build's entry files, kept at the same paths in the main package. TS 0.27's autostart runs them under bun:
+ * systemd and launchd run `<bun> run <pkg>/src/services/supervisor.ts __supervise__ <port> <host> …`, and Windows'
+ * task runs `<bun> run <pkg>/src/index.ts __ensure_supervisor__` (`autostart-generator.ts` `buildExecCommand`), so
+ * after an upgrade those units land here, and so does TS's own self-replace, which runs its original argv again.
+ */
+export const TS_ENTRY_FILES = ["src/services/supervisor.ts", "src/index.ts"];
 
 export function readPackageName(): string {
   const src = readFileSync(join(repo, "ppm-server/src/ops/upgrade.rs"), "utf8");
@@ -139,6 +158,67 @@ if (result.error) {
 }
 if (result.signal) process.kill(process.pid, result.signal);
 process.exit(result.status === null ? 1 : result.status);
+`;
+}
+
+/**
+ * One of the TS entry files: runs this machine's binary with the same arguments, as a child that stays attached.
+ * - Signals the launcher gets (systemd's stop, `ppm`'s SIGUSR1/SIGUSR2 to the supervisor PID) are passed on, and the
+ *   launcher ends the way the binary did: its exit code, or the same signal.
+ * - `NOTIFY_SOCKET` passes through, and `PPM_SHIM_PID` names the launcher: the supervisor sends `MAINPID=<its pid>`
+ *   with `READY=1` when its parent is that launcher (`supervisor/sd_notify.rs` `ready_state`), so systemd watches and
+ *   signals the binary, not bun.
+ * - `PPM_SHIM_ENTRY` is the file that was run, for the binary to recognise a TS-era unit and rewrite it (ppm/95 T3).
+ */
+export function tsEntryLauncher(name: string, platforms: Platform[], entry: string): string {
+  const table = Object.fromEntries(platforms.map((p) => [`${PLATFORMS[p].os} ${PLATFORMS[p].cpu}`, [`${name}-${p}`, `ppm${PLATFORMS[p].exe}`]]));
+  return `// ${entry} of ${name}: TS 0.27 installs started PPM from this file under bun, and their autostart units still do.
+// It runs the Rust build's binary from this machine's platform package (an optionalDependency of ${name}).
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import { constants } from "node:os";
+
+const PLATFORMS: Record<string, [string, string]> = ${JSON.stringify(table, null, 2)};
+const key = process.platform + " " + process.arch;
+const entry = PLATFORMS[key];
+if (!entry) {
+  console.error("ppm: ${name} has no prebuilt binary for " + key + " (built: " + Object.keys(PLATFORMS).join(", ") + ")");
+  process.exit(1);
+}
+let bin: string;
+try {
+  bin = createRequire(import.meta.url).resolve(entry[0] + "/" + entry[1]);
+} catch {
+  console.error("ppm: " + entry[0] + " is not installed (optional dependencies were skipped). Reinstall: npm install -g ${name}");
+  process.exit(1);
+}
+const child = spawn(bin, process.argv.slice(2), {
+  stdio: "inherit",
+  env: { ...process.env, PPM_SHIM_PID: String(process.pid), PPM_SHIM_ENTRY: import.meta.path },
+  windowsHide: true,
+});
+const FORWARDED: NodeJS.Signals[] = process.platform === "win32" ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP", "SIGUSR1", "SIGUSR2"];
+for (const sig of FORWARDED) {
+  process.on(sig, () => {
+    try {
+      child.kill(sig);
+    } catch {}
+  });
+}
+child.on("error", (e) => {
+  console.error("ppm: could not start " + bin + ": " + e.message);
+  process.exit(1);
+});
+child.on("exit", (code, signal) => {
+  if (signal) {
+    // End the same way: the default action of the signal, or its shell-style code if that does not end us.
+    for (const sig of FORWARDED) process.removeAllListeners(sig);
+    process.kill(process.pid, signal);
+    setTimeout(() => process.exit(128 + (constants.signals[signal] ?? 0)), 1000);
+    return;
+  }
+  process.exit(code ?? 1);
+});
 `;
 }
 
@@ -243,10 +323,11 @@ PPM (Project & Process Manager), the Rust build: a web IDE and project manager w
 
 ## Install
 
-This build replaces the TypeScript one and installs the same \`ppm\` command, so remove that first:
-
-    npm uninstall -g @hienlh/ppm
     npm install -g ${name}
+
+This is the Rust build of PPM. It is released under the same name as the TypeScript build (0.27 and earlier) and
+installs the same \`ppm\` command, so an existing install upgrades in place. Linux and macOS only for now; Windows
+follows in a later 0.28.x.
 
 npm installs the main package, the one \`${name}-<platform>\` package that matches this machine, and the Claude
 Agent SDK. Claude chats, extensions, DOCX previews, chat drafts and spec views run under [Bun](https://bun.sh)
@@ -310,6 +391,10 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
   mkdirSync(join(main, "bin"), { recursive: true });
   writeFileSync(join(main, "bin/ppm.js"), shim(name, platforms));
   chmodSync(join(main, "bin/ppm.js"), 0o755);
+  for (const entry of TS_ENTRY_FILES) {
+    mkdirSync(dirname(join(main, entry)), { recursive: true });
+    writeFileSync(join(main, entry), tsEntryLauncher(name, platforms, entry));
+  }
   copyLegal(main);
   writeFileSync(join(main, "README.md"), README(name));
   writeFileSync(join(main, "package.json"), `${JSON.stringify({
@@ -317,7 +402,8 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
     ...common,
     description: "PPM (Project & Process Manager), the Rust build.",
     bin: { [BIN_NAME]: "bin/ppm.js" },
-    files: ["bin", "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md"],
+    files: ["bin", "src", "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md"],
+    os: MAIN_OS,
     // The platform package's app/scripts/sdk-host/main.js finds the SDK here: npm nests the platform package under
     // the main one (or, installed in a project, hoists both), so `node_modules` up its tree has it.
     dependencies: { [SDK_PACKAGE]: sdkVersion },

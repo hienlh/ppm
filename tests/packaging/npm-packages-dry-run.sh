@@ -13,6 +13,9 @@ name=$(sed -n 's/^pub const NPM_PACKAGE: &str = "\(.*\)";$/\1/p' "$repo/ppm-serv
 version=$(awk '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version *=/{gsub(/.*= *"|"/,""); print; exit}' "$repo/ppm-server/Cargo.toml")
 [ -n "$name" ] && [ -n "$version" ] || fail "name/version not read"
 stem=${name#@*/}
+# npm names a scoped package's tarball <scope>-<name>-<version>.tgz.
+tgz_stem=$(printf '%s' "${name#@}" | tr / -)
+[ "$name" = "@hienlh/ppm" ] || fail "the package is $name, not @hienlh/ppm"
 case "$(uname -m)" in x86_64) here=linux-x64 ;; aarch64) here=linux-arm64 ;; *) fail "unsupported host" ;; esac
 
 mkdir -p "$scratch/bin" "$scratch/web/assets"
@@ -31,9 +34,9 @@ grep -q "Nothing was published" "$scratch/log" || fail "no publish notice"
 grep -q "not built (left out of optionalDependencies):" "$scratch/log" || fail "missing platforms not listed"
 
 tb="$out/tarballs"
-main_tgz="$tb/$stem-$version.tgz"
-here_tgz="$tb/$stem-$here-$version.tgz"
-win_tgz="$tb/$stem-win32-x64-$version.tgz"
+main_tgz="$tb/$tgz_stem-$version.tgz"
+here_tgz="$tb/$tgz_stem-$here-$version.tgz"
+win_tgz="$tb/$tgz_stem-win32-x64-$version.tgz"
 for f in "$main_tgz" "$here_tgz" "$win_tgz"; do [ -f "$f" ] || { ls "$tb"; fail "missing $f"; }; done
 
 tar -tzf "$here_tgz" | sort >"$scratch/here.list"
@@ -56,7 +59,12 @@ tar -xzOf "$here_tgz" package/app/scripts/sdk-host/main.js | grep -q '"@anthropi
 grep -q '^package/ppm-walk' "$scratch/win.list" && fail "win32 package has a ppm-walk it was not given"
 grep -qx package/bin/ppm.js "$scratch/main.list" || fail "shim not in the main package"
 grep -qx package/README.md "$scratch/main.list" || fail "README not in the main package"
-grep -q "npm uninstall -g @hienlh/ppm" <(tar -xzOf "$main_tgz" package/README.md) || fail "README does not say to remove @hienlh/ppm first"
+grep -q "npm install -g @hienlh/ppm" <(tar -xzOf "$main_tgz" package/README.md) || fail "README does not give the install command"
+grep -q "npm uninstall" <(tar -xzOf "$main_tgz" package/README.md) && fail "README still says to uninstall the package it is"
+# The TS build's entry files, which TS 0.27 autostart units run under bun, are in the main package at their TS paths.
+for e in package/src/services/supervisor.ts package/src/index.ts; do
+  grep -qx "$e" "$scratch/main.list" || fail "$e not in the main package"
+done
 
 mkdir -p "$scratch/inst/node_modules/$name" "$scratch/inst/node_modules/$name-$here"
 export REPO="$repo"
@@ -68,6 +76,9 @@ const m = require(main), p = require(plat);
 const want = (c, msg) => { if (!c) { console.error("FAIL: " + msg); process.exit(1); } };
 want(m.name === name && m.version === version, "main name/version");
 want(m.bin && m.bin.ppm === "bin/ppm.js", "main bin");
+// Windows waits for 0.28.x: npm must refuse the main package there, even with a win32 platform package built.
+want(JSON.stringify(m.os) === JSON.stringify(["darwin", "linux"]), "main os " + JSON.stringify(m.os));
+want(m.files.includes("src"), "main files lack src/");
 want(JSON.stringify(Object.keys(m.optionalDependencies).sort()) === JSON.stringify([name + "-" + here, name + "-win32-x64"].sort()), "optionalDependencies " + JSON.stringify(m.optionalDependencies));
 want(Object.values(m.optionalDependencies).every((v) => v === version), "optionalDependencies pin the version");
 const sdkPin = require(process.env.REPO + "/package.json").dependencies["@anthropic-ai/claude-agent-sdk"];
@@ -83,6 +94,16 @@ code=$?
 set -e
 [ "$got" = "fake-ppm args:one two words" ] || fail "shim output: $got"
 [ "$code" -eq 7 ] || fail "shim exit code $code"
+
+# Each TS entry file, run as TS 0.27's autostart runs it, starts the same binary with its arguments and exit code.
+for entry in src/services/supervisor.ts src/index.ts; do
+  set +e
+  got=$(bun run "$scratch/inst/node_modules/$name/$entry" __supervise__ 8080 0.0.0.0 --share)
+  code=$?
+  set -e
+  [ "$got" = "fake-ppm args:__supervise__ 8080 0.0.0.0 --share" ] || fail "$entry output: $got"
+  [ "$code" -eq 7 ] || fail "$entry exit code $code"
+done
 
 # The integrity npm records for a tarball is the `sha512-<base64>` of its bytes, which the updater checks
 # (`verify_integrity`): the dry run prints npm's, compared here with one computed independently.

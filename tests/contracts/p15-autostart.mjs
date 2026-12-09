@@ -845,10 +845,51 @@ async function testIsolationGuard() {
   );
 }
 
+// ─── 5. enable with no --port registers the configured port, as TS (`configService.get("port")`) ──
+// TS reads it in its CLI (`src/cli/commands/autostart.ts`), outside the register module paired above, so this case is
+// Rust's CLI against TS's rule: the configured port and host, never a fixed 8080 (ppm/95 C2).
+async function testEnablePortFromConfig() {
+  const rsHome = join(SCRATCH, "as-rs-config-port");
+  const rsBin = join(SCRATCH, "bin-rs-config-port");
+  const rsLog = join(SCRATCH, "calls-rs-config-port.log");
+  mkdirSync(rsHome, { recursive: true });
+  writeFakeBinDir(rsBin, rsLog);
+  const env = { HOME: rsHome, USER: "tester", PATH: `${rsBin}:/tools:/usr/bin`, PPM_RS_PORT: "0" };
+  const unitPath = join(rsHome, ".config/systemd/user/ppm.service");
+
+  const fresh = runRsOp({ targetPlatform: "linux", home: rsHome, envExtra: { PATH: env.PATH }, args: ["enable", "--skip-start"] });
+  const freshUnit = existsSync(unitPath) ? readFileSync(unitPath, "utf8") : "";
+  assert(
+    fresh.exitCode === 0 && freshUnit.includes(" __supervise__ 8080 0.0.0.0"),
+    "enable on a machine with no config registers TS's defaults, 8080 on 0.0.0.0",
+    `exit=${fresh.exitCode} stderr=${fresh.stderr} unit=${freshUnit}`,
+  );
+
+  const setPort = runCmd([RS_BIN, "config", "set", "port", "8531"], env);
+  const setHost = runCmd([RS_BIN, "config", "set", "host", "127.0.0.1"], env);
+  const en = runRsOp({ targetPlatform: "linux", home: rsHome, envExtra: { PATH: env.PATH }, args: ["enable", "--skip-start"] });
+  const unit = existsSync(unitPath) ? readFileSync(unitPath, "utf8") : "";
+  assert(
+    setPort.exitCode === 0 && setHost.exitCode === 0 && en.exitCode === 0 &&
+      unit.includes(" __supervise__ 8531 127.0.0.1") && !unit.includes("8080"),
+    "enable with no --port registers the configured port and host",
+    `set=${setPort.exitCode}/${setHost.exitCode} ${setPort.stderr}${setHost.stderr} exit=${en.exitCode} stderr=${en.stderr} unit=${unit}`,
+  );
+
+  const flag = runRsOp({ targetPlatform: "linux", home: rsHome, envExtra: { PATH: env.PATH }, args: ["enable", "--skip-start", "--port", "8533"] });
+  const flagUnit = existsSync(unitPath) ? readFileSync(unitPath, "utf8") : "";
+  assert(
+    flag.exitCode === 0 && flagUnit.includes(" __supervise__ 8533 127.0.0.1"),
+    "enable --port overrides the configured port and keeps the configured host",
+    `exit=${flag.exitCode} stderr=${flag.stderr} unit=${flagUnit}`,
+  );
+}
+
 await testLinux();
 await testDarwin();
 await testWindows();
 await testIsolationGuard();
+await testEnablePortFromConfig();
 
 console.log(`p15-autostart: ${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

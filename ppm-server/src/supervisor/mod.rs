@@ -3011,8 +3011,10 @@ pub async fn run_supervisor(
     sup.start_background_tasks();
 
     // Notify systemd (Type=notify) AFTER signal handlers + status.json are ready.
-    if let Err(e) = sd_notify("READY=1") {
-        sup.log("WARN", &format!("sd_notify READY=1 failed ({e}) — systemd may time the unit out"));
+    let ready = sd_notify::ready_state_here();
+    if let Err(e) = sd_notify(&ready) {
+        let what = ready.replace('\n', " ");
+        sup.log("WARN", &format!("sd_notify {what} failed ({e}) — systemd may time the unit out"));
     }
 
     if let Err(e) = sup

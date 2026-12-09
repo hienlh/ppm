@@ -88,15 +88,14 @@ writeStatus({ availableVersion: ver(1, "50") });
 await compare("newer registry beats older status.json", "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
 writeStatus(null);
 
-// ---- which npm package each side reads: TS `@hienlh/ppm`, ppm-rs its own (deviations: npm package)
+// ---- which npm package each side reads: both `@hienlh/ppm` (deviations: npm package)
 {
   await setPeer({ npmPackagesAsked: [] });
   await call("rs", "/api/upgrade?refresh=1");
   const rsAsked = (await setPeer({})).npmPackagesAsked;
-  // Both servers share the peer, so a side's own background check could land in the other's window:
-  // each side is checked for the package it asked for, and the Rust unit tests pin NPM_PACKAGE itself.
-  check("ppm-rs reads its own npm package, not @hienlh/ppm or ppm",
-    rsAsked.some((n) => n !== "@hienlh/ppm" && n !== "ppm"), rsAsked);
+  // ppm-rs asks for the scoped name escaped (`@hienlh%2fppm`), which the peer decodes; the Rust unit tests pin
+  // NPM_PACKAGE itself, since the suite opts the contract build in to the package by name.
+  check("ppm-rs reads @hienlh/ppm, like the TS build", rsAsked.includes("@hienlh/ppm"), rsAsked);
   await setPeer({ npmPackagesAsked: [] });
   await call("ts", "/api/upgrade?refresh=1");
   const tsAsked = (await setPeer({})).npmPackagesAsked;

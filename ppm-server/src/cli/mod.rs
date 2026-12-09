@@ -7,7 +7,7 @@ pub(crate) mod discovery;
 mod export;
 mod family_help;
 pub(crate) mod http_loopback;
-mod lifecycle;
+pub(crate) mod lifecycle;
 mod leaf_help;
 mod logs;
 pub(crate) mod profile_argv;
