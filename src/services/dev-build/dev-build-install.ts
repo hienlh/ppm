@@ -141,7 +141,8 @@ export async function installFromLocal(checkoutArg: string, env: DevChannelEnv):
   writeFileSync(marker, JSON.stringify(build, null, 2) + "\n");
   let packed: Awaited<ReturnType<Runner>>;
   try {
-    packed = await env.run([env.bunPath, "pm", "pack", "--ignore-scripts", "--quiet", "--destination", outDir, "--filename", filename], { cwd: checkout });
+    // `--filename` takes the whole path: bun refuses it together with `--destination`.
+    packed = await env.run([env.bunPath, "pm", "pack", "--ignore-scripts", "--quiet", "--filename", tarball], { cwd: checkout });
   } finally {
     // Never left behind: a stray marker would make the checkout's own dev server claim to be this build.
     rmSync(marker, { force: true });

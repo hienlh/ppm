@@ -43,9 +43,8 @@ function fakeRunner(opts: {
     }
     if (line.includes(" pm pack ")) {
       entry.markerPresent = existsSync(resolve(o.cwd!, DEV_BUILD_FILE));
-      const dest = cmd[cmd.indexOf("--destination") + 1]!;
-      const name = cmd[cmd.indexOf("--filename") + 1]!;
-      writeFileSync(resolve(dest, name), "tgz");
+      expect(cmd).not.toContain("--destination");
+      writeFileSync(cmd[cmd.indexOf("--filename") + 1]!, "tgz");
     }
     if (line.includes(" install -g ")) opts.onInstall?.(cmd[cmd.length - 1]!);
     return { code: 0, stdout: "", stderr: "" };
