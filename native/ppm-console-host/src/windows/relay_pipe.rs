@@ -4,21 +4,26 @@
 //! runs as the user signed in at the console.
 
 use super::pipes::{create_server_sized, wait_for_client, Direction};
-use super::session::{console_session, user_signed_in};
+use super::console_reclaim::{bring_session_to_console, user_sessions};
+use super::session::{console_session, token_user, user_signed_in};
 use crate::frame_link::FrameLink;
 use crate::gatekeeper::{Clock, Gatekeeper};
 use crate::handshake::Path;
+use crate::handshake_server::seal_json;
+use super::reclaim_lock;
+use crate::reclaim::{offer_for, take_reclaim, ReclaimHost, ReclaimLimiter, LOCK_AFTER_UNWATCHED};
 use crate::relay_framing::write_record;
-use crate::sealed_frame::{plain_frame, MAX_PRE_AUTH_FRAME, MAX_VIEWER_FRAME};
+use crate::sealed_frame::{parse_plain_frame, plain_frame, MAX_PRE_AUTH_FRAME, MAX_VIEWER_FRAME};
 use crate::service_messages::{ByeReason, ServiceMsg};
 use crate::session_loop::{self, Screen};
+use crate::viewer_messages::{parse_viewer, ViewerMsg};
 use std::fs::File;
 use std::io::Read;
 use std::os::windows::io::AsRawHandle;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Security::{GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::Security::TOKEN_QUERY;
 use windows::Win32::Security::RevertToSelf;
 use windows::Win32::System::Pipes::{ImpersonateNamedPipeClient, PeekNamedPipe};
 use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
@@ -108,17 +113,6 @@ impl FrameLink for PipeLink {
     }
 }
 
-/// The SID bytes of a token's user.
-unsafe fn token_user(token: HANDLE) -> Option<Vec<u8>> {
-    let mut needed = 0u32;
-    let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-    let mut buf = vec![0u8; needed as usize];
-    GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), needed, &mut needed).ok()?;
-    let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
-    let len = GetLengthSid(sid) as usize;
-    Some(std::slice::from_raw_parts(sid.0 as *const u8, len).to_vec())
-}
-
 /// Whether a client running as `client` may use the relay, given who is signed in at the console
 /// (`None`: nobody). Nobody there is `no-console-user`, someone else is `wrong-user`: the viewer
 /// says "close Remote Desktop or sign in at the machine" for the first, "a different user" for the
@@ -131,14 +125,12 @@ pub fn relay_client_verdict(console_user: Option<&[u8]>, client: Option<&[u8]>) 
     }
 }
 
-/// Whether the client of `pipe` runs as the expected user: `Ok(Ok(()))` admits it, `Ok(Err(reason))`
-/// refuses it with that reason. A PPM token of one Windows user must never open another user's
-/// console.
+/// The SID bytes of the user the client of `pipe` runs as (`None`: a token with no user).
 ///
 /// Taken from the client's own token by impersonation, not by looking its process ID up: a process
 /// ID can be reused between the lookup and the check. Windows allows impersonation only after the
 /// server has read from the pipe, so the caller reads the first record first.
-fn client_is_expected_user(pipe: &File, check: ClientCheck) -> Result<Result<(), ByeReason>, String> {
+fn client_user(pipe: &File) -> Result<Option<Vec<u8>>, String> {
     unsafe {
         ImpersonateNamedPipeClient(HANDLE(pipe.as_raw_handle())).map_err(|e| format!("impersonate the client: {e}"))?;
         let mut token = HANDLE::default();
@@ -147,13 +139,22 @@ fn client_is_expected_user(pipe: &File, check: ClientCheck) -> Result<Result<(),
         opened.map_err(|e| format!("client token: {e}"))?;
         let client = token_user(token);
         let _ = CloseHandle(token);
+        Ok(client)
+    }
+}
+
+/// Whether a client running as `client` is the expected user: `Ok(Ok(()))` admits it,
+/// `Ok(Err(reason))` refuses it with that reason. A PPM token of one Windows user must never open
+/// another user's console.
+fn client_is_expected_user(client: Option<&[u8]>, check: ClientCheck) -> Result<Result<(), ByeReason>, String> {
+    unsafe {
         let mut expected_token = HANDLE::default();
         match check {
             ClientCheck::ConsoleUser => {
                 // No console session (Windows switching) or one with nobody signed in (the sign-in
                 // screen, a disconnected console, Remote Desktop holding the user's session).
                 let Some(session) = console_session().filter(|s| user_signed_in(*s)) else {
-                    return Ok(relay_client_verdict(None, client.as_deref()));
+                    return Ok(relay_client_verdict(None, client));
                 };
                 WTSQueryUserToken(session, &mut expected_token).map_err(|e| format!("console user token: {e}"))?;
             }
@@ -165,11 +166,61 @@ fn client_is_expected_user(pipe: &File, check: ClientCheck) -> Result<Result<(),
         let _ = CloseHandle(expected_token);
         // A token with no user to read refuses, never admits.
         Ok(match expected {
-            Some(e) => relay_client_verdict(Some(&e), client.as_deref()),
+            Some(e) => relay_client_verdict(Some(&e), client),
             None => Err(ByeReason::WrongUser),
         })
     }
 }
+
+/// Whether the viewer's `hello` (the record held before the handshake) announces a reclaim.
+fn hello_asks_reclaim(first: Option<&[u8]>) -> bool {
+    let Some(frame) = first else { return false };
+    matches!(parse_plain_frame(frame).and_then(|json| parse_viewer(json.as_bytes())), Ok(ViewerMsg::Hello { reclaim: true, .. }))
+}
+
+/// Bringing back one session, for one relay client: the installed service only.
+struct ConsoleReclaim {
+    /// The session the client could bring back before it signed in; `None` when the client's user
+    /// was already at the console then (there is nothing to move).
+    session: Option<u32>,
+    client: Option<Vec<u8>>,
+}
+
+impl ConsoleReclaim {
+    /// The console, when moving the session there is still right: nobody signed in at the console
+    /// now, and the session chosen before the sign-in (which can take two minutes) is still this
+    /// client's user's one session to bring back, not a reused id or someone who came along.
+    fn console_if_ready(&self) -> Result<u32, String> {
+        let session = self.session.ok_or("no session of this user to bring back")?;
+        let console = console_session().ok_or("Windows is switching the console session")?;
+        if user_signed_in(console) {
+            return Err("someone signed in at the machine meanwhile".into());
+        }
+        if offer_for(&user_sessions(), self.client.as_deref()).1 != Some(session) {
+            return Err(format!("session {session} is no longer this user's to bring back"));
+        }
+        Ok(console)
+    }
+}
+
+impl ReclaimHost for ConsoleReclaim {
+    fn client_at_console(&self) -> bool {
+        matches!(client_is_expected_user(self.client.as_deref(), ClientCheck::ConsoleUser), Ok(Ok(())))
+    }
+
+    fn ready(&self) -> Result<(), String> {
+        self.console_if_ready().map(|_| ())
+    }
+
+    fn bring_back(&self) -> Result<(), String> {
+        // Checked again right before the call, not only before the rate limit.
+        let console = self.console_if_ready()?;
+        bring_session_to_console(self.session.expect("checked"), console)
+    }
+}
+
+/// How often the relay brings a session back, for the life of the service.
+static RECLAIMS: Mutex<ReclaimLimiter> = Mutex::new(ReclaimLimiter::new());
 
 /// Where and for whom the relay pipe is served.
 #[derive(Clone)]
@@ -214,8 +265,37 @@ pub fn serve(cfg: RelayPipeConfig, gate: Arc<Gatekeeper>, screen: Arc<dyn Screen
                 Ok(Some(first)) => link.held = Some(first),
                 _ => return,
             }
-            match client_is_expected_user(&link.pipe, check) {
+            let client = match client_user(&link.pipe) {
+                Ok(c) => c,
+                Err(e) => {
+                    log(&format!("relay: could not check the client: {e}"));
+                    let _ = link.send(&plain_frame(&ServiceMsg::Bye { reason: ByeReason::WrongUser }.to_json()).expect("fits"));
+                    return;
+                }
+            };
+            let asks_reclaim = hello_asks_reclaim(link.held.as_deref());
+            if asks_reclaim && !matches!(check, ClientCheck::ConsoleUser) {
+                // The developer mode never moves sessions: it cannot, and must not count the limit.
+                log("relay: refused a reclaim in developer mode");
+                let _ = link.send(&plain_frame(&ServiceMsg::Bye { reason: ByeReason::Protocol }.to_json()).expect("fits"));
+                return;
+            }
+            // The session to bring back when nobody is at the console; none when someone is.
+            let mut reclaim_target = None;
+            match client_is_expected_user(client.as_deref(), check) {
                 Ok(Ok(())) => {}
+                Ok(Err(ByeReason::NoConsoleUser)) if matches!(check, ClientCheck::ConsoleUser) => {
+                    // Before any sign-in the client only learns about its own user's session.
+                    let (offer, target) = offer_for(&user_sessions(), client.as_deref());
+                    match target.filter(|_| asks_reclaim) {
+                        Some(t) => reclaim_target = Some(t),
+                        None => {
+                            log(&format!("relay: refused a client: nobody is signed in at the console (its user's session: {offer:?})"));
+                            let _ = link.send(&plain_frame(&ServiceMsg::no_console_user(offer).to_json()).expect("fits"));
+                            return;
+                        }
+                    }
+                }
                 Ok(Err(reason)) => {
                     log(if reason == ByeReason::NoConsoleUser {
                         "relay: refused a client: nobody is signed in at the console"
@@ -231,7 +311,30 @@ pub fn serve(cfg: RelayPipeConfig, gate: Arc<Gatekeeper>, screen: Arc<dyn Screen
                     return;
                 }
             }
-            let Some(grant) = gate.admit(&mut link, Path::Relay, None, &*clock, &*log) else { return };
+            let Some(mut grant) = gate.admit(&mut link, Path::Relay, None, &*clock, &*log) else { return };
+            if asks_reclaim {
+                // A viewer that announced a reclaim sends it first, whether or not anything is left
+                // to bring back by now (someone may have signed in at the machine meanwhile).
+                let host = ConsoleReclaim { session: reclaim_target, client: client.clone() };
+                let (g, moved) = take_reclaim(&mut link, grant, &gate, &*clock, &*log, &RECLAIMS, &host);
+                if moved {
+                    // Windows was asked to move the session, so the real screen may be unlocked now,
+                    // even if it showed too late for this connection: it is locked again once nobody
+                    // watches it.
+                    if let Some(session) = reclaim_target {
+                        reclaim_lock::start_lock_watch(session, gate.clone(), screen.clone(), clock.clone(), stopping.clone(), log.clone(), LOCK_AFTER_UNWATCHED);
+                    }
+                }
+                let Some(g) = g else { return };
+                grant = g;
+                // Whoever is at the console now must still be this client's user.
+                if !host.client_at_console() {
+                    log("relay: refused a client that is not the console user");
+                    let _ = link.send(&seal_json(&mut grant.sealer, &ServiceMsg::Bye { reason: ByeReason::WrongUser }));
+                    gate.connection_closed(&grant, clock());
+                    return;
+                }
+            }
             let reason = session_loop::run(&mut link, grant, &gate, &*screen, &*clock, &*stopping, &*log);
             log(&format!("relay session ended: {reason:?}"));
         });
@@ -314,15 +417,17 @@ mod tests {
         let mut client = open_client(&name).unwrap();
         wait_for_client(&server).unwrap();
         let mut link = PipeLink { pipe: server, held: None, limit: MAX_VIEWER_FRAME };
-        assert!(client_is_expected_user(&link.pipe, ClientCheck::SameUserAsService).is_err(), "no impersonation before the first read");
+        assert!(client_user(&link.pipe).is_err(), "no impersonation before the first read");
         assert_eq!(link.recv(Duration::from_millis(50)).unwrap(), None, "nothing sent yet");
         write_record(&mut client, b"\x01{\"t\":\"hello\"}").unwrap();
         let first = link.recv(Duration::from_secs(2)).unwrap();
         assert_eq!(first.as_deref(), Some(&b"\x01{\"t\":\"hello\"}"[..]));
-        assert_eq!(client_is_expected_user(&link.pipe, ClientCheck::SameUserAsService), Ok(Ok(())), "the client's own token, by impersonation");
+        let me = client_user(&link.pipe).expect("the client's own token, by impersonation");
+        assert!(me.is_some());
+        assert_eq!(client_is_expected_user(me.as_deref(), ClientCheck::SameUserAsService), Ok(Ok(())), "the client's own user");
         // Without SYSTEM, Windows will not say who is at the console (or, with nobody signed in there,
         // the answer is no-console-user): either way the installed check never admits from here.
-        let installed = client_is_expected_user(&link.pipe, ClientCheck::ConsoleUser);
+        let installed = client_is_expected_user(me.as_deref(), ClientCheck::ConsoleUser);
         assert!(!matches!(installed, Ok(Ok(()))), "{installed:?}");
         link.held = first;
         assert_eq!(link.recv(Duration::from_millis(10)).unwrap().as_deref(), Some(&b"\x01{\"t\":\"hello\"}"[..]), "the held hello reaches the handshake");

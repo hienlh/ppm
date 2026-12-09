@@ -139,6 +139,9 @@ export function ConsoleHostViewer({
           onScan={ch.scan}
           onEnroll={ch.enroll}
           onReconnect={ch.reconnect}
+          reclaimOffer={ch.reclaimOffer}
+          reclaiming={ch.reclaiming}
+          onReclaim={ch.reclaim}
           preferScan={embedded}
           tailscaleOrigin={escapeRoutes?.directOrigin}
         />

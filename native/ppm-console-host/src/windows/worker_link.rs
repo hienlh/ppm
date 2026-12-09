@@ -155,6 +155,8 @@ pub fn supervise(exe: PathBuf, hub: Hub, signal: StopSignal) {
         signal.wait(Duration::from_millis(500));
     }
     if let Some(w) = current {
+        // A console a reclaim unlocked is locked while the worker can still do it.
+        super::reclaim_lock::lock_before_stop(&hub, &log::line);
         w.terminate();
         log::line(&format!("worker {} ended", w.pid));
     }

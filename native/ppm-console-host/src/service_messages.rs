@@ -64,6 +64,21 @@ pub enum ByeReason {
     /// Nobody is signed in at the console (the sign-in screen, a disconnected console session, or
     /// Remote Desktop holding the user's session), so there is no one the relay could act for.
     NoConsoleUser,
+    /// The relay was asked to bring the client user's session back to the console, and could not.
+    ReclaimFailed,
+}
+
+/// What the relay client's own Windows user has that could be brought back to the console, sent with
+/// `bye{no-console-user}` so the viewer knows whether to offer it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReclaimOffer {
+    /// One session of this user, disconnected (a Remote Desktop connection took it and then closed).
+    Disconnected,
+    /// One session of this user, held by a Remote Desktop connection right now.
+    Remote,
+    /// No single session of this user to bring back (signed out, or more than one).
+    None,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -128,6 +143,9 @@ pub enum ServiceMsg {
         core_version: String,
     },
     Bye { reason: ByeReason },
+    /// `bye{no-console-user}` on the relay, with what the client's own user could bring back.
+    #[serde(rename = "bye")]
+    ByeNoConsoleUser { reason: ByeReason, reclaim: ReclaimOffer },
     // Sealed, before the session.
     #[serde(rename_all = "camelCase")]
     EnrollOptions {
@@ -202,12 +220,17 @@ pub enum ServiceMsg {
 }
 
 impl ServiceMsg {
+    /// The relay's refusal when nobody is signed in at the console.
+    pub fn no_console_user(reclaim: ReclaimOffer) -> Self {
+        ServiceMsg::ByeNoConsoleUser { reason: ByeReason::NoConsoleUser, reclaim }
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| r#"{"t":"bye","reason":"protocol"}"#.to_string())
     }
 
     /// The two messages ever sent in the clear.
     pub fn is_plaintext(&self) -> bool {
-        matches!(self, ServiceMsg::Challenge { .. } | ServiceMsg::Bye { .. })
+        matches!(self, ServiceMsg::Challenge { .. } | ServiceMsg::Bye { .. } | ServiceMsg::ByeNoConsoleUser { .. })
     }
 }

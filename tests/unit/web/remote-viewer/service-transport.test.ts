@@ -659,3 +659,75 @@ describe("service transport against the mock console host", () => {
     await until(() => s.closedWith() === "no-console-user");
   });
 });
+
+describe("bringing the session back to the machine's screen (relay, ppm/204)", () => {
+  async function enrolledRelay() {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    expect(t.currentState).toBe("session");
+    return { s, t };
+  }
+
+  test("nobody at the console: the refusal carries what the user could bring back", async () => {
+    const { s, t } = await enrolledRelay();
+    s.host.console = "disconnected";
+    await t.connect();
+    await until(() => t.currentState === "closed");
+    expect(s.closedWith()).toBe("no-console-user");
+    expect(t.reclaimOffer).toBe("disconnected");
+    expect(s.host.events.filter((e) => e.kind === "no-console-user").at(-1)?.detail).toEqual({ offer: "disconnected", reclaim: false });
+  });
+
+  test("reclaim announces itself in hello, scans fresh and sends a sealed reclaim; then the session opens", async () => {
+    const { s, t } = await enrolledRelay();
+    s.host.console = "disconnected";
+    await t.connect();
+    await until(() => t.currentState === "closed");
+    const authsBefore = s.host.events.filter((e) => e.kind === "auth").length;
+    await t.reclaim();
+    await until(() => t.currentState === "session");
+    expect(s.host.events.filter((e) => e.kind === "reclaimed")).toHaveLength(1);
+    expect(s.host.events.filter((e) => e.kind === "auth")).toHaveLength(authsBefore + 1);
+    expect(s.host.console).toBe("present");
+    expect(t.isReclaiming).toBe(false);
+    expect(t.reclaimOffer).toBeNull();
+  });
+
+  test("a resume ticket is never used for a reclaim", async () => {
+    const { s, t } = await enrolledRelay();
+    // The ticket follows `session`.
+    await until(() => t.canResume);
+    s.host.console = "remote";
+    serviceDrops(s.sockets);
+    await t.connect();
+    await until(() => t.currentState === "closed");
+    await t.reclaim();
+    await until(() => t.currentState === "session");
+    expect(s.host.events.filter((e) => e.kind === "resumed")).toHaveLength(0);
+    expect(s.host.events.filter((e) => e.kind === "reclaimed")).toHaveLength(1);
+  });
+
+  test("a failed reclaim closes with reclaim-failed and the next connection is an ordinary one", async () => {
+    const { s, t } = await enrolledRelay();
+    s.host.console = "disconnected";
+    s.host.reclaimFails = true;
+    await t.connect();
+    await until(() => t.currentState === "closed");
+    await t.reclaim();
+    await until(() => t.currentState === "closed" && s.closedWith() === "reclaim-failed");
+    expect(t.isReclaiming).toBe(false);
+    expect(t.reclaimOffer).toBeNull();
+    await t.connect();
+    await until(() => t.currentState === "closed" && s.closedWith() === "no-console-user");
+    expect(s.host.events.filter((e) => e.kind === "no-console-user").at(-1)?.detail).toEqual({ offer: "disconnected", reclaim: false });
+  });
+
+  test("only the relay brings a session back", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await expect(t.reclaim()).rejects.toThrow("Only Remote Desktop through PPM");
+  });
+});

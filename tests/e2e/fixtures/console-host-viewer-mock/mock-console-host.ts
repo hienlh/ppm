@@ -73,6 +73,12 @@ export class MockConsoleHost {
   readonly credentials: StoredCredential[] = [];
   readonly events: MockEvent[] = [];
   surface: SurfaceKind = "desktop";
+  /** Relay only: who is at the console. `present` is the user the relay runs as; otherwise nobody
+   *  is, and the value is what that user could bring back (`disconnected`: an RDP connection took
+   *  the session and closed; `remote`: one shows it now; `none`: signed out). */
+  console: "present" | "disconnected" | "remote" | "none" = "present";
+  /** The next reclaim is refused by Windows (`bye{reclaim-failed}`). */
+  reclaimFails = false;
   private tickets = new Map<string, { secret: string; path: Path; expiresAt: number }>();
   private live = new Set<Connection>();
   /** Codes a session asked for: used once, each remembering the passkey that asked. */
@@ -186,6 +192,10 @@ class Connection {
   private confirmN = 0;
   private pendingConfirm: { n: number; nonce: string; surface: SurfaceKind; at: number } | null = null;
   private confirmWindow: { surface: SurfaceKind; until: number } | null = null;
+  /** The hello announced a reclaim; the sign-in that follows waits for it. */
+  private reclaimAnnounced = false;
+  private awaitingReclaim = false;
+  private resumedSignIn = false;
 
   constructor(private readonly host: MockConsoleHost, private readonly socket: MockSocket, private readonly path: Path) {}
 
@@ -203,6 +213,19 @@ class Connection {
       const msg = JSON.parse(new TextDecoder().decode(data.subarray(1)));
       if (!isValidViewerMessage(msg) || msg.t !== "hello") throw new Error("expected hello");
       if (msg.path !== this.path) throw new Error("path does not match the door");
+      if (this.path === "relay" && this.host.console !== "present") {
+        // As the real relay: refused before any sign-in, saying what the user could bring back,
+        // unless the hello announces a reclaim of something there is to bring back.
+        const offer = this.host.console;
+        if (!(msg.reclaim === true && (offer === "disconnected" || offer === "remote"))) {
+          this.host.log(this.path, "no-console-user", { offer, reclaim: msg.reclaim === true });
+          this.socket.send(plainFrame({ t: "bye", reason: "no-console-user", reclaim: offer }));
+          this.closed = true;
+          try { this.socket.close(); } catch { /* already closed */ }
+          return;
+        }
+      }
+      this.reclaimAnnounced = msg.reclaim === true;
       return this.onHello(fromBase64Url(msg.clientEph));
     }
     if (!this.channel) throw new Error("sealed frame before keys");
@@ -212,6 +235,7 @@ class Connection {
     if (data.length > limit) throw new Error("frame too large");
     const msg = JSON.parse(new TextDecoder().decode(opened.payload));
     if (!isValidViewerMessage(msg)) throw new Error(`refused message ${String((msg as { t?: unknown }).t)}`);
+    if (this.awaitingReclaim) return this.onReclaim(msg as { t: string });
     return this.inSession ? this.onSessionMsg(msg as never) : this.onPreSession(msg as never);
   }
 
@@ -289,6 +313,7 @@ class Connection {
           throw new Error("bad resume ticket");
         }
         this.host.log(this.path, "resumed");
+        this.resumedSignIn = true;
         return this.openSession();
       }
       default:
@@ -312,7 +337,25 @@ class Connection {
 
   private statsTimer: ReturnType<typeof setInterval> | null = null;
 
+  /** The sign-in after a `hello{reclaim:true}`: the first sealed message must be `reclaim`, and a
+   *  resume never counts (the real relay's `take_reclaim`). */
+  private async onReclaim(msg: { t: string }): Promise<void> {
+    this.awaitingReclaim = false;
+    if (msg.t !== "reclaim") return this.bye("protocol");
+    if (this.resumedSignIn) { this.host.log(this.path, "reclaim-refused", "resume"); return this.bye("reclaim-failed"); }
+    if (this.host.reclaimFails) { this.host.reclaimFails = false; this.host.log(this.path, "reclaim-refused", "windows"); return this.bye("reclaim-failed"); }
+    this.host.log(this.path, "reclaimed", { from: this.host.console, passkey: this.sessionCred });
+    this.host.console = "present";
+    return this.openSession();
+  }
+
   private async openSession(): Promise<void> {
+    if (this.reclaimAnnounced) {
+      // Hold the session until the viewer's sealed `reclaim` arrives.
+      this.reclaimAnnounced = false;
+      this.awaitingReclaim = true;
+      return;
+    }
     this.inSession = true;
     this.host.register(this);
     const caps = {

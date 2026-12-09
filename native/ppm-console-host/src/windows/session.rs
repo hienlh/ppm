@@ -1,7 +1,7 @@
 //! The console session and the worker inside it.
 //!
-//! The service only follows whichever session Windows has put on the console; it never moves a
-//! session there itself. The worker is started with a copy of the service's own SYSTEM token
+//! The service follows whichever session Windows has put on the console; the one exception is a
+//! relay viewer bringing its own user's session back (`console_reclaim`, after a fresh sign-in). The worker is started with a copy of the service's own SYSTEM token
 //! retargeted at that session (only SYSTEM can open the secure desktop), initially on
 //! `winsta0\winlogon`. Session-placement code is copied from the September helper
 //! (`native/ppm-remote-helper/src/session/{inject,privileges}.rs`).
@@ -11,7 +11,7 @@ use std::path::Path;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID, WAIT_TIMEOUT};
 use windows::Win32::Security::{
-    AdjustTokenPrivileges, DuplicateTokenEx, LookupPrivilegeValueW, SecurityImpersonation, SetTokenInformation,
+    AdjustTokenPrivileges, GetLengthSid, GetTokenInformation, TokenUser, TOKEN_USER, DuplicateTokenEx, LookupPrivilegeValueW, SecurityImpersonation, SetTokenInformation,
     TokenPrimary, TokenSessionId, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES,
     TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
@@ -31,6 +31,17 @@ fn wide_null(s: &str) -> Vec<u16> {
 pub fn console_session() -> Option<u32> {
     let id = unsafe { WTSGetActiveConsoleSessionId() };
     (id != 0xFFFF_FFFF).then_some(id)
+}
+
+/// The SID bytes of a token's user.
+pub unsafe fn token_user(token: HANDLE) -> Option<Vec<u8>> {
+    let mut needed = 0u32;
+    let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+    let mut buf = vec![0u8; needed as usize];
+    GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), needed, &mut needed).ok()?;
+    let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
+    let len = GetLengthSid(sid) as usize;
+    Some(std::slice::from_raw_parts(sid.0 as *const u8, len).to_vec())
 }
 
 /// Whether someone is signed in to `session` (an empty user name means the sign-in screen).

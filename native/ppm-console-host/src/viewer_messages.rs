@@ -59,7 +59,16 @@ pub enum InputEvent {
 pub enum ViewerMsg {
     // In the clear: the first frame of every connection.
     #[serde(rename_all = "camelCase")]
-    Hello { v: u32, path: Path, client_eph: String },
+    Hello {
+        v: u32,
+        path: Path,
+        client_eph: String,
+        /// Relay only, sent after a `bye{no-console-user}` offered it: the viewer means to bring
+        /// its user's session back to the console. Only says what the next sealed message will be;
+        /// the act itself waits for that message, which the relay cannot forge.
+        #[serde(default)]
+        reclaim: bool,
+    },
     // Sealed, before the session.
     #[serde(rename_all = "camelCase")]
     Auth {
@@ -114,6 +123,9 @@ pub enum ViewerMsg {
     Ack { seq: u32 },
     Keyframe {},
     Ping { n: u32 },
+    /// Relay only, the first sealed message after a `hello{reclaim:true}` sign-in: bring the
+    /// client user's session back to the console now. Meaningless inside a session.
+    Reclaim {},
     /// Ask for a relay enrollment code. Answered with the code on the direct path, and on the relay
     /// with `enroll-code-challenge`: the code comes only after a fresh scan (`enroll-code-confirm`).
     EnrollCodeRequest {},
@@ -184,6 +196,7 @@ fn validate(msg: &ViewerMsg) -> Result<(), String> {
     let all_b64 = |fields: &[&String]| fields.iter().all(|f| b64_ok(f));
     match msg {
         ViewerMsg::Hello { client_eph, .. } if !b64_ok(client_eph) => Err("clientEph is not base64url".into()),
+        ViewerMsg::Hello { path, reclaim: true, .. } if *path != Path::Relay => Err("only the relay brings a session back".into()),
         ViewerMsg::Auth { cred_id, authenticator_data, client_data_json, signature }
             if !all_b64(&[cred_id, authenticator_data, client_data_json, signature]) => Err("auth fields must be base64url".into()),
         ViewerMsg::EnrollBegin { code_proof, rp_id, origin } => {
