@@ -174,7 +174,8 @@ fn refuse_real_folder_under_test(home: &Path) -> Result<()> {
 }
 
 /// Why this process counts as a test run: `cargo test` itself, a process cargo started (`CARGO_MANIFEST_DIR`, which
-/// cargo sets for what it runs), or a contract suite (`PPM_CONTRACT*`, `PPM_RS_BINARY`). An installed `ppm` has none.
+/// cargo sets for what it runs), a contract suite (`PPM_CONTRACT*`, `PPM_RS_BINARY`), or a binary run by hand from the
+/// folder cargo built it in. An installed `ppm` (npm package, release folder) has none.
 fn test_harness_marker() -> Option<&'static str> {
     if cfg!(test) {
         return Some("cargo test");
@@ -184,7 +185,32 @@ fn test_harness_marker() -> Option<&'static str> {
             return Some(var);
         }
     }
-    std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(|k| k.starts_with("PPM_CONTRACT"))).then_some("PPM_CONTRACT")
+    if std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(|k| k.starts_with("PPM_CONTRACT"))) {
+        return Some("PPM_CONTRACT");
+    }
+    let exe = std::env::current_exe().ok().and_then(|e| fs::canonicalize(e).ok())?;
+    exe_in_cargo_build(&exe, &cargo_target_dirs()).then_some("a binary run from cargo's target folder")
+}
+
+/// Target folders named outright: `CARGO_TARGET_DIR`, and `~/.cache/ppm-rs-target`, the one this PC's checkouts share.
+fn cargo_target_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).into_iter().collect();
+    dirs.extend(account_homes().iter().map(|h| h.join(".cache").join("ppm-rs-target")));
+    dirs
+}
+
+/// Whether `exe` (a real path) sits where cargo built it: under one of `target_dirs`, or under any folder holding what
+/// cargo writes at a target folder's root (`.rustc_info.json`, `CACHEDIR.TAG` in a `target`). A copy of the binary (a
+/// release folder, an npm package, a staged kit) is not.
+fn exe_in_cargo_build(exe: &Path, target_dirs: &[PathBuf]) -> bool {
+    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if target_dirs.iter().any(|d| exe.starts_with(real(d))) {
+        return true;
+    }
+    exe.ancestors().skip(1).any(|dir| {
+        dir.join(".rustc_info.json").is_file()
+            || (dir.file_name().is_some_and(|n| n == "target") && dir.join("CACHEDIR.TAG").is_file())
+    })
 }
 
 /// Whether `home` is `.ppm` in the user's home: `$HOME`/`%USERPROFILE%`, or the account's home in `/etc/passwd` (a
@@ -643,6 +669,39 @@ mod tests {
         let dot = scratch.path().join(".ppm");
         assert!(!is_users_real_ppm(&dot));
         assert!(refuse_real_folder_under_test(&dot).is_ok());
+    }
+
+    #[test]
+    fn a_binary_run_from_cargos_target_folder_is_a_test_run_and_an_installed_copy_is_not() {
+        let t = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(t.path()).unwrap();
+        let mk = |dir: &Path, file: &str| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(file), "x").unwrap();
+        };
+        // A checkout's own `target` (cargo writes CACHEDIR.TAG and .rustc_info.json there).
+        let target = root.join("ppm-rs/target");
+        mk(&target, "CACHEDIR.TAG");
+        assert!(exe_in_cargo_build(&target.join("release/ppm-server"), &[]));
+        // A CARGO_TARGET_DIR of any name: cargo leaves .rustc_info.json at its root.
+        let gate = root.join(".cache/ppm-rs-gate-target");
+        mk(&gate, ".rustc_info.json");
+        assert!(exe_in_cargo_build(&gate.join("debug/ppm-server"), &[]));
+        // Named outright, even before cargo wrote anything there.
+        let shared = root.join(".cache/ppm-rs-target");
+        assert!(exe_in_cargo_build(&shared.join("debug/ppm-server"), &[shared.clone()]));
+
+        // Copies: the release folder the service runs, an npm package, a staged kit, a folder merely called `target`.
+        let named = [shared.clone()];
+        for exe in [
+            ".local/share/ppm-rs-release/3e38920c/ppm-server",
+            ".bun/install/global/node_modules/@hienlh/ppm-linux-x64/bin/ppm",
+            "lib/node_modules/@hienlh/ppm-linux-x64/bin/ppm",
+            ".cache/ppm-stage-3e38920c.x/release/ppm-server",
+            "work/target/ppm-server",
+        ] {
+            assert!(!exe_in_cargo_build(&root.join(exe), &named), "{exe}");
+        }
     }
 
     #[test]
