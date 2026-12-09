@@ -291,7 +291,7 @@ async fn subscribe(State(s): State<Server>, raw: Bytes) -> api::Reply {
         let input = service::parse_fcm(&b).map_err(api::bad)?;
         let (label, origin) = (label_of(&b, "Android"), page_origin(&b["origin"]).unwrap_or_default());
         return api::db(s, move |db| {
-            let row = store::upsert_fcm(db, store::NewFcm { token: &input.token, label: &label, origin: &origin, replace_id: input.device_id.as_deref() })?;
+            let row = store::upsert_fcm(db, store::NewFcm { token: &input.token, label: &label, origin: &origin, keys: input.keys.as_ref().map(|(p, a)| (p.as_str(), a.as_str())), replace_id: input.device_id.as_deref() })?;
             log_info!("web-push", "Firebase device saved: \"{}\" id={}", row.label, row.id);
             Ok(api::ok(service::device_info(&store::Sub::Fcm(row))))
         })

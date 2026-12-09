@@ -165,6 +165,12 @@ function pushPeer() {
   return { port: server.port };
 }
 
+/** `data.ppm` as JSON when it is plain JSON (TypeScript's); null for an encrypted body or no `ppm` (ppm-rs's). */
+function plainPpm(raw: unknown): unknown {
+  if (typeof raw !== "string" || !raw.startsWith("{")) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
 /** Google's OAuth token endpoint and FCM HTTP v1, in one. A registration token's prefix says how FCM answers it. */
 function fcmPeer() {
   const sends: any[] = [];
@@ -196,7 +202,7 @@ function fcmPeer() {
       if (!match || req.method !== "POST") return new Response("not found", { status: 404 });
       const body = await req.json();
       const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer /, "");
-      sends.push({ project: decodeURIComponent(match[1]), authorized: valid.has(bearer), contentType: req.headers.get("content-type"), token: body.message?.token, keys: Object.keys(body.message ?? {}).sort(), android: body.message?.android, data: body.message?.data && { keys: Object.keys(body.message.data), ppm: JSON.parse(body.message.data.ppm), ppmBytes: Buffer.byteLength(body.message.data.ppm) } });
+      sends.push({ project: decodeURIComponent(match[1]), authorized: valid.has(bearer), contentType: req.headers.get("content-type"), token: body.message?.token, keys: Object.keys(body.message ?? {}).sort(), android: body.message?.android, data: body.message?.data && { keys: Object.keys(body.message.data), ppm: plainPpm(body.message.data.ppm), raw: body.message.data.ppm, ppmBytes: Buffer.byteLength(body.message.data.ppm ?? "") } });
       if (!valid.has(bearer)) return Response.json({ error: { code: 401, status: "UNAUTHENTICATED", message: "secret detail" } }, { status: 401 });
       const token: string = body.message.token;
       if (token.startsWith("gone")) return Response.json({ error: { code: 404, status: "NOT_FOUND", message: "x", details: [{ "@type": "t", errorCode: "UNREGISTERED" }] } }, { status: 404 });

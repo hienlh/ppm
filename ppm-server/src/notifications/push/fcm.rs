@@ -5,7 +5,7 @@
 //! Nothing secret is logged or returned: a failure is described by its HTTP status and Google's error code, never
 //! by the device token, the access token or anything from the service account.
 use super::super::{format, http, read, telegram, write};
-use super::crypto::b64_encode;
+use super::crypto::{self, b64_encode};
 use base64::Engine;
 use ring::{rand::SystemRandom, signature};
 use rusqlite::Connection;
@@ -16,7 +16,11 @@ pub const ANDROID_PACKAGE: &str = "dev.ohmyoops.ppm";
 const ROW: &str = "fcm";
 /// A pasted file bigger than this is not one of the two files asked for.
 const MAX_FILE_CHARS: usize = 256 * 1024;
+/// What `data.ppm` may hold. FCM takes 4096 bytes of data in all; 3500 leaves room for the key and the rest.
 pub const MAX_FCM_DATA_BYTES: usize = 3500;
+/// The `aes128gcm` body is the 86-byte header, the plaintext, the delimiter and the 16-byte tag; `data.ppm` is
+/// that in base64url, a third longer. This is the most plaintext whose base64url still fits [`MAX_FCM_DATA_BYTES`].
+pub const MAX_ENCRYPTED_PLAINTEXT_BYTES: usize = MAX_FCM_DATA_BYTES / 4 * 3 - (86 + 1 + 16);
 const ANDROID_TTL: &str = "86400s";
 const TIMEOUT_S: u64 = 10;
 /// A cached access token is renewed this long before Google says it expires.
@@ -233,12 +237,12 @@ fn bytes(s: &str) -> usize {
     s.len()
 }
 
-/// `payload` as the `data.ppm` string, its body (then its title) cut until it fits.
-pub fn data_json(payload: &Value) -> String {
+/// `payload` as JSON of at most `limit` bytes, its body (then its title) cut until it fits.
+pub fn fit_json(payload: &Value, limit: usize) -> String {
     let mut current = payload.clone();
     let mut json = current.to_string();
     for field in ["body", "title"] {
-        if bytes(&json) <= MAX_FCM_DATA_BYTES {
+        if bytes(&json) <= limit {
             return json;
         }
         let chars: Vec<char> = current[field].as_str().unwrap_or("").chars().collect();
@@ -250,7 +254,7 @@ pub fn data_json(payload: &Value) -> String {
         let (mut lo, mut hi) = (0, chars.len());
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
-            if bytes(&with(mid).to_string()) <= MAX_FCM_DATA_BYTES {
+            if bytes(&with(mid).to_string()) <= limit {
                 lo = mid;
             } else {
                 hi = mid - 1;
@@ -260,6 +264,30 @@ pub fn data_json(payload: &Value) -> String {
         json = current.to_string();
     }
     json
+}
+
+/// `data.ppm` for a device with keys: the payload cut to fit, then encrypted as Web Push does and written in
+/// base64url. The cut comes first, so the encrypted string is within [`MAX_FCM_DATA_BYTES`] whatever the payload.
+pub fn encrypted_ppm(payload: &Value, p256dh: &[u8], auth: &[u8]) -> Result<String, String> {
+    let plaintext = fit_json(payload, MAX_ENCRYPTED_PLAINTEXT_BYTES);
+    crypto::encrypt(plaintext.as_bytes(), p256dh, auth, None, None).map(|body| b64_encode(&body))
+}
+
+/// The FCM message for one device. Data only. With the app's keys `data.ppm` is the payload, encrypted for them,
+/// so Google reads nothing; without keys (or keys that cannot encrypt) it is a push with no content, which the
+/// app shows as "New notification. Open PPM to see it."
+fn message_body(token: &str, payload: &Value, keys: Option<(&[u8], &[u8])>) -> Value {
+    let data = match keys.map(|(p, a)| encrypted_ppm(payload, p, a)) {
+        Some(Ok(ppm)) => json!({"ppm":ppm}),
+        failed => {
+            if let Some(Err(e)) = failed {
+                log_warn!("fcm", "a device's push keys cannot encrypt ({e}): sent a push with no content");
+            }
+            // FCM needs a data map with something in it; the app reads only `ppm`.
+            json!({"generic":"1"})
+        }
+    };
+    json!({"message":{"token":token,"data":data,"android":{"priority":"HIGH","ttl":ANDROID_TTL}}})
 }
 
 struct Cached {
@@ -345,15 +373,16 @@ fn safe_code(s: &str) -> &str {
     }
 }
 
-/// Send `payload` to the device holding `token`. Never panics.
-pub async fn send(config: Option<&Config>, token: &str, payload: &Value) -> Sent {
+/// Send `payload` to the device holding `token`, encrypted for `keys` (its `p256dh` and `auth`) when it has them.
+/// Never panics.
+pub async fn send(config: Option<&Config>, token: &str, payload: &Value, keys: Option<(&[u8], &[u8])>) -> Sent {
     let Some(config) = config else { return Sent::Failed("Firebase is not set up: add it in Settings → Notifications".into()) };
     let sa = &config.service_account;
     let bearer = match access_token(sa).await {
         Ok(b) => b,
         Err(e) => return Sent::Failed(e),
     };
-    let body = json!({"message":{"token":token,"data":{"ppm":data_json(payload)},"android":{"priority":"HIGH","ttl":ANDROID_TTL}}}).to_string();
+    let body = message_body(token, payload, keys).to_string();
     let url = send_url(sa["project_id"].as_str().unwrap_or("").trim());
     let auth = format!("Bearer {bearer}");
     let reply = http::send("POST", &url, &[("Content-Type", "application/json"), ("Authorization", &auth)], Some(http::Body::Text(&body)), TIMEOUT_S, false).await;
@@ -415,18 +444,144 @@ mod tests {
         assert!(validate_update(&json!({"googleServices":3}), None).unwrap_err().contains("must be the file's JSON"));
     }
     #[test]
-    fn data_is_cut_to_fit_body_first_then_title() {
+    fn json_is_cut_to_fit_body_first_then_title() {
         let small = json!({"title":"t","body":"b"});
-        assert_eq!(data_json(&small), small.to_string());
+        assert_eq!(fit_json(&small, MAX_FCM_DATA_BYTES), small.to_string());
         let big = json!({"title":"t","body":"é".repeat(5000)});
-        let cut = data_json(&big);
+        let cut = fit_json(&big, MAX_FCM_DATA_BYTES);
         assert!(cut.len() <= MAX_FCM_DATA_BYTES);
         assert!(cut.contains("é…"));
         let huge = json!({"title":"x".repeat(5000),"body":"y".repeat(5000)});
-        let cut: Value = serde_json::from_str(&data_json(&huge)).unwrap();
+        let cut: Value = serde_json::from_str(&fit_json(&huge, MAX_FCM_DATA_BYTES)).unwrap();
         assert_eq!(cut["body"], "");
-        assert!(data_json(&huge).len() <= MAX_FCM_DATA_BYTES);
+        assert!(fit_json(&huge, MAX_FCM_DATA_BYTES).len() <= MAX_FCM_DATA_BYTES);
     }
+
+    fn receiver() -> (p256::SecretKey, [u8; 65], [u8; 16]) {
+        let secret = p256::SecretKey::from_slice(&crypto::random::<32>().unwrap()).unwrap();
+        let public: [u8; 65] = p256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&secret.public_key(), false).as_bytes().try_into().unwrap();
+        (secret, public, crypto::random::<16>().unwrap())
+    }
+
+    #[test]
+    fn the_budget_is_what_base64url_of_the_whole_body_allows() {
+        assert_eq!(MAX_ENCRYPTED_PLAINTEXT_BYTES, 2522);
+        // A plaintext of exactly the budget is an 86 + 2522 + 1 + 16 = 2625-byte body, 3500 characters.
+        assert_eq!((86 + MAX_ENCRYPTED_PLAINTEXT_BYTES + 1 + 16).div_ceil(3) * 4, MAX_FCM_DATA_BYTES);
+    }
+
+    #[test]
+    fn an_encrypted_ppm_opens_with_the_receivers_key_and_is_the_payload() {
+        let (secret, public, auth) = receiver();
+        let payload = json!({"title":"Chat completed · Pixel 7","body":"ppm — Cần duyệt 🔐\nAll tests pass.","url":"/project/ppm?openChat=abc","tag":"chat-abc","project":"ppm","sessionId":"abc","providerId":"claude","kind":"done"});
+        let ppm = encrypted_ppm(&payload, &public, &auth).unwrap();
+        assert!(ppm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "base64url, no padding");
+        let plain = crypto::decrypt(&crypto::b64_decode(&ppm), &secret, &auth).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&plain).unwrap(), payload);
+        // Another install's keys cannot open it.
+        let (other, _, other_auth) = receiver();
+        assert!(crypto::decrypt(&crypto::b64_decode(&ppm), &other, &other_auth).is_err());
+    }
+
+    #[test]
+    fn the_worst_case_stays_within_the_data_limit_and_still_decrypts() {
+        let (secret, public, auth) = receiver();
+        // Multi-byte text, a title and a body far over any limit, and every other field long.
+        let worst = json!({"title":"あ".repeat(5000),"body":"あ".repeat(5000),"url":"/".repeat(600),"tag":"t".repeat(200),"project":"p".repeat(200),"sessionId":"s".repeat(100),"providerId":"claude","kind":"done"});
+        for payload in [worst, json!({"title":"t","body":"é".repeat(9000)}), json!({"title":"x","body":"b"})] {
+            let message = message_body("tok", &payload, Some((&public, &auth)));
+            let ppm = message["message"]["data"]["ppm"].as_str().unwrap();
+            assert!(ppm.len() <= MAX_FCM_DATA_BYTES, "data.ppm is {} bytes", ppm.len());
+            // FCM counts the data map in all: key and value.
+            assert!("ppm".len() + ppm.len() <= 4096);
+            let plain = crypto::decrypt(&crypto::b64_decode(ppm), &secret, &auth).unwrap();
+            assert!(plain.len() <= MAX_ENCRYPTED_PLAINTEXT_BYTES);
+            let back: Value = serde_json::from_slice(&plain).unwrap();
+            assert_eq!(back["title"].is_string(), true);
+        }
+        // The largest one really does fill the budget, so the test is not passing on a short payload.
+        let fills = message_body("tok", &json!({"title":"t","body":"b".repeat(9000)}), Some((&public, &auth)));
+        assert!(fills["message"]["data"]["ppm"].as_str().unwrap().len() > MAX_FCM_DATA_BYTES - 8);
+    }
+
+    #[test]
+    fn a_device_without_keys_gets_a_push_with_no_content() {
+        let payload = json!({"title":"secret title","body":"secret body"});
+        let message = message_body("tok", &payload, None);
+        assert_eq!(message["message"]["data"], json!({"generic":"1"}));
+        assert_eq!(message["message"]["android"]["priority"], "HIGH");
+        assert!(message["message"].get("notification").is_none(), "data only");
+        assert!(!message.to_string().contains("secret"), "nothing of the payload leaves unencrypted");
+        // Keys that cannot encrypt (not a point on the curve) are generic too, never plain.
+        let bad = message_body("tok", &payload, Some((&[4u8; 65], &[0u8; 16])));
+        assert_eq!(bad["message"]["data"], json!({"generic":"1"}));
+        assert!(!bad.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn an_encrypted_message_is_data_only_and_carries_no_plain_text() {
+        let (_, public, auth) = receiver();
+        let message = message_body("tok", &json!({"title":"secret title","body":"secret body"}), Some((&public, &auth)));
+        assert_eq!(message["message"]["data"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["ppm"]);
+        assert!(message["message"].get("notification").is_none());
+        assert!(!message.to_string().contains("secret"));
+    }
+    const ANDROID_TS_FIXTURES: &str = include_str!("testdata/android-ts-fixtures.json");
+    const RS_FIXTURES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/notifications/push/testdata/rs-fixtures.json");
+
+    /// Every case of a fixture file opens with its receiver key and gives its plaintext back.
+    fn open_fixtures(raw: &str) -> usize {
+        let f: Value = serde_json::from_str(raw).unwrap();
+        let secret = p256::SecretKey::from_slice(&crypto::b64_decode(f["privateKey"].as_str().unwrap())).unwrap();
+        let auth = crypto::b64_decode(f["auth"].as_str().unwrap());
+        let public: Vec<u8> = p256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&secret.public_key(), false).as_bytes().to_vec();
+        assert_eq!(public, crypto::b64_decode(f["p256dh"].as_str().unwrap()), "the fixture's p256dh is its private key's");
+        let cases = f["cases"].as_array().unwrap();
+        for c in cases {
+            let body = crypto::b64_decode(c["body"].as_str().unwrap());
+            let plain = crypto::decrypt(&body, &secret, &auth).unwrap_or_else(|e| panic!("{}: {e}", c["name"]));
+            assert_eq!(String::from_utf8(plain).unwrap(), c["plaintext"].as_str().unwrap(), "{}", c["name"]);
+        }
+        cases.len()
+    }
+
+    /// What the app's own test checks: the bodies PPM's TypeScript encryptor made for the app's Tink decryptor
+    /// (app/src/test/resources/push/ts-web-push-fixtures.json at ppm-android fcm-e2e f09d6c64) open here too.
+    #[test]
+    fn bodies_the_app_was_tested_with_open_in_rust() {
+        assert_eq!(open_fixtures(ANDROID_TS_FIXTURES), 3);
+    }
+
+    /// The bodies ppm-rs made (`write_rs_fixtures`, same file shape as the app's) still open, so the checked-in
+    /// file stays what `scripts/check-web-push-fixture.mjs` and the app's decryptor were shown.
+    #[test]
+    fn bodies_ppm_rs_made_for_the_app_open_with_their_key() {
+        let raw = std::fs::read_to_string(RS_FIXTURES_PATH).expect("run `cargo test write_rs_fixtures -- --ignored` to make it");
+        assert_eq!(open_fixtures(&raw), 3);
+    }
+
+    /// Writes the fixture file in the shape of the app's `ts-web-push-fixtures.json`, from the real `encrypted_ppm`.
+    /// Run: `cargo test --bin ppm-server write_rs_fixtures -- --ignored`. A fresh receiver key each time.
+    #[test]
+    #[ignore]
+    fn write_rs_fixtures() {
+        let (secret, public, auth) = receiver();
+        let chat = json!({"title":"Chat completed · Pixel 7","body":"ppm — Fix the FCM keys\nAll tests pass.","url":"https://ppm.example/project/ppm?openChat=abc","tag":"chat-abc","project":"ppm","sessionId":"abc","providerId":"claude","kind":"done"});
+        let vi = json!({"title":"Cần duyệt","body":"ppm — Bash cần quyền 🔐 “rm -rf build”","url":"/project/ppm?openChat=x","kind":"question"});
+        // Over the budget: what is sent is the cut payload, and the fixture holds that.
+        let big = json!({"title":"Big","body":"あ".repeat(4000),"url":"/"});
+        let cases: Vec<Value> = [("chat", chat), ("vietnamese", vi), ("cut", big)]
+            .into_iter()
+            .map(|(name, payload)| {
+                let ppm = encrypted_ppm(&payload, &public, &auth).unwrap();
+                let plain = crypto::decrypt(&crypto::b64_decode(&ppm), &secret, &auth).unwrap();
+                json!({"name":name,"plaintext":String::from_utf8(plain).unwrap(),"body":ppm})
+            })
+            .collect();
+        let out = json!({"privateKey":b64_encode(&secret.to_bytes()),"p256dh":b64_encode(&public),"auth":b64_encode(&auth),"cases":cases});
+        std::fs::write(RS_FIXTURES_PATH, serde_json::to_string_pretty(&out).unwrap() + "\n").unwrap();
+    }
+
     #[test]
     fn a_pem_is_read_with_literal_backslash_n() {
         assert!(pem_to_pkcs8("-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----").is_err());

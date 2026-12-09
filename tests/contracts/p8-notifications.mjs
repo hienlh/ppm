@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import {Database} from "bun:sqlite";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {createECDH,generateKeyPairSync,randomBytes} from "node:crypto";
+import {b64,openWebPush,receiver} from "./web-push-open.mjs";
 
 const peers=JSON.parse(readFileSync("/scratch/peers.json","utf8"));
 const goodToken="123456789:"+"A".repeat(35);
@@ -375,11 +376,40 @@ async function scenario(label,port,token,peer){
 
     const fcmToken=name=>name+"-"+"t".repeat(40);
     const fcmNames=["ok","gone","badtoken","badother","down","mixed"];
-    for(const name of fcmNames)assert.equal((await call("POST","/api/notifications/push/subscribe",{kind:"fcm",token:fcmToken(name),label:name==="ok"?"  Pixel 7 ":undefined,origin:name==="ok"?"https://ppm.example/x":undefined}))[0],200);
+    // The Pixel 7 sends its Web Push keys with its token (ppm/94). TypeScript on this pin ignores them and sends plain JSON to every
+    // device; ppm-rs encrypts `data.ppm` for it and sends the others a push with no content (docs/deviations.md).
+    const pixelKeys=(()=>{const k=createECDH("prime256v1");k.generateKeys();const auth=randomBytes(16).toString("base64url");
+      return {wire:{p256dh:k.getPublicKey().toString("base64url"),auth},open:receiver(k.getPrivateKey().toString("base64url"),k.getPublicKey().toString("base64url"),auth)};})();
+    for(const name of fcmNames)assert.equal((await call("POST","/api/notifications/push/subscribe",{kind:"fcm",token:fcmToken(name),label:name==="ok"?"  Pixel 7 ":undefined,origin:name==="ok"?"https://ppm.example/x":undefined,keys:name==="ok"?pixelKeys.wire:undefined}))[0],200);
+    // Keys that are there must be good. Only ppm-rs checks them: the pinned TypeScript stores the device and drops the keys.
+    if(label==="rust")for(const keys of [{p256dh:"x",auth:pixelKeys.wire.auth},{p256dh:pixelKeys.wire.p256dh,auth:"y"},{auth:pixelKeys.wire.auth},"keys"]){
+      const [status,body]=await call("POST","/api/notifications/push/subscribe",{kind:"fcm",token:fcmToken("badkeys"),keys});
+      assert.equal(status,400,label+" bad keys "+JSON.stringify(keys)+" "+JSON.stringify(body));
+    }
     const phone=(await devices()).find(d=>d.label==="Pixel 7");
     recd("fcm devices",await devices());
-    recd("fcm resubscribe replaces",await call("POST","/api/notifications/push/subscribe",{kind:"fcm",token:fcmToken("ok")+"2",deviceId:phone.id,label:"Pixel 7",origin:"https://ppm.example"}));
+    recd("fcm resubscribe replaces",await call("POST","/api/notifications/push/subscribe",{kind:"fcm",token:fcmToken("ok")+"2",deviceId:phone.id,label:"Pixel 7",origin:"https://ppm.example",keys:pixelKeys.wire}));
     assert.equal((await devices()).length,fcmNames.length,label+" kept one row per device");
+    // What the device would read from one send, with only what both servers do alike left to compare. The Pixel 7 is the
+    // device with keys: ppm-rs hands it `data.ppm` encrypted (opened here with the Pixel's own key), TypeScript plain, and the
+    // payloads must be the same. Every other device is keyless: TypeScript plain, ppm-rs no content, and never plain.
+    const pixelTokens=[fcmToken("ok"),fcmToken("ok")+"2"];
+    const fcmView=(stage,send)=>{
+      if(!send.data)return send;
+      const {data,...rest}=send, keyed=pixelTokens.includes(send.token);
+      let payload=null;
+      if(label==="ts"){assert(data.ppm&&typeof data.ppm.title==="string",label+" "+stage+" plain payload");payload=data.ppm;}
+      else if(keyed){
+        assert.deepEqual(data.keys,["ppm"],label+" "+stage+" keyed device gets data.ppm only");
+        assert(data.ppmBytes<=3500,label+" "+stage+" data.ppm is "+data.ppmBytes+" bytes");
+        payload=JSON.parse(openWebPush(b64(data.raw),pixelKeys.open).toString("utf8"));
+      }else{
+        assert.deepEqual(data.keys,["generic"],label+" "+stage+" keyless device gets a push with no content");
+        assert.equal(data.ppm,null);assert(!JSON.stringify(send).includes("hello"),label+" "+stage+" leaks no text");
+      }
+      // A cut payload is cut at the encrypted budget on ppm-rs and at the plain one on TypeScript: only that it was cut compares.
+      return {...rest,data:!keyed?"(no readable content)":stage==="fcm cut data"?{title:typeof payload.title,body:typeof payload.body,url:payload.url}:{payload}};
+    };
     const fcmStage=async(name,op,expectedSends,expectedTokens)=>{
       const before=(await fcmSeen()).sends.length, tokensBefore=(await fcmSeen()).tokens.length;
       await notified(name,op);
@@ -389,7 +419,7 @@ async function scenario(label,port,token,peer){
       assert.equal(seen.sends.length-before,expectedSends,label+" "+name+" sends");
       assert.equal(seen.tokens.length-tokensBefore,expectedTokens,label+" "+name+" sign-ins");
       recd(name,{ok:true});
-      recd(name+" sends",seen.sends.slice(before).sort((a,b)=>a.token.localeCompare(b.token)));
+      recd(name+" sends",seen.sends.slice(before).sort((a,b)=>a.token.localeCompare(b.token)).map(send=>fcmView(name,send)));
       recd(name+" sign-ins",seen.tokens.slice(tokensBefore));
     };
     await fcmStage("fcm plain",{title:"hello",body:"b",projectName:"tree"},6,1);

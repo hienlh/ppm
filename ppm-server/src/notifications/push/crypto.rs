@@ -118,6 +118,41 @@ pub fn encrypt(plaintext: &[u8], receiver: &[u8], auth: &[u8], salt: Option<[u8;
     Ok(body)
 }
 
+/// What a receiver does with one body: RFC 8291 §3.4 and RFC 8188, one record. The test seam of every caller
+/// that encrypts; no production code decrypts.
+#[cfg(test)]
+pub fn decrypt(body: &[u8], receiver: &SecretKey, auth: &[u8]) -> Result<Vec<u8>, String> {
+    if body.len() < HEADER_LENGTH + TAG_LENGTH + 1 {
+        return Err("body too short".into());
+    }
+    let (salt, id_len) = (&body[..16], body[20] as usize);
+    if body[16..20] != RECORD_SIZE.to_be_bytes() || id_len != 65 {
+        return Err("not one 4096-byte record from a 65-byte key".into());
+    }
+    let sender = PublicKey::from_sec1_bytes(&body[21..21 + id_len]).map_err(|e| e.to_string())?;
+    let shared = diffie_hellman(receiver.to_nonzero_scalar(), sender.as_affine());
+    let receiver_public = receiver.public_key().to_encoded_point(false);
+    let mut key_info = b"WebPush: info\0".to_vec();
+    key_info.extend_from_slice(receiver_public.as_bytes());
+    key_info.extend_from_slice(&body[21..21 + id_len]);
+    let mut ikm = [0u8; 32];
+    expand(auth, shared.raw_secret_bytes(), &key_info, &mut ikm)?;
+    let (mut key, mut nonce) = ([0u8; 16], [0u8; 12]);
+    expand(salt, &ikm, b"Content-Encoding: aes128gcm\0", &mut key)?;
+    expand(salt, &ikm, b"Content-Encoding: nonce\0", &mut nonce)?;
+    let mut record = Aes128Gcm::new_from_slice(&key)
+        .map_err(|e| e.to_string())?
+        .decrypt(Nonce::from_slice(&nonce), &body[HEADER_LENGTH..])
+        .map_err(|_| "decryption failed".to_owned())?;
+    while record.last() == Some(&0) {
+        record.pop();
+    }
+    if record.pop() != Some(0x02) {
+        return Err("last record is not marked".into());
+    }
+    Ok(record)
+}
+
 /// The application server's key pair. `public_key` is what browsers pass as `applicationServerKey`;
 /// the private half is stored as a JWK, the shape the TypeScript server wrote.
 #[derive(Clone)]

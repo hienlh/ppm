@@ -55,24 +55,33 @@ pub fn parse_subscription(body: &Value) -> Result<WebInput, &'static str> {
     if url.scheme() != "https" {
         return Err("Push endpoint must be https");
     }
-    let p256dh = body["keys"]["p256dh"].as_str().filter(|k| {
-        let d = crypto::b64_decode(k);
-        d.len() == 65 && d[0] == 0x04
-    });
-    let auth = body["keys"]["auth"].as_str().filter(|k| crypto::b64_decode(k).len() == 16);
-    let (Some(p256dh), Some(auth)) = (p256dh, auth) else {
-        return Err(if p256dh.is_none() { "Invalid p256dh key" } else { "Invalid auth secret" });
-    };
-    Ok(WebInput { endpoint: endpoint.to_owned(), p256dh: p256dh.to_owned(), auth: auth.to_owned() })
+    let (p256dh, auth) = parse_keys(&body["keys"])?;
+    Ok(WebInput { endpoint: endpoint.to_owned(), p256dh, auth })
 }
 
 pub struct FcmInput {
     pub token: String,
+    /// The app's Web Push keys (`p256dh`, `auth`), as sent: `data.ppm` is encrypted for them. None: a generic push.
+    pub keys: Option<(String, String)>,
     /// The device's saved subscription id, replaced by this one.
     pub device_id: Option<String>,
 }
 
-/// Check what the Android app posted as `{ kind: "fcm", token, deviceId? }`.
+/// A browser's `keys` as Web Push checks them: `p256dh` an uncompressed P-256 point, `auth` 16 bytes.
+fn parse_keys(keys: &Value) -> Result<(String, String), &'static str> {
+    let p256dh = keys["p256dh"].as_str().filter(|k| {
+        let d = crypto::b64_decode(k);
+        d.len() == 65 && d[0] == 0x04
+    });
+    let auth = keys["auth"].as_str().filter(|k| crypto::b64_decode(k).len() == 16);
+    match (p256dh, auth) {
+        (Some(p), Some(a)) => Ok((p.to_owned(), a.to_owned())),
+        (None, _) => Err("Invalid p256dh key"),
+        _ => Err("Invalid auth secret"),
+    }
+}
+
+/// Check what the Android app posted as `{ kind: "fcm", token, deviceId?, keys?: { p256dh, auth } }`.
 pub fn parse_fcm(body: &Value) -> Result<FcmInput, &'static str> {
     // An FCM registration token is ~160 printable ASCII characters; anything else is not one.
     let token = body["token"].as_str().filter(|t| (20..=4096).contains(&t.len()) && t.bytes().all(|b| (0x21..=0x7e).contains(&b)));
@@ -82,7 +91,12 @@ pub fn parse_fcm(body: &Value) -> Result<FcmInput, &'static str> {
         Value::String(_) => {}
         _ => return Err("deviceId must be a string"),
     }
-    Ok(FcmInput { token: token.to_owned(), device_id: body["deviceId"].as_str().filter(|d| !d.is_empty()).map(str::to_owned) })
+    // `keys` is optional (an app older than the encryption sends none); once there, it has to be good.
+    let keys = match &body["keys"] {
+        Value::Null => None,
+        keys => Some(parse_keys(keys)?),
+    };
+    Ok(FcmInput { token: token.to_owned(), keys, device_id: body["deviceId"].as_str().filter(|d| !d.is_empty()).map(str::to_owned) })
 }
 
 /// The URL a click opens, for a browser that subscribed from `origin`.
@@ -266,7 +280,11 @@ fn warn_changed(label: &str, id: &str, before: Option<&str>, now: &str, what: &s
 
 async fn deliver_fcm(target: StoreTarget<'_>, sub: &store::Fcm, message: &Message, config: Option<&fcm::Config>, tunnel_url: Option<&str>) -> Outcome {
     let url = if sub.origin.is_empty() { message.path.clone() } else { target_url(&sub.origin, &message.path, tunnel_url) };
-    match fcm::send(config, &sub.token, &payload_for(message, &url)).await {
+    let keys = match (&sub.p256dh, &sub.auth) {
+        (Some(p), Some(a)) => Some((crypto::b64_decode(p), crypto::b64_decode(a))),
+        _ => None,
+    };
+    match fcm::send(config, &sub.token, &payload_for(message, &url), keys.as_ref().map(|(p, a)| (p.as_slice(), a.as_slice()))).await {
         fcm::Sent::Removed(status) => {
             forget(target, &sub.id).await;
             log_info!("web-push", "Firebase device removed (HTTP {status}): \"{}\" id={}", sub.label, sub.id);
@@ -371,6 +389,25 @@ mod tests {
         assert_eq!(parse_fcm(&json!({"token":"has space inside it.."})).err().unwrap(), "Missing or invalid FCM token");
         assert_eq!(parse_fcm(&json!({"token":"t".repeat(20),"deviceId":3})).err().unwrap(), "deviceId must be a string");
         assert_eq!(parse_fcm(&json!({"token":"t".repeat(20),"deviceId":""})).ok().unwrap().device_id, None);
+    }
+    #[test]
+    fn an_fcm_registration_may_carry_the_apps_keys_and_they_are_checked_like_a_browsers() {
+        let token = "t".repeat(20);
+        let with = |keys: Value| json!({"token":token,"keys":keys});
+        let err = |v: Value| parse_fcm(&v).err().unwrap();
+        // None, or null: the old app, which gets a generic push.
+        assert!(parse_fcm(&json!({"token":token})).unwrap().keys.is_none());
+        assert!(parse_fcm(&json!({"token":token,"keys":null})).unwrap().keys.is_none());
+        let (p, a) = (key(65, 4), key(16, 1));
+        let kept = parse_fcm(&with(json!({"p256dh":p,"auth":a}))).unwrap();
+        assert_eq!(kept.keys, Some((p.clone(), a.clone())));
+        assert_eq!(err(with(json!({"p256dh":key(65, 3),"auth":a}))), "Invalid p256dh key");
+        assert_eq!(err(with(json!({"p256dh":key(64, 4),"auth":a}))), "Invalid p256dh key");
+        assert_eq!(err(with(json!({"auth":a}))), "Invalid p256dh key");
+        assert_eq!(err(with(json!({"p256dh":p,"auth":key(15, 1)}))), "Invalid auth secret");
+        assert_eq!(err(with(json!({"p256dh":p}))), "Invalid auth secret");
+        assert_eq!(err(with(json!("keys"))), "Invalid p256dh key");
+        assert_eq!(err(with(json!([]))), "Invalid p256dh key");
     }
     #[test]
     fn a_click_opens_the_path_on_the_origin_the_device_subscribed_from() {
