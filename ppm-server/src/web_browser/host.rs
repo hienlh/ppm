@@ -168,7 +168,9 @@ impl HeldInput {
 }
 
 const LINK_WINDOW_MS: i64 = 2000;
-const SCROLL_TARGET_FPS: f64 = 12.0;
+/// Below this many full-size pictures a second while scrolling, the picture is made smaller.
+/// TS uses 12; 8 keeps the full picture on more links (ppm/90).
+const SCROLL_TARGET_FPS: f64 = 8.0;
 
 #[derive(Default)]
 pub(crate) struct LinkMonitor {
@@ -585,7 +587,7 @@ impl WebBrowserState {
             g.idle_stop_minutes = settings.idle_stop_minutes;
             g.auto_fps = settings.auto_fps;
             g.fps_cap = settings.fps_cap;
-            g.jpeg_quality = settings.jpeg_quality;
+            g.jpeg_quality = settings.stream_jpeg_quality();
             g.max_tabs = settings.max_tabs;
             let tabs: Vec<TabInfo> = g.tabs.iter().map(|t| t.info.clone()).collect();
             let hello = json!({
@@ -731,7 +733,7 @@ impl WebBrowserState {
         g.idle_stop_minutes = settings.idle_stop_minutes;
         g.auto_fps = settings.auto_fps;
         g.fps_cap = settings.fps_cap;
-        g.jpeg_quality = settings.jpeg_quality;
+        g.jpeg_quality = settings.stream_jpeg_quality();
         g.max_tabs = settings.max_tabs;
         if let Some(egress) = &g.egress {
             let devtools_port = g.chrome.as_ref().and_then(|c| c.devtools_port);
@@ -822,7 +824,7 @@ impl WebBrowserState {
             g.idle_stop_minutes = settings.idle_stop_minutes;
             g.auto_fps = settings.auto_fps;
             g.fps_cap = settings.fps_cap;
-            g.jpeg_quality = settings.jpeg_quality;
+            g.jpeg_quality = settings.stream_jpeg_quality();
             g.max_tabs = settings.max_tabs;
         }
         self.set_state("starting", None);
@@ -1700,11 +1702,9 @@ impl WebBrowserState {
         if new_viewer {
             apply_viewport(&cdp, &sid, vp).await;
         }
-        let scale = if pacer_scale < 1.0 {
-            pacer_scale
-        } else {
-            vp.dpr.min(2.0)
-        };
+        // Device pixels per CSS pixel: the viewer's, up to Chrome's own scale, times the pacer's
+        // reduction while scrolling over a slow link.
+        let scale = vp.dpr.min(super::cdp::MAX_PICTURE_DPR) * pacer_scale;
         let _ = cdp
             .send(
                 "Page.startScreencast",
@@ -2404,7 +2404,8 @@ async fn apply_viewport(cdp: &Arc<CdpConnection>, sid: &str, vp: Viewport) {
             json!({
                 "width": vp.css_width,
                 "height": vp.css_height,
-                "deviceScaleFactor": vp.dpr,
+                // Rendering finer than the picture can carry costs Chrome for nothing.
+                "deviceScaleFactor": vp.dpr.min(super::cdp::MAX_PICTURE_DPR),
                 "mobile": vp.mobile,
             }),
             Some(sid),

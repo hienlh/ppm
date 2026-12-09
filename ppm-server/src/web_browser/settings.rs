@@ -11,7 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const AUTO_FPS_CAP: i64 = 30;
+/// Ceiling of the Auto picture mode. Chrome renders up to 60; the viewer's acks still pace it down
+/// on a slower link (ppm/90).
+pub const AUTO_FPS_CAP: i64 = 60;
+/// JPEG quality of the Auto picture mode, whatever `jpeg_quality` holds: 55 smeared text. Auto owns
+/// quality as it owns the pace; the fixed presets keep their own (ppm/90).
+pub const AUTO_JPEG_QUALITY: i64 = 72;
 const NONCE_TTL: Duration = Duration::from_secs(30);
 
 const PUBLIC_HEADERS: [&str; 6] = [
@@ -67,6 +72,14 @@ impl WebBrowserSettings {
             AUTO_FPS_CAP
         } else {
             self.fps_cap
+        }
+    }
+
+    pub fn stream_jpeg_quality(&self) -> i64 {
+        if self.auto_fps {
+            AUTO_JPEG_QUALITY
+        } else {
+            self.jpeg_quality
         }
     }
 

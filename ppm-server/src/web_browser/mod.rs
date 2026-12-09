@@ -838,7 +838,7 @@ mod tests {
         assert_eq!(link.link_fps(1100), None);
         assert_eq!(host::choose_scale(true, link.link_fps(1100), 30.0), 1.0);
 
-        // Slow limited link (~4 fps): 4 / 0.57 = 7.0 < 12 -> scale 0.5 while moving, 1.0 when still
+        // Slow limited link (~4 fps): 4 / 0.57 = 7.0 < 8 -> scale 0.5 while moving, 1.0 when still
         link.reset();
         link.on_viewer_limited(1000);
         link.on_viewer_ack(1000);
@@ -849,7 +849,9 @@ mod tests {
         assert_eq!(host::choose_scale(true, Some(fps), 30.0), 0.5);
         assert_eq!(host::choose_scale(false, Some(fps), 30.0), 1.0);
 
-        // Medium limited link (~8 fps): 8 / 0.57 = 14.0 >= 12 -> scale 0.75
-        assert_eq!(host::choose_scale(true, Some(8.0), 30.0), 0.75);
+        // ppm/90 loosened the target from 12 to 8: an 8 fps link keeps the full picture (TS: 0.75),
+        // a 5 fps one goes to 0.75 (5 / 0.57 = 8.8 >= 8).
+        assert_eq!(host::choose_scale(true, Some(8.0), 30.0), 1.0);
+        assert_eq!(host::choose_scale(true, Some(5.0), 30.0), 0.75);
     }
 }
