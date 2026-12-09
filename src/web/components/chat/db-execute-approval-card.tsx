@@ -4,6 +4,9 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api-client";
 import { DB_TYPE_LABELS } from "../../../shared/db-types";
 import { selfCommitNote, type DbApprovalAnswer, type DbExecuteApprovalInput } from "../../../shared/db-ai-tools";
+import { cn } from "@/lib/utils";
+import { APPROVAL_BUTTON } from "./approval-card";
+import { ApprovalActions, CappedBlock } from "./approval-card-long-content";
 
 /**
  * The prompt for a change the AI asked to make with `db_execute`: the connection, the AI's reason
@@ -33,7 +36,7 @@ export function DbExecuteApprovalCard({ requestId, input }: { requestId: string;
   };
 
   return (
-    <div className="rounded-lg border-2 border-warning/40 bg-warning/10 p-3 space-y-2 select-text">
+    <div className="rounded-lg border-2 border-warning/40 bg-warning/10 p-3 space-y-2 select-text" data-db-execute-approval="">
       <div className="flex items-center gap-2 text-warning text-sm font-medium">
         <ShieldAlert className="size-4" />
         <span>Approve a database change</span>
@@ -48,53 +51,60 @@ export function DbExecuteApprovalCard({ requestId, input }: { requestId: string;
         )}
       </div>
       {input.reason && <p className="text-xs text-text-primary whitespace-pre-wrap">{input.reason}</p>}
-      <pre className="text-xs font-mono text-text-secondary overflow-auto max-h-64 whitespace-pre-wrap break-all bg-background rounded p-2 border border-border">
+      <CappedBlock
+        text={input.sql}
+        className="text-xs font-mono text-text-secondary whitespace-pre-wrap break-all bg-background rounded p-2 border border-border"
+        capClassName="max-h-64 overflow-auto"
+      >
         {input.sql}
-      </pre>
+      </CappedBlock>
       <p className="text-[11px] text-text-subtle">
         Runs once, in one transaction.
         {input.expectedRows != null && ` Rolled back unless exactly ${input.expectedRows} row${input.expectedRows === 1 ? "" : "s"} change.`}
       </p>
       {selfCommit && <p className="text-[11px] text-warning">{selfCommit}</p>}
-      <form
-        className="flex flex-col gap-2 md:flex-row md:items-center"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (canApprove) void answer(true);
-        }}
-      >
-        {input.passwordRequired && (
-          <Input
-            type="password"
-            autoComplete="current-password"
-            placeholder="PPM password"
-            aria-label="PPM password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            aria-invalid={!!error}
-            disabled={busy}
-            className="h-11 md:h-8 md:max-w-56"
-          />
-        )}
-        <div className="flex gap-2">
-          <button
-            type="submit"
-            disabled={!canApprove}
-            className="flex-1 md:flex-none h-11 md:h-8 px-4 rounded bg-warning text-white text-xs font-medium hover:bg-warning/80 transition-colors disabled:opacity-50"
-          >
-            Run once
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void answer(false)}
-            className="flex-1 md:flex-none h-11 md:h-8 px-4 rounded border border-border text-text-primary text-xs font-medium hover:bg-panel-2 transition-colors disabled:opacity-50"
-          >
-            Decline
-          </button>
-        </div>
-      </form>
-      {error && <p className="text-xs text-error">{error}</p>}
+      {/* The password and the answers stay in view however long the SQL is. */}
+      <ApprovalActions>
+        <form
+          className="flex flex-col gap-2 md:flex-row md:items-center"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (canApprove) void answer(true);
+          }}
+        >
+          {input.passwordRequired && (
+            <Input
+              type="password"
+              autoComplete="current-password"
+              placeholder="PPM password"
+              aria-label="PPM password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              aria-invalid={!!error}
+              disabled={busy}
+              className="h-11 md:h-8 md:max-w-56"
+            />
+          )}
+          <div className="flex gap-2">
+            <button
+              type="submit"
+              disabled={!canApprove}
+              className={cn(APPROVAL_BUTTON, "bg-warning text-white can-hover:hover:bg-warning/80")}
+            >
+              Run once
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void answer(false)}
+              className={cn(APPROVAL_BUTTON, "border border-border text-text-primary can-hover:hover:bg-panel-2")}
+            >
+              Decline
+            </button>
+          </div>
+        </form>
+        {error && <p className="text-xs text-error">{error}</p>}
+      </ApprovalActions>
     </div>
   );
 }
