@@ -27,3 +27,6 @@ spikes/
 
 # Design-mode canvases (designs/<slug>/) - local reference, not for commit
 designs/
+
+# Marker `ppm upgrade --from-local` writes for the moment it packs a dev build
+/dev-build.json

@@ -53,9 +53,11 @@ async function devChannelCmd(options: UpgradeOptions): Promise<void> {
       console.error(`  ✗  Dev build not installed: ${r.error}`);
       process.exit(1);
     }
-    console.log(`  ✓  Installed dev build ${shortCommit(r.value)} (${r.value.branch}, on top of v${r.value.baseVersion})`);
+    const { build, notes } = r.value;
+    console.log(`  ✓  Installed dev build ${shortCommit(build)} (${build.branch}, on top of v${build.baseVersion})`);
+    for (const note of notes) console.log(`     ${note}`);
     console.log("     Back to the release: ppm upgrade --rollback");
-    await restartIntoInstalled(`dev build ${shortCommit(r.value)} from ${r.value.branch}`);
+    await restartIntoInstalled(`dev build ${shortCommit(build)} from ${build.branch}`);
     return;
   }
 

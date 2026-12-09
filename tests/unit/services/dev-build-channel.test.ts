@@ -95,11 +95,11 @@ describe("nextDevChannelState", () => {
   const now = new Date("2026-12-09T01:00:00Z");
   test("a release running now is what to come back to", () => {
     expect(nextDevChannelState(null, { version: "0.27.0-beta.4", isDevBuild: false, schemaVersion: 90 }, now))
-      .toEqual({ rollbackVersion: "0.27.0-beta.4", rollbackSchemaVersion: 90, since: now.toISOString() });
+      .toEqual({ rollbackVersion: "0.27.0-beta.4", rollbackSchemaVersion: 90, since: now.toISOString(), maxDevSchemaVersion: null });
   });
 
   test("a dev build running now keeps the release recorded before it", () => {
-    const kept = { rollbackVersion: "0.26.39", rollbackSchemaVersion: 88, since: "x" };
+    const kept = { rollbackVersion: "0.26.39", rollbackSchemaVersion: 88, since: "x", maxDevSchemaVersion: 91 };
     expect(nextDevChannelState(kept, { version: "0.27.0-beta.4", isDevBuild: true, schemaVersion: 92 }, now)).toBe(kept);
     expect(nextDevChannelState(null, { version: "0.27.0-beta.4", isDevBuild: true, schemaVersion: 92 }, now)).toBeNull();
   });
@@ -116,8 +116,9 @@ describe("installFromLocal", () => {
     const r = await installFromLocal(checkout, env(run));
     expect(r.ok).toBe(true);
     if (!r.ok) return;
-    expect(r.value.commit).toBe(COMMIT);
-    expect(r.value.schemaVersion).toBe(92);
+    expect(r.value.build.commit).toBe(COMMIT);
+    expect(r.value.build.schemaVersion).toBe(92);
+    expect(r.value.notes).toEqual([]);
 
     const lines = calls.map((c) => c.cmd.slice(1).join(" "));
     // Dependencies are present (a link, maybe): never reinstalled.
@@ -129,16 +130,39 @@ describe("installFromLocal", () => {
 
     expect(calls.find((c) => c.cmd.includes("pack"))?.markerPresent).toBe(true);
     expect(existsSync(resolve(checkout, DEV_BUILD_FILE))).toBe(false);
-    expect(readDevChannelState(ppmDir)).toMatchObject({ rollbackVersion: "0.27.0-beta.4", rollbackSchemaVersion: 90 });
+    expect(readDevChannelState(ppmDir)).toMatchObject({ rollbackVersion: "0.27.0-beta.4", rollbackSchemaVersion: 90, maxDevSchemaVersion: 92 });
+    expect(existsSync(resolve(ppmDir, DEV_BUILDS_DIR, ".lock"))).toBe(false);
     expect(readdirSync(resolve(ppmDir, DEV_BUILDS_DIR)).filter((f) => f.endsWith(".tgz"))).toHaveLength(1);
   });
 
   test("a second dev build keeps the release recorded by the first", async () => {
     writeFileSync(resolve(pkgRoot, DEV_BUILD_FILE), JSON.stringify(marker({ commit: "aaaaaaaaaaaa" })));
-    writeDevChannelState(ppmDir, { rollbackVersion: "0.26.39", rollbackSchemaVersion: 88, since: "x" });
+    writeDevChannelState(ppmDir, { rollbackVersion: "0.26.39", rollbackSchemaVersion: 88, since: "x", maxDevSchemaVersion: 94 });
+    const { run } = fakeRunner({ onInstall: installsMarker() });
+    const r = await installFromLocal(checkout, env(run));
+    expect(r.ok).toBe(true);
+    expect(readDevChannelState(ppmDir)).toMatchObject({ rollbackVersion: "0.26.39", maxDevSchemaVersion: 94 });
+    // The database is already at v94 from an earlier build; this one knows v92.
+    expect(r.ok && r.value.notes.join(" ")).toContain("schema v94");
+  });
+
+  test("refuses while another dev-channel command holds the lock, and takes over a dead one's", async () => {
+    mkdirSync(resolve(ppmDir, DEV_BUILDS_DIR), { recursive: true });
+    const lock = resolve(ppmDir, DEV_BUILDS_DIR, ".lock");
+    const holder = Bun.spawn({ cmd: [process.execPath, "-e", "setTimeout(() => {}, 20000)"] });
+    try {
+      writeFileSync(lock, String(holder.pid));
+      const { run, calls } = fakeRunner({ onInstall: installsMarker() });
+      const r = await installFromLocal(checkout, env(run));
+      expect(r.ok ? "" : r.error).toContain(`pid ${holder.pid}`);
+      expect(calls).toHaveLength(0);
+      expect(existsSync(lock)).toBe(true);
+    } finally {
+      holder.kill();
+      await holder.exited;
+    }
     const { run } = fakeRunner({ onInstall: installsMarker() });
     expect((await installFromLocal(checkout, env(run))).ok).toBe(true);
-    expect(readDevChannelState(ppmDir)?.rollbackVersion).toBe("0.26.39");
   });
 
   test("installs dependencies only when the checkout has none", async () => {
@@ -198,7 +222,7 @@ describe("rollbackToRelease", () => {
 
   test("reinstalls the recorded release, notes a newer schema, and forgets the dev channel", async () => {
     writeFileSync(resolve(pkgRoot, DEV_BUILD_FILE), JSON.stringify(marker({ schemaVersion: 92 })));
-    writeDevChannelState(ppmDir, { rollbackVersion: "0.27.0-beta.4", rollbackSchemaVersion: 90, since: "x" });
+    writeDevChannelState(ppmDir, { rollbackVersion: "0.27.0-beta.4", rollbackSchemaVersion: 90, since: "x", maxDevSchemaVersion: null });
     mkdirSync(resolve(ppmDir, DEV_BUILDS_DIR));
     writeFileSync(resolve(ppmDir, DEV_BUILDS_DIR, "ppm-dev-b511919e6-1.tgz"), "tgz");
     const { run, calls } = fakeRunner({ onInstall: installsRelease("0.27.0-beta.4") });
@@ -210,6 +234,7 @@ describe("rollbackToRelease", () => {
     if (!r.ok) return;
     expect(r.value.version).toBe("0.27.0-beta.4");
     expect(r.value.schemaNote).toContain("schema v92");
+    expect(r.value.schemaNote).toContain("v91–v92");
     expect(readDevChannelState(ppmDir)).toBeNull();
     expect(readdirSync(resolve(ppmDir, DEV_BUILDS_DIR))).toHaveLength(0);
     expect(readDevBuildMarker(pkgRoot)).toBeNull();
@@ -217,19 +242,27 @@ describe("rollbackToRelease", () => {
 
   test("no schema note when the dev build added no migration", async () => {
     writeFileSync(resolve(pkgRoot, DEV_BUILD_FILE), JSON.stringify(marker({ schemaVersion: 90 })));
-    writeDevChannelState(ppmDir, { rollbackVersion: "0.27.0-beta.4", rollbackSchemaVersion: 90, since: "x" });
+    writeDevChannelState(ppmDir, { rollbackVersion: "0.27.0-beta.4", rollbackSchemaVersion: 90, since: "x", maxDevSchemaVersion: 90 });
     const { run } = fakeRunner({ onInstall: installsRelease("0.27.0-beta.4") });
     const r = await rollbackToRelease(undefined, env(run));
     expect(r.ok && r.value.schemaNote).toBeNull();
   });
 
-  test("on a release, there is nothing to roll back and a stale record is dropped", async () => {
-    writeDevChannelState(ppmDir, { rollbackVersion: "0.26.39", rollbackSchemaVersion: 88, since: "x" });
+  test("on a release, there is nothing to roll back, and the record stays for a half-finished install", async () => {
+    writeDevChannelState(ppmDir, { rollbackVersion: "0.26.39", rollbackSchemaVersion: 88, since: "x", maxDevSchemaVersion: null });
     const { run, calls } = fakeRunner();
     const r = await rollbackToRelease(undefined, env(run));
-    expect(r.ok ? "" : r.error).toContain("not a dev build");
+    expect(r.ok ? "" : r.error).toContain("ppm upgrade --rollback 0.26.39");
     expect(calls).toHaveLength(0);
-    expect(readDevChannelState(ppmDir)).toBeNull();
+    expect(readDevChannelState(ppmDir)?.rollbackVersion).toBe("0.26.39");
+  });
+
+  test("the schema note counts the highest schema any dev build reached, not just the last one", async () => {
+    writeFileSync(resolve(pkgRoot, DEV_BUILD_FILE), JSON.stringify(marker({ schemaVersion: 90 })));
+    writeDevChannelState(ppmDir, { rollbackVersion: "0.27.0-beta.4", rollbackSchemaVersion: 90, since: "x", maxDevSchemaVersion: 93 });
+    const { run } = fakeRunner({ onInstall: installsRelease("0.27.0-beta.4") });
+    const r = await rollbackToRelease(undefined, env(run));
+    expect(r.ok && r.value.schemaNote).toContain("v91–v93");
   });
 
   test("a named version is checked before anything runs", async () => {

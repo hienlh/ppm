@@ -117,6 +117,9 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   git status --short >&2
   refuse "working tree has uncommitted tracked changes — commit or stash first."
 fi
+# A dev build's marker left by an interrupted `ppm upgrade --from-local` is untracked, so the check
+# above misses it, and npm would ship it: every install would then call itself a dev build.
+[ ! -e dev-build.json ] || refuse "dev-build.json is in this checkout (left by ppm upgrade --from-local) — delete it first."
 
 # Guard the concurrent multi-device release race: never release while behind,
 # never tag commits the remote has not seen.

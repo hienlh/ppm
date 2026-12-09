@@ -624,7 +624,7 @@ ppm config set update_channel stable
 @hienlh/ppm`), a fix committed in a local checkout can run without waiting for a release:
 
 ```bash
-ppm upgrade --from-local ~/ppm        # build that checkout, install it, restart PPM into it
+ppm upgrade --from-local <checkout>   # build that checkout, install it, restart PPM into it
 ppm upgrade --rollback                # back to the release it replaced
 ppm upgrade --rollback 0.27.0-beta.4  # or to a version you name
 ```
@@ -638,12 +638,16 @@ ppm upgrade --rollback 0.27.0-beta.4  # or to a version you name
   branch, build time and the rollback command. `/api/upgrade` carries the same as `devBuild`.
 - The release to return to is recorded in `<ppm dir>/dev-channel.json` before the first dev
   build goes in, and kept across later ones. `--rollback` reinstalls it with `--force` (a dev
-  build carries its base version, so a plain install would leave its files). If the dev build
-  migrated the database past what the release knows, the release runs on it as is and the command
-  says which `ppm restore` snapshot puts it back.
+  build carries its base version, so a plain install would leave its files).
+- The database never goes back down. The highest schema any dev build reached is recorded, and
+  both a later dev build and `--rollback` say when the database is past what they know: they still
+  start, but a later release skips any migration under those numbers. Unless those migrations are
+  on main and will ship unchanged, `ppm restore` the snapshot taken before them.
+- One dev-channel command runs at a time (`<ppm dir>/dev-builds/.lock`). `release.sh` refuses a
+  checkout that still holds a `dev-build.json`, which an interrupted pack could leave behind.
 - A release that predates this command cannot run it: start the first dev build with the
-  checkout's own CLI, `bun ~/ppm/src/index.ts upgrade --from-local ~/ppm`. The target is always
-  the Bun global install (`$BUN_INSTALL_GLOBAL_DIR`, else `~/.bun/install/global`).
+  checkout's own CLI, `bun <checkout>/src/index.ts upgrade --from-local <checkout>`. The target is
+  always the Bun global install (`$BUN_INSTALL_GLOBAL_DIR`, else `~/.bun/install/global`).
 - On Windows it refuses a Bun older than 1.4.4, which leaks memory in every long-lived process.
 
 Config carries over — `~/.ppm/ppm.db` is untouched by an upgrade. Back it up first if you want a

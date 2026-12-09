@@ -16,6 +16,11 @@ export interface DevChannelState {
   rollbackSchemaVersion: number | null;
   /** When the first dev build replaced it. */
   since: string;
+  /**
+   * The highest schema any dev build since then migrated the database to. The database never goes
+   * back down by itself, so a later build or the release may run on a schema newer than it knows.
+   */
+  maxDevSchemaVersion: number | null;
 }
 
 /** A published version npm can install: `1.2.3` or `1.2.3-beta.4`. Nothing that could name a path or a tag. */
@@ -37,6 +42,7 @@ export function readDevChannelState(ppmDir: string): DevChannelState | null {
       rollbackVersion: raw.rollbackVersion,
       rollbackSchemaVersion: typeof raw.rollbackSchemaVersion === "number" ? raw.rollbackSchemaVersion : null,
       since: typeof raw.since === "string" ? raw.since : "",
+      maxDevSchemaVersion: typeof raw.maxDevSchemaVersion === "number" ? raw.maxDevSchemaVersion : null,
     };
   } catch {
     return null;
@@ -64,5 +70,5 @@ export function nextDevChannelState(
 ): DevChannelState | null {
   if (running.isDevBuild) return existing;
   if (!isInstallableVersion(running.version)) return existing;
-  return { rollbackVersion: running.version, rollbackSchemaVersion: running.schemaVersion, since: now.toISOString() };
+  return { rollbackVersion: running.version, rollbackSchemaVersion: running.schemaVersion, since: now.toISOString(), maxDevSchemaVersion: null };
 }
