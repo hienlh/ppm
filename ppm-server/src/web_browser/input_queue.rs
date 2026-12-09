@@ -222,7 +222,8 @@ mod tests {
             .collect();
         assert_eq!(
             kinds,
-            ["move0.2", "clicktrue", "move0.3", "clickfalse", "wheel10", "move0.4", "wheel10", "text", "wheel10"]
+            // The two wheels around move0.4 are one run of wheels and moves: they merge.
+            ["move0.2", "clicktrue", "move0.3", "clickfalse", "wheel20", "move0.4", "text", "wheel10"]
         );
     }
 
