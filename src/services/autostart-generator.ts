@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
+import { windowsCommandLine } from "./windows-command-line-quote.ts";
 
 export interface AutoStartConfig {
   port: number;
@@ -202,10 +203,14 @@ export function buildWatchdogCommand(): string[] {
 /** Bumped whenever the task's definition changes; a task registered by an older one is re-registered. */
 export const WINDOWS_TASK_VERSION = 2;
 
-/** Windows VBScript wrapper: runs the watchdog check hidden (no console window flashes every 2 minutes). */
+/**
+ * Windows VBScript wrapper: runs the watchdog check hidden (no console window flashes every 2 minutes).
+ * Each argument is quoted for the child: an npm install under a user name with a space puts
+ * `index.ts` at `C:\Users\Games Room\…`, which unquoted reached bun as `C:\Users\Games`.
+ */
 export function generateVbsWrapper(cmd: string[] = buildWatchdogCommand()): string {
   const exe = cmd[0]!;
-  const args = cmd.slice(1).join(" ");
+  const args = windowsCommandLine(cmd.slice(1));
   return `Set objShell = CreateObject("WScript.Shell")
 objShell.Run """${exe.replace(/\\/g, "\\\\")}""` +
     ` ${args.replace(/"/g, '""')}", 0, False
