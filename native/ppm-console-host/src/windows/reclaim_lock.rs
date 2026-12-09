@@ -39,13 +39,19 @@ static MARKER: OnceLock<PathBuf> = OnceLock::new();
 struct State {
     /// The session a lock is owed for (a reclaim moved it, and it was not seen locked since).
     owed: Option<u32>,
+    /// When it became owed: a session Windows is still moving can take a while to show.
+    owed_since: Option<Instant>,
     /// A watch thread is running.
     watching: bool,
     /// Bumped by every reclaim, so a watch that finishes can tell a newer reclaim came meanwhile.
     generation: u64,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { owed: None, watching: false, generation: 0 });
+static STATE: Mutex<State> = Mutex::new(State { owed: None, owed_since: None, watching: false, generation: 0 });
+
+/// How long a moved session may take to show on the console before an empty sign-in screen there
+/// means there is nothing of it to lock.
+const SHOWS_WITHIN: Duration = Duration::from_secs(120);
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -55,6 +61,7 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// or removed is said in the log, since a crash would then lose the lock, or lock for nothing.
 fn set_owed(st: &mut State, owed: Option<u32>, log: &dyn Fn(&str)) {
     st.owed = owed;
+    st.owed_since = owed.map(|_| Instant::now());
     let Some(m) = MARKER.get() else { return };
     let result = match owed {
         Some(session) => std::fs::write(m, format!("session={session} boot={}\n", boot_minute())),
@@ -84,21 +91,28 @@ pub fn init(marker: PathBuf, log: &dyn Fn(&str)) -> Option<u32> {
         log("the owed-lock marker is from another Windows start or another session: dropped");
         set_owed(&mut state(), None, log);
     } else {
-        state().owed = owed;
+        let mut st = state();
+        st.owed = owed;
+        st.owed_since = Some(Instant::now());
     }
     owed
 }
 
-/// What the machine's own screen shows, for the session `owed`: anything but that session on the
-/// console (nobody, another session, Windows switching) has nothing of it to lock.
+/// What the machine's own screen shows, for the session `owed`. Nothing of it to lock when its
+/// user is signed out, or another user's session is on the console, or (after `SHOWS_WITHIN`) the
+/// console shows anything else. Before that, an empty sign-in screen may only mean Windows is still
+/// moving the session there: read again later, as an unlocked console would be.
 fn console_lock(owed: u32) -> ConsoleLock {
+    let still_moving = state().owed_since.is_some_and(|t| t.elapsed() < SHOWS_WITHIN);
     match console_session() {
         Some(s) if s == owed && user_signed_in(s) => match session_locked(s) {
             Some(true) => ConsoleLock::Locked,
             _ => ConsoleLock::Unlocked,
         },
-        // Windows switching the console: read again later, as an unlocked console would be.
+        _ if !user_signed_in(owed) => ConsoleLock::Nobody,
+        // Windows switching the console: read again later.
         None => ConsoleLock::Unlocked,
+        Some(s) if !user_signed_in(s) && still_moving => ConsoleLock::Unlocked,
         _ => ConsoleLock::Nobody,
     }
 }
