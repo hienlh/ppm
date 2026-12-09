@@ -316,12 +316,17 @@ pub fn serve(cfg: RelayPipeConfig, gate: Arc<Gatekeeper>, screen: Arc<dyn Screen
                 // A viewer that announced a reclaim sends it first, whether or not anything is left
                 // to bring back by now (someone may have signed in at the machine meanwhile).
                 let host = ConsoleReclaim { session: reclaim_target, client: client.clone() };
-                let Some((g, moved)) = take_reclaim(&mut link, grant, &gate, &*clock, &*log, &RECLAIMS, &host) else { return };
-                grant = g;
+                let (g, moved) = take_reclaim(&mut link, grant, &gate, &*clock, &*log, &RECLAIMS, &host);
                 if moved {
-                    // The real screen is unlocked now: it is locked again once nobody watches it.
-                    reclaim_lock::start_lock_watch(gate.clone(), screen.clone(), clock.clone(), stopping.clone(), log.clone(), LOCK_AFTER_UNWATCHED);
+                    // Windows was asked to move the session, so the real screen may be unlocked now,
+                    // even if it showed too late for this connection: it is locked again once nobody
+                    // watches it.
+                    if let Some(session) = reclaim_target {
+                        reclaim_lock::start_lock_watch(session, gate.clone(), screen.clone(), clock.clone(), stopping.clone(), log.clone(), LOCK_AFTER_UNWATCHED);
+                    }
                 }
+                let Some(g) = g else { return };
+                grant = g;
                 // Whoever is at the console now must still be this client's user.
                 if !host.client_at_console() {
                     log("relay: refused a client that is not the console user");

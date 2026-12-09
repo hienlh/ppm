@@ -334,8 +334,12 @@ Audio header, 16 bytes: `codec u8` (1 = Opus, 48 kHz) · `channels u8` · `reser
   again every 3 s until Windows reports the session locked (a lock asked while UAC or the
   Ctrl+Alt+Del screen is up is dropped), for up to 30 minutes. A stopping service locks before it
   ends its worker, and a lock still owed when the service ended (a crash, an update) is kept in
-  `state\reclaim-lock-owed` and paid at the next start, at once. Only after a reclaim that moved a
-  session (owner's decision, 09/12).
+  `state\reclaim-lock-owed` (with the session and when Windows started, so a reboot drops it) and
+  paid at the next start, at once. A lock is owed from the moment Windows is asked to move the
+  session, even if it shows too late for the viewer's connection, and only for that session.
+  Windows can still report the session locked as the RDP disconnect left it, so a "locked" reading
+  counts only after an "unlocked" one was seen, or after two lock requests and 10 s of "locked".
+  Only after a reclaim (owner's decision, 09/12).
 - Relay off in the service's config → `bye{reason:"relay-disabled"}` right after `hello`.
 
 ## 5. Control pipe (PPM ↔ service, not the viewer)

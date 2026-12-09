@@ -158,10 +158,10 @@ pub fn run(signal: &StopSignal, launched: bool) -> StopReason {
     let supervisor = std::thread::spawn(move || worker_link::supervise(e, h, s));
     // The last run ended with a console a reclaim unlocked and no lock seen since (a crash or an
     // update in between): lock it now, without waiting for anyone to leave.
-    if reclaim_lock::init(paths.state_file("reclaim-lock-owed")) {
+    if let Some(session) = reclaim_lock::init(paths.state_file("reclaim-lock-owed"), &log::line) {
         log::line("the last run left the console a reclaim unlocked: locking it");
         let s = signal.clone();
-        reclaim_lock::start_lock_watch(gate.clone(), Arc::new(hub.clone()), Arc::new(unix_now_ms), Arc::new(move || s.is_stopped()), Arc::new(|l: &str| log::line(l)), Duration::ZERO);
+        reclaim_lock::start_lock_watch(session, gate.clone(), Arc::new(hub.clone()), Arc::new(unix_now_ms), Arc::new(move || s.is_stopped()), Arc::new(|l: &str| log::line(l)), Duration::ZERO);
     }
 
     if cfg.relay {

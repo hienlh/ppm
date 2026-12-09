@@ -134,16 +134,29 @@ pub enum WatchEnd {
     GaveUp,
 }
 
+/// How long a "locked" reading must hold, after the lock was sent twice, before it is believed
+/// when no "unlocked" reading was ever seen (see `watch_until_unwatched`).
+pub const LOCKED_BELIEVED_AFTER: Duration = Duration::from_secs(10);
+
 /// Watches the console a reclaim unlocked until it is locked again. First waits until no viewer
 /// has been connected for `grace` (zero: at once, as after a restart that found the marker), then
 /// sends the lock every `retry` until Windows says the console is locked or nobody is there.
-/// Returns early, sending nothing, when the service is stopping. Runs on its own thread.
+/// Returns early, sending nothing more, when the service is stopping. Runs on its own thread.
+///
+/// A "locked" reading is not believed by itself: Windows may still report the session as an RDP
+/// disconnect left it (locked) right after a reclaim brought it back unlocked. It counts once an
+/// "unlocked" reading was seen since the watch began, or, when none ever was, once the lock was
+/// sent at least twice and the reading stayed "locked" for `LOCKED_BELIEVED_AFTER`.
 #[allow(clippy::too_many_arguments)]
 pub fn watch_until_unwatched(viewer_connected: &dyn Fn() -> bool, console: &dyn Fn() -> ConsoleLock, lock: &dyn Fn(), clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str), grace: Duration, poll: Duration, retry: Duration) -> WatchEnd {
+    let mut seen_unlocked = false;
     let mut unwatched_since: Option<u64> = None;
     while !grace.is_zero() {
         if stopping() {
             return WatchEnd::Stopping;
+        }
+        if console() == ConsoleLock::Unlocked {
+            seen_unlocked = true;
         }
         let now = clock();
         if viewer_connected() {
@@ -155,22 +168,36 @@ pub fn watch_until_unwatched(viewer_connected: &dyn Fn() -> bool, console: &dyn 
     }
     let started = clock();
     let mut sent = 0u32;
+    let mut first_sent: Option<u64> = None;
+    let mut locked_since: Option<u64> = None;
     loop {
+        let now = clock();
         match console() {
-            ConsoleLock::Locked | ConsoleLock::Nobody => {
-                if sent > 0 {
-                    log(&format!("relay: the console is locked again after the reclaim ({sent} lock request(s))"));
-                } else {
-                    log("relay: the console was already locked after the reclaim");
-                }
+            ConsoleLock::Nobody => {
+                log("relay: nobody is signed in at the console any more: nothing left to lock");
                 return WatchEnd::Locked;
             }
-            ConsoleLock::Unlocked => {}
+            ConsoleLock::Unlocked => {
+                seen_unlocked = true;
+                locked_since = None;
+            }
+            ConsoleLock::Locked => {
+                let held = now.saturating_sub(*locked_since.get_or_insert(now));
+                let believed = seen_unlocked || (sent >= 2 && first_sent.is_some_and(|t| now.saturating_sub(t) >= LOCKED_BELIEVED_AFTER.as_millis() as u64) && held >= LOCKED_BELIEVED_AFTER.as_millis() as u64);
+                if believed {
+                    if sent > 0 {
+                        log(&format!("relay: the console is locked again after the reclaim ({sent} lock request(s))"));
+                    } else {
+                        log("relay: the console was locked again (by the viewer's Lock) after the reclaim");
+                    }
+                    return WatchEnd::Locked;
+                }
+            }
         }
         if stopping() {
             return WatchEnd::Stopping;
         }
-        if clock().saturating_sub(started) >= LOCK_GIVE_UP.as_millis() as u64 {
+        if now.saturating_sub(started) >= LOCK_GIVE_UP.as_millis() as u64 {
             log("relay: the console did not lock within 30 minutes after the reclaim: giving up");
             return WatchEnd::GaveUp;
         }
@@ -179,6 +206,7 @@ pub fn watch_until_unwatched(viewer_connected: &dyn Fn() -> bool, console: &dyn 
         }
         lock();
         sent += 1;
+        first_sent.get_or_insert(now);
         std::thread::sleep(retry);
     }
 }
@@ -192,9 +220,9 @@ const BACK_WITHIN: Duration = Duration::from_secs(10);
 /// session loop. The act waits for the viewer's sealed `reclaim` (the first message after the
 /// sign-in), so the relay in between, which only sees `hello`, can never ask for it on its own.
 /// Only a sign-in by scan or enrolment counts, never a resume ticket. Returns the grant to run the
-/// session on and whether a session was actually moved (only then is the console locked again
-/// later), or `None` after a `bye`.
-pub fn take_reclaim(link: &mut dyn FrameLink, mut g: Grant, gate: &Gatekeeper, clock: &Clock, log: &dyn Fn(&str), limiter: &Mutex<ReclaimLimiter>, host: &dyn ReclaimHost) -> Option<(Grant, bool)> {
+/// session on (`None` after a `bye`) and whether Windows was told to move a session: then the
+/// console is locked again later, even when the session showed too late for this connection.
+pub fn take_reclaim(link: &mut dyn FrameLink, mut g: Grant, gate: &Gatekeeper, clock: &Clock, log: &dyn Fn(&str), limiter: &Mutex<ReclaimLimiter>, host: &dyn ReclaimHost) -> (Option<Grant>, bool) {
     let end = |link: &mut dyn FrameLink, g: &mut Grant, reason: ByeReason| {
         let _ = link.send(&seal_json(&mut g.sealer, &ServiceMsg::Bye { reason }));
         gate.connection_closed(g, clock());
@@ -204,56 +232,56 @@ pub fn take_reclaim(link: &mut dyn FrameLink, mut g: Grant, gate: &Gatekeeper, c
         _ => {
             log("relay: no reclaim after the sign-in that announced one");
             end(link, &mut g, ByeReason::Timeout);
-            return None;
+            return (None, false);
         }
     };
     if !matches!(session_loop::open(&mut g, &frame), Ok(ViewerMsg::Reclaim {})) {
         log("relay: the first message after a reclaim sign-in was not reclaim");
         end(link, &mut g, ByeReason::Protocol);
-        return None;
+        return (None, false);
     }
     let who = short_id(&g.ticket.credential_id).to_string();
     if g.resumed {
         log(&format!("relay: passkey {who} asked to bring the session back on a resumed connection: refused, it needs a fresh scan"));
         end(link, &mut g, ByeReason::ReclaimFailed);
-        return None;
+        return (None, false);
     }
     if host.client_at_console() {
         log(&format!("relay: passkey {who} asked to bring the session back, and it already is on the console"));
-        return Some((g, false));
+        return (Some(g), false);
     }
     if !gate.holds(&g) {
         log(&format!("relay: passkey {who} asked to bring the session back, but a newer sign-in replaced it"));
         end(link, &mut g, ByeReason::Replaced);
-        return None;
+        return (None, false);
     }
     if let Err(why) = host.ready() {
         log(&format!("relay: passkey {who} asked to bring the session back: refused ({why})"));
         end(link, &mut g, ByeReason::ReclaimFailed);
-        return None;
+        return (None, false);
     }
     if let Err(why) = limiter.lock().unwrap_or_else(|e| e.into_inner()).try_take(clock()) {
         log(&format!("relay: passkey {who} asked to bring the session back: refused ({why})"));
         end(link, &mut g, ByeReason::ReclaimFailed);
-        return None;
+        return (None, false);
     }
     log(&format!("relay: passkey {who} brings the user's session back to the console"));
     if let Err(e) = host.bring_back() {
         log(&format!("relay: bringing the session back failed: {e}"));
         end(link, &mut g, ByeReason::ReclaimFailed);
-        return None;
+        return (None, false);
     }
     let until = Instant::now() + BACK_WITHIN;
     while !host.client_at_console() {
         if Instant::now() >= until {
             log("relay: the session did not show on the console within 10 s");
             end(link, &mut g, ByeReason::ReclaimFailed);
-            return None;
+            return (None, true);
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     log("relay: the user's session is back on the console");
-    Some((g, true))
+    (Some(g), true)
 }
 
 #[cfg(test)]
@@ -353,15 +381,31 @@ mod tests {
     }
 
     #[test]
-    fn a_console_already_locked_or_left_empty_gets_no_lock() {
+    fn a_console_left_empty_gets_no_lock() {
         let m = Machine::new(0);
-        let lines = Mutex::new(Vec::new());
         let clock = m.clock();
-        for state in [ConsoleLock::Locked, ConsoleLock::Nobody] {
-            let end = watch_until_unwatched(&|| false, &|| state, &|| m.lock(), &clock, &|| false, &|l| lines.lock().unwrap().push(l.to_string()), LOCK_AFTER_UNWATCHED, Duration::ZERO, Duration::ZERO);
-            assert_eq!(end, WatchEnd::Locked);
-        }
+        let end = watch_until_unwatched(&|| false, &|| ConsoleLock::Nobody, &|| m.lock(), &clock, &|| false, &|_| {}, LOCK_AFTER_UNWATCHED, Duration::ZERO, Duration::ZERO);
+        assert_eq!(end, WatchEnd::Locked);
         assert_eq!(m.sent(), 0);
+    }
+
+    #[test]
+    fn a_locked_reading_left_over_from_the_rdp_disconnect_is_not_believed_by_itself() {
+        // Windows keeps reporting the session as the RDP disconnect left it: locked, all along.
+        let m = Machine::new(0);
+        let clock = m.clock();
+        let lines = Mutex::new(Vec::<String>::new());
+        let end = watch_until_unwatched(&|| false, &|| ConsoleLock::Locked, &|| m.lock(), &clock, &|| false, &|l| lines.lock().unwrap().push(l.to_string()), LOCK_AFTER_UNWATCHED, Duration::ZERO, Duration::ZERO);
+        assert_eq!(end, WatchEnd::Locked);
+        assert!(m.sent() >= 2, "the lock is still sent, twice at least, before the reading is believed: {}", m.sent());
+        // Once an unlocked reading was seen, a locked one is believed at once (the viewer's own Lock).
+        let m2 = Machine::new(0);
+        let readings = std::sync::atomic::AtomicU32::new(0);
+        let console = || if readings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 { ConsoleLock::Unlocked } else { ConsoleLock::Locked };
+        let clock2 = m2.clock();
+        let end = watch_until_unwatched(&|| false, &console, &|| m2.lock(), &clock2, &|| false, &|_| {}, LOCK_AFTER_UNWATCHED, Duration::ZERO, Duration::ZERO);
+        assert_eq!(end, WatchEnd::Locked);
+        assert_eq!(m2.sent(), 0, "locked by the viewer before it left: nothing more to send");
     }
 
     #[test]

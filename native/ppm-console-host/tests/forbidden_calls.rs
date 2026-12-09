@@ -459,7 +459,7 @@ fn src_code() -> Vec<(String, String)> {
 /// The lock after a reclaim (owner's decision 09/12, card 632ddb62). In `windows/reclaim_lock.rs`,
 /// `lock_console` once in `start_lock_watch` and once in `lock_before_stop`, nowhere else. Then
 /// the three ways in, and nothing more: `start_lock_watch` inside the relay's `if moved` block (the
-/// `moved` `take_reclaim` returned) and inside the service's `if reclaim_lock::init(` block (a lock
+/// `moved` `take_reclaim` returned) and inside the service's `reclaim_lock::init(` block (a lock
 /// the last run owed), and `lock_before_stop` inside the worker supervisor.
 fn auto_lock_holds(files: &[(String, String)]) -> Result<(), String> {
     let code_of = |path: &str| files.iter().find(|(p, _)| p == path).map(|(_, c)| c.as_str()).ok_or(format!("no {path}"));
@@ -485,8 +485,8 @@ fn auto_lock_holds(files: &[(String, String)]) -> Result<(), String> {
     }
     for (path, at) in &watches {
         let ok = match path.as_str() {
-            "windows/relay_pipe.rs" => inside(path, "if moved", *at)? && code_of(path)?.contains("let Some((g, moved)) = take_reclaim("),
-            "windows/service.rs" => inside(path, "if reclaim_lock::init(", *at)?,
+            "windows/relay_pipe.rs" => inside(path, "if moved", *at)? && code_of(path)?.contains("let (g, moved) = take_reclaim("),
+            "windows/service.rs" => inside(path, "if let Some(session) = reclaim_lock::init(", *at)?,
             _ => false,
         };
         if !ok {

@@ -77,7 +77,8 @@ impl World {
             let clock = move || started.elapsed().as_millis() as u64 + 1_000;
             let log = |l: &str| logs.lock().unwrap().push(l.to_string());
             let grant = gate.admit(&mut link, Path::Relay, None, &clock, &log)?;
-            take_reclaim(&mut link, grant, &gate, &clock, &log, &limiter, &*machine).map(|(_, moved)| moved)
+            let (g, moved) = take_reclaim(&mut link, grant, &gate, &clock, &log, &limiter, &*machine);
+            g.map(|_| moved)
         })
     }
 }
