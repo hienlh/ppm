@@ -10,7 +10,7 @@ import { beforeEach, describe, expect, it } from "bun:test";
 import { clientFor, connectChat, freshChat, queueFor, useFakeTelegram } from "./bridge-test-kit.ts";
 import { AssistantTelegramCardFollowups } from "../../../../src/services/assistant-telegram/assistant-telegram-card-followups.ts";
 import {
-  FOLLOWUP_CUT_NOTE, FOLLOWUP_LABEL, FOLLOWUP_STOPPED_NOTE, FOLLOWUP_TITLE_ONLY_NOTE, formatCardFollowup, formatNewCardPointer,
+  FOLLOWUP_CUT_NOTE, FOLLOWUP_LABEL, FOLLOWUP_REPLY_QUOTE_CHARS, FOLLOWUP_STOPPED_NOTE, FOLLOWUP_TITLE_ONLY_NOTE, formatCardFollowup, formatNewCardPointer,
   NEW_CARD_POINTER_LABEL,
 } from "../../../../src/services/assistant-telegram/assistant-telegram-followup-format.ts";
 import { TelegramSilence } from "../../../../src/services/assistant-telegram/assistant-telegram-silence.ts";
@@ -45,6 +45,24 @@ describe("formatCardFollowup", () => {
     expect(html).toContain("&lt;script&gt;");
     expect(html).toContain("<b>No</b>");
     expect(visible(html)).toContain("<script>alert(1)</script> & 40% of the quota");
+  });
+
+  it("quotes the user's reply above the answer, escaped, redacted and cut", () => {
+    const { html } = formatCardFollowup({ ...base, text: "Em đã chuyển **Done**.", reply: "Chuyển <b>Done</b> nhé & comment" });
+    // Parsed as Telegram parses it: the quote is a real blockquote, the user's tag is text.
+    expect(html.split("\n").slice(0, 3)).toEqual([
+      "💬 <b>The manager's answer to your reply</b> · ppm",
+      "<blockquote>Chuyển &lt;b&gt;Done&lt;/b&gt; nhé &amp; comment</blockquote>",
+      "Em đã chuyển <b>Done</b>.",
+    ]);
+    expect(visible(html)).toContain("Chuyển <b>Done</b> nhé & comment");
+    const long = formatCardFollowup({ ...base, text: "ok", reply: "chữ ".repeat(FOLLOWUP_REPLY_QUOTE_CHARS) }).html;
+    const quoted = /<blockquote>([^<]*)<\/blockquote>/.exec(long)![1]!;
+    expect(quoted.endsWith("…")).toBe(true);
+    expect(quoted.length).toBeLessThanOrEqual(FOLLOWUP_REPLY_QUOTE_CHARS + 1);
+    // No reply, no quote; and a stopped turn says only that it stopped.
+    expect(formatCardFollowup({ ...base, text: "ok" }).html).not.toContain("<blockquote>");
+    expect(formatCardFollowup({ ...base, text: "", stopped: true, reply: "why?" }).html).not.toContain("why?");
   });
 
   it("caps the answer at 1500 characters with 'see the chat', and says so when the turn said more than was kept", () => {
@@ -215,6 +233,18 @@ describe("where the answer goes", () => {
     s.send(delivery({ channel: "telegram", chatId: chat }));
     expect(await fake.waitFor(() => fake.sent(Number(chat))[0])).toMatchObject({ reply_to: 12 });
     await queue.whenIdle();
+  });
+
+  it("quotes the reply the card kept above the answer it sends, for a reply typed in PPM", async () => {
+    const chat = connectChat(freshChat());
+    const { s, queue } = sink({ atPpm: false, refs: [{ chatId: chat, messageId: 9 }] });
+    s.send({ ...delivery({ channel: "ppm" }), stored: { text: "", truncated: false, at: 0, reply: "Tốn bao nhiêu quota?" } });
+    const msg = await fake.waitFor(() => fake.sent(Number(chat))[0]);
+    await queue.whenIdle();
+    expect(msg).toMatchObject({ reply_to: 9 });
+    const text = stripTelegramHtml(msg!.text);
+    expect(text.indexOf("Tốn bao nhiêu quota?")).toBeGreaterThan(-1);
+    expect(text.indexOf("Tốn bao nhiêu quota?")).toBeLessThan(text.indexOf("It will cost a lot"));
   });
 
   it("puts a PPM reply's answer under each Telegram copy of the card: silent while the user is at PPM, with a sound when away", async () => {

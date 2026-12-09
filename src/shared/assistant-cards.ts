@@ -88,11 +88,24 @@ export interface AssistantCardAnswer {
   withdrawn?: CardWithdrawal;
 }
 
-/** The manager's answer to a reply on a card, shown under the card. */
+/**
+ * One round of the user's reply on a card and the manager's answer to it, shown under the card.
+ * The round is kept from the moment the reply is sent (`state: "waiting"`), and the answer is put
+ * into the same round when it comes.
+ */
 export interface CardFollowUp {
-  /** The turn's answer; empty when the manager answered with a new card (`newCards`). */
+  /** The id the reply was sent under: the round the answer belongs to. Absent on older rounds. */
+  id?: string;
+  /**
+   * Absent once answered. `waiting`: sent, no answer yet. `stopped`: the manager's turn was stopped
+   * or failed before it answered. `unanswered`: no answer came back to the card (the turn wrote
+   * nothing, or PPM could not tell which turn answered); the manager chat has what happened.
+   */
+  state?: CardFollowUpState;
+  /** The turn's answer; empty when the manager answered with a new card (`newCards`), or none yet. */
   text: string;
   truncated: boolean;
+  /** When the answer came; for a round with no answer, when the reply was sent. */
   at: number;
   /**
    * The cards the manager opened to answer: then they are the answer, and only they are named here
@@ -100,12 +113,27 @@ export interface CardFollowUp {
    */
   newCards?: Array<{ id: string; title: string }>;
   /**
-   * The start of the user's reply this answers, as plain text (`markdownPreview`, at most
-   * `CARD_REPLY_PREVIEW_CHARS`) after the vault scrubber: a folded card shows it beside the answer.
-   * Absent on answers kept before it was stored, and on a reply of images only.
+   * The user's reply this answers, after the vault scrubber, cut to `CARD_FOLLOWUP_REPLY_MAX_CHARS`
+   * (ending in "…" then): the card shows it above the answer, a folded card one line of it.
+   * Older answers hold only a one-line plain-text preview here, the oldest nothing; a reply of
+   * images only has none.
    */
   reply?: string;
+  /** When the user sent that reply, on the Assistant's clock; absent on older answers. */
+  repliedAt?: number;
 }
+
+/**
+ * The rounds of reply and answer a card shows, in the order the replies were sent: `followUps`
+ * when the server kept them, else the one `followUp` an older server sent.
+ */
+export function followUpRounds(card: Pick<AssistantCard, "followUp" | "followUps">): CardFollowUp[] {
+  if (card.followUps?.length) return card.followUps;
+  return card.followUp ? [card.followUp] : [];
+}
+
+export const CARD_FOLLOWUP_STATES = ["waiting", "stopped", "unanswered"] as const;
+export type CardFollowUpState = (typeof CARD_FOLLOWUP_STATES)[number];
 
 /** A design screenshot on a card: the kept shot's id and what it shows. */
 export interface CardImage {
@@ -314,6 +342,12 @@ export interface AssistantCard {
    * none may be made up for it.
    */
   followUp?: CardFollowUp;
+  /**
+   * Every round of reply and answer the card keeps, in the order the replies were sent, at most
+   * `CARD_FOLLOWUP_ROUNDS_MAX`: answered ones, and ones still waiting (or that got no answer).
+   * `followUp` is the latest answered one. Absent when there is none.
+   */
+  followUps?: CardFollowUp[];
   /** Server-written line separating a manager's own words from PPM's ("Written by the X manager AI"). */
   provenance: string | null;
   /**

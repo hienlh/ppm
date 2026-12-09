@@ -1,8 +1,9 @@
 import { getDb } from "../db.service.ts";
 import {
-  ASSISTANT_CARD_KINDS, ASSISTANT_CARD_STATUSES, WAITING_CARD_KINDS,
+  ASSISTANT_CARD_KINDS, ASSISTANT_CARD_STATUSES, CARD_FOLLOWUP_STATES, WAITING_CARD_KINDS,
   type AssistantCardAnswer, type AssistantCardKind, type AssistantCardPayload, type AssistantCardStatus, type CardFollowUp,
 } from "../../shared/assistant-cards.ts";
+import { CARD_FOLLOWUP_ROUNDS_MAX } from "../../shared/assistant-limits.ts";
 
 /**
  * Storage for the PPM Assistant's cards (`assistant_cards`, migration 65). Every status change is
@@ -26,6 +27,8 @@ export interface CardRow {
   answer: AssistantCardAnswer | null;
   /** The manager's answer to a reply on the card (stored in `answer_json` as `followUp`). */
   followUp?: CardFollowUp;
+  /** Every kept round of reply and answer, in reply order, answered or not (`followUps`). */
+  followUps?: CardFollowUp[];
   outbound: CardOutbound;
   wake: CardWake;
   /** The Telegram messages showing this card; a message id means something only with its chat. */
@@ -84,18 +87,38 @@ function parseFollowUp(value: unknown): CardFollowUp | undefined {
       .map((c) => ({ id: c.id, title: c.title }))
     : [];
   const reply = typeof f.reply === "string" && f.reply ? f.reply : undefined;
-  return { text: f.text, truncated: f.truncated, at: f.at, ...(newCards.length ? { newCards } : {}), ...(reply ? { reply } : {}) };
+  const repliedAt = typeof f.repliedAt === "number" && Number.isFinite(f.repliedAt) ? f.repliedAt : undefined;
+  const id = typeof f.id === "string" && f.id ? f.id : undefined;
+  const state = (CARD_FOLLOWUP_STATES as readonly unknown[]).includes(f.state) ? f.state as CardFollowUp["state"] : undefined;
+  return {
+    ...(id ? { id } : {}), ...(state ? { state } : {}),
+    text: f.text, truncated: f.truncated, at: f.at, ...(newCards.length ? { newCards } : {}), ...(reply ? { reply } : {}),
+    ...(repliedAt !== undefined ? { repliedAt } : {}),
+  };
+}
+
+/**
+ * The rounds kept under a card, oldest first. A card answered before rounds were kept has only
+ * `followUp`, which is then its one round.
+ */
+function parseFollowUps(value: unknown, latest: CardFollowUp | undefined): CardFollowUp[] {
+  const rounds = Array.isArray(value)
+    ? value.map(parseFollowUp).filter((f): f is CardFollowUp => !!f)
+    : [];
+  if (rounds.length === 0) return latest ? [latest] : [];
+  return rounds;
 }
 
 /**
  * The stored answer, and the follow-up kept beside it. A card replied to with no answer of its own
  * stores only `{ followUp }`: that is no answer (nobody answered it), so `answer` stays null.
  */
-function splitAnswer(json: string | null): { answer: AssistantCardAnswer | null; followUp?: CardFollowUp } {
-  const raw = parse<(Partial<AssistantCardAnswer> & { followUp?: unknown }) | null>(json, null);
+function splitAnswer(json: string | null): { answer: AssistantCardAnswer | null; followUp?: CardFollowUp; followUps?: CardFollowUp[] } {
+  const raw = parse<(Partial<AssistantCardAnswer> & { followUp?: unknown; followUps?: unknown }) | null>(json, null);
   const followUp = parseFollowUp(raw?.followUp);
+  const followUps = parseFollowUps(raw?.followUps, followUp);
   const answer = raw && typeof raw.by === "string" ? raw as AssistantCardAnswer : null;
-  return { answer, ...(followUp ? { followUp } : {}) };
+  return { answer, ...(followUp ? { followUp } : {}), ...(followUps.length ? { followUps } : {}) };
 }
 
 const toRow = (r: Raw): CardRow => ({
@@ -153,8 +176,18 @@ export function getCardRow(id: string): CardRow | null {
 /** Moves a card from `from` to `to`; false when its status is no longer `from` (someone else won). */
 export function casCardStatus(id: string, from: AssistantCardStatus, to: AssistantCardStatus, answer: AssistantCardAnswer | null, at: number): boolean {
   if (!ASSISTANT_CARD_STATUSES.includes(to)) throw new Error(`Unknown card status "${String(to)}"`);
-  return getDb().query("UPDATE assistant_cards SET status = ?, answer_json = ?, updated_at = ? WHERE id = ? AND status = ?")
-    .run(to, answer ? JSON.stringify(answer) : null, at, id, from).changes > 0;
+  const db = getDb();
+  // The rounds of reply and answer under the card outlive a change of status (a card opened again
+  // because one reply's words never arrived still shows the others): carried into the new answer.
+  return db.transaction(() => {
+    const row = db.query("SELECT answer_json FROM assistant_cards WHERE id = ? AND status = ?").get(id, from) as { answer_json: string | null } | null;
+    if (!row) return false;
+    const old = parse<{ followUp?: unknown; followUps?: unknown } | null>(row.answer_json, null);
+    const kept = { ...(old?.followUps !== undefined ? { followUps: old.followUps } : {}), ...(old?.followUp !== undefined ? { followUp: old.followUp } : {}) };
+    const json = answer || Object.keys(kept).length ? JSON.stringify({ ...(answer ?? {}), ...kept }) : null;
+    return db.query("UPDATE assistant_cards SET status = ?, answer_json = ?, updated_at = ? WHERE id = ? AND status = ?")
+      .run(to, json, at, id, from).changes > 0;
+  })();
 }
 
 /**
@@ -177,15 +210,86 @@ export function setAnsweredCardAnswer(id: string, answer: AssistantCardAnswer, a
 }
 
 /**
- * Puts the manager's answer to a reply under a card that no longer waits — answered by that reply,
- * or closed before it and replied to anyway. A card with no answer (a done report) gets the
- * follow-up alone: no answer is made up for it. False for an open card or one that is gone.
+ * Keeps a round of reply and answer under a card that no longer waits — answered by that reply, or
+ * closed before it and replied to anyway. A round with an `id` already kept is replaced in place
+ * (its answer came, or it ended without one), so rounds stay in the order the replies were sent;
+ * any other is added after them, and only the newest `CARD_FOLLOWUP_ROUNDS_MAX` are kept. An
+ * answered round (no `state`) is also the card's `followUp`. A card with no answer (a done report)
+ * gets the rounds alone: no answer is made up for it. False for an open card or one that is gone.
  */
 export function setCardFollowUp(id: string, followUp: CardFollowUp, at: number): boolean {
-  return getDb().query(`UPDATE assistant_cards
-    SET answer_json = json_set(COALESCE(answer_json, '{}'), '$.followUp', json(?)),
-        updated_at = ?
-    WHERE id = ? AND status != 'open'`).run(JSON.stringify(followUp), at, id).changes > 0;
+  return editCardRounds(id, at, (rounds) => {
+    const i = followUp.id ? rounds.findIndex((r) => r.id === followUp.id) : -1;
+    if (i >= 0) rounds[i] = followUp;
+    else rounds.push(followUp);
+    return { rounds, ...(followUp.state ? {} : { latest: followUp }) };
+  });
+}
+
+/** Takes a round off a card (its words never reached the manager chat); false when there was none. */
+export function dropCardFollowUpRound(id: string, roundId: string, at: number): boolean {
+  return editCardRounds(id, at, (rounds) => {
+    const left = rounds.filter((r) => r.id !== roundId);
+    return left.length === rounds.length ? null : { rounds: left };
+  });
+}
+
+/**
+ * Rounds still `waiting` on any card: nothing follows them once the process that sent them is gone
+ * (the tracker is in memory), so at start they are said to have had no answer back.
+ */
+export function settleOrphanWaitingRounds(at: number): number {
+  const rows = getDb().query(
+    "SELECT id FROM assistant_cards WHERE status != 'open' AND answer_json LIKE '%\"state\":\"waiting\"%'",
+  ).all() as Array<{ id: string }>;
+  let settled = 0;
+  for (const { id } of rows) {
+    const changed = editCardRounds(id, at, (rounds) => {
+      if (!rounds.some((r) => r.state === "waiting")) return null;
+      return { rounds: rounds.map((r) => (r.state === "waiting" ? { ...r, state: "unanswered" as const } : r)) };
+    });
+    if (changed) settled++;
+  }
+  return settled;
+}
+
+/**
+ * The newest `CARD_FOLLOWUP_ROUNDS_MAX` rounds. A round still waiting is the last to go: its answer
+ * is on its way, and dropped it would come back at the end, out of order, pushing out another.
+ */
+function capRounds(rounds: CardFollowUp[]): CardFollowUp[] {
+  const out = [...rounds];
+  while (out.length > CARD_FOLLOWUP_ROUNDS_MAX) {
+    const settled = out.findIndex((r) => r.state !== "waiting");
+    out.splice(settled >= 0 ? settled : 0, 1);
+  }
+  return out;
+}
+
+/**
+ * Reads a card's rounds, lets `edit` change them, and writes them back in one transaction, so two
+ * rounds landing together are both kept. `edit` returns null to change nothing.
+ */
+function editCardRounds(
+  id: string, at: number,
+  edit: (rounds: CardFollowUp[]) => { rounds: CardFollowUp[]; latest?: CardFollowUp } | null,
+): boolean {
+  const db = getDb();
+  return db.transaction(() => {
+    const row = db.query("SELECT answer_json FROM assistant_cards WHERE id = ? AND status != 'open'")
+      .get(id) as { answer_json: string | null } | null;
+    if (!row) return false;
+    const raw = parse<{ followUp?: unknown; followUps?: unknown } | null>(row.answer_json, null);
+    const out = edit(parseFollowUps(raw?.followUps, parseFollowUp(raw?.followUp)));
+    if (!out) return false;
+    const rounds = capRounds(out.rounds);
+    const latest = out.latest ? ", '$.followUp', json(?)" : "";
+    const args = [JSON.stringify(rounds), ...(out.latest ? [JSON.stringify(out.latest)] : []), at, id];
+    return db.query(`UPDATE assistant_cards
+      SET answer_json = json_set(COALESCE(answer_json, '{}'), '$.followUps', json(?)${latest}),
+          updated_at = ?
+      WHERE id = ? AND status != 'open'`).run(...args).changes > 0;
+  })();
 }
 
 /** Answered cards whose forwarded words have not reached their manager chat yet, oldest first. */

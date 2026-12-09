@@ -145,6 +145,8 @@ export class AssistantTelegramCardFollowups implements CardFollowupSink {
     await primeTelegramPathLinks(d.text);
     const answer = formatCardFollowup({
       text: d.text, overflow: d.overflow, detail, projectName: project, url, ...(d.stopped ? { stopped: true } : {}),
+      // The user's words as the card keeps them (vault-scrubbed), quoted above the answer.
+      ...(d.stored.reply ? { reply: d.stored.reply } : {}),
     });
     const record = this.deps.recordRef ?? addCardTelegramRef;
     for (const t of targets) {

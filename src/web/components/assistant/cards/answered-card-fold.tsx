@@ -1,9 +1,10 @@
 /**
  * A decision the user no longer has to make, in the Assistant's stream: one line naming the card,
  * its project, how it ended ("OK given in PPM", "Chose "Ship tonight"", "You replied", "Dismissed")
- * and when, so a chat full of answered cards still reads as a conversation. When the manager
- * answered a reply on it, the folded line also shows the start of that reply and the first two
- * lines of the answer, as plain text, so it can be read without opening. A press opens the card
+ * and when, so a chat full of answered cards still reads as a conversation. When the user replied
+ * on it, the folded line also shows the start of the latest reply (from the moment it is sent) and
+ * the first two lines of the manager's answer, or that the answer is still to come, as plain text,
+ * so it can be read without opening. A press opens the card
  * whole again, read-only (it has no buttons any more, only its status line), and a second press
  * folds it. Opening scrolls the stream just enough to show the card's last line above the footer
  * (never so far that the line itself leaves the top). Whether a card is open is kept by id outside
@@ -15,10 +16,13 @@ import { Check, ChevronDown, MessageCircle, X } from "@/lib/icons";
 import { create } from "zustand";
 import { revealInScrollList } from "@/lib/reveal-in-scroll-list";
 import { cn } from "@/lib/utils";
-import { WAITING_CARD_KINDS, type AssistantCard as Card } from "../../../../shared/assistant-cards";
+import { followUpRounds, WAITING_CARD_KINDS, type AssistantCard as Card } from "../../../../shared/assistant-cards";
 import { AssistantCard } from "./assistant-card";
 import { cardStatusLine, cardTime } from "./card-shell";
 import { answeredCardPreview } from "./answered-card-preview";
+
+/** The folded row's second line while the latest reply has no answer yet. */
+export const FOLLOWUP_WAITING_LINE = "Waiting for the manager's answer";
 
 /** A card that asked the user for something and no longer waits: folded in the stream. */
 export function isAnsweredDecision(card: Card): boolean {
@@ -57,8 +61,11 @@ export function AnsweredCardFold({ card }: { card: Card }) {
   const setAside = card.status === "dismissed" || card.status === "gone";
   const Mark = setAside ? X : Check;
   // Folded, the start of the reply and its answer are read in place; opened, the card shows them whole.
-  const followUp = card.followUp;
-  const preview = useMemo(() => (open ? null : answeredCardPreview({ followUp })), [open, followUp]);
+  const { followUp, followUps } = card;
+  const preview = useMemo(() => (open ? null : answeredCardPreview({ followUp, followUps })), [open, followUp, followUps]);
+  // "manager answered" only while the latest reply has its answer: a newer one may still wait.
+  const latest = followUpRounds({ followUp, followUps }).at(-1);
+  const answered = !!latest && !latest.state;
   return (
     <div ref={box} className="w-full space-y-2" data-answered-card={card.id} data-answered-open={open ? "" : undefined}>
       <button
@@ -86,7 +93,7 @@ export function AnsweredCardFold({ card }: { card: Card }) {
           </span>
           <span className="flex min-w-0 items-center gap-1 text-xs text-text-secondary">
             <span className="min-w-0 truncate" data-answered-summary="">{answerSummary(card)}</span>
-            {card.followUp && (
+            {answered && (
               <span className="inline-flex shrink-0 items-center gap-0.5 text-primary" data-answered-followup="">
                 <MessageCircle className="size-3" />manager answered
               </span>
@@ -97,6 +104,12 @@ export function AnsweredCardFold({ card }: { card: Card }) {
               {preview.reply && (
                 <span className="min-w-0 truncate text-text-subtle" data-answered-reply="">
                   <span className="font-medium">You: </span>{preview.reply}
+                </span>
+              )}
+              {preview.waiting && (
+                <span className="inline-flex min-w-0 items-center gap-1 text-primary" data-answered-waiting="">
+                  <span aria-hidden className="size-1.5 shrink-0 animate-pulse rounded-full bg-primary motion-reduce:animate-none" />
+                  {FOLLOWUP_WAITING_LINE}
                 </span>
               )}
               {preview.answer && (

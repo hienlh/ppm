@@ -4,12 +4,12 @@
  * (headings, emphasis, links, code fences, lists, tables, HTML tags), every line break becomes a
  * space, and text past `max` characters is cut at a word boundary with "…".
  *
- * Shared by the server (which stores the user's reply this way under the card) and the browser
- * (which previews the manager's stored answer). It never renders anything: the result is drawn as
+ * Used by the browser to preview the user's reply and the manager's answer kept under a card
+ * (older servers also stored the reply already flattened this way). It never renders anything: the result is drawn as
  * text, so a tag that survives is shown, not run.
  */
 
-/** Characters kept of the user's reply under a card it answered (`CardFollowUp.reply`). */
+/** Characters of the user's reply a folded card previews (one line is drawn). */
 export const CARD_REPLY_PREVIEW_CHARS = 160;
 
 /** Characters of the manager's answer a folded card previews (two lines at most are drawn). */

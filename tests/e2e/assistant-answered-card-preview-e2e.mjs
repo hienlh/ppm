@@ -170,9 +170,9 @@ try {
     return until(`${label}: follow-up kept`, async () => (await k.cards()).find((c) => c.id === card.id)?.followUp, 30000);
   }
   const relFollow = await replyAndAnswer(release, "a-release", RELEASE_REPLY, RELEASE_ANSWER);
-  assert.equal(relFollow.reply, "Merge được chưa em? CI xanh hết chưa?", "the reply is kept as plain text");
+  assert.equal(relFollow.reply, RELEASE_REPLY, "the reply is kept as written, for the opened card to show");
   assert.ok(relFollow.text.includes("**xanh**"), "the answer itself is kept whole, as Markdown");
-  ok("the reply is kept with the manager's answer, as plain text; the answer stays Markdown");
+  ok("the reply is kept with the manager's answer, both as written (the fold previews them as plain text)");
   const logsFollow = await replyAndAnswer(logsCard, "a-logs", LOGS_REPLY, "Em mở card mới để anh chốt.",
     [{ session: "report_to_assistant", args: LOGS_NEW }]);
   assert.deepEqual(logsFollow.newCards?.map((c) => c.title), [LOGS_NEW.title], "the new card is the answer");

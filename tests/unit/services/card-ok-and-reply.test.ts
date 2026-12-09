@@ -13,7 +13,7 @@ import { okCard, replyToCard, type CardReplyDeps } from "../../../src/services/a
 import type { ForwardHow, ForwardResult } from "../../../src/services/assistant-cards/forward-verbatim.ts";
 import { createCardDelivery, NOT_DELIVERED_NOTE } from "../../../src/services/assistant-cards/card-delivery.ts";
 import { listUndeliveredAnswerRows } from "../../../src/services/assistant-cards/assistant-cards-db.ts";
-import { STALE_REPLY_MS } from "../../../src/shared/assistant-limits.ts";
+import { CARD_FOLLOWUP_ROUNDS_MAX, STALE_REPLY_MS } from "../../../src/shared/assistant-limits.ts";
 import type { AssistantCard } from "../../../src/shared/assistant-cards.ts";
 
 let now = Date.UTC(2026, 10, 10, 8, 0, 0);
@@ -180,6 +180,35 @@ describe("a reply", () => {
     const after = cards.get(card.id)!;
     expect(after.answer).toEqual({ by: "user", channel: "telegram", at: now, delivery: "delivered" });
     expect(after.followUp).toEqual({ text: "No, 40%.", truncated: false, at: now });
+  });
+
+  it("keeps every round of reply and answer in order, the newest as followUp, through a rewrite of the answer", () => {
+    const card = decision();
+    cards.transition(card.id, "answered", { by: "user", channel: "ppm", at: now, delivery: "pending" });
+    const first = { text: "It costs ~40%.", truncated: false, at: now + 2, reply: "Cost?", repliedAt: now + 1 };
+    const second = { text: "Tonight at 9.", truncated: false, at: now + 4, reply: "When?", repliedAt: now + 3 };
+    expect(cards.setFollowUp(card.id, first)).toBe(true);
+    expect(cards.setFollowUp(card.id, second)).toBe(true);
+    expect(cards.amendAnswer(card.id, { delivery: "delivered" })).toBe(true);
+    const after = cards.get(card.id)!;
+    expect(after.followUps).toEqual([first, second]);
+    expect(after.followUp).toEqual(second);
+    // Kept apart from the answer the card shows.
+    expect(after.answer).toEqual({ by: "user", channel: "ppm", at: now, delivery: "delivered" });
+  });
+
+  it("reads a card answered before rounds were kept as one round, and keeps only the newest rounds", () => {
+    const card = decision();
+    cards.transition(card.id, "answered", { by: "user", channel: "ppm", at: now });
+    const old = { text: "Old answer.", truncated: false, at: now, reply: "old preview" };
+    // As an older server stored it: `followUp` alone, no `followUps`.
+    getDb().query("UPDATE assistant_cards SET answer_json = json_set(answer_json, '$.followUp', json(?)) WHERE id = ?").run(JSON.stringify(old), card.id);
+    expect(cards.get(card.id)!.followUps).toEqual([old]);
+    for (let i = 1; i <= CARD_FOLLOWUP_ROUNDS_MAX; i++) cards.setFollowUp(card.id, { text: `Answer ${i}.`, truncated: false, at: now + i });
+    const rounds = cards.get(card.id)!.followUps!;
+    expect(rounds).toHaveLength(CARD_FOLLOWUP_ROUNDS_MAX);
+    expect(rounds[0]!.text).toBe("Answer 1.");
+    expect(rounds.at(-1)!.text).toBe(`Answer ${CARD_FOLLOWUP_ROUNDS_MAX}.`);
   });
 
   it("asks first on a card answered already, then sends when told to, leaving the card as it was", async () => {

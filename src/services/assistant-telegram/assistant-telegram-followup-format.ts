@@ -5,7 +5,10 @@
  * Markdown formatter the Assistant's answers use, which escapes before it formats. Redaction runs
  * before the cut, so a secret straddling the cut cannot leave half of itself behind.
  *
- * - `full`: the answer, cut to {@link CARD_FOLLOWUP_MAX_CHARS} with "see the chat" and a link.
+ * - `full`: the user's reply as a quote (cut to {@link FOLLOWUP_REPLY_QUOTE_CHARS}), then the answer,
+ *   cut to {@link CARD_FOLLOWUP_MAX_CHARS} with "see the chat" and a link. The reply is redacted the
+ *   same way: the card's copy is already vault-scrubbed, but a token the user pasted is not a vault
+ *   value.
  * - `title`: no answer text at all — only that the manager answered, and the link.
  * - a stopped or failed turn: only that it stopped before answering, and the link.
  *
@@ -36,6 +39,11 @@ export interface FollowupFormatInput {
   labelHtml?: string;
   /** What a title-only project says in place of the answer. */
   titleOnlyNote?: string;
+  /**
+   * The user's reply this answers, as the card keeps it (vault-scrubbed, cut): quoted above the
+   * answer at the `full` detail level only, since a title-only project keeps its words in PPM.
+   */
+  reply?: string;
 }
 
 export interface FormattedFollowup {
@@ -48,6 +56,8 @@ export interface FormattedFollowup {
 export const FOLLOWUP_LABEL = "💬 <b>The manager's answer to your reply</b>";
 export const FOLLOWUP_CUT_NOTE = "… see the chat for the rest.";
 export const FOLLOWUP_TITLE_ONLY_NOTE = "The manager answered your reply; the details stay in PPM for this project.";
+/** Most of the user's reply quoted above the answer; the whole of what the card keeps is in PPM. */
+export const FOLLOWUP_REPLY_QUOTE_CHARS = 400;
 export const FOLLOWUP_STOPPED_NOTE = "The manager's turn was stopped before it answered; see the chat.";
 
 export function formatCardFollowup(input: FollowupFormatInput): FormattedFollowup {
@@ -57,6 +67,8 @@ export function formatCardFollowup(input: FollowupFormatInput): FormattedFollowu
   if (input.stopped) return withLink(`⏹ <i>${escapeTelegramHtml(FOLLOWUP_STOPPED_NOTE)}</i>${project}`, input.url);
   const lines = [input.labelHtml ?? `${FOLLOWUP_LABEL}${project}`];
   if (input.detail === "full") {
+    const quote = replyQuote(input.reply, counter);
+    if (quote) lines.push(quote);
     const redacted = redactSecretsForTelegram(escapeHiddenCharacters(input.text));
     counter.hidden += redacted.hidden;
     const cut = cutFollowupText(redacted.text, CARD_FOLLOWUP_MAX_CHARS, input.overflow);
@@ -67,6 +79,18 @@ export function formatCardFollowup(input: FollowupFormatInput): FormattedFollowu
   }
   if (counter.hidden > 0) lines.push(`<i>🔒 ${counter.hidden} secret-looking value${counter.hidden === 1 ? "" : "s"} hidden.</i>`);
   return withLink(lines.join("\n"), input.url);
+}
+
+/** The user's reply as a Telegram quote: hidden characters shown, secrets redacted, then cut. */
+function replyQuote(reply: string | undefined, counter: { hidden: number }): string | null {
+  const words = reply?.trim();
+  if (!words) return null;
+  const redacted = redactSecretsForTelegram(escapeHiddenCharacters(words));
+  counter.hidden += redacted.hidden;
+  const cut = cutFollowupText(redacted.text, FOLLOWUP_REPLY_QUOTE_CHARS);
+  if (!cut.text) return null;
+  const text = cut.truncated && !cut.text.endsWith("…") ? `${cut.text}…` : cut.text;
+  return `<blockquote>${escapeTelegramHtml(text)}</blockquote>`;
 }
 
 export const NEW_CARD_POINTER_LABEL = "↩ The manager answered with a new card:";

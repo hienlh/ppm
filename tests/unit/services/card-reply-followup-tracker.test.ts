@@ -8,14 +8,14 @@ import {
   answerOf, createFollowupTracker, cutFollowupText, FOLLOWUP_BUFFER_MAX, FOLLOWUP_REPLY_KEEP, isConfirmationBlock, isThrowawayBlock, type FollowupResult,
 } from "../../../src/services/assistant-cards/card-reply-followup-tracker.ts";
 import {
-  attachCardFollowupSink, cardReplyFollowups, deliverCardFollowup, detachCardFollowupSink, followupOutcome, startCardReplyFollowups,
+  attachCardFollowupSink, cardReplyFollowups, deliverCardFollowup, detachCardFollowupSink, followupOutcome, keptReply, startCardReplyFollowups,
   type CardFollowupDelivery,
 } from "../../../src/services/assistant-cards/card-reply-followup.ts";
 import { assistantCards } from "../../../src/services/assistant-cards/assistant-cards.service.ts";
 import { chatLifecycle } from "../../../src/services/chat-control/chat-lifecycle.ts";
 import { forwardUserWords, type ForwardEnv } from "../../../src/services/assistant-cards/forward-verbatim.ts";
 import type { AssistantCard, CardFollowUp } from "../../../src/shared/assistant-cards.ts";
-import { CARD_FOLLOWUP_MAX_CHARS } from "../../../src/shared/assistant-limits.ts";
+import { CARD_FOLLOWUP_MAX_CHARS, CARD_FOLLOWUP_REPLY_MAX_CHARS } from "../../../src/shared/assistant-limits.ts";
 
 const S = "manager-1";
 const ID = "card-11111111-2222-4333-8444-555555555555";
@@ -62,7 +62,7 @@ describe("following the turn a card reply opened", () => {
     say("~40% of the weekly quota.");
     t.onTurnEnded(S);
     expect(delivered).toEqual([{
-      cardId: "c1", origin, sessionId: S, text: "Let me check the quota…\n\nIt will cost a lot: ~40% of the weekly quota.", overflow: false, newCards: [], repliedAt: 1_000,
+      cardId: "c1", clientMessageId: ID, origin, sessionId: S, text: "Let me check the quota…\n\nIt will cost a lot: ~40% of the weekly quota.", overflow: false, newCards: [], repliedAt: 1_000,
     }]);
     // At most one follow-up per reply.
     named(ID); say("again"); t.onTurnEnded(S);
@@ -522,7 +522,7 @@ describe("deliverCardFollowup", () => {
       newCards: [{ id: "n1", title: "Run the full suite? It costs ~40%" }],
     };
     deliverCardFollowup({ cards, now: () => 5, sink: () => ({ send: (d) => sent.push(d) }) }, result);
-    expect(stored).toEqual([{ text: "", truncated: false, at: 5, newCards: [{ id: "n1", title: "Run the full suite? It costs ~40%" }] }]);
+    expect(stored).toEqual([{ text: "", truncated: false, at: 5, newCards: [{ id: "n1", title: "Run the full suite? It costs ~40%" }], repliedAt: 1 }]);
     // Handed on all the same: the bridge decides whether the card under the reply already said it.
     expect(sent.map((d) => d.newCards.map((c) => c.id))).toEqual([["n1"]]);
   });
@@ -533,7 +533,7 @@ describe("deliverCardFollowup", () => {
     const cards = { get: () => card, setFollowUp: (_id: string, f: CardFollowUp) => { stored.push(f); return true; } };
     const result: FollowupResult = { cardId: "c1", origin: { channel: "ppm" }, sessionId: S, text: "y".repeat(CARD_FOLLOWUP_MAX_CHARS + 5), overflow: false, newCards: [], repliedAt: 1 };
     deliverCardFollowup({ cards, now: () => 5, sink: () => ({ send: (d) => sent.push(d) }) }, result);
-    expect(stored).toEqual([{ text: "y".repeat(CARD_FOLLOWUP_MAX_CHARS), truncated: true, at: 5 }]);
+    expect(stored).toEqual([{ text: "y".repeat(CARD_FOLLOWUP_MAX_CHARS), truncated: true, at: 5, repliedAt: 1 }]);
     expect(sent).toHaveLength(1);
     expect(() => deliverCardFollowup({ cards, now: () => 5, sink: () => ({ send: () => { throw new Error("boom"); } }) }, result)).not.toThrow();
   });
@@ -600,33 +600,42 @@ describe("the user's reply kept with the answer", () => {
     expect(delivered[0]!.reply).toHaveLength(FOLLOWUP_REPLY_KEEP);
   });
 
-  it("goes onto the card as a scrubbed, plain, cut preview and is never handed on", () => {
+  it("goes onto the card whole, with when it was sent, and travels on only as the card's copy", () => {
     const stored: CardFollowUp[] = [];
-    const sent: unknown[] = [];
+    const sent: CardFollowupDelivery[] = [];
     const card = { id: "c1", projectName: "ppm", status: "answered" } as AssistantCard;
     const cards = { get: () => card, setFollowUp: (_id: string, f: CardFollowUp) => { stored.push(f); return true; } };
-    const reply = `Anh **đồng ý** — nhưng [kiểm tra](https://x.test) lại \`quota\` nhé. ${"thêm chữ ".repeat(40)}`;
+    const reply = "Anh **đồng ý** — nhưng [kiểm tra](https://x.test) lại `quota` nhé.\n\nThêm dòng hai.";
     deliverCardFollowup({ cards, now: () => 5, sink: () => ({ send: (d) => sent.push(d) }) }, {
-      cardId: "c1", origin: { channel: "ppm" }, sessionId: S, text: "Dạ, em chạy ngay.", overflow: false, newCards: [], repliedAt: 1, reply,
+      cardId: "c1", origin: { channel: "ppm" }, sessionId: S, text: "Dạ, em chạy ngay.", overflow: false, newCards: [], repliedAt: 3, reply,
     });
-    expect(stored).toHaveLength(1);
-    const kept = stored[0]!.reply!;
-    expect(kept.startsWith("Anh đồng ý — nhưng kiểm tra lại quota nhé. thêm chữ")).toBe(true);
-    expect(kept.endsWith("…")).toBe(true);
-    expect(Array.from(kept).length).toBeLessThanOrEqual(160);
-    // Handed on is only what the card kept (the scrubbed preview), never the words as typed.
+    // Kept as written (Markdown and line breaks), so the card can show it above the answer.
+    expect(stored).toEqual([{ text: "Dạ, em chạy ngay.", truncated: false, at: 5, reply, repliedAt: 3 }]);
+    // Handed on only as the card keeps it: `stored.reply`, never a `reply` of the words as typed.
     expect(sent).toHaveLength(1);
     expect((sent[0] as { reply?: string }).reply).toBeUndefined();
-    expect(JSON.stringify(sent)).not.toContain("**đồng ý**");
+    expect(sent[0]!.stored.reply).toBe(reply);
   });
 
-  it("keeps no reply for one of images only, and none for a stopped turn", () => {
+  it("cuts a long reply at CARD_FOLLOWUP_REPLY_MAX_CHARS and says so with an ellipsis", () => {
+    const long = "chữ ".repeat(CARD_FOLLOWUP_REPLY_MAX_CHARS);
+    expect(keptReply(long).length).toBeLessThanOrEqual(CARD_FOLLOWUP_REPLY_MAX_CHARS + 1);
+    expect(keptReply(long).length).toBeGreaterThan(CARD_FOLLOWUP_REPLY_MAX_CHARS - 5);
+    expect(keptReply(long).endsWith("…")).toBe(true);
+    expect(keptReply("  short  ")).toBe("short");
+    expect(keptReply(undefined)).toBe("");
+  });
+
+  it("keeps no reply for one of images only; a stopped turn keeps the reply, marked stopped, and no answer", () => {
     const stored: CardFollowUp[] = [];
     const card = { id: "c1", projectName: "ppm", status: "answered" } as AssistantCard;
     const cards = { get: () => card, setFollowUp: (_id: string, f: CardFollowUp) => { stored.push(f); return true; } };
     const base = { cardId: "c1", origin: { channel: "ppm" as const }, sessionId: S, overflow: false, newCards: [], repliedAt: 1 };
     deliverCardFollowup({ cards, now: () => 5, sink: () => null }, { ...base, text: "Got the screenshot.", reply: "   " });
     deliverCardFollowup({ cards, now: () => 5, sink: () => null }, { ...base, text: "", stopped: true, reply: "why?" });
-    expect(stored).toEqual([{ text: "Got the screenshot.", truncated: false, at: 5 }]);
+    expect(stored).toEqual([
+      { text: "Got the screenshot.", truncated: false, at: 5, repliedAt: 1 },
+      { state: "stopped", reply: "why?", repliedAt: 1, text: "", truncated: false, at: 5 },
+    ]);
   });
 });
