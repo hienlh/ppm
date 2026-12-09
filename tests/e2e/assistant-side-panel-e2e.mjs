@@ -59,6 +59,8 @@ const env = {
   ...process.env, PPM_HOME: ppm, HOME: home, USERPROFILE: home, PPM_HTML_TEST_REAL_HOME: homedir(),
   PPM_HTML_TEST_PORT: String(port), PPM_ASSISTANT_WEB_DIR: webDir,
   PPM_ASSISTANT_FIXTURE_STATE: join(sandbox, "scripted-provider-state.json"),
+  // The fixture refuses to start without it; no card is answered in this run.
+  PPM_ASSISTANT_APPROVAL_TIMEOUT_MS: "60000",
 };
 delete env.PPM_ALLOW_PROD_DB;
 let serverLog = "";
@@ -85,7 +87,9 @@ const pass = (viewport, name, detail = "") => { results.push({ viewport, name })
 
 const DOCK = "aside[data-assistant-dock]";
 const STRIP = "aside[data-assistant-dock-strip]";
-const COMPOSER = `[data-tab-pool-id="assistant"] textarea[aria-label="Message"]`;
+// The composer renders a phone and a desktop textarea; CSS for the page, `:visible` for locators.
+const COMPOSER_CSS = `[data-tab-pool-id="assistant"] textarea[aria-label="Message"]`;
+const COMPOSER = `${COMPOSER_CSS}:visible`;
 const MOD = process.platform === "darwin" ? "Meta" : "Control";
 const ONBOARDING = JSON.stringify({ version: 1, status: "dismissed", familiarity: null, goal: null, currentStep: null, completed: [], skipped: [], projectName: null, sessionId: null });
 
@@ -111,7 +115,7 @@ async function newDevice(viewport, extraInit) {
 
 /** The app's own push of the waiting counts, as `/ws/global` delivers it. */
 const pushWaiting = (page, total) => page.evaluate((t) => window.dispatchEvent(new CustomEvent("assistant:waiting_changed", { detail: { total: t, byProject: { alpha: t } } })), total);
-const activeInComposer = (page) => page.evaluate((sel) => document.activeElement === document.querySelector(sel) || !!document.activeElement?.matches?.(sel), COMPOSER);
+const activeInComposer = (page) => page.evaluate((sel) => !!document.activeElement?.matches?.(sel), COMPOSER_CSS);
 const box = async (locator) => { const b = await locator.boundingBox(); assert(b, "element has no box"); return b; };
 const shot = (page, name) => page.screenshot({ path: join(shots, `${name}.png`) });
 
@@ -266,7 +270,7 @@ try {
     await pushWaiting(page, 4);
     await until("the menu button counts 4", async () => (await page.locator("[data-menu-waiting]").innerText()).trim() === "4", 5000);
     await page.goto(`${web}/project/alpha/assistant`);
-    await page.locator(`${COMPOSER}:visible`).waitFor({ timeout: 30000 });
+    await page.locator(COMPOSER).waitFor({ timeout: 30000 });
     assert.equal(await page.locator(DOCK).count(), 0, "no side panel on a phone");
     await shot(page, "phone-assistant");
     pass("phone", "no panel on a phone; the menu button carries the waiting count");
