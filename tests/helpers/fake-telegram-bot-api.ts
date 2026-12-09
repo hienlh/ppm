@@ -9,7 +9,9 @@
  * ids counted per chat, and the refusals PPM has to survive — HTML it cannot parse, a message
  * over 4096 characters, `callback_data` over 64 bytes, a URL button Telegram cannot open (anything
  * but https on a public host: `BUTTON_URL_INVALID`), an edit that changes nothing, deleting a
- * message that is not there. A test plays the person on the other end with `pushText` (an old
+ * message that is not there. A reply to a message no longer in the chat (deleted by the bot, or by
+ * the person with `userDeletes`) is refused, or with `allow_sending_without_reply` sent with no
+ * quote, as Telegram does. A test plays the person on the other end with `pushText` (an old
  * `date` makes a backlog message, `forward_origin` a forwarded one), `pushPhoto`, `pushVoice` and
  * `pressButton` (`stale` presses a button the message showed once, as a phone still drawing an
  * old keyboard does).
@@ -42,6 +44,11 @@ export interface FakeSentMessage {
   html?: string;
   reply_markup?: InlineKeyboardMarkup;
   reply_to?: number;
+  /**
+   * `reply_to` named a message no longer in the chat and `allow_sending_without_reply` let it go
+   * out anyway: Telegram shows no quote, and its answer carries no `reply_to_message`.
+   */
+  quoteMissing?: true;
   /** Sent with `disable_notification: true`: delivered without a sound. */
   silent: boolean;
   /** Earlier texts, oldest first. */
@@ -100,6 +107,8 @@ export interface FakeTelegram {
    */
   pressButton(chatId: number, userId: number, messageId: number, data: string, options?: { stale?: boolean }): TelegramUpdate;
   sent(chatId: number): FakeSentMessage[];
+  /** The person deleted a message of this chat (theirs or the bot's), as anyone can in a private chat. */
+  userDeletes(chatId: number, messageId: number): void;
   lastText(chatId: number): string | undefined;
   buttons(chatId: number, messageId: number): InlineKeyboardButton[][];
   waitFor<T>(predicate: () => T | undefined | null | false, ms?: number): Promise<T>;
@@ -199,6 +208,16 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
   const delays = new Map<string, number[]>();
   const messages = new Map<number, FakeSentMessage[]>();
   const nextMessageId = new Map<number, number>();
+  /** Ids no longer in each chat: deleted by the bot or by the person. */
+  const gone = new Map<number, Set<number>>();
+  const isGone = (chatId: number, id: number) => gone.get(chatId)?.has(id) ?? false;
+  const markGone = (chatId: number, id: number) => {
+    const set = gone.get(chatId) ?? new Set<number>();
+    set.add(id);
+    gone.set(chatId, set);
+  };
+  /** A message of this chat Telegram could still quote: given an id once, and not deleted since. */
+  const inChat = (chatId: number, id: number) => id >= 1 && id <= (nextMessageId.get(chatId) ?? 0) && !isGone(chatId, id);
   const files = new Map<string, { path: string; bytes: Uint8Array; declaredSize?: number }>();
   const openQueries = new Set<string>();
   /** Every `callback_data` each message has shown, by `<chat>:<message id>`, for a stale press. */
@@ -430,7 +449,10 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
         if ("error" in text) return refuse(400, text.error);
         const markupError = checkMarkup(body.reply_markup);
         if (markupError) return refuse(400, markupError);
-        const replyTo = (body.reply_parameters as { message_id?: number } | undefined)?.message_id;
+        const replyParams = body.reply_parameters as { message_id?: number; allow_sending_without_reply?: boolean } | undefined;
+        const replyTo = replyParams?.message_id;
+        const quoteMissing = !!replyTo && !inChat(chatId, replyTo);
+        if (quoteMissing && !replyParams?.allow_sending_without_reply) return refuse(400, "Bad Request: message to be replied not found");
         const sent: FakeSentMessage = {
           message_id: messageId(chatId),
           chat_id: chatId,
@@ -439,12 +461,20 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
           ...(body.parse_mode === "HTML" && typeof body.text === "string" ? { html: body.text } : {}),
           ...(body.reply_markup ? { reply_markup: body.reply_markup as InlineKeyboardMarkup } : {}),
           ...(replyTo ? { reply_to: replyTo } : {}),
+          ...(quoteMissing ? { quoteMissing: true as const } : {}),
           silent: body.disable_notification === true,
           history: [],
         };
         messages.set(chatId, [...(messages.get(chatId) ?? []), sent]);
         remember(sent);
-        return ok(botMessage(sent));
+        const quoted = replyTo && !quoteMissing ? find(chatId, replyTo) : undefined;
+        return ok({
+          ...botMessage(sent),
+          // Telegram's answer carries the quoted message; a user's message the fake does not keep is a stub.
+          ...(replyTo && !quoteMissing
+            ? { reply_to_message: quoted ? botMessage(quoted) : { message_id: replyTo, chat: chatOf(chatId, "private"), date: Math.floor(Date.now() / 1000) } }
+            : {}),
+        });
       }
       case "editMessageText": {
         const message = find(body.chat_id, body.message_id);
@@ -487,6 +517,7 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
         if (!message) return refuse(400, "Bad Request: message to delete not found");
         const chatId = Number(body.chat_id);
         messages.set(chatId, (messages.get(chatId) ?? []).filter((m) => m !== message));
+        markGone(chatId, message.message_id);
         deleted.push(message);
         return ok(true);
       }
@@ -678,6 +709,10 @@ export function startFakeTelegram(options: { token?: string; username?: string; 
       });
     },
     sent: (chatId) => messages.get(chatId) ?? [],
+    userDeletes(chatId, id) {
+      messages.set(chatId, (messages.get(chatId) ?? []).filter((m) => m.message_id !== id));
+      markGone(chatId, id);
+    },
     lastText: (chatId) => messages.get(chatId)?.at(-1)?.text,
     buttons: (chatId, messageId) => find(chatId, messageId)?.reply_markup?.inline_keyboard ?? [],
     async waitFor(predicate, ms = 3000) {

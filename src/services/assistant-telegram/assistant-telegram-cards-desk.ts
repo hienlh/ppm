@@ -39,7 +39,7 @@ import type { TelegramBotClient } from "../telegram/telegram-bot-client.ts";
 import type { BridgeAction, DeskPress } from "./assistant-telegram-actions.ts";
 import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
 import {
-  drawDesk, jumpHtml, MOVED_DESK_HTML, OFF_DESK_HTML, sortEntries, type DeskEntry,
+  drawDesk, jumpGoneHtml, jumpHtml, MOVED_DESK_HTML, OFF_DESK_HTML, sortEntries, type DeskEntry,
 } from "./assistant-telegram-cards-desk-draw.ts";
 import { cardDeskEnabled, memoryCardDeskStore, type CardDeskStore } from "./assistant-telegram-cards-desk-store.ts";
 import { BUTTON_URL_INVALID, outcomeOf, sendMessageTask, type AssistantTelegramSendQueue, type TaskOutcome } from "./assistant-telegram-send-queue.ts";
@@ -61,6 +61,13 @@ const EDIT_REFUSED = /message can't be edited/i;
 /** Desk versions kept per desk message, and desk messages kept per process (oldest dropped first). */
 const SNAPSHOTS_PER_DESK = 40;
 const DESKS_REMEMBERED = 200;
+/**
+ * The toast after "Go to the card": the line goes to the bottom of the chat while the user is
+ * looking at the pinned desk far above it, and a bot cannot scroll their view, so it says where.
+ */
+export const JUMP_SENT_TOAST = "Sent at the bottom of the chat ↓ Tap its quote to go to the card.";
+/** The toast when the card's message is known to be deleted: nothing is sent. */
+export const JUMP_GONE_TOAST = "The card's message was deleted from this chat. This list shows the card whole.";
 /** Versions older than this cannot be what a reply arriving now was written against. */
 const SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60_000;
 
@@ -139,6 +146,12 @@ export class AssistantTelegramCardsDesk {
   /** Chats whose surviving cards were put back since this process started. */
   private readonly restored = new Set<string>();
   private known: string[] = [];
+  /**
+   * Cards' own messages Telegram could not quote (deleted from the chat), as `chat:message`: the
+   * desk offers no "Go to the card" for them. The entry keeps its message id, which replies to the
+   * desk are routed by.
+   */
+  private readonly unquotable = new Set<string>();
 
   constructor(private readonly deps: CardsDeskDeps) {
     this.store = deps.store ?? memoryCardDeskStore();
@@ -270,6 +283,7 @@ export class AssistantTelegramCardsDesk {
     d?.timer?.();
     if (d?.group) this.deps.codes.dropGroup(d.group);
     for (const key of [...this.history.keys()]) if (key.startsWith(`${chatId}:`)) this.history.delete(key);
+    for (const key of [...this.unquotable]) if (key.startsWith(`${chatId}:`)) this.unquotable.delete(key);
     this.desks.delete(chatId);
     this.entries.delete(chatId);
     this.store.set(chatId, null);
@@ -358,10 +372,16 @@ export class AssistantTelegramCardsDesk {
     if (press.op === "jump") {
       const e = list.find((x) => x.key === press.key);
       if (!e || e.messageId === null) return "This card is no longer waiting.";
+      const target = e.messageId;
+      if (this.unquotable.has(`${chatId}:${target}`)) return JUMP_GONE_TOAST;
       this.deps.queue.enqueue(chatId, sendMessageTask(this.deps.queue, chatId, {
-        html: `👆 ${jumpHtml(e)}`, replyTo: e.messageId,
-      }, { label: "card desk jump", silent: true, ifMaybeSent: "drop" }));
-      return "Tap the quote to go to the card.";
+        html: jumpHtml(e), replyTo: target,
+      }, {
+        label: "card desk jump", silent: true, ifMaybeSent: "drop",
+        // Sent with `allow_sending_without_reply`: a deleted card's message gives a line with no quote.
+        onSent: (sent) => { if (!sent.reply_to_message) this.quoteLost(chatId, e, target, sent.message_id); },
+      }));
+      return JUMP_SENT_TOAST;
     }
     if (!list.length) return "Nothing is waiting.";
     let next: number;
@@ -373,6 +393,22 @@ export class AssistantTelegramCardsDesk {
     d.index = next;
     this.changed(chatId, { now: true });
     return `${next + 1} of ${list.length}`;
+  }
+
+  /** The jump line went out with nothing to tap: it says why, and the desk drops the button. */
+  private quoteLost(chatId: string, e: DeskEntry, target: number, lineId: number): void {
+    log.info(`card desk for chat ${chatId}: ${e.key}'s message ${target} is gone; no "Go to the card" for it`);
+    this.unquotable.add(`${chatId}:${target}`);
+    let attempts = 0;
+    this.deps.queue.enqueue(chatId, {
+      final: true, label: "card desk jump gone",
+      run: async (client) => {
+        const res = await client.editMessageText(chatId, lineId, jumpGoneHtml(e), { final: true });
+        if (!res.ok && !("throttled" in res) && (EDIT_NOT_FOUND.test(res.description) || EDIT_REFUSED.test(res.description))) return { kind: "done" };
+        return outcomeOf(res, ++attempts);
+      },
+    });
+    this.changed(chatId, { now: true });
   }
 
   /**
@@ -460,7 +496,7 @@ export class AssistantTelegramCardsDesk {
       const code = this.deps.codes.mint(chatId, group, { kind: "desk", ...press });
       meaning.set(code, JSON.stringify([text, press]));
       return { text, callback_data: code };
-    });
+    }, (e) => e.messageId === null || !this.unquotable.has(`${chatId}:${e.messageId}`));
     d.current = drawn.current?.key ?? null;
     d.index = drawn.current ? list.indexOf(drawn.current) : 0;
     const sig = JSON.stringify([drawn.html, drawn.rows.map((r) => r.map((b) => meaning.get(b.callback_data ?? "") ?? b))]);

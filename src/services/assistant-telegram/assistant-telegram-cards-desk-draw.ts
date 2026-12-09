@@ -112,9 +112,14 @@ export interface DrawnDesk {
 
 /**
  * The desk for these cards (already sorted, all still waiting), showing `current` (or, when it
- * is gone, the card at `fallbackIndex`).
+ * is gone, the card at `fallbackIndex`). `canJump` says whether the card's own message can still
+ * be quoted: false once Telegram sent a "Go to the card" line with no quote because that message
+ * was deleted, so the button goes.
  */
-export function drawDesk(entries: DeskEntry[], currentKey: string | null, fallbackIndex: number, now: number, key: DeskKeyMaker): DrawnDesk {
+export function drawDesk(
+  entries: DeskEntry[], currentKey: string | null, fallbackIndex: number, now: number, key: DeskKeyMaker,
+  canJump: (e: DeskEntry) => boolean = () => true,
+): DrawnDesk {
   if (!entries.length) return { html: EMPTY_DESK_HTML, rows: [], current: null, full: false };
   let index = entries.findIndex((e) => e.key === currentKey);
   if (index < 0) index = Math.min(Math.max(fallbackIndex, 0), entries.length - 1);
@@ -134,7 +139,7 @@ export function drawDesk(entries: DeskEntry[], currentKey: string | null, fallba
 
   if (!card) {
     const html = `${visible(full) + 80 > DESK_VISIBLE_MAX ? compact : full}${rule}${escapeTelegramHtml(UNSHOWABLE_ON_DESK)}`;
-    return { html, rows: [...navRows(entries, index, key), ...jumpRow(current, key)], current, full: false };
+    return { html, rows: [...navRows(entries, index, key), ...jumpRow(current, key, canJump)], current, full: false };
   }
   let html = `${full}${rule}${card.html}`;
   let answerRows = card.rows;
@@ -145,7 +150,7 @@ export function drawDesk(entries: DeskEntry[], currentKey: string | null, fallba
     answerRows = [];
     whole = false;
   }
-  return { html, rows: [...answerRows, ...navRows(entries, index, key), ...jumpRow(current, key)], current, full: whole };
+  return { html, rows: [...answerRows, ...navRows(entries, index, key), ...jumpRow(current, key, canJump)], current, full: whole };
 }
 
 function navRows(entries: DeskEntry[], index: number, key: DeskKeyMaker): InlineKeyboardButton[][] {
@@ -158,11 +163,24 @@ function navRows(entries: DeskEntry[], index: number, key: DeskKeyMaker): Inline
   return [[key("‹", { op: "prev" }), key(`${index + 1} / ${total}`, { op: "show", key: entries[index]!.key }), key("›", { op: "next" })]];
 }
 
-function jumpRow(current: DeskEntry, key: DeskKeyMaker): InlineKeyboardButton[][] {
-  return current.messageId !== null ? [[key("↩ Go to the card's message", { op: "jump", key: current.key })]] : [];
+function jumpRow(current: DeskEntry, key: DeskKeyMaker, canJump: (e: DeskEntry) => boolean): InlineKeyboardButton[][] {
+  return current.messageId !== null && canJump(current) ? [[key("↩ Go to the card's message", { op: "jump", key: current.key })]] : [];
 }
 
-/** The short line sent under a card's own message, so a tap on its quote scrolls there. */
+/**
+ * The line sent as a reply to a card's own message, at the bottom of the chat: a bot cannot move
+ * the user's view, and a private chat has no message link, so a tap on this line's quote is what
+ * scrolls there.
+ */
 export function jumpHtml(e: DeskEntry): string {
-  return `↑ ${e.icon} ${clean(e.title, TITLE_MAX) || "This card"}`;
+  return `👆 Tap the quote to go to the card: ${cardName(e)}`;
+}
+
+/** What the jump line says instead when Telegram sent it with no quote: the card's message was deleted. */
+export function jumpGoneHtml(e: DeskEntry): string {
+  return `⚠️ The card's message is no longer in this chat (it was deleted): ${cardName(e)}\nThe pinned list still shows the card whole, with its buttons.`;
+}
+
+function cardName(e: DeskEntry): string {
+  return `${e.icon} ${clean(e.title, TITLE_MAX) || "This card"}`;
 }
