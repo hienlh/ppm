@@ -145,17 +145,46 @@ rather than tool switches (`FeatureIntro.setting`); choosing in Settings or with
 it. Codex in Full mode is its act-on-its-own profile: no network, so a push asks there by
 construction, and a sandbox escalation is still a Codex approval card.
 
-**The UI.** One tab type, `assistant` (`src/web/components/assistant/`): on a desktop it opens
-inside a `tab-host` floating window — portrait, top right, about 470×620, then wherever the user
-left it — and below `md` it is a full-screen tab; it belongs to no project, so it comes onto
-whichever grid is on screen. It opens from the Command Palette (*PPM Assistant*), the rail button
-before Logs (whose red count is what waits on the user, and which minimizes a window in front),
-the drawer tile, an unbound keybinding (`open-assistant`) and notifications, all through
-`openAssistant`. The window's titlebar says "Assistant" with Working or Idle and a gear to
-Settings → PPM Assistant, and its dock chip carries the waiting count: both come from
-`floating-window/tab-window-extras-registry.ts`, keyed by the hosted tab's type, which is also
-how a manager chat opened beside another project gets "Open in project". The counts are
-`stores/assistant-waiting-store.ts`, fed by `assistant:waiting_changed`; nothing polls.
+**The UI.** One tab type, `assistant` (`src/web/components/assistant/`). It belongs to no project,
+so it comes onto whichever grid is on screen. Where it is drawn depends on the device:
+
+- **Desktop: a side panel on the right** (`assistant-side-dock.tsx`), a column beside the editor
+  area that shrinks it and never covers it. It is still a tab in a `tab-host` window, but one whose
+  payload says `assistantDock: true` (`lib/assistant-dock-window.ts`). The window layer and the
+  window list skip that window, and `app.tsx` draws it as the column instead, through the window
+  panel's TabPool slot, so the chat moves in without remounting. It opens 440 px wide; its left edge
+  drags it between 320 and 720 px, never leaving the editor less than 480. The width is kept in the
+  window's payload, so per device. Hidden is the window's `minimized` state: a 36 px strip with the
+  Bot button, the waiting count and a red dot while an urgent card waits. The panel takes no slot of
+  the eight-window cap (`floatingWindowCount`) and is never the window `open()` raises at the cap;
+  Minimize all leaves it as it is.
+- **Ctrl+J** (`Mod+J`, the `open-assistant` keybinding, rebindable) shows and hides it and puts the
+  cursor in its message box; hiding gives focus back where it was. It works in a text box and in a
+  terminal too: `use-terminal.ts` returns false for that key from xterm's custom key handler, so the
+  shell never receives it. The status bar's Assistant pill (`assistant-status-pill.tsx`, with the
+  waiting count) and the rail button toggle it the same way. The decision is
+  `decideAssistantToggle`; `toggleAssistant` in `open-assistant.ts` applies it.
+- **Move to editor group / Move to side panel.** The head (`assistant-head.tsx`, 41 px so its line
+  continues the tab bar's) has "Move to editor group" and Hide in the panel, and "Move to side panel"
+  on a grid tab. The choice is remembered per device in localStorage `ppm-assistant-placement`
+  (`side`, the default, or `grid`): kept in the grid, Ctrl+J focuses that tab rather than docking it.
+  The Assistant popped out from the tab menu is an ordinary floating window, marked
+  `assistantDock: false`. A floating Assistant window saved by a version before the panel comes back
+  as the panel (`migrateAssistantWindows`, decided in the window store's restore, before anything
+  mounts).
+- **Phone (below `md`): a full-screen tab, as before.** There is no panel. The waiting count is on
+  the bottom bar's menu button (`mobile-nav.tsx`, `[data-menu-waiting]`).
+
+It opens from the Command Palette (*PPM Assistant*), the rail button before Logs (whose red count is
+what waits on the user), the drawer tile, Ctrl+J and notifications, through `openAssistant` and
+`toggleAssistant`. A floating window's titlebar, when the user has popped it out, says "Assistant"
+with Working or Idle and a gear to Settings → PPM Assistant, and its dock chip carries the waiting
+count: both come from `floating-window/tab-window-extras-registry.ts`, keyed by the hosted tab's
+type, which is also how a manager chat opened beside another project gets "Open in project". In the
+panel and in a grid tab the head carries the gear instead. The counts are
+`stores/assistant-waiting-store.ts`, fed by `assistant:waiting_changed`; nothing polls. A tour card
+with nothing to point at ("PPM has new features") opens left of the panel or its strip
+(`onboarding-hint.tsx`), never over it.
 
 Inside: a chip row — Filter (a dropdown; a bottom sheet of 48 px rows on a phone), then one chip
 per manager chat with its dot (working, waiting on you, idle) and waiting count — over one
@@ -184,7 +213,7 @@ an ordinary chat shows its activity, changes and connection chips) one chip,
 card and no project. A press on it or an arrow scrolls the stream to that card and outlines it for
 1.8 s. The jump is a store request (`stores/assistant-waiting-jump-store.ts`) that the Assistant body
 answers (`use-waiting-card-jump.ts`): it scrolls only the list holding the card (`scrollIntoView`
-would also move the floating window's frame and the app's panels; `lib/reveal-in-scroll-list.ts`) so
+would also move the side panel's or a window's frame and the app's panels; `lib/reveal-in-scroll-list.ts`) so
 the whole card shows, or, for a card taller than the stream, its button row just above the footer,
 clear of the message navigator in the list's corner. A new card moves the chip to itself without
 moving the stream. Below `md` the chip is 26 px drawn with 44 px hit areas (an invisible `::after`,
@@ -1994,7 +2023,7 @@ Telegram, or `settings_set assistant.telegram.card_reminders`); the delay is
 `assistant.telegram.card_reminder_minutes` (1–240). A reminder whose `sendMessage` times out is not
 sent again: it may have arrived (`assistant-telegram-send-queue.ts` sends any message again at most
 once after a timeout, after 30 s, and a reminder never). The quiet switch is changed in Settings, by `/quiet` on the
-phone or by the bell in the Assistant window; each change goes out as
+phone or by the bell in the Assistant's head; each change goes out as
 `assistant:telegram_quiet_changed` on `/ws/global`, so the three stay in step. Off, everything goes
 out with a sound as it did before. Reminders live in memory: a restart drops them, as it drops the
 cards' buttons. `PPM_TELEGRAM_QUIET_MS` shortens the window for a demo or an e2e.
