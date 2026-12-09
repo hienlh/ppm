@@ -4,6 +4,7 @@
 pub(crate) mod client;
 pub(crate) mod direct;
 pub(crate) mod discovery;
+mod config_cmd;
 mod export;
 mod family_help;
 pub(crate) mod http_loopback;
@@ -24,15 +25,15 @@ mod strict_args;
 pub(crate) mod unknown_command;
 
 use crate::{
-    basic::{settings_config, system_procs::redact_secrets},
+    basic::system_procs::redact_secrets,
     ops::upgrade::VERSION,
     storage,
 };
-use client::{in_ai_chat, note_direct_write, CliClient, CliContext, ClientError};
+use client::{in_ai_chat, CliContext};
 use profile_argv::{resolve_cli_profile, ProfileArgv, PROFILE_ENV};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{env, fs, path::Path, process::Command, time::Duration};
+use std::{env, path::Path, process::Command, time::Duration};
 
 /// Returns true when `stripped_argv` (after leading `--profile`/`--instance` extraction) names a
 /// user-facing CLI subcommand (or empty invocation of the `ppm` binary name).
@@ -201,7 +202,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            cmd_config(ctx, &cmd_args[1..]).await;
+            config_cmd::run(ctx, &cmd_args[1..]).await;
             return Ok(());
         }
         "start" => {
@@ -749,105 +750,6 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
         }
     }
     println!();
-}
-
-async fn cmd_config(ctx: CliContext, args: &[String]) {
-    let Some(sub) = args.first().map(String::as_str) else {
-        print!("{}", family_help::config());
-        return;
-    };
-    match sub {
-        "-h" | "--help" | "help" => {
-            print!("{}", family_help::config());
-        }
-        "get" => {
-            let Some(key) = args.get(1).map(String::as_str) else {
-                fail("missing required argument 'key'");
-            };
-            print_banner();
-            if settings_config::is_secret_key(key) {
-                println!("(secret — use the API's masked status endpoint)");
-                return;
-            }
-            let value = match fs::symlink_metadata(&ctx.db_path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    settings_config::read_default_key(key)
-                }
-                Err(e) => fail(&format!("Failed to inspect {}: {e}", ctx.db_path.display())),
-                Ok(_) => {
-                    let db = storage::open_db_file_readonly(&ctx.home, &ctx.db_file)
-                        .unwrap_or_else(|e| fail(&e.to_string()));
-                    settings_config::read_key(&db, key).unwrap_or_else(|e| fail(&e.1))
-                }
-            };
-            let Some(val) = value else {
-                fail(&format!("Config key \"{key}\" not found"));
-            };
-            let redacted = settings_config::redact_secret_value(key, &val);
-            if redacted.is_object() {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&redacted).unwrap_or_else(|_| redacted.to_string())
-                );
-            } else {
-                println!("{key} = {}", settings_config::js_string(&redacted));
-            }
-        }
-        "set" => {
-            let (Some(key), Some(raw_val)) = (args.get(1).map(String::as_str), args.get(2).map(String::as_str)) else {
-                fail("missing required arguments '<key> <value>'");
-            };
-            print_banner();
-            let ai_chat = in_ai_chat();
-            if let Some(why) = settings_config::refusal_for(key, ai_chat) {
-                fail(&why);
-            }
-            let mut cli = CliClient::new(ctx);
-            match cli
-                .request(
-                    "PUT",
-                    "/settings/config-key",
-                    Some(json!({"key": key, "value": raw_val})),
-                    Duration::from_secs(30),
-                )
-                .await
-            {
-                Ok(data) => {
-                    let k = data["key"].as_str().unwrap_or(key);
-                    let v = settings_config::js_string(&data["value"]);
-                    println!("Updated: {k} = {v}");
-                    if let Some(note) = data["note"].as_str().filter(|s| !s.is_empty()) {
-                        println!("Note: {note}");
-                    }
-                }
-                Err(ClientError::ServerDown(_)) => {
-                    let ctx = cli.context();
-                    if let Err(e) = note_direct_write(&ctx.db_path) {
-                        fail(&e.to_string());
-                    }
-                    if let Err(e) = storage::platform_win::create_private_dir_all(&ctx.home) {
-                        fail(&e.to_string());
-                    }
-                    let db = storage::open_db_file(&ctx.home, &ctx.db_file, None)
-                        .unwrap_or_else(|e| fail(&e.to_string()));
-                    let (val, note) = settings_config::write_key_direct(
-                        &db,
-                        key,
-                        &Value::String(raw_val.to_owned()),
-                        ai_chat,
-                    )
-                    .unwrap_or_else(|e| fail(&e.1));
-                    println!("Updated: {key} = {}", settings_config::js_string(&val));
-                    println!("Saved to: {}", ctx.db_path.display());
-                    if let Some(n) = note {
-                        println!("Note: {n}");
-                    }
-                }
-                Err(other) => fail(&other.to_string()),
-            }
-        }
-        other => fail(&format!("unknown config subcommand '{other}'")),
-    }
 }
 
 #[cfg(test)]

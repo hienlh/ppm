@@ -160,10 +160,10 @@ fn normalize_path_for_compare(p: &Path) -> String {
     }
 }
 
-/// Returns `Some(override_value)` when `PPM_RS_HOME` points somewhere other than `<user_home>/.ppm-rs`.
+/// Returns `Some(override_value)` when `PPM_RS_HOME` (or `PPM_HOME`) points somewhere other than `<user_home>/.ppm-rs`.
 /// Service-manager files live under `$HOME` and are machine-global, so isolated runs refuse to modify them.
 pub fn isolated_home_override(user_home: &Path) -> Option<String> {
-    let raw = env::var("PPM_RS_HOME").ok()?;
+    let raw = storage::home_override()?.to_string_lossy().into_owned();
     if raw.trim().is_empty() {
         return None;
     }

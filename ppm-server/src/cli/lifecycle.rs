@@ -2335,18 +2335,21 @@ pub(crate) fn percent_encode_uri_component(input: &str) -> String {
     out
 }
 
+/// The last `lines` records of `ppm.log` at info or above, redacted: DEBUG can hold tool output
+/// and must never reach an issue URL (`getRecentLogs` in TS).
 fn read_recent_logs_for_report(home: &Path, lines: usize) -> String {
     let path = state::log_file(home);
     let Ok(raw) = fs::read_to_string(&path) else {
         return "(no logs)".to_owned();
     };
-    let all: Vec<&str> = raw.lines().collect();
-    let start = all.len().saturating_sub(lines);
-    let tail = all[start..].join("\n");
-    if tail.trim().is_empty() {
-        "(no logs)".to_owned()
+    let all: Vec<&str> = raw.split('\n').collect();
+    let kept = super::logs::filter_log_lines(&all, "info");
+    let tail = kept[kept.len().saturating_sub(lines)..].join("\n");
+    let tail = tail.trim();
+    if tail.is_empty() {
+        "(empty)".to_owned()
     } else {
-        redact_for_bug_report(&tail)
+        redact_for_bug_report(tail)
     }
 }
 
@@ -2501,6 +2504,26 @@ mod tests {
         assert!(!url.contains("cool-cat"));
         assert!(url.contains("%5BREDACTED%5D"));
         assert!(url.contains("%5Btunnel%5D.trycloudflare.com"));
+    }
+
+    #[test]
+    fn the_report_never_carries_debug_lines_and_says_empty_when_nothing_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_recent_logs_for_report(dir.path(), 30), "(no logs)");
+        let log = "[2026-12-09T10:00:00.000Z] [INFO] started\n\
+                   [2026-12-09T10:00:01.000Z] [DEBUG] tool output: the-secret-payload\n\
+                   continuation of the debug record\n\
+                   [2026-12-09T10:00:02.000Z] [WARN] slow\n";
+        fs::write(dir.path().join("ppm.log"), log).unwrap();
+        let out = read_recent_logs_for_report(dir.path(), 30);
+        assert!(out.contains("[INFO] started") && out.contains("[WARN] slow"), "{out}");
+        assert!(!out.contains("the-secret-payload") && !out.contains("continuation"), "{out}");
+        assert!(!build_report_url(dir.path()).contains("secret-payload"));
+        // Only the last N records.
+        assert_eq!(read_recent_logs_for_report(dir.path(), 1), "[2026-12-09T10:00:02.000Z] [WARN] slow");
+        // Nothing at info or above: `(empty)`, not `(no logs)`.
+        fs::write(dir.path().join("ppm.log"), "[2026-12-09T10:00:01.000Z] [DEBUG] x\n").unwrap();
+        assert_eq!(read_recent_logs_for_report(dir.path(), 30), "(empty)");
     }
 
     #[test]

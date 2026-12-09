@@ -139,12 +139,15 @@ pub(crate) fn projects() -> String {
     )
 }
 
+pub(crate) fn config_cmd() -> Cmd {
+    Cmd::new("config", "Get or set PPM configuration")
+        .sub(Cmd::new("get <key>", "Get a config value (e.g. port, auth.enabled)"))
+        .sub(Cmd::new("set <key> <value>", "Set a config value (e.g. port 9090), through the running PPM when one holds the database"))
+}
+
+#[allow(dead_code)] // `ppm help config` reaches it through the family table
 pub(crate) fn config() -> String {
-    page(
-        Cmd::new("config", "Get or set PPM configuration")
-            .sub(Cmd::new("get <key>", "Get a config value (e.g. port, auth.enabled)"))
-            .sub(Cmd::new("set <key> <value>", "Set a config value (e.g. port 9090), through the running PPM when one holds the database")),
-    )
+    page(config_cmd())
 }
 
 pub(crate) fn autostart() -> String {

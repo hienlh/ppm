@@ -67,7 +67,25 @@ pub fn db_path(home: &Path) -> Result<PathBuf> {
     db_path_for(home, resolved.as_deref())
 }
 
-/// Resolves and validates the `PPM_RS_HOME` path without creating it on disk.
+/// The data folder an environment variable asks for: `PPM_RS_HOME`, else `PPM_HOME`.
+///
+/// TS 0.27 reads only `PPM_HOME`, and its scripts and tests set it to point a run at a scratch folder.
+/// Ignoring it here would send such a run to the real `~/.ppm-rs`, so it is honoured when `PPM_RS_HOME`
+/// is not set. A `PPM_HOME` that names TS's own live folder (a `.ppm` component) is not a folder this
+/// program may write to, and is ignored: the default `~/.ppm-rs` stays in use.
+pub fn home_override() -> Option<std::ffi::OsString> {
+    home_override_from(&|name| env::var_os(name))
+}
+
+fn home_override_from(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    let set = |name: &str| get(name).filter(|v| !v.is_empty());
+    if let Some(own) = set("PPM_RS_HOME") {
+        return Some(own);
+    }
+    set("PPM_HOME").filter(|v| !Path::new(v).components().any(|c| c.as_os_str() == ".ppm"))
+}
+
+/// Resolves and validates the `PPM_RS_HOME` (or `PPM_HOME`) path without creating it on disk.
 /// Used by `import-snapshot`, which builds into a temp dir and publishes atomically via `rename()`.
 pub fn data_home_path() -> Result<PathBuf> {
     #[cfg(unix)]
@@ -78,7 +96,7 @@ pub fn data_home_path() -> Result<PathBuf> {
         .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
         .ok_or("HOME or USERPROFILE is required")?;
     let home = PathBuf::from(home_env).canonicalize()?;
-    let path = env::var_os("PPM_RS_HOME")
+    let path = home_override()
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".ppm-rs"));
     let same_as_home = {
@@ -425,6 +443,37 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
 
 #[cfg(test)]
 mod tests {
+
+    fn override_with(vars: &[(&str, &str)]) -> Option<String> {
+        let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        home_override_from(&|name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.into()))
+            .map(|v| v.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn ppm_home_isolates_a_run_when_ppm_rs_home_is_not_set() {
+        assert_eq!(override_with(&[]), None);
+        assert_eq!(override_with(&[("PPM_HOME", "/tmp/scratch")]), Some("/tmp/scratch".into()));
+        // The variable ppm-rs owns wins, and an empty one is not set.
+        assert_eq!(
+            override_with(&[("PPM_HOME", "/tmp/a"), ("PPM_RS_HOME", "/tmp/b")]),
+            Some("/tmp/b".into())
+        );
+        assert_eq!(
+            override_with(&[("PPM_HOME", "/tmp/a"), ("PPM_RS_HOME", "")]),
+            Some("/tmp/a".into())
+        );
+        assert_eq!(override_with(&[("PPM_HOME", "")]), None);
+    }
+
+    #[test]
+    fn ppm_home_naming_ts_own_live_folder_is_ignored() {
+        assert_eq!(override_with(&[("PPM_HOME", "/home/u/.ppm")]), None);
+        assert_eq!(override_with(&[("PPM_HOME", "/home/u/.ppm/sub")]), None);
+        // `.ppm-rs` and look-alikes are other folders.
+        assert_eq!(override_with(&[("PPM_HOME", "/home/u/.ppm-rs")]), Some("/home/u/.ppm-rs".into()));
+        assert_eq!(override_with(&[("PPM_HOME", "/srv/ppm")]), Some("/srv/ppm".into()));
+    }
     use super::*;
     use std::sync::{Arc, Barrier};
 
