@@ -25,6 +25,8 @@ const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0
 const MP4 = Buffer.from([0, 0, 0, 0x18, ...Buffer.from("ftypisom"), 0, 0, 2, 0, ...Buffer.from("isomiso2")]);
 const M4A = Buffer.from([0, 0, 0, 0x18, ...Buffer.from("ftypM4A "), 0, 0, 2, 0, ...Buffer.from("M4A isom"), ...Buffer.from("audio")]);
 const MP3 = Buffer.from([...Buffer.from("ID3"), 4, 0, 0, 0, 0, 0, 0, ...Buffer.from("frames")]);
+/** The first page of an Ogg/Opus file, laid out as a TTS voice clip's is. */
+const OGG_OPUS = Buffer.from([...Buffer.from("OggS"), 0, 2, ...Array(20).fill(0), 1, 19, ...Buffer.from("OpusHead"), 1, 1, 0x38, 1, 0x80, 0xbb, 0, 0, 0, 0, 0]);
 const BASE = "https://ppm.example.com";
 const viewLink = (id: string) => `${BASE}/card-file/${id}`;
 
@@ -122,6 +124,23 @@ describe("a card's files on Telegram", () => {
     fake.failNext("sendMediaGroup", { code: 400, description: "Bad Request: AUDIO_INVALID" });
     await sendCardFiles(chat, files);
     expect(fake.sent(chat).slice(1).map((m) => m.file?.method)).toEqual(["sendDocument", "sendDocument"]);
+  });
+
+  it("send Ogg/Opus clips as one document group, never as an audio group Telegram refuses", async () => {
+    // What a card of four TTS clips carried on 08-09/12/2026: Telegram refused the audio group
+    // ("failed to send message #1 ... Wrong file identifier/HTTP URL specified") every time.
+    const chat = 112;
+    const files = [await keep("07-long.ogg", OGG_OPUS), await keep("05-version-date.ogg", OGG_OPUS)];
+    const callsBefore = fake.calls.length;
+    await sendCardFiles(chat, files);
+    const groups = fake.calls.slice(callsBefore).filter((c) => c.method === "sendMediaGroup");
+    expect(groups.map((c) => (JSON.parse(String(c.body.media)) as Array<{ type: string }>).map((m) => m.type)))
+      .toEqual([["document", "document"]]);
+    expect(groups.every((c) => c.failed === undefined)).toBe(true);
+    const sent = fake.sent(chat).slice(1);
+    expect(sent.map((m) => m.file?.method)).toEqual(["sendDocument", "sendDocument"]);
+    expect(sent.map((m) => m.file?.filename)).toEqual(["07-long.ogg", "05-version-date.ogg"]);
+    expect(sent[0]!.file!.album).toBe(sent[1]!.file!.album!);
   });
 
   it("split more than ten files into groups of ten at most", async () => {

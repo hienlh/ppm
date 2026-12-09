@@ -69,18 +69,21 @@ describe("photo or document", () => {
 });
 
 describe("audio from the bytes", () => {
-  it("knows MP3, M4A, Ogg Opus/Vorbis, FLAC and WAV", () => {
+  it("knows MP3 and M4A, the formats Telegram plays as audio", () => {
     expect(telegramAudio(new Uint8Array([...ascii("ID3"), 4, 0]))).toEqual({ mime: "audio/mpeg" });
     expect(telegramAudio(new Uint8Array([0xff, 0xfb, 0x90, 0x64]))).toEqual({ mime: "audio/mpeg" });
     expect(telegramAudio(new Uint8Array([0, 0, 0, 0x20, ...ascii("ftypM4A "), 0, 0, 0, 0]))).toEqual({ mime: "audio/mp4" });
+  });
+
+  it("leaves Ogg Opus/Vorbis, FLAC and WAV to go as documents, which Telegram does not group as audio", () => {
     const ogg = new Uint8Array(40);
     ogg.set(ascii("OggS"));
     ogg.set(ascii("OpusHead"), 28);
-    expect(telegramAudio(ogg)).toEqual({ mime: "audio/ogg" });
+    expect(telegramAudio(ogg)).toBeNull();
     ogg.set([1, ...ascii("vorbis"), 0], 28);
-    expect(telegramAudio(ogg)).toEqual({ mime: "audio/ogg" });
-    expect(telegramAudio(new Uint8Array(ascii("fLaC")))).toEqual({ mime: "audio/flac" });
-    expect(telegramAudio(new Uint8Array([...ascii("RIFF"), 0, 0, 0, 0, ...ascii("WAVE")]))).toEqual({ mime: "audio/wav" });
+    expect(telegramAudio(ogg)).toBeNull();
+    expect(telegramAudio(new Uint8Array(ascii("fLaC")))).toBeNull();
+    expect(telegramAudio(new Uint8Array([...ascii("RIFF"), 0, 0, 0, 0, ...ascii("WAVE")]))).toBeNull();
   });
 
   it("does not take a video, a picture, Theora or AAC-in-MP4 video for audio", () => {

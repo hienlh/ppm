@@ -1814,9 +1814,12 @@ original pictures, a PDF, a zip. The user gets them in PPM and on Telegram.
   else together, at most ten files and 20 MB per group (the Bot API states 50 MB per file, nothing
   for a whole group, so a larger file goes on its own), a group of one sent by the call for its
   kind. Each group is a send-queue task of its own (`assistant-telegram-media-batches.ts`), so the
-  queue checks the chat may still receive it and gives it its own deadline. **Audio** (MP3, M4A,
-  Ogg, FLAC, WAV, read from the bytes by `telegramAudio`) goes as audio, so it plays with one tap;
-  a group Telegram refuses as audio (it documents only MP3 and M4A) goes again as documents.
+  queue checks the chat may still receive it and gives it its own deadline. **Audio** (MP3 and
+  M4A, read from the bytes by `telegramAudio`) goes as audio, so it plays with one tap. Ogg, FLAC
+  and WAV go as documents: the Bot API documents only MP3 and M4A, and Telegram refused every
+  audio group of Ogg/Opus clips ("failed to send message #1 … Wrong file identifier/HTTP URL
+  specified", its words for the server's `MEDIA_EMPTY`). A group Telegram still refuses as audio
+  goes again as documents.
   **Everything else goes as a document** (`telegramFilePlan`), pictures and videos included: a
   document arrives byte for byte, `sendPhoto` re-encodes a picture as a smaller JPEG, and
   `sendVideo` plays in Telegram's player, which may show a lower-quality copy. Captions carry the
