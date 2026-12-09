@@ -1,7 +1,8 @@
 # Publishes a release of the Rust build of PPM to npm (ppm/95 T9): `@hienlh/ppm-<platform>` first, then `@hienlh/ppm`,
 # with provenance; a prerelease version (0.28.0-beta.N) goes to the `next` dist-tag, which the beta channel reads, and
-# a release to `latest`. Runs only for a pushed `v*` tag or by hand (dry run by default). Details and the secrets it
-# needs: docs/release-ci.md.
+# a release to `latest`. Runs only for a pushed `v*` tag or by hand (dry run by default). The Linux binaries are built
+# here; the macOS ones come from the tag's draft GitHub release, where scripts/release-darwin.sh on anh's Mac puts
+# them, and the build waits for them. Details and the secrets it needs: docs/release-ci.md.
 name: Publish
 
 on:
@@ -14,14 +15,9 @@ on:
         required: true
         type: string
       dry_run:
-        description: Build and pack everything, then run `npm publish --dry-run` (nothing is uploaded, no GitHub release)
+        description: Build and pack everything, then run `npm publish --dry-run` (nothing is uploaded, the release stays a draft)
         type: boolean
         default: true
-      profile:
-        description: Cargo profile
-        type: choice
-        options: [release, release-thin]
-        default: release
 
 permissions:
   contents: read
@@ -58,10 +54,12 @@ jobs:
 
   build:
     needs: version
+    permissions:
+      contents: write   # reading the draft release that holds the darwin archives
     uses: ./.github/workflows/build.yml
     with:
       ref: ${{ needs.version.outputs.tag }}
-      profile: ${{ inputs.profile || 'release' }}
+      darwin_release: ${{ needs.version.outputs.tag }}
 
   publish:
     needs: [version, build]
@@ -96,6 +94,13 @@ jobs:
           name: npm-tarballs
           path: tarballs
 
+      - name: Every platform is in the release
+        run: |
+          set -euo pipefail
+          for p in linux-x64 linux-arm64 darwin-arm64 darwin-x64; do
+            ls tarballs/*-"$p"-"$VERSION".tgz >/dev/null 2>&1 || { echo "no $p package for $VERSION" >&2; ls tarballs >&2; exit 1; }
+          done
+
       - name: npm publish
         env:
           # A granular token for the first publish; empty once each package trusts this workflow (docs/release-ci.md).
@@ -109,21 +114,18 @@ jobs:
             bash scripts/npm-publish.sh tarballs
           fi
 
+      # The draft scripts/release-darwin.sh made (it already holds the darwin archives) gets the npm tarballs and is
+      # published.
       - name: GitHub release
         if: env.DRY_RUN != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          flags=()
-          [ "$PRERELEASE" != true ] || flags+=(--prerelease)
           notes="The Rust build of PPM, $VERSION.
 
               npm install -g @hienlh/ppm@$VERSION
 
           Linux (glibc 2.17+, x64 and arm64) and macOS 11+ (Apple silicon and Intel). Bun must be on PATH."
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" tarballs/*.tgz --clobber
-          else
-            gh release create "$TAG" tarballs/*.tgz --verify-tag --title "PPM $VERSION" --notes "$notes" "${flags[@]}"
-          fi
+          gh release upload "$TAG" tarballs/*.tgz --clobber
+          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --title "PPM $VERSION" --notes "$notes"

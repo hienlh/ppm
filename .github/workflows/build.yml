@@ -1,6 +1,7 @@
-# Builds a release of the Rust build of PPM (ppm/95 T6): per platform, `ppm-server` (shipped as `ppm`) and
-# `ppm-walk` with the ordinary features (never `contract-tests`, which scripts/npm-packages.ts refuses); once, the web
-# UI and app/; then the npm tarballs scripts/npm-packages.ts --pack lays out, uploaded as the `npm-tarballs` artifact.
+# Builds a release of the Rust build of PPM (ppm/95 T6): the Linux binaries here, `ppm-server` (shipped as `ppm`) and
+# `ppm-walk` with the ordinary features (never `contract-tests`, which scripts/npm-packages.ts refuses); the macOS ones
+# are built on anh's Mac by scripts/release-darwin.sh and taken from the tag's draft GitHub release. Once, the web UI
+# and app/; then the npm tarballs scripts/npm-packages.ts --pack lays out, uploaded as the `npm-tarballs` artifact.
 # Nothing is published here: publish.yml calls this and publishes what it made. Details: docs/release-ci.md.
 name: Build
 
@@ -11,23 +12,22 @@ on:
         description: The commit or tag to build (empty = the triggering ref)
         type: string
         default: ''
-      profile:
-        description: Cargo profile, `release` (fat LTO) or `release-thin` (thin LTO, for runners too small for fat)
+      darwin_release:
+        description: The tag whose draft GitHub release holds the darwin archives (empty = Linux packages only)
         type: string
-        default: release
+        default: ''
   workflow_dispatch:
     inputs:
-      profile:
-        description: Cargo profile
-        type: choice
-        options: [release, release-thin]
-        default: release
+      darwin_release:
+        description: The tag whose draft GitHub release holds the darwin archives (empty = Linux packages only)
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 env:
-  # The toolchain and Bun every local build and gate uses (rustc 1.100.1, bun 1.3.11).
+  # The toolchain and Bun every local build and gate uses (rustc 1.100.1, bun 1.3.11); scripts/release-darwin.sh too.
   RUST_TOOLCHAIN: 1.100.1
   BUN_VERSION: 1.3.11
   # The oldest glibc the Linux binaries may need. TS 0.27's binary runs on glibc 2.25 and its npm install on whatever
@@ -36,7 +36,6 @@ env:
   GLIBC_FLOOR: '2.17'
   ZIG_VERSION: 0.17.1
   CARGO_ZIGBUILD_VERSION: 0.24.1
-  MACOSX_DEPLOYMENT_TARGET: '11.0'
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: never
 
@@ -53,18 +52,9 @@ jobs:
           - platform: linux-arm64
             runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-          # 7 GB and 3 cores on a free public-repo runner: the fat-LTO link peaked above that on the shared PC
-          # (docs/release-ci.md); run with `profile: release-thin` if it is killed.
-          - platform: darwin-arm64
-            runner: macos-14
-            target: aarch64-apple-darwin
-          - platform: darwin-x64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     env:
-      PROFILE: ${{ inputs.profile || 'release' }}
       TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
@@ -79,30 +69,25 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}-${{ env.PROFILE }}
+          key: ${{ matrix.target }}-release
           save-if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
 
       - name: Install zig and cargo-zigbuild
-        if: runner.os == 'Linux'
         # cargo-zigbuild runs zig as `python3 -m ziglang` when no `zig` is on PATH.
         run: |
           python3 -m pip install --user "ziglang==$ZIG_VERSION"
           python3 -m ziglang version
           cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
 
-      - name: Build (Linux, glibc ${{ env.GLIBC_FLOOR }})
-        if: runner.os == 'Linux'
-        run: cargo zigbuild --locked --profile "$PROFILE" -p ppm-server -p ppm-walk --target "$TARGET.$GLIBC_FLOOR"
-
-      - name: Build (macOS ${{ env.MACOSX_DEPLOYMENT_TARGET }}+)
-        if: runner.os == 'macOS'
-        run: cargo build --locked --profile "$PROFILE" -p ppm-server -p ppm-walk --target "$TARGET"
+      # [profile.release] is fat LTO with one codegen unit. Its link peaked at 10.6 GiB of anonymous memory on the
+      # shared PC (docs/release-ci.md); a standard Linux runner has 16 GB.
+      - name: Build (glibc ${{ env.GLIBC_FLOOR }})
+        run: cargo zigbuild --locked --release -p ppm-server -p ppm-walk --target "$TARGET.$GLIBC_FLOOR"
 
       - name: Check and stage the binaries
-        shell: bash
         run: |
           set -euo pipefail
-          out="target/$TARGET/$PROFILE"
+          out="target/$TARGET/release"
           mkdir -p staged
           cp "$out/ppm-server" staged/ppm
           cp "$out/ppm-walk" staged/ppm-walk
@@ -113,12 +98,10 @@ jobs:
           got=$(staged/ppm --version)
           echo "ppm --version: $got"
           [ "$got" = "$want" ] || { echo "expected $want" >&2; exit 1; }
-          if [ "$RUNNER_OS" = Linux ]; then
-            need=$(objdump -T staged/ppm staged/ppm-walk | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
-            echo "newest glibc symbol: $need"
-            [ "$(printf '%s\n%s\n' "${need#GLIBC_}" "$GLIBC_FLOOR" | sort -V | tail -1)" = "$GLIBC_FLOOR" ] \
-              || { echo "needs $need, above the floor $GLIBC_FLOOR" >&2; exit 1; }
-          fi
+          need=$(objdump -T staged/ppm staged/ppm-walk | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "newest glibc symbol: $need"
+          [ "$(printf '%s\n%s\n' "${need#GLIBC_}" "$GLIBC_FLOOR" | sort -V | tail -1)" = "$GLIBC_FLOOR" ] \
+            || { echo "needs $need, above the floor $GLIBC_FLOOR" >&2; exit 1; }
           ls -l staged
 
       - uses: actions/upload-artifact@v4
@@ -131,7 +114,15 @@ jobs:
   package:
     needs: binary
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    # The darwin archives may still be building on the Mac when the Linux ones are done: this job waits for them.
+    timeout-minutes: 240
+    permissions:
+      contents: write   # a draft release is visible only to a token that can push
+    env:
+      DARWIN_RELEASE: ${{ inputs.darwin_release }}
+      GH_TOKEN: ${{ github.token }}
+      # How long to wait for scripts/release-darwin.sh --upload on the Mac.
+      DARWIN_WAIT_MINUTES: 180
     steps:
       - uses: actions/checkout@v4
         with:
@@ -156,11 +147,17 @@ jobs:
           pattern: bin-*
           path: bins
 
+      - name: Take the darwin binaries from the draft release
+        if: env.DARWIN_RELEASE != ''
+        run: bash scripts/fetch-darwin-release.sh "$DARWIN_RELEASE" bins "$DARWIN_WAIT_MINUTES"
+
       - name: Lay out and pack the npm packages
         run: |
           set -euo pipefail
           args=()
-          for p in linux-x64 linux-arm64 darwin-arm64 darwin-x64; do
+          platforms=(linux-x64 linux-arm64)
+          [ -z "$DARWIN_RELEASE" ] || platforms+=(darwin-arm64 darwin-x64)
+          for p in "${platforms[@]}"; do
             chmod 755 "bins/bin-$p/ppm" "bins/bin-$p/ppm-walk"
             args+=(--bin "$p=bins/bin-$p/ppm" --walk "$p=bins/bin-$p/ppm-walk")
           done
