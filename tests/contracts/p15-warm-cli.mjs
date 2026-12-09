@@ -916,19 +916,22 @@ console.log("PASS no message taken back reaches the CLI as a turn on either serv
 
 // 7. A chat that runs in a git worktree of its own (ppm/46, G12 c3): the first message asks for one (`worktree`), the CLI is
 // started with `--worktree <name>` once, the chat is told where it works (`session_worktree`, again on `ready`), the
-// record is kept (`session_worktrees`) and the chat list carries it. Each server gets a name of its own, so the two
-// sides never meet in the one repository; frames and rows are compared with the name, folder and id masked.
-const wtProj = "/scratch/warm-wt-proj";
-mkdirSync(wtProj, { recursive: true });
-for (const args of [["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"]]) {
-  const r = Bun.spawnSync(["git", "-C", wtProj, ...args]);
-  assert.equal(r.exitCode, 0, r.stderr.toString());
+// record is kept (`session_worktrees`) and the chat list carries it. Each server gets a repository and a name of its own,
+// so the two sides never meet: both append the exclude line by reading the file first, and sharing one repository let the
+// two first messages race to two lines. Frames and rows are compared with the name, folder and id masked.
+const wtProj = (s) => "/scratch/warm-wt-proj-" + s.name;
+for (const s of sides) {
+  mkdirSync(wtProj(s), { recursive: true });
+  for (const args of [["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"]]) {
+    const r = Bun.spawnSync(["git", "-C", wtProj(s), ...args]);
+    assert.equal(r.exitCode, 0, r.stderr.toString());
+  }
+  assert.equal((await s.api("/api/projects", "POST", { name: "warmwt", path: wtProj(s) }))[0], 201);
 }
-for (const s of sides) assert.equal((await s.api("/api/projects", "POST", { name: "warmwt", path: wtProj }))[0], 201);
 const wtName = (s) => "chat-wt-" + s.name;
-const wtPath = (s) => wtProj + "/.claude/worktrees/" + wtName(s);
+const wtPath = (s) => wtProj(s) + "/.claude/worktrees/" + wtName(s);
 const wtMasked = {};
-const mask = (s, v) => JSON.parse(JSON.stringify(v).replaceAll(wtProj, "<proj>").replaceAll(wtName(s), "<name>").replaceAll(wtMasked[s.name] ?? "-", "<id>"));
+const mask = (s, v) => JSON.parse(JSON.stringify(v).replaceAll(wtProj(s), "<proj>").replaceAll(wtName(s), "<name>").replaceAll(wtMasked[s.name] ?? "-", "<id>"));
 const wtNew = async (label) => {
   const made = await both(async (s) => {
     const [st, body] = await s.api("/api/project/warmwt/chat/sessions", "POST", { providerId: "claude", title: label });
@@ -1017,10 +1020,9 @@ assert(wtHistory.ts.length >= 4, "the worktree chat's two turns are read back: "
 console.log("PASS both servers read the worktree chat's history");
 
 // 7f. The project keeps its worktrees out of Source Control: one line in the repository's own exclude file, however many chats.
-const excludeFile = wtProj + "/.git/info/exclude";
-const excludeCount = () => readFileSync(excludeFile, "utf8").split("\n").filter((l) => l === "/.claude/worktrees/").length;
-await until("the exclude line", () => excludeCount() >= 1);
-assert.equal(excludeCount(), 1);
+const excludeCount = (s) => readFileSync(wtProj(s) + "/.git/info/exclude", "utf8").split("\n").filter((l) => l === "/.claude/worktrees/").length;
+await until("the exclude line", () => sides.every((s) => excludeCount(s) >= 1));
+for (const s of sides) assert.equal(excludeCount(s), 1, s.name);
 console.log("PASS the project's worktrees are excluded from git once");
 
 // 7g. A name PPM does not make is ignored: no flag, no worktree.
