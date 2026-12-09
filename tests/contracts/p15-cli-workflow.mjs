@@ -509,7 +509,13 @@ try {
       cwd: app("rs"),
       env: { PPM_AI_CHAT: "1" },
     });
-    check("rs: spec reset is allowed from an AI chat", fromAi.exitCode === 0 && fromAi.stdout.includes("✓ Task 1 is back to not started."), fromAi);
+    check(
+      "rs: AI chat refuses `spec reset`",
+      fromAi.exitCode === 1 &&
+        fromAi.stderr ===
+          "✗ Only the user approves a spec or changes its checks, in PPM. Submit the document with spec_submit and wait.\n",
+      fromAi,
+    );
   }
 } finally {
   for (const side of SIDES) {

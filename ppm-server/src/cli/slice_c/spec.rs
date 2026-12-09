@@ -322,8 +322,8 @@ pub(super) async fn run(ctx: CliContext, m: &Matches) {
         return call_tool(m.arg(0).unwrap_or_default(), m.arg(1)).await;
     }
     let slug = m.arg(0).unwrap_or_default().to_owned();
-    // `approve` and `checks` are the user's: refused from an AI chat before anything else.
-    if leaf == "approve" || leaf == "checks" {
+    // `approve`, `checks` and `reset` are the user's: refused from an AI chat before anything else.
+    if leaf == "approve" || leaf == "checks" || leaf == "reset" {
         user_only();
     }
     let project = project_name(&ctx, m.value("--project"));
