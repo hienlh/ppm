@@ -71,10 +71,55 @@ pub fn db_path(home: &Path) -> Result<PathBuf> {
 ///
 /// TS 0.27 reads only `PPM_HOME`, and its scripts and tests set it to point a run at a scratch folder.
 /// Ignoring it here would send such a run to the real `~/.ppm-rs`, so it is honoured when `PPM_RS_HOME`
-/// is not set. A `PPM_HOME` that names TS's own live folder (a `.ppm` component) is not a folder this
-/// program may write to, and is ignored: the default `~/.ppm-rs` stays in use.
+/// is not set. A `PPM_HOME` that is TS's own live folder (the real `~/.ppm`, or `PPM_LIVE_HOME`, or
+/// anything inside either) is not a folder this program may write to, and is ignored: the default
+/// `~/.ppm-rs` stays in use. A scratch folder that merely has a `.ppm` component (`/tmp/x/.ppm`, which
+/// TS's own tests use) is isolation and is returned; `data_home_path` then refuses it like any `.ppm`
+/// folder, so such a run stops with an error rather than reaching real data.
 pub fn home_override() -> Option<std::ffi::OsString> {
     home_override_from(&|name| env::var_os(name))
+}
+
+/// `path` with its longest existing ancestor resolved through symlinks (a folder not created yet
+/// still compares by where it will be), lower-cased on Windows.
+fn resolve_loosely(path: &Path) -> PathBuf {
+    // `..` first, lexically, so `<home>/x/../.ppm` is seen as `<home>/.ppm` even before it exists.
+    let mut lexical = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            Component::CurDir => {}
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+    let mut rest = Vec::new();
+    let mut at = lexical.as_path();
+    let mut resolved = loop {
+        if let Ok(real) = at.canonicalize() {
+            break real;
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                at = parent;
+            }
+            _ => break at.to_path_buf(),
+        }
+    };
+    resolved.extend(rest.iter().rev());
+    #[cfg(windows)]
+    {
+        let s = resolved.to_string_lossy();
+        return PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase());
+    }
+    #[cfg(not(windows))]
+    resolved
+}
+
+fn is_inside(path: &Path, root: &Path) -> bool {
+    resolve_loosely(path).starts_with(resolve_loosely(root))
 }
 
 fn home_override_from(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
@@ -82,7 +127,17 @@ fn home_override_from(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Optio
     if let Some(own) = set("PPM_RS_HOME") {
         return Some(own);
     }
-    set("PPM_HOME").filter(|v| !Path::new(v).components().any(|c| c.as_os_str() == ".ppm"))
+    let ppm_home = set("PPM_HOME")?;
+    let candidate = Path::new(&ppm_home);
+    let user_home = set("HOME").or_else(|| set("USERPROFILE"));
+    let live_roots = user_home
+        .map(|h| PathBuf::from(h).join(".ppm"))
+        .into_iter()
+        .chain(set("PPM_LIVE_HOME").map(PathBuf::from));
+    if live_roots.into_iter().any(|root| is_inside(candidate, &root)) {
+        return None;
+    }
+    Some(ppm_home)
 }
 
 /// Resolves and validates the `PPM_RS_HOME` (or `PPM_HOME`) path without creating it on disk.
@@ -468,11 +523,25 @@ mod tests {
 
     #[test]
     fn ppm_home_naming_ts_own_live_folder_is_ignored() {
-        assert_eq!(override_with(&[("PPM_HOME", "/home/u/.ppm")]), None);
-        assert_eq!(override_with(&[("PPM_HOME", "/home/u/.ppm/sub")]), None);
+        let home = ("HOME", "/home/u");
+        assert_eq!(override_with(&[home, ("PPM_HOME", "/home/u/.ppm")]), None);
+        assert_eq!(override_with(&[home, ("PPM_HOME", "/home/u/.ppm/sub")]), None);
+        assert_eq!(override_with(&[home, ("PPM_HOME", "/home/u/.ppm/../.ppm/x")]), None);
+        assert_eq!(override_with(&[home, ("PPM_HOME", "/home/u/foo/../.ppm")]), None);
         // `.ppm-rs` and look-alikes are other folders.
-        assert_eq!(override_with(&[("PPM_HOME", "/home/u/.ppm-rs")]), Some("/home/u/.ppm-rs".into()));
-        assert_eq!(override_with(&[("PPM_HOME", "/srv/ppm")]), Some("/srv/ppm".into()));
+        assert_eq!(override_with(&[home, ("PPM_HOME", "/home/u/.ppm-rs")]), Some("/home/u/.ppm-rs".into()));
+        assert_eq!(override_with(&[home, ("PPM_HOME", "/srv/ppm")]), Some("/srv/ppm".into()));
+        // The running instance's folder, wherever it is, is not isolation either.
+        let live = [home, ("PPM_LIVE_HOME", "/srv/live")];
+        assert_eq!(override_with(&[live[0], live[1], ("PPM_HOME", "/srv/live/a")]), None);
+    }
+
+    #[test]
+    fn a_scratch_folder_with_a_ppm_component_is_still_isolation() {
+        // TS's own tests point PPM_HOME at `<tmp>/.ppm`; ignoring that would aim the run at the real folder.
+        let home = ("HOME", "/home/u");
+        assert_eq!(override_with(&[home, ("PPM_HOME", "/tmp/x/.ppm")]), Some("/tmp/x/.ppm".into()));
+        assert_eq!(override_with(&[home, ("PPM_HOME", "/tmp/x/.ppm/sub")]), Some("/tmp/x/.ppm/sub".into()));
     }
     use super::*;
     use std::sync::{Arc, Barrier};

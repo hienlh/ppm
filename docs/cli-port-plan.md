@@ -9,7 +9,7 @@ After cutover, `ppm` must reach the running Rust server using the exact TS hands
 
 1. **Pre-subcommand profile/instance parsing** (`src/cli/utils/profile-argv.ts`, `apply-cli-profile.ts`):
    - Leading `--profile <name>` (or `PPM_PROFILE`, default `null`, `"default"` aliases `null`, regex `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$` without `..`) and `--instance <pid|id>` (or `PPM_INSTANCE_ID` as preferred tie-breaker) are stripped before subcommand dispatch.
-   - `PPM_RS_HOME` selects the data directory, and so does `PPM_HOME` when `PPM_RS_HOME` is not set (ppm/98: TS scripts isolate runs with it; a `PPM_HOME` naming TS's own `.ppm` folder is ignored); database file is `ppm-rs.db` (or `ppm.<profile>.db` when profiled, aligned with server DB naming).
+   - `PPM_RS_HOME` selects the data directory, and so does `PPM_HOME` when `PPM_RS_HOME` is not set (ppm/98: TS scripts isolate runs with it; a `PPM_HOME` that is TS's own live folder, the real `~/.ppm` or `PPM_LIVE_HOME`, is ignored); database file is `ppm-rs.db` (or `ppm.<profile>.db` when profiled, aligned with server DB naming).
 2. **Endpoint file publishing** (`src/services/server-endpoint-file.ts`, `src/server/cli-hello-listener.ts`):
    - Every running server publishes `<home>/server-endpoint.<dbFile>.<pid>.json` (`mode 0600` on Unix, atomic `.tmp` + rename) with `{ pid, baseUrl, instanceId, dbFile, version, startedAt, helloPort? }`, prunes dead-PID endpoint files for the same `dbFile`, and removes its own file on clean exit.
    - Under the supervisor (`__serve__ 0 ...`, behind the TCP edge forwarder), the server refuses `/api/cli/hello` on its main port (`403`: `"Not answered on the port the network reaches; the ppm command line asks this server's own loopback port"`), binds a dedicated loopback-only listener `127.0.0.1:0` serving `/api/cli/hello` whose HMAC signs `main_port`, and publishes `helloPort` in the endpoint file.
@@ -563,7 +563,7 @@ A user upgrading from TS 0.27 keeps the command `ppm` and its habits. What `ppm 
 
 - Arguments are checked by Commander's rules before the banner (`cli/lifecycle_gate.rs`): `error: unknown option '--x'` with its "Did you mean" hint, on stderr, exit 1, no banner. `ppm config` alone is the help on stderr with exit 1 (`cli/config_cmd.rs`).
 - `ppm status` reads `status.json`, then `ppm.pid`, then a live endpoint file (`cli/status_state.rs`); `--json` keeps TS's key order and omits the keys TS omits.
-- `ppm start` runs the setup when nothing is configured, waits for the share URL, and registers or repairs autostart as TS does; `ppm stop --all` counts every recorded process and stops every `cloudflared` on the machine (never in an isolated run); `ppm restart` restarts a lone server.
+- `ppm start` runs the setup when nothing is configured, waits for the share URL, and registers or repairs autostart as TS does; `ppm stop --all` counts every recorded process and stops every `cloudflared` the current user runs, matched by exact process name (never in an isolated run); `ppm restart` restarts a lone server.
 - `config get` prints TS's ANSI labels even when piped; a missing key lists `Available keys:`.
 - `tests/contracts/p98-cli-compat.sh` runs these against a built binary in a scratch home on an odd port.
 

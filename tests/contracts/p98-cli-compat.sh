@@ -149,6 +149,13 @@ eq "PPM_RS_HOME wins over PPM_HOME" "$(env -i HOME="$S/home" PATH="$S/bin" LANG=
 env -i HOME="$S/home" PATH="$S/bin" LANG=C PPM_HOME="$S/home/.ppm" "$BIN" config set device_name ts-folder >/dev/null 2>&1
 [ ! -e "$S/home/.ppm" ]; ok "PPM_HOME naming TS's own .ppm is never written" $?
 [ -f "$S/home/.ppm-rs/ppm-rs.db" ]; ok "…the default ~/.ppm-rs is used instead" $?
+# TS's own tests point PPM_HOME at <tmp>/.ppm: that is isolation, never the real folder. The data-path
+# guard then refuses any `.ppm` folder, so the run stops with an error and writes nowhere.
+rm -f "$S/home/.ppm-rs/ppm-rs.db"
+OUT=$(env -i HOME="$S/home" PATH="$S/bin" LANG=C PPM_HOME="$S/scratch/.ppm" "$BIN" config set device_name scratch-ppm 2>&1); CODE=$?
+[ "$CODE" -ne 0 ]; ok "a scratch PPM_HOME named .ppm is refused (exit $CODE)" $?
+has "…by the data-path guard" "$OUT" "live and symlinked data paths are forbidden"
+[ ! -e "$S/home/.ppm-rs/ppm-rs.db" ] && [ ! -e "$S/scratch/.ppm/ppm-rs.db" ]; ok "…and nothing is written, the default ~/.ppm-rs included" $?
 
 echo "== C8 restart of a server that has no supervisor"
 run status >/dev/null

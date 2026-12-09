@@ -751,6 +751,11 @@ fn kill_tracked_pid(pid: u32, label: &str) -> bool {
     }
 }
 
+/// `kill_tracked_pid` for a pid some file recorded: skipped when it is no longer that process.
+fn kill_recorded_pid(pid: u32, label: &str, status_written: Option<i64>) -> bool {
+    is_live_recorded_pid(pid, status_written) && kill_tracked_pid(pid, label)
+}
+
 fn mark_status_stopping(home: &Path) {
     let mut patch = serde_json::Map::new();
     patch.insert("state".into(), json!("stopping"));
@@ -815,11 +820,16 @@ fn stop_all_targets(status: &Value) -> Vec<(u32, &'static str)> {
     .collect()
 }
 
-/// Pids whose command line contains `name`, as `pgrep -f` lists them (never this process).
+/// Pids of this user's processes whose *name* is exactly `name` (`pgrep -x -u`, never `-f`: a command
+/// line that only mentions the word — `vim cloudflared.yml`, a chat's shell, a container's — is not
+/// a match), never this process.
 #[cfg(unix)]
 fn find_pids_by_name(name: &str) -> Vec<u32> {
     let me = std::process::id();
-    match Command::new("pgrep").args(["-f", name]).output() {
+    let Some(uid) = platform::current_uid() else {
+        return Vec::new();
+    };
+    match Command::new("pgrep").args(["-x", "-u", &uid.to_string(), name]).output() {
         Ok(out) => String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|l| l.trim().parse::<u32>().ok())
@@ -832,8 +842,9 @@ fn find_pids_by_name(name: &str) -> Vec<u32> {
 #[cfg(windows)]
 fn find_pids_by_name(name: &str) -> Vec<u32> {
     let me = std::process::id();
+    // The image name, not the command line, for the same reason as `pgrep -x` on Unix.
     let script = format!(
-        "Get-CimInstance Win32_Process -Filter \"CommandLine like '%{name}%'\" | ForEach-Object {{ $_.ProcessId }}"
+        "Get-CimInstance Win32_Process -Filter \"Name='{name}.exe'\" | ForEach-Object {{ $_.ProcessId }}"
     );
     match Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output() {
         Ok(out) => String::from_utf8_lossy(&out.stdout)
@@ -845,8 +856,8 @@ fn find_pids_by_name(name: &str) -> Vec<u32> {
     }
 }
 
-/// Stops every process matching `name` by command line, answering how many it stopped. It matches
-/// across the whole machine, so an isolated run (its own `PPM_RS_HOME`) leaves them alone.
+/// Stops every one of this user's processes named exactly `name`, answering how many it stopped. It
+/// matches across the whole machine, so an isolated run (its own `PPM_RS_HOME`) leaves them alone.
 fn kill_all_by_name(name: &str) -> u32 {
     if is_isolated_runtime() {
         return 0;
@@ -1013,15 +1024,19 @@ pub(crate) async fn cmd_stop(ctx: &CliContext, args: &[String], force_kill: bool
                 write_ordered_stop(&ctx.home, Some(sp), "ppm stop --all", now_ms());
             }
         }
-        // TS counts every recorded process it tried to stop, not only the ones that were alive.
+        // TS counts every recorded process it tried to stop, not only the ones that were alive. Only
+        // a pid that is still the process the files recorded is stopped: one the OS has since given
+        // to another program is not ours. (When the OS cannot say when a process started, it counts as
+        // the recorded one, as for `restart`.) Read before killing: a dying supervisor rewrites them.
+        let written_at = state::status_written_at(&ctx.home);
         let mut killed = 0u32;
         for (p, label) in stop_all_targets(&status) {
-            kill_tracked_pid(p, label);
+            kill_recorded_pid(p, label, written_at);
             killed += 1;
         }
         if let Ok(raw) = fs::read_to_string(state::pid_file(&ctx.home)) {
             if let Ok(p) = raw.trim().parse::<u32>() {
-                kill_tracked_pid(p, "supervisor/server (pidfile)");
+                kill_recorded_pid(p, "supervisor/server (pidfile)", written_at);
                 killed += 1;
             }
         }
@@ -2461,6 +2476,32 @@ mod tests {
         // A pid of 0 or a missing one is not a process (TS tests them for truth).
         assert_eq!(stop_all_targets(&json!({ "supervisorPid": 0, "pid": 7 })), vec![(7, "server")]);
         assert!(stop_all_targets(&json!({})).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_pids_by_name_matches_the_process_name_only_never_a_command_line() {
+        let mut child = Command::new("sleep").arg("31337").spawn().unwrap();
+        let pid = child.id();
+        // Its name matches; a word that only its command line holds does not.
+        assert!(find_pids_by_name("sleep").contains(&pid));
+        assert!(!find_pids_by_name("31337").contains(&pid));
+        assert!(!find_pids_by_name("slee").contains(&pid));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_pid_that_started_after_the_record_is_left_alone() {
+        let mut child = Command::new("sleep").arg("31338").spawn().unwrap();
+        let pid = child.id();
+        // Recorded long before this process started: the pid has been reused, so it is not ours.
+        assert!(!kill_recorded_pid(pid, "test", Some(1)));
+        assert!(child.try_wait().unwrap().is_none(), "the unrelated process must still run");
+        // With no record time to compare against it counts as the recorded one.
+        assert!(kill_recorded_pid(pid, "test", None));
+        let _ = child.wait();
     }
 
     #[test]
