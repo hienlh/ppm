@@ -1,9 +1,11 @@
 #!/usr/bin/python3
-import json, os, sys, uuid
+import json, os, sys, threading, uuid
 here = os.path.dirname(os.path.abspath(__file__))
 MODELS = {"currentModelId": "fake", "availableModels": [{"modelId": "fake", "name": "Fake"}]}
+lock = threading.Lock()
 def send(o):
-    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+    with lock:
+        sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 def update(sid, u):
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": u}})
 held = None
@@ -37,6 +39,9 @@ for line in sys.stdin:
         update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "answer"}})
         if "HOLD" in text:
             held = rid
+        elif "WAIT" in text:
+            # A turn that ends by itself a moment later, long enough to queue messages behind it.
+            threading.Timer(1.5, send, ({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}},)).start()
         else:
             send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
     else:

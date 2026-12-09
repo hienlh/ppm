@@ -853,8 +853,7 @@ async function qtQueueOne(content, extra) {
   await until(`both queued ${content}`, () => sides.every((s) => queueOf(qt.chats[s.name]).some((e) => e.content === content)));
   for (const s of sides) qtIds[s.name].push(queueOf(qt.chats[s.name]).find((e) => e.content === content).id);
 }
-// `cancels` (the CLI asked to give an entry back) is compared only for entries both servers pushed into the CLI: TS
-// pushes every queued message, Rust only one marked to be read next (gaps.md G17 a).
+// `cancels` is what the CLI was asked to give back: both servers push every queued message into the CLI at once.
 async function qtTakeBack(label, id, viaCli = true) {
   const before = await both(async (s) => qtTaken(s, qt.chats[s.name]).length);
   for (const s of sides) qt.chats[s.name].raw({ type: "queue_take_back", id: id(s) });
@@ -864,17 +863,19 @@ async function qtTakeBack(label, id, viaCli = true) {
     asker: qtTaken(s, qt.chats[s.name]).slice(before[s.name]),
     other: qtTaken(s, qtOther[s.name]),
     queue: qtQueue(s, qtOther[s.name]),
-    cancels: viaCli ? qtCancels(s).filter((c) => c.id !== "<id0>") : undefined,
+    cancels: viaCli ? qtCancels(s) : undefined,
   }));
   assert.deepEqual(got.rs, got.ts, `${label}: rs ${JSON.stringify(got.rs)} vs ts ${JSON.stringify(got.ts)}`);
   console.log(`PASS ${label} alike on both servers (${JSON.stringify(got.ts)})`);
   return got.ts;
 }
-// A message queued as the composer queues it: back whole, out of the queue.
+// A message queued as the composer queues it: the CLI was given it at once (ppm/49, gaps.md G17 a) and gives it back,
+// whole, out of the queue.
 await qtQueueOne("edit me", { queued: true });
-const qtA = await qtTakeBack("a queued message taken back", (s) => qtIds[s.name][0], false);
+const qtA = await qtTakeBack("a queued message taken back", (s) => qtIds[s.name][0]);
 assert.deepEqual(qtA.asker, [{ type: "queue_taken_back", id: "<id0>", content: "edit me", imageCount: 0 }]);
 assert.deepEqual([qtA.other, qtA.queue], [[], []], JSON.stringify(qtA));
+assert.deepEqual(qtA.cancels, [{ id: "<id0>", cancelled: true }], JSON.stringify(qtA));
 // One the CLI was handed to read next: the CLI gives it back.
 await qtQueueOne("edit next", { priority: "next" });
 const qtB = await qtTakeBack("a message the CLI holds taken back", (s) => qtIds[s.name][1]);
@@ -889,13 +890,19 @@ assert.deepEqual(qtC.cancels.at(-1), { id: "<id2>", cancelled: false }, JSON.str
 // An id the queue does not hold.
 const qtD = await qtTakeBack("an unknown queue id", () => "eeeeeeee-0000-4000-8000-eeeeeeeeeeee");
 assert.deepEqual(qtD.asker, [{ type: "queue_taken_back", id: "eeeeeeee-0000-4000-8000-eeeeeeeeeeee", error: "The AI has already started reading it" }]);
-// A Stop keeps the entry, paused; it then comes back with no turn running, and nothing runs it.
-// Idle, not `done`: on a mid-turn Stop TS also sends `done`, Rust does not (gaps.md G17 b).
+// A Stop keeps the entry, paused; it then comes back with no turn running, and nothing runs it. The stopped turn ends
+// with `done` and then idle on both servers (ppm/49, gaps.md G17 b).
 const qtStopAt = await both(async (s) => qt.chats[s.name].events.length);
 for (const s of sides) qt.chats[s.name].cancel();
 await until("both take-back turns stopped", () => sides.every((s) => qt.chats[s.name].events.slice(qtStopAt[s.name])
   .some((e) => e.type === "phase_changed" && e.phase === "idle")), 10000);
 await Bun.sleep(500);
+const qtStop = await both(async (s) => qt.chats[s.name].events.slice(qtStopAt[s.name])
+  .filter((e) => e.type === "done" || (e.type === "phase_changed" && e.phase === "idle"))
+  .map((e) => (e.type === "done" ? { type: "done", resultSubtype: e.resultSubtype ?? null } : "idle")));
+assert.deepEqual(qtStop.rs, qtStop.ts, `a mid-turn Stop's end: rs ${JSON.stringify(qtStop.rs)} vs ts ${JSON.stringify(qtStop.ts)}`);
+assert.deepEqual(qtStop.ts, [{ type: "done", resultSubtype: null }, "idle"], JSON.stringify(qtStop.ts));
+console.log(`PASS a mid-turn Stop ends with done then idle on both servers (${JSON.stringify(qtStop.ts)})`);
 const qtE = await qtTakeBack("a paused message taken back after a Stop", (s) => qtIds[s.name][2]);
 assert.deepEqual(qtE.asker, [{ type: "queue_taken_back", id: "<id2>", content: "STARTED:c", imageCount: 0 }]);
 assert.deepEqual([qtE.other, qtE.queue], [[], []], JSON.stringify(qtE));

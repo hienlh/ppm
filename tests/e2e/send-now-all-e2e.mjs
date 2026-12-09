@@ -5,6 +5,8 @@
 //   - Antigravity (a fake ACP agent), Send now while its turn runs.
 // Each time the model must get the three messages at once, in order, the queue must empty on the page that pressed the
 // button and on a second page (another device), and nothing may be left to run on its own afterwards.
+// ppm/49 (1): before those, a plain Codex turn must take the Stop button away on the page that sent it, with no
+// reconnect (the server tells open tabs `phase_changed` idle after a Codex `done`, as TS does).
 //
 //   PPM_RS_BINARY=<ppm-server> PPM_RS_WEB=<dist/web> PLAYWRIGHT_MODULE=<playwright-core>/index.mjs CHROME=<chrome> \
 //   CLAUDE_CLI=<claude> PORT=<free odd port> node tests/e2e/send-now-all-e2e.mjs <out dir>
@@ -171,9 +173,7 @@ async function scenario({ provider, start, sendNowAfterStop, delivered, shotName
   await waitFor(provider + ": the model got the three queued messages at once", delivered);
   await waitFor("the queue is empty on both pages", async () => (await stack(pg).count()) === 0 && (await stack(other).count()) === 0);
   await waitFor(provider + " idle on the server", async () => (await serverPhase(provider, id)) === "idle");
-  // ppm-rs never tells an open tab that a Codex turn went idle (no `phase_changed`, a bug older than ppm/65 and
-  // outside it), so only a fresh tab would hide Stop there.
-  if (provider !== "codex") await waitFor(provider + " idle", async () => !(await running(pg)));
+  await waitFor(provider + " idle", async () => !(await running(pg)));
   // Nothing is left to start another turn on its own.
   await pg.waitForTimeout(2000);
   const body = await pg.locator("body").innerText();
@@ -185,7 +185,37 @@ async function scenario({ provider, start, sendNowAfterStop, delivered, shotName
   console.log("PASS", provider, sendNowAfterStop ? "Send now after Stop" : "Send now mid-turn");
 }
 
+// ppm/49 (1): a Codex turn that ends by itself takes Stop away on the open page, told live: the socket that carried the
+// turn's `done` carries `phase_changed` idle right after it (a new Codex thread renames the chat, and the page then
+// opens a socket on the new id, so "no socket opened" would not prove anything; the idle must not come from a greeting).
+async function codexTurnEndsOnOpenPage() {
+  const id = await session("codex");
+  const pg = await open(`${base}/project/app/chat/codex/${id}`);
+  const frames = new Map();
+  pg.on("websocket", (ws) => {
+    if (!ws.url().includes("/chat/")) return;
+    const seen = [];
+    frames.set(ws, seen);
+    ws.on("framereceived", ({ payload }) => {
+      try { const f = JSON.parse(String(payload)); if (f.type === "done" || f.type === "phase_changed" || f.type === "session_state") seen.push(f.type === "phase_changed" ? "phase:" + f.phase : f.type); } catch {}
+    });
+  });
+  const before = inputs(codexDir).length;
+  await typeAndSend(pg, "WAIT codex plain turn");
+  await waitFor("codex turn running", () => running(pg), 10000);
+  await waitFor("the fake Codex ran the turn", async () => inputs(codexDir).length > before);
+  await waitFor("codex Stop gone on the open page", async () => !(await running(pg)), 10000);
+  const live = [...frames.values()].filter((seen) => seen.includes("done"));
+  assert.ok(live.length > 0 && live.every((seen) => seen[seen.indexOf("done") + 1] === "phase:idle"),
+    "idle follows done on the socket that carried the turn: " + JSON.stringify([...frames.values()]));
+  assert.equal(await serverPhase("codex", id), "idle");
+  await pg.screenshot({ path: join(out, "codex-turn-end.png") });
+  await pg.context().close();
+  console.log("PASS codex: Stop goes away after a turn, told live (done then idle on the same socket)");
+}
+
 try {
+  await codexTurnEndsOnOpenPage();
   await scenario({
     provider: "claude", start: "RUN: timeout 60 tail -f /dev/null; echo waited\nECHO: first turn", sendNowAfterStop: true, shotName: "claude",
     delivered: async () => {
@@ -200,9 +230,9 @@ try {
 
   await scenario({
     provider: "codex", start: "HOLD codex", sendNowAfterStop: true, shotName: "codex",
-    delivered: async () => inputs(codexDir).length >= 2 && inOrder(inputs(codexDir)[1].text),
+    delivered: async () => inputs(codexDir).length >= 3 && inOrder(inputs(codexDir)[2].text),
   });
-  assert.equal(inputs(codexDir).length, 2, "Codex: one turn after the stopped one: " + JSON.stringify(inputs(codexDir)));
+  assert.equal(inputs(codexDir).length, 3, "Codex: one turn after the stopped one: " + JSON.stringify(inputs(codexDir)));
 
   await scenario({
     provider: "antigravity", start: "HOLD agy", sendNowAfterStop: false, shotName: "antigravity",
