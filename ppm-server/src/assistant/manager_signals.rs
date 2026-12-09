@@ -19,6 +19,7 @@ use super::{
     waiting_cards::{self, CardOps, CardOwner},
     wake::{WakeItem, WakeSource},
 };
+use crate::chat::approval_overdue::{Clock, Deps as OverdueDeps, OverdueTimers, TokioClock};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{
@@ -180,6 +181,8 @@ pub struct SignalDeps {
     /// When a session tool's card gives up on its own (`collabApprovalBroker.expiresAt`).
     pub expires_at: Arc<dyn Fn(&str) -> Option<i64> + Send + Sync>,
     pub overdue_ms: u64,
+    /// Later reminders for a card still unanswered, counted from when it was shown (`APPROVAL_OVERDUE_REPEATS_MS`).
+    pub overdue_repeats_ms: Vec<u64>,
     /// The reports a manager chat made since a time (`reportsSince` over `REPORT_KINDS`).
     pub reports_since: Arc<dyn Fn(&str, i64) -> i64 + Send + Sync>,
     pub grace_ms: u64,
@@ -205,11 +208,44 @@ pub struct ManagerSignals {
     /// Who sent each chat's latest message (`schedule` makes an overdue card a scheduled turn's).
     origins: Mutex<HashMap<String, String>>,
     stopped: AtomicBool,
+    /// Cards in front of a chat, each timed until it is overdue (`createApprovalOverdueTimers`).
+    overdue: OverdueTimers,
+}
+
+/// The tracker's own `now`, timers on the runtime.
+struct SignalsClock {
+    now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    timers: TokioClock,
+}
+impl Clock for SignalsClock {
+    fn now(&self) -> i64 {
+        (self.now)()
+    }
+    fn set_timer(&self, f: crate::chat::approval_overdue::TimerFn, ms: u64) -> u64 {
+        self.timers.set_timer(f, ms)
+    }
+    fn clear_timer(&self, handle: u64) {
+        self.timers.clear_timer(handle);
+    }
 }
 
 impl ManagerSignals {
     pub fn new(deps: SignalDeps) -> Arc<Self> {
-        Arc::new(Self { deps, expected: Mutex::default(), origins: Mutex::default(), stopped: AtomicBool::new(false) })
+        Arc::new_cyclic(|me: &std::sync::Weak<Self>| {
+            let me = me.clone();
+            let (delay, repeats) = (deps.overdue_ms, deps.overdue_repeats_ms.clone());
+            let overdue = OverdueTimers::new(OverdueDeps {
+                delay_ms: Arc::new(move || delay),
+                repeats_ms: Arc::new(move || repeats.clone()),
+                clock: Arc::new(SignalsClock { now: deps.now.clone(), timers: TokioClock::default() }),
+                fire: Arc::new(move |session, request, shown_at, round| {
+                    if let Some(me) = me.upgrade() {
+                        me.overdue_fired(session, request, shown_at, round);
+                    }
+                }),
+            });
+            Self { deps, expected: Mutex::default(), origins: Mutex::default(), stopped: AtomicBool::new(false), overdue }
+        })
     }
 
     /// Ends the timers still waiting; nothing is mirrored after this.
@@ -262,6 +298,7 @@ impl ManagerSignals {
                 waiting_cards::raise_mcp_sign_in(self.owner_of(session_id).as_ref(), servers, cards);
             }
             Lifecycle::ApprovalResolved { session_id, request_id, approved, reason, by, .. } => {
+                self.overdue.cancel(request_id);
                 waiting_cards::resolved(session_id, request_id, *approved, reason, by.as_deref(), (self.deps.now)(), cards);
             }
             _ => {}
@@ -279,22 +316,28 @@ impl ManagerSignals {
         card
     }
 
-    /// Cards left in front of a chat for `overdue_ms` (`createApprovalOverdueTimers`): the mirror says since when.
-    fn arm_overdue(self: &Arc<Self>, session_id: &str, request_id: &str) {
-        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
-        let (me, session, request, shown_at) = (Arc::downgrade(self), session_id.to_owned(), request_id.to_owned(), (self.deps.now)());
-        let wait = std::time::Duration::from_millis(self.deps.overdue_ms);
-        rt.spawn(async move {
-            tokio::time::sleep(wait).await;
-            let Some(me) = me.upgrade().filter(|m| !m.stopped.load(Ordering::SeqCst)) else { return };
-            if (me.deps.showing)(&session).as_deref() != Some(request.as_str()) {
-                return;
-            }
-            let id = (me.deps.canon)(&session);
-            let scheduled = me.origins.lock().unwrap().get(&id).is_some_and(|o| o == "schedule");
-            log_info!("assistant-cards", "session={session} card {request} unanswered for {}s{}", ((me.deps.now)() - shown_at) / 1000, if scheduled { " (scheduled turn)" } else { "" });
-            waiting_cards::mark_overdue(&session, &request, shown_at, scheduled, &*me.deps.cards);
-        });
+    /// Cards left in front of a chat for `overdue_ms`, and again at each later reminder: the mirror says since when, and
+    /// Telegram rings each time.
+    fn arm_overdue(&self, session_id: &str, request_id: &str) {
+        self.overdue.arm(session_id, request_id);
+    }
+
+    /// A card's overdue time came (TS `overdueCards.fire`): told only while it is still the one in front of its chat. A
+    /// schedule's turn counts as `scheduled`: nobody is at that chat.
+    fn overdue_fired(&self, session: &str, request: &str, shown_at: i64, round: u32) {
+        if self.stopped.load(Ordering::SeqCst) || (self.deps.showing)(session).as_deref() != Some(request) {
+            return;
+        }
+        let id = (self.deps.canon)(session);
+        let scheduled = self.origins.lock().unwrap().get(&id).is_some_and(|o| o == "schedule");
+        log_info!(
+            "assistant-cards",
+            "session={session} card {request} unanswered for {}s{}{}",
+            ((self.deps.now)() - shown_at) / 1000,
+            if scheduled { " (scheduled turn)" } else { "" },
+            if round > 0 { format!(" (reminder {})", round + 1) } else { String::new() }
+        );
+        waiting_cards::mark_overdue(session, request, shown_at, scheduled, round, &*self.deps.cards);
     }
 
     /// The Assistant messaged a manager and nothing claimed the answer: its next turn end is news (`expectReply`).
@@ -457,6 +500,7 @@ mod tests {
             showing: Arc::new(|_| None),
             expires_at: Arc::new(|_| None),
             overdue_ms: APPROVAL_OVERDUE_MS,
+            overdue_repeats_ms: Vec::new(),
             reports_since: Arc::new(|_, _| 0),
             grace_ms: FAILED_CARD_GRACE_MS,
             canon,
@@ -574,6 +618,7 @@ mod tests {
             showing: Arc::new(|_| None),
             expires_at: Arc::new(|_| None),
             overdue_ms: APPROVAL_OVERDUE_MS,
+            overdue_repeats_ms: Vec::new(),
             reports_since: Arc::new(move |_, _| *reports.lock().unwrap()),
             grace_ms: 30,
             canon: Arc::new(|id: &str| id.to_owned()),
@@ -631,6 +676,7 @@ mod tests {
             showing: Arc::new(move |_| shown.lock().unwrap().clone()),
             expires_at: Arc::new(|id: &str| (id == "c1").then_some(99)),
             overdue_ms: 30,
+            overdue_repeats_ms: Vec::new(),
             reports_since: Arc::new(|_, _| 0),
             grace_ms: FAILED_CARD_GRACE_MS,
             canon: Arc::new(|id: &str| id.to_owned()),
@@ -660,5 +706,49 @@ mod tests {
         assert!(store.cards.lock().unwrap()[1]["payload"].get("queued").is_none());
         assert_eq!(store.cards.lock().unwrap().len(), 5, "a promoted card is not mirrored twice");
         *showing.lock().unwrap() = None;
+    }
+
+    /// The overdue timer of a card (TS `createApprovalOverdueTimers` in `chat.ts`): told again at each later reminder while
+    /// it stays in front of its chat, never once it is resolved, and never for a card no longer shown.
+    #[tokio::test]
+    async fn an_unanswered_card_is_reminded_again_and_a_resolved_one_never() {
+        let store = Arc::new(waiting_cards::tests::Store::default());
+        let showing: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let shown = showing.clone();
+        let signals = ManagerSignals::new(SignalDeps {
+            manager_for: Arc::new(|_| None),
+            chat_for: Arc::new(|id: &str| Some(CardOwner { session_id: id.into(), ..waiting_cards::tests::owner(true) })),
+            cards: store.clone(),
+            showing: Arc::new(move |id| shown.lock().unwrap().get(id).cloned()),
+            expires_at: Arc::new(|_| None),
+            overdue_ms: 40,
+            overdue_repeats_ms: vec![20, 40, 140],
+            reports_since: Arc::new(|_, _| 0),
+            grace_ms: FAILED_CARD_GRACE_MS,
+            canon: Arc::new(|id: &str| id.to_owned()),
+            now: Arc::new(|| 1_000),
+            answers_card_reply: Arc::new(|_| false),
+            late_reply: Arc::new(|_| {}),
+        });
+        let bash = |id: &str| json!({"type": "approval_request", "requestId": id, "tool": "Bash", "input": {"command": "make"}});
+        for (chat, req) in [("a", "ra"), ("b", "rb"), ("c", "rc")] {
+            showing.lock().unwrap().insert(chat.into(), req.into());
+            signals.on_lifecycle(&Lifecycle::ApprovalShown { session_id: chat.into(), request_id: req.into(), card: bash(req) });
+        }
+        // Shown again (a device reconnected): still one timer.
+        signals.on_lifecycle(&Lifecycle::ApprovalShown { session_id: "a".into(), request_id: "ra".into(), card: bash("ra") });
+        // `b` is answered before its time; `c` leaves the screen without a resolution reaching the tracker.
+        signals.on_lifecycle(&Lifecycle::ApprovalResolved {
+            session_id: "b".into(), request_id: "rb".into(), approved: true, reason: "answered".into(), by: None, answers: None,
+        });
+        showing.lock().unwrap().remove("c");
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let overdue: Vec<String> =
+            store.changes.lock().unwrap().iter().filter(|(_, c)| *c == "overdue").map(|(id, _)| id.clone()).collect();
+        assert_eq!(overdue, ["c1", "c1"], "the first wait, then the reminder at 140 ms; 20 and 40 are not after the first");
+        let cards = store.cards.lock().unwrap().clone();
+        assert_eq!(cards[0]["payload"]["overdueRound"], 1);
+        assert!(cards[2]["payload"]["waitingSince"].is_null(), "a card no longer shown is never overdue");
+        assert_eq!(signals.overdue.size(), 0);
     }
 }

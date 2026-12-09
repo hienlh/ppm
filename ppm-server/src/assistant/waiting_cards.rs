@@ -136,14 +136,17 @@ pub fn promote_queued(card: &Value, session_id: &str, ops: &dyn CardOps) -> bool
     true
 }
 
-/// A card unanswered past `APPROVAL_OVERDUE_MS`: its mirror says since when, and rings once more.
-pub fn mark_overdue(session_id: &str, request_id: &str, shown_at: i64, scheduled: bool, ops: &dyn CardOps) {
+/// A card unanswered past `APPROVAL_OVERDUE_MS`, and again at each later reminder: its mirror says since when, and rings
+/// once more each time. A round already told is not told twice (TS `markOverdueCard`).
+pub fn mark_overdue(session_id: &str, request_id: &str, shown_at: i64, scheduled: bool, round: u32, ops: &dyn CardOps) {
     let Some(row) = ops.open_request_card(Some(session_id), request_id) else { return };
-    if !row["payload"]["waitingSince"].is_null() {
+    // A later reminder (20 minutes, an hour) rings again; a round already told is not told twice.
+    if !row["payload"]["waitingSince"].is_null() && u64::from(round) <= row["payload"]["overdueRound"].as_u64().unwrap_or(0) {
         return;
     }
     let mut patch = Map::new();
     patch.insert("waitingSince".into(), json!(shown_at));
+    patch.insert("overdueRound".into(), json!(round));
     if scheduled {
         patch.insert("scheduledTurn".into(), json!(true));
     }
@@ -357,10 +360,19 @@ pub(crate) mod tests {
     fn overdue_marks_once_and_resolution_says_how() {
         let store = Store::default();
         store.create(mirror_card_input(&owner(true), &bash("r1"), "s1", &store, Map::new()));
-        mark_overdue("s1", "r1", 5_000, true, &store);
-        mark_overdue("s1", "r1", 9_000, false, &store);
+        mark_overdue("s1", "r1", 5_000, true, 0, &store);
+        mark_overdue("s1", "r1", 9_000, false, 0, &store);
         let payload = store.cards.lock().unwrap()[0]["payload"].clone();
-        assert_eq!((payload["waitingSince"].as_i64(), payload["scheduledTurn"].as_bool()), (Some(5_000), Some(true)));
+        assert_eq!((payload["waitingSince"].as_i64(), payload["overdueRound"].as_u64(), payload["scheduledTurn"].as_bool()), (Some(5_000), Some(0), Some(true)));
+        let overdue = || store.changes.lock().unwrap().iter().filter(|(_, c)| *c == "overdue").count();
+        assert_eq!(overdue(), 1);
+        // A later reminder (20 minutes, an hour) rings again; the same one twice does not (TS `markOverdueCard`).
+        mark_overdue("s1", "r1", 5_000, true, 1, &store);
+        mark_overdue("s1", "r1", 5_000, true, 1, &store);
+        assert_eq!(overdue(), 2);
+        assert_eq!(store.cards.lock().unwrap()[0]["payload"]["overdueRound"], 1);
+        mark_overdue("s1", "r1", 5_000, true, 2, &store);
+        assert_eq!(overdue(), 3);
         resolved("s1", "r1", true, "answered", Some("assistant_card"), 7, &store);
         assert_eq!(store.cards.lock().unwrap()[0]["status"], "open");
         resolved("s1", "r1", true, "answered", Some("ws"), 7, &store);
@@ -389,7 +401,7 @@ pub(crate) mod tests {
         assert!(promote_queued(&bash("r1"), "s2", &store));
         assert!(!promote_queued(&bash("r1"), "s3", &store));
         // Each goes overdue and is resolved on its own.
-        mark_overdue("s2", "r1", 5_000, false, &store);
+        mark_overdue("s2", "r1", 5_000, false, 0, &store);
         resolved("s1", "r1", true, "answered", Some("ws"), 7, &store);
         let cards = store.cards.lock().unwrap().clone();
         assert_eq!(cards.len(), 2);
