@@ -666,6 +666,18 @@ class ChatService {
         if (orgEntry && this.sharedSnapshots.unchanged(key, "org", orgEntry)) orgEntry = undefined;
       }
     }
+    // A chat another chat handed work to is told how to stop a turn without leaving anyone waiting:
+    // PPM's own entry, re-sent like the manager's. Never the manager's own chat.
+    let delegatedEntry: string | undefined;
+    if (ppmTools && !manager && !slash) {
+      try {
+        const { delegatedChatEntryFor } = await import("./session-collab/delegated-chat-context-entry.ts");
+        delegatedEntry = delegatedChatEntryFor(sessionId, ai, !!sessionCollabMcp);
+        if (delegatedEntry && this.sharedSnapshots.unchanged(key, "delegated", delegatedEntry)) delegatedEntry = undefined;
+      } catch (e) {
+        log.warn(`could not build the delegated chat entry for ${sessionId}: ${(e as Error).message}`);
+      }
+    }
     // Task changes the manager has not heard of: news once, never compared with a previous entry,
     // and marked told (`told`) only once the message is on its way.
     let taskNews: { text: string; commit(): void } | undefined;
@@ -693,7 +705,7 @@ class ChatService {
       )
       : undefined;
     // Every entry is server-built: a caller's own `sharedContext` is dropped here.
-    const sharedContext = joinSharedContextEntries(managerEntry, orgEntry, taskNews?.text, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes);
+    const sharedContext = joinSharedContextEntries(managerEntry, orgEntry, delegatedEntry, taskNews?.text, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes);
     return {
       opts: {
         ...design, ...bound, ...(tabToolsMcp ? { tabToolsMcp } : {}), ...(dbToolsMcp ? { dbToolsMcp } : {}),
@@ -704,7 +716,7 @@ class ChatService {
         ...(cliHint && !design.assistantSession && !policySession ? { extensionCliHint: cliHint } : {}),
         sharedContext,
       },
-      sent: { shared, ui, manager: managerEntry, org: orgEntry, managers: managersEntry, notebook: notebookEntry },
+      sent: { shared, ui, manager: managerEntry, org: orgEntry, delegated: delegatedEntry, managers: managersEntry, notebook: notebookEntry },
       ...(taskNews ? { told: taskNews.commit } : {}),
     };
   }

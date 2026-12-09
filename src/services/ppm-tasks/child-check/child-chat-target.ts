@@ -36,6 +36,20 @@ function openTaskWorkedBy(key: string, sessionId: string): ChatTarget["task"] {
   return row ? { id: row.id, number: row.number, title: row.title, projectKey: row.project_key } : null;
 }
 
+/**
+ * Whether another chat handed this one work: it opened it, or the chat works on an open task.
+ * Never for a PPM Assistant session, a Design chat or the project's manager chat.
+ */
+export function worksForAnotherChat(raw: string): boolean {
+  const sessionId = resolveMigratedSession(raw);
+  if (isAssistantSession(sessionId) || getSessionDesignSlug(sessionId)) return false;
+  const path = getSessionProjectPath(sessionId);
+  if (!path) return false;
+  const key = projectKey(path);
+  if (managerSessionFor(key) === sessionId) return false;
+  return parentOf(sessionId) !== null || openTaskWorkedBy(key, sessionId) !== null;
+}
+
 export function liveChatTarget(raw: string): ChatTarget | null {
   const sessionId = resolveMigratedSession(raw);
   if (isAssistantSession(sessionId)) return null;
