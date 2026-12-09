@@ -378,6 +378,22 @@ describe("getCurrentWindowsUserId", () => {
     expect(getCurrentWindowsUserId()).toBe("MYPC\\alice");
   });
 
+  test("prefers the account name Windows reports over a workgroup in USERDOMAIN (SSH on a workgroup machine)", () => {
+    process.env.USERNAME = "Games Room";
+    process.env.USERDOMAIN = "WORKGROUP";
+    process.env.COMPUTERNAME = "MININT-HQAFGNS";
+    expect(getCurrentWindowsUserId("MININT-HQAFGNS\\Games Room")).toBe("MININT-HQAFGNS\\Games Room");
+    expect(generateTaskXml("C:\\x\\run-ppm.vbs", getCurrentWindowsUserId("MININT-HQAFGNS\\Games Room")))
+      .not.toContain("WORKGROUP");
+  });
+
+  test("falls back to the environment when the account name is unknown", () => {
+    process.env.USERNAME = "alice";
+    process.env.USERDOMAIN = "MYPC";
+    expect(getCurrentWindowsUserId(undefined)).toBe("MYPC\\alice");
+    expect(getCurrentWindowsUserId("alice")).toBe("MYPC\\alice");
+  });
+
   test("falls back to the computer name when no domain is set", () => {
     process.env.USERNAME = "alice";
     delete process.env.USERDOMAIN;

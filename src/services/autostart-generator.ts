@@ -238,8 +238,16 @@ export function buildRegDeleteCommand(): string[] {
 /**
  * The account the task runs as, and whose logon fires it — `DOMAIN\user`, or
  * bare user name when the machine reports no domain.
+ *
+ * `accountName` is the name Windows itself gives the signed-in account
+ * (`readWindowsAccountName`), and wins whenever it is known. The environment is
+ * only the fallback, because it can name a domain the account is not in: over
+ * SSH on a machine in a workgroup, `USERDOMAIN` is the workgroup ("WORKGROUP"),
+ * and schtasks refuses `WORKGROUP\user` with "No mapping between account names
+ * and security IDs" — the account is `<COMPUTERNAME>\user`.
  */
-export function getCurrentWindowsUserId(): string {
+export function getCurrentWindowsUserId(accountName?: string): string {
+  if (accountName?.includes("\\")) return accountName;
   const user = process.env.USERNAME ?? "";
   const domain = process.env.USERDOMAIN ?? process.env.COMPUTERNAME ?? "";
   return domain ? `${domain}\\${user}` : user;

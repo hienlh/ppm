@@ -18,7 +18,9 @@ import {
   buildSchtasksCreateCommand,
   buildSchtasksDeleteCommand,
   buildSchtasksQueryCommand,
+  getCurrentWindowsUserId,
 } from "./autostart-generator.ts";
+import { readWindowsAccountName } from "./windows-account-name.ts";
 import { isIsolatedPpmHome } from "./ppm-dir.ts";
 import { createLogger } from "./logger.ts";
 
@@ -337,7 +339,10 @@ async function enableWindows(config: AutoStartConfig): Promise<string> {
 
   // Task Scheduler only accepts a definition file encoded as UTF-16 and reads
   // the BOM to detect it; a UTF-8 file is rejected as malformed XML.
-  writeFileSync(xmlPath, `\ufeff${generateTaskXml(vbsPath)}`, "utf16le");
+  // The principal is the account Windows reports for this process, not `USERDOMAIN`, which over
+  // SSH on a workgroup machine names the workgroup and makes schtasks refuse the task.
+  const userId = getCurrentWindowsUserId(await readWindowsAccountName());
+  writeFileSync(xmlPath, `\ufeff${generateTaskXml(vbsPath, userId)}`, "utf16le");
 
   // Register an At-logon scheduled task (no admin). More reliable than the
   // HKCU Run key, which startup-cleaner utilities sweep and which can silently
