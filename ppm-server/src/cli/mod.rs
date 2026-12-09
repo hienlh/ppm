@@ -8,6 +8,7 @@ mod export;
 mod family_help;
 pub(crate) mod http_loopback;
 pub(crate) mod lifecycle;
+mod lifecycle_gate;
 mod leaf_help;
 mod logs;
 pub(crate) mod profile_argv;
@@ -17,6 +18,7 @@ mod root_help;
 mod skills;
 mod slice_c;
 mod status_runs;
+mod status_state;
 pub(crate) mod slice_d;
 mod strict_args;
 pub(crate) mod unknown_command;
@@ -102,12 +104,6 @@ fn root_help_text(aliases: &[(String, String)], to_stderr: bool) -> String {
 
 fn print_banner() {
     println!("  PPM v{VERSION}\n");
-}
-
-fn print_banner_unless_help(args: &[String]) {
-    if !args.iter().any(|a| a == "-h" || a == "--help") {
-        print_banner();
-    }
 }
 
 fn fail(msg: &str) -> ! {
@@ -213,7 +209,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("start", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_start(&ctx, &cmd_args[1..]).await;
             return Ok(());
         }
@@ -222,7 +219,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("stop", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_stop(&ctx, &cmd_args[1..], false).await;
             return Ok(());
         }
@@ -231,7 +229,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("down", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_stop(&ctx, &cmd_args[1..], true).await;
             return Ok(());
         }
@@ -240,7 +239,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("restart", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_restart(&ctx, &cmd_args[1..]).await;
             return Ok(());
         }
@@ -249,7 +249,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("init", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_init(&ctx, &cmd_args[1..]).await;
             return Ok(());
         }
@@ -258,7 +259,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("open", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_open(&ctx, &cmd_args[1..]);
             return Ok(());
         }
@@ -267,7 +269,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("upgrade", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_upgrade(&ctx, &cmd_args[1..]).await;
             return Ok(());
         }
@@ -276,7 +279,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
-            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle_gate::run("report", &cmd_args[1..]);
+            print_banner();
             lifecycle::cmd_report(&ctx, &cmd_args[1..]);
             return Ok(());
         }
@@ -578,59 +582,32 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
         print_banner();
     }
 
-    let mut running = false;
-    let mut minimal_mode = false;
-    let mut pid: Option<u32> = None;
-    let mut port: Option<u16> = None;
-    let mut host: Option<String> = None;
-    let mut share_url: Option<String> = None;
-    let mut tunnel_pid: Option<u32> = None;
-    let mut tunnel_alive = false;
-    let mut supervisor_pid: Option<u32> = None;
-    let mut supervisor_alive = false;
-    let mut state: Option<String> = None;
-    let mut paused_at: Option<String> = None;
-    let mut pause_reason: Option<String> = None;
-    let mut last_crash_error: Option<String> = None;
-
-    if let Some(data) = ctx.read_supervisor_status() {
-        pid = data["pid"].as_u64().and_then(|n| u32::try_from(n).ok());
-        running = pid.is_some_and(crate::supervisor::is_pid_running);
-        minimal_mode = data["minimalMode"] == true;
-        port = data["port"].as_u64().and_then(|n| u16::try_from(n).ok());
-        host = data["host"].as_str().map(str::to_owned);
-        share_url = data["shareUrl"].as_str().map(str::to_owned);
-        tunnel_pid = data["tunnelPid"].as_u64().and_then(|n| u32::try_from(n).ok());
-        tunnel_alive = tunnel_pid.is_some_and(crate::supervisor::is_pid_running);
-        supervisor_pid = data["supervisorPid"].as_u64().and_then(|n| u32::try_from(n).ok());
-        supervisor_alive = supervisor_pid.is_some_and(crate::supervisor::is_pid_running);
-        state = data["state"].as_str().map(str::to_owned);
-        paused_at = data["pausedAt"].as_str().map(str::to_owned);
-        pause_reason = data["pauseReason"].as_str().map(str::to_owned);
-        last_crash_error = data["lastCrashError"].as_str().map(str::to_owned);
-    } else if let Ok(raw) = fs::read_to_string(ctx.home.join("ppm.pid")) {
-        if let Ok(p) = raw.trim().parse::<u32>() {
-            pid = Some(p);
-            running = crate::supervisor::is_pid_running(p);
-        }
-    }
-
-    let tracked = json!({
-        "minimalMode": minimal_mode,
-        "running": running,
-        "pid": pid,
-        "port": port,
-        "host": host,
-        "shareUrl": share_url,
-        "tunnelPid": tunnel_pid,
-        "tunnelAlive": tunnel_alive,
-        "supervisorPid": supervisor_pid,
-        "supervisorAlive": supervisor_alive,
-        "state": state,
-        "pausedAt": paused_at,
-        "pauseReason": pause_reason,
-        "lastCrashError": last_crash_error,
+    let daemon = status_state::read_daemon(&ctx.home, &crate::supervisor::is_pid_running, &|| {
+        crate::ops::endpoint_file::read_server_endpoints(&ctx.db_file, &ctx.home)
+            .into_iter()
+            .filter(|e| e.alive)
+            .find_map(|e| {
+                http_loopback::parse_loopback_url(&e.endpoint.base_url).map(|t| (e.endpoint.pid, t.port))
+            })
     });
+    let tracked = Value::Object(daemon.to_json());
+    let status_state::Daemon {
+        running,
+        minimal_mode,
+        pid,
+        port,
+        share_url,
+        tunnel_pid,
+        tunnel_alive,
+        supervisor_pid,
+        supervisor_alive,
+        state,
+        paused_at,
+        pause_reason,
+        last_crash_error,
+        no_supervisor,
+        ..
+    } = daemon;
 
     if show_all {
         let ppm_procs = find_system_processes("ppm");
@@ -712,6 +689,9 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
             "  Supervisor: {} (PID: {spid})",
             if supervisor_alive { "running" } else { "stopped" }
         );
+    }
+    if no_supervisor {
+        println!("  Note:    no supervisor (started with __serve__) — found through its endpoint file");
     }
     println!(
         "  Mode:    {}",

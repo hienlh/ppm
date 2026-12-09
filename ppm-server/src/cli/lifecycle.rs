@@ -199,18 +199,26 @@ fn spawn_detached_supervisor(
     share: bool,
     minimal: bool,
 ) -> Result<u32, String> {
-    let exe = env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
-    let mut cmd = Command::new(&exe);
-    cmd.arg("__supervise__")
-        .arg(port.to_string())
-        .arg(host)
-        .arg(profile.unwrap_or("_"));
+    let mut args = vec![
+        "__supervise__".to_owned(),
+        port.to_string(),
+        host.to_owned(),
+        profile.unwrap_or("_").to_owned(),
+    ];
     if share {
-        cmd.arg("--share");
+        args.push("--share".to_owned());
     }
     if minimal {
-        cmd.arg("--minimal");
+        args.push("--minimal".to_owned());
     }
+    spawn_detached_process(home, &args)
+}
+
+/// Starts `<this binary> <args>` detached from the terminal, its output appended to `ppm.log`.
+fn spawn_detached_process(home: &Path, args: &[String]) -> Result<u32, String> {
+    let exe = env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.args(args);
     sd_notify::strip_notify_socket_std(&mut cmd);
     cmd.stdin(Stdio::null());
 
@@ -371,12 +379,29 @@ pub(crate) async fn cmd_start(ctx: &CliContext, args: &[String]) {
         Ok(f) => f,
         Err(e) => fail(&e.to_string()),
     };
+    // TS 0.27 runs the setup first when nothing is configured. An unreadable database is not
+    // "nothing": setup would offer to overwrite it, so that is refused instead.
+    match has_existing_config(&ctx.home, &db_file) {
+        Ok(true) => {}
+        Ok(false) => {
+            let init_ctx = CliContext {
+                home: ctx.home.clone(),
+                profile: effective_profile.clone(),
+                db_file: db_file.clone(),
+                db_path: ctx.home.join(&db_file),
+                strict_instance: None,
+            };
+            cmd_init(&init_ctx, &[]).await;
+        }
+        Err(e) => fail(&e),
+    }
+    // The tunnel is always on (`-s/--share` is deprecated and ignored): TS sets `share = true`.
     start_daemon(
         &ctx.home,
         &db_file,
         effective_profile.as_deref(),
         parsed.port,
-        parsed.share,
+        true,
         parsed.minimal,
     )
     .await;
@@ -616,11 +641,22 @@ async fn start_daemon(
         std::process::exit(1);
     };
 
-    let final_status = state::read_status(home);
-    let share_url = final_status["shareUrl"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    // The tunnel needs a little longer than the server: wait for its URL (35 s, as TS does).
+    let mut share_url: Option<String> = None;
+    if share {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let data = state::read_status(home);
+            if let Some(url) = data["shareUrl"].as_str().filter(|s| !s.is_empty()) {
+                share_url = Some(url.to_owned());
+                break;
+            }
+        }
+        if share_url.is_none() {
+            eprintln!("  ⚠  Tunnel started but URL not detected yet. Check: ppm status");
+        }
+    }
 
     if minimal {
         println!("  Mode: minimal (chat + editor)");
@@ -629,6 +665,10 @@ async fn start_daemon(
     println!("  ➜  Local:   http://localhost:{port}/");
     if let Some(ref url) = share_url {
         println!("  ➜  Share:   {url}");
+        // The quick-tunnel URL rotates on every restart: point at the cloud alias unless linked.
+        if crate::network::cloud::get_cloud_device(home).is_none() {
+            println!("  ➜  Cloud:   not linked — run 'ppm cloud login' to set up a permanent link");
+        }
         if !read_db_auth_enabled(home, db_file) {
             println!("\n  ⚠  Warning: auth is disabled — your IDE is publicly accessible!");
             println!("     Enable auth: run 'ppm config set auth.enabled true' or restart without --share.");
@@ -638,10 +678,54 @@ async fn start_daemon(
             println!("{code}");
         }
     }
-    if let Some(err) = service_start_err {
-        eprintln!("  ⚠  Could not start via service manager: {err}");
-        eprintln!("     Started directly instead — PPM will stop when this terminal window closes.");
+
+    // Boot resilience: tell how the daemon is kept alive, and register it when nothing is.
+    if !isolated {
+        if let (Some(user_home), Some(plat)) = (platform::user_home_dir(), AutoStartPlatform::current()) {
+            let auto_status = autostart::get_autostart_status(&user_home, plat);
+            let stale = auto_status.enabled && autostart::is_autostart_unit_stale(&user_home, plat);
+            if started_via_service {
+                println!(
+                    "  ✓  Running under {} — survives terminal close, restarts on crash. Disable: ppm autostart disable",
+                    auto_status.platform
+                );
+            } else if let Some(err) = service_start_err {
+                // enable_autostart removed its own files on failure: do not claim auto-restart.
+                eprintln!("  ⚠  Could not start via service manager: {err}");
+                eprintln!("     Started directly instead — PPM will stop when this terminal window closes.");
+                eprintln!("     Fix: ppm stop && ppm autostart enable");
+            } else if !auto_status.enabled
+                || stale
+                || autostart::load_metadata(&user_home).is_some_and(|m| m.config.minimal) != minimal
+            {
+                let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("ppm"));
+                let cfg = AutoStartConfig {
+                    port,
+                    host: host.to_owned(),
+                    share,
+                    profile: profile.map(str::to_owned),
+                    minimal,
+                };
+                // skip_start: the supervisor is already running from the direct spawn above.
+                if autostart::enable_autostart(&user_home, &exe, plat, &cfg, true).is_ok() {
+                    if stale {
+                        println!("  ↻  Auto-restart config migrated (Type=notify). Run 'systemctl --user restart ppm.service' to apply.");
+                    } else {
+                        println!(
+                            "  ✓  Auto-restart enabled ({}). Disable: ppm autostart disable",
+                            auto_status.platform
+                        );
+                    }
+                }
+            }
+        }
     }
+
+    println!("  Commands:");
+    println!("    ppm restart   Reload config (keeps tunnel URL)");
+    println!("    ppm stop      Stop server & tunnel");
+    println!("    ppm logs -f   Follow server logs");
+    println!();
 }
 
 // ---------------------------------------------------------------------------
@@ -710,6 +794,67 @@ async fn stop_via_service_manager_if_live() {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
+}
+
+/// The processes `stop --all` goes after, in TS's order (the supervisor first, its children after).
+fn stop_all_targets(status: &Value) -> Vec<(u32, &'static str)> {
+    [
+        ("supervisorPid", "supervisor"),
+        ("pid", "server"),
+        ("tunnelPid", "tunnel"),
+        ("edgePid", "edge"),
+    ]
+    .into_iter()
+    .filter_map(|(field, label)| {
+        status[field]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|p| *p > 0)
+            .map(|p| (p, label))
+    })
+    .collect()
+}
+
+/// Pids whose command line contains `name`, as `pgrep -f` lists them (never this process).
+#[cfg(unix)]
+fn find_pids_by_name(name: &str) -> Vec<u32> {
+    let me = std::process::id();
+    match Command::new("pgrep").args(["-f", name]).output() {
+        Ok(out) => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+            .filter(|p| *p != me)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(windows)]
+fn find_pids_by_name(name: &str) -> Vec<u32> {
+    let me = std::process::id();
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter \"CommandLine like '%{name}%'\" | ForEach-Object {{ $_.ProcessId }}"
+    );
+    match Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output() {
+        Ok(out) => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+            .filter(|p| *p != me)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Stops every process matching `name` by command line, answering how many it stopped. It matches
+/// across the whole machine, so an isolated run (its own `PPM_RS_HOME`) leaves them alone.
+fn kill_all_by_name(name: &str) -> u32 {
+    if is_isolated_runtime() {
+        return 0;
+    }
+    find_pids_by_name(name)
+        .into_iter()
+        .filter(|p| kill_tracked_pid(*p, name))
+        .count() as u32
 }
 
 async fn wait_pid_exit(pid: u32, limit: Duration) {
@@ -860,30 +1005,24 @@ pub(crate) async fn cmd_stop(ctx: &CliContext, args: &[String], force_kill: bool
     if all {
         println!("  Stopping all PPM and cloudflared processes...\n");
         stop_via_service_manager_if_live().await;
+        // Every cloudflared on the machine, not only PPM's own: that is what `--all` means in TS.
+        let cf_killed = kill_all_by_name("cloudflared");
         let status = state::read_status(&ctx.home);
-        let mut killed = 0u32;
         if let Some(sp) = status["pid"].as_u64().and_then(|n| u32::try_from(n).ok()) {
             if supervisor::is_pid_running(sp) {
                 write_ordered_stop(&ctx.home, Some(sp), "ppm stop --all", now_ms());
             }
         }
-        for (field, label) in [
-            ("supervisorPid", "supervisor"),
-            ("pid", "server"),
-            ("tunnelPid", "tunnel"),
-            ("edgePid", "edge"),
-        ] {
-            if let Some(p) = status[field].as_u64().and_then(|n| u32::try_from(n).ok()) {
-                if kill_tracked_pid(p, label) {
-                    killed += 1;
-                }
-            }
+        // TS counts every recorded process it tried to stop, not only the ones that were alive.
+        let mut killed = 0u32;
+        for (p, label) in stop_all_targets(&status) {
+            kill_tracked_pid(p, label);
+            killed += 1;
         }
         if let Ok(raw) = fs::read_to_string(state::pid_file(&ctx.home)) {
             if let Ok(p) = raw.trim().parse::<u32>() {
-                if kill_tracked_pid(p, "supervisor/server (pidfile)") {
-                    killed += 1;
-                }
+                kill_tracked_pid(p, "supervisor/server (pidfile)");
+                killed += 1;
             }
         }
         #[cfg(windows)]
@@ -891,7 +1030,7 @@ pub(crate) async fn cmd_stop(ctx: &CliContext, args: &[String], force_kill: bool
             let _ = crate::win_proc_tree::lineage::reap_tracked_descendants(&ctx.home, &[]);
         }
         cleanup_daemon_files(&ctx.home);
-        println!("\n  Done. Killed 0 cloudflared + {killed} PPM process(es).");
+        println!("\n  Done. Killed {cf_killed} cloudflared + {killed} PPM process(es).");
         return;
     }
 
@@ -905,6 +1044,101 @@ pub(crate) async fn cmd_stop(ctx: &CliContext, args: &[String], force_kill: bool
 // ---------------------------------------------------------------------------
 // `ppm restart`
 // ---------------------------------------------------------------------------
+
+/// `ppm restart` leaves the reason for the next start; a failure is a warning, the restart goes on.
+fn leave_reason(home: &Path, reason: &crate::assistant::restart_news::StartReason) {
+    if let Err(e) = write_restart_request(home, reason, now_ms()) {
+        eprintln!("  ⚠  Could not record the restart reason: {e}");
+    }
+}
+
+/// A `status.json` that names a server but no supervisor (a server started by `__serve__`): stop
+/// that server and start it again by itself, as TS's legacy restart does. Never returns.
+async fn restart_without_supervisor(ctx: &CliContext, status: &Value) -> ! {
+    let Some(old_pid) = status["pid"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|p| *p > 0) else {
+        println!("No server PID found. Use 'ppm stop && ppm start' instead.");
+        std::process::exit(1);
+    };
+    let home = &ctx.home;
+    let port = status["port"]
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .or_else(|| ctx.read_db_auth_and_port().ok().map(|(_, _, p)| p))
+        .unwrap_or(8080);
+    let host = status["host"]
+        .as_str()
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .or_else(|| read_db_host(home, &ctx.db_file).ok())
+        .unwrap_or_else(|| "0.0.0.0".to_owned());
+    let profile = status["profile"].as_str().filter(|p| !p.is_empty()).map(str::to_owned);
+    let minimal = status["minimalMode"] == true;
+
+    println!("\n  Restarting PPM server...");
+    println!("  If you're using PPM terminal, wait a few seconds for auto-reconnect.\n");
+
+    if let Some(p) = ProcessId::from_u32(old_pid) {
+        let _ = platform::terminate_pid(p);
+    }
+    append_ppm_log(home, "INFO", &format!("Restart: killed old server PID {old_pid}"));
+    wait_pid_exit(old_pid, Duration::from_secs(5)).await;
+
+    let mut args = vec![
+        "__serve__".to_owned(),
+        port.to_string(),
+        host.clone(),
+        profile.clone().unwrap_or_else(|| "_".to_owned()),
+    ];
+    if minimal {
+        args.push("--minimal".to_owned());
+    }
+    let child = match spawn_detached_process(home, &args) {
+        Ok(pid) => pid,
+        Err(e) => {
+            append_ppm_log(home, "ERROR", &format!("Failed to restart the server: {e}"));
+            eprintln!("  ✗  Failed to start server: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut patch = serde_json::Map::new();
+    patch.insert("pid".into(), json!(child));
+    let _ = state::update_status(home, &patch);
+    let _ = fs::write(state::pid_file(home), child.to_string());
+
+    let mut ready = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if super::probe_health(port).await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    if ready {
+        let after = state::read_status(home);
+        let mut msg = format!("Restart complete (PID: {child}, port: {port})");
+        let tunnel_pid = after["tunnelPid"].as_u64().and_then(|n| u32::try_from(n).ok());
+        if let (Some(_), Some(tp)) = (after["shareUrl"].as_str().filter(|s| !s.is_empty()), tunnel_pid) {
+            if supervisor::is_pid_running(tp) {
+                msg.push_str(" — tunnel alive");
+            } else {
+                msg.push_str(" — tunnel dead, run 'ppm stop && ppm start --share'");
+            }
+        }
+        append_ppm_log(home, "INFO", &msg);
+        println!("  ✓  {msg}");
+        std::process::exit(0);
+    }
+    let msg = if supervisor::is_pid_running(child) {
+        format!("Server started but not responding on port {port}. Check: ppm logs")
+    } else {
+        "Server crashed on startup. Check: ppm logs".to_owned()
+    };
+    append_ppm_log(home, "ERROR", &msg);
+    // TS prints the same line and still exits 0; a failed restart exits 1 here.
+    eprintln!("  ✗  {msg}");
+    std::process::exit(1);
+}
 
 pub(crate) async fn cmd_restart(ctx: &CliContext, args: &[String]) {
     let mut force = false;
@@ -962,9 +1196,9 @@ pub(crate) async fn cmd_restart(ctx: &CliContext, args: &[String]) {
     let Some(sup_pid) = status["supervisorPid"]
         .as_u64()
         .and_then(|n| u32::try_from(n).ok())
+        .filter(|p| *p > 0)
     else {
-        println!("No supervisor PID found. Use 'ppm stop && ppm start' instead.");
-        std::process::exit(1);
+        restart_without_supervisor(ctx, &status).await;
     };
 
     let mut req_reason = parse_reason_arg(reason.as_deref());
@@ -972,7 +1206,7 @@ pub(crate) async fn cmd_restart(ctx: &CliContext, args: &[String]) {
 
     if !supervisor::is_pid_running(sup_pid) {
         println!("\n  Supervisor not running (orphaned after sleep, a crash or running out of memory) — recovering, keeping the public tunnel if it is alive...\n");
-        let _ = write_restart_request(&ctx.home, &req_reason, now_ms());
+        leave_reason(&ctx.home, &req_reason);
         let saved_port = status["port"].as_u64().and_then(|n| u16::try_from(n).ok());
         let saved_profile = status["profile"]
             .as_str()
@@ -1003,7 +1237,7 @@ pub(crate) async fn cmd_restart(ctx: &CliContext, args: &[String]) {
 
     if cur_state == "stopped" {
         println!("\n  Server is stopped. Resuming via supervisor...\n");
-        let _ = write_restart_request(&ctx.home, &req_reason, now_ms());
+        leave_reason(&ctx.home, &req_reason);
         if let Err(e) = signal_supervisor_cmd(&ctx.home, sup_pid, CmdAction::Resume, Some(&requested_by)) {
             eprintln!("  ✗  Failed to signal supervisor: {e}");
             clear_restart_request(&ctx.home);
@@ -1029,7 +1263,7 @@ pub(crate) async fn cmd_restart(ctx: &CliContext, args: &[String]) {
     let old_server_pid = status["pid"].as_u64().and_then(|n| u32::try_from(n).ok());
     println!("\n  Restarting PPM server via supervisor...");
     println!("  If you're using PPM terminal, wait a few seconds for auto-reconnect.\n");
-    let _ = write_restart_request(&ctx.home, &req_reason, now_ms());
+    leave_reason(&ctx.home, &req_reason);
 
     if let Err(e) = signal_supervisor_cmd(&ctx.home, sup_pid, CmdAction::Restart, Some(&requested_by)) {
         eprintln!("  ✗  Failed to signal supervisor: {e}");
@@ -2208,6 +2442,18 @@ mod tests {
         assert!(supervised_profile_refusal(Some("dev"), &matching).is_none());
         // Mismatched profile is refused even when supervisor is alive.
         assert!(supervised_profile_refusal(Some("staging"), &matching).is_some());
+    }
+
+    #[test]
+    fn stop_all_goes_after_every_recorded_process_in_ts_order() {
+        let status = json!({ "edgePid": 4, "pid": 2, "tunnelPid": 3, "supervisorPid": 1, "port": 3210 });
+        assert_eq!(
+            stop_all_targets(&status),
+            vec![(1, "supervisor"), (2, "server"), (3, "tunnel"), (4, "edge")]
+        );
+        // A pid of 0 or a missing one is not a process (TS tests them for truth).
+        assert_eq!(stop_all_targets(&json!({ "supervisorPid": 0, "pid": 7 })), vec![(7, "server")]);
+        assert!(stop_all_targets(&json!({})).is_empty());
     }
 
     #[test]

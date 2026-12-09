@@ -9,22 +9,65 @@ fn page(cmd: Cmd) -> String {
     help_text(&[&Cmd::new("ppm", ""), &cmd], stream_help_width(false))
 }
 
+/// The lifecycle commands as TS declares them (`src/index.ts`). `lifecycle_gate` parses a command's
+/// arguments with these before it does anything, so an option it does not declare is refused the way
+/// Commander refuses it.
+pub(crate) fn start_cmd() -> Cmd {
+    Cmd::new("start", "Start the PPM server (background by default)")
+        .opt("--minimal", "Minimal workspace: chat, files, editor and settings")
+        .opt("-p, --port <port>", "Port to listen on")
+        .opt("-s, --share", "(deprecated) Tunnel is now always enabled")
+        .opt("--profile <name>", "DB profile name (e.g. 'dev' → ppm.dev.db)")
+}
+
+pub(crate) fn stop_cmd() -> Cmd {
+    Cmd::new("stop", "Stop the PPM server (supervisor stays alive)")
+        .opt("-a, --all", "Kill all PPM and cloudflared processes (including untracked)")
+        .opt("--kill", "Full shutdown (kills supervisor too)")
+}
+
+pub(crate) fn down_cmd() -> Cmd {
+    Cmd::new("down", "Fully shut down PPM (supervisor + server + tunnel)")
+}
+
+pub(crate) fn restart_cmd() -> Cmd {
+    Cmd::new("restart", "Restart the server (keeps tunnel alive)")
+        .opt("--force", "Force resume from paused state")
+        .opt("--reason <text>", "Why PPM is restarted (watchdog, recycle, or free text); the PPM Assistant is told")
+}
+
+pub(crate) fn open_cmd() -> Cmd {
+    Cmd::new("open", "Open PPM in browser")
+}
+
+pub(crate) fn upgrade_cmd() -> Cmd {
+    Cmd::new("upgrade", "Check for and install PPM updates")
+        .opt("--check", "Only check for updates, don't install")
+}
+
+pub(crate) fn report_cmd() -> Cmd {
+    Cmd::new("report", "Report a bug on GitHub (pre-fills env info + logs)")
+}
+
+pub(crate) fn init_cmd() -> Cmd {
+    Cmd::new("init", "Initialize PPM configuration (interactive or via flags)")
+        .opt("-p, --port <port>", "Port to listen on")
+        .opt("--scan <path>", "Directory to scan for git repos")
+        .opt("--auth", "Enable authentication")
+        .opt("--no-auth", "Disable authentication")
+        .opt("--password <pw>", "Set access password")
+        .opt("--share", "Pre-install cloudflared for sharing")
+        .opt("-y, --yes", "Non-interactive mode (use defaults + flags)")
+        // Rust-only (docs/deviations.md): names the device in the first-run prompt's answers.
+        .hidden_opt("--device-name <name>", "Name of this device")
+}
+
 pub(crate) fn start() -> String {
-    page(
-        Cmd::new("start", "Start the PPM server (background by default)")
-            .opt("--minimal", "Minimal workspace: chat, files, editor and settings")
-            .opt("-p, --port <port>", "Port to listen on")
-            .opt("-s, --share", "(deprecated) Tunnel is now always enabled")
-            .opt("--profile <name>", "DB profile name (e.g. 'dev' → ppm.dev.db)"),
-    )
+    page(start_cmd())
 }
 
 pub(crate) fn restart() -> String {
-    page(
-        Cmd::new("restart", "Restart the server (keeps tunnel alive)")
-            .opt("--force", "Force resume from paused state")
-            .opt("--reason <text>", "Why PPM is restarted (watchdog, recycle, or free text); the PPM Assistant is told"),
-    )
+    page(restart_cmd())
 }
 
 pub(crate) fn status() -> String {
@@ -37,20 +80,11 @@ pub(crate) fn status() -> String {
 }
 
 pub(crate) fn report() -> String {
-    page(Cmd::new("report", "Report a bug on GitHub (pre-fills env info + logs)"))
+    page(report_cmd())
 }
 
 pub(crate) fn init() -> String {
-    page(
-        Cmd::new("init", "Initialize PPM configuration (interactive or via flags)")
-            .opt("-p, --port <port>", "Port to listen on")
-            .opt("--scan <path>", "Directory to scan for git repos")
-            .opt("--auth", "Enable authentication")
-            .opt("--no-auth", "Disable authentication")
-            .opt("--password <pw>", "Set access password")
-            .opt("--share", "Pre-install cloudflared for sharing")
-            .opt("-y, --yes", "Non-interactive mode (use defaults + flags)"),
-    )
+    page(init_cmd())
 }
 
 pub(crate) fn logs() -> String {
