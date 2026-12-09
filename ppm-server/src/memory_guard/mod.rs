@@ -82,11 +82,9 @@ impl MemoryGuard {
                 match crate::chat::socket::wake_for_memory(s, project, session.clone(), provider, msg)
                     .await
                 {
-                    Ok(_) => eprintln!(
-                        "[memory-guard] session={session} woken ({why}) after waiting for {asked} GB free"
+                    Ok(_) => log_info!("memory-guard", "session={session} woken ({why}) after waiting for {asked} GB free"
                     ),
-                    Err(e) => eprintln!(
-                        "[memory-guard] session={session} could not be woken ({why}): {}",
+                    Err(e) => log_warn!("memory-guard", "session={session} could not be woken ({why}): {}",
                         e.1
                     ),
                 }
@@ -161,8 +159,7 @@ impl MemoryGuard {
             free_mb: commit.free_mb,
             limit_mb: commit.limit_mb,
         };
-        eprintln!(
-            "[memory-guard] {title} ({}) — {body}",
+        log_warn!("memory-guard", "{title} ({}) — {body}",
             describe_commit(&sys_commit)
         );
         let payload = Payload {

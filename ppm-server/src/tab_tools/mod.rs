@@ -357,7 +357,7 @@ pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
                     match outcome {
                         Ok(v) => v,
                         Err(e) => {
-                            eprintln!("[ppm-tabs] {} failed (session {session}): {}", method.chars().take(60).collect::<String>(), e.1);
+                            log_error!("ppm-tabs", "{} failed (session {session}): {}", method.chars().take(60).collect::<String>(), e.1);
                             return Json(err(id, -32603, "Internal error")).into_response();
                         }
                     }

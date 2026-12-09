@@ -123,7 +123,7 @@ pub async fn sync(s: &Server) {
     }
     let wanted = match api::db(s.clone(), |db| Ok(store::query(db, "SELECT * FROM schedules WHERE enabled=1 AND kind='script' AND mode='always-on' ORDER BY id", [])?)).await {
         Ok(w) => w,
-        Err(e) => return eprintln!("could not read the always-on schedules: {}", e.1),
+        Err(e) => return plog!(Warn, "scheduler", "", "could not read the always-on schedules: {}", e.1),
     };
     let (mut stops, mut starts) = (Vec::new(), Vec::new());
     {
@@ -257,7 +257,7 @@ async fn start_now(s: &Server, id: i64) {
     match launch(s, &schedule, Some(HEARTBEAT_TIMEOUT)).await {
         Err(error) => {
             // Not retried on a timer: nothing changes until the schedule is edited or restarted.
-            eprintln!("Schedule {id} ({name}) could not start: {error}");
+            plog!(Warn, "scheduler", "", "Schedule {id} ({name}) could not start: {error}");
             if let Some(e) = s.schedules.always().entries.lock().unwrap().get_mut(&id) {
                 e.state = "failed";
                 e.last_error = Some(error.clone());
@@ -294,7 +294,7 @@ async fn start_now(s: &Server, id: i64) {
                 close_life_run(s, run_id, &run, None).await;
                 return;
             }
-            eprintln!("Schedule {id} ({name}) started: pid {}", run.child.pid);
+            plog!(Info, "scheduler", "", "Schedule {id} ({name}) started: pid {}", run.child.pid);
             let s = s.clone();
             tokio::spawn(async move {
                 let exit = run.child.exited().await;
@@ -356,7 +356,7 @@ async fn on_exit(s: &Server, id: i64, run: Arc<Launched>, exit: ScriptExit) {
         entry.cancel = Some(handle.abort_handle());
         (delay, entry.crashes)
     };
-    eprintln!("Schedule {id} exited ({}); starting it again in {} s", error.as_deref().and_then(|e| e.lines().next()).unwrap_or("the script returned"), delay.0 / 1000);
+    plog!(Warn, "scheduler", "", "Schedule {id} exited ({}); starting it again in {} s", error.as_deref().and_then(|e| e.lines().next()).unwrap_or("the script returned"), delay.0 / 1000);
     let crashes = delay.1 as i64;
     let _ = api::db(s.clone(), move |db| {
         db.execute("UPDATE schedule_runtime SET restarts=?, last_error=? WHERE schedule_id=?", rusqlite::params![crashes, error, id])?;
@@ -378,7 +378,7 @@ async fn close_life_run(s: &Server, run_id: Option<i64>, run: &Launched, error: 
     })
     .await;
     if let Err(e) = result {
-        eprintln!("could not record the end of run {run_id}: {}", e.1);
+        plog!(Warn, "scheduler", "", "could not record the end of run {run_id}: {}", e.1);
     }
 }
 
@@ -396,7 +396,7 @@ fn stop_entry(s: &Server, id: i64, reason: &str, restart: bool) -> Option<watch:
             entry.then_restart = restart;
             let (tx, rx) = watch::channel(false);
             entry.stopped = Some(tx);
-            eprintln!("Schedule {id}: stopping its process because {reason}");
+            plog!(Info, "scheduler", "", "Schedule {id}: stopping its process because {reason}");
             Ok((run, rx))
         } else {
             // Waiting to restart, or failed to start: there is no process to wait for.

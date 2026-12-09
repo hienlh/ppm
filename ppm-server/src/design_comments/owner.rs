@@ -24,7 +24,7 @@ use std::collections::HashMap;
 
 fn fail(r: Refusal) -> Response {
     if r.status >= 500 {
-        eprintln!("[design] {}: {}", r.code, r.message);
+        log_error!("design", "{}: {}", r.code, r.message);
     }
     (StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(json!({"ok":false,"error":r.message}))).into_response()
 }

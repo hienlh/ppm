@@ -124,7 +124,7 @@ impl Spares {
     pub(crate) async fn adopt(&self, session: &str, fingerprint: &str) -> Option<Parked> {
         let entry = self.book.lock().unwrap().spares.remove(session)?;
         if entry.fingerprint != fingerprint {
-            eprintln!("[sdk] session={session} warm CLI does not match this turn's options — starting cold");
+            log_info!("sdk", "session={session} warm CLI does not match this turn's options — starting cold");
             let _ = entry.asks.send(Ask::Close("options_changed"));
             return None;
         }
@@ -176,7 +176,7 @@ async fn run(
                 Ok(parked) => break parked,
                 Err(e) => {
                     // A CLI that cannot start (a broken MCP entry, a missing binary) is dropped before a turn can adopt it.
-                    eprintln!("[sdk] warm CLI session={session} for {} failed to start: {e}", spawned.key);
+                    log_warn!("sdk", "warm CLI session={session} for {} failed to start: {e}", spawned.key);
                     spares.forget(&spawned);
                     return;
                 }
@@ -190,7 +190,7 @@ async fn run(
                 }
                 Some(Ask::Adopt(reply)) => adopter = Some(reply),
                 Some(Ask::Close(why)) => {
-                    eprintln!("[sdk] session={session} warm CLI closed while starting ({why})");
+                    log_info!("sdk", "session={session} warm CLI closed while starting ({why})");
                     spares.forget(&spawned);
                     return;
                 }
@@ -198,13 +198,13 @@ async fn run(
             },
             _ = tokio::time::sleep_until(deadline) => {
                 let why = if adopter.is_some() { "adopt_timeout" } else if claimed { "claimed_unused" } else { "expired" };
-                eprintln!("[sdk] session={session} warm CLI never finished starting ({why})");
+                log_info!("sdk", "session={session} warm CLI never finished starting ({why})");
                 spares.forget(&spawned);
                 return;
             }
         }
     };
-    eprintln!("[sdk] session={session} warm CLI started for {}", spawned.key);
+    log_info!("sdk", "session={session} warm CLI started for {}", spawned.key);
     if let Some(reply) = adopter {
         if let Err(parked) = reply.send(parked) {
             parked.close(session, "adopt_abandoned");
@@ -342,7 +342,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
     .await;
     let plan = match plan {
         Ok(plan) => plan,
-        Err(e) => return eprintln!("[sdk] prewarm failed: {e}"),
+        Err(e) => return log_warn!("sdk", "prewarm failed: {e}"),
     };
     let env = spawn::child_env(&server, &project);
     let login = crate::accounts::CliLogin { token: token.clone(), ..Default::default() };
@@ -398,7 +398,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         });
         match options {
             Ok(options) => Some(options),
-            Err(e) => return eprintln!("[sdk] prewarm failed: {e}"),
+            Err(e) => return log_warn!("sdk", "prewarm failed: {e}"),
         }
     } else {
         None

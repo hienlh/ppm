@@ -971,7 +971,7 @@ async fn agent_chat_turn(
     .await;
     let path = cwd.to_string_lossy().into_owned();
     if let Err(e) = crate::basic::sessions::delete_owned_chat(s, crate::chat::internal::PROJECT, &path, &session).await {
-        eprintln!("[proxy] WARN agent chat {session} was not deleted: {}", e.1);
+        log_warn!("proxy", "WARN agent chat {session} was not deleted: {}", e.1);
     }
     if !out.ok {
         return Err(out.error.unwrap_or_else(|| "Claude execution failed".into()));

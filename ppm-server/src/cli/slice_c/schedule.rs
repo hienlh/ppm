@@ -48,7 +48,13 @@ pub(super) fn family() -> Cmd {
     .sub(Cmd::new("enable <id>", "Enable a schedule. Refused from an AI chat (use schedule_save)."))
     .sub(Cmd::new("disable <id>", "Disable a schedule"))
     .sub(Cmd::new("run-now <id>", "Fire a schedule immediately (requires running PPM server)"))
-    .sub(Cmd::new("runs <id>", "Show recent runs for a schedule").opt_default("--limit <n>", "Max rows", "\"20\""));
+    .sub(Cmd::new("runs <id>", "Show recent runs for a schedule").opt_default("--limit <n>", "Max rows", "\"20\""))
+    .sub(
+        Cmd::new("logs <id>", "Show what a schedule's runs printed, secrets masked")
+            .opt("--run <runId>", "Only this run")
+            .opt("--live", "Also the running PPM's live log of the schedule (kept since PPM started)")
+            .opt_default("--limit <n>", "Recent runs to show", "\"3\""),
+    );
     schedule_template::commands(schedule)
 }
 
@@ -64,6 +70,7 @@ pub(super) async fn run(ctx: CliContext, m: &Matches) {
         "disable" => set_enabled(ctx, &id, false).await,
         "run-now" => run_now(ctx, &id).await,
         "runs" => runs(ctx, &id, m.value("--limit")).await,
+        "logs" => logs(ctx, &id, m.value("--run"), m.flag("--live"), m.value("--limit")).await,
         other => schedule_template::run(ctx, other, &id, m).await,
     }
 }
@@ -472,8 +479,154 @@ async fn runs(ctx: CliContext, id: &str, limit: Option<&str>) {
     }
 }
 
+// ---- logs
+
+/// The live lines shown at most; the server keeps the last 1000 of each schedule.
+const LIVE_LINES: usize = 200;
+
+/// `ppm schedule logs`: what the runs printed (`schedule_runs.output_truncated`, kept 16 KB from each end, the
+/// schedule's secrets already masked), oldest first, then the running PPM's live log of the schedule when asked
+/// (`--live`) or when the newest run shown is still running. Read-only, so an AI chat may run it.
+async fn logs(ctx: CliContext, id: &str, run: Option<&str>, live: bool, limit: Option<&str>) {
+    let s = schedule_or_fail(&ctx, id);
+    let sid = s["id"].as_i64().unwrap_or(0);
+    let db = open_schedules_db(&ctx);
+    let runs: Vec<Value> = match run {
+        Some(raw) => {
+            let rid = js_num(raw);
+            let Some(rid) = as_sqlite_int(rid).filter(|_| js_trim(raw) != "") else { fail(&format!("Not a run number: {raw}")) };
+            let found = db.as_ref().and_then(|db| store::run_of(db, sid, rid).unwrap_or_else(|e| fail(&e.to_string())));
+            vec![found.unwrap_or_else(|| fail(&format!("Run #{rid} of schedule #{sid} not found")))]
+        }
+        None => {
+            let n = js_num(limit.unwrap_or("3"));
+            let n = as_sqlite_int(n).filter(|n| *n > 0).unwrap_or(3);
+            let mut rows = db.as_ref().map(|db| store::runs(db, sid, n).unwrap_or_else(|e| fail(&e.to_string()))).unwrap_or_default();
+            rows.reverse();
+            rows
+        }
+    };
+    let running = runs.last().is_some_and(|r| r["status"] == "running");
+    let live_lines = if live || running {
+        let mut client = CliClient::new(ctx);
+        match client.request("GET", &format!("/schedules/{sid}/logs"), None, DEFAULT_TIMEOUT).await {
+            Ok(data) => Some(LiveLog::Lines(data["lines"].as_array().cloned().unwrap_or_default())),
+            Err(crate::cli::client::ClientError::ServerDown(_)) if !live => Some(LiveLog::NoServer),
+            Err(crate::cli::client::ClientError::ServerDown(_)) => {
+                fail("The live log is kept by the running PPM. Start PPM (`ppm start`) and run this again, or leave out --live.")
+            }
+            Err(e) => fail(&e.to_string()),
+        }
+    } else {
+        None
+    };
+    print!("{}", logs_text(&runs, live_lines.as_ref()));
+}
+
+pub(super) enum LiveLog {
+    Lines(Vec<Value>),
+    NoServer,
+}
+
+/// What `ppm schedule logs` prints: each run's header in `runs`' format, its output and error indented, then the
+/// live section. Every line of text from a run or the live log goes through the same redaction as `ppm logs`.
+pub(super) fn logs_text(runs: &[Value], live: Option<&LiveLog>) -> String {
+    use crate::logs::redact::redact_secrets_only as redact;
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if runs.is_empty() {
+        let _ = writeln!(out, "{C_DIM}No runs yet.{C_RESET}");
+    }
+    for r in runs {
+        let status = js_field(r, "status");
+        let color = match status.as_str() {
+            "done" => C_GREEN,
+            "error" => C_RED,
+            "running" => C_YELLOW,
+            _ => C_DIM,
+        };
+        let cost = r["cost_usd"].as_f64().map(|c| format!(" ${}", to_fixed(c, 4))).unwrap_or_default();
+        let ended = if r["ended_at"].is_null() { "…".to_owned() } else { js_field(r, "ended_at") };
+        let _ = writeln!(out, "{C_BOLD}#{}{C_RESET} {color}{status}{C_RESET}  {} → {ended}{cost}", js_field(r, "id"), js_field(r, "started_at"));
+        let output = r["output_truncated"].as_str().unwrap_or("");
+        if output.trim().is_empty() {
+            let _ = writeln!(out, "  {C_DIM}(no output){C_RESET}");
+        } else {
+            for line in redact(output.trim_end_matches(['\n', '\r'])).lines() {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        if js_truthy(&r["error"]) {
+            for line in redact(&js_field(r, "error")).lines() {
+                let _ = writeln!(out, "  {C_RED}error: {line}{C_RESET}");
+            }
+        }
+    }
+    match live {
+        None => {}
+        Some(LiveLog::NoServer) => {
+            let _ = writeln!(out, "{C_DIM}Live log: PPM is not running, so there is none.{C_RESET}");
+        }
+        Some(LiveLog::Lines(lines)) => {
+            let skipped = lines.len().saturating_sub(LIVE_LINES);
+            let note = if skipped > 0 { format!("; {skipped} earlier lines not shown") } else { String::new() };
+            let _ = writeln!(out, "{C_BOLD}Live log{C_RESET} (the running PPM's, newest last{note}):");
+            if lines.is_empty() {
+                let _ = writeln!(out, "  {C_DIM}(nothing yet){C_RESET}");
+            }
+            for l in &lines[skipped..] {
+                let _ = writeln!(out, "  {C_DIM}{}{C_RESET} {}", js_field(l, "at"), redact(&js_field(l, "text")));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    fn strip_ansi(s: &str) -> String {
+        regex::Regex::new("\x1b\\[[0-9;]*m").unwrap().replace_all(s, "").into_owned()
+    }
+
+    #[test]
+    fn logs_print_each_runs_output_oldest_first_with_secrets_redacted() {
+        let runs = vec![
+            json!({"id": 5593, "status": "done", "started_at": "2026-12-09 03:20:00", "ended_at": "2026-12-09T03:20:00.098Z", "output_truncated": "First run: recorded 12 messages\nBearer abc.def.ghi sent\n", "error": null, "cost_usd": null}),
+            json!({"id": 5594, "status": "error", "started_at": "2026-12-09 03:20:31", "ended_at": "2026-12-09T03:20:31.461Z", "output_truncated": null, "error": "exit 1: token=hunter2", "cost_usd": 0.5}),
+        ];
+        let text = strip_ansi(&logs_text(&runs, None));
+        assert_eq!(
+            text,
+            "#5593 done  2026-12-09 03:20:00 → 2026-12-09T03:20:00.098Z\n  First run: recorded 12 messages\n  Bearer [REDACTED] sent\n\
+             #5594 error  2026-12-09 03:20:31 → 2026-12-09T03:20:31.461Z $0.5000\n  (no output)\n  error: exit 1: token=[REDACTED]\n"
+        );
+    }
+
+    #[test]
+    fn logs_show_the_live_lines_or_say_why_there_are_none() {
+        let runs = vec![json!({"id": 7, "status": "running", "started_at": "s", "ended_at": null, "output_truncated": ""})];
+        let lines: Vec<Value> = (1..=205).map(|i| json!({"seq": i, "at": format!("t{i}"), "text": if i == 205 { "api_key: sk-1".to_string() } else { format!("line {i}") }})).collect();
+        let text = strip_ansi(&logs_text(&runs, Some(&LiveLog::Lines(lines))));
+        assert!(text.starts_with("#7 running  s → …\n  (no output)\nLive log (the running PPM's, newest last; 5 earlier lines not shown):\n  t6 line 6\n"), "{text}");
+        assert!(text.ends_with("  t205 api_key: [REDACTED]\n"), "{text}");
+        let none = strip_ansi(&logs_text(&[], Some(&LiveLog::NoServer)));
+        assert_eq!(none, "No runs yet.\nLive log: PPM is not running, so there is none.\n");
+        assert_eq!(strip_ansi(&logs_text(&[], Some(&LiveLog::Lines(vec![])))), "No runs yet.\nLive log (the running PPM's, newest last):\n  (nothing yet)\n");
+    }
+
+    #[test]
+    fn a_run_is_found_only_under_its_own_schedule() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        // The schema's triggers follow chat deletes, so the table they name has to exist.
+        db.execute_batch("CREATE TABLE chat_sessions(id TEXT PRIMARY KEY)").unwrap();
+        db.execute_batch(include_str!("../../schedules/schema.sql")).unwrap();
+        db.execute("INSERT INTO schedules(id,name,cron_expr,provider_id,project_path,prompt) VALUES(1,'a','* * * * *','claude','/p','x'),(2,'b','* * * * *','claude','/p','x')", []).unwrap();
+        db.execute("INSERT INTO schedule_runs(id,schedule_id,status,output_truncated) VALUES(10,1,'done','hello')", []).unwrap();
+        assert_eq!(store::run_of(&db, 1, 10).unwrap().unwrap()["output_truncated"], "hello");
+        assert!(store::run_of(&db, 2, 10).unwrap().is_none());
+        assert!(store::run_of(&db, 1, 11).unwrap().is_none());
+    }
+
     use super::*;
     use serde_json::json;
 

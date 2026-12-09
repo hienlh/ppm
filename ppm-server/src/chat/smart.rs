@@ -135,7 +135,7 @@ pub(crate) fn smart_decision_for(server: &Server, chat: &SmartChat<'_>, tool: &s
         Ok(db) => db,
         Err(e) => {
             // Any failure asks: the card flow is the safe answer.
-            eprintln!("[smart-approval] Smart approvals could not judge {}: {e}", js_slice(tool, 60));
+            log_warn!("smart-approval", "Smart approvals could not judge {}: {e}", js_slice(tool, 60));
             return None;
         }
     };
@@ -187,8 +187,7 @@ pub(crate) fn categories(hits: &[HardLimitHit]) -> Vec<HardLimitCategory> {
 
 /// `noteSmartApproved`'s log line, for every source.
 pub(crate) fn log_smart_approved(session_id: &str, tool: &str, source: &str, reason: &str) {
-    eprintln!(
-        "[smart-approval] session={session_id} {} approved by Smart ({source}): {}",
+    log_info!("smart-approval", "session={session_id} {} approved by Smart ({source}): {}",
         js_slice(tool, 60),
         js_slice(reason, 200)
     );
@@ -319,8 +318,7 @@ async fn judge_then_answer(job: SmartJob, looks_read_only: bool) -> SmartOutcome
             match rule {
                 Some(rule) => SmartAnswer::Rule(rule),
                 None => {
-                    eprintln!(
-                        "[smart-approval] session={} {} judged ask{}: {}",
+                    log_info!("smart-approval", "session={} {} judged ask{}: {}",
                         job.session_id,
                         js_slice(&job.tool, 60),
                         if failed { " (judge failed)" } else { "" },

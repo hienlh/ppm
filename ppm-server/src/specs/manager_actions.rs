@@ -313,7 +313,7 @@ async fn record_action(s: &Server, m: &ManagerRef, a: NewAction<'_>) -> Result<(
             }) {
                 Ok((_, changed)) => j_changed = changed,
                 Err(err) => {
-                    eprintln!("[manager-specs] could not write the journal of {project_name}: {err}");
+                    log_warn!("manager-specs", "could not write the journal of {project_name}: {err}");
                 }
             }
         }

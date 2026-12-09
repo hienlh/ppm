@@ -289,7 +289,7 @@ impl ManagerSignals {
             }
             let id = (me.deps.canon)(&session);
             let scheduled = me.origins.lock().unwrap().get(&id).is_some_and(|o| o == "schedule");
-            eprintln!("[assistant-cards] session={session} card {request} unanswered for {}s{}", ((me.deps.now)() - shown_at) / 1000, if scheduled { " (scheduled turn)" } else { "" });
+            log_info!("assistant-cards", "session={session} card {request} unanswered for {}s{}", ((me.deps.now)() - shown_at) / 1000, if scheduled { " (scheduled turn)" } else { "" });
             waiting_cards::mark_overdue(&session, &request, shown_at, scheduled, &*me.deps.cards);
         });
     }
@@ -331,7 +331,7 @@ impl ManagerSignals {
             let answered_user = (self.deps.answers_card_reply)(&id);
             if *end.outcome == Outcome::Done && !text.is_empty() {
                 if answered_user {
-                    eprintln!("[assistant-cards] session={id} the turn also answered the user's reply on a card; the Assistant is told not to repeat it");
+                    log_info!("assistant-cards", "session={id} the turn also answered the user's reply on a card; the Assistant is told not to repeat it");
                 }
                 (self.deps.late_reply)(LateReply {
                     assistant_session_id: assistant,

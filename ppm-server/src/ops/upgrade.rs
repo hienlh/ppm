@@ -378,13 +378,12 @@ fn note_registry_check(failure: Option<&str>) {
     match failure {
         None => {
             if REGISTRY_FAILING.swap(false, Ordering::SeqCst) {
-                eprintln!("[upgrade] npm registry check succeeded again");
+                log_info!("upgrade", "npm registry check succeeded again");
             }
         }
         Some(msg) => {
             if !REGISTRY_FAILING.swap(true, Ordering::SeqCst) {
-                eprintln!(
-                    "[upgrade] npm registry check failed: {msg} — treated as no update until it answers"
+                log_warn!("upgrade", "npm registry check failed: {msg} — treated as no update until it answers"
                 );
             }
         }
@@ -556,7 +555,7 @@ where
     {
         return e.into_response();
     }
-    eprintln!("[upgrade] Update channel set to {}", channel.as_str());
+    log_info!("upgrade", "Update channel set to {}", channel.as_str());
     let latest = fetch_latest(channel).await;
     let recorded = read_recorded_version(&s.home);
     let available = resolve_available_from(VERSION, channel, latest, recorded);

@@ -295,7 +295,7 @@ async fn sweep_claude_accounts(s:&Server){
         // TS `shouldSkipClaudeAccount`: a token still cooling down after a 429 is not asked.
         if let Some(token)=claude_usage::access_token(s.clone(),id.to_owned()).await{
             if let Some(left)=claude_usage::cooling_down(&token){
-                eprintln!("[usage] {}: rate-limited, {}s remaining",row["label"].as_str().unwrap_or(id),left.as_millis().div_ceil(1000));
+                log_info!("usage", "{}: rate-limited, {}s remaining",row["label"].as_str().unwrap_or(id),left.as_millis().div_ceil(1000));
                 continue;
             }
         }

@@ -375,7 +375,7 @@ impl WatchService {
         }
         self.0.queue.add_source(Arc::new(self.clone()));
         if let Err(e) = self.reconcile() {
-            eprintln!("[assistant-watch] could not settle the watches a restart left: {e}");
+            log_warn!("assistant-watch", "could not settle the watches a restart left: {e}");
         }
         let me = self.clone();
         *self.0.handle.lock().unwrap() = Some(tokio::spawn(async move {
@@ -712,7 +712,7 @@ impl WakeSource for WatchService {
     fn ended(&self, id: &str, items: &[WakeItem], by: &str) {
         let Ok(db) = self.db() else { return };
         let rows = self.rows_of(&db, items);
-        eprintln!("[assistant-watch] session={id} watch turn stopped by {by}: {} watch(es) closed unreported", rows.len());
+        log_info!("assistant-watch", "session={id} watch turn stopped by {by}: {} watch(es) closed unreported", rows.len());
         let now = self.now();
         for w in rows {
             let _ = update(&db, &w.id, &Patch { delivered_at: Some(now), ..Default::default() }, Some(&w.status));

@@ -147,9 +147,9 @@ impl Bridge {
             last => {
                 let suppressed = last.map(|(_, n)| *n).unwrap_or(0);
                 if suppressed > 0 {
-                    eprintln!("[WARN] [ext] {message} (+{suppressed} more refused since the last one logged)");
+                    plog!(Warn, "ext", "[WARN] [ext] ", "{message} (+{suppressed} more refused since the last one logged)");
                 } else {
-                    eprintln!("[WARN] [ext] {message}");
+                    plog!(Warn, "ext", "[WARN] [ext] ", "{message}");
                 }
                 seen.insert(kind, (Instant::now(), 0));
             }
@@ -188,8 +188,8 @@ pub(super) async fn request(server: &Server, emit: &broadcast::Sender<Value>, me
             let message = p(1).as_str().unwrap_or("");
             // An error or warning toast is something the user was told went wrong; an info one is chatter.
             match level {
-                "error" => eprintln!("[ERROR] [ext] notification: {message}"),
-                "warn" => eprintln!("[WARN] [ext] notification: {message}"),
+                "error" => plog!(Error, "ext", "[ERROR] [ext] ", "notification: {message}"),
+                "warn" => plog!(Warn, "ext", "[WARN] [ext] ", "notification: {message}"),
                 _ => {}
             }
             let items = p(2).as_array().cloned().unwrap_or_default();
@@ -543,7 +543,7 @@ async fn spawn(server: &Server, cmd: &Value, args: &Value, cwd: &Value, options:
     // The binary's name only, never its arguments. A kill here otherwise reads as an ordinary non-zero exit.
     let timer = async {
         tokio::time::sleep(Duration::from_millis(timeout as u64)).await;
-        eprintln!("[WARN] [ext] spawn timed out after {timeout}ms cmd={base}");
+        plog!(Warn, "ext", "[WARN] [ext] ", "spawn timed out after {timeout}ms cmd={base}");
         terminate(pid);
         std::future::pending::<()>().await
     };

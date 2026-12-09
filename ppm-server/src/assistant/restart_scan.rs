@@ -584,7 +584,7 @@ pub fn scan(db: &Connection, deps: &dyn ScanDeps, since: i64, restart_at: i64, r
     // Every cut-off chat, the unlisted ones too: a chat past the list's cap was still mid-turn.
     let skip: HashSet<String> = cut_off.all_ids.iter().cloned().collect();
     let background = find_background_work_chats(db, deps, since, restart_at, run_end, &skip).unwrap_or_else(|e| {
-        eprintln!("[restart-news] could not read which chats' background work the restart stopped: {e}");
+        log_warn!("restart-news", "could not read which chats' background work the restart stopped: {e}");
         BackgroundScan::default()
     });
     let chats = with_killed_tasks(cut_off.chats, &background);

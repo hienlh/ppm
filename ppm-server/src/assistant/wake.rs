@@ -501,7 +501,7 @@ impl WakeQueue {
     }
 
     fn record_failure(&self, id: &str, batch: &[(Arc<dyn WakeSource>, Vec<WakeItem>)], why: &str) {
-        eprintln!("[assistant-wake] session={id} {why}");
+        log_info!("assistant-wake", "session={id} {why}");
         let mut retry = false;
         for (s, items) in batch {
             if s.failed(id, items, why) {

@@ -78,7 +78,7 @@ pub(crate) async fn schedule(s: Server) {
         })
         .await;
         if let Err(error) = result {
-            eprintln!("[query-audit] cleanup failed: {}", error.1);
+            log_error!("query-audit", "cleanup failed: {}", error.1);
         }
         tokio::time::sleep(Duration::from_secs(86400)).await;
     }

@@ -318,7 +318,7 @@ pub(super) fn zip_body(entries: Vec<ZipEntry>, slug: String) -> Body {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
     tokio::task::spawn_blocking(move || {
         let fail = |tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>, message: String| {
-            eprintln!("[design-export] zip {slug}: {message}");
+            log_warn!("design-export", "zip {slug}: {message}");
             let _ = tx.blocking_send(Err(std::io::Error::other(message)));
         };
         let mut zip = zip::ZipWriter::new_stream(ChannelWriter { tx: tx.clone(), buf: Vec::new() });

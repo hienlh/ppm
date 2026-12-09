@@ -6,6 +6,17 @@
 import assert from "node:assert/strict";
 import { assertNoCard, runPaired } from "./p8-assistant-tools-lib.mjs";
 
+/** The schedule group's count in a group list, without the Rust-only `schedule logs`. */
+function scheduleCountWithoutLogs(text) {
+  return text.replace(/(- schedule: [^\n]*\()(\d+)( commands\))/, (_, a, n, b) => a + (Number(n) - 1) + b);
+}
+
+/** The routing list and the schedule group's count without the Rust-only `schedule logs`. */
+function withoutScheduleLogs(text) {
+  if (!text.includes(", ppm schedule logs")) return text;
+  return scheduleCountWithoutLogs(text.replace(", ppm schedule logs", ""));
+}
+
 await runPaired("p15 assistant cli reference", async (kit) => {
   const { rec, turn } = kit;
   const tool = (name, input = {}) => "tool " + name + " " + JSON.stringify(input);
@@ -21,10 +32,17 @@ await runPaired("p15 assistant cli reference", async (kit) => {
     return text.slice(at);
   };
 
-  rec("index, routing lists and group counts", await reference({}, "## Use the Assistant's tools instead"));
+  // ppm/85: `ppm schedule logs` exists only in ppm-rs (docs/deviations.md). Rust lists it among the direct-allowed
+  // commands and counts it in the schedule group; that is checked here, then taken out so the rest still reads the same.
+  const index = await reference({}, "## Use the Assistant's tools instead");
+  if (kit.label === "rust") {
+    assert.ok(index.includes(", ppm schedule logs"), "rust routes schedule logs as a direct-allowed read");
+  }
+  rec("index, routing lists and group counts", withoutScheduleLogs(index));
   for (const group of ["chat", "projects", "console-host", "vault"]) {
     rec("group " + group, await reference({ group }, "## ppm " + group));
   }
-  rec("unknown group", await reference({ group: "nope" }, "No command group"));
+  const unknown = await reference({ group: "nope" }, "No command group");
+  rec("unknown group", kit.label === "rust" ? scheduleCountWithoutLogs(unknown) : unknown);
   return kit.log;
 });

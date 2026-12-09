@@ -121,7 +121,7 @@ pub(crate) async fn announce_org_change(s: &Server, e: OrgChange) {
     match card {
         Ok(Some(card)) => card_store::announce(s, &card, false, "created").await,
         Ok(None) => {}
-        Err(e) => eprintln!("[org] could not write the team-change note: {}", e.1),
+        Err(e) => log_warn!("org", "could not write the team-change note: {}", e.1),
     }
 }
 

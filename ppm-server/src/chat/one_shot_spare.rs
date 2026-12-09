@@ -66,7 +66,7 @@ pub(crate) async fn complete_warm(s: &crate::Server, request: &Value) -> WarmAns
             match take(spare, &prompt, timeout_ms, request["model"].as_str().unwrap_or("")).await {
                 Ok(v) => return WarmAnswer { result: Ok(v), picked },
                 Err(e) if e.0 == TIMEOUT => return WarmAnswer { result: Err(e), picked },
-                Err((msg, _)) => eprintln!("[WARN] warm Claude one-shot failed, running cold: {msg}"),
+                Err((msg, _)) => plog!(Warn, "sdk", "[WARN] ", "warm Claude one-shot failed, running cold: {msg}"),
             }
         }
         // `spare?.dispose()`: dropping the connection closes its query.
@@ -118,7 +118,7 @@ fn start_next(s: crate::Server, template: Value) {
                     drop(idle);
                 });
             }
-            Err(e) => eprintln!("[WARN] could not start a warm Claude one-shot: {e}"),
+            Err(e) => plog!(Warn, "sdk", "[WARN] ", "could not start a warm Claude one-shot: {e}"),
         }
     });
 }

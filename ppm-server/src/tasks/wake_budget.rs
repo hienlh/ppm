@@ -268,13 +268,13 @@ pub(crate) fn on_user_wrote(s: &crate::Server, session_ids: &[&str]) {
     let mut db = match crate::storage::open_known(&s.home, Some(s.db_id)) {
         Ok(db) => db,
         Err(err) => {
-            eprintln!("[tasks] wake budget open DB failed: {err}");
+            log_warn!("tasks", "wake budget open DB failed: {err}");
             return;
         }
     };
     let now = jiff::Timestamp::now().as_millisecond();
     if let Err(err) = user_wrote_to_manager(&mut db, session_ids, now) {
-        eprintln!("[tasks] wake budget user_wrote_to_manager failed: {err}");
+        log_warn!("tasks", "wake budget user_wrote_to_manager failed: {err}");
     }
 }
 

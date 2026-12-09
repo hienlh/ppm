@@ -78,7 +78,7 @@ impl ServerBackend {
         match self.db().map_err(|e| e.to_string()).and_then(|db| f(&db).map_err(|e| e.to_string())) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("[telegram] database read failed: {e}");
+                log_warn!("telegram", "database read failed: {e}");
                 default
             }
         }

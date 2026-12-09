@@ -108,14 +108,14 @@ pub(crate) async fn refresh(s: &Server, id: &str) -> Value {
             let (owned, stored) = (id.to_owned(), usage.clone());
             let _ = api::db(s.clone(), move |db| Ok(write_stored_db(db, &owned, &stored)?)).await;
             if cache.failing.lock().unwrap().remove(id) {
-                eprintln!("[usage] codex/{}: usage readable again", name(id));
+                log_info!("usage", "codex/{}: usage readable again", name(id));
             }
             usage
         }
         Err(e) => {
             cache.set_failed(id);
             if cache.failing.lock().unwrap().insert(id.to_owned()) {
-                eprintln!("[usage] codex/{}: {e}", name(id));
+                log_warn!("usage", "codex/{}: {e}", name(id));
             }
             read_stored(s, id).await.unwrap_or_else(|| json!({}))
         }

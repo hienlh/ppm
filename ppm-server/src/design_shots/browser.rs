@@ -375,7 +375,7 @@ async fn stop_child_bounded(
             if child.try_has_exited() {
                 return true;
             }
-            eprintln!("[design-shots] failed to request browser termination: {err}");
+            log_warn!("design-shots", "failed to request browser termination: {err}");
         }
     }
     match tokio::time::timeout(kill_timeout, child.wait_exit()).await {
@@ -397,7 +397,7 @@ fn stop_child_bounded_sync(
             if child.try_has_exited() {
                 return true;
             }
-            eprintln!("[design-shots] failed to request browser termination: {err}");
+            log_warn!("design-shots", "failed to request browser termination: {err}");
         }
     }
     let deadline = std::time::Instant::now() + kill_timeout;
@@ -479,7 +479,7 @@ fn finish_profile_tempdir(
                 "failed to remove temporary browser profile {}: {err}",
                 path.display()
             );
-            eprintln!("[design-shots] {msg}");
+            log_warn!("design-shots", "{msg}");
             // Retries are exhausted and the failure has been logged and returned; disarm
             // TempDir::drop so it does not silently discard a duplicate removal attempt.
             let _ = profile.keep();
@@ -492,12 +492,12 @@ fn combine_teardown_outcome(exit_err: Option<String>, remove_err: Option<String>
     match (exit_err, remove_err) {
         (None, None) => Ok(()),
         (Some(e), None) => {
-            eprintln!("[design-shots] {e}");
+            log_warn!("design-shots", "{e}");
             Err(e)
         }
         (None, Some(r)) => Err(r),
         (Some(e), Some(r)) => {
-            eprintln!("[design-shots] {e}");
+            log_warn!("design-shots", "{e}");
             Err(format!("{e}; {r}"))
         }
     }

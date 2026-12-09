@@ -228,7 +228,7 @@ pub(crate) async fn start_cli_hello_listener(server: Server, main_port: u16) -> 
     let listener = match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[serve] Could not open the CLI's identity-check listener: {e}");
+            log_error!("serve", "Could not open the CLI's identity-check listener: {e}");
             return None;
         }
     };

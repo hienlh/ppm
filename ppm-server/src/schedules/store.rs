@@ -45,6 +45,11 @@ pub fn insert_run(db: &Connection, schedule: i64, session: Option<&str>, status:
     Ok(db.last_insert_rowid())
 }
 
+/// One run of one schedule: `None` when the run is not there or belongs to another schedule.
+pub fn run_of(db: &Connection, schedule: i64, run: i64) -> rusqlite::Result<Option<Value>> {
+    db.query_row("SELECT * FROM schedule_runs WHERE id=? AND schedule_id=?", rusqlite::params![run, schedule], row_json).optional()
+}
+
 pub fn runs(db: &Connection, schedule: i64, limit: i64) -> rusqlite::Result<Vec<Value>> {
     query(db, "SELECT * FROM schedule_runs WHERE schedule_id=? ORDER BY started_at DESC, id DESC LIMIT ?", rusqlite::params![schedule, limit])
 }

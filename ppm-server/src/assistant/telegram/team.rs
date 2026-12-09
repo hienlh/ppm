@@ -218,7 +218,7 @@ impl TelegramTeam {
         let view = match (self.deps.load_view)().await {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("[telegram] /team failed for chat {chat_id}: {e}");
+                log_warn!("telegram", "/team failed for chat {chat_id}: {e}");
                 reply("⚠️ Something went wrong; see PPM's log.".into());
                 return;
             }
@@ -419,8 +419,7 @@ impl TelegramTeam {
             Ok(v) => v,
             Err(e) => {
                 // The buttons stay as they are: nothing was changed, and a press may be tried again.
-                eprintln!(
-                    "[telegram] /team press {:?} in chat {chat_id}: could not read the chart: {e}",
+                log_warn!("telegram", "/team press {:?} in chat {chat_id}: could not read the chart: {e}",
                     press.op
                 );
                 return "Could not read the team; see PPM's log.".into();
@@ -506,7 +505,7 @@ impl TelegramTeam {
             return match make(row.project_name.clone(), prov, row.session_id.clone()).await {
                 Ok(u) => Some(u),
                 Err(e) => {
-                    eprintln!("[telegram] /team: no link for a member of {}: {e}", row.project_name);
+                    log_warn!("telegram", "/team: no link for a member of {}: {e}", row.project_name);
                     None
                 }
             };

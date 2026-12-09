@@ -904,8 +904,7 @@ impl NvidiaGpuCollector {
                             format!("exit {}", r.code.map_or_else(|| "null".into(), |c| c.to_string()))
                         };
                         let clipped: String = reason.chars().take(300).collect();
-                        eprintln!(
-                            "[SystemMetrics] nvidia-smi disabled after {} failures: {}",
+                        log_warn!("SystemMetrics", "nvidia-smi disabled after {} failures: {}",
                             self.failures,
                             clipped
                         );
@@ -925,8 +924,7 @@ impl NvidiaGpuCollector {
                             .chars()
                             .take(300)
                             .collect();
-                        eprintln!(
-                            "[SystemMetrics] nvidia-smi disabled after {} failures: {}",
+                        log_warn!("SystemMetrics", "nvidia-smi disabled after {} failures: {}",
                             self.failures,
                             clipped
                         );

@@ -622,7 +622,7 @@ impl Inbound {
         match route {
             DeskReplyRoute::Ask { ask, ended } => ThroughDesk::Ask { ask, ended },
             DeskReplyRoute::To { to, key, why } => {
-                eprintln!("[telegram] Telegram chat {chat}: reply to the card list goes to card {key} ({why})");
+                log_info!("telegram", "Telegram chat {chat}: reply to the card list goes to card {key} ({why})");
                 let mut rewritten = m.clone();
                 if let Some(obj) = rewritten.as_object_mut() {
                     obj.remove("quote");
@@ -654,7 +654,7 @@ impl Inbound {
                 seen.insert(key)
             };
             if first {
-                eprintln!("[telegram] message from chat {chat} refused: {}", refusal.key());
+                log_info!("telegram", "message from chat {chat} refused: {}", refusal.key());
                 // Straight to the client: the send lane only writes to connected chats, and this one is not.
                 let _ = self.deps.client.send_message(chat, refusal.text(), &SendOptions::default()).await;
             }
@@ -1365,7 +1365,7 @@ impl Inbound {
                 let toast = match self.deps.voice.enable() {
                     Ok(()) => "Voice messages are on. Send the voice message again.",
                     Err(e) => {
-                        eprintln!("[telegram] Telegram chat {chat}: could not turn voice messages on: {e}");
+                        log_warn!("telegram", "Telegram chat {chat}: could not turn voice messages on: {e}");
                         "Could not turn them on; see PPM's log."
                     }
                 };

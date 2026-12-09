@@ -84,7 +84,7 @@ pub async fn broadcast(s: &Server, kind: &str, payload: Payload, mut opts: Optio
     let config = match api::db(s.clone(), |db| Ok(settings::resolve(super::read(db, "notifications").as_ref()))).await {
         Ok(c) => c,
         Err(f) => {
-            eprintln!("[notify] settings unreadable, {kind} not sent: {}", f.1);
+            log_warn!("notify", "settings unreadable, {kind} not sent: {}", f.1);
             return Outcome::Off;
         }
     };
@@ -158,7 +158,7 @@ pub async fn broadcast(s: &Server, kind: &str, payload: Payload, mut opts: Optio
 fn sent(opts: &Options) {
     if let Some(f) = &opts.on_send {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
-            eprintln!("[notify] onSend failed");
+            log_warn!("notify", "onSend failed");
         }
     }
 }
@@ -192,7 +192,7 @@ async fn deliver(
     let (config, provider, device, ntfy_config, bot, chats) = match loaded {
         Ok(v) => v,
         Err(f) => {
-            eprintln!("[notify] delivery of {kind} failed: {}", f.1);
+            log_warn!("notify", "delivery of {kind} failed: {}", f.1);
             return;
         }
     };
@@ -218,7 +218,7 @@ async fn deliver(
         Ok(_) => {
             let _ = s.events.send(json!({"type":feed::CHANGED_EVENT}).to_string());
         }
-        Err(f) => eprintln!("[notify] feed record failed: {}", f.1),
+        Err(f) => log_warn!("notify", "feed record failed: {}", f.1),
     }
     // Feed row is committed; release the FIFO unread-order slot before external channel fan-out.
     drop(unread_ticket);
@@ -262,15 +262,14 @@ async fn deliver(
         match ntfy::send(&c, &event, &device, urgent, base_url.as_deref()).await {
             Ok(()) => "sent".to_owned(),
             Err(e) => {
-                eprintln!("[notify] ntfy failed: {}", ntfy::loggable(&e.message, &c));
+                log_warn!("notify", "ntfy failed: {}", ntfy::loggable(&e.message, &c));
                 "failed".to_owned()
             }
         }
     };
     let (push_result, telegram_result, ntfy_result) = tokio::join!(push_part, telegram_part, ntfy_part);
     // Never the title or the body.
-    eprintln!(
-        "[notify] Notification {kind} session={} → push {push_result}, telegram {telegram_result}, ntfy {ntfy_result}",
+    log_debug!("notify", "Notification {kind} session={} → push {push_result}, telegram {telegram_result}, ntfy {ntfy_result}",
         if event.session_id.is_empty() { "-" } else { &event.session_id }
     );
 }
@@ -321,11 +320,11 @@ pub async fn broadcast_standalone(
         Ok(Ok(Some(v))) => v,
         Ok(Ok(None)) => return Outcome::Off,
         Ok(Err(err)) => {
-            eprintln!("[notify] standalone delivery of {kind} failed: {err}");
+            log_warn!("notify", "standalone delivery of {kind} failed: {err}");
             return Outcome::Off;
         }
         Err(err) => {
-            eprintln!("[notify] standalone delivery of {kind} failed: {err}");
+            log_warn!("notify", "standalone delivery of {kind} failed: {err}");
             return Outcome::Off;
         }
     };
@@ -374,14 +373,13 @@ pub async fn broadcast_standalone(
         match ntfy::send(&c, &event, &device, urgent, base_url.as_deref()).await {
             Ok(()) => "sent".to_owned(),
             Err(e) => {
-                eprintln!("[notify] ntfy failed: {}", ntfy::loggable(&e.message, &c));
+                log_warn!("notify", "ntfy failed: {}", ntfy::loggable(&e.message, &c));
                 "failed".to_owned()
             }
         }
     };
     let (push_result, telegram_result, ntfy_result) = tokio::join!(push_part, telegram_part, ntfy_part);
-    eprintln!(
-        "[notify] Standalone notification {kind} → push {push_result}, telegram {telegram_result}, ntfy {ntfy_result}"
+    log_info!("notify", "Standalone notification {kind} → push {push_result}, telegram {telegram_result}, ntfy {ntfy_result}"
     );
     Outcome::Sent
 }

@@ -150,7 +150,7 @@ pub fn vapid(db: &mut Connection) -> Result<VapidKeys, String> {
     write(&tx, VAPID_ROW, &json!({"publicKey":keys.public_key,"privateJwk":keys.private_jwk})).map_err(|e| e.to_string())?;
     if existing.is_some() {
         // A push service refuses a subscription made with another key, so every browser has to subscribe again.
-        eprintln!("[web-push] VAPID keys unreadable — generated a new pair; {} push subscription(s) must subscribe again", list(&tx).len());
+        log_warn!("web-push", "VAPID keys unreadable — generated a new pair; {} push subscription(s) must subscribe again", list(&tx).len());
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(keys)

@@ -111,7 +111,7 @@ pub(crate) async fn startup(s: Server) {
     let entries = match catalog::entries(&s).await {
         Ok(list) => list,
         Err(e) => {
-            eprintln!("[ExtService] startup failed reading catalog: {}", e.1);
+            log_warn!("ExtService", "startup failed reading catalog: {}", e.1);
             return;
         }
     };
@@ -126,7 +126,7 @@ pub(crate) async fn startup(s: Server) {
     let host = match host::Host::spawn(&root, (&s).into()) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("[ExtService] startup failed to spawn host: {e}");
+            log_warn!("ExtService", "startup failed to spawn host: {e}");
             return;
         }
     };
@@ -138,13 +138,12 @@ pub(crate) async fn startup(s: Server) {
             Ok(()) => activated += 1,
             Err(e) => {
                 failed += 1;
-                eprintln!("[ExtService] Failed to activate {id} on startup: {e}");
+                log_error!("ExtService", "Failed to activate {id} on startup: {e}");
             }
         }
     }
     *slot = Some(host);
-    eprintln!(
-        "[ExtService] startup: enabled={} activated={} failed={}",
+    log_info!("ExtService", "startup: enabled={} activated={} failed={}",
         enabled.len(),
         activated,
         failed

@@ -56,7 +56,7 @@ pub(crate) async fn take_card_answers_entry(s: &Server, session_id: &str, turn_f
         }
         Ok(None) => None,
         Err(e) => {
-            eprintln!("[assistant-cards] could not write the answered cards for {session_id}: {}", e.1);
+            log_warn!("assistant-cards", "could not write the answered cards for {session_id}: {}", e.1);
             None
         }
     }

@@ -57,7 +57,7 @@ pub(super) fn refusal_of(f: Failure) -> Refusal {
 fn answer(f: Fail) -> Response {
     let r = f.refusal;
     if r.status >= 500 {
-        eprintln!("[design] {}: {}", r.code, r.message);
+        log_error!("design", "{}: {}", r.code, r.message);
     }
     let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut body = json!({"ok": false, "error": r.message});

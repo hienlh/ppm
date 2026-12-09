@@ -707,8 +707,7 @@ mod linux {
                 .await;
             if one.code != Some(0) && one.code != Some(NOT_LOADED) {
                 let err_snip: String = one.err.trim().chars().take(300).collect();
-                eprintln!(
-                    "[chat-procs] systemctl stop {name} failed ({:?}): {err_snip}",
+                log_warn!("chat-procs", "systemctl stop {name} failed ({:?}): {err_snip}",
                     one.code
                 );
             }
@@ -767,11 +766,9 @@ mod linux {
         let next_set: HashSet<String> = units.iter().map(|u| u.name.clone()).collect();
         state.reported.insert(session_id.to_owned(), next_set);
         if !fresh.is_empty() {
-            let line = format!(
-                "[chat-procs] session={session_id} would have stopped {what}, had a limit been set: {}",
-                describe_units(&fresh, 400)
-            );
-            eprintln!("{line}");
+            let message = format!("session={session_id} would have stopped {what}, had a limit been set: {}", describe_units(&fresh, 400));
+            log_info!("chat-procs", "{message}");
+            let line = format!("[chat-procs] {message}");
             if let Some(cb) = &state.on_would_stop {
                 cb(&line);
             }
@@ -823,8 +820,7 @@ mod linux {
             } else {
                 format!("{:?}", probe.code)
             };
-            eprintln!(
-                "[chat-procs] chat commands are not tracked: systemd-run --user --scope failed ({detail})"
+            log_info!("chat-procs", "chat commands are not tracked: systemd-run --user --scope failed ({detail})"
             );
             return false;
         }
@@ -846,8 +842,7 @@ mod linux {
             } else {
                 app_slice.as_str()
             };
-            eprintln!(
-                "[chat-procs] chat commands are not tracked: no cgroup for app.slice ({shown})"
+            log_info!("chat-procs", "chat commands are not tracked: no cgroup for app.slice ({shown})"
             );
             return false;
         };
@@ -856,7 +851,7 @@ mod linux {
         let shell = match install_session_shell(&shell_dir, &systemd_run) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("[chat-procs] could not install session shell scripts: {e}");
+                log_warn!("chat-procs", "could not install session shell scripts: {e}");
                 return false;
             }
         };
@@ -885,8 +880,7 @@ mod linux {
                 "never stopped, only logged after {LOG_ONLY_IDLE_MINUTES} idle minutes (no limit set)"
             )
         };
-        eprintln!(
-            "[chat-procs] chat commands run under {}; what a chat leaves running is {mode_desc}",
+        log_info!("chat-procs", "chat commands run under {}; what a chat leaves running is {mode_desc}",
             instance_slice_name(&instance)
         );
         true
@@ -918,21 +912,19 @@ mod linux {
         if ok {
             if let Err(e) = fs::remove_file(&untracked) {
                 if e.kind() != io::ErrorKind::NotFound {
-                    eprintln!(
-                        "[chat-procs] could not remove {}: {e}",
+                    log_warn!("chat-procs", "could not remove {}: {e}",
                         untracked.display()
                     );
                 }
             }
         } else if let Err(e) = fs::write(&untracked, "") {
-            eprintln!("[chat-procs] could not write {}: {e}", untracked.display());
+            log_warn!("chat-procs", "could not write {}: {e}", untracked.display());
         }
         if let Ok(mut state) = STATE.lock() {
             if let Some(t) = &mut state.tracking {
                 if ok == t.failing {
                     if ok {
-                        eprintln!(
-                            "[chat-procs] chat commands are tracked again: systemd-run --user --scope works"
+                        log_info!("chat-procs", "chat commands are tracked again: systemd-run --user --scope works"
                         );
                     } else {
                         let detail: String = if !probe.err.trim().is_empty() {
@@ -940,8 +932,7 @@ mod linux {
                         } else {
                             format!("{:?}", probe.code)
                         };
-                        eprintln!(
-                            "[chat-procs] chat commands run untracked until systemd-run --user --scope works again: it failed ({detail})"
+                        log_warn!("chat-procs", "chat commands run untracked until systemd-run --user --scope works again: it failed ({detail})"
                         );
                     }
                 }
@@ -981,8 +972,7 @@ mod linux {
                 };
                 if let Ok(mut state) = STATE.lock() {
                     if state.told_untracked.insert(why.clone()) {
-                        eprintln!(
-                            "[chat-procs] chat commands are not tracked, so nothing they leave running is stopped: {why}"
+                        log_info!("chat-procs", "chat commands are not tracked, so nothing they leave running is stopped: {why}"
                         );
                     }
                 }
@@ -1082,7 +1072,7 @@ mod linux {
                     describe_units(&stop, 400)
                 ),
             };
-            eprintln!("[chat-procs] session={session_id} {summary}");
+            log_info!("chat-procs", "session={session_id} {summary}");
             let on_stopped = STATE.lock().ok().and_then(|s| s.on_stopped.clone());
             if let Some(cb) = on_stopped {
                 cb(&session_id, &summary);
@@ -1125,7 +1115,7 @@ mod linux {
                 "stopped everything it was running, as it was deleted: {}",
                 describe_units(&units, 400)
             );
-            eprintln!("[chat-procs] session={session_id} {summary}");
+            log_info!("chat-procs", "session={session_id} {summary}");
             let on_stopped = STATE.lock().ok().and_then(|s| s.on_stopped.clone());
             if let Some(cb) = on_stopped {
                 cb(session_id, &summary);

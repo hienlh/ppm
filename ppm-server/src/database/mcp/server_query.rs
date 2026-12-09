@@ -210,7 +210,7 @@ pub(super) async fn read(
             result,
         };
         if let Err(e) = audit::record_ai(&s.home, id, name, kind, e) {
-            eprintln!("Database tool audit write failed: {}", e.1);
+            plog!(Warn, "db-ai-tools", "", "Database tool audit write failed: {}", e.1);
         }
     };
     if !readonly::is_read_only_query(sql, dialect) {

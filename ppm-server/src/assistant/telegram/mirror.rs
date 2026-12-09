@@ -156,7 +156,7 @@ impl Mirror {
             loop {
                 match rx.recv().await {
                     Ok(event) => me.handle(event),
-                    Err(broadcast::error::RecvError::Lagged(n)) => eprintln!("[telegram] mirror missed {n} lifecycle events"),
+                    Err(broadcast::error::RecvError::Lagged(n)) => log_info!("telegram", "mirror missed {n} lifecycle events"),
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
             }

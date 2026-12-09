@@ -399,7 +399,7 @@ impl ConnectHub {
 
         match outcome {
             MatchOutcome::Rejected => {
-                eprintln!("[telegram] Connect rejected for chat {chat_id}: link expired or invalid");
+                log_warn!("telegram", "Connect rejected for chat {chat_id}: link expired or invalid");
                 let where_text = match on_this_bot.as_slice() {
                     [only] => only.where_text(),
                     _ => "Settings",
@@ -410,7 +410,7 @@ impl ConnectHub {
                 Self::say(&ops, bot_token, via, &chat_id, &text).await;
             }
             MatchOutcome::NotPrivate { kind } => {
-                eprintln!("[telegram] Connect refused for chat {chat_id} in {}: not a private chat", kind.where_text());
+                log_warn!("telegram", "Connect refused for chat {chat_id} in {}: not a private chat", kind.where_text());
                 Self::say(
                     &ops,
                     bot_token,
@@ -427,7 +427,7 @@ impl ConnectHub {
                 let Ok(device) = ops.save_connection(kind, chat_id.clone(), user_id, name).await else {
                     return true;
                 };
-                eprintln!("[telegram] Chat connected in {}: chat {chat_id}", kind.where_text());
+                log_info!("telegram", "Chat connected in {}: chat {chat_id}", kind.where_text());
                 let device = super::format::escape_html(&device);
                 let text = match kind {
                     LinkKind::Notifications => {
@@ -490,7 +490,7 @@ impl ConnectHub {
                         .as_str()
                         .unwrap_or("Telegram refused to deliver the bot's messages")
                         .to_owned();
-                    eprintln!("[telegram] Connect poller stopped: {} {error}", v["error_code"]);
+                    log_warn!("telegram", "Connect poller stopped: {} {error}", v["error_code"]);
                     let (nt, at) = ops.tokens();
                     let mut hub = self.state.lock().unwrap();
                     if hub.pollers.get(&bot_id).is_some_and(|p| p.id == poller_id) {
@@ -502,7 +502,7 @@ impl ConnectHub {
                 }
                 Err(e) => {
                     let error = format!("Could not reach Telegram: {e}");
-                    eprintln!("[telegram] Connect poller stopped: {error}");
+                    log_warn!("telegram", "Connect poller stopped: {error}");
                     let (nt, at) = ops.tokens();
                     let mut hub = self.state.lock().unwrap();
                     if hub.pollers.get(&bot_id).is_some_and(|p| p.id == poller_id) {

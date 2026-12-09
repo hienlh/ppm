@@ -1,3 +1,5 @@
+#[macro_use]
+mod plog;
 mod mcp_http;
 pub(crate) mod platform;
 mod loopback;
@@ -301,6 +303,8 @@ async fn run() -> storage::Result<()> {
         return cli::run_parsed(parsed_argv).await;
     }
     let home = storage::data_home()?;
+    // Every mode from here on (supervisor, edge, share host, server) has `ppm.log` as its stderr.
+    plog::use_records();
     if let Some(sup_opts) = supervisor::parse_supervise_args(&args) {
         return supervisor::run_supervisor(home, sup_opts, args).await;
     }
@@ -358,6 +362,7 @@ async fn run() -> storage::Result<()> {
         return Ok(());
     }
     chat::prepare::repair_default_provider(&db).map_err(|f| f.1)?;
+    plog::apply_config_level(notifications::read(&db, "log_level").as_ref().and_then(|v| v.as_str()));
     chat::sdk_host::init(chat::sdk_host::switch_in(&db), home.clone());
     chat::sdk_host::start_if_on();
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;

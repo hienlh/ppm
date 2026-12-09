@@ -218,7 +218,7 @@ impl Inner {
             let (task, attempts) = match step {
                 Step::Gone => return,
                 Step::Forbidden(n) => {
-                    eprintln!("[telegram] chat {chat} is not connected any more: {n} message(s) dropped");
+                    log_info!("telegram", "chat {chat} is not connected any more: {n} message(s) dropped");
                     self.forget(&chat, "chat is not connected");
                     return;
                 }
@@ -258,7 +258,7 @@ impl Inner {
             }
             if let Some((entry, why)) = dropped {
                 if entry.task.final_ {
-                    eprintln!("[telegram] {} to chat {chat} not delivered: {why}", entry.task.label);
+                    log_warn!("telegram", "{} to chat {chat} not delivered: {why}", entry.task.label);
                 }
                 if let Some(d) = &entry.task.on_dropped {
                     d(&why);
@@ -366,7 +366,7 @@ pub fn send_built_message_task(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    eprintln!("[telegram] {label}: Telegram refused a link button; sending it with the link in the text");
+                    log_info!("telegram", "{label}: Telegram refused a link button; sending it with the link in the text");
                     let again = SendOptions {
                         reply_markup: (!rows.is_empty()).then(|| serde_json::json!({"inline_keyboard": rows})),
                         ..base.clone()
@@ -392,7 +392,7 @@ pub fn send_built_message_task(
                     if again || !resend_once {
                         return Outcome::Failed(format!("Telegram did not answer ({}); it may have arrived, so it is not sent again", f.description));
                     }
-                    eprintln!("[telegram] {label}: Telegram did not answer ({}); sending it once more in {}s, it may arrive twice", f.description, MAYBE_SENT_RESEND.as_secs());
+                    log_info!("telegram", "{label}: Telegram did not answer ({}); sending it once more in {}s, it may arrive twice", f.description, MAYBE_SENT_RESEND.as_secs());
                     return Outcome::Retry { after: MAYBE_SENT_RESEND, why: f.description.clone() };
                 }
                 _ => {}

@@ -213,7 +213,7 @@ async fn fork_claude_session(s: &Server, name: &str, source: &str, message: &str
         .await
         .map_err(|e| failed(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| {
-            eprintln!("[WARN] forkAtMessage failed: {e}");
+            plog!(Warn, "chat", "[WARN] ", "forkAtMessage failed: {e}");
             failed(StatusCode::BAD_REQUEST, format!("Cannot fork at message: {e}"))
         })
 }
@@ -319,7 +319,7 @@ async fn fork_with_cli(s: Server, name: String, source: String, raw: Option<Stri
         if let Some(message) = message_id.as_deref() {
             // Bookkeeping only: a failure here must not break the fork the user just performed.
             if let Err(e) = record_fork_branch(&server, c, &path, &source, codex_fork.as_ref().map(|(thread, _)| thread.as_str()), &id, message, is_edit) {
-                eprintln!("[chat] recordBranch failed: {e}");
+                log_warn!("chat", "recordBranch failed: {e}");
             }
         }
         let provider = if codex { "codex" } else { "claude" };

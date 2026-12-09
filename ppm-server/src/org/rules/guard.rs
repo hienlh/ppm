@@ -431,7 +431,7 @@ fn try_write_file(project_path: &str, text: &str) -> bool {
     match managed_file::write_rules_file(Path::new(project_path), text) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("could not write .ppm/manager.md for {project_path}: {e}");
+            plog!(Warn, "org-rules", "", "could not write .ppm/manager.md for {project_path}: {e}");
             false
         }
     }

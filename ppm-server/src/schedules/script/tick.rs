@@ -15,7 +15,7 @@ pub async fn run(s: &Server, schedule: &Value) {
     let launched = match launch(s, schedule, None).await {
         Ok(l) => l,
         Err(error) => {
-            eprintln!("Schedule {id} ({name}) could not run: {error}");
+            plog!(Warn, "scheduler", "", "Schedule {id} ({name}) could not run: {error}");
             let _ = api::db(s.clone(), move |db| Ok(store::insert_finished_run(db, id, "error", started, "", Some(&error), None)?)).await;
             return;
         }
@@ -52,7 +52,7 @@ pub async fn run(s: &Server, schedule: &Value) {
     }
     let error = (!errors.is_empty()).then(|| errors.join("\n"));
     if let Some(e) = &error {
-        eprintln!("Schedule {id} ({name}) tick failed after {} ms: {}", chrono::Utc::now().timestamp_millis() - started, e.lines().next().unwrap_or(""));
+        plog!(Warn, "scheduler", "", "Schedule {id} ({name}) tick failed after {} ms: {}", chrono::Utc::now().timestamp_millis() - started, e.lines().next().unwrap_or(""));
     }
     let (output, lines, cost) = (launched.log.text(), launched.log.count(), launched.cost_usd());
     let _ = api::db(s.clone(), move |db| {

@@ -3019,7 +3019,7 @@ pub async fn run_supervisor(
         .run_lifecycle(is_upgrade, uptime_s, prev_share_host_pid, shutdown_done_rx)
         .await
     {
-        eprintln!("[supervisor] {e}");
+        log_fatal!("supervisor", "{e}");
         std::process::exit(1);
     }
     Ok(())

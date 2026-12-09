@@ -259,10 +259,10 @@ pub fn read_comments(s: &Server, dir: &Path) -> Result<Vec<Comment>, Refusal> {
     let value = match parsed {
         Ok(v) => v,
         Err(why) => {
-            eprintln!("[design] {} is unreadable ({why}); keeping a .bak and starting empty", path.display());
+            log_warn!("design", "{} is unreadable ({why}); keeping a .bak and starting empty", path.display());
             let bak = path.with_extension("json.bak");
             if let Err(e) = fs::copy(&path, &bak) {
-                eprintln!("[design] could not back up {}: {e}; the next comment saved replaces it", path.display());
+                log_error!("design", "could not back up {}: {e}; the next comment saved replaces it", path.display());
             }
             return Ok(vec![]);
         }

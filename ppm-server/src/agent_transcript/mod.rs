@@ -240,7 +240,7 @@ fn safe_push(sub: &mut TranscriptSub, now: f64, always: bool) -> Option<(Vec<Str
     match catch_unwind(AssertUnwindSafe(|| push_update(sub, now, always))) {
         Ok(out) => Some(out),
         Err(_) => {
-            eprintln!("[agent-transcript] subId={} read failed", sub.sub_id);
+            log_warn!("agent-transcript", "subId={} read failed", sub.sub_id);
             None
         }
     }
@@ -408,7 +408,7 @@ pub(crate) fn tick(subs: &mut Subs) -> Vec<String> {
         let mut targets = subs.activity.iter().filter(|a| a.owned.provider == key.0 && a.owned.session_id == key.1);
         let Some(first) = targets.next() else { continue };
         let Some(running) = running_of(&first.owned, now) else {
-            eprintln!("[agent-activity] session={} tick failed", key.1);
+            log_warn!("agent-activity", "session={} tick failed", key.1);
             continue;
         };
         frames.push(activity_frame(&first.sub_id, &running));

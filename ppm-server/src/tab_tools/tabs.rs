@@ -123,7 +123,7 @@ impl TabsBroker {
         }
         let deliver = self.delivery.lock().unwrap().clone();
         let reached = deliver
-            .and_then(|d| catch_unwind(AssertUnwindSafe(|| d(&session, &frame, device))).map_err(|_| eprintln!("[tab-tools] tabs delivery failed for session={session}")).ok())
+            .and_then(|d| catch_unwind(AssertUnwindSafe(|| d(&session, &frame, device))).map_err(|_| log_warn!("tab-tools", "tabs delivery failed for session={session}")).ok())
             .unwrap_or_default();
         {
             let mut pending = self.pending.lock().unwrap();

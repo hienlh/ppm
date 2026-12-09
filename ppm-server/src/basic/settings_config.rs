@@ -519,6 +519,9 @@ pub(crate) fn write_key_direct(
         cursor[parts[parts.len() - 1]] = value.clone();
     }
     store::put(c, &top, &stored)?;
+    if key == "log_level" {
+        crate::plog::apply_config_level(value.as_str());
+    }
     Ok((value, note_for_key(key)))
 }
 

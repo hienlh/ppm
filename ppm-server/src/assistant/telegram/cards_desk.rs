@@ -179,7 +179,7 @@ impl DeskStore for ConfigDeskStore {
         };
         let row = json!({ "botId": self.bot_id, "chats": chats });
         if let Err(e) = notifications::write(&db, CARD_DESK_ROW, &row) {
-            eprintln!("[telegram] Could not save {CARD_DESK_ROW}: {e}");
+            log_warn!("telegram", "Could not save {CARD_DESK_ROW}: {e}");
         }
     }
     fn chats(&self) -> Vec<String> {
@@ -1490,7 +1490,7 @@ impl CardsDesk {
                     return Outcome::Retry { after: std::time::Duration::from_secs(1), why: "edit spacing".into() };
                 }
                 Err(ref f) if edit_not_found(&f.description) || edit_refused(&f.description) => {
-                    eprintln!("[telegram] card desk for chat {chat_id}: message {mid} cannot be edited; sending a new one");
+                    log_info!("telegram", "card desk for chat {chat_id}: message {mid} cannot be edited; sending a new one");
                     if edit_refused(&f.description) {
                         let _ = client.unpin_chat_message(chat_id, mid).await;
                     }
@@ -1537,7 +1537,7 @@ impl CardsDesk {
         self.deps.store.set(chat_id, Some(sent_id));
         self.settle(chat_id, sent_id, group, prev_group, sig, &drawn, &list);
         if let Err(f) = client.pin_chat_message(chat_id, sent_id).await {
-            eprintln!("[telegram] card desk for chat {chat_id}: could not pin it: {}", f.description);
+            log_warn!("telegram", "card desk for chat {chat_id}: could not pin it: {}", f.description);
         }
         Outcome::Done
     }

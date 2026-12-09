@@ -268,7 +268,7 @@ async fn settle(s: Server, p: Settle, outcome: Outcome) -> Value {
                     db.execute("UPDATE chat_sessions SET title=? WHERE id=?", rusqlite::params![wanted, id])?;
                     title = Some(wanted);
                 }
-                Err(e) => eprintln!("[WARN] Schedule {schedule}: could not name chat {id} \"{wanted}\": {e}"),
+                Err(e) => plog!(Warn, "scheduler", "[WARN] ", "Schedule {schedule}: could not name chat {id} \"{wanted}\": {e}"),
             }
             bind(db, schedule, &key, &id, title.as_deref())?;
             return Ok(true);

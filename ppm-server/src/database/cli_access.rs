@@ -235,7 +235,7 @@ pub(crate) fn log_query(
         result: result.as_ref(),
     };
     if let Err(Failure(_, why)) = audit::insert(a.home, &subject, &Caller::cli(), &entry) {
-        eprintln!("[query-audit] failed to write audit log: {why}");
+        log_error!("query-audit", "failed to write audit log: {why}");
     }
 }
 

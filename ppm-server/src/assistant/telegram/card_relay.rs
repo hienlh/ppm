@@ -573,12 +573,12 @@ impl Relay {
                 None
             };
             let Some(live) = live else {
-                eprintln!("[telegram] card {id}: not relayed to Telegram, its request is no longer in front of the chat");
+                log_info!("telegram", "card {id}: not relayed to Telegram, its request is no longer in front of the chat");
                 return;
             };
             let live_req = live["requestId"].as_str().unwrap_or(request_id);
             if self.is_showing.as_ref().is_some_and(|f| f(chat, live_req)) {
-                eprintln!("[telegram] card {id}: already on Telegram chat {chat} through the relay");
+                log_info!("telegram", "card {id}: already on Telegram chat {chat} through the relay");
                 return;
             }
             let Some(ref relay_card) = self.relay_card else {
@@ -1088,7 +1088,7 @@ impl RelayStore for LiveStore {
             .map_err(|e| e.to_string())
         });
         if let Err(e) = done {
-            eprintln!("[telegram] card {card_id}: could not record the failed send: {e}");
+            log_warn!("telegram", "card {card_id}: could not record the failed send: {e}");
         }
     }
 }
@@ -1123,7 +1123,7 @@ impl LiveStore {
             tx.commit().map_err(|e| e.to_string())
         });
         if let Err(e) = result {
-            eprintln!("[telegram] card {card_id}: could not record its message: {e}");
+            log_warn!("telegram", "card {card_id}: could not record its message: {e}");
         }
     }
 }
@@ -1202,7 +1202,7 @@ impl Deps for LiveDeps {
     fn set_outbound(&self, id: &str, outbound: &'static str, at: i64) {
         let done = open(&self.s).and_then(|db| db.execute("UPDATE assistant_cards SET outbound=?,updated_at=? WHERE id=?", params![outbound, at, id]).map_err(|e| e.to_string()));
         if let Err(e) = done {
-            eprintln!("[telegram] card {id}: could not record that it was {outbound}: {e}");
+            log_warn!("telegram", "card {id}: could not record that it was {outbound}: {e}");
         }
     }
 }
