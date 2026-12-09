@@ -37,6 +37,9 @@ describe("?token= on card files", () => {
   it("is not taken with a wrong token, on /info, on a path-shaped name or on another route", async () => {
     expect(await status(`/api/card-files/${ID}?token=wrong`)).toBe(401);
     expect(await status(`/api/card-files/${ID}/info?token=${TOKEN}`)).toBe(401);
+    // The previews a card file's tab asks for go through `api` with the header, like /info.
+    expect(await status(`/api/card-files/${ID}/xlsx-sheet?token=${TOKEN}`)).toBe(401);
+    expect(await status(`/api/card-files/${ID}/docx-html?token=${TOKEN}`)).toBe(401);
     expect(await status(`/api/card-files/..%2Fppm.db?token=${TOKEN}`)).toBe(401);
     expect(await status(`/api/assistant/cards/open?token=${TOKEN}`)).toBe(401);
   });

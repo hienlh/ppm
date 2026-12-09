@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Loader2, FileWarning } from "@/lib/icons";
-import { api, ApiError, projectUrl } from "@/lib/api-client";
+import { api, ApiError } from "@/lib/api-client";
+import { isPreviewFileChange, previewXlsxSheetUrl } from "@/lib/preview-file-urls";
 import { columnLetters, columnWidths, sheetAfterError } from "@/lib/xlsx-preview-model";
 
 interface XlsxPreviewProps {
   filePath: string;
   projectName?: string;
+  /** A report card's file instead of a path (`preview-file-urls.ts`). */
+  cardFileId?: string;
 }
 
 /** What `GET …/xlsx-sheet` answers: one sheet, cut to the server's limits. */
@@ -22,14 +25,8 @@ interface XlsxSheet {
 const ROW_HEIGHT = 28;
 const ROW_NUMBER_WIDTH = 52;
 
-function sheetUrl(filePath: string, projectName: string | undefined, sheet: number): string {
-  const isExternal = /^(\/|[A-Za-z]:[/\\])/.test(filePath);
-  const base = isExternal ? "/api/fs/xlsx-sheet" : `${projectUrl(projectName!)}/files/xlsx-sheet`;
-  return `${base}?path=${encodeURIComponent(filePath)}&sheet=${sheet}`;
-}
-
 /** Read-only preview of an .xlsx/.xlsm: one sheet at a time, read and cut to size by the server. */
-export function XlsxPreview({ filePath, projectName }: XlsxPreviewProps) {
+export function XlsxPreview({ filePath, projectName, cardFileId }: XlsxPreviewProps) {
   const [data, setData] = useState<XlsxSheet | null>(null);
   /** The sheet being loaded after a tab was picked; lit until it loads or fails. */
   const [pending, setPending] = useState<number | null>(null);
@@ -50,7 +47,7 @@ export function XlsxPreview({ filePath, projectName }: XlsxPreviewProps) {
       if (!quiet) setPending(target);
       setLoading(true);
       api
-        .get<XlsxSheet>(sheetUrl(filePath, projectName, target))
+        .get<XlsxSheet>(previewXlsxSheetUrl({ filePath, projectName, cardFileId }, target))
         .then((d) => {
           if (id !== requestRef.current) return;
           if (d.sheet !== shownRef.current) setSelected(null);
@@ -69,7 +66,7 @@ export function XlsxPreview({ filePath, projectName }: XlsxPreviewProps) {
           setLoading(false);
         });
     },
-    [filePath, projectName],
+    [filePath, projectName, cardFileId],
   );
 
   useEffect(() => {
@@ -83,15 +80,14 @@ export function XlsxPreview({ filePath, projectName }: XlsxPreviewProps) {
   // Reload on change of this file, keeping the sheet on screen.
   useEffect(() => {
     const handler = (e: Event) => {
-      const detail = (e as CustomEvent).detail;
-      if (detail.projectName !== projectName || detail.path !== filePath) return;
+      if (!isPreviewFileChange({ filePath, projectName, cardFileId }, (e as CustomEvent).detail)) return;
       // A tab picked but not loaded yet is still the one wanted.
       const wanted = pendingRef.current;
       fetchSheet(wanted ?? shownRef.current, wanted === null);
     };
     window.addEventListener("file:changed", handler);
     return () => window.removeEventListener("file:changed", handler);
-  }, [filePath, projectName, fetchSheet]);
+  }, [filePath, projectName, cardFileId, fetchSheet]);
 
   const rows = data?.rows ?? [];
   const columns = data?.columns ?? 0;

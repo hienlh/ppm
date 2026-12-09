@@ -1,38 +1,39 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, FileWarning, ExternalLink } from "@/lib/icons";
-import { projectUrl, getAuthToken } from "@/lib/api-client";
+import { useBlobUrl } from "@/hooks/use-blob-url";
+import { isPreviewFileChange, previewRawUrl, withTokenQuery } from "@/lib/preview-file-urls";
 
-export function PdfPreview({ filePath, projectName }: { filePath: string; projectName: string }) {
+/**
+ * A PDF in the browser's own viewer. A project or outside file is framed from its raw URL, which
+ * keeps the scroll across a reload. A report card's file is framed from a blob of its bytes: the
+ * card route answers with a `sandbox` CSP, which stops the browser's PDF viewer.
+ */
+export function PdfPreview({ filePath, projectName, cardFileId }: { filePath: string; projectName?: string; cardFileId?: string }) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState(false);
+  // A card's PDF only; with no `cardFileId` the hook fetches nothing.
+  const card = useBlobUrl(cardFileId ? filePath : "", "", cardFileId ? "application/pdf" : undefined, 0, cardFileId);
 
   // Build stable direct URL (no blob) so reload() preserves scroll
-  const iframeSrc = useMemo(() => {
-    const isExternal = /^(\/|[A-Za-z]:[/\\])/.test(filePath);
-    const base = isExternal
-      ? `/api/fs/raw?path=${encodeURIComponent(filePath)}`
-      : `${projectUrl(projectName)}/files/raw?path=${encodeURIComponent(filePath)}`;
-    const token = getAuthToken();
-    return token ? `${base}&token=${encodeURIComponent(token)}` : base;
-  }, [filePath, projectName]);
+  const directSrc = useMemo(() => (cardFileId ? null : withTokenQuery(previewRawUrl({ filePath, projectName }))), [filePath, projectName, cardFileId]);
+  const iframeSrc = cardFileId ? card.blobUrl : directSrc;
 
   // Auto-reload on file change — reload() preserves browser PDF viewer scroll
   useEffect(() => {
     const handler = (e: Event) => {
-      const detail = (e as CustomEvent).detail;
-      if (detail.projectName !== projectName || detail.path !== filePath) return;
+      if (!isPreviewFileChange({ filePath, projectName, cardFileId }, (e as CustomEvent).detail)) return;
       try {
         iframeRef.current?.contentWindow?.location.reload();
       } catch { /* cross-origin fallback — shouldn't happen for same-origin */ }
     };
     window.addEventListener("file:changed", handler);
     return () => window.removeEventListener("file:changed", handler);
-  }, [filePath, projectName]);
+  }, [filePath, projectName, cardFileId]);
 
-  const openInNewTab = useCallback(() => { window.open(iframeSrc, "_blank"); }, [iframeSrc]);
+  const openInNewTab = useCallback(() => { if (iframeSrc) window.open(iframeSrc, "_blank"); }, [iframeSrc]);
 
-  if (error) {
+  if (error || (cardFileId && card.error)) {
     return (
       <div className="flex flex-col items-center justify-center h-full gap-3 text-text-secondary">
         <FileWarning className="size-10 text-text-subtle" />
@@ -52,14 +53,14 @@ export function PdfPreview({ filePath, projectName }: { filePath: string; projec
             <ExternalLink className="size-3" /> Open in new tab
           </button>
         </div>
-        <iframe
+        {iframeSrc && <iframe
           ref={iframeRef}
           src={iframeSrc}
           title={filePath}
           className="flex-1 w-full border-none"
           onLoad={() => setLoaded(true)}
           onError={() => setError(true)}
-        />
+        />}
       </div>
     </div>
   );

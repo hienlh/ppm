@@ -7,7 +7,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import {
-  CARD_TEXT_PREVIEW_MAX_BYTES, cardFileOpenLabel, cardFileView, decodeCardText, fencedCode,
+  CARD_OFFICE_PREVIEW_MAX_BYTES, CARD_TEXT_PREVIEW_MAX_BYTES, cardFileOpenLabel, cardFileView, decodeCardText,
 } from "../../../src/web/lib/card-file-view";
 
 const other = (name: string, size = 18 * 1024) => ({ kind: "other" as const, name, size });
@@ -43,6 +43,24 @@ describe("cardFileView", () => {
     expect(cardFileView(other("logo.svg"))).toEqual({ mode: "code", lang: "xml" });
   });
 
+  it("reads workbooks and .docx through the server, as the editor does, up to 50 MB", () => {
+    expect(cardFileView(other("budget.xlsx"))).toEqual({ mode: "sheet" });
+    expect(cardFileView(other("macro.XLSM"))).toEqual({ mode: "sheet" });
+    expect(cardFileView(other("brief.docx"))).toEqual({ mode: "document" });
+    expect(cardFileView(other("a.xlsx", CARD_OFFICE_PREVIEW_MAX_BYTES)).mode).toBe("sheet");
+    expect(cardFileView(other("a.xlsx", CARD_OFFICE_PREVIEW_MAX_BYTES + 1))).toEqual({ mode: "none", tooLarge: true });
+    // A CSV is text: the editor shows it as its table.
+    expect(cardFileView(other("orders.csv"))).toEqual({ mode: "code", lang: "csv" });
+    // The legacy binary workbook has no reader in PPM.
+    expect(cardFileView(other("old.xls"))).toEqual({ mode: "none" });
+  });
+
+  it("matches only names its tables hold, never what every object inherits", () => {
+    expect(cardFileView(other("a.constructor"))).toEqual({ mode: "none" });
+    expect(cardFileView(other("a.toString"))).toEqual({ mode: "none" });
+    expect(cardFileView(other("__proto__"))).toEqual({ mode: "none" });
+  });
+
   it("leaves archives and unknown files to Download", () => {
     expect(cardFileView(other("build.zip"))).toEqual({ mode: "none" });
     expect(cardFileView(other("photo.heic"))).toEqual({ mode: "none" });
@@ -56,8 +74,8 @@ describe("cardFileView", () => {
   });
 
   it("names the button for what it does", () => {
-    expect(["video", "pdf", "image", "markdown", "code"].map((m) => cardFileOpenLabel(m as never)))
-      .toEqual(["Play", "View", "Open", "Read", "Read"]);
+    expect(["video", "pdf", "image", "markdown", "code", "sheet", "document"].map((m) => cardFileOpenLabel(m as never)))
+      .toEqual(["Play", "View", "Open", "Read", "Read", "Read", "Read"]);
   });
 });
 
@@ -77,18 +95,5 @@ describe("decodeCardText", () => {
   it("refuses bytes that are not text", () => {
     expect(decodeCardText(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0xff, 0xfe]))).toBeNull();
     expect(decodeCardText(enc("a\u0000b"))).toBeNull();
-  });
-});
-
-describe("fencedCode", () => {
-  it("fences with three backticks and the language", () => {
-    expect(fencedCode("const a = 1;", "typescript")).toBe("```typescript\nconst a = 1;\n```\n");
-    expect(fencedCode("plain\n")).toBe("```\nplain\n```\n");
-  });
-  it("uses a fence longer than any run of backticks inside", () => {
-    const text = "doc:\n```js\nx\n```\nand ````four````";
-    const out = fencedCode(text, "md");
-    expect(out.startsWith("`````md\n")).toBe(true);
-    expect(out.endsWith("\n`````\n")).toBe(true);
   });
 });

@@ -209,7 +209,7 @@ try {
 
   const heights = (loc, sel = "[data-card-file-open], [data-card-file-download]") =>
     loc.evaluate((el, s) => [...el.querySelectorAll(s)].map((b) => Math.round(b.getBoundingClientRect().height)).filter((h) => h > 0), sel);
-  const videoIn = (pg) => pg.locator("[data-card-file-viewer] [data-testid=native-video] video");
+  const videoIn = (pg) => pg.locator("[data-card-file-tab=video]:visible [data-testid=native-video] video");
   /** Plays, seeks to 30 s and pauses the viewer's video; checks which copy it is. */
   const play = async (pg, label, copy) => {
     const video = videoIn(pg);
@@ -247,7 +247,6 @@ try {
   await page.screenshot({ path: join(shotsDir, "1440-viewer-smooth.png") });
   // The choice is this device's: put it back for the rest of the run.
   await page.locator('[data-quality-toggle] [data-quality="original"]').click();
-  await page.locator("[data-card-file-close]").click();
   ok("1440: card rows 28 px; the viewer opens on Original, Smooth switches copy; both play, seek to 30 s and pause; Original / Smooth is 28 px");
 
   // 5. A 390 px phone opening the Telegram link: Smooth by default, Original on request.
@@ -273,7 +272,6 @@ try {
   await mob.screenshot({ path: join(shotsDir, "390-viewer-original.png") });
   assert.equal(await mob.evaluate(() => localStorage.getItem("ppm-video-quality")), "original", "the phone remembers its choice");
   await mob.locator('[data-quality-toggle] [data-quality="smooth"]').tap();
-  await mob.locator("[data-card-file-close]").tap();
   await mob.goto(`${web}/project/alpha/assistant`);
   const mobRows = mob.locator("[data-card-files]:visible").first();
   await mobRows.waitFor({ timeout: 30000 });
@@ -282,7 +280,7 @@ try {
   await mob.waitForTimeout(500);
   await mob.screenshot({ path: join(shotsDir, "390-assistant-card-files.png") });
   await mobRows.locator('[data-card-file="image"] [data-card-file-open]').tap();
-  await mob.locator("[data-card-file-viewer=image] img").waitFor({ timeout: 15000 });
+  await mob.locator("[data-card-file-tab=image]:visible img").waitFor({ timeout: 15000 });
   await mob.waitForTimeout(400);
   await mob.screenshot({ path: join(shotsDir, "390-viewer-picture.png") });
   await mob.locator("[data-card-file-close]").tap();

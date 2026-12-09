@@ -27,7 +27,6 @@ import { hydrateProjectCache, peekLastProjectRef } from "@/lib/browser-cache/pro
 // Registers the slash-list hydrator before boot hydration runs; the chat tab that
 // otherwise loads this module sits in a lazy chunk.
 import "@/lib/slash-items-cache";
-import { CardFileViewer } from "@/components/assistant/cards/card-file-viewer";
 import { RulesChangeViewerHost } from "@/components/assistant/cards/rules-change-viewer-host";
 import { useUrlSync, parseUrlState, autoOpenFromUrl, openAssistantFromAddress, openCardFileFromAddress, openRulesChangeFromAddress, openFileBrowserFromAddress, openSettingsFromAddress, openVaultFromAddress, requestTurnJumpFromUrl, openConsoleHostEnrolFromAddress } from "@/hooks/use-url-sync";
 import { addressWithoutEnrolLink, relayEnrolLinkFromAddress } from "@/remote-viewer/console-host/console-host-enrol-link";
@@ -268,7 +267,7 @@ export function App() {
         if (urlState.assistant) openAssistantFromAddress(urlState.assistant);
         // A `/files?path=` address opens the file browser the same way: over whatever is on screen.
         if (urlState.filesPath) openFileBrowserFromAddress(urlState.filesPath);
-        // A `/card-file/<id>` address (a Telegram card's file link) opens that file's viewer over the app.
+        // A `/card-file/<id>` address (a Telegram card's file link) opens that file in a tab.
         if (urlState.cardFileId) openCardFileFromAddress(urlState.cardFileId);
         // A `/rules-change/<card id>` address (a Telegram rules card too long to approve there) opens that card.
         if (urlState.rulesChangeCardId) openRulesChangeFromAddress(urlState.rulesChangeCardId);
@@ -461,7 +460,6 @@ export function App() {
             {!minimalMode && <StatusBar />}
             {/* Floating windows — desktop only, self-gated; covers the working area. */}
             <WindowLayer />
-      <CardFileViewer />
       <RulesChangeViewerHost />
           </div>
           {/* The PPM Assistant's side panel: beside the working area, never over it (desktop only). */}

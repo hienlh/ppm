@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { stat } from "node:fs/promises";
 import { basename } from "node:path";
-import mammoth from "mammoth";
+import { docxToHtml } from "../helpers/docx-preview.ts";
 import { browse } from "../../services/fs-browse.service.ts";
 import { list, listWithDirs } from "../../services/fs-ops/fs-list-files.service.ts";
 import {
@@ -197,9 +197,7 @@ fsBrowseRoutes.get("/docx-html", async (c) => {
     assertNotPpmDir(await realPathOrSelf(resolved));
     if (!(await stat(resolved).catch(() => null))) return c.json(err("File not found"), 404);
 
-    const arrayBuf = await Bun.file(resolved).arrayBuffer();
-    const result = await mammoth.convertToHtml({ buffer: Buffer.from(arrayBuf) });
-    return c.json(ok({ html: result.value, warnings: result.messages }));
+    return c.json(ok(await docxToHtml(resolved)));
   } catch (e) {
     const { body, status } = fail(e);
     return c.json(body, status);

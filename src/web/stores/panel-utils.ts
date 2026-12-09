@@ -292,6 +292,9 @@ export function deriveTabId(type: TabType, metadata?: Record<string, unknown>): 
     // One Rules screen, showing whichever chat or project it was last asked about.
     case "org-rules":
       return "org-rules";
+    // One tab per report-card file: Read on the same file again focuses it.
+    case "card-file":
+      return `card-file:${metadata?.cardFileId ?? "unknown"}`;
     // One tab per forwarded page: forwarding the same port again focuses it.
     case "web-preview":
       return `web-preview:${metadata?.url ?? "unknown"}`;

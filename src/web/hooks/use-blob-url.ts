@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from "react";
-import { projectUrl, getAuthToken } from "@/lib/api-client";
+import { getAuthToken } from "@/lib/api-client";
+import { previewRawUrl } from "@/lib/preview-file-urls";
 
 /** Shared hook: fetch a project file as a blob URL via /files/raw endpoint.
- *  Detects absolute paths (external files) and uses /api/fs/raw instead.
+ *  Detects absolute paths (external files) and uses /api/fs/raw instead; with `cardFileId`, a
+ *  report card's file from `/api/card-files/<id>` (see `preview-file-urls.ts`).
  *  Pass a changing `refreshKey` to re-fetch without unmounting. */
 export function useBlobUrl(
   filePath: string,
   projectName: string,
   mimeOverride?: string,
   refreshKey = 0,
+  cardFileId?: string,
 ) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [blob, setBlob] = useState<Blob | null>(null);
@@ -21,10 +24,9 @@ export function useBlobUrl(
     // Reset so a retry (bumped refreshKey) leaves the error state.
     setError(false);
     setErrorCode(null);
-    const isExternal = /^(\/|[A-Za-z]:[/\\])/.test(filePath);
-    const url = isExternal
-      ? `/api/fs/raw?path=${encodeURIComponent(filePath)}`
-      : `${projectUrl(projectName)}/files/raw?path=${encodeURIComponent(filePath)}`;
+    // Nothing named (a caller that only sometimes needs bytes, like a PDF framed from its URL).
+    if (!filePath && !cardFileId) return () => { cancelled = true; };
+    const url = previewRawUrl({ filePath, projectName, cardFileId });
     const token = getAuthToken();
     fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
       .then((r) => {
@@ -47,7 +49,7 @@ export function useBlobUrl(
         setErrorCode(/^\d+$/.test(e.message) ? e.message : "network");
       });
     return () => { cancelled = true; };
-  }, [filePath, projectName, mimeOverride, refreshKey]);
+  }, [filePath, projectName, mimeOverride, refreshKey, cardFileId]);
 
   // Revoke on unmount
   useEffect(() => () => {

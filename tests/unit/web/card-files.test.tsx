@@ -1,45 +1,63 @@
 /**
- * The files on a report card and the full-screen viewer a Telegram link opens (`/card-file/<id>`):
- * each row shows name, size, Open (Play for a video) and Download; a small picture shows a
- * thumbnail; Open shows the original, a video in the browser's own player streaming the bytes
- * route with Range (`controls`, `playsinline`, `preload="metadata"`); Download is a link answered
- * as an attachment; a pruned file says so. Buttons take the standard sizes with no invisible press
- * area.
+ * The files on a report card and the tab each opens (`card-file-tab.tsx`, also what a Telegram
+ * card's `/card-file/<id>` link opens): each row shows name, size, its view button (Read, Play,
+ * View, Open) and Download, plus on a desktop a button that opens the same tab in a floating
+ * window; a small picture shows a thumbnail. The tab shows the file with the editor's own viewers
+ * reading `/api/card-files/<id>`: a video in the browser's player with Original / Smooth, a
+ * picture, a PDF from a blob of its bytes, a .docx through the server; a file pruned after 30
+ * days says so. Buttons take the standard sizes with no invisible press area.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { createElement, Fragment } from "react";
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { createElement } from "react";
 import { installDom, uninstallDom, mount, click, type Mounted } from "../../helpers/react-dom.tsx";
 
 installDom();
 afterAll(uninstallDom);
 
 const { CardFiles } = await import("../../../src/web/components/assistant/cards/card-files");
-const { CardFileViewer } = await import("../../../src/web/components/assistant/cards/card-file-viewer");
-const { useCardFileViewer } = await import("../../../src/web/stores/card-file-viewer-store");
+const { CardFileTab } = await import("../../../src/web/components/assistant/cards/card-file-tab");
+const { usePanelStore } = await import("../../../src/web/stores/panel-store");
+const { useWindowStore } = await import("../../../src/web/components/floating-window/window-store");
+const { DOCK_PANEL_ID } = await import("../../../src/web/stores/panel-utils");
 const { parseUrlState } = await import("../../../src/web/hooks/use-url-sync");
 const { act } = await import("react");
 type CardFile = import("../../../src/shared/card-files").CardFile;
+type Panel = import("../../../src/web/stores/panel-utils").Panel;
 
 const ID = "a".repeat(32);
 const file = (over: Partial<CardFile>): CardFile => ({
   id: ID, name: "clip.mp4", size: 79 * 1024 * 1024, kind: "video", mime: "video/mp4", sha256: "0".repeat(64), ...over,
 });
+const other = (name: string, size = 900, id = ID) => file({ id, name, kind: "other", mime: "application/octet-stream", size });
 
 let infoStatus = 200;
 let infoFile: CardFile = file({});
 let infoSmooth: "ready" | "pending" | "none" = "none";
 let bytes: BodyInit = "bytes";
+let docxHtml = "";
 let view: Mounted | null = null;
 const realFetch = globalThis.fetch;
+const realPopOutTab = usePanelStore.getState().popOutTab;
+let popOutTab: ReturnType<typeof mock>;
+
+const emptyPanel = (id: string): Panel => ({ id, tabs: [], activeTabId: null, tabHistory: [] });
 
 beforeEach(() => {
   infoStatus = 200;
   infoFile = file({});
   infoSmooth = "none";
   bytes = "bytes";
+  docxHtml = "";
   localStorage.removeItem("ppm-video-quality");
   localStorage.setItem("ppm-auth-token", "tok");
-  useCardFileViewer.setState({ id: null });
+  usePanelStore.setState({
+    panels: { "panel-A": emptyPanel("panel-A"), [DOCK_PANEL_ID]: emptyPanel(DOCK_PANEL_ID) },
+    grid: [["panel-A"]], focusedPanelId: "panel-A", currentProject: "proj1",
+    projectGrids: {}, projectFocused: {}, dock: { visible: false, height: 30 }, projectDock: {},
+  });
+  useWindowStore.setState({ windows: {}, restored: true });
+  popOutTab = mock((...args: Parameters<typeof realPopOutTab>) => realPopOutTab(...args));
+  usePanelStore.setState({ popOutTab: popOutTab as unknown as typeof realPopOutTab });
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.endsWith("/info")) {
@@ -47,6 +65,7 @@ beforeEach(() => {
         ? Response.json({ ok: true, data: { file: infoFile, smooth: infoSmooth } })
         : Response.json({ ok: false, error: "This file is no longer kept (files stay 30 days)" }, { status: infoStatus });
     }
+    if (url.endsWith("/docx-html")) return Response.json({ ok: true, data: { html: docxHtml, warnings: [] } });
     return new Response(bytes);
   }) as typeof fetch;
 });
@@ -55,41 +74,38 @@ afterEach(async () => {
   view = null;
   globalThis.fetch = realFetch;
 });
+afterAll(() => usePanelStore.setState({ popOutTab: realPopOutTab }));
 
 const flush = () => act(async () => { for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0)); });
 const q = <T extends Element>(sel: string) => view!.container.querySelector<T>(sel);
+const cardTab = () => usePanelStore.getState().getPanelForTab(`card-file:${ID}`)?.tabs.find((t) => t.id === `card-file:${ID}`);
 
 describe("CardFiles on a card", () => {
-  it("lists each file with its size and offers Play, View or only Download", async () => {
+  it("lists each file with its size and offers its view button, or only Download", async () => {
     view = await mount(createElement(CardFiles, { files: [
       file({}),
       file({ id: "b".repeat(32), name: "spec.pdf", kind: "pdf", mime: "application/pdf", size: 2048 }),
-      file({ id: "c".repeat(32), name: "build.zip", kind: "other", mime: "application/octet-stream", size: 90 }),
+      other("build.zip", 90, "c".repeat(32)),
+      other("for-jim.md", 18 * 1024, "d".repeat(32)),
+      other("budget.xlsx", 40 * 1024, "e".repeat(32)),
+      other("orders.csv", 900, "f".repeat(32)),
+      other("brief.docx", 9000, "1".repeat(32)),
     ] }));
     const rows = [...view.container.querySelectorAll("[data-card-file]")];
-    expect(rows.map((r) => r.getAttribute("data-card-file"))).toEqual(["video", "pdf", "other"]);
-    expect(rows.map((r) => r.querySelector("[data-card-file-open]")?.textContent ?? null)).toEqual(["Play", "View", null]);
+    expect(rows.map((r) => r.querySelector("[data-card-file-open]")?.textContent ?? null))
+      .toEqual(["Play", "View", null, "Read", "Read", "Read", "Read"]);
+    expect(rows.every((r) => r.querySelector("[data-card-file-download]"))).toBe(true);
     expect(view.container.textContent).toContain("79.0 MB");
     const dl = q<HTMLAnchorElement>("[data-card-file-download]")!;
     expect(dl.getAttribute("href")).toBe(`/api/card-files/${ID}?download=1&token=tok`);
     expect(dl.getAttribute("download")).toBe("clip.mp4");
+    expect(rows[4]!.querySelector("svg[data-icon]")?.getAttribute("data-icon")).toBe("Table");
   });
 
-  it("offers Read for Markdown and code, keeping Download beside it", async () => {
-    view = await mount(createElement(CardFiles, { files: [
-      file({ name: "login-as-tickets-draft-261207.md", kind: "other", mime: "application/octet-stream", size: 18 * 1024 }),
-      file({ id: "d".repeat(32), name: "fix.ts", kind: "other", mime: "application/octet-stream", size: 900 }),
-    ] }));
-    const rows = [...view.container.querySelectorAll("[data-card-file]")];
-    expect(rows.map((r) => r.querySelector("[data-card-file-open]")?.textContent ?? null)).toEqual(["Read", "Read"]);
-    expect(rows.every((r) => r.querySelector("[data-card-file-download]"))).toBe(true);
-    await click(rows[0]!.querySelector("[data-card-file-open]"));
-    expect(useCardFileViewer.getState().id).toBe(ID);
-  });
-
-  it("says a text file too large to read here is Download only", async () => {
-    view = await mount(createElement(CardFiles, { files: [file({ name: "dump.log", kind: "other", mime: "application/octet-stream", size: 40 * 1024 * 1024 })] }));
+  it("says a file too large to read here is Download only", async () => {
+    view = await mount(createElement(CardFiles, { files: [other("dump.log", 40 * 1024 * 1024)] }));
     expect(q("[data-card-file-open]")).toBeNull();
+    expect(q("[data-card-file-window]")).toBeNull();
     expect(view.container.textContent).toContain("too large to read here");
   });
 
@@ -98,10 +114,28 @@ describe("CardFiles on a card", () => {
     expect(q("img")?.getAttribute("src")).toBe(`/api/card-files/${ID}?token=tok`);
   });
 
-  it("opens the viewer on Play", async () => {
-    view = await mount(createElement(CardFiles, { files: [file({})] }));
+  it("opens the file in a tab of its own on Read, once however often it is pressed", async () => {
+    view = await mount(createElement(CardFiles, { files: [other("for-jim.md")] }));
     await click(q("[data-card-file-open]"));
-    expect(useCardFileViewer.getState().id).toBe(ID);
+    await click(q("[data-card-file-open]"));
+    const tab = cardTab()!;
+    expect(tab.type).toBe("card-file");
+    expect(tab.title).toBe("for-jim.md");
+    expect(tab.projectId).toBeNull();
+    expect(tab.metadata).toMatchObject({ cardFileId: ID, fileName: "for-jim.md" });
+    expect(usePanelStore.getState().panels["panel-A"]!.tabs.filter((t) => t.type === "card-file").length).toBe(1);
+    expect(popOutTab).not.toHaveBeenCalled();
+  });
+
+  it("opens the same tab in a floating window from the window button, which a phone does not show", async () => {
+    view = await mount(createElement(CardFiles, { files: [other("budget.xlsx")] }));
+    const win = q<HTMLButtonElement>("[data-card-file-window]")!;
+    expect(win.className).toContain("max-md:hidden");
+    expect(win.className).toContain("size-6");
+    await click(win);
+    expect(popOutTab).toHaveBeenCalledTimes(1);
+    expect(popOutTab.mock.calls[0]![0]).toBe(`card-file:${ID}`);
+    expect(popOutTab.mock.calls[0]![2]).toMatchObject({ closeTabsOnClose: true });
   });
 
   it("uses the standard text-button size and adds no invisible press area", async () => {
@@ -114,7 +148,7 @@ describe("CardFiles on a card", () => {
   });
 });
 
-describe("the viewer (/card-file/<id>)", () => {
+describe("the card file's tab (/card-file/<id>)", () => {
   it("is what a /card-file/<id> address asks for", () => {
     const at = (path: string) => { window.history.replaceState(null, "", path); return parseUrlState(); };
     expect(at(`/card-file/${ID}`).cardFileId).toBe(ID);
@@ -122,143 +156,135 @@ describe("the viewer (/card-file/<id>)", () => {
     window.history.replaceState(null, "", "/");
   });
 
-  it("plays a video in the browser's own player, streaming with the token, and closes", async () => {
-    view = await mount(createElement(Fragment, null, createElement(CardFileViewer)));
-    await act(async () => { useCardFileViewer.getState().open(ID); });
+  // Every viewer is a lazy chunk: wait until the tab has drawn what it waits for.
+  const openTab = async (until: string) => {
+    view = await mount(createElement(CardFileTab, { metadata: { cardFileId: ID } }));
+    for (let i = 0; i < 300 && !q(until); i++) await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
     await flush();
+  };
+
+  it("plays a video in the browser's own player, streaming with the token, Download kept", async () => {
+    await openTab("[data-testid=native-video] video");
     const video = q<HTMLVideoElement>("[data-testid=native-video] video")!;
     expect(video.getAttribute("src")).toBe(`/api/card-files/${ID}?token=tok`);
     expect(video.hasAttribute("controls")).toBe(true);
     expect(video.hasAttribute("playsinline")).toBe(true);
-    expect(video.getAttribute("preload")).toBe("metadata");
-    expect(view.container.textContent).toContain("79.0 MB · original");
-    const close = q<HTMLButtonElement>("[data-card-file-close]")!;
-    expect(close.className).toContain("size-6");
-    expect(close.className).toContain("max-md:size-[22px]");
-    await click(close);
-    expect(useCardFileViewer.getState().id).toBeNull();
-  });
-
-  it("shows a picture that a tap enlarges to its own pixels", async () => {
-    infoFile = file({ name: "shot.png", kind: "image", mime: "image/png", size: 5000 });
-    view = await mount(createElement(CardFileViewer));
-    await act(async () => { useCardFileViewer.getState().open(ID); });
-    await flush();
-    const zoom = q("[data-testid=zoomable-image]")!;
-    expect(zoom.getAttribute("data-zoom")).toBe("fit");
-    await click(zoom.querySelector("img"));
-    expect(zoom.getAttribute("data-zoom")).toBe("actual");
+    expect(view!.container.textContent).toContain("79.0 MB");
+    expect(q("[data-card-file-download]")?.getAttribute("href")).toBe(`/api/card-files/${ID}?download=1&token=tok`);
   });
 
   it("offers Original / Smooth once the smooth copy is ready, switches copy and remembers the choice", async () => {
     infoSmooth = "ready";
     localStorage.setItem("ppm-video-quality", "original");
-    view = await mount(createElement(CardFileViewer));
-    await act(async () => { useCardFileViewer.getState().open(ID); });
-    await flush();
+    await openTab("[data-quality-toggle]");
     const src = () => q<HTMLVideoElement>("[data-testid=native-video] video")!.getAttribute("src");
     expect(src()).toBe(`/api/card-files/${ID}?token=tok`);
     const smooth = q<HTMLButtonElement>('[data-quality-toggle] [data-quality="smooth"]')!;
     expect(smooth.className).toContain("h-7");
-    expect(smooth.className).toContain("max-md:h-[26px]");
     await click(smooth);
     expect(src()).toBe(`/api/card-files/${ID}?variant=smooth&token=tok`);
     expect(localStorage.getItem("ppm-video-quality")).toBe("smooth");
-    expect(view.container.textContent).toContain("Smooth copy, about 4 Mbit/s");
-    // Download still gives the original.
-    expect(q("[data-card-file-download]")?.getAttribute("href")).toBe(`/api/card-files/${ID}?download=1&token=tok`);
   });
 
-  it("plays the original while the smooth copy is being made, Smooth shown as preparing", async () => {
+  it("plays the original while the smooth copy is being made, and offers no choice without one", async () => {
     infoSmooth = "pending";
     localStorage.setItem("ppm-video-quality", "smooth");
-    view = await mount(createElement(CardFileViewer));
-    await act(async () => { useCardFileViewer.getState().open(ID); });
-    await flush();
+    await openTab("[data-quality-toggle]");
     expect(q<HTMLVideoElement>("[data-testid=native-video] video")!.getAttribute("src")).toBe(`/api/card-files/${ID}?token=tok`);
     expect(q('[data-quality-toggle] [data-quality="smooth"]')?.getAttribute("aria-disabled")).toBe("true");
-  });
-
-  it("shows no choice for a video with no smooth copy", async () => {
+    await view!.unmount();
     infoSmooth = "none";
-    view = await mount(createElement(CardFileViewer));
-    await act(async () => { useCardFileViewer.getState().open(ID); });
-    await flush();
+    await openTab("[data-testid=native-video] video");
     expect(q("[data-quality-toggle]")).toBeNull();
   });
 
-  // The text view is a lazy chunk: wait until it has drawn the text or its refusal (a cold first
-  // import of the Markdown renderer takes seconds).
-  const openText = async (f: CardFile, body: BodyInit) => {
-    infoFile = f;
-    bytes = body;
-    view = await mount(createElement(CardFileViewer));
-    await act(async () => { useCardFileViewer.getState().open(ID); });
-    for (let i = 0; i < 300 && !q("[data-card-file-text], [role=alert]"); i++) {
-      await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
-    }
-    await flush();
-  };
-  const md = (name = "draft.md") => file({ name, kind: "other", mime: "application/octet-stream", size: 400 });
+  it("shows a picture with the editor's image viewer, from the card's bytes", async () => {
+    infoFile = file({ name: "shot.png", kind: "image", mime: "image/png", size: 5000 });
+    bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    await openTab("[data-testid=zoomable-image] img");
+    expect(q("[data-card-file-tab=image]")).not.toBeNull();
+    expect(q("[data-testid=zoomable-image] img")?.getAttribute("src")).toStartWith("blob:");
+  });
 
-  it("renders a Markdown file, with no script run and no image loaded on its own", async () => {
-    (window as unknown as Record<string, unknown>).__cardFileRan = undefined;
-    await openText(md(), [
-      "# Login as — tickets", "", "- [x] Bước một", "", "| a | b |", "|---|---|", "| 1 | 2 |", "",
-      "<script>window.__cardFileRan = 1</script>", "<img src=x onerror=\"window.__cardFileRan = 2\">", "",
-      "![leak](https://evil.example/p.png?k=secret)", "",
-    ].join("\n"));
-    expect(q("[data-card-file-viewer=markdown]")).not.toBeNull();
-    const article = q("[data-card-file-text=markdown]")!;
-    expect(article.querySelector("h1")?.textContent).toBe("Login as — tickets");
-    expect(article.querySelector("table")).not.toBeNull();
-    expect(article.querySelector("script")).toBeNull();
-    expect([...article.querySelectorAll("img")].map((i) => i.getAttribute("src"))).toEqual([]);
+  it("frames a PDF from a blob of its bytes, since the bytes route forbids the browser's PDF viewer", async () => {
+    infoFile = file({ name: "brief.pdf", kind: "pdf", mime: "application/pdf", size: 2048 });
+    bytes = "%PDF-1.4";
+    await openTab("iframe");
+    expect(q("iframe")?.getAttribute("src")).toStartWith("blob:");
+  });
+
+  it("shows a .docx as the server converted it, held to the allow-list", async () => {
+    infoFile = other("brief.docx", 9000);
+    docxHtml = "<h1>Brief</h1><p>Login as</p><script>window.__cardFileRan = 1</script><img src=\"https://evil.example/p.png\">";
+    await openTab(".docx-preview h1");
+    expect(q(".docx-preview h1")?.textContent).toBe("Brief");
+    expect(q(".docx-preview script")).toBeNull();
     expect((window as unknown as Record<string, unknown>).__cardFileRan).toBeUndefined();
-    // Download stays, as the second way.
-    expect(q("[data-card-file-download]")?.getAttribute("href")).toBe(`/api/card-files/${ID}?download=1&token=tok`);
-  });
-
-  it("shows a code file as one code block, its own backticks inside it", async () => {
-    await openText(file({ name: "fix.ts", kind: "other", mime: "application/octet-stream", size: 60 }), "const s = `a ``` b`;\nexport { s };\n");
-    const block = q("[data-card-file-text=code]")!;
-    expect(block).not.toBeNull();
-    expect(block.textContent).toContain("const s = `a ``` b`;");
-    expect(block.textContent).toContain("export { s };");
-  });
-
-  it("shows an HTML file as its source", async () => {
-    await openText(file({ name: "page.html", kind: "other", mime: "application/octet-stream", size: 60 }), "<h1>Hi</h1><script>window.__cardFileRan = 3</script>");
-    const block = q("[data-card-file-text=code]")!;
-    expect(block.querySelector("h1")).toBeNull();
-    expect(block.textContent).toContain("<h1>Hi</h1>");
-    expect((window as unknown as Record<string, unknown>).__cardFileRan).toBeUndefined();
-  });
-
-  it("shows a Markdown file too large to format as plain text, unrendered", async () => {
-    const big = `# Big\n\nInline \\(x\\) maths.\n\n${"- line with `code` and a path src/app.ts\n".repeat(8000)}`;
-    await openText(file({ name: "big.md", kind: "other", mime: "application/octet-stream", size: big.length }), big);
-    const plain = q("[data-card-file-text=plain]")!;
-    expect(plain.textContent).toContain("too large to format");
-    expect(plain.querySelector("pre")?.textContent?.startsWith("# Big")).toBe(true);
-    expect(plain.querySelector("h1")).toBeNull();
-  });
-
-  it("says an empty file is empty", async () => {
-    await openText(md("empty.md"), "");
-    expect(q("[data-card-file-text=empty]")?.textContent).toContain("empty");
   });
 
   it("refuses bytes that are not text under a text name", async () => {
-    await openText(md("trap.md"), new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff]));
+    infoFile = other("trap.md", 6);
+    bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff]);
+    await openTab("[role=alert]");
     expect(q("[role=alert]")?.textContent).toContain("not text");
   });
 
-  it("says a pruned file is no longer kept", async () => {
+  it("says a file with no preview has Download, and a pruned file is no longer kept", async () => {
+    infoFile = other("build.zip", 90);
+    await openTab("[data-card-file-no-preview]");
+    expect(q("[data-card-file-no-preview]")?.textContent).toContain("Download");
+    await view!.unmount();
     infoStatus = 404;
-    view = await mount(createElement(CardFileViewer));
-    await act(async () => { useCardFileViewer.getState().open(ID); });
-    await flush();
+    await openTab("[role=alert]");
     expect(q("[role=alert]")?.textContent).toContain("no longer kept");
+  });
+
+  it("takes the file's name as its title once known", async () => {
+    const tabId = usePanelStore.getState().openTab({ type: "card-file", title: "File", projectId: null, closable: true, metadata: { cardFileId: ID } });
+    infoFile = other("for-jim.md");
+    bytes = "# hi";
+    view = await mount(createElement(CardFileTab, { metadata: { cardFileId: ID }, tabId }));
+    for (let i = 0; i < 100 && cardTab()?.title !== "for-jim.md"; i++) await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(cardTab()?.title).toBe("for-jim.md");
+  });
+});
+
+describe("where a card file's window opens", () => {
+  it("left of the Assistant's window, so the card stays readable, when there is room", async () => {
+    const { beside } = await import("../../../src/web/components/assistant/cards/open-card-file");
+    const bounds = { w: 1440, h: 860 };
+    expect(beside({ x: 942, y: 16, w: 470, h: 620 }, bounds)).toEqual({ x: 16, y: 16, w: 910, h: 720 });
+    // Too little room beside it: the caller falls back to cascading.
+    expect(beside({ x: 400, y: 16, w: 470, h: 620 }, bounds)).toBeNull();
+  });
+});
+
+describe("one tab per card file, wherever it is", () => {
+  it("focuses the file's window on Read instead of opening a second tab in the grid", async () => {
+    view = await mount(createElement(CardFiles, { files: [other("budget.xlsx")] }));
+    await click(q("[data-card-file-window]"));
+    await click(q("[data-card-file-open]"));
+    const tabs = Object.values(usePanelStore.getState().panels).flatMap((p) => p.tabs).filter((t) => t.type === "card-file");
+    expect(tabs.map((t) => t.id)).toEqual([`card-file:${ID}`]);
+  });
+});
+
+describe("text with nothing in it, and a project PDF", () => {
+  it("says an empty text file is empty", async () => {
+    infoFile = other("empty.md", 0);
+    bytes = "";
+    view = await mount(createElement(CardFileTab, { metadata: { cardFileId: ID } }));
+    for (let i = 0; i < 300 && !q("[data-card-file-text=empty]"); i++) await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(q("[data-card-file-text=empty]")?.textContent).toContain("empty");
+  });
+
+  it("frames a project PDF from its URL and fetches nothing else", async () => {
+    const { PdfPreview } = await import("../../../src/web/components/editor/pdf-preview");
+    const asked: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => { asked.push(String(input)); return new Response("x"); }) as typeof fetch;
+    view = await mount(createElement(PdfPreview, { filePath: "docs/a.pdf", projectName: "alpha" }));
+    await flush();
+    expect(q("iframe")?.getAttribute("src")).toContain("/files/raw?path=docs%2Fa.pdf");
+    expect(asked).toEqual([]);
   });
 });
