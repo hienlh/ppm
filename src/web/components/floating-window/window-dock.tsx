@@ -20,6 +20,7 @@ import { windowTitle } from "./window-content-registry";
 import { planDock, type DockLayout } from "./window-dock-layout";
 import { WindowDockList } from "./window-dock-list";
 import { isPipOnlyWindow } from "./window-pip-registry";
+import { isAssistantDockWindow } from "@/lib/assistant-dock-window";
 import { frontWindowId, useWindowStore, windowsInOpenOrder, type WindowRuntimeState } from "./window-store";
 import { WindowBusyDot, WindowTile } from "./window-title-identity";
 
@@ -35,7 +36,8 @@ export const WindowDock = memo(function WindowDock() {
   const windows = useWindowStore((s) => s.windows);
   // A window carrying a tab into picture-in-picture is never on screen; it is not one the
   // user opened.
-  const list = windowsInOpenOrder(windows).filter((w) => !isPipOnlyWindow(w.id));
+  // The Assistant's side panel has its own strip and status pill; it is no chip here.
+  const list = windowsInOpenOrder(windows).filter((w) => !isPipOnlyWindow(w.id) && !isAssistantDockWindow(w));
   const frontId = frontWindowId(windows);
   const frontIndex = list.findIndex((w) => w.id === frontId);
   const busy = useBusyWindowIds(list);

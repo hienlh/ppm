@@ -117,7 +117,7 @@ const EXPECTED: Record<string, { rows: Row[]; chips: string[] }> = {
   "an empty desktop": {
     rows: [
       { label: "New AI Chat", shortcut: "Ctrl+L" },
-      { label: "PPM Assistant" },
+      { label: "PPM Assistant", shortcut: "Ctrl+J" },
       { label: "New File", shortcut: "Ctrl+N" },
       { label: "New DB Query" },
       { label: "New Terminal" },
@@ -148,7 +148,7 @@ const EXPECTED: Record<string, { rows: Row[]; chips: string[] }> = {
   "a busy desktop": {
     rows: [
       { label: "New AI Chat", shortcut: "Ctrl+L" },
-      { label: "PPM Assistant" },
+      { label: "PPM Assistant", shortcut: "Ctrl+J" },
       { label: "New File", shortcut: "Ctrl+N" },
       { label: "New DB Query" },
       { label: "New Terminal" },
@@ -187,7 +187,7 @@ const EXPECTED: Record<string, { rows: Row[]; chips: string[] }> = {
   "a phone": {
     rows: [
       { label: "New AI Chat", shortcut: "Ctrl+L" },
-      { label: "PPM Assistant" },
+      { label: "PPM Assistant", shortcut: "Ctrl+J" },
       { label: "New File", shortcut: "Ctrl+N" },
       { label: "New DB Query" },
       { label: "New Terminal" },
@@ -221,7 +221,7 @@ const EXPECTED: Record<string, { rows: Row[]; chips: string[] }> = {
   "a touch-only tablet": {
     rows: [
       { label: "New AI Chat", shortcut: "Ctrl+L" },
-      { label: "PPM Assistant" },
+      { label: "PPM Assistant", shortcut: "Ctrl+J" },
       { label: "New File", shortcut: "Ctrl+N" },
       { label: "New DB Query" },
       { label: "New Terminal" },

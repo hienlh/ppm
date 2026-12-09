@@ -74,10 +74,11 @@ describe("the Assistant in the window manager", () => {
 });
 
 describe("chip size on a phone", () => {
-  it("draws a manager chip at the chip row's 26 px, its press area the pill itself", async () => {
+  it("draws a manager chip at 26 px on a phone (28 px on a desktop), its press area the pill itself", async () => {
     view = await mount(createElement(ManagerChip, { manager: manager({ phase: "streaming" }), waiting: 2 }));
+    expect(view.container.querySelector("[data-manager-chip]")!.className).toContain("h-7 max-md:h-[26px]");
     const button = view.container.querySelector("button")!;
-    expect(button.className).toContain("h-[26px]");
+    expect(button.className).toContain("h-full");
     expect(button.className).not.toContain("h-11");
     expect(button.getAttribute("aria-label")).toBe("Open the nxsys manager chat · working · 2 waiting");
     expect(view.container.querySelector("[data-dot]")?.getAttribute("data-dot")).toBe("running");

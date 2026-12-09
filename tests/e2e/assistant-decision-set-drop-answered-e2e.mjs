@@ -172,9 +172,11 @@ try {
 
   // ---- The three surfaces, open side by side for the whole run ----
   await deskA.goto(`${web}/project/alpha/assistant`);
-  const win = deskA.locator('[aria-roledescription="window"]', { has: deskA.locator("[data-assistant-body]") }).first();
-  await win.waitFor({ timeout: 30000 });
-  await win.locator('[role="toolbar"][aria-label$="title bar"]').dblclick({ position: { x: 120, y: 12 } });
+  // The Assistant opens in the side panel; moved into the editor group it is as wide as the editor.
+  const panel = deskA.locator("aside[data-assistant-dock]");
+  await panel.waitFor({ timeout: 30000 });
+  await panel.locator('[data-assistant-move="grid"]').click();
+  await deskA.locator('[data-assistant-head-placement="grid"]').waitFor({ timeout: 30000 });
   const deskM = await newPage({ viewport: { width: 1440, height: 900 } });
   await deskM.goto(`${web}/project/alpha?openChat=${encodeURIComponent(`claude/${aChat}`)}`);
   const mob = await newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
