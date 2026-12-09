@@ -201,9 +201,11 @@ describe("rollbackToRelease", () => {
     writeDevChannelState(ppmDir, { rollbackVersion: "0.27.0-beta.4", rollbackSchemaVersion: 90, since: "x" });
     mkdirSync(resolve(ppmDir, DEV_BUILDS_DIR));
     writeFileSync(resolve(ppmDir, DEV_BUILDS_DIR, "ppm-dev-b511919e6-1.tgz"), "tgz");
-    const { run } = fakeRunner({ onInstall: installsRelease("0.27.0-beta.4") });
+    const { run, calls } = fakeRunner({ onInstall: installsRelease("0.27.0-beta.4") });
 
     const r = await rollbackToRelease(undefined, env(run));
+    // The dev build carries the same version, so only a forced install replaces its files.
+    expect(calls.find((c) => c.cmd.includes("-g"))?.cmd).toContain("--force");
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.value.version).toBe("0.27.0-beta.4");

@@ -191,7 +191,9 @@ export async function rollbackToRelease(explicitVersion: string | undefined, env
   if (!target) return fail("no release is recorded for this machine. Name one: `ppm upgrade --rollback <version>`.");
 
   env.say(`Installing @hienlh/ppm@${target} from npm…`);
-  const r = await env.run([env.bunPath, "install", "-g", "--no-cache", `@hienlh/ppm@${target}`], {});
+  // `--force`: a dev build carries its base version, so to bun the release is already there and
+  // a plain install only rewrites the manifest, leaving the dev build's files in place.
+  const r = await env.run([env.bunPath, "install", "-g", "--no-cache", "--force", `@hienlh/ppm@${target}`], {});
   if (r.code !== 0) return fail(`bun install failed (exit ${r.code}): ${r.stderr.trim().slice(0, 300)}`);
   if (readDevBuildMarker(env.installRoot) || readPackageVersion(env.installRoot) !== target) {
     return fail(`installed, but ${env.installRoot} is not @hienlh/ppm@${target} — does bun keep its global packages elsewhere?`);
