@@ -6,9 +6,9 @@
 # main package's dependency (docs/design/sdk-host.md, step 8). Never publishes, never logs in, never reaches the
 # registry: the whole run is in a network namespace of its own with loopback only, and `npm install -g <name>`
 # resolves against a fake registry on loopback (fake-npm-registry.mjs) holding the packed packages and the pinned SDK
-# packed from the checkout's node_modules. It is also the check that a released (ordinary) build has updates off
-# whatever its environment says: the server runs with PPM_RS_TEST_NPM_PACKAGE set and a recording proxy, and must
-# ask nothing and refuse the upgrade. Give it a binary built without `--features contract-tests`.
+# packed from the checkout's node_modules. It is also the check that a released (ordinary) build reads its own
+# package whatever its environment says: the server runs with PPM_RS_TEST_NPM_PACKAGE set and a recording proxy, and
+# must reach registry.npmjs.org only. Give it a binary built without `--features contract-tests`.
 #
 #   PPM_RS_BINARY=target/debug/ppm-server PPM_WEB_DIST=dist/web bash tests/packaging/npm-install-runtime.sh
 set -euo pipefail

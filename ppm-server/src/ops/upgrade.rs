@@ -37,10 +37,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `scripts/npm-packages.ts` reads the name from this line.
 pub const NPM_PACKAGE: &str = "@hienlh/ppm";
 /// Whether this build may read `NPM_PACKAGE` from the registry. Only the `@hienlh` scope's owner can publish
-/// `@hienlh/ppm` and every `@hienlh/ppm-<platform>`, so the name is the project's; what is missing is a Rust release
-/// under it. While this is false the update check asks the registry nothing and an upgrade is refused. Set it to true
-/// in the change that publishes the first Rust release, together with the platform packages (ppm/95 T9).
-pub const NPM_PACKAGE_OWNED: bool = false;
+/// `@hienlh/ppm` and every `@hienlh/ppm-<platform>`, so the name is the project's. True since the change that added
+/// the publish workflow (ppm/95 T9, `.github/workflows/publish.yml`), which puts the platform packages on the registry
+/// before the main package that names them. Set back to false, the update check asks the registry nothing and an
+/// upgrade is refused.
+pub const NPM_PACKAGE_OWNED: bool = true;
 /// Contract-test builds only (`--features contract-tests`): the package to read while `NPM_PACKAGE_OWNED` is false
 /// (the paired suites' fake registry). An ordinary build does not contain this name, so no environment can make it ask
 /// a registry; `scripts/npm-packages.ts` refuses to package a binary that does. Ignored once the name is owned.
@@ -1704,25 +1705,17 @@ mod tests {
         srv.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn updates_are_off_until_the_first_rust_release() {
-        assert!(!NPM_PACKAGE_OWNED, "no Rust release is published under the name yet (ppm/95 T9 turns this on)");
+    #[test]
+    fn updates_read_the_project_package_once_it_is_published() {
+        assert!(NPM_PACKAGE_OWNED, "the publish workflow releases the Rust build under the name (ppm/95 T9)");
+        assert_eq!(update_package().as_deref(), Some(NPM_PACKAGE));
+        // Before the first release, nothing was read but a contract-test build's fake package.
         assert_eq!(update_package_from(false, None), None);
         assert_eq!(update_package_from(false, Some(String::new())), None);
         assert_eq!(update_package_from(false, Some("fake".into())).as_deref(), Some("fake"));
         // Once the name is owned, the test override can no longer redirect an install.
         assert_eq!(update_package_from(true, Some("fake".into())).as_deref(), Some(NPM_PACKAGE));
         assert_eq!(update_package_from(true, None).as_deref(), Some(NPM_PACKAGE));
-        if test_package().is_none() {
-            // No registry is reachable from a unit test, so an answer here proves nothing was asked.
-            for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
-                let check = check_for_update(channel).await;
-                assert_eq!((check.available, check.latest), (false, None));
-            }
-            let tmp = tempfile::tempdir().unwrap();
-            assert_eq!(apply_binary_upgrade(tmp.path(), UpdateChannel::Stable).await.unwrap_err(), UPDATES_OFF);
-            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0, "a refused upgrade writes nothing");
-        }
     }
 
     #[test]
