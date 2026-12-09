@@ -57,7 +57,7 @@ const SERVER_COMMANDS: &[&str] = &[
     "cloud link", "cloud unlink", "cloud alias set", "cloud alias remove",
     "forward list", "forward start", "forward stop",
     "console-host status", "console-host off",
-    "spec list", "spec status", "spec new", "spec approve", "spec checks", "spec run", "spec stop", "spec call",
+    "spec list", "spec status", "spec new", "spec approve", "spec checks", "spec run", "spec stop", "spec reset", "spec call",
 ];
 
 const DIRECT_ALLOWED_COMMANDS: &[&str] = &[
@@ -391,5 +391,16 @@ mod tests {
         assert!(chat.contains("ppm chat mode <session-id> <mode>\n  Switch a chat's permission mode (plan, default, acceptEdits, bypassPermissions); more rights wait for the user's approval on a card\n  -p, --project <name> — The chat's project (default: the one PPM recorded for it)\n  --reason <text> — Why, shown on the card when the chat gets more rights\n"));
         let projects = render(&sample_instance(), Some("claude"), Some("projects"));
         assert!(projects.contains("files.filesExclude '[\"dist\"]', defaultPermissionMode plan)"));
+    }
+
+    #[test]
+    fn spec_reset_is_a_server_command_in_the_reference() {
+        assert!(SERVER_COMMANDS.contains(&"spec reset"));
+        assert!(!DIRECT_ALLOWED_COMMANDS.contains(&"spec reset"));
+        let spec = render(&sample_instance(), Some("claude"), Some("spec"));
+        assert!(
+            spec.contains("ppm spec reset <slug> <task-id>\n  Put one task back to not started\n  --project <name> — Project name\n"),
+            "{spec}"
+        );
     }
 }

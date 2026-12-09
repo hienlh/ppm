@@ -5,6 +5,7 @@
 // server-only refusals) and against a live server of each side.
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { dropRustOnlyHelp } from "./rust-only-help.mjs";
 
 const PORTS = {
   ts: Number(process.env.PPM_TS_PORT || 8529),
@@ -34,8 +35,10 @@ function check(label, ok, detail) {
 }
 
 function norm(side, s) {
-  return String(s ?? "")
-    .replace(ANSI_RE, "")
+  let t = String(s ?? "").replace(ANSI_RE, "");
+  // `ppm spec reset` is Rust-only (ppm/102, docs/deviations.md): its help line is checked one-sided below.
+  if (side === "rs") t = dropRustOnlyHelp(t, "spec");
+  return t
     // TS prints its logger's `[db] …` / `[config] …` lines on stderr while it opens or creates the
     // database; the Rust CLI reads read-only and logs nothing (approved in slice (a)).
     .split("\n")
@@ -240,6 +243,34 @@ await same("spec list (no server)", ["spec", "list"]);
 await same("spec new (no server)", ["spec", "new", "Offline spec"]);
 await same("spec status (no server)", ["spec", "status", "nothing"]);
 
+// `ppm spec reset` is Rust-only (ppm/102, docs/deviations.md): offline checks before live servers start.
+{
+  const ts = await runCli("ts", ["spec", "reset", "nothing", "1"], { cwd: app("ts") });
+  check("the reference has no `spec reset`", ts.exitCode !== 0 && /unknown command 'reset'/.test(ts.stderr), ts);
+  const groupHelp = await runCli("rs", ["spec", "--help"], { cwd: app("rs") });
+  check(
+    "rs `spec --help` lists reset",
+    groupHelp.exitCode === 0 && groupHelp.rawStdout.includes("  reset [options] <slug> <task-id>  Put one task back to not started\n"),
+    groupHelp,
+  );
+  const help = await runCli("rs", ["spec", "reset", "--help"], { cwd: app("rs") });
+  check(
+    "rs `spec reset --help` documents <slug>, <task-id> and --project",
+    help.exitCode === 0 &&
+      help.stdout.includes("Usage: ppm spec reset [options] <slug> <task-id>") &&
+      help.stdout.includes("--project <name>"),
+    help,
+  );
+  const missingTask = await runCli("rs", ["spec", "reset", "nothing"], { cwd: app("rs") });
+  check("rs `spec reset <slug>` requires <task-id>", missingTask.exitCode === 1 && missingTask.stderr.includes("missing required argument 'task-id'"), missingTask);
+  const offline = await runCli("rs", ["spec", "reset", "nothing", "1"], { cwd: app("rs") });
+  check("rs `spec reset` (no server) is server-only", offline.exitCode === 1 && offline.stderr.includes("✗ No PPM is running on <DB>"), offline);
+  const badProj = await runCli("rs", ["spec", "reset", "nothing", "1", "--project", "nope"], { cwd: app("rs") });
+  check("rs `spec reset --project nope` fails", badProj.exitCode === 1 && badProj.stderr.includes('✗ No project "nope"'), badProj);
+  const outside = await runCli("rs", ["spec", "reset", "nothing", "1"], { cwd: "/scratch/work/outside" });
+  check("rs `spec reset` outside a project fails", outside.exitCode === 1 && outside.stderr.includes("✗ Not inside a PPM project; pass --project <name>."), outside);
+}
+
 await same("design list on a fresh project (offline)", ["design", "list"]);
 await same("design list --json on a fresh project (offline)", ["design", "list", "--json"]);
 const created = await same("design create (offline)", ["design", "create", "Landing page"]);
@@ -428,6 +459,58 @@ try {
   await same("spec approve unknown phase --quiet", ["spec", "approve", specSlug, "nope", "--quiet"]);
   await same("spec run with nothing to run", ["spec", "run", specSlug]);
   await same("spec stop with no run", ["spec", "stop", specSlug]);
+
+  // `ppm spec reset` live (Rust-only, ppm/102, docs/deviations.md).
+  {
+    const quickRes = await runCli("rs", ["spec", "new", "Reset me", "--kind", "quick"], { cwd: app("rs") });
+    check("rs: spec new --kind quick for reset test", quickRes.exitCode === 0, quickRes);
+    const resetSlug = /specs\/([^/\s]+)\/?/.exec(quickRes.stdout)?.[1] ?? "reset-me";
+    const hash = new Bun.CryptoHasher("sha256").update(app("rs")).digest("hex").slice(0, 16);
+    const stateFile = join(HOMES.rs, "specs", hash, `${resetSlug}.json`);
+    const st = JSON.parse(readFileSync(stateFile, "utf8"));
+    st.tasks["1"] = { status: "running" };
+    writeFileSync(stateFile, JSON.stringify(st));
+
+    const before = await runCli("rs", ["spec", "status", resetSlug], { cwd: app("rs") });
+    check("rs: spec status shows task 1 running before reset", before.exitCode === 0 && before.stdout.includes("[~]"), before);
+
+    const badAlpha = await runCli("rs", ["spec", "reset", resetSlug, "bad"], { cwd: app("rs") });
+    check("rs: spec reset rejects non-numeric task-id", badAlpha.exitCode === 1 && badAlpha.stderr.includes("✗ Unknown task"), badAlpha);
+    const badNum = await runCli("rs", ["spec", "reset", resetSlug, "99"], { cwd: app("rs") });
+    check("rs: spec reset rejects missing numeric task-id", badNum.exitCode === 1 && badNum.stderr.includes("✗ Unknown task: 99"), badNum);
+    const badEmpty = await runCli("rs", ["spec", "reset", resetSlug, ""], { cwd: app("rs") });
+    check("rs: spec reset rejects empty task-id", badEmpty.exitCode === 1 && badEmpty.stderr.includes("✗ Unknown task"), badEmpty);
+    const badSpec = await runCli("rs", ["spec", "reset", "nope", "1"], { cwd: app("rs") });
+    check("rs: spec reset rejects unknown spec", badSpec.exitCode === 1 && badSpec.stderr.includes("✗ Spec not found: nope"), badSpec);
+
+    const resetOk = await runCli("rs", ["spec", "reset", resetSlug, "1"], { cwd: app("rs") });
+    check(
+      "rs: spec reset goes through live server and resets task 1",
+      resetOk.exitCode === 0 &&
+        resetOk.stderr.includes("→ PPM default (<DB>) at 127.0.0.1:<PORT>") &&
+        resetOk.stdout.includes("✓ Task 1 is back to not started."),
+      resetOk,
+    );
+    const after = await runCli("rs", ["spec", "status", resetSlug], { cwd: app("rs") });
+    check(
+      "rs: task 1 is back to not started after reset",
+      after.exitCode === 0 && !after.stdout.includes("[~]") && after.stdout.includes("[ ]"),
+      after,
+    );
+    const savedAfter = JSON.parse(readFileSync(stateFile, "utf8"));
+    check("rs: spec reset cleared persisted task state", Object.keys(savedAfter.tasks || {}).length === 0, savedAfter);
+
+    const withProject = await runCli("rs", ["spec", "reset", resetSlug, "1", "--project", "app"], {
+      cwd: "/scratch/work/outside",
+    });
+    check("rs: spec reset --project works from outside project", withProject.exitCode === 0 && withProject.stdout.includes("✓ Task 1 is back to not started."), withProject);
+
+    const fromAi = await runCli("rs", ["spec", "reset", resetSlug, "1"], {
+      cwd: app("rs"),
+      env: { PPM_AI_CHAT: "1" },
+    });
+    check("rs: spec reset is allowed from an AI chat", fromAi.exitCode === 0 && fromAi.stdout.includes("✓ Task 1 is back to not started."), fromAi);
+  }
 } finally {
   for (const side of SIDES) {
     try { servers[side]?.kill("SIGTERM"); } catch {}

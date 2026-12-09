@@ -1,4 +1,4 @@
-// Help lines of commands and options only ppm-rs has (ppm/85, docs/deviations.md), by the family whose help page
+// Help lines of commands and options only ppm-rs has (ppm/85, ppm/102, docs/deviations.md), by the family whose help page
 // shows them. A paired help page of that family drops them from the Rust side (with any wrapped continuation lines)
 // so the rest still compares with the reference; the commands themselves are checked one-sided.
 const RUST_ONLY_HELP = {
@@ -6,6 +6,7 @@ const RUST_ONLY_HELP = {
   notify: [/^  feed \[options\] /],
   db: [/^  history \[options\] <name> /],
   schedule: [/^  logs \[options\] <id> /],
+  spec: [/^  reset \[options\] <slug> <task-id> /],
   status: [/^  --runs /],
   logs: [/^  --source <area> /, /^  --since <time> /, /^  --grep <text> /],
 };

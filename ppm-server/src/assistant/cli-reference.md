@@ -1332,6 +1332,10 @@ ppm spec stop <slug>
   Stop a run; running tasks go back to not started
   --project <name> — Project name
 
+ppm spec reset <slug> <task-id>
+  Put one task back to not started
+  --project <name> — Project name
+
 ppm spec call <tool> [json]
   For an AI chat without MCP: call a spec tool (spec_status, spec_submit, task_start, task_done, task_red, task_green, suite_check)
 ```

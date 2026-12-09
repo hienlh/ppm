@@ -6,8 +6,10 @@
 import assert from "node:assert/strict";
 import { assertNoCard, runPaired } from "./p8-assistant-tools-lib.mjs";
 
-/** Commands only ppm-rs has (ppm/85, docs/deviations.md), as group and subcommand. */
-const RUST_ONLY = [["schedule", "logs"], ["chat", "trace"], ["notify", "feed"], ["db", "history"]];
+/** Commands only ppm-rs has (ppm/85, ppm/102, docs/deviations.md), as group and subcommand. */
+const RUST_ONLY_DIRECT = [["schedule", "logs"], ["chat", "trace"], ["notify", "feed"], ["db", "history"]];
+const RUST_ONLY_SERVER = [["spec", "reset"]];
+const RUST_ONLY = [...RUST_ONLY_DIRECT, ...RUST_ONLY_SERVER];
 
 /** A group list's counts without the Rust-only commands. */
 function countsWithoutRustOnly(text) {
@@ -46,19 +48,23 @@ await runPaired("p15 assistant cli reference", async (kit) => {
     return text.slice(at);
   };
 
-  // ppm/85: `ppm schedule logs`, `chat trace`, `notify feed` and `db history` exist only in ppm-rs (docs/deviations.md).
-  // Rust lists them among the direct-allowed commands and counts them in their groups; that is checked here, then they
-  // are taken out so the rest still reads the same.
+  // ppm/85 & ppm/102: `ppm schedule logs`, `chat trace`, `notify feed`, `db history` (direct-allowed) and `spec reset`
+  // (server) exist only in ppm-rs (docs/deviations.md). Rust lists them in their routing lists and counts them in
+  // their groups; that is checked here, then they are taken out so the rest still reads the same.
   const index = await reference({}, "## Use the Assistant's tools instead");
   if (kit.label === "rust") {
-    for (const [group, sub] of RUST_ONLY) {
+    for (const [group, sub] of RUST_ONLY_DIRECT) {
       assert.ok(index.includes(", ppm " + group + " " + sub), "rust routes " + group + " " + sub + " as a direct-allowed read");
+    }
+    for (const [group, sub] of RUST_ONLY_SERVER) {
+      assert.ok(index.includes(", ppm " + group + " " + sub), "rust routes " + group + " " + sub + " through the server");
     }
   }
   rec("index, routing lists and group counts", withoutRustOnly(index));
-  for (const group of ["chat", "projects", "console-host", "vault"]) {
+  for (const group of ["chat", "projects", "console-host", "vault", "spec"]) {
     const page = await reference({ group }, "## ppm " + group);
     if (kit.label === "rust" && group === "chat") assert.ok(page.includes("\nppm chat trace <session-id>\n"), "rust documents chat trace");
+    if (kit.label === "rust" && group === "spec") assert.ok(page.includes("\nppm spec reset <slug> <task-id>\n"), "rust documents spec reset");
     rec("group " + group, kit.label === "rust" ? withoutRustOnlyEntry(page) : page);
   }
   const unknown = await reference({ group: "nope" }, "No command group");
