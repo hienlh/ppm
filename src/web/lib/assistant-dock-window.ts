@@ -40,6 +40,16 @@ export function isAssistantDockWindow(win: WindowLike | undefined | null): boole
   return !!win && win.kind === "tab-host" && win.payload?.[ASSISTANT_DOCK_KEY] === true;
 }
 
+/**
+ * How many windows count against the floating window cap: every window but the side panel, which
+ * the app shell draws outside the window layer and so takes none of its z band. Counting it would
+ * let a hidden panel use up a slot nobody can see, and at the cap make `open()` raise it instead
+ * of the window asked for.
+ */
+export function floatingWindowCount(windows: Record<string, WindowLike> | readonly WindowLike[]): number {
+  return Object.values(windows).filter((w) => !isAssistantDockWindow(w)).length;
+}
+
 /** The Assistant's dock window among `windows`, if there is one. */
 export function findAssistantDockWindow<W extends WindowLike>(windows: Record<string, W>): W | undefined {
   return Object.values(windows).find(isAssistantDockWindow);

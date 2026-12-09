@@ -26,6 +26,7 @@ import { persistDock } from "./dock-actions";
 import { loadWindowPanels, saveWindowPanels } from "./window-panel-persistence";
 import { useWindowStore } from "@/components/floating-window/window-store";
 import { MAX_WINDOWS, type Rect } from "@/components/floating-window/window-geometry";
+import { ASSISTANT_DOCK_KEY, floatingWindowCount } from "@/lib/assistant-dock-window";
 import type { PanelStore } from "./panel-store";
 
 type Set = StoreApi<PanelStore>["setState"];
@@ -119,7 +120,8 @@ export function makePopOutTab(set: Set, get: Get) {
     // Pre-check the cap: at the cap `open()` focuses the oldest window and returns ITS
     // id, which would attach this tab to an unrelated window.
     const windowStore = useWindowStore.getState();
-    if (Object.keys(windowStore.windows).length >= MAX_WINDOWS) return null;
+    const docking = options.payload?.[ASSISTANT_DOCK_KEY] === true;
+    if (!docking && floatingWindowCount(windowStore.windows) >= MAX_WINDOWS) return null;
 
     const windowId = windowStore.open(
       "tab-host",
@@ -127,6 +129,9 @@ export function makePopOutTab(set: Set, get: Get) {
         originPanelId: fromPanelId,
         title: tab.title,
         ...(options.closeTabsOnClose ? { closeTabsOnClose: true } : {}),
+        // The Assistant popped out on purpose stays a floating window: marked, a reload does not
+        // turn it into the side panel the way it does a window saved by an older version.
+        ...(tab.type === "assistant" ? { [ASSISTANT_DOCK_KEY]: false } : {}),
         ...options.payload,
       },
       options.rect,
@@ -154,7 +159,7 @@ export function makeOpenTabInNewWindow(set: Set, get: Get) {
   return function openTabInNewWindow(tabDef: Omit<Tab, "id">, options: { rect?: Rect } = {}): { tabId: string; windowId: string } | null {
     if (get().isMobile()) return null;
     const windowStore = useWindowStore.getState();
-    if (Object.keys(windowStore.windows).length >= MAX_WINDOWS) return null;
+    if (floatingWindowCount(windowStore.windows) >= MAX_WINDOWS) return null;
 
     const windowId = windowStore.open("tab-host", { originPanelId: null, title: tabDef.title, closeTabsOnClose: true }, options.rect);
     const panelId = windowPanelId(windowId);

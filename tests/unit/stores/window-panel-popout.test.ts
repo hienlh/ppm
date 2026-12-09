@@ -97,6 +97,21 @@ describe("popOutTab", () => {
     expect(win?.payload?.title).toBe("chat:x/1");
   });
 
+  it("marks an Assistant popped out on purpose as floating, so a reload does not dock it", () => {
+    seedStore([makePanel("panel-A", [{ id: "assistant", type: "assistant" }])], [["panel-A"]], "panel-A");
+    const windowId = usePanelStore.getState().popOutTab("assistant", "panel-A")!;
+    expect(useWindowStore.getState().windows[windowId]?.payload?.assistantDock).toBe(false);
+  });
+
+  it("lets the side panel's own pop-out mark it docked, and ignores the panel in the cap", () => {
+    seedStore([makePanel("panel-A", [{ id: "assistant", type: "assistant" }])], [["panel-A"]], "panel-A");
+    const store = useWindowStore.getState();
+    for (let i = 0; i < MAX_WINDOWS; i++) store.open("settings", { n: i });
+    const windowId = usePanelStore.getState().popOutTab("assistant", "panel-A", { payload: { assistantDock: true } });
+    expect(windowId).toBeTruthy();
+    expect(useWindowStore.getState().windows[windowId!]?.payload?.assistantDock).toBe(true);
+  });
+
   it("keeps focus on the source grid panel, so the next openTab lands in the grid", () => {
     seedStore(
       [makePanel("panel-A", [{ id: "terminal:1", type: "terminal" }, { id: "editor:/a.ts", type: "editor" }])],

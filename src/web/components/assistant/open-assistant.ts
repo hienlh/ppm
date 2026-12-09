@@ -135,12 +135,6 @@ export function assistantSpawnRect(bounds: Bounds): Rect {
   return clampRect({ x: bounds.w - ASSISTANT_WINDOW.right - w, y: ASSISTANT_WINDOW.margin, w, h }, bounds);
 }
 
-/** The Assistant's window, when it is in one. */
-export function assistantWindowId(): string | null {
-  const panelId = usePanelStore.getState().getPanelForTab(ASSISTANT_TAB_ID)?.id;
-  return panelId ? windowIdFromPanelId(panelId) : null;
-}
-
 /** Where the Assistant's tab is now: the side panel's window, any other window, or a grid panel. */
 function whereIsAssistant(): { dockId: string | null; floatingId: string | null; gridPanelId: string | null } {
   const panel = usePanelStore.getState().getPanelForTab(ASSISTANT_TAB_ID);

@@ -76,7 +76,8 @@ function DockPanel({ win }: { win: WindowRuntimeState }) {
       handle.removeEventListener("pointermove", onMove);
       handle.removeEventListener("pointerup", onUp);
       handle.removeEventListener("pointercancel", onUp);
-      useWindowStore.getState().setPayload(win.id, { [ASSISTANT_DOCK_WIDTH_KEY]: latest });
+      // A press that never moved saves nothing: the width it would save is only the clamped one.
+      if (latest !== startWidth) useWindowStore.getState().setPayload(win.id, { [ASSISTANT_DOCK_WIDTH_KEY]: latest });
       setDragWidth(null);
     };
     handle.addEventListener("pointermove", onMove);
