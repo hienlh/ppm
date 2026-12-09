@@ -292,7 +292,7 @@ async fn subscribe(State(s): State<Server>, raw: Bytes) -> api::Reply {
         let (label, origin) = (label_of(&b, "Android"), page_origin(&b["origin"]).unwrap_or_default());
         return api::db(s, move |db| {
             let row = store::upsert_fcm(db, store::NewFcm { token: &input.token, label: &label, origin: &origin, replace_id: input.device_id.as_deref() })?;
-            eprintln!("[web-push] Firebase device saved: \"{}\" id={}", row.label, row.id);
+            log_info!("web-push", "Firebase device saved: \"{}\" id={}", row.label, row.id);
             Ok(api::ok(service::device_info(&store::Sub::Fcm(row))))
         })
         .await;
@@ -307,7 +307,7 @@ async fn subscribe(State(s): State<Server>, raw: Bytes) -> api::Reply {
     api::db(s, move |db| {
         let keys = store::vapid(db).map_err(|e| fail(500, e))?;
         let row = store::upsert_web(db, store::NewWeb { endpoint: &input.endpoint, p256dh: &input.p256dh, auth: &input.auth, label: &label, origin: &origin, vapid_key: &keys.public_key })?;
-        eprintln!("[web-push] Subscription saved: device \"{}\" id={}", row.label, row.id);
+        log_info!("web-push", "Subscription saved: device \"{}\" id={}", row.label, row.id);
         Ok(api::ok(service::device_info(&store::Sub::Web(row))))
     })
     .await
@@ -323,7 +323,7 @@ async fn unsubscribe(State(s): State<Server>, raw: Bytes) -> api::Reply {
     api::db(s, move |db| {
         let removed = store::remove(db, store::Match { id: id.as_deref(), endpoint: endpoint.as_deref(), token: token.as_deref() })?;
         if removed {
-            eprintln!("[web-push] Subscription removed on request{}", id.as_deref().filter(|i| !i.is_empty()).map(|i| format!(": id={i}")).unwrap_or_default());
+            log_info!("web-push", "Subscription removed on request{}", id.as_deref().filter(|i| !i.is_empty()).map(|i| format!(": id={i}")).unwrap_or_default());
         }
         Ok(api::ok(json!({"removed":removed})))
     })

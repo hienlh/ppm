@@ -36,7 +36,7 @@ fn status(r: &Refusal) -> StatusCode {
 }
 fn fail(r: Refusal) -> Response {
     if r.status >= 500 {
-        eprintln!("[design] {}: {}", r.code, r.message);
+        log_error!("design", "{}: {}", r.code, r.message);
     }
     (status(&r), Json(json!({"ok": false, "error": r.message}))).into_response()
 }

@@ -578,7 +578,7 @@ mod tests {
 fn sdk_host_stderr_line(line: &str) {
     let level = sdk_host_line_level(line);
     match level {
-        None => eprintln!("[sdk-host] {line}"),
+        None => crate::plog::emit_continuation("[sdk-host] ", format_args!("{line}")),
         Some(crate::plog::Level::Warn) => log_warn!("sdk-host", "{line}"),
         Some(crate::plog::Level::Error) => log_error!("sdk-host", "{line}"),
         Some(_) => log_info!("sdk-host", "{line}"),

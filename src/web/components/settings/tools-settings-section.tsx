@@ -16,6 +16,7 @@ import { SESSION_SCHEDULE_CREATE_TOOL, SESSION_SCHEDULE_TOOLS } from "../../../s
 import { SPEC_TOOLS } from "../../../shared/spec-tools";
 import { MEMORY_TOOLS } from "../../../shared/memory-tools";
 import { JOURNAL_TOOLS } from "../../../shared/journal";
+import { PPM_LOGS_SEARCH_TOOL } from "../../../shared/assistant-system-tool-names";
 import type { SessionCollabSettings } from "../../../shared/session-collab-settings";
 import { VAULT_TOOLS } from "../../../shared/vault";
 import { PPM_TASK_TOOLS } from "../../../shared/ppm-task-tools";
@@ -250,6 +251,10 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Work stats",
     note: "Facts from what PPM records: each chat's turns, active time, stops, errors, limit hits and cost; open, overdue, stuck and waiting tasks. Never reads a transcript.",
   },
+  ppm_logs_search: {
+    label: "Search PPM's logs",
+    note: "Reads lines from PPM's own logs (ppm.log, the tunnel's and the browsers' console), at most 500. Secrets, home paths, e-mail addresses, project names and full chat ids are taken out first. Changes nothing.",
+  },
 };
 
 const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }> = [
@@ -301,6 +306,7 @@ const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }>
     tools: JOURNAL_TOOLS,
   },
   { title: "Memory", intro: "PPM's memory store, shared by Claude, Codex and Antigravity.", tools: MEMORY_TOOLS },
+  { title: "Logs", intro: "PPM's own logs, as the Logs window shows them.", tools: [PPM_LOGS_SEARCH_TOOL] },
 ];
 
 export function ToolsSettingsSection() {

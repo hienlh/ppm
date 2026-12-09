@@ -66,6 +66,9 @@ ppm logs
   -n, --tail <lines> — Number of lines to show [default: 50]
   -f, --follow — Follow log output
   -l, --level <level> — Only this level and above: debug, info, warn, error, fatal
+  --source <area> — Only one area's records: ai, shell, server, ext, files, auto, tunnel
+  --since <time> — Only records from this time on: an ISO time, or an age like 30m, 2h, 1d
+  --grep <text> — Only records that contain this text (any case)
   --clear — Clear log file
 
 ppm logs issues

@@ -129,6 +129,27 @@ pub(crate) fn record_line(ms: i64, level: Level, tag: &str, msg: fmt::Arguments)
     line
 }
 
+/// A line that continues the record above it (a stack frame, the rest of an object): it has no head of its own, so the
+/// Logs window keeps it with that record. Its text is the replaced `eprintln!`'s.
+pub fn emit_continuation(console_prefix: &str, msg: fmt::Arguments) {
+    write_line(&mut std::io::stderr().lock(), &continuation_line(RECORDS.load(Relaxed), console_prefix, msg));
+}
+
+/// In a process that writes records the line goes into `ppm.log`, so its secrets are masked: by the record's rules, and
+/// by the log reader's (`logs::redact`), which also know a secret in a JSON field (`"token": "…"`), the shape a
+/// continuation line often has.
+pub(crate) fn continuation_line(records: bool, prefix: &str, msg: fmt::Arguments) -> String {
+    if !records {
+        return console_line(prefix, msg);
+    }
+    let masked = crate::logs::redact::redact_secrets_only(&crate::basic::system_procs::redact_secrets(&msg.to_string()));
+    let mut line = String::with_capacity(prefix.len() + masked.len() + 1);
+    line.push_str(prefix);
+    line.push_str(&masked);
+    line.push('\n');
+    line
+}
+
 pub(crate) fn console_line(prefix: &str, msg: fmt::Arguments) -> String {
     let mut line = String::with_capacity(64 + prefix.len());
     line.push_str(prefix);
@@ -176,6 +197,8 @@ macro_rules! plog {
 }
 
 /// `log_warn!("notify", "delivery of {kind} failed: {}", e)` for what was `eprintln!("[notify] delivery of …")`.
+// No line logs at debug today (the one there was is info in the reference); kept so the five levels stay one family.
+#[allow(unused_macros)]
 macro_rules! log_debug {
     ($tag:literal, $fmt:literal $($rest:tt)*) => { plog!(Debug, $tag, concat!("[", $tag, "] "), $fmt $($rest)*) };
 }
@@ -217,6 +240,20 @@ mod tests {
         );
         assert_eq!(record_line(ms, Level::Info, "Token", format_args!("plain")), "[2025-12-09T03:20:31.466Z] [INFO] [Token] plain\n", "only the message");
         assert_eq!(console_line("[proxy] ", format_args!("token={key}")), format!("[proxy] token={key}\n"));
+    }
+
+    #[test]
+    fn a_continuation_line_never_carries_a_secret_into_the_file() {
+        // A JSON field alone on its line (the rest of an object the SDK host printed), and a stack frame holding a key.
+        let value = "abcdefghijklmnopqrstuvwx";
+        let json = continuation_line(true, "[sdk-host] ", format_args!("  \"token\": \"{value}\","));
+        assert!(!json.contains(value) && json.starts_with("[sdk-host]   \"token\": \"") && json.ends_with('\n'), "{json}");
+        let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
+        let frame = continuation_line(true, "[sdk-host] ", format_args!("    at call (api_key={key})"));
+        assert!(!frame.contains(key), "{frame}");
+        assert_eq!(continuation_line(true, "[sdk-host] ", format_args!("    at run (node:internal/x.js:1:2)")), "[sdk-host]     at run (node:internal/x.js:1:2)\n");
+        // Outside a process that writes records, the line is what `eprintln!` printed.
+        assert_eq!(continuation_line(false, "[sdk-host] ", format_args!("  \"token\": \"{value}\"")), format!("[sdk-host]   \"token\": \"{value}\"\n"));
     }
 
     #[test]

@@ -247,6 +247,49 @@ for (const side of SIDES) {
     lossyRes,
   );
 
+  // ppm-rs only (ppm/85, docs/deviations.md): `--source`, `--since`, `--grep` keep whole records,
+  // and every printed line has its secrets masked. The reference has none of these options.
+  if (side === "rs") {
+    writeFileSync(logFile, sampleLog);
+    const bySource = await runCli(side, ["logs", "--source", "tunnel"]);
+    check(
+      `${side}: logs --source tunnel keeps only that area's records`,
+      bySource.exitCode === 0 && bySource.stdout.includes("tunnel dropped") && !bySource.stdout.includes("info boot"),
+      bySource,
+    );
+    const byGrep = await runCli(side, ["logs", "--grep", "QUERY.TS"]);
+    check(
+      `${side}: logs --grep matches any case and keeps the whole record`,
+      byGrep.exitCode === 0 && byGrep.stdout.includes("warn slow query") && byGrep.stdout.includes("at query.ts:42") &&
+        !byGrep.stdout.includes("tunnel dropped"),
+      byGrep,
+    );
+    const bySince = await runCli(side, ["logs", "--since=2026-12-03T10:00:03Z"]);
+    check(
+      `${side}: logs --since drops older records`,
+      bySince.exitCode === 0 && bySince.stdout.includes("tunnel dropped") && bySince.stdout.includes("fatal crash") &&
+        !bySince.stdout.includes("warn slow query"),
+      bySince,
+    );
+    const none = await runCli(side, ["logs", "--grep", "no-such-text-anywhere"]);
+    check(`${side}: logs --grep with no match says so`, none.exitCode === 0 && none.stdout.includes("No log lines match."), none);
+    const badSource = await runCli(side, ["logs", "--source", "bogus"]);
+    check(
+      `${side}: logs --source bogus exits 1 naming the areas`,
+      badSource.exitCode !== 0 && badSource.stderr.includes('Unknown source "bogus"') && badSource.stderr.includes("tunnel"),
+      badSource,
+    );
+    const badSince = await runCli(side, ["logs", "--since", "yesterday-ish"]);
+    check(`${side}: logs --since with a bad time exits 1`, badSince.exitCode !== 0 && badSince.stderr.includes("--since"), badSince);
+    writeFileSync(logFile, "[2026-12-03T10:00:05.000Z] [WARN] [proxy] retry with password=hunter2 and Authorization: Bearer abc.def\n");
+    const masked = await runCli(side, ["logs"]);
+    check(
+      `${side}: logs masks secrets in what it prints`,
+      masked.exitCode === 0 && masked.stdout.includes("retry with") && !masked.stdout.includes("hunter2") && !masked.stdout.includes("abc.def"),
+      masked,
+    );
+  }
+
   // Restore sampleLog for follow + shrink + clear tests
   writeFileSync(logFile, sampleLog);
 

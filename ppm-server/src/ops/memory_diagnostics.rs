@@ -908,7 +908,8 @@ pub(crate) fn start(s: Server) {
             for (level, msg) in
                 state.evaluate(role, pid, now_epoch_ms(), &native, tree.as_ref(), &reqs, &gauges)
             {
-                eprintln!("[{}] [{level}] [mem] {msg}", iso_now());
+                // The process tree can name command lines: secrets are masked as in every other record.
+                eprintln!("[{}] [{level}] [mem] {}", iso_now(), crate::basic::system_procs::redact_secrets(&msg));
             }
         }
     });
