@@ -309,6 +309,31 @@ for(const [port,home,file,sql] of [
     assert.equal(greenResult.data.spec.tasks[0].status,"done");
     assert.equal(greenResult.data.message,"Green: task 1 done. Whole suite: no new failures.");
     console.log("PASS Thorough task approval starts the baseline before suite comparison",port);
+    // A task's files may sit in a repository beside the project (`../sibling/...`): TS joins the path
+    // onto the project and hashes whatever is there, with no confinement.
+    const sibling=project+"-sibling";
+    mkdirSync(sibling);
+    const beside="sibling-case";
+    assert.equal((await create({title:beside,checks:"thorough"}))[0],201);
+    const act=path=>post("project/demo/specs/"+beside+"/"+path,{});
+    assert.equal((await act("approve/requirements"))[0],200);
+    const besideDesign=project+"/specs/"+beside+"/design.md";
+    writeFileSync(besideDesign,readFileSync(besideDesign,"utf8").replace("suite: bun test","suite: printf baseline"));
+    assert.equal((await act("approve/design"))[0],200);
+    const siblingTest="../"+sibling.split("/").pop()+"/sibling.test.js";
+    writeFileSync(project+"/specs/"+beside+"/tasks.md","# Tasks\n\n- [ ] 1. Sibling\n  - _Requirements: 1.1_\n  - _Files: "+siblingTest+"_\n  - _Test: "+siblingTest+"_\n");
+    assert.equal((await act("approve/tasks"))[0],200);
+    assert.equal((await act("suite/check"))[1].data.ok,true);
+    const [siblingStart,siblingStarted]=await act("tasks/1/start");
+    assert.equal(siblingStart,200,JSON.stringify(siblingStarted));
+    const [missingStatus,missing]=await act("tasks/1/red");
+    assert.equal(missingStatus,409);
+    assert.match(missing.error,/Write the test file first: \.\.\/specs-\d+-sibling\/sibling\.test\.js\./);
+    writeFileSync(sibling+"/sibling.test.js",'import {test,expect} from "bun:test";test("fails",()=>expect(1).toBe(2));');
+    const [siblingRed,siblingRedResult]=await act("tasks/1/red");
+    assert.equal(siblingRed,200,JSON.stringify(siblingRedResult));
+    assert.equal(siblingRedResult.data.spec.tasks[0].status,"red");
+    console.log("PASS a task may name its test files in a sibling repository",port);
     const [sessionStatus,session]=await post("project/demo/chat/sessions",{providerId:"claude",title:"New session",spec:{kind:"bugfix",title:"  Fix startup  ",checks:"thorough"}});
     assert.equal(sessionStatus,201);
     assert.deepEqual(session.data.spec,{slug:"fix-startup"});
