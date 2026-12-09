@@ -117,6 +117,7 @@ const check = await fetch(`${base}/api/upgrade?refresh=1`, { headers: auth });
 const status = await check.json();
 const answer = status.data ?? status;
 if (check.status !== 200 || answer.availableVersion !== null) fail("the update check found something", status);
+if (answer.installMethod !== "npm") fail("an npm install does not say so", answer);
 const applied = await fetch(`${base}/api/upgrade/apply`, { method: "POST", headers: auth });
 const refusal = await applied.json();
 if (applied.status === 200 || refusal.error !== "Already on latest version") fail("the upgrade went past the check", refusal);
