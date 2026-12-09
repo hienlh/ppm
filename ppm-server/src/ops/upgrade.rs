@@ -457,8 +457,29 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
     }
 }
 
-fn npm_install_refusal(package: &str, version: &str) -> String {
-    format!("This PPM was installed with npm: update it with `npm install -g {package}@{version}`")
+/// Why a build with `app/` beside it cannot upgrade itself, and what to do instead. One installed by a package manager
+/// in a place `npm_install_for` does not recognise (a project-local install, a custom bun `globalDir`, Windows) sits
+/// under a `node_modules`; anything else is a release folder laid out by hand (the platform package's files copied
+/// into a folder of their own, as the live ppm-rs is), which no package manager knows about.
+fn upgrade_refusal(exe: Option<&Path>, package: &str, version: &str) -> String {
+    let dir = exe.and_then(Path::parent);
+    if dir.is_some_and(|d| d.components().any(|c| c.as_os_str() == "node_modules")) {
+        return format!("This PPM was installed with npm: update it with `npm install -g {package}@{version}`");
+    }
+    let dir = dir.map_or_else(|| "its folder".to_owned(), |d| d.display().to_string());
+    format!(
+        "This PPM runs from a release folder ({dir}), not from an npm install, so it cannot upgrade itself: put the \
+         v{version} release in place of that folder (`ppm`, `ppm-walk`, `web/` and `app/` together) and restart PPM, \
+         or install it with `npm install -g {package}@{version}` and run that `ppm` instead"
+    )
+}
+
+/// `word` as one shell word: as it is when it needs no quoting, else in single quotes.
+fn shell_word(word: &str) -> String {
+    if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./_-".contains(c)) {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', r"'\''"))
 }
 
 /// How long the package manager may take to install a release (TS waits without a limit).
@@ -517,6 +538,21 @@ impl NpmInstall {
             }
         }
     }
+
+    /// `command(spec)` as a person would type it into a shell (bun's `BUN_INSTALL` in front; npm's `PATH` left out).
+    fn shown(&self, spec: &str) -> String {
+        let (program, args, env) = self.command(spec);
+        let prefix = match self {
+            NpmInstall::Npm { .. } => Vec::new(),
+            NpmInstall::Bun { .. } => env.iter().map(|(k, v)| format!("{k}={}", shell_word(v))).collect(),
+        };
+        prefix
+            .into_iter()
+            .chain(std::iter::once(shell_word(&program.to_string_lossy())))
+            .chain(args.iter().map(|a| shell_word(a)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 /// The install `exe` (this binary) belongs to, if a package manager made it; `platform` is npm's name for this
@@ -567,7 +603,18 @@ fn installed_platform_version(exe: &Path) -> Option<String> {
 /// (tests/packaging/npm-main-os-refusal.sh), which would otherwise read as a success that restarts into the same
 /// release.
 async fn upgrade_npm_install(install: &NpmInstall, exe: &Path, package: &str, version: &str) -> Result<(), String> {
-    let (program, args, env) = install.command(&format!("{package}@{version}"));
+    upgrade_npm_install_within(install, exe, package, version, NPM_INSTALL_TIMEOUT).await
+}
+
+async fn upgrade_npm_install_within(
+    install: &NpmInstall,
+    exe: &Path,
+    package: &str,
+    version: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let spec = format!("{package}@{version}");
+    let (program, args, env) = install.command(&spec);
     let started = Instant::now();
     let mut cmd = tokio::process::Command::new(&program);
     cmd.args(&args)
@@ -579,13 +626,20 @@ async fn upgrade_npm_install(install: &NpmInstall, exe: &Path, package: &str, ve
     let child = cmd
         .spawn()
         .map_err(|e| format!("Install failed: could not run {}: {e}", program.display()))?;
-    let out = match tokio::time::timeout(NPM_INSTALL_TIMEOUT, child.wait_with_output()).await {
+    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        // The child is killed as it is dropped, possibly in the middle of writing the install: running the same
+        // command again by hand is what puts it right.
         Err(_) => {
+            let took = match timeout.as_secs() {
+                s if s >= 60 && s % 60 == 0 => format!("{} minutes", s / 60),
+                _ => format!("{} ms", timeout.as_millis()),
+            };
             return Err(format!(
-                "Install failed: {} did not finish in {} minutes",
+                "Install failed: {} did not finish in {took} and was stopped, which can leave the install half \
+                 written. Run it again by hand: `{}`",
                 install.method(),
-                NPM_INSTALL_TIMEOUT.as_secs() / 60
-            ))
+                install.shown(&spec)
+            ));
         }
         Ok(Err(e)) => return Err(format!("Install failed: {e}")),
         Ok(Ok(out)) => out,
@@ -1408,7 +1462,8 @@ pub(crate) async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) ->
     // converters) on the old version, so the package manager that made it installs the release, as TS does.
     if crate::app_files::installed_app_dir().is_some() {
         let Some((install, exe)) = this_npm_install(&package) else {
-            return Err(npm_install_refusal(&package, &new_version));
+            let exe = EXEC_PATH.get().cloned().or_else(|| std::env::current_exe().ok());
+            return Err(upgrade_refusal(exe.as_deref(), &package, &new_version));
         };
         upgrade_npm_install(&install, &exe, &package, &new_version).await?;
         return Ok(new_version);
@@ -1880,10 +1935,24 @@ mod tests {
 
     #[test]
     fn an_npm_install_is_updated_by_npm() {
+        // A package manager's install PPM cannot update itself (here a project-local one).
+        let local = Path::new("/srv/app/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-linux-x64/ppm");
         assert_eq!(
-            npm_install_refusal(NPM_PACKAGE, "0.28.1"),
+            upgrade_refusal(Some(local), NPM_PACKAGE, "0.28.1"),
             "This PPM was installed with npm: update it with `npm install -g @hienlh/ppm@0.28.1`"
         );
+        // A release folder laid out by hand (the live ppm-rs) is not one: it is told so, and how to upgrade it.
+        let folder = Path::new("/home/u/.local/share/ppm-rs-release/5fdcdf5f/ppm");
+        assert_eq!(
+            upgrade_refusal(Some(folder), NPM_PACKAGE, "0.28.1"),
+            "This PPM runs from a release folder (/home/u/.local/share/ppm-rs-release/5fdcdf5f), not from an npm \
+             install, so it cannot upgrade itself: put the v0.28.1 release in place of that folder (`ppm`, \
+             `ppm-walk`, `web/` and `app/` together) and restart PPM, or install it with \
+             `npm install -g @hienlh/ppm@0.28.1` and run that `ppm` instead"
+        );
+        // A folder merely named like a package is not under node_modules.
+        let named = Path::new("/opt/ppm/@hienlh/ppm-linux-x64/ppm");
+        assert!(upgrade_refusal(Some(named), NPM_PACKAGE, "0.28.1").starts_with("This PPM runs from a release folder"));
         // The test binary has no app/ beside it, so the in-place upgrade stays available to a release folder.
         assert!(crate::app_files::installed_app_dir().is_none());
     }
@@ -1997,6 +2066,44 @@ mod tests {
         assert_eq!(
             err,
             format!("npm install exited 0 but {} is still v0.28.0 — nothing was upgraded", exe.parent().unwrap().display())
+        );
+    }
+
+    /// A package manager that runs past the limit is stopped, possibly half-way through writing the install: the
+    /// error gives the exact command to run again by hand, pinned to the same install.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_install_that_runs_too_long_is_stopped_with_the_command_to_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (install, exe) = fake_npm_install(dir.path(), "exec sleep 30");
+        let started = Instant::now();
+        let err = upgrade_npm_install_within(&install, &exe, "@hienlh/ppm", "0.28.1", Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10), "the limit was not kept");
+        let prefix = dir.path().join("prefix");
+        assert_eq!(
+            err,
+            format!(
+                "Install failed: npm did not finish in 300 ms and was stopped, which can leave the install half \
+                 written. Run it again by hand: `{} install -g --prefix {} --no-audit --no-fund @hienlh/ppm@0.28.1`",
+                shell_word(&prefix.join("bin/npm").to_string_lossy()),
+                shell_word(&prefix.to_string_lossy())
+            )
+        );
+        assert_eq!(installed_platform_version(&exe).as_deref(), Some("0.28.0"));
+        // The ten-minute limit reads as minutes.
+        assert_eq!(NPM_INSTALL_TIMEOUT.as_secs(), 600);
+    }
+
+    #[test]
+    fn the_command_to_run_again_is_one_a_shell_takes_as_it_is() {
+        let bun = NpmInstall::Bun { root: PathBuf::from("/home/u/my bun") };
+        assert_eq!(bun.shown("@hienlh/ppm@0.28.1"), "BUN_INSTALL='/home/u/my bun' bun install -g --no-cache @hienlh/ppm@0.28.1");
+        let npm = NpmInstall::Npm { prefix: PathBuf::from("/opt/it's") };
+        assert_eq!(
+            npm.shown("@hienlh/ppm@0.28.1"),
+            r"npm install -g --prefix '/opt/it'\''s' --no-audit --no-fund @hienlh/ppm@0.28.1"
         );
     }
 
