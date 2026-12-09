@@ -34,6 +34,8 @@ use std::{
 pub const DONE_MARKER: &str = "ts-handover.json";
 /// How long the 0.27 supervisor that was handed over to may take to exit (it polls once a second, then waits 300 ms).
 const HANDOFF_EXIT_WAIT: Duration = Duration::from_secs(10);
+/// Ends the log line of a leftover that did not exit, which leaves the takeover unrecorded.
+const NOT_EXITED: &str = " — it did not exit";
 /// SIGTERM, then this long, then SIGKILL.
 const LEFTOVER_STOP_WAIT: Duration = Duration::from_secs(5);
 
@@ -87,14 +89,30 @@ pub fn take_over(rs_home: &Path) -> Result<Vec<String>, String> {
     }
 }
 
-/// True when `home` is 0.27's data folder: `PPM_HOME` when set, else `~/.ppm` (compared by their real paths).
+/// True when `home` is 0.27's data folder: `PPM_HOME` when set, else `~/.ppm` (compared by their real paths). Never
+/// while `PPM_RS_HOME` or `PPM_LIVE_HOME` is set: the first names a home of this build's own, and this build's own
+/// shells (the PPM Assistant's, `assistant_shell_env`) set both beside a `PPM_HOME` that is this build's home, so a
+/// `ppm start` typed there must not take its own edge and tunnel for 0.27's.
 pub(crate) fn is_ts_home(home: &Path) -> bool {
-    let ts_home = match std::env::var_os("PPM_HOME").filter(|v| !v.is_empty()) {
-        Some(v) => PathBuf::from(v),
-        None => match super::autostart::user_home_dir() {
-            Ok(user_home) => user_home.join(".ppm"),
-            Err(_) => return false,
-        },
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let user_home = super::autostart::user_home_dir().ok();
+    is_ts_home_in(home, var("PPM_HOME"), var("PPM_RS_HOME").or_else(|| var("PPM_LIVE_HOME")), user_home.as_deref())
+}
+
+/// `is_ts_home` on given values: `own_home` is `PPM_RS_HOME` or `PPM_LIVE_HOME` when either is set.
+fn is_ts_home_in(
+    home: &Path,
+    ppm_home: Option<std::ffi::OsString>,
+    own_home: Option<std::ffi::OsString>,
+    user_home: Option<&Path>,
+) -> bool {
+    if own_home.is_some() {
+        return false;
+    }
+    let ts_home = match (ppm_home, user_home) {
+        (Some(v), _) => PathBuf::from(v),
+        (None, Some(user_home)) => user_home.join(".ppm"),
+        (None, None) => return false,
     };
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     real(home) == real(&ts_home)
@@ -134,6 +152,10 @@ fn take_over_once(h: &Handover) -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
     let lines = run(h)?;
+    // A leftover that outlived SIGKILL (stuck in the kernel) is tried again at the next start.
+    if lines.iter().any(|l| l.ends_with(NOT_EXITED)) {
+        return Ok(lines);
+    }
     let record = serde_json::json!({
         "at": super::start_reason::now_ms(),
         "from": h.ts_home.to_string_lossy(),
@@ -216,7 +238,7 @@ fn stop_leftovers(status: &Map<String, Value>, h: &Handover) -> Vec<String> {
         lines.push(format!(
             "Stopped PPM 0.27's {} (PID {pid}){}",
             leftover_name(key),
-            if stopped { "" } else { " — it did not exit" }
+            if stopped { "" } else { NOT_EXITED }
         ));
     }
     lines
@@ -561,6 +583,26 @@ mod tests {
         fs::write(&status_path, serde_json::json!({ "edgePid": second.pid() }).to_string()).unwrap();
         assert_eq!(take_over_once(&h).unwrap(), Vec::<String>::new());
         assert!(super::super::is_pid_running(second.pid()));
+    }
+
+    /// 0.27's folder is `PPM_HOME`, else `~/.ppm`, and never while this build names a home of its own: the PPM
+    /// Assistant's shell sets `PPM_HOME` and `PPM_RS_HOME` (and `PPM_LIVE_HOME`) all to this build's home.
+    #[test]
+    fn is_ts_home_is_0_27s_folder_unless_this_build_names_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path();
+        let ts = user.join(".ppm");
+        let rs = user.join(".ppm-rs");
+        fs::create_dir_all(&ts).unwrap();
+        fs::create_dir_all(&rs).unwrap();
+        let os = |p: &Path| Some(p.as_os_str().to_owned());
+        assert!(is_ts_home_in(&ts, None, None, Some(user)));
+        assert!(!is_ts_home_in(&rs, None, None, Some(user)));
+        assert!(is_ts_home_in(&rs, os(&rs), None, Some(user)), "0.27 run with PPM_HOME");
+        assert!(!is_ts_home_in(&ts, os(&rs), None, Some(user)));
+        assert!(!is_ts_home_in(&rs, os(&rs), os(&rs), Some(user)), "the Assistant's shell");
+        assert!(!is_ts_home_in(&ts, None, os(&ts), Some(user)), "PPM_RS_HOME names 0.27's folder");
+        assert!(!is_ts_home_in(&ts, None, None, None));
     }
 
     /// `ts_still_running` reads 0.27's status in the folder it is given and names a live server.
