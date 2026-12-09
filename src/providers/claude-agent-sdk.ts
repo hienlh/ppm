@@ -1953,10 +1953,16 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       const initContent = initRetry?.lastUserContent ?? modelInput;
       const initImages = initRetry?.lastUserImages ?? opts?.images;
 
+      // A crash retry of a new chat's first stream: once the dead CLI has written the transcript,
+      // starting again under its id is refused ("Session ID … is already in use", measured with
+      // the real CLI), so the retry resumes it. With no transcript yet it starts again, as the
+      // transient-error retry below does.
+      const crashResume = crashRetryCount > 0 && isFirstMessage && !shouldFork && resolveSessionDir(sessionId, meta.projectPath) !== null;
       const initialQuery = spare?.query ?? startQuery({
         prompt: channel!.generator,
         options: {
           ...queryOptions,
+          ...(crashResume ? { sessionId: undefined, resume: sessionId } : {}),
           hooks: queryHooks,
           canUseTool,
         } as any,

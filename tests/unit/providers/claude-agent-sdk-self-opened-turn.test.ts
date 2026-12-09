@@ -19,6 +19,10 @@ import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from "bun:te
 import { accountService } from "../../../src/services/account.service.ts";
 import { accountSelector } from "../../../src/services/account-selector.service.ts";
 import { CONTINUE_NUDGE } from "../../../src/shared/user-prompt-kind.ts";
+import { _setClaudeProjectsRoot } from "../../../src/services/agent-transcript/claude-projects-root.ts";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 let mockQueryFn: ReturnType<typeof mock>;
 
@@ -79,6 +83,8 @@ const API_RETRY_401 = { type: "system", subtype: "api_retry", error_status: 401 
 interface Cli {
   stream: ReturnType<typeof scripted>;
   pushed: string[];
+  /** The options the subprocess was started with. */
+  options: any;
   /** Runs the CLI's `UserPromptSubmit` hook, as it does when it submits a prompt. */
   submit(prompt: string): Promise<unknown>;
 }
@@ -109,6 +115,7 @@ describe("a turn the CLI opens by itself", () => {
       clis.push({
         stream: s,
         pushed,
+        options: args.options,
         submit: (prompt) => hook?.({ hook_event_name: "UserPromptSubmit", prompt, prompt_id: crypto.randomUUID() }),
       });
       return s.stream;
@@ -304,6 +311,32 @@ describe("a turn the CLI opens by itself", () => {
 
     provider.abortQuery(session.id, "test");
     await Promise.race([run, tick(500)]);
+  });
+
+  it("a crash in a new chat's first stream resumes the transcript the dead CLI wrote", async () => {
+    // Measured with the real CLI: starting again under the same id is refused once the transcript
+    // exists ("Session ID … is already in use"), so the retry died and the notification with it.
+    const root = mkdtempSync(join(tmpdir(), "ppm-crash-resume-"));
+    _setClaudeProjectsRoot(root);
+    try {
+      const { session, run, first } = await wokenSession();
+      expect(first.options.sessionId).toBe(session.id);
+      mkdirSync(join(root, "project"), { recursive: true });
+      writeFileSync(join(root, "project", `${session.id}.jsonl`), "{}");
+
+      await first.submit(NOTIFICATION);
+      first.stream.die();
+      for (let i = 0; i < 300 && clis.length < 2; i++) await tick(10);
+      expect(clis).toHaveLength(2);
+      expect(clis[1]!.options.resume).toBe(session.id);
+      expect(clis[1]!.options.sessionId).toBeUndefined();
+
+      provider.abortQuery(session.id, "test");
+      await Promise.race([run, tick(500)]);
+    } finally {
+      _setClaudeProjectsRoot(null);
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("a crash between turns still re-sends nothing", async () => {
