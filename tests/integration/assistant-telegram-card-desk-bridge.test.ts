@@ -233,7 +233,7 @@ describe("the card desk on a phone", () => {
     const d = desk()!;
     const toasts = fake.answers.length;
 
-    fake.pressButton(me, me, d.message_id, button(d.message_id, "↩ Go to the card's message")!);
+    fake.pressButton(me, me, d.message_id, button(d.message_id, "⬇️ Bring the card down here")!);
     await until(() => fake.answers.slice(toasts).some((a) => a.text === "Đã chuyển thẻ xuống cuối chat"));
     // The card is at the bottom of the chat, and its old message is gone.
     await until(() => !byId(old.message_id));

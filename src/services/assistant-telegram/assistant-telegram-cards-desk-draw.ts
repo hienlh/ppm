@@ -10,7 +10,7 @@
  *   <the current card, whole, exactly as its own message shows it>
  *   [the card's own answer buttons]
  *   [1] [• 2 •] [3]           (or ‹ 2 / 12 › past eight cards)
- *   [↩ Go to the card's message]
+ *   [⬇️ Bring the card down here]
  *
  * The card part is the card's own view, its HTML and its buttons untouched: the buttons are the
  * card's own codes, so pressing one here is pressing it on the card, and Allow is on the desk only
@@ -39,7 +39,7 @@ export interface DeskEntry {
   /** An urgent card goes to the top of the list. */
   urgent?: boolean;
   /**
-   * The card's own message in this chat; null when it has none yet. "Go to the card" sends the card
+   * The card's own message in this chat; null when it has none yet. "Bring the card down here" sends the card
    * again at the bottom of the chat and then sets this to the new message.
    */
   messageId: number | null;
@@ -168,7 +168,7 @@ function navRows(entries: DeskEntry[], index: number, key: DeskKeyMaker): Inline
   return [[key("‹", { op: "prev" }), key(`${index + 1} / ${total}`, { op: "show", key: entries[index]!.key }), key("›", { op: "next" })]];
 }
 
-/** "Go to the card's message" moves the card to the bottom of the chat (`assistant-telegram-card-move.ts`). */
+/** "Bring the card down here" moves the card to the bottom of the chat (`assistant-telegram-card-move.ts`). */
 function jumpRow(current: DeskEntry, key: DeskKeyMaker): InlineKeyboardButton[][] {
-  return current.messageId !== null ? [[key("↩ Go to the card's message", { op: "jump", key: current.key })]] : [];
+  return current.messageId !== null ? [[key("⬇️ Bring the card down here", { op: "jump", key: current.key })]] : [];
 }

@@ -10,7 +10,7 @@
  * - **Redraws** go through the chat's send lane under one key, so a burst of changes is one edit,
  *   drawn from the cards as they are when it runs. A draw identical to the last one is skipped.
  * - **Buttons**: a card's answer buttons are its own codes (kept alive while listed, past their
- *   usual day); the desk's own buttons (numbers, ‹ ›, Go to the card) are minted per draw and the
+ *   usual day); the desk's own buttons (numbers, ‹ ›, Bring the card down here) are minted per draw and the
  *   previous draw's are dropped, so a press on an older version says it is no longer valid.
  * - **Restarts**: the message id is kept (`assistant-telegram-cards-desk-store.ts`); on start the
  *   cards that survive a restart are put back (`restore`) and the same message is edited. A desk
@@ -393,7 +393,7 @@ export class AssistantTelegramCardsDesk {
   }
 
   /**
-   * "Go to the card's message": the card is sent again at the bottom of the chat, where the user
+   * "Bring the card down here": the card is sent again at the bottom of the chat, where the user
    * is, and its old message goes (`assistant-telegram-card-move.ts`). One move per card at a time.
    */
   private async moveDown(chatId: string, e: DeskEntry): Promise<string> {

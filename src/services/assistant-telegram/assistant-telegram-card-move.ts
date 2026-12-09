@@ -1,5 +1,5 @@
 /**
- * "Go to the card's message" on the pinned desk moves the card to the bottom of the chat. A bot
+ * "⬇️ Bring the card down here" on the pinned desk moves the card to the bottom of the chat. A bot
  * cannot scroll the user's view and a private chat has no link to a message, so instead of sending
  * the user up to the card, the card comes down to where they are.
  *

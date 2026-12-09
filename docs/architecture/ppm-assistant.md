@@ -1407,7 +1407,7 @@ in `assistant_cards` (migration 65) and announced on `/ws/global` as `assistant:
   opened PPM.
 - **Held waiting cards are on the desk at once.** A waiting card held for the end of quiet hours is
   listed on the pinned card desk straight away with no message of its own yet (`messageId: null`,
-  so no "Go to the card's message"); an edit rings nothing, so the window keeps its silence. When
+  so no "Bring the card down here"); an edit rings nothing, so the window keeps its silence. When
   the window ends its message goes out and replaces the entry; one decided in PPM meanwhile leaves
   the desk (`CardOutboundSink.listHeld`, `restoreDesk` after a restart). A held rules change sent
   silently is reminded once, like a decision. A manager
@@ -2004,7 +2004,7 @@ cards' buttons. `PPM_TELEGRAM_QUIET_MS` shortens the window for a demo or an e2e
 `settings_set assistant.telegram.card_desk`). Each Telegram chat gets one message, pinned once and
 then only edited, that lists every card still waiting there (urgent first, then oldest first, at
 most 10 lines) and shows one of them whole with its own buttons; numbers (‹ n / N › past eight)
-move between cards, and "↩ Go to the card's message" sends a line quoting the card.
+move between cards, and "⬇️ Bring the card down here" moves the card to the bottom of the chat (below).
 `assistant-telegram-cards-desk.ts` keeps it, `-desk-draw.ts` draws it, `-desk-store.ts` keeps its
 message id in the `assistant_telegram_card_desk` config row. Three things are load-bearing:
 
@@ -2047,6 +2047,17 @@ message id in the `assistant_telegram_card_desk` config row. Three things are lo
   and the next change sends a fresh desk. `/cards` unpins the old desk, edits it to "moved down" and
   pins a new one at the bottom (a pin leaves a "pinned" line the bot cannot delete, so it pins only
   then). Switched off, a pinned desk is unpinned and says so.
+- **"⬇️ Bring the card down here" moves the card, it does not point at it.** A bot cannot scroll
+  the user's view and a private chat has no link to a message, so the card comes down to where the
+  user is (`assistant-telegram-card-move.ts`). It is sent again with its current text and its live
+  buttons (the same codes), and only once Telegram has it does every record follow the new message
+  (the card's state, its refs, its reminder, the desk entry); then the old message is deleted, or,
+  when Telegram refuses (over 48 hours), rewritten to "Thẻ đã chuyển xuống dưới" with no buttons. A
+  send that fails leaves the old message as it was. A manager card's pictures and files are kept in
+  its refs (`media`) and copied under the moved card with `copyMessages`, after a restart too. A reply
+  to an old message is routed to where the card went (`movedMessage`, and for a manager card a
+  `movedFrom` ref, which survives a restart). One move per card at a time; an answered card is not
+  moved.
 
 ### Cards and the Allow rule
 

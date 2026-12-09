@@ -17,6 +17,8 @@ const MAX_REFS = 20;
  * stops finding it and its copies stop being rewritten when it ends.
  */
 const MAX_FOLLOWUP_REFS = 5;
+/** A card's pictures and files kept per card: an album holds ten, and a card has a few groups. */
+const MAX_MEDIA_REFS = 60;
 
 export function setCardOutbound(id: string, outbound: CardOutbound, at: number): boolean {
   if (!OUTBOUNDS.includes(outbound)) throw new Error(`Unknown outbound "${String(outbound)}"`);
@@ -41,8 +43,33 @@ export function getCardOutboundError(id: string): string | null {
 function capRefs(refs: TelegramCardRef[]): TelegramCardRef[] {
   const copies = refs.filter((r) => !r.followUp).slice(-MAX_REFS);
   const moved = refs.filter((r) => r.followUp && r.movedFrom).slice(-MAX_REFS);
-  const followUps = refs.filter((r) => r.followUp && !r.movedFrom).slice(-MAX_FOLLOWUP_REFS);
-  return [...copies, ...moved, ...followUps];
+  const media = refs.filter((r) => r.followUp && r.media).slice(-MAX_MEDIA_REFS);
+  const followUps = refs.filter((r) => r.followUp && !r.movedFrom && !r.media).slice(-MAX_FOLLOWUP_REFS);
+  return [...copies, ...moved, ...media, ...followUps];
+}
+
+/**
+ * The card's pictures and files in `chatId` are now `messageIds` (sent, or copied under the card
+ * after a move), in the order they show: the chat's earlier ones are replaced when `replace` is set.
+ */
+export function setCardMediaRefs(id: string, chatId: string, messageIds: number[], replace: boolean): void {
+  const db = getDb();
+  db.transaction(() => {
+    const row = db.query(`SELECT ${CARD_COLUMNS} FROM assistant_cards WHERE id = ?`).get(id);
+    if (!row) return;
+    const fresh = new Set(messageIds);
+    const refs = rowFromDb(row).telegramRefs.filter((r) =>
+      !(r.chatId === chatId && (fresh.has(r.messageId) || (replace && r.media))));
+    for (const messageId of messageIds) refs.push({ chatId, messageId, followUp: true, media: true });
+    db.query("UPDATE assistant_cards SET telegram_refs_json = ? WHERE id = ?").run(JSON.stringify(capRefs(refs)), id);
+  })();
+}
+
+/** The card's pictures and files in `chatId`, oldest first. */
+export function cardMediaRefs(id: string, chatId: string): number[] {
+  const row = getDb().query(`SELECT ${CARD_COLUMNS} FROM assistant_cards WHERE id = ?`).get(id);
+  if (!row) return [];
+  return rowFromDb(row).telegramRefs.filter((r) => r.chatId === chatId && r.media).map((r) => r.messageId);
 }
 
 /** Records that `ref` shows the card; the same pair twice is kept once. */

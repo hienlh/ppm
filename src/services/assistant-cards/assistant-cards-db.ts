@@ -52,6 +52,11 @@ export interface TelegramCardRef {
    * of those out of the few that are kept.
    */
   movedFrom?: true;
+  /**
+   * With `followUp`: one of the card's pictures or files in that chat. Kept so they can follow the
+   * card when the pinned desk moves it down, after a restart too; a reply to one reaches the card.
+   */
+  media?: true;
 }
 
 interface Raw {
@@ -71,6 +76,7 @@ function parseRefs(json: string | null): TelegramCardRef[] {
         chatId: r.chatId, messageId: r.messageId,
         ...(r.followUp === true ? { followUp: true as const } : {}),
         ...(r.followUp === true && r.movedFrom === true ? { movedFrom: true as const } : {}),
+        ...(r.followUp === true && r.media === true ? { media: true as const } : {}),
       }));
   } catch {
     return [];

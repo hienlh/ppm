@@ -115,26 +115,7 @@ describe("a manager's card on the desk", () => {
   it("moves to the bottom with its pictures and files, and its refs follow: a reply to the old message still finds it", async () => {
     const chat = nextChat++;
     const r = rig(chat, memoryCardDeskStore());
-    const dir = mkdtempSync(join(tmpdir(), "ppm-desk-move-"));
-    const files: CardFile[] = [];
-    for (const name of ["spec.txt", "notes.txt"]) {
-      const src = join(dir, name);
-      writeFileSync(src, `contents of ${name}`);
-      files.push(cardFileOf(await storeCardFile(src, name, dir)));
-    }
-    // Two design pictures as well: they go out as an album before the card, the files after it.
-    const images: CardImage[] = [];
-    for (const n of ["3", "4"]) {
-      const id = n.repeat(32);
-      mkdirSync(dirname(shotPngPath(id)), { recursive: true });
-      writeFileSync(shotPngPath(id), pngHead(1280, 900));
-      images.push({ id, designTitle: "Spec", file: `draft-${n}.html`, label: "Light" });
-    }
-    const row = insertCardRow({
-      kind: "needs_decision", projectKey: null, sessionId: null, title: "Which spec?", body: "Two drafts attached.",
-      payload: { files, images } as never, status: "open", wake: "none", at: Date.now(),
-    });
-    const decision = assistantCards.toCard(row);
+    const { decision, dir } = await cardWithMedia("Which spec?");
     r.cards.send([decision]);
     await fake.waitFor(() => pinnedText(chat).includes("Which spec?"));
     await r.idle();
@@ -145,7 +126,7 @@ describe("a manager's card on the desk", () => {
     expect(oldMedia.length).toBe(4);
 
     const deskId = fake.pins(chat).at(-1)!;
-    const data = fake.buttons(chat, deskId).flat().find((b) => b.text === "↩ Go to the card's message")!.callback_data;
+    const data = fake.buttons(chat, deskId).flat().find((b) => b.text === "⬇️ Bring the card down here")!.callback_data;
     const found = r.codes.peek(data, String(chat));
     if (!found.ok || found.action.kind !== "desk") throw new Error("no desk button");
     // Telegram will not delete the old card message (too old): it says the card moved down instead.
@@ -176,4 +157,65 @@ describe("a manager's card on the desk", () => {
     r.desk.stop();
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* a handle lingers on Windows */ }
   });
+
+  it("after a restart, a card moved down still takes its pictures and files along", async () => {
+    const chat = nextChat++;
+    const store = memoryCardDeskStore();
+    const first = rig(chat, store);
+    const { decision, dir } = await cardWithMedia("Which layout?");
+    first.cards.send([decision]);
+    await fake.waitFor(() => pinnedText(chat).includes("Which layout?"));
+    await first.idle();
+    const media = () => fake.sent(chat).filter((m) => m.file || m.photo).map((m) => m.message_id);
+    const oldMedia = media();
+    expect(oldMedia.length).toBe(4);
+    const mediaRefs = () => getCardRow(decision.id)!.telegramRefs.filter((x) => x.chatId === String(chat) && x.media).map((x) => x.messageId);
+    // Kept with the card, not only in the process that sent them.
+    expect(mediaRefs().sort((a, b) => a - b)).toEqual(oldMedia);
+    first.desk.stop();
+
+    // A restart: nothing of the first process is left but the database and the desk's message id.
+    const second = rig(chat, store);
+    await second.desk.start([String(chat)]);
+    await second.idle();
+    const deskId = store.get(String(chat))!;
+    const data = fake.buttons(chat, deskId).flat().find((b) => b.text === "⬇️ Bring the card down here")!.callback_data;
+    const found = second.codes.peek(data, String(chat));
+    if (!found.ok || found.action.kind !== "desk") throw new Error("no desk button");
+    expect(await second.desk.press(String(chat), found.action, found.group)).toBe("Đã chuyển thẻ xuống cuối chat");
+    await second.idle();
+
+    const now = getCardRow(decision.id)!.telegramRefs.find((x) => x.chatId === String(chat) && !x.followUp)!.messageId;
+    const moved = media();
+    expect(moved.length).toBe(4);
+    expect(moved.every((id) => id > now)).toBe(true);
+    expect(oldMedia.some((id) => fake.sent(chat).some((m) => m.message_id === id))).toBe(false);
+    // The copies are the card's pictures and files now, ready for the next move.
+    expect(mediaRefs().sort((a, b) => a - b)).toEqual(moved);
+    second.desk.stop();
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* a handle lingers on Windows */ }
+  });
 });
+
+/** A decision card with two design pictures (an album before the card) and two files (after it). */
+async function cardWithMedia(title: string): Promise<{ decision: AssistantCard; dir: string }> {
+  const dir = mkdtempSync(join(tmpdir(), "ppm-desk-move-"));
+  const files: CardFile[] = [];
+  for (const name of ["spec.txt", "notes.txt"]) {
+    const src = join(dir, name);
+    writeFileSync(src, `contents of ${name}`);
+    files.push(cardFileOf(await storeCardFile(src, name, dir)));
+  }
+  const images: CardImage[] = [];
+  for (const n of ["3", "4"]) {
+    const id = n.repeat(32);
+    mkdirSync(dirname(shotPngPath(id)), { recursive: true });
+    writeFileSync(shotPngPath(id), pngHead(1280, 900));
+    images.push({ id, designTitle: "Spec", file: `draft-${n}.html`, label: "Light" });
+  }
+  const row = insertCardRow({
+    kind: "needs_decision", projectKey: null, sessionId: null, title, body: "Two drafts attached.",
+    payload: { files, images } as never, status: "open", wake: "none", at: Date.now(),
+  });
+  return { decision: assistantCards.toCard(row), dir };
+}
