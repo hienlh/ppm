@@ -12,6 +12,7 @@ import {
   SESSION_COLLAB_APPROVAL_EVENT, SESSION_CREATED_EVENT, SESSION_LINK_CHANGED_EVENT, type SessionCollabGlobalEvent,
 } from "../../shared/session-collab";
 import { handleSessionCollabEvent } from "@/lib/session-collab-events";
+import { DEFERRED_APPROVALS_CHANGED_EVENT } from "../../shared/deferred-approvals";
 import { resyncManagerChats } from "./use-manager-chats";
 import { resyncAssistantCards } from "@/stores/assistant-cards-store";
 import { resyncOpenCards } from "@/stores/assistant-open-cards-store";
@@ -227,6 +228,12 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
         // the new id so the tab spinner stays active without leaving a stale old id behind.
         const d = data as unknown as { oldSessionId: string; newSessionId: string; projectName?: string };
         useStreamingStore.getState().migrateSession(d.oldSessionId, d.newSessionId, d.projectName);
+        return;
+      }
+
+      if (type === DEFERRED_APPROVALS_CHANGED_EVENT) {
+        // A chat's deferred cards changed: the bar above that chat's composer reads its list again.
+        window.dispatchEvent(new CustomEvent(type, { detail: data }));
         return;
       }
 
