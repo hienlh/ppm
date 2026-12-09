@@ -72,6 +72,25 @@ describe("a card whose task was closed", () => {
     expect(visible(formatManagerCard(card({ kind: "done", status: "dismissed", payload: closedTask }), "full").html)).not.toContain("was closed");
     expect(visible(formatManagerCard(card({ kind: "done", payload: { aboutTask: closedTask.aboutTask } }), "full").html)).not.toContain("was closed");
   });
+
+  it("never takes OK away from a decision: the line is not part of what the user decides on", () => {
+    // Hidden characters are one character each to the 3500-character review limit but a longer
+    // marker on Telegram, so the card reaches Telegram's room while it is still under that limit.
+    const hidden = "​".repeat(60);
+    let offeredSomewhere = false;
+    let refusedSomewhere = false;
+    // Across every body length up to the limit, so whichever one lands right at Telegram's room is tried.
+    for (let n = 2400; n <= 3400; n++) {
+      const draft = { to: "#culi-devs", text: `${"d".repeat(n)}${hidden}`, sha256: "a".repeat(64) };
+      const open = cardOkOffered(card({ payload: { draft, aboutTask: closedTask.aboutTask } }) as AssistantCard);
+      const closed = cardOkOffered(card({ payload: { draft, ...closedTask } }) as AssistantCard);
+      expect({ n, closed }).toEqual({ n, closed: open });
+      offeredSomewhere ||= open;
+      refusedSomewhere ||= !open;
+    }
+    // The range crosses the point where the card stops fitting, or the loop proves nothing.
+    expect(offeredSomewhere && refusedSomewhere).toBe(true);
+  });
 });
 
 describe("a rules change on Telegram", () => {

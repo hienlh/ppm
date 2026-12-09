@@ -92,6 +92,13 @@ describe("cards that replaced others or lost their task", () => {
     expect(view.container.querySelector("[data-card-task-closed]")?.textContent).toContain("Task nxsys/7 was closed (done)");
     expect(buttons()).toContain("Dismiss");
   });
+
+  it("keeps a done report whose task was closed, saying so, until it is dismissed", async () => {
+    view = await mount(<AssistantCard card={base({ kind: "done", payload: { aboutTask: { taskId: "t", ref: "nxsys/530" }, taskClosed: { closedAs: "done", at: 1 } } })} />);
+    const line = view.container.querySelector("[data-card-task-closed]")?.textContent;
+    expect(line).toBe("Task nxsys/530 was closed (done).");
+    expect(buttons()).toContain("Dismiss");
+  });
 });
 
 describe("the chat's card for report_withdraw", () => {

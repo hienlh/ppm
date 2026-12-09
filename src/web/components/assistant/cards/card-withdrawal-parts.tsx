@@ -11,7 +11,7 @@
 import { ArrowRight, RotateCcw } from "@/lib/icons";
 import { restoreAssistantCard } from "@/lib/assistant-cards-api";
 import { focusWaitingCards, useOpenCards } from "@/stores/assistant-open-cards-store";
-import { cardTaskClosedText, cardWithdrawal, type AssistantCard } from "../../../../shared/assistant-cards";
+import { WAITING_CARD_KINDS, cardTaskClosedText, cardWithdrawal, type AssistantCard } from "../../../../shared/assistant-cards";
 import { CardButton } from "./card-shell";
 import { useCardAction } from "./use-card-action";
 
@@ -59,7 +59,7 @@ export function CardTaskClosedLine({ card }: { card: AssistantCard }) {
   if (!text) return null;
   return (
     <p className="rounded-md bg-panel-2 px-2.5 py-1.5 text-xs text-text-secondary" data-card-task-closed="">
-      {text} If this no longer needs you, dismiss it.
+      {text}{WAITING_CARD_KINDS.includes(card.kind) ? " If this no longer needs you, dismiss it." : ""}
     </p>
   );
 }
