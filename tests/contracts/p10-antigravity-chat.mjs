@@ -642,7 +642,18 @@ const withoutTabs = (names) => names.filter((n) => n !== "ppm-tabs");
   // (a probe of tools/list answers 200 and the on tools only), and gone once every one is off. Only names and tool lists are compared.
   const TAB_ALL = ["open_file", "open_preview", "open_url", "open_branch_review", "read_terminal", "run_in_terminal", "search_sessions", "list_session_turns", "read_session_turns", "memory_search", "memory_read", "memory_write", "memory_forget", "journal_append", "journal_read", "journal_write_section", "work_stats"];
   const tabSwitches = (on) => Object.fromEntries(TAB_ALL.map((t) => [t, on.includes(t)]));
-  await compare("only open_file and open_preview on", "/api/settings/ai", "PUT", { ppm_tools: tabSwitches(["open_file", "open_preview"]) }, { expectStatus: 200, normalize: (r) => r.status });
+  // Tools only ppm-rs has (docs/deviations.md: list_tabs and close_tabs, ppm/64; ppm_logs_search, ppm/85) are on by default there and the
+  // reference has no switch for them, so each step sets them on ppm-rs alone: off with the rest of the tab tools, on when every one is.
+  const RUST_ONLY = ["list_tabs", "close_tabs", "ppm_logs_search"];
+  const setTabTools = async (label, on) => {
+    const rustOnly = Object.fromEntries(RUST_ONLY.map((t) => [t, on.length === TAB_ALL.length]));
+    const ts = await call("ts", "/api/settings/ai", "PUT", { ppm_tools: tabSwitches(on) });
+    const rs = await call("rs", "/api/settings/ai", "PUT", { ppm_tools: { ...tabSwitches(on), ...rustOnly } });
+    assert.equal(ts.status, 200, label + ": reference " + JSON.stringify(ts.body));
+    assert.equal(rs.status, 200, label + ": ppm-rs " + JSON.stringify(rs.body));
+    console.log("PASS PUT /api/settings/ai " + label + " -> 200");
+  };
+  await setTabTools("only open_file and open_preview on", ["open_file", "open_preview"]);
   const tabsNew = {};
   const tabsLoad = {};
   const tabsProbe = {};
@@ -681,7 +692,7 @@ const withoutTabs = (names) => names.filter((n) => n !== "ppm-tabs");
   // 7d-2. Every tab tool on: the whole list a chat's token is offered. ppm-rs serves the tools below so far (the browser tools join this list
   // when their branch lands); the reference's list cut to those names must be the very same, and nothing else may be offered.
   const TAB_SERVED = ["journal_append", "journal_read", "journal_write_section", "list_session_turns", "memory_forget", "memory_read", "memory_search", "memory_write", "open_branch_review", "open_file", "open_preview", "open_url", "read_session_turns", "read_terminal", "run_in_terminal", "search_sessions", "work_stats"];
-  await compare("every tab tool on", "/api/settings/ai", "PUT", { ppm_tools: tabSwitches(TAB_ALL) }, { expectStatus: 200, normalize: (r) => r.status });
+  await setTabTools("every tab tool on", TAB_ALL);
   const tabsFull = {};
   for (const side of ["ts", "rs"]) {
     const created = await call(side, "/api/project/ag-chat/chat/sessions", "POST", { providerId: "antigravity", title: "MCP Tabs Full" });
@@ -700,10 +711,11 @@ const withoutTabs = (names) => names.filter((n) => n !== "ppm-tabs");
   const fullTs = fullTools(tabsFull.ts);
   assert.equal(fullRs.status, "200", tabsFull.rs);
   assert.equal(fullTs.status, "200", tabsFull.ts);
-  assert.deepEqual(fullRs.tools, TAB_SERVED, `ppm-rs offers what it serves, all of it: ${tabsFull.rs}`);
+  assert.ok(RUST_ONLY.every((t) => fullRs.tools.includes(t)), `ppm-rs offers its own tab tools too: ${tabsFull.rs}`);
+  assert.deepEqual(fullRs.tools.filter((t) => !RUST_ONLY.includes(t)), TAB_SERVED, `ppm-rs offers what it serves, all of it: ${tabsFull.rs}`);
   assert.deepEqual(fullTs.tools.filter((t) => TAB_SERVED.includes(t)), TAB_SERVED, `the reference offers every one of them too: ${tabsFull.ts}`);
   console.log(`PASS paired ppm-tabs full tool list (${TAB_SERVED.length} tools through the chat's token)`);
-  await compare("every tab tool off", "/api/settings/ai", "PUT", { ppm_tools: tabSwitches([]) }, { expectStatus: 200, normalize: (r) => r.status });
+  await setTabTools("every tab tool off", []);
   const tabsOff = {};
   for (const side of ["ts", "rs"]) {
     const created = await call(side, "/api/project/ag-chat/chat/sessions", "POST", { providerId: "antigravity", title: "MCP Tabs Off" });
