@@ -10,6 +10,7 @@ import {
   generateSystemdService,
   getServicePath,
   generateVbsWrapper,
+  encodeVbsFile,
   WINDOWS_TASK_VERSION,
   getVbsPath,
   generateTaskXml,
@@ -335,7 +336,7 @@ async function enableWindows(config: AutoStartConfig): Promise<string> {
   const vbsDir = dirname(vbsPath);
 
   if (!existsSync(vbsDir)) mkdirSync(vbsDir, { recursive: true });
-  writeFileSync(vbsPath, generateVbsWrapper());
+  writeFileSync(vbsPath, encodeVbsFile(generateVbsWrapper()));
 
   // Task Scheduler only accepts a definition file encoded as UTF-16 and reads
   // the BOM to detect it; a UTF-8 file is rejected as malformed XML.

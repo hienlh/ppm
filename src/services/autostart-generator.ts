@@ -217,6 +217,15 @@ objShell.Run """${exe.replace(/\\/g, "\\\\")}""` +
 `;
 }
 
+/**
+ * The wrapper's bytes as Windows Script Host reads them: UTF-16LE with a BOM. A file without a
+ * BOM is read in the ANSI code page, so a path with a character outside it (`C:\Users\Hiền`,
+ * `O’Brien`, an emoji) reached wscript mangled, and the task never started PPM, silently.
+ */
+export function encodeVbsFile(text: string): Buffer {
+  return Buffer.from(`\ufeff${text}`, "utf16le");
+}
+
 export function getVbsPath(): string {
   return resolve(homedir(), ".ppm", "run-ppm.vbs");
 }
