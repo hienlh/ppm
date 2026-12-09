@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.1] - 2026-12-10
+
+### Fixed
+
+- **A chat answers its own background command when it finishes**, even through an expired sign-in: PPM no longer re-sends your earlier, already-answered message, and no longer frees the chat as idle in the middle of that answer.
+- **After a crash a chat resumes the turn it was in**, a brand-new chat's first turn included, instead of failing with "Session ID already in use".
+
 ## [0.27.0] - 2026-12-09
 
 ### Added
