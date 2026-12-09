@@ -147,6 +147,8 @@ export async function buildProgram(): Promise<Command> {
     .command("upgrade")
     .description("Check for and install PPM updates")
     .option("--check", "Only check for updates, don't install")
+    .option("--from-local <path>", "Build the PPM checkout at <path> and install it in place of the release (dev channel)")
+    .option("--rollback [version]", "Leave a dev build: reinstall the release it replaced, or the version named")
     .action(async (options) => {
       const { upgradeCmd } = await import("./cli/commands/upgrade.ts");
       await upgradeCmd(options);

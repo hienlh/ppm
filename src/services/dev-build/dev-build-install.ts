@@ -1,0 +1,208 @@
+/**
+ * The dev channel: build PPM from a local checkout and install it over this machine's bun global
+ * install, exactly where `ppm upgrade` would put a release (`bun install -g`), then let the
+ * supervisor restart into it the way it does after any upgrade. `rollbackToRelease` puts the
+ * published version back. The database is never touched here: the restarted server migrates it
+ * itself, after its usual pre-migration snapshot.
+ *
+ * Steps run through an injectable `Runner` so the sequencing is unit-tested without building.
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { DEV_BUILD_FILE, shortCommit, type DevBuild } from "../../shared/dev-build.ts";
+import { bunRuntimeAdvisory } from "../bun-runtime-advisory.ts";
+import { readDevBuildMarker, readPackageVersion } from "./dev-build-marker.ts";
+import {
+  clearDevChannelState, isInstallableVersion, nextDevChannelState, readDevChannelState, writeDevChannelState,
+} from "./dev-channel-state.ts";
+
+export type Runner = (cmd: string[], opts: { cwd?: string; showOutput?: boolean }) => Promise<{ code: number; stdout: string; stderr: string }>;
+
+/** Runs a command with no shell. `showOutput` streams it to this terminal (the long build steps). */
+export const spawnRunner: Runner = async (cmd, opts) => {
+  const proc = Bun.spawn({ cmd, cwd: opts.cwd, stdout: opts.showOutput ? "inherit" : "pipe", stderr: opts.showOutput ? "inherit" : "pipe" });
+  const [stdout, stderr] = opts.showOutput
+    ? ["", ""]
+    : await Promise.all([new Response(proc.stdout as ReadableStream).text(), new Response(proc.stderr as ReadableStream).text()]);
+  return { code: await proc.exited, stdout, stderr };
+};
+
+export interface DevChannelEnv {
+  ppmDir: string;
+  /** The bun global install of PPM, which `bun install -g` replaces (`bunGlobalPackageRoot`). */
+  installRoot: string;
+  /** The bun executable running this command, used for every bun step. */
+  bunPath: string;
+  bunVersion: string;
+  platform: NodeJS.Platform;
+  installMethod: "bun" | "npm" | "binary";
+  run: Runner;
+  say: (line: string) => void;
+}
+
+export type DevChannelResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+/** Tarballs of dev builds live here; the bun global install refers to the newest by path. */
+export const DEV_BUILDS_DIR = "dev-builds";
+const KEEP_TARBALLS = 2;
+
+function fail<T>(error: string): DevChannelResult<T> {
+  return { ok: false, error };
+}
+
+/** Refusals shared by both directions: a bun global install, on a Bun that does not leak. */
+function preflight(env: DevChannelEnv): string | null {
+  if (env.installMethod !== "bun") {
+    return `the dev channel works only for a PPM installed with bun (\`bun install -g @hienlh/ppm\`); this one is a ${env.installMethod} install.`;
+  }
+  const advisory = bunRuntimeAdvisory(env.bunVersion, env.platform);
+  return advisory ? `refusing to install on this Bun: ${advisory}` : null;
+}
+
+/** `CURRENT_SCHEMA_VERSION` in the checkout's db.service.ts, without loading it. */
+export function readCheckoutSchemaVersion(checkout: string): number | null {
+  try {
+    const m = /export const CURRENT_SCHEMA_VERSION = (\d+);/.exec(readFileSync(resolve(checkout, "src/services/db.service.ts"), "utf-8"));
+    return m ? Number(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function git(env: DevChannelEnv, checkout: string, args: string[]): Promise<string | null> {
+  const r = await env.run(["git", "-C", checkout, ...args], {});
+  return r.code === 0 ? r.stdout.trim() : null;
+}
+
+/** Keep the newest `KEEP_TARBALLS` dev tarballs (the installed one among them); `keep: 0` removes all. */
+export function pruneDevTarballs(ppmDir: string, keep = KEEP_TARBALLS): void {
+  const dir = resolve(ppmDir, DEV_BUILDS_DIR);
+  if (!existsSync(dir)) return;
+  const tarballs = readdirSync(dir)
+    .filter((f) => f.startsWith("ppm-dev-") && f.endsWith(".tgz"))
+    .map((f) => ({ path: resolve(dir, f), at: statSync(resolve(dir, f)).mtimeMs }))
+    .sort((a, b) => b.at - a.at);
+  for (const t of tarballs.slice(keep)) rmSync(t.path, { force: true });
+}
+
+/** Build the checkout, pack it with a dev marker, install it globally. The caller restarts PPM. */
+export async function installFromLocal(checkoutArg: string, env: DevChannelEnv): Promise<DevChannelResult<DevBuild>> {
+  const refused = preflight(env);
+  if (refused) return fail(refused);
+
+  const checkout = resolve(checkoutArg);
+  let pkg: { name?: unknown; version?: unknown };
+  try {
+    pkg = JSON.parse(readFileSync(resolve(checkout, "package.json"), "utf-8"));
+  } catch {
+    return fail(`${checkout} has no package.json — give the path of a PPM checkout.`);
+  }
+  if (pkg.name !== "@hienlh/ppm" || typeof pkg.version !== "string") return fail(`${checkout} is not a PPM checkout.`);
+  if (checkout.toLowerCase() === resolve(env.installRoot).toLowerCase()) {
+    return fail(`${checkout} is the installed PPM, not a checkout to build.`);
+  }
+  const installedVersion = readPackageVersion(env.installRoot);
+  if (!installedVersion) return fail(`no bun global install of PPM at ${env.installRoot} (\`bun install -g @hienlh/ppm\` first).`);
+
+  const commit = await git(env, checkout, ["rev-parse", "HEAD"]);
+  const branch = await git(env, checkout, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (!commit || !branch) return fail(`${checkout} is not a git checkout.`);
+  const dirty = await git(env, checkout, ["status", "--porcelain", "--untracked-files=no"]);
+  if (dirty === null) return fail(`could not read git status in ${checkout}.`);
+  // A build must be exactly a commit, or "dev <commit>" in the UI would not say what runs.
+  if (dirty) return fail(`${checkout} has uncommitted changes to tracked files. Commit them first.`);
+
+  const build: DevBuild = {
+    commit, branch, builtAt: new Date().toISOString(), baseVersion: pkg.version,
+    schemaVersion: readCheckoutSchemaVersion(checkout),
+  };
+  env.say(`Building PPM ${pkg.version} from ${branch} @ ${shortCommit(build)} in ${checkout}`);
+
+  const steps: { label: string; cmd: string[]; when?: boolean }[] = [
+    // Only when missing: a worktree's dependencies may be a link into another checkout.
+    { label: "Installing dependencies", cmd: [env.bunPath, "install", "--frozen-lockfile"], when: !existsSync(resolve(checkout, "node_modules")) },
+    { label: "Building the web app", cmd: [env.bunPath, "run", "build:web"] },
+    { label: "Staging Monaco", cmd: [env.bunPath, "scripts/copy-monaco.ts"] },
+    { label: "Compressing web assets", cmd: [env.bunPath, "scripts/precompress-web.ts"] },
+  ];
+  for (const step of steps) {
+    if (step.when === false) continue;
+    env.say(`  ${step.label}…`);
+    const r = await env.run(step.cmd, { cwd: checkout, showOutput: true });
+    if (r.code !== 0) return fail(`${step.label.toLowerCase()} failed (exit ${r.code}). Nothing was installed.`);
+  }
+
+  const outDir = resolve(env.ppmDir, DEV_BUILDS_DIR);
+  mkdirSync(outDir, { recursive: true });
+  const filename = `ppm-dev-${shortCommit(build)}-${Date.now()}.tgz`;
+  const tarball = resolve(outDir, filename);
+  const marker = resolve(checkout, DEV_BUILD_FILE);
+  env.say("  Packing…");
+  writeFileSync(marker, JSON.stringify(build, null, 2) + "\n");
+  let packed: Awaited<ReturnType<Runner>>;
+  try {
+    packed = await env.run([env.bunPath, "pm", "pack", "--ignore-scripts", "--quiet", "--destination", outDir, "--filename", filename], { cwd: checkout });
+  } finally {
+    // Never left behind: a stray marker would make the checkout's own dev server claim to be this build.
+    rmSync(marker, { force: true });
+  }
+  if (packed.code !== 0 || !existsSync(tarball)) return fail(`packing failed (exit ${packed.code}): ${packed.stderr.trim().slice(0, 300)}`);
+
+  // Recorded before the install, so a half-finished install can still be rolled back.
+  const state = nextDevChannelState(readDevChannelState(env.ppmDir), {
+    version: installedVersion,
+    isDevBuild: readDevBuildMarker(env.installRoot) !== null,
+    schemaVersion: readCheckoutSchemaVersion(env.installRoot),
+  });
+  if (state) writeDevChannelState(env.ppmDir, state);
+
+  env.say(`  Installing ${filename}…`);
+  const installed = await env.run([env.bunPath, "install", "-g", "--no-cache", tarball], {});
+  if (installed.code !== 0) return fail(`bun install failed (exit ${installed.code}): ${installed.stderr.trim().slice(0, 300)}`);
+
+  if (readDevBuildMarker(env.installRoot)?.commit !== commit) {
+    return fail(`installed, but ${env.installRoot} does not carry the new build's marker — does bun keep its global packages elsewhere?`);
+  }
+  pruneDevTarballs(env.ppmDir);
+  return { ok: true, value: build };
+}
+
+export interface RollbackOutcome {
+  version: string;
+  /** Set when the dev build migrated the database past what the release knows. */
+  schemaNote: string | null;
+}
+
+/** Reinstall the published version (the one recorded, or `explicitVersion`). The caller restarts PPM. */
+export async function rollbackToRelease(explicitVersion: string | undefined, env: DevChannelEnv): Promise<DevChannelResult<RollbackOutcome>> {
+  const refused = preflight(env);
+  if (refused) return fail(refused);
+
+  const state = readDevChannelState(env.ppmDir);
+  const running = readDevBuildMarker(env.installRoot);
+  if (explicitVersion !== undefined && !isInstallableVersion(explicitVersion)) return fail(`"${explicitVersion}" is not a published version.`);
+  if (!explicitVersion && !running) {
+    // A release went in some other way (Update now, `ppm upgrade`): the record is stale.
+    clearDevChannelState(env.ppmDir);
+    return fail(`the installed PPM (v${readPackageVersion(env.installRoot) ?? "?"}) is not a dev build — nothing to roll back.`);
+  }
+  const target = explicitVersion ?? state?.rollbackVersion;
+  if (!target) return fail("no release is recorded for this machine. Name one: `ppm upgrade --rollback <version>`.");
+
+  env.say(`Installing @hienlh/ppm@${target} from npm…`);
+  const r = await env.run([env.bunPath, "install", "-g", "--no-cache", `@hienlh/ppm@${target}`], {});
+  if (r.code !== 0) return fail(`bun install failed (exit ${r.code}): ${r.stderr.trim().slice(0, 300)}`);
+  if (readDevBuildMarker(env.installRoot) || readPackageVersion(env.installRoot) !== target) {
+    return fail(`installed, but ${env.installRoot} is not @hienlh/ppm@${target} — does bun keep its global packages elsewhere?`);
+  }
+
+  const devSchema = running?.schemaVersion ?? null;
+  const releaseSchema = explicitVersion ? null : state?.rollbackSchemaVersion ?? null;
+  const schemaNote = devSchema !== null && releaseSchema !== null && devSchema > releaseSchema
+    ? `The dev build migrated the database to schema v${devSchema}; v${target} knows v${releaseSchema} and runs on it as is. ` +
+      "To put the database back too, `ppm restore` the snapshot taken before those migrations (`ppm restore --list`)."
+    : null;
+  clearDevChannelState(env.ppmDir);
+  pruneDevTarballs(env.ppmDir, 0);
+  return { ok: true, value: { version: target, schemaNote } };
+}
