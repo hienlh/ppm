@@ -21,7 +21,7 @@ export interface AssistantSettingsResponse {
 export const KEYS_SAVED_ELSEWHERE = [
   "digest", "quiet_hours", "timezone", "manager_default_mode", "manager_template", "restart_news",
   "auto_readonly_commands", "act_on_own", "permission_mode", "db_write_connections", "settings_tools",
-  "report_file_dirs",
+  "report_file_dirs", "rule_changes_need_approval",
 ] as const;
 type KeySavedElsewhere = (typeof KEYS_SAVED_ELSEWHERE)[number];
 

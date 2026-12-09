@@ -22,6 +22,11 @@ export interface SessionPermissionState {
   stored: string | null;
   /** What a message with no mode runs in when nothing is stored. Shown, never sent. */
   fallback?: string;
+  /**
+   * The stored mode was just changed from outside this tab (the PPM Assistant, a manager chat,
+   * `ppm chat mode`). Such a change is newer than any mode picked here, so the tab takes it over.
+   */
+  changedElsewhere?: boolean;
 }
 
 function knownMode(value: unknown): string | null {
@@ -44,7 +49,8 @@ export function sessionPermissionFromGreeting(
  * from an earlier run, or none — because the tab sends its mode with every message and the
  * server stores what it is sent. The one exception is a mode the user picked by hand in this
  * tab for this very chat and has not yet sent: a reconnect greeting still carries the older
- * stored mode, and must not undo the pick.
+ * stored mode, and must not undo the pick — unless the stored mode was changed from outside
+ * the tab after it, which is the newer decision.
  */
 export function storedPermissionToAdopt(
   server: SessionPermissionState | null,
@@ -53,7 +59,7 @@ export function storedPermissionToAdopt(
   pickedForSession: string | null | undefined,
 ): string | null {
   if (!server || !sessionId || server.sessionId !== sessionId || !server.stored) return null;
-  if (pickedForSession === sessionId) return null;
+  if (pickedForSession === sessionId && !server.changedElsewhere) return null;
   return server.stored === current ? null : server.stored;
 }
 

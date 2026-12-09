@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { api } from "@/lib/api-client";
 import { HeadlessHelperSection } from "./remote-desktop-headless-helper";
+import { ConsoleHostSettingsSection } from "./console-host-settings-section";
 
 interface RelayJob {
   receivedBytes: number;
@@ -91,6 +92,10 @@ export function RemoteDesktopSettingsSection() {
 
   return (
     <div className="space-y-6">
+      <ConsoleHostSettingsSection />
+
+      <Separator />
+
       <section className="space-y-3">
         <div>
           <h3 className="text-sm font-medium">WebRTC relay</h3>

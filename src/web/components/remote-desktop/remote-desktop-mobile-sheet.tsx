@@ -26,6 +26,7 @@ import { usePortalContainer } from "@/components/ui/portal-container-context";
 import { useRemoteDesktopMobileOpenState } from "./use-remote-desktop-mobile-open-state";
 import { RemoteDesktopWarningGate } from "./remote-desktop-warning-gate";
 import { RemoteDesktopReadinessGate } from "./remote-desktop-readiness-gate";
+import { ConsoleHostContainer } from "@/components/console-host/console-host-container";
 
 const RemoteDesktopMobileView = lazy(() => import("./remote-desktop-mobile-view"));
 
@@ -38,13 +39,20 @@ export function RemoteDesktopMobileSheet() {
 
   return createPortal(
     <div className="fixed inset-0 z-[45] bg-black" data-testid="remote-desktop-mobile-sheet">
-      <RemoteDesktopWarningGate onCancel={close}>
-        <RemoteDesktopReadinessGate onCancel={close}>
-          <Suspense fallback={<div className="flex h-full items-center justify-center text-sm text-text-2">Loading…</div>}>
-            <RemoteDesktopMobileView onClose={close} />
-          </Suspense>
-        </RemoteDesktopReadinessGate>
-      </RemoteDesktopWarningGate>
+      {/* The same box as the desktop window: the Console Host's paths when it is installed, the
+          old phone viewer otherwise. */}
+      <ConsoleHostContainer
+        onClose={close}
+        legacy={
+          <RemoteDesktopWarningGate onCancel={close}>
+            <RemoteDesktopReadinessGate onCancel={close}>
+              <Suspense fallback={<div className="flex h-full items-center justify-center text-sm text-text-2">Loading…</div>}>
+                <RemoteDesktopMobileView onClose={close} />
+              </Suspense>
+            </RemoteDesktopReadinessGate>
+          </RemoteDesktopWarningGate>
+        }
+      />
     </div>,
     portalContainer ?? document.getElementById("root") ?? document.body,
   );

@@ -29,7 +29,7 @@ import type { ProviderProbeStatus } from "../../../providers/provider-probe";
 const PERMISSION_MODE_OPTIONS = [
   { value: "bypassPermissions", label: "Bypass permissions (default)" },
   { value: "default", label: "Ask before edits" },
-  { value: "acceptEdits", label: "Edit automatically" },
+  { value: "acceptEdits", label: "Smart (edits automatically)" },
   { value: "plan", label: "Plan mode" },
 ];
 
@@ -376,6 +376,27 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
           </button>
         )}
 
+        {/* Default permission mode first, in the same place for every provider: Claude's own fields are
+            long enough to push it out of sight at the bottom. */}
+        <div className={fieldGap}>
+          <Label htmlFor="ai-permission-mode" className={compact ? labelSize : undefined}>Default Permission Mode</Label>
+          <Select
+            value={config?.permission_mode ?? "bypassPermissions"}
+            onValueChange={(v) => handleSave("permission_mode", v)}
+          >
+            <SelectTrigger id="ai-permission-mode" className={`w-full ${compact ? "h-7 text-[11px]" : ""}`}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {PERMISSION_MODE_OPTIONS.map((opt) => (
+                <SelectItem key={opt.value} value={opt.value}>
+                  {opt.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
         {/* Model selector — dynamic, works for all providers */}
         {models.length > 0 && (
           <div className={fieldGap}>
@@ -632,26 +653,7 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
           </>
         )}
 
-        {/* Common fields: permission mode + system prompt (all providers) */}
-        <div className={fieldGap}>
-          <Label htmlFor="ai-permission-mode" className={compact ? labelSize : undefined}>Default Permission Mode</Label>
-          <Select
-            value={config?.permission_mode ?? "bypassPermissions"}
-            onValueChange={(v) => handleSave("permission_mode", v)}
-          >
-            <SelectTrigger id="ai-permission-mode" className={`w-full ${compact ? "h-7 text-[11px]" : ""}`}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {PERMISSION_MODE_OPTIONS.map((opt) => (
-                <SelectItem key={opt.value} value={opt.value}>
-                  {opt.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-
+        {/* Common field: system prompt (all providers) */}
         <div className={fieldGap}>
           <Label htmlFor="ai-system-prompt" className={compact ? labelSize : undefined}>Additional Instructions</Label>
           <textarea

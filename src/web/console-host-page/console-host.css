@@ -1,0 +1,9 @@
+/*
+ * The console host page uses the app's own theme and stylesheet, so the shared viewer looks the
+ * same in both places. Tailwind only finds classes in the folders it is pointed at: this build's
+ * root is this folder, so the viewer package and the UI primitives it uses are named here.
+ */
+@import "../styles/globals.css";
+@source ".";
+@source "../remote-viewer";
+@source "../components/ui";
