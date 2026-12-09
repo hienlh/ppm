@@ -153,13 +153,16 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
 
   const ownTab = tabs.find((t) => t.id === tabId);
   const ext = filePath ? getFileExt(filePath) : "";
-  const isImage = IMAGE_EXTS.has(ext);
-  const isPdf = ext === "pdf";
-  const isDocx = ext === "docx";
-  const isXlsx = ext === "xlsx" || ext === "xlsm";
-  const isVideo = VIDEO_EXTS.has(ext);
-  const isAudio = AUDIO_EXTS.has(ext);
-  const isSqlite = SQLITE_EXTS.has(ext);
+  // Inline content is text already in hand: it never goes to a binary viewer, whatever its name
+  // says (a card file's `logo.svg` is shown as its source, not fetched from a project).
+  const binaryView = inlineContent == null;
+  const isImage = binaryView && IMAGE_EXTS.has(ext);
+  const isPdf = binaryView && ext === "pdf";
+  const isDocx = binaryView && ext === "docx";
+  const isXlsx = binaryView && (ext === "xlsx" || ext === "xlsm");
+  const isVideo = binaryView && VIDEO_EXTS.has(ext);
+  const isAudio = binaryView && AUDIO_EXTS.has(ext);
+  const isSqlite = binaryView && SQLITE_EXTS.has(ext);
   const isMarkdown = ext === "md" || ext === "mdx";
   const isHtml = !minimalMode && (ext === "html" || ext === "htm") && !isUntitled && inlineContent == null;
   // The AI's open_file with a line asks for the code; any other open lands on the preview.
@@ -955,10 +958,11 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
       )}
       {htmlPreviewVisible && !htmlCodeOpened ? null : isCsv && csvMode === "table" ? (
         <Suspense fallback={<div className="flex items-center justify-center h-full"><Loader2 className="size-5 animate-spin text-text-subtle" /></div>}>
-          <CsvPreview content={content ?? ""} onContentChange={handleChange} wordWrap={wrapOn} />
+          <CsvPreview content={content ?? ""} onContentChange={inlineContent != null ? undefined : handleChange} wordWrap={wrapOn} />
         </Suspense>
       ) : isMarkdown && mdMode === "preview" ? (
         <MarkdownPreview content={content ?? ""} projectName={projectName} filePath={filePath} tabId={tabId}
+          untrusted={metadata?.untrustedContent === true}
           ready={!loading && !error && loadedFile === `${projectName}:${filePath}` && inlineContent == null && !isUntitled} />
       ) : (
         <div className={htmlPreviewVisible ? "hidden" : "flex-1 overflow-hidden min-h-0"}>
@@ -1148,11 +1152,15 @@ function LoadingSpinner() {
   return <div className="flex items-center justify-center h-full"><Loader2 className="size-5 animate-spin text-text-subtle" /></div>;
 }
 
-function MarkdownPreview({ content, ...context }: { content: string; projectName?: string; filePath?: string; tabId?: string; ready: boolean }) {
+/**
+ * `untrusted`: text someone else wrote (a file on a report card) renders in the cards' Markdown mode
+ * — HTML shown as text, no image loaded on its own, links leave in a new tab.
+ */
+function MarkdownPreview({ content, untrusted, ...context }: { content: string; untrusted?: boolean; projectName?: string; filePath?: string; tabId?: string; ready: boolean }) {
   return (
     <Suspense fallback={<div className="animate-pulse h-4 bg-muted rounded m-4" />}>
       <OnboardingRunDocumentPreview {...context}>
-        <MarkdownRenderer content={content} className="flex-1 overflow-auto p-4" />
+        <MarkdownRenderer content={content} card={untrusted} className="flex-1 overflow-auto p-4" />
       </OnboardingRunDocumentPreview>
     </Suspense>
   );

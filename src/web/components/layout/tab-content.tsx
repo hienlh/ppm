@@ -169,6 +169,11 @@ const TAB_COMPONENTS: Record<TabType, React.LazyExoticComponent<React.ComponentT
       default: m.OrgRulesTab,
     })),
   ),
+  "card-file": lazy(() =>
+    import("@/components/assistant/cards/card-file-tab").then((m) => ({
+      default: m.CardFileTab,
+    })),
+  ),
 };
 
 function LoadingFallback() {

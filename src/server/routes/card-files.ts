@@ -3,6 +3,10 @@ import { PREVIEW_MIME_TYPES } from "../../shared/card-files.ts";
 import { cardFileOf, cardFilePath, cardFileSmoothPath, readCardFile } from "../../services/assistant-cards/card-files-store.ts";
 import { ensureSmoothCopy, smoothRunning, smoothState } from "../../services/assistant-cards/card-file-smooth.ts";
 import { rangeFileResponse } from "../helpers/range-file-response.ts";
+import { readXlsxPreview } from "../helpers/xlsx-preview.ts";
+import { DOCX_PREVIEW_MAX_BYTES, docxToHtml } from "../helpers/docx-preview.ts";
+import { XlsxReadError } from "../../services/xlsx/xlsx-reader.ts";
+import { ok, err } from "../../types/api.ts";
 
 /**
  * `GET /api/card-files/<id>`: PPM's copy of a file a manager put on a report card
@@ -31,6 +35,33 @@ cardFileRoutes.get("/:id/info", async (c) => {
   const smooth = smoothState(file);
   if (smooth === "pending" && !smoothRunning(file.id)) void ensureSmoothCopy(file);
   return c.json({ ok: true, data: { file: cardFileOf(file), createdAt: file.createdAt, smooth } });
+});
+
+/**
+ * One sheet of a card's workbook, for the editor's read-only `xlsx-preview.tsx` opened in a card
+ * file's tab: the same reader and limits as a project file's `xlsx-sheet`, on PPM's copy.
+ */
+cardFileRoutes.get("/:id/xlsx-sheet", async (c) => {
+  const file = await readCardFile(c.req.param("id"));
+  if (!file) return c.json(err("This file is no longer kept (files stay 30 days)"), 404);
+  try {
+    return c.json(ok(await readXlsxPreview(cardFilePath(file.id), c.req.query("sheet"))));
+  } catch (e) {
+    if (e instanceof XlsxReadError) return c.json(err(e.message), e.status);
+    return c.json(err("This workbook could not be read"), 422);
+  }
+});
+
+/** A card's .docx as HTML, for the editor's `docx-preview.tsx` in a card file's tab. */
+cardFileRoutes.get("/:id/docx-html", async (c) => {
+  const file = await readCardFile(c.req.param("id"));
+  if (!file) return c.json(err("This file is no longer kept (files stay 30 days)"), 404);
+  if (file.size > DOCX_PREVIEW_MAX_BYTES) return c.json(err("File too large to preview."), 413);
+  try {
+    return c.json(ok(await docxToHtml(cardFilePath(file.id))));
+  } catch {
+    return c.json(err("This document could not be read"), 422);
+  }
 });
 
 /**

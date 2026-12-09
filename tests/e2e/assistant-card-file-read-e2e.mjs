@@ -1,11 +1,17 @@
-// End-to-end check that a file on a "Waiting on you" card is read in PPM, never only downloaded:
-//   1. A manager's needs_decision report attaches a Markdown draft (~18 KB), a picture, a PDF and a
-//      TypeScript file; the card carries all four.
-//   2. Telegram is as before: each file follows the card as a document replying to it.
-//   3. At 1440 and at 390: every row has its view button (Read / Open / View) beside Download, at
-//      the standard heights (28 / 26 px). Read on the Markdown shows it rendered (headings, table,
-//      code block) with no script run and nothing fetched from outside PPM; Read on the .ts file
-//      shows it coloured; Open shows the picture; View shows the PDF. Download still answers the
+// End-to-end check that a file on a "Waiting on you" card opens in PPM in a tab (or, on a
+// desktop, a floating window), shown by the editor's own viewers rather than a full-screen page:
+//   1. A manager's needs_decision report attaches a Markdown note, a workbook, a CSV, a TypeScript
+//      file, a picture and a .docx (a card holds six) — all generated here, no customer data. The
+//      PDF tab is covered by `card-files.test.tsx` and `assistant-card-files-e2e.mjs`.
+//   2. At 1440 and at 390: every row has its view button beside Download at the standard heights
+//      (28 / 26 px), and the desktop also a window button (24 px) the phone does not show.
+//      Read opens a tab: the Markdown rendered by the editor's preview in the cards' mode (no
+//      script, no image loaded), the workbook in the editor's sheet viewer (its sheets as tabs,
+//      cells from the server), the CSV as the editor's table (read-only), the .ts in Monaco
+//      (read-only), the .docx converted; Open the picture. Pressing Read twice
+//      keeps one tab. At 1440 the window button opens the workbook in a floating window while the
+//      cards stay on screen. At 390 the Telegram link (`/card-file/<id>`) opens the tab.
+//   3. Nothing is fetched from outside PPM and nothing in a file runs; Download still answers the
 //      original bytes as an attachment.
 //
 // Usage:
@@ -13,6 +19,7 @@
 //   node tests/e2e/assistant-card-file-read-e2e.mjs
 //
 // Playwright comes from PPM_PLAYWRIGHT_MODULE (preset in the ppm-e2e-chromium image).
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
@@ -37,14 +44,65 @@ const OWNER = 1001;
 const checks = [];
 const ok = (name) => { checks.push(name); console.log(`PASS ${name}`); };
 
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+const crc32 = (buf) => { let c = 0xffffffff; for (const x of buf) c = CRC_TABLE[(c ^ x) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+
+/** A zip of `files`, every entry stored (no compression): enough for a workbook or a .docx. */
+function zip(files) {
+  const locals = [], centrals = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const data = Buffer.from(text, "utf8"), nameBuf = Buffer.from(name, "utf8"), crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(0x0800, 6);
+    local.writeUInt32LE(crc, 14); local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(nameBuf.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6); central.writeUInt16LE(0x0800, 8);
+    central.writeUInt32LE(crc, 16); central.writeUInt32LE(data.length, 20); central.writeUInt32LE(data.length, 24); central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    locals.push(local, nameBuf, data);
+    centrals.push(central, nameBuf);
+    offset += 30 + nameBuf.length + data.length;
+  }
+  const dir = Buffer.concat(centrals), count = Object.keys(files).length;
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(count, 8); end.writeUInt16LE(count, 10); end.writeUInt32LE(dir.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, dir, end]);
+}
+
+const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+/** A made-up budget: a summary (a formula's saved value, markup as text) and a long detail sheet. */
+function workbook() {
+  const cell = (ref, v) => typeof v === "number" ? `<c r="${ref}"><v>${v}</v></c>` : `<c r="${ref}" t="inlineStr"><is><t>${esc(v)}</t></is></c>`;
+  const col = (i) => String.fromCharCode(65 + i);
+  const sheet = (rows) => `<worksheet><sheetData>${rows.map((r, i) => `<row r="${i + 1}">${r.map((v, c) => cell(`${col(c)}${i + 1}`, v)).join("")}</row>`).join("")}</sheetData></worksheet>`;
+  const summary = sheet([["Khoản mục", "Số lượng", "Đơn giá", "Thành tiền", "Ghi chú"], ["Bút bi", 12, 5000, 60000, "<b>not bold</b>"], ["Giấy A4", 3, 65000, 195000, "ok"]])
+    .replace('<c r="D2"><v>60000</v></c>', '<c r="D2"><f>B2*C2</f><v>60000</v></c>');
+  const detail = sheet([["Mã", "Khách", "Tổng"], ...Array.from({ length: 300 }, (_, i) => [`A-${String(i + 1).padStart(3, "0")}`, `Khách ${i + 1}`, (i + 1) * 1000])]);
+  return zip({
+    "[Content_Types].xml": `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>`,
+    "_rels/.rels": `<Relationships><Relationship Id="rId1" Type="${REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+    "xl/workbook.xml": `<workbook xmlns:r="${REL}"><sheets><sheet name="Tổng hợp" sheetId="1" r:id="rId1"/><sheet name="Chi tiết" sheetId="2" r:id="rId2"/></sheets></workbook>`,
+    "xl/_rels/workbook.xml.rels": `<Relationships><Relationship Id="rId1" Type="${REL}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${REL}/worksheet" Target="worksheets/sheet2.xml"/></Relationships>`,
+    "xl/worksheets/sheet1.xml": summary,
+    "xl/worksheets/sheet2.xml": detail,
+  });
+}
+/** A one-paragraph .docx with a heading. */
+function docx() {
+  return zip({
+    "[Content_Types].xml": `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`,
+    "_rels/.rels": `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${REL}/officeDocument" Target="word/document.xml"/></Relationships>`,
+    "word/document.xml": `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Brief for the sample budget</w:t></w:r></w:p></w:body></w:document>`,
+  });
+}
 /** A plain PNG with a darker band. */
 function png(w, h, [r, g, b]) {
-  const crcTable = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
-  const crc = (buf) => { let c = 0xffffffff; for (const x of buf) c = crcTable[(c ^ x) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
   const chunk = (type, data) => {
     const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
     const td = Buffer.concat([Buffer.from(type), data]);
-    const c = Buffer.alloc(4); c.writeUInt32BE(crc(td));
+    const c = Buffer.alloc(4); c.writeUInt32BE(crc32(td));
     return Buffer.concat([len, td, c]);
   };
   const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
@@ -57,48 +115,6 @@ function png(w, h, [r, g, b]) {
   }
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(Buffer.concat(rows))), chunk("IEND", Buffer.alloc(0))]);
 }
-
-/** A one-page PDF saying `text`, with a correct cross-reference table. */
-function pdf(text) {
-  const objs = [
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-    null,
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-  ];
-  const stream = `BT /F1 24 Tf 72 760 Td (${text}) Tj ET`;
-  objs[3] = `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`;
-  let out = "%PDF-1.4\n";
-  const offsets = [];
-  objs.forEach((o, i) => { offsets.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
-  const xref = out.length;
-  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("")}`;
-  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-  return Buffer.from(out, "latin1");
-}
-
-/** A draft like the one the user could not read: ~18 KB of headings, lists, tables and code. */
-function draft() {
-  const parts = [
-    "# Login as — ticket drafts (07/12)", "",
-    "Bản nháp các ticket cho tính năng **Login as**. Mỗi ticket có mô tả, tiêu chí chấp nhận và rủi ro.", "",
-    "<script>window.__cardFileRan = 1</script>", "",
-    "<img src=x onerror=\"window.__cardFileRan = 2\">", "",
-    "![tracking pixel](https://evil.example/pixel.png?k=secret)", "",
-  ];
-  for (let i = 1; parts.join("\n").length < 18 * 1024; i++) {
-    parts.push(
-      `## NX-${4100 + i} Login as: bước ${i}`, "",
-      "| Trường | Giá trị |", "|---|---|", `| Ưu tiên | ${i % 3 === 0 ? "Cao" : "Trung bình"} |`, `| Ước lượng | ${i} ngày |`, "",
-      "**Tiêu chí chấp nhận**", "",
-      "- [ ] Quản trị viên chọn một người dùng và đăng nhập thay họ", "- [ ] Mọi thao tác được ghi lại trong nhật ký", "- [x] Phiên hết hạn sau 30 phút", "",
-      "```ts", `export function loginAs${i}(adminId: string, userId: string) {`, "  return audit.record({ adminId, userId, at: new Date() });", "}", "```", "",
-    );
-  }
-  return parts.join("\n");
-}
-
 async function freePort() {
   const l = createServer();
   await new Promise((r) => l.listen(0, "127.0.0.1", r));
@@ -112,12 +128,18 @@ const onboardingDone = () => {
   localStorage.setItem("ppm-onboarding-v1", JSON.stringify({ version: 1, status: "dismissed", familiarity: null, goal: null, currentStep: null, completed: [], skipped: [], projectName: null, sessionId: null }));
 };
 
-const MD = "login-as-tickets-draft-261207.md";
+const MD = "for-sample.md", XL = "budget-sample.xlsx", CSV = "orders-sample.csv", TS = "login-as.ts", PNG = "poster.png", DOCX = "brief-sample.docx";
 await writeFile(join(alpha, "README.md"), "# Alpha\n");
-await writeFile(join(alpha, "docs", MD), draft());
-await writeFile(join(alpha, "out", "poster.png"), png(900, 1600, [99, 102, 241]));
-await writeFile(join(alpha, "docs", "brief.pdf"), pdf("Login as brief"));
-await writeFile(join(alpha, "src", "login-as.ts"), [
+await writeFile(join(alpha, "docs", MD), [
+  "# Notes for the sample budget", "", "Bản nháp cho **ngân sách mẫu**.", "",
+  "<script>window.__cardFileRan = 1</script>", "", "<img src=x onerror=\"window.__cardFileRan = 2\">", "",
+  "![tracking pixel](https://evil.example/pixel.png?k=secret)", "",
+  "| Khoản | Tiền |", "|---|---|", "| Bút | 60.000 |", "",
+  "```ts", "export const total = 255_000;", "```", "",
+].join("\n"));
+await writeFile(join(alpha, "out", XL), workbook());
+await writeFile(join(alpha, "out", CSV), "Mã,Khách,Tổng\nA-001,\"Công ty Mẫu, chi nhánh 1\",1250000\nA-002,<i>Mẫu</i>,0012\n");
+await writeFile(join(alpha, "src", TS), [
   "// Login as: the admin acts as a user, audited.",
   "export interface LoginAs { adminId: string; userId: string; until: Date }",
   "",
@@ -127,6 +149,8 @@ await writeFile(join(alpha, "src", "login-as.ts"), [
   "}",
   "",
 ].join("\n"));
+await writeFile(join(alpha, "out", PNG), png(900, 1600, [99, 102, 241]));
+await writeFile(join(alpha, "docs", DOCX), docx());
 {
   const git = (...args) => execFileSync("git", args, { cwd: alpha, stdio: "pipe" });
   git("init", "-q");
@@ -181,114 +205,161 @@ try {
   const page = await desk.newPage();
   const k = loopKit({ web, fx, tg, page, shotsDir, owner: OWNER, record: (id, name) => ok(`setup ${id}: ${name}`) });
 
-  // 1. The report puts four files on a "Waiting on you" card.
-  const TITLE = "Login as: approve the ticket drafts?";
-  const files = [`docs/${MD}`, "out/poster.png", "docs/brief.pdf", "src/login-as.ts"];
+  // 1. The report puts six files on a "Waiting on you" card.
+  const TITLE = "Budget sample: approve the numbers?";
+  const files = [`docs/${MD}`, `out/${XL}`, `out/${CSV}`, `src/${TS}`, `out/${PNG}`, `docs/${DOCX}`];
   await k.managerTurn("alpha", aChat, "f-read", [{ session: "report_to_assistant", args: {
-    kind: "needs_decision", title: TITLE, body: "The drafts are attached. Approve to file them in Jira.", files,
+    kind: "needs_decision", title: TITLE, body: "The files are attached. Approve to file them.", files,
   } }], `Report: ${TITLE}`);
   const [filed] = await k.answered("f-read", 1);
   assert.equal(filed.isError, false, filed.text);
   await k.idle(aChat);
-  const card = await k.cardOf("needs_decision", "Login as");
-  assert.deepEqual(card.payload.files.map((x) => [x.name, x.kind]), [[MD, "other"], ["poster.png", "image"], ["brief.pdf", "pdf"], ["login-as.ts", "other"]]);
-  ok("a needs_decision card carries the Markdown draft, a picture, a PDF and a .ts file");
-
-  // 2. Telegram as before: each file as a document replying to the card.
-  const cardMsg = await tg.waitFor(OWNER, "the card", (m) => m.text.includes("Login as") && m.text.includes("4 files"), 30000);
-  const docs = await until("the four files as documents", async () => {
-    const d = (await tg.sent(OWNER)).filter((m) => m.file?.method === "sendDocument" && m.reply_to === cardMsg.message_id);
-    return d.length >= 4 ? d : null;
-  }, 60000);
-  assert.deepEqual(docs.map((d) => d.file.filename).sort(), [MD, "brief.pdf", "login-as.ts", "poster.png"].sort());
-  ok("Telegram: the four files follow the card as documents, unchanged");
+  const card = await k.cardOf("needs_decision", "Budget sample");
+  assert.deepEqual(card.payload.files.map((x) => [x.name, x.kind]),
+    [[MD, "other"], [XL, "other"], [CSV, "other"], [TS, "other"], [PNG, "image"], [DOCX, "other"]]);
+  const idOf = (name) => card.payload.files.find((x) => x.name === name).id;
+  ok("a needs_decision card carries Markdown, .xlsx, .csv, .ts, a picture and a .docx");
 
   // Nothing may be fetched from outside PPM while a card file is read.
   const outside = [];
   const watch = (pg) => pg.on("request", (r) => { if (!r.url().startsWith(web) && /^https?:/.test(r.url())) outside.push(r.url()); });
   watch(page);
 
-  const heights = (loc) => loc.evaluate((el) => [...el.querySelectorAll("[data-card-file-open], [data-card-file-download]")]
-    .map((b) => Math.round(b.getBoundingClientRect().height)).filter((h) => h > 0));
+  const pxOf = (loc) => loc.evaluateAll((els) => els.map((b) => Math.round(b.getBoundingClientRect().height)).filter((h) => h > 0));
   const row = (rows, name) => rows.locator("[data-card-file]").filter({ hasText: name }).first();
+  const cardTab = (pg, mode) => pg.locator(`[data-card-file-tab=${mode}]:visible`).first();
 
-  /** Reads each file on the card in `pg` and screenshots it; `tag` is 1440 or 390. */
+  /** Reads each file on the card in `pg` from a tab and screenshots it; `tag` is 1440 or 390. */
   async function readAll(pg, tag, px, tap) {
     const press = (loc) => (tap ? loc.tap() : loc.click());
-    await pg.goto(`${web}/project/alpha/assistant`);
-    const rows = pg.locator("[data-card-files]:visible").first();
-    await rows.waitFor({ timeout: 30000 });
-    await rows.scrollIntoViewIfNeeded();
+    const cardRows = async () => {
+      await pg.goto(`${web}/project/alpha/assistant`);
+      const rows = pg.locator("[data-card-files]:visible").first();
+      await rows.waitFor({ timeout: 30000 });
+      await rows.scrollIntoViewIfNeeded();
+      return rows;
+    };
+    const rows = await cardRows();
     const labels = await rows.locator("[data-card-file]").evaluateAll((els) => els.map((el) => ({
       open: el.querySelector("[data-card-file-open]")?.textContent ?? null,
       download: Boolean(el.querySelector("[data-card-file-download]")),
     })));
     assert.deepEqual(labels, [
-      { open: "Read", download: true }, { open: "Open", download: true }, { open: "View", download: true }, { open: "Read", download: true },
+      { open: "Read", download: true }, { open: "Read", download: true }, { open: "Read", download: true }, { open: "Read", download: true },
+      { open: "Open", download: true }, { open: "Read", download: true },
     ], `${tag}: every file has its view button beside Download`);
-    const hs = await heights(rows);
-    assert.ok(hs.length === 8 && hs.every((h) => h === px), `${tag}: buttons are ${px}px (${hs})`);
+    const hs = await pxOf(rows.locator("[data-card-file-open], [data-card-file-download]"));
+    assert.ok(hs.length === 12 && hs.every((h) => h === px), `${tag}: buttons are ${px}px (${hs})`);
+    const windowButtons = await pxOf(rows.locator("[data-card-file-window]"));
+    if (tap) assert.equal(windowButtons.length, 0, `${tag}: a phone offers no window`);
+    else assert.ok(windowButtons.length === 6 && windowButtons.every((h) => h === 24), `${tag}: window buttons are 24px (${windowButtons})`);
     await pg.waitForTimeout(400);
     await rows.screenshot({ path: join(shotsDir, `${tag}-card-files.png`) });
-    await pg.screenshot({ path: join(shotsDir, `${tag}-assistant-with-card.png`) });
 
-    // Markdown, rendered.
+    // Markdown: the editor's preview, in the cards' mode.
     await press(row(rows, MD).locator("[data-card-file-open]"));
-    const article = pg.locator("[data-card-file-viewer=markdown] [data-card-file-text=markdown]");
-    await article.waitFor({ timeout: 30000 });
-    assert.equal(await article.locator("h1").first().textContent(), "Login as — ticket drafts (07/12)");
-    assert.ok(await article.locator("h2").count() >= 5, `${tag}: the draft's sections are headings`);
-    assert.ok(await article.locator("table").count() >= 5, `${tag}: its tables are tables`);
-    assert.ok(await article.locator("pre").count() >= 5, `${tag}: its code blocks are code blocks`);
-    assert.equal(await article.locator("script, img").count(), 0, `${tag}: no script element and no image loaded on its own`);
-    assert.equal(await pg.evaluate(() => window.__cardFileRan), undefined, `${tag}: nothing in the file ran`);
-    const scrolls = await pg.locator("[data-card-file-viewer] > header + div").evaluate((el) => el.scrollHeight > el.clientHeight * 3);
-    assert.ok(scrolls, `${tag}: the whole draft is there to scroll through`);
-    assert.ok(await pg.locator("[data-card-file-viewer] [data-card-file-download]").isVisible(), `${tag}: Download stays in the viewer`);
+    const md = cardTab(pg, "markdown");
+    await md.locator("h1").waitFor({ timeout: 30000 });
+    assert.equal(await md.locator("h1").first().textContent(), "Notes for the sample budget");
+    assert.ok(await md.locator("table").count() >= 1, `${tag}: its table is a table`);
+    assert.equal(await md.locator("script, img").count(), 0, `${tag}: no script element and no image loaded on its own`);
+    assert.ok(await md.locator("[data-card-file-download]").isVisible(), `${tag}: Download stays in the tab`);
     await pg.waitForTimeout(500);
     await pg.screenshot({ path: join(shotsDir, `${tag}-read-markdown.png`) });
-    await press(pg.locator("[data-card-file-close]"));
 
-    // Code, coloured.
-    await press(row(rows, "login-as.ts").locator("[data-card-file-open]"));
-    const code = pg.locator("[data-card-file-viewer=code] [data-card-file-text=code]");
-    await code.waitFor({ timeout: 30000 });
-    await until(`${tag}: the .ts file is coloured`, async () => (await code.locator(".shiki-block span[style*=color]").count()) > 3, 30000, 200);
-    assert.match(await code.textContent(), /export function startLoginAs/);
+    // The workbook: the editor's sheet viewer, cells read by the server.
+    await press(row(await cardRows(), XL).locator("[data-card-file-open]"));
+    const xl = cardTab(pg, "sheet");
+    await xl.locator("[data-cell=A1]").waitFor({ timeout: 30000 });
+    assert.equal(await xl.locator("[data-cell=A1]").textContent(), "Khoản mục");
+    assert.equal(await xl.locator("[data-cell=D2]").textContent(), "60000", `${tag}: a formula shows its saved value`);
+    assert.equal(await xl.locator("[data-cell=E2]").textContent(), "<b>not bold</b>", `${tag}: markup in a cell is text`);
+    assert.deepEqual(await xl.locator("[role=tab]").allTextContents(), ["Tổng hợp", "Chi tiết"], `${tag}: one tab per sheet`);
+    await pg.waitForTimeout(400);
+    await pg.screenshot({ path: join(shotsDir, `${tag}-read-xlsx.png`) });
+    await press(xl.locator("[role=tab]").nth(1));
+    await xl.locator("[data-cell=A2]").filter({ hasText: "A-001" }).waitFor({ timeout: 15000 });
+    await pg.waitForTimeout(300);
+    await pg.screenshot({ path: join(shotsDir, `${tag}-read-xlsx-second-sheet.png`) });
+
+    // The CSV: the editor's table, read-only.
+    await press(row(await cardRows(), CSV).locator("[data-card-file-open]"));
+    const csv = cardTab(pg, "code");
+    const table = csv.locator("table");
+    await table.waitFor({ timeout: 30000 });
+    assert.deepEqual(await table.locator("thead th").allTextContents(), ["Mã", "Khách", "Tổng"]);
+    const cells = await table.locator("tbody tr").evaluateAll((trs) => trs.map((tr) => [...tr.querySelectorAll("td")].map((td) => td.textContent)));
+    assert.deepEqual(cells, [["A-001", "Công ty Mẫu, chi nhánh 1", "1250000"], ["A-002", "<i>Mẫu</i>", "0012"]]);
+    await press(table.locator("tbody td").first());
+    assert.equal(await table.locator("textarea").count(), 0, `${tag}: a cell does not turn into an editor`);
+    await pg.waitForTimeout(300);
+    await pg.screenshot({ path: join(shotsDir, `${tag}-read-csv.png`) });
+
+    // Code: Monaco, read-only.
+    await press(row(await cardRows(), TS).locator("[data-card-file-open]"));
+    const code = cardTab(pg, "code");
+    await code.locator(".monaco-editor .view-lines").waitFor({ timeout: 60000 });
+    // Monaco draws spaces as no-break spaces.
+    const codeText = async () => (await code.locator(".view-lines").textContent()).replace(/\u00a0/g, " ");
+    await until(`${tag}: the .ts file is in the editor`, async () => /export function startLoginAs/.test(await codeText()), 30000, 200);
+    await press(code.locator(".view-lines"));
+    await pg.keyboard.type("XYZ");
+    assert.ok(!/XYZ/.test(await codeText()), `${tag}: typing changes nothing`);
+    await until(`${tag}: coloured`, async () => (await code.locator(".view-lines span[class*=mtk]").count()) > 3, 30000, 200);
     await pg.waitForTimeout(300);
     await pg.screenshot({ path: join(shotsDir, `${tag}-read-code.png`) });
-    await press(pg.locator("[data-card-file-close]"));
 
-    // Picture.
-    await press(row(rows, "poster.png").locator("[data-card-file-open]"));
-    await pg.locator("[data-card-file-viewer=image] img").waitFor({ timeout: 15000 });
-    await pg.waitForTimeout(300);
+    // Read twice keeps one tab.
+    const before = await pg.locator(`[data-tab-id="card-file:${idOf(TS)}"]`).count();
+    await press(row(await cardRows(), TS).locator("[data-card-file-open]"));
+    await cardTab(pg, "code").locator(".monaco-editor").waitFor({ timeout: 30000 });
+    assert.equal(await pg.locator(`[data-tab-id="card-file:${idOf(TS)}"]`).count(), before, `${tag}: one tab per file`);
+
+    // .docx and picture.
+    await press(row(await cardRows(), DOCX).locator("[data-card-file-open]"));
+    await cardTab(pg, "document").locator(".docx-preview").filter({ hasText: "Brief for the sample budget" }).waitFor({ timeout: 30000 });
+    await press(row(await cardRows(), PNG).locator("[data-card-file-open]"));
+    await cardTab(pg, "image").locator("img").waitFor({ timeout: 15000 });
+    await pg.waitForTimeout(400);
     await pg.screenshot({ path: join(shotsDir, `${tag}-view-picture.png`) });
-    await press(pg.locator("[data-card-file-close]"));
 
-    // PDF.
-    await press(row(rows, "brief.pdf").locator("[data-card-file-open]"));
-    const frame = pg.locator("[data-card-file-viewer=pdf] iframe");
-    await frame.waitFor({ timeout: 15000 });
-    assert.match(await frame.getAttribute("src"), /^blob:/, `${tag}: the PDF is drawn from a blob of its bytes`);
-    await pg.waitForTimeout(1200);
-    await pg.screenshot({ path: join(shotsDir, `${tag}-view-pdf.png`) });
-    await press(pg.locator("[data-card-file-close]"));
+    assert.equal(await pg.evaluate(() => window.__cardFileRan), undefined, `${tag}: nothing in the files ran`);
 
     // Download still answers the original, as an attachment.
-    const href = await row(rows, MD).locator("[data-card-file-download]").getAttribute("href");
+    const href = await row(await cardRows(), XL).locator("[data-card-file-download]").getAttribute("href");
     const res = await pg.evaluate(async (u) => {
       const r = await fetch(u);
-      return { status: r.status, disposition: r.headers.get("content-disposition"), type: r.headers.get("content-type"), text: await r.text() };
+      const buf = new Uint8Array(await r.arrayBuffer());
+      const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", buf))].map((x) => x.toString(16).padStart(2, "0")).join("");
+      return { status: r.status, disposition: r.headers.get("content-disposition"), type: r.headers.get("content-type"), hash };
     }, href);
     assert.equal(res.status, 200);
     assert.match(res.disposition, /^attachment;/);
     assert.equal(res.type, "application/octet-stream");
-    assert.equal(res.text, readFileSync(join(alpha, "docs", MD), "utf8"));
+    assert.equal(res.hash, createHash("sha256").update(readFileSync(join(alpha, "out", XL))).digest("hex"));
   }
 
   await readAll(page, "1440", 28, false);
-  ok("1440: Read shows the draft rendered (headings, tables, code; no script, no image loaded), Read shows the .ts coloured, Open the picture, View the PDF; buttons 28 px; Download gives the original as an attachment");
+  ok("1440: Read opens a tab with the editor's viewers — Markdown (cards' mode), workbook (sheets as tabs, formula values), CSV table (read-only), .ts in Monaco (read-only), .docx, picture; one tab per file; buttons 28 px, window buttons 24 px; Download gives the original");
+
+  // 1440: the window button opens the workbook in a floating window, and the cards stay in view.
+  {
+    await page.goto(`${web}/project/alpha/assistant`);
+    const rows = page.locator("[data-card-files]:visible").first();
+    await rows.waitFor({ timeout: 30000 });
+    await row(rows, XL).locator("[data-card-file-window]").click();
+    const win = page.locator("[aria-roledescription=window]").filter({ has: page.locator("[data-card-file-tab=sheet]") }).first();
+    await win.locator("[data-cell=A1]").waitFor({ timeout: 30000 });
+    const box = await win.boundingBox();
+    assert.ok(box && box.width < 1440 && box.height < 900, `the window is smaller than the screen (${JSON.stringify(box)})`);
+    assert.ok(await page.locator("[data-card-files]:visible").count() > 0, "the cards are still on screen");
+    // The cards live in the Assistant's side panel; the window layer is the editor area beside it.
+    const cards = await page.locator("[data-card-files]:visible").first().boundingBox();
+    assert.ok(cards && box.x + box.width <= cards.x, `the file's window opens beside the cards, not over them (${JSON.stringify({ box, cards })})`);
+    await page.waitForTimeout(500);
+    await page.screenshot({ path: join(shotsDir, "1440-xlsx-in-window.png") });
+    ok("1440: the window button opens the workbook in a floating window, the cards still on screen");
+  }
 
   const phoneCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, serviceWorkers: "block" });
   await phoneCtx.addInitScript(onboardingDone);
@@ -297,7 +368,14 @@ try {
   await mob.goto(`${web}/`);
   await mob.evaluate((t) => localStorage.setItem("ppm-auth-token", t), await page.evaluate(() => localStorage.getItem("ppm-auth-token") ?? ""));
   await readAll(mob, "390", 26, true);
-  ok("390: the same, with buttons 26 px");
+  ok("390: the same in tabs, buttons 26 px, no window button");
+
+  // 390: the Telegram link opens the file's tab.
+  await mob.goto(`${web}/card-file/${idOf(MD)}`);
+  await cardTab(mob, "markdown").locator("h1").waitFor({ timeout: 30000 });
+  await mob.waitForTimeout(400);
+  await mob.screenshot({ path: join(shotsDir, "390-telegram-link-opens-tab.png") });
+  ok("390: a Telegram card's /card-file/<id> link opens the file's tab");
 
   assert.deepEqual(outside, [], "nothing was fetched from outside PPM");
   ok("no request left PPM while the files were read");

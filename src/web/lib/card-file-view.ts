@@ -1,26 +1,31 @@
 /**
- * How the card-file viewer (`card-file-viewer.tsx`) shows one file on a report card, so nobody
- * has to download a file just to read it.
+ * How a card file's tab (`card-file-tab.tsx`) shows one file on a report card, so nobody has to
+ * download a file just to read it. Each mode is one of the editor's own viewers.
  *
  * Pictures, videos and PDFs keep the kind PPM sniffed from their bytes when it stored the copy.
- * Every other file is `other` and served as `application/octet-stream`; the viewer reads those
- * bytes itself and shows them as text when the name says they are text: Markdown rendered, code
- * and any other text with syntax colours. HTML and SVG are shown as their source, never as a page,
- * because a page would run on PPM's origin. Nothing here trusts the name alone: the bytes must
- * still decode as UTF-8 with no NUL (`decodeCardText`), or the viewer says there is no preview.
+ * Every other file is `other` and served as `application/octet-stream`. A workbook (`.xlsx`,
+ * `.xlsm`) and a `.docx` are read by the server, as a project's are. Anything else is shown as
+ * text when the name says it is text: Markdown rendered, a CSV as a table, code and any other text
+ * in the read-only editor. HTML and SVG are shown as their source, never as a page, because a page
+ * would run on PPM's origin. Nothing here trusts the name alone: text bytes must still decode as
+ * UTF-8 with no NUL (`decodeCardText`), and the server refuses a workbook or document it cannot
+ * read.
  *
  * Kept free of React and stores so it runs under `bun:test`.
  */
 import type { CardFile } from "../../shared/card-files";
 
 /** What the viewer draws: the media kinds as they are, text as Markdown or as code, or nothing. */
-export type CardFileViewMode = "image" | "video" | "pdf" | "markdown" | "code" | "none";
+export type CardFileViewMode = "image" | "video" | "pdf" | "markdown" | "code" | "sheet" | "document" | "none";
 
 export interface CardFileView {
   mode: CardFileViewMode;
   /** For `code`: the language to colour it as (a shiki id or alias); absent for plain text. */
   lang?: string;
-  /** Why a text file gets no preview: it is larger than {@link CARD_TEXT_PREVIEW_MAX_BYTES}. */
+  /**
+   * Why a file gets no preview: text larger than {@link CARD_TEXT_PREVIEW_MAX_BYTES}, or a workbook
+   * or document larger than {@link CARD_OFFICE_PREVIEW_MAX_BYTES}.
+   */
   tooLarge?: boolean;
 }
 
@@ -32,6 +37,12 @@ export const CARD_TEXT_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
  * 300 KB document with one `\(` held the page for 22 s).
  */
 export const CARD_TEXT_FORMAT_MAX_BYTES = 256 * 1024;
+
+/** The largest workbook or .docx the server reads for a preview (its `xlsx-sheet` and `docx-html` cap). */
+export const CARD_OFFICE_PREVIEW_MAX_BYTES = 50 * 1024 * 1024;
+
+/** Files the server reads for the editor's own viewers: `xlsx-preview.tsx`, `docx-preview.tsx`. */
+const OFFICE_EXTENSIONS: Record<string, "sheet" | "document"> = { xlsx: "sheet", xlsm: "sheet", docx: "document" };
 
 const MARKDOWN_EXTENSIONS = new Set(["md", "markdown", "mdown", "mkd", "mdx"]);
 
@@ -58,6 +69,14 @@ const CODE_NAMES: Record<string, string> = {
   ".bashrc": "bash", ".zshrc": "bash", ".profile": "bash", ".prettierrc": "json", ".eslintrc": "json",
 };
 
+/**
+ * `table[key]` only when the table itself holds it: a name like `a.constructor` must not reach
+ * what every object inherits.
+ */
+function own<T>(table: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
 /** The file's extension, lowercased, without the dot; `""` for none (`.env` has none). */
 function extensionOf(name: string): string {
   const base = name.slice(Math.max(name.lastIndexOf("/"), name.lastIndexOf("\\")) + 1).toLowerCase();
@@ -71,10 +90,12 @@ export function cardFileView(file: Pick<CardFile, "kind" | "name" | "size">): Ca
   const base = file.name.slice(Math.max(file.name.lastIndexOf("/"), file.name.lastIndexOf("\\")) + 1).toLowerCase();
   const ext = extensionOf(base);
   // `.env.local`, `.env.production`: the same environment files under another suffix.
-  const named = CODE_NAMES[base] ?? (base.startsWith(".env.") ? "dotenv" : undefined);
+  const named = own(CODE_NAMES, base) ?? (base.startsWith(".env.") ? "dotenv" : undefined);
+  const office = own(OFFICE_EXTENSIONS, ext);
+  if (office) return file.size > CARD_OFFICE_PREVIEW_MAX_BYTES ? { mode: "none", tooLarge: true } : { mode: office };
   let view: CardFileView;
   if (MARKDOWN_EXTENSIONS.has(ext)) view = { mode: "markdown" };
-  else if (ext in CODE_EXTENSIONS) view = { mode: "code", ...(CODE_EXTENSIONS[ext] ? { lang: CODE_EXTENSIONS[ext] } : {}) };
+  else if (own(CODE_EXTENSIONS, ext) !== undefined) view = { mode: "code", ...(CODE_EXTENSIONS[ext] ? { lang: CODE_EXTENSIONS[ext] } : {}) };
   else if (named !== undefined) view = { mode: "code", ...(named ? { lang: named } : {}) };
   else return { mode: "none" };
   return file.size > CARD_TEXT_PREVIEW_MAX_BYTES ? { mode: "none", tooLarge: true } : view;
@@ -83,7 +104,7 @@ export function cardFileView(file: Pick<CardFile, "kind" | "name" | "size">): Ca
 /** The word on the card's button that opens the view. */
 export function cardFileOpenLabel(mode: CardFileViewMode): string {
   if (mode === "video") return "Play";
-  if (mode === "markdown" || mode === "code") return "Read";
+  if (mode === "markdown" || mode === "code" || mode === "sheet" || mode === "document") return "Read";
   if (mode === "pdf") return "View";
   return "Open";
 }
@@ -104,17 +125,4 @@ export function decodeCardText(bytes: Uint8Array): string | null {
   }
   if (text.includes("\u0000")) return null;
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-}
-
-/**
- * `text` as one fenced Markdown code block, so code goes through the same renderer (and the same
- * shiki colours) as a code block in chat. The fence is one backtick longer than the longest run of
- * backticks in the text, so nothing inside can close it early.
- */
-export function fencedCode(text: string, lang?: string): string {
-  let longest = 0;
-  for (const run of text.match(/`+/g) ?? []) longest = Math.max(longest, run.length);
-  const fence = "`".repeat(Math.max(3, longest + 1));
-  const body = text.endsWith("\n") ? text : `${text}\n`;
-  return `${fence}${lang ?? ""}\n${body}${fence}\n`;
 }

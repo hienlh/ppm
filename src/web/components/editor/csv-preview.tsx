@@ -13,7 +13,8 @@ import { ArrowUp, ArrowDown } from "@/lib/icons";
 
 interface CsvPreviewProps {
   content: string;
-  onContentChange: (csv: string) => void;
+  /** Absent: read-only, a click on a cell does not edit it (a card file, shown as it was sent). */
+  onContentChange?: (csv: string) => void;
   wordWrap?: boolean;
 }
 
@@ -41,7 +42,7 @@ export function CsvPreview({ content, onContentChange, wordWrap }: CsvPreviewPro
         const next = prev.map((r, i) => (i === rowIndex ? [...r] : r));
         next[rowIndex]![colIndex] = value;
         internalEditRef.current = true;
-        onContentChange(serializeCsv(headers, next));
+        onContentChange?.(serializeCsv(headers, next));
         return next;
       });
     },
@@ -57,7 +58,7 @@ export function CsvPreview({ content, onContentChange, wordWrap }: CsvPreviewPro
         cell: ({ row, getValue }) => (
           <CsvCell
             value={getValue()}
-            onSave={(v) => updateCell(row.index, i, v)}
+            onSave={onContentChange ? (v) => updateCell(row.index, i, v) : undefined}
             wordWrap={wordWrap}
           />
         ),
@@ -162,7 +163,7 @@ export function CsvPreview({ content, onContentChange, wordWrap }: CsvPreviewPro
   );
 }
 
-function CsvCell({ value, onSave, wordWrap }: { value: string; onSave: (v: string) => void; wordWrap?: boolean }) {
+function CsvCell({ value, onSave, wordWrap }: { value: string; onSave?: (v: string) => void; wordWrap?: boolean }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(value);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -181,14 +182,14 @@ function CsvCell({ value, onSave, wordWrap }: { value: string; onSave: (v: strin
     }
   }, [editing, autoResize]);
 
-  if (!editing) {
+  if (!editing || !onSave) {
     return (
       <span
-        className={`block cursor-text ${wordWrap ? "whitespace-pre-wrap break-words" : "truncate"}`}
-        onClick={() => {
+        className={`block ${onSave ? "cursor-text" : ""} ${wordWrap ? "whitespace-pre-wrap break-words" : "truncate"}`}
+        onClick={onSave ? () => {
           setDraft(value);
           setEditing(true);
-        }}
+        } : undefined}
       >
         {value || "\u00A0"}
       </span>
@@ -210,14 +211,14 @@ function CsvCell({ value, onSave, wordWrap }: { value: string; onSave: (v: strin
       }}
       onBlur={() => {
         setEditing(false);
-        if (draft !== value) onSave(draft);
+        if (draft !== value) onSave?.(draft);
       }}
       onKeyDown={(e) => {
         if (e.key === "Enter" && !e.shiftKey) {
           // Enter = save, Shift+Enter = newline
           e.preventDefault();
           setEditing(false);
-          if (draft !== value) onSave(draft);
+          if (draft !== value) onSave?.(draft);
         } else if (e.key === "Escape") {
           setEditing(false);
           setDraft(value);

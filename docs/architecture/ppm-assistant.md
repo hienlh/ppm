@@ -1769,27 +1769,37 @@ original pictures, a PDF, a zip. The user gets them in PPM and on Telegram.
   each file with its size, its view button (Play for a video, View for a PDF, Open for a picture,
   Read for Markdown, code and other text) and Download, plus a thumbnail for a picture of 8 MB or
   less. Which file gets which view is `cardFileView` (`src/web/lib/card-file-view.ts`).
-- **The viewer page, `/card-file/<id>`.** Open on the card and the link on a Telegram card both
-  show `card-file-viewer.tsx`, full screen over the app with the normal PPM session
-  (`use-url-sync.ts` → `openCardFileFromAddress`, `card-file-viewer-store.ts`). It plays the
-  original: nothing compressed and no size limit. A video plays in the browser's own player
-  (`components/media/native-video.tsx`), a picture is shown fitted and a tap enlarges it
-  (`zoomable-image.tsx`), and a PDF is shown inline. A text file is read in the page, never
-  downloaded to be read (`card-file-text-view.tsx`, a lazy chunk): it is fetched from the same
-  route as `octet-stream` and shown only if the bytes decode as text (UTF-8, or UTF-16 with its
-  BOM, no NUL). Markdown renders in the cards' own mode (HTML shown as text, no image loaded,
-  local or remote, links in a new tab); code and other text is one fenced block coloured by
-  shiki; HTML and SVG are shown as their source, never as a page. Over 256 KB the text is shown
-  plain (formatting it would hold the page up), and over 2 MB it is Download only. Download is a
-  link the server answers as an attachment, so a large clip never sits in the page's memory. Only
-  files a report copied can be opened, so the allowed-folder and secret checks above already
+- **The card file's tab, `/card-file/<id>`.** Read (Play, View, Open) on the card and the link on
+  a Telegram card both open `card-file-tab.tsx`, a tab of its own (`type: "card-file"`,
+  `openCardFile` in `open-card-file.ts`; one tab per file, keyed `card-file:<id>`, belonging to no
+  project). On a desktop the window button beside Read opens the same tab in a floating window
+  (`popOutTab`), which can be moved and resized beside the Assistant's so the other cards and
+  chats stay in view; a phone, where the window layer does not render, has no such button and
+  always gets the tab. The tab shows the original — nothing compressed — with the editor's own
+  viewers reading PPM's copy instead of a project path (`src/web/lib/preview-file-urls.ts` is the
+  one place their URLs are built): a picture (`image-preview.tsx`), a PDF framed from a blob of its
+  bytes (`pdf-preview.tsx`; the bytes route's `sandbox` CSP stops the browser's PDF viewer), a
+  workbook `.xlsx`/`.xlsm` (`xlsx-preview.tsx`, one sheet at a time from
+  `/api/card-files/<id>/xlsx-sheet`, the same reader and limits as a project file's), a `.docx`
+  (`docx-preview.tsx`, from `/api/card-files/<id>/docx-html`; both routes take the header token
+  only), and text in the editor itself (`card-file-text.tsx` → `code-editor.tsx` with the text in
+  hand, so it is read-only and touches no project): Markdown in the editor's preview rendered in
+  the cards' own mode (HTML shown as text, no image loaded, links in a new tab), a CSV as the
+  editor's table with cells that do not edit, code and other text in Monaco. Text is fetched as
+  `octet-stream` and shown only if the bytes decode as text (UTF-8, or UTF-16 with its BOM, no
+  NUL); HTML and SVG are shown as their source, never as a page. Markdown over 256 KB opens on its
+  source, text over 2 MB and a workbook or document over 50 MB are Download only, and a legacy
+  binary `.xls` has no reader in PPM. A video plays in the browser's own player
+  (`card-file-video.tsx`, `components/media/native-video.tsx`). Download, in the tab's header, is
+  a link the server answers as an attachment, so a large clip never sits in the page's memory.
+  Only files a report copied can be opened, so the allowed-folder and secret checks above already
   applied.
 - **Original / Smooth.** A video on a card gets a Smooth copy made in the background when the card
   is filed (`card-file-smooth.ts`, `encodeSmoothCopy`): two-pass H.264 at 4 Mbit/s, same
   resolution, AAC 128 kbps, faststart, kept as `<id>.smooth.mp4`. A clip already at 5.5 Mbit/s or
   less is marked skipped, and a failed encode is marked too (`<id>.smooth.json`), so neither is retried.
   `/info` reports `smooth: ready | pending | none`, and restarts a job a server restart cut off.
-  `?variant=smooth` serves the copy with Range. The viewer's Original / Smooth chip
+  `?variant=smooth` serves the copy with Range. The tab's Original / Smooth chip
   (`components/media/quality-toggle.tsx`) is remembered per device in localStorage
   (`video-quality-pref.ts`): a phone starts on Smooth, a desktop on Original. While the copy is
   being made the original plays, and the copy takes over at the same second once it is ready.

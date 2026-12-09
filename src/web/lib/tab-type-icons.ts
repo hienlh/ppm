@@ -8,7 +8,7 @@
 import {
   Terminal, MessageSquare, FileCode, Database, FileDiff, Settings, Puzzle, Sparkles, Users, CircleX,
   GitCommitHorizontal, Palette, Smartphone, Plug, Table, FolderTree, Code, SquareTerminal, ArrowLeftRight, Globe, ScrollText,
-  BotMessageSquare, ListTodo, CalendarClock, type LucideIcon,
+  BotMessageSquare, ListTodo, CalendarClock, Paperclip, type LucideIcon,
 } from "@/lib/icons";
 import type { ElementType } from "react";
 import type { TabType } from "@/stores/tab-store";
@@ -52,6 +52,7 @@ export const TAB_TYPE_ICONS: Record<TabType, LucideIcon> = {
   assistant: BotMessageSquare,
   task: ListTodo,
   "org-rules": ScrollText,
+  "card-file": Paperclip,
 };
 
 /** Resolve the icon for a tab type, falling back to a generic glyph. */

@@ -66,6 +66,8 @@ const POPPABLE_TAB_TYPES: Record<TabType, boolean> = {
   task: true,
   // The Rules screen is a page of text and forms: it reads as well in a window as in the grid.
   "org-rules": true,
+  // A card's file reads beside the cards: in a window on a desktop, and it comes back in one.
+  "card-file": true,
 };
 
 export function isPoppableTabType(type: unknown): type is TabType {

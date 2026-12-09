@@ -65,11 +65,11 @@ import {
 const SINGLETON_TYPES = new Set<TabType>(["settings", "git-log", "assistant"]);
 
 /**
- * One tab per table's data, per table's structure and per object's SQL, as in DBGate: opening one
- * again focuses it in whichever panel or floating window holds it, where other tabs are only
- * matched within their own panel.
+ * One tab per table's data, per table's structure and per object's SQL, as in DBGate, and one per
+ * report-card file: opening one again focuses it in whichever panel or floating window holds it,
+ * where other tabs are only matched within their own panel.
  */
-const ONE_PER_WORKSPACE_TYPES = new Set<TabType>(["database", "db-structure", "db-sql"]);
+const ONE_PER_WORKSPACE_TYPES = new Set<TabType>(["database", "db-structure", "db-sql", "card-file"]);
 
 /** Tab types removed in a prior version — filter them out when loading persisted state */
 const OBSOLETE_TAB_TYPES = new Set(["projects", "git-status", "git-graph"]);
