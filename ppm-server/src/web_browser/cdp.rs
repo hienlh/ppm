@@ -74,6 +74,13 @@ pub fn uploads_dir(home: &Path) -> PathBuf {
     data_dir(home).join("uploads")
 }
 
+/// The finest picture the stream sends, in device pixels per CSS pixel. Chrome's screencast ignores
+/// `Emulation.setDeviceMetricsOverride`'s scale unless Chrome itself runs at least at that scale:
+/// without this flag a 2x viewer got 1x pictures, stretched and blurred (ppm/90). With it the
+/// picture follows each viewer's override up to this cap, measured: override 1 → 1280x800,
+/// 2 → 2560x1600, 3 → 2560x1600 for a 1280x800 viewport. So a dpr change needs no relaunch.
+pub const MAX_PICTURE_DPR: f64 = 2.0;
+
 pub fn chrome_launch_args(
     profile: &Path,
     egress_port: u16,
@@ -101,6 +108,7 @@ pub fn chrome_launch_args(
         "--mute-audio".into(),
         "--autoplay-policy=no-user-gesture-required".into(),
         "--window-size=1280,800".into(),
+        format!("--force-device-scale-factor={MAX_PICTURE_DPR}"),
     ];
     match transport {
         #[cfg(unix)]

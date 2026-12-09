@@ -61,8 +61,8 @@ export const DEFAULT_WEB_BROWSER_SETTINGS: Readonly<WebBrowserSettings> = Object
   browserPath: null,
 });
 
-/** Ceiling of the Auto picture mode: LAN measured 29.8 fps of 67 KB pictures at this ceiling. */
-export const AUTO_FPS_CAP = 30;
+/** Ceiling of the Auto picture mode (ppm-rs, ppm/90: Chrome renders up to 60; acks pace it down on a slow link). */
+export const AUTO_FPS_CAP = 60;
 
 /** Fixed picture presets offered in Settings beside Auto. */
 export const WEB_BROWSER_QUALITY_PRESETS = {
