@@ -8905,6 +8905,8 @@ impl Turn {
         let is_assistant = self.project == "__assistant__";
 
         self.emit(json!({"type": "turn_started", "turnId": turn_id, "clientMessageId": client_id}));
+        // TS `rememberTurnBinding` runs on every provider's `turn_started`: `waitForTurnBinding` resolves (ppm/81).
+        super::turn_bindings::bound(&client_id);
         self.emit(json!({"type": "phase_changed", "phase": "thinking"}));
         for ev in held_events {
             if ev["type"] == "text" {

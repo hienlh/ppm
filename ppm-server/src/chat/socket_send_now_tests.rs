@@ -168,6 +168,21 @@ async fn antigravity_send_now_after_stop_sends_every_held_message_in_one_turn() 
     send_now_after_stop("antigravity").await;
 }
 
+/// ppm/81: TS `rememberTurnBinding` runs on every provider's `turn_started`, so `waitForTurnBinding` resolves when an
+/// Antigravity turn begins. RS recorded the binding for Claude (and, since ppm/76, Codex) only: a delivery to an agy chat
+/// waited out the whole 120 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn antigravity_turn_start_records_its_turn_binding() {
+    let mut f = fixture("antigravity").await;
+    let client = "session-p81-agy-binding";
+    f.send(json!({"type":"message","content":"HOLD first","permissionMode":"bypassPermissions","clientMessageId":client,"_fromUserSocket":true}));
+    f.until("the turn's start", |e| e["type"] == "turn_started" && e["clientMessageId"] == client).await;
+    let started = tokio::time::Instant::now();
+    assert!(crate::chat::turn_bindings::wait(client, Duration::from_secs(5)).await, "the agy turn was never bound");
+    assert!(started.elapsed() < Duration::from_secs(2), "the binding came after {:?}", started.elapsed());
+    f.send(json!({"type":"cancel","_fromUserSocket":true}));
+}
+
 /// Antigravity mid-turn: Send now hands every queued message to the running session at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn antigravity_send_now_mid_turn_sends_every_queued_message() {
