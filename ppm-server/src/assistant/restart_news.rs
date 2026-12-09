@@ -176,7 +176,12 @@ pub struct ServerStart {
 }
 
 fn read_runs(store: &dyn RowStore) -> Vec<ServerRun> {
-    let raw: Option<Value> = store.load().and_then(|t| serde_json::from_str(&t).ok());
+    parse_runs(store.load().as_deref())
+}
+
+/// The runs a `server_run_log` row holds, oldest first; nothing for a missing or unknown row (`ppm status --runs`).
+pub fn parse_runs(text: Option<&str>) -> Vec<ServerRun> {
+    let raw: Option<Value> = text.and_then(|t| serde_json::from_str(t).ok());
     match raw {
         Some(v) if v["version"] == 1 => v["runs"].as_array().map(|a| a.iter().filter_map(ServerRun::from_json).collect()).unwrap_or_default(),
         _ => vec![],

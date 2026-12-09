@@ -12,6 +12,7 @@ use super::chat_live;
 use super::chat_mode;
 use super::chat_list;
 use super::chat_review;
+use super::chat_trace;
 use super::project_ctx::{
     current_project_name, encode_uri_component, fail, project_request, resolve_chat_target, ChatTarget, C_CYAN,
     C_GREEN, C_RESET, DEFAULT_TIMEOUT,
@@ -95,6 +96,7 @@ pub(super) fn family() -> Cmd {
         .sub(chat_review::changes_command())
         .sub(chat_review::turns_command())
         .sub(chat_review::revert_turn_command())
+        .sub(chat_trace::command())
 }
 
 pub(super) async fn run(ctx: CliContext, m: &Matches) {
@@ -105,6 +107,7 @@ pub(super) async fn run(ctx: CliContext, m: &Matches) {
         ["cleanup"] => return cleanup(ctx, m).await,
         ["send"] => return chat_live::send(ctx, m).await,
         ["resume"] => return chat_live::resume(ctx, m).await,
+        ["trace"] => return chat_trace::run(ctx, m).await,
         _ => {}
     }
     let mut client = CliClient::new(ctx);

@@ -181,7 +181,16 @@ pub(crate) fn parse_since(raw: &str, now: i64) -> Result<i64, String> {
 
 /// Lines read as records (`logs::index::ppm_record_start`): a record is kept or dropped whole, with its continuation lines.
 /// A record waits until the next one starts, or until `end`, so `grep` can see all of it.
+/// How a line that starts a record reads (time, level, area), `None` for a continuation line.
+type RecordStart = fn(&str) -> Option<(f64, u8, u8)>;
+
 pub(crate) struct RecordFilter {
+    start: RecordStart,
+    /// The area text before a file's first record is counted in.
+    orphan_src: u8,
+    /// Records kept so far, and the time of the last one kept: `kept_records` tells a new record from a continuation by it.
+    kept: u64,
+    kept_ts: f64,
     min_lv: u8,
     source: Option<u8>,
     since: Option<i64>,
@@ -196,8 +205,16 @@ pub(crate) struct RecordFilter {
 
 impl RecordFilter {
     pub(crate) fn new(opts: &LogsOptions) -> Self {
+        Self::reading(opts, crate::logs::index::ppm_record_start, 2)
+    }
+
+    fn reading(opts: &LogsOptions, start: RecordStart, orphan_src: u8) -> Self {
         let min_lv = opts.level.and_then(|l| crate::logs::index::LEVELS.iter().position(|x| *x == l)).unwrap_or(0) as u8;
         Self {
+            start,
+            orphan_src,
+            kept: 0,
+            kept_ts: f64::NAN,
             min_lv,
             source: opts.source,
             since: opts.since,
@@ -210,9 +227,9 @@ impl RecordFilter {
     }
 
     pub(crate) fn push(&mut self, line: &str, out: &mut Vec<String>) {
-        let start = crate::logs::index::ppm_record_start(line).or_else(|| {
+        let start = (self.start)(line).or_else(|| {
             // Text before the first record is a record of its own with no time, as the Logs window keeps it.
-            (self.pending_head.is_none() && self.last_ts.is_nan() && !self.keep && !line.is_empty()).then_some((f64::NAN, 1, 2))
+            (self.pending_head.is_none() && self.last_ts.is_nan() && !self.keep && !line.is_empty()).then_some((f64::NAN, 1, self.orphan_src))
         });
         match start {
             Some((ts, lv, src)) => {
@@ -242,25 +259,75 @@ impl RecordFilter {
             && self.since.is_none_or(|since| !ts.is_nan() && ts >= since as f64)
             && self.grep.as_ref().is_none_or(|g| lines.iter().any(|l| l.to_lowercase().contains(g.as_str())));
         if self.keep {
+            self.kept += 1;
+            self.kept_ts = ts;
             out.extend(lines);
         }
+    }
+}
+
+/// The records of one log `filter` keeps, each with its time (a record with none sorts first).
+fn kept_records(text: &str, mut filter: RecordFilter) -> Vec<(f64, Vec<String>)> {
+    let mut records: Vec<(f64, Vec<String>)> = Vec::new();
+    let take = |filter: &RecordFilter, before: u64, out: Vec<String>, records: &mut Vec<(f64, Vec<String>)>| {
+        if out.is_empty() {
+            return;
+        }
+        match records.last_mut() {
+            Some(last) if filter.kept == before => last.1.extend(out),
+            _ => records.push((if filter.kept_ts.is_nan() { f64::NEG_INFINITY } else { filter.kept_ts }, out)),
+        }
+    };
+    // The file's last newline ends its last line; it does not start an empty one for `--tail` to count.
+    for line in text.strip_suffix('\n').unwrap_or(text).split('\n') {
+        let (before, mut out) = (filter.kept, Vec::new());
+        filter.push(line, &mut out);
+        take(&filter, before, out, &mut records);
+    }
+    let (before, mut out) = (filter.kept, Vec::new());
+    filter.end(&mut out);
+    take(&filter, before, out, &mut records);
+    records
+}
+
+/// Separate logs as one list by time. No log's own order changes; at the same time the earlier log comes first.
+fn merge_by_time(logs: Vec<Vec<(f64, Vec<String>)>>) -> Vec<String> {
+    let mut heads = vec![0usize; logs.len()];
+    let mut out = Vec::new();
+    loop {
+        let mut best: Option<usize> = None;
+        for (k, log) in logs.iter().enumerate() {
+            let Some(rec) = log.get(heads[k]) else { continue };
+            if best.is_none_or(|b| rec.0 < logs[b][heads[b]].0) {
+                best = Some(k);
+            }
+        }
+        let Some(k) = best else { return out };
+        out.extend(logs[k][heads[k]].1.iter().cloned());
+        heads[k] += 1;
     }
 }
 
 /// What `ppm logs` prints from `content` (without `--follow`): the lines the options keep, the last `tail` of them, secrets
 /// masked (ppm-rs's own: the reference prints the file as it is).
 pub(crate) fn render_logs(content: &str, opts: &LogsOptions) -> String {
+    render_logs_with(content, &[], opts)
+}
+
+/// `render_logs` with cloudflared's logs (`cloudflared.log`, `cloudflared-share.log`) read beside `ppm.log` when records are
+/// read and the area asked for is `tunnel` or every area, as the Logs window reads them (ppm-rs's own).
+pub(crate) fn render_logs_with(content: &str, cloudflared: &[&str], opts: &LogsOptions) -> String {
     let all_lines: Vec<&str> = content.split('\n').collect();
     let owned: Vec<String>;
     let shown: Vec<&str> = if opts.reads_records() {
-        let mut filter = RecordFilter::new(opts);
-        let mut out = Vec::new();
-        // The file's last newline ends its last line; it does not start an empty one for `--tail` to count.
-        for line in content.strip_suffix('\n').unwrap_or(content).split('\n') {
-            filter.push(line, &mut out);
+        let tunnel = crate::logs::index::SOURCES.iter().position(|s| *s == "tunnel").map(|i| i as u8);
+        let mut logs = vec![kept_records(content, RecordFilter::new(opts))];
+        if opts.source.is_none() || opts.source == tunnel {
+            for text in cloudflared {
+                logs.push(kept_records(text, RecordFilter::reading(opts, crate::logs::index::cloudflared_record_start, tunnel.unwrap_or(6))));
+            }
         }
-        filter.end(&mut out);
-        owned = out;
+        owned = if logs.len() == 1 { logs.pop().unwrap().into_iter().flat_map(|r| r.1).collect() } else { merge_by_time(logs) };
         owned.iter().map(String::as_str).collect()
     } else {
         match opts.level {
@@ -666,7 +733,18 @@ pub(crate) async fn cmd_logs(ctx: CliContext, args: &[String]) {
         Err(e) => fail(&format!("Failed to read {}: {e}", log_file.display())),
     };
     let content = String::from_utf8_lossy(&raw_bytes);
-    let last_n = render_logs(&content, &opts);
+    // Records from cloudflared's logs too, as the Logs window shows them; `--follow` then reads `ppm.log` alone.
+    let cloudflared: Vec<String> = if opts.reads_records() {
+        [crate::logs::store::cloudflared_log_path(&ctx.home), crate::logs::store::share_connector_log_path(&ctx.home)]
+            .iter()
+            .filter_map(|p| fs::read(p).ok())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let cloudflared: Vec<&str> = cloudflared.iter().map(String::as_str).collect();
+    let last_n = render_logs_with(&content, &cloudflared, &opts);
     if last_n.trim_matches(is_js_whitespace).is_empty() {
         if !opts.reads_records() {
             // The reference stops here, `--follow` or not.
@@ -1351,6 +1429,33 @@ mod tests {
         assert!(!out.contains(secret) && !out.contains("abc.def") && out.contains("[REDACTED]"), "{out}");
         let grep = render_logs(&text, &LogsOptions { grep: Some("retry".into()), ..opts() });
         assert!(!grep.contains(secret) && grep.contains("retry"), "{grep}");
+    }
+
+    #[test]
+    fn source_tunnel_reads_cloudflareds_logs_beside_ppm_log_in_time_order() {
+        let ppm = "[2026-12-09T03:00:00.000Z] [INFO] [tunnel] starting\n[2026-12-09T03:00:05.000Z] [INFO] [chat] hello\n";
+        let cf = "2026-12-09T03:00:01Z INF Registered tunnel connection\n";
+        let share = "2026-12-09T03:00:02Z ERR share connector failed password=hunter2\n  retrying\n2026-12-09T03:00:09Z INF up\n";
+        let tunnel = LogsOptions { source: parse_source("tunnel").unwrap(), ..opts() };
+        let out: Vec<String> = render_logs_with(ppm, &[cf, share], &tunnel).lines().map(str::to_owned).collect();
+        assert_eq!(
+            out,
+            [
+                "[2026-12-09T03:00:00.000Z] [INFO] [tunnel] starting",
+                "2026-12-09T03:00:01Z INF Registered tunnel connection",
+                "2026-12-09T03:00:02Z ERR share connector failed password=[REDACTED]",
+                "  retrying",
+                "2026-12-09T03:00:09Z INF up",
+            ]
+        );
+        // Every area: they sit among ppm.log's records; another area: they are not read; no record option: neither.
+        let grep = render_logs_with(ppm, &[cf, share], &LogsOptions { grep: Some("e".into()), ..opts() });
+        assert_eq!(grep.lines().count(), 5, "{grep}");
+        let ai = render_logs_with(ppm, &[cf, share], &LogsOptions { source: parse_source("ai").unwrap(), ..opts() });
+        assert_eq!(ai, "[2026-12-09T03:00:05.000Z] [INFO] [chat] hello");
+        assert_eq!(render_logs_with(ppm, &[cf, share], &opts()), render_logs(ppm, &opts()));
+        let errors = render_logs_with(ppm, &[cf, share], &LogsOptions { level: Some("error"), source: parse_source("tunnel").unwrap(), ..opts() });
+        assert_eq!(errors, "2026-12-09T03:00:02Z ERR share connector failed password=[REDACTED]\n  retrying");
     }
 
     #[test]

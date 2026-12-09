@@ -8,6 +8,7 @@ mod chat_list;
 mod chat_live;
 mod chat_mode;
 mod chat_review;
+mod chat_trace;
 mod console_host;
 mod db;
 mod design;

@@ -26,6 +26,11 @@ pub fn cloudflared_log_path(home: &Path) -> PathBuf {
     home.join("cloudflared.log")
 }
 
+/// The review address's connector log (`supervisor/share_host.rs`): ppm-rs's own, read beside `cloudflared.log`.
+pub fn share_connector_log_path(home: &Path) -> PathBuf {
+    home.join("cloudflared-share.log")
+}
+
 /// `~/…` when under the home folder: what the person would recognise.
 pub fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy().into_owned();
@@ -165,9 +170,11 @@ fn open_streams(home: &Path, from: f64) -> Vec<Stream> {
         }
         streams.push(file_stream(ix, from, true));
     }
-    if let Some(ix) = index_for(&cloudflared_log_path(home), Format::Cloudflared) {
-        if ix.count() > 0 {
-            streams.push(file_stream(ix, from, false));
+    for (path, format) in [(cloudflared_log_path(home), Format::Cloudflared), (share_connector_log_path(home), Format::CloudflaredShare)] {
+        if let Some(ix) = index_for(&path, format) {
+            if ix.count() > 0 {
+                streams.push(file_stream(ix, from, false));
+            }
         }
     }
     if let Ok(rows) = browser::read_rows(home, from, None, 50_000) {
@@ -657,6 +664,30 @@ mod tests {
             reach: None,
             limit: 500.0,
         }
+    }
+
+    #[test]
+    fn the_review_address_connector_log_is_read_with_the_others_under_tunnel() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ppm.log"), "[2026-12-09T04:00:00.000Z] [INFO] [server] up\n").unwrap();
+        std::fs::write(dir.path().join("cloudflared.log"), "2026-12-09T04:00:01Z INF Registered tunnel connection\n").unwrap();
+        std::fs::write(
+            dir.path().join("cloudflared-share.log"),
+            "2026-12-09T04:00:02Z ERR share connector failed token=abcdef123456\n  at retry\n",
+        )
+        .unwrap();
+        let mut q = query_with("", false, false);
+        q.levels = [true, true, true, true];
+        let res = query(dir.path(), &q, &|_| HashMap::new(), &Value::Null);
+        let entries = res["entries"].as_array().unwrap();
+        let share: Vec<&Value> = entries.iter().filter(|e| e["tag"] == "cloudflared-share").collect();
+        assert_eq!(share.len(), 1, "{entries:?}");
+        assert_eq!((share[0]["src"].as_str(), share[0]["lv"].as_str()), (Some("tunnel"), Some("error")));
+        let msg = share[0]["msg"].as_str().unwrap();
+        assert!(msg.contains("share connector failed") && !msg.contains("abcdef123456"), "{msg}");
+        // Its ids are its own: they never name a record of cloudflared.log.
+        let cf = entries.iter().find(|e| e["tag"] == "cloudflared").unwrap();
+        assert!(share[0]["id"].as_str().unwrap().starts_with('s') && cf["id"].as_str().unwrap().starts_with('c'));
     }
 
     #[test]

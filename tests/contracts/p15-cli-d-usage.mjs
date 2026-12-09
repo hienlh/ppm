@@ -2,6 +2,8 @@
 // page, usage error, `-V` and "Did you mean" hint of Commander (14.0.3) must come out of the Rust
 // binary byte for byte (stdout, stderr and exit code), for every family declared in
 // `ppm-server/src/cli/slice_d/`. Nothing here reaches a server: each case ends in Commander.
+import { dropRustOnlyHelp } from "./rust-only-help.mjs";
+
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const strip = (s) => String(s ?? "").replace(ANSI_RE, "");
 
@@ -26,7 +28,9 @@ async function runCli(side, args) {
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
-  return { exitCode, stdout: strip(stdout), stderr: strip(stderr) };
+  // `ppm notify feed` is Rust-only (docs/deviations.md): its help line is left out of what is compared.
+  const page = (t) => (side === "rs" ? dropRustOnlyHelp(strip(t)) : strip(t));
+  return { exitCode, stdout: page(stdout), stderr: page(stderr) };
 }
 
 // The whole command tree of the families, as `ppm … --help` reaches it.
@@ -282,6 +286,21 @@ for (const args of cases) {
     console.error(`FAIL ppm ${args.join(" ")}`);
     console.error(JSON.stringify({ ts, rs }, null, 2));
   }
+}
+
+// `ppm notify feed` is Rust-only (ppm/85, docs/deviations.md): the reference has no such command.
+{
+  const one = (label, ok, detail) => {
+    if (ok) { passed++; console.log(`PASS ${label}`); } else { failed++; console.error(`FAIL ${label}`); console.error(JSON.stringify(detail, null, 2)); }
+  };
+  const ts = await runCli("ts", ["notify", "feed"]);
+  one("the reference has no `notify feed`", ts.exitCode !== 0 && /unknown command 'feed'/.test(ts.stderr), ts);
+  const rs = await runCli("rs", ["notify", "feed"]);
+  one("`notify feed` with nothing sent says so", rs.exitCode === 0 && rs.stdout.includes("No notifications."), rs);
+  const json = await runCli("rs", ["notify", "feed", "--json"]);
+  one("`notify feed --json` prints an empty list", json.exitCode === 0 && json.stdout.trim() === "[]", json);
+  const bad = await runCli("rs", ["notify", "feed", "--limit", "201"]);
+  one("`notify feed --limit 201` is refused", bad.exitCode === 1 && bad.stderr.includes("--limit takes a whole number from 1 to 200"), bad);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

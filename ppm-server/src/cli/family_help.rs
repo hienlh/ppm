@@ -31,6 +31,7 @@ pub(crate) fn status() -> String {
     page(
         Cmd::new("status", "Show PPM daemon status")
             .opt("-a, --all", "Show all PPM and cloudflared processes (including untracked)")
+            .opt("--runs", "Show the server's recent runs: each start, and how it stopped or crashed")
             .opt("--json", "Output as JSON"),
     )
 }
@@ -58,7 +59,7 @@ pub(crate) fn logs() -> String {
             .opt_default("-n, --tail <lines>", "Number of lines to show", "\"50\"")
             .opt("-f, --follow", "Follow log output")
             .opt("-l, --level <level>", "Only this level and above: debug, info, warn, error, fatal")
-            .opt("--source <area>", "Only one area's records: ai, shell, server, ext, files, auto, tunnel")
+            .opt("--source <area>", "Only one area's records: ai, shell, server, ext, files, auto, tunnel (tunnel also reads cloudflared's logs)")
             .opt("--since <time>", "Only records from this time on: an ISO time, or an age like 30m, 2h, 1d")
             .opt("--grep <text>", "Only records that contain this text (any case)")
             .opt("--clear", "Clear log file")
