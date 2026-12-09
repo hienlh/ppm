@@ -9,6 +9,7 @@ pub mod input_queue;
 pub mod locate;
 pub mod protocol;
 pub mod settings;
+pub mod video;
 
 pub use host::WebBrowserState;
 

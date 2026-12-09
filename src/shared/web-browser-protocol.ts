@@ -44,6 +44,10 @@ export type WebBrowserClientMessage =
   | { type: "file.choose"; chooserId: string; uploadIds: string[] }
   | { type: "file.cancel"; chooserId: string }
   | { type: "takeover" }
+  /** This viewer decodes H.264 (WebCodecs) and wants video instead of JPEG, or no longer does. */
+  | { type: "video"; h264: boolean }
+  /** This viewer's decoder lost its place: send a key picture. */
+  | { type: "video.key" }
   | { type: "ai.release" }
   | { type: "ai.return" };
 
@@ -91,6 +95,10 @@ export type WebBrowserServerMessage =
   | { type: "blocked"; url: string; reason: WebBrowserBlockReason }
   | { type: "controller"; isYou: boolean }
   | { type: "ai"; active: boolean; sessionTitle: string | null; heldByUser: boolean }
+  /** Whether this viewer now gets video; `reason` says why not. */
+  | { type: "video.state"; on: boolean; reason?: string; encoder?: string; width?: number; height?: number }
+  /** The coming access units' codec, read from the encoder's SPS: configure the decoder with it. */
+  | { type: "video.config"; codec: string; width: number; height: number }
   | { type: "error"; code: string; message: string };
 
 /** Size caps checked by the parser before anything reaches Chrome. */

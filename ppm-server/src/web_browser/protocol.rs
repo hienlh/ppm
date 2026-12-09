@@ -9,6 +9,9 @@ use std::sync::LazyLock;
 pub const SEARCH_URL: &str = "https://duckduckgo.com/?q=";
 pub const FRAME_HEADER_BYTES: usize = 12;
 pub const FRAME_KIND_JPEG: u8 = 1;
+/// H.264 access units, Annex-B (ppm/90 D); a key unit starts with SPS and PPS.
+pub const FRAME_KIND_VIDEO_KEY: u8 = 3;
+pub const FRAME_KIND_VIDEO_DELTA: u8 = 4;
 
 pub const LIMIT_URL: usize = 8192;
 pub const LIMIT_TEXT: usize = 64 * 1024;
@@ -73,6 +76,10 @@ pub enum ClientMessage {
     FileChoose { chooser_id: String, upload_ids: Vec<String> },
     FileCancel { chooser_id: String },
     Takeover,
+    /// The viewer can decode H.264 (WebCodecs) and wants video, or no longer does.
+    Video { h264: bool },
+    /// The viewer's decoder lost its place: start again from a key picture.
+    VideoKey,
     AiRelease,
     AiReturn,
 }
@@ -139,6 +146,10 @@ pub fn parse_client_message(text: &str) -> Option<ClientMessage> {
         "releaseAll" => Some(ClientMessage::ReleaseAll),
         "clipboard.copyRequest" => Some(ClientMessage::ClipboardCopyRequest),
         "takeover" => Some(ClientMessage::Takeover),
+        "video" => Some(ClientMessage::Video {
+            h264: obj.get("h264")?.as_bool()?,
+        }),
+        "video.key" => Some(ClientMessage::VideoKey),
         "ai.release" => Some(ClientMessage::AiRelease),
         "ai.return" => Some(ClientMessage::AiReturn),
         "tab.open" => match obj.get("url") {
@@ -278,6 +289,18 @@ pub fn encode_picture_frame(seq: u32, css_width: u16, css_height: u16, jpeg: &[u
     out.extend_from_slice(&css_height.to_le_bytes());
     out.extend_from_slice(&[0u8; 3]);
     out.extend_from_slice(jpeg);
+    out
+}
+
+/// An access unit with the picture header: the viewer acks it by `seq` like a JPEG.
+pub fn encode_video_frame(seq: u32, css_width: u16, css_height: u16, is_key: bool, unit: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FRAME_HEADER_BYTES + unit.len());
+    out.push(if is_key { FRAME_KIND_VIDEO_KEY } else { FRAME_KIND_VIDEO_DELTA });
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&css_width.to_le_bytes());
+    out.extend_from_slice(&css_height.to_le_bytes());
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(unit);
     out
 }
 

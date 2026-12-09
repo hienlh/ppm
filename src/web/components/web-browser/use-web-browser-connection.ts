@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { WebBrowserServerMessage, WebBrowserTabInfo, WebBrowserState } from "../../../shared/web-browser-protocol";
 import { WebBrowserClient, type ConnState } from "@/lib/web-browser/web-browser-client";
 import { FrameRenderer } from "@/lib/web-browser/frame-renderer";
+import { VideoRenderer, videoDecodingAvailable, videoPreferred } from "@/lib/web-browser/video-renderer";
 import { PcmAudioPlayer } from "@/lib/web-browser/pcm-audio-player";
 import { copyTextWithGesture, writeClientClipboard } from "@/components/remote-desktop/remote-desktop-clipboard-client";
 
@@ -38,12 +39,14 @@ export interface WebBrowserViewState {
   error: { code: string; message: string } | null;
   maxTabs: number;
   audioAvailable: boolean;
+  /** Whether pictures come as H.264 video, and if not, why (null: never asked). */
+  video: { on: boolean; encoder?: string; reason?: string } | null;
 }
 
 const INITIAL: WebBrowserViewState = {
   conn: "idle", connError: null, browser: null, browserMessage: null, ramMB: null, idleStopAt: null,
   tabs: [], activeTabId: null, isController: true, dialog: null, chooser: null, downloads: [], blocked: null,
-  ai: null, error: null, maxTabs: 4, audioAvailable: false,
+  ai: null, error: null, maxTabs: 4, audioAvailable: false, video: null,
 };
 
 export function useWebBrowserConnection(opts: { mobile: boolean; visible: boolean; muted: boolean }) {
@@ -52,6 +55,7 @@ export function useWebBrowserConnection(opts: { mobile: boolean; visible: boolea
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const clientRef = useRef<WebBrowserClient | null>(null);
   const rendererRef = useRef<FrameRenderer | null>(null);
+  const videoRef = useRef<VideoRenderer | null>(null);
   const audioRef = useRef<PcmAudioPlayer | null>(null);
   const mutedRef = useRef(opts.muted);
   mutedRef.current = opts.muted;
@@ -71,6 +75,10 @@ export function useWebBrowserConnection(opts: { mobile: boolean; visible: boolea
       case "blocked": return patch({ blocked: m });
       case "ai": return patch({ ai: m });
       case "error": return patch({ error: { code: m.code, message: m.message } });
+      case "video.config": return videoRef.current?.configure(m.codec);
+      case "video.state":
+        if (!m.on) videoRef.current?.close();
+        return patch({ video: { on: m.on, encoder: m.encoder, reason: m.reason } });
       case "clipboard.copy":
         void writeClientClipboard(m.text).then((ok) => { if (!ok) copyTextWithGesture(m.text); });
         return;
@@ -83,11 +91,22 @@ export function useWebBrowserConnection(opts: { mobile: boolean; visible: boolea
       onState: (conn, err) => patch({ conn, connError: err ?? null }),
       onMessage,
       onPicture: (f) => rendererRef.current?.push(f),
+      onVideo: (f) => videoRef.current?.push(f),
       onSound: (f) => { if (!mutedRef.current) audioRef.current?.push(f); },
     });
     clientRef.current = client;
     rendererRef.current = new FrameRenderer((seq) => client.send({ type: "frame.ack", seq }));
     rendererRef.current.attach(canvasRef.current);
+    videoRef.current?.close();
+    videoRef.current = new VideoRenderer({
+      ack: (seq) => client.send({ type: "frame.ack", seq }),
+      wantKey: () => client.send({ type: "video.key" }),
+      unsupported: (reason) => {
+        client.send({ type: "video", h264: false });
+        patch({ video: { on: false, reason } });
+      },
+    });
+    videoRef.current.attach(canvasRef.current);
     void client.connect();
   }, [onMessage, patch]);
 
@@ -98,7 +117,8 @@ export function useWebBrowserConnection(opts: { mobile: boolean; visible: boolea
     return () => {
       clientRef.current?.close();
       clientRef.current = null;
-      patch({ conn: "idle" });
+      videoRef.current?.close();
+      patch({ conn: "idle", video: null });
     };
   }, [opts.visible, connect, patch]);
 
@@ -114,6 +134,7 @@ export function useWebBrowserConnection(opts: { mobile: boolean; visible: boolea
     };
     report();
     clientRef.current?.send({ type: "visibility", visible: true });
+    if (videoDecodingAvailable() && videoPreferred()) clientRef.current?.send({ type: "video", h264: true });
     const ro = new ResizeObserver(() => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(report, 150);
@@ -125,6 +146,7 @@ export function useWebBrowserConnection(opts: { mobile: boolean; visible: boolea
   const attachCanvas = useCallback((el: HTMLCanvasElement | null) => {
     canvasRef.current = el;
     rendererRef.current?.attach(el);
+    videoRef.current?.attach(el);
   }, []);
 
   /** Sound needs a gesture to start (autoplay policy); the first tap or click provides it. */

@@ -9,7 +9,7 @@
 import { api } from "@/lib/api-client";
 import { withWsAuth } from "@/lib/ws-auth";
 import type { WebBrowserClientMessage, WebBrowserServerMessage } from "../../../shared/web-browser-protocol";
-import { decodeBinaryFrame, type PictureFrame, type SoundFrame } from "../../../shared/web-browser-binary-frames";
+import { decodeBinaryFrame, type PictureFrame, type SoundFrame, type VideoFrame } from "../../../shared/web-browser-binary-frames";
 
 export type ConnState = "idle" | "connecting" | "open" | "closed" | "error";
 
@@ -17,6 +17,7 @@ export interface WebBrowserClientHandlers {
   onState(state: ConnState, error?: string): void;
   onMessage(msg: WebBrowserServerMessage): void;
   onPicture(frame: PictureFrame): void;
+  onVideo(frame: VideoFrame): void;
   onSound(frame: SoundFrame): void;
 }
 
@@ -65,13 +66,14 @@ export class WebBrowserClient {
       }
       const frame = decodeBinaryFrame(ev.data as ArrayBuffer);
       if (!frame) return;
-      if (frame.kind === 1) {
+      if (frame.kind !== 2) {
         if (this.lastInputAt) {
           const sample = performance.now() - this.lastInputAt;
           this.latencyMs = this.latencyMs === null ? sample : Math.round(this.latencyMs * 0.7 + sample * 0.3);
           this.lastInputAt = 0;
         }
-        this.h.onPicture(frame);
+        if (frame.kind === 1) this.h.onPicture(frame);
+        else this.h.onVideo(frame);
       } else {
         this.h.onSound(frame);
       }
