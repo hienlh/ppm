@@ -11,12 +11,14 @@ beforeAll(() => {
   (globalThis as Record<string, unknown>).EncodedVideoChunk ??= class {
     constructor(readonly init: { type: string; timestamp: number; data: Uint8Array }) {}
     get type() { return this.init.type; }
+    get timestamp() { return this.init.timestamp; }
   };
 });
 
 interface FakeDecoder {
   state: "unconfigured" | "configured" | "closed";
-  chunks: { type: string }[];
+  chunks: { type: string; timestamp: number }[];
+  drawnUpTo: number;
   init: VideoDecoderInit;
   configured?: VideoDecoderConfig;
 }
@@ -26,7 +28,7 @@ function harness(opts: { configureThrows?: boolean } = {}) {
   const events: string[] = [];
   const decoders: FakeDecoder[] = [];
   const factory: DecoderFactory = (init) => {
-    const d: FakeDecoder = { state: "unconfigured", chunks: [], init };
+    const d: FakeDecoder = { state: "unconfigured", chunks: [], drawnUpTo: 0, init };
     decoders.push(d);
     return {
       get state() { return d.state; },
@@ -35,7 +37,10 @@ function harness(opts: { configureThrows?: boolean } = {}) {
         d.configured = c;
         d.state = "configured";
       },
-      decode(chunk: EncodedVideoChunk) { d.chunks.push({ type: (chunk as unknown as { type: string }).type }); },
+      decode(chunk: EncodedVideoChunk) {
+        const c = chunk as unknown as { type: string; timestamp: number };
+        d.chunks.push({ type: c.type, timestamp: c.timestamp });
+      },
       close() { d.state = "closed"; },
     } as unknown as ReturnType<DecoderFactory>;
   };
@@ -44,7 +49,12 @@ function harness(opts: { configureThrows?: boolean } = {}) {
     wantKey: () => events.push("wantKey"),
     unsupported: (why) => events.push("unsupported " + why),
   }, factory);
-  const out = (d: FakeDecoder) => d.init.output({ displayWidth: 2560, displayHeight: 1600, close() {} } as unknown as VideoFrame);
+  /** The decoder outputs the picture of its next undrawn chunk, or of the one `skip` chunks after it. */
+  const out = (d: FakeDecoder, skip = 0) => {
+    d.drawnUpTo += skip;
+    const timestamp = d.chunks[d.drawnUpTo++].timestamp;
+    d.init.output({ timestamp, displayWidth: 2560, displayHeight: 1600, close() {} } as unknown as VideoFrame);
+  };
   return { r, acks, events, decoders, out };
 }
 const unit = (seq: number, isKey: boolean): Unit =>
@@ -62,6 +72,28 @@ it("acks a unit when its picture is drawn, in order", () => {
   h.out(h.decoders[0]);
   expect(h.acks).toEqual([1, 2]);
   expect(h.decoders[0].chunks.map((c) => c.type)).toEqual(["key", "delta"]);
+});
+
+it("a unit that gives no picture is acked with the next picture, so acks never fall behind", () => {
+  const h = harness();
+  h.r.configure("avc1.64002a");
+  h.r.push(unit(1, true));
+  h.r.push(unit(2, false));
+  h.r.push(unit(3, false));
+  h.out(h.decoders[0]);
+  h.out(h.decoders[0], 1); // unit 2 gave no picture
+  expect(h.acks).toEqual([1, 2, 3]);
+});
+
+it("closing (back to JPEG) acks the units still being decoded", () => {
+  const h = harness();
+  h.r.configure("avc1.64002a");
+  h.r.push(unit(1, true));
+  h.r.push(unit(2, false));
+  h.r.close();
+  expect(h.acks).toEqual([1, 2]);
+  h.r.push(unit(3, false));
+  expect(h.acks).toEqual([1, 2, 3]);
 });
 
 it("skips and acks deltas until the first key unit, and anything before configure", () => {

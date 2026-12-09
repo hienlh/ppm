@@ -25,7 +25,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::{mpsc, Notify},
+    sync::Notify,
 };
 
 use crate::media_h264::{self, avc1_codec_string, NAL_TYPE_IDR, NAL_TYPE_SPS};
@@ -68,7 +68,9 @@ fn low_latency_args(encoder: &str) -> Vec<String> {
         "libx264" => &["-tune", "zerolatency"],
         "h264_vaapi" | "h264_qsv" => &["-async_depth", "1"],
         "h264_nvenc" => &["-zerolatency", "1", "-delay", "0"],
-        "h264_videotoolbox" => &["-realtime", "1"],
+        // AMF's default usage ("transcoding") may hold pictures back.
+        "h264_amf" => &["-usage", "ultralowlatency"],
+        // videotoolbox: `encoder_args` already passes `-realtime 1`.
         _ => &[],
     };
     a.iter().map(|s| s.to_string()).collect()
@@ -614,7 +616,13 @@ mod tests {
         assert!(v.contains("-async_depth 1"), "{v}");
         let n = ffmpeg_args("h264_nvenc", 1280, 800).join(" ");
         assert!(n.contains("-zerolatency 1 -delay 0"), "{n}");
+        let amf = ffmpeg_args("h264_amf", 1280, 800).join(" ");
+        assert!(amf.contains("-usage ultralowlatency"), "{amf}");
+        let vt = ffmpeg_args("h264_videotoolbox", 1280, 800).join(" ");
+        assert_eq!(vt.matches("-realtime").count(), 1, "{vt}");
     }
+
+    use tokio::sync::mpsc;
 
     async fn next(rx: &mut mpsc::UnboundedReceiver<VideoOut>) -> Option<VideoOut> {
         tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.ok().flatten()

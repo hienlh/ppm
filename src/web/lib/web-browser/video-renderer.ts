@@ -30,8 +30,8 @@ export class VideoRenderer {
   private decoder: DecoderLike | null = null;
   private codec: string | null = null;
   private seenKey = false;
-  /** Units given to the decoder and not yet drawn, oldest first: their seqs are acked in order. */
-  private pending: number[] = [];
+  /** Units given to the decoder and not yet drawn, oldest first, by the timestamp each was given. */
+  private pending: { ts: number; seq: number }[] = [];
   private canvas: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
   private timestamp = 0;
@@ -61,22 +61,20 @@ export class VideoRenderer {
       return;
     }
     if (unit.isKey) this.seenKey = true;
-    this.pending.push(unit.seq);
+    const ts = (this.timestamp += 16_667);
+    this.pending.push({ ts, seq: unit.seq });
     try {
-      decoder.decode(new EncodedVideoChunk({
-        type: unit.isKey ? "key" : "delta",
-        timestamp: (this.timestamp += 16_667),
-        data: unit.payload,
-      }));
+      decoder.decode(new EncodedVideoChunk({ type: unit.isKey ? "key" : "delta", timestamp: ts, data: unit.payload }));
     } catch (e) {
       this.broken((e as Error)?.message ?? String(e));
     }
   }
 
+  /** Back to JPEG: units still on the way are acked, or the server would count them in flight for good. */
   close(): void {
     this.codec = null;
     this.dropDecoder();
-    this.pending = [];
+    this.ackPending();
   }
 
   private rebuild(): void {
@@ -102,7 +100,10 @@ export class VideoRenderer {
   }
 
   private draw(frame: VideoFrame): void {
-    const seq = this.pending.shift();
+    // A frame acks its own unit and any older one that gave no picture, so a unit the decoder
+    // dropped cannot leave every later ack one behind.
+    const done: number[] = [];
+    while (this.pending.length && this.pending[0].ts <= frame.timestamp) done.push(this.pending.shift()!.seq);
     const canvas = this.canvas;
     if (canvas) {
       if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
@@ -115,7 +116,7 @@ export class VideoRenderer {
       this.drawn++;
     }
     frame.close();
-    if (seq !== undefined) this.hooks.ack(seq);
+    for (const seq of done) this.hooks.ack(seq);
   }
 
   private broken(_reason: string): void {
@@ -126,7 +127,7 @@ export class VideoRenderer {
   private ackPending(): void {
     const seqs = this.pending;
     this.pending = [];
-    for (const seq of seqs) this.hooks.ack(seq);
+    for (const { seq } of seqs) this.hooks.ack(seq);
   }
 
   private dropDecoder(): void {

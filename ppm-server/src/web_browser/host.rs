@@ -24,7 +24,7 @@ use base64::Engine;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc, Mutex,
@@ -39,6 +39,10 @@ use tokio::{
 const CANARY_TIMEOUT: Duration = Duration::from_secs(6);
 const DIALOG_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_IN_FLIGHT_FRAMES: usize = 2;
+/// The same bound for video, which also counts the pictures in the encoder: one more slot, for
+/// the picture being encoded, or encoding time would come out of the frame rate (measured on
+/// loopback: 56 fps with JPEG, 46 with video at 2).
+const MAX_IN_FLIGHT_VIDEO: usize = MAX_IN_FLIGHT_FRAMES + 1;
 /// JPEG quality Chrome is asked for when its pictures are re-encoded as video: high enough that
 /// the second encode does not stack on the first one's artefacts (ppm/90 D).
 const VIDEO_SOURCE_QUALITY: i64 = 90;
@@ -48,6 +52,15 @@ const VIDEO_SOURCE_QUALITY: i64 = 90;
 const REFINE_AFTER: Duration = Duration::from_millis(150);
 const REFINE_PASSES: usize = 2;
 const REFINE_GAP: Duration = Duration::from_millis(40);
+/// Refine passes wait for the link to be idle; past this they are given up.
+const REFINE_TRIES: usize = 50;
+/// A picture handed to the encoder holds a pacer slot until its unit comes out; one with no unit
+/// this long after it went in gives its slot back, so a swallowed picture cannot stall the pacer.
+const VIDEO_STALE_PICTURE: Duration = Duration::from_secs(1);
+/// A viewer whose queue overflowed this many times within `VIDEO_RESTART_WINDOW` (each one a new
+/// encoder and a full key picture) is on a link too slow for video: back to JPEG.
+const VIDEO_RESTART_LIMIT: usize = 3;
+const VIDEO_RESTART_WINDOW: Duration = Duration::from_secs(30);
 pub const MAX_QUEUED_FRAMES: usize = 4;
 const SETTLE_MS: Duration = Duration::from_millis(120);
 
@@ -318,6 +331,8 @@ struct VideoSlot {
     /// Restart the encoder at the next restream: the viewer needs a key picture.
     restart: bool,
     gen: u64,
+    /// When the controller's queue overflowed, newest last (`VIDEO_RESTART_LIMIT`).
+    overflows: VecDeque<Instant>,
 }
 
 struct RunningVideo {
@@ -328,14 +343,57 @@ struct RunningVideo {
     configured: bool,
     dropping_until_key: bool,
     refine: Option<JoinHandle<()>>,
+    /// Pictures in the encoder that hold a pacer slot, oldest first, by when they went in. With
+    /// `-bf 0` each picture gives one unit, in order: the unit takes over its picture's slot.
+    encoding: VecDeque<Instant>,
+    /// Gives back the slots of pictures that never came out (`VIDEO_STALE_PICTURE`).
+    stall_guard: Option<JoinHandle<()>>,
 }
 
 impl Drop for RunningVideo {
     fn drop(&mut self) {
         self.encoder.stop();
-        if let Some(t) = self.refine.take() {
+        for t in [self.refine.take(), self.stall_guard.take()].into_iter().flatten() {
             t.abort();
         }
+    }
+}
+
+/// Gives back the pacer slots of pictures in the encoder for longer than `VIDEO_STALE_PICTURE`.
+fn release_stale_pictures(encoding: &mut VecDeque<Instant>, pacer: &mut PacerState, now: Instant) -> usize {
+    let mut n = 0;
+    while encoding.front().is_some_and(|t| now.duration_since(*t) >= VIDEO_STALE_PICTURE) {
+        encoding.pop_front();
+        n += 1;
+    }
+    pacer.in_flight = pacer.in_flight.saturating_sub(n);
+    n
+}
+
+/// What a unit out of the encoder asks for once the lock is released.
+enum UnitAfter {
+    Nothing,
+    /// A slot was given back without a viewer ack.
+    MaybeAck,
+    Restart,
+    GiveUp(String, usize),
+}
+
+/// The refine pass's answer.
+enum Refine {
+    Pushed,
+    Busy,
+    Gone,
+}
+
+impl Inner {
+    /// Stops the running encoder; the slots its pictures held go back to the pacer.
+    fn take_video(&mut self) -> Option<RunningVideo> {
+        let run = self.video.running.take();
+        if let Some(r) = &run {
+            self.pacer.in_flight = self.pacer.in_flight.saturating_sub(r.encoding.len());
+        }
+        run
     }
 }
 
@@ -677,7 +735,7 @@ impl WebBrowserState {
             g.video.wanted.remove(viewer_id);
             g.video.failed.remove(viewer_id);
             if g.video.running.as_ref().is_some_and(|r| r.viewer_id == viewer_id) {
-                g.video.running = None;
+                drop(g.take_video());
             }
             g.last_visible_at = now_ms();
             if g.controller_id.as_deref() == Some(viewer_id) {
@@ -1793,7 +1851,7 @@ impl WebBrowserState {
                 .and_then(|id| g.viewers.get(id))
                 .cloned()
             else {
-                g.video.running = None;
+                drop(g.take_video());
                 return false;
             };
             let keep = !force
@@ -1807,7 +1865,7 @@ impl WebBrowserState {
             }
             g.video.restart = false;
             g.video.gen += 1;
-            (viewer, g.video.running.take())
+            (viewer, g.take_video())
         };
         drop(old);
         let gen = self.inner.lock().unwrap().video.gen;
@@ -1845,6 +1903,8 @@ impl WebBrowserState {
                 configured: false,
                 dropping_until_key: false,
                 refine: None,
+                encoding: VecDeque::new(),
+                stall_guard: None,
             });
         }
         viewer.send_json(&json!({
@@ -1858,7 +1918,7 @@ impl WebBrowserState {
     }
 
     fn stop_video(&self) {
-        let old = self.inner.lock().unwrap().video.running.take();
+        let old = self.inner.lock().unwrap().take_video();
         drop(old);
     }
 
@@ -1868,7 +1928,7 @@ impl WebBrowserState {
             let mut g = self.inner.lock().unwrap();
             g.video.failed.insert(viewer_id.to_string());
             let old = if g.video.running.as_ref().is_some_and(|r| r.viewer_id == viewer_id) {
-                g.video.running.take()
+                g.take_video()
             } else {
                 None
             };
@@ -1882,29 +1942,97 @@ impl WebBrowserState {
     }
 
     /// A Chrome picture for the controller's encoder; false when the controller gets JPEG.
+    ///
+    /// The picture holds a pacer slot from now until its unit is acked by the viewer, so Chrome
+    /// is acked only while pictures in the encoder plus units on the way number fewer than
+    /// `MAX_IN_FLIGHT_VIDEO`.
     fn video_picture(&self, controller_id: &str, sid: &str, chrome_session: i64, jpeg: &[u8]) -> bool {
         let mut g = self.inner.lock().unwrap();
-        let Some(run) = g.video.running.as_mut().filter(|r| r.viewer_id == controller_id) else {
+        let inner = &mut *g;
+        let Some(run) = inner.video.running.as_mut().filter(|r| r.viewer_id == controller_id) else {
             return false;
         };
-        let encoder = run.encoder.clone();
-        encoder.push(jpeg.to_vec());
-        let jpeg = jpeg.to_vec();
+        let pushed = run.encoder.push(jpeg.to_vec());
+        if pushed {
+            run.encoding.push_back(Instant::now());
+            self.guard_stalls(run);
+        }
         if let Some(t) = run.refine.take() {
             t.abort();
         }
+        let me = self.clone();
+        let (gen, jpeg) = (run.gen, jpeg.to_vec());
         run.refine = Some(tokio::spawn(async move {
             tokio::time::sleep(REFINE_AFTER).await;
-            for _ in 0..REFINE_PASSES {
-                encoder.push(jpeg.clone());
+            let mut passes = 0;
+            for _ in 0..REFINE_TRIES {
+                match me.refine_picture(gen, &jpeg) {
+                    Refine::Gone => return,
+                    Refine::Pushed => passes += 1,
+                    Refine::Busy => {}
+                }
+                if passes == REFINE_PASSES {
+                    return;
+                }
                 tokio::time::sleep(REFINE_GAP).await;
             }
         }));
-        if g.pacer.session_id.as_deref() == Some(sid) {
-            // In flight counts access units sent (`on_video_out`), not pictures handed to ffmpeg.
-            g.pacer.note_chrome_frame(false, chrome_session);
+        if inner.pacer.session_id.as_deref() == Some(sid) {
+            inner.pacer.note_chrome_frame(pushed, chrome_session);
+        } else if pushed {
+            inner.pacer.in_flight += 1;
         }
         true
+    }
+
+    /// One refine pass: the last picture again, only while nothing is on the way, so a slow
+    /// link is not given more to carry.
+    fn refine_picture(&self, gen: u64, jpeg: &[u8]) -> Refine {
+        let mut g = self.inner.lock().unwrap();
+        let inner = &mut *g;
+        let Some(run) = inner.video.running.as_mut().filter(|r| r.gen == gen) else {
+            return Refine::Gone;
+        };
+        if inner.pacer.in_flight > 0 || !run.encoder.push(jpeg.to_vec()) {
+            return Refine::Busy;
+        }
+        run.encoding.push_back(Instant::now());
+        inner.pacer.in_flight += 1;
+        self.guard_stalls(run);
+        Refine::Pushed
+    }
+
+    fn guard_stalls(&self, run: &mut RunningVideo) {
+        if run.stall_guard.is_some() {
+            return;
+        }
+        let me = self.clone();
+        let gen = run.gen;
+        run.stall_guard = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(VIDEO_STALE_PICTURE).await;
+                let (released, more) = {
+                    let mut g = me.inner.lock().unwrap();
+                    let inner = &mut *g;
+                    let Some(run) = inner.video.running.as_mut().filter(|r| r.gen == gen) else {
+                        return;
+                    };
+                    let n = release_stale_pictures(&mut run.encoding, &mut inner.pacer, Instant::now());
+                    let more = !run.encoding.is_empty();
+                    if !more {
+                        run.stall_guard = None;
+                    }
+                    (n, more)
+                };
+                if released > 0 {
+                    log_warn!("web-browser", "video: {released} picture(s) gave no unit within 1 s");
+                    me.pacer_maybe_ack();
+                }
+                if !more {
+                    return;
+                }
+            }
+        }));
     }
 
     fn on_video_out(&self, gen: u64, out: VideoOut) {
@@ -1940,43 +2068,77 @@ impl WebBrowserState {
                 }
             }
             VideoOut::Unit { bytes, is_key } => {
-                let need_key = {
+                let after = {
                     let mut g = self.inner.lock().unwrap();
-                    let vp = g.viewport;
-                    let Some(viewer) = g
-                        .video
-                        .running
-                        .as_ref()
-                        .filter(|r| r.gen == gen)
-                        .and_then(|r| g.viewers.get(&r.viewer_id))
-                        .cloned()
-                    else {
+                    let inner = &mut *g;
+                    let vp = inner.viewport;
+                    let Some(r) = inner.video.running.as_mut().filter(|r| r.gen == gen) else {
                         return;
                     };
-                    let Some(r) = g.video.running.as_mut() else { return };
-                    if !r.configured || (r.dropping_until_key && !is_key) {
+                    let Some(viewer) = inner.viewers.get(&r.viewer_id).cloned() else {
                         return;
-                    }
-                    if is_key {
-                        r.dropping_until_key = false;
-                    }
-                    let seq = self.frame_seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-                    let w = vp.css_width.clamp(0, 65535) as u16;
-                    let h = vp.css_height.clamp(0, 65535) as u16;
-                    if viewer.send_binary(encode_video_frame(seq, w, h, is_key, &bytes)) {
-                        g.pacer.in_flight += 1;
-                        false
+                    };
+                    // The unit takes over its picture's slot; one with no picture behind it (the
+                    // doubled first, or one whose slot went stale) takes a slot once sent.
+                    let held = r.encoding.pop_front().is_some();
+                    if !r.configured || (r.dropping_until_key && !is_key) {
+                        if held {
+                            inner.pacer.in_flight = inner.pacer.in_flight.saturating_sub(1);
+                            UnitAfter::MaybeAck
+                        } else {
+                            UnitAfter::Nothing
+                        }
                     } else {
-                        // The viewer's queue is full: a lost delta breaks every picture after
-                        // it, so nothing more until a new key picture.
-                        r.dropping_until_key = true;
-                        g.video.restart = true;
-                        true
+                        if is_key {
+                            r.dropping_until_key = false;
+                        }
+                        let seq = self.frame_seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+                        let w = vp.css_width.clamp(0, 65535) as u16;
+                        let h = vp.css_height.clamp(0, 65535) as u16;
+                        if viewer.send_binary(encode_video_frame(seq, w, h, is_key, &bytes)) {
+                            if !held {
+                                inner.pacer.in_flight += 1;
+                            }
+                            UnitAfter::Nothing
+                        } else {
+                            // The viewer's queue is full: a lost delta breaks every picture after
+                            // it, so nothing more until a new key picture.
+                            if held {
+                                inner.pacer.in_flight = inner.pacer.in_flight.saturating_sub(1);
+                            }
+                            r.dropping_until_key = true;
+                            let now = Instant::now();
+                            let overflows = &mut inner.video.overflows;
+                            while overflows.front().is_some_and(|t| now.duration_since(*t) > VIDEO_RESTART_WINDOW) {
+                                overflows.pop_front();
+                            }
+                            overflows.push_back(now);
+                            if overflows.len() > VIDEO_RESTART_LIMIT {
+                                let n = overflows.len();
+                                overflows.clear();
+                                UnitAfter::GiveUp(r.viewer_id.clone(), n)
+                            } else {
+                                inner.video.restart = true;
+                                UnitAfter::Restart
+                            }
+                        }
                     }
                 };
-                if need_key {
-                    let me = self.clone();
-                    tokio::spawn(async move { me.restream_inner(false).await });
+                match after {
+                    UnitAfter::Nothing => {}
+                    UnitAfter::MaybeAck => self.pacer_maybe_ack(),
+                    UnitAfter::Restart => {
+                        let me = self.clone();
+                        tokio::spawn(async move { me.restream_inner(false).await });
+                    }
+                    UnitAfter::GiveUp(id, n) => {
+                        self.video_failed(
+                            &id,
+                            &format!("the connection is too slow for video ({n} overflows in 30 s)"),
+                        );
+                        let me = self.clone();
+                        tokio::spawn(async move { me.restream().await });
+                    }
                 }
             }
         }
@@ -1991,7 +2153,8 @@ impl WebBrowserState {
             if g.pacer.chrome_unacked == 0 {
                 return;
             }
-            if g.pacer.in_flight >= MAX_IN_FLIGHT_FRAMES {
+            let limit = if g.video.running.is_some() { MAX_IN_FLIGHT_VIDEO } else { MAX_IN_FLIGHT_FRAMES };
+            if g.pacer.in_flight >= limit {
                 g.pacer.link.on_viewer_limited(now_ms());
                 if g.pacer.input_pending {
                     g.pacer.held_since_input = true;
@@ -2849,4 +3012,26 @@ pub(crate) fn code_to_vk(code: &str) -> Option<u32> {
         "Quote" => 0xde,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod video_slot_tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_with_no_unit_gives_its_slot_back_after_a_second() {
+        let t0 = Instant::now();
+        let mut pacer = PacerState { in_flight: 2, ..Default::default() };
+        let mut encoding: VecDeque<Instant> = [t0, t0 + Duration::from_millis(600)].into();
+        assert_eq!(release_stale_pictures(&mut encoding, &mut pacer, t0 + Duration::from_millis(900)), 0);
+        assert_eq!(pacer.in_flight, 2);
+        assert_eq!(release_stale_pictures(&mut encoding, &mut pacer, t0 + VIDEO_STALE_PICTURE), 1);
+        assert_eq!((pacer.in_flight, encoding.len()), (1, 1));
+        assert_eq!(release_stale_pictures(&mut encoding, &mut pacer, t0 + Duration::from_secs(5)), 1);
+        assert_eq!((pacer.in_flight, encoding.len()), (0, 0));
+        // Never below zero, whatever was reset under it.
+        encoding.push_back(t0);
+        assert_eq!(release_stale_pictures(&mut encoding, &mut pacer, t0 + Duration::from_secs(5)), 1);
+        assert_eq!(pacer.in_flight, 0);
+    }
 }

@@ -10,6 +10,9 @@
 //   3. A page at rest is sharp: the last decoded picture, once scrolling stopped, matches the JPEG
 //      picture of the same spot (PSNR >= MIN_PSNR dB). A pipeline that held a picture back would
 //      show an earlier scroll position here and fail.
+//   5. A slow link (SLOW_MBIT down, SLOW_RTT_MS round trip, through a throttling proxy): scrolling
+//      as video keeps pictures coming (>= SLOW_MIN_FPS) with at most 3 encoder restarts and no
+//      gap over 2 s, or video gives up for "too slow"; the same scroll as JPEG is measured beside it.
 //
 //   PPM_RS_BINARY=<ppm-server> PORT=<free odd port> node tests/e2e/web-browser-video-e2e.mjs <out dir>
 //
@@ -20,6 +23,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createTcpServer, connect as tcpConnect } from "node:net";
 import { join, resolve } from "node:path";
 
 const out = resolve(process.argv[2] ?? assert.fail("out dir"));
@@ -29,6 +33,9 @@ assert.ok(port % 2 === 1 && ![3210, 8080, 8081, 8291, 3291].includes(port), "an 
 const binary = need("PPM_RS_BINARY");
 const MIN_FPS = Number(process.env.MIN_FPS ?? 28);
 const MIN_PSNR = Number(process.env.MIN_PSNR ?? 30);
+const SLOW_MBIT = Number(process.env.SLOW_MBIT ?? 5);
+const SLOW_RTT_MS = Number(process.env.SLOW_RTT_MS ?? 80);
+const SLOW_MIN_FPS = Number(process.env.SLOW_MIN_FPS ?? 5);
 const home = join(out, "home"), rsHome = join(out, "rust");
 for (const d of [home, rsHome]) mkdirSync(d, { recursive: true });
 const env = { PATH: process.env.PATH, HOME: home, PPM_RS_HOME: rsHome, PPM_RS_PORT: String(port), TMPDIR: process.env.TMPDIR ?? "/tmp" };
@@ -128,6 +135,35 @@ try {
   console.log(JSON.stringify({ case: "still page, video vs JPEG", psnrDb: psnr, jpegSize: j2.pictures.at(-1).size }));
   assert.ok(psnr >= MIN_PSNR, `still picture PSNR ${psnr} dB, below ${MIN_PSNR}`);
 
+  // 5. A slow link.
+  const proxy = await slowLink(SLOW_MBIT, SLOW_RTT_MS);
+  const link = SLOW_MBIT + " Mbit/s, " + SLOW_RTT_MS + " ms";
+  const sv = await viewer(true, proxy.port);
+  await sv.waitUnits(1, 15_000);
+  await sleep(1500);
+  const configs0 = sv.count((m) => m.type === "video.config");
+  const slow = await sv.scroll(10_000);
+  await sleep(3000);
+  const restarts = sv.count((m) => m.type === "video.config") - configs0;
+  const off = sv.texts.find((m) => m.type === "video.state" && !m.on);
+  console.log(JSON.stringify({ case: "scroll as video, " + link, ...slow, restarts, off: off?.reason ?? null }));
+  sv.close();
+  await sleep(500);
+  const sj = await viewer(false, proxy.port);
+  await sj.waitPictures(1, 15_000);
+  await sleep(1500);
+  const slowJpeg = await sj.scroll(10_000);
+  console.log(JSON.stringify({ case: "scroll as JPEG, " + link, ...slowJpeg }));
+  sj.close();
+  proxy.close();
+  if (off) {
+    assert.match(off.reason, /too slow/, "video stopped for another reason");
+  } else {
+    assert.ok(restarts <= 3, restarts + " encoder restarts on a slow link");
+    assert.ok(slow.fps >= SLOW_MIN_FPS, "slow-link video: " + slow.fps + " units/s, below " + SLOW_MIN_FPS);
+    assert.ok(slow.maxGapMs <= 2000, "slow-link video: a " + slow.maxGapMs + " ms gap");
+  }
+
   await fetch(base + "/api/web-browser/stop", { method: "POST", headers: H, body: "{}" });
   console.log("PASS web-browser-video");
 } catch (e) {
@@ -183,9 +219,9 @@ function psnrDb(a, b) {
   return m[1] === "inf" ? 99 : Number(m[1]);
 }
 
-async function viewer(video) {
+async function viewer(video, viaPort = port) {
   const sess = await (await fetch(base + "/api/web-browser/session", { method: "POST", headers: H, body: "{}" })).json();
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/web-browser?token=${token}`);
+  const ws = new WebSocket(`ws://127.0.0.1:${viaPort}/ws/web-browser?token=${token}`);
   ws.binaryType = "arraybuffer";
   const texts = [], units = [], pictures = [];
   ws.addEventListener("message", (ev) => {
@@ -213,7 +249,8 @@ async function viewer(video) {
     while (!pred()) { assert.ok(performance.now() < end, "timed out waiting for " + what); await sleep(50); }
   };
   return {
-    units, pictures,
+    units, pictures, texts,
+    count: (pred) => texts.filter(pred).length,
     waitText: async (pred, ms) => { await waitFor(() => texts.some(pred), ms, "a message"); return texts.find(pred); },
     waitUnits: (n, ms) => waitFor(() => units.length >= n, ms, n + " units"),
     waitPictures: (n, ms) => waitFor(() => pictures.length >= n, ms, n + " pictures"),
@@ -228,7 +265,10 @@ async function viewer(video) {
       const cpuPct = Math.round(((treeCpuSeconds(server.pid) - cpu0) / secs) * 100);
       const run = list.slice(from);
       const bytes = run.reduce((n, f) => n + f.bytes, 0);
+      let maxGapMs = 0;
+      for (let i = 1; i < run.length; i++) maxGapMs = Math.max(maxGapMs, run[i].t - run[i - 1].t);
       return {
+        maxGapMs: Math.round(maxGapMs),
         fps: +(run.length / secs).toFixed(1),
         mbitPerSec: +((bytes * 8) / secs / 1e6).toFixed(1),
         kbPerFrame: +(bytes / Math.max(1, run.length) / 1024).toFixed(1),
@@ -238,6 +278,36 @@ async function viewer(video) {
     },
     close: () => ws.close(),
   };
+}
+
+/**
+ * A TCP proxy to the server that carries server-to-viewer bytes at `mbit` Mbit/s and delays each
+ * direction by half of `rttMs`. It stops reading from the server while it holds more than 64 KB,
+ * so the server's socket fills as it would on a real slow link.
+ */
+function slowLink(mbit, rttMs) {
+  const bytesPerMs = (mbit * 1e6) / 8 / 1000;
+  const half = rttMs / 2;
+  const srv = createTcpServer((client) => {
+    const up = tcpConnect(port, "127.0.0.1");
+    client.on("data", (d) => setTimeout(() => up.write(d), half));
+    let held = 0, busyUntil = 0;
+    up.on("data", (d) => {
+      held += d.length;
+      if (held > 65536) up.pause();
+      const now = performance.now();
+      busyUntil = Math.max(busyUntil, now) + d.length / bytesPerMs;
+      setTimeout(() => {
+        held -= d.length;
+        if (held <= 65536) up.resume();
+        if (!client.destroyed) client.write(d);
+      }, busyUntil - now + half);
+    });
+    const end = () => { client.destroy(); up.destroy(); };
+    client.on("close", end); up.on("close", end);
+    client.on("error", end); up.on("error", end);
+  });
+  return new Promise((r) => srv.listen(0, "127.0.0.1", () => r({ port: srv.address().port, close: () => srv.close() })));
 }
 
 /** CPU seconds used so far by `root` and everything under it (server, Chrome, ffmpeg). Linux only. */
