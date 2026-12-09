@@ -1,7 +1,7 @@
 /**
  * Small, unobtrusive fps/KB-per-s/resolution overlay — shared by the desktop floating window
- * (`remote-desktop-window-content.tsx`) and the mobile full-screen viewer
- * (`remote-desktop-mobile-view.tsx`), and by the console host's page. Whether it shows is passed
+ * and the full-screen sheet (`remote-desktop-ppm-viewer.tsx`, either screen), and by the console
+ * host's page. Whether it shows is passed
  * in (`visible`): this package never reads an app's settings store itself.
  *
  * Polls the connection/decoder's ref-backed counters at ~2Hz — not a render dependency on every

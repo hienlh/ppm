@@ -7,3 +7,6 @@
 @source ".";
 @source "../remote-viewer";
 @source "../components/ui";
+/* The rule-3 control sizes the viewer takes by name: without it a phone-only class such as an icon
+   button's `max-md:h-[22px]` is never generated here and the button keeps its desktop size. */
+@source "../lib/control-size.ts";

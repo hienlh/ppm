@@ -75,6 +75,7 @@ export const authChallenge = (th: Bytes) => sha256(labelled(LABELS.auth, th));
 
 const USER_HANDLE_LABEL = LABELS.userHandle;
 const CONFIRM_LABEL = LABELS.confirm;
+const ENROLL_CODE_CONFIRM_LABEL = LABELS.enrollCodeConfirm;
 
 /** Surfaces where, on the relay, every action needs its own fingerprint confirmation. */
 export const SENSITIVE_SURFACES: ReadonlySet<SurfaceKind> = new Set(SENSITIVE_SURFACE_LIST);
@@ -83,6 +84,19 @@ export const SENSITIVE_SURFACES: ReadonlySet<SurfaceKind> = new Set(SENSITIVE_SU
 export type ConfirmChallengeMsg = Extract<ServiceMsg, { t: "confirm-challenge" }>;
 export type ConfirmedMsg = Extract<ServiceMsg, { t: "confirmed" }>;
 export type ConfirmViewerMsg = Extract<ViewerMsg, { t: "confirm-begin" | "confirm" }>;
+/** The relay's scan before a relay enrollment code. */
+export type EnrollCodeChallengeMsg = Extract<ServiceMsg, { t: "enroll-code-challenge" }>;
+
+/**
+ * The WebAuthn challenge a relay session signs to be given one enrollment code: bound to this
+ * connection (`th`), this session, the request's number and its single-use nonce, so neither the
+ * sign-in nor an earlier request's scan answers it.
+ */
+export async function enrollCodeChallenge(th: Bytes, sessionId: string, n: number, nonce: string): Promise<Bytes> {
+  const counter = new Uint8Array(4);
+  new DataView(counter.buffer).setUint32(0, n);
+  return sha256(labelled(ENROLL_CODE_CONFIRM_LABEL, concatBytes(th, fromBase64Url(sessionId), counter, fromBase64Url(nonce))));
+}
 
 /**
  * The WebAuthn challenge for one confirmation, bound to this connection (`th`), this session,
@@ -112,20 +126,7 @@ async function hmac(key: Bytes, data: Bytes): Promise<Bytes> {
 
 // ---- enrolment code ------------------------------------------------------------------------------
 
-const CROCKFORD = /^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{12}$/;
-
-/** What was typed, as the 12-character code; null when it cannot be one. Non-ASCII is refused
- *  before upper-casing, because some letters upper-case *into* ASCII (`ı` becomes `I`). */
-export function normalizeEnrollCode(typed: string): string | null {
-  if (/[^\x20-\x7e]/.test(typed)) return null;
-  const code = typed.toUpperCase().replace(/[-\s]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
-  return CROCKFORD.test(code) ? code : null;
-}
-
-/** `XXXX-XXXX-XXXX`, the way the installer shows it. */
-export function formatEnrollCode(code: string): string {
-  return code.replace(/(.{4})(?=.)/g, "$1-");
-}
+export { formatEnrollCode, normalizeEnrollCode } from "./enroll-code-format";
 
 export async function enrollCodeKey(code: string, th: Bytes): Promise<Bytes> {
   return hkdf32(encoder.encode(code), th, LABELS.enrollCode);
@@ -272,7 +273,7 @@ export function isValidViewerMessage(msg: unknown): msg is ViewerMsg {
       return onlyKeys(o, ["ticketId", "proof"]) && b64u(o.ticketId) && b64u(o.proof);
     case "input":
       return onlyKeys(o, ["e"]) && validInput(o.e);
-    case "confirm":
+    case "confirm": case "enroll-code-confirm":
       return onlyKeys(o, ["n", "credId", "authenticatorData", "clientDataJSON", "signature"]) && int(o.n) && (o.n as number) >= 1
         && b64u(o.credId) && b64u(o.authenticatorData) && b64u(o.clientDataJSON) && b64u(o.signature);
     case "sas": case "lock": case "clipboard-pull": case "keyframe": case "enroll-code-request": case "confirm-begin":
@@ -304,7 +305,7 @@ export function isValidViewerMessage(msg: unknown): msg is ViewerMsg {
 const SERVICE_TAGS = new Set([
   "challenge", "bye", "enroll-options", "enrolled", "session", "displays", "surface", "blocked", "control",
   "quality", "audio", "privacy", "clipboard", "stats", "resume-ticket", "enroll-code", "pong",
-  "confirm-challenge", "confirmed", "cursor",
+  "confirm-challenge", "confirmed", "cursor", "enroll-code-challenge",
 ]);
 
 /** A shape check on what the service sent: tag known, and the fields the viewer reads typed. */
@@ -334,6 +335,7 @@ export function isServiceMessage(msg: unknown): msg is ServiceMsg | ConfirmChall
     case "resume-ticket": return b64u(o.ticketId) && b64u(o.secret) && num(o.expiresInMs);
     case "enroll-code": return typeof o.code === "string";
     case "pong": return int(o.n);
+    case "enroll-code-challenge": return int(o.n) && b64u(o.nonce) && num(o.windowMs);
     case "confirm-challenge":
       return int(o.n) && b64u(o.nonce) && typeof o.surface === "string" && num(o.windowMs)
         && (o.process === undefined || o.process === null || typeof o.process === "string");

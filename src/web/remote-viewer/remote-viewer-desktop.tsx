@@ -5,7 +5,7 @@
  * (`remote-viewer-contract.ts`), so nothing here knows which transport carries the picture.
  */
 import { useMemo, useState, type ReactNode } from "react";
-import { RotateCw, MonitorX } from "@/lib/icons";
+import { RotateCw, MonitorX, Hand } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { useRemoteInputCapture } from "./use-remote-input-capture";
 import { RemoteDesktopStatsOverlay } from "./remote-desktop-stats-overlay";
@@ -16,6 +16,7 @@ import { useRemoteDesktopRecorder } from "./use-remote-desktop-recorder";
 import { saveCanvasScreenshot } from "./remote-desktop-recording";
 import { RemoteDesktopCustomQualityDialog } from "./remote-desktop-custom-quality-dialog";
 import { RemoteDesktopInputBlockedBar } from "./remote-desktop-input-blocked-bar";
+import { RemoteDesktopSecureScreenPanel } from "./remote-desktop-secure-screen-panel";
 import type { RemoteViewerConnection, RemoteViewerHost, RemoteViewerSettings } from "./remote-viewer-contract";
 
 export interface RemoteViewerDesktopProps {
@@ -27,17 +28,20 @@ export interface RemoteViewerDesktopProps {
   inputEnabled?: boolean;
   /** Rendered last inside the viewer's root, over the picture (badges, notices). */
   overlays?: ReactNode;
+  /** Switches this device to the touch screen; offered in the settings menu when given
+   *  (`useViewerScreenSwitch` gives it only on a device with a touch screen). */
+  onUseTouchControls?: () => void;
 }
 
 export function RemoteViewerDesktop({
-  canvasRef, connection, settings, host, inputEnabled = true, overlays,
+  canvasRef, connection, settings, host, inputEnabled = true, overlays, onUseTouchControls,
 }: RemoteViewerDesktopProps) {
   const {
     connState, decoderStatus, sendMessage, reconnect,
     getFrameCount, getTotalBytes, frameSize, quality, setQuality, setCustomQuality,
     showCursor, setShowCursor, codec, setCodec, audioOn, setAudioOn, getAudioTracks,
     privacyOn, privacyError, setPrivacyOn,
-    hostModeId, hostOriginalModeId, resolutionError, setHostMode, inputBlocked,
+    hostModeId, hostOriginalModeId, resolutionError, setHostMode, inputBlocked, secureScreen,
     pendingHostClipboard, clearHostClipboard, sendClipboard, requestHostClipboard,
   } = connection;
   const { viewStyle, customScale, clipboardSync } = settings;
@@ -65,6 +69,14 @@ export function RemoteViewerDesktop({
   const cssSize = canvasCssSize(viewStyle, customScale, frameSize);
 
   const overlayMessage = viewerOverlayMessage(connection);
+
+  // The host's own items, then the switch to the touch screen (last: it leaves this screen).
+  const menuActions = useMemo(() => [
+    ...(host.menuActions ?? []),
+    ...(onUseTouchControls
+      ? [{ id: "touch-controls", label: "Use touch controls", icon: <Hand className="size-3.5" />, onSelect: onUseTouchControls }]
+      : []),
+  ], [host.menuActions, onUseTouchControls]);
 
   return (
     <div
@@ -120,7 +132,7 @@ export function RemoteViewerDesktop({
         showCursor={showCursor}
         onSetShowCursor={setShowCursor}
         cursorToggle={host.cursorToggle !== false}
-        menuActions={host.menuActions}
+        menuActions={menuActions}
         onPrivacyUnavailable={host.onPrivacyUnavailable}
         menuNote={host.menuNote}
         audioOn={audioOn}
@@ -141,6 +153,7 @@ export function RemoteViewerDesktop({
         onToggleStats={settings.toggleStats}
       />
       <RemoteDesktopInputBlockedBar blocked={inputBlocked} />
+      <RemoteDesktopSecureScreenPanel active={secureScreen} />
       {/* Only after a real paste attempt: a host with no clipboard tool is not worth a warning
           until the user actually reaches for it. */}
       <RemoteDesktopClipboardNotice

@@ -6,12 +6,13 @@
  * in-progress login; Settings → Remote Access → Public link is the permanent
  * re-entry point, so nothing is lost.
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { X } from "@/lib/icons";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { useNamedTunnelSetup } from "./use-named-tunnel-setup";
 import { NamedTunnelSetupContent } from "./named-tunnel-setup-content";
+import { useFirstRunPopupStore } from "@/stores/first-run-popup-store";
 
 export function NamedTunnelSetupPopup() {
   const t = useNamedTunnelSetup();
@@ -19,6 +20,12 @@ export function NamedTunnelSetupPopup() {
   const [closedByUser, setClosedByUser] = useState(false);
 
   const visible = t.step.k !== "hidden" && !closedByUser;
+  // The guided tour waits while this is open, so the two never stack.
+  const setOpen = useFirstRunPopupStore((s) => s.setTunnelSetupOpen);
+  useEffect(() => {
+    setOpen(visible);
+    return () => setOpen(false);
+  }, [visible, setOpen]);
   if (!visible) return null;
 
   const handleClose = () => setClosedByUser(true);
