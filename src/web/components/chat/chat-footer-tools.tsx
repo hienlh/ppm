@@ -187,7 +187,6 @@ export function ChatFooterTools({
   const windowTitle = (label: string, pct: number | null, resetsAt: string | null) => {
     if (pct == null) return null;
     const reset = formatResetCountdown(resetsAt);
-    if (isAntigravity) return `${label} ${100 - pct}% left${reset ? ` (refills ${reset})` : ""}`;
     return `${label} ${pct}%${reset ? ` (resets ${reset})` : ""}`;
   };
   const ringTitle = [
@@ -230,8 +229,8 @@ export function ChatFooterTools({
               data-usage-ring=""
               className={cn(FOOTER_GHOST, "gap-2 px-2 @max-[420px]/chat:gap-1.5 @max-[420px]/chat:px-1 max-md:gap-1.5 max-md:px-1", usageHidden)}
             >
-              <UsageWindow label="5h" pct={fiveHourPct} left={isAntigravity} />
-              <UsageWindow label="Wk" pct={weekPct} left={isAntigravity} />
+              <UsageWindow label="5h" pct={fiveHourPct} />
+              <UsageWindow label="Wk" pct={weekPct} />
             </button>
             <span aria-hidden="true" data-usage-divider="" className={cn("mx-0.5 h-3.5 w-px shrink-0 bg-border", usageHidden)} />
           </>

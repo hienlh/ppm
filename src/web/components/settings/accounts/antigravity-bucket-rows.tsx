@@ -1,7 +1,7 @@
 /**
  * An Antigravity account's quota, laid out as the Antigravity app lays it out: each model group
  * (Gemini; Claude and GPT) with its weekly window and then its five-hour window, each saying what
- * is LEFT and when it refills. A window not yet started shows no refill time, as in the app.
+ * is USED (as Claude's and Codex's rows do) and when it refills. A window not yet started shows no refill time, as in the app.
  */
 import type { UsageInfo } from "../../../../types/chat";
 import { currentAntigravityUsage } from "@/lib/antigravity-usage-view";
@@ -24,17 +24,17 @@ export function AntigravityBucketRows({ usage: read, showUnread }: {
     <>
       {unread && showUnread ? (
         <>
-          <AccountUsageBar label="Gemini · Weekly" pct={null} remaining />
-          <AccountUsageBar label="Gemini · 5-Hour" pct={null} remaining />
+          <AccountUsageBar label="Gemini · Weekly" pct={null} />
+          <AccountUsageBar label="Gemini · 5-Hour" pct={null} />
         </>
       ) : (
         <>
-          <AccountBucketRow label="Gemini · Weekly" bucket={usage.weekly} remaining />
-          <AccountBucketRow label="Gemini · 5-Hour" bucket={usage.session} remaining />
+          <AccountBucketRow label="Gemini · Weekly" bucket={usage.weekly} />
+          <AccountBucketRow label="Gemini · 5-Hour" bucket={usage.session} />
         </>
       )}
       {scoped.map((b) => (
-        <AccountBucketRow key={b.label} label={b.label} bucket={b} remaining />
+        <AccountBucketRow key={b.label} label={b.label} bucket={b} />
       ))}
     </>
   );
