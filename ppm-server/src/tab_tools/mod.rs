@@ -57,10 +57,11 @@ const MAX_TOKEN_CHARS: usize = 200;
 const TOOLS_TIMEOUT_MS: u64 = 60_000;
 /// `TAB_TOOLS` of the pinned `ppm-tools.ts`, in its order: what a Codex thread is told it may use from this server.
 /// `list_tabs` and `close_tabs` are ppm-rs's own (`tabs.rs`) and come after the pinned build's tab tools.
-const TAB_TOOLS: [&str; 19] = [
+/// `ppm_logs_search` is ppm-rs's own here too: the Assistant's read of PPM's logs, offered to every chat (`docs/deviations.md`).
+const TAB_TOOLS: [&str; 20] = [
     "open_file", "open_preview", "open_url", "open_branch_review", "list_tabs", "close_tabs", "read_terminal", "run_in_terminal", "search_sessions", "list_session_turns",
     "read_session_turns", "memory_search", "memory_read", "memory_write", "memory_forget", "journal_append", "journal_read", "journal_write_section",
-    "work_stats",
+    "work_stats", "ppm_logs_search",
 ];
 pub(crate) const CODEX_TOKEN_ENV: &str = "PPM_TAB_TOOLS_MCP_TOKEN";
 
@@ -392,6 +393,13 @@ async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -
     if tabs::TOOLS.contains(&tool) {
         return tabs::call(s, session, tool, &args).await;
     }
+    if tool == "ppm_logs_search" {
+        // The Assistant's own tool, with its checks, limits and redaction.
+        return Ok(match crate::assistant::system_tools::call(s, session, tool, &args).await {
+            Ok(text) => text_result(&text, false),
+            Err(error) => text_result(&error, true),
+        });
+    }
     open::call(s, session, tool, &args).await
 }
 
@@ -541,5 +549,38 @@ mod tests {
         }
         assert!(tool_on(&json!({"ppm_tools": {"memory_write": true}}), "memory_read"), "a sibling follows the feature once it is decided");
         assert!(tool_on(&json!({}), "open_url"));
+    }
+
+    #[test]
+    fn every_chat_is_offered_ppm_logs_search_with_the_assistants_definition() {
+        let defs = definitions();
+        let mine = defs.iter().find(|d| d["name"] == "ppm_logs_search").expect("ppm-tabs serves ppm_logs_search");
+        let assistant: Vec<Value> = serde_json::from_str(include_str!("../assistant/system-tools.json")).unwrap();
+        let theirs = assistant.iter().find(|d| d["name"] == "ppm_logs_search").unwrap();
+        assert_eq!(mine["inputSchema"], theirs["inputSchema"]);
+        assert_eq!(mine["annotations"]["readOnlyHint"], true);
+        assert!(TAB_TOOLS.contains(&"ppm_logs_search"), "a Codex thread is told it may use it");
+        assert!(tool_on(&json!({}), "ppm_logs_search"), "on unless the user turns it off");
+        assert!(!tool_on(&json!({"ppm_tools": {"ppm_logs_search": false}}), "ppm_logs_search"));
+    }
+
+    #[tokio::test]
+    async fn a_chat_reads_the_logs_with_secrets_and_home_paths_taken_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        std::fs::write(
+            tmp.path().join("ppm.log"),
+            format!("[{now}] [ERROR] [scheduler] tick failed: Authorization: Bearer {secret} in /home/alice/app\n[{now}] [INFO] [chat] unrelated\n"),
+        )
+        .unwrap();
+        let found = call(&s, "chat-1", &json!({}), "ppm_logs_search", &json!({"pattern": "tick failed"})).await.unwrap();
+        assert_eq!(found["isError"], Value::Null, "{found}");
+        let text = found["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("tick failed") && text.contains("[REDACTED]"), "{text}");
+        assert!(!text.contains(secret) && !text.contains("/home/alice") && !text.contains("unrelated"), "{text}");
+        let refused = call(&s, "chat-1", &json!({}), "ppm_logs_search", &json!({"pattern": "(a+)+", "regex": true})).await.unwrap();
+        assert_eq!(refused["isError"], true, "an unsafe pattern is refused as for the Assistant: {refused}");
     }
 }

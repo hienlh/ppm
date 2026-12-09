@@ -123,6 +123,154 @@ pub(crate) fn filter_log_lines<'a>(lines: &[&'a str], min_level: &str) -> Vec<&'
         .collect()
 }
 
+/// What `ppm logs` shows. `source`, `since` and `grep` are ppm-rs's own (docs/deviations.md): with any of them the lines
+/// are read as records, the way the Logs window reads them.
+pub(crate) struct LogsOptions {
+    pub(crate) level: Option<&'static str>,
+    /// An area of `logs::index::SOURCES`; `None` is every area.
+    pub(crate) source: Option<u8>,
+    /// Epoch ms: records from this time on.
+    pub(crate) since: Option<i64>,
+    /// Literal text, any case, anywhere in a record.
+    pub(crate) grep: Option<String>,
+    pub(crate) tail: String,
+}
+
+impl LogsOptions {
+    fn reads_records(&self) -> bool {
+        self.source.is_some() || self.since.is_some() || self.grep.is_some()
+    }
+}
+
+/// `--source`: an area of `ppm.log` as the Logs window names it, or `all`.
+pub(crate) fn parse_source(raw: &str) -> Result<Option<u8>, String> {
+    use crate::logs::index::{SOURCES, SRC_BROWSER};
+    let name = raw.trim_matches(is_js_whitespace).to_ascii_lowercase();
+    if name == "all" {
+        return Ok(None);
+    }
+    let areas: Vec<&str> = SOURCES.iter().copied().filter(|s| *s != SOURCES[SRC_BROWSER as usize]).collect();
+    if name == SOURCES[SRC_BROWSER as usize] {
+        return Err("The browsers' console is not in ppm.log; an AI chat reads it with ppm_logs_search (source browser).".into());
+    }
+    match SOURCES.iter().position(|s| *s == name) {
+        Some(i) => Ok(Some(i as u8)),
+        None => Err(format!("Unknown source \"{raw}\". Use one of: all, {}.", areas.join(", "))),
+    }
+}
+
+/// `--since`: an ISO 8601 time (`2026-12-09T08:00:00+07:00`) or an age before `now` (`45s`, `30m`, `2h`, `1d`).
+pub(crate) fn parse_since(raw: &str, now: i64) -> Result<i64, String> {
+    let text = raw.trim_matches(is_js_whitespace);
+    let bad = || format!("--since takes a time like 2026-12-09T08:00:00+07:00 or an age like 30m, 2h, 1d (got \"{raw}\").");
+    if let Some(unit) = text.chars().last().filter(|c| matches!(c, 's' | 'm' | 'h' | 'd')) {
+        let digits = &text[..text.len() - 1];
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let n: i64 = digits.parse().map_err(|_| bad())?;
+            let per = match unit {
+                's' => 1_000,
+                'm' => 60_000,
+                'h' => 3_600_000,
+                _ => 86_400_000,
+            };
+            return n.checked_mul(per).map(|ms| now - ms).ok_or_else(bad);
+        }
+    }
+    DateTime::parse_from_rfc3339(text).map(|t| t.timestamp_millis()).map_err(|_| bad())
+}
+
+/// Lines read as records (`logs::index::ppm_record_start`): a record is kept or dropped whole, with its continuation lines.
+/// A record waits until the next one starts, or until `end`, so `grep` can see all of it.
+pub(crate) struct RecordFilter {
+    min_lv: u8,
+    source: Option<u8>,
+    since: Option<i64>,
+    grep: Option<String>,
+    /// The time of the record before, which a stderr line takes.
+    last_ts: f64,
+    pending: Vec<String>,
+    pending_head: Option<(f64, u8, u8)>,
+    /// What became of the last record decided: a continuation line that arrives after it follows it.
+    keep: bool,
+}
+
+impl RecordFilter {
+    pub(crate) fn new(opts: &LogsOptions) -> Self {
+        let min_lv = opts.level.and_then(|l| crate::logs::index::LEVELS.iter().position(|x| *x == l)).unwrap_or(0) as u8;
+        Self {
+            min_lv,
+            source: opts.source,
+            since: opts.since,
+            grep: opts.grep.as_ref().map(|g| g.to_lowercase()),
+            last_ts: f64::NAN,
+            pending: Vec::new(),
+            pending_head: None,
+            keep: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, line: &str, out: &mut Vec<String>) {
+        let start = crate::logs::index::ppm_record_start(line).or_else(|| {
+            // Text before the first record is a record of its own with no time, as the Logs window keeps it.
+            (self.pending_head.is_none() && self.last_ts.is_nan() && !self.keep && !line.is_empty()).then_some((f64::NAN, 1, 2))
+        });
+        match start {
+            Some((ts, lv, src)) => {
+                self.end(out);
+                let ts = if ts.is_nan() { self.last_ts } else { ts };
+                if !ts.is_nan() {
+                    self.last_ts = ts;
+                }
+                self.pending_head = Some((ts, lv, src));
+                self.pending.push(line.to_owned());
+            }
+            None if self.pending_head.is_some() => self.pending.push(line.to_owned()),
+            None => {
+                if self.keep {
+                    out.push(line.to_owned());
+                }
+            }
+        }
+    }
+
+    /// Decides the record still waiting.
+    pub(crate) fn end(&mut self, out: &mut Vec<String>) {
+        let Some((ts, lv, src)) = self.pending_head.take() else { return };
+        let lines = std::mem::take(&mut self.pending);
+        self.keep = lv >= self.min_lv
+            && self.source.is_none_or(|s| s == src)
+            && self.since.is_none_or(|since| !ts.is_nan() && ts >= since as f64)
+            && self.grep.as_ref().is_none_or(|g| lines.iter().any(|l| l.to_lowercase().contains(g.as_str())));
+        if self.keep {
+            out.extend(lines);
+        }
+    }
+}
+
+/// What `ppm logs` prints from `content` (without `--follow`): the lines the options keep, the last `tail` of them, secrets
+/// masked (ppm-rs's own: the reference prints the file as it is).
+pub(crate) fn render_logs(content: &str, opts: &LogsOptions) -> String {
+    let all_lines: Vec<&str> = content.split('\n').collect();
+    let owned: Vec<String>;
+    let shown: Vec<&str> = if opts.reads_records() {
+        let mut filter = RecordFilter::new(opts);
+        let mut out = Vec::new();
+        // The file's last newline ends its last line; it does not start an empty one for `--tail` to count.
+        for line in content.strip_suffix('\n').unwrap_or(content).split('\n') {
+            filter.push(line, &mut out);
+        }
+        filter.end(&mut out);
+        owned = out;
+        owned.iter().map(String::as_str).collect()
+    } else {
+        match opts.level {
+            Some(lvl) => filter_log_lines(&all_lines, lvl),
+            None => all_lines,
+        }
+    };
+    crate::logs::redact::redact_secrets_only(&tail_slice(&shown, &opts.tail).join("\n"))
+}
+
 /// Matches JS `parseInt(raw, 10)` for signed decimal integers (`+2`, `-2`, `50`, etc.).
 pub(crate) fn parse_js_int(raw: &str) -> Option<i64> {
     let trimmed = raw.trim_start_matches(is_js_whitespace);
@@ -408,6 +556,9 @@ pub(crate) async fn cmd_logs(ctx: CliContext, args: &[String]) {
     let mut follow = false;
     let mut clear = false;
     let mut level_raw: Option<String> = None;
+    let mut source_raw: Option<String> = None;
+    let mut since_raw: Option<String> = None;
+    let mut grep: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let tok = args[i].as_str();
@@ -428,6 +579,20 @@ pub(crate) async fn cmd_logs(ctx: CliContext, args: &[String]) {
                 level_raw = Some(val.clone());
                 i += 1;
             }
+            "--source" | "--since" | "--grep" => {
+                let Some(val) = args.get(i + 1) else {
+                    fail(&format!("option '{tok} <{}>' argument missing", if tok == "--grep" { "text" } else { &tok[2..] }));
+                };
+                match tok {
+                    "--source" => source_raw = Some(val.clone()),
+                    "--since" => since_raw = Some(val.clone()),
+                    _ => grep = Some(val.clone()),
+                }
+                i += 1;
+            }
+            other if other.starts_with("--source=") => source_raw = Some(other["--source=".len()..].to_owned()),
+            other if other.starts_with("--since=") => since_raw = Some(other["--since=".len()..].to_owned()),
+            other if other.starts_with("--grep=") => grep = Some(other["--grep=".len()..].to_owned()),
             other if other.starts_with("--tail=") => {
                 tail_raw = Some(other["--tail=".len()..].to_owned());
             }
@@ -478,27 +643,44 @@ pub(crate) async fn cmd_logs(ctx: CliContext, args: &[String]) {
         },
     };
 
+    let source = match source_raw.as_deref().map(parse_source) {
+        None => None,
+        Some(Ok(source)) => source,
+        Some(Err(e)) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let since = match since_raw.as_deref().map(|raw| parse_since(raw, Utc::now().timestamp_millis())) {
+        None => None,
+        Some(Ok(ms)) => Some(ms),
+        Some(Err(e)) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let opts = LogsOptions { level: min_level, source, since, grep, tail: tail_raw.unwrap_or_else(|| "50".into()) };
+
     let raw_bytes = match fs::read(&log_file) {
         Ok(b) => b,
         Err(e) => fail(&format!("Failed to read {}: {e}", log_file.display())),
     };
     let content = String::from_utf8_lossy(&raw_bytes);
-    let all_lines: Vec<&str> = content.split('\n').collect();
-    let shown: Vec<&str> = match min_level {
-        Some(lvl) => filter_log_lines(&all_lines, lvl),
-        None => all_lines,
-    };
-    let tail_str = tail_raw.as_deref().unwrap_or("50");
-    let slice = tail_slice(&shown, tail_str);
-    let last_n = slice.join("\n");
+    let last_n = render_logs(&content, &opts);
     if last_n.trim_matches(is_js_whitespace).is_empty() {
-        println!("Log file is empty.");
-        return;
+        if !opts.reads_records() {
+            // The reference stops here, `--follow` or not.
+            println!("Log file is empty.");
+            return;
+        }
+        // Nothing matches yet; `--follow` still waits for a record that does.
+        println!("No log lines match.");
+    } else {
+        println!("{last_n}");
     }
-    println!("{last_n}");
 
     if follow {
-        follow_log_file(&log_file, min_level).await;
+        follow_log_file(&log_file, &opts).await;
     }
 }
 
@@ -523,12 +705,13 @@ async fn follow_stop_signal() {
     }
 }
 
-async fn follow_log_file(log_file: &PathBuf, min_level: Option<&'static str>) {
+async fn follow_log_file(log_file: &PathBuf, opts: &LogsOptions) {
     let mut last_size = fs::metadata(log_file).map(|m| m.len()).unwrap_or(0);
     println!("\n--- Following logs (Ctrl+C to stop) ---\n");
     let _ = io::stdout().flush();
 
-    let mut filter = min_level.map(LogLineFilter::new);
+    let mut filter = (!opts.reads_records()).then(|| opts.level.map(LogLineFilter::new)).flatten();
+    let mut records = opts.reads_records().then(|| RecordFilter::new(opts));
     let mut partial = String::new();
 
     loop {
@@ -541,6 +724,14 @@ async fn follow_log_file(log_file: &PathBuf, min_level: Option<&'static str>) {
                 let new_size = meta.len();
                 // Match pinned TS `logs.ts`: keep `last_size` across truncation/clear and only
                 // emit once the file grows beyond its prior length.
+                if new_size <= last_size {
+                    // Quiet for a poll: the record still waiting is whole.
+                    if let Some(records) = records.as_mut() {
+                        let mut out = Vec::new();
+                        records.end(&mut out);
+                        write_redacted_lines(&out, &mut io::stdout());
+                    }
+                }
                 if new_size > last_size {
                     if let Ok(mut f) = File::open(log_file) {
                         if f.seek(SeekFrom::Start(last_size)).is_ok() {
@@ -549,7 +740,10 @@ async fn follow_log_file(log_file: &PathBuf, min_level: Option<&'static str>) {
                             if let Ok(n) = f.read(&mut buf) {
                                 last_size += n as u64;
                                 let text = String::from_utf8_lossy(&buf[..n]);
-                                emit_follow_chunk(&text, &mut partial, filter.as_mut(), &mut io::stdout());
+                                match records.as_mut() {
+                                    Some(records) => emit_follow_records(&text, &mut partial, records, &mut io::stdout()),
+                                    None => emit_follow_chunk(&text, &mut partial, filter.as_mut(), &mut io::stdout()),
+                                }
                             }
                         }
                     }
@@ -567,8 +761,14 @@ pub(crate) fn emit_follow_chunk<W: Write>(
 ) {
     match filter {
         None => {
-            let _ = writer.write_all(chunk.as_bytes());
-            let _ = writer.flush();
+            // Whole lines only, so a secret cut across two reads is masked once it is whole (ppm-rs's own masking).
+            partial.push_str(chunk);
+            if let Some(last_nl) = partial.rfind('\n') {
+                let complete = partial[..=last_nl].to_owned();
+                *partial = partial[last_nl + 1..].to_owned();
+                let _ = writer.write_all(crate::logs::redact::redact_secrets_only(&complete).as_bytes());
+                let _ = writer.flush();
+            }
         }
         Some(f) => {
             partial.push_str(chunk);
@@ -578,11 +778,32 @@ pub(crate) fn emit_follow_chunk<W: Write>(
                 *partial = remainder;
                 let kept: Vec<&str> = complete.split('\n').filter(|l| f.accepts(l)).collect();
                 if !kept.is_empty() {
-                    let _ = writeln!(writer, "{}", kept.join("\n"));
+                    let _ = writeln!(writer, "{}", crate::logs::redact::redact_secrets_only(&kept.join("\n")));
                     let _ = writer.flush();
                 }
             }
         }
+    }
+}
+
+/// `--follow` with `--source`, `--since` or `--grep`: whole lines go through the record filter; the record still waiting is
+/// decided when the next one starts, or when the file has been quiet for a poll (`RecordFilter::end`).
+pub(crate) fn emit_follow_records<W: Write>(chunk: &str, partial: &mut String, filter: &mut RecordFilter, writer: &mut W) {
+    partial.push_str(chunk);
+    let Some(last_nl) = partial.rfind('\n') else { return };
+    let complete = partial[..last_nl].to_owned();
+    *partial = partial[last_nl + 1..].to_owned();
+    let mut out = Vec::new();
+    for line in complete.split('\n') {
+        filter.push(line, &mut out);
+    }
+    write_redacted_lines(&out, writer);
+}
+
+fn write_redacted_lines<W: Write>(lines: &[String], writer: &mut W) {
+    if !lines.is_empty() {
+        let _ = writeln!(writer, "{}", crate::logs::redact::redact_secrets_only(&lines.join("\n")));
+        let _ = writer.flush();
     }
 }
 
@@ -971,6 +1192,17 @@ mod tests {
     }
 
     #[test]
+    fn following_without_a_filter_masks_a_secret_cut_across_two_reads() {
+        let mut partial = String::new();
+        let mut out = Vec::<u8>::new();
+        emit_follow_chunk("[2026-12-03T10:00:00.000Z] [WARN] [proxy] password=hun", &mut partial, None, &mut out);
+        assert!(out.is_empty(), "a line is written once it is whole");
+        emit_follow_chunk("ter2 retry\nnext", &mut partial, None, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("hunter2") && text.ends_with("retry\n") && !text.contains("next"), "{text}");
+    }
+
+    #[test]
     fn follow_chunk_carries_partial_lines_and_continuation_state() {
         let mut partial = String::new();
         let mut filter = LogLineFilter::new("error");
@@ -1059,5 +1291,92 @@ mod tests {
         let sixty: Vec<&str> = sixty_owned.iter().map(String::as_str).collect();
         assert_eq!(tail_slice(&sixty, "").len(), 60);
         assert_eq!(tail_slice(&sixty, "50").len(), 50);
+    }
+
+    const RECORDS: &str = "orphan text before any record\n\
+        [2026-12-09T03:00:00.000Z] [INFO] [chat] hello\n\
+        [2026-12-09T03:10:00.000Z] [ERROR] [scheduler] tick failed for x\n\
+        \x20 at stack line\n\
+        Error: boom from stderr\n\
+        [2026-12-09T03:20:00.000Z] [WARN] [scheduler] slow tick\n\
+        [2026-12-09T03:30:00.000Z] [INFO] [notify] sent TICK digest\n";
+
+    fn shown(opts: LogsOptions) -> Vec<String> {
+        render_logs(RECORDS, &opts).lines().map(str::to_owned).collect()
+    }
+
+    fn opts() -> LogsOptions {
+        LogsOptions { level: None, source: None, since: None, grep: None, tail: "50".into() }
+    }
+
+    #[test]
+    fn source_grep_and_since_pick_whole_records_with_their_continuation_lines() {
+        let auto = shown(LogsOptions { source: parse_source("auto").unwrap(), ..opts() });
+        assert_eq!(
+            auto,
+            [
+                "[2026-12-09T03:10:00.000Z] [ERROR] [scheduler] tick failed for x",
+                "  at stack line",
+                "[2026-12-09T03:20:00.000Z] [WARN] [scheduler] slow tick",
+                "[2026-12-09T03:30:00.000Z] [INFO] [notify] sent TICK digest",
+            ]
+        );
+        // A stderr line starts a record of its own in the server's area, as the Logs window reads it.
+        let server = shown(LogsOptions { source: parse_source(" Server ").unwrap(), since: Some(0), ..opts() });
+        assert_eq!(server, ["Error: boom from stderr"]);
+        // --grep is literal and ignores case; a match in a continuation line brings its whole record.
+        let grep = shown(LogsOptions { grep: Some("TICK".into()), ..opts() });
+        assert_eq!(grep.len(), 4, "{grep:?}");
+        let stack = shown(LogsOptions { grep: Some("stack line".into()), ..opts() });
+        assert_eq!(stack, ["[2026-12-09T03:10:00.000Z] [ERROR] [scheduler] tick failed for x", "  at stack line"]);
+        assert!(shown(LogsOptions { grep: Some("t.ck".into()), ..opts() }).is_empty(), "not a regular expression");
+        // --since keeps records from that time on; text with no time of its own goes with its record, and the orphan line has none.
+        let since = shown(LogsOptions { since: Some(parse_since("2026-12-09T03:15:00Z", 0).unwrap()), ..opts() });
+        assert_eq!(since, ["[2026-12-09T03:20:00.000Z] [WARN] [scheduler] slow tick", "[2026-12-09T03:30:00.000Z] [INFO] [notify] sent TICK digest"]);
+        let warn = shown(LogsOptions { level: Some("warn"), source: parse_source("auto").unwrap(), ..opts() });
+        assert_eq!(warn.len(), 3, "{warn:?}");
+        let tail = shown(LogsOptions { source: parse_source("auto").unwrap(), tail: "1".into(), ..opts() });
+        assert_eq!(tail, ["[2026-12-09T03:30:00.000Z] [INFO] [notify] sent TICK digest"]);
+    }
+
+    #[test]
+    fn without_the_new_options_the_lines_are_the_reference_s_and_secrets_are_masked() {
+        // Only --level: the reference's line filter, where a stderr line follows the record above it.
+        let warn = shown(LogsOptions { level: Some("warn"), ..opts() });
+        assert_eq!(warn[1..], ["  at stack line".to_string(), "Error: boom from stderr".into(), "[2026-12-09T03:20:00.000Z] [WARN] [scheduler] slow tick".into()]);
+        assert_eq!(shown(opts()).len(), 7);
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        let text = format!("[2026-12-09T03:00:00.000Z] [WARN] [proxy] retry token={secret} Authorization: Bearer abc.def\n");
+        let out = render_logs(&text, &opts());
+        assert!(!out.contains(secret) && !out.contains("abc.def") && out.contains("[REDACTED]"), "{out}");
+        let grep = render_logs(&text, &LogsOptions { grep: Some("retry".into()), ..opts() });
+        assert!(!grep.contains(secret) && grep.contains("retry"), "{grep}");
+    }
+
+    #[test]
+    fn since_takes_a_time_or_an_age_and_source_names_an_area_of_ppm_log() {
+        let now = 1_765_250_000_000;
+        assert_eq!(parse_since("30m", now), Ok(now - 30 * 60_000));
+        assert_eq!(parse_since(" 2h ", now), Ok(now - 2 * 3_600_000));
+        assert_eq!(parse_since("1d", now), Ok(now - 86_400_000));
+        assert_eq!(parse_since("45s", now), Ok(now - 45_000));
+        assert_eq!(parse_since("2026-12-09T08:00:00+07:00", now), Ok(1_796_778_000_000));
+        for bad in ["", "soon", "-5m", "5w", "2026-13-01T00:00:00Z"] {
+            assert!(parse_since(bad, now).unwrap_err().contains("--since"), "{bad}");
+        }
+        assert!(parse_source("nope").unwrap_err().contains("ai, shell, server, ext, files, auto, tunnel"));
+        assert!(parse_source("browser").unwrap_err().contains("ppm_logs_search"));
+        assert!(parse_source("all").is_ok());
+    }
+
+    #[test]
+    fn following_with_a_filter_decides_each_record_once_it_is_whole() {
+        let mut filter = RecordFilter::new(&LogsOptions { grep: Some("stack".into()), ..opts() });
+        let mut partial = String::new();
+        let mut out = Vec::new();
+        emit_follow_records("[2026-12-09T03:10:00.000Z] [ERROR] [scheduler] tick failed\n  at sta", &mut partial, &mut filter, &mut out);
+        assert!(out.is_empty(), "the stack line has not arrived whole");
+        emit_follow_records("ck line\n[2026-12-09T03:11:00.000Z] [INFO] [chat] other\n", &mut partial, &mut filter, &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "[2026-12-09T03:10:00.000Z] [ERROR] [scheduler] tick failed\n  at stack line\n");
     }
 }

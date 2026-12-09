@@ -331,6 +331,17 @@ await runPaired("AI tab tools",async kit=>{
   assert.equal((await call("PUT","/api/settings/ai",{ppm_tools:{journal_append:true,journal_read:true,journal_write_section:true,vault_read:true,work_stats:true}}))[0],200);
   const wlist=JSON.parse((await mcp(secret,list))[1]).result.tools.map(t=>t.name).filter(n=>n==="work_stats");
   rec("work_stats: tool offered",wlist);
+  // ppm-rs only (ppm/85, docs/deviations.md): every chat with tab tools gets the PPM Assistant's log search, with its redaction.
+  if(label==="rust"){
+    const offered=JSON.parse((await mcp(secret,list))[1]).result.tools.find(t=>t.name==="ppm_logs_search");
+    assert.ok(offered&&offered.inputSchema?.properties?.pattern,"ppm_logs_search is offered with its schema");
+    const found=await tool("ppm_logs_search",{limit:5});
+    assert.equal(found.isError,false,found.text);
+    const answer=JSON.parse(found.text);
+    assert.ok(Array.isArray(answer.lines)&&typeof answer.returned==="number"&&/secrets/.test(answer.redacted),found.text);
+    const unsafe=await tool("ppm_logs_search",{pattern:"(a+)+",regex:true});
+    assert.equal(unsafe.isError,true,unsafe.text);
+  }
   const sideLabel=label;
   const stats=async(label,name,args)=>{
     const r=await tool(name,args);

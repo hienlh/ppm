@@ -58,6 +58,9 @@ pub(crate) fn logs() -> String {
             .opt_default("-n, --tail <lines>", "Number of lines to show", "\"50\"")
             .opt("-f, --follow", "Follow log output")
             .opt("-l, --level <level>", "Only this level and above: debug, info, warn, error, fatal")
+            .opt("--source <area>", "Only one area's records: ai, shell, server, ext, files, auto, tunnel")
+            .opt("--since <time>", "Only records from this time on: an ISO time, or an age like 30m, 2h, 1d")
+            .opt("--grep <text>", "Only records that contain this text (any case)")
             .opt("--clear", "Clear log file")
             .runs()
             .sub(

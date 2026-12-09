@@ -112,6 +112,15 @@ fn parse_head(format: Format, line: &str) -> Option<Head> {
     }
 }
 
+/// How `build` reads one `ppm.log` line that starts a record: its time (NaN for a stderr line, which takes the time of the
+/// record before it), level and area. `None` for a line that continues the record before it.
+pub fn ppm_record_start(line: &str) -> Option<(f64, u8, u8)> {
+    if let Some(h) = parse_head(Format::Ppm, line) {
+        return Some((h.ts, h.lv, h.src));
+    }
+    STDERR_START.is_match(line).then(|| (f64::NAN, if STDERR_WARN.is_match(line) { LV_WARN } else { LV_ERROR }, 2))
+}
+
 /// The generation a file's ids carry, from its first line: its first record's time in base 36.
 pub fn read_first_gen(path: &Path, format: Format) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
