@@ -253,8 +253,18 @@ fn create(
         cmd.env("PPM_AI_CHAT", "1");
     }
     cmd.env("TERM", "xterm-256color");
-    cmd.env("PPM_HOME", home.join("cli"));
-    cmd.env("PPM_RS_HOME", home);
+    match crate::storage::home_kind() {
+        // This machine's side-by-side home: `PPM_HOME` keeps a TS `ppm` on the PATH out of the real `~/.ppm`.
+        crate::storage::HomeKind::RsHome => {
+            cmd.env("PPM_HOME", home.join("cli"));
+            cmd.env("PPM_RS_HOME", home);
+        }
+        // TS's folder: `ppm` is this build, and `PPM_HOME` names the folder as TS did.
+        crate::storage::HomeKind::TsHome => {
+            cmd.env("PPM_HOME", home);
+            cmd.env_remove("PPM_RS_HOME");
+        }
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

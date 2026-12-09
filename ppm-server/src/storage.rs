@@ -11,10 +11,12 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 3;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
+
+pub(crate) use crate::import::adopt as ts_adopt;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -48,11 +50,53 @@ pub fn env_profile_raw() -> Option<String> {
     env::var("PPM_PROFILE").ok().filter(|v| !v.is_empty())
 }
 
-/// Database filename for `profile`: `ppm-rs.db` by default (including `"default"`), `ppm.<profile>.db` otherwise.
+/// Which kind of folder holds this process's data, decided once by `data_home_path` from the environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeKind {
+    /// `PPM_RS_HOME` is set: a folder only ppm-rs uses (this machine's `~/.ppm-rs`). Every name is as it always was:
+    /// `ppm-rs.db` by default, `ppm.<profile>.db` for a profile.
+    RsHome,
+    /// `PPM_HOME`, else `~/.ppm`: the folder TS PPM 0.26/0.27 used. ppm-rs keeps its own database there under names
+    /// TS never uses (`ppm-rs.db`, `ppm-rs.<profile>.db`), and adopts TS's `ppm.db` once (`ts_adopt`).
+    TsHome,
+}
+
+static HOME_KIND: OnceLock<HomeKind> = OnceLock::new();
+
+/// The kind of data folder this process runs in. Unset (tests, and any code that never resolved the data home) means
+/// `RsHome`, i.e. the names every caller had before `TsHome` existed.
+pub fn home_kind() -> HomeKind {
+    HOME_KIND.get().copied().unwrap_or(HomeKind::RsHome)
+}
+
+/// Database filename for `profile` in a folder of `kind`: `ppm-rs.db` by default (including `"default"`); for a
+/// profile `ppm.<profile>.db` in an `RsHome` and `ppm-rs.<profile>.db` in a `TsHome`, where `ppm.<profile>.db` is TS's.
+pub fn db_file_name_in(kind: HomeKind, profile: Option<&str>) -> Result<String> {
+    match (resolve_profile_name(profile)?, kind) {
+        (Some(p), HomeKind::RsHome) => Ok(format!("ppm.{p}.db")),
+        (Some(p), HomeKind::TsHome) => Ok(format!("ppm-rs.{p}.db")),
+        (None, _) => Ok("ppm-rs.db".into()),
+    }
+}
+
+/// Database filename for `profile` in this process's data folder (`db_file_name_in(home_kind(), …)`).
 pub fn db_file_name(profile: Option<&str>) -> Result<String> {
-    match resolve_profile_name(profile)? {
-        Some(p) => Ok(format!("ppm.{p}.db")),
-        None => Ok("ppm-rs.db".into()),
+    db_file_name_in(home_kind(), profile)
+}
+
+/// The profile a ppm-rs database file name stands for (`ppm.dev.db` and `ppm-rs.dev.db` → `dev`; `ppm-rs.db` → none).
+pub fn profile_of_db_file(db_file: &str) -> Option<&str> {
+    let stem = db_file.strip_suffix(".db")?;
+    stem.strip_prefix("ppm-rs.").or_else(|| stem.strip_prefix("ppm.")).filter(|s| !s.is_empty())
+}
+
+/// How a child ppm-rs process (an extension or memory host) is told the data folder: the variable this process was
+/// given is set to `home`, and the other one removed, since an inherited environment could carry it and
+/// `PPM_RS_HOME` wins over `PPM_HOME`.
+pub fn child_home_env() -> (&'static str, &'static str) {
+    match home_kind() {
+        HomeKind::RsHome => ("PPM_RS_HOME", "PPM_HOME"),
+        HomeKind::TsHome => ("PPM_HOME", "PPM_RS_HOME"),
     }
 }
 
@@ -67,82 +111,21 @@ pub fn db_path(home: &Path) -> Result<PathBuf> {
     db_path_for(home, resolved.as_deref())
 }
 
-/// The data folder an environment variable asks for: `PPM_RS_HOME`, else `PPM_HOME`.
-///
-/// TS 0.27 reads only `PPM_HOME`, and its scripts and tests set it to point a run at a scratch folder.
-/// Ignoring it here would send such a run to the real `~/.ppm-rs`, so it is honoured when `PPM_RS_HOME`
-/// is not set. A `PPM_HOME` that is TS's own live folder (the real `~/.ppm`, or `PPM_LIVE_HOME`, or
-/// anything inside either) is not a folder this program may write to, and is ignored: the default
-/// `~/.ppm-rs` stays in use. A scratch folder that merely has a `.ppm` component (`/tmp/x/.ppm`, which
-/// TS's own tests use) is isolation and is returned; `data_home_path` then refuses it like any `.ppm`
-/// folder, so such a run stops with an error rather than reaching real data.
-pub fn home_override() -> Option<std::ffi::OsString> {
-    home_override_from(&|name| env::var_os(name))
-}
-
-/// `path` with its longest existing ancestor resolved through symlinks (a folder not created yet
-/// still compares by where it will be), lower-cased on Windows.
-fn resolve_loosely(path: &Path) -> PathBuf {
-    // `..` first, lexically, so `<home>/x/../.ppm` is seen as `<home>/.ppm` even before it exists.
-    let mut lexical = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::ParentDir => {
-                lexical.pop();
-            }
-            Component::CurDir => {}
-            other => lexical.push(other.as_os_str()),
-        }
-    }
-    let mut rest = Vec::new();
-    let mut at = lexical.as_path();
-    let mut resolved = loop {
-        if let Ok(real) = at.canonicalize() {
-            break real;
-        }
-        match (at.parent(), at.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                at = parent;
-            }
-            _ => break at.to_path_buf(),
-        }
-    };
-    resolved.extend(rest.iter().rev());
-    #[cfg(windows)]
-    {
-        let s = resolved.to_string_lossy();
-        return PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase());
-    }
-    #[cfg(not(windows))]
-    resolved
-}
-
-fn is_inside(path: &Path, root: &Path) -> bool {
-    resolve_loosely(path).starts_with(resolve_loosely(root))
-}
-
-fn home_override_from(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
-    let set = |name: &str| get(name).filter(|v| !v.is_empty());
-    if let Some(own) = set("PPM_RS_HOME") {
-        return Some(own);
-    }
-    let ppm_home = set("PPM_HOME")?;
-    let candidate = Path::new(&ppm_home);
-    let user_home = set("HOME").or_else(|| set("USERPROFILE"));
-    let live_roots = user_home
-        .map(|h| PathBuf::from(h).join(".ppm"))
-        .into_iter()
-        .chain(set("PPM_LIVE_HOME").map(PathBuf::from));
-    if live_roots.into_iter().any(|root| is_inside(candidate, &root)) {
-        return None;
-    }
-    Some(ppm_home)
-}
-
-/// Resolves and validates the `PPM_RS_HOME` (or `PPM_HOME`) path without creating it on disk.
+/// Resolves and validates the data folder without creating it on disk, and records its kind (`home_kind`):
+/// `PPM_RS_HOME` when set (an `RsHome`, refused anywhere under a `.ppm` folder or through a symlink, as before), else
+/// `PPM_HOME`, else `~/.ppm` (a `TsHome`, where TS PPM keeps its data).
 /// Used by `import-snapshot`, which builds into a temp dir and publishes atomically via `rename()`.
 pub fn data_home_path() -> Result<PathBuf> {
+    let (path, kind) = resolve_data_home()?;
+    // Tests never fix the kind for the whole process: each passes its own folder and kind where it matters.
+    #[cfg(not(test))]
+    let _ = HOME_KIND.set(kind);
+    #[cfg(test)]
+    let _ = kind;
+    Ok(path)
+}
+
+fn user_home() -> Result<PathBuf> {
     #[cfg(unix)]
     let home_env = env::var_os("HOME").ok_or("HOME is required")?;
     #[cfg(windows)]
@@ -150,27 +133,60 @@ pub fn data_home_path() -> Result<PathBuf> {
         .filter(|v| !v.is_empty())
         .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
         .ok_or("HOME or USERPROFILE is required")?;
-    let home = PathBuf::from(home_env).canonicalize()?;
-    let path = home_override()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".ppm-rs"));
-    let same_as_home = {
-        #[cfg(windows)]
-        {
-            let norm = |p: &Path| {
-                let s = p.to_string_lossy();
-                s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
-            };
-            norm(&path) == norm(&home)
-        }
-        #[cfg(not(windows))]
-        {
-            path == home
-        }
+    Ok(PathBuf::from(home_env).canonicalize()?)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| {
+            let s = p.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
+        };
+        norm(a) == norm(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// The data folder and its kind, from the environment (`data_home_path` without recording the kind).
+pub fn resolve_data_home() -> Result<(PathBuf, HomeKind)> {
+    resolve_data_home_from(env::var_os("PPM_RS_HOME"), env::var_os("PPM_HOME"), &user_home()?)
+}
+
+/// `resolve_data_home` from the two variables' values and the user's (canonical) home folder.
+pub fn resolve_data_home_from(
+    rs_home: Option<std::ffi::OsString>,
+    ppm_home: Option<std::ffi::OsString>,
+    home: &Path,
+) -> Result<(PathBuf, HomeKind)> {
+    if let Some(raw) = rs_home.filter(|v| !v.is_empty()) {
+        return Ok((validate_rs_home(PathBuf::from(raw), home)?, HomeKind::RsHome));
+    }
+    let path = match ppm_home.filter(|v| !v.is_empty()) {
+        Some(raw) => PathBuf::from(raw),
+        None => home.join(".ppm"),
     };
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) || path.parent().is_none() {
+        return Err("PPM_HOME must be an absolute path".into());
+    }
+    if same_path(&path, home) {
+        return Err("PPM_HOME must not be your home folder itself".into());
+    }
+    // TS takes the folder as given; ppm-rs refuses only a data folder that is itself a symlink, as it refuses a
+    // symlinked database file (`validate_db_path`). Symlinked ancestors (macOS `/var` → `/private/var`) are fine.
+    if fs::symlink_metadata(&path).is_ok_and(|m| platform_win::is_symlink_or_reparse(&m)) {
+        return Err("the PPM data folder must not be a symlink".into());
+    }
+    Ok((path, HomeKind::TsHome))
+}
+
+fn validate_rs_home(path: PathBuf, home: &Path) -> Result<PathBuf> {
     if !path.is_absolute()
         || path.components().any(|c| c == Component::ParentDir)
-        || same_as_home
+        || same_path(&path, home)
         || path.parent().is_none()
     {
         return Err("choose an absolute, dedicated PPM_RS_HOME".into());
@@ -344,6 +360,13 @@ impl Drop for Db {
 }
 
 pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Db> {
+    // In TS's folder, a first open must find TS's database adopted before SQLite creates an empty one beside it, and
+    // must stop when TS's database is back beside an adopted one (`ts_adopt`). Two `stat`s once adopted.
+    if home_kind() == HomeKind::TsHome {
+        if let (Some(home), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+            ts_adopt::adopt_if_needed(home, name)?;
+        }
+    }
     let known_match = validate_db_path(path, known)?;
     let pool = match known {
         Some(id) if known_match => Some(pool_for(path, id)),
@@ -499,52 +522,61 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
 #[cfg(test)]
 mod tests {
 
-    fn override_with(vars: &[(&str, &str)]) -> Option<String> {
-        let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-        home_override_from(&|name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.into()))
-            .map(|v| v.to_string_lossy().into_owned())
-    }
-
     #[test]
-    fn ppm_home_isolates_a_run_when_ppm_rs_home_is_not_set() {
-        assert_eq!(override_with(&[]), None);
-        assert_eq!(override_with(&[("PPM_HOME", "/tmp/scratch")]), Some("/tmp/scratch".into()));
-        // The variable ppm-rs owns wins, and an empty one is not set.
-        assert_eq!(
-            override_with(&[("PPM_HOME", "/tmp/a"), ("PPM_RS_HOME", "/tmp/b")]),
-            Some("/tmp/b".into())
-        );
-        assert_eq!(
-            override_with(&[("PPM_HOME", "/tmp/a"), ("PPM_RS_HOME", "")]),
-            Some("/tmp/a".into())
-        );
-        assert_eq!(override_with(&[("PPM_HOME", "")]), None);
-    }
-
-    #[test]
-    fn ppm_home_naming_ts_own_live_folder_is_ignored() {
-        let home = ("HOME", "/home/u");
-        assert_eq!(override_with(&[home, ("PPM_HOME", "/home/u/.ppm")]), None);
-        assert_eq!(override_with(&[home, ("PPM_HOME", "/home/u/.ppm/sub")]), None);
-        assert_eq!(override_with(&[home, ("PPM_HOME", "/home/u/.ppm/../.ppm/x")]), None);
-        assert_eq!(override_with(&[home, ("PPM_HOME", "/home/u/foo/../.ppm")]), None);
-        // `.ppm-rs` and look-alikes are other folders.
-        assert_eq!(override_with(&[home, ("PPM_HOME", "/home/u/.ppm-rs")]), Some("/home/u/.ppm-rs".into()));
-        assert_eq!(override_with(&[home, ("PPM_HOME", "/srv/ppm")]), Some("/srv/ppm".into()));
-        // The running instance's folder, wherever it is, is not isolation either.
-        let live = [home, ("PPM_LIVE_HOME", "/srv/live")];
-        assert_eq!(override_with(&[live[0], live[1], ("PPM_HOME", "/srv/live/a")]), None);
-    }
-
-    #[test]
-    fn a_scratch_folder_with_a_ppm_component_is_still_isolation() {
-        // TS's own tests point PPM_HOME at `<tmp>/.ppm`; ignoring that would aim the run at the real folder.
-        let home = ("HOME", "/home/u");
-        assert_eq!(override_with(&[home, ("PPM_HOME", "/tmp/x/.ppm")]), Some("/tmp/x/.ppm".into()));
-        assert_eq!(override_with(&[home, ("PPM_HOME", "/tmp/x/.ppm/sub")]), Some("/tmp/x/.ppm/sub".into()));
+    fn ppm_home_is_always_the_folder_a_run_uses_and_ppm_rs_home_wins_over_it() {
+        // ppm/98 ignored a PPM_HOME naming the real `~/.ppm` or PPM_LIVE_HOME, to keep this build in `~/.ppm-rs`.
+        // Since ppm/100 the build without PPM_RS_HOME *is* the one that runs in TS's folder, so neither is ignored.
+        let user = tempfile::tempdir().unwrap();
+        let u = user.path();
+        let os = |p: &Path| Some(p.as_os_str().to_owned());
+        assert_eq!(resolve_data_home_from(None, os(&u.join(".ppm")), u).unwrap(), (u.join(".ppm"), HomeKind::TsHome));
+        assert_eq!(resolve_data_home_from(None, None, u).unwrap(), (u.join(".ppm"), HomeKind::TsHome));
+        let sub = u.join(".ppm").join("sub");
+        assert_eq!(resolve_data_home_from(None, os(&sub), u).unwrap(), (sub, HomeKind::TsHome));
+        // `..` is refused rather than resolved, so a path can never mean one folder here and another to TS.
+        assert!(resolve_data_home_from(None, os(&u.join("x/../.ppm")), u).is_err());
+        // The variable ppm-rs owns wins; an empty one is not set.
+        let own = u.join("own");
+        assert_eq!(resolve_data_home_from(os(&own), os(&u.join(".ppm")), u).unwrap(), (own, HomeKind::RsHome));
+        assert_eq!(resolve_data_home_from(Some("".into()), os(&u.join("a")), u).unwrap(), (u.join("a"), HomeKind::TsHome));
+        // ...and keeps its old rule: never under a `.ppm`.
+        assert!(resolve_data_home_from(os(&u.join(".ppm/rs")), None, u).is_err());
     }
     use super::*;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn the_data_folder_is_ppm_rs_home_else_ppm_home_else_dot_ppm_and_names_follow_its_kind() {
+        let user = tempfile::tempdir().unwrap();
+        let u = user.path();
+        let os = |p: &Path| Some(p.as_os_str().to_owned());
+        // PPM_RS_HOME wins and keeps every name as it was; it may still never sit under a `.ppm`.
+        let rs = u.join(".ppm-rs");
+        assert_eq!(resolve_data_home_from(os(&rs), os(&u.join("x")), u).unwrap(), (rs.clone(), HomeKind::RsHome));
+        assert!(resolve_data_home_from(os(&u.join(".ppm/rs")), None, u).is_err());
+        // Then PPM_HOME, then ~/.ppm: TS's folder.
+        let tmp = u.join("scratch");
+        assert_eq!(resolve_data_home_from(None, os(&tmp), u).unwrap(), (tmp, HomeKind::TsHome));
+        assert_eq!(resolve_data_home_from(Some("".into()), None, u).unwrap(), (u.join(".ppm"), HomeKind::TsHome));
+        assert!(resolve_data_home_from(None, Some("relative".into()), u).is_err());
+        assert!(resolve_data_home_from(None, os(u), u).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(u.join("scratch"), u.join("link")).unwrap();
+            assert!(resolve_data_home_from(None, os(&u.join("link")), u).is_err());
+        }
+        // Names: never TS's `ppm.db` / `ppm.<profile>.db` in TS's folder.
+        assert_eq!(db_file_name_in(HomeKind::RsHome, None).unwrap(), "ppm-rs.db");
+        assert_eq!(db_file_name_in(HomeKind::RsHome, Some("dev")).unwrap(), "ppm.dev.db");
+        assert_eq!(db_file_name_in(HomeKind::TsHome, None).unwrap(), "ppm-rs.db");
+        assert_eq!(db_file_name_in(HomeKind::TsHome, Some("default")).unwrap(), "ppm-rs.db");
+        assert_eq!(db_file_name_in(HomeKind::TsHome, Some("dev")).unwrap(), "ppm-rs.dev.db");
+        assert_eq!(profile_of_db_file("ppm-rs.dev.db"), Some("dev"));
+        assert_eq!(profile_of_db_file("ppm.dev.db"), Some("dev"));
+        assert_eq!(profile_of_db_file("ppm-rs.db"), None);
+        // Tests never fix the process's kind.
+        assert_eq!(home_kind(), HomeKind::RsHome);
+    }
 
     #[test]
     fn open_sets_busy_timeout_wal_and_foreign_keys() {

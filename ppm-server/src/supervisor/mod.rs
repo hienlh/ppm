@@ -2847,6 +2847,35 @@ pub async fn run_supervisor(
         }
     }
 
+    // Then, with no 0.27 process left holding it, the first start in TS's folder adopts PPM 0.27's database before
+    // anything opens this build's (`storage::ts_adopt`, ppm/100). Every later open would do it too; here it is
+    // logged, and a refusal stops the start.
+    if storage::home_kind() == storage::HomeKind::TsHome {
+        let db_file = storage::db_file_name(opts.profile.as_deref())?;
+        match storage::ts_adopt::adopt_if_needed(&home, &db_file) {
+            Ok(storage::ts_adopt::Adopted::Nothing) => {}
+            Ok(storage::ts_adopt::Adopted::Imported { ts_schema, backup, report }) => {
+                let projects = report.counts.get("projects").copied().unwrap_or(0);
+                write_log_line(
+                    &home,
+                    "INFO",
+                    &format!("Imported PPM 0.27's data (schema v{ts_schema}, {projects} projects) into {db_file}; its database is kept as {backup}"),
+                );
+                for w in &report.warnings {
+                    write_log_line(&home, "WARN", &format!("Import: {w}"));
+                }
+            }
+            Ok(storage::ts_adopt::Adopted::Finished { backup }) => {
+                write_log_line(&home, "INFO", &format!("Finished adopting PPM 0.27's data; its database is kept as {backup}"));
+            }
+            Err(e) => {
+                write_log_line(&home, "ERROR", &format!("Not starting: {e}"));
+                eprintln!("✗ {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let exe_path = std::env::current_exe()?;
     let cfg = SupervisorConfig::from_env();
 

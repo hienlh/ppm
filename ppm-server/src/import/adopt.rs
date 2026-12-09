@@ -1,0 +1,638 @@
+//! The first start of ppm-rs in a TS PPM data folder (`~/.ppm`, or `PPM_HOME`): adopt TS's database (ppm/100).
+//!
+//! ppm-rs keeps its own database beside TS's files (`ppm-rs.db`, `ppm-rs.<profile>.db`). When that file does not
+//! exist yet and TS's (`ppm.db`, `ppm.<profile>.db`) does, it is built from a **copy** of TS's database with the
+//! snapshot importer, checked, published, and only then is TS's database renamed to a backup
+//! (`ppm.db.bak-v<schema>-<yyyymmdd>` with its `-wal`/`-shm`), together with TS's vault folder, whose files the new
+//! database gets as hard links. TS's database is never opened by SQLite (opening and closing it can checkpoint its
+//! WAL into it), never written and never deleted: renaming the backups back is the way back to 0.27
+//! (`docs/upgrade-from-0.27.md`).
+//!
+//! Steps, under `<home>/.<rust db>.adopt.lock`:
+//! 1. Copy `ppm.db` and its `-wal` into a private stage folder in `<home>`, and refuse when either changed during
+//!    the copy or when PPM 0.27 still runs (its `status.json`).
+//! 2. Open the copy, require `quick_check` ok and schema v88 or later (0.26.52 is v88, the 0.27 betas v89, 0.27.0
+//!    v90; anything newer is read the same way: the importer reads columns by name).
+//! 3. Build the ppm-rs database in the stage folder (`import::build_db`), check it (integrity, foreign keys, schema
+//!    version, the project count), and hard-link TS's vault folder beside it.
+//! 4. Write `<rust db>.ts-adopt.json` (state `publishing`), then rename the database into `<home>` — the commit
+//!    point — then rename TS's files to their backups and the staged vault into place, and mark the record `done`.
+//!
+//! A failure before the commit point leaves nothing behind but the lock file: the stage folder goes, nothing is
+//! renamed. A crash after it is finished by the next start (step 4 again, every rename skipped once done), which
+//! the record's fingerprint of TS's files tells apart from a later return to 0.27: TS's database back beside a
+//! finished ppm-rs database stops the start with what to do, never a guess.
+use super::{
+    build_db, cleanup_recorded_stale_temp_dir, sync_dir, sync_tree, validate_source_schema, DestImportLock,
+    ImportReport, TempImportDirGuard,
+};
+use crate::storage::{self, platform_win, Result};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+/// The oldest TS schema adopted: PPM 0.26.52, the last 0.26 stable.
+pub const MIN_TS_SCHEMA: i64 = 88;
+
+/// What `adopt_if_needed` did.
+#[derive(Debug)]
+pub enum Adopted {
+    /// Nothing to adopt: not a TS folder, no TS database (a new install), or the ppm-rs database already there.
+    Nothing,
+    /// TS's database was imported and renamed to `backup`.
+    Imported { ts_schema: i64, backup: String, report: ImportReport },
+    /// An adoption a crash cut after its commit point was finished.
+    Finished { backup: String },
+}
+
+/// `<rust db>.ts-adopt.json`: what the adoption did, kept after it is done.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptRecord {
+    /// `publishing` until every rename is done, then `done`.
+    pub state: String,
+    pub ts_db: String,
+    pub ts_schema: i64,
+    /// TS's database renamed to this (with `-wal` and `-shm` when they existed).
+    pub backup: String,
+    /// TS's vault folder for this database, and its backup name (when it existed).
+    pub vault_dir: String,
+    pub vault_backup: Option<String>,
+    /// The stage folder holding the hard-linked vault until it is moved into place.
+    pub stage: String,
+    /// Size and modification time of TS's database and WAL when they were copied.
+    pub fingerprint: Fingerprint,
+    pub at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fingerprint {
+    db: Option<(u64, i128)>,
+    wal: Option<(u64, i128)>,
+}
+
+/// TS's database name for a ppm-rs database name: `ppm-rs.db` → `ppm.db`, `ppm-rs.<profile>.db` → `ppm.<profile>.db`.
+pub fn ts_db_name_for(rust_db: &str) -> Option<String> {
+    if rust_db == "ppm-rs.db" {
+        return Some("ppm.db".into());
+    }
+    let profile = rust_db.strip_prefix("ppm-rs.")?.strip_suffix(".db")?;
+    (!profile.is_empty()).then(|| format!("ppm.{profile}.db"))
+}
+
+/// TS's vault folder for its database name (`vault-files`, `vault-files.<profile>`).
+fn ts_vault_dir_for(ts_db: &str) -> String {
+    match ts_db.strip_prefix("ppm.").and_then(|s| s.strip_suffix(".db")) {
+        Some(profile) if !profile.is_empty() => format!("vault-files.{profile}"),
+        _ => "vault-files".into(),
+    }
+}
+
+fn record_name(rust_db: &str) -> String {
+    format!("{rust_db}.ts-adopt.json")
+}
+
+/// Adopts TS's database in `home` for the ppm-rs database `rust_db` when this process runs in a TS folder
+/// (`storage::HomeKind::TsHome`); does nothing in a ppm-rs-only folder (`PPM_RS_HOME`). Cheap when there is nothing
+/// to do (two `stat`s), so every first open of a database calls it (`storage::open_at`).
+pub fn adopt_if_needed(home: &Path, rust_db: &str) -> Result<Adopted> {
+    if storage::home_kind() != storage::HomeKind::TsHome {
+        return Ok(Adopted::Nothing);
+    }
+    adopt(home, rust_db, &|h| ts_still_running(h))
+}
+
+/// `adopt_if_needed` for any folder, with the "is 0.27 running" check passed in (tests).
+pub(crate) fn adopt(home: &Path, rust_db: &str, running: &dyn Fn(&Path) -> Option<String>) -> Result<Adopted> {
+    let Some(ts_db) = ts_db_name_for(rust_db) else { return Ok(Adopted::Nothing) };
+    let rust_path = home.join(rust_db);
+    let ts_path = home.join(&ts_db);
+    let rec_path = home.join(record_name(rust_db));
+    let rec = read_record(&rec_path)?;
+    let unfinished = rec.as_ref().is_some_and(|r| r.state != "done");
+    let ts_present = exists(&ts_path);
+    if !unfinished && !ts_present {
+        return Ok(Adopted::Nothing);
+    }
+    if !unfinished && exists(&rust_path) {
+        return Err(both_present(home, rust_db, &ts_db).into());
+    }
+
+    if !exists(&rust_path) {
+        if let Some(why) = running(home) {
+            return Err(format!("cannot take over PPM 0.27's data while it runs: {why}; stop it first").into());
+        }
+    }
+    let lock_path = home.join(format!(".{rust_db}.adopt.lock"));
+    let mut lock = DestImportLock::acquire(&lock_path)?;
+    // Another process may have adopted while this one waited.
+    let rec = read_record(&rec_path)?;
+    if let Some(rec) = rec.filter(|r| r.state != "done") {
+        if exists(&rust_path) {
+            if exists(&home.join(&rec.ts_db)) && fingerprint(home, &rec.ts_db) != rec.fingerprint {
+                return Err(format!(
+                    "{} changed since it was imported into {rust_db}, whose adoption never finished: move one of \
+                     the two aside (see docs/upgrade-from-0.27.md)",
+                    rec.ts_db
+                )
+                .into());
+            }
+            finish(home, rust_db, &rec, &mut lock)?;
+            return Ok(Adopted::Finished { backup: rec.backup });
+        }
+        // Cut before the commit point: the record and its stage are stale; import again below.
+        let _ = fs::remove_file(&rec_path);
+    }
+    if exists(&rust_path) {
+        return if exists(&ts_path) { Err(both_present(home, rust_db, &ts_db).into()) } else { Ok(Adopted::Nothing) };
+    }
+    if !exists(&ts_path) {
+        return Ok(Adopted::Nothing);
+    }
+    let canon_ts = fs::canonicalize(&ts_path)?;
+    let stage_base = format!(".{rust_db}");
+    cleanup_recorded_stale_temp_dir(&mut lock, home, &stage_base, &canon_ts, None)?;
+    import(home, rust_db, &ts_db, &mut lock)
+}
+
+fn both_present(home: &Path, rust_db: &str, ts_db: &str) -> String {
+    format!(
+        "both {ts_db} (PPM 0.27's data) and {rust_db} (this version's) are in {}: this happens after going back to \
+         0.27 and upgrading again. To import 0.27's data again, rename {rust_db} aside (for example to \
+         {rust_db}.old); to keep this version's data, rename {ts_db} aside. See docs/upgrade-from-0.27.md",
+        home.display()
+    )
+}
+
+fn import(home: &Path, rust_db: &str, ts_db: &str, lock: &mut DestImportLock) -> Result<Adopted> {
+    let stage_name = format!(".{rust_db}.importing-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
+    let stage = home.join(&stage_name);
+    lock.record_temp_name(&stage_name)?;
+    let mut guard = TempImportDirGuard::new(stage.clone())?;
+
+    // 1. A copy of TS's database and WAL (never its `-shm`, which SQLite rebuilds), taken while neither changes.
+    let before = fingerprint(home, ts_db);
+    let copy = stage.join("source.db");
+    fs::copy(home.join(ts_db), &copy)?;
+    let wal = home.join(format!("{ts_db}-wal"));
+    if exists(&wal) {
+        fs::copy(&wal, stage.join("source.db-wal"))?;
+    }
+    if fingerprint(home, ts_db) != before {
+        return Err(format!("{ts_db} changed while it was copied: stop PPM 0.27 and start again").into());
+    }
+
+    // 2. Open the copy (which folds its WAL in) and check what it is.
+    let source = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    let check: String = source.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if check != "ok" {
+        return Err(format!("{ts_db} is damaged (quick_check: {check}); nothing was changed").into());
+    }
+    source.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+    let ts_schema: i64 = source.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ts_schema < MIN_TS_SCHEMA {
+        return Err(format!(
+            "{ts_db} is at schema v{ts_schema}, older than PPM 0.26.52 (v{MIN_TS_SCHEMA}): update PPM 0.26 to 0.26.52 \
+             or later and start it once, then install this version again; nothing was changed"
+        )
+        .into());
+    }
+    validate_source_schema(&source)?;
+    let source_projects: i64 = source.query_row("SELECT count(*) FROM projects", [], |r| r.get(0))?;
+
+    // 3. Build and check the new database in the stage folder.
+    let mut report = ImportReport::default();
+    let built = stage.join(rust_db);
+    build_db(&source, &built, Some(home), home, home, &mut report)
+        .map_err(|e| format!("importing {ts_db} failed, nothing was changed: {e}"))?;
+    drop(source);
+    verify_built(&built, source_projects)?;
+    let vault_dir = ts_vault_dir_for(ts_db);
+    let ts_vault = home.join(&vault_dir);
+    let has_vault = fs::symlink_metadata(&ts_vault).is_ok_and(|m| m.is_dir() && !platform_win::is_symlink_or_reparse(&m));
+    if has_vault {
+        link_tree(&ts_vault, &stage.join("vault"))?;
+    }
+    sync_tree(&stage)?;
+
+    // 4. Record, publish (the commit point), then rename TS's files to their backups.
+    let date = chrono::Utc::now().format("%Y%m%d").to_string();
+    let (backup, vault_backup) = backup_names(home, ts_db, &vault_dir, ts_schema, &date, has_vault);
+    let rec = AdoptRecord {
+        state: "publishing".into(),
+        ts_db: ts_db.into(),
+        ts_schema,
+        backup: backup.clone(),
+        vault_dir,
+        vault_backup,
+        stage: stage_name,
+        fingerprint: before,
+        at_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    write_record(&home.join(record_name(rust_db)), &rec)?;
+    if let Err(e) = rename_noreplace(&built, &home.join(rust_db)) {
+        let _ = fs::remove_file(home.join(record_name(rust_db)));
+        return Err(format!("publishing {rust_db} failed, nothing was changed: {e}").into());
+    }
+    guard.disarm();
+    finish(home, rust_db, &rec, lock)?;
+    Ok(Adopted::Imported { ts_schema, backup, report })
+}
+
+/// The new database is whole, consistent, at this build's schema, and holds every project.
+fn verify_built(path: &Path, source_projects: i64) -> Result<()> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let check: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    let fk: i64 = db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let projects: i64 = db.query_row("SELECT count(*) FROM projects", [], |r| r.get(0))?;
+    if check != "ok" || fk != 0 || version != storage::SCHEMA_VERSION || projects != source_projects {
+        return Err(format!(
+            "the imported database did not check out (integrity {check}, {fk} foreign key errors, schema v{version}, \
+             {projects} of {source_projects} projects); nothing was changed"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Steps after the commit point, each skipped once done, so a crash anywhere in them is finished by the next start.
+fn finish(home: &Path, rust_db: &str, rec: &AdoptRecord, lock: &mut DestImportLock) -> Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        rename_if_present(&home.join(format!("{}{suffix}", rec.ts_db)), &home.join(format!("{}{suffix}", rec.backup)))?;
+    }
+    let stage = home.join(&rec.stage);
+    let staged_vault = stage.join("vault");
+    if let Some(vault_backup) = &rec.vault_backup {
+        let live = home.join(&rec.vault_dir);
+        if exists(&staged_vault) {
+            rename_if_present(&live, &home.join(vault_backup))?;
+            rename_if_present(&staged_vault, &live)?;
+        }
+    }
+    sync_dir(home)?;
+    if exists(&stage) {
+        fs::remove_dir_all(&stage)?;
+    }
+    let _ = lock.clear_temp_name();
+    let mut done = rec.clone();
+    done.state = "done".into();
+    write_record(&home.join(record_name(rust_db)), &done)?;
+    Ok(())
+}
+
+/// The first `<ts_db>.bak-v<schema>-<date>[-n]` for which neither it, its `-wal`/`-shm` nor the vault backup exists.
+fn backup_names(home: &Path, ts_db: &str, vault_dir: &str, schema: i64, date: &str, vault: bool) -> (String, Option<String>) {
+    for n in 1.. {
+        let tag = if n == 1 { format!("bak-v{schema}-{date}") } else { format!("bak-v{schema}-{date}-{n}") };
+        let db = format!("{ts_db}.{tag}");
+        let vb = format!("{vault_dir}.{tag}");
+        let taken = ["", "-wal", "-shm"].iter().any(|s| fs::symlink_metadata(home.join(format!("{db}{s}"))).is_ok())
+            || (vault && fs::symlink_metadata(home.join(&vb)).is_ok());
+        if !taken {
+            return (db, vault.then_some(vb));
+        }
+    }
+    unreachable!()
+}
+
+fn exists(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok()
+}
+
+fn fingerprint(home: &Path, ts_db: &str) -> Fingerprint {
+    let stamp = |p: PathBuf| {
+        fs::metadata(p).ok().map(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as i128);
+            (m.len(), mtime)
+        })
+    };
+    Fingerprint { db: stamp(home.join(ts_db)), wal: stamp(home.join(format!("{ts_db}-wal"))) }
+}
+
+fn read_record(path: &Path) -> Result<Option<AdoptRecord>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(serde_json::from_str(&raw).map_err(|e| format!("cannot read {}: {e}", path.display()))?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_record(path: &Path, rec: &AdoptRecord) -> Result<()> {
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        io::Write::write_all(&mut f, serde_json::to_string_pretty(rec)?.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn rename_if_present(from: &Path, to: &Path) -> Result<()> {
+    if exists(from) && !exists(to) {
+        fs::rename(from, to).map_err(|e| format!("cannot rename {} to {}: {e}", from.display(), to.display()))?;
+    }
+    Ok(())
+}
+
+fn rename_noreplace(from: &Path, to: &Path) -> Result<()> {
+    let parent_from = from.parent().ok_or("no parent")?;
+    let parent_to = to.parent().ok_or("no parent")?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{open, renameat_with, Mode, OFlags, RenameFlags};
+        let dir = |p: &Path| open(p, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty());
+        let (a, b) = (dir(parent_from)?, dir(parent_to)?);
+        let name = |p: &Path| p.file_name().map(|n| n.to_owned()).ok_or("no file name");
+        renameat_with(&a, name(from)?, &b, name(to)?, RenameFlags::NOREPLACE).map_err(|e| format!("{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (parent_from, parent_to);
+        if exists(to) {
+            return Err(format!("{} already exists", to.display()).into());
+        }
+        fs::rename(from, to)?;
+        Ok(())
+    }
+}
+
+/// Hard-links every regular file under `src` into `dst` (copying where a link cannot be made), skipping symlinks.
+/// Vault files are written once and never changed in place, so the two folders can share them.
+fn link_tree(src: &Path, dst: &Path) -> Result<()> {
+    platform_win::create_private_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        if platform_win::is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        let to = dst.join(entry.file_name());
+        if meta.is_dir() {
+            link_tree(&entry.path(), &to)?;
+        } else if meta.is_file() && fs::hard_link(entry.path(), &to).is_err() {
+            fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether PPM 0.27's server or supervisor, as its `status.json` in `home` names them, is still running.
+/// Temporary: `supervisor::ts_upgrade::ts_still_running` (ppm/97b) replaces it when the branches meet.
+fn ts_still_running(home: &Path) -> Option<String> {
+    let raw = fs::read_to_string(home.join("status.json")).ok()?;
+    let status: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let own = std::process::id();
+    let own_exe = std::env::current_exe().ok();
+    for (key, mode, what) in [("pid", "__serve__", "server"), ("supervisorPid", "__supervise__", "supervisor")] {
+        let Some(pid) = status.get(key).and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok()) else { continue };
+        if pid <= 1 || pid == own || !crate::supervisor::is_pid_running(pid) {
+            continue;
+        }
+        if process_runs(pid, mode, own_exe.as_deref()) {
+            return Some(format!("PPM 0.27's {what} is still running (PID {pid})"));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn process_runs(pid: u32, mode: &str, own_exe: Option<&Path>) -> bool {
+    let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+    let has_mode = raw.split(|b| *b == 0).any(|a| a == mode.as_bytes());
+    has_mode && fs::read_link(format!("/proc/{pid}/exe")).ok().as_deref() != own_exe
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_runs(pid: u32, mode: &str, _own_exe: Option<&Path>) -> bool {
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().any(|w| w == mode))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCHEMAS: [(i64, &str); 3] = [
+        (88, include_str!("ts_fixtures/ts_schema_v88.sql")),
+        (89, include_str!("ts_fixtures/ts_schema_v89.sql")),
+        (90, include_str!("ts_fixtures/ts_schema_v90.sql")),
+    ];
+    const VAULT_FILE: &str = "0123456789abcdef0123456789abcdef.bin";
+
+    fn not_running(_: &Path) -> Option<String> {
+        None
+    }
+
+    /// A TS data folder as PPM `version` leaves it: its own schema, rows, the last of them still in `ppm.db-wal`
+    /// (as after a crash), `account.key`, and one vault file.
+    fn ts_home(version: i64) -> tempfile::TempDir {
+        let schema = SCHEMAS.iter().find(|(v, _)| *v == version).unwrap().1;
+        let home = tempfile::tempdir().unwrap();
+        let build = tempfile::tempdir().unwrap();
+        let db = build.path().join("ppm.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(schema).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA user_version={version}; PRAGMA journal_mode=WAL;
+             INSERT INTO projects(path,name,color,sort_order,settings) VALUES('/work/alpha','alpha','#3b82f6',0,'{{}}');
+             INSERT INTO config(key,value) VALUES('port','3210');
+             INSERT INTO session_metadata(session_id,project_name,project_path,provider_id,last_known_title)
+               VALUES('s-1','alpha','/work/alpha','claude','Old title');
+             INSERT INTO session_titles(session_id,title) VALUES('s-1','First chat');"
+        ))
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;").unwrap();
+        conn.execute("INSERT INTO projects(path,name,sort_order) VALUES('/work/beta','beta',1)", []).unwrap();
+        // Copied while the writer is open: `beta` lives only in the WAL.
+        fs::copy(&db, home.path().join("ppm.db")).unwrap();
+        fs::copy(build.path().join("ppm.db-wal"), home.path().join("ppm.db-wal")).unwrap();
+        drop(conn);
+        fs::write(home.path().join("account.key"), "ab".repeat(32)).unwrap();
+        fs::create_dir_all(home.path().join("vault-files")).unwrap();
+        fs::write(home.path().join("vault-files").join(VAULT_FILE), b"sealed bytes").unwrap();
+        home
+    }
+
+    fn snapshot(home: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<_> = fs::read_dir(home)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), fs::read(&p).unwrap()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn names(home: &Path) -> Vec<String> {
+        let mut out: Vec<_> = fs::read_dir(home).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn ts_databases_of_v88_v89_and_v90_are_imported_from_a_copy_and_kept_byte_for_byte_as_backups() {
+        for (version, _) in SCHEMAS {
+            let home = ts_home(version);
+            let h = home.path();
+            let original = fs::read(h.join("ppm.db")).unwrap();
+            let original_wal = fs::read(h.join("ppm.db-wal")).unwrap();
+
+            let Adopted::Imported { ts_schema, backup, report } = adopt(h, "ppm-rs.db", &not_running).unwrap() else {
+                panic!("v{version}: expected an import");
+            };
+            assert_eq!(ts_schema, version);
+            let date = chrono::Utc::now().format("%Y%m%d").to_string();
+            assert_eq!(backup, format!("ppm.db.bak-v{version}-{date}"));
+            assert_eq!(report.counts.get("projects"), Some(&2), "v{version}: {report:?}");
+
+            // TS's files: renamed, never written.
+            assert!(!h.join("ppm.db").exists() && !h.join("ppm.db-wal").exists());
+            assert_eq!(fs::read(h.join(&backup)).unwrap(), original, "v{version}");
+            assert_eq!(fs::read(h.join(format!("{backup}-wal"))).unwrap(), original_wal, "v{version}");
+            // The backup pair is still a database SQLite reads whole, WAL included.
+            let back = Connection::open_with_flags(h.join(&backup), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let n: i64 = back.query_row("SELECT count(*) FROM projects", [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 2);
+            drop(back);
+
+            // The new database holds the data, the WAL-only row included.
+            let db = Connection::open(h.join("ppm-rs.db")).unwrap();
+            let projects: Vec<String> = db
+                .prepare("SELECT name FROM projects ORDER BY sort_order")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(projects, ["alpha", "beta"], "v{version}");
+            let title: String = db.query_row("SELECT title FROM chat_sessions WHERE id='s-1'", [], |r| r.get(0)).unwrap();
+            assert_eq!(title, "First chat");
+            let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode, "delete");
+            drop(db);
+
+            // The vault: TS's folder kept as its backup, the new one shares the same files.
+            let vb = format!("vault-files.bak-v{version}-{date}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let a = fs::metadata(h.join("vault-files").join(VAULT_FILE)).unwrap();
+                let b = fs::metadata(h.join(&vb).join(VAULT_FILE)).unwrap();
+                assert_eq!(a.ino(), b.ino(), "a hard link, not a copy");
+            }
+            let rec = read_record(&h.join("ppm-rs.db.ts-adopt.json")).unwrap().unwrap();
+            assert_eq!((rec.state.as_str(), rec.ts_schema, rec.vault_backup.as_deref()), ("done", version, Some(vb.as_str())));
+            // Nothing staged is left, and a second start does nothing.
+            assert!(!names(h).iter().any(|n| n.contains(".importing-")), "{:?}", names(h));
+            assert!(matches!(adopt(h, "ppm-rs.db", &not_running).unwrap(), Adopted::Nothing));
+        }
+    }
+
+    #[test]
+    fn a_failed_import_changes_nothing_and_leaves_no_database_behind() {
+        let home = ts_home(90);
+        let h = home.path();
+        // A vault attachment whose file is gone fails the vault family's check, after the rows are written.
+        {
+            let c = Connection::open(h.join("ppm.db")).unwrap();
+            c.execute_batch(
+                "INSERT INTO vault_items(id,tier,name,kind,ciphertext,nonce,created_at,updated_at) VALUES('i1','secure','n','note',x'00',x'00',1,1);
+                 INSERT INTO vault_attachments VALUES('a1','i1','secure','l','text/plain',1,'ffffffffffffffffffffffffffffffff',x'00',x'00',1,1);",
+            )
+            .unwrap();
+        }
+        // Opening it to seed the failure wrote it; what matters is what the adoption does from here.
+        let before = snapshot(h);
+        let before_names = names(h);
+        let err = adopt(h, "ppm-rs.db", &not_running).unwrap_err().to_string();
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert_eq!(snapshot(h).into_iter().filter(|(n, _)| !n.ends_with(".adopt.lock")).collect::<Vec<_>>(), before);
+        let after: Vec<_> = names(h).into_iter().filter(|n| !n.ends_with(".adopt.lock")).collect();
+        assert_eq!(after, before_names, "no ppm-rs.db, no stage folder, no record");
+        assert!(h.join("vault-files").join(VAULT_FILE).exists());
+    }
+
+    #[test]
+    fn too_old_a_ts_database_or_a_running_027_is_refused_before_anything_is_written() {
+        let home = ts_home(88);
+        let h = home.path();
+        Connection::open(h.join("ppm.db")).unwrap().execute_batch("PRAGMA user_version=87").unwrap();
+        let before = snapshot(h);
+        let err = adopt(h, "ppm-rs.db", &not_running).unwrap_err().to_string();
+        assert!(err.contains("v87") && err.contains("0.26.52"), "{err}");
+        assert_eq!(snapshot(h).into_iter().filter(|(n, _)| !n.ends_with(".adopt.lock")).collect::<Vec<_>>(), before);
+        assert!(!h.join("ppm-rs.db").exists());
+
+        let home = ts_home(90);
+        let h = home.path();
+        let before = snapshot(h);
+        let err = adopt(h, "ppm-rs.db", &|_| Some("PPM 0.27's server is still running (PID 42)".into())).unwrap_err();
+        assert!(err.to_string().contains("PID 42"), "{err}");
+        assert_eq!(snapshot(h), before, "refused before even the lock file");
+    }
+
+    #[test]
+    fn a_crash_after_the_commit_point_is_finished_and_a_return_to_027_is_refused() {
+        let home = ts_home(89);
+        let h = home.path();
+        let Adopted::Imported { backup, .. } = adopt(h, "ppm-rs.db", &not_running).unwrap() else { panic!() };
+        // Put the folder back as a crash right after the database was published leaves it: TS's files unrenamed
+        // (a rename keeps their size and time), the record still `publishing`.
+        for s in ["", "-wal"] {
+            fs::rename(h.join(format!("{backup}{s}")), h.join(format!("ppm.db{s}"))).unwrap();
+        }
+        let rec_path = h.join("ppm-rs.db.ts-adopt.json");
+        let mut rec = read_record(&rec_path).unwrap().unwrap();
+        rec.state = "publishing".into();
+        write_record(&rec_path, &rec).unwrap();
+        let Adopted::Finished { backup: again } = adopt(h, "ppm-rs.db", &not_running).unwrap() else { panic!() };
+        assert_eq!(again, backup);
+        assert!(!h.join("ppm.db").exists() && h.join(&backup).exists());
+        assert_eq!(read_record(&rec_path).unwrap().unwrap().state, "done");
+
+        // Going back to 0.27 (the backup renamed back) and upgrading again: both databases, so it stops and says so.
+        fs::rename(h.join(&backup), h.join("ppm.db")).unwrap();
+        let err = adopt(h, "ppm-rs.db", &not_running).unwrap_err().to_string();
+        assert!(err.contains("both ppm.db") && err.contains("ppm-rs.db.old"), "{err}");
+        assert!(h.join("ppm.db").exists() && h.join("ppm-rs.db").exists());
+        // Following its advice imports again, under a backup name that does not clash with the first.
+        fs::rename(h.join("ppm-rs.db"), h.join("ppm-rs.db.old")).unwrap();
+        fs::rename(h.join("vault-files"), h.join("vault-files.rs-old")).unwrap();
+        fs::rename(h.join(rec.vault_backup.as_ref().unwrap()), h.join("vault-files")).unwrap();
+        let Adopted::Imported { backup: second, .. } = adopt(h, "ppm-rs.db", &not_running).unwrap() else { panic!() };
+        assert_eq!(second, format!("{backup}-2"));
+    }
+
+    #[test]
+    fn names_map_to_ts_and_a_profile_database_adopts_its_own_files() {
+        assert_eq!(ts_db_name_for("ppm-rs.db").as_deref(), Some("ppm.db"));
+        assert_eq!(ts_db_name_for("ppm-rs.dev.db").as_deref(), Some("ppm.dev.db"));
+        assert_eq!(ts_db_name_for("ppm.dev.db"), None);
+        assert_eq!(ts_db_name_for("query-audit.db"), None);
+        let home = ts_home(90);
+        let h = home.path();
+        fs::rename(h.join("ppm.db"), h.join("ppm.dev.db")).unwrap();
+        fs::rename(h.join("ppm.db-wal"), h.join("ppm.dev.db-wal")).unwrap();
+        fs::rename(h.join("vault-files"), h.join("vault-files.dev")).unwrap();
+        // The default profile has nothing to adopt; the dev profile adopts `ppm.dev.db` and `vault-files.dev`.
+        assert!(matches!(adopt(h, "ppm-rs.db", &not_running).unwrap(), Adopted::Nothing));
+        let Adopted::Imported { backup, .. } = adopt(h, "ppm-rs.dev.db", &not_running).unwrap() else { panic!() };
+        assert!(backup.starts_with("ppm.dev.db.bak-v90-"));
+        assert!(h.join("ppm-rs.dev.db").exists() && !h.join("ppm.dev.db").exists());
+        assert!(h.join("vault-files.dev").join(VAULT_FILE).exists());
+        assert!(names(h).iter().any(|n| n.starts_with("vault-files.dev.bak-v90-")));
+    }
+}

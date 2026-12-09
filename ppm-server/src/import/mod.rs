@@ -25,6 +25,7 @@
 //!   (and carrying `.ppm-rs-import-owner`, disjoint from all source inputs) is
 //!   removed.
 //! - Never prints tokens, passwords, keys, or other secrets in reports or logs.
+pub(crate) mod adopt;
 mod accounts;
 mod chat_sessions;
 mod connections_mcp;
@@ -461,7 +462,7 @@ pub(crate) fn ensure_account_key(
 
 /// Verifies `source` looks like a genuine TypeScript `ppm.db` schema rather than
 /// an unrelated SQLite file or a `ppm-rs.db`.
-fn validate_source_schema(source: &Connection) -> Result<()> {
+pub(crate) fn validate_source_schema(source: &Connection) -> Result<()> {
     let has_projects = table_exists(source, "projects")?
         && column_exists(source, "projects", "name")?
         && column_exists(source, "projects", "path")?;
@@ -907,6 +908,41 @@ fn publish_dir_noreplace(parent: &Path, temp_name: &str, dest_name: &str) -> Res
 // Orchestrator
 // ---------------------------------------------------------------------------
 
+/// Builds and commits the ppm-rs database at `dest_db` (a file that does not exist yet) from the TS `source`, then
+/// checkpoints it and switches it to `journal_mode=DELETE` so no WAL/SHM sidecars remain when it is closed.
+/// `dest_home` is where the data will live (for paths written into rows); `work_home` holds the staged companions
+/// (`account.key`, `vault-files/`, `design-share.key`) the families check before the commit.
+pub(crate) fn build_db(
+    source: &Connection,
+    dest_db: &Path,
+    source_home: Option<&Path>,
+    dest_home: &Path,
+    work_home: &Path,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let mut dest = storage::open_at(dest_db, None)?;
+    crate::database::ensure_schema_for_import(&dest)?;
+    let tx = dest.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let ctx = ImportCtx { source, tx: &tx, source_home, dest_home, work_home };
+
+    core_projects::run(&ctx, report)?;
+    settings_config::run(&ctx, report)?;
+    chat_sessions::run(&ctx, report)?;
+    specs::run(&ctx, report)?;
+    accounts::run(&ctx, report)?;
+    connections_mcp::run(&ctx, report)?;
+    crate::import_ext::run(&ctx, report)?;
+    import_usage_history(&ctx, report)?;
+
+    let fk_errors: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+    if fk_errors > 0 {
+        return Err(format!("import aborted: {fk_errors} foreign key constraint violation(s)").into());
+    }
+    tx.commit()?;
+    dest.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+    Ok(())
+}
+
 pub fn run_import(opts: &ImportOptions) -> Result<ImportReport> {
     run_import_with_hooks(opts, sync_tree, |_| Ok(()), publish_dir_noreplace)
 }
@@ -1013,40 +1049,8 @@ where
         crate::import_ext::stage_files(opts.source_home.as_deref(), &temp_dir, &mut report)?;
         specs::stage(opts.source_home.as_deref(), &temp_dir, &mut report)?;
 
-        // Build and commit `ppm-rs.db` offline inside `temp_dir` (pinned regardless of `PPM_PROFILE`),
-        // then checkpoint and switch to `journal_mode=DELETE` so no WAL/SHM sidecars remain when closed.
-        {
-            let mut dest_db = storage::open_at(&temp_dir.join("ppm-rs.db"), None)?;
-            crate::database::ensure_schema_for_import(&dest_db)?;
-            let tx = dest_db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let ctx = ImportCtx {
-                source: &source,
-                tx: &tx,
-                source_home: opts.source_home.as_deref(),
-                dest_home: &opts.dest_home,
-                work_home: &temp_dir,
-            };
-
-            core_projects::run(&ctx, &mut report)?;
-            settings_config::run(&ctx, &mut report)?;
-            chat_sessions::run(&ctx, &mut report)?;
-            specs::run(&ctx, &mut report)?;
-            accounts::run(&ctx, &mut report)?;
-            connections_mcp::run(&ctx, &mut report)?;
-            crate::import_ext::run(&ctx, &mut report)?;
-            import_usage_history(&ctx, &mut report)?;
-
-            let fk_errors: i64 =
-                tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
-            if fk_errors > 0 {
-                return Err(format!(
-                    "import aborted: {fk_errors} foreign key constraint violation(s)"
-                )
-                .into());
-            }
-            tx.commit()?;
-            dest_db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
-        }
+        // Build and commit `ppm-rs.db` offline inside `temp_dir` (pinned regardless of `PPM_PROFILE`).
+        build_db(&source, &temp_dir.join("ppm-rs.db"), opts.source_home.as_deref(), &opts.dest_home, &temp_dir, &mut report)?;
 
         // 6. Fsync every file & dir bottom-up (propagating all errors), then publish with
         //    atomic no-replace rename and fsync parent. Keep OWNER_MARKER in temp_dir until

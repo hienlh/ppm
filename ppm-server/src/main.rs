@@ -196,10 +196,7 @@ impl Server {
 
     /// Active DB profile name (`None` for default `ppm-rs.db`/`ppm.db`, `Some("dev")` for `ppm.dev.db`).
     pub(crate) fn profile_name(&self) -> Option<&str> {
-        self.db_file
-            .strip_prefix("ppm.")
-            .and_then(|s| s.strip_suffix(".db"))
-            .filter(|s| !s.is_empty())
+        storage::profile_of_db_file(&self.db_file)
     }
 
     /// Environment every chat or terminal child carries so `ppm …` reaches this server
@@ -223,12 +220,13 @@ impl Server {
     pub(crate) fn assistant_shell_env(&self) -> Vec<(&'static str, String)> {
         let dir = self.home.to_string_lossy().into_owned();
         let db_path = self.home.join(&self.db_file).to_string_lossy().into_owned();
-        let mut out = vec![
-            ("PPM_HOME", dir.clone()),
-            ("PPM_RS_HOME", dir.clone()),
-            ("PPM_LIVE_HOME", dir),
-            ("PPM_ASSISTANT_DB", db_path),
-        ];
+        let mut out = vec![("PPM_HOME", dir.clone())];
+        // In TS's folder `PPM_HOME` alone names it; `PPM_RS_HOME` there would make a child take it for a
+        // ppm-rs-only folder, which may not sit under `.ppm`.
+        if storage::home_kind() == storage::HomeKind::RsHome {
+            out.push(("PPM_RS_HOME", dir.clone()));
+        }
+        out.extend([("PPM_LIVE_HOME", dir), ("PPM_ASSISTANT_DB", db_path)]);
         out.extend(self.instance_env());
         out
     }

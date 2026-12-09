@@ -1,0 +1,115 @@
+# Upgrading from PPM 0.27 (TS) to 0.28 (Rust), and going back
+
+PPM 0.28 keeps its data in the same folder as 0.26/0.27: `~/.ppm`, or the folder `PPM_HOME` names. It does **not**
+use 0.27's database: it has its own (`ppm-rs.db`, or `ppm-rs.<profile>.db` with a profile), built once from a copy
+of 0.27's `ppm.db` the first time it starts. 0.27's database is then renamed to a backup and never written again.
+
+`PPM_RS_HOME` still names a folder only ppm-rs uses (this machine's `~/.ppm-rs`), with the names it always had
+(`ppm-rs.db`, `ppm.<profile>.db`). Nothing below happens there.
+
+Code: `ppm-server/src/import/adopt.rs` (`storage::ts_adopt`). Test against the real TS builds:
+`tests/packaging/ts-adopt-real.sh <ppm-server binary>`.
+
+## What the first start does
+
+It runs before anything opens this version's database: from the supervisor at start (logged in `ppm.log`), and from
+any first open of the database (a `ppm` command run before the server ever started).
+
+1. If `ppm-rs.db` exists, or `ppm.db` does not (a new install), there is nothing to do.
+2. If PPM 0.27's server or supervisor still runs (its `status.json`), it stops with "stop it first". The upgrade
+   stops 0.27's edge and tunnel before this (`supervisor/ts_upgrade.rs`, ppm/97).
+3. It copies `ppm.db` and `ppm.db-wal` into a private folder `~/.ppm/.ppm-rs.db.importing-<pid>-<random>/`, and stops
+   if either changed during the copy. SQLite never opens 0.27's own file: closing a connection to it could
+   checkpoint the WAL into it.
+4. It checks the copy: `quick_check` must pass, and the schema must be **v88 or later**:
+
+   | Schema | PPM |
+   |---|---|
+   | v88 | 0.26.52 (the last 0.26 stable) |
+   | v89 | 0.27.0 betas |
+   | v90 | 0.27.0 |
+   | newer | later 0.27.x: read the same way, column by column |
+
+   Older than v88: it stops and asks to update 0.26 to 0.26.52 first. Nothing is changed.
+5. It builds `ppm-rs.db` from the copy with the cutover importer, inside that private folder, and checks the result:
+   integrity, foreign keys, this version's schema, and the same number of projects as 0.27 had.
+6. It hard-links 0.27's vault files into a new vault folder beside it (vault files are written once and never
+   changed, so both folders share the same bytes on disk).
+7. It writes `ppm-rs.db.ts-adopt.json` (state `publishing`), then moves `ppm-rs.db` into `~/.ppm`. **This is the
+   commit point.**
+8. It renames 0.27's files to backups, then marks the record `done`:
+   - `ppm.db`, `ppm.db-wal`, `ppm.db-shm` → `ppm.db.bak-v<schema>-<yyyymmdd>` (+ `-wal`, `-shm`). The backup keeps
+     SQLite's file naming, so `sqlite3 ppm.db.bak-v90-20261222` opens it with its WAL.
+   - `vault-files/` → `vault-files.bak-v<schema>-<yyyymmdd>/`, and the hard-linked copy takes its place.
+   - When a name is taken (a second upgrade on the same day), `-2`, `-3`… is added.
+
+Failures:
+- **Before the commit point** (copy, check, import, verify): the private folder is deleted, nothing is renamed, and
+  there is no `ppm-rs.db`. The start stops with the reason. Fix it and start again.
+- **After it** (a crash or a failed rename in step 8): the next start finishes step 8. The record holds the size and
+  time of 0.27's files when they were copied. If `ppm.db` has changed since then, it stops instead of guessing.
+- **`ppm.db` back beside a finished `ppm-rs.db`** (after going back to 0.27 and upgrading again): it stops and says
+  to move one of the two aside. See "Upgrading again" below.
+
+## The files 0.27 leaves in `~/.ppm`
+
+| File / folder | 0.28 | Why |
+|---|---|---|
+| `ppm.db` (+ `-wal`, `-shm`) | imported from a copy, then **renamed** to `ppm.db.bak-v<schema>-<date>` | the way back |
+| `ppm.<profile>.db` | the same, only when 0.28 runs with that profile (`ppm-rs.<profile>.db`) | |
+| `vault-files/`, `vault-files.<profile>/` | hard-linked into a new folder; 0.27's **renamed** to `vault-files.bak-…` | each build retires the vault files its own database does not name, so they must not share one folder |
+| `account.key`, `design-share.key` | reused (only read) | both databases hold values sealed with them |
+| `session-trace.db`, `search-index-v3.db`, `query-audit.db`, `memory/` (`index.db`) | reused | same schema in both builds |
+| `search-index.db` | ignored | 0.27's previous index; 0.27 still reads it after going back |
+| `status.json`, `ppm.pid`, `.server-port`, `.share-host-port`, `.server-stop.<pid>.json` | reused (same names and format) | never run both versions at once |
+| `server-endpoint.ppm.db.<pid>.json` | ignored | 0.28 writes `server-endpoint.ppm-rs.db.<pid>.json`; a dead PID's file is skipped |
+| `autostart.json`, the `ppm` systemd/launchd unit | taken over by the upgrade (ppm/97) | |
+| `ppm.log`, `ppm.log.1`–`.3` | reused: 0.28 appends and rotates the same way | |
+| `cloudflared-*.yml`, `cloudflared*.log`, `named-tunnel.token` | reused (same names) | the named tunnel keeps its address |
+| `codex-accounts/`, `antigravity-accounts/` | reused; the imported rows keep their paths | a token 0.28 refreshes there is also current for 0.27 |
+| `uploads/`, `avatars/`, `card-files/`, `design-shots/`, `assistant/`, `session-baselines/`, `session-turn-grants/`, `memory-embed/`, `memory-pulse/`, `memory-waits.json`, `approval-rules.json`, `android/`, `android-ownership.json`, `logs-issues.json`, `one-shot/`, `claude-mcp-config/` | reused | written once or rebuilt freely |
+| `extensions/`, `lsp-servers/`, `whisper/`, `mediamtx/`, `web-browser/`, `remote-desktop/` | reused | installed tools and caches |
+| `extension-data/` | reused; ppm-rs names an extension's folder by its raw id, 0.27 by `extensionDataDirName` | known gap (§7 of the 0.28 plan, P5) |
+| `schedule-runs/ppm/` | ignored | 0.28 keeps script-schedule run state in `schedule-runs/ppm-rs/` |
+| `git-discards/`, `session-collab/` | ignored | 0.28 keeps them in its database: the Undo of a 0.27 discard and the session pair counts start over |
+| `bot/`, `fake-*`, `restart-check.sh`, `last-restart.log`, `*.tmp` | ignored | |
+| new: `ppm-rs.db`, `ppm-rs.db.ts-adopt.json`, `.ppm-rs.db.adopt.lock`, `secrets/`, `sdk-host/`, `specs/`, `ts-handover.json` | 0.28 only | 0.27 never reads them |
+
+Outside the folder: `~/.ppm-backups` holds both builds' snapshots (`ppm-…` and `ppm-rs-…`). Its `vault-files/` pool
+is shared by name; each build's pruning keeps only what its own snapshots name. That can drop files a 0.27 snapshot
+needs (follow-up, not the backup this page is about).
+
+## Going back to 0.27
+
+What you get back is 0.27's data **as it was at the upgrade**. What was done in 0.28 since then is not in it.
+
+1. Stop PPM 0.28 (`ppm stop`), and disable its autostart if 0.27 is to be started by hand.
+2. In `~/.ppm`, move 0.28's database and vault folder aside, and rename the backups back. For example, after an
+   upgrade on 22/12/2026 from 0.27.0 (schema v90):
+
+   ```sh
+   cd ~/.ppm
+   mv ppm-rs.db ppm-rs.db.after-0.28
+   mv vault-files vault-files.after-0.28
+   mv vault-files.bak-v90-20261222 vault-files
+   mv ppm.db.bak-v90-20261222 ppm.db
+   [ -e ppm.db.bak-v90-20261222-wal ] && mv ppm.db.bak-v90-20261222-wal ppm.db-wal
+   [ -e ppm.db.bak-v90-20261222-shm ] && mv ppm.db.bak-v90-20261222-shm ppm.db-shm
+   ```
+
+   Rename all three database files back. The `-wal` file can hold the last changes 0.27 made.
+3. Install 0.27 (`bun add -g @hienlh/ppm@0.27.0`, or `npm i -g`) and start it.
+
+Things that do not go back:
+- **Claude sign-ins.** A Claude account whose token 0.28 refreshed has a refresh token that Anthropic revoked. 0.27
+  asks you to sign in again.
+- **Search and the session trace** keep what 0.28 added. That is harmless: 0.27 reads them as its own.
+
+`tests/packaging/ts-adopt-real.sh` checks this for v88, v89 and v90: after the way back, TS's own CLI of the same
+version reads its project and settings again.
+
+## Upgrading again after going back
+
+The folder now has both `ppm.db` (0.27's, newer) and `ppm-rs.db.after-0.28`. 0.28 sees only `ppm.db` and imports it
+again, under a new backup name. If `ppm-rs.db` was left in place, 0.28 refuses to start: it says to rename
+`ppm-rs.db` aside (to import 0.27's data again), or rename `ppm.db` aside (to keep 0.28's data).
