@@ -66,6 +66,16 @@ export function resolveTunnelConfig(raw: unknown): ResolvedTunnelConfig {
   };
 }
 
+/**
+ * Whether this start will run a tunnel at all: the `share` flag and `tunnel.enabled`, the same
+ * pair the supervisor checks before it spawns cloudflared. `ppm start` downloads cloudflared ahead
+ * of the supervisor only when this holds — with the tunnel switched off it used to fetch a binary
+ * nothing would ever run.
+ */
+export function tunnelSharingWanted(share: boolean | undefined, rawTunnelConfig: unknown): boolean {
+  return !!share && resolveTunnelConfig(rawTunnelConfig).enabled;
+}
+
 /** `abcdef...` — first 6 chars + ellipsis; never the full secret. */
 export function maskToken(token: string | null): string | null {
   if (token == null) return null;
