@@ -206,6 +206,11 @@ impl SessionPolicy {
     }
 
     /// The new connection took over.
+    /// A viewer's connection holds the session now (it has not dropped, or was resumed).
+    pub fn connected(&self) -> bool {
+        self.dropped_at_ms.is_none()
+    }
+
     pub fn resumed(&mut self) {
         self.dropped_at_ms = None;
         // A confirmation belongs to the connection that gave it.

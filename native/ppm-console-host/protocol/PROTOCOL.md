@@ -317,7 +317,7 @@ Audio header, 16 bytes: `codec u8` (1 = Opus, 48 kHz) · `channels u8` · `reser
   `disconnected` (exactly one session of that user, with no screen: an RDP connection took it and
   closed), `remote` (exactly one, shown over an RDP connection now) or `none` (signed out, or more than
   one session). Only the client's own user is looked at, never anyone else's.
-- **Bringing the session back** (pending the owner's decision: security design D8). After a
+- **Bringing the session back** (security design D8, approved by the owner 09/12). After a
   `disconnected` or `remote` offer, the viewer may connect again with `hello{…, reclaim:true}` (relay
   only; a direct or tunnel hello with it is a protocol error). The service then runs the handshake
   instead of refusing, and the **first sealed message after the sign-in must be `reclaim`** (the
@@ -328,7 +328,10 @@ Audio header, 16 bytes: `codec u8` (1 = Opus, 48 kHz) · `channels u8` · `reser
   show and starts the session as usual (`session{…}`). Any refusal or failure is a sealed
   `bye{reason:"reclaim-failed"}`; anything but `reclaim` first is `bye{reason:"protocol"}`. When the
   user is already back at the console by then, nothing is moved. Moving a session unlocks the
-  machine's real screen: the viewer asks the person to confirm that first, in those words.
+  machine's real screen: the viewer asks the person to confirm that first, in those words. Once a
+  session was moved, the service locks the console again (as `lock` does) as soon as no viewer has
+  been connected for 20 s (the tab closed, or the connection dropped and was not resumed), or when
+  the service stops; once, and only after a reclaim (owner's decision, 09/12).
 - Relay off in the service's config → `bye{reason:"relay-disabled"}` right after `hello`.
 
 ## 5. Control pipe (PPM ↔ service, not the viewer)

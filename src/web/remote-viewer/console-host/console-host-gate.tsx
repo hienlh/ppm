@@ -218,7 +218,7 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
                 <div id="console-host-reclaim-body" className="flex flex-col gap-1 text-muted-foreground">
                   <p>This unlocks the real screen at the machine: your desktop shows on its monitor, and anyone in front of it can see it and use its keyboard and mouse.</p>
                   {reclaimOffer === "remote" && <p>The Remote Desktop (RDP) connection showing it now will be disconnected.</p>}
-                  <p>It stays unlocked after you close Remote Desktop: use Lock in its menu before you leave.</p>
+                  <p>The machine locks itself again once no Remote Desktop has been connected for 20 seconds: when you close it, or if the connection drops and does not come back.</p>
                   <p>You will scan your fingerprint next.</p>
                 </div>
                 <div className="flex flex-wrap gap-2">

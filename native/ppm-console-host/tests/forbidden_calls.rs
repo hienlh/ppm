@@ -6,7 +6,7 @@
 //! D8), held by `the_lock_exception_is_one_call_in_one_function` and
 //! `the_console_is_locked_only_when_a_viewer_sends_lock`.
 //!
-//! A second exception, pending the owner's decision (ppm/204, security design D8): the relay may
+//! A second exception, approved by the owner 09/12 (card a185d048; ppm/204, security design D8): the relay may
 //! bring the relay client's own session back to the console, from one function
 //! (`bring_session_to_console` in `windows/console_reclaim.rs`), reached only from a viewer's sealed
 //! `reclaim` after a fresh sign-in. Held by `the_reclaim_exception_is_one_call_in_one_function` and
@@ -257,7 +257,7 @@ fn lock_exception_holds(file: &Path, text: &str) -> Result<(), String> {
 
 /// `WTSConnectSessionW` stays forbidden everywhere but `src/windows/console_reclaim.rs`, where it is
 /// declared once and called exactly once, inside `bring_session_to_console` (security design D8,
-/// second exception, pending the owner's decision). The name appears nowhere else, not even in
+/// second exception, approved 09/12). The name appears nowhere else, not even in
 /// comments, and no other spelling of it (`WinStationConnect`, the command-line tool) anywhere.
 fn reclaim_exception_holds(file: &Path, text: &str) -> Result<(), String> {
     let mentions = text.to_ascii_lowercase().matches("wtsconnectsession").count();
@@ -294,6 +294,15 @@ fn the_reclaim_exception_is_one_call_in_one_function() {
     assert_eq!(reclaim_exception_holds(&other, "fn nothing() {}\n"), Ok(()));
 }
 
+/// Whether the identifier at `at` sits in a plain `use` declaration: an import names it and calls
+/// nothing. An import that renames (`as`) counts as a use, so a call under another name cannot
+/// slip past the count.
+fn in_use_line(code: &str, at: usize) -> bool {
+    let start = code[..at].rfind('\n').map_or(0, |n| n + 1);
+    let end = code[at..].find(';').map_or(code.len(), |n| at + n);
+    code[start..].trim_start().starts_with("use ") && !code[start..end].contains(" as ")
+}
+
 /// The chain from the viewer's `reclaim` to the console (ppm/204): `take_reclaim` (in the relay's
 /// door only) checks the first sealed message is `ViewerMsg::Reclaim` before it calls
 /// `host.bring_back()`, the one `bring_back` implementation calls `bring_session_to_console`, and
@@ -305,7 +314,7 @@ fn reclaim_chain_holds(files: &[(String, String)]) -> Result<(), String> {
     let code_of = |path: &str| files.iter().find(|(p, _)| p == path).map(|(_, c)| c.as_str()).ok_or(format!("no {path}"));
     // bring_session_to_console: once, inside relay_pipe's `bring_back`.
     let uses = find("bring_session_to_console");
-    let uses: Vec<_> = uses.into_iter().filter(|(p, at)| !(p == "windows/relay_pipe.rs" && code_of(p).unwrap()[..*at].trim_end().ends_with("console_reclaim::{"))).collect();
+    let uses: Vec<_> = uses.into_iter().filter(|(p, at)| !in_use_line(code_of(p).unwrap(), *at)).collect();
     let [(path, at)] = uses.as_slice() else { return Err(format!("bring_session_to_console is used {} times; only once, in relay_pipe's bring_back", uses.len())) };
     if path != "windows/relay_pipe.rs" || !fn_body(code_of(path)?, "bring_back")?.contains(at) {
         return Err(format!("bring_session_to_console is used in {path}, outside relay_pipe's bring_back"));
@@ -324,7 +333,7 @@ fn reclaim_chain_holds(files: &[(String, String)]) -> Result<(), String> {
     }
     // take_reclaim: called once, from the relay's door.
     let uses = find("take_reclaim");
-    let uses: Vec<_> = uses.into_iter().filter(|(p, at)| !(p == "windows/relay_pipe.rs" && code_of(p).unwrap()[*at..].starts_with("take_reclaim, ReclaimHost"))).collect();
+    let uses: Vec<_> = uses.into_iter().filter(|(p, at)| !in_use_line(code_of(p).unwrap(), *at)).collect();
     let [(path, _)] = uses.as_slice() else { return Err(format!("take_reclaim is called {} times; only once, from the relay", uses.len())) };
     if path != "windows/relay_pipe.rs" {
         return Err(format!("take_reclaim is called from {path}, not the relay"));
@@ -413,6 +422,11 @@ fn lock_chain_holds(files: &[(String, String)]) -> Result<(), String> {
                 if is_definition(code, at) {
                     continue;
                 }
+                // The second exception (card 632ddb62, 09/12): the watch a reclaim starts, held by
+                // `auto_lock_holds`.
+                if name == "lock_console" && path == "windows/relay_pipe.rs" && fn_body(code, "start_lock_watch").is_ok_and(|b| b.contains(&at)) {
+                    continue;
+                }
                 // The worker's own match arm names the command; that is where it is handled, not sent.
                 if name == "WorkerCommand::Lock" && path == "windows/worker.rs" && code[at..].starts_with("WorkerCommand::Lock =>") {
                     continue;
@@ -440,6 +454,46 @@ fn src_code() -> Vec<(String, String)> {
     let mut files = Vec::new();
     files_under(&root, &["rs"], &mut files);
     files.iter().map(|f| (f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"), code_only(&fs::read_to_string(f).unwrap()))).collect()
+}
+
+/// The lock after a reclaim (owner's decision 09/12, card 632ddb62): `lock_console` once inside
+/// `start_lock_watch` in the relay's door, and `start_lock_watch` called once, from `serve`, after
+/// `take_reclaim` brought the session back. Nothing else starts it.
+fn auto_lock_holds(files: &[(String, String)]) -> Result<(), String> {
+    let relay = &files.iter().find(|(p, _)| p == "windows/relay_pipe.rs").ok_or("no relay_pipe.rs")?.1;
+    let watch = fn_body(relay, "start_lock_watch")?;
+    let locks_in_watch = word_positions(relay, "lock_console").into_iter().filter(|at| watch.contains(at)).count();
+    if locks_in_watch != 1 {
+        return Err(format!("start_lock_watch locks {locks_in_watch} times; exactly once"));
+    }
+    let calls: Vec<(String, usize)> = files.iter().flat_map(|(p, code)| word_positions(code, "start_lock_watch").into_iter().filter(|&at| !is_definition(code, at)).map(move |at| (p.clone(), at))).collect();
+    let [(path, at)] = calls.as_slice() else { return Err(format!("start_lock_watch is called {} times; only once, after a reclaim", calls.len())) };
+    if path != "windows/relay_pipe.rs" {
+        return Err(format!("start_lock_watch is called from {path}"));
+    }
+    let serve = fn_body(relay, "serve")?;
+    let reclaim = relay[serve.clone()].find("take_reclaim(").map(|n| serve.start + n).ok_or("serve never calls take_reclaim")?;
+    if !serve.contains(at) || *at < reclaim {
+        return Err("start_lock_watch is called outside serve, or before take_reclaim".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_console_is_locked_after_a_reclaim_only_by_the_watch_the_reclaim_started() {
+    let files = src_code();
+    assert_eq!(auto_lock_holds(&files), Ok(()), "the real crate");
+    assert_eq!(lock_chain_holds(&files), Ok(()), "the viewer's own lock is unchanged");
+    let with = |path: &str, extra: &str| {
+        let mut f = files.clone();
+        f.iter_mut().find(|(p, _)| p == path).unwrap().1.push_str(extra);
+        f
+    };
+    // Started from anywhere else (say, at every session's end): refused.
+    assert!(auto_lock_holds(&with("session_loop.rs", "\nfn on_end() { start_lock_watch(); }\n")).is_err());
+    assert!(auto_lock_holds(&with("windows/relay_pipe.rs", "\nfn other() { start_lock_watch(); }\n")).is_err());
+    // A lock outside both exceptions: refused by the viewer's chain.
+    assert!(lock_chain_holds(&with("windows/relay_pipe.rs", "\nfn idle(s: &dyn Screen) { s.lock_console(); }\n")).is_err());
 }
 
 #[test]

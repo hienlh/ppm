@@ -659,6 +659,12 @@ impl Gatekeeper {
         self.lock().current.is_some()
     }
 
+    /// Whether some viewer is connected right now: a session is open and its connection has not
+    /// dropped (a dropped one waiting for its resume does not count).
+    pub fn viewer_connected(&self) -> bool {
+        self.lock().current.as_ref().is_some_and(|c| c.policy.connected())
+    }
+
     /// For the control pipe's `status`: the open session and since when, whether each path is
     /// locked, and the direct origin (set only once the direct port is bound). No secrets.
     pub fn overview(&self, now_ms: u64) -> Overview {

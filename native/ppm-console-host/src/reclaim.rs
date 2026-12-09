@@ -7,7 +7,7 @@
 //! enrolment and then sent a sealed `reclaim`.
 //!
 //! Security design D8 forbids moving a session to the console. This is the second exception after
-//! the lock (02/12), pending the owner's decision; `tests/forbidden_calls.rs` holds it to one call in
+//! the lock (02/12), approved by the owner on 09/12 (card a185d048); `tests/forbidden_calls.rs` holds it to one call in
 //! one function, reached only from the viewer's `reclaim`.
 
 use crate::frame_link::FrameLink;
@@ -100,6 +100,63 @@ pub trait ReclaimHost {
     fn ready(&self) -> Result<(), String>;
     /// Move the client's session onto the console (`windows::console_reclaim`).
     fn bring_back(&self) -> Result<(), String>;
+}
+
+/// After a session was brought back, how long the console may stay unlocked with no viewer
+/// connected (a tab closed, or a connection that dropped and was not resumed) before it is locked.
+pub const LOCK_AFTER_UNWATCHED: Duration = Duration::from_secs(20);
+
+/// The console a reclaim unlocked is locked again once nobody has watched it for
+/// [`LOCK_AFTER_UNWATCHED`] (the owner's decision of 09/12, card 632ddb62: only after a reclaim).
+/// Fed one reading at a time; says when to lock, once.
+#[derive(Debug, Default)]
+pub struct UnwatchedLock {
+    /// When the last viewer went away, while none has come back since.
+    unwatched_since_ms: Option<u64>,
+    done: bool,
+}
+
+impl UnwatchedLock {
+    /// `true` exactly once: when no viewer has been connected for the whole grace.
+    pub fn tick(&mut self, viewer_connected: bool, now_ms: u64) -> bool {
+        if self.done {
+            return false;
+        }
+        if viewer_connected {
+            self.unwatched_since_ms = None;
+            return false;
+        }
+        let since = *self.unwatched_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) >= LOCK_AFTER_UNWATCHED.as_millis() as u64 {
+            self.done = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn done(&self) -> bool {
+        self.done
+    }
+}
+
+/// Watches the console a reclaim unlocked until it can be locked: when no viewer has been
+/// connected for the grace, or the service is stopping (locked at once then: nobody will be left
+/// to watch). Calls `lock` at most once. Runs on its own thread.
+pub fn watch_until_unwatched(viewer_connected: &dyn Fn() -> bool, lock: &dyn Fn(), clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str), poll: Duration) {
+    let mut w = UnwatchedLock::default();
+    loop {
+        if stopping() {
+            log("relay: the service is stopping: locking the console the reclaim unlocked");
+            lock();
+            return;
+        }
+        if w.tick(viewer_connected(), clock()) {
+            log("relay: no viewer for 20 s after a reclaim: locking the console");
+            lock();
+            return;
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 /// How long the viewer has to send its sealed `reclaim` after signing in.
@@ -212,6 +269,45 @@ mod tests {
         assert_eq!(l.try_take(t + MIN_GAP_MS), Err("five already this hour"));
         // An hour after the first one, a slot is free again.
         assert!(l.try_take(1_000 + HOUR_MS).is_ok());
+    }
+
+    #[test]
+    fn the_console_locks_once_nobody_watched_it_for_the_whole_grace() {
+        let grace = LOCK_AFTER_UNWATCHED.as_millis() as u64;
+        let mut w = UnwatchedLock::default();
+        assert!(!w.tick(true, 0), "watched: nothing");
+        assert!(!w.tick(false, 1_000), "the tab closed: the grace starts");
+        assert!(!w.tick(false, 1_000 + grace - 1));
+        assert!(w.tick(false, 1_000 + grace), "a whole grace unwatched: lock");
+        assert!(!w.tick(false, 1_000 + 2 * grace), "only once");
+        assert!(w.done());
+    }
+
+    #[test]
+    fn a_connection_that_comes_back_within_the_grace_starts_it_again() {
+        let grace = LOCK_AFTER_UNWATCHED.as_millis() as u64;
+        let mut w = UnwatchedLock::default();
+        assert!(!w.tick(false, 0), "the network dropped");
+        assert!(!w.tick(true, grace - 1), "resumed just in time");
+        assert!(!w.tick(false, grace), "dropped again: a fresh grace");
+        assert!(!w.tick(false, 2 * grace - 1));
+        assert!(w.tick(false, 2 * grace));
+    }
+
+    #[test]
+    fn the_watch_locks_once_and_also_when_the_service_stops() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+        let locks = AtomicU32::new(0);
+        let lines = Mutex::new(Vec::<String>::new());
+        // A clock that moves 5 s per reading: 20 s pass in a few polls. (`Clock` is 'static.)
+        let now = std::sync::Arc::new(AtomicU64::new(0));
+        let clock = move || now.fetch_add(5_000, Ordering::SeqCst);
+        watch_until_unwatched(&|| false, &|| { locks.fetch_add(1, Ordering::SeqCst); }, &clock, &|| false, &|l| lines.lock().unwrap().push(l.into()), Duration::ZERO);
+        assert_eq!(locks.load(Ordering::SeqCst), 1);
+        let stop = AtomicBool::new(true);
+        watch_until_unwatched(&|| true, &|| { locks.fetch_add(1, Ordering::SeqCst); }, &clock, &|| stop.load(Ordering::SeqCst), &|l| lines.lock().unwrap().push(l.into()), Duration::ZERO);
+        assert_eq!(locks.load(Ordering::SeqCst), 2, "a stopping service locks even while watched");
+        assert!(lines.lock().unwrap().iter().any(|l| l.contains("no viewer for 20 s")));
     }
 
     #[test]

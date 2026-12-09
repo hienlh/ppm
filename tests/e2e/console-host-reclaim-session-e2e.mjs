@@ -133,7 +133,7 @@ async function run(label, viewport, extra, buttonPx) {
   const confirm = await until(() => visible(page, "console-host-reclaim-confirm"), 3000);
   const confirmText = confirm ? await page.locator('[data-testid="console-host-reclaim-confirm"]').innerText() : "";
   check(`${label}: the confirmation says the real screen is unlocked for anyone at the machine`,
-    confirmText.includes("unlocks the real screen") && confirmText.includes("anyone in front of it") && confirmText.includes("stays unlocked after you close Remote Desktop"), confirmText.replace(/\s+/g, " "));
+    confirmText.includes("unlocks the real screen") && confirmText.includes("anyone in front of it") && confirmText.includes("locks itself again once no Remote Desktop has been connected for 20 seconds"), confirmText.replace(/\s+/g, " "));
   check(`${label}: a disconnected session's confirmation mentions no RDP connection to cut`, !confirmText.includes("will be disconnected"));
   const yesPx = await heightOf(page, "console-host-reclaim-yes");
   check(`${label}: the confirmation's buttons are ${buttonPx}px`, yesPx === buttonPx && (await heightOf(page, "console-host-reclaim-cancel")) === buttonPx, `${yesPx}px`);
