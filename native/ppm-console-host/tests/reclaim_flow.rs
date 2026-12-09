@@ -70,14 +70,14 @@ impl World {
         self.started.elapsed().as_millis() as u64 + 1_000
     }
 
-    /// The relay's half: sign-in, then the reclaim step. `true` when the session would start.
-    fn serve(&self, mut link: MemoryLink) -> JoinHandle<bool> {
+    /// The relay's half: sign-in, then the reclaim step. `Some(moved)` when the session would start.
+    fn serve(&self, mut link: MemoryLink) -> JoinHandle<Option<bool>> {
         let (gate, machine, limiter, logs, started) = (self.gate.clone(), self.machine.clone(), self.limiter.clone(), self.logs.clone(), self.started);
         std::thread::spawn(move || {
             let clock = move || started.elapsed().as_millis() as u64 + 1_000;
             let log = |l: &str| logs.lock().unwrap().push(l.to_string());
-            let Some(grant) = gate.admit(&mut link, Path::Relay, None, &clock, &log) else { return false };
-            take_reclaim(&mut link, grant, &gate, &clock, &log, &limiter, &*machine).is_some()
+            let grant = gate.admit(&mut link, Path::Relay, None, &clock, &log)?;
+            take_reclaim(&mut link, grant, &gate, &clock, &log, &limiter, &*machine).map(|(_, moved)| moved)
         })
     }
 }
@@ -106,6 +106,12 @@ fn next(link: &mut MemoryLink, v: &mut Viewer) -> Option<Value> {
 /// Enrols on the relay with a code (a fresh sign-in), then sends `after` as the first sealed
 /// message. Returns the service's verdict and the last message it sent.
 fn sign_in_then(w: &World, seed: u8, after: Value) -> (bool, Option<Value>) {
+    let (moved, last) = sign_in_then_moved(w, seed, after);
+    (moved.is_some(), last)
+}
+
+/// As `sign_in_then`, with whether a session was moved (`Some(true)`: the console is locked later).
+fn sign_in_then_moved(w: &World, seed: u8, after: Value) -> (Option<bool>, Option<Value>) {
     let code = w.gate.issue_code(Path::Relay, w.now());
     let (mut mine, theirs) = memory_pair();
     let svc = w.serve(theirs);
@@ -191,9 +197,16 @@ fn someone_signing_in_at_the_machine_meanwhile_is_never_pushed_off_and_costs_no_
 fn a_session_already_back_is_left_alone() {
     let w = World::new();
     w.machine.at_console.store(true, Ordering::SeqCst);
-    let (started, _) = sign_in_then(&w, 6, json!({"t":"reclaim"}));
-    assert!(started);
+    let (moved, _) = sign_in_then_moved(&w, 6, json!({"t":"reclaim"}));
+    assert_eq!(moved, Some(false), "nothing moved: no lock is owed later");
     assert_eq!(w.machine.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_moved_session_is_reported_as_moved() {
+    let w = World::new();
+    let (moved, _) = sign_in_then_moved(&w, 9, json!({"t":"reclaim"}));
+    assert_eq!(moved, Some(true), "the console a reclaim unlocked is locked again later");
 }
 
 #[test]

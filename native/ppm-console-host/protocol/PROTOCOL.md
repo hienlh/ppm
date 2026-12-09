@@ -330,8 +330,12 @@ Audio header, 16 bytes: `codec u8` (1 = Opus, 48 kHz) · `channels u8` · `reser
   user is already back at the console by then, nothing is moved. Moving a session unlocks the
   machine's real screen: the viewer asks the person to confirm that first, in those words. Once a
   session was moved, the service locks the console again (as `lock` does) as soon as no viewer has
-  been connected for 20 s (the tab closed, or the connection dropped and was not resumed), or when
-  the service stops; once, and only after a reclaim (owner's decision, 09/12).
+  been connected for 20 s (the tab closed, or the connection dropped and was not resumed): it asks
+  again every 3 s until Windows reports the session locked (a lock asked while UAC or the
+  Ctrl+Alt+Del screen is up is dropped), for up to 30 minutes. A stopping service locks before it
+  ends its worker, and a lock still owed when the service ended (a crash, an update) is kept in
+  `state\reclaim-lock-owed` and paid at the next start, at once. Only after a reclaim that moved a
+  session (owner's decision, 09/12).
 - Relay off in the service's config → `bye{reason:"relay-disabled"}` right after `hello`.
 
 ## 5. Control pipe (PPM ↔ service, not the viewer)

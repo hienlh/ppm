@@ -10,6 +10,7 @@ use super::log;
 use super::net::{self, NetConfig};
 use super::admin_pipe;
 use super::pipes::{self, SDDL_CONTROL};
+use super::reclaim_lock;
 use super::relay_pipe;
 use super::tunnel_files::TunnelFiles;
 use super::tunnel_listener;
@@ -155,6 +156,13 @@ pub fn run(signal: &StopSignal, launched: bool) -> StopReason {
     let hub = Hub::new(method, jpeg_only);
     let (h, s, e) = (hub.clone(), signal.clone(), exe.clone());
     let supervisor = std::thread::spawn(move || worker_link::supervise(e, h, s));
+    // The last run ended with a console a reclaim unlocked and no lock seen since (a crash or an
+    // update in between): lock it now, without waiting for anyone to leave.
+    if reclaim_lock::init(paths.state_file("reclaim-lock-owed")) {
+        log::line("the last run left the console a reclaim unlocked: locking it");
+        let s = signal.clone();
+        reclaim_lock::start_lock_watch(gate.clone(), Arc::new(hub.clone()), Arc::new(unix_now_ms), Arc::new(move || s.is_stopped()), Arc::new(|l: &str| log::line(l)), Duration::ZERO);
+    }
 
     if cfg.relay {
         let (g, h, s) = (gate.clone(), hub.clone(), signal.clone());

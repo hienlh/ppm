@@ -10,7 +10,8 @@ use crate::frame_link::FrameLink;
 use crate::gatekeeper::{Clock, Gatekeeper};
 use crate::handshake::Path;
 use crate::handshake_server::seal_json;
-use crate::reclaim::{offer_for, take_reclaim, watch_until_unwatched, ReclaimHost, ReclaimLimiter};
+use super::reclaim_lock;
+use crate::reclaim::{offer_for, take_reclaim, ReclaimHost, ReclaimLimiter, LOCK_AFTER_UNWATCHED};
 use crate::relay_framing::write_record;
 use crate::sealed_frame::{parse_plain_frame, plain_frame, MAX_PRE_AUTH_FRAME, MAX_VIEWER_FRAME};
 use crate::service_messages::{ByeReason, ServiceMsg};
@@ -19,7 +20,6 @@ use crate::viewer_messages::{parse_viewer, ViewerMsg};
 use std::fs::File;
 use std::io::Read;
 use std::os::windows::io::AsRawHandle;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -219,23 +219,6 @@ impl ReclaimHost for ConsoleReclaim {
     }
 }
 
-/// Whether a watch is already waiting to lock the console a reclaim unlocked: one at a time.
-static LOCK_WATCH: AtomicBool = AtomicBool::new(false);
-
-/// After a reclaim unlocked the console: lock it again once no viewer has been connected for
-/// `reclaim::LOCK_AFTER_UNWATCHED` (the tab closed, or the network dropped and the session was not
-/// resumed), or when the service stops. The second lock exception of security design D8 (card
-/// 632ddb62, 09/12): only ever started here, after a reclaim.
-fn start_lock_watch(gate: Arc<Gatekeeper>, screen: Arc<dyn Screen + Send + Sync>, clock: Arc<Clock>, stopping: Arc<dyn Fn() -> bool + Send + Sync>, log: Arc<dyn Fn(&str) + Send + Sync>) {
-    if LOCK_WATCH.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(move || {
-        watch_until_unwatched(&|| gate.viewer_connected(), &|| screen.lock_console(), &*clock, &*stopping, &*log, Duration::from_secs(1));
-        LOCK_WATCH.store(false, Ordering::SeqCst);
-    });
-}
-
 /// How often the relay brings a session back, for the life of the service.
 static RECLAIMS: Mutex<ReclaimLimiter> = Mutex::new(ReclaimLimiter::new());
 
@@ -333,10 +316,11 @@ pub fn serve(cfg: RelayPipeConfig, gate: Arc<Gatekeeper>, screen: Arc<dyn Screen
                 // A viewer that announced a reclaim sends it first, whether or not anything is left
                 // to bring back by now (someone may have signed in at the machine meanwhile).
                 let host = ConsoleReclaim { session: reclaim_target, client: client.clone() };
-                let Some(g) = take_reclaim(&mut link, grant, &gate, &*clock, &*log, &RECLAIMS, &host) else { return };
+                let Some((g, moved)) = take_reclaim(&mut link, grant, &gate, &*clock, &*log, &RECLAIMS, &host) else { return };
                 grant = g;
-                if reclaim_target.is_some() {
-                    start_lock_watch(gate.clone(), screen.clone(), clock.clone(), stopping.clone(), log.clone());
+                if moved {
+                    // The real screen is unlocked now: it is locked again once nobody watches it.
+                    reclaim_lock::start_lock_watch(gate.clone(), screen.clone(), clock.clone(), stopping.clone(), log.clone(), LOCK_AFTER_UNWATCHED);
                 }
                 // Whoever is at the console now must still be this client's user.
                 if !host.client_at_console() {

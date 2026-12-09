@@ -422,9 +422,9 @@ fn lock_chain_holds(files: &[(String, String)]) -> Result<(), String> {
                 if is_definition(code, at) {
                     continue;
                 }
-                // The second exception (card 632ddb62, 09/12): the watch a reclaim starts, held by
-                // `auto_lock_holds`.
-                if name == "lock_console" && path == "windows/relay_pipe.rs" && fn_body(code, "start_lock_watch").is_ok_and(|b| b.contains(&at)) {
+                // The second exception (card 632ddb62, 09/12): the lock after a reclaim, held by
+                // `auto_lock_holds` to `start_lock_watch` and `lock_before_stop`.
+                if name == "lock_console" && path == "windows/reclaim_lock.rs" && ["start_lock_watch", "lock_before_stop"].iter().any(|f| fn_body(code, f).is_ok_and(|b| b.contains(&at))) {
                     continue;
                 }
                 // The worker's own match arm names the command; that is where it is handled, not sent.
@@ -456,25 +456,47 @@ fn src_code() -> Vec<(String, String)> {
     files.iter().map(|f| (f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"), code_only(&fs::read_to_string(f).unwrap()))).collect()
 }
 
-/// The lock after a reclaim (owner's decision 09/12, card 632ddb62): `lock_console` once inside
-/// `start_lock_watch` in the relay's door, and `start_lock_watch` called once, from `serve`, after
-/// `take_reclaim` brought the session back. Nothing else starts it.
+/// The lock after a reclaim (owner's decision 09/12, card 632ddb62). In `windows/reclaim_lock.rs`,
+/// `lock_console` once in `start_lock_watch` and once in `lock_before_stop`, nowhere else. Then
+/// the three ways in, and nothing more: `start_lock_watch` inside the relay's `if moved` block (the
+/// `moved` `take_reclaim` returned) and inside the service's `if reclaim_lock::init(` block (a lock
+/// the last run owed), and `lock_before_stop` inside the worker supervisor.
 fn auto_lock_holds(files: &[(String, String)]) -> Result<(), String> {
-    let relay = &files.iter().find(|(p, _)| p == "windows/relay_pipe.rs").ok_or("no relay_pipe.rs")?.1;
-    let watch = fn_body(relay, "start_lock_watch")?;
-    let locks_in_watch = word_positions(relay, "lock_console").into_iter().filter(|at| watch.contains(at)).count();
-    if locks_in_watch != 1 {
-        return Err(format!("start_lock_watch locks {locks_in_watch} times; exactly once"));
+    let code_of = |path: &str| files.iter().find(|(p, _)| p == path).map(|(_, c)| c.as_str()).ok_or(format!("no {path}"));
+    let home = code_of("windows/reclaim_lock.rs")?;
+    let locks: Vec<usize> = word_positions(home, "lock_console").into_iter().filter(|&at| !is_definition(home, at)).collect();
+    let (watch, stop) = (fn_body(home, "start_lock_watch")?, fn_body(home, "lock_before_stop")?);
+    let in_watch = locks.iter().filter(|at| watch.contains(at)).count();
+    let in_stop = locks.iter().filter(|at| stop.contains(at)).count();
+    if locks.len() != 2 || in_watch != 1 || in_stop != 1 {
+        return Err(format!("reclaim_lock.rs locks {} times ({in_watch} in start_lock_watch, {in_stop} in lock_before_stop); exactly once in each", locks.len()));
     }
-    let calls: Vec<(String, usize)> = files.iter().flat_map(|(p, code)| word_positions(code, "start_lock_watch").into_iter().filter(|&at| !is_definition(code, at)).map(move |at| (p.clone(), at))).collect();
-    let [(path, at)] = calls.as_slice() else { return Err(format!("start_lock_watch is called {} times; only once, after a reclaim", calls.len())) };
-    if path != "windows/relay_pipe.rs" {
-        return Err(format!("start_lock_watch is called from {path}"));
+    let calls = |name: &str| -> Vec<(String, usize)> {
+        files.iter().flat_map(|(p, code)| word_positions(code, name).into_iter().filter(|&at| !is_definition(code, at) && !in_use_line(code, at)).map(move |at| (p.clone(), at))).collect()
+    };
+    let inside = |path: &str, opener: &str, at: usize| -> Result<bool, String> {
+        let code = code_of(path)?;
+        let from = code.find(opener).ok_or(format!("{path}: no `{opener}`"))?;
+        Ok(block_after(code, from + opener.len())?.contains(&at))
+    };
+    let watches = calls("start_lock_watch");
+    if watches.len() != 2 {
+        return Err(format!("start_lock_watch is called {} times; twice (after a reclaim, and at a start that owes a lock)", watches.len()));
     }
-    let serve = fn_body(relay, "serve")?;
-    let reclaim = relay[serve.clone()].find("take_reclaim(").map(|n| serve.start + n).ok_or("serve never calls take_reclaim")?;
-    if !serve.contains(at) || *at < reclaim {
-        return Err("start_lock_watch is called outside serve, or before take_reclaim".into());
+    for (path, at) in &watches {
+        let ok = match path.as_str() {
+            "windows/relay_pipe.rs" => inside(path, "if moved", *at)? && code_of(path)?.contains("let Some((g, moved)) = take_reclaim("),
+            "windows/service.rs" => inside(path, "if reclaim_lock::init(", *at)?,
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("start_lock_watch is called in {path} outside the block that may start it"));
+        }
+    }
+    let stops = calls("lock_before_stop");
+    let [(path, at)] = stops.as_slice() else { return Err(format!("lock_before_stop is called {} times; once", stops.len())) };
+    if path != "windows/worker_link.rs" || !fn_body(code_of(path)?, "supervise")?.contains(at) {
+        return Err(format!("lock_before_stop is called in {path}, not in the worker supervisor"));
     }
     Ok(())
 }
@@ -492,6 +514,14 @@ fn the_console_is_locked_after_a_reclaim_only_by_the_watch_the_reclaim_started()
     // Started from anywhere else (say, at every session's end): refused.
     assert!(auto_lock_holds(&with("session_loop.rs", "\nfn on_end() { start_lock_watch(); }\n")).is_err());
     assert!(auto_lock_holds(&with("windows/relay_pipe.rs", "\nfn other() { start_lock_watch(); }\n")).is_err());
+    // The relay's call moved out of `if moved`, i.e. after every relay sign-in: refused.
+    let relay = files.iter().find(|(p, _)| p == "windows/relay_pipe.rs").unwrap().1.clone();
+    let mut unguarded = files.clone();
+    unguarded.iter_mut().find(|(p, _)| p == "windows/relay_pipe.rs").unwrap().1 = relay.replacen("if moved", "if true", 1);
+    assert!(auto_lock_holds(&unguarded).is_err(), "started without a moved session");
+    // A second lock in reclaim_lock.rs, or a stop-time lock from elsewhere: refused.
+    assert!(auto_lock_holds(&with("windows/reclaim_lock.rs", "\nfn sneaky(s: &dyn Screen) { s.lock_console(); }\n")).is_err());
+    assert!(auto_lock_holds(&with("windows/service.rs", "\nfn bye(h: &Hub) { lock_before_stop(h, &log::line); }\n")).is_err());
     // A lock outside both exceptions: refused by the viewer's chain.
     assert!(lock_chain_holds(&with("windows/relay_pipe.rs", "\nfn idle(s: &dyn Screen) { s.lock_console(); }\n")).is_err());
 }

@@ -20,6 +20,7 @@ pub mod log;
 pub mod net;
 pub mod pipes;
 pub mod privacy;
+pub mod reclaim_lock;
 pub mod relay_pipe;
 pub mod sas;
 pub mod service;
