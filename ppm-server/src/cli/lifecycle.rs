@@ -2499,7 +2499,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("ppm.log"),
-            "line1 Bearer supersecret999\nline2 https://cool-cat.trycloudflare.com\n",
+            "[2026-12-09T10:00:00.000Z] [INFO] line1 Bearer supersecret999\n\
+             [2026-12-09T10:00:01.000Z] [INFO] line2 https://cool-cat.trycloudflare.com\n",
         )
         .unwrap();
         let url = build_report_url(dir.path());
@@ -2523,8 +2524,8 @@ mod tests {
         assert!(out.contains("[INFO] started") && out.contains("[WARN] slow"), "{out}");
         assert!(!out.contains("the-secret-payload") && !out.contains("continuation"), "{out}");
         assert!(!build_report_url(dir.path()).contains("secret-payload"));
-        // Only the last N records.
-        assert_eq!(read_recent_logs_for_report(dir.path(), 1), "[2026-12-09T10:00:02.000Z] [WARN] slow");
+        // Only the last N lines (the file's trailing newline is a last, empty line, as in TS).
+        assert_eq!(read_recent_logs_for_report(dir.path(), 2), "[2026-12-09T10:00:02.000Z] [WARN] slow");
         // Nothing at info or above: `(empty)`, not `(no logs)`.
         fs::write(dir.path().join("ppm.log"), "[2026-12-09T10:00:01.000Z] [DEBUG] x\n").unwrap();
         assert_eq!(read_recent_logs_for_report(dir.path(), 30), "(empty)");
