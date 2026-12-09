@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import {Database} from "bun:sqlite";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {createECDH,generateKeyPairSync,randomBytes} from "node:crypto";
-import {b64,openWebPush,receiver} from "./web-push-open.mjs";
+import {b64,openWebPush,receiver as webPushReceiver} from "./web-push-open.mjs";
 
 const peers=JSON.parse(readFileSync("/scratch/peers.json","utf8"));
 const goodToken="123456789:"+"A".repeat(35);
@@ -379,7 +379,7 @@ async function scenario(label,port,token,peer){
     // The Pixel 7 sends its Web Push keys with its token (ppm/94). TypeScript on this pin ignores them and sends plain JSON to every
     // device; ppm-rs encrypts `data.ppm` for it and sends the others a push with no content (docs/deviations.md).
     const pixelKeys=(()=>{const k=createECDH("prime256v1");k.generateKeys();const auth=randomBytes(16).toString("base64url");
-      return {wire:{p256dh:k.getPublicKey().toString("base64url"),auth},open:receiver(k.getPrivateKey().toString("base64url"),k.getPublicKey().toString("base64url"),auth)};})();
+      return {wire:{p256dh:k.getPublicKey().toString("base64url"),auth},open:webPushReceiver(k.getPrivateKey().toString("base64url"),k.getPublicKey().toString("base64url"),auth)};})();
     for(const name of fcmNames)assert.equal((await call("POST","/api/notifications/push/subscribe",{kind:"fcm",token:fcmToken(name),label:name==="ok"?"  Pixel 7 ":undefined,origin:name==="ok"?"https://ppm.example/x":undefined,keys:name==="ok"?pixelKeys.wire:undefined}))[0],200);
     // Keys that are there must be good. Only ppm-rs checks them: the pinned TypeScript stores the device and drops the keys.
     if(label==="rust")for(const keys of [{p256dh:"x",auth:pixelKeys.wire.auth},{p256dh:pixelKeys.wire.p256dh,auth:"y"},{auth:pixelKeys.wire.auth},"keys"]){
