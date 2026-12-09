@@ -348,3 +348,73 @@ pub(super) fn write_tasks(
         .map_err(internal)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sha(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn hashed(s: &Server, project: &std::path::Path, files: &[&str]) -> Result<Value, Failure> {
+        hash_tests(s, "demo", project.to_str().unwrap(), &json!({"tests": files}))
+    }
+
+    /// `<root>/home` is PPM's folder, `<root>/proj` the project and `<root>/sibling` the repo beside it.
+    fn layout() -> (tempfile::TempDir, Server, std::path::PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let s = crate::test_server(root.path().join("home"));
+        let proj = root.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(root.path().join("sibling/src")).unwrap();
+        (root, s, proj)
+    }
+
+    #[tokio::test]
+    async fn a_task_file_in_a_sibling_repository_is_hashed_like_ts() {
+        let (root, s, proj) = layout();
+        std::fs::write(root.path().join("sibling/src/a_tests.rs"), b"sibling").unwrap();
+        std::fs::write(proj.join("in.rs"), b"inside").unwrap();
+        let got = hashed(&s, &proj, &["../sibling/src/a_tests.rs", "in.rs", "../sibling/src/missing.rs", "../sibling"]).unwrap();
+        assert_eq!(got["../sibling/src/a_tests.rs"], sha(b"sibling"));
+        assert_eq!(got["in.rs"], sha(b"inside"));
+        // TS `hashFile` answers null for anything it cannot read: a missing file or a directory.
+        assert!(got["../sibling/src/missing.rs"].is_null());
+        assert!(got["../sibling"].is_null());
+    }
+
+    #[tokio::test]
+    async fn an_absolute_task_file_nests_in_the_project_and_dots_stop_at_the_root_like_ts_join() {
+        let (_root, s, proj) = layout();
+        std::fs::create_dir_all(proj.join("etc")).unwrap();
+        std::fs::write(proj.join("etc/hosts"), b"nested").unwrap();
+        let got = hashed(&s, &proj, &["/etc/hosts", "../../../../../../../../../../../../nonexistent-p86"]).unwrap();
+        assert_eq!(got["/etc/hosts"], sha(b"nested"));
+        assert!(got["../../../../../../../../../../../../nonexistent-p86"].is_null());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_out_of_the_project_is_followed_like_ts() {
+        let (root, s, proj) = layout();
+        std::fs::write(root.path().join("sibling/real.rs"), b"linked").unwrap();
+        std::os::unix::fs::symlink(root.path().join("sibling/real.rs"), proj.join("link.rs")).unwrap();
+        let got = hashed(&s, &proj, &["link.rs"]).unwrap();
+        assert_eq!(got["link.rs"], sha(b"linked"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ppms_own_folder_and_credential_directories_stay_refused() {
+        let (root, s, proj) = layout();
+        std::fs::write(root.path().join("home/note.txt"), b"private").unwrap();
+        std::fs::create_dir_all(root.path().join("sibling/.cloudflared")).unwrap();
+        std::fs::write(root.path().join("sibling/.cloudflared/cert.pem"), b"cert").unwrap();
+        std::os::unix::fs::symlink(root.path().join("home/note.txt"), proj.join("via-link.txt")).unwrap();
+        for file in ["../home/note.txt", "../home/ppm-rs.db", "../sibling/.cloudflared/cert.pem", "via-link.txt"] {
+            let err = hashed(&s, &proj, &[file]).unwrap_err();
+            assert_eq!(err.0, StatusCode::FORBIDDEN, "{file}");
+        }
+    }
+}
