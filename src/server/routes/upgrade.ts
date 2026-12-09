@@ -16,6 +16,7 @@ import { configService } from "../../services/config.service.ts";
 import { ok, err } from "../../types/api.ts";
 import { getPpmDir } from "../../services/ppm-dir.ts";
 import { createLogger } from "../../services/logger.ts";
+import { RUNNING_DEV_BUILD } from "../../services/dev-build/dev-build-marker.ts";
 
 const log = createLogger("upgrade");
 
@@ -78,6 +79,8 @@ upgradeRoutes.get("/", async (c) => {
     availableVersion,
     installMethod: getInstallMethod(),
     channel,
+    // Set only on a build installed by `ppm upgrade --from-local`: which commit runs.
+    devBuild: RUNNING_DEV_BUILD,
   }));
 });
 

@@ -254,6 +254,8 @@ ppm device-name <name>
 ppm upgrade
   Check for and install PPM updates
   --check — Only check for updates, don't install
+  --from-local <path> — Build the PPM checkout at <path> and install it in place of the release (dev channel)
+  --rollback [version] — Leave a dev build: reinstall the release it replaced, or the version named
 
 ppm backup
   Snapshot the PPM config database now

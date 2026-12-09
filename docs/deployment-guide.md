@@ -620,6 +620,36 @@ ppm config set update_channel stable
   stable passes it. The setting is per machine (stored in `ppm.db`) and cannot be changed from an
   AI chat's `ppm config set`.
 
+**Dev channel (a build of a local checkout).** On a machine with a Bun install (`bun install -g
+@hienlh/ppm`), a fix committed in a local checkout can run without waiting for a release:
+
+```bash
+ppm upgrade --from-local <checkout>   # build that checkout, install it, restart PPM into it
+ppm upgrade --rollback                # back to the release it replaced
+ppm upgrade --rollback 0.27.0-beta.4  # or to a version you name
+```
+
+- `--from-local` refuses a checkout with uncommitted changes to tracked files, so the build is
+  exactly one commit. It builds the web app there (`build:web`, Monaco, precompression), packs the
+  checkout with a `dev-build.json` marker into `<ppm dir>/dev-builds/`, runs `bun install -g` on
+  that tarball and asks the supervisor to restart, as `ppm upgrade` does. It never touches the
+  database: the restarted server migrates it itself, after the usual pre-migration snapshot.
+- The status-bar version chip then reads `v<version> · dev <commit>`, and its popover names the
+  branch, build time and the rollback command. `/api/upgrade` carries the same as `devBuild`.
+- The release to return to is recorded in `<ppm dir>/dev-channel.json` before the first dev
+  build goes in, and kept across later ones. `--rollback` reinstalls it with `--force` (a dev
+  build carries its base version, so a plain install would leave its files).
+- The database never goes back down. The highest schema any dev build reached is recorded, and
+  both a later dev build and `--rollback` say when the database is past what they know: they still
+  start, but a later release skips any migration under those numbers. Unless those migrations are
+  on main and will ship unchanged, `ppm restore` the snapshot taken before them.
+- One dev-channel command runs at a time (`<ppm dir>/dev-builds/.lock`). `release.sh` refuses a
+  checkout that still holds a `dev-build.json`, which an interrupted pack could leave behind.
+- A release that predates this command cannot run it: start the first dev build with the
+  checkout's own CLI, `bun <checkout>/src/index.ts upgrade --from-local <checkout>`. The target is
+  always the Bun global install (`$BUN_INSTALL_GLOBAL_DIR`, else `~/.bun/install/global`).
+- On Windows it refuses a Bun older than 1.4.4, which leaks memory in every long-lived process.
+
 Config carries over — `~/.ppm/ppm.db` is untouched by an upgrade. Back it up first if you want a
 guaranteed rollback point:
 
