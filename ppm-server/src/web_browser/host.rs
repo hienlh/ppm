@@ -331,14 +331,17 @@ struct VideoSlot {
     /// Restart the encoder at the next restream: the viewer needs a key picture.
     restart: bool,
     gen: u64,
-    /// When the controller's queue overflowed, newest last (`VIDEO_RESTART_LIMIT`).
+    /// When `overflows_of`'s queue overflowed, newest last (`VIDEO_RESTART_LIMIT`): another
+    /// viewer's overflows never count against a new controller.
     overflows: VecDeque<Instant>,
+    overflows_of: Option<String>,
 }
 
 struct RunningVideo {
     encoder: Arc<VideoEncoder>,
     viewer_id: String,
     size: (u32, u32),
+    plan: video::VideoPlan,
     gen: u64,
     configured: bool,
     dropping_until_key: bool,
@@ -837,6 +840,11 @@ impl WebBrowserState {
 
     pub fn apply_settings(&self, s: &Server, settings: &WebBrowserSettings, share_host: &Value) {
         let mut g = self.inner.lock().unwrap();
+        // Auto against a preset changes a software encoder's plan (`video::video_plan`).
+        if g.video.running.is_some() && g.auto_fps != settings.auto_fps {
+            let me = self.clone();
+            tokio::spawn(async move { me.restream_inner(false).await });
+        }
         g.idle_stop_minutes = settings.idle_stop_minutes;
         g.auto_fps = settings.auto_fps;
         g.fps_cap = settings.fps_cap;
@@ -1815,15 +1823,15 @@ impl WebBrowserState {
         if new_viewer {
             apply_viewport(&cdp, &sid, vp).await;
         }
-        // Video re-encodes Chrome's pictures, so it asks for them sharp and never smaller.
-        let (quality, pacer_scale) = if self.ensure_video(new_viewer, vp).await {
-            (VIDEO_SOURCE_QUALITY, 1.0)
-        } else {
-            (quality, pacer_scale)
+        // Video re-encodes Chrome's pictures, so it asks for them sharp, at the plan's density and
+        // never smaller while scrolling.
+        let (quality, dpr, pacer_scale) = match self.ensure_video(new_viewer, vp).await {
+            Some(dpr) => (VIDEO_SOURCE_QUALITY, dpr, 1.0),
+            None => (quality, vp.dpr, pacer_scale),
         };
         // Device pixels per CSS pixel: the viewer's, up to Chrome's own scale, times the pacer's
         // reduction while scrolling over a slow link.
-        let scale = vp.dpr.min(super::cdp::MAX_PICTURE_DPR) * pacer_scale;
+        let scale = dpr.min(super::cdp::MAX_PICTURE_DPR) * pacer_scale;
         let _ = cdp
             .send(
                 "Page.startScreencast",
@@ -1839,42 +1847,53 @@ impl WebBrowserState {
             .await;
     }
 
-    /// Starts, keeps or restarts the controller's encoder for this restream; false means JPEG.
-    async fn ensure_video(&self, force: bool, vp: Viewport) -> bool {
-        let size = video::picture_size(vp.css_width, vp.css_height, vp.dpr);
-        let (viewer, old) = {
+    /// Starts, keeps or restarts the controller's encoder for this restream: the density Chrome's
+    /// pictures are asked at, or None for JPEG.
+    async fn ensure_video(&self, force: bool, vp: Viewport) -> Option<f64> {
+        let viewer = {
             let mut g = self.inner.lock().unwrap();
-            let Some(viewer) = g
+            let viewer = g
                 .controller_id
                 .as_ref()
                 .filter(|id| g.video.wanted.contains(*id) && !g.video.failed.contains(*id))
                 .and_then(|id| g.viewers.get(id))
-                .cloned()
-            else {
+                .cloned();
+            if viewer.is_none() {
                 drop(g.take_video());
-                return false;
-            };
+            }
+            viewer?
+        };
+        let ffmpeg = media_h264::get_ffmpeg_capabilities().await.ffmpeg;
+        let encoder = media_h264::working_encoders().await.into_iter().next();
+        let (Some(ffmpeg), Some(encoder)) = (ffmpeg, encoder) else {
+            self.video_failed(&viewer.id, "no working H.264 encoder (ffmpeg) on this machine");
+            return None;
+        };
+        let (gen, plan, size, old) = {
+            let mut g = self.inner.lock().unwrap();
+            if g.controller_id.as_deref() != Some(viewer.id.as_str())
+                || !g.video.wanted.contains(&viewer.id)
+                || g.video.failed.contains(&viewer.id)
+            {
+                drop(g.take_video());
+                return None;
+            }
+            let plan = video::video_plan(&encoder, g.auto_fps, vp.dpr);
+            let size = video::picture_size(vp.css_width, vp.css_height, plan.dpr);
             let keep = !force
                 && !g.video.restart
                 && g.video
                     .running
                     .as_ref()
-                    .is_some_and(|r| r.viewer_id == viewer.id && r.size == size);
+                    .is_some_and(|r| r.viewer_id == viewer.id && r.size == size && r.plan == plan);
             if keep {
-                return true;
+                return Some(plan.dpr);
             }
             g.video.restart = false;
             g.video.gen += 1;
-            (viewer, g.take_video())
+            (g.video.gen, plan, size, g.take_video())
         };
         drop(old);
-        let gen = self.inner.lock().unwrap().video.gen;
-        let ffmpeg = media_h264::get_ffmpeg_capabilities().await.ffmpeg;
-        let encoder = media_h264::working_encoders().await.into_iter().next();
-        let (Some(ffmpeg), Some(encoder)) = (ffmpeg, encoder) else {
-            self.video_failed(&viewer.id, "no working H.264 encoder (ffmpeg) on this machine");
-            return false;
-        };
         let me = self.clone();
         let started = VideoEncoder::start(
             &ffmpeg,
@@ -1887,18 +1906,19 @@ impl WebBrowserState {
             Ok(enc) => enc,
             Err(e) => {
                 self.video_failed(&viewer.id, &e);
-                return false;
+                return None;
             }
         };
         {
             let mut g = self.inner.lock().unwrap();
             if g.video.gen != gen || g.controller_id.as_deref() != Some(viewer.id.as_str()) {
-                return false;
+                return None;
             }
             g.video.running = Some(RunningVideo {
                 encoder: Arc::new(encoder_started),
                 viewer_id: viewer.id.clone(),
                 size,
+                plan,
                 gen,
                 configured: false,
                 dropping_until_key: false,
@@ -1914,7 +1934,7 @@ impl WebBrowserState {
             "width": size.0,
             "height": size.1,
         }));
-        true
+        Some(plan.dpr)
     }
 
     fn stop_video(&self) {
@@ -2108,6 +2128,10 @@ impl WebBrowserState {
                             }
                             r.dropping_until_key = true;
                             let now = Instant::now();
+                            if inner.video.overflows_of.as_deref() != Some(r.viewer_id.as_str()) {
+                                inner.video.overflows.clear();
+                                inner.video.overflows_of = Some(r.viewer_id.clone());
+                            }
                             let overflows = &mut inner.video.overflows;
                             while overflows.front().is_some_and(|t| now.duration_since(*t) > VIDEO_RESTART_WINDOW) {
                                 overflows.pop_front();
@@ -2161,11 +2185,14 @@ impl WebBrowserState {
                 }
                 return;
             }
-            let fps = if g.auto_fps {
+            let mut fps = if g.auto_fps {
                 super::settings::AUTO_FPS_CAP
             } else {
                 g.fps_cap.clamp(5, 30)
             };
+            if let Some(cap) = g.video.running.as_ref().and_then(|r| r.plan.fps_cap) {
+                fps = fps.min(cap);
+            }
             let interval = Duration::from_secs_f64(1.0 / fps as f64);
             let now = Instant::now();
             if let Some(last) = g.pacer.last_ack_at {

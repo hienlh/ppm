@@ -51,6 +51,31 @@ pub enum VideoOut {
     Ended { reason: String },
 }
 
+/// Encoders that run on the CPU, with no hardware behind them.
+const SOFTWARE_ENCODERS: &[&str] = &["libx264"];
+/// The frame rate a software encoder gets in Auto.
+pub const SOFTWARE_AUTO_FPS: i64 = 30;
+
+/// What the video stream runs at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoPlan {
+    /// Device pixels per CSS pixel of the encoded picture (and of Chrome's).
+    pub dpr: f64,
+    /// A frame-rate ceiling below the settings' own, if any.
+    pub fps_cap: Option<i64>,
+}
+
+/// The stream for `encoder` on a viewer of `viewer_dpr`. A software encoder at 2560x1600 and
+/// 60 fps takes several cores, so in Auto it gets 1x and `SOFTWARE_AUTO_FPS`. A quality preset
+/// (`auto_fps` false) keeps the viewer's own density: its rate is 30 fps or less already.
+pub fn video_plan(encoder: &str, auto_fps: bool, viewer_dpr: f64) -> VideoPlan {
+    if auto_fps && SOFTWARE_ENCODERS.contains(&encoder) {
+        VideoPlan { dpr: 1.0, fps_cap: Some(SOFTWARE_AUTO_FPS) }
+    } else {
+        VideoPlan { dpr: viewer_dpr, fps_cap: None }
+    }
+}
+
 /// The encoded picture size for a viewport: CSS px times the viewer's dpr up to Chrome's own scale,
 /// even in both directions (4:2:0), at least 16 px.
 pub fn picture_size(css_width: i64, css_height: i64, dpr: f64) -> (u32, u32) {
@@ -623,6 +648,19 @@ mod tests {
     }
 
     use tokio::sync::mpsc;
+
+    #[test]
+    fn a_software_encoder_in_auto_runs_at_1x_and_30_fps() {
+        assert_eq!(video_plan("libx264", true, 2.0), VideoPlan { dpr: 1.0, fps_cap: Some(30) });
+        assert_eq!(picture_size(1280, 800, video_plan("libx264", true, 2.0).dpr), (1280, 800));
+        // A preset is the user's own choice: full density, the preset's rate.
+        assert_eq!(video_plan("libx264", false, 2.0), VideoPlan { dpr: 2.0, fps_cap: None });
+        // Hardware encoders keep the viewer's density and the Auto rate.
+        for hw in ["h264_vaapi", "h264_nvenc", "h264_qsv", "h264_amf", "h264_videotoolbox"] {
+            assert_eq!(video_plan(hw, true, 2.0), VideoPlan { dpr: 2.0, fps_cap: None }, "{hw}");
+        }
+        assert_eq!(video_plan("h264_vaapi", true, 1.0).dpr, 1.0);
+    }
 
     async fn next(rx: &mut mpsc::UnboundedReceiver<VideoOut>) -> Option<VideoOut> {
         tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.ok().flatten()

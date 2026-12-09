@@ -113,7 +113,7 @@ export function WebBrowserSettingsSection() {
         </label>
         <Row title="Video on this device" checked={video}
           body={videoDecodingAvailable()
-            ? "Pictures come as H.264 video when the host can encode it: sharp at a fraction of the bandwidth. Off: JPEG pictures. Takes effect when the browser view reconnects."
+            ? "Pictures come as H.264 video when the host can encode it: sharp at a fraction of the bandwidth. With no hardware encoder, Auto sends it at 1x and 30 fps to spare the CPU; a quality preset keeps full sharpness. Off: JPEG pictures. Takes effect when the browser view reconnects."
             : "This page has no video decoder (it needs HTTPS or localhost), so pictures come as JPEG here."}
           onChange={(v) => { setVideoPreferred(v); setVideo(v); }} />
         <Row title="Sound" body="Pages' sound plays on the device you view from; the host's speakers stay silent." checked={s.audio} onChange={(v) => void save({ audio: v })} />
