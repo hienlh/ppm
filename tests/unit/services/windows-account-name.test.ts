@@ -4,6 +4,7 @@
  * The account name read from the process token does not depend on the environment.
  */
 import { afterEach, describe, expect, it } from "bun:test";
+import { join } from "node:path";
 import { readWindowsAccountName } from "../../../src/services/windows-account-name.ts";
 
 const onWindows = process.platform === "win32";
@@ -24,7 +25,9 @@ describe.skipIf(!onWindows)("readWindowsAccountName (Windows)", () => {
   it("answers what whoami answers, whatever USERDOMAIN says", async () => {
     process.env.USERDOMAIN = "WORKGROUP";
     const name = await readWindowsAccountName();
-    const whoami = Bun.spawnSync({ cmd: ["whoami"], stdout: "pipe", stderr: "ignore" }).stdout.toString().trim();
+    // Windows' own whoami by full path: Git's whoami.exe, earlier on PATH in Git Bash, prints the bare user.
+    const whoamiExe = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe");
+    const whoami = Bun.spawnSync({ cmd: [whoamiExe], stdout: "pipe", stderr: "ignore" }).stdout.toString().trim();
     expect(name).toBeDefined();
     expect(name!.toLowerCase()).toBe(whoami.toLowerCase());
     expect(name!.toUpperCase().startsWith("WORKGROUP\\")).toBe(false);
