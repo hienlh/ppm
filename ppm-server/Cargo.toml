@@ -67,4 +67,4 @@ x509-cert = { version = "0.2", default-features = false }
 webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process", "termios"] }
+rustix = { version = "1", features = ["fs", "process", "system", "termios"] }
