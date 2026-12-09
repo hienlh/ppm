@@ -103,6 +103,8 @@ pub enum CardOutcome {
 
 struct PendingCard {
     session_id: String,
+    /// The card's input as shown (`chat::card_withdrawal` names a request by it).
+    input: Value,
     kind: CardKind,
     prefill: Option<String>,
     answering: bool,
@@ -211,6 +213,23 @@ impl VaultUnlockBroker {
             .and_then(|p| p.prefill.clone())
     }
 
+    /// The card `session_id` waits on: (request id, input, whether the user's answer is being checked right now).
+    pub fn pending_card(&self, session_id: &str) -> Option<(String, Value, bool)> {
+        let map = self.pending.lock().unwrap();
+        map.iter().find(|(_, p)| p.session_id == session_id).map(|(id, p)| (id.clone(), p.input.clone(), p.answering))
+    }
+
+    /// Settles the waiting card `request_id` as cancelled with `message` for the AI. Never one whose answer is being
+    /// checked: that would throw away an answer the user already gave.
+    pub fn withdraw(&self, request_id: &str, message: &str) -> bool {
+        let mut map = self.pending.lock().unwrap();
+        if map.get(request_id).is_none_or(|p| p.answering) {
+            return false;
+        }
+        let mut entry = map.remove(request_id).unwrap();
+        entry.tx.take().is_some_and(|tx| tx.send(CardOutcome::Cancelled(message.to_string())).is_ok())
+    }
+
     pub fn cancel_session(&self, session_id: &str, message: &str) -> bool {
         let mut map = self.pending.lock().unwrap();
         Self::cancel_session_locked(&mut map, session_id, message)
@@ -297,6 +316,7 @@ impl VaultUnlockBroker {
                 request_id.clone(),
                 PendingCard {
                     session_id: session_id.to_string(),
+                    input: input.clone(),
                     kind,
                     prefill,
                     answering: false,
@@ -570,12 +590,24 @@ impl VaultUnlockBroker {
             request_id,
             PendingCard {
                 session_id,
+                input: Value::Null,
                 kind,
                 prefill,
                 answering: false,
                 tx: Some(tx),
             },
         );
+        rx
+    }
+
+    /// A card with what it asks for, and whether the user is answering it this moment.
+    #[cfg(test)]
+    pub fn register_card_for_test(&self, request_id: &str, session_id: &str, input: Value, answering: bool) -> oneshot::Receiver<CardOutcome> {
+        let rx = self.register_for_test(request_id.to_owned(), session_id.to_owned(), CardKind::Propose { name: "x".into(), item_kind: "secret".into(), suggested_tier: "secure".into() }, None);
+        let mut map = self.pending.lock().unwrap();
+        let card = map.get_mut(request_id).unwrap();
+        card.input = input;
+        card.answering = answering;
         rx
     }
 

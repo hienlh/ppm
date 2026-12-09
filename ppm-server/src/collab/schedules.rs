@@ -794,7 +794,6 @@ async fn propose_script(
     token_session: String,
     args: Map<String, Value>,
 ) -> Result<Value, Failure> {
-    let token_session_recheck = token_session.clone();
     let setup = api::db(s.clone(), move |db| {
         let (chat, orig) = match resolve_chat(db, &token_session) {
             Ok(c) => c,
@@ -825,6 +824,15 @@ async fn propose_script(
         Ok(p) => p,
         Err(e) => return Ok(fail(&e)),
     };
+    // A turn PPM started with nobody in it asks nobody: not even a card left for later.
+    let unattended = s.chats.any_turn_origin(&orig_session).is_some_and(TurnOrigin::is_unattended)
+        || s.chats.any_turn_origin(&chat.session_id).is_some_and(TurnOrigin::is_unattended);
+    if unattended {
+        return Ok(json_result(
+            &json!({"done": false, "outcome": "unattended", "note": crate::assistant::full_mode::UNATTENDED_REFUSAL}),
+            true,
+        ));
+    }
 
     let chat_ids = proposals::named_chat_ids(&proposal.script, &proposal.inputs, &proposal.input_values);
     let deps = proposals::live_card_deps_for(&s, chat_ids).await;
@@ -834,57 +842,31 @@ async fn propose_script(
         "action": "create_script",
         "summary": summary,
     });
-    match approvals::request(&s, &chat.project_name, &orig_session, card, false).await {
-        Outcome::Allowed(_) => {}
-        Outcome::Refused { reason, message } => {
-            return Ok(not_allowed(reason, &message, "No schedule was created."));
-        }
-    }
-
-    let (now_provider, live_roots) = api::db(s.clone(), move |db| {
-        let provider = view::default_provider(db);
-        let roots = resolve_chat(db, &token_session_recheck)
-            .map(|(c, _)| vec![c.project_path])
-            .unwrap_or_default();
-        Ok((provider, roots))
-    })
-    .await
-    .unwrap_or_else(|_| ("claude".into(), vec![]));
-    if let Some(stale) = proposals::proposal_stale_reason_in(&proposal, &provider_id, &now_provider, &live_roots) {
-        return Ok(json_result(
-            &json!({
-                "done": false,
-                "outcome": "stale",
-                "note": format!("{stale} Nothing was created; propose it again if it is still wanted."),
-            }),
-            true,
-        ));
-    }
-
-    let home = s.home.clone();
-    let created_by = chat.session_id.clone();
-    let saved = api::db(s.clone(), move |db| {
-        Ok(proposals::create_proposed_schedule(
-            db,
-            &home,
-            &proposal,
-            &provider_id,
-            Some(&created_by),
-        ))
-    })
-    .await?;
-
-    let saved = match saved {
-        Ok(row) => row,
-        Err(e) => return Ok(fail(&e)),
+    // A script schedule's card is allowed only in PPM, where the whole script is shown, so the call never waits on it:
+    // it is kept as a deferred card and the tool answers "pending" at once. Waiting held the chat's turn — and every
+    // message sent to it — for up to an hour while a user on Telegram could not allow it from there.
+    let deferred = super::deferred_live::propose_script(
+        &s,
+        &chat.session_id,
+        &chat.project_name,
+        &chat.project_path,
+        &chat.provider,
+        card,
+        &proposal,
+        &provider_id,
+    );
+    let (id, existing, expires_at) = match deferred {
+        super::deferred::Proposed::Made { id, existing, expires_at } => (id, existing, expires_at),
+        super::deferred::Proposed::Refused(why) => return Ok(fail(&why)),
     };
-    schedules::announce(&s);
-    s.schedules.rearm();
+    plog!(Info, "scheduler", "", "chat {} proposed script schedule \"{}\" in project \"{}\"; card {id} waits in PPM{}", chat.session_id, proposal.name, chat.project_name, if existing { " (already waiting)" } else { "" });
     Ok(json_result(
         &json!({
-            "created": true,
-            "schedule": proposal_view(&saved),
-            "note": "The user allowed it. It runs at its next fire; its log is in Settings → Schedules. Pause it with session_schedule_set_enabled, never by deleting and creating it again.",
+            "pending": true,
+            "card": id,
+            "expiresAt": crate::design_crud::jsdate::iso(expires_at),
+            "note": format!("{}Nothing is created yet. The card waits in PPM, the only place it can be allowed (the whole script is shown there; Telegram can only point to it). Do not wait for it and do not propose it again: carry on with your work. PPM tells you in a message when the user allows or denies it, or after a day with no answer.",
+                if existing { "This proposal already waits for the user; no second card was made. " } else { "" }),
         }),
         false,
     ))
@@ -958,8 +940,8 @@ async fn set_enabled(
         Err(msg) => return Ok(fail(&msg)),
     };
 
-    let unattended = s.chats.any_turn_origin(&orig_session) == Some(TurnOrigin::Watch)
-        || s.chats.any_turn_origin(&chat.session_id) == Some(TurnOrigin::Watch);
+    let unattended = s.chats.any_turn_origin(&orig_session).is_some_and(TurnOrigin::is_unattended)
+        || s.chats.any_turn_origin(&chat.session_id).is_some_and(TurnOrigin::is_unattended);
     let asked = !own_reminder && (enabled || unattended);
     if asked {
         let deps = proposals::live_card_deps_for(&s, vec![]).await;
@@ -1232,118 +1214,81 @@ mod tests {
         assert_eq!(outside["isError"], true);
         assert!(outside["content"][0]["text"].as_str().unwrap().contains("this chat's project folder"));
 
-        // 5. Proposing a valid script with a live chat card: Telegram Allow is blocked, Telegram Deny succeeds,
-        // and PPM browser WS Allow creates the schedule.
-        let _chat_handle = s.chats.insert_test_handle(&s, "proj-a", proj_a.clone(), chat_a, "thinking");
-        let s_clone = s.clone();
-        let handle = tokio::spawn(async move {
-            call(
-                s_clone,
-                chat_a.into(),
-                PROPOSE_SCRIPT,
-                json!({
-                    "name": "Proposed watch",
-                    "cron": "0 */5 * * * *",
-                    "script": SCRIPT,
-                }),
-            )
-            .await
-            .unwrap()
-        });
-        // Wait for the pending approval card to appear in collab_approvals (fail fast if handle exits).
-        let req_id = {
-            let mut found = None;
-            for _ in 0..200 {
-                if let Some(id) = s.collab_approvals.pending_id_for(chat_a) {
-                    found = Some(id);
-                    break;
-                }
-                if handle.is_finished() {
-                    panic!("propose_script returned before asking: {:?}", handle.await);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            found.expect("pending approval card did not appear")
+        // 5. A valid script never holds the call: it answers `pending` at once with a deferred card that only PPM can
+        // allow. Proposing the very same thing again answers the same card; Deny tells the chat and creates nothing.
+        let (mut commands, _chat_state) = s.chats.insert_test_handle(&s, "proj-a", proj_a.clone(), chat_a, "idle");
+        let inline = json!({"name": "Proposed watch", "cron": "0 */5 * * * *", "script": SCRIPT});
+        let pending = call(s.clone(), chat_a.into(), PROPOSE_SCRIPT, inline.clone()).await.unwrap();
+        assert_ne!(pending["isError"], true, "{pending}");
+        let pending_json = parse_text(&pending);
+        assert_eq!(pending_json["pending"], true);
+        let card_id = pending_json["card"].as_str().unwrap().to_owned();
+        assert!(super::super::deferred::is_deferred_id(&card_id), "{card_id}");
+        assert!(pending_json["note"].as_str().unwrap().contains("Do not wait for it"));
+        assert!(s.collab_approvals.pending_id_for(chat_a).is_none(), "no card holds the call");
+        let env = super::super::deferred_live::LiveEnv::arc(&s);
+        let card = s.deferred.waiting(env.as_ref(), &card_id).expect("the card waits");
+        assert_eq!(card["input"]["kind"], "schedule");
+        assert_eq!(card["input"]["action"], "create_script");
+        assert_eq!(card["input"]["summary"]["reviewInPpm"], proposals::SCRIPT_REVIEW_IN_PPM);
+        assert!(!deciding_input(&json!({"tool":"ppm:session_collab","input":card["input"]})).complete);
+        let again = parse_text(&call(s.clone(), chat_a.into(), PROPOSE_SCRIPT, inline).await.unwrap());
+        assert_eq!(again["card"], card_id.as_str());
+        assert!(again["note"].as_str().unwrap().starts_with("This proposal already waits"));
+        let denied = super::super::deferred_live::answer(&s, &card_id, &json!({"answer": "deny"})).await.unwrap().0["data"].clone();
+        assert_eq!(denied["status"], "denied");
+        assert!(s.deferred.waiting(env.as_ref(), &card_id).is_none());
+        let told = commands.try_recv().expect("the chat is told the card was denied");
+        assert!(told["content"].as_str().unwrap().contains("Proposed watch"), "{told}");
+        assert_eq!(told["_unattendedTurn"], true);
+        assert_eq!(told["_systemTurn"], true);
+        let count = |s: Server| async move {
+            api::db(s, |db| Ok(db.query_row("SELECT COUNT(*) FROM schedules", [], |r| r.get::<_, i64>(0))?)).await.unwrap()
         };
-        let card_input = s.collab_approvals.pending_input(&req_id).unwrap();
-        assert_eq!(card_input["kind"], "schedule");
-        assert_eq!(card_input["action"], "create_script");
-        assert_eq!(card_input["summary"]["reviewInPpm"], proposals::SCRIPT_REVIEW_IN_PPM);
-        assert!(!deciding_input(&json!({"tool":"ppm:session_collab","input":card_input})).complete);
-        // Telegram Allow must fail and leave card waiting; Telegram Deny must succeed.
-        assert!(!s.collab_approvals.settle_from_server(&s, &[chat_a], &req_id, true, false, "telegram"));
-        assert!(s.collab_approvals.has(&req_id));
-        assert!(s.collab_approvals.settle_from_server(&s, &[chat_a], &req_id, false, false, "telegram"));
-        let denied = handle.await.unwrap();
-        assert_eq!(denied["isError"], true);
-        assert_eq!(parse_text(&denied)["outcome"], "denied");
+        let before = count(s.clone()).await;
+        // A second press finds it decided.
+        let late = super::super::deferred_live::answer(&s, &card_id, &json!({"answer": "allow_once"})).await;
+        assert_eq!(late.unwrap_err().0, axum::http::StatusCode::CONFLICT);
+        assert_eq!(count(s.clone()).await, before);
 
-        // 6. Proposing from a project file and allowing in PPM creates the schedule owned by chat_a.
+        // 6. Proposing from a project file and allowing in PPM creates the schedule owned by chat_a, and the chat hears it.
         let tpl = proj_a.join("watch.ppm-schedule.json");
         std::fs::write(
             &tpl,
             r#"{"ppmScheduleTemplate":1,"kind":"script","mode":"tick","name":"File watch","cron":"0 */5 * * * *","script":"export default async function main(ctx){ctx.log(1);}"}"#,
         )
         .unwrap();
-        let s_clone = s.clone();
         let tpl_path = tpl.to_string_lossy().into_owned();
-        let handle = tokio::spawn(async move {
-            call(s_clone, chat_a.into(), PROPOSE_SCRIPT, json!({"file": tpl_path}))
-                .await
-                .unwrap()
-        });
-        let req_id = {
-            let mut found = None;
-            for _ in 0..200 {
-                if let Some(id) = s.collab_approvals.pending_id_for(chat_a) {
-                    found = Some(id);
-                    break;
-                }
-                if handle.is_finished() {
-                    panic!("propose_script(file) returned before asking: {:?}", handle.await);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            found.expect("pending approval card did not appear for file proposal")
-        };
-        assert!(s.collab_approvals.settle_test(&req_id, "allow_once"));
-        let created_script = handle.await.unwrap();
-        assert_ne!(created_script["isError"], true, "{created_script}");
-        let created_script_json = parse_text(&created_script);
-        assert_eq!(created_script_json["created"], true);
-        assert_eq!(created_script_json["schedule"]["name"], "File watch");
-        assert_eq!(created_script_json["schedule"]["enabled"], true);
+        let pending = parse_text(&call(s.clone(), chat_a.into(), PROPOSE_SCRIPT, json!({"file": tpl_path})).await.unwrap());
+        let card_id = pending["card"].as_str().unwrap().to_owned();
+        let allowed = super::super::deferred_live::answer(&s, &card_id, &json!({"answer": "allow_once"})).await.unwrap().0["data"].clone();
+        assert_eq!(allowed["status"], "allowed", "{allowed}");
+        assert_eq!(count(s.clone()).await, before + 1);
+        let (name, created_by) = api::db(s.clone(), |db| {
+            Ok(db.query_row("SELECT name, created_by_session_id FROM schedules ORDER BY id DESC LIMIT 1", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?)
+        })
+        .await
+        .unwrap();
+        assert_eq!(name, "File watch");
+        assert_eq!(created_by.as_deref(), Some(chat_a));
+        let told = commands.try_recv().expect("the chat is told the schedule was created");
+        assert!(told["content"].as_str().unwrap().contains("It was created as schedule #"), "{told}");
 
-        // 7. Modifying the file while the card waits stops creation (`stale`).
-        let s_clone = s.clone();
+        // 7. Changing the file while the card waits stops creation (`stale`), and the chat is told so.
         let tpl_path = tpl.to_string_lossy().into_owned();
-        let handle = tokio::spawn(async move {
-            call(s_clone, chat_a.into(), PROPOSE_SCRIPT, json!({"file": tpl_path}))
-                .await
-                .unwrap()
-        });
-        let req_id = {
-            let mut found = None;
-            for _ in 0..200 {
-                if let Some(id) = s.collab_approvals.pending_id_for(chat_a) {
-                    found = Some(id);
-                    break;
-                }
-                if handle.is_finished() {
-                    panic!("propose_script(stale) returned before asking: {:?}", handle.await);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            found.expect("pending approval card did not appear for stale test")
-        };
+        let pending = parse_text(&call(s.clone(), chat_a.into(), PROPOSE_SCRIPT, json!({"file": tpl_path})).await.unwrap());
+        let card_id = pending["card"].as_str().unwrap().to_owned();
         std::fs::write(
             &tpl,
             r#"{"ppmScheduleTemplate":1,"kind":"script","mode":"tick","name":"File watch","cron":"0 */5 * * * *","script":"export default async function main(ctx){ctx.log(2);}"}"#,
         )
         .unwrap();
-        assert!(s.collab_approvals.settle_test(&req_id, "allow_once"));
-        let stale = handle.await.unwrap();
-        assert_eq!(stale["isError"], true);
-        assert_eq!(parse_text(&stale)["outcome"], "stale");
+        let stale = super::super::deferred_live::answer(&s, &card_id, &json!({"answer": "allow_once"})).await.unwrap().0["data"].clone();
+        assert_eq!(stale["status"], "stale", "{stale}");
+        assert_eq!(count(s.clone()).await, before + 1);
+        let told = commands.try_recv().expect("the chat is told the card went stale");
+        assert!(told["content"].as_str().unwrap().contains("no longer matches what the card showed"), "{told}");
     }
 }

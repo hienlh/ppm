@@ -180,7 +180,7 @@ pub(crate) async fn call(
         return text_result("Could not read PPM's settings or projects.", true);
     };
     let enabled = tab_tools::tool_on(&ai, "run_in_terminal");
-    let unattended = s.chats.turn_origin(ASSISTANT_PROJECT, session) == Some(TurnOrigin::Watch);
+    let unattended = s.chats.turn_origin(ASSISTANT_PROJECT, session).is_some_and(TurnOrigin::is_unattended);
     let (project, dir) = match validate_call(enabled, unattended, provenance_at_call, &projects, args) {
         Ok(valid) => valid,
         Err(error) => return text_result(&error, true),

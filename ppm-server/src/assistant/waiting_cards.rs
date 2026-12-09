@@ -175,20 +175,29 @@ pub fn raise_mcp_sign_in(owner: Option<&CardOwner>, servers: &[String], ops: &dy
     }
 }
 
-/// A `db_execute` or vault card: only that the chat waits, never what it asks (`onPpmOnlyCardShown`).
-pub fn ppm_only_shown(owner: Option<&CardOwner>, session_id: &str, request_id: &str, kind: &str, ops: &dyn CardOps) {
+/// Why a deferred card (a script schedule) is allowed only in PPM (TS `REVIEW_IN_PPM_REASON`).
+pub const REVIEW_IN_PPM_REASON: &str = "Allow it only in the chat in PPM, where the whole script is shown. The chat is not stopped: it goes on, and PPM tells it your answer.";
+
+/// A `db_execute` or vault card, or a deferred card (`review_in_ppm`): only that the chat waits, never what it asks
+/// (`onPpmOnlyCardShown`). `title` is a deferred card's server-made headline.
+pub fn ppm_only_shown(owner: Option<&CardOwner>, session_id: &str, request_id: &str, kind: &str, title: Option<&str>, ops: &dyn CardOps) {
     if ops.open_request_card(Some(session_id), request_id).is_some() {
         return;
     }
     let Some(owner) = owner else { return };
-    let title = match kind {
-        "db_execute" => "A database change waits for your approval",
-        "vault" => "A vault item waits to be unlocked",
+    let (fallback, reason) = match kind {
+        "db_execute" => ("A database change waits for your approval", PPM_ONLY_REASON),
+        "vault" => ("A vault item waits to be unlocked", PPM_ONLY_REASON),
+        "review_in_ppm" => ("A script schedule waits for your approval in PPM", REVIEW_IN_PPM_REASON),
         _ => return,
+    };
+    let title = match title {
+        Some(t) => super::report_tools::clean_card_title(t, fallback),
+        None => fallback.to_owned(),
     };
     let mut payload = json!({
         "requestId": request_id, "answerInPpm": kind,
-        "deciding": {"kind": kind, "title": title, "facts": [], "text": "", "complete": false, "incompleteReason": PPM_ONLY_REASON},
+        "deciding": {"kind": kind, "title": title, "facts": [], "text": "", "complete": false, "incompleteReason": reason},
     });
     if let Some((t, p)) = &owner.chat {
         payload["chat"] = json!({"title": t, "providerId": p});
@@ -196,7 +205,7 @@ pub fn ppm_only_shown(owner: Option<&CardOwner>, session_id: &str, request_id: &
     if let Some(slug) = &owner.design {
         payload["design"] = json!({"slug": slug});
     }
-    ops.create(NewCard { kind: "approval", project_name: owner.project_name.clone(), project_key: owner.project_key.clone(), session_id: owner.session_id.clone(), title: title.into(), body: String::new(), payload });
+    ops.create(NewCard { kind: "approval", project_name: owner.project_name.clone(), project_key: owner.project_key.clone(), session_id: owner.session_id.clone(), title, body: String::new(), payload });
 }
 
 /// The request ended anywhere but on the card itself: its mirror is resolved, saying how (`onApprovalResolved`).
@@ -397,8 +406,8 @@ pub(crate) mod tests {
     #[test]
     fn ppm_only_and_mcp_cards_name_the_wait_and_never_repeat() {
         let store = Store::default();
-        ppm_only_shown(Some(&owner(true)), "s1", "db1", "db_execute", &store);
-        ppm_only_shown(Some(&owner(true)), "s1", "db1", "db_execute", &store);
+        ppm_only_shown(Some(&owner(true)), "s1", "db1", "db_execute", None, &store);
+        ppm_only_shown(Some(&owner(true)), "s1", "db1", "db_execute", None, &store);
         raise_mcp_sign_in(Some(&owner(false)), &["linear".into(), "slack".into()], &store);
         raise_mcp_sign_in(Some(&owner(false)), &["linear".into()], &store);
         let cards = store.cards.lock().unwrap().clone();

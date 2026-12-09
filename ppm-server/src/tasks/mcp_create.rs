@@ -459,7 +459,7 @@ pub(crate) async fn call(
     } else {
         None
     };
-    let unattended = is_assistant && turn_origin == Some(TurnOrigin::Watch);
+    let unattended = is_assistant && turn_origin.is_some_and(TurnOrigin::is_unattended);
     let via: &'static str = if is_assistant && !unattended && turn_origin == Some(TurnOrigin::Telegram) {
         "telegram"
     } else {

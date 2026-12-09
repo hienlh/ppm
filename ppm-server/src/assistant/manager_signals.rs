@@ -251,9 +251,12 @@ impl ManagerSignals {
             Lifecycle::ApprovalQueued { session_id, card } => {
                 waiting_cards::mirror_queued(self.owner_of(session_id).as_ref(), &self.live_card(card), session_id, cards);
             }
-            Lifecycle::PpmOnlyCardShown { session_id, request_id, kind } => {
-                waiting_cards::ppm_only_shown(self.owner_of(session_id).as_ref(), session_id, request_id, kind, cards);
-                self.arm_overdue(session_id, request_id);
+            Lifecycle::PpmOnlyCardShown { session_id, request_id, kind, title } => {
+                waiting_cards::ppm_only_shown(self.owner_of(session_id).as_ref(), session_id, request_id, kind, title.as_deref(), cards);
+                // A deferred card holds nothing: the chat goes on, so it is never overdue.
+                if *kind != "review_in_ppm" {
+                    self.arm_overdue(session_id, request_id);
+                }
             }
             Lifecycle::McpSignInNeeded { session_id, servers } => {
                 waiting_cards::raise_mcp_sign_in(self.owner_of(session_id).as_ref(), servers, cards);
@@ -641,7 +644,7 @@ mod tests {
         signals.on_lifecycle(&Lifecycle::ApprovalQueued { session_id: "chat".into(), card: bash("r2") });
         signals.on_lifecycle(&Lifecycle::ApprovalShown { session_id: "mgr1".into(), request_id: "m1".into(), card: bash("m1") });
         signals.on_lifecycle(&Lifecycle::ApprovalShown { session_id: "other".into(), request_id: "o1".into(), card: bash("o1") });
-        signals.on_lifecycle(&Lifecycle::PpmOnlyCardShown { session_id: "chat".into(), request_id: "v1".into(), kind: "vault" });
+        signals.on_lifecycle(&Lifecycle::PpmOnlyCardShown { session_id: "chat".into(), request_id: "v1".into(), kind: "vault", title: None });
         signals.on_lifecycle(&Lifecycle::ApprovalShown { session_id: "chat".into(), request_id: "c1".into(),
             card: json!({"requestId": "c1", "tool": "ppm:session_collab", "input": {"action": "send", "message": "hi"}}) });
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;

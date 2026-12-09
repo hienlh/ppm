@@ -187,8 +187,8 @@ fn id_arg(value: Option<&Value>) -> Option<i64> {
 
 fn is_unattended_or_untrusted(s: &Server, caller: &str) -> bool {
     let canon = s.chats.assistant_canonical(caller);
-    s.chats.turn_origin(super::sessions::PROJECT, caller) == Some(TurnOrigin::Watch)
-        || s.chats.turn_origin(super::sessions::PROJECT, &canon) == Some(TurnOrigin::Watch)
+    s.chats.turn_origin(super::sessions::PROJECT, caller).is_some_and(TurnOrigin::is_unattended)
+        || s.chats.turn_origin(super::sessions::PROJECT, &canon).is_some_and(TurnOrigin::is_unattended)
         || s.assistant_provenance.is_untrusted(&canon)
 }
 

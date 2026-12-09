@@ -9,6 +9,8 @@ pub(crate) mod create;
 mod send;
 pub(crate) mod waits;
 pub(crate) mod approvals;
+pub(crate) mod deferred;
+pub(crate) mod deferred_live;
 
 /// How long a session-tool call from an Antigravity chat may take (TS `AGY_ANSWER_WITHIN_MS`): agy ends
 /// every MCP call after 3 minutes and ACP cannot lengthen it, so its cards and waits give up before that.
@@ -47,7 +49,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 
 pub fn routes() -> Router<Server> {
-    Router::new().route("/api/project/{project}/chat/sessions/{id}/stop-waiting",post(waits::stop)).route("/api/sessions-collab/approvals/{id}",post(approvals::answer)).route(
+    Router::new().route("/api/project/{project}/chat/sessions/{id}/stop-waiting",post(waits::stop)).route("/api/sessions-collab/approvals/{id}",post(approvals::answer)).route("/api/sessions-collab/deferred",axum::routing::get(deferred_live::list)).route(
         "/api/project/{project}/chat/sessions/{id}/stop-children",
         post(stop_children),
     )
@@ -165,8 +167,7 @@ pub(crate) fn is_unattended_assistant(s: &Server, orig: &str, canonical: &str) -
     use crate::assistant::{full_mode::TurnOrigin, sessions::PROJECT};
     s.chats
         .turn_origin(PROJECT, orig)
-        .or_else(|| s.chats.turn_origin(PROJECT, canonical))
-        == Some(TurnOrigin::Watch)
+        .or_else(|| s.chats.turn_origin(PROJECT, canonical)).is_some_and(TurnOrigin::is_unattended)
 }
 pub(crate) async fn call(s:Server, project:String, caller:String, tool:&str, args:serde_json::Value)->Result<serde_json::Value,Failure>{
     use crate::mcp_http::text_result;

@@ -368,6 +368,13 @@ pub(crate) async fn call(
         }
     }
     let delivery = format!("{}{}", crate::chat::turn_bindings::CLIENT_ID_PREFIX, uuid::Uuid::new_v4());
+    // Only a real message withdraws a PPM card the target waits on: never one PPM itself started (the morning digest,
+    // restart news), or a card could be taken away from a user about to answer it.
+    let started_by_ppm = is_assistant
+        && is_manager
+        && s.assistant_provenance.provenance(&s.chats.assistant_canonical(&from.id), Some(&to.project)).started_by
+            == crate::assistant::provenance::StartedBy::Ppm;
+    let mut waiting_behind_card = None;
     let outcome = async {
         let reply =
             json!({"replied":true,"text":message,"sentAt":jiff::Timestamp::now().to_string()});
@@ -412,7 +419,20 @@ pub(crate) async fn call(
         let mut by = json!({"kind": if is_assistant { "assistant" } else { "session" }, "sessionId": from.id});
         if !title.is_empty() { by["title"] = json!(title); }
         s.collab_waits.incoming(&to.original, by);
-        Ok::<_, Failure>((if queued { "queued" } else { "started" }, wait))
+        // A card of PPM's own holds the target's tool call, so it would read this only once the user answered: the card
+        // is withdrawn (nothing done) and the chat asks again if it must. Never a provider's own card, and never a card
+        // the loop guard keeps (said back to the sender).
+        let mut delivered = if queued { "queued" } else { "started" };
+        if !started_by_ppm {
+            let who = if is_assistant { crate::chat::card_withdrawal::By::Assistant } else { crate::chat::card_withdrawal::By::Session };
+            let withdrawal = s.card_withdrawals.withdraw_for_message(&s, &[&to.id, &to.original], who, false, crate::notifications::now_ms());
+            // Queued only behind the card just withdrawn: the chat reads it at its next step after all.
+            if queued && !withdrawal.withdrawn.is_empty() && withdrawal.kept.is_empty() {
+                delivered = "inserted";
+            }
+            waiting_behind_card = withdrawal.waiting_behind_card();
+        }
+        Ok::<_, Failure>((delivered, wait))
     }
     .await;
     let (delivered, wait) = match outcome {
@@ -476,6 +496,10 @@ pub(crate) async fn call(
     if let Some(reply) = reply {
         result["reply"] = reply;
     }
+    // Why the message waits: the chat stands on a card the user has not answered, kept this time.
+    if let Some(why) = waiting_behind_card {
+        result["waitingBehindCard"] = json!(why);
+    }
     if is_assistant {
         result["project"] = json!(to.project);
     }
@@ -496,5 +520,88 @@ mod internal_door_tests {
             }
         }
         assert!(super::session(&db, "demo", &f.project_chat, &serde_json::json!({})).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod card_withdrawal_tests {
+    use serde_json::{json, Value};
+
+    async fn pending(s: &crate::Server, session: &str) -> String {
+        for _ in 0..500 {
+            if let Some(id) = s.collab_approvals.pending_id_for(session) {
+                return id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("no card appeared for {session}");
+    }
+
+    /// TS `withdrawPpmCardsForMessage` at `deliverToSession`: another chat's message withdraws the PPM card the target
+    /// waits on; the third time the same request is withdrawn within ten minutes the card stays and the sender hears why.
+    #[tokio::test]
+    async fn a_message_from_another_chat_withdraws_the_targets_ppm_card_until_the_loop_guard_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let s = crate::test_server(dir.path());
+        let (sender, target) = ("aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002");
+        let path = proj.to_string_lossy().into_owned();
+        crate::api::db(s.clone(), move |db| {
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('proj',?1,0)", [&path])?;
+            for id in [sender, target] {
+                db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'proj','Chat','2026-12-09T00:00:00Z')", [id])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (mut commands, _state) = s.chats.insert_test_handle(&s, "proj", proj.clone(), target, "thinking");
+        let ask = || {
+            let s2 = s.clone();
+            tokio::spawn(async move {
+                super::super::approvals::request(&s2, "proj", target, json!({"kind": "pair_limit", "target": "elsewhere"}), false).await
+            })
+        };
+        let send = |text: &'static str| {
+            let s2 = s.clone();
+            async move {
+                let out = super::call(s2, "proj".into(), sender.into(), json!({"session_id": target, "message": text})).await.unwrap();
+                assert_ne!(out["isError"], true, "{out}");
+                serde_json::from_str::<Value>(out["content"][0]["text"].as_str().unwrap()).unwrap()
+            }
+        };
+
+        // A message with no card waiting withdraws nothing.
+        let plain = send("first").await;
+        assert!(plain.get("waitingBehindCard").is_none(), "{plain}");
+        assert!(commands.try_recv().is_ok(), "the message reached the chat");
+
+        for round in 1..=2 {
+            let task = ask();
+            let card = pending(&s, target).await;
+            let out = send("look at this").await;
+            assert!(out.get("waitingBehindCard").is_none(), "round {round}: {out}");
+            assert!(commands.try_recv().is_ok());
+            assert!(!s.collab_approvals.has(&card), "round {round}: the card is withdrawn");
+            match task.await.unwrap() {
+                super::super::approvals::Outcome::Refused { reason, message } => {
+                    assert_eq!(reason, "withdrawn");
+                    assert!(message.starts_with("Interrupted: Another chat sent this chat a message"), "{message}");
+                }
+                other => panic!("round {round}: {other:?}"),
+            }
+        }
+
+        // Third time within ten minutes: the card stays and the sender is told the message waits behind it.
+        let task = ask();
+        let card = pending(&s, target).await;
+        let out = send("again").await;
+        let why = out["waitingBehindCard"].as_str().expect("the sender hears why");
+        assert!(why.contains("already withdrawn 2 times"), "{why}");
+        assert!(s.collab_approvals.has(&card), "the kept card still waits");
+        assert!(!task.is_finished());
+        assert!(s.collab_approvals.settle_test(&card, "deny"));
+        let _ = task.await;
     }
 }

@@ -445,10 +445,13 @@ where
     });
     let mut swept = Vec::new();
     for (id, session_id, payload_json) in rows {
-        let request_id = payload_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .and_then(|v| v.get("requestId").and_then(Value::as_str).map(str::to_owned));
+        let payload = payload_json.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        // A deferred card (a script schedule) is never in a chat's slot and outlives a restart: its own store closes
+        // its mirror when it ends.
+        if payload.as_ref().is_some_and(|p| p["answerInPpm"] == "review_in_ppm") {
+            continue;
+        }
+        let request_id = payload.and_then(|v| v.get("requestId").and_then(Value::as_str).map(str::to_owned));
         let keep = session_id.as_deref().and_then(&mut live_state).is_some_and(
             |(showing, queued)| {
                 queued > 0 || (showing.is_some() && showing == request_id)

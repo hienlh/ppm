@@ -1,0 +1,270 @@
+//! The live wiring of deferred cards (`deferred.rs`, TS `deferred-approvals-live.ts`, `deferred-script-proposal.ts`):
+//!
+//! - kept in the file beside the database the server runs on;
+//! - shown: every device showing the chat refreshes its list (`deferred-approvals:changed` on `/ws/global`), and the
+//!   chat's server listeners hear `PpmOnlyCardShown` with kind `review_in_ppm` — the PPM Assistant and Telegram then carry
+//!   it as a card answered only in PPM, with a link to the chat;
+//! - left: `ApprovalResolved`, which takes that card off the Assistant and Telegram;
+//! - told: the outcome goes into the asking chat as PPM's own message, which waits for a running turn to end and opens
+//!   its own. That turn is unattended (`TurnOrigin::Unattended`, TS `markTurnUnattended`): nothing in it may ask the user
+//!   for anything, since nobody may be there.
+
+use super::deferred::{self, Answered, BoxFut, Env, Execution, FileStore, NewCard, Proposed, Record, Status, Store};
+use crate::{
+    api::{self, Failure, Reply},
+    assistant::telegram::ports::{self, Lifecycle},
+    chat::socket,
+    schedules::{proposals, view},
+    Server,
+};
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+};
+use serde_json::{json, Value};
+use std::{collections::HashMap, sync::Arc};
+
+/// Client ids of the outcome messages, so a trace or a test can tell them apart.
+const RESULT_ID_PREFIX: &str = "deferred-result-";
+
+pub(crate) struct LiveEnv {
+    s: Server,
+    store: FileStore,
+}
+
+impl LiveEnv {
+    pub(crate) fn arc(s: &Server) -> Arc<dyn Env> {
+        let db_file = crate::storage::db_file_name(s.profile_name()).unwrap_or_else(|_| "ppm-rs.db".into());
+        Arc::new(Self { s: s.clone(), store: FileStore(deferred::file_for(&s.home, &db_file)) })
+    }
+}
+
+fn broadcast(s: &Server, r: &Record) {
+    let _ = s.events.send(
+        json!({"type": deferred::CHANGED_EVENT, "projectName": r.project_name, "sessionId": r.session_id}).to_string(),
+    );
+}
+
+/// What the card asked for, as the chat is reminded of it.
+fn what(r: &Record) -> String {
+    match (r.kind.as_str(), r.payload["proposal"]["name"].as_str()) {
+        ("create_script", Some(name)) => format!("the script schedule \"{name}\" you proposed"),
+        ("create_script", None) => "the script schedule you proposed".into(),
+        _ => "the request you made".into(),
+    }
+}
+
+
+impl Env for LiveEnv {
+    fn store(&self) -> &dyn Store {
+        &self.store
+    }
+    fn now(&self) -> i64 {
+        crate::notifications::now_ms()
+    }
+    fn canonical(&self, session_id: &str) -> String {
+        let assistant = self.s.chats.assistant_canonical(session_id);
+        if assistant != session_id {
+            return assistant;
+        }
+        self.s.chats.canonical_of(session_id)
+    }
+    fn execute(&self, r: Record) -> BoxFut<Execution> {
+        let s = self.s.clone();
+        Box::pin(async move {
+            if r.kind != "create_script" {
+                return Execution { status: Status::Failed, message: format!("PPM does not know how to carry out a \"{}\" card.", r.kind) };
+            }
+            execute_script(&s, &r).await
+        })
+    }
+    fn shown(&self, r: &Record) {
+        broadcast(&self.s, r);
+        if let Some(p) = ports::get() {
+            let title = r.input["summary"]["headline"].as_str().map(str::to_owned);
+            let _ = p.lifecycle.send(Lifecycle::PpmOnlyCardShown {
+                session_id: r.session_id.clone(),
+                request_id: r.id.clone(),
+                kind: "review_in_ppm",
+                title,
+            });
+        }
+    }
+    fn resolved(&self, r: &Record, approved: bool, reason: &str) {
+        broadcast(&self.s, r);
+        if let Some(p) = ports::get() {
+            let _ = p.lifecycle.send(Lifecycle::ApprovalResolved {
+                session_id: r.session_id.clone(),
+                request_id: r.id.clone(),
+                approved,
+                reason: if reason == "expired" { "expired" } else { "answered" }.into(),
+                by: None,
+                answers: None,
+            });
+        }
+    }
+    fn tell(&self, r: Record, text: String) -> BoxFut<Result<(), String>> {
+        let s = self.s.clone();
+        Box::pin(async move {
+            let message = format!("PPM, about {} (its card was shown at {}): {text}", what(&r), crate::design_crud::jsdate::iso(r.created_at));
+            send_ppm_notice(&s, &r.project_name, &r.session_id, &r.provider_id, &message).await
+        })
+    }
+}
+
+/// Tells a chat, as a message from PPM, how one of its deferred cards ended. The turn it opens is PPM's, with nobody in it.
+async fn send_ppm_notice(s: &Server, project: &str, session: &str, provider: &str, message: &str) -> Result<(), String> {
+    let chat = if project == crate::assistant::sessions::PROJECT {
+        socket::open_assistant(s.clone(), session.to_owned(), provider == "codex").await // provider-lint: allow(the PPM Assistant runs on Claude or Codex only)
+    } else {
+        // The chat's own row id: a provider may have renamed it since the card was made.
+        let (p, id) = (project.to_owned(), session.to_owned());
+        let original = api::db(s.clone(), move |db| super::original(db, &p, &id)).await.ok().flatten().unwrap_or_else(|| session.to_owned());
+        socket::open_for_delivery_provider(s.clone(), project.to_owned(), original, provider).await
+    }
+    .map_err(|e| e.1)?;
+    chat.submit(json!({
+        "type": "message",
+        "clientMessageId": format!("{RESULT_ID_PREFIX}{}", uuid::Uuid::new_v4()),
+        "content": message,
+        "priority": "later",
+        "_systemTurn": true,
+        "_unattendedTurn": true,
+    }))
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// The same schedule proposed again while its card waits gets that card, not a second: everything the card shows
+/// counts, the folder included (TS `scriptProposalDedupeKey`).
+pub(crate) fn dedupe_key(p: &proposals::ScriptScheduleProposal, provider_id: &str) -> String {
+    let shown = json!({
+        "name": p.name, "mode": p.mode, "cron": p.cron, "timezone": p.timezone, "script": p.script, "inputs": p.inputs,
+        "inputValues": p.input_values, "timeoutMs": p.timeout_ms, "permissionMode": p.permission_mode,
+        "folder": p.project.path, "file": p.file, "providerId": provider_id,
+    });
+    proposals::sha256_of(shown.to_string().as_bytes())
+}
+
+/// Keeps a script schedule proposal as a deferred card and answers at once (TS `deferredApprovals.propose`).
+pub(crate) fn propose_script(
+    s: &Server,
+    session: &str,
+    project_name: &str,
+    project_path: &str,
+    provider_id: &str,
+    card: Value,
+    proposal: &proposals::ScriptScheduleProposal,
+    default_provider: &str,
+) -> Proposed {
+    s.deferred.propose(
+        LiveEnv::arc(s),
+        NewCard {
+            session_id: session.to_owned(),
+            project_name: project_name.to_owned(),
+            project_path: project_path.to_owned(),
+            provider_id: provider_id.to_owned(),
+            kind: "create_script".into(),
+            input: card,
+            payload: json!({"proposal": proposal, "providerId": default_provider}),
+            dedupe_key: dedupe_key(proposal, default_provider),
+        },
+    )
+}
+
+/// Carries out an allowed `create_script` card. Allowing re-checks everything the card was built on, as the held call used
+/// to right after the answer: the project folder must still be registered, the file it came from and the default
+/// provider unchanged. Only then is the very proposal the card showed saved.
+async fn execute_script(s: &Server, r: &Record) -> Execution {
+    let parsed = serde_json::from_value::<proposals::ScriptScheduleProposal>(r.payload["proposal"].clone());
+    let (Ok(proposal), Some(shown_provider)) = (parsed, r.payload["providerId"].as_str().map(str::to_owned)) else {
+        return Execution { status: Status::Failed, message: "The stored proposal is unreadable, so nothing was created. Propose it again.".into() };
+    };
+    let name = format!("\"{}\"", proposal.name);
+    let folder = proposal.project.path.clone();
+    let (registered, now_provider) = api::db(s.clone(), move |db| {
+        let mut q = db.prepare("SELECT path FROM projects")?;
+        let paths = q.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok((paths.iter().any(|p| same_folder(p, &folder)), view::default_provider(db)))
+    })
+    .await
+    .unwrap_or((false, String::new()));
+    if !registered {
+        return Execution {
+            status: Status::Stale,
+            message: format!("The user allowed the script schedule {name}, but its project folder is no longer registered in PPM, so nothing was created."),
+        };
+    }
+    if let Some(stale) = proposals::proposal_stale_reason_in(&proposal, &shown_provider, &now_provider, &[proposal.project.path.clone()]) {
+        return Execution {
+            status: Status::Stale,
+            message: format!("The user allowed the script schedule {name}, but it no longer matches what the card showed: {stale} Nothing was created; propose it again if it is still wanted."),
+        };
+    }
+    let (home, created_by, for_db) = (s.home.clone(), r.session_id.clone(), proposal.clone());
+    let saved = api::db(s.clone(), move |db| Ok(proposals::create_proposed_schedule(db, &home, &for_db, &shown_provider, Some(&created_by))))
+        .await
+        .unwrap_or_else(|e| Err(e.1));
+    let row = match saved {
+        Ok(row) => row,
+        Err(e) => return Execution { status: Status::Failed, message: format!("The user allowed the script schedule {name}, but it could not be saved: {e}") },
+    };
+    crate::schedules::announce(s);
+    s.schedules.rearm();
+    let when = if row["mode"] == "always-on" {
+        "it runs always on".to_owned()
+    } else {
+        let zone = row["timezone"].as_str().filter(|z| !z.is_empty()).map(|z| format!(" ({z})")).unwrap_or_default();
+        let next = row["next_fire_at"].as_str().unwrap_or("not scheduled yet");
+        format!("cron {}{zone}, next run {next}", row["cron_expr"].as_str().unwrap_or(""))
+    };
+    Execution {
+        status: Status::Allowed,
+        message: format!(
+            "The user allowed the script schedule {name}. It was created as schedule #{} in project \"{}\" and is on: {when}. Its log is in Settings → Schedules. Pause it with session_schedule_set_enabled, never by deleting and creating it again.",
+            row["id"], proposal.project.name
+        ),
+    }
+}
+
+fn same_folder(a: &str, b: &str) -> bool {
+    let norm = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| std::path::PathBuf::from(p.trim_end_matches('/')));
+    if cfg!(windows) {
+        norm(a).to_string_lossy().to_lowercase() == norm(b).to_string_lossy().to_lowercase()
+    } else {
+        norm(a) == norm(b)
+    }
+}
+
+/// `POST /api/sessions-collab/approvals/:id` for a deferred card: nothing waits on it, so it is answered here and carried
+/// out now; the asking chat hears the outcome as a message from PPM.
+pub(crate) async fn answer(s: &Server, id: &str, body: &Value) -> Reply {
+    let answer = body["answer"].as_str().unwrap_or("");
+    if !matches!(answer, "allow_once" | "deny") {
+        return Err(api::bad("answer must be one of: allow_once, deny"));
+    }
+    match s.deferred.answer(LiveEnv::arc(s), id, answer == "allow_once").await {
+        Answered::Done { status, message } => Ok(api::ok(json!({"answer": answer, "status": status.as_str(), "message": message}))),
+        Answered::Refused { status, error } => Err(Failure(StatusCode::from_u16(status).unwrap_or(StatusCode::CONFLICT), error)),
+    }
+}
+
+/// `GET /api/sessions-collab/deferred?session=<id>`: the deferred cards waiting in one chat, oldest first, for the bar
+/// above its composer.
+pub(crate) async fn list(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
+    let session = q.get("session").map(String::as_str).unwrap_or("");
+    let valid = (8..=64).contains(&session.len()) && session.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+    if !valid {
+        return Err(api::bad("session must be a session id"));
+    }
+    let asked = session.to_owned();
+    let ids = api::db(s.clone(), move |db| Ok(view::chat_ids(db, &asked)?)).await?;
+    let env = LiveEnv::arc(&s);
+    Ok(api::ok(json!({"cards": s.deferred.list_for_ids(env.as_ref(), &ids)})))
+}
+
+/// Server start: deferred cards are armed again (overdue ones expire, and their chats are told).
+pub(crate) fn start(s: &Server) {
+    s.deferred.start(LiveEnv::arc(s));
+}
+

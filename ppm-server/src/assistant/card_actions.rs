@@ -251,6 +251,7 @@ fn answer_in_ppm_error(why: &str) -> &'static str {
     match why {
         "db_execute" | "vault" => "Answer this in the chat in PPM: it needs a password typed there.",
         "design" => "Answer this in the design in PPM: a Design chat is answered where its canvas is.",
+        "review_in_ppm" => "Allow this in the chat in PPM, where the whole script is shown; it can be denied there too.",
         _ => "Sign in from the chat in PPM.",
     }
 }
@@ -672,9 +673,10 @@ pub async fn reply_to_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value,
     if stale && !force && !confirm_age {
         return Err(confirm(card));
     }
-    // An open card is answered by the reply; one closed already is left as it was.
+    // An open card is answered by the reply; one closed already is left as it was. A deferred card (allowed only in
+    // PPM) is not: the words still reach the chat, the card keeps waiting.
     let mut answered = false;
-    if card["status"] == "open" {
+    if card["status"] == "open" && card["payload"]["answerInPpm"] != "review_in_ppm" {
         let note = format!("You replied {}", actor.where_());
         let moved = cards.transition(id, "answered", Some(json!({"by":"user","channel":actor.channel,"at":now,"note":note,"delivery":"pending"}))).await;
         if moved.ok {

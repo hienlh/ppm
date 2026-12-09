@@ -50,13 +50,15 @@ const FIELD_ARGS: [&str; 8] = [
     "permissionMode",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProposalProject {
     pub name: String,
     pub path: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProposalFileRef {
     /// The path as the card shows it: absolute, resolved.
     pub path: String,
@@ -72,7 +74,9 @@ pub struct ProposalFile {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug)]
+/// Serializable so a deferred card (`collab/deferred.rs`) keeps the very proposal it showed.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScriptScheduleProposal {
     pub name: String,
     pub description: String,

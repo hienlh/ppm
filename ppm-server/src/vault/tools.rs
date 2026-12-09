@@ -131,7 +131,7 @@ fn request_context(s: &Server, db: &Connection, project: &str, session: &str) ->
         .map(|o| match o {
             crate::assistant::full_mode::TurnOrigin::Ws => "ws",
             crate::assistant::full_mode::TurnOrigin::Telegram => "telegram",
-            crate::assistant::full_mode::TurnOrigin::PpmUi => "ppm_ui",
+            crate::assistant::full_mode::TurnOrigin::PpmUi | crate::assistant::full_mode::TurnOrigin::Unattended => "ppm_ui",
             crate::assistant::full_mode::TurnOrigin::Watch => "watch",
             crate::assistant::full_mode::TurnOrigin::Session => "session",
             crate::assistant::full_mode::TurnOrigin::Extension => "extension",

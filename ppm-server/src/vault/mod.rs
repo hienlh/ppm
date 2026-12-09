@@ -901,6 +901,12 @@ async fn post_answer_card(
             attempts_left,
             retry_after_ms,
         } => {
+            // A late press on a card withdrawn when a message reached its chat (409, naming the card that replaced it).
+            if status == StatusCode::NOT_FOUND {
+                if let Some(late) = crate::chat::card_withdrawal::late_press(&s, &request_id) {
+                    return late;
+                }
+            }
             let mut obj = Map::new();
             obj.insert("ok".into(), json!(false));
             obj.insert("error".into(), json!(error));

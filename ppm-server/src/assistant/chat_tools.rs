@@ -179,7 +179,7 @@ fn plural(n: usize, one: &str) -> String {
 }
 
 fn is_unattended_turn(s: &Server, caller: &str) -> bool {
-    s.chats.any_turn_origin(caller) == Some(TurnOrigin::Watch)
+    s.chats.any_turn_origin(caller).is_some_and(TurnOrigin::is_unattended)
 }
 
 fn watched_chat_title_checked(db: &Connection, session_id: &str) -> rusqlite::Result<Option<String>> {

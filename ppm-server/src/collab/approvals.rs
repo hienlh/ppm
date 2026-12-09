@@ -22,7 +22,8 @@ struct Pending {
     allow_session: bool,
     /// When the card gives up on its own (milliseconds since the epoch): shown wherever the card is mirrored.
     expires_at: i64,
-    answer: oneshot::Sender<String>,
+    /// `Err` carries why the card was withdrawn (`chat::card_withdrawal`): nothing was done, and the AI reads that.
+    answer: oneshot::Sender<Result<String, String>>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Approvals(Arc<Mutex<HashMap<String, Pending>>>);
@@ -38,6 +39,15 @@ impl Approvals {
     pub(crate) fn has(&self, id: &str) -> bool {
         self.0.lock().unwrap().contains_key(id)
     }
+    /// The card `session` waits on, as it shows it: (request id, input).
+    pub(crate) fn pending_card(&self, session: &str) -> Option<(String, Value)> {
+        self.0.lock().unwrap().iter().find(|(_, p)| p.session == session).map(|(id, p)| (id.clone(), p.input.clone()))
+    }
+    /// Settles the waiting card `id` as not allowed with `message` for the AI; false once it no longer waits.
+    pub(crate) fn withdraw(&self, id: &str, message: &str) -> bool {
+        let Some(p) = self.0.lock().unwrap().remove(id) else { return false };
+        p.answer.send(Err(message.to_owned())).is_ok()
+    }
     #[cfg(test)]
     pub(crate) fn pending_id_for(&self, session: &str) -> Option<String> {
         self.0.lock().unwrap().iter().find(|(_, p)| p.session == session).map(|(id, _)| id.clone())
@@ -48,7 +58,7 @@ impl Approvals {
     }
     #[cfg(test)]
     pub(crate) fn settle_test(&self, id: &str, answer: &str) -> bool {
-        self.0.lock().unwrap().remove(id).is_some_and(|p| p.answer.send(answer.into()).is_ok())
+        self.0.lock().unwrap().remove(id).is_some_and(|p| p.answer.send(Ok(answer.into())).is_ok())
     }
     /// Settles a pending `ppm:session_collab` approval pressed on Telegram or an Assistant card
     /// (`chat-collab-approval-relay.ts`). Never allows AI (`"assistant"`) or WS to settle here,
@@ -85,7 +95,7 @@ impl Approvals {
             store.remove(request_id).unwrap()
         };
         let decision = if approved { "allow_once" } else { "deny" };
-        if entry.answer.send(decision.into()).is_err() {
+        if entry.answer.send(Ok(decision.into())).is_err() {
             return false;
         }
         crate::chat::remembered_approvals::record_answer_sync(
@@ -148,7 +158,7 @@ pub(crate) async fn request(
     input: Value,
     allow_session: bool,
 ) -> Outcome {
-    if s.chats.any_turn_origin(session) == Some(crate::assistant::full_mode::TurnOrigin::Watch) {
+    if s.chats.any_turn_origin(session).is_some_and(crate::assistant::full_mode::TurnOrigin::is_unattended) {
         return Outcome::Refused {
             reason: "unattended",
             message: crate::assistant::full_mode::UNATTENDED_REFUSAL.into(),
@@ -285,7 +295,13 @@ pub(crate) async fn request(
                 message: "The call was cancelled before the user answered.".into(),
             }
         }
-        Ok(Ok(a)) => a,
+        Ok(Ok(Err(withdrawn))) => {
+            return Outcome::Refused {
+                reason: "withdrawn",
+                message: withdrawn,
+            }
+        }
+        Ok(Ok(Ok(a))) => a,
     };
     card.answer = Some(answer.clone());
     if answer == "deny" {
@@ -310,8 +326,25 @@ pub(crate) async fn ask(
         Outcome::Refused { message, .. } => Err(message),
     }
 }
-pub(super) async fn answer(State(s): State<Server>, Path(id): Path<String>, body: Bytes) -> Reply {
+pub(super) async fn answer(State(s): State<Server>, Path(id): Path<String>, body: Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match answer_card(&s, &id, &body).await {
+        // A late press on a card withdrawn when a message reached its chat: nothing is done, and the card asking the
+        // same thing now, if any, is named.
+        Err(Failure(StatusCode::NOT_FOUND, error)) => crate::chat::card_withdrawal::late_press(&s, &id)
+            .unwrap_or_else(|| Failure(StatusCode::NOT_FOUND, error).into_response()),
+        other => other.into_response(),
+    }
+}
+
+async fn answer_card(s: &Server, id: &str, body: &[u8]) -> Reply {
+    let (s, id) = (s.clone(), id.to_owned());
     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    // A deferred card (a script schedule): nothing waits on it, so it is answered here and carried out now; the asking
+    // chat hears the outcome as a message from PPM.
+    if super::deferred::is_deferred_id(&id) {
+        return super::deferred_live::answer(&s, &id, &value).await;
+    }
     let answer = value["answer"].as_str().unwrap_or("").to_owned();
     let remember = value["remember"] == true;
     let removed = {
@@ -333,7 +366,7 @@ pub(super) async fn answer(State(s): State<Server>, Path(id): Path<String>, body
     };
     removed
         .answer
-        .send(answer.clone())
+        .send(Ok(answer.clone()))
         .map_err(|_| Failure(StatusCode::NOT_FOUND, GONE.into()))?;
     // The broker has the answer: remembering it is a task of its own, so a caller that goes away here cannot lose it;
     // the reply still waits for it.
@@ -423,5 +456,31 @@ mod tests {
         assert!(expires >= crate::assistant::startup::now_ms() + 3_500_000, "{expires}");
         assert!(s.collab_approvals.settle_test(&id, "allow_once"));
         assert_eq!(task.await.unwrap(), Outcome::Allowed("allow_once".into()));
+    }
+
+    /// A late press on a card withdrawn when a message reached its chat answers 409 (TS `session-collab.ts`), and a card
+    /// PPM never knew still answers 404.
+    #[tokio::test]
+    async fn a_late_press_on_a_withdrawn_card_is_a_409_and_an_unknown_card_a_404() {
+        use axum::extract::{Path, State};
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let _chat = s.chats.insert_test_handle(&s, "proj", proj.clone(), "chat-9", "thinking");
+        let (s2, input) = (s.clone(), json!({"kind": "pair_limit", "target": "other"}));
+        let task = tokio::spawn(async move { request(&s2, "proj", "chat-9", input, false).await });
+        let id = first_pending(&s, "chat-9").await;
+        let by = crate::chat::card_withdrawal::By::User;
+        assert_eq!(s.card_withdrawals.withdraw_for_message(&s, &["chat-9"], by, false, 0).withdrawn, vec![id.clone()]);
+        assert!(matches!(task.await.unwrap(), Outcome::Refused { reason: "withdrawn", .. }));
+        let press = || Bytes::from_static(br#"{"answer":"allow_once"}"#);
+        let late = answer(State(s.clone()), Path(id.clone()), press()).await;
+        assert_eq!(late.status(), StatusCode::CONFLICT);
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(late.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert!(body["error"].as_str().unwrap().starts_with("This card was withdrawn"), "{body}");
+        assert!(body.get("replacedBy").is_none());
+        let unknown = answer(State(s.clone()), Path("not-a-card".into()), press()).await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     }
 }

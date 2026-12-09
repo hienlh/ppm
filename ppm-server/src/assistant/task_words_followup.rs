@@ -454,7 +454,8 @@ pub fn start(s: Server) {
                         };
                         tracker.on_card_shown(&session_id, waiting);
                     }
-                    Ok(Lifecycle::PpmOnlyCardShown { session_id, .. }) => {
+                    // A deferred card (`review_in_ppm`) holds nothing: the chat goes on, so it is not waiting on it.
+                    Ok(Lifecycle::PpmOnlyCardShown { session_id, kind, .. }) if kind != "review_in_ppm" => {
                         tracker.on_card_shown(&session_id, TaskWaitingFor::Ppm);
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}

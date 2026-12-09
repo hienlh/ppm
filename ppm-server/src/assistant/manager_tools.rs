@@ -124,8 +124,8 @@ pub(crate) fn unassign_summary(project: &str, session_id: &str, title: Option<&s
 
 fn is_unattended_turn(s: &Server, caller: &str) -> bool {
     let canon = s.chats.assistant_canonical(caller);
-    s.chats.turn_origin(super::ASSISTANT_PROJECT, caller) == Some(TurnOrigin::Watch)
-        || s.chats.turn_origin(super::ASSISTANT_PROJECT, &canon) == Some(TurnOrigin::Watch)
+    s.chats.turn_origin(super::ASSISTANT_PROJECT, caller).is_some_and(TurnOrigin::is_unattended)
+        || s.chats.turn_origin(super::ASSISTANT_PROJECT, &canon).is_some_and(TurnOrigin::is_unattended)
 }
 
 fn projects_in_db(db: &Connection) -> rusqlite::Result<Vec<Listed>> {
