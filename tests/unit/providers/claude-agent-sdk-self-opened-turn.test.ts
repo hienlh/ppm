@@ -187,6 +187,101 @@ describe("a turn the CLI opens by itself", () => {
     await Promise.race([run, tick(500)]);
   });
 
+  it("stays a running turn when the resumed CLI replays an empty notification result", async () => {
+    const { session, run, first } = await wokenSession();
+    await first.submit(NOTIFICATION);
+    renewElsewhere();
+    first.stream.emit(API_RETRY_401);
+    for (let i = 0; i < 50 && clis.length < 2; i++) await tick(10);
+    const rebuilt = clis[1]!;
+    await rebuilt.submit(CONTINUE_NUDGE);
+
+    // On resume the CLI closes out orphaned background deliveries with empty results of their own.
+    rebuilt.stream.emit({ type: "result", subtype: "success", num_turns: 0, origin: { kind: "task-notification" } });
+    await tick();
+    expect(provider.isTurnInFlight(session.id)).toBe(true);
+
+    rebuilt.stream.emit(ASSISTANT("answering the notification"));
+    rebuilt.stream.emit(RESULT);
+    await tick();
+    expect(provider.isTurnInFlight(session.id)).toBe(false);
+
+    provider.abortQuery(session.id, "test");
+    await Promise.race([run, tick(500)]);
+  });
+
+  it("an empty notification result ends the notification turn it belongs to", async () => {
+    const { session, run, first } = await wokenSession();
+    await first.submit(NOTIFICATION);
+    first.stream.emit({ type: "result", subtype: "success", num_turns: 0, origin: { kind: "task-notification" } });
+    await tick();
+    expect(provider.isTurnInFlight(session.id)).toBe(false);
+
+    provider.abortQuery(session.id, "test");
+    await Promise.race([run, tick(500)]);
+  });
+
+  it("the next prompt submitted before the previous turn's result is read still counts", async () => {
+    const session = await provider.createSession({});
+    const run = (async () => {
+      try { for await (const _ of provider.sendMessage(session.id, WAKE)) { /* drain */ } } catch { /* aborted */ }
+    })();
+    for (let i = 0; i < 50 && clis.length === 0; i++) await tick(10);
+    const cli = clis[0]!;
+    await cli.submit(WAKE);
+    cli.stream.emit(ASSISTANT("waiting in the background"));
+    // The hook runs as soon as the CLI submits the notification, ahead of the result still queued.
+    await cli.submit(NOTIFICATION);
+    cli.stream.emit(RESULT);
+    await tick();
+    expect(provider.isTurnInFlight(session.id)).toBe(true);
+
+    cli.stream.emit(ASSISTANT("the wait was killed"));
+    cli.stream.emit(RESULT);
+    await tick();
+    expect(provider.isTurnInFlight(session.id)).toBe(false);
+
+    provider.abortQuery(session.id, "test");
+    await Promise.race([run, tick(500)]);
+  });
+
+  it("a 401 with no turn running (a background agent's request) rebuilds without opening one", async () => {
+    const { session, run, first } = await wokenSession();
+    renewElsewhere();
+    first.stream.emit(API_RETRY_401);
+    for (let i = 0; i < 50 && clis.length < 2; i++) await tick(10);
+    expect(clis).toHaveLength(2);
+    await tick();
+    expect(clis[1]!.pushed).toEqual([]);
+    expect(provider.isTurnInFlight(session.id)).toBe(false);
+
+    provider.abortQuery(session.id, "test");
+    await Promise.race([run, tick(500)]);
+  });
+
+  it("a turn given up on because every account is rate limited is no longer running", async () => {
+    const { session, run, first } = await wokenSession();
+    const other = { ...account, id: "acc-other", accessToken: "sk-ant-oat01-other" };
+    const next = spyOn(accountSelector, "next").mockReturnValueOnce(other).mockReturnValue(null);
+    spies.push(
+      next,
+      spyOn(accountSelector, "onRateLimit").mockImplementation(() => {}),
+      spyOn(accountSelector, "bindSession").mockImplementation(() => {}),
+    );
+    const limited = { type: "result", subtype: "error_during_execution", num_turns: 1, errors: ["429 rate limit exceeded"] };
+
+    await first.submit(NOTIFICATION);
+    first.stream.emit(limited); // switches to the other account and resumes
+    for (let i = 0; i < 50 && clis.length < 2; i++) await tick(10);
+    await clis[1]!.submit(CONTINUE_NUDGE);
+    clis[1]!.stream.emit(limited); // that one is limited too, and there is no third
+    await tick();
+    expect(provider.isTurnInFlight(session.id)).toBe(false);
+
+    provider.abortQuery(session.id, "test");
+    await Promise.race([run, tick(500)]);
+  });
+
   it("a crash in that turn resumes it with the nudge, so the notification is still answered", async () => {
     const { session, run, first } = await wokenSession();
 

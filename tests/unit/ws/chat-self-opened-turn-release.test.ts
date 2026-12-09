@@ -26,11 +26,14 @@ describe("a turn the CLI opened by itself", () => {
   let messages: any[];
   let socket: { data: { sessionId: string }; send: (json: string) => void };
   let aborts: Array<[string, string]>;
+  /** The provider closes the stream with a `done` of its own after the abort. */
+  let closingDone: boolean;
 
   beforeEach(async () => {
     const session = await chatService.createSession("mock", {});
     sessionId = session.id;
     inFlight = false;
+    closingDone = false;
     aborts = [];
     restore = [];
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -39,6 +42,7 @@ describe("a turn the CLI opened by itself", () => {
       yield { type: "text", content: "the wait runs in the background" } as any;
       yield { type: "done", sessionId } as any;
       await gate;
+      if (closingDone) yield { type: "done", sessionId } as any;
     });
     // Aborting ends the stream, the way closing the CLI's query does.
     const abort = spyOn(chatService, "abortQuery").mockImplementation((_p: string, id: string, reason: string) => {
@@ -103,6 +107,21 @@ describe("a turn the CLI opened by itself", () => {
       expect(readLastTurnStop(sessionId)?.message).toBe(error.message);
       await Bun.sleep(20);
       expect(ended).toHaveLength(1);
+    } finally {
+      off();
+    }
+  });
+
+  it("released anyway, a `done` the provider sends after the abort still ends it once, as failed", async () => {
+    const ended: any[] = [];
+    const off = chatLifecycle.on("turn_ended", (e) => { if (e.sessionId === sessionId) ended.push(e); });
+    try {
+      inFlight = true;
+      closingDone = true;
+      dropIdleSubprocess(sessionId, "account_switch", "test");
+      for (let i = 0; i < 100 && ended.length === 0; i++) await Bun.sleep(5);
+      await Bun.sleep(30);
+      expect(ended.map((e) => e.outcome)).toEqual(["failed"]);
     } finally {
       off();
     }
