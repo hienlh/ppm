@@ -463,14 +463,18 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
 /// into a folder of their own, as the live ppm-rs is), which no package manager knows about.
 fn upgrade_refusal(exe: Option<&Path>, package: &str, version: &str) -> String {
     let dir = exe.and_then(Path::parent);
+    let spec = format!("{package}@{version}");
     if dir.is_some_and(|d| d.components().any(|c| c.as_os_str() == "node_modules")) {
-        return format!("This PPM was installed with npm: update it with `npm install -g {package}@{version}`");
+        return format!(
+            "This PPM was installed by a package manager in a place it cannot update itself: update it with the one \
+             that installed it, e.g. `npm install -g {spec}`, `pnpm add -g {spec}` or `bun install -g {spec}`"
+        );
     }
     let dir = dir.map_or_else(|| "its folder".to_owned(), |d| d.display().to_string());
     format!(
-        "This PPM runs from a release folder ({dir}), not from an npm install, so it cannot upgrade itself: put the \
-         v{version} release in place of that folder (`ppm`, `ppm-walk`, `web/` and `app/` together) and restart PPM, \
-         or install it with `npm install -g {package}@{version}` and run that `ppm` instead"
+        "This PPM runs from a release folder ({dir}), not from an npm install, so it cannot upgrade itself: replace \
+         the whole release folder with the v{version} release and restart PPM, or install it with \
+         `npm install -g {spec}` and run that `ppm` instead"
     )
 }
 
@@ -623,13 +627,23 @@ async fn upgrade_npm_install_within(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // A group of its own, so a stop reaches what the package manager started (a lifecycle script) as well, which
+    // would otherwise go on writing the install while the person runs the command again.
+    #[cfg(unix)]
+    cmd.process_group(0);
     let child = cmd
         .spawn()
         .map_err(|e| format!("Install failed: could not run {}: {e}", program.display()))?;
+    #[cfg(unix)]
+    let group = child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32));
     let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        // The child is killed as it is dropped, possibly in the middle of writing the install: running the same
-        // command again by hand is what puts it right.
+        // The whole group is killed, possibly in the middle of writing the install: running the same command again
+        // by hand is what puts it right.
         Err(_) => {
+            #[cfg(unix)]
+            if let Some(group) = group {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
             let took = match timeout.as_secs() {
                 s if s >= 60 && s % 60 == 0 => format!("{} minutes", s / 60),
                 _ => format!("{} ms", timeout.as_millis()),
@@ -1937,18 +1951,22 @@ mod tests {
     fn an_npm_install_is_updated_by_npm() {
         // A package manager's install PPM cannot update itself (here a project-local one).
         let local = Path::new("/srv/app/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-linux-x64/ppm");
-        assert_eq!(
-            upgrade_refusal(Some(local), NPM_PACKAGE, "0.28.1"),
-            "This PPM was installed with npm: update it with `npm install -g @hienlh/ppm@0.28.1`"
+        let by_package_manager = "This PPM was installed by a package manager in a place it cannot update itself: \
+             update it with the one that installed it, e.g. `npm install -g @hienlh/ppm@0.28.1`, \
+             `pnpm add -g @hienlh/ppm@0.28.1` or `bun install -g @hienlh/ppm@0.28.1`";
+        assert_eq!(upgrade_refusal(Some(local), NPM_PACKAGE, "0.28.1"), by_package_manager);
+        // pnpm's global store, which is no npm install: the same answer, naming no one package manager.
+        let pnpm = Path::new(
+            "/home/u/.local/share/pnpm/global/5/.pnpm/@hienlh+ppm-linux-x64@0.28.0/node_modules/@hienlh/ppm-linux-x64/ppm",
         );
+        assert_eq!(upgrade_refusal(Some(pnpm), NPM_PACKAGE, "0.28.1"), by_package_manager);
         // A release folder laid out by hand (the live ppm-rs) is not one: it is told so, and how to upgrade it.
         let folder = Path::new("/home/u/.local/share/ppm-rs-release/5fdcdf5f/ppm");
         assert_eq!(
             upgrade_refusal(Some(folder), NPM_PACKAGE, "0.28.1"),
             "This PPM runs from a release folder (/home/u/.local/share/ppm-rs-release/5fdcdf5f), not from an npm \
-             install, so it cannot upgrade itself: put the v0.28.1 release in place of that folder (`ppm`, \
-             `ppm-walk`, `web/` and `app/` together) and restart PPM, or install it with \
-             `npm install -g @hienlh/ppm@0.28.1` and run that `ppm` instead"
+             install, so it cannot upgrade itself: replace the whole release folder with the v0.28.1 release and \
+             restart PPM, or install it with `npm install -g @hienlh/ppm@0.28.1` and run that `ppm` instead"
         );
         // A folder merely named like a package is not under node_modules.
         let named = Path::new("/opt/ppm/@hienlh/ppm-linux-x64/ppm");
@@ -2075,7 +2093,8 @@ mod tests {
     #[tokio::test]
     async fn an_install_that_runs_too_long_is_stopped_with_the_command_to_run_again() {
         let dir = tempfile::tempdir().unwrap();
-        let (install, exe) = fake_npm_install(dir.path(), "exec sleep 30");
+        // A lifecycle script still running under the package manager: it must not outlive the stop.
+        let (install, exe) = fake_npm_install(dir.path(), "sleep 30 & echo $! > \"$M.child\"; wait");
         let started = Instant::now();
         let err = upgrade_npm_install_within(&install, &exe, "@hienlh/ppm", "0.28.1", Duration::from_millis(300))
             .await
@@ -2092,6 +2111,19 @@ mod tests {
             )
         );
         assert_eq!(installed_platform_version(&exe).as_deref(), Some("0.28.0"));
+        let child = fs::read_to_string(exe.parent().unwrap().join("package.json.child")).unwrap();
+        let child = child.trim();
+        // Gone, or a zombie waiting for init to reap it: either way no longer running.
+        let running = || {
+            let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", child]).output().unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            !stat.is_empty() && !stat.starts_with('Z')
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!running(), "the package manager's child {child} outlived the stop");
         // The ten-minute limit reads as minutes.
         assert_eq!(NPM_INSTALL_TIMEOUT.as_secs(), 600);
     }
