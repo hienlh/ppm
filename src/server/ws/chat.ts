@@ -447,6 +447,8 @@ export interface SessionEntry extends BackgroundTaskState {
   turnOrigin?: ChatMessageOrigin;
   /** The owner of the turn a message queued behind the running one will open (`chat-turn-origin.ts`). */
   nextTurnOrigin?: ChatMessageOrigin;
+  /** A release cut the running turn (`announceReleasedMidTurn`); the consumer's end reports it failed. */
+  releasedMidTurn?: { error: string; stop: TurnStop };
   /** The running turn was started by a person typing, not by a script through the same door. */
   turnByPerson?: boolean;
   /**
@@ -660,7 +662,18 @@ export function reserveExtensionTurn(extensionId: string, sessionId: string, max
  */
 function idleBetweenTurns(sessionId: string, entry: SessionEntry): boolean {
   if (!entry.isStreamingActive) return true;
-  return !!entry.socketless && entry.phase === "idle" && !entry.pendingApprovalEvent && !hasBackgroundWork(sessionId);
+  return !!entry.socketless && entry.phase === "idle" && !entry.pendingApprovalEvent && !hasBackgroundWork(sessionId)
+    && !providerTurnRunning(sessionId, entry);
+}
+
+/**
+ * Whether the provider's CLI is running a turn the phase does not show yet. A turn the CLI opens
+ * by itself (a background task's notification) leaves `idle` only at its first content, and one
+ * that hits a 401 is rebuilt before it has any: on 09/12/2026 such a turn was released as idle
+ * five seconds into its rebuild, and its chat stayed silent for nineteen hours.
+ */
+function providerTurnRunning(sessionId: string, entry: SessionEntry): boolean {
+  return providerRegistry.get(entry.providerId)?.isTurnInFlight?.(sessionId) === true;
 }
 
 /**
@@ -749,12 +762,34 @@ export function dropIdleSubprocess(sessionId: string, reason: string, note: stri
   if (supersededByLiveEntry(sessionId)) return;
   const provider = providerRegistry.get(entry.providerId);
   if (!provider?.hasStreamingSession?.(sessionId)) return;
+  const midTurn = entry.phase !== "idle" || providerTurnRunning(sessionId, entry);
+  // Said before the abort: the trace's stop is an error with nothing after it but the abort.
+  if (midTurn) announceReleasedMidTurn(sessionId, entry, reason);
   abortAndReap(entry.providerId, sessionId, reason);
   if (entry.cacheReleaseTimer) {
     clearTimeout(entry.cacheReleaseTimer);
     entry.cacheReleaseTimer = undefined;
   }
-  log.info(`session=${sessionId} released subprocess (${reason}): ${note}`);
+  if (midTurn) log.warn(`session=${sessionId} released subprocess (${reason}) mid-turn: ${note}`);
+  else log.info(`session=${sessionId} released subprocess (${reason}): ${note}`);
+}
+
+/**
+ * A release that cuts a running turn ends that turn as failed, with an error the chat shows and
+ * the trace keeps (`turn-stop-reader.ts`), so a tab opened later and the chat's listeners (its
+ * manager, Telegram) hear it. Without this the turn simply vanished: the consumer ends normally
+ * and a turn whose phase was still `idle` ends none.
+ */
+function announceReleasedMidTurn(sessionId: string, entry: SessionEntry, reason: string): void {
+  const message = `PPM stopped this chat's ${entry.providerId === "claude" ? "Claude" : "AI"} process (${reason}) while a turn was still running, so that turn did not finish.\nSend a message to continue.`;
+  const stop: TurnStop = { message, at: Date.now() };
+  traceServerEvent(sessionId, entry.providerId, "error", { message });
+  bufferAndBroadcast(sessionId, { type: "error", message });
+  broadcast(sessionId, { type: "turn_stop", stop });
+  // The consumer's end announces it, so it comes once whatever phase the turn had reached; with
+  // no consumer running there is nothing left to wait for.
+  if (entry.isStreamingActive) entry.releasedMidTurn = { error: message, stop };
+  else emitTurnEnded(sessionId, entry, "failed", { error: message, stop });
 }
 
 /**
@@ -791,7 +826,8 @@ export function releaseQuietSubprocesses(opts: {
     const provider = providerRegistry.get(entry.providerId);
     if (!provider?.hasStreamingSession?.(sessionId)) continue;
     const busy = entry.phase !== "idle" || !!entry.pendingApprovalEvent || (entry.approvalQueue?.length ?? 0) > 0
-      || (entry.messagesArriving ?? 0) > 0 || entry.nextTurnOrigin !== undefined || hasBackgroundWork(sessionId);
+      || (entry.messagesArriving ?? 0) > 0 || entry.nextTurnOrigin !== undefined || hasBackgroundWork(sessionId)
+      || providerTurnRunning(sessionId, entry);
     if (busy || opts.waits?.recentlyWoken(sessionId)) continue;
     const quietSince = Math.max(entry.lastTurnEndedAt ?? 0, entry.idleSince ?? 0);
     if (!quietSince) continue;
@@ -960,7 +996,8 @@ const tokenRotationDeps: TokenRotationDeps = {
       // The consumer loop outlives each turn, so a live subprocess between turns sits at
       // `idle` with `isStreamingActive` still set. A subprocess with no entry here belongs to
       // something else (a scheduled run) and is never ours to judge idle.
-      const busy = !entry || entry.phase !== "idle" || !!entry.pendingApprovalEvent || hasBackgroundWork(sessionId);
+      const busy = !entry || entry.phase !== "idle" || !!entry.pendingApprovalEvent || hasBackgroundWork(sessionId)
+        || providerTurnRunning(sessionId, entry);
       // A renewal revokes the token and can wait, so it also holds off while the CLI is still
       // emitting background events: the safety net for work it runs without reporting a task.
       const holdRenewal = !!entry && !busy && backgroundEventRecent(entry);
@@ -985,7 +1022,7 @@ export function leftoverSessionActivity(sessionId: string): { busy: boolean; las
   const run = chatService.turnActivity(sessionId);
   const entry = activeSessions.get(sessionId);
   const busy = run.running
-    || (!!entry && (entry.phase !== "idle" || !!entry.pendingApprovalEvent || hasBackgroundWork(sessionId)));
+    || (!!entry && (entry.phase !== "idle" || !!entry.pendingApprovalEvent || hasBackgroundWork(sessionId) || providerTurnRunning(sessionId, entry)));
   const last = Math.max(run.lastEndedAt ?? 0, entry?.lastTurnEndedAt ?? 0);
   return { busy, lastActiveAt: last || undefined };
 }
@@ -2580,7 +2617,10 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
     ppmApprovals.cancelSession(sessionId, DB_APPROVAL_TURN_OVER);
     approvals.clearAll(sessionId, entry, APPROVAL_END.turnEnded);
     collabTurnEnded(sessionId);
+    const released = entry.releasedMidTurn;
+    entry.releasedMidTurn = undefined;
     if (failure) emitTurnEnded(sessionId, entry, "failed", failure);
+    else if (released) emitTurnEnded(sessionId, entry, "failed", released);
     else if (endedMidTurn) emitTurnEnded(sessionId, entry, "stopped", {});
     // The consumer is gone: nothing armed for a turn outlives it, and nothing queued behind the
     // last turn will run on it.
@@ -3409,7 +3449,8 @@ function restartForBindingIfIdle(sessionId: string): void {
   // A message on its way in, or queued behind the turn that just ended, would be lost with the
   // subprocess; a waiting card would lose its question.
   const busy = entry.phase !== "idle" || !!entry.pendingApprovalEvent || (entry.approvalQueue?.length ?? 0) > 0
-    || (entry.messagesArriving ?? 0) > 0 || entry.nextTurnOrigin !== undefined || hasBackgroundWork(sessionId);
+    || (entry.messagesArriving ?? 0) > 0 || entry.nextTurnOrigin !== undefined || hasBackgroundWork(sessionId)
+    || providerTurnRunning(sessionId, entry);
   if (busy) return;
   entry.bindingRestartPending = false;
   const why = entry.restartWhy ?? {

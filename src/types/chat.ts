@@ -217,6 +217,12 @@ export interface AIProvider {
   /** True when a live streaming subprocess exists for this session */
   hasStreamingSession?(sessionId: string): boolean;
   /**
+   * Whether the session's subprocess is running a turn, including one it opened by itself (a
+   * background task's notification) that the chat's phase shows only once its first content
+   * arrives. Nothing may release the subprocess as idle while this holds.
+   */
+  isTurnInFlight?(sessionId: string): boolean;
+  /**
    * Whether a message pushed under `clientMessageId` still waits to open its turn. False once it
    * opened one, and once it is gone without opening any (the subprocess was stopped with it in
    * its queue). Absent for a provider that cannot say.
