@@ -7,7 +7,8 @@
 #      `ppm.db` is now `ppm.db.bak-v<schema>-<date>`, byte for byte what TS left;
 #   3. the way back (docs/upgrade-from-0.27.md): this build's database moved aside, the backup renamed back, and
 #      TS's CLI of the same version reads its project and config value again;
-#   4. the failed case: a database too old (schema forced to v87) is refused and nothing in the folder changes.
+#   4. the failed case: a database too old (schema forced to v87) is refused and nothing in the folder changes;
+#   5. with PPM_RS_HOME set, no `.ppm` folder is touched (PPM_HOME's nor the user's).
 #
 # Usage: tests/packaging/ts-adopt-real.sh <ppm-server binary> [ts repo, default ~/Projects/ppm]
 # Needs bun and the TS repository's node_modules. Touches nothing outside its own temp folder.
@@ -34,7 +35,7 @@ for pair in v0.26.52:88 v0.27.0-beta.4:89 v0.27.0:90; do
     ln -s "$ts_repo/node_modules" "$src/node_modules"
     ts() { home=$1; shift; (cd "$src" && run_in "$home" bun src/index.ts "$@"); }
 
-    home="$work/home-$schema"
+    home="$work/home-$schema/.ppm"   # a scratch `.ppm`, as TS's own tests use: PPM_HOME is followed there
     mkdir -p "$home" "$work/proj-$schema"
     ts "$home" projects add "$work/proj-$schema" --name "alpha-$schema" >/dev/null 2>&1 || fail "$tag: TS could not add a project"
     ts "$home" config set port 4$schema >/dev/null 2>&1 || fail "$tag: TS could not set the port"
@@ -65,7 +66,7 @@ done
 # Too old: refused, and the folder is left exactly as it was.
 home="$work/home-old"
 mkdir -p "$home"
-cp "$work/home-90/ppm.db" "$home/ppm.db"
+cp "$work/home-90/.ppm/ppm.db" "$home/ppm.db"
 sqlite3 "$home/ppm.db" 'PRAGMA user_version=87'
 state() { (cd "$home" && ls -a | grep -v '\.adopt\.lock$' && cat ppm.db) | sha256sum; }
 before=$(state)
@@ -75,4 +76,15 @@ echo "$out" | grep -q '0.26.52' || fail "the refusal does not say what to do: $o
 [ ! -e "$home/ppm-rs.db" ] || fail "a refused import left ppm-rs.db"
 [ -z "$(ls -a "$home" | grep importing || true)" ] || fail "a refused import left a stage folder"
 echo "ok v87: refused ($out)"
+
+# PPM_RS_HOME keeps this build in a folder of its own: no `.ppm` is touched, not PPM_HOME's, not ~/.ppm.
+ts_like="$work/user/.ppm"
+mkdir -p "$ts_like" "$work/rs"
+cp "$work/home-old/ppm.db" "$ts_like/ppm.db"
+before=$(cd "$work/user" && find .ppm -type f | sort | xargs sha256sum)
+out=$(env -i HOME="$work/user" PATH="$PATH" PPM_RS_HOME="$work/rs" PPM_HOME="$ts_like" "$bin" projects list --json 2>&1) \
+    || fail "a run with PPM_RS_HOME failed: $out"
+[ "$(cd "$work/user" && find .ppm -type f | sort | xargs sha256sum)" = "$before" ] || fail "PPM_RS_HOME touched a .ppm folder"
+[ ! -e "$ts_like/ppm-rs.db" ] || fail "PPM_RS_HOME wrote into PPM_HOME"
+echo "ok PPM_RS_HOME: no .ppm touched"
 echo PASS

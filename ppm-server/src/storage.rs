@@ -564,6 +564,13 @@ mod tests {
         let tmp = u.join("scratch");
         assert_eq!(resolve_data_home_from(None, os(&tmp), u).unwrap(), (tmp, HomeKind::TsHome));
         assert_eq!(resolve_data_home_from(Some("".into()), None, u).unwrap(), (u.join(".ppm"), HomeKind::TsHome));
+        // A scratch `<tmp>/.ppm` (TS's own tests use one) is TS's folder like any other: it is where this run goes.
+        let dot = u.join("scratch").join(".ppm");
+        assert_eq!(resolve_data_home_from(None, os(&dot), u).unwrap(), (dot.clone(), HomeKind::TsHome));
+        // PPM_RS_HOME keeps a run away from every `.ppm`, whatever PPM_HOME says.
+        let own = u.join("own");
+        assert_eq!(resolve_data_home_from(os(&own), os(&dot), u).unwrap(), (own.clone(), HomeKind::RsHome));
+        assert_eq!(resolve_data_home_from(os(&own), None, u).unwrap(), (own, HomeKind::RsHome));
         assert!(resolve_data_home_from(None, Some("relative".into()), u).is_err());
         assert!(resolve_data_home_from(None, os(u), u).is_err());
         #[cfg(unix)]
