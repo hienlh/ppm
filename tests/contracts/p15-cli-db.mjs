@@ -491,7 +491,7 @@ check("audit: TS == RS row for row", firstDifference === null, firstDifference);
   try { parsed = JSON.parse(rows.stdout); } catch {}
   check("`db history ro --json` lists that connection's statements, source cli", rows.exitCode === 0 && parsed.length > 0 && parsed.every((r) => r.source === "cli"), rows);
   const one = await runCli("rs", ["db", "history", "ro", "-n", "1"]);
-  check("`db history -n 1` prints one statement", one.exitCode === 0 && one.stdout.trim().split("\n").filter((l) => /^\d{4}-/.test(l)).length === 1, one);
+  check("`db history -n 1` prints one statement", one.exitCode === 0 && one.stdout.replace(/\x1b\[[0-9;]*m/g, "").split("\n").filter((l) => /^\d{4}-/.test(l)).length === 1, one);
   const ghost = await runCli("rs", ["db", "history", "ghost"]);
   check("`db history` of an unknown connection exits 1", ghost.exitCode === 1 && ghost.stderr.includes("Connection not found:"), ghost);
   const bad = await runCli("rs", ["db", "history", "ro", "--limit", "501"]);
