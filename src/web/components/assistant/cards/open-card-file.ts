@@ -1,23 +1,16 @@
 /**
- * Opening a file from a report card (`payload.files`) in PPM, so the cards and the other chats stay
- * on screen while it is read.
+ * Opening a file from a report card (`payload.files`): an ordinary editor tab with a file path, as
+ * the file explorer or `open_file` opens one, so every editor tool (Code / Preview, the context
+ * menu's Download, wrap, blame…) comes with it. The server picks the path
+ * (`POST /api/card-files/<id>/open`, `card-file-open.ts`): the file itself while it is still there,
+ * else PPM's copy placed where the editor may read it.
  *
- * When the file is still where the manager wrote it, inside a registered project, it opens there:
- * an ordinary editor tab of that project, to edit it and to see its latest version. The server
- * decides (`GET /api/card-files/<id>/source`, through the editor's own read rules). Otherwise it
- * opens PPM's copy in a tab of its own (`type: "card-file"`, `card-file-tab.tsx`), read-only, with
- * the editor's own viewers and toolbars.
+ * On a desktop the card's window button opens the same tab in a floating window, placed beside a
+ * popped-out Assistant window (`beside`); the Assistant's side panel is outside the window layer,
+ * so nothing covers it. A phone has no windows (`popOutTab` refuses there) and gets the tab.
  *
- * Read opens it as a tab. On a desktop it can open in a floating window instead (`inWindow`), which
- * can be moved and resized. The window layer is the editor area, beside the Assistant's side panel,
- * so no window can cover that panel; only an Assistant the user popped out into a floating window
- * of its own is stepped around (`beside`). Below `md`, where the window layer does not
- * render, it is always a tab (`popOutTab` refuses there). One tab per file: opening it again
- * focuses that tab, or brings its window forward.
- *
- * The tab belongs to no project (`projectId: null`), like the Assistant's, so it opens on the grid
- * that is on screen. A plain function (the shape `openOrgRules` uses) so a card's button and a
- * `/card-file/<id>` address (the link on a Telegram card) both reach it.
+ * A plain function so a card's button and a `/card-file/<id>` address (the link on a Telegram
+ * card) both reach it.
  */
 import { api } from "@/lib/api-client";
 import { basename } from "@/lib/utils";
@@ -30,8 +23,6 @@ import { isAssistantDockWindow } from "@/lib/assistant-dock-window";
 
 export interface OpenCardFileInput {
   id: string;
-  /** The file's name, for the tab's title before its details load. */
-  name?: string;
   /** Desktop: open in a floating window rather than the grid. */
   inWindow?: boolean;
 }
@@ -39,43 +30,23 @@ export interface OpenCardFileInput {
 /** Wide enough for a page of text or a sheet's first columns, small enough to keep the cards in view. */
 const CARD_FILE_WINDOW_SIZE = { w: 960, h: 720 } as const;
 
-/** Where the card's file still lives in a project, or null (none, unknown, or the server said no). */
-export async function cardFileSourceOf(id: string): Promise<{ projectName: string; filePath: string } | null> {
-  try {
-    const res = await api.get<{ source: { projectName: string; filePath: string } | null }>(`/api/card-files/${encodeURIComponent(id)}/source`);
-    return res.source ?? null;
-  } catch {
-    return null;
-  }
-}
-
-export async function openCardFile({ id, name, inWindow }: OpenCardFileInput): Promise<string> {
-  const source = await cardFileSourceOf(id);
+export async function openCardFile({ id, inWindow }: OpenCardFileInput): Promise<string> {
+  const target = await api.post<{ filePath: string; projectName: string | null }>(`/api/card-files/${encodeURIComponent(id)}/open`, {});
   const panels = usePanelStore.getState();
-  const tabId = source
-    ? panels.openTab({
-      type: "editor",
-      title: basename(source.filePath),
-      projectId: source.projectName,
-      closable: true,
-      metadata: { filePath: source.filePath, projectName: source.projectName },
-    })
-    : panels.openTab({
-      type: "card-file",
-      title: name ?? "File",
-      projectId: null,
-      closable: true,
-      metadata: { cardFileId: id, ...(name ? { fileName: name } : {}) },
-    });
+  const tabId = panels.openTab({
+    type: "editor",
+    title: basename(target.filePath),
+    projectId: target.projectName,
+    closable: true,
+    metadata: { filePath: target.filePath, ...(target.projectName ? { projectName: target.projectName } : {}) },
+  });
   if (!tabId) return tabId;
   const panelId = usePanelStore.getState().getPanelForTab(tabId)?.id;
   if (!panelId) return tabId;
   const windowId = windowIdFromPanelId(panelId);
   if (windowId) {
     useWindowStore.getState().focus(windowId);
-    return tabId;
-  }
-  if (inWindow) {
+  } else if (inWindow) {
     const windows = useWindowStore.getState();
     const assistant = floatingAssistantWindow();
     const rect = (assistant && assistant.state !== "minimized" && beside(assistant.rect, windows.bounds))

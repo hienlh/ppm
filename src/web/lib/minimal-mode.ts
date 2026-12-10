@@ -2,8 +2,7 @@ import type { TabType } from "@/stores/tab-store";
 
 /** Tabs available in the reduced workspace; all other saved tabs stay untouched. */
 export function isMinimalTab(type: TabType): boolean {
-  // A report-card file reads like an editor tab (a Telegram card's link opens one).
-  return type === "chat" || type === "settings" || type === "editor" || type === "card-file";
+  return type === "chat" || type === "settings" || type === "editor";
 }
 
 const MINIMAL_KEY_ACTIONS = new Set([

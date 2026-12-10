@@ -11,7 +11,7 @@ import { errorStatus } from "../helpers/error-status.ts";
 import { isInsideProject } from "../helpers/project-path.ts";
 import { rangeFileResponse } from "../helpers/range-file-response.ts";
 import { handleMediaProbe, handleMediaTranscode, handleMediaTranscodeStop } from "../helpers/media-route-handlers.ts";
-import { docxToHtml } from "../helpers/docx-preview.ts";
+import mammoth from "mammoth";
 import { XlsxReadError } from "../../services/xlsx/xlsx-reader.ts";
 import { readXlsxPreview } from "../helpers/xlsx-preview.ts";
 
@@ -220,7 +220,9 @@ fileRoutes.get("/docx-html", async (c) => {
     if (!isInsideProject(projectPath, absPath)) return c.json(err("Access denied"), 403);
     if (!existsSync(absPath)) return c.json(err("File not found"), 404);
 
-    return c.json(ok(await docxToHtml(absPath)));
+    const arrayBuf = await Bun.file(absPath).arrayBuffer();
+    const result = await mammoth.convertToHtml({ buffer: Buffer.from(arrayBuf) });
+    return c.json(ok({ html: result.value, warnings: result.messages }));
   } catch (e) {
     return c.json(err((e as Error).message), errorStatus(e));
   }

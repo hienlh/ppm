@@ -8,13 +8,12 @@ import { openCardFile } from "./open-card-file";
 
 /**
  * The files a manager put on a report card (`payload.files`): one row each with its name, size,
- * its view button and Download. The view button (Read, Play, View, Open) opens the file in a tab
- * (`openCardFile` → `card-file-tab.tsx`, the same tab a Telegram card's link opens) with the
- * editor's own viewers: Markdown rendered, a workbook or CSV as a table, a .docx, code, a picture,
- * a PDF, a video streaming with Range. On a desktop the window button beside it opens the same
- * tab in a floating window, so the cards and other chats stay in view while it is read. Which
- * files get which view is `cardFileView` (`lib/card-file-view.ts`). A small picture also shows a
- * thumbnail on the card.
+ * its view button and Download. The view button (Read, Play, View, Open) opens the file in an
+ * ordinary editor tab (`openCardFile`, the same tab a Telegram card's link opens): the file itself
+ * while it is still there, else PPM's copy. On a desktop the window button beside it opens that tab
+ * in a floating window, so the cards and other chats stay in view while it is read. Which files
+ * offer a view is `cardFileView` (`lib/card-file-view.ts`). A small picture also shows a thumbnail
+ * on the card.
  *
  * Every byte comes from `/api/card-files/<id>` behind the login. `<img>`, `<video>` and a download
  * link cannot send the token as a header, so it rides in the query string on that one route,
@@ -35,7 +34,7 @@ const KIND_ICON = { image: Image, video: Play, pdf: FileText, other: File } as c
 const THUMBNAIL_BYTES = 8 * 1024 * 1024;
 
 function CardFileRow({ file }: { file: CardFile }) {
-  const open = (inWindow = false) => openCardFile({ id: file.id, name: file.name, inWindow });
+  const open = (inWindow = false) => void openCardFile({ id: file.id, inWindow });
   const view = cardFileView(file);
   const Icon = view.mode === "sheet" ? Table : view.mode === "markdown" || view.mode === "code" || view.mode === "document" ? FileText : KIND_ICON[file.kind];
   const thumbnail = file.kind === "image" && file.size <= THUMBNAIL_BYTES;

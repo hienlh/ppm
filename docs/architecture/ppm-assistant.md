@@ -1771,37 +1771,30 @@ original pictures, a PDF, a zip. The user gets them in PPM and on Telegram.
   each file with its size, its view button (Play for a video, View for a PDF, Open for a picture,
   Read for Markdown, code and other text) and Download, plus a thumbnail for a picture of 8 MB or
   less. Which file gets which view is `cardFileView` (`src/web/lib/card-file-view.ts`).
-- **The card file's tab, `/card-file/<id>`.** Read (Play, View, Open) on the card and the link on
-  a Telegram card both open `card-file-tab.tsx`, a tab of its own (`type: "card-file"`,
-  `openCardFile` in `open-card-file.ts`; one tab per file, keyed `card-file:<id>`, belonging to no
-  project). On a desktop the window button beside Read opens the same tab in a floating window
-  (`popOutTab`), which can be moved and resized beside the Assistant's so the other cards and
-  chats stay in view; a phone, where the window layer does not render, has no such button and
-  always gets the tab. The tab shows the original — nothing compressed — with the editor's own
-  viewers reading PPM's copy instead of a project path (`src/web/lib/preview-file-urls.ts` is the
-  one place their URLs are built): a picture (`image-preview.tsx`), a PDF framed from a blob of its
-  bytes (`pdf-preview.tsx`; the bytes route's `sandbox` CSP stops the browser's PDF viewer), a
-  workbook `.xlsx`/`.xlsm` (`xlsx-preview.tsx`, one sheet at a time from
-  `/api/card-files/<id>/xlsx-sheet`, the same reader and limits as a project file's), a `.docx`
-  (`docx-preview.tsx`, from `/api/card-files/<id>/docx-html`; both routes take the header token
-  only), and text in the editor itself (`card-file-text.tsx` → `code-editor.tsx` with the text in
-  hand, so it is read-only and touches no project): Markdown in the editor's preview rendered in
-  the cards' own mode (HTML shown as text, no image loaded, links in a new tab), a CSV as the
-  editor's table with cells that do not edit, code and other text in Monaco. Text is fetched as
-  `octet-stream` and shown only if the bytes decode as text (UTF-8, or UTF-16 with its BOM, no
-  NUL); HTML and SVG are shown as their source, never as a page. Markdown over 256 KB opens on its
-  source, text over 2 MB and a workbook or document over 50 MB are Download only, and a legacy
-  binary `.xls` has no reader in PPM. A video plays in the browser's own player
-  (`card-file-video.tsx`, `components/media/native-video.tsx`). Download, in the tab's header, is
-  a link the server answers as an attachment, so a large clip never sits in the page's memory.
-  Only files a report copied can be opened, so the allowed-folder and secret checks above already
-  applied.
+- **Read opens an ordinary editor tab, `/card-file/<id>`.** Read (Play, View, Open) on the card and
+  the link on a Telegram card both call `openCardFile` (`open-card-file.ts`), which asks the server
+  for a path (`POST /api/card-files/<id>/open`, `card-file-open.ts`) and opens the editor tab the
+  file explorer or `open_file` would open for it, so every editor tool comes with it (Code /
+  Preview for HTML and Markdown, the context menu's Download, wrap, blame, the workbook, .docx,
+  picture, PDF and video viewers). The path is the file itself while it is still where the manager
+  wrote it and the editor's read rules allow it (`resolveTabTarget` → `assertReadPermitted`: not
+  the PPM folder, not a credential store, on this machine's drives), relative to its innermost
+  registered project or absolute outside every project; the copy records that path
+  (`StoredCardFile.sourcePath`), never sent to the browser. Otherwise it is PPM's copy, placed once
+  under the file's own name in `<ppm dir>/uploads/card-files/<id>/`: the chat uploads folder is the
+  one part of the PPM folder the editor's file routes read (`fs-credential-path-guard.ts`), so the
+  copy opens as a file outside any project, and an HTML copy previews through the same sandboxed
+  preview (CSP `sandbox allow-scripts`) as any page. The card's own copy is never handed to the
+  editor, so an edit there never changes what the card or Telegram serve; removing the card file
+  removes that folder too. On a desktop the card's window button opens the same tab in a floating
+  window. Only files a report copied can be opened, so the allowed-folder and secret checks above
+  already applied.
 - **Original / Smooth.** A video on a card gets a Smooth copy made in the background when the card
   is filed (`card-file-smooth.ts`, `encodeSmoothCopy`): two-pass H.264 at 4 Mbit/s, same
   resolution, AAC 128 kbps, faststart, kept as `<id>.smooth.mp4`. A clip already at 5.5 Mbit/s or
   less is marked skipped, and a failed encode is marked too (`<id>.smooth.json`), so neither is retried.
   `/info` reports `smooth: ready | pending | none`, and restarts a job a server restart cut off.
-  `?variant=smooth` serves the copy with Range. The tab's Original / Smooth chip
+  `?variant=smooth` serves the copy with Range. The Original / Smooth chip
   (`components/media/quality-toggle.tsx`) is remembered per device in localStorage
   (`video-quality-pref.ts`): a phone starts on Smooth, a desktop on Original. While the copy is
   being made the original plays, and the copy takes over at the same second once it is ready.

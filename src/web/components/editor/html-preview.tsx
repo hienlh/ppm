@@ -18,14 +18,10 @@ const ignoreDeadFrame = () => {};
  * reports the page's errors and failed loads here and answers the self-check that the AI's
  * `open_preview` tool asks for through `html-preview-loads.ts`.
  */
-export function HtmlPreview({ filePath, projectName, cardFileId, revision, onUrl }: {
+export function HtmlPreview({ filePath, projectName, revision }: {
   filePath: string;
   projectName?: string;
-  /** A report card's HTML file (PPM's copy), previewed in its own sandboxed session. */
-  cardFileId?: string;
   revision: number;
-  /** The address the page is served at, for "Open in browser" (sandboxed there too). */
-  onUrl?: (url: string | undefined) => void;
 }) {
   const [load, setLoad] = useState<{ url: string; nonce: string; seq: number }>();
   const [error, setError] = useState<string>();
@@ -43,7 +39,7 @@ export function HtmlPreview({ filePath, projectName, cardFileId, revision, onUrl
     setError(undefined);
     const timeout = setTimeout(() => controller.abort(new Error("Preview request timed out. Try Refresh.")), 30_000);
     let active = true;
-    api.post<{ url: string }>("/api/html-preview", cardFileId ? { cardFileId } : { filePath, projectName }, { signal: controller.signal })
+    api.post<{ url: string }>("/api/html-preview", { filePath, projectName }, { signal: controller.signal })
       .then((data) => {
         if (!active) return;
         issues.current = [];
@@ -54,9 +50,7 @@ export function HtmlPreview({ filePath, projectName, cardFileId, revision, onUrl
       .catch((reason: unknown) => { if (active) setError(reason instanceof Error ? reason.message : "Could not open HTML preview"); })
       .finally(() => clearTimeout(timeout));
     return () => { active = false; clearTimeout(timeout); controller.abort(); };
-  }, [filePath, projectName, cardFileId, revision, key]);
-
-  useEffect(() => { onUrl?.(load?.url); }, [load?.url]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [filePath, projectName, revision, key]);
 
   useEffect(() => {
     if (!load) return;

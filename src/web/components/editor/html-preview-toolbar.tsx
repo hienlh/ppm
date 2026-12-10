@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Code, Eye, MoreHorizontal, RefreshCw, Download, WrapText, UserRound, Zap, FileCode, ExternalLink } from "@/lib/icons";
+import { Code, Eye, MoreHorizontal, RefreshCw, Download, WrapText, UserRound, Zap, FileCode } from "@/lib/icons";
 import { downloadFile } from "@/lib/file-download";
 import { EDITOR_LANGUAGES } from "./editor-language-picker";
 import {
@@ -12,12 +12,7 @@ interface Props {
   mode: "edit" | "preview";
   onModeChange: (mode: "edit" | "preview") => void;
   onRefresh: () => void;
-  /** Absent for a file that is not on disk (a card's copy): there is nothing to reload. */
-  onReloadCode?: () => void;
-  /** Where the preview is served, for "Open in browser"; the server sandboxes it there too. */
-  previewUrl?: string;
-  /** A card file's download link, in place of the project download. */
-  downloadHref?: string;
+  onReloadCode: () => void;
   refreshing: boolean;
   unsaved: boolean;
   breadcrumb?: ReactNode;
@@ -64,15 +59,8 @@ export function HtmlPreviewToolbar(props: Props) {
           </button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-52">
-          {mode === "edit" && props.onReloadCode && <DropdownMenuItem className={menuClass} disabled={unsaved || props.refreshing} onSelect={props.onReloadCode}><RefreshCw />Reload code from disk</DropdownMenuItem>}
-          {props.previewUrl && (
-            <DropdownMenuItem asChild className={menuClass}>
-              <a href={props.previewUrl} target="_blank" rel="noopener noreferrer" data-html-open-browser><ExternalLink />Open in browser</a>
-            </DropdownMenuItem>
-          )}
-          {props.downloadHref
-            ? <DropdownMenuItem asChild className={menuClass}><a href={props.downloadHref} download={props.filePath}><Download />Download</a></DropdownMenuItem>
-            : <DropdownMenuItem className={menuClass} onSelect={() => void downloadFile(props.projectName ?? "", props.filePath)}><Download />Download</DropdownMenuItem>}
+          {mode === "edit" && <DropdownMenuItem className={menuClass} disabled={unsaved || props.refreshing} onSelect={props.onReloadCode}><RefreshCw />Reload code from disk</DropdownMenuItem>}
+          <DropdownMenuItem className={menuClass} onSelect={() => void downloadFile(props.projectName ?? "", props.filePath)}><Download />Download</DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuCheckboxItem className={checkboxClass} checked={props.wordWrap} onCheckedChange={props.onToggleWordWrap}><WrapText className="size-4 text-muted-foreground" />Word wrap</DropdownMenuCheckboxItem>
           {props.onToggleInlineBlame && <DropdownMenuCheckboxItem className={checkboxClass} checked={props.inlineBlame} onCheckedChange={props.onToggleInlineBlame}><UserRound className="size-4 text-muted-foreground" />Inline blame</DropdownMenuCheckboxItem>}
