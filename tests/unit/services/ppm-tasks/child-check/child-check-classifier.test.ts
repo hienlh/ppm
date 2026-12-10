@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
-  checkDue, classifyChildCheck, MAX_ALERTS_PER_HANDOFF, shouldAlert, type ChildObservation,
+  checkDue, classifyChildCheck, MAX_ALERTS_PER_HANDOFF, shouldAlert, storedCheckState, type ChildObservation,
 } from "../../../../../src/services/ppm-tasks/child-check/child-check-classifier.ts";
 
 const MIN = 60_000;
@@ -30,6 +30,17 @@ describe("classifyChildCheck", () => {
     expect(classifyChildCheck(obs({ running: false, lastActivityAt: -5 * MIN, now: 29 * MIN })).state).toBe("running");
     expect(classifyChildCheck(obs({ running: false, lastActivityAt: null, now: 30 * MIN })))
       .toEqual({ state: "finished_no_report", since: 0, reason: "never started on the task" });
+  });
+
+  it("an idle chat waiting for memory is waiting_memory, which is never alerted, not 'went idle'", () => {
+    const v = classifyChildCheck(obs({ running: false, memoryWait: true, lastActivityAt: 10 * MIN, now: 5 * N }));
+    expect(v.state).toBe("waiting_memory");
+    expect(shouldAlert(v, { alerts: 0, lastAlertAt: null, lastAlertState: null }, 5 * N, N)).toBe(false);
+    // Stored as `running` (the column takes the four states the UI shows), so it is looked at again
+    // at the next tick and reported as usual once the wait is over.
+    expect(storedCheckState(v.state)).toBe("running");
+    // A card still comes first: the user is needed either way.
+    expect(classifyChildCheck(obs({ card: true, memoryWait: true })).state).toBe("waiting_card");
   });
 
   it("a deleted chat is finished_no_report with its reason", () => {

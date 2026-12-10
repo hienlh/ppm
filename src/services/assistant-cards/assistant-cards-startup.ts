@@ -15,6 +15,7 @@ import { getMainSession } from "../assistant/assistant-main-session.ts";
 import { assistantClock } from "../assistant-wake/assistant-clock.ts";
 import { assistantWakeQueue } from "../assistant-wake/assistant-wake-queue.ts";
 import { createCardWakeSource, createLateReplySource } from "../assistant-wake/manager-wake-sources.ts";
+import { memoryWaitNews } from "../assistant-wake/memory-wait-news-source.ts";
 import { createLogger } from "../logger.ts";
 import { assistantCards } from "./assistant-cards.service.ts";
 import { CARD_RETENTION_MS, countSessionCardsSince, findOpenCardsBy, findOpenRequestCard, listOpenCardRows, pruneOldCardRows } from "./assistant-cards-db.ts";
@@ -104,7 +105,10 @@ export function startAssistantCards(): void {
   signals.start();
   const live = signals;
   setManagerAskedHook((assistant, manager, project, queued) => live.expectReply(assistant, manager, project, queued));
+  // Memory waits that last, found by the handed-off work checker: one line each for the main session.
+  memoryWaitNews.bind({ mainSession: mainSessionId, onNews: (id) => assistantWakeQueue.schedule(id) });
   stops = [
+    assistantWakeQueue.addSource(memoryWaitNews),
     assistantWakeQueue.addSource(createCardWakeSource({
       mainSession: mainSessionId,
       projectNameOf: (row) => assistantCards.toCard(row).projectName ?? "a project",
@@ -175,5 +179,6 @@ export function stopAssistantCards(): void {
   stops = [];
   signals?.stop();
   signals = null;
+  memoryWaitNews.bind(null);
   setManagerAskedHook(null);
 }

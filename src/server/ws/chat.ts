@@ -2148,7 +2148,18 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
           // What the subprocess counts as running. An agent woken again by SendMessage appears
           // only here: its tool result is not the launch ack, and its task id already ended once.
           if (noteTaskEvent(entry, sub, taskId, taskStatus)) {
-            bgShellLog.info(`session=${sessionId} task ${taskId} ${entry.runningTaskIds?.has(taskId!) ? "running" : `ended (${taskStatus})`} tasksRunning=${entry.runningTaskIds?.size ?? 0}`);
+            const ended = !entry.runningTaskIds?.has(taskId!);
+            bgShellLog.info(`session=${sessionId} task ${taskId} ${ended ? `ended (${taskStatus})` : "running"} tasksRunning=${entry.runningTaskIds?.size ?? 0}`);
+            // Its notification goes to the CLI, which should open a turn to answer it: a turn that
+            // never comes is told to the chat's manager (`child-chat-alerts.ts`).
+            if (ended && chatLifecycle.has("woken")) {
+              const command = backgroundShellRegistry.get(sessionId, taskId!)?.command?.replace(/\s+/g, " ").trim().slice(0, 80);
+              chatLifecycle.emit("woken", {
+                sessionId, kind: "background",
+                detail: `its background task ${command ? `\`${command}\`` : taskId} ended (${taskStatus})`,
+                projectName: entry.projectName ?? "", providerId: entry.providerId,
+              });
+            }
           }
           // A backgrounded Agent reports its outcome only here — its tool_result was a
           // launch ack the card must not read as "finished". Forward the terminal state so
