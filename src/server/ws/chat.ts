@@ -3553,15 +3553,37 @@ export async function applyChatPermissionMode(sessionId: string, mode: string): 
   if (!provider?.hasStreamingSession?.(id) || entry.liveMode === mode) return { sessionId: id, restart: "none" };
   const switched = await followModeLive(id, entry, mode);
   if (switched?.ok) return { sessionId: id, restart: "none", live: switched.takesEffect, ...(switched.waitingFor ? { waitingFor: switched.waitingFor } : {}) };
-  // The subprocess may have ended while the switch was tried: then the next turn starts in the mode.
-  if (!provider.hasStreamingSession?.(id) || entry.liveMode === undefined) return { sessionId: id, restart: "none" };
+  return { sessionId: id, restart: restartForModeAtIdle(id, entry, mode) };
+}
+
+/**
+ * A live subprocess that could not take a new mode keeps the one it started in, so it is restarted
+ * the way a binding change restarts it: at once when idle, else at its first idle moment. `none`
+ * when no subprocess runs any more (the next turn starts in the mode) or it already runs in it.
+ */
+function restartForModeAtIdle(id: string, entry: SessionEntry, mode: string): "none" | "now" | "after-turn" {
+  const provider = providerRegistry.get(entry.providerId);
+  if (!provider?.hasStreamingSession?.(id) || entry.liveMode === undefined || entry.liveMode === mode) return "none";
   entry.bindingRestartPending = true;
   entry.restartWhy = {
     reason: "permission_mode",
     note: `Subprocess restarted: the chat's permission mode changed to ${mode}, the next message starts in it`,
   };
   restartForBindingIfIdle(id);
-  return { sessionId: id, restart: entry.bindingRestartPending ? "after-turn" : "now" };
+  return entry.bindingRestartPending ? "after-turn" : "now";
+}
+
+/**
+ * The socket doors' half of {@link applyChatPermissionMode} for a mode already stored: switch the
+ * live subprocess, or restart it at its first idle moment when it cannot switch.
+ */
+async function followModeOrRestart(id: string, entry: SessionEntry, mode: string): Promise<LiveModeSwitch | null> {
+  const switched = await followModeLive(id, entry, mode);
+  if (switched && !switched.ok) {
+    const restart = restartForModeAtIdle(id, entry, mode);
+    log.warn(`session=${id} mode ${mode} could not go live (${switched.reason}); restart ${restart}`);
+  }
+  return switched;
 }
 
 function restartForBindingIfIdle(sessionId: string): void {
@@ -4247,7 +4269,7 @@ export const chatWebSocket = {
           // reaches it, so the turn it joins or opens is decided in that mode — when a person picked
           // it. A socket a server door opened (a script schedule's `ctx.ai.chat`) or a non-viewer one
           // never moves a running turn: the mode it carries is not the user's choice.
-          if (byPersonOnSocket(ws)) await followModeLive(sessionId, entry, parsed.permissionMode);
+          if (byPersonOnSocket(ws)) await followModeOrRestart(sessionId, entry, parsed.permissionMode);
         }
       }
       // Store model override — sticky for this session
@@ -4415,7 +4437,7 @@ export const chatWebSocket = {
         if (client === ws) continue;
         try { client.send(changed); } catch { evictClient(entry, client); }
       }
-      const switched = await followModeLive(sessionId, entry, mode);
+      const switched = await followModeOrRestart(sessionId, entry, mode);
       if (switched) log.info(`session=${sessionId} mode picked in the UI: ${mode} ${switched.ok ? `(${switched.takesEffect})` : `not live: ${switched.reason}`}`);
     } else if (parsed.type === "cancel") {
       // Fully teardown streaming session — user must resume to continue

@@ -22,7 +22,7 @@ class LiveModeProvider implements AIProvider {
   pushes: string[] = [];
   queries: Array<{ message: string; opts?: SendMessageOpts }> = [];
   aborts: string[] = [];
-  answer: "next_tool_call" | "safe_point" = "next_tool_call";
+  answer: "next_tool_call" | "safe_point" | "refuse" = "next_tool_call";
   private queue = new Map<string, ChatEvent[]>();
   private wake = new Map<string, () => void>();
   private live = new Set<string>();
@@ -64,6 +64,7 @@ class LiveModeProvider implements AIProvider {
   }
   async setLivePermissionMode(sessionId: string, mode: string): Promise<LiveModeSwitch> {
     this.switches.push({ sessionId, mode });
+    if (this.answer === "refuse") return { ok: false, reason: "the CLI refused" };
     return { ok: true, takesEffect: this.answer };
   }
   abortQuery(sessionId: string, reason?: string) {
@@ -199,4 +200,16 @@ it("a card the provider withdraws for a new mode leaves the slot, so the next tu
   const { getSessionTurnState } = await import("../../../src/server/ws/chat.ts");
   expect(getSessionTurnState(id).running).toBe(true);
   provider.emit(id, { type: "done", sessionId: id });
+});
+
+it("a pick the subprocess cannot take restarts it once the running turn is over", async () => {
+  provider.answer = "refuse";
+  const { id, tab } = await runningChat("bypassPermissions");
+  await tab.send({ type: "set_permission_mode", mode: "default" });
+  await until(() => provider.switches.some((s) => s.sessionId === id), "the switch attempt");
+  // The running turn keeps its subprocess; the restart waits for it to end.
+  expect(provider.aborts).toEqual([]);
+  provider.emit(id, { type: "done", sessionId: id });
+  await until(() => provider.aborts.length > 0, "the restart at the first idle moment");
+  expect(getStoredPermissionModeAnyAlias(id)).toBe("default");
 });
