@@ -149,7 +149,7 @@ describe("scheduled prompts in a chat", () => {
 
     answerFeatureIntro(SCHEDULES.id, "on");
     for (const tool of THREE) expect(onTools()).toContain(tool);
-    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "voice-replies-2026-12", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11", "next-message-suggestions-2026-12"]);
+    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "voice-replies-2026-12", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11", "next-message-suggestions-2026-12", "open-for-user-2026-12"]);
   });
 
   it("asks apart about script proposals: prompts turned on never agreed to code that runs on this machine", () => {
