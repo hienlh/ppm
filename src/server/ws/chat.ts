@@ -1985,6 +1985,19 @@ setTurnRunningProbe((sessionId) => chatService.turnActivity(sessionId).running
  */
 const byPersonOnSocket = (ws: ChatWsSocket): boolean => !ws.data.origin && !ws.data.nonViewer;
 
+/**
+ * Whether a message would open the chat: it has no mode of its own yet (none stored under any id it
+ * had) and no subprocess has run for it. Only then may a server door's socket give it a mode.
+ */
+function opensChat(sessionId: string, entry: SessionEntry): boolean {
+  if (entry.liveMode !== undefined || entry.isStreamingActive) return false;
+  try {
+    return !getStoredPermissionModeAnyAlias(sessionId);
+  } catch {
+    return false;
+  }
+}
+
 /** What the model reads after a turn was stopped to put a new mode in force. */
 export function modeChangeContinueMessage(mode: string): string {
   const label = isChatPermissionMode(mode) ? CHAT_MODE_LABELS[mode] : mode;
@@ -4255,8 +4268,14 @@ export const chatWebSocket = {
         return;
       }
 
-      // Store permission mode — sticky for this session
-      if (parsed.permissionMode) {
+      // Store permission mode — sticky for this session. A socket that is not a person's (a script
+      // schedule's loopback, a non-viewer) gives a chat its mode only when it opens the chat: stored
+      // into a chat that already has one, it would reach the user's tab with the next greeting
+      // (`storedPermissionToAdopt`), and the user's next message would carry it into the running turn
+      // with nobody having chosen it. Such a message runs in the chat's own mode instead.
+      if (parsed.permissionMode && !byPersonOnSocket(ws) && !opensChat(sessionId, entry)) {
+        log.info(`session=${sessionId} kept its own mode: a message from ${ws.data.origin ?? "a non-viewer socket"} carried ${parsed.permissionMode}`);
+      } else if (parsed.permissionMode) {
         entry.permissionMode = parsed.permissionMode;
         // Every chat keeps the mode the user picked, rather than this socket alone: a design
         // session runs callers that pass none (CLI, scheduler) in it, and a message the PPM

@@ -213,3 +213,25 @@ it("a pick the subprocess cannot take restarts it once the running turn is over"
   await until(() => provider.aborts.length > 0, "the restart at the first idle moment");
   expect(getStoredPermissionModeAnyAlias(id)).toBe("default");
 });
+
+it("a script's socket keeps a chat's stored mode, so a tab opened later does not take its Bypass", async () => {
+  const { id } = await runningChat("acceptEdits");
+  const script = connect(id, { origin: "scheduler" });
+  await script.send({ type: "message", content: "from the script", permissionMode: "bypassPermissions" });
+  await until(() => provider.pushes.includes("from the script"), "the script message");
+  expect(getStoredPermissionModeAnyAlias(id)).toBe("acceptEdits");
+  // What a tab opened now (a reconnect, another device) is greeted with, and would send back.
+  const later = connect(id);
+  await until(() => later.messages.some((m) => "permissionMode" in m), "the greeting");
+  expect(later.messages.find((m) => "permissionMode" in m)?.permissionMode).toBe("acceptEdits");
+  provider.emit(id, { type: "done", sessionId: id });
+});
+
+it("a script's socket still gives the mode to a chat it opens", async () => {
+  const session = await chatService.createSession(provider.id, {});
+  const script = connect(session.id, { origin: "scheduler" });
+  await script.send({ type: "message", content: "first words", permissionMode: "plan" });
+  await until(() => provider.queries.some((q) => q.message === "first words"), "the chat's first turn");
+  expect(getStoredPermissionModeAnyAlias(session.id)).toBe("plan");
+  provider.emit(session.id, { type: "done", sessionId: session.id });
+});
