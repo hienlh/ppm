@@ -82,7 +82,7 @@ Failures:
 | `uploads/`, `avatars/`, `card-files/`, `design-shots/`, `assistant/`, `session-baselines/`, `session-turn-grants/`, `memory-embed/`, `memory-pulse/`, `memory-waits.json`, `approval-rules.json`, `android/`, `android-ownership.json`, `logs-issues.json`, `one-shot/`, `claude-mcp-config/` | reused | written once or rebuilt freely |
 | `extensions/`, `lsp-servers/`, `whisper/`, `mediamtx/`, `web-browser/`, `remote-desktop/` | reused | installed tools and caches |
 | `extension-data/` | reused: the same folder per extension (`__scope__name` for `@scope/name`, 0.27's `extensionDataDirName`) | an extension's data outlives its code, as in 0.27; a folder an earlier ppm-rs made under the raw id (`@scope/name`) is moved to that name once |
-| `schedule-runs/ppm/` | ignored | 0.28 keeps script-schedule run state in `schedule-runs/ppm-rs/` |
+| `schedule-runs/ppm/` | ignored | it holds only each script schedule's script file, which 0.28 writes again from its database in `schedule-runs/ppm-rs/` (`ppm-rs.<profile>/`) at every start; a script's `ctx.state` is in the database and is imported |
 | `git-discards/`, `session-collab/` | ignored | 0.28 keeps them in its database: the Undo of a 0.27 discard and the session pair counts start over |
 | `bot/`, `fake-*`, `restart-check.sh`, `last-restart.log`, `*.tmp` | ignored | |
 | new: `ppm-rs.db`, `ppm-rs.db.ts-adopt.json`, `.ppm-rs.db.adopt.lock`, `secrets/`, `sdk-host/`, `specs/`, `ts-handover.json` | 0.28 only | 0.27 never reads them |
