@@ -20,6 +20,11 @@ export type TraceOrigin =
   | "session"
   /** The provider asked for a turn of its own (`provider_continue`). */
   | "provider"
+  /**
+   * PPM continuing a chat whose turn it stopped at a safe point to put a new permission mode in
+   * force (`mode_continue`, a provider that cannot switch mid-turn: Codex).
+   */
+  | "mode_change"
   /** A turn an extension started over RPC or the headless REST route. */
   | "extension"
   | "browser"

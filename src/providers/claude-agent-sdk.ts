@@ -24,6 +24,8 @@ import { captureBaseline } from "../services/session-file-baselines/session-file
 import { observeFile } from "../services/session-file-baselines/session-file-history.ts";
 import { beginShellCommand, endShellCommand, noteFileToolWrite } from "../services/session-file-baselines/shell-change-tracker.ts";
 import { WarmSpares, spawnFingerprint } from "./claude-warm-spare.ts";
+import { LivePermissionMode, switchLivePermissionMode } from "./claude-live-permission-mode.ts";
+import type { LiveModeSwitch } from "../types/chat.ts";
 import { hiddenBuiltinCronTools } from "./claude-builtin-cron.ts";
 import { ppmTasksAttachFor } from "../services/ppm-tasks/tools/ppm-task-tool-caller.ts";
 import { isOrgEnabled } from "../services/org/org-settings.ts";
@@ -381,6 +383,8 @@ export class ClaudeAgentSdkProvider implements AIProvider {
   private pendingApprovals = new Map<string, PendingApproval>();
   /** Active query objects for abort support */
   private activeQueries = new Map<string, { close: () => void }>();
+  /** The mode each running CLI is in, as its hooks read it (`setLivePermissionMode`). */
+  private livePermission = new Map<string, LivePermissionMode>();
   /** Fork source: ppmSessionId → sourceSessionId (used on first message to fork) */
   private forkSources = new Map<string, string>();
   /** Streaming sessions: persistent query + message channel per session */
@@ -962,6 +966,21 @@ export class ClaudeAgentSdkProvider implements AIProvider {
     }
   }
 
+  /**
+   * Put a new permission mode in force in the session's running CLI, the turn in progress
+   * included: the CLI takes it at once (`Query.setPermissionMode`) and PPM's hooks read it on the
+   * next tool call. `ok: false` when there is nothing to switch or the CLI refused — a policy
+   * session, a CLI with no such request — and the caller then restarts the CLI at its next idle
+   * moment instead.
+   */
+  async setLivePermissionMode(sessionId: string, mode: string): Promise<LiveModeSwitch> {
+    const live = this.livePermission.get(sessionId);
+    const result = await switchLivePermissionMode(live, this.streamingSessions.get(sessionId)?.query, mode);
+    if (result.ok) log.info(`session=${sessionId} permission mode is now ${mode} in the running CLI`);
+    else log.warn(`session=${sessionId} could not switch the running CLI to ${mode}: ${result.reason}`);
+    return result;
+  }
+
   /** Check if a streaming session is active for a given session ID */
   hasStreamingSession(sessionId: string): boolean {
     return this.streamingSessions.has(sessionId);
@@ -1046,6 +1065,13 @@ export class ClaudeAgentSdkProvider implements AIProvider {
      */
     isolated?: boolean;
     permissionMode: string;
+    /**
+     * The session's mode may change while its CLI runs (`setLivePermissionMode`). The CLI refuses
+     * `set_permission_mode` to bypass unless it was started allowing it ("Cannot set permission mode
+     * to bypassPermissions because the session was not launched with --dangerously-skip-permissions",
+     * measured), so such a CLI is started with the allowance: it permits the switch, never makes it.
+     */
+    modeSwitchable?: boolean;
     opts?: Pick<import("./provider.interface.ts").SendMessageOpts, "model" | "oneMContext" | "effort" | "thinkingBudget" | "maxTurns">;
     providerConfig: Partial<import("../types/config.ts").AIProviderConfig>;
     stderr: (chunk: string) => void;
@@ -1093,7 +1119,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       ...(Object.keys(p.mcpServers).length > 0 && { mcpServers: p.mcpServers }),
       ...(p.strictMcpConfig && { strictMcpConfig: true }),
       permissionMode: p.permissionMode,
-      allowDangerouslySkipPermissions: p.permissionMode === "bypassPermissions",
+      allowDangerouslySkipPermissions: p.permissionMode === "bypassPermissions" || p.modeSwitchable === true,
       ...(mqo.model && { model: mqo.model }),
       ...(mqo.effort && { effort: mqo.effort }),
       ...(maxTurns > 0 && { maxTurns }),
@@ -1209,6 +1235,8 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       env: this.buildQueryEnv(projectPath, account),
       allowedTools: allowedToolsFor({ isBypass, agentTeams: providerConfig.agent_teams }),
       disallowedTools: hiddenBuiltinCronTools(ai, !!sessionTools),
+      // The same as the ordinary chat's turn passes, or the fingerprints never match.
+      modeSwitchable: true,
       mcpServers: {
         ...this.resolveMcpServers(projectPath), ...tabToolsMcpServers(tabTools), ...dbToolsMcpServers(dbTools),
         ...sessionCollabMcpServers(sessionTools),
@@ -1235,8 +1263,8 @@ export class ClaudeAgentSdkProvider implements AIProvider {
           sessionId,
           stderr: callbacks.stderr,
           hooks: buildToolHooks({
-            isBypass, preToolUse: callbacks.preToolUse, fileWrite: callbacks.fileWrite, shellCommand: callbacks.shellCommand,
-            userPromptSubmit: callbacks.userPromptSubmit, heavyGate: callbacks.heavyGate, ...(isBypass ? { hardLimit: callbacks.hardLimit } : {}),
+            bypass: callbacks.bypass, preToolUse: callbacks.preToolUse, fileWrite: callbacks.fileWrite, shellCommand: callbacks.shellCommand,
+            userPromptSubmit: callbacks.userPromptSubmit, heavyGate: callbacks.heavyGate, hardLimit: callbacks.hardLimit,
           }),
           canUseTool: callbacks.canUseTool,
         } as any,
@@ -1362,6 +1390,11 @@ export class ClaudeAgentSdkProvider implements AIProvider {
         ? clampBoundPermissionMode(opts?.permissionMode)
         : opts?.permissionMode || providerConfig.permission_mode || "bypassPermissions";
     const isBypass = permissionMode === "bypassPermissions";
+    /**
+     * The mode the hooks and `canUseTool` read on every call: a chat's mode can change while its CLI
+     * runs (`setLivePermissionMode`). A policy session's mode is its policy's and never changes.
+     */
+    const live = new LivePermissionMode(permissionMode, !assistantPolicy && !extensionPolicy);
     // The provider's "Additional Instructions" belong to ordinary chats: an Assistant session
     // carries its own instructions, the user's part included, and nothing else.
     const systemPromptOpt = assistantPolicy
@@ -1372,9 +1405,12 @@ export class ClaudeAgentSdkProvider implements AIProvider {
     // A design session in acceptEdits auto-approves file tools only while they target the
     // project, and asks for everything else. Any other mode the user picks for a design
     // session behaves exactly as that mode does in an ordinary chat.
-    const designPolicy = !assistantPolicy && !extensionPolicy && !!opts?.designSession && permissionMode === "acceptEdits";
+    const designCapable = !assistantPolicy && !extensionPolicy && !!opts?.designSession;
+    const designPolicy = designCapable && permissionMode === "acceptEdits";
+    /** The design policy as of this call: it follows the mode. */
+    const designPolicyNow = (): boolean => designCapable && live.mode === "acceptEdits";
     // No project root means nothing can be proven inside it, so every file tool asks.
-    const designRoot = designPolicy && meta.projectPath && existsSync(meta.projectPath) ? meta.projectPath : undefined;
+    const designRoot = designCapable && meta.projectPath && existsSync(meta.projectPath) ? meta.projectPath : undefined;
     /**
      * The environment the CLI was last started with. Every spawn of this turn — the first one
      * and each account or image retry — goes through `queryEnvFor`, so the Assistant policy
@@ -1460,7 +1496,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
      * Tool permission for Write/Edit/Bash is handled by the PreToolUse hook below.
      */
     const canUseTool = async (toolName: string, input: unknown) => {
-      log.debug(`canUseTool called: tool=${toolName} permissionMode=${permissionMode}`);
+      log.debug(`canUseTool called: tool=${toolName} permissionMode=${live.mode}`);
       // Ahead of the question branch: a bound session's policy denies questions too, because
       // nobody may be there to answer one.
       if (extensionPolicy) {
@@ -1481,7 +1517,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       }
       // The PreToolUse hook normally settles design-policy tools before this runs; this is
       // the fail-closed backstop for any path that reaches the callback without it.
-      if (designPolicy && toolName !== designCheckTool && designToolDecision(toolName, input, designRoot) !== "allow") {
+      if (designPolicyNow() && toolName !== designCheckTool && designToolDecision(toolName, input, designRoot) !== "allow") {
         const result = await waitForApproval(toolName, input);
         if (!result.approved) return { behavior: "deny" as const, message: "User denied tool execution" };
       }
@@ -1501,7 +1537,8 @@ export class ClaudeAgentSdkProvider implements AIProvider {
     const preToolUseHook = async (hookInput: any) => {
       const toolName = hookInput?.tool_name as string | undefined;
       if (!toolName) return {};
-      log.debug(`preToolUseHook: tool=${toolName} permissionMode=${permissionMode} isBypass=${isBypass}`);
+      const isBypassNow = live.isBypass();
+      log.debug(`preToolUseHook: tool=${toolName} permissionMode=${live.mode} isBypass=${isBypassNow}`);
 
       // A bound session's policy is exhaustive: an explicit verdict for every tool, before
       // the question pass-through and the tab/database allows below, so neither an approval
@@ -1512,7 +1549,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       }
 
       // Bypass mode: allow everything
-      if (isBypass) return {};
+      if (isBypassNow) return {};
 
       // AskUserQuestion: handled by canUseTool callback
       if (toolName === "AskUserQuestion") return {};
@@ -1531,7 +1568,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       if (assistantPolicy) {
         const decision = await assistantDecide(toolName, hookInput?.tool_input, hookInput?.cwd, hookInput?.tool_use_id);
         if (decision.decision === "allow") return preToolUseDecision("allow");
-      } else if (designPolicy) {
+      } else if (designPolicyNow()) {
         if (designToolDecision(toolName, hookInput?.tool_input, designRoot) === "allow") {
           return preToolUseDecision("allow");
         }
@@ -1628,10 +1665,9 @@ export class ClaudeAgentSdkProvider implements AIProvider {
      * Bypass mode's one check, only while the user has "Always-ask limits also in Bypass" on: a
      * call that hits a hard limit asks (through the same pipeline, where a remembered waiver may
      * still allow it); everything else runs as Bypass always has. With the switch off (the default)
-     * no hook is installed and Bypass asks for nothing; turned off mid-chat, the hook stands aside.
+     * it stands aside and Bypass asks for nothing. Read per call, like the mode it applies in.
      * An extension's or the Assistant's policy never runs in Bypass, so neither reaches here.
      */
-    const limitsInBypass = isBypass && hardLimitsInBypass();
     const hardLimitHook = async (hookInput: any) => {
       const toolName = hookInput?.tool_name as string | undefined;
       if (!toolName || toolName === "AskUserQuestion" || !hardLimitsInBypass()) return {};
@@ -1639,9 +1675,10 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       const result = await waitForApproval(toolName, hookInput?.tool_input);
       return result.approved ? preToolUseDecision("allow") : preToolUseDecision("deny", "User denied tool execution");
     };
+    const bypassNow = (): boolean => live.isBypass();
     const queryHooks = buildToolHooks({
-      isBypass, preToolUse: preToolUseHook, fileWrite: fileWriteHook, shellCommand: shellCommandHook,
-      userPromptSubmit: userPromptSubmitHook, heavyGate: heavyCommandGateHook, ...(limitsInBypass ? { hardLimit: hardLimitHook } : {}),
+      bypass: bypassNow, preToolUse: preToolUseHook, fileWrite: fileWriteHook, shellCommand: shellCommandHook,
+      userPromptSubmit: userPromptSubmitHook, heavyGate: heavyCommandGateHook, hardLimit: hardLimitHook,
     });
 
     let assistantContent = "";
@@ -1826,10 +1863,14 @@ export class ClaudeAgentSdkProvider implements AIProvider {
         strictMcpConfig: assistantPolicy || !!extensionPolicy,
         isolated: assistantPolicy,
         permissionMode,
+        modeSwitchable: live.switchable,
         opts,
         providerConfig,
         stderr: stderrCallback,
       });
+      // A mode changed while the CLI runs is the mode a CLI restarted for a retry starts in.
+      live.onChange = (mode) => { queryOptions.permissionMode = mode; };
+      this.livePermission.set(sessionId, live);
       // Every retry below restarts the CLI with these same options.
       this.startedEffort.set(sessionId, (queryOptions.effort as string | undefined) ?? null);
 
@@ -1930,7 +1971,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       // is exactly the process it would have spawned; otherwise it spawns one as always.
       // Never for an Assistant session: a spare was started for an ordinary chat.
       const spare = crashRetryCount === 0 && isFirstMessage && !shouldFork && !assistantPolicy
-        ? this.warmSpares.adopt(sessionId, spawnFingerprint(withSessionTokenMasked(queryOptions)), { canUseTool, preToolUse: preToolUseHook, fileWrite: fileWriteHook, shellCommand: shellCommandHook, heavyGate: heavyCommandGateHook, hardLimit: hardLimitHook, userPromptSubmit: userPromptSubmitHook, stderr: stderrCallback })
+        ? this.warmSpares.adopt(sessionId, spawnFingerprint(withSessionTokenMasked(queryOptions)), { canUseTool, preToolUse: preToolUseHook, fileWrite: fileWriteHook, shellCommand: shellCommandHook, heavyGate: heavyCommandGateHook, hardLimit: hardLimitHook, userPromptSubmit: userPromptSubmitHook, bypass: bypassNow, stderr: stderrCallback })
         : undefined;
       const channel = spare ? undefined : createMessageChannel();
       const initialCtrl = spare?.controller ?? channel!.controller;
@@ -1968,7 +2009,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
         } as any,
       });
       // The query's one start line: a warm CLI and the MCP servers belong to it.
-      log.info(`query: session=${sessionId} isFirst=${isFirstMessage} fork=${shouldFork} cwd=${effectiveCwd} platform=${process.platform} accountMode=${!!account} permissionMode=${permissionMode} isBypass=${isBypass}`
+      log.info(`query: session=${sessionId} isFirst=${isFirstMessage} fork=${shouldFork} cwd=${effectiveCwd} platform=${process.platform} accountMode=${!!account} permissionMode=${live.mode} isBypass=${live.isBypass()}`
         + ` cli=${spare ? `warm ageMs=${spare.ageMs}` : "cold"}${crashRetryCount > 0 ? ` crashRetry=${crashRetryCount}` : ""} mcp=${Object.keys(mcpServers).join(",") || "none"}`);
       const streamStartedAt = Date.now();
       this.streamingSessions.set(sessionId, { meta, query: initialQuery, controller: initialCtrl, lastUserContent: initContent, lastUserImages: initImages, lastClientMessageId: initRetry ? initRetry.lastClientMessageId : opts?.clientMessageId, awaitingReply: crashRetryCount === 0 || crashed?.awaiting === true, openTurns: [], submitPending: crashRetryCount === 0 || resendOnCrash, credential: queryCredential, startedAt: streamStartedAt });
@@ -3026,6 +3067,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       yield { type: "error", message: `SDK error: ${msg}` };
     } finally {
       // Final cleanup — ensure no leaked streaming session
+      if (this.livePermission.get(sessionId) === live) this.livePermission.delete(sessionId);
       this.activeQueries.delete(sessionId);
       const ss = this.streamingSessions.get(sessionId);
       if (ss) { ss.controller.done(); ss.query.close(); this.streamingSessions.delete(sessionId); }

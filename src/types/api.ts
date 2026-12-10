@@ -40,6 +40,8 @@ export type ChatWsClientMessage =
   | { type: "set_model"; model: string }
   | { type: "set_effort"; effort: string }
   | { type: "set_thinking"; enabled: boolean }
+  /** The mode picker: the chat takes the mode at once, a running turn included. */
+  | { type: "set_permission_mode"; mode: string }
   | { type: "approval_response"; requestId: string; approved: boolean; reason?: string; data?: unknown; remember?: boolean }
   | { type: "kill_background_shell"; shellId: string }
   /** What became of a next-message suggestion (`src/shared/next-message-suggestions.ts`). */

@@ -79,9 +79,9 @@ describe("buildToolHooks", () => {
   it("adds the prompt hook when given one, in every permission mode", () => {
     const noop = async () => ({});
     for (const isBypass of [true, false]) {
-      const hooks = buildToolHooks({ isBypass, preToolUse: noop, fileWrite: noop, shellCommand: noop, userPromptSubmit: noop }) as Record<string, Array<{ hooks: unknown[] }>>;
+      const hooks = buildToolHooks({ bypass: () => isBypass, preToolUse: noop, fileWrite: noop, shellCommand: noop, userPromptSubmit: noop }) as Record<string, Array<{ hooks: unknown[] }>>;
       expect(hooks.UserPromptSubmit?.[0]?.hooks).toEqual([noop]);
     }
-    expect("UserPromptSubmit" in buildToolHooks({ isBypass: true, preToolUse: noop, fileWrite: noop, shellCommand: noop })).toBe(false);
+    expect("UserPromptSubmit" in buildToolHooks({ bypass: () => true, preToolUse: noop, fileWrite: noop, shellCommand: noop })).toBe(false);
   });
 });

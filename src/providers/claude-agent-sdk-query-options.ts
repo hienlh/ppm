@@ -246,13 +246,6 @@ type ToolHook = (...args: any[]) => Promise<any>;
  */
 export const PERMISSION_HOOK_TIMEOUT_SECONDS = Math.floor(2_147_483_647 / 1000);
 
-/**
- * Seconds the CLI waits for a shell call's PreToolUse hook in bypass mode. The heavy-command gate
- * (`memory-guard/heavy-command-gate.ts`) can hold a command up to five minutes while another heavy
- * job finishes; the CLI's own default would cut that short.
- */
-export const SHELL_GATE_HOOK_TIMEOUT_SECONDS = 600;
-
 /** The heavy-command gate, then — for a call it let through — the shell hook. */
 function gateThenShell(heavyGate: ToolHook | undefined, shellCommand: ToolHook): ToolHook {
   if (!heavyGate) return shellCommand;
@@ -278,6 +271,23 @@ function thenCapture(preToolUse: ToolHook, shellCommand: ToolHook, fileWrite: To
 }
 
 /**
+ * Bypass mode's PreToolUse chain: the always-ask limit check when the user turned it on, then —
+ * for a call it let through — the heavy-command gate and shell capture, or the file-write capture.
+ */
+function bypassCapture(shellCommand: ToolHook, fileWrite: ToolHook, heavyGate?: ToolHook, hardLimit?: ToolHook): ToolHook {
+  return async (...args) => {
+    const limit = hardLimit ? await hardLimit(...args) : {};
+    if (limit?.hookSpecificOutput?.permissionDecision === "deny") return limit;
+    if (shellHookCall(args[0])) {
+      const gated = await gateThenShell(heavyGate, shellCommand)(...args);
+      if (gated?.hookSpecificOutput?.permissionDecision === "deny") return gated;
+    }
+    else if (fileWriteTarget(args[0]?.tool_name, args[0]?.tool_input, args[0]?.cwd)) await fileWrite(...args);
+    return limit ?? {};
+  };
+}
+
+/**
  * The tool hooks a turn's CLI is spawned with.
  *
  * The file-write hook runs in every permission mode, bypass included: it decides nothing, it
@@ -286,16 +296,21 @@ function thenCapture(preToolUse: ToolHook, shellCommand: ToolHook, fileWrite: To
  * tool_use block on the stream can arrive after the file was already written. It runs after
  * the tool as well, to keep the state the call left (`session-file-history.ts`), which is what
  * names the turn that wrote each block. The shell hook is the same for a command, before and
- * after it (`shell-change-tracker.ts`). The permission hook stays out of bypass mode, where it
- * would only add a round trip to every tool call, so there both run as hooks of their own.
- * Elsewhere the permission hook runs them itself once it has allowed the call: a denied call
- * records nothing, and an edit made while the approval prompt was open is not put on the call.
+ * after it (`shell-change-tracker.ts`).
+ *
+ * Every PreToolUse call goes through one `.*` hook that asks `bypass()` which chain applies, on
+ * every call: a chat's mode can change while its CLI runs (`setPermissionMode`), and the CLI's
+ * hooks are fixed when it starts. In bypass the captures run on their own, after the always-ask
+ * limit check when one is passed (`hardLimit`, which stands aside itself while the switch is off).
+ * Elsewhere the permission hook runs them once it has allowed the call: a denied call records
+ * nothing, and an edit made while the approval prompt was open is not put on the call.
  *
  * `userPromptSubmit` names each turn the CLI starts to the browser message that asked for it
  * (`claude-prompt-turn-binder.ts`); it decides nothing either.
  */
 export function buildToolHooks(p: {
-  isBypass: boolean;
+  /** Whether the session runs in bypass right now; read per call. */
+  bypass: () => boolean;
   preToolUse: ToolHook;
   fileWrite: ToolHook;
   shellCommand: ToolHook;
@@ -303,22 +318,20 @@ export function buildToolHooks(p: {
   /** Refuses or holds a heavy shell command while memory is low or another heavy job runs. */
   heavyGate?: ToolHook;
   /**
-   * Bypass with "Always-ask limits also in Bypass" on only: asks about a call that hits a Smart hard
-   * limit (a message to people, production, a hard-to-recover delete, money, secrets). Appended
-   * after the hooks bypass already runs, so their order is unchanged; elsewhere the permission hook
-   * covers it. Left out, Bypass asks for nothing, as it always did.
+   * In bypass, asks about a call that hits a Smart hard limit (a message to people, production, a
+   * hard-to-recover delete, money, secrets) while "Always-ask limits also in Bypass" is on; it
+   * answers `{}` itself while the switch is off. Elsewhere the permission hook covers it. Left out,
+   * Bypass asks for nothing.
    */
   hardLimit?: ToolHook;
 }) {
   const shell = { matcher: SHELL_TOOLS_MATCHER, hooks: [p.shellCommand] };
-  const gatedShell = p.heavyGate
-    ? { matcher: SHELL_TOOLS_MATCHER, hooks: [gateThenShell(p.heavyGate, p.shellCommand)], timeout: SHELL_GATE_HOOK_TIMEOUT_SECONDS }
-    : shell;
   const fileWrite = { matcher: FILE_WRITE_TOOLS_MATCHER, hooks: [p.fileWrite] };
+  const asked = thenCapture(p.preToolUse, p.shellCommand, p.fileWrite, p.heavyGate);
+  const bypassed = bypassCapture(p.shellCommand, p.fileWrite, p.heavyGate, p.hardLimit);
+  const decide: ToolHook = (...args) => (p.bypass() ? bypassed : asked)(...args);
   return {
-    PreToolUse: p.isBypass
-      ? [fileWrite, gatedShell, ...(p.hardLimit ? [{ matcher: ".*", hooks: [p.hardLimit], timeout: PERMISSION_HOOK_TIMEOUT_SECONDS }] : [])]
-      : [{ matcher: ".*", hooks: [thenCapture(p.preToolUse, p.shellCommand, p.fileWrite, p.heavyGate)], timeout: PERMISSION_HOOK_TIMEOUT_SECONDS }],
+    PreToolUse: [{ matcher: ".*", hooks: [decide], timeout: PERMISSION_HOOK_TIMEOUT_SECONDS }],
     PostToolUse: [shell, fileWrite],
     PostToolUseFailure: [shell, fileWrite],
     ...(p.userPromptSubmit ? { UserPromptSubmit: [{ hooks: [p.userPromptSubmit] }] } : {}),

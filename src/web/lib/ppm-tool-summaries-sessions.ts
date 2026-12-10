@@ -222,7 +222,11 @@ function setMode(ctx: PpmToolContext): PpmToolSummary {
       ctx.ok && answer?.bypass_allowed_for_project === true ? "Bypass allowed for this project" : undefined,
       refused,
     ),
+    // `now` needs no badge: that is what a mode change does. A Codex chat is paused between two
+    // steps first; the fallback waits for the running turn to end.
     ...(ctx.ok && answer?.takes_effect === "next_turn" ? { badge: "next turn" } : {}),
+    ...(ctx.ok && answer?.takes_effect === "after_pause" ? { badge: "after a pause" } : {}),
+    ...(ctx.ok && answer?.takes_effect === "after_agent" ? { badge: "after its agent" } : {}),
     ...session,
   };
 }

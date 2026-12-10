@@ -23,7 +23,10 @@ export function sessionSetModeToolDefinition() {
       + "without asking), bypassPermissions (run every tool without asking). Making a chat stricter happens at once. "
       + "Giving it more rights shows the user a card and waits for their answer; you cannot allow it yourself, so say "
       + "why in `reason`. Bypass is asked once per project: after the user allows it, other chats of that project move "
-      + "to Bypass without a card. A turn already running finishes in its old mode; the new one applies from the chat's next turn.",
+      + "to Bypass without a card. The new mode applies at once, to a turn already running too: a Claude chat runs its next "
+      + "step in it; a Codex chat is paused between two steps, once no command or write it knows of is running, and "
+      + "PPM continues it in the new mode (while it runs a spawned agent, only after that agent finishes). "
+      + "`takes_effect` in the result says which happened.",
     inputSchema: {
       type: "object",
       properties: {
@@ -35,6 +38,21 @@ export function sessionSetModeToolDefinition() {
       additionalProperties: false,
     },
   };
+}
+
+/**
+ * When the change applies, for the caller: `now` (the running CLI took it: its next step runs in
+ * it), `after_pause` (the running turn stops between two steps and PPM continues the chat in it),
+ * `after_agent` (a Codex chat runs a spawned agent: the turn keeps its old mode until the agent
+ * finishes, then pauses and goes on in the new one),
+ * `next_message` (nothing was running, or an idle session was restarted), `next_turn` (it could not
+ * switch live, so the running turn finishes in the old mode).
+ */
+function takesEffect(result: { restart: string; live?: string; waitingFor?: string }): "now" | "after_pause" | "after_agent" | "next_message" | "next_turn" {
+  if (result.live === "next_tool_call") return "now";
+  if (result.live === "safe_point" && result.waitingFor === "agent") return "after_agent";
+  if (result.live === "safe_point") return "after_pause";
+  return result.restart === "after-turn" ? "next_turn" : "next_message";
 }
 
 export interface SetModeDeps {
@@ -88,7 +106,7 @@ export async function sessionSetModeTool(
   return jsonResult(result.changed
     ? {
       ok: true, session_id: result.sessionId, provider: target.providerId, title: target.title, project: target.projectName, from: result.from, to: result.to,
-      changed: true, approved_by_user: result.allowedBy === "card", ...(result.allowedBy === "project" ? { bypass_allowed_for_project: true } : {}), takes_effect: result.restart === "after-turn" ? "next_turn" : "next_message", message,
+      changed: true, approved_by_user: result.allowedBy === "card", ...(result.allowedBy === "project" ? { bypass_allowed_for_project: true } : {}), takes_effect: takesEffect(result), message,
     }
     : {
       ok: true, session_id: result.sessionId, provider: target.providerId, title: target.title, project: target.projectName,

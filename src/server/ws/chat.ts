@@ -13,6 +13,7 @@ import { listSessions as sdkListSessions } from "@anthropic-ai/claude-agent-sdk"
 import { getSessionTitle, incrementSessionUnread, clearSessionUnread, getSessionUnreadCount, getSessionModel, setSessionModel, getSessionProvider, setSessionProvider, getSessionEffort, setSessionEffort, getSessionThinking, setSessionThinking, setSessionMigratedTo, resolveMigratedSession, getSessionDesignSlug, setSessionPermissionMode, getSessionPermissionMode, getStoredPermissionModeAnyAlias, getLastTurnCacheState } from "../../services/db.service.ts";
 import { describeApprovalInput } from "../../services/notification-format.ts";
 import { VALID_PERMISSION_MODES } from "../../types/config.ts";
+import { CHAT_MODE_LABELS, isChatPermissionMode } from "../../shared/chat-permission-mode.ts";
 import { VALID_EFFORT_VALUES, THINKING_ADAPTIVE, isThinkingEnabled } from "../../providers/claude-agent-sdk-query-options.ts";
 import type { ChatWsClientMessage, SessionPhase } from "../../types/api.ts";
 import type { TraceOrigin } from "../../shared/session-trace.ts";
@@ -115,7 +116,7 @@ import {
 import { chatLifecycle } from "../../services/chat-control/chat-lifecycle.ts";
 import { isNotificationSuppressed } from "../../services/chat-control/notification-suppressor.ts";
 import { neutralizePpmTags, parseWatchEventNotices } from "../../services/assistant-watch/watch-event-text.ts";
-import type { WatchEventNotice } from "../../types/chat.ts";
+import type { LiveModeSwitch, WatchEventNotice } from "../../types/chat.ts";
 import { parseWakeNews, type WakeNewsNotice } from "../../shared/assistant-wake-news.ts";
 import { dropStaleIdle, registerTokenRotation, type TokenRotationDeps } from "./chat-token-rotation.ts";
 import { registerLeftoverSweeper } from "../../services/chat-session-processes/session-processes.service.ts";
@@ -377,6 +378,18 @@ export interface SessionEntry extends BackgroundTaskState {
   permissionMode?: string;
   /** The mode the running subprocess was started in; set while `isStreamingActive`. */
   liveMode?: string;
+  /**
+   * A mode the live subprocess took for a safe point (`LiveModeSwitch` `safe_point`) and has not put
+   * in force yet: the turn that keeps `liveMode` is still running. A later change is compared with
+   * this, not with `liveMode`, or changing back before the stop would be skipped. Cleared by
+   * `mode_applied` and when the subprocess ends.
+   */
+  pendingLiveMode?: string;
+  /**
+   * Approval requests the provider withdrew this turn (`approval_withdrawn`). Smart approvals decide
+   * some calls asynchronously, and a card for a request withdrawn meanwhile must not be shown.
+   */
+  withdrawnApprovals?: Set<string>;
   /** Per-session model override; falls back to provider default when undefined */
   model?: string;
   /** Whether the persistent event consumer loop is running */
@@ -1226,6 +1239,11 @@ function offerProviderCard(
   sessionId: string, entry: SessionEntry, ev: Record<string, any>, providerEvent: Record<string, unknown>,
   rawQuestions: unknown, rememberReq: RememberRequest | null, hardLimits: HardLimitHit[] | undefined,
 ): void {
+  // A request the provider withdrew while Smart approvals were still deciding it (the judge) is dead.
+  if (entry.withdrawnApprovals?.has(String(ev.requestId))) {
+    log.info(`session=${sessionId} no card for ${String(ev.tool).slice(0, 60)}: its request ${ev.requestId} was withdrawn`);
+    return;
+  }
   const remember = rememberReq ? rememberedApprovals.offerFor(rememberReq) : null;
   // A question card carries its questions normalized, so every surface answers it by id:
   // Codex sends them so (read from its own request); Claude's are read off the tool input.
@@ -1318,6 +1336,8 @@ async function shellCheckThenAnswer(
   const { smartShellVerdict } = await import("../../services/smart-approval/smart-shell-readonly.ts");
   const verdict = await smartShellVerdict(claudeSmartCall(tool, ev.input), entry.projectPath);
   if (activeSessions.get(sessionId) !== entry || !entry.isStreamingActive) return;
+  // Withdrawn while it was checked (the turn stopped for a new mode): nothing is left to answer.
+  if (entry.withdrawnApprovals?.has(String(ev.requestId))) return;
   if (verdict.readOnly) {
     chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: "smart:read_only" });
     noteSmartApproved(sessionId, ev.requestId, tool, "read_only", verdict.readOnly);
@@ -1978,6 +1998,59 @@ setTurnRunningProbe((sessionId) => chatService.turnActivity(sessionId).running
   || (activeSessions.get(sessionId)?.phase ?? "idle") !== "idle");
 
 /**
+ * Whether a socket's messages are a person's: a browser tab showing the chat. A socket a server
+ * door opened carries an `origin` (a script schedule's `ctx.ai.chat` is `scheduler`), and a
+ * non-viewer socket is a background reader — the same test `remember` on an approval uses.
+ */
+const byPersonOnSocket = (ws: ChatWsSocket): boolean => !ws.data.origin && !ws.data.nonViewer;
+
+/**
+ * Whether a message would open the chat: it has no mode of its own yet (none stored under any id it
+ * had) and no subprocess has run for it. Only then may a server door's socket give it a mode.
+ */
+function opensChat(sessionId: string, entry: SessionEntry): boolean {
+  if (entry.liveMode !== undefined || entry.isStreamingActive) return false;
+  try {
+    return !getStoredPermissionModeAnyAlias(sessionId);
+  } catch {
+    return false;
+  }
+}
+
+/** What the model reads after a turn was stopped to put a new mode in force. */
+export function modeChangeContinueMessage(mode: string): string {
+  const label = isChatPermissionMode(mode) ? CHAT_MODE_LABELS[mode] : mode;
+  return `Continue where you left off. PPM stopped the turn to switch this chat to ${label}, and every step from `
+    + "here runs in the new mode. It stopped once no command it knew of was running, but if your last step's result "
+    + "is missing or looks cut short, check it before relying on it.";
+}
+
+/**
+ * The turn a stopped-for-a-new-mode chat goes on with (`mode_continue`), origin `mode_change`:
+ * PPM's message, drawn on every device once the provider has it, never answering a card. Not sent
+ * when a message is already on its way in or queued behind the stopped turn: that one continues
+ * the chat, and in the new mode.
+ */
+async function continueAfterModeChange(sessionId: string, mode: string): Promise<void> {
+  const entry = activeSessions.get(sessionId);
+  if (!entry || !mode) return;
+  if (entry.phase !== "idle" || (entry.messagesArriving ?? 0) > 0 || entry.nextTurnOrigin !== undefined) {
+    log.info(`session=${sessionId} mode ${mode}: a message already continues the chat, no continue sent`);
+    return;
+  }
+  const result = await withSessionLock(sessionId, async () => entry.phase !== "idle" ? null
+    : submitToSession(sessionId, entry, modeChangeContinueMessage(mode), {
+      origin: "mode_change",
+      priority: "next",
+      receivedAt: Date.now(),
+      supersedePendingApproval: false,
+      echoOnHandOff: true,
+      permissionMode: mode,
+    }));
+  if (result && !result.ok) log.error(`session=${sessionId} continue after the mode change failed: ${result.error}`);
+}
+
+/**
  * A turn the provider asked for (`provider_continue`), sent the way another session's message is:
  * every device draws it once the provider has it, and it never answers a pending approval.
  */
@@ -2013,6 +2086,8 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
   // Both providers fix the mode for the life of the subprocess this starts; a follow-up pushed
   // into it runs in this mode whatever it asked for.
   entry.liveMode = effectivePermissionMode(sessionId, providerId, permissionMode);
+  entry.pendingLiveMode = undefined;
+  entry.withdrawnApprovals = undefined;
   ppmApprovals.cancelSession(sessionId, DB_APPROVAL_TURN_OVER);
   approvals.clearAll(sessionId, entry, APPROVAL_END.turnStarted);
   entry.turnEvents = [];
@@ -2104,6 +2179,29 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
       // their message. Ignored while a turn runs, which reaches the provider anyway.
       if (evType === "provider_continue") {
         if (entry.phase === "idle") void continueFromProvider(sessionId, String(ev.content ?? ""));
+        continue;
+      }
+      // The provider declined a card itself (the turn stopped for a new mode before the call ran):
+      // the card leaves every device and the slot, so the next turn's card is not queued behind it.
+      if (evType === "approval_withdrawn") {
+        const requestId = String((ev as { requestId?: unknown }).requestId ?? "");
+        // Remembered too: Smart approvals may still be deciding this request, and must not show it.
+        if (requestId) (entry.withdrawnApprovals ??= new Set()).add(requestId);
+        if (requestId && approvals.clear(sessionId, entry, requestId, APPROVAL_END.modeChanged, { announce: true })) {
+          broadcast(sessionId, { type: "phase_changed", phase: entry.phase });
+        }
+        continue;
+      }
+      // The turn that kept the old policy is over: what Smart approvals read is the new mode now.
+      if (evType === "mode_applied") {
+        const applied = String((ev as { mode?: unknown }).mode ?? "");
+        if (entry.liveMode !== undefined && applied) entry.liveMode = applied;
+        if (entry.pendingLiveMode === applied) entry.pendingLiveMode = undefined;
+        continue;
+      }
+      // The provider stopped the turn at a safe point for a new mode: the chat goes on in it.
+      if (evType === "mode_continue") {
+        void continueAfterModeChange(sessionId, String((ev as { mode?: unknown }).mode ?? ""));
         continue;
       }
 
@@ -2629,6 +2727,7 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
     }
     setPhase(sessionId, "idle");
     entry.liveMode = undefined;
+    entry.pendingLiveMode = undefined;
     // PPM's own approvals first: settled while another card still holds the slot, none of them
     // is shown again on its way out.
     ppmApprovals.cancelSession(sessionId, DB_APPROVAL_TURN_OVER);
@@ -3433,16 +3532,65 @@ export function applyBindingChange(sessionId: string): { pendingRestart: boolean
   return { pendingRestart: entry.bindingRestartPending === true };
 }
 
+/** Where a chat's new mode took effect (`applyChatPermissionMode`). */
+export interface AppliedChatMode {
+  sessionId: string;
+  /**
+   * `none`: no subprocess to restart — none runs, it already ran in the mode, or it took the mode
+   * live (`live`). `now` / `after-turn`: the provider could not switch it live, so it is restarted
+   * at once (idle) or at its first idle moment, and the running turn finishes in the old mode.
+   */
+  restart: "none" | "now" | "after-turn";
+  /** Set when the running subprocess took the mode without a restart (`LiveModeSwitch`). */
+  live?: "next_tool_call" | "safe_point" | "next_turn";
+  /** With `safe_point`: a spawned agent runs, and the turn keeps its old mode until it finishes. */
+  waitingFor?: "agent";
+}
+
+/**
+ * Hand a chat's new mode to its live subprocess, the turn in progress included: Claude switches the
+ * running CLI (the next tool call is decided in the new mode), Codex stops the turn at a safe point
+ * between two tool calls and goes on in it (`mode_continue`). Null when there is nothing to switch,
+ * or the chat's mode is not the stored one's to decide: a PPM Assistant chat runs under its own
+ * policy and an extension-bound chat under its tool policy, both fixed when the subprocess starts.
+ * On success the chat's `liveMode` is the new mode, which is what Smart approvals read.
+ */
+async function followModeLive(id: string, entry: SessionEntry, mode: string): Promise<LiveModeSwitch | null> {
+  if (entry.liveMode === undefined || targetMode(entry) === mode) return null;
+  if (isAssistantSession(id, entry.projectPath) || boundPermissionModeFor(id, mode) !== null) return null;
+  const provider = providerRegistry.get(entry.providerId);
+  if (!provider?.setLivePermissionMode || !provider.hasStreamingSession?.(id)) return null;
+  const switched = await provider.setLivePermissionMode(id, mode);
+  if (!switched.ok) return switched;
+  // Only while the same subprocess still runs: one that ended meanwhile took no mode. A provider
+  // that stops the turn first keeps the old policy until then, and says when it is gone (`mode_applied`).
+  if (entry.liveMode !== undefined) {
+    if (switched.takesEffect === "safe_point") entry.pendingLiveMode = mode;
+    else {
+      entry.liveMode = mode;
+      entry.pendingLiveMode = undefined;
+    }
+  }
+  if (entry.restartWhy?.reason === "permission_mode") {
+    // An earlier change that could not go live was waiting for an idle moment; this one did.
+    entry.bindingRestartPending = false;
+    entry.restartWhy = undefined;
+  }
+  return switched;
+}
+
+/** The mode a chat's live subprocess runs in, or will once a pending stop is over. */
+const targetMode = (entry: SessionEntry): string | undefined => entry.pendingLiveMode ?? entry.liveMode;
+
 /**
  * Put a chat's new permission mode in force (`chat-mode/chat-mode-change.ts` decides whether it
  * may change; this only carries it out). The mode is stored at once, so every later turn starts in
  * it; the open tabs are told, so their next message repeats it rather than sending their old mode
- * back. A live subprocess keeps the mode it started with — PPM's hooks and the provider's own
- * permission handling are fixed when it starts — so it is restarted the way a binding change
- * restarts it: at once when idle, else at its first idle moment. `restart` says which:
- * `none` (no subprocess, or one already in that mode), `now`, or `after-turn`.
+ * back. A live subprocess takes it live where its provider can (`followModeLive`), its running turn
+ * included. One that cannot keeps the mode it started with, and is restarted the way a binding
+ * change restarts it: at once when idle, else at its first idle moment.
  */
-export function applyChatPermissionMode(sessionId: string, mode: string): { sessionId: string; restart: "none" | "now" | "after-turn" } {
+export async function applyChatPermissionMode(sessionId: string, mode: string): Promise<AppliedChatMode> {
   const id = resolveMigratedSession(sessionId);
   setSessionPermissionMode(id, mode);
   const entry = activeSessions.get(id);
@@ -3450,14 +3598,40 @@ export function applyChatPermissionMode(sessionId: string, mode: string): { sess
   entry.permissionMode = mode;
   broadcast(id, { type: "permission_mode_changed", sessionId: id, mode });
   const provider = providerRegistry.get(entry.providerId);
-  if (!provider?.hasStreamingSession?.(id) || entry.liveMode === mode) return { sessionId: id, restart: "none" };
+  if (!provider?.hasStreamingSession?.(id) || targetMode(entry) === mode) return { sessionId: id, restart: "none" };
+  const switched = await followModeLive(id, entry, mode);
+  if (switched?.ok) return { sessionId: id, restart: "none", live: switched.takesEffect, ...(switched.waitingFor ? { waitingFor: switched.waitingFor } : {}) };
+  return { sessionId: id, restart: restartForModeAtIdle(id, entry, mode) };
+}
+
+/**
+ * A live subprocess that could not take a new mode keeps the one it started in, so it is restarted
+ * the way a binding change restarts it: at once when idle, else at its first idle moment. `none`
+ * when no subprocess runs any more (the next turn starts in the mode) or it already runs in it.
+ */
+function restartForModeAtIdle(id: string, entry: SessionEntry, mode: string): "none" | "now" | "after-turn" {
+  const provider = providerRegistry.get(entry.providerId);
+  if (!provider?.hasStreamingSession?.(id) || entry.liveMode === undefined || targetMode(entry) === mode) return "none";
   entry.bindingRestartPending = true;
   entry.restartWhy = {
     reason: "permission_mode",
     note: `Subprocess restarted: the chat's permission mode changed to ${mode}, the next message starts in it`,
   };
   restartForBindingIfIdle(id);
-  return { sessionId: id, restart: entry.bindingRestartPending ? "after-turn" : "now" };
+  return entry.bindingRestartPending ? "after-turn" : "now";
+}
+
+/**
+ * The socket doors' half of {@link applyChatPermissionMode} for a mode already stored: switch the
+ * live subprocess, or restart it at its first idle moment when it cannot switch.
+ */
+async function followModeOrRestart(id: string, entry: SessionEntry, mode: string): Promise<LiveModeSwitch | null> {
+  const switched = await followModeLive(id, entry, mode);
+  if (switched && !switched.ok) {
+    const restart = restartForModeAtIdle(id, entry, mode);
+    log.warn(`session=${id} mode ${mode} could not go live (${switched.reason}); restart ${restart}`);
+  }
+  return switched;
 }
 
 function restartForBindingIfIdle(sessionId: string): void {
@@ -4129,8 +4303,14 @@ export const chatWebSocket = {
         return;
       }
 
-      // Store permission mode — sticky for this session
-      if (parsed.permissionMode) {
+      // Store permission mode — sticky for this session. A socket that is not a person's (a script
+      // schedule's loopback, a non-viewer) gives a chat its mode only when it opens the chat: stored
+      // into a chat that already has one, it would reach the user's tab with the next greeting
+      // (`storedPermissionToAdopt`), and the user's next message would carry it into the running turn
+      // with nobody having chosen it. Such a message runs in the chat's own mode instead.
+      if (parsed.permissionMode && !byPersonOnSocket(ws) && !opensChat(sessionId, entry)) {
+        log.info(`session=${sessionId} kept its own mode: a message from ${ws.data.origin ?? "a non-viewer socket"} carried ${parsed.permissionMode}`);
+      } else if (parsed.permissionMode) {
         entry.permissionMode = parsed.permissionMode;
         // Every chat keeps the mode the user picked, rather than this socket alone: a design
         // session runs callers that pass none (CLI, scheduler) in it, and a message the PPM
@@ -4139,6 +4319,11 @@ export const chatWebSocket = {
           try { setSessionPermissionMode(sessionId, parsed.permissionMode); } catch (e) {
             log.warn(`session=${sessionId} could not save permission mode: ${(e as Error).message}`);
           }
+          // A subprocess already running follows the mode the chat now has, before the message
+          // reaches it, so the turn it joins or opens is decided in that mode — when a person picked
+          // it. A socket a server door opened (a script schedule's `ctx.ai.chat`) or a non-viewer one
+          // never moves a running turn: the mode it carries is not the user's choice.
+          if (byPersonOnSocket(ws)) await followModeOrRestart(sessionId, entry, parsed.permissionMode);
         }
       }
       // Store model override — sticky for this session
@@ -4286,6 +4471,28 @@ export const chatWebSocket = {
       if (typeof parsed.id === "string" && (parsed.action === "used" || parsed.action === "dismissed")) {
         nextMessageSuggestions()?.feedback(parsed.id, parsed.action);
       }
+    } else if (parsed.type === "set_permission_mode") {
+      // The mode picker: the chat takes the mode now, a running turn included, rather than with
+      // the next message. The user's own pick, so it needs no card, as a message carrying it
+      // never did. A PPM Assistant chat runs under its own setting and ignores it.
+      const mode = parsed.mode;
+      if (typeof mode !== "string" || !VALID_PERMISSION_MODES.includes(mode as typeof VALID_PERMISSION_MODES[number])) return;
+      // Only a person's tab picks a chat's mode; a script's loopback socket or a non-viewer cannot.
+      if (!byPersonOnSocket(ws)) return;
+      if (isAssistantSession(sessionId, entry.projectPath)) return;
+      entry.permissionMode = mode;
+      try { setSessionPermissionMode(sessionId, mode); } catch (e) {
+        log.warn(`session=${sessionId} could not save permission mode: ${(e as Error).message}`);
+        return;
+      }
+      // The chat's other devices take the pick over, so their next message does not undo it.
+      const changed = JSON.stringify({ type: "permission_mode_changed", sessionId, mode });
+      for (const client of entry.clients) {
+        if (client === ws) continue;
+        try { client.send(changed); } catch { evictClient(entry, client); }
+      }
+      const switched = await followModeOrRestart(sessionId, entry, mode);
+      if (switched) log.info(`session=${sessionId} mode picked in the UI: ${mode} ${switched.ok ? `(${switched.takesEffect})` : `not live: ${switched.reason}`}`);
     } else if (parsed.type === "cancel") {
       // Fully teardown streaming session — user must resume to continue
       cancelTurnCore(sessionId, entry, "ws", ws.data.origin);
@@ -4351,7 +4558,7 @@ export const chatWebSocket = {
       const answer: ApprovalAnswer = {
         approved: parsed.approved === true,
         // "Approve this kind next time" counts only from a person's tab, never a script's loopback socket.
-        ...(parsed.remember === true && !ws.data.origin && !ws.data.nonViewer ? { remember: true } : {}),
+        ...(parsed.remember === true && byPersonOnSocket(ws) ? { remember: true } : {}),
         // Coerced against the card's own questions in answerApprovalCore; anything else is dropped there.
         ...(answersById && typeof answersById === "object" ? { answersById: answersById as Record<string, string[]> } : { answers: data }),
       };

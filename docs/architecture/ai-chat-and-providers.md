@@ -1482,9 +1482,9 @@ MCP approval whose tool it cannot name, or an input Codex cut at 8 KB (`chat-sma
 - Codex runs its own trusted read-only commands (`cat`, `ls`, `grep`…) without asking anyone, in
   every mode, so PPM never sees them: `cat .env` in a Codex chat is not caught as reading a secret.
   No Codex setting turns this off.
-- A chat's running CLI keeps the mode it started in. A mode picked while it is warm, from the chip
-  or by `session_set_mode`, takes effect when that process next starts, at the first idle moment
-  (`applyChatPermissionMode`); the turn already running finishes in the old mode.
+- A Codex turn's approval and sandbox policy are fixed when the turn starts, so a mode changed
+  mid-turn reaches a Codex chat only after the turn is paused at a safe point and continued
+  (**When it takes effect** under Chat permission modes); a Claude chat takes it at its next tool call.
 
 **Bypass for a project.** Raising a chat to Bypass, or creating a child that the project's mode for
 new chats puts in Bypass above its creator, asks once per project; the allowed card records
@@ -1532,7 +1532,9 @@ chat's child never gets more from it than its creator has.
 **Changing one chat's mode** is `changeChatMode` (`chat-mode-change.ts`), behind three doors:
 `session_set_mode` on `ppm-sessions` for the PPM Assistant (any registered project) and a project's
 manager chat (its own project, itself included; every other chat is refused), and
-`ppm chat mode <session-id> <mode>` (`POST /chat/sessions/:id/permission-mode`). Lowering is applied
+`ppm chat mode <session-id> <mode>` (`POST /chat/sessions/:id/permission-mode`). The mode picker in
+the composer is the user's own choice and goes past it: a pick on a chat that exists is sent at once as
+`set_permission_mode` on the chat socket, needs no card, and is put in force the same way. Lowering is applied
 at once. Raising shows a `ppm:session_collab` card of kind `mode` with a server-built summary: in the
 asking chat for the tool, in the changed chat for the command (which waits up to the card's hour). It
 reaches Telegram the way that chat's cards do, is answered once, and neither Full mode nor a remembered
@@ -1546,14 +1548,68 @@ bound with a tool policy are refused: their policy decides the mode. The tool is
 `chat-mode-tool-2026-11` feature question (Settings → Tools → Chat modes); from an AI chat's shell,
 `ppm chat mode` refuses a raise before asking anything (advisory).
 
-**When it takes effect**: `applyChatPermissionMode` (`ws/chat.ts`) stores the mode at once and sends
-`permission_mode_changed` to the chat's tabs, which take it over even over a mode picked earlier in the
-tab — otherwise their next message would send the old mode back. A live subprocess keeps the mode it
-started with: Claude's SDK can switch a live query (`setPermissionMode`) and Codex takes a mode per turn,
-but PPM's own hooks (the permission hook, the bypass-mode file-write hook, the design and extension
-policies) are built when the subprocess starts. So the subprocess is restarted the way an extension
-binding change restarts it: at once when idle, else at its first idle moment. A turn already running
-finishes in its old mode; the next turn starts in the new one, on both providers.
+**When it takes effect: at once, a running turn included.** `applyChatPermissionMode` (`ws/chat.ts`)
+stores the mode and sends `permission_mode_changed` to the chat's tabs, which take it over even over a
+mode picked earlier in the tab — otherwise their next message would send the old mode back. Then
+`followModeLive` hands it to the live subprocess (`AIProvider.setLivePermissionMode`, answered as a
+`LiveModeSwitch`) and, once taken, sets the chat's `liveMode`, which is what Smart approvals read. The
+same step runs for the picker's `set_permission_mode` and for a message that carries another mode (a
+script schedule's message into a chat it opened, an older bundle's tab), before that message reaches the
+subprocess. A PPM Assistant chat and an extension-bound chat are never switched: their policy decides.
+
+- **Claude** (`next_tool_call`): the running CLI is switched with `Query.setPermissionMode`, and PPM's
+  hooks read the mode on every call from `LivePermissionMode` (`claude-live-permission-mode.ts`) instead
+  of the mode the CLI started in. Every CLI is therefore spawned with one `.*` PreToolUse hook that picks
+  the chain per call (`buildToolHooks`' `bypass()`): in Bypass only the file-write and shell captures and
+  the always-ask limit check; otherwise the permission hook, then the captures. The design policy follows
+  the mode the same way. The CLI refuses a switch to Bypass unless it was started allowing it ("Cannot set
+  permission mode to bypassPermissions because the session was not launched with
+  --dangerously-skip-permissions", measured), so a switchable CLI is spawned with
+  `allowDangerouslySkipPermissions` (`modeSwitchable`): it permits the switch and makes none. A CLI
+  restarted for a retry starts in the mode it was switched to. Measured with the real CLI
+  (`tests/e2e/mode-change-live-e2e.ts`): a Smart chat switched to Bypass while its first command's card
+  is up runs its second command without a card, and a Bypass chat switched to Ask between two commands
+  asks before the second.
+- **Codex** (`safe_point`, or `next_turn` when idle): a turn's approval and sandbox policy are fixed
+  when it starts and no request changes them mid-turn (codex-cli 0.163). Every later `turn/start` names
+  the new policy (`codexTurnPolicy`), and the running turn is interrupted at the first safe point: no
+  tool call running — a command, a write, an MCP call or a spawned agent that runs holds the stop back,
+  a call still waiting for its card does not. That card is declined, and the provider emits
+  `approval_withdrawn` so the chat takes it out of the approval slot (reason `mode_changed`) instead of
+  leaving a dead card in front of the continue turn's own. The safe point is what PPM has seen: codex
+  can start the next call of the same response before the interrupt lands, so the continue message
+  does not claim nothing was cut short. Until the turn that keeps the old policy is over the chat's
+  `liveMode` stays the old mode; the provider's `mode_applied` moves it. Meanwhile the chat keeps the
+  mode it is waiting for as `pendingLiveMode`, and a later change is compared with that, not with
+  `liveMode`: changing back before the stop reaches the provider, which cancels the stop when the mode
+  is the running turn's own (`takesEffect: next_tool_call`) and otherwise goes on stopping in the latest
+  mode, so up and down in one turn ends in the lower mode. A card Smart approvals were still checking
+  asynchronously (a shell command's read-only check, the judge) when its request was withdrawn is not
+  shown: withdrawn requests are remembered for the turn (`withdrawnApprovals`). While a spawned agent runs no
+  safe point comes, so the switch answers `waitingFor: "agent"` (`takes_effect: after_agent`) and the
+  chat's status line says the turn keeps its old mode until the agent finishes. Once codex reports the
+  turn over, a message the user queued opens the next turn; with none the provider emits
+  `mode_continue` after the turn's `done`, and the chat sends a continue of its own
+  (`continueAfterModeChange`, trace origin `mode_change`, shown on every device, never answering a card).
+  A change across unchecked Bypass also changes how the thread set up the user's MCP servers, so the
+  app-server is respawned and the thread resumed before the chat goes on (`codex-mode-switch.ts`); a
+  respawn that fails closes the session (fail closed: the old app-server's MCP servers ask nothing) and
+  the next message starts one in the new mode.
+- A provider with no live switch, or one that refuses it, falls back to the restart the extension
+  binding uses: at once when idle, else at its first idle moment, and the running turn finishes in the
+  old mode. The picker and a message carrying another mode fall back the same way.
+- **Only a person's tab moves a running turn.** The picker and a message carrying another mode switch
+  the live subprocess only for a socket with no server `origin` that is not a non-viewer (the test an
+  approval's `remember` uses): a script schedule's `ctx.ai.chat` reaches a chat through a loopback socket,
+  which must never move a running turn into Bypass. Nor may such a socket store its mode into a chat that
+  already has one: the user's tab would take the stored mode with its next greeting
+  (`storedPermissionToAdopt`) and carry it into the running turn with its next message. It gives a mode
+  only to a chat it opens (no stored mode, no subprocess yet: `opensChat`); otherwise its message runs in
+  the chat's own mode. `chat-bridge.ts` stopped sending the mode into an existing chat (ppm/242); this
+  check in the socket is the second line.
+
+`session_set_mode` says which happened in `takes_effect`: `now`, `after_pause`, `after_agent`,
+`next_message` (nothing was running) or `next_turn` (the fallback).
 
 ## Remembered approvals
 

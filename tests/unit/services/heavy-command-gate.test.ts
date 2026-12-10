@@ -226,21 +226,19 @@ describe("buildToolHooks with the gate", () => {
   it("refuses before the shell capture runs, in bypass mode and after the permission check otherwise", async () => {
     for (const isBypass of [true, false]) {
       log.length = 0;
-      const hooks = buildToolHooks({ isBypass, preToolUse: async () => preToolUseDecision("allow"), fileWrite: noop, shellCommand: shell, heavyGate: deny }) as any;
-      const entry = hooks.PreToolUse.find((e: any) => isBypass ? e.matcher === "Bash|PowerShell" : e.matcher === ".*");
-      const verdict = await entry.hooks[0](bash);
+      const hooks = buildToolHooks({ bypass: () => isBypass, preToolUse: async () => preToolUseDecision("allow"), fileWrite: noop, shellCommand: shell, heavyGate: deny }) as any;
+      expect(hooks.PreToolUse.map((e: any) => e.matcher)).toEqual([".*"]);
+      const verdict = await hooks.PreToolUse[0].hooks[0](bash);
       expect(verdict.hookSpecificOutput.permissionDecision).toBe("deny");
       expect(verdict.hookSpecificOutput.permissionDecisionReason).toBe("held");
       expect(log).toEqual([]);
-      if (isBypass) expect(entry.timeout).toBe(600);
     }
   });
 
   it("is the same as before without a gate", async () => {
     log.length = 0;
-    const hooks = buildToolHooks({ isBypass: true, preToolUse: noop, fileWrite: noop, shellCommand: shell }) as any;
-    await hooks.PreToolUse[1].hooks[0](bash);
+    const hooks = buildToolHooks({ bypass: () => true, preToolUse: noop, fileWrite: noop, shellCommand: shell }) as any;
+    await hooks.PreToolUse[0].hooks[0](bash);
     expect(log).toEqual(["shell"]);
-    expect(hooks.PreToolUse[1].timeout).toBeUndefined();
   });
 });

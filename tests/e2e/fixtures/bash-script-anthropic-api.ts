@@ -89,7 +89,15 @@ function callsOf(kind: string, rest: string): ToolCall[] {
 const resultText = (content: unknown): string =>
   typeof content === "string" ? content : Array.isArray(content) ? content.map((c: any) => c?.text ?? "").join("") : "";
 
-export function startBashScriptApi(): BashScriptApi {
+export interface BashScriptApiOptions {
+  /**
+   * Awaited before the scripted request carrying `done` tool results is answered, so a test can
+   * change something between two tool calls of one turn (`mode-change-live-e2e.ts`).
+   */
+  beforeAnswer?: (done: number) => Promise<void> | void;
+}
+
+export function startBashScriptApi(options: BashScriptApiOptions = {}): BashScriptApi {
   const requests: ScriptedRequest[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -121,6 +129,7 @@ export function startBashScriptApi(): BashScriptApi {
       if (!calls.length) return reply({ type: "text", text: "Scripted session" });
       const done = messages.slice(scriptAt + 1)
         .flatMap((m) => (Array.isArray(m.content) ? m.content.filter((b: any) => b.type === "tool_result") : [])).length;
+      await options.beforeAnswer?.(done);
       if (done < calls.length) {
         record.answeredWith = calls[done]!;
         return reply({ type: "tool_use", call: calls[done]! });
