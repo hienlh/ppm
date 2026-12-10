@@ -321,12 +321,67 @@ pub fn vault_files_dir_for(db_path: &Path) -> PathBuf {
         .join(dir_name)
 }
 
+/// This build's vault file pool beside its snapshots: `vault-files.ppm-rs/` (`vault-files.ppm-rs.<profile>/`). Never
+/// the name PPM 0.27 uses (`vault-files/`, `vault-files.<profile>/`): both builds keep their snapshots in
+/// `~/.ppm-backups`, and each prunes its pool of every file its own snapshots do not name, so one shared pool would lose
+/// the files of the other build's snapshots (ppm/100).
 pub fn backup_vault_files_dir(backups_dir: &Path, db_file: &str) -> PathBuf {
+    let stem = db_stem(Path::new(db_file));
+    let profile = match stem.as_str() {
+        "ppm-rs" | "ppm" => None,
+        s => Some(s.strip_prefix("ppm-rs.").or_else(|| s.strip_prefix("ppm.")).unwrap_or(s)),
+    };
+    backups_dir.join(match profile {
+        None => "vault-files.ppm-rs".to_owned(),
+        Some(p) => format!("vault-files.ppm-rs.{p}"),
+    })
+}
+
+/// The pool this build shared with PPM 0.27 before it had its own (`backup_vault_files_dir`): read for the files of
+/// snapshots taken then, never written or pruned (0.27 prunes it).
+fn legacy_backup_vault_files_dir(backups_dir: &Path, db_file: &str) -> PathBuf {
     let base = Path::new(db_file)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(db_file);
     vault_files_dir_for(&backups_dir.join(base))
+}
+
+/// Creates this build's pool when it does not exist yet, with hard links to the files its own snapshots name that the
+/// shared pool of earlier versions still holds. Runs once: afterwards the pool exists.
+fn ensure_pool(backups_dir: &Path, db_file: &str) -> io::Result<PathBuf> {
+    let pool = backup_vault_files_dir(backups_dir, db_file);
+    if pool.exists() {
+        return Ok(pool);
+    }
+    platform_win::create_private_dir_all(&pool)?;
+    let legacy = legacy_backup_vault_files_dir(backups_dir, db_file);
+    if !legacy.is_dir() {
+        return Ok(pool);
+    }
+    let stem = db_stem(Path::new(db_file));
+    for entry in fs::read_dir(backups_dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if parse_backup_name(&name).is_none_or(|p| p.db_stem != stem) {
+            continue;
+        }
+        let ids = match snapshot_vault_file_ids(&entry.path(), false) {
+            Ok(ids) => ids,
+            Err(e) => {
+                // The pool is made once: this snapshot's files stay only in the shared pool, which 0.27 may prune.
+                log_warn!("backup", "vault files of {name} not linked into {}: {e}", pool.display());
+                continue;
+            }
+        };
+        for id in ids {
+            let file = format!("{id}.bin");
+            let (from, to) = (legacy.join(&file), pool.join(&file));
+            if from.is_file() && !to.exists() {
+                let _ = link_or_copy(&from, &to);
+            }
+        }
+    }
+    Ok(pool)
 }
 
 fn copy_sidecars(src_db: &Path, dst_db: &Path) -> io::Result<()> {
@@ -437,10 +492,11 @@ pub fn collect_vault_files(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("ppm-rs.db");
-    let default_pool = backup_vault_files_dir(
-        naming_db_path.parent().unwrap_or_else(|| Path::new(".")),
-        db_file,
-    );
+    let default_pool = match pool_dir {
+        Some(_) => PathBuf::new(),
+        None => ensure_pool(naming_db_path.parent().unwrap_or_else(|| Path::new(".")), db_file)
+            .map_err(|e| e.to_string())?,
+    };
     let pool = pool_dir.unwrap_or(&default_pool);
     if !pool.exists() {
         platform_win::create_private_dir_all(pool).map_err(|e| e.to_string())?;
@@ -478,10 +534,9 @@ pub fn prune_vault_file_pool(
     db_file: &str,
     also_naming: &[PathBuf],
 ) -> usize {
-    let pool = backup_vault_files_dir(backups_dir, db_file);
-    if !pool.exists() {
+    let Ok(pool) = ensure_pool(backups_dir, db_file) else {
         return 0;
-    }
+    };
     let stem = db_stem(Path::new(db_file));
     let mut named: HashSet<String> = HashSet::new();
     let Ok(entries) = fs::read_dir(backups_dir) else {
@@ -539,10 +594,9 @@ pub fn restore_vault_files(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("ppm-rs.db");
-    let pool = backup_vault_files_dir(
-        snapshot_path.parent().unwrap_or_else(|| Path::new(".")),
-        db_file,
-    );
+    let backups = snapshot_path.parent().unwrap_or_else(|| Path::new("."));
+    let pool = backup_vault_files_dir(backups, db_file);
+    let legacy = legacy_backup_vault_files_dir(backups, db_file);
     if !live.exists() {
         platform_win::create_private_dir_all(&live).map_err(|e| e.to_string())?;
     }
@@ -554,9 +608,12 @@ pub fn restore_vault_files(
             continue;
         }
         let in_pool = pool.join(&name);
+        let in_legacy = legacy.join(&name);
         let in_retired = live.join(vault_files::RETIRED_DIR_NAME).join(&name);
         let source = if in_pool.exists() {
             Some(in_pool)
+        } else if in_legacy.exists() {
+            Some(in_legacy)
         } else if in_retired.exists() {
             Some(in_retired)
         } else {
@@ -1338,6 +1395,62 @@ mod tests {
         assert_eq!(distinct_weeks.len(), 4);
     }
 
+    /// PPM 0.27 keeps its snapshots in the same `~/.ppm-backups` and prunes `vault-files/` by its own snapshots, so
+    /// this build's pool is `vault-files.ppm-rs/`: created once with what its earlier snapshots left in the shared pool,
+    /// pruned by its own snapshots only, and the shared pool is never written.
+    #[test]
+    fn the_vault_pool_is_this_builds_own_beside_ppm_0_27s_snapshots() {
+        let t = tempfile::tempdir().unwrap();
+        let bdir = t.path();
+        let snapshot = |name: &str, ids: &[&str]| {
+            let c = Connection::open(bdir.join(name)).unwrap();
+            c.execute_batch("CREATE TABLE vault_attachments(file_id TEXT)").unwrap();
+            for id in ids {
+                c.execute("INSERT INTO vault_attachments(file_id) VALUES(?1)", [id]).unwrap();
+            }
+        };
+        let (ts_id, old_id, gone_id) =
+            ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+        snapshot("ppm-20261101T100000Z-start.db", &[&ts_id]);
+        snapshot("ppm-rs-20261101T110000Z-hourly.db", &[&old_id]);
+        let legacy = bdir.join("vault-files");
+        fs::create_dir_all(&legacy).unwrap();
+        for id in [&ts_id, &old_id, &gone_id] {
+            fs::write(legacy.join(format!("{id}.bin")), id.as_bytes()).unwrap();
+        }
+        let before: Vec<_> = {
+            let mut v: Vec<_> = fs::read_dir(&legacy).unwrap().map(|e| e.unwrap().file_name()).collect();
+            v.sort();
+            v
+        };
+
+        assert_eq!(prune_vault_file_pool(bdir, "ppm-rs.db", &[]), 0);
+        let pool = bdir.join("vault-files.ppm-rs");
+        assert!(pool.join(format!("{old_id}.bin")).is_file(), "its own earlier snapshot's file is adopted");
+        assert!(!pool.join(format!("{ts_id}.bin")).exists(), "0.27's are not");
+        assert!(!pool.join(format!("{gone_id}.bin")).exists());
+        let after: Vec<_> = {
+            let mut v: Vec<_> = fs::read_dir(&legacy).unwrap().map(|e| e.unwrap().file_name()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(after, before, "0.27's pool is not touched");
+
+        // Pruned by this build's snapshots only: once its snapshot goes, so does the file, in its own pool alone.
+        fs::remove_file(bdir.join("ppm-rs-20261101T110000Z-hourly.db")).unwrap();
+        assert_eq!(prune_vault_file_pool(bdir, "ppm-rs.db", &[]), 1);
+        assert!(legacy.join(format!("{old_id}.bin")).is_file());
+
+        for (db, name) in [
+            ("ppm-rs.db", "vault-files.ppm-rs"),
+            ("ppm.db", "vault-files.ppm-rs"),
+            ("ppm-rs.dev.db", "vault-files.ppm-rs.dev"),
+            ("ppm.dev.db", "vault-files.ppm-rs.dev"),
+        ] {
+            assert_eq!(backup_vault_files_dir(bdir, db), bdir.join(name), "{db}");
+        }
+    }
+
     #[test]
     fn vacuum_into_backup_verifies_collects_vault_files_prunes_and_restores() {
         let dir = tempfile::tempdir().unwrap();
@@ -1377,7 +1490,8 @@ mod tests {
         assert!(res.bytes > 0);
         assert!(verify_backup_file(&res.path).is_ok());
         assert_eq!(res.vault_files, Some((1, 0)));
-        assert!(bdir.join("vault-files").join(format!("{fid}.bin")).exists());
+        assert!(bdir.join("vault-files.ppm-rs").join(format!("{fid}.bin")).exists());
+        assert!(!bdir.join("vault-files").exists(), "never the pool PPM 0.27 prunes");
 
         // Mutate live DB and remove live vault file, then restore from snapshot
         {

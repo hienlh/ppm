@@ -94,7 +94,8 @@ pub async fn activate(s: &Server, h: &Host, e: &Entry) -> io::Result<()> {
     let port = s.loopback_port();
     let key=id.to_owned();
     let saved=api::db(s.clone(),move|db|Ok(super::worker_api::state(db,&key)?)).await.map_err(|e|io::Error::other(e.1))?;
-    tokio::fs::create_dir_all(s.home.join("extension-data").join(id)).await?;
+    let data = data_dir(&s.home, id)?;
+    tokio::fs::create_dir_all(&data).await?;
     let reply = h
         .call(
             "ext:activate",
@@ -105,7 +106,7 @@ pub async fn activate(s: &Server, h: &Host, e: &Entry) -> io::Result<()> {
                 saved,
                 format!("http://127.0.0.1:{port}"),
                 s.token.get().as_str(),
-                s.home.join("extension-data").join(id)
+                data
             ]),
         )
         .await?;
@@ -119,6 +120,56 @@ pub async fn activate(s: &Server, h: &Host, e: &Entry) -> io::Result<()> {
     }
     Ok(())
 }
+/// The folder an extension id becomes under `extension-data/` (`extensionDataDirName`, TS `extension-data-dir.ts`):
+/// `@` and `/` become `__`, so `@ppm/ext-git-graph` is `__ppm__ext-git-graph`, one folder; an id that is not a folder
+/// name is refused.
+pub(crate) fn data_dir_name(id: &str) -> io::Result<String> {
+    let refuse = |why: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Extension id {why}: {id}")));
+    if id.is_empty() {
+        return refuse("is empty");
+    }
+    if id.contains("..") {
+        return refuse("may not contain \"..\"");
+    }
+    let name = id.replace(['/', '@'], "__");
+    if name == "." || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b)) {
+        return refuse("is not a valid folder name");
+    }
+    Ok(name)
+}
+
+/// An extension's data folder (`context.globalStoragePath`): `<home>/extension-data/<data_dir_name>`, the folder PPM
+/// 0.27 uses for the same extension, so both builds find its data in `~/.ppm` (ppm/100). Earlier ppm-rs versions used
+/// the raw id (`extension-data/@ppm/ext-git-graph`); such a folder is moved to the new name once, and nothing holding
+/// files is ever deleted: when both hold files the new one is used and the old one is left where it is.
+pub(crate) fn data_dir(home: &FsPath, id: &str) -> io::Result<PathBuf> {
+    let root = home.join("extension-data");
+    let dir = root.join(data_dir_name(id)?);
+    let old = root.join(id);
+    if old != dir && old.is_dir() {
+        let empty = |p: &FsPath| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_none());
+        if empty(&old) {
+            std::fs::remove_dir(&old)?;
+        } else if !dir.exists() || empty(&dir) {
+            if dir.exists() {
+                std::fs::remove_dir(&dir)?;
+            }
+            std::fs::rename(&old, &dir)?;
+        } else {
+            log_warn!(
+                "ExtService",
+                "{id}: data in both {} and {}; using the latter, the former is left as it is",
+                old.display(),
+                dir.display()
+            );
+        }
+        if let Some(scope) = old.parent().filter(|p| *p != root) {
+            let _ = std::fs::remove_dir(scope); // only when empty
+        }
+    }
+    Ok(dir)
+}
+
 fn info(e: &Entry, active: &Value) -> Value {
     let m = &e.manifest;
     json!({"id":m["id"],"version":m["version"],"displayName":m["displayName"],"description":m["description"].as_str().unwrap_or(""),"icon":m["icon"].as_str().unwrap_or(""),"enabled":e.enabled,"activated":active.as_array().is_some_and(|a|a.contains(&m["id"])),"manifest":m})
@@ -362,6 +413,50 @@ pub fn routes() -> Router<Server> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn an_extensions_data_folder_has_ppm_0_27s_name() {
+        assert_eq!(data_dir_name("@ppm/ext-git-graph").unwrap(), "__ppm__ext-git-graph");
+        assert_eq!(data_dir_name("my-ext").unwrap(), "my-ext");
+        assert_eq!(data_dir_name("a.b_c~d").unwrap(), "a.b_c~d");
+        for bad in ["", ".", "..", "@a/../b", "a\\b", "c:x", "a b"] {
+            assert!(data_dir_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A folder an earlier ppm-rs made under the raw id moves to the new name once; nothing holding files is deleted.
+    #[test]
+    fn an_earlier_ppm_rs_data_folder_moves_to_the_new_name_once() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path();
+        let root = home.join("extension-data");
+        let id = "@ppm/ext-git-graph";
+        let (old, new) = (root.join("@ppm/ext-git-graph"), root.join("__ppm__ext-git-graph"));
+
+        // Old with files, new absent or empty (an import made it): moved, and the empty scope folder goes.
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("state.json"), "rs").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        assert_eq!(data_dir(home, id).unwrap(), new);
+        assert_eq!(std::fs::read_to_string(new.join("state.json")).unwrap(), "rs");
+        assert!(!root.join("@ppm").exists());
+        assert_eq!(data_dir(home, id).unwrap(), new, "and again, with nothing left to move");
+
+        // Both hold files: the new name is used, the old folder is left alone.
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("state.json"), "older").unwrap();
+        assert_eq!(data_dir(home, id).unwrap(), new);
+        assert_eq!(std::fs::read_to_string(old.join("state.json")).unwrap(), "older");
+        assert_eq!(std::fs::read_to_string(new.join("state.json")).unwrap(), "rs");
+
+        // An empty old folder is just removed.
+        std::fs::remove_file(old.join("state.json")).unwrap();
+        assert_eq!(data_dir(home, id).unwrap(), new);
+        assert!(!old.exists() && !root.join("@ppm").exists());
+
+        // An unscoped id already has the same name in both builds.
+        assert_eq!(data_dir(home, "my-ext").unwrap(), root.join("my-ext"));
+    }
 
     /// A server whose extension slot holds a host answering as `reply` says; returns the methods it was asked.
     async fn with_host(

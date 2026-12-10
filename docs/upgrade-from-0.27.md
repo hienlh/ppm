@@ -81,15 +81,17 @@ Failures:
 | `codex-accounts/`, `antigravity-accounts/` | reused; the imported rows keep their paths | a token 0.28 refreshes there is also current for 0.27 |
 | `uploads/`, `avatars/`, `card-files/`, `design-shots/`, `assistant/`, `session-baselines/`, `session-turn-grants/`, `memory-embed/`, `memory-pulse/`, `memory-waits.json`, `approval-rules.json`, `android/`, `android-ownership.json`, `logs-issues.json`, `one-shot/`, `claude-mcp-config/` | reused | written once or rebuilt freely |
 | `extensions/`, `lsp-servers/`, `whisper/`, `mediamtx/`, `web-browser/`, `remote-desktop/` | reused | installed tools and caches |
-| `extension-data/` | reused; ppm-rs names an extension's folder by its raw id, 0.27 by `extensionDataDirName` | known gap (§7 of the 0.28 plan, P5) |
-| `schedule-runs/ppm/` | ignored | 0.28 keeps script-schedule run state in `schedule-runs/ppm-rs/` |
+| `extension-data/` | reused: the same folder per extension (`__scope__name` for `@scope/name`, 0.27's `extensionDataDirName`) | an extension's data outlives its code, as in 0.27; a folder an earlier ppm-rs made under the raw id (`@scope/name`) is moved to that name once; what it saved through `globalState`/`workspaceState` is in the database and is imported |
+| `schedule-runs/ppm/` | ignored | it holds only each script schedule's script file, which 0.28 writes again from its database in `schedule-runs/ppm-rs/` (`ppm-rs.<profile>/`) at every start; a script's `ctx.state` is in the database and is imported |
 | `git-discards/`, `session-collab/` | ignored | 0.28 keeps them in its database: the Undo of a 0.27 discard and the session pair counts start over |
 | `bot/`, `fake-*`, `restart-check.sh`, `last-restart.log`, `*.tmp` | ignored | |
 | new: `ppm-rs.db`, `ppm-rs.db.ts-adopt.json`, `.ppm-rs.db.adopt.lock`, `secrets/`, `sdk-host/`, `specs/`, `ts-handover.json` | 0.28 only | 0.27 never reads them |
 
-Outside the folder: `~/.ppm-backups` holds both builds' snapshots (`ppm-…` and `ppm-rs-…`). Its `vault-files/` pool
-is shared by name; each build's pruning keeps only what its own snapshots name. That can drop files a 0.27 snapshot
-needs (follow-up, not the backup this page is about).
+Outside the folder: `~/.ppm-backups` holds both builds' snapshots (`ppm-…` and `ppm-rs-…`). Each keeps the vault
+files its snapshots name in a pool of its own, because each prunes its pool by its own snapshots: 0.27 in
+`vault-files/` (`vault-files.<profile>/`), 0.28 in `vault-files.ppm-rs/` (`vault-files.ppm-rs.<profile>/`). The first
+0.28 snapshot links into its pool what earlier ppm-rs snapshots left in `vault-files/`; a restore still looks there
+too, and 0.28 never writes or prunes it.
 
 ## Going back to 0.27
 

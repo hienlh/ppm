@@ -1,12 +1,22 @@
 //! Where a script schedule's files live: `<home>/schedule-runs/<db name>/<schedule id>/`
 //! (`script-files.ts`). The script is written as a module file the child imports, named by its
 //! content so a run never picks up an edit made while it starts.
+//!
+//! `<db name>` is the database file's name without `.db` (`ppm-rs`, `ppm-rs.dev`, `ppm.dev` under `PPM_RS_HOME`), as
+//! in TS, because two databases in one folder number their schedules on their own. In `~/.ppm` it is never PPM 0.27's
+//! `ppm/`, and nothing is carried over from there on an upgrade: the folder holds only the script file, written again
+//! from the database at every start, and a script's `ctx.state` lives in the database (`schedules.state_json`).
 use crate::storage::platform_win;
 use sha2::{Digest, Sha256};
 use std::{fs, io::Write, path::{Path, PathBuf}};
 
 pub fn run_dir(home: &Path, id: i64) -> PathBuf {
-    home.join("schedule-runs").join("ppm-rs").join(id.to_string())
+    let db = crate::storage::db_path(home).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    run_dir_for(home, db.as_deref().unwrap_or("ppm-rs.db"), id)
+}
+
+fn run_dir_for(home: &Path, db_file: &str, id: i64) -> PathBuf {
+    home.join("schedule-runs").join(db_file.strip_suffix(".db").unwrap_or(db_file)).join(id.to_string())
 }
 
 fn is_script_file(name: &str) -> bool {
@@ -51,6 +61,15 @@ pub fn remove_run_dir(home: &Path, id: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_database_has_its_own_run_folders_and_none_is_ppm_0_27s() {
+        let home = Path::new("/h");
+        assert_eq!(run_dir_for(home, "ppm-rs.db", 3), home.join("schedule-runs/ppm-rs/3"));
+        assert_eq!(run_dir_for(home, "ppm-rs.dev.db", 3), home.join("schedule-runs/ppm-rs.dev/3"));
+        assert_eq!(run_dir_for(home, "ppm.dev.db", 3), home.join("schedule-runs/ppm.dev/3"), "PPM_RS_HOME's profile name");
+        assert_eq!(run_dir(home, 3), home.join("schedule-runs/ppm-rs/3"), "the default database under test");
+    }
 
     #[test]
     fn a_script_is_named_by_content_and_old_ones_go() {
