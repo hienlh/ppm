@@ -1,6 +1,7 @@
 //! Core project importer: `projects`, `project_settings`, `workspace`,
 //! `project_tags`, `slash_recents`, `approval_rules`, `approval_pattern_tallies`,
-//! `themes`, and `extensions` (`extension_catalog` enabled flags).
+//! `themes`, `extensions` (`extension_catalog` enabled flags) and `extension_storage`
+//! (`extension_state`, what an extension saved through `context.globalState`/`workspaceState`).
 use super::{column_exists, table_exists, ImportCtx, ImportReport};
 use crate::storage::Result;
 use rusqlite::params;
@@ -300,6 +301,40 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
             }
         }
         report.add_count("extensions", count);
+    }
+
+    // 9. extension_storage -> extension_state (same columns; `ext_id` is `id` here). A row whose
+    //    extension did not reach the catalog has nothing to belong to and is skipped, said so.
+    if table_exists(ctx.source, "extension_storage")? {
+        let mut stmt = ctx
+            .source
+            .prepare("SELECT ext_id, scope, key, value FROM extension_storage")?;
+        let mut rows = stmt.query([])?;
+        let (mut count, mut orphans) = (0usize, 0usize);
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let known: bool = ctx.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM extension_catalog WHERE id=?1)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            if !known {
+                orphans += 1;
+                continue;
+            }
+            ctx.tx.execute(
+                "INSERT OR REPLACE INTO extension_state(id, scope, key, value) VALUES(?1, ?2, ?3, ?4)",
+                params![id, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?],
+            )?;
+            count += 1;
+        }
+        report.add_count("extension_state", count);
+        report.add_skipped("extension_storage", orphans);
+        if orphans > 0 {
+            report.warn(format!(
+                "{orphans} extension storage value(s) belong to no installed extension and were not imported"
+            ));
+        }
     }
 
     Ok(())
