@@ -82,6 +82,8 @@ try {
   await b.ready;
   const fx = fixtureApi(web);
   for (const [name, path] of [["alpha", alpha], ["beta", beta]]) await fx.post("/api/projects", { name, path });
+  // A new feature, off until asked: answered "on" the way the tour's Turn on does.
+  await fx.post("/api/feature-intros/open-for-user-2026-12/answer", { answer: "on" });
   await until("bridge running", async () => (await fx.tg("bridge")).running, 30000);
   const main = (await fx.post("/api/project/__assistant__/chat/sessions", { providerId: "claude", title: "Assistant" })).data.id;
   await fx.post("/api/assistant/telegram/bind", { sessionId: main, chatId: String(OWNER) });

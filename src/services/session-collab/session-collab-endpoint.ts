@@ -88,7 +88,9 @@ export function createSessionCollabMcpHandler(deps: {
     unavailable: (name, { sessionId }) => {
       if (deps.enabled(name, sessionId)) return null;
       if (name === REPORT_TO_ASSISTANT_TOOL) return NOT_A_MANAGER;
-      if (name === OPEN_FOR_USER_TOOL) return OPEN_FOR_USER_NOT_A_MANAGER;
+      if (name === OPEN_FOR_USER_TOOL) {
+        return ppmToolOn(configService.get("ai"), OPEN_FOR_USER_TOOL) ? OPEN_FOR_USER_NOT_A_MANAGER : ppmToolOffMessage(OPEN_FOR_USER_TOOL);
+      }
       if (name === REPORT_WITHDRAW_TOOL && !isReportingManager(sessionId)) return NOT_A_MANAGER;
       if (isOrgSessionTool(name)) return ORG_OFF_MESSAGE;
       if (isPpmTaskTool(name)) return deps.taskOff?.(name, sessionId) ?? ppmToolOffMessage(name);
@@ -198,8 +200,11 @@ let collabEnvRef: CollabEnv | null = null;
 export function sessionToolOnFor(tool: string, sessionId: string): boolean {
   if (isOrgSessionTool(tool)) return orgToolOnFor(tool, sessionId);
   if (tool === REPORT_TO_ASSISTANT_TOOL) return isReportingManager(sessionId);
-  // A project's manager chat only: ordinary chats have none, the Assistant has `ui_open_tab`.
-  if (tool === OPEN_FOR_USER_TOOL) return isReportingManager(sessionId) && !isAssistantSession(sessionId);
+  // A project's manager chat only, while the user has it on: ordinary chats have none, the
+  // Assistant has `ui_open_tab`.
+  if (tool === OPEN_FOR_USER_TOOL) {
+    return ppmToolOn(configService.get("ai"), tool) && isReportingManager(sessionId) && !isAssistantSession(sessionId);
+  }
   // A manager's, and only while the user has card withdrawal on.
   if (tool === REPORT_WITHDRAW_TOOL) return isReportingManager(sessionId) && ppmToolOn(configService.get("ai"), REPORT_WITHDRAW_TOOL);
   // Settings → Tools for every chat, the Assistant and manager chats included, then the project's switch.

@@ -1752,7 +1752,10 @@ then the chat working on the card's `task`, which is inferred and can change. Ne
 is the manager itself or a chat of another project; a card naming neither has no row.
 
 `open_for_user` (ppm-sessions, the current manager chat only; ordinary chats and the PPM Assistant
-never list it) opens one chat or one file of the manager's own project for the user. A file goes
+never list it) opens one chat or one file of the manager's own project for the user. It is a new
+feature with a switch in Settings → Tools and a "PPM has new features" question
+(`open-for-user-2026-12`): off until answered, and while it is off the tool is neither listed nor
+callable and the manager's instructions do not mention it. A file goes
 through the editor's read rules (`tab-target.ts`) and must resolve inside the project; URLs,
 terminals, folders and other projects are refused, nothing is read back, and a chat may make 6
 calls a minute. It opens only on the device the user last spoke to that manager from in the last

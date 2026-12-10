@@ -23,6 +23,7 @@ import { SESSION_HISTORY_TOOLS } from "./session-history-tools.ts";
 import { SESSION_COLLAB_TOOLS } from "./session-collab.ts";
 import { SESSION_SCHEDULE_PROPOSE_SCRIPT_TOOL, SESSION_SCHEDULE_TOOLS } from "./session-schedule-tools.ts";
 import { CHAT_MODE_TOOLS } from "./chat-mode-tool.ts";
+import { OPEN_FOR_USER_TOOLS } from "./open-for-user.ts";
 
 export interface FeatureIntro {
   /** Stable for the life of the install: the answer is stored under it. */
@@ -243,6 +244,16 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     setting: "next_message_suggestions",
     since: "2026-12",
     recommended: "off", // spends a Haiku call per answer on the user's account
+  },
+  {
+    id: "open-for-user-2026-12",
+    title: "Manager chats open a chat or file for you",
+    body: "When you ask a project's manager chat to open something (\"open the chat working on this\"), it opens that "
+      + "project's chat or file on the screen you last answered it from, or sends you the link on Telegram if you "
+      + "answered there. It cannot open URLs, terminals or anything of another project, and it does not read your screen.",
+    tools: OPEN_FOR_USER_TOOLS,
+    since: "2026-12",
+    recommended: "on", // opens only what the user asked for, of the manager's own project, on the device they used
   },
 ];
 

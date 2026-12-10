@@ -11,6 +11,9 @@
 
 export const OPEN_FOR_USER_TOOL = "open_for_user";
 
+/** Its Settings → Tools switch (one, for the whole feature), asked once as a new feature. */
+export const OPEN_FOR_USER_TOOLS = [OPEN_FOR_USER_TOOL] as const;
+
 /** How long the device has to say it opened the tab. */
 export const OPEN_FOR_USER_TIMEOUT_MS = 10_000;
 
