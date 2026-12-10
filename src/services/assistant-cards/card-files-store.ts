@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getPpmDir } from "../ppm-dir.ts";
+import { getUploadsDir } from "../chat-upload-storage.service.ts";
 import { CARD_FILE_ID_RE, sniffCardFile, type CardFile } from "../../shared/card-files.ts";
 import { turnSecretScrubber } from "../vault/turn-secret-scrubber.ts";
 import { createLogger } from "../logger.ts";
@@ -31,16 +32,24 @@ const log = createLogger("card-files");
 export interface StoredCardFile extends CardFile {
   projectPath: string;
   createdAt: string;
+  /**
+   * The real path the copy was made from. Lets Read open the file itself while it is still there
+   * (`card-file-open.ts`); never sent to the browser. Absent on copies made before it was recorded.
+   */
+  sourcePath?: string;
 }
 
 export const cardFilesDir = (): string => join(getPpmDir(), "card-files");
 export const cardFilePath = (id: string): string => join(cardFilesDir(), `${id}.bin`);
 /** A smaller copy of a video made for Telegram's upload limit, kept beside the original. */
 export const cardFileTelegramCopyPath = (id: string): string => join(cardFilesDir(), `${id}.telegram.mp4`);
-/** The "Smooth" copy of a video (`card-file-smooth.ts`), and the mark saying why there is none. */
-export const cardFileSmoothPath = (id: string): string => join(cardFilesDir(), `${id}.smooth.mp4`);
-export const cardFileSmoothMarkerPath = (id: string): string => join(cardFilesDir(), `${id}.smooth.json`);
 const metaPath = (id: string): string => join(cardFilesDir(), `${id}.json`);
+/**
+ * Where Read puts a copy the editor may open, under the file's own name: in the chat uploads
+ * folder, the one part of the PPM directory the editor's file routes read
+ * (`fs-credential-path-guard.ts`).
+ */
+export const cardFileViewDir = (id: string): string => join(getUploadsDir(), "card-files", id);
 
 export class CardFileRefused extends Error {}
 
@@ -109,7 +118,7 @@ export async function storeCardFile(realPath: string, name: string, projectPath:
     }
   }
   const stored: StoredCardFile = {
-    id, name, size, kind, mime, sha256: hash.digest("hex"), projectPath, createdAt: new Date().toISOString(),
+    id, name, size, kind, mime, sha256: hash.digest("hex"), projectPath, createdAt: new Date().toISOString(), sourcePath: realPath,
   };
   await rename(part, cardFilePath(id));
   await writeFile(metaPath(id), JSON.stringify(stored));
@@ -147,9 +156,11 @@ export function readCardFileSync(id: string): StoredCardFile | null {
 /** Removes one copy (a report that was not filed); never throws. */
 export async function removeCardFile(id: string): Promise<void> {
   if (!CARD_FILE_ID_RE.test(id)) return;
-  for (const p of [cardFilePath(id), metaPath(id), cardFileTelegramCopyPath(id), cardFileSmoothPath(id), cardFileSmoothMarkerPath(id)]) {
+  for (const p of [cardFilePath(id), metaPath(id), cardFileTelegramCopyPath(id)]) {
     await rm(p, { force: true }).catch(() => {});
   }
+  // The copy Read opened in the editor, if any (`card-file-open.ts`).
+  await rm(cardFileViewDir(id), { recursive: true, force: true }).catch(() => {});
 }
 
 /** Deletes copies past their age, then the oldest past the total size; never throws. */
@@ -161,6 +172,12 @@ export async function pruneCardFiles(now = Date.now()): Promise<void> {
     if (name.endsWith(".part")) {
       const st = await stat(join(cardFilesDir(), name)).catch(() => null);
       if (st && now - st.mtimeMs > 60 * 60_000) await rm(join(cardFilesDir(), name), { force: true }).catch(() => {});
+      continue;
+    }
+    // What the card videos' "Smooth" copies left behind (`<id>.smooth.mp4`, its marker, a half-made
+    // copy, x264's pass logs): nothing makes or reads them any more.
+    if (/^[0-9a-f]{32}\.smooth\./.test(name)) {
+      await rm(join(cardFilesDir(), name), { force: true }).catch(() => {});
       continue;
     }
     const m = /^([0-9a-f]{32})\.bin$/.exec(name);

@@ -123,3 +123,21 @@ describe("sniffCardFile and telegramFilePlan", () => {
     expect(telegramFilePlan({ kind: "image", size: 80 * MB }, true).method).toBe("too_large");
   });
 });
+
+describe("pruneCardFiles", () => {
+  it("sweeps what the old video Smooth copies left behind, and keeps the cards' own files", async () => {
+    const { pruneCardFiles, cardFilesDir } = await import("../../../src/services/assistant-cards/card-files-store.ts");
+    const id = "e".repeat(32);
+    mkdirSync(cardFilesDir(), { recursive: true });
+    const left = [`${id}.smooth.mp4`, `${id}.smooth.json`, `${id}.smooth.mp4.part.mp4`, `${id}.smooth.mp4.passlog-0.log`];
+    for (const name of left) writeFileSync(join(cardFilesDir(), name), "x");
+    writeFileSync(join(cardFilesDir(), `${id}.bin`), "kept");
+    try {
+      await pruneCardFiles();
+      for (const name of left) expect(existsSync(join(cardFilesDir(), name))).toBe(false);
+      expect(existsSync(join(cardFilesDir(), `${id}.bin`))).toBe(true);
+    } finally {
+      await removeCardFile(id);
+    }
+  });
+});

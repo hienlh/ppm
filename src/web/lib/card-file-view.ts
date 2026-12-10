@@ -1,15 +1,9 @@
 /**
- * How a card file's tab (`card-file-tab.tsx`) shows one file on a report card, so nobody has to
- * download a file just to read it. Each mode is one of the editor's own viewers.
- *
- * Pictures, videos and PDFs keep the kind PPM sniffed from their bytes when it stored the copy.
- * Every other file is `other` and served as `application/octet-stream`. A workbook (`.xlsx`,
- * `.xlsm`) and a `.docx` are read by the server, as a project's are. Anything else is shown as
- * text when the name says it is text: Markdown rendered, a CSV as a table, code and any other text
- * in the read-only editor. HTML and SVG are shown as their source, never as a page, because a page
- * would run on PPM's origin. Nothing here trusts the name alone: text bytes must still decode as
- * UTF-8 with no NUL (`decodeCardText`), and the server refuses a workbook or document it cannot
- * read.
+ * Which files on a report card offer a view button, and what it says (Read, Play, View, Open). The
+ * view itself is an ordinary editor tab (`open-card-file.ts`), so the editor's own viewers draw
+ * every kind: pictures, videos and PDFs by the kind PPM sniffed from their bytes, workbooks and
+ * .docx files read by the server, Markdown, CSV, HTML (its preview sandboxed) and other text in
+ * the editor. A file too large for the editor to load is Download only.
  *
  * Kept free of React and stores so it runs under `bun:test`.
  */
@@ -31,12 +25,6 @@ export interface CardFileView {
 
 /** The largest text file the viewer reads into the page; larger ones are Download only. */
 export const CARD_TEXT_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
-/**
- * Text larger than this is shown plain, Markdown included: colouring 256 KB of code already
- * takes half a second, and the Markdown renderer's math pass grows faster than the text (a
- * 300 KB document with one `\(` held the page for 22 s).
- */
-export const CARD_TEXT_FORMAT_MAX_BYTES = 256 * 1024;
 
 /** The largest workbook or .docx the server reads for a preview (its `xlsx-sheet` and `docx-html` cap). */
 export const CARD_OFFICE_PREVIEW_MAX_BYTES = 50 * 1024 * 1024;
@@ -107,22 +95,4 @@ export function cardFileOpenLabel(mode: CardFileViewMode): string {
   if (mode === "markdown" || mode === "code" || mode === "sheet" || mode === "document") return "Read";
   if (mode === "pdf") return "View";
   return "Open";
-}
-
-/**
- * The bytes as text, or null when they are not: invalid UTF-8 or a NUL anywhere means a binary
- * file wearing a text name, which the viewer then refuses to show. A UTF-16 file is read as such
- * when it starts with its BOM (Windows PowerShell 5.1 writes `>` redirects that way). A leading
- * BOM is dropped.
- */
-export function decodeCardText(bytes: Uint8Array): string | null {
-  const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : "utf-8";
-  let text: string;
-  try {
-    text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
-  } catch {
-    return null;
-  }
-  if (text.includes("\u0000")) return null;
-  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }

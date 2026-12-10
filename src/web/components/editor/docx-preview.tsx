@@ -1,18 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { Loader2, FileWarning } from "@/lib/icons";
-import { api } from "@/lib/api-client";
-import { isPreviewFileChange, previewDocxHtmlUrl } from "@/lib/preview-file-urls";
+import { api, projectUrl } from "@/lib/api-client";
 import { sanitizeDocxHtml } from "@/components/shared/docx-html-sanitize";
 
 interface DocxPreviewProps {
   filePath: string;
   projectName?: string;
-  /** A report card's file instead of a path (`preview-file-urls.ts`). */
-  cardFileId?: string;
 }
 
 /** Preview .docx files by converting to HTML via mammoth on the backend */
-export function DocxPreview({ filePath, projectName, cardFileId }: DocxPreviewProps) {
+export function DocxPreview({ filePath, projectName }: DocxPreviewProps) {
   const [html, setHtml] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -25,8 +22,13 @@ export function DocxPreview({ filePath, projectName, cardFileId }: DocxPreviewPr
     setLoading(true);
     setError(null);
 
+    const isExternal = /^(\/|[A-Za-z]:[/\\])/.test(filePath);
+    const url = isExternal
+      ? `/api/fs/docx-html?path=${encodeURIComponent(filePath)}`
+      : `${projectUrl(projectName!)}/files/docx-html?path=${encodeURIComponent(filePath)}`;
+
     api
-      .get<{ html: string }>(previewDocxHtmlUrl({ filePath, projectName, cardFileId }))
+      .get<{ html: string }>(url)
       .then((data) => {
         setHtml(data.html);
         setLoading(false);
@@ -35,18 +37,24 @@ export function DocxPreview({ filePath, projectName, cardFileId }: DocxPreviewPr
         setError(err instanceof Error ? err.message : "Failed to convert docx");
         setLoading(false);
       });
-  }, [filePath, projectName, cardFileId]);
+  }, [filePath, projectName]);
 
   // Re-fetch on file change events
   useEffect(() => {
     const handler = (e: Event) => {
-      const ref = { filePath, projectName, cardFileId };
-      if (!isPreviewFileChange(ref, (e as CustomEvent).detail)) return;
-      api.get<{ html: string }>(previewDocxHtmlUrl(ref)).then((data) => setHtml(data.html)).catch(() => {});
+      const detail = (e as CustomEvent).detail;
+      if (detail.projectName !== projectName || detail.path !== filePath) return;
+
+      const isExternal = /^(\/|[A-Za-z]:[/\\])/.test(filePath);
+      const url = isExternal
+        ? `/api/fs/docx-html?path=${encodeURIComponent(filePath)}`
+        : `${projectUrl(projectName!)}/files/docx-html?path=${encodeURIComponent(filePath)}`;
+
+      api.get<{ html: string }>(url).then((data) => setHtml(data.html)).catch(() => {});
     };
     window.addEventListener("file:changed", handler);
     return () => window.removeEventListener("file:changed", handler);
-  }, [filePath, projectName, cardFileId]);
+  }, [filePath, projectName]);
 
   if (loading) {
     return (

@@ -2,8 +2,8 @@ import { Loader2, FileWarning } from "@/lib/icons";
 import { useBlobUrl } from "@/hooks/use-blob-url";
 import { ZoomableImage } from "@/components/media/zoomable-image";
 
-export function ImagePreview({ filePath, projectName, cardFileId }: { filePath: string; projectName?: string; cardFileId?: string }) {
-  const { blobUrl, error } = useBlobUrl(filePath, projectName ?? "", undefined, 0, cardFileId);
+export function ImagePreview({ filePath, projectName }: { filePath: string; projectName: string }) {
+  const { blobUrl, error } = useBlobUrl(filePath, projectName);
 
   if (error) {
     return (

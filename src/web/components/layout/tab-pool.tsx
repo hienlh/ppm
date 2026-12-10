@@ -63,7 +63,6 @@ export const TAB_COMPONENTS: Record<TabType, PreloadableComponent<{ metadata?: R
   assistant: lazyWithPreload(() => import("@/components/assistant/assistant-tab").then((m) => ({ default: m.AssistantTab }))),
   task: lazyWithPreload(() => import("@/components/ppm-tasks/task-tab").then((m) => ({ default: m.TaskTab }))),
   "org-rules": lazyWithPreload(() => import("@/components/org-rules/org-rules-tab").then((m) => ({ default: m.OrgRulesTab }))),
-  "card-file": lazyWithPreload(() => import("@/components/assistant/cards/card-file-tab").then((m) => ({ default: m.CardFileTab }))),
 };
 
 /** The tabs opened most, loaded first by `preloadWhenIdle`. */

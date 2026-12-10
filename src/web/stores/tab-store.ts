@@ -35,8 +35,7 @@ export type TabType =
   | "org-chart"
   | "assistant"
   | "task"
-  | "org-rules"
-  | "card-file";
+  | "org-rules";
 
 export interface Tab {
   id: string;
