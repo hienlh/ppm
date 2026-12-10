@@ -14,4 +14,4 @@ pub mod frames;
 pub mod host;
 pub mod proc;
 
-pub use host::{Config, HostError, HostState, QueryEvent, SdkHost, PROTOCOL, SDK_VERSION};
+pub use host::{host_ended_on_purpose, Config, HostError, HostState, QueryEvent, SdkHost, PROTOCOL, SDK_VERSION};

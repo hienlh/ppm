@@ -1093,3 +1093,13 @@ fn a_retried_prompt_goes_without_its_uuid_or_priority() {
     );
     assert_eq!(sent["uuid"], "q-1", "the frame kept for the turn is not changed");
 }
+
+/// ppm/109: PPM ending the SDK host on purpose is no error once the turn was answered (only background work or the
+/// CLI's own follow-up turn was left to read); a crash or hang, or a turn still being answered, is one.
+#[test]
+fn only_a_purposeful_host_end_after_the_answer_is_quiet() {
+    assert!(ends_without_error(true, true, false));
+    assert!(ends_without_error(true, false, true));
+    assert!(!ends_without_error(true, false, false), "mid-answer: the turn was cut");
+    assert!(!ends_without_error(false, true, true), "a crash or a hang is a failure");
+}

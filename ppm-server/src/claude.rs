@@ -400,8 +400,12 @@ impl Connection {
     pub(crate) fn open_host(open: crate::claude_host::Open) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Self>> + Send>> {
         Box::pin(async move {
             let (link, input, output) = crate::claude_host::open(open).await?;
-            Ok(Self::with(Proc::Host(link), ProviderInput::new(input), Box::new(output)))
+            Ok(Self::from_host(link, input, output))
         })
+    }
+
+    pub(crate) fn from_host(link: crate::claude_host::HostLink, input: tokio::io::DuplexStream, output: tokio::io::DuplexStream) -> Self {
+        Self::with(Proc::Host(link), ProviderInput::new(input), Box::new(output))
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -492,15 +496,35 @@ impl Connection {
         }
     }
 
+    /// The error for the end of the output, saying how the CLI went when that is known: its exit code or signal and
+    /// last stderr line, or why the SDK host stopped. Whether PPM itself ended it is `ended_on_purpose`.
+    async fn output_ended(&mut self) -> io::Error {
+        let said = match &mut self.proc {
+            Proc::Host(link) => match link.end_reason().await {
+                Some(Err(message)) => Some(message),
+                Some(Ok(())) => Some("Claude exited (exit 0) while its output was still being read".to_owned()),
+                None => None,
+            },
+            Proc::Cli { child, .. } => match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+                Ok(Ok(status)) => Some(describe_exit(status)),
+                _ => None,
+            },
+        };
+        io::Error::new(io::ErrorKind::UnexpectedEof, said.unwrap_or_else(|| "Claude closed its output".to_owned()))
+    }
+
+    /// The CLI's output ended because PPM ended the SDK host on purpose (an idle recycle, the server's shutdown), not
+    /// because anything failed. Only meaningful after `receive` returned the end of the output.
+    pub fn ended_on_purpose(&self) -> bool {
+        matches!(&self.proc, Proc::Host(link) if link.ended_on_purpose())
+    }
+
     async fn receive_frame(&mut self) -> io::Result<Value> {
         let bytes = &mut self.partial_frame;
         loop {
             let chunk = self.output.fill_buf().await?;
             if chunk.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Claude closed its output",
-                ));
+                return Err(self.output_ended().await);
             }
             let newline = chunk.iter().position(|b| *b == b'\n');
             let count = newline.unwrap_or(chunk.len());
@@ -651,6 +675,21 @@ impl Connection {
                 }
             }
         }
+    }
+}
+
+/// A CLI that went on its own, as its status says: the exit code, or the signal that ended it.
+fn describe_exit(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return format!("Claude was ended by signal {signal}");
+        }
+    }
+    match status.code() {
+        Some(code) => format!("Claude exited unexpectedly (exit {code})"),
+        None => "Claude exited unexpectedly".to_owned(),
     }
 }
 
