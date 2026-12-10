@@ -10,6 +10,7 @@ import type {
   OneShotResult,
   SendMessageOpts,
   UsageInfo,
+  LiveModeSwitch,
 } from "../provider.interface.ts";
 import { stderrReason, type ProviderProbeResult } from "../provider-probe.ts";
 import { configService } from "../../services/config.service.ts";
@@ -43,6 +44,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { CodexJsonRpcClient, CHAT_INITIALIZE_TIMEOUT_MS, CONTROL_REQUEST_TIMEOUT_MS, codexCommand } from "./codex-jsonrpc-client.ts";
 import { assistantTurnPolicy, isUncheckedBypass, permissionModeToCodex, type CodexPermission } from "./codex-permission-map.ts";
+import { atSafePoint, codexTurnPolicy, needsRespawnForMode, type CodexTurnPolicy } from "./codex-mode-switch.ts";
 import { hardLimitsInBypass } from "../../services/smart-approval/hard-limits-in-bypass.ts";
 import { codexAssistantApprovalAnswer } from "./codex-assistant-command-unwrap.ts";
 import { assistantMayActOnOwn, logAssistantDecision, recordAssistantAutoAllow } from "../../services/assistant/assistant-shell-decision.ts";
@@ -174,6 +176,8 @@ interface PendingApproval {
   questions?: unknown;
   /** Set for an MCP tool approval of an Assistant session, which is answered allow or deny. */
   mcpApproval?: CodexMcpApproval;
+  /** The tool call codex is waiting to have approved: it has not started (see `atSafePoint`). */
+  itemId?: string;
 }
 
 interface LiveSession {
@@ -204,6 +208,18 @@ interface LiveSession {
   assistant?: CodexAssistantSession;
   /** An ordinary session: the user's own MCP servers, set to ask so Smart approvals see each call. */
   promptUserServers?: string[];
+  /** A design session: its acceptEdits maps to the design profile (`permissionModeToCodex`). */
+  designSession?: boolean;
+  /** The policy every later `turn/start` names, once the chat's mode changed live (`codex-mode-switch.ts`). */
+  turnPolicy?: CodexTurnPolicy;
+  /** The root turn's tool calls that started and have not finished, by item id. */
+  runningTools?: Set<string>;
+  /** A new mode waits for the running turn to reach a safe point; `sent` once it was interrupted. */
+  modeStop?: { mode: string; sent: boolean };
+  /** The new mode changes the thread's MCP setup: respawn before the chat goes on. */
+  respawnForMode?: boolean;
+  /** An idle session's app-server is being replaced for a new mode: a message waits for it. */
+  respawning?: boolean;
   /** Commands an Assistant session ran with no card because PPM showed they only read, by item
    *  id: their results carry the badge. */
   autoApprovedItems?: Set<string>;
@@ -281,6 +297,12 @@ interface EventChannel {
   push(ev: ChatEvent): void;
   done(): void;
   iterator: AsyncGenerator<ChatEvent, void, undefined>;
+}
+
+/** The tool call an approval request is about, when codex names it. */
+function approvalItem(params: unknown): { itemId?: string } {
+  const itemId = (params as { itemId?: unknown } | null)?.itemId;
+  return typeof itemId === "string" && itemId ? { itemId } : {};
 }
 
 /** What a user message becomes on the wire, for `turn/start` and `turn/steer` alike.
@@ -553,7 +575,7 @@ export class CodexAppServerProvider implements AIProvider {
       if (priority === "now") this.interruptActiveTurn(live);
       return;
     }
-    if (live.checkingDailyGuard) {
+    if (live.checkingDailyGuard || live.respawning) {
       this.enqueueTurn(live, { message, opts, priority: opts?.priority ?? "next" });
       return;
     }
@@ -609,7 +631,7 @@ export class CodexAppServerProvider implements AIProvider {
       input,
       ...(turnModel ? { model: turnModel } : {}),
       ...(turnEffort ? { effort: turnEffort } : {}),
-      ...(turnPolicy ?? {}),
+      ...(turnPolicy ?? live.turnPolicy ?? {}),
       summary: thinkingEnabled ? "detailed" : "none",
     }).then((res) => {
       // Backup for the `turn/started` notification, which is what normally names
@@ -768,6 +790,91 @@ export class CodexAppServerProvider implements AIProvider {
     if (next) void this.startTurn(live, next.message, next.opts, next.replay);
   }
 
+  // ── Changing the mode of a live chat (`codex-mode-switch.ts`) ──
+
+  /**
+   * Put a new permission mode in force in the live app-server. Idle, the next turn starts in it.
+   * Mid-turn, the turn is stopped at the first safe point (no tool call running) and the chat goes
+   * on in the new mode (`continueInNewMode`). A PPM Assistant chat runs under its own policy.
+   */
+  async setLivePermissionMode(sessionId: string, mode: string): Promise<LiveModeSwitch> {
+    const live = this.live.get(sessionId);
+    if (!live || live.client.isClosed || !live.threadId) return { ok: false, reason: "no running app-server" };
+    if (live.assistant) return { ok: false, reason: "a PPM Assistant chat runs under its own policy" };
+    const permission = permissionModeToCodex(mode, { designSession: live.designSession, hardLimitsInBypass: hardLimitsInBypass() });
+    if (needsRespawnForMode(live.permission, permission)) live.respawnForMode = true;
+    live.permission = permission;
+    live.turnPolicy = codexTurnPolicy(permission);
+    if (!live.turnInFlight) {
+      if (live.respawnForMode) {
+        live.respawnForMode = false;
+        live.respawning = true;
+        try {
+          await this.respawnForNewMode(live);
+        } catch (e) {
+          log.error(`session=${live.threadId} respawn for the new mode failed: ${redactTruncate((e as Error)?.message, 200)}`);
+        } finally {
+          live.respawning = false;
+        }
+        // A message that arrived meanwhile waited for the new app-server.
+        if (!live.turnInFlight) {
+          const next = live.pendingTurns.shift();
+          if (next) void this.startTurn(live, next.message, next.opts, next.replay);
+        }
+      }
+      log.info(`session=${live.threadId} permission mode is now ${mode}; the next turn starts in it`);
+      return { ok: true, takesEffect: "next_turn" };
+    }
+    live.modeStop = { mode, sent: live.modeStop?.sent ?? false };
+    log.info(`session=${live.threadId} permission mode is now ${mode}; stopping the running turn at a safe point`);
+    this.stopAtSafePoint(live);
+    return { ok: true, takesEffect: "safe_point" };
+  }
+
+  /** Interrupt the running turn for a new mode once no tool call runs (`atSafePoint`). */
+  private stopAtSafePoint(live: LiveSession): void {
+    const stop = live.modeStop;
+    if (!stop || stop.sent || !live.turnInFlight || live.rotating || live.discardingTurn) return;
+    const waiting = new Set<string>();
+    for (const pending of live.pendingApprovals.values()) if (pending.itemId) waiting.add(pending.itemId);
+    if (!atSafePoint(live.runningTools ?? new Set(), waiting)) return;
+    stop.sent = true;
+    log.info(`session=${live.threadId} safe point reached: stopping the turn for mode ${stop.mode}`);
+    // A call still waiting for its card is declined with the turn; the chat asks again in the new mode.
+    this.declinePending(live);
+    this.interruptActiveTurn(live);
+  }
+
+  /**
+   * The turn a new mode waited for is over. When it was stopped for the mode, the chat goes on: a
+   * message the user queued opens the next turn, and with none PPM sends its own continue
+   * (`mode_continue`, after the turn's `done`). A turn that ended by itself first needs no continue.
+   * Either way the app-server is respawned first when the MCP setup has to change.
+   */
+  private async continueInNewMode(live: LiveSession): Promise<void> {
+    const stop = live.modeStop;
+    live.modeStop = undefined;
+    if (live.respawnForMode) {
+      live.respawnForMode = false;
+      try {
+        await this.respawnForNewMode(live);
+      } catch (e) {
+        log.error(`session=${live.threadId} respawn for the new mode failed: ${redactTruncate((e as Error)?.message, 200)}`);
+      }
+    }
+    const queued = live.pendingTurns.length > 0;
+    this.endTurn(live);
+    if (stop?.sent && !queued) live.channel.push({ type: "mode_continue", mode: stop.mode });
+  }
+
+  /** Respawn the app-server on the session's own account so the thread is resumed in the new mode's MCP setup. */
+  private async respawnForNewMode(live: LiveSession): Promise<void> {
+    const threadId = live.threadId;
+    if (!threadId) return;
+    const accountId = getSessionCodexAccount(threadId);
+    await this.respawnOn(live, threadId, accountId ? getCodexAccount(accountId) ?? null : null);
+  }
+
   // ── Usage-limit rotation ──
 
   /**
@@ -921,7 +1028,7 @@ export class CodexAppServerProvider implements AIProvider {
    * `rotating` is off again, and the inherited `onClose` would tear down the session that
    * had just been repaired.
    */
-  private async respawnOn(live: LiveSession, threadId: string, account: CodexAccount): Promise<void> {
+  private async respawnOn(live: LiveSession, threadId: string, account: CodexAccount | null): Promise<void> {
     // Validate before replacing the client or its account binding. A missing file
     // can mean inaccessible history, including on the first turn; it cannot justify
     // migrating an existing provider thread onto an empty conversation.
@@ -939,14 +1046,14 @@ export class CodexAppServerProvider implements AIProvider {
 
     // Locate history while the outgoing account is still bound, so its current
     // transcript wins. Then bind the account that will receive the localized copy.
-    setSessionCodexAccount(threadId, account.id);
+    if (account) setSessionCodexAccount(threadId, account.id);
 
     const client = new CodexJsonRpcClient();
     client.onNotification((n) => this.handleNotification(live, n));
     client.onServerRequest((r) => this.handleServerRequest(live, r));
     client.onClose(() => this.handleClose(live));
-    const codexHome = live.assistant ? assistantSpawnHome(account.home) : account.home;
-    client.start({ cwd: live.cwd, codexHome, loginHome: account.home, env: { ...liveMcpEnv(live), ...(live.assistant ? assistantShellEnv() : {}) }, purpose: "chat" });
+    const codexHome = live.assistant ? assistantSpawnHome(account?.home) : account?.home;
+    client.start({ cwd: live.cwd, codexHome, loginHome: account?.home ?? null, env: { ...liveMcpEnv(live), ...(live.assistant ? assistantShellEnv() : {}) }, purpose: "chat" });
     live.client = client;
 
     await client.request("initialize", { clientInfo: CLIENT_INFO, capabilities: CAPABILITIES }, CHAT_INITIALIZE_TIMEOUT_MS);
@@ -1048,7 +1155,8 @@ export class CodexAppServerProvider implements AIProvider {
       assistant: assistant ? { mcp: opts?.assistantMcp, servers: opts?.assistantMcpServers } : undefined,
       pendingApprovals: new Map(), answeredCodexIds: new Set(),
       history: [], transcript: [], currentAssistant: "", currentEvents: [], turnText: newCodexTurnText(),
-      pendingTurns: [], subagentThreadIds: new Set(),
+      pendingTurns: [], subagentThreadIds: new Set(), runningTools: new Set(),
+      designSession: !!opts?.designSession && !assistant,
     };
     this.live.set(sessionId, live);
 
@@ -1199,6 +1307,8 @@ export class CodexAppServerProvider implements AIProvider {
         nested = { ...nested, autoApproved: "readonly" };
       }
       live.channel.push(nested);
+      if (!isChild && nested.type === "tool_use" && typeof nested.toolUseId === "string") (live.runningTools ??= new Set()).add(nested.toolUseId);
+      if (!isChild && nested.type === "tool_result" && typeof nested.toolUseId === "string") live.runningTools?.delete(nested.toolUseId);
       // Accumulate tool calls into the turn so getMessages (live) keeps them.
       if ((!isChild || live.turnInFlight) && (nested.type === "tool_use" || nested.type === "tool_result")) live.currentEvents.push(nested);
       if (nested.type === "tool_use" && nested.tool === "Agent" && typeof nested.toolUseId === "string"
@@ -1219,8 +1329,12 @@ export class CodexAppServerProvider implements AIProvider {
       }
       live.currentAssistant = "";
       live.currentEvents = [];
-      this.endTurn(live);
+      live.runningTools?.clear();
+      if (live.modeStop || live.respawnForMode) void this.continueInNewMode(live);
+      else this.endTurn(live);
     }
+    // A tool call that just finished may be the safe point a new mode waits for.
+    if (!isChild && notif.method === "item/completed") this.stopAtSafePoint(live);
     if (!isChild && notif.method === "turn/started") {
       // Codex is the authority on whether the thread is busy — take the flag from
       // it rather than only from what this side believes it started.
@@ -1330,8 +1444,9 @@ export class CodexAppServerProvider implements AIProvider {
     const mcpApproval = codexMcpApproval(method, req.params);
     if (mcpApproval) {
       const ppmReqId = crypto.randomUUID();
-      live.pendingApprovals.set(ppmReqId, { codexId: req.id, method, mcpApproval });
+      live.pendingApprovals.set(ppmReqId, { codexId: req.id, method, mcpApproval, ...approvalItem(req.params) });
       live.channel.push({ type: "approval_request", requestId: ppmReqId, tool: mcpApproval.tool, input: redactFields(mcpApproval.input) });
+      this.stopAtSafePoint(live);
       return;
     }
     if (live.assistant && isApprovalMethod(method)) {
@@ -1340,8 +1455,9 @@ export class CodexAppServerProvider implements AIProvider {
     }
     if (isApprovalMethod(method)) {
       const ppmReqId = crypto.randomUUID();
-      live.pendingApprovals.set(ppmReqId, { codexId: req.id, method });
+      live.pendingApprovals.set(ppmReqId, { codexId: req.id, method, ...approvalItem(req.params) });
       live.channel.push({ type: "approval_request", requestId: ppmReqId, tool: approvalToolLabel(method, req.params), input: approvalInput(method, req.params) });
+      this.stopAtSafePoint(live);
       return;
     }
     if (method === "item/tool/requestUserInput") {

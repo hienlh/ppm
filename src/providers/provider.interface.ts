@@ -13,4 +13,5 @@ export type {
   OneShotInput,
   OneShotResult,
   ModelOption,
+  LiveModeSwitch,
 } from "../types/chat.ts";

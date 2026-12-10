@@ -15,21 +15,65 @@ const fileWrite = async () => ({});
 const shellCommand = async () => ({});
 
 describe("buildToolHooks", () => {
-  test("bypass mode gets the file-write and shell hooks, before and after the tool, and no permission hook", () => {
-    const shell = { matcher: SHELL_TOOLS_MATCHER, hooks: [shellCommand] };
-    const write = { matcher: FILE_WRITE_TOOLS_MATCHER, hooks: [fileWrite] };
-    expect(buildToolHooks({ isBypass: true, preToolUse, fileWrite, shellCommand })).toEqual({
-      PreToolUse: [write, shell],
-      PostToolUse: [shell, write],
-      PostToolUseFailure: [shell, write],
+  test("bypass mode runs the file-write and shell captures from the one hook, with no permission check", async () => {
+    const log: string[] = [];
+    const hooks = buildToolHooks({
+      bypass: () => true,
+      preToolUse: async () => { log.push("permission"); return {}; },
+      fileWrite: async (input: { tool_name: string }) => { log.push(`write:${input.tool_name}`); return {}; },
+      shellCommand: async (input: { tool_name: string }) => { log.push(`shell:${input.tool_name}`); return {}; },
     });
+    expect(hooks.PreToolUse.map((m) => m.matcher)).toEqual([".*"]);
+    expect(hooks.PostToolUse).toEqual([{ matcher: SHELL_TOOLS_MATCHER, hooks: [expect.any(Function)] }, { matcher: FILE_WRITE_TOOLS_MATCHER, hooks: [expect.any(Function)] }]);
+    const gate = hooks.PreToolUse[0]!.hooks[0]!;
+    expect(await gate({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: "t1", tool_input: { command: "ls" } })).toEqual({});
+    expect(await gate({ hook_event_name: "PreToolUse", tool_name: "Edit", tool_use_id: "t2", tool_input: { file_path: "/p/a.ts" } })).toEqual({});
+    expect(await gate({ hook_event_name: "PreToolUse", tool_name: "Read", tool_use_id: "t3", tool_input: { file_path: "/p/a.ts" } })).toEqual({});
+    expect(log).toEqual(["shell:Bash", "write:Edit"]);
+  });
+
+  test("the chain follows the mode on every call, so a mode changed while the CLI runs decides the next call", async () => {
+    const log: string[] = [];
+    let bypass = false;
+    const hooks = buildToolHooks({
+      bypass: () => bypass,
+      preToolUse: async () => { log.push("permission"); return preToolUseDecision("allow"); },
+      fileWrite: async () => ({}),
+      shellCommand: async () => { log.push("shell"); return {}; },
+    });
+    const gate = hooks.PreToolUse[0]!.hooks[0]!;
+    const bash = { hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: "t1", tool_input: { command: "ls" } };
+    await gate(bash);
+    bypass = true;
+    await gate(bash);
+    bypass = false;
+    await gate(bash);
+    expect(log).toEqual(["permission", "shell", "shell", "permission", "shell"]);
+  });
+
+  test("in bypass, the always-ask limit check comes first, and a call it refuses records nothing", async () => {
+    const log: string[] = [];
+    let verdict: unknown = {};
+    const hooks = buildToolHooks({
+      bypass: () => true,
+      preToolUse: async () => ({}),
+      fileWrite: async () => { log.push("write"); return {}; },
+      shellCommand: async () => { log.push("shell"); return {}; },
+      hardLimit: async () => { log.push("limit"); return verdict; },
+    });
+    const gate = hooks.PreToolUse[0]!.hooks[0]!;
+    const bash = { hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: "t1", tool_input: { command: "npm publish" } };
+    expect(await gate(bash)).toEqual({});
+    verdict = preToolUseDecision("deny", "User denied tool execution");
+    expect(await gate(bash)).toBe(verdict);
+    expect(log).toEqual(["limit", "shell", "limit"]);
   });
 
   test("other modes run the shell and file-write hooks from the permission hook, once the call is allowed", async () => {
     const log: string[] = [];
     let verdict: unknown = preToolUseDecision("allow");
     const hooks = buildToolHooks({
-      isBypass: false,
+      bypass: () => false,
       preToolUse: async (input: { tool_name: string }) => { log.push(`permission:${input.tool_name}`); return verdict; },
       fileWrite: async (input: { tool_name: string }) => { log.push(`write:${input.tool_name}`); return {}; },
       shellCommand: async (input: { tool_name: string }) => { log.push(`shell:${input.tool_name}`); return {}; },

@@ -21,7 +21,7 @@ export async function applySmartApprovalsUpgrade(): Promise<{ movedChats: number
   const { applyChatPermissionMode } = await import("../../server/ws/chat.ts");
   for (const id of ids) {
     try {
-      applyChatPermissionMode(id, "acceptEdits");
+      await applyChatPermissionMode(id, "acceptEdits");
     } catch (e) {
       log.warn(`session=${id} could not be moved to Smart: ${(e as Error).message}`);
     }

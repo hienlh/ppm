@@ -21,6 +21,15 @@ describe("session_set_mode's card", () => {
     expect(ppmToolIcon("ppm_sessions:session_set_mode")).toBe("mode");
   });
 
+  it("badges a change that waits: a pause for a Codex chat, the next turn for the fallback; none when it applied at once", () => {
+    const badge = (takes_effect: string) => ppmToolSummary(TOOL, { session_id: "s-3", mode: "plan" }, {
+      output: blocks(JSON.stringify({ ok: true, session_id: "s-3", title: "Fix", from: "acceptEdits", to: "plan", changed: true, takes_effect })), isError: false,
+    })?.badge;
+    expect(badge("now")).toBeUndefined();
+    expect(badge("after_pause")).toBe("after a pause");
+    expect(badge("next_turn")).toBe("next turn");
+  });
+
   it("says when Bypass was already allowed for the project", () => {
     const answer = JSON.stringify({ ok: true, session_id: "s-2", title: "Docs", from: "default", to: "bypassPermissions", changed: true, approved_by_user: false, bypass_allowed_for_project: true });
     expect(ppmToolSummary(TOOL, { session_id: "s-2", mode: "bypassPermissions" }, { output: blocks(answer), isError: false })?.detail)

@@ -1911,6 +1911,15 @@ export function useChat(
     [send, markApprovalAnswered],
   );
 
+  /**
+   * The mode picker's choice, sent at once: the chat takes it now, a running turn included, rather
+   * than with the next message. A socket that is down drops it, and the next message carries the
+   * mode as before.
+   */
+  const sendPermissionMode = useCallback((mode: string) => {
+    send(JSON.stringify({ type: "set_permission_mode", mode }));
+  }, [send]);
+
   const cancelStreaming = useCallback(() => {
     attemptRef.current?.fail();
     if (phaseRef.current === "idle") return;
@@ -2180,6 +2189,7 @@ export function useChat(
     suggestion,
     sendSuggestionFeedback,
     respondToApproval,
+    sendPermissionMode,
     cancelStreaming,
     reconnect,
     refetchMessages,

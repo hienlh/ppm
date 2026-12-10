@@ -68,13 +68,17 @@ describe("hard-limit waivers", () => {
 
 describe("Claude's hooks", () => {
   const noop = async () => ({});
-  const hardLimit = async () => ({ hookSpecificOutput: { hookEventName: "PreToolUse" } });
-  it("adds the hard-limit check to Bypass after the hooks it already ran, and nowhere else", () => {
-    const bypass = buildToolHooks({ isBypass: true, preToolUse: noop, fileWrite: noop, shellCommand: noop, hardLimit });
-    expect(bypass.PreToolUse).toHaveLength(3);
-    expect(bypass.PreToolUse[2]).toMatchObject({ matcher: ".*", hooks: [hardLimit] });
-    const ask = buildToolHooks({ isBypass: false, preToolUse: noop, fileWrite: noop, shellCommand: noop });
-    expect(ask.PreToolUse).toHaveLength(1);
+  it("runs the hard-limit check in Bypass only, from the one hook every mode shares", async () => {
+    const asked: string[] = [];
+    const limit = async () => { asked.push("limit"); return { hookSpecificOutput: { hookEventName: "PreToolUse" } }; };
+    let isBypass = true;
+    const hooks = buildToolHooks({ bypass: () => isBypass, preToolUse: async () => { asked.push("permission"); return {}; }, fileWrite: noop, shellCommand: noop, hardLimit: limit });
+    expect(hooks.PreToolUse).toHaveLength(1);
+    const call = { hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: "t1", tool_input: { command: "ls" } };
+    await hooks.PreToolUse[0]!.hooks[0]!(call);
+    isBypass = false;
+    await hooks.PreToolUse[0]!.hooks[0]!(call);
+    expect(asked).toEqual(["limit", "permission"]);
   });
 });
 

@@ -60,7 +60,7 @@ describe("chat permission mode rules", () => {
 });
 
 /** A chat world for the core: one chat whose mode the card may move while it is open. */
-function core(opts: { mode: string; answer?: CollabApprovalOutcome; moveTo?: string; bypassAllowed?: boolean }) {
+function core(opts: { mode: string; answer?: CollabApprovalOutcome; moveTo?: string; bypassAllowed?: boolean; live?: "next_tool_call" | "safe_point" }) {
   let mode = opts.mode;
   let bypassAllowed = opts.bypassAllowed ?? false;
   const asked: Array<{ askIn: string; input: SessionCollabModeApproval }> = [];
@@ -73,10 +73,10 @@ function core(opts: { mode: string; answer?: CollabApprovalOutcome; moveTo?: str
       if (opts.moveTo) mode = opts.moveTo;
       return opts.answer ?? { allowed: true, answer: "allow_once" };
     },
-    apply: (sessionId, next) => {
+    apply: async (sessionId, next) => {
       applied.push(next);
       mode = next;
-      return { sessionId, restart: "after-turn" };
+      return opts.live ? { sessionId, restart: "none", live: opts.live } : { sessionId, restart: "after-turn" };
     },
     bypassAllowed: () => bypassAllowed,
     recordBypassAllowed: (target) => { recorded.push(target.projectName); bypassAllowed = true; },
@@ -94,6 +94,14 @@ describe("changing one chat's mode", () => {
     expect(w.asked).toEqual([]);
     expect(w.applied).toEqual(["plan"]);
     expect(describeModeChange(r, "Fix the build")).toContain("applies from its next turn");
+  });
+
+  it("says the change took effect in the running turn when the subprocess took it live", async () => {
+    const claude = await changeChatMode(core({ mode: "acceptEdits", live: "next_tool_call" }).env, { target: TARGET, mode: "plan", askedBy: "manager", askIn: "manager-1" });
+    expect(claude).toMatchObject({ ok: true, changed: true, restart: "none", live: "next_tool_call" });
+    expect(describeModeChange(claude, "Fix the build")).toContain("next step, in the running turn too");
+    const codex = await changeChatMode(core({ mode: "acceptEdits", live: "safe_point" }).env, { target: TARGET, mode: "plan", askedBy: "manager", askIn: "manager-1" });
+    expect(describeModeChange(codex, "Fix the build")).toContain("stops between two steps");
   });
 
   it("raises only after the user allows the card, which names both modes and warns about Bypass", async () => {
@@ -271,6 +279,15 @@ describe("session_set_mode", () => {
     expect(JSON.parse(textOf(r))).toMatchObject({ ok: true, changed: true, to: "plan", project: "other" });
     const bad = await sessionSetModeTool(w.env, w.callerOf("assistant"), { session_id: WORKER, mode: "root" }, signal(), w.deps);
     expect(bad.isError).toBe(true);
+  });
+
+  it("tells the caller when the change applies", async () => {
+    for (const [live, expected] of [["next_tool_call", "now"], ["safe_point", "after_pause"], [undefined, "next_message"]] as const) {
+      const w = world({ workerMode: "bypassPermissions" });
+      w.deps.change.apply = (id: string, mode: string) => ({ sessionId: id, restart: "none" as const, ...(live ? { live } : {}), mode });
+      const r = await sessionSetModeTool(w.env, w.callerOf(MANAGER), { session_id: WORKER, mode: "plan" }, signal(), w.deps);
+      expect(JSON.parse(textOf(r)).takes_effect).toBe(expected);
+    }
   });
 
   it("lets a manager change its own mode", async () => {

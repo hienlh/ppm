@@ -20,8 +20,10 @@ import type { ApprovalSummary } from "../../shared/assistant-approval.ts";
  *   their mode is decided by their policy, not by a stored mode.
  *
  * Where the new mode takes effect is up to the chat socket (`applyChatPermissionMode`): stored at
- * once, and a live subprocess is restarted at its first idle moment, so a turn already running
- * finishes in the mode it started in.
+ * once, and a live subprocess takes it at once, its running turn included — Claude from the turn's
+ * next tool call, Codex after a pause between two tool calls (never mid-command), when PPM then
+ * continues the chat. A subprocess that cannot switch is restarted at its first idle moment instead,
+ * and its running turn finishes in the old mode.
  */
 
 export type ChatModeAskedBy = "assistant" | "manager" | "cli";
@@ -45,11 +47,19 @@ export interface ChatModeChangeEnv {
   /** Shows the card in `askIn`'s chat and waits for the user's answer. */
   approve(askIn: string, input: SessionCollabModeApproval, signal?: AbortSignal): Promise<CollabApprovalOutcome>;
   /** Stores the mode and puts it in force (`applyChatPermissionMode`). */
-  apply(sessionId: string, mode: ChatPermissionMode): { sessionId: string; restart: "none" | "now" | "after-turn" };
+  apply(sessionId: string, mode: ChatPermissionMode): Promise<AppliedMode> | AppliedMode;
   /** Whether the user already allowed Bypass for the target's project. Absent: never. */
   bypassAllowed?(target: ChatModeTarget): boolean;
   /** Records that the user allowed Bypass for the target's project, after its card. */
   recordBypassAllowed?(target: ChatModeTarget): void;
+}
+
+/** Where the mode took effect, as the chat socket put it in force (`AppliedChatMode`). */
+export interface AppliedMode {
+  sessionId: string;
+  restart: "none" | "now" | "after-turn";
+  /** The running subprocess took it without a restart: from its next tool call, or after a pause between two. */
+  live?: "next_tool_call" | "safe_point" | "next_turn";
 }
 
 export interface ChatModeChangeRequest {
@@ -70,6 +80,7 @@ export type ChatModeChangeResult =
     /** Who allowed it: nobody needed to (a lower), the user on this card, or the project's Bypass approval. */
     allowedBy: "none" | "card" | "project";
     restart: "none" | "now" | "after-turn";
+    live?: "next_tool_call" | "safe_point" | "next_turn";
   }
   | { ok: false; refusal: "assistant_session" | "bound" | "not_allowed"; message: string; from?: string; to?: string };
 
@@ -84,6 +95,8 @@ const BYPASS_FOR_PROJECT = (project: string): string =>
   `Chats in ${project} can be moved to Bypass without asking again. Revoke it in the project's menu → Permissions.`;
 const BYPASS_WARNING = "Bypass runs every tool without asking: whatever this chat does next will not ask you first.";
 const REASON_MAX = 500;
+/** When an allowed change applies, as the card states it. */
+const TAKES_EFFECT = "At once, a running turn included: from its next step (a Codex chat pauses between two steps, never mid-command, and goes on)";
 
 /** What the raise card shows, built from what the server checked. */
 export function modeChangeSummary(req: ChatModeChangeRequest, from: string): ApprovalSummary {
@@ -97,7 +110,7 @@ export function modeChangeSummary(req: ChatModeChangeRequest, from: string): App
       { label: "Now", value: label(from) },
       { label: "After", value: label(mode) },
       { label: "Asked by", value: ASKER[req.askedBy] },
-      { label: "Takes effect", value: "From the chat's next turn; a turn already running finishes in its current mode" },
+      { label: "Takes effect", value: TAKES_EFFECT },
       ...(mode === "bypassPermissions" ? [{ label: "After this", value: BYPASS_FOR_PROJECT(target.projectName) }] : []),
     ],
     ...(reason ? { body: { label: "Why", text: reason, format: "text" as const } } : {}),
@@ -138,19 +151,26 @@ export async function changeChatMode(env: ChatModeChangeEnv, req: ChatModeChange
   }
   // The card said allowing it covers the project's chats from then on.
   if (allowedBy === "card" && mode === "bypassPermissions") env.recordBypassAllowed?.(target);
-  const applied = env.apply(target.sessionId, mode);
-  return { ok: true, changed: true, sessionId: applied.sessionId, from, to: mode, raised, allowedBy, restart: applied.restart };
+  const applied = await env.apply(target.sessionId, mode);
+  return {
+    ok: true, changed: true, sessionId: applied.sessionId, from, to: mode, raised, allowedBy, restart: applied.restart,
+    ...(applied.live ? { live: applied.live } : {}),
+  };
 }
 
 /** One line saying what happened, for the AI's tool result and the command's output. */
 export function describeModeChange(result: ChatModeChangeResult, title: string): string {
   if (!result.ok) return result.message;
   if (!result.changed) return `"${title}" already runs in ${label(result.mode)}; nothing changed.`;
-  const when = result.restart === "after-turn"
-    ? "Its running turn finishes in the old mode; the new one applies from its next turn."
-    : result.restart === "now"
-      ? "Its idle session was restarted, so its next message starts in the new mode."
-      : "Its next message starts in the new mode.";
+  const when = result.live === "next_tool_call"
+    ? "It applies at once: the chat's next step, in the running turn too, runs in the new mode."
+    : result.live === "safe_point"
+      ? "It applies at once: the running turn stops between two steps (never mid-command) and PPM continues the chat in the new mode."
+      : result.restart === "after-turn"
+        ? "Its running turn finishes in the old mode; the new one applies from its next turn."
+        : result.restart === "now"
+          ? "Its idle session was restarted, so its next message starts in the new mode."
+          : "Its next message starts in the new mode.";
   const who = result.allowedBy === "card" ? " (the user allowed it)"
     : result.allowedBy === "project" ? " (the user had allowed Bypass for this project)" : "";
   return `"${title}" changed from ${label(result.from)} to ${label(result.to)}${who}. ${when}`;

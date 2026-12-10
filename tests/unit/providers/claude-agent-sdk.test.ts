@@ -484,6 +484,87 @@ describe("ClaudeAgentSdkProvider", () => {
       }
     });
 
+    describe("a mode changed while the CLI runs", () => {
+      /** A CLI that stays up until released, answering `setPermissionMode` with `answer`. */
+      function heldCli(answer: () => Promise<void>) {
+        let release!: () => void;
+        const held = new Promise<void>((r) => (release = r));
+        const setPermissionMode = mock((_mode: string) => answer());
+        const q: any = {
+          setPermissionMode,
+          close() { release(); },
+          [Symbol.asyncIterator]() { return this; },
+          async next() { await held; return { done: true, value: undefined }; },
+        };
+        return { q, setPermissionMode, release };
+      }
+      /** Run a turn in `mode` on a held CLI; resolves once the CLI was spawned. */
+      async function runningTurn(cli: ReturnType<typeof heldCli>, mode: string, extra: Record<string, unknown> = {}) {
+        mockQueryFn.mockReturnValue(cli.q);
+        const session = await provider.createSession({ projectPath: "/tmp/my-project" });
+        const done = (async () => { for await (const _ of provider.sendMessage(session.id, "hi", { permissionMode: mode, ...extra })) { /* consume */ } })();
+        for (let i = 0; i < 100 && mockQueryFn.mock.calls.length === 0; i++) await Bun.sleep(5);
+        return { sessionId: session.id, opts: mockQueryFn.mock.calls[0]![0].options, done };
+      }
+      const pending = () => (provider as any).pendingApprovals as Map<string, unknown>;
+      /** A Bash call through the permission hook; whether it was put to PPM's approval pipeline. */
+      async function asks(opts: any, id: string): Promise<boolean> {
+        const before = new Set(pending().keys());
+        const verdict = permissionHook(opts)({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: id, tool_input: { command: "bun -e 1" }, cwd: "/tmp/my-project" });
+        await Bun.sleep(30);
+        const requestId = [...pending().keys()].find((k) => !before.has(k));
+        if (requestId) provider.resolveApproval(requestId, true);
+        await verdict;
+        return !!requestId;
+      }
+
+      it("switches the running CLI and decides the next tool call in the new mode, both ways", async () => {
+        const cli = heldCli(async () => {});
+        const { sessionId, opts, done } = await runningTurn(cli, "acceptEdits");
+        try {
+          // Started so that Bypass can be reached later; nothing is bypassed until then.
+          expect(opts.allowDangerouslySkipPermissions).toBe(true);
+          expect(opts.permissionMode).toBe("acceptEdits");
+          expect(await asks(opts, "t1")).toBe(true);
+          expect(await provider.setLivePermissionMode(sessionId, "bypassPermissions")).toEqual({ ok: true, takesEffect: "next_tool_call" });
+          expect(cli.setPermissionMode).toHaveBeenCalledWith("bypassPermissions");
+          expect(await asks(opts, "t2")).toBe(false);
+          expect(await provider.setLivePermissionMode(sessionId, "default")).toEqual({ ok: true, takesEffect: "next_tool_call" });
+          expect(await asks(opts, "t3")).toBe(true);
+        } finally {
+          cli.release();
+          await done;
+        }
+      });
+
+      it("keeps the old mode when the CLI refuses the switch", async () => {
+        const cli = heldCli(() => Promise.reject(new Error("Cannot set permission mode")));
+        const { sessionId, opts, done } = await runningTurn(cli, "acceptEdits");
+        try {
+          const result = await provider.setLivePermissionMode(sessionId, "bypassPermissions");
+          expect(result.ok).toBe(false);
+          expect(await asks(opts, "t1")).toBe(true);
+        } finally {
+          cli.release();
+          await done;
+        }
+      });
+
+      it("never switches a session whose mode is its policy's, and has nothing to switch once the CLI is gone", async () => {
+        const cli = heldCli(async () => {});
+        const { sessionId, opts, done } = await runningTurn(cli, "acceptEdits", { extensionToolPolicy: { tools: {} } });
+        try {
+          expect(opts.allowDangerouslySkipPermissions).toBe(false);
+          expect((await provider.setLivePermissionMode(sessionId, "bypassPermissions")).ok).toBe(false);
+          expect(cli.setPermissionMode).not.toHaveBeenCalled();
+        } finally {
+          cli.release();
+          await done;
+        }
+        expect((await provider.setLivePermissionMode(sessionId, "bypassPermissions")).ok).toBe(false);
+      });
+    });
+
     it("keeps an ordinary non-bypass session's pre-approved tools and hook", async () => {
       mockQueryFn.mockReturnValue(createMockQueryIterator([{ type: "result" }]));
       const session = await provider.createSession({ projectPath: "/tmp/my-project" });
@@ -506,10 +587,10 @@ describe("ClaudeAgentSdkProvider", () => {
         sessionId = session.id;
         for await (const _ of provider.sendMessage(session.id, "hi", { permissionMode: "bypassPermissions" })) { /* consume */ }
         const opts = mockQueryFn.mock.calls[0]![0].options;
-        // Bypass mode spawns no permission hook: the file-write hook comes first, then the shell one.
-        // With "Always-ask limits also in Bypass" off (the default) nothing else: Bypass asks nothing.
-        expect(opts.hooks.PreToolUse.map((m: { matcher: string }) => m.matcher)).toEqual(["Write|Edit|MultiEdit|NotebookEdit", "Bash|PowerShell"]);
-        const fileWrite = opts.hooks.PreToolUse[0].hooks[0];
+        // One hook for every call, which in bypass only captures: the mode can change while the
+        // CLI runs, so the CLI is spawned with the hook every mode needs.
+        expect(opts.hooks.PreToolUse.map((m: { matcher: string }) => m.matcher)).toEqual([".*"]);
+        const fileWrite = permissionHook(opts);
         expect(await fileWrite({ tool_name: "Edit", tool_input: { file_path: `${dir}/a.ts` }, cwd: dir })).toEqual({});
         await Bun.write(`${dir}/a.ts`, "after\n");
         await fileWrite({ tool_name: "Edit", tool_input: { file_path: `${dir}/a.ts` }, cwd: dir });
@@ -530,8 +611,8 @@ describe("ClaudeAgentSdkProvider", () => {
         const session = await provider.createSession({ projectPath: dir });
         for await (const _ of provider.sendMessage(session.id, "hi", { permissionMode: "bypassPermissions" })) { /* consume */ }
         const opts = mockQueryFn.mock.calls.at(-1)![0].options;
-        expect(opts.hooks.PreToolUse.map((m: { matcher: string }) => m.matcher)).toEqual(["Write|Edit|MultiEdit|NotebookEdit", "Bash|PowerShell", ".*"]);
-        const limits = opts.hooks.PreToolUse[2].hooks[0];
+        expect(opts.hooks.PreToolUse.map((m: { matcher: string }) => m.matcher)).toEqual([".*"]);
+        const limits = permissionHook(opts);
         // A read-only call passes the hook without a card.
         expect(await limits({ tool_name: "Read", tool_input: { file_path: `${dir}/a.ts` }, cwd: dir })).toEqual({});
         // Turned off while the chat runs: even a release passes, with no card.
@@ -557,13 +638,13 @@ describe("ClaudeAgentSdkProvider", () => {
           provider.ensureProjectPath(sessionId, dir);
           for await (const _ of provider.sendMessage(sessionId, "hi", { permissionMode: "bypassPermissions" })) { /* consume */ }
           expect(getSessionProjectPath(sessionId)).toBeNull();
-          return mockQueryFn.mock.calls[0]![0].options.hooks.PreToolUse;
+          return permissionHook(mockQueryFn.mock.calls[0]![0].options);
         };
         const [byEdit, byShell] = sessions as [string, string];
         // The review's routes answer for each in this project from then on, and only in this one.
-        await (await turn(byEdit))[0].hooks[0]({ hook_event_name: "PreToolUse", tool_name: "Edit", tool_use_id: "toolu_1", tool_input: { file_path: `${dir}/a.ts` }, cwd: dir });
+        await (await turn(byEdit))({ hook_event_name: "PreToolUse", tool_name: "Edit", tool_use_id: "toolu_1", tool_input: { file_path: `${dir}/a.ts` }, cwd: dir });
         expect(getSessionProjectPath(byEdit)).toBe(dir);
-        await (await turn(byShell))[1].hooks[0]({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: "toolu_2", tool_input: { command: "ls" }, cwd: dir });
+        await (await turn(byShell))({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: "toolu_2", tool_input: { command: "ls" }, cwd: dir });
         expect(getSessionProjectPath(byShell)).toBe(dir);
       } finally {
         for (const id of sessions) deleteSessionBaselines(id);
@@ -625,7 +706,9 @@ describe("ClaudeAgentSdkProvider", () => {
         sessionId = session.id;
         for await (const _ of provider.sendMessage(session.id, "hi", { permissionMode: "bypassPermissions" })) { /* consume */ }
         const opts = mockQueryFn.mock.calls[0]![0].options;
-        const writes = (event: string) => opts.hooks[event].find((m: { matcher: string }) => m.matcher === "Write|Edit|MultiEdit|NotebookEdit").hooks[0];
+        const writes = (event: string) => event === "PreToolUse"
+          ? permissionHook(opts)
+          : opts.hooks[event].find((m: { matcher: string }) => m.matcher === "Write|Edit|MultiEdit|NotebookEdit").hooks[0];
         const call = { tool_name: "Edit", tool_use_id: "toolu_edit", tool_input: { file_path: `${dir}/a.ts` }, cwd: dir };
         expect(await writes("PreToolUse")({ ...call, hook_event_name: "PreToolUse" })).toEqual({});
         await Bun.write(`${dir}/a.ts`, "after\n");
@@ -654,7 +737,7 @@ describe("ClaudeAgentSdkProvider", () => {
         sessionId = session.id;
         for await (const _ of provider.sendMessage(session.id, "hi", { permissionMode: "bypassPermissions" })) { /* consume */ }
         const opts = mockQueryFn.mock.calls[0]![0].options;
-        const before = opts.hooks.PreToolUse.find((m: { matcher: string }) => m.matcher === "Bash|PowerShell").hooks[0];
+        const before = permissionHook(opts);
         const after = opts.hooks.PostToolUse[0].hooks[0];
         const call = { tool_name: "Bash", tool_use_id: "toolu_shell", tool_input: { command: "printf 'x\\n' >> a.txt" }, cwd: dir };
         expect(await before({ ...call, hook_event_name: "PreToolUse" })).toEqual({});

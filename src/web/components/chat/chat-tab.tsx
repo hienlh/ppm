@@ -212,11 +212,15 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   }, [tabId]);
   /** The chat a hand-picked mode was chosen for, so a reconnect greeting does not undo it. */
   const modePickedForSession = useRef<string | null | undefined>(undefined);
+  /** `useChat`'s sender for the pick, set once the hook below has run. */
+  const sendPermissionModeRef = useRef<((mode: string) => void) | null>(null);
   const handleModeChange = useCallback((mode: string) => {
     permissionChosenByUser.current = true;
     modePickedForSession.current = sessionId;
     setPermissionMode(mode);
     if (tabId) patchTabMetadata(tabId, { permissionMode: mode, permissionModeSource: "user" });
+    // A chat that exists takes the mode now, its running turn included; a draft carries it on its first message.
+    if (sessionId) sendPermissionModeRef.current?.(mode);
   }, [tabId, sessionId]);
   useEffect(() => {
     if (!preparation?.pending && !sessionId && metadata?.providerId) {
@@ -571,6 +575,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     turnSettings,
     sendMessage,
     respondToApproval,
+    sendPermissionMode,
     cancelStreaming,
     reconnect,
     refetchMessages,
@@ -584,6 +589,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     suggestion,
     sendSuggestionFeedback,
   } = useChat(sessionId, providerId, projectName, handleSessionMigrated, observeAttempt, replyTransportOptions);
+  sendPermissionModeRef.current = sendPermissionMode;
 
   // The chat's stored mode replaces whatever this tab carries, so the chip shows the mode the
   // chat really runs in and the next send repeats it rather than overwriting it. The metadata

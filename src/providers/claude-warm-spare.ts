@@ -31,8 +31,10 @@ export interface SpareHandlers {
   shellCommand: (...args: any[]) => Promise<any>;
   /** Holds a heavy shell command back while memory is low or another heavy job runs. */
   heavyGate?: (...args: any[]) => Promise<any>;
-  /** Bypass only: asks about a call that hits a Smart hard limit. */
+  /** In bypass: asks about a call that hits a Smart hard limit. */
   hardLimit?: (...args: any[]) => Promise<any>;
+  /** Whether the adopting turn's session runs in bypass now (`buildToolHooks`), read per call. */
+  bypass: () => boolean;
   /** Names each turn the CLI starts to the message that asked for it (`turn_started`). */
   userPromptSubmit: (...args: any[]) => Promise<any>;
   stderr: (chunk: string) => void;
@@ -104,6 +106,8 @@ export class WarmSpares<Q extends { close(): void; initializationResult?(): Prom
       // Nothing runs before a turn adopts the spare; once one has, its own check decides.
       hardLimit: (...args) => spare.handlers?.hardLimit ? spare.handlers.hardLimit(...args) : Promise.resolve({}),
       userPromptSubmit: (...args) => spare.handlers ? spare.handlers.userPromptSubmit(...args) : Promise.resolve({}),
+      // No tool runs before a turn adopts the spare; from then on its session's mode decides.
+      bypass: () => spare.handlers ? spare.handlers.bypass() : false,
       stderr: (chunk) => {
         if (spare.handlers) spare.handlers.stderr(chunk);
         else spare.stderr = (spare.stderr + chunk).slice(-2048);
