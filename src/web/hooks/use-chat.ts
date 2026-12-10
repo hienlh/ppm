@@ -226,6 +226,8 @@ interface UseChatReturn {
   sendSuggestionFeedback: (id: string, action: SuggestionFeedbackMessage["action"]) => void;
   /** `answersById` answers a question card by question id; the server converts it for the provider. */
   respondToApproval: (requestId: string, approved: boolean, answersById?: AnswersById, remember?: boolean) => void;
+  /** Sends the mode picker's choice at once (`set_permission_mode`): the chat takes it now, a running turn included. */
+  sendPermissionMode: (mode: string) => void;
   cancelStreaming: () => void;
   reconnect: () => void;
   refetchMessages: () => void;
