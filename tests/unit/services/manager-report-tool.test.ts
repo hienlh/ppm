@@ -281,3 +281,15 @@ describe("caps", () => {
     expect(w.made).toHaveLength(1);
   });
 });
+
+describe("the chat a report names", () => {
+  it("is kept on the card only when it is another chat of the manager's own project", () => {
+    const f = fakeEnv();
+    const env: ReportEnv = { ...f.env, projectChat: (path, id) => (path === caller.projectPath && ["worker", "mgr-1"].includes(id) ? id : null) };
+    const report = (chat: string) => fileReport(env, caller, { kind: "needs_decision", title: `About ${chat}`, chat });
+    expect(report("worker").ok).toBe(true);
+    // Another project's chat, an id PPM does not know, and the manager itself: not kept.
+    for (const chat of ["other-project-chat", "made-up-id", "mgr-1"]) expect(report(chat).ok).toBe(true);
+    expect(f.made.map((m) => m.payload?.aboutChat ?? null)).toEqual([{ sessionId: "worker" }, null, null, null]);
+  });
+});
