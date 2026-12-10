@@ -145,7 +145,7 @@ describe("scheduled prompts in a chat", () => {
     expect(featureIntrosView().pending.map((i) => i.id)).toEqual([INTRO.id, SCHEDULES.id, SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "voice-replies-2026-12", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11", "next-message-suggestions-2026-12", "open-for-user-2026-12"]);
     answerFeatureIntro(INTRO.id, "on");
     for (const tool of THREE) expect(onTools()).not.toContain(tool);
-    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([SCHEDULES.id, SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "voice-replies-2026-12", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11", "next-message-suggestions-2026-12"]);
+    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([SCHEDULES.id, SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "voice-replies-2026-12", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11", "next-message-suggestions-2026-12", "open-for-user-2026-12"]);
 
     answerFeatureIntro(SCHEDULES.id, "on");
     for (const tool of THREE) expect(onTools()).toContain(tool);
