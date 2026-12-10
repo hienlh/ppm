@@ -35,6 +35,7 @@ describe("session tools provider options", () => {
       "mcp__ppm-sessions__ppm_task_notify_manager",
       "mcp__ppm-sessions__org_rules_propose", "mcp__ppm-sessions__org_member_update",
       "mcp__ppm-sessions__session_set_mode",
+      "mcp__ppm-sessions__open_for_user",
     ]);
   });
 
