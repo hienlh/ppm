@@ -190,4 +190,6 @@ export const APPROVAL_END = {
   extensionUnattended: { code: "extension_turn_unattended", message: "An extension started this turn and nobody was there to answer; not run." },
   /** An extension's turn asked a device that left the card unanswered past the deadline. */
   extensionDeadline: { code: "extension_approval_deadline", message: "Nobody answered within the time an extension's turn allows; not run." },
+  /** The turn was stopped for a new permission mode before the call ran; the chat asks again in that mode. */
+  modeChanged: { code: "mode_changed", message: "The chat's permission mode changed, so the turn was stopped before this ran; it asks again in the new mode." },
 } satisfies Record<string, ApprovalEndReason>;

@@ -183,3 +183,17 @@ it("a script's socket or a non-viewer never moves a running turn's mode", async 
   expect(chatTargetMode(id, provider.id).mode).toBe("acceptEdits");
   provider.emit(id, { type: "done", sessionId: id });
 });
+
+it("a card the provider withdraws for a new mode leaves the slot, so the next turn's card shows at once", async () => {
+  const { id, tab } = await runningChat("default");
+  provider.emit(id, { type: "approval_request", requestId: "old-card", tool: "Bash", input: { command: "rm -rf build" } });
+  await until(() => tab.messages.some((m) => m.type === "approval_request" && m.requestId === "old-card"), "the first card");
+  provider.emit(id, { type: "approval_withdrawn", requestId: "old-card" });
+  await until(() => tab.messages.some((m) => m.type === "approval_resolved" && m.requestId === "old-card"), "the card to go");
+  // The continue's card for the same call is shown, not queued behind a card nobody can answer.
+  provider.emit(id, { type: "approval_request", requestId: "new-card", tool: "Bash", input: { command: "rm -rf build" } });
+  await until(() => tab.messages.some((m) => m.type === "approval_request" && m.requestId === "new-card"), "the new card shown");
+  const { getSessionTurnState } = await import("../../../src/server/ws/chat.ts");
+  expect(getSessionTurnState(id).running).toBe(true);
+  provider.emit(id, { type: "done", sessionId: id });
+});

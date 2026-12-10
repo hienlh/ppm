@@ -94,12 +94,15 @@ describe("changing a live codex chat's mode", () => {
 
   it("stops at once when the only open call waits for its approval, declining it", async () => {
     const p: any = new CodexAppServerProvider();
-    const { live, sent, responses } = await runningTurn(p, "waiting");
+    const { live, sent, responses, pushed } = await runningTurn(p, "waiting");
     startCommand(p, live, "cmd-2");
     p.handleServerRequest(live, { id: 77, method: "item/commandExecution/requestApproval", params: { threadId: "waiting", turnId: "turn-1", itemId: "cmd-2", command: "rm -rf build" } });
     expect(live.pendingApprovals.size).toBe(1);
+    const card = pushed.find((e) => e.type === "approval_request");
 
     await p.setLivePermissionMode("waiting", "bypassPermissions");
+    // The chat is told the card is gone, so it leaves the approval slot.
+    expect(pushed.filter((e) => e.type === "approval_withdrawn")).toEqual([{ type: "approval_withdrawn", requestId: card.requestId }]);
     expect(interrupts(sent)).toHaveLength(1);
     // The card's call never ran; the chat asks again, in the new mode.
     expect(live.pendingApprovals.size).toBe(0);

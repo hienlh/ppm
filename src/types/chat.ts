@@ -584,6 +584,11 @@ export type ChatEvent =
    * unless a message the user queued already does. Sent after the stopped turn's `done`.
    */
   | { type: "mode_continue"; mode: string }
+  /**
+   * The provider answered one of its own approval requests itself — declined, because the turn was
+   * stopped for a new permission mode before the call ran — so the chat takes the card away.
+   */
+  | { type: "approval_withdrawn"; requestId: string }
   | { type: "team_detected"; teamName: string }
   | { type: "team_updated"; teamName: string; team: unknown }
   | { type: "team_inbox"; teamName: string; agent: string; messages: unknown[] }

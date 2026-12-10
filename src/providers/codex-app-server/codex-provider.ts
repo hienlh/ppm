@@ -840,8 +840,11 @@ export class CodexAppServerProvider implements AIProvider {
     if (!atSafePoint(live.runningTools ?? new Set(), waiting)) return;
     stop.sent = true;
     log.info(`session=${live.threadId} safe point reached: stopping the turn for mode ${stop.mode}`);
-    // A call still waiting for its card is declined with the turn; the chat asks again in the new mode.
+    // A call still waiting for its card is declined with the turn; the chat asks again in the new
+    // mode, and takes the declined card away so the new one is not queued behind a dead one.
+    const withdrawn = [...live.pendingApprovals.keys()];
     this.declinePending(live);
+    for (const requestId of withdrawn) live.channel.push({ type: "approval_withdrawn", requestId });
     this.interruptActiveTurn(live);
   }
 

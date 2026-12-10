@@ -2146,6 +2146,15 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
         if (entry.phase === "idle") void continueFromProvider(sessionId, String(ev.content ?? ""));
         continue;
       }
+      // The provider declined a card itself (the turn stopped for a new mode before the call ran):
+      // the card leaves every device and the slot, so the next turn's card is not queued behind it.
+      if (evType === "approval_withdrawn") {
+        const requestId = String((ev as { requestId?: unknown }).requestId ?? "");
+        if (requestId && approvals.clear(sessionId, entry, requestId, APPROVAL_END.modeChanged, { announce: true })) {
+          broadcast(sessionId, { type: "phase_changed", phase: entry.phase });
+        }
+        continue;
+      }
       // The provider stopped the turn at a safe point for a new mode: the chat goes on in it.
       if (evType === "mode_continue") {
         void continueAfterModeChange(sessionId, String((ev as { mode?: unknown }).mode ?? ""));
