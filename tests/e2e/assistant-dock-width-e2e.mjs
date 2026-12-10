@@ -1,6 +1,9 @@
-// The PPM Assistant's side panel opens a third of the window wide, at 1366, 1920 and 2560, and
-// follows the window while the user has never dragged it. A drag is kept across a reload and a
-// resize; a window resized smaller clamps it for the draw and growing it back restores it.
+// The PPM Assistant's side panel opens a third as wide as the row it shares with the editor area
+// (the window less the activity bar and an open sidebar), so the editor split in two and the
+// panel are three equal columns. Checked at 1366, 1920 and 2560 with the sidebar open and closed,
+// by measuring the real editor area and panel. While never dragged it follows the window and the
+// sidebar; a drag is kept across a reload, a sidebar toggle and a resize, and a window resized
+// smaller clamps it for the draw while growing it back restores it.
 //
 // Same disposable fixture as the other Assistant e2es (tests/e2e/fixtures/assistant-server.ts with
 // a scripted provider): an isolated PPM_HOME, no real model, no real PPM data.
@@ -16,7 +19,7 @@ import { tmpdir, homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
-import { fixtureApi, startChild } from "./assistant-telegram/harness.mjs";
+import { fixtureApi, startChild, until } from "./assistant-telegram/harness.mjs";
 
 const sandbox = await mkdtemp(join(tmpdir(), "ppm-dock-width-e2e-"));
 const shotsDir = resolve(process.env.PPM_DOCK_SHOTS ?? join(sandbox, "shots"));
@@ -44,7 +47,7 @@ const onboardingDone = () => {
 
 let passed = 0;
 const ok = (name) => { passed++; console.log(`ok ${passed} - ${name}`); };
-const near = (actual, expected, label) => assert.ok(Math.abs(actual - expected) <= 1, `${label}: ${actual} (expected ${expected})`);
+const near = (actual, expected, label, tolerance = 1) => assert.ok(Math.abs(actual - expected) <= tolerance, `${label}: ${actual} (expected ${expected} ±${tolerance})`);
 
 let backend = null, browser = null, failure = null;
 try {
@@ -80,6 +83,8 @@ try {
   });
   const pageErrors = [];
 
+  const settle = (page) => page.waitForTimeout(400);
+
   /** A fresh browser profile at `width`: no saved windows, so the panel has never been dragged. */
   const openAt = async (width) => {
     const ctx = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: "block" });
@@ -88,81 +93,108 @@ try {
     page.on("pageerror", (e) => pageErrors.push(`${width}: ${e}\n${e.stack ?? ""}`));
     await page.goto(`${web}/project/alpha/assistant`);
     await page.locator("[data-assistant-dock]").waitFor({ timeout: 30000 });
-    await page.waitForTimeout(400);
+    await settle(page);
     return { ctx, page };
   };
-  const dockWidth = async (page) => (await page.locator("[data-assistant-dock]").boundingBox()).width;
+
+  /** The real widths: the editor area (the panel's left neighbour), the panel, and their row. */
+  const measure = (page) => page.locator("[data-assistant-dock]").evaluate((aside) => {
+    const editor = aside.previousElementSibling.getBoundingClientRect().width;
+    const panel = aside.getBoundingClientRect().width;
+    return { editor, panel, row: editor + panel };
+  });
+
+  const sidebarOpen = async (page) => !(await page.locator('button[title^="Expand sidebar"]').isVisible());
+  /** Opens or closes the left sidebar with its shortcut (Mod+B), from outside any text field. */
+  const setSidebar = async (page, open) => {
+    if ((await sidebarOpen(page)) === open) return;
+    await page.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : undefined));
+    await page.keyboard.press("Control+b");
+    await until(`sidebar ${open ? "open" : "closed"}`, async () => (await sidebarOpen(page)) === open, 5000);
+    await settle(page);
+  };
+
+  /** The panel is a third of the row, and each half of the editor is within 2px of it. */
+  const assertThreeColumns = async (page, label) => {
+    const m = await measure(page);
+    near(m.panel, Math.round(m.row / 3), `${label}: panel is a third of the row (${m.row})`);
+    near(m.editor / 2, m.panel, `${label}: half the editor (${m.editor / 2}) against the panel (${m.panel})`, 2);
+    return m;
+  };
+
   const savedWidth = (page) => page.evaluate(() => {
     const saved = JSON.parse(localStorage.getItem("ppm-windows") ?? "[]");
     return saved.find((w) => w.payload?.assistantDock)?.payload?.dockWidth ?? null;
   });
 
-  // ---- Never dragged: a third of the window, nothing saved ----
+  // ---- Never dragged: three equal columns, sidebar open and closed ----
   for (const width of [1366, 1920, 2560]) {
     const { ctx, page } = await openAt(width);
-    near(await dockWidth(page), Math.round(width / 3), `${width}: panel width`);
+    await setSidebar(page, true);
+    const open = await assertThreeColumns(page, `${width} sidebar open`);
+    if (width !== 1366) await page.screenshot({ path: join(shotsDir, `ppm-243-v2-${width}-sidebar-open.png`) });
+    await setSidebar(page, false);
+    const closed = await assertThreeColumns(page, `${width} sidebar closed`);
+    assert.ok(closed.row > open.row && closed.panel > open.panel, `${width}: closing the sidebar widens the row and the panel`);
     assert.equal(await savedWidth(page), null, `${width}: no width saved without a drag`);
-    // The panel's width changes nothing about its controls' heights: listed, not asserted, so a
-    // reviewer can hold them against the design guidelines (28/24 px on a desktop).
-    if (width === 1366) {
-      const tall = await page.locator("[data-assistant-dock] button").evaluateAll((els) => els
-        .filter((e) => e.offsetParent && e.getBoundingClientRect().height > 28)
-        .map((e) => `${Math.round(e.getBoundingClientRect().height)}px ${e.getAttribute("aria-label") || e.textContent?.trim().slice(0, 40) || e.className.slice(0, 60)}`));
-      console.log(`controls taller than 28px in the panel: ${tall.length ? tall.join(" | ") : "none"}`);
-    }
-    await page.screenshot({ path: join(shotsDir, `ppm-243-${width}.png`) });
-    ok(`${width}: the side panel opens at a third of the window (${Math.round(width / 3)}px), nothing saved`);
+    ok(`${width}: panel ${open.panel}px beside editor ${open.editor}px with the sidebar open, ${closed.panel}px beside ${closed.editor}px closed; nothing saved`);
+    // The sidebar state is a synced preference: leave it open for the next profile.
+    await setSidebar(page, true);
     await ctx.close();
   }
 
   // ---- Follows the window while never dragged ----
   const { ctx, page } = await openAt(2560);
-  await page.setViewportSize({ width: 1920, height: 900 });
-  await page.waitForTimeout(400);
-  near(await dockWidth(page), 640, "2560 → 1920: follows the window");
-  await page.setViewportSize({ width: 1366, height: 900 });
-  await page.waitForTimeout(400);
-  near(await dockWidth(page), 455, "1920 → 1366: follows the window");
-  ok("a panel never dragged follows a third of the window as it resizes");
+  await setSidebar(page, true);
+  for (const width of [1920, 1366, 2560]) {
+    await page.setViewportSize({ width, height: 900 });
+    await settle(page);
+    await assertThreeColumns(page, `resized to ${width}`);
+  }
+  ok("a panel never dragged stays a third of the row as the window resizes 2560 → 1920 → 1366 → 2560");
 
   // ---- A drag is kept, beyond the old 720 cap on a wide window ----
-  await page.setViewportSize({ width: 2560, height: 900 });
-  await page.waitForTimeout(400);
   const handle = page.locator("[data-assistant-dock-resize]");
   const box = await handle.boundingBox();
+  const startPanel = (await measure(page)).panel;
   const y = box.y + box.height / 2, x = box.x + box.width / 2;
   await page.mouse.move(x, y);
   await page.mouse.down();
   await page.mouse.move(x - 100, y, { steps: 5 });
-  await page.mouse.move(x - 147, y, { steps: 5 });
+  await page.mouse.move(x - (1000 - startPanel), y, { steps: 5 });
   await page.mouse.up();
-  await page.waitForTimeout(300);
-  near(await dockWidth(page), 1000, "2560: dragged to 1000");
+  await settle(page);
+  near((await measure(page)).panel, 1000, "2560: dragged to 1000");
   assert.equal(await savedWidth(page), 1000, "the drag saved 1000");
-  ok("2560: a drag to 1000px (past the old 720 cap) is saved");
+  ok(`2560: a drag from ${startPanel}px to 1000px (past the old 720 cap) is saved`);
 
   await page.reload();
   await page.locator("[data-assistant-dock]").waitFor({ timeout: 30000 });
-  await page.waitForTimeout(400);
-  near(await dockWidth(page), 1000, "reload keeps the drag");
+  await settle(page);
+  near((await measure(page)).panel, 1000, "reload keeps the drag");
   ok("a reload keeps the dragged width");
+
+  await setSidebar(page, false);
+  near((await measure(page)).panel, 1000, "sidebar closed keeps the drag");
+  await setSidebar(page, true);
+  near((await measure(page)).panel, 1000, "sidebar open again keeps the drag");
+  ok("toggling the sidebar leaves a dragged width alone");
 
   // ---- Resize clamps the draw, never the saved width ----
   await page.setViewportSize({ width: 1366, height: 900 });
-  await page.waitForTimeout(400);
-  const narrow = await dockWidth(page);
-  assert.ok(narrow <= 720 && narrow >= 320, `1366: clamped to the cap or the editor's minimum (${narrow})`);
+  await settle(page);
+  const narrow = await measure(page);
+  near(narrow.panel, Math.min(720, narrow.row - 480), "1366: clamped to the cap or the editor's minimum");
   assert.equal(await savedWidth(page), 1000, "the saved width is untouched by the clamp");
-  await page.screenshot({ path: join(shotsDir, "ppm-243-1366-dragged-1000.png") });
   await page.setViewportSize({ width: 2560, height: 900 });
-  await page.waitForTimeout(400);
-  near(await dockWidth(page), 1000, "back to 2560");
-  ok(`shrinking to 1366 draws ${narrow}px and growing back restores the dragged 1000px`);
+  await settle(page);
+  near((await measure(page)).panel, 1000, "back to 2560");
+  ok(`shrinking to 1366 draws ${narrow.panel}px (editor ${narrow.editor}px) and growing back restores the dragged 1000px`);
 
   // ---- Too narrow for a third: the minimum ----
   await page.setViewportSize({ width: 900, height: 900 });
-  await page.waitForTimeout(400);
-  near(await dockWidth(page), 320, "900: the minimum");
+  await settle(page);
+  near((await measure(page)).panel, 320, "900: the minimum");
   ok("900: the panel never goes under 320px");
   await ctx.close();
 
