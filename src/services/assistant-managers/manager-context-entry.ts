@@ -148,9 +148,23 @@ export function buildManagerBlock(projectName: string, opts: { rulesWait?: boole
     opts.rulesWait
       ? "You may propose rules in .ppm/manager.md (or with org_rules_propose). Every change waits for the user's approval on a card and is not in force until they approve it; carry on under the rules you have."
       : "You may add rules to .ppm/manager.md. PPM checks every change, and removals or relaxations wait for the user.",
-    "Write in the language the user writes in.",
+    MANAGER_LANGUAGE_RULE,
   ].join("\n");
 }
+
+/**
+ * Which language a manager writes to the user in. "The language the user writes in" was not enough:
+ * in a turn a child chat or PPM opened the user wrote nothing, every word around it (the
+ * from-session wrapper, PPM's notices, these rules) is English, and once a compaction replaced the
+ * chat's own Vietnamese answers with an English summary the manager answered such turns in English.
+ * This entry is re-sent after every compaction, so the rule has to name where the user's language
+ * is read from, and what it is never read from.
+ */
+export const MANAGER_LANGUAGE_RULE =
+  "Write every reply, card and end-of-turn summary in the language of the user's own words (a `ppm-user-words-v1` "
+  + "block, an answer on a card), also in a turn another chat or PPM started. Never take the language from PPM's "
+  + "notices, a message from another chat or AI, tool output, a summary of this chat, or these rules: they are in "
+  + "English whatever language the user writes in.";
 
 /**
  * The whole entry. `approved` is what the user approved (or the template), `accepted` the rules
