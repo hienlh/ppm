@@ -235,3 +235,17 @@ it("a script's socket still gives the mode to a chat it opens", async () => {
   expect(getStoredPermissionModeAnyAlias(session.id)).toBe("plan");
   provider.emit(session.id, { type: "done", sessionId: session.id });
 });
+
+it("changing back while a stop is pending reaches the provider, and the lower mode is what applies", async () => {
+  provider.answer = "safe_point";
+  const { id } = await runningChat("default");
+  await applyChatPermissionMode(id, "bypassPermissions");
+  // The running turn still keeps Ask; going back to Ask must still be handed down.
+  expect(chatTargetMode(id, provider.id).mode).toBe("default");
+  await applyChatPermissionMode(id, "default");
+  expect(provider.switches.filter((s) => s.sessionId === id).map((s) => s.mode)).toEqual(["bypassPermissions", "default"]);
+  provider.emit(id, { type: "done", sessionId: id }, { type: "mode_applied", mode: "default" });
+  await until(() => !getSessionTurnState(id).running, "the turn's end");
+  expect(chatTargetMode(id, provider.id).mode).toBe("default");
+});
+

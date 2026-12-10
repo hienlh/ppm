@@ -378,6 +378,13 @@ export interface SessionEntry extends BackgroundTaskState {
   permissionMode?: string;
   /** The mode the running subprocess was started in; set while `isStreamingActive`. */
   liveMode?: string;
+  /**
+   * A mode the live subprocess took for a safe point (`LiveModeSwitch` `safe_point`) and has not put
+   * in force yet: the turn that keeps `liveMode` is still running. A later change is compared with
+   * this, not with `liveMode`, or changing back before the stop would be skipped. Cleared by
+   * `mode_applied` and when the subprocess ends.
+   */
+  pendingLiveMode?: string;
   /** Per-session model override; falls back to provider default when undefined */
   model?: string;
   /** Whether the persistent event consumer loop is running */
@@ -2067,6 +2074,7 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
   // Both providers fix the mode for the life of the subprocess this starts; a follow-up pushed
   // into it runs in this mode whatever it asked for.
   entry.liveMode = effectivePermissionMode(sessionId, providerId, permissionMode);
+  entry.pendingLiveMode = undefined;
   ppmApprovals.cancelSession(sessionId, DB_APPROVAL_TURN_OVER);
   approvals.clearAll(sessionId, entry, APPROVAL_END.turnStarted);
   entry.turnEvents = [];
@@ -2171,7 +2179,9 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
       }
       // The turn that kept the old policy is over: what Smart approvals read is the new mode now.
       if (evType === "mode_applied") {
-        if (entry.liveMode !== undefined) entry.liveMode = String((ev as { mode?: unknown }).mode ?? entry.liveMode);
+        const applied = String((ev as { mode?: unknown }).mode ?? "");
+        if (entry.liveMode !== undefined && applied) entry.liveMode = applied;
+        if (entry.pendingLiveMode === applied) entry.pendingLiveMode = undefined;
         continue;
       }
       // The provider stopped the turn at a safe point for a new mode: the chat goes on in it.
@@ -2702,6 +2712,7 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
     }
     setPhase(sessionId, "idle");
     entry.liveMode = undefined;
+    entry.pendingLiveMode = undefined;
     // PPM's own approvals first: settled while another card still holds the slot, none of them
     // is shown again on its way out.
     ppmApprovals.cancelSession(sessionId, DB_APPROVAL_TURN_OVER);
@@ -3530,7 +3541,7 @@ export interface AppliedChatMode {
  * On success the chat's `liveMode` is the new mode, which is what Smart approvals read.
  */
 async function followModeLive(id: string, entry: SessionEntry, mode: string): Promise<LiveModeSwitch | null> {
-  if (entry.liveMode === undefined || entry.liveMode === mode) return null;
+  if (entry.liveMode === undefined || targetMode(entry) === mode) return null;
   if (isAssistantSession(id, entry.projectPath) || boundPermissionModeFor(id, mode) !== null) return null;
   const provider = providerRegistry.get(entry.providerId);
   if (!provider?.setLivePermissionMode || !provider.hasStreamingSession?.(id)) return null;
@@ -3538,7 +3549,13 @@ async function followModeLive(id: string, entry: SessionEntry, mode: string): Pr
   if (!switched.ok) return switched;
   // Only while the same subprocess still runs: one that ended meanwhile took no mode. A provider
   // that stops the turn first keeps the old policy until then, and says when it is gone (`mode_applied`).
-  if (entry.liveMode !== undefined && switched.takesEffect !== "safe_point") entry.liveMode = mode;
+  if (entry.liveMode !== undefined) {
+    if (switched.takesEffect === "safe_point") entry.pendingLiveMode = mode;
+    else {
+      entry.liveMode = mode;
+      entry.pendingLiveMode = undefined;
+    }
+  }
   if (entry.restartWhy?.reason === "permission_mode") {
     // An earlier change that could not go live was waiting for an idle moment; this one did.
     entry.bindingRestartPending = false;
@@ -3546,6 +3563,9 @@ async function followModeLive(id: string, entry: SessionEntry, mode: string): Pr
   }
   return switched;
 }
+
+/** The mode a chat's live subprocess runs in, or will once a pending stop is over. */
+const targetMode = (entry: SessionEntry): string | undefined => entry.pendingLiveMode ?? entry.liveMode;
 
 /**
  * Put a chat's new permission mode in force (`chat-mode/chat-mode-change.ts` decides whether it
@@ -3563,7 +3583,7 @@ export async function applyChatPermissionMode(sessionId: string, mode: string): 
   entry.permissionMode = mode;
   broadcast(id, { type: "permission_mode_changed", sessionId: id, mode });
   const provider = providerRegistry.get(entry.providerId);
-  if (!provider?.hasStreamingSession?.(id) || entry.liveMode === mode) return { sessionId: id, restart: "none" };
+  if (!provider?.hasStreamingSession?.(id) || targetMode(entry) === mode) return { sessionId: id, restart: "none" };
   const switched = await followModeLive(id, entry, mode);
   if (switched?.ok) return { sessionId: id, restart: "none", live: switched.takesEffect, ...(switched.waitingFor ? { waitingFor: switched.waitingFor } : {}) };
   return { sessionId: id, restart: restartForModeAtIdle(id, entry, mode) };
@@ -3576,7 +3596,7 @@ export async function applyChatPermissionMode(sessionId: string, mode: string): 
  */
 function restartForModeAtIdle(id: string, entry: SessionEntry, mode: string): "none" | "now" | "after-turn" {
   const provider = providerRegistry.get(entry.providerId);
-  if (!provider?.hasStreamingSession?.(id) || entry.liveMode === undefined || entry.liveMode === mode) return "none";
+  if (!provider?.hasStreamingSession?.(id) || entry.liveMode === undefined || targetMode(entry) === mode) return "none";
   entry.bindingRestartPending = true;
   entry.restartWhy = {
     reason: "permission_mode",

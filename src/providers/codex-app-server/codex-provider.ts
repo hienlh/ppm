@@ -218,6 +218,10 @@ interface LiveSession {
   modeStop?: { mode: string; sent: boolean };
   /** The new mode changes the thread's MCP setup: respawn before the chat goes on. */
   respawnForMode?: boolean;
+  /** The permission the thread's MCP setup was made for (connect or the last respawn). */
+  threadPermission?: CodexPermission;
+  /** The permission the running (or last started) turn runs under. */
+  turnPermission?: CodexPermission;
   /** An idle session's app-server is being replaced for a new mode: a message waits for it. */
   respawning?: boolean;
   /** Commands an Assistant session ran with no card because PPM showed they only read, by item
@@ -297,6 +301,11 @@ interface EventChannel {
   push(ev: ChatEvent): void;
   done(): void;
   iterator: AsyncGenerator<ChatEvent, void, undefined>;
+}
+
+/** Whether two permissions are the same policy. */
+function samePermission(a: CodexPermission, b: CodexPermission | undefined): boolean {
+  return !!b && a.sandbox === b.sandbox && a.approvalPolicy === b.approvalPolicy;
 }
 
 /** The tool call an approval request is about, when codex names it. */
@@ -620,6 +629,8 @@ export class CodexAppServerProvider implements AIProvider {
     live.turnText = newCodexTurnText();
     live.lastUsage = undefined;
     const input = turnInput(message, opts);
+    // An Assistant turn names its own policy; any other runs under the chat's mode as it is now.
+    if (!turnPolicy) live.turnPermission = live.permission;
     const turnModel = codexModel(opts?.model);
     const turnEffort = opts?.effort ?? this.config?.effort;
     const configuredThinking = this.config?.thinking_budget_tokens;
@@ -802,7 +813,11 @@ export class CodexAppServerProvider implements AIProvider {
     if (!live || live.client.isClosed || !live.threadId) return { ok: false, reason: "no running app-server" };
     if (live.assistant) return { ok: false, reason: "a PPM Assistant chat runs under its own policy" };
     const permission = permissionModeToCodex(mode, { designSession: live.designSession, hardLimitsInBypass: hardLimitsInBypass() });
-    if (needsRespawnForMode(live.permission, permission)) live.respawnForMode = true;
+    // Against the setup the thread really has, not the last mode asked for: a change and its
+    // reversal before the stop cancel out. A session made before these were kept starts from now.
+    live.threadPermission ??= live.permission;
+    live.turnPermission ??= live.permission;
+    live.respawnForMode = needsRespawnForMode(live.threadPermission ?? live.permission, permission);
     live.permission = permission;
     live.turnPolicy = codexTurnPolicy(permission);
     if (!live.turnInFlight) {
@@ -826,6 +841,14 @@ export class CodexAppServerProvider implements AIProvider {
       log.info(`session=${live.threadId} permission mode is now ${mode}; the next turn starts in it`);
       return { ok: true, takesEffect: "next_turn" };
     }
+    // Changed back to the policy the running turn already has, before it was stopped: nothing is
+    // left to stop for, and the turn is already in the mode.
+    if (!live.modeStop?.sent && !live.respawnForMode && samePermission(permission, live.turnPermission)) {
+      live.modeStop = undefined;
+      log.info(`session=${live.threadId} permission mode is back to ${mode}, the running turn's own; no stop`);
+      return { ok: true, takesEffect: "next_tool_call" };
+    }
+    // The latest change wins: a stop already asked for goes on in this mode.
     live.modeStop = { mode, sent: live.modeStop?.sent ?? false };
     log.info(`session=${live.threadId} permission mode is now ${mode}; stopping the running turn at a safe point`);
     this.stopAtSafePoint(live);
@@ -1107,6 +1130,7 @@ export class CodexAppServerProvider implements AIProvider {
     });
     await requestWithInstructionsFallback(resumeBase,
       (params) => this.resumeThread(client, threadId, found, codexHome, params), undefined, live.requireInstructions);
+    live.threadPermission = live.permission;
   }
 
   /**
@@ -1188,6 +1212,7 @@ export class CodexAppServerProvider implements AIProvider {
       history: [], transcript: [], currentAssistant: "", currentEvents: [], turnText: newCodexTurnText(),
       pendingTurns: [], subagentThreadIds: new Set(), runningTools: new Set(),
       designSession: !!opts?.designSession && !assistant,
+      threadPermission: permission, turnPermission: permission,
     };
     this.live.set(sessionId, live);
 

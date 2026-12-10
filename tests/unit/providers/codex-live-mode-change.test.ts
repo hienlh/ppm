@@ -195,6 +195,43 @@ describe("changing a live codex chat's mode", () => {
     p.cleanupAll();
   });
 
+  it("a change made back before the stop cancels it: the turn goes on in the mode it already has", async () => {
+    const p: any = new CodexAppServerProvider();
+    const { live, sent, pushed } = await runningTurn(p, "back", "default");
+    p.respawnOn = async () => { throw new Error("no respawn expected"); };
+    startCommand(p, live, "cmd-b");
+    expect((await p.setLivePermissionMode("back", "bypassPermissions")).takesEffect).toBe("safe_point");
+    expect(await p.setLivePermissionMode("back", "default")).toEqual({ ok: true, takesEffect: "next_tool_call" });
+    endCommand(p, live, "cmd-b");
+    expect(interrupts(sent)).toEqual([]);
+    notify(p, live, "turn/completed", { turn: { id: "turn-1", status: "completed" } });
+    await tick();
+    expect(pushed.some((e) => e.type === "mode_applied" || e.type === "mode_continue")).toBe(false);
+    p.pushMessage("back", "next");
+    await tick();
+    expect(turnStarts(sent).at(-1)!.params).toMatchObject({ approvalPolicy: "untrusted", sandboxPolicy: { type: "readOnly" } });
+    p.cleanupAll();
+  });
+
+  it("up then down in one turn ends in the lower mode, after the stop was already asked for too", async () => {
+    const p: any = new CodexAppServerProvider();
+    const { live, sent, pushed } = await runningTurn(p, "updown", "default");
+    p.respawnOn = async () => {};
+    // Up to Bypass with no command running: the turn is interrupted at once.
+    await p.setLivePermissionMode("updown", "bypassPermissions");
+    expect(interrupts(sent)).toHaveLength(1);
+    // Down again before codex reports the turn over: the stop goes on, in the lower mode.
+    await p.setLivePermissionMode("updown", "plan");
+    notify(p, live, "turn/completed", { turn: { id: "turn-1", status: "interrupted" } });
+    await tick();
+    expect(pushed.filter((e) => e.type === "mode_applied")).toEqual([{ type: "mode_applied", mode: "plan" }]);
+    expect(pushed.find((e) => e.type === "mode_continue")).toEqual({ type: "mode_continue", mode: "plan" });
+    p.pushMessage("updown", "continue");
+    await tick();
+    expect(turnStarts(sent).at(-1)!.params).toMatchObject({ approvalPolicy: "never", sandboxPolicy: { type: "readOnly" } });
+    p.cleanupAll();
+  });
+
   it("refuses a PPM Assistant chat, whose mode is its policy's", async () => {
     const p: any = new CodexAppServerProvider();
     const { live } = makeLive(p, "assistant");
