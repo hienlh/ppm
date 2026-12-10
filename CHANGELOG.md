@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.27.2] - 2026-12-10
+
+### Fixed
+
+- **PPM starts on Windows when the user folder has a space or a non-English character** (such as "Games Room", "Hiền" or "O’Brien") instead of failing with `Module not found "C:\Users\Games"` or never starting at logon. If autostart was turned on before this fix, run `ppm autostart enable` once after upgrading.
+- **`ppm autostart enable` works over SSH on a Windows PC that is not on a domain**, instead of schtasks refusing it with "No mapping between account names and security IDs".
+- **The install scripts check the download against the release's SHA256SUMS** (`install.ps1` and `install.sh`), and install nothing when it does not match.
+- **`ppm start` no longer downloads cloudflared when the public tunnel is switched off.**
+
 ## [0.27.1] - 2026-12-10
 
 ### Fixed
