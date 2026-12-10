@@ -15,6 +15,8 @@ afterAll(uninstallDom);
 
 const { CardFiles } = await import("../../../src/web/components/assistant/cards/card-files");
 const { usePanelStore } = await import("../../../src/web/stores/panel-store");
+const { useProjectStore } = await import("../../../src/web/stores/project-store");
+const { toast } = await import("sonner");
 const { useWindowStore } = await import("../../../src/web/components/floating-window/window-store");
 const { DOCK_PANEL_ID } = await import("../../../src/web/stores/panel-utils");
 const { parseUrlState } = await import("../../../src/web/hooks/use-url-sync");
@@ -147,6 +149,52 @@ describe("Read opens an ordinary editor tab", () => {
     expect(popOutTab).toHaveBeenCalledTimes(1);
     expect(popOutTab.mock.calls[0]![0]).toBe(allTabs().find((t) => t.type === "editor")!.id);
     expect(popOutTab.mock.calls[0]![2]).toMatchObject({ closeTabsOnClose: true });
+  });
+
+  it("brings up the window already showing the file rather than opening a second one", async () => {
+    view = await mount(createElement(CardFiles, { files: [other("budget.xlsx")] }));
+    await click(q("[data-card-file-window]"));
+    await flush();
+    await click(q("[data-card-file-window]"));
+    await flush();
+    await click(q("[data-card-file-open]"));
+    await flush();
+    expect(popOutTab).toHaveBeenCalledTimes(1);
+    expect(Object.keys(useWindowStore.getState().windows)).toHaveLength(1);
+    expect(allTabs().filter((t) => t.type === "editor")).toHaveLength(1);
+  });
+
+  it("switches to the file's project first, where its tab is shown", async () => {
+    const switched: string[] = [];
+    const realSwitch = usePanelStore.getState().switchProject;
+    const realSetActive = useProjectStore.getState().setActiveProject;
+    usePanelStore.setState({ switchProject: ((name: string) => { switched.push(name); usePanelStore.setState({ currentProject: name }); }) as typeof realSwitch });
+    useProjectStore.setState({ projects: [{ name: "nxsys", path: "/w/nxsys" }] as never, setActiveProject: (() => {}) as typeof realSetActive });
+    try {
+      view = await mount(createElement(CardFiles, { files: [other("hal-setup-guide.md")] }));
+      await click(q("[data-card-file-open]"));
+      await flush();
+      expect(switched).toEqual(["nxsys"]);
+      expect(allTabs().map((t) => t.projectId)).toEqual(["nxsys"]);
+    } finally {
+      usePanelStore.setState({ switchProject: realSwitch });
+      useProjectStore.setState({ projects: [], setActiveProject: realSetActive });
+    }
+  });
+
+  it("says why when the file can no longer be opened, and opens nothing", async () => {
+    const said: string[] = [];
+    const realError = toast.error;
+    toast.error = ((m: string) => { said.push(m); return 0; }) as typeof toast.error;
+    globalThis.fetch = (async () => Response.json({ ok: false, error: "This file is no longer kept (files stay 30 days)" }, { status: 404 })) as unknown as typeof fetch;
+    try {
+      const { openCardFile } = await import("../../../src/web/components/assistant/cards/open-card-file");
+      expect(await openCardFile({ id: ID })).toBe("");
+      expect(said).toEqual(["This file is no longer kept (files stay 30 days)"]);
+      expect(allTabs()).toHaveLength(0);
+    } finally {
+      toast.error = realError;
+    }
   });
 
   it("is what a /card-file/<id> address asks for", () => {

@@ -12,8 +12,11 @@
  * A plain function so a card's button and a `/card-file/<id>` address (the link on a Telegram
  * card) both reach it.
  */
+import { toast } from "sonner";
 import { api } from "@/lib/api-client";
 import { basename } from "@/lib/utils";
+import { isTabForFile } from "@/lib/ai-tab-placement";
+import { showProjectWorkspace } from "@/lib/show-project-workspace";
 import { usePanelStore } from "@/stores/panel-store";
 import { windowIdFromPanelId } from "@/stores/panel-utils";
 import { useWindowStore } from "@/components/floating-window/window-store";
@@ -30,8 +33,31 @@ export interface OpenCardFileInput {
 /** Wide enough for a page of text or a sheet's first columns, small enough to keep the cards in view. */
 const CARD_FILE_WINDOW_SIZE = { w: 960, h: 720 } as const;
 
-export async function openCardFile({ id, inWindow }: OpenCardFileInput): Promise<string> {
+/**
+ * Opens the file, or says why it cannot be (a file past its 30 days, a copy that failed) rather
+ * than leaving the press without a sign. Resolves to the tab's id, or "" when nothing opened.
+ */
+export async function openCardFile(input: OpenCardFileInput): Promise<string> {
+  try {
+    return await openTarget(input);
+  } catch (e) {
+    toast.error(e instanceof Error ? e.message : "This file could not be opened");
+    return "";
+  }
+}
+
+async function openTarget({ id, inWindow }: OpenCardFileInput): Promise<string> {
   const target = await api.post<{ filePath: string; projectName: string | null }>(`/api/card-files/${encodeURIComponent(id)}/open`, {});
+  // Already open in a floating window: bring that window up rather than open a second copy
+  // (`openTab` only looks for the file on the grid).
+  const inAWindow = openInWindow(target.filePath, target.projectName);
+  if (inAWindow) {
+    usePanelStore.getState().setActiveTab(inAWindow.tabId, inAWindow.panelId);
+    useWindowStore.getState().focus(inAWindow.windowId);
+    return inAWindow.tabId;
+  }
+  // A tab of another project is shown only in that project's layout: switch to it first.
+  showProjectWorkspace(target.projectName);
   const panels = usePanelStore.getState();
   const tabId = panels.openTab({
     type: "editor",
@@ -54,6 +80,17 @@ export async function openCardFile({ id, inWindow }: OpenCardFileInput): Promise
     usePanelStore.getState().popOutTab(tabId, panelId, { closeTabsOnClose: true, rect });
   }
   return tabId;
+}
+
+/** A floating window's editor tab already showing this file. */
+function openInWindow(filePath: string, projectName: string | null) {
+  for (const [panelId, panel] of Object.entries(usePanelStore.getState().panels)) {
+    const windowId = windowIdFromPanelId(panelId);
+    if (!windowId || !useWindowStore.getState().windows[windowId]) continue;
+    const tab = panel.tabs.find((t) => isTabForFile(t, filePath, projectName));
+    if (tab) return { tabId: tab.id, panelId, windowId };
+  }
+  return null;
 }
 
 /** The Assistant's window when the user popped it out to float; never the side panel. */

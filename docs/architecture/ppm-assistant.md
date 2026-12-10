@@ -1776,19 +1776,23 @@ original pictures, a PDF, a zip. The user gets them in PPM and on Telegram.
   for a path (`POST /api/card-files/<id>/open`, `card-file-open.ts`) and opens the editor tab the
   file explorer or `open_file` would open for it, so every editor tool comes with it (Code /
   Preview for HTML and Markdown, the context menu's Download, wrap, blame, the workbook, .docx,
-  picture, PDF and video viewers). The path is the file itself while it is still where the manager
-  wrote it and the editor's read rules allow it (`resolveTabTarget` → `assertReadPermitted`: not
-  the PPM folder, not a credential store, on this machine's drives), relative to its innermost
-  registered project or absolute outside every project; the copy records that path
-  (`StoredCardFile.sourcePath`), never sent to the browser. Otherwise it is PPM's copy, placed once
-  under the file's own name in `<ppm dir>/uploads/card-files/<id>/`: the chat uploads folder is the
-  one part of the PPM folder the editor's file routes read (`fs-credential-path-guard.ts`), so the
-  copy opens as a file outside any project, and an HTML copy previews through the same sandboxed
-  preview (CSP `sandbox allow-scripts`) as any page. The card's own copy is never handed to the
-  editor, so an edit there never changes what the card or Telegram serve; removing the card file
-  removes that folder too. On a desktop the card's window button opens the same tab in a floating
-  window. Only files a report copied can be opened, so the allowed-folder and secret checks above
-  already applied.
+  picture, PDF and video viewers). The path is the file itself while it is still a regular file
+  where the manager wrote it and the editor's read rules allow it (`resolveTabTarget` →
+  `assertReadPermitted`: not the PPM folder, not a credential store, on this machine's drives),
+  relative to its innermost registered project or absolute outside every project; the copy records
+  that path (`StoredCardFile.sourcePath`), never sent to the browser. That is the file as it is
+  now, edits since the card included, so only the editor's own read rules apply to it; a path
+  since replaced by a link or a folder opens the copy instead. Otherwise it is PPM's copy, placed
+  once under the file's own name in `<ppm dir>/uploads/card-files/<id>/` and kept, edits made in
+  the editor included: the chat uploads folder is the one part of the PPM folder the editor's
+  file routes read (`fs-credential-path-guard.ts`), so the copy opens as a file outside any
+  project, and an HTML copy previews through the same sandboxed preview (CSP
+  `sandbox allow-scripts`) as any page. The card's own copy is never handed to the editor, so an
+  edit there never changes what the card or Telegram serve; removing the card file removes that
+  folder too. A file of another project switches the workspace to that project first (its tab is
+  shown only there), a file already open in a floating window brings that window up, and a file
+  that can no longer be opened says why in a toast. On a desktop the card's window button opens
+  the same tab in a floating window.
 - **Original / Smooth.** A video on a card plays in the editor's own video player, which offers
   Smooth as a live ~4 Mbit/s transcode (`media-transcode/`), the same as a video opened from the
   file explorer. PPM no longer makes a Smooth copy of each card video: the old copies

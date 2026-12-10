@@ -3,10 +3,11 @@
  * for the ordinary editor tab. The file itself while it is still there and the editor's read rules
  * allow it — relative to its (innermost) project, or absolute outside every project — else PPM's
  * copy, placed once under its own name in the chat uploads folder, the part of the PPM folder the
- * editor reads. A file in PPM's own folder is never handed out, and `/info` never carries a path.
+ * editor reads, and kept. A file in PPM's own folder, or a path since replaced by a link, is never
+ * handed out, and `/info` never carries a path.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cardFileRoutes } from "../../../src/server/routes/card-files.ts";
@@ -87,11 +88,49 @@ describe("cardFileOpenTarget", () => {
     }
   });
 
+  it("keeps the copy once made, an edit made to it in the editor included", async () => {
+    writeFileSync(join(root, "plan.md"), "# card version\n");
+    const plan = await store(join(root, "plan.md"), "plan.md");
+    rmSync(join(root, "plan.md"));
+    const { filePath } = await cardFileOpenTarget(plan);
+    writeFileSync(filePath, "# edited in the editor, longer than before\n");
+    expect((await cardFileOpenTarget(plan)).filePath).toBe(filePath);
+    expect(readFileSync(filePath, "utf8")).toBe("# edited in the editor, longer than before\n");
+  });
+
+  it("serves two Reads at once from one copy, leaving no half-written file", async () => {
+    writeFileSync(join(root, "both.csv"), "a,b\n1,2\n");
+    const both = await store(join(root, "both.csv"), "both.csv");
+    rmSync(join(root, "both.csv"));
+    const [a, b] = await Promise.all([cardFileOpenTarget(both), cardFileOpenTarget(both)]);
+    expect(a).toEqual(b);
+    expect(readFileSync(a.filePath, "utf8")).toBe("a,b\n1,2\n");
+    expect(readdirSync(cardFileViewDir(both.id))).toEqual(["both.csv"]);
+  });
+
+  it("opens the copy once the file's path is a link rather than the file the card took", async () => {
+    writeFileSync(join(root, "elsewhere.md"), "# not the card's file\n");
+    const linked = await store(join(root, "loose.md"), "loose.md");
+    rmSync(join(root, "loose.md"));
+    try {
+      symlinkSync(join(root, "elsewhere.md"), join(root, "loose.md"));
+    } catch {
+      return; // No symlinks without privilege on this Windows host; the Docker run covers it.
+    }
+    const opened = await cardFileOpenTarget(linked);
+    expect(opened).toEqual({ projectName: null, filePath: join(cardFileViewDir(linked.id), "loose.md") });
+    expect(readFileSync(opened.filePath, "utf8")).toBe("# outside every project\n");
+  });
+
   it("names the copy as a file any OS accepts", () => {
     expect(viewFileName("report: Q4?.html")).toBe("report_ Q4_.html");
     expect(viewFileName("dir/sub\\name.md")).toBe("name.md");
     expect(viewFileName("..")).toBe("file");
     expect(viewFileName("trailing. ")).toBe("trailing");
+    expect(viewFileName("CON")).toBe("_CON");
+    expect(viewFileName("nul.txt")).toBe("_nul.txt");
+    expect(viewFileName("com1.log")).toBe("_com1.log");
+    expect(viewFileName("console.md")).toBe("console.md");
   });
 });
 
