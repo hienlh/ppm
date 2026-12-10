@@ -61,8 +61,26 @@ afterAll(() => {
   for (const dir of sandboxes) rmSync(dir, { recursive: true, force: true });
 });
 
-function git(cwd: string, ...args: string[]): string {
-  const r = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+/**
+ * The environment every git call and every release.sh run gets. No inherited GIT_* variable may
+ * survive: git exports GIT_DIR to hooks, and a test run from a hook would otherwise commit into
+ * the repository it was started from. The user's global and system git config are left out too
+ * (hooks paths, url rewrites, signing).
+ */
+function cleanEnv(emptyGitConfig: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined || /^path$/i.test(k) || /^GIT_/i.test(k) || /^PPM_RELEASE_/i.test(k) || /^GH_/i.test(k)) continue;
+    env[k] = v;
+  }
+  env.PATH = process.env.PATH ?? process.env.Path ?? "";
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = emptyGitConfig;
+  return env;
+}
+
+function git(env: Record<string, string>, cwd: string, ...args: string[]): string {
+  const r = Bun.spawnSync(["git", ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
   if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr.toString()}`);
   return r.stdout.toString().trim();
 }
@@ -106,15 +124,21 @@ function makeSandbox(): Sandbox {
   writeFileSync(join(work, "native/ppm-console-host/ui/manifest.json"), "{}\n");
   writeFileSync(join(work, "native/ppm-console-host/ui/manifest.json.minisig"), "harness\n");
 
-  git(root, "init", "-q", "--bare", "-b", "main", bare);
-  git(work, "init", "-q", "-b", "main");
-  for (const [k, v] of [["user.name", "harness"], ["user.email", "harness@example.invalid"], ["commit.gpgsign", "false"], ["tag.gpgSign", "false"]]) {
-    git(work, "config", k!, v!);
-  }
-  git(work, "add", "-A");
-  git(work, "commit", "-q", "-m", "harness: release under test");
-  git(work, "remote", "add", "origin", bare);
-  git(work, "push", "-q", "-u", "origin", "main");
+  const emptyGitConfig = join(root, "empty.gitconfig");
+  writeFileSync(emptyGitConfig, "");
+  const env = cleanEnv(slash(emptyGitConfig));
+
+  git(env, root, "init", "-q", "--bare", "-b", "main", bare);
+  git(env, work, "init", "-q", "-b", "main");
+  // The scratch repository's own identity; with no global config there is no signing to switch off.
+  git(env, work, "config", "user.name", "harness");
+  git(env, work, "config", "user.email", "harness@example.invalid");
+  git(env, work, "add", "-A");
+  git(env, work, "commit", "-q", "-m", "harness: release under test");
+  git(env, work, "remote", "add", "origin", bare);
+  git(env, work, "push", "-q", "-u", "origin", "main");
+  // Proof the commits went where they should: the scratch work tree's own repository.
+  expect(slash(git(env, work, "rev-parse", "--show-toplevel")).toLowerCase()).toBe(slash(work).toLowerCase());
 
   for (const name of readdirSync(FAKE_BIN)) {
     copyFileSync(join(FAKE_BIN, name), join(bin, name));
@@ -126,10 +150,7 @@ function makeSandbox(): Sandbox {
 
   writeFileSync(join(state, "latest"), "0.9.8\n");
 
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !/^path$/i.test(k)) env[k] = v;
-  const pathSep = IS_WIN ? ";" : ":";
-  env.PATH = `${bin}${pathSep}${process.env.PATH ?? process.env.Path ?? ""}`;
+  env.PATH = `${bin}${IS_WIN ? ";" : ":"}${env.PATH}`;
   Object.assign(env, {
     HARNESS_STATE: slash(state),
     HARNESS_REAL_BUN: slash(process.execPath),
@@ -142,15 +163,16 @@ function makeSandbox(): Sandbox {
     GH_TOKEN: "harness-invalid-token",
     GH_REPO: "harness/not-a-repo",
   });
-  delete env.PPM_RELEASE_NPM_COMMIT;
   return { work, bare, state, logs, bin, env };
 }
 
 interface RunResult { code: number; out: string }
 
 async function release(sb: Sandbox, args: string[] = [], extraEnv: Record<string, string> = {}): Promise<RunResult> {
+  // Killed before the test's own timeout, so no release.sh outlives its test (or its sandbox).
   const proc = Bun.spawn([BASH, "scripts/release.sh", ...args], {
     cwd: sb.work, env: { ...sb.env, ...extraEnv }, stdout: "pipe", stderr: "pipe", stdin: "ignore",
+    timeout: 100_000, killSignal: "SIGKILL",
   });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   return { code, out: `${out}\n${err}` };
@@ -162,12 +184,14 @@ const publishes = (sb: Sandbox) => lines(join(sb.state, "publishes")).length;
 const compiles = (sb: Sandbox) => lines(join(sb.state, "compiles")).length;
 const npmViews = (sb: Sandbox) => lines(join(sb.state, "calls")).filter((l) => l.startsWith(`npm view @ppm-release-harness/not-a-package@${VERSION}`)).length;
 const remoteTag = (sb: Sandbox) => {
-  const r = Bun.spawnSync(["git", "rev-parse", "--verify", "--quiet", `refs/tags/${TAG}^{commit}`], { cwd: sb.bare, stdout: "pipe" });
+  const r = Bun.spawnSync(["git", "rev-parse", "--verify", "--quiet", `refs/tags/${TAG}^{commit}`], { cwd: sb.bare, env: sb.env, stdout: "pipe" });
   return r.exitCode === 0 ? r.stdout.toString().trim() : null;
 };
 const ghRelease = (sb: Sandbox) => join(sb.state, "gh", TAG);
 const ghAssets = (sb: Sandbox) => (existsSync(join(ghRelease(sb), "assets")) ? readdirSync(join(ghRelease(sb), "assets")).sort() : []);
-const head = (sb: Sandbox) => git(sb.work, "rev-parse", "HEAD");
+const head = (sb: Sandbox) => git(sb.env, sb.work, "rev-parse", "HEAD");
+/** The flags the GitHub release was created with, as words: `--latest` must not match `--latest=false`. */
+const createdFlags = (sb: Sandbox) => read(join(ghRelease(sb), "created-with")).trim().split(/\s+/);
 
 function stubsResolve(sb: Sandbox) {
   const r = Bun.spawnSync([BASH, "-c", "command -v npm gh bun minisign zip"], { env: sb.env, stdout: "pipe" });
@@ -192,7 +216,8 @@ describe("release.sh against stand-in npm and gh", () => {
     expect(compiles(sb)).toBe(5);
     expect(remoteTag(sb)).toBe(head(sb));
     expect(ghAssets(sb)).toEqual([...ARCHIVES].sort());
-    expect(read(join(ghRelease(sb), "created-with"))).toContain("--latest");
+    expect(createdFlags(sb)).toContain("--latest");
+    expect(createdFlags(sb)).not.toContain("--prerelease");
     // The npm log of the publish is kept and named, and the uploaded commit recorded.
     const logLine = r.out.split("\n").find((l) => l.includes("npm log:"))!;
     expect(logLine).toBeDefined();
@@ -228,30 +253,40 @@ describe("release.sh against stand-in npm and gh", () => {
     expect(r.out).toContain("--resume-from=npm");
     expect(r.out).not.toContain("✗");
     expect(remoteTag(sb)).toBeNull();
-    expect(git(sb.work, "tag", "--list", TAG)).toBe("");
+    expect(git(sb.env, sb.work, "tag", "--list", TAG)).toBe("");
     expect(existsSync(ghRelease(sb))).toBe(false);
     expect(read(join(sb.work, "dist/ppm-release-archives.env"))).toContain(`ARCHIVES_COMMIT=${head(sb)}`);
     expect(compiles(sb)).toBe(5);
   }, T);
 
   describe("4. a re-run that meets 409 'previously staged'", () => {
-    let sb: Sandbox;
+    // The steps below continue one release in one sandbox, in order; each needs the one before.
+    let sandbox: Sandbox | undefined;
     let commitA = "";
+    let sumsAtA = "";
+    const current = () => {
+      if (!sandbox || !commitA) throw new Error("the first step of scenario 4 did not run or failed");
+      return sandbox;
+    };
 
     it("starts from a release left validating at commit A", async () => {
-      sb = makeSandbox();
+      const sb = makeSandbox();
       stubsResolve(sb);
       writeFileSync(join(sb.state, "review-after-publish"), "never");
       const r = await release(sb, [], { PPM_RELEASE_NPM_WAIT_MIN: "0" });
       expect(r.code, r.out).toBe(75);
+      expect(read(join(sb.state, "published")).trim()).toBe(head(sb));
+      sumsAtA = read(join(sb.work, "dist", "SHA256SUMS"));
+      expect(sumsAtA).toContain("ppm-windows-x64.zip");
+      sandbox = sb;
       commitA = head(sb);
-      expect(read(join(sb.state, "published")).trim()).toBe(commitA);
     }, T);
 
     it("at another commit, a full re-run stops at the 409 before compiling or tagging", async () => {
+      const sb = current();
       writeFileSync(join(sb.work, "assets/skills/README.md"), "harness, a later commit\n");
-      git(sb.work, "commit", "-q", "-am", "harness: a later commit");
-      git(sb.work, "push", "-q", "origin", "main");
+      git(sb.env, sb.work, "commit", "-q", "-am", "harness: a later commit");
+      git(sb.env, sb.work, "push", "-q", "origin", "main");
       const commitB = head(sb);
 
       const r = await release(sb);
@@ -266,6 +301,7 @@ describe("release.sh against stand-in npm and gh", () => {
     }, T);
 
     it("at another commit, --resume-from=npm refuses the archives built at A", async () => {
+      const sb = current();
       const r = await release(sb, ["--resume-from=npm"]);
       expect(r.code, r.out).toBe(1);
       expect(r.out).toContain(`were built from ${commitA.slice(0, 9)}`);
@@ -274,7 +310,8 @@ describe("release.sh against stand-in npm and gh", () => {
     }, T);
 
     it("at commit A with no record of the upload, it stops and asks for confirmation", async () => {
-      git(sb.work, "checkout", "-q", commitA);
+      const sb = current();
+      git(sb.env, sb.work, "checkout", "-q", commitA);
       const record = join(sb.logs, VERSION, "npm-submitted.env");
       renameSync(record, `${record}.away`);
       try {
@@ -289,6 +326,7 @@ describe("release.sh against stand-in npm and gh", () => {
     }, T);
 
     it("at commit A, --resume-from=npm goes on past the 409, waits out the review and finishes", async () => {
+      const sb = current();
       writeFileSync(join(sb.state, "review"), "2"); // two more 'Validating' answers, then visible
       const compilesBefore = compiles(sb);
       const r = await release(sb, ["--resume-from=npm"]);
@@ -299,8 +337,34 @@ describe("release.sh against stand-in npm and gh", () => {
       expect(compiles(sb)).toBe(compilesBefore); // no binary compiled again
       expect(remoteTag(sb)).toBe(commitA);
       expect(ghAssets(sb)).toEqual([...ARCHIVES].sort());
-      // The uploaded archives are the ones the first run built at A.
-      expect(read(join(ghRelease(sb), "assets", "SHA256SUMS"))).toBe(read(join(sb.work, "dist", "SHA256SUMS")));
+      // The uploaded archives are the ones the first run built at A, not anything since.
+      expect(read(join(ghRelease(sb), "assets", "SHA256SUMS"))).toBe(sumsAtA);
+      expect(createdFlags(sb)).toContain("--latest");
     }, T);
+  });
+
+  it("5. npm cannot be reached while waiting: exit 69, no tag, and the publish is not called failed", async () => {
+    const sb = makeSandbox();
+    stubsResolve(sb);
+    writeFileSync(join(sb.state, "review-after-publish"), "0");
+    // Reachable for the publish, unreachable for every lookup: the shape of a network drop.
+    writeFileSync(join(sb.state, "unreachable"), "");
+
+    const r = await release(sb, [], { PPM_RELEASE_NPM_WAIT_MIN: "0" });
+    expect(r.code, r.out).toBe(69);
+    expect(r.out).toContain("could not reach npm");
+    expect(r.out).toContain("ECONNREFUSED");
+    expect(r.out).toContain("--resume-from=npm");
+    expect(r.out).not.toContain("npm publish failed");
+    expect(publishes(sb)).toBe(1);
+    expect(remoteTag(sb)).toBeNull();
+    expect(existsSync(ghRelease(sb))).toBe(false);
+  }, T);
+
+  it("the bun stand-in refuses anything but the release's own helpers", () => {
+    const sb = makeSandbox();
+    const r = Bun.spawnSync([BASH, "-c", "bun publish; echo \"exit=$?\""], { cwd: sb.work, env: sb.env, stdout: "pipe", stderr: "pipe" });
+    expect(r.stdout.toString()).toContain("exit=97");
+    expect(r.stderr.toString()).toContain("refusing an unexpected call");
   });
 });

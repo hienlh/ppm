@@ -25,10 +25,20 @@ if [ "${1:-}" = "build" ]; then
   exit 0
 fi
 
-# The viewer-package check imports the real console-host code, which this small repo does not hold.
-if [ "${1:-}" = "-e" ] && [[ "${2:-}" == *checkBundledUi* ]]; then
-  echo "  -> viewer package (harness), signed"
-  exit 0
+if [ "${1:-}" = "-e" ]; then
+  case "${2:-}" in
+    # The viewer-package check imports the real console-host code, which this small repo does not hold.
+    *checkBundledUi*) echo "  -> viewer package (harness), signed"; exit 0 ;;
+    # The refusal of a Bun that leaks on Windows protects the binaries it would build. The harness
+    # builds none, and the Docker suite still runs an older Bun, so the check passes here.
+    *bunRuntimeAdvisory*) exit 0 ;;
+  esac
 fi
 
-exec "$REAL" "$@"
+# Only the release's own helper scripts run on the real bun. Anything else (bun publish, bun x, a
+# new build step) is refused, so a future release.sh change cannot reach a real registry from here.
+case "${1:-}" in
+  scripts/release-*.ts) exec "$REAL" "$@" ;;
+esac
+echo "harness bun: refusing an unexpected call: bun $*" >&2
+exit 97
