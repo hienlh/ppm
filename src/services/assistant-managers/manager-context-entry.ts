@@ -11,6 +11,7 @@
 import { neutralizeBlockMarkers } from "../../shared/chat-message-blocks.ts";
 import { USER_WORDS_HEADER_OPENING } from "../../shared/user-words-block.ts";
 import { linesAddedSince } from "../org-rules/org-rules-diff.ts";
+import { replyLanguageRule } from "../assistant/reply-language-rule.ts";
 
 export const APPROVED_RULES_HEADING = "## Approved rules (authoritative)";
 export const ADDED_RULES_HEADING =
@@ -153,18 +154,11 @@ export function buildManagerBlock(projectName: string, opts: { rulesWait?: boole
 }
 
 /**
- * Which language a manager writes to the user in. "The language the user writes in" was not enough:
- * in a turn a child chat or PPM opened the user wrote nothing, every word around it (the
- * from-session wrapper, PPM's notices, these rules) is English, and once a compaction replaced the
- * chat's own Vietnamese answers with an English summary the manager answered such turns in English.
- * This entry is re-sent after every compaction, so the rule has to name where the user's language
- * is read from, and what it is never read from.
+ * Which language a manager writes to the user in (see `replyLanguageRule`). This entry is re-sent
+ * after every compaction, which is what keeps the rule in front of the manager once the chat's own
+ * answers in the user's language are summarised away.
  */
-export const MANAGER_LANGUAGE_RULE =
-  "Write every reply, card and end-of-turn summary in the language of the user's own words (a `ppm-user-words-v1` "
-  + "block, an answer on a card), also in a turn another chat or PPM started. Never take the language from PPM's "
-  + "notices, a message from another chat or AI, tool output, a summary of this chat, or these rules: they are in "
-  + "English whatever language the user writes in.";
+export const MANAGER_LANGUAGE_RULE = replyLanguageRule("a `ppm-user-words-v1` block, an answer on a card");
 
 /**
  * The whole entry. `approved` is what the user approved (or the template), `accepted` the rules

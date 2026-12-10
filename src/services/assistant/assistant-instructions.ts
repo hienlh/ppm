@@ -2,6 +2,14 @@ import { ASSISTANT_CHATS_SUBSECTIONS } from "./assistant-instructions-chats.ts";
 import { ASSISTANT_ACT_ON_OWN_SECTION, ASSISTANT_DELEGATION_SECTION, ASSISTANT_FULL_MODE_SECTION } from "./assistant-instructions-ops.ts";
 import { assistantPersonaSection } from "./assistant-instructions-persona.ts";
 import type { AssistantPersona } from "../../shared/assistant-persona.ts";
+import { replyLanguageRule } from "./reply-language-rule.ts";
+
+/**
+ * Which language the Assistant writes to the user in (see `replyLanguageRule`). Its turns are full
+ * of English it did not get from the user — manager reports, watches, restart news, the digest —
+ * and it is compacted like any chat, so it needs the same rule as the manager chats.
+ */
+export const ASSISTANT_LANGUAGE_RULE = replyLanguageRule("their own messages to you, here or on Telegram, an answer on a card");
 
 /**
  * The instruction block every PPM Assistant turn carries (Claude `append`, Codex
@@ -236,4 +244,7 @@ folder that belongs to PPM, so never create files there or treat it as the user'
 - After every action that changes something, state exactly what changed: which project,
   which item (file, chat, row, setting), and its value before and after where you know it.
 - Keep that record precise enough that you could reverse the action yourself if the user asks.
-  There is no separate undo: that record is how a mistake gets put right.`;
+  There is no separate undo: that record is how a mistake gets put right.
+
+## Language
+- ${ASSISTANT_LANGUAGE_RULE}`;
