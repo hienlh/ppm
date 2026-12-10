@@ -1978,6 +1978,13 @@ export function onTurnBinding(listener: (binding: TurnBinding) => void): () => v
 setTurnRunningProbe((sessionId) => chatService.turnActivity(sessionId).running
   || (activeSessions.get(sessionId)?.phase ?? "idle") !== "idle");
 
+/**
+ * Whether a socket's messages are a person's: a browser tab showing the chat. A socket a server
+ * door opened carries an `origin` (a script schedule's `ctx.ai.chat` is `scheduler`), and a
+ * non-viewer socket is a background reader — the same test `remember` on an approval uses.
+ */
+const byPersonOnSocket = (ws: ChatWsSocket): boolean => !ws.data.origin && !ws.data.nonViewer;
+
 /** What the model reads after a turn was stopped to put a new mode in force. */
 export function modeChangeContinueMessage(mode: string): string {
   const label = isChatPermissionMode(mode) ? CHAT_MODE_LABELS[mode] : mode;
@@ -4219,8 +4226,10 @@ export const chatWebSocket = {
             log.warn(`session=${sessionId} could not save permission mode: ${(e as Error).message}`);
           }
           // A subprocess already running follows the mode the chat now has, before the message
-          // reaches it, so the turn it joins or opens is decided in that mode.
-          await followModeLive(sessionId, entry, parsed.permissionMode);
+          // reaches it, so the turn it joins or opens is decided in that mode — when a person picked
+          // it. A socket a server door opened (a script schedule's `ctx.ai.chat`) or a non-viewer one
+          // never moves a running turn: the mode it carries is not the user's choice.
+          if (byPersonOnSocket(ws)) await followModeLive(sessionId, entry, parsed.permissionMode);
         }
       }
       // Store model override — sticky for this session
@@ -4374,6 +4383,8 @@ export const chatWebSocket = {
       // never did. A PPM Assistant chat runs under its own setting and ignores it.
       const mode = parsed.mode;
       if (typeof mode !== "string" || !VALID_PERMISSION_MODES.includes(mode as typeof VALID_PERMISSION_MODES[number])) return;
+      // Only a person's tab picks a chat's mode; a script's loopback socket or a non-viewer cannot.
+      if (!byPersonOnSocket(ws)) return;
       if (isAssistantSession(sessionId, entry.projectPath)) return;
       entry.permissionMode = mode;
       try { setSessionPermissionMode(sessionId, mode); } catch (e) {
@@ -4453,7 +4464,7 @@ export const chatWebSocket = {
       const answer: ApprovalAnswer = {
         approved: parsed.approved === true,
         // "Approve this kind next time" counts only from a person's tab, never a script's loopback socket.
-        ...(parsed.remember === true && !ws.data.origin && !ws.data.nonViewer ? { remember: true } : {}),
+        ...(parsed.remember === true && byPersonOnSocket(ws) ? { remember: true } : {}),
         // Coerced against the card's own questions in answerApprovalCore; anything else is dropped there.
         ...(answersById && typeof answersById === "object" ? { answersById: answersById as Record<string, string[]> } : { answers: data }),
       };

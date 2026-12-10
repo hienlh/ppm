@@ -84,9 +84,9 @@ afterEach(() => {
   provider.answer = "next_tool_call";
 });
 
-function connect(sessionId: string) {
+function connect(sessionId: string, data: Record<string, unknown> = {}) {
   const messages: any[] = [];
-  const socket = { data: { sessionId, providerHint: provider.id }, send: (json: string) => messages.push(JSON.parse(json)) };
+  const socket = { data: { sessionId, providerHint: provider.id, ...data }, send: (json: string) => messages.push(JSON.parse(json)) };
   sockets.push(socket);
   chatWebSocket.open(socket as any);
   return {
@@ -166,5 +166,20 @@ it("sends no continue of its own when a message is already on its way", async ()
   provider.emit(id, { type: "mode_continue", mode: "plan" });
   await Bun.sleep(50);
   expect(provider.pushes.filter((p) => p === modeChangeContinueMessage("plan"))).toEqual([]);
+  provider.emit(id, { type: "done", sessionId: id });
+});
+
+it("a script's socket or a non-viewer never moves a running turn's mode", async () => {
+  const { id } = await runningChat("acceptEdits");
+  for (const data of [{ origin: "scheduler" }, { nonViewer: true }]) {
+    const script = connect(id, data);
+    // What a script schedule's `ctx.ai.chat` sends into a chat that already exists.
+    await script.send({ type: "message", content: `from ${JSON.stringify(data)}`, permissionMode: "bypassPermissions" });
+    await script.send({ type: "set_permission_mode", mode: "bypassPermissions" });
+  }
+  await until(() => provider.pushes.filter((p) => p.startsWith("from ")).length === 2, "the script messages");
+  // The running turn's next tool call is still decided in Smart: nothing switched the subprocess.
+  expect(provider.switches.filter((s) => s.sessionId === id)).toEqual([]);
+  expect(chatTargetMode(id, provider.id).mode).toBe("acceptEdits");
   provider.emit(id, { type: "done", sessionId: id });
 });
