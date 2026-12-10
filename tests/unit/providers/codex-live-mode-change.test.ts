@@ -175,6 +175,26 @@ describe("changing a live codex chat's mode", () => {
     p.cleanupAll();
   });
 
+  it("closes the session when it cannot be restarted out of unchecked Bypass, mid-turn and idle", async () => {
+    const p: any = new CodexAppServerProvider();
+    const failing = async () => { throw new Error("no rollout found"); };
+    const busy = await runningTurn(p, "fail-busy", "bypassPermissions");
+    p.respawnOn = failing;
+    await p.setLivePermissionMode("fail-busy", "default");
+    notify(p, busy.live, "turn/completed", { turn: { id: "turn-1", status: "interrupted" } });
+    await tick();
+    await tick();
+    expect(busy.pushed.some((e) => e.type === "error" && /could not be restarted/.test(e.message))).toBe(true);
+    expect(busy.pushed.some((e) => e.type === "mode_continue")).toBe(false);
+    expect(p.live.has("fail-busy")).toBe(false);
+
+    const idle = makeLive(p, "fail-idle", "bypassPermissions");
+    expect((await p.setLivePermissionMode("fail-idle", "acceptEdits")).ok).toBe(false);
+    expect(p.live.has("fail-idle")).toBe(false);
+    expect(idle.live.client.isClosed).toBe(true);
+    p.cleanupAll();
+  });
+
   it("refuses a PPM Assistant chat, whose mode is its policy's", async () => {
     const p: any = new CodexAppServerProvider();
     const { live } = makeLive(p, "assistant");

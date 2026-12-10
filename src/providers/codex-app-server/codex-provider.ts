@@ -812,10 +812,11 @@ export class CodexAppServerProvider implements AIProvider {
         try {
           await this.respawnForNewMode(live);
         } catch (e) {
-          log.error(`session=${live.threadId} respawn for the new mode failed: ${redactTruncate((e as Error)?.message, 200)}`);
-        } finally {
           live.respawning = false;
+          this.closeForFailedRespawn(live, e);
+          return { ok: false, reason: "the app-server could not be restarted in the new mode" };
         }
+        live.respawning = false;
         // A message that arrived meanwhile waited for the new app-server.
         if (!live.turnInFlight) {
           const next = live.pendingTurns.shift();
@@ -872,7 +873,9 @@ export class CodexAppServerProvider implements AIProvider {
       try {
         await this.respawnForNewMode(live);
       } catch (e) {
-        log.error(`session=${live.threadId} respawn for the new mode failed: ${redactTruncate((e as Error)?.message, 200)}`);
+        // The turn is over; nothing continues on an app-server still set up for the old mode.
+        this.closeForFailedRespawn(live, e);
+        return;
       }
     }
     const queued = live.pendingTurns.length > 0;
@@ -880,6 +883,19 @@ export class CodexAppServerProvider implements AIProvider {
     // The old policy is gone with the turn that kept it, whichever way that turn ended.
     if (stop) live.channel.push({ type: "mode_applied", mode: stop.mode });
     if (stop?.sent && !queued) live.channel.push({ type: "mode_continue", mode: stop.mode });
+  }
+
+  /**
+   * The app-server could not be restarted in the new mode. Fail closed: the old one is still set up
+   * for unchecked Bypass (the user's MCP servers ask nothing), so the session is closed and the next
+   * message starts a fresh app-server in the mode the chat now has.
+   */
+  private closeForFailedRespawn(live: LiveSession, e: unknown): void {
+    const threadId = live.threadId ?? "";
+    log.error(`session=${threadId} respawn for the new mode failed, closing the session: ${redactTruncate((e as Error)?.message, 200)}`);
+    live.channel.push({ type: "error", message: "Codex could not be restarted in the chat's new permission mode, so this chat stopped. Send a message to go on in the new mode." });
+    if (live.turnInFlight) live.channel.push({ type: "done", sessionId: threadId, resultSubtype: "error_during_execution" });
+    this.abortQuery(threadId);
   }
 
   /** Respawn the app-server on the session's own account so the thread is resumed in the new mode's MCP setup. */
