@@ -574,8 +574,9 @@ export function reportToolDefinition() {
         task: {
           type: "string",
           description: "Not with digest; only when the user turned on card withdrawal. The PPM task of this project the card "
-            + "is about (`ppm/76`, `#76`). When the task is closed, a done or failed card about it is cleared, and a "
-            + "decision card says the task was closed.",
+            + "is about (`ppm/76`, `#76`). When the task is closed, a card about it is not cleared: it says the task was "
+            + "closed and stays until the user dismisses it, so a done or failed report filed just before closing the task "
+            + "is still seen.",
         },
         images: {
           type: "array", items: { type: "string" }, maxItems: REPORT_IMAGES_MAX,
