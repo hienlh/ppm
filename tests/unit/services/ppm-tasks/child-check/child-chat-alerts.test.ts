@@ -359,6 +359,38 @@ describe("a wake no turn answers", () => {
     expect(wakes[0]!.lines[0]).toContain("no turn has answered");
   });
 
+  it("queued while the running turn was ending is answered by its own turn", async () => {
+    start();
+    // The memory guard sent at T0; the turn it queued behind ended before the send returned.
+    turnEnded({ outcome: "done" });
+    woken({ queued: true, sentAt: T0 });
+    turnEnded({ outcome: "done" });
+    await tickAt(T0 + 10 * MIN);
+    expect(wakes).toEqual([]);
+  });
+
+  it("queued behind a long turn gets its 5 minutes from that turn's end", async () => {
+    start();
+    woken({ queued: true, sentAt: T0 });
+    clock = T0 + 8 * MIN;
+    turnEnded({ outcome: "done" });
+    await tickAt(T0 + 8 * MIN);
+    await tickAt(T0 + 12 * MIN);
+    expect(wakes).toEqual([]);
+    await tickAt(T0 + 13 * MIN);
+    expect(wakes).toHaveLength(1);
+  });
+
+  it("is answered under the id its provider renamed the chat to", async () => {
+    start();
+    woken();
+    lifecycle.emit("migrated", { oldSessionId: CHILD, newSessionId: "renamed-chat-1" });
+    turnEnded({ sessionId: "renamed-chat-1", outcome: "done" });
+    targets.set("renamed-chat-1", target());
+    await tickAt(T0 + 10 * MIN);
+    expect(wakes).toEqual([]);
+  });
+
   it("of a background task is told too, except right after the user stopped the chat", async () => {
     start();
     turnEnded({ outcome: "stopped", cancelledBy: "ws" });

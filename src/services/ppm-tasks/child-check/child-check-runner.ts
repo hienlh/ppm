@@ -185,6 +185,7 @@ export function createChildCheckRunner(env: ChildCheckEnv = liveChildCheckEnv) {
           env.lifecycle.on("user_message", (p) => alerts.userMessage(p.sessionId)),
           env.lifecycle.on("woken", (p) => alerts.woken(p)),
           env.lifecycle.on("approval_shown", (p) => alerts.cardShown(p.sessionId)),
+          env.lifecycle.on("migrated", (p) => alerts.migrated(p.oldSessionId, p.newSessionId)),
         ];
       }
       timer = setInterval(() => { void tick().catch((e) => log.warn(`task checks failed: ${(e as Error).message}`)); }, CHECK_TICK_MS);

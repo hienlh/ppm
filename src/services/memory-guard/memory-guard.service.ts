@@ -93,6 +93,7 @@ export async function sendMemoryWake(
   control: Pick<ChatControl, "sendUserMessage">, lifecycle: Pick<ChatLifecycle, "emit">, d: WakeDecision, message: string,
 ): Promise<void> {
   const w = d.wait;
+  const sentAt = Date.now();
   try {
     const r = await control.sendUserMessage(w.sessionId, message, { origin: "ppm_ui", projectName: w.projectName, providerId: w.providerId });
     if (!r.ok) {
@@ -103,6 +104,7 @@ export async function sendMemoryWake(
     lifecycle.emit("woken", {
       sessionId: r.sessionId, kind: "memory",
       detail: d.why === "free" ? `memory came back (${w.freeGB} GB free asked)` : `its memory wait ran out (${w.freeGB} GB free asked)`,
+      sentAt,
       ...(r.delivered === "queued" ? { queued: true as const } : {}),
       projectName: w.projectName, providerId: w.providerId,
     });

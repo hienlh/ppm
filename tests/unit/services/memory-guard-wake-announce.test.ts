@@ -26,9 +26,14 @@ async function heardAfter(answer: DeliverResult, why: WakeDecision["why"] = "fre
 
 describe("a memory wake that reached the chat", () => {
   it("is said on the lifecycle bus, under the id the chat goes by now", async () => {
-    expect(await heardAfter({ ok: true, sessionId: "child-chat-2", delivered: "started" })).toEqual([
-      { sessionId: "child-chat-2", kind: "memory", detail: "memory came back (12 GB free asked)", projectName: "demo", providerId: "claude" },
+    const before = Date.now();
+    const heard = await heardAfter({ ok: true, sessionId: "child-chat-2", delivered: "started" });
+    expect(heard).toEqual([
+      { sessionId: "child-chat-2", kind: "memory", detail: "memory came back (12 GB free asked)", sentAt: expect.any(Number), projectName: "demo", providerId: "claude" },
     ]);
+    // When the message went in: a turn ending after this is not the one it waited behind.
+    expect(heard[0]!.sentAt!).toBeGreaterThanOrEqual(before);
+    expect(heard[0]!.sentAt!).toBeLessThanOrEqual(Date.now());
   });
 
   it("says when it waits behind a running turn, and when the wait ran out instead", async () => {

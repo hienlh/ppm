@@ -672,7 +672,7 @@ class ChatService {
     if (ppmTools && !manager && !slash) {
       try {
         const { delegatedChatEntryFor } = await import("./session-collab/delegated-chat-context-entry.ts");
-        delegatedEntry = delegatedChatEntryFor(sessionId, ai, !!sessionCollabMcp);
+        delegatedEntry = delegatedChatEntryFor(sessionId, providerId, ai, !!sessionCollabMcp);
         if (delegatedEntry && this.sharedSnapshots.unchanged(key, "delegated", delegatedEntry)) delegatedEntry = undefined;
       } catch (e) {
         log.warn(`could not build the delegated chat entry for ${sessionId}: ${(e as Error).message}`);

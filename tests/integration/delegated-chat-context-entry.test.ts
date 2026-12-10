@@ -41,7 +41,9 @@ const context = async (sessionId: string, message = "go on") =>
 
 describe("the delegated chat entry", () => {
   it("says how to stop without leaving anyone waiting, naming only the tools the chat has", () => {
-    const all = delegatedChatEntry({ sendToSession: true, memoryWait: true, schedule: true });
+    const all = delegatedChatEntry({ sendToSession: true, memoryWait: true, schedule: true, claudeCli: true });
+    expect(all).toContain("it does not read your replies");
+    expect(all).not.toContain("nobody watches");
     expect(all.startsWith(DELEGATED_CHAT_HEADING)).toBe(true);
     expect(all).toContain("Never end a turn waiting to be told to go on");
     expect(all).toContain("`send_to_session`");
@@ -49,7 +51,9 @@ describe("the delegated chat entry", () => {
     expect(all).toContain("session schedule");
     expect(all).toContain(`after ${CLI_BACKGROUND_LIMIT_MIN / 60} hours`);
     expect(all).toContain(`at most ${BACKGROUND_WAIT_MAX_MIN} minutes`);
-    const none = delegatedChatEntry({ sendToSession: false, memoryWait: false, schedule: false });
+    // The 2-hour kill is the Claude CLI's: a Codex chat is not told about it.
+    expect(delegatedChatEntry({ sendToSession: true, memoryWait: true, schedule: true, claudeCli: false })).not.toContain("hours");
+    const none = delegatedChatEntry({ sendToSession: false, memoryWait: false, schedule: false, claudeCli: true });
     expect(none).not.toContain("`send_to_session`");
     expect(none).not.toContain("`memory_wait`");
     expect(none).not.toContain("session schedule");

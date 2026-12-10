@@ -212,7 +212,16 @@ export function createChatAlerts(deps: ChatAlertsDeps) {
   /** A failure or an unanswered wake of this chat was told and is still why it is idle: its idleness is not news. */
   const covers = (sessionId: string): boolean => (episodes.get(sessionId)?.quiet ?? false) || wakes.covers(sessionId);
 
-  return { turnEnded, userMessage, collect, told, covers, woken: wakes.woken, cardShown: wakes.cardShown };
+  /** The provider renamed the chat: its failures, memory waits and wakes follow the new id. */
+  function migrated(oldId: string, newId: string): void {
+    wakes.migrated(oldId, newId);
+    for (const map of [episodes, chains] as Array<Map<string, unknown>>) {
+      const v = map.get(oldId);
+      if (v !== undefined) { map.delete(oldId); map.set(newId, v); }
+    }
+  }
+
+  return { turnEnded, userMessage, collect, told, covers, migrated, woken: wakes.woken, cardShown: wakes.cardShown };
 }
 
 export type ChatAlerts = ReturnType<typeof createChatAlerts>;

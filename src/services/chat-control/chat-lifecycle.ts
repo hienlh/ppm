@@ -107,9 +107,11 @@ export interface ChatLifecycleEvents {
    * wake reached it (`memory`), or a background task it started ended (`background`; the task's
    * notification goes to the CLI, which opens a turn for it). `detail` says which, in a few words.
    * `queued`: the news waits behind a running turn, so that turn's end does not answer it.
+   * `sentAt`: when the message was handed to the chat; a turn that ended after it, before this
+   * event, was the one it queued behind.
    */
   woken: {
-    sessionId: string; kind: "memory" | "background"; detail: string; queued?: true;
+    sessionId: string; kind: "memory" | "background"; detail: string; queued?: true; sentAt?: number;
     projectName: string; providerId: string;
   };
   /** The provider renamed the session; every later event uses `newSessionId`. */
