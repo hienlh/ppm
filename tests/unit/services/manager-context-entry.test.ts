@@ -5,7 +5,8 @@
  */
 import { describe, expect, it } from "bun:test";
 import {
-  ADDED_RULES_HEADING, APPROVED_RULES_HEADING, buildManagerBlock, MANAGER_CARD_REPLY_RULE, MANAGER_USER_ACTION_RULE, managerContextEntry,
+  ADDED_RULES_HEADING, APPROVED_RULES_HEADING, buildManagerBlock, MANAGER_CARD_REPLY_RULE, MANAGER_LANGUAGE_RULE, MANAGER_USER_ACTION_RULE,
+  managerContextEntry,
 } from "../../../src/services/assistant-managers/manager-context-entry.ts";
 import { DEFAULT_MANAGER_RULES_TEMPLATE } from "../../../src/services/assistant-managers/manager-rules-default-template.ts";
 import { decodeMessageBlocks } from "../../../src/shared/chat-message-blocks.ts";
@@ -104,8 +105,47 @@ describe("managerContextEntry", () => {
 
   it("speaks of the user, whoever runs PPM, in the block and the template", () => {
     expect(buildManagerBlock("p")).toContain("the user's OK on a card");
-    expect(buildManagerBlock("p")).toContain("Write in the language the user writes in.");
     expect(DEFAULT_MANAGER_RULES_TEMPLATE).toContain("without the user's OK on a card");
+  });
+});
+
+describe("the language a manager writes in", () => {
+  it("is read from the user's own words, in every manager's block and whatever its rules say", () => {
+    for (const [name, rules, opts] of [
+      ["nxsys", "- rule", {}],
+      ["ppm", "", { tasks: true, withdraw: true }],
+      ["culi", DEFAULT_MANAGER_RULES_TEMPLATE, { rules: false }],
+    ] as const) {
+      expect(managerContextEntry(name, rules, rules, opts)).toContain(MANAGER_LANGUAGE_RULE);
+    }
+    expect(MANAGER_LANGUAGE_RULE).toContain("in the language of the user's own words (a `ppm-user-words-v1` block, an answer on a card)");
+  });
+
+  it("covers the turns that drifted: summaries of turns another chat or PPM started", () => {
+    // After a compaction, the turns a child's report or a PPM notice opened were answered in English
+    // while the user's own turns stayed Vietnamese.
+    expect(MANAGER_LANGUAGE_RULE).toContain("every reply, card and end-of-turn summary");
+    expect(MANAGER_LANGUAGE_RULE).toContain("also in a turn another chat or PPM started");
+  });
+
+  it("names every English source the language must not be taken from, these rules and the chat's summary included", () => {
+    for (const source of ["PPM's notices", "a message from another chat or AI", "tool output", "a summary of this chat", "these rules"]) {
+      expect(MANAGER_LANGUAGE_RULE).toContain(source);
+    }
+    expect(MANAGER_LANGUAGE_RULE).toContain("they are in English whatever language the user writes in");
+  });
+
+  it("replaces the old one-line rule, which named no source", () => {
+    expect(buildManagerBlock("p")).not.toContain("Write in the language the user writes in.");
+    // Said once, last in the fixed block, so the role block stays one place to read it.
+    const block = buildManagerBlock("p", { openForUser: true, rulesWait: true });
+    expect(block.split(MANAGER_LANGUAGE_RULE)).toHaveLength(2);
+    expect(block.endsWith(MANAGER_LANGUAGE_RULE)).toBe(true);
+  });
+
+  it("survives the block-marker neutralising that rules text goes through", () => {
+    const entry = managerContextEntry("p", "- rule", "- rule");
+    expect(entry).toContain(MANAGER_LANGUAGE_RULE);
   });
 });
 

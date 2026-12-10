@@ -11,6 +11,7 @@
 import { neutralizeBlockMarkers } from "../../shared/chat-message-blocks.ts";
 import { USER_WORDS_HEADER_OPENING } from "../../shared/user-words-block.ts";
 import { linesAddedSince } from "../org-rules/org-rules-diff.ts";
+import { replyLanguageRule } from "../assistant/reply-language-rule.ts";
 
 export const APPROVED_RULES_HEADING = "## Approved rules (authoritative)";
 export const ADDED_RULES_HEADING =
@@ -148,9 +149,16 @@ export function buildManagerBlock(projectName: string, opts: { rulesWait?: boole
     opts.rulesWait
       ? "You may propose rules in .ppm/manager.md (or with org_rules_propose). Every change waits for the user's approval on a card and is not in force until they approve it; carry on under the rules you have."
       : "You may add rules to .ppm/manager.md. PPM checks every change, and removals or relaxations wait for the user.",
-    "Write in the language the user writes in.",
+    MANAGER_LANGUAGE_RULE,
   ].join("\n");
 }
+
+/**
+ * Which language a manager writes to the user in (see `replyLanguageRule`). This entry is re-sent
+ * after every compaction, which is what keeps the rule in front of the manager once the chat's own
+ * answers in the user's language are summarised away.
+ */
+export const MANAGER_LANGUAGE_RULE = replyLanguageRule("a `ppm-user-words-v1` block, an answer on a card");
 
 /**
  * The whole entry. `approved` is what the user approved (or the template), `accepted` the rules
