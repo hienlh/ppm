@@ -87,9 +87,11 @@ Failures:
 | `bot/`, `fake-*`, `restart-check.sh`, `last-restart.log`, `*.tmp` | ignored | |
 | new: `ppm-rs.db`, `ppm-rs.db.ts-adopt.json`, `.ppm-rs.db.adopt.lock`, `secrets/`, `sdk-host/`, `specs/`, `ts-handover.json` | 0.28 only | 0.27 never reads them |
 
-Outside the folder: `~/.ppm-backups` holds both builds' snapshots (`ppm-…` and `ppm-rs-…`). Its `vault-files/` pool
-is shared by name; each build's pruning keeps only what its own snapshots name. That can drop files a 0.27 snapshot
-needs (follow-up, not the backup this page is about).
+Outside the folder: `~/.ppm-backups` holds both builds' snapshots (`ppm-…` and `ppm-rs-…`). Each keeps the vault
+files its snapshots name in a pool of its own, because each prunes its pool by its own snapshots: 0.27 in
+`vault-files/` (`vault-files.<profile>/`), 0.28 in `vault-files.ppm-rs/` (`vault-files.ppm-rs.<profile>/`). The first
+0.28 snapshot links into its pool what earlier ppm-rs snapshots left in `vault-files/`; a restore still looks there
+too, and 0.28 never writes or prunes it.
 
 ## Going back to 0.27
 
