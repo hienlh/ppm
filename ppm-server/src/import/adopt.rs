@@ -213,26 +213,60 @@ fn exe_in_cargo_build(exe: &Path, target_dirs: &[PathBuf]) -> bool {
     })
 }
 
-/// Whether `home` is `.ppm` in the user's home: `$HOME`/`%USERPROFILE%`, or the account's home in `/etc/passwd` (a
-/// test may have moved `$HOME`). Compared after resolving symlinks; nothing is created.
+/// Whether `home` is `.ppm` in the user's home (`account_homes`). Compared after resolving symlinks; nothing is
+/// created.
 fn is_users_real_ppm(home: &Path) -> bool {
-    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let here = real(home);
-    account_homes().iter().any(|h| real(&h.join(".ppm")) == here)
+    is_real_ppm_in(home, &account_homes())
 }
 
+fn is_real_ppm_in(home: &Path, homes: &[PathBuf]) -> bool {
+    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let here = real(home);
+    homes.iter().any(|h| real(&h.join(".ppm")) == here)
+}
+
+/// The user's home. On unix it is the account's, as the system has it for this uid (`getpwuid_r`), never `$HOME`: a
+/// test points `$HOME` at a scratch folder, and that folder's `.ppm` is the test's own (p98's T10d runs a binary there
+/// that may still sit in cargo's target folder). `$HOME` / `%USERPROFILE%` only where there is no such lookup or it
+/// fails.
 fn account_homes() -> Vec<PathBuf> {
-    let mut homes: Vec<PathBuf> =
+    let env_homes =
         ["HOME", "USERPROFILE"].iter().filter_map(|v| std::env::var_os(v)).filter(|v| !v.is_empty()).map(PathBuf::from).collect();
-    #[cfg(unix)]
-    if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
-        let uid = rustix::process::getuid().as_raw().to_string();
-        homes.extend(passwd.lines().filter_map(|line| {
-            let f: Vec<&str> = line.split(':').collect();
-            (f.len() >= 7 && f[2] == uid).then(|| PathBuf::from(f[5]))
-        }));
+    account_homes_from(system_home(), env_homes)
+}
+
+fn account_homes_from(system: Option<PathBuf>, env_homes: Vec<PathBuf>) -> Vec<PathBuf> {
+    match system {
+        Some(home) => vec![home],
+        None => env_homes,
     }
-    homes
+}
+
+#[cfg(unix)]
+fn system_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0u8; 4096];
+    loop {
+        // SAFETY: `pwd` and `buf` outlive the call, which writes `pw_dir` into `buf`; nothing is kept past this loop.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut found) };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || found.is_null() || pwd.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null `pw_dir` is a NUL-terminated string inside `buf`.
+        let dir = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+        return (!dir.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(dir)));
+    }
+}
+
+#[cfg(not(unix))]
+fn system_home() -> Option<PathBuf> {
+    None
 }
 
 fn both_present(home: &Path, rust_db: &str, ts_db: &str) -> String {
@@ -669,6 +703,27 @@ mod tests {
         let dot = scratch.path().join(".ppm");
         assert!(!is_users_real_ppm(&dot));
         assert!(refuse_real_folder_under_test(&dot).is_ok());
+    }
+
+    /// A scratch `$HOME` is never the user's real home on unix, so a test that puts PPM in `$HOME/.ppm` there runs even
+    /// with a binary still in cargo's target folder; the account's own `~/.ppm` stays refused. Reads only.
+    #[test]
+    fn the_real_home_is_the_accounts_not_a_scratch_home() {
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch_home = scratch.path().to_path_buf();
+        #[cfg(unix)]
+        {
+            let real = system_home().expect("the account has a home");
+            assert!(real.is_absolute(), "{}", real.display());
+            let homes = account_homes_from(Some(real.clone()), vec![scratch_home.clone()]);
+            assert_eq!(homes, vec![real.clone()], "a scratch $HOME is not looked at");
+            assert!(!is_real_ppm_in(&scratch_home.join(".ppm"), &homes));
+            assert!(is_real_ppm_in(&real.join(".ppm"), &homes));
+            assert_eq!(account_homes(), vec![real], "whatever $HOME says");
+        }
+        // No lookup (Windows, or a failed one): the environment's home.
+        let homes = account_homes_from(None, vec![scratch_home.clone()]);
+        assert!(is_real_ppm_in(&scratch_home.join(".ppm"), &homes));
     }
 
     #[test]
