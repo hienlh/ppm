@@ -24,8 +24,9 @@ export function sessionSetModeToolDefinition() {
       + "Giving it more rights shows the user a card and waits for their answer; you cannot allow it yourself, so say "
       + "why in `reason`. Bypass is asked once per project: after the user allows it, other chats of that project move "
       + "to Bypass without a card. The new mode applies at once, to a turn already running too: a Claude chat runs its next "
-      + "step in it; a Codex chat is paused between two steps (never in the middle of a command or a write) and PPM "
-      + "continues it in the new mode. `takes_effect` in the result says which happened.",
+      + "step in it; a Codex chat is paused between two steps, once no command or write it knows of is running, and "
+      + "PPM continues it in the new mode (while it runs a spawned agent, only after that agent finishes). "
+      + "`takes_effect` in the result says which happened.",
     inputSchema: {
       type: "object",
       properties: {

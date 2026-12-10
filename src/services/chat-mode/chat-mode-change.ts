@@ -99,7 +99,7 @@ const BYPASS_FOR_PROJECT = (project: string): string =>
 const BYPASS_WARNING = "Bypass runs every tool without asking: whatever this chat does next will not ask you first.";
 const REASON_MAX = 500;
 /** When an allowed change applies, as the card states it. */
-const TAKES_EFFECT = "At once, a running turn included: from its next step (a Codex chat pauses between two steps, never mid-command, and goes on)";
+const TAKES_EFFECT = "At once, a running turn included: from its next step (a Codex chat is paused between two steps, once no command is running, and goes on; while it runs an agent, after the agent finishes)";
 
 /** What the raise card shows, built from what the server checked. */
 export function modeChangeSummary(req: ChatModeChangeRequest, from: string): ApprovalSummary {

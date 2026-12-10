@@ -1574,18 +1574,31 @@ subprocess. A PPM Assistant chat and an extension-bound chat are never switched:
   when it starts and no request changes them mid-turn (codex-cli 0.163). Every later `turn/start` names
   the new policy (`codexTurnPolicy`), and the running turn is interrupted at the first safe point: no
   tool call running — a command, a write, an MCP call or a spawned agent that runs holds the stop back,
-  a call still waiting for its card does not (that card is declined; the chat asks again in the new mode).
-  Once codex reports the turn over, a message the user queued opens the next turn; with none the
-  provider emits `mode_continue` after the turn's `done`, and the chat sends a continue of its own
+  a call still waiting for its card does not. That card is declined, and the provider emits
+  `approval_withdrawn` so the chat takes it out of the approval slot (reason `mode_changed`) instead of
+  leaving a dead card in front of the continue turn's own. The safe point is what PPM has seen: codex
+  can start the next call of the same response before the interrupt lands, so the continue message
+  does not claim nothing was cut short. Until the turn that keeps the old policy is over the chat's
+  `liveMode` stays the old mode; the provider's `mode_applied` moves it. While a spawned agent runs no
+  safe point comes, so the switch answers `waitingFor: "agent"` (`takes_effect: after_agent`) and the
+  chat's status line says the turn keeps its old mode until the agent finishes. Once codex reports the
+  turn over, a message the user queued opens the next turn; with none the provider emits
+  `mode_continue` after the turn's `done`, and the chat sends a continue of its own
   (`continueAfterModeChange`, trace origin `mode_change`, shown on every device, never answering a card).
   A change across unchecked Bypass also changes how the thread set up the user's MCP servers, so the
-  app-server is respawned and the thread resumed before the chat goes on (`codex-mode-switch.ts`).
+  app-server is respawned and the thread resumed before the chat goes on (`codex-mode-switch.ts`); a
+  respawn that fails closes the session (fail closed: the old app-server's MCP servers ask nothing) and
+  the next message starts one in the new mode.
 - A provider with no live switch, or one that refuses it, falls back to the restart the extension
   binding uses: at once when idle, else at its first idle moment, and the running turn finishes in the
-  old mode.
+  old mode. The picker and a message carrying another mode fall back the same way.
+- **Only a person's tab moves a running turn.** The picker and a message carrying another mode switch
+  the live subprocess only for a socket with no server `origin` that is not a non-viewer (the test an
+  approval's `remember` uses): a script schedule's `ctx.ai.chat` reaches a chat through a loopback socket
+  and sends the schedule's mode with every message, which must never move a running turn into Bypass.
 
-`session_set_mode` says which happened in `takes_effect`: `now`, `after_pause`, `next_message` (nothing
-was running) or `next_turn` (the fallback).
+`session_set_mode` says which happened in `takes_effect`: `now`, `after_pause`, `after_agent`,
+`next_message` (nothing was running) or `next_turn` (the fallback).
 
 ## Remembered approvals
 
