@@ -1579,7 +1579,13 @@ subprocess. A PPM Assistant chat and an extension-bound chat are never switched:
   leaving a dead card in front of the continue turn's own. The safe point is what PPM has seen: codex
   can start the next call of the same response before the interrupt lands, so the continue message
   does not claim nothing was cut short. Until the turn that keeps the old policy is over the chat's
-  `liveMode` stays the old mode; the provider's `mode_applied` moves it. While a spawned agent runs no
+  `liveMode` stays the old mode; the provider's `mode_applied` moves it. Meanwhile the chat keeps the
+  mode it is waiting for as `pendingLiveMode`, and a later change is compared with that, not with
+  `liveMode`: changing back before the stop reaches the provider, which cancels the stop when the mode
+  is the running turn's own (`takesEffect: next_tool_call`) and otherwise goes on stopping in the latest
+  mode, so up and down in one turn ends in the lower mode. A card Smart approvals were still checking
+  asynchronously (a shell command's read-only check, the judge) when its request was withdrawn is not
+  shown: withdrawn requests are remembered for the turn (`withdrawnApprovals`). While a spawned agent runs no
   safe point comes, so the switch answers `waitingFor: "agent"` (`takes_effect: after_agent`) and the
   chat's status line says the turn keeps its old mode until the agent finishes. Once codex reports the
   turn over, a message the user queued opens the next turn; with none the provider emits
@@ -1594,8 +1600,13 @@ subprocess. A PPM Assistant chat and an extension-bound chat are never switched:
   old mode. The picker and a message carrying another mode fall back the same way.
 - **Only a person's tab moves a running turn.** The picker and a message carrying another mode switch
   the live subprocess only for a socket with no server `origin` that is not a non-viewer (the test an
-  approval's `remember` uses): a script schedule's `ctx.ai.chat` reaches a chat through a loopback socket
-  and sends the schedule's mode with every message, which must never move a running turn into Bypass.
+  approval's `remember` uses): a script schedule's `ctx.ai.chat` reaches a chat through a loopback socket,
+  which must never move a running turn into Bypass. Nor may such a socket store its mode into a chat that
+  already has one: the user's tab would take the stored mode with its next greeting
+  (`storedPermissionToAdopt`) and carry it into the running turn with its next message. It gives a mode
+  only to a chat it opens (no stored mode, no subprocess yet: `opensChat`); otherwise its message runs in
+  the chat's own mode. `chat-bridge.ts` stopped sending the mode into an existing chat (ppm/242); this
+  check in the socket is the second line.
 
 `session_set_mode` says which happened in `takes_effect`: `now`, `after_pause`, `after_agent`,
 `next_message` (nothing was running) or `next_turn` (the fallback).
