@@ -4,7 +4,7 @@
  * `OPEN_FOR_USER_TIMEOUT_MS`. An answer from another tab, or for a request no longer pending, is
  * dropped.
  */
-import { OPEN_FOR_USER_TIMEOUT_MS, type UserOpenRequest, type UserOpenResult } from "../../shared/open-for-user.ts";
+import { OPEN_FOR_USER_TIMEOUT_MS, type UserOpenAsk, type UserOpenRequest, type UserOpenResult } from "../../shared/open-for-user.ts";
 
 export type UserOpenOutcome = { status: "opened" } | { status: "failed"; error: string } | { status: "no-device" } | { status: "timeout" };
 
@@ -19,7 +19,7 @@ export function createUserOpenBroker(timeoutMs = OPEN_FOR_USER_TIMEOUT_MS) {
     setSender(next: SendToClient | null): void {
       send = next;
     },
-    open(clientId: string, request: Omit<UserOpenRequest, "requestId">): Promise<UserOpenOutcome> {
+    open(clientId: string, request: UserOpenAsk): Promise<UserOpenOutcome> {
       const requestId = crypto.randomUUID();
       const payload = { ...request, requestId } as UserOpenRequest;
       return new Promise<UserOpenOutcome>((resolve) => {

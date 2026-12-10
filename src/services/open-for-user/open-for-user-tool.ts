@@ -14,7 +14,7 @@
 import { textResult, type Json } from "../mcp-http-endpoint.ts";
 import { projectKey as keyOf } from "../project-name-for-path.ts";
 import type { TabTargetOutcome, TabToolsBinding } from "../tab-tools-mcp/tab-target.ts";
-import { OPEN_FOR_USER_PER_MINUTE, OPEN_FOR_USER_TOOL, type UserOpenRequest } from "../../shared/open-for-user.ts";
+import { OPEN_FOR_USER_PER_MINUTE, OPEN_FOR_USER_TOOL, type UserOpenAsk } from "../../shared/open-for-user.ts";
 import type { UserDevice } from "./user-device-registry.ts";
 import type { UserOpenOutcome } from "./open-for-user-broker.ts";
 
@@ -38,7 +38,7 @@ export interface OpenForUserEnv {
   /** The editor's rules for a file path (`resolveTabTarget`). */
   resolveFile(path: string, binding: TabToolsBinding): Promise<TabTargetOutcome>;
   /** Asks the browser tab to open it and waits for its answer. */
-  openInBrowser(clientId: string, request: Omit<UserOpenRequest, "requestId">): Promise<UserOpenOutcome>;
+  openInBrowser(clientId: string, request: UserOpenAsk): Promise<UserOpenOutcome>;
   /** PPM's link for a chat or a file, from the address a phone can reach (`notificationLink`). */
   link(target: { projectName: string; sessionId?: string; providerId?: string; filePath?: string }): Promise<string>;
   /** Sends the link to the Telegram chat; false when the bot is not running there. */
@@ -147,7 +147,7 @@ export async function openForUserCall(
     }
     return answer({ ...base, status: "link_sent", message: `The user answered from Telegram: a link to the ${describe(target)} was sent there.` });
   }
-  const request: Omit<UserOpenRequest, "requestId"> = target.kind === "chat"
+  const request: UserOpenAsk = target.kind === "chat"
     ? { type: "user_open", kind: "chat", projectName: target.projectName, sessionId: target.sessionId, providerId: target.providerId, title: target.title }
     : { type: "user_open", kind: "file", projectName: target.projectName, filePath: target.filePath };
   const outcome = await env.openInBrowser(device.clientId, request);

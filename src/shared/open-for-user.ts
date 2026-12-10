@@ -32,6 +32,9 @@ export type UserOpenRequest =
   | { type: typeof USER_OPEN_EVENT; requestId: string; kind: "chat"; projectName: string; sessionId: string; providerId: string; title: string }
   | { type: typeof USER_OPEN_EVENT; requestId: string; kind: "file"; projectName: string; filePath: string };
 
+/** A request before the broker names it: each shape keeps its own fields (an `Omit` over the union would not). */
+export type UserOpenAsk = UserOpenRequest extends infer R ? R extends UserOpenRequest ? Omit<R, "requestId"> : never : never;
+
 /** The tab's answer. */
 export interface UserOpenResult {
   type: typeof USER_OPEN_RESULT_EVENT;

@@ -17,11 +17,11 @@ import {
 import { createUserDeviceRegistry, deviceOfActor } from "../../../src/services/open-for-user/user-device-registry.ts";
 import { createUserOpenBroker } from "../../../src/services/open-for-user/open-for-user-broker.ts";
 import { fileOpenPath } from "../../../src/services/open-for-user/open-for-user-live.ts";
-import { OPEN_FOR_USER_PER_MINUTE, parseUserOpenRequest, USER_DEVICE_FRESH_MS, type UserOpenRequest } from "../../../src/shared/open-for-user.ts";
+import { OPEN_FOR_USER_PER_MINUTE, parseUserOpenRequest, USER_DEVICE_FRESH_MS, type UserOpenAsk } from "../../../src/shared/open-for-user.ts";
 
 let root: string, project: string, other: string;
 let devices: ReturnType<typeof createUserDeviceRegistry>;
-let browser: Array<{ clientId: string; request: Omit<UserOpenRequest, "requestId"> }>;
+let browser: Array<{ clientId: string; request: UserOpenAsk }>;
 let telegram: Array<{ chatId: string; label: string; url: string }>;
 let now = 1_000_000;
 
