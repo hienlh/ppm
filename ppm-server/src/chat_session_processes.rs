@@ -21,6 +21,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+pub(crate) mod memory;
+
 /// Unset means 0: nothing is stopped on idle or delete until a limit is set, only logged.
 #[cfg(any(target_os = "linux", test))]
 pub const DEFAULT_LEFTOVER_IDLE_MINUTES: u64 = 0;
@@ -775,22 +777,100 @@ mod linux {
         }
     }
 
-    pub(super) fn read_leftover_idle_minutes(db_path: &Path) -> u64 {
-        let Ok(db) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-            return DEFAULT_LEFTOVER_IDLE_MINUTES;
-        };
+    fn read_ai_settings(db_path: &Path) -> Option<Value> {
+        let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
         let _ = db.busy_timeout(Duration::from_secs(2));
-        let Ok(raw) = db.query_row::<String, _, _>(
-            "SELECT value FROM settings WHERE key='ai'",
-            [],
-            |r| r.get(0),
-        ) else {
-            return DEFAULT_LEFTOVER_IDLE_MINUTES;
+        let raw = db
+            .query_row::<String, _, _>("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
+            .ok()?;
+        serde_json::from_str::<Value>(&raw).ok()
+    }
+
+    pub(super) fn read_leftover_idle_minutes(db_path: &Path) -> u64 {
+        read_ai_settings(db_path)
+            .map_or(DEFAULT_LEFTOVER_IDLE_MINUTES, |ai| leftover_idle_minutes_from_ai(&ai))
+    }
+
+    pub(super) fn read_chat_memory_max_gb(db_path: &Path) -> u64 {
+        read_ai_settings(db_path).map_or(memory::DEFAULT_CHAT_MEMORY_MAX_GB, |ai| {
+            memory::chat_memory_max_gb_from_ai(&ai)
+        })
+    }
+
+    /// The chat slices of this instance as they stand, largest first; empty when commands are not tracked.
+    pub(super) fn chat_memory_usage(scrubber: &crate::vault::scrubber::TurnSecretScrubber) -> Vec<memory::SliceUsage> {
+        let Some(t) = STATE.lock().ok().and_then(|s| s.tracking.clone()) else {
+            return Vec::new();
         };
-        let Ok(ai) = serde_json::from_str::<Value>(&raw) else {
-            return DEFAULT_LEFTOVER_IDLE_MINUTES;
+        memory::read_slices(&t.instance_dir, &t.instance, scrubber)
+    }
+
+    /// Reads every chat slice each `MONITOR_INTERVAL_MS`: keeps the cap set on all of them and reports a
+    /// command the kernel killed at it (`memory.rs`).
+    async fn memory_monitor(server: Server, db_path: PathBuf) {
+        let interval_ms = std::env::var("PPM_CHAT_MEM_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(memory::MONITOR_INTERVAL_MS)
+            .max(50);
+        let mut prev: Option<HashMap<String, memory::SliceUsage>> = None;
+        loop {
+            if let Some(t) = STATE.lock().ok().and_then(|s| s.tracking.clone()) {
+                let db = db_path.clone();
+                let gb = tokio::task::spawn_blocking(move || read_chat_memory_max_gb(&db))
+                    .await
+                    .unwrap_or(memory::DEFAULT_CHAT_MEMORY_MAX_GB);
+                let (slices, kills) =
+                    memory::monitor_step(
+                        &t.systemctl,
+                        &t.instance_dir,
+                        &t.instance,
+                        gb,
+                        prev.as_ref(),
+                        &server.vault.scrubber,
+                    )
+                    .await;
+                for kill in kills {
+                    tokio::spawn(report_cap_kill(server.clone(), kill, gb));
+                }
+                prev = Some(slices.into_iter().map(|s| (s.slice.clone(), s)).collect());
+            }
+            tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+        }
+    }
+
+    /// A command killed at its chat's cap: a WARN line, a `memory` notification, and a note to the chat's AI
+    /// when its turn is still running (an idle chat is not woken for it).
+    pub(super) async fn report_cap_kill(server: Server, kill: memory::CapKill, gb: u64) {
+        let info = crate::memory_guard::chat_info(&server, kill.session_id.clone()).await;
+        let chat = memory::chat_label(
+            &kill.session_id,
+            info.as_ref().and_then(|i| i.title.as_deref()),
+            info.as_ref().and_then(|i| i.project.as_deref()),
+        );
+        let text = memory::cap_kill_text(&kill, &chat, gb);
+        log_warn!("chat-mem", "{}", text.log);
+        let told = server.chats.tell_running_turn(&kill.session_id, &text.for_ai);
+        if told {
+            log_info!("chat-mem", "session={} told why its command stopped", kill.session_id);
+        }
+        let payload = crate::notifications::Payload {
+            title: text.title,
+            body: text.body,
+            project: info.and_then(|i| i.project).unwrap_or_default(),
+            session_id: kill.session_id.clone(),
+            ..Default::default()
         };
-        leftover_idle_minutes_from_ai(&ai)
+        crate::notifications::broadcast(
+            &server,
+            "memory",
+            payload,
+            crate::notifications::Options {
+                own_key: Some(format!("chat-mem-cap-{}", kill.session_id)),
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     pub(super) async fn init_with(
@@ -946,20 +1026,23 @@ mod linux {
         session_id: Option<&str>,
         env: &HashMap<String, String>,
     ) -> HashMap<String, String> {
-        let (tracking_opt, slice) = {
+        let (tracking_opt, slice, systemctl) = {
             let Ok(state) = STATE.lock() else {
                 return with_session_slice(env, None, None);
             };
             match &state.tracking {
                 Some(t) if !t.failing => {
                     let slice = session_id.and_then(|id| session_slice_name(&t.instance, id));
-                    (Some(t.shell.clone()), slice)
+                    (Some(t.shell.clone()), slice, Some(t.systemctl.clone()))
                 }
-                Some(t) => (Some(t.shell.clone()), None),
-                None => (None, None),
+                Some(t) => (Some(t.shell.clone()), None, None),
+                None => (None, None, None),
             }
         };
         let out = with_session_slice(env, slice.as_deref(), tracking_opt.as_ref());
+        if let (Some(systemctl), Some(slice)) = (&systemctl, out.get(SLICE_ENV)) {
+            memory::ensure_cap(systemctl, slice);
+        }
         if let (Some(shell), Some(_)) = (tracking_opt, slice) {
             if !out.contains_key(SLICE_ENV) {
                 let why = if shell.prefix.to_string_lossy().contains(" -") {
@@ -1167,6 +1250,7 @@ mod linux {
             if !ok {
                 return;
             }
+            tokio::spawn(memory_monitor(server.clone(), db_path.clone()));
             let activity = |sid: &str| server.chats.leftover_activity(sid);
             sweep_leftovers_with(&activity, SweepReason::Startup, now_epoch_ms());
             loop {
@@ -1188,6 +1272,13 @@ mod linux {
             state.on_stopped = on_stopped;
             state.on_would_stop = on_would_stop;
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn tracking_for_test() -> (String, PathBuf) {
+        let state = STATE.lock().unwrap();
+        let t = state.tracking.as_ref().expect("tracking");
+        (t.systemctl.clone(), t.instance_dir.clone())
     }
 
     #[cfg(test)]
@@ -1246,6 +1337,27 @@ pub(crate) fn stop_chat_session_processes(session_id: &str) {
     {
         let _ = session_id;
     }
+}
+
+/// Every chat slice of this instance with what it holds, largest first (`memory.rs`). Empty off Linux or with
+/// commands untracked. Reads cgroupfs and `/proc`: call it off the async threads. Commands come back
+/// scrubbed of the vault values `scrubber` holds, since every caller writes them somewhere.
+pub(crate) fn chat_memory_usage(scrubber: &crate::vault::scrubber::TurnSecretScrubber) -> Vec<memory::SliceUsage> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::chat_memory_usage(scrubber)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = scrubber;
+        Vec::new()
+    }
+}
+
+/// True for a cgroup path (`/proc/<pid>/cgroup`'s `0::` line) inside some chat's slice: the process is one of
+/// a chat's commands or MCP servers, charged to that chat rather than to PPM.
+pub(crate) fn is_chat_command_cgroup(cgroup: &str) -> bool {
+    cgroup.contains("/app-ppmchat.slice/")
 }
 
 pub(crate) fn stop_command_scopes_sync() {
@@ -1632,6 +1744,161 @@ done\n";
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             cond()
+        }
+
+        /// ppm/107: a real command in a scratch chat slice capped at 1 GB reaches for more, the kernel kills it, and
+        /// the monitor reads the kill, names the command and reports it. Scratch instance only, cleaned in Drop.
+        #[tokio::test]
+        async fn systemd_chat_memory_cap_kills_the_command_and_reports_it() {
+            if !user_scopes_available()
+                || !StdCommand::new("python3").args(["-c", "pass"]).status().is_ok_and(|s| s.success())
+            {
+                return;
+            }
+            let _guard = SYSTEMD_TEST_LOCK.lock().await;
+            let home = tempfile::tempdir().unwrap();
+            let db_path = home.path().join(format!("ppm-test-{}.db", uuid::Uuid::new_v4()));
+            let instance = instance_tag(&db_path.to_string_lossy());
+            let sid = uuid::Uuid::new_v4().to_string();
+            let slice = session_slice_name(&instance, &sid).unwrap();
+
+            struct Cleanup {
+                inst_slice: String,
+                slice: String,
+            }
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    linux::reset_for_test();
+                    memory::reset_for_test();
+                    let _ = StdCommand::new("systemctl")
+                        .args(["--user", "stop", &self.inst_slice])
+                        .status();
+                    // The runtime drop-ins `set-property --runtime` wrote for the scratch slice.
+                    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
+                        let _ = fs::remove_dir_all(
+                            PathBuf::from(rt).join("systemd/user.control").join(format!("{}.d", self.slice)),
+                        );
+                    }
+                }
+            }
+            let _cleanup = Cleanup { inst_slice: instance_slice_name(&instance), slice: slice.clone() };
+
+            assert!(linux::init_with(home.path(), &db_path, Arc::new(|| 0)).await);
+            let (systemctl, instance_dir) = linux::tracking_for_test();
+            // A vault value the command carries: nothing PPM writes about the command may show it.
+            let secret = "p107-Sekret-77aa3b0d";
+            let scrubber = crate::vault::scrubber::TurnSecretScrubber::default();
+            scrubber.hold(&sid, &[("P107 key".into(), secret.into())]);
+            let step = |gb: u64, prev: Option<HashMap<String, memory::SliceUsage>>| {
+                let (systemctl, instance_dir, instance) = (systemctl.clone(), instance_dir.clone(), instance.clone());
+                let scrubber = scrubber.clone();
+                async move {
+                    let (slices, kills) =
+                        memory::monitor_step(&systemctl, &instance_dir, &instance, gb, prev.as_ref(), &scrubber).await;
+                    let map: HashMap<String, memory::SliceUsage> =
+                        slices.into_iter().map(|s| (s.slice.clone(), s)).collect();
+                    (map, kills)
+                }
+            };
+            // The first reading sets the cap in force (1 GB) and only takes a baseline.
+            let (mut prev, kills) = step(1, None).await;
+            assert!(kills.is_empty());
+
+            // Giving a CLI its slice sets the cap on it, before the slice even exists.
+            let mut base: HashMap<String, String> = std::env::vars().collect();
+            base.insert("CLAUDE_CODE_SHELL".into(), "/bin/bash".into());
+            let env = linux::chat_session_cli_env(Some(&sid), &base);
+            assert_eq!(env.get(SLICE_ENV), Some(&slice));
+            let show = |prop: &str| {
+                let out = StdCommand::new("systemctl")
+                    .args(["--user", "show", "-p", prop, "--value", &slice])
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&out.stdout).trim().to_owned()
+            };
+            assert!(
+                wait_until(|| show("MemoryMax") == "1073741824" && show("MemorySwapMax") == "0", Duration::from_secs(10)).await,
+                "MemoryMax={} MemorySwapMax={}",
+                show("MemoryMax"),
+                show("MemorySwapMax")
+            );
+
+            // A command run the way the CLI runs one: it holds 200 MB long enough to be read, then reaches for 1.5 GB.
+            let child = StdCommand::new(env.get("CLAUDE_CODE_SHELL_PREFIX").unwrap())
+                .arg(format!(
+                    "python3 -c 'import time; a=bytearray(200<<20); time.sleep(3); b=b\"x\"*(1536<<20); print(\"survived\")  # {secret}'"
+                ))
+                .env_clear()
+                .envs(&env)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut seen = false;
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline && !seen {
+                let (now, kills) = step(1, Some(prev.clone())).await;
+                assert!(kills.is_empty());
+                seen = now
+                    .get(&slice)
+                    .and_then(|s| s.top_scope())
+                    .and_then(|t| t.command.as_deref())
+                    .is_some_and(|c| c.contains("bytearray(200<<20)"));
+                prev = now;
+                if !seen {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            assert!(seen, "the monitor must read the running command: {prev:?}");
+            let out = child.wait_with_output().unwrap();
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("survived"), "the cap must stop the command");
+
+            let (after, kills) = step(1, Some(prev.clone())).await;
+            assert_eq!(kills.len(), 1, "{after:?}");
+            let kill = &kills[0];
+            assert_eq!(kill.session_id, sid);
+            assert!(kill.kills >= 1);
+            let culprit = kill.culprit.as_ref().expect("the command that died");
+            assert!(culprit.unit.starts_with("ppmcmd-"), "{culprit:?}");
+            assert!(culprit.command.as_deref().unwrap().contains("bytearray(200<<20)"), "{culprit:?}");
+            assert!(!culprit.command.as_deref().unwrap().contains(secret), "{culprit:?}");
+            assert!(culprit.command.as_deref().unwrap().contains("[vault:P107 key]"), "{culprit:?}");
+            // The next reading does not report it again.
+            let (after2, again) = step(1, Some(after)).await;
+            assert!(again.is_empty());
+
+            // Reported: a `memory` notification naming the chat, the command and the cap.
+            let srv = crate::test_server(home.path().join("srv"));
+            crate::api::db(srv.clone(), |db| {
+                db.execute(
+                    "INSERT OR REPLACE INTO settings(key, value) VALUES ('notifications', '{\"delay_seconds\":0}')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            linux::report_cap_kill(srv.clone(), kill.clone(), 1).await;
+            let (kind, session, title, body): (String, String, String, String) = crate::api::db(srv.clone(), |db| {
+                Ok(db.query_row(
+                    "SELECT kind, session_id, title, body FROM notification_feed ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+            // The feed files a `memory` notification under "other" (`notifications::feed::kind_for_event`).
+            assert_eq!((kind.as_str(), session.as_str()), ("other", sid.as_str()));
+            assert_eq!(title, "Chat command stopped at its 1 GB memory cap");
+            assert!(body.contains(&sid[..8]) && body.contains("bytearray(200<<20)"), "{body}");
+            assert!(!body.contains(secret), "{body}");
+
+            // A changed setting reaches the existing slice at the next reading, and 0 lifts the cap.
+            let (after3, _) = step(2, Some(after2)).await;
+            assert_eq!(show("MemoryMax"), "2147483648");
+            step(0, Some(after3)).await;
+            assert_eq!((show("MemoryMax").as_str(), show("MemorySwapMax").as_str()), ("infinity", "infinity"));
         }
 
         /// Full real-systemd chain test using strictly scratch units under a random disposable

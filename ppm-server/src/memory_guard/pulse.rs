@@ -49,6 +49,35 @@ pub struct PulseBranch {
     pub tree_mb: i64,
 }
 
+/// One chat's commands as their cgroup counts them (`chat_session_processes::memory`, ppm/107): its slice and the
+/// unit in it holding the most.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PulseChat {
+    pub session: String,
+    #[serde(rename = "MB")]
+    pub mb: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// `describe_scope` of that unit: the command and its largest process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub what: Option<String>,
+    #[serde(rename = "unitMB", default, skip_serializing_if = "Option::is_none")]
+    pub unit_mb: Option<i64>,
+}
+
+impl PulseChat {
+    pub fn from_usage(s: &crate::chat_session_processes::memory::SliceUsage) -> Self {
+        let top = s.top_scope();
+        Self {
+            session: s.session_id.clone(),
+            mb: s.mb,
+            unit: top.map(|t| t.unit.clone()),
+            what: top.map(crate::chat_session_processes::memory::describe_scope),
+            unit_mb: top.map(|t| t.mb),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PulseSample {
     pub t: i64,
@@ -58,6 +87,9 @@ pub struct PulseSample {
     pub children_mb: Option<i64>,
     #[serde(rename = "mcpServers", default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<usize>,
+    /// The chats' commands, which `branches` leave out (they are counted by cgroup, not by process tree).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chats: Vec<PulseChat>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +107,15 @@ pub struct Growth {
     pub from_mb: i64,
     pub to_mb: i64,
     pub seconds: i64,
+    /// Set when the growth is a chat's commands, counted by its slice: the unit holding the most and what runs in it.
+    pub chat_unit: Option<ChatUnit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatUnit {
+    pub unit: String,
+    pub what: String,
+    pub mb: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -195,18 +236,19 @@ pub fn prune_pulses(ppm_dir: &Path, keep: &HashSet<u32>, now_ms: i64) {
     }
 }
 
-/// Child tree that grew the most between the oldest and newest sample, or the biggest one when
-/// nothing grew (`fastestGrowth`).
+/// Child tree or chat that grew the most between the oldest and newest sample, or the biggest one when
+/// nothing grew (`fastestGrowth`). Chats are their slices (`PulseSample::chats`); a process tree leaves their
+/// commands out, so neither is counted twice and the SDK host is never charged for what its CLIs ran.
 pub fn fastest_growth(samples: &[PulseSample]) -> Option<Growth> {
     let last = samples.last()?;
-    if last.branches.is_empty() {
+    if last.branches.is_empty() && last.chats.is_empty() {
         return None;
     }
     let first = (samples.len() > 1).then(|| &samples[0]);
     let seconds = first
         .map(|f| ((last.t - f.t) as f64 / 1000.0).round().max(0.0) as i64)
         .unwrap_or(0);
-    let mut best: Option<Growth> = None;
+    let mut candidates: Vec<Growth> = Vec::new();
     for b in &last.branches {
         let before = match first {
             Some(f) => f
@@ -217,7 +259,7 @@ pub fn fastest_growth(samples: &[PulseSample]) -> Option<Growth> {
                 .unwrap_or(0),
             None => b.tree_mb,
         };
-        let g = Growth {
+        candidates.push(Growth {
             pid: b.pid,
             name: b.name.clone(),
             session: b.session.clone(),
@@ -225,7 +267,34 @@ pub fn fastest_growth(samples: &[PulseSample]) -> Option<Growth> {
             from_mb: before,
             to_mb: b.tree_mb,
             seconds,
+            chat_unit: None,
+        });
+    }
+    for c in &last.chats {
+        let before = match first {
+            Some(f) => f.chats.iter().find(|x| x.session == c.session).map(|x| x.mb).unwrap_or(0),
+            None => c.mb,
         };
+        candidates.push(Growth {
+            pid: 0,
+            name: "chat".into(),
+            session: Some(c.session.clone()),
+            label: None,
+            from_mb: before,
+            to_mb: c.mb,
+            seconds,
+            chat_unit: match (&c.unit, &c.what) {
+                (Some(unit), Some(what)) => Some(ChatUnit {
+                    unit: unit.clone(),
+                    what: what.clone(),
+                    mb: c.unit_mb.unwrap_or(0),
+                }),
+                _ => None,
+            },
+        });
+    }
+    let mut best: Option<Growth> = None;
+    for g in candidates {
         match &best {
             None => best = Some(g),
             Some(cur) => {
@@ -246,13 +315,18 @@ pub fn describe_growth(g: &Growth) -> String {
         Some(s) => format!("chat session {s}"),
         None => format!("{} (pid {})", g.label.as_deref().unwrap_or(&g.name), g.pid),
     };
+    let most = g
+        .chat_unit
+        .as_ref()
+        .map(|u| format!(", most of it {} MB in {} [{}]", u.mb, u.what, u.unit))
+        .unwrap_or_default();
     if g.to_mb > g.from_mb && g.seconds > 0 {
         format!(
-            "{who} grew from {} MB to {} MB in {} s",
+            "{who} grew from {} MB to {} MB in {} s{most}",
             g.from_mb, g.to_mb, g.seconds
         )
     } else {
-        format!("{who} held {} MB", g.to_mb)
+        format!("{who} held {} MB{most}", g.to_mb)
     }
 }
 
@@ -372,6 +446,15 @@ fn linux_private_mb(pid: u32) -> i64 {
     ((total_kb as f64) / 1024.0 + 0.5).floor() as i64
 }
 
+/// A chat's command or MCP server: charged to that chat's slice, not to the process that started it (ppm/107).
+#[cfg(target_os = "linux")]
+fn in_chat_slice(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("0::").map(str::to_owned)))
+        .is_some_and(|cg| crate::chat_session_processes::is_chat_command_cgroup(&cg))
+}
+
 #[cfg(target_os = "linux")]
 fn read_linux_list(root_pid: u32) -> Option<Vec<ProcessMemoryEntry>> {
     let dir = fs::read_dir("/proc").ok()?;
@@ -399,7 +482,7 @@ fn read_linux_list(root_pid: u32) -> Option<Vec<ProcessMemoryEntry>> {
         .map(|d| d.entry.pid)
         .collect();
     for p in &mut all {
-        if tree.contains(&p.pid) || p.pid == root_pid {
+        if (tree.contains(&p.pid) || p.pid == root_pid) && !in_chat_slice(p.pid) {
             p.private_mb = linux_private_mb(p.pid);
         }
     }
@@ -509,6 +592,7 @@ pub fn build_pulse_sample(
     now_ms: i64,
     commit: Option<SystemCommit>,
     tree: Option<TreeSummary>,
+    chats: Vec<PulseChat>,
 ) -> PulseSample {
     let (branches, children_mb, mcp_servers) = match tree {
         Some(t) => (t.branches, Some(t.private_mb), Some(t.mcp_servers)),
@@ -520,6 +604,7 @@ pub fn build_pulse_sample(
         branches,
         children_mb,
         mcp_servers,
+        chats,
     }
 }
 
@@ -543,6 +628,7 @@ mod tests {
                 }],
                 children_mb: Some(500 + i * 100),
                 mcp_servers: Some(2),
+                chats: Vec::new(),
             };
             write_pulse(dir.path(), 100, sample);
         }
@@ -589,6 +675,50 @@ mod tests {
         assert_eq!(summary.branches[0].pid, 20);
         assert_eq!(summary.branches[0].tree_mb, 860);
         assert_eq!(summary.branches[0].session.as_deref(), Some("sess-a"));
+    }
+
+    /// ppm/107: the SDK host's tree no longer carries its CLIs' commands, and the chat whose slice grew is the
+    /// one named, with the unit and command holding the most.
+    #[test]
+    fn fastest_growth_names_the_chat_whose_slice_grew() {
+        let host = |mb: i64| PulseBranch { pid: 77, name: "bun".into(), session: None, label: None, tree_mb: mb };
+        let chat = |session: &str, mb: i64, unit_mb: i64| PulseChat {
+            session: session.into(),
+            mb,
+            unit: Some("ppmcmd-b7ee5e0c.scope".into()),
+            what: Some("`npx jest` (node 30000 MB)".into()),
+            unit_mb: Some(unit_mb),
+        };
+        let sample = |t: i64, host_mb: i64, a_mb: i64, b_mb: i64| PulseSample {
+            t,
+            commit: None,
+            branches: vec![host(host_mb)],
+            children_mb: None,
+            mcp_servers: None,
+            chats: vec![chat("bf0f588d-c19e-42df-b2ff-de96dad6083c", a_mb, a_mb - 200), chat("f380a091-0000-4000-8000-000000000000", b_mb, 100)],
+        };
+        let g = fastest_growth(&[sample(0, 1_500, 2_000, 900), sample(45_000, 1_600, 31_000, 1_200)]).unwrap();
+        assert_eq!(g.session.as_deref(), Some("bf0f588d-c19e-42df-b2ff-de96dad6083c"));
+        assert_eq!((g.pid, g.name.as_str(), g.from_mb, g.to_mb, g.seconds), (0, "chat", 2_000, 31_000, 45));
+        let unit = g.chat_unit.as_ref().unwrap();
+        assert_eq!((unit.unit.as_str(), unit.mb), ("ppmcmd-b7ee5e0c.scope", 30_800));
+        assert_eq!(
+            describe_growth(&g),
+            "chat session bf0f588d-c19e-42df-b2ff-de96dad6083c grew from 2000 MB to 31000 MB in 45 s, most of it 30800 MB in `npx jest` (node 30000 MB) [ppmcmd-b7ee5e0c.scope]"
+        );
+        // An older pulse file with no `chats` still reads, and the host is then the only candidate.
+        let old: PulseSample = serde_json::from_str(r#"{"t":1,"commit":null,"branches":[{"pid":77,"name":"bun","treeMB":10}]}"#).unwrap();
+        assert!(old.chats.is_empty());
+        assert_eq!(fastest_growth(&[old]).unwrap().pid, 77);
+    }
+
+    /// A chat's command is charged to its slice, so the process tree must not count it under the CLI or host.
+    #[test]
+    fn chat_command_cgroups_are_recognised() {
+        use crate::chat_session_processes::is_chat_command_cgroup;
+        assert!(is_chat_command_cgroup("/user.slice/user-1000.slice/user@1000.service/app.slice/app-ppmchat.slice/app-ppmchat-df4260d5.slice/app-ppmchat-df4260d5-bf0f588dc19e42dfb2ffde96dad6083c.slice/ppmcmd-b7ee.scope"));
+        assert!(!is_chat_command_cgroup("/user.slice/user-1000.slice/user@1000.service/app.slice/ppm-rs.service"));
+        assert!(!is_chat_command_cgroup("/user.slice/user-1000.slice/user@1000.service/app.slice/run-p1.scope"));
     }
 
     #[test]

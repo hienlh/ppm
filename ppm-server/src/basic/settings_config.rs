@@ -234,6 +234,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("ai.memory_warn_free_gb", "number"),
     ("ai.memory_block_free_gb", "number"),
     ("ai.idle_cli_release_minutes", "number"),
+    ("ai.chat_memory_max_gb", "number"),
 ];
 
 /// `key` is `pattern` or a dotted descendant of it; a `*` segment matches any one segment.
@@ -390,6 +391,9 @@ fn checked(key: &str, value: Value, current: &Value) -> Result<Value, String> {
         }
         "ai.idle_cli_release_minutes" if !(n.fract() == 0.0 && (0.0..=10080.0).contains(&n)) => {
             return Err("ai.idle_cli_release_minutes must be a whole number from 0 to 10080, 0 for never".into())
+        }
+        "ai.chat_memory_max_gb" if !(n.fract() == 0.0 && (0.0..=1024.0).contains(&n)) => {
+            return Err("ai.chat_memory_max_gb must be a whole number of GB from 0 to 1024, 0 for off".into())
         }
         _ => (),
     }

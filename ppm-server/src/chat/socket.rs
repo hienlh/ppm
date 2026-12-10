@@ -744,6 +744,31 @@ impl Chats {
         }
         crate::chat_session_processes::SessionActivity::default()
     }
+    /// ppm/107: a note from PPM read by a chat's AI while its turn runs (`priority: "next"`, as `kill_shell_turn`).
+    /// False when the chat has no running turn: a note to an idle chat would start a turn of its own.
+    pub(crate) fn tell_running_turn(&self, session_id: &str, text: &str) -> bool {
+        for handle in &self.handles() {
+            let running = {
+                let state = handle.state.lock().unwrap();
+                let preview = handle.preview.lock().unwrap();
+                if state["sessionId"] != session_id && preview.canonical.as_deref() != Some(session_id) {
+                    continue;
+                }
+                state["phase"] != "idle"
+            };
+            return running
+                && handle
+                    .submit(json!({
+                        "type": "message",
+                        "clientMessageId": uuid::Uuid::new_v4().to_string(),
+                        "content": text,
+                        "priority": "next",
+                        "_systemTurn": true
+                    }))
+                    .unwrap_or(false);
+        }
+        false
+    }
     pub(crate) fn show_db_card(&self,p:&str,id:&str,e:Value)->bool{
         let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")).cloned() else {return false};
         let ticket = h.reserve_unread();
