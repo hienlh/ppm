@@ -15,7 +15,7 @@ import { SCHEDULE_BYPASS_WARNING } from "../assistant-mcp/assistant-approval-sum
 import { getSchedule, updateSchedule } from "../scheduler-db.service.ts";
 import { scheduleChangesFrom } from "../scheduler-edit.ts";
 import { patchSessionSchedule } from "../session-schedules/session-schedule-save.ts";
-import { withStoredScript, type ProposalCardDeps } from "./script-proposal-card.ts";
+import { SCRIPT_MODE_NOTE, withStoredScript, type ProposalCardDeps } from "./script-proposal-card.ts";
 
 const KIND_WORDS: Record<Schedule["kind"], string> = { script: "script", prompt: "prompt", session: "chat reminder" };
 
@@ -44,7 +44,9 @@ export function scheduleToggleSummary(s: Schedule, enabled: boolean, project: st
       exactFact("Project", project),
       exactFact("Runs in folder", s.project_path),
       ...(enabled ? whenFacts(s, deps) : [fact("While paused", "It does not run; nothing else about it changes")]),
-      ...(enabled && s.kind !== "session" ? [fact("Its AI turns run in", modeLabel(s.permission_mode), bypass ? "warning" : undefined)] : []),
+      ...(enabled && s.kind !== "session" ? [s.kind === "script"
+        ? fact("Chats it opens run in", `${modeLabel(s.permission_mode)}${SCRIPT_MODE_NOTE}`, bypass ? "warning" : undefined)
+        : fact("Its AI turns run in", modeLabel(s.permission_mode), bypass ? "warning" : undefined)] : []),
     ],
     ...(body ? { body } : {}),
     ...(enabled && bypass && s.kind === "prompt" ? { warning: SCHEDULE_BYPASS_WARNING } : {}),

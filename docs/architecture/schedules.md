@@ -59,6 +59,13 @@ scheduler (tick fire / always-on supervisor)
 `origin = "scheduler"`), so the turn sets the session's phase, rotates accounts and appears in
 the chat list. A new chat with no transcript is deleted, and its key forgotten.
 
+The schedule's `permission_mode` is the mode of the chats `ai.chat` **opens**: only the first
+message of a new chat carries it. A turn in a chat that already exists (the `sessionId` the script
+names, or the key's chat from an earlier run) sends no mode, so the chat runs in its own. A mode
+sent with a message is sticky — the socket handler stores it as the chat's mode — so sending the
+schedule's would move the chat, and every later turn in it, the user's included, onto the
+schedule's mode (as `zoho-watch` once moved a Bypass chat to Smart).
+
 ## Inputs and secrets
 
 A script declares inputs (`text`, `number`, `boolean`, `secret`; label, default, `required`).
@@ -106,7 +113,7 @@ allowed a card. Code in `src/services/schedule-proposals/`.
   required secret input (the user imports that one in Settings → Schedules).
 - **The card** (`scriptProposalSummary`) is the server's reading of the checked proposal: the whole
   script as the body, the folder it runs in, cron, zone (or "this machine's") and the next three
-  runs, the timeout, every input's value or default, the mode its `ctx.ai.chat` turns run in, the
+  runs, the timeout, every input's value or default, the mode the chats its `ctx.ai.chat` opens run in, the
   default provider it snapshots, the file and its SHA-256, and the chats it sends to — every chat
   id found in the script and the input values, by title, flagged when in another project. The
   description is labelled as the AI's own words. The card never guesses from the script's text what

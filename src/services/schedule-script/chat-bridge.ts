@@ -7,6 +7,8 @@
  * project's list, as the review bot did. A name is given once, after the first turn (PPM can
  * only rename a chat that has a transcript), and changed later only when the script asks for a
  * different one than it gave before — a name the user typed in PPM since is theirs.
+ *
+ * Only a new chat gets the schedule's permission mode; a chat that already exists keeps its own.
  */
 import type { Schedule } from "../../types/scheduler.ts";
 import { chatService } from "../chat.service.ts";
@@ -89,9 +91,13 @@ export async function scheduleChat(schedule: Schedule, key: string, prompt: stri
     sessionId = session.id;
   }
 
+  // The schedule's mode is for the chats it opens. A mode sent with a message is sticky (the chat
+  // handler stores it as the chat's own), so sending it into a chat that already exists would move
+  // that chat — and every later turn in it, the user's included — onto the schedule's mode.
   const turn = startChatTurn({
     sessionId, projectName: project.name, content: prompt,
-    permissionMode: schedule.permission_mode, timeoutMs: opts.timeoutMs ?? CHAT_DEFAULT_TIMEOUT_MS,
+    ...(isNew && { permissionMode: schedule.permission_mode }),
+    timeoutMs: opts.timeoutMs ?? CHAT_DEFAULT_TIMEOUT_MS,
   });
   const settled = turn.done.then((outcome) => settle({ schedule, key, opts, project, isNew, bound, outcome }));
   const sent = await turn.sent;

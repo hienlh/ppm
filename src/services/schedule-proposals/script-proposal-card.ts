@@ -3,7 +3,7 @@
  * alike. A script runs code on this machine as the user every time it fires, with nobody
  * watching, so the card shows what will run and where, verbatim: the whole script as the body,
  * the folder it runs in, the cron with its zone and next three runs, the timeout, every input's
- * value, the mode its AI turns run in, the chats the script names and the file it came from.
+ * value, the mode the chats it opens run in, the chats the script names and the file it came from.
  *
  * Every fact is the server's own reading of the checked proposal. The one exception is the
  * description, which is the AI's (or the file's) own words and says so. The chats are found by
@@ -22,7 +22,10 @@ export const SCRIPT_UNATTENDED_WARNING = "Nobody watches this: the script runs o
   + "network, your accounts — every time it fires, and no one checks a run before it happens. Allow it only if you "
   + "have read all of it.";
 
-export const SCRIPT_REVIEW_IN_PPM = "A script schedule runs code unattended, so it can only be allowed in PPM, where the "
+/** A script schedule's mode is for the chats its `ctx.ai.chat` opens; one it sends to keeps its own. */
+export const SCRIPT_MODE_NOTE = " — a chat that already exists keeps its own mode";
+
+export const SCRIPT_REVIEW_IN_PPM ="A script schedule runs code unattended, so it can only be allowed in PPM, where the "
   + "whole script is shown. It can be denied from here.";
 
 /** The most chats a card lists by name; more are counted. */
@@ -151,7 +154,7 @@ export function scriptProposalSummary(p: ScriptScheduleProposal, providerId: str
       ...whenFacts(p, deps),
       ...chatFacts(p, deps),
       ...p.inputs.map((d) => exactFact(`Input ${d.key}`, inputValueText(d, p.inputValues))),
-      fact("Its AI turns run in", `${modeLabel(p.permissionMode)}${p.modeChosen ? "" : " — the default, as in the Settings form"}`, bypass ? "warning" : undefined),
+      fact("Chats it opens run in", `${modeLabel(p.permissionMode)}${p.modeChosen ? "" : " (the default, as in the Settings form)"}${SCRIPT_MODE_NOTE}`, bypass ? "warning" : undefined),
       fact("New chats on", `${providerName(providerId)} (the default provider; the schedule keeps it)`),
       ...(p.file ? [
         exactFact("From file", p.file.path),
