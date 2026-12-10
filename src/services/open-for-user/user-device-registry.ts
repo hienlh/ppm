@@ -1,7 +1,8 @@
 /**
  * Where the user last spoke to each chat from: a PPM browser tab (by its per-tab id) or a Telegram
- * chat. Written when the user's own words reach a chat — a message typed in the chat, an answer or
- * reply on one of its cards in PPM or on Telegram — and read by `open_for_user`, which opens a tab
+ * chat. Written when the user's own words reach a chat — a message typed in the chat, an OK, a
+ * choice or a reply on one of its cards, an Allow, Deny or answer on its approval or question card,
+ * in PPM or on Telegram — and read by `open_for_user`, which opens a tab
  * only on that device, or sends a link to that Telegram chat.
  *
  * Only the user's words move it: a schedule, another chat's message or a wake turn leaves it as it
@@ -28,21 +29,32 @@ export function deviceOfActor(actor: { channel: "ppm" | "telegram"; clientId?: s
 
 export function createUserDeviceRegistry(freshMs = USER_DEVICE_FRESH_MS) {
   const devices = new Map<string, UserDevice>();
+  function note(sessionId: string, device: UserDevice): void {
+    devices.delete(sessionId);
+    devices.set(sessionId, device);
+    // The oldest entries go first: a long-lived server must not keep every chat ever answered.
+    while (devices.size > MAX_SESSIONS) devices.delete(devices.keys().next().value!);
+  }
+  function forget(sessionId: string): void {
+    devices.delete(sessionId);
+  }
   return {
-    note(sessionId: string, device: UserDevice): void {
-      devices.delete(sessionId);
-      devices.set(sessionId, device);
-      // The oldest entries go first: a long-lived server must not keep every chat ever answered.
-      while (devices.size > MAX_SESSIONS) devices.delete(devices.keys().next().value!);
+    note,
+    forget,
+    /**
+     * The user answered this chat's approval or question from a PPM tab: that tab when it sent its
+     * id, otherwise no device (an older tab cannot be reached, and must not leave an earlier device
+     * standing in for it).
+     */
+    answeredFromTab(sessionId: string, clientId: string | undefined, at: number): void {
+      if (clientId) note(sessionId, { kind: "browser", clientId, at });
+      else forget(sessionId);
     },
     /** The device the user spoke from, while it is still recent; null otherwise. */
     current(sessionId: string, now: number): UserDevice | null {
       const device = devices.get(sessionId);
       if (!device) return null;
       return now - device.at <= freshMs ? device : null;
-    },
-    forget(sessionId: string): void {
-      devices.delete(sessionId);
     },
     clear(): void {
       devices.clear();

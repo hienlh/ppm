@@ -10,6 +10,7 @@ import { normalizeCodexQuestions } from "../../../../src/shared/approval-questio
 import { configService } from "../../../../src/services/config.service.ts";
 import { DEFAULT_ASSISTANT_SETTINGS } from "../../../../src/shared/assistant-settings.ts";
 import type { TelegramCallbackQuery } from "../../../../src/services/telegram/telegram-types.ts";
+import { userDevices } from "../../../../src/services/open-for-user/user-device-registry.ts";
 
 const fake = useFakeTelegram();
 const client = clientFor(fake);
@@ -158,6 +159,20 @@ describe("approval cards on Telegram", () => {
     const after = fake.sent(Number(t.chat)).find((m) => m.message_id === message.message_id)!;
     expect(after.reply_markup).toBeUndefined();
     expect(after.text).toContain("Allowed here.");
+  });
+
+  it("makes the Telegram chat the device a manager's open_for_user answers with a link, once answered", async () => {
+    userDevices.forget("s");
+    const t = setup();
+    const first = await t.show({ tool: "Bash", input: { command: "ls" } });
+    nextResult = "stale";
+    t.press(first.message.message_id, "Deny");
+    // Nothing was answered: no device is recorded.
+    expect(userDevices.current("s", Date.now())).toBeNull();
+    const second = await t.show({ tool: "Bash", input: { command: "ls -la" } });
+    expect(t.press(second.message.message_id, "Allow")).toBe("Allowed.");
+    expect(userDevices.current("s", Date.now())).toMatchObject({ kind: "telegram", chatId: t.chat });
+    userDevices.forget("s");
   });
 
   it("takes the buttons away when PPM answers first, or the card goes for another reason", async () => {

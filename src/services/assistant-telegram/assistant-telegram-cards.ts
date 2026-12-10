@@ -17,6 +17,7 @@
  * (`assistant-telegram-typed-answers.ts`).
  */
 import { chatControl, type LiveApprovalCard } from "../chat-control/chat-control.ts";
+import { userDevices } from "../open-for-user/user-device-registry.ts";
 import type { ChatLifecycleEvents } from "../chat-control/chat-lifecycle.ts";
 import { answersByIdError, type AnswersById, type NormalizedQuestion } from "../../shared/approval-questions.ts";
 import type { InlineKeyboardButton, TelegramCallbackQuery } from "../telegram/telegram-types.ts";
@@ -448,6 +449,8 @@ ${rememberLine(remember)}`;
     this.deps.codes.dropGroup(card.group);
     this.armed.endCard(keyOf(card), "ended");
     const result = chatControl()?.answerApproval(card.sessionId, card.requestId, answer, "telegram") ?? "stale";
+    // Answered from this Telegram chat: a manager's `open_for_user` sends its link here.
+    if (result === "answered") userDevices.note(card.sessionId, { kind: "telegram", chatId: card.chatId, at: Date.now() });
     if (result === "stale" && !card.done) {
       card.done = true;
       const withdrawn = withdrawnCardNote(card.requestId);

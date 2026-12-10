@@ -4568,7 +4568,10 @@ export const chatWebSocket = {
         // Coerced against the card's own questions in answerApprovalCore; anything else is dropped there.
         ...(answersById && typeof answersById === "object" ? { answersById: answersById as Record<string, string[]> } : { answers: data }),
       };
-      if (answerApprovalCore(sessionId, entry, requestId, answer, "ws") === "stale") {
+      const outcome = answerApprovalCore(sessionId, entry, requestId, answer, "ws");
+      // A person answering the chat's own card from this tab: a manager's `open_for_user` opens here.
+      if (outcome === "answered" && !ws.data.origin && !ws.data.nonViewer) userDevices.answeredFromTab(sessionId, ws.data.clientId, Date.now());
+      if (outcome === "stale") {
         const stale: ApprovalStaleMessage = { type: "approval_stale", requestId, message: APPROVAL_NO_LONGER_VALID_MESSAGE };
         try { ws.send(JSON.stringify(stale)); } catch { /* socket gone */ }
       }

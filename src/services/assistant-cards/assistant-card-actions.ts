@@ -7,6 +7,8 @@ import {
 import { assistantClock } from "../assistant-wake/assistant-clock.ts";
 import { assistantCards, type AssistantCards } from "./assistant-cards.service.ts";
 import { listOpenCardRows } from "./assistant-cards-db.ts";
+import { userDevices } from "../open-for-user/user-device-registry.ts";
+import { chatClientIdFrom } from "../../shared/chat-client-id.ts";
 
 /**
  * What the user can do to a card from PPM: answer a manager chat's approval or question it mirrors,
@@ -23,9 +25,17 @@ export interface CardActionDeps {
   cards: AssistantCards;
   control: () => ChatControl | null;
   now: () => number;
+  /**
+   * The user answered the chat's card from this PPM tab (its id, when it sent one): where that
+   * chat's `open_for_user` opens next. Absent where devices are not recorded.
+   */
+  answeredFrom?: (sessionId: string, clientId: string | undefined) => void;
 }
 
-const realDeps: CardActionDeps = { cards: assistantCards, control: chatControl, now: () => assistantClock.now() };
+const realDeps: CardActionDeps = {
+  cards: assistantCards, control: chatControl, now: () => assistantClock.now(),
+  answeredFrom: (sessionId, clientId) => userDevices.answeredFromTab(sessionId, clientId, Date.now()),
+};
 const log = createLogger("assistant-cards");
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -85,6 +95,9 @@ export function answerCard(id: string, body: unknown, deps: CardActionDeps = rea
   const outcome = control.answerApproval(card.sessionId, requestId, answer, "assistant_card");
   const at = deps.now();
   if (outcome === "answered") {
+    // The tab the user answered from is the device a manager's `open_for_user` opens on — for the
+    // chat whose card this is (a manager's own card names the manager; a mirror, its own chat).
+    deps.answeredFrom?.(card.sessionId, chatClientIdFrom(typeof b.clientId === "string" ? b.clientId : undefined));
     const moved = deps.cards.transition(card.id, "answered", { by: "user", channel: "ppm", at, approved: answer.approved });
     if (moved.ok) return { ok: true, card: moved.card };
     return { ok: false, status: 409, error: "already_answered", ...(moved.card ? { card: moved.card } : {}) };
