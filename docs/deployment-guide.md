@@ -572,12 +572,36 @@ A real run performs, in order:
 1. **Channel** — `X.Y.Z` is stable (`latest`), `X.Y.Z-beta.N` is beta (`next`); anything else stops.
 2. **Preflight** — package.json version matches; the dist-tag would not move backwards; a beta is on `main`, a stable on `main` or `release/*`; clean tracked tree; in sync with the origin branch; Bun not a leaking version.
 3. **Regenerate skill assets + build frontend** (`generate:skill` + `build:web`). If `assets/skills/**` changed, it commits `chore: regenerate skill assets for vX` and pushes.
-4. **npm publish** with `--tag next` (beta) or `--tag latest` (stable) — idempotent; skipped if that version is already on npm. The tag is always named, so a beta can never land on `latest`.
+4. **npm publish** with `--tag next` (beta) or `--tag latest` (stable) — idempotent; skipped if that version is already on npm. The tag is always named, so a beta can never land on `latest`. npm's debug log of the publish is kept in `~/.ppm-release-logs/<version>/<time>/` (`PPM_RELEASE_LOG_DIR` to move it) and its path is printed. A 409 "Cannot publish over previously staged version" means npm already holds the version under review: the script says so and does not retry.
 5. **Compile binaries** for all targets.
 6. **Package** each binary with `dist/web` (`.tar.gz` for Unix, `.zip` for Windows). Names match the installers.
-7. **Tag + push** `vX`, then **create/update the GitHub Release** — `--prerelease` for a beta, `--latest` for a stable — and upload the archives.
+7. **Wait for npm** to show the version: `npm view <pkg>@<version> --prefer-online` every 30 s for at most 30 min (`PPM_RELEASE_NPM_WAIT_MIN`, `PPM_RELEASE_NPM_WAIT_INTERVAL_S`).
+8. **Tag + push** `vX`, then **create/update the GitHub Release** — `--prerelease` for a beta, `--latest` for a stable — and upload the archives.
 
 Every step is idempotent — safe to re-run if it fails partway (e.g. npm already published but binaries not yet uploaded); a re-run also corrects the GitHub release's kind.
+
+#### When npm says "Validating"
+
+npm reviews a version after accepting it. Until the review ends (about 17 minutes for 0.27.0),
+`npm view` answers E404, the dist-tags do not move, and publishing again is refused with 409
+"previously staged". None of that is a failed publish. The tag and the GitHub release are made only
+after npm shows the version, because binary installs and `ppm upgrade` read them: making them first
+would offer binary users a version npm users may never get, and a tag cannot be taken back.
+
+If the wait runs out, the script prints `npm đang duyệt (Validating)`, points at the package's
+Version History on npmjs.com, keeps the archives in `dist/` and exits **75** without tagging.
+Do not publish again and do not bump. Once npmjs.com shows the version, finish from the same
+checkout:
+
+```bash
+bash scripts/release.sh --resume-from=npm            # or with the version
+```
+
+`--resume-from=npm` compiles nothing and never re-uploads binaries: a GitHub release that already
+exists keeps its archives; otherwise it uploads the ones in `dist/`, which must be for this version
+and this commit (`dist/ppm-release-archives.env`) and match `SHA256SUMS`. It publishes only if npm
+has nothing yet, never commits, and stops if rebuilding the assets changes a tracked file. When the
+tag already exists, check it out first (`git checkout vX.Y.Z`) so npm ships what the tag names.
 
 ### Binary targets & artifact names
 
