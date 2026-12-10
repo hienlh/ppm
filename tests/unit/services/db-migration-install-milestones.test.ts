@@ -20,9 +20,11 @@ function fullDatabase(): Database {
 }
 
 describe("migration 89", () => {
-  it("is the current schema version", () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(89);
-    expect(version(fullDatabase())).toBe(89);
+  // Later migrations move the schema on, so the version is checked against the constant, never a
+  // literal: a new migration must not fail this file.
+  it("is part of the migration chain a full database ends at", () => {
+    expect(CURRENT_SCHEMA_VERSION).toBeGreaterThanOrEqual(89);
+    expect(version(fullDatabase())).toBe(CURRENT_SCHEMA_VERSION);
   });
 
   it("records the first chat when it is recorded, and keeps it after every chat is deleted", () => {
@@ -41,7 +43,7 @@ describe("migration 89", () => {
     db.query("INSERT INTO session_metadata (session_id) VALUES ('before-89')").run();
     db.exec("PRAGMA user_version = 88");
     runMigrations(db);
-    expect(version(db)).toBe(89);
+    expect(version(db)).toBe(CURRENT_SCHEMA_VERSION);
     expect(milestone(db)).toBe(true);
   });
 

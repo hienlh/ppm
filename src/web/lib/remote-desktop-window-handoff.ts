@@ -15,6 +15,8 @@
  * needs one), because the resume ticket lives only in the old connection's memory.
  */
 
+import { randomId } from "./utils";
+
 export const REMOTE_DESKTOP_WINDOW_PARAM = "remoteDesktopWindow";
 /** The browser window's name: a second press reuses (and focuses) the same window. */
 export const REMOTE_DESKTOP_WINDOW_NAME = "ppm-remote-desktop";
@@ -102,9 +104,7 @@ export function openHandoffChannel(): BroadcastChannel | null {
 }
 
 /** One id per page load: tells this window's own messages and record from another's. */
-export const THIS_WINDOW_ID = typeof crypto !== "undefined" && "randomUUID" in crypto
-  ? (() => { try { return crypto.randomUUID(); } catch { return `w-${Math.random().toString(36).slice(2)}`; } })()
-  : `w-${Math.random().toString(36).slice(2)}`;
+export const THIS_WINDOW_ID = `w-${randomId()}`;
 
 /** Opens (or reuses) the separate window from a click. Null means the browser blocked it. */
 export function openRemoteDesktopWindow(win: Window = window): Window | null {

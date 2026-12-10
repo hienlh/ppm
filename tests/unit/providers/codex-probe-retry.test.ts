@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { CodexAppServerProvider } from "../../../src/providers/codex-app-server/codex-provider.ts";
+import { configService } from "../../../src/services/config.service.ts";
+import type { AIProvider } from "../../../src/providers/provider.interface.ts";
 import { providerProbeStatuses, providerRegistry, retryProviderProbe } from "../../../src/providers/registry.ts";
 import { nextProbeDelayMs, stderrReason, type ProviderProbeResult } from "../../../src/providers/provider-probe.ts";
 
@@ -37,9 +39,31 @@ describe("probe failure reason", () => {
 
 describe("codex probe retry", () => {
   const spies: Array<{ mockRestore(): void }> = [];
+  // The registry and the config are shared by every file in a `bun test` run. A successful probe
+  // leaves a real codex provider registered (only its probe is stubbed) and writes a codex config
+  // entry, so a later file that lists providers' skills would start a real codex app-server.
+  let codexBefore: AIProvider | undefined;
+  let codexConfigBefore: unknown;
+
+  beforeAll(() => {
+    codexBefore = providerRegistry.get("codex");
+    codexConfigBefore = configService.get("ai").providers["codex"];
+  });
 
   afterEach(() => {
     for (const spy of spies.splice(0)) spy.mockRestore();
+  });
+
+  afterAll(() => {
+    const providers = (providerRegistry as unknown as { providers: Map<string, AIProvider> }).providers;
+    if (codexBefore) providers.set("codex", codexBefore);
+    else providers.delete("codex");
+    const ai = configService.get("ai");
+    const { codex: _added, ...rest } = ai.providers;
+    configService.set("ai", {
+      ...ai,
+      providers: codexConfigBefore === undefined ? rest : { ...rest, codex: codexConfigBefore as typeof ai.providers[string] },
+    });
   });
 
   function probeAnswers(result: ProviderProbeResult) {

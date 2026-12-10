@@ -28,7 +28,12 @@ describe("the root error boundary is actually at the root", () => {
   const main = read("src/web/main.tsx");
 
   it("wraps App, so an uncaught throw cannot empty #root", () => {
-    expect(main).toMatch(/<RootErrorBoundary>\s*<App \/>\s*<\/RootErrorBoundary>/);
+    // The boundary may hold a choice of root (the main app, or a window of its own such as the
+    // Remote Desktop window), so what is pinned is that every <App /> sits inside it.
+    const inside = main.match(/<RootErrorBoundary>([\s\S]*?)<\/RootErrorBoundary>/);
+    expect(inside).not.toBeNull();
+    expect(inside![1]).toContain("<App />");
+    expect(main.split("<App />").length - 1).toBe(1);
   });
 
   it("installs the chunk listener before the first render", () => {
