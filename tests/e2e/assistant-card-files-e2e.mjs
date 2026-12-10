@@ -280,7 +280,8 @@ try {
   await mob.waitForTimeout(500);
   await mob.screenshot({ path: join(shotsDir, "390-assistant-card-files.png") });
   await mobRows.locator('[data-card-file="image"] [data-card-file-open]').tap();
-  await mob.locator("[data-card-file-tab=image]:visible img").waitFor({ timeout: 15000 });
+  // The picture is still in the project, so it opens in that project's editor.
+  await mob.locator('[data-tab-pool-id="editor:out/poster.png"]:visible img').waitFor({ timeout: 15000 });
   await mob.waitForTimeout(400);
   await mob.screenshot({ path: join(shotsDir, "390-viewer-picture.png") });
   ok(`390: the Telegram link opens the viewer on Smooth, Original switches; both play, seek, pause; one tap = ${changes} play/pause change; the choice is remembered; buttons 26 px`);

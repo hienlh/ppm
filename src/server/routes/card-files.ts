@@ -7,6 +7,7 @@ import { readXlsxPreview } from "../helpers/xlsx-preview.ts";
 import { DOCX_PREVIEW_MAX_BYTES, docxToHtml } from "../helpers/docx-preview.ts";
 import { XlsxReadError } from "../../services/xlsx/xlsx-reader.ts";
 import { ok, err } from "../../types/api.ts";
+import { cardFileSource } from "../../services/assistant-cards/card-file-source.ts";
 
 /**
  * `GET /api/card-files/<id>`: PPM's copy of a file a manager put on a report card
@@ -35,6 +36,17 @@ cardFileRoutes.get("/:id/info", async (c) => {
   const smooth = smoothState(file);
   if (smooth === "pending" && !smoothRunning(file.id)) void ensureSmoothCopy(file);
   return c.json({ ok: true, data: { file: cardFileOf(file), createdAt: file.createdAt, smooth } });
+});
+
+/**
+ * Where the card's file still lives in a registered project (`card-file-source.ts`), so Read opens
+ * it in that project's editor; `null` when it does not, and the card opens PPM's copy. Behind the
+ * header token like `/info`.
+ */
+cardFileRoutes.get("/:id/source", async (c) => {
+  const file = await readCardFile(c.req.param("id"));
+  if (!file) return c.json(err("This file is no longer kept (files stay 30 days)"), 404);
+  return c.json(ok({ source: await cardFileSource(file) }));
 });
 
 /**

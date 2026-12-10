@@ -1,7 +1,12 @@
 /**
- * Opening a file from a report card (`payload.files`) in PPM: a tab of its own (`type: "card-file"`,
- * `card-file-tab.tsx`) that shows it with the editor's own viewers, so the cards and the other
- * chats stay on screen while it is read.
+ * Opening a file from a report card (`payload.files`) in PPM, so the cards and the other chats stay
+ * on screen while it is read.
+ *
+ * When the file is still where the manager wrote it, inside a registered project, it opens there:
+ * an ordinary editor tab of that project, to edit it and to see its latest version. The server
+ * decides (`GET /api/card-files/<id>/source`, through the editor's own read rules). Otherwise it
+ * opens PPM's copy in a tab of its own (`type: "card-file"`, `card-file-tab.tsx`), read-only, with
+ * the editor's own viewers and toolbars.
  *
  * Read opens it as a tab. On a desktop it can open in a floating window instead (`inWindow`), which
  * can be moved and resized. The window layer is the editor area, beside the Assistant's side panel,
@@ -14,6 +19,8 @@
  * that is on screen. A plain function (the shape `openOrgRules` uses) so a card's button and a
  * `/card-file/<id>` address (the link on a Telegram card) both reach it.
  */
+import { api } from "@/lib/api-client";
+import { basename } from "@/lib/utils";
 import { usePanelStore } from "@/stores/panel-store";
 import { windowIdFromPanelId } from "@/stores/panel-utils";
 import { useWindowStore } from "@/components/floating-window/window-store";
@@ -32,15 +39,34 @@ export interface OpenCardFileInput {
 /** Wide enough for a page of text or a sheet's first columns, small enough to keep the cards in view. */
 const CARD_FILE_WINDOW_SIZE = { w: 960, h: 720 } as const;
 
-export function openCardFile({ id, name, inWindow }: OpenCardFileInput): string {
+/** Where the card's file still lives in a project, or null (none, unknown, or the server said no). */
+export async function cardFileSourceOf(id: string): Promise<{ projectName: string; filePath: string } | null> {
+  try {
+    const res = await api.get<{ source: { projectName: string; filePath: string } | null }>(`/api/card-files/${encodeURIComponent(id)}/source`);
+    return res.source ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function openCardFile({ id, name, inWindow }: OpenCardFileInput): Promise<string> {
+  const source = await cardFileSourceOf(id);
   const panels = usePanelStore.getState();
-  const tabId = panels.openTab({
-    type: "card-file",
-    title: name ?? "File",
-    projectId: null,
-    closable: true,
-    metadata: { cardFileId: id, ...(name ? { fileName: name } : {}) },
-  });
+  const tabId = source
+    ? panels.openTab({
+      type: "editor",
+      title: basename(source.filePath),
+      projectId: source.projectName,
+      closable: true,
+      metadata: { filePath: source.filePath, projectName: source.projectName },
+    })
+    : panels.openTab({
+      type: "card-file",
+      title: name ?? "File",
+      projectId: null,
+      closable: true,
+      metadata: { cardFileId: id, ...(name ? { fileName: name } : {}) },
+    });
   if (!tabId) return tabId;
   const panelId = usePanelStore.getState().getPanelForTab(tabId)?.id;
   if (!panelId) return tabId;

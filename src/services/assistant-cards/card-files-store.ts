@@ -31,6 +31,12 @@ const log = createLogger("card-files");
 export interface StoredCardFile extends CardFile {
   projectPath: string;
   createdAt: string;
+  /**
+   * The real path the copy was made from. Lets the card open the file itself in its project's
+   * editor while it is still there (`card-file-source.ts`); never sent to the browser. Absent on
+   * copies made before it was recorded.
+   */
+  sourcePath?: string;
 }
 
 export const cardFilesDir = (): string => join(getPpmDir(), "card-files");
@@ -109,7 +115,7 @@ export async function storeCardFile(realPath: string, name: string, projectPath:
     }
   }
   const stored: StoredCardFile = {
-    id, name, size, kind, mime, sha256: hash.digest("hex"), projectPath, createdAt: new Date().toISOString(),
+    id, name, size, kind, mime, sha256: hash.digest("hex"), projectPath, createdAt: new Date().toISOString(), sourcePath: realPath,
   };
   await rename(part, cardFilePath(id));
   await writeFile(metaPath(id), JSON.stringify(stored));

@@ -39,9 +39,11 @@ export function CardFileText({ file }: { file: CardFile }) {
   const metadata = useMemo(() => text === null ? null : {
     filePath: editorName(file),
     inlineContent: text,
+    // The editor's toolbars and HTML preview for PPM's copy (still read-only).
+    cardFileId: file.id,
     untrustedContent: true,
     ...(file.size > CARD_TEXT_FORMAT_MAX_BYTES ? { aiView: "code" } : {}),
-  }, [file.name, file.size, text]);
+  }, [file.id, file.name, file.size, text]);
 
   if (error) return <p className="px-4 py-8 text-center text-sm text-text-secondary" role="alert">{error}</p>;
   if (!metadata) return <Spinner />;

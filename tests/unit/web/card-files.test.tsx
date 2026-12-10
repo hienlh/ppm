@@ -35,6 +35,8 @@ let infoFile: CardFile = file({});
 let infoSmooth: "ready" | "pending" | "none" = "none";
 let bytes: BodyInit = "bytes";
 let docxHtml = "";
+/** What `/source` answers: the file in its project, or null (PPM's copy opens). */
+let source: { projectName: string; filePath: string } | null = null;
 let view: Mounted | null = null;
 const realFetch = globalThis.fetch;
 const realPopOutTab = usePanelStore.getState().popOutTab;
@@ -48,6 +50,7 @@ beforeEach(() => {
   infoSmooth = "none";
   bytes = "bytes";
   docxHtml = "";
+  source = null;
   localStorage.removeItem("ppm-video-quality");
   localStorage.setItem("ppm-auth-token", "tok");
   usePanelStore.setState({
@@ -66,6 +69,7 @@ beforeEach(() => {
         : Response.json({ ok: false, error: "This file is no longer kept (files stay 30 days)" }, { status: infoStatus });
     }
     if (url.endsWith("/docx-html")) return Response.json({ ok: true, data: { html: docxHtml, warnings: [] } });
+    if (url.endsWith("/source")) return Response.json({ ok: true, data: { source } });
     return new Response(bytes);
   }) as typeof fetch;
 });
@@ -117,7 +121,9 @@ describe("CardFiles on a card", () => {
   it("opens the file in a tab of its own on Read, once however often it is pressed", async () => {
     view = await mount(createElement(CardFiles, { files: [other("for-jim.md")] }));
     await click(q("[data-card-file-open]"));
+    await flush();
     await click(q("[data-card-file-open]"));
+    await flush();
     const tab = cardTab()!;
     expect(tab.type).toBe("card-file");
     expect(tab.title).toBe("for-jim.md");
@@ -133,6 +139,7 @@ describe("CardFiles on a card", () => {
     expect(win.className).toContain("max-md:hidden");
     expect(win.className).toContain("size-6");
     await click(win);
+    await flush();
     expect(popOutTab).toHaveBeenCalledTimes(1);
     expect(popOutTab.mock.calls[0]![0]).toBe(`card-file:${ID}`);
     expect(popOutTab.mock.calls[0]![2]).toMatchObject({ closeTabsOnClose: true });
@@ -259,11 +266,38 @@ describe("where a card file's window opens", () => {
   });
 });
 
+describe("a card file still in its project", () => {
+  it("opens the project's own file in the editor, not PPM's copy", async () => {
+    source = { projectName: "nxsys", filePath: "plans/hal-setup-guide.md" };
+    view = await mount(createElement(CardFiles, { files: [other("hal-setup-guide.md")] }));
+    await click(q("[data-card-file-open]"));
+    await flush();
+    const tabs = Object.values(usePanelStore.getState().panels).flatMap((p) => p.tabs);
+    expect(tabs.filter((t) => t.type === "card-file")).toEqual([]);
+    const editor = tabs.find((t) => t.type === "editor")!;
+    expect(editor.title).toBe("hal-setup-guide.md");
+    expect(editor.projectId).toBe("nxsys");
+    expect(editor.metadata).toMatchObject({ filePath: "plans/hal-setup-guide.md", projectName: "nxsys" });
+  });
+
+  it("opens that editor tab in a floating window from the window button", async () => {
+    source = { projectName: "nxsys", filePath: "plans/hal-setup-guide.md" };
+    view = await mount(createElement(CardFiles, { files: [other("hal-setup-guide.md")] }));
+    await click(q("[data-card-file-window]"));
+    await flush();
+    expect(popOutTab).toHaveBeenCalledTimes(1);
+    const editor = Object.values(usePanelStore.getState().panels).flatMap((p) => p.tabs).find((t) => t.type === "editor")!;
+    expect(popOutTab.mock.calls[0]![0]).toBe(editor.id);
+  });
+});
+
 describe("one tab per card file, wherever it is", () => {
   it("focuses the file's window on Read instead of opening a second tab in the grid", async () => {
     view = await mount(createElement(CardFiles, { files: [other("budget.xlsx")] }));
     await click(q("[data-card-file-window]"));
+    await flush();
     await click(q("[data-card-file-open]"));
+    await flush();
     const tabs = Object.values(usePanelStore.getState().panels).flatMap((p) => p.tabs).filter((t) => t.type === "card-file");
     expect(tabs.map((t) => t.id)).toEqual([`card-file:${ID}`]);
   });

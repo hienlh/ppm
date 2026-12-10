@@ -48,6 +48,11 @@ export function previewXlsxSheetUrl(ref: PreviewFileRef, sheet: number): string 
   return isAbsolutePath(ref.filePath) ? `/api/fs/xlsx-sheet?${q}` : `${projectUrl(ref.projectName!)}/files/xlsx-sheet?${q}`;
 }
 
+/** A link that downloads the file as an attachment (a card file; a project file uses `downloadFile`). */
+export function previewCardDownloadUrl(cardFileId: string): string {
+  return withTokenQuery(`${cardBase(cardFileId)}?download=1`);
+}
+
 /**
  * `url` with the session token in its query, for an `<iframe>`/`<img>`/`<video>` that cannot send
  * a header. Only the raw routes take `?token=` (`middleware/auth.ts`).

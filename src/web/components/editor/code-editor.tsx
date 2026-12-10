@@ -9,6 +9,7 @@ import { emitOnboardingEvidence } from "@/lib/onboarding/onboarding-types";
 import { OnboardingRunDocumentPreview } from "@/components/onboarding/onboarding-run-document-preview";
 import { useSettingsStore } from "@/stores/settings-store";
 import { basename } from "@/lib/utils";
+import { previewCardDownloadUrl } from "@/lib/preview-file-urls";
 import { useMonacoTheme } from "@/lib/use-monaco-theme";
 import { prepareMonacoTheme } from "@/theme/adapters/monaco-adapter";
 import { useInlineBlame } from "@/hooks/use-inline-blame";
@@ -97,6 +98,9 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
   // Inline content mode: read-only Monaco with pre-loaded content (e.g. cell viewer)
   const inlineContent = metadata?.inlineContent as string | undefined;
   const inlineLanguage = metadata?.inlineLanguage as string | undefined;
+  // A report card's file shown from PPM's copy (with `inlineContent`): read-only, but with the
+  // editor's own toolbars and the HTML preview, served from the copy in its own sandbox.
+  const cardFileId = typeof metadata?.cardFileId === "string" ? metadata.cardFileId : undefined;
   const [content, setContent] = useState<string | null>(inlineContent ?? null);
   const [encoding, setEncoding] = useState<string>("utf-8");
   const [loading, setLoading] = useState(true);
@@ -164,7 +168,8 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
   const isAudio = binaryView && AUDIO_EXTS.has(ext);
   const isSqlite = binaryView && SQLITE_EXTS.has(ext);
   const isMarkdown = ext === "md" || ext === "mdx";
-  const isHtml = !minimalMode && (ext === "html" || ext === "htm") && !isUntitled && inlineContent == null;
+  const isHtml = !minimalMode && (ext === "html" || ext === "htm") && !isUntitled && (inlineContent == null || !!cardFileId);
+  const [htmlPreviewUrl, setHtmlPreviewUrl] = useState<string>();
   // The AI's open_file with a line asks for the code; any other open lands on the preview.
   const aiView = metadata?.aiView as "code" | "preview" | undefined;
   const [htmlMode, setHtmlMode] = useState<"edit" | "preview">(aiView === "code" ? "edit" : "preview");
@@ -920,6 +925,23 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
         </div>
       )}
 
+      {/* A card file's copy: its name, then the same mode and wrap buttons a project file has. */}
+      {!isHtml && cardFileId && filePath && (
+        <div className="flex items-center h-7 border-b border-border bg-background shrink-0 pl-2" data-card-file-toolbar>
+          <span className="truncate text-xs text-muted-foreground flex-1 min-w-0">{basename(filePath)}</span>
+          <EditorToolbar
+            ext={ext}
+            mdMode={mdMode}
+            onMdModeChange={setMdMode}
+            csvMode={csvMode}
+            onCsvModeChange={setCsvMode}
+            wordWrap={wrapOn}
+            onToggleWordWrap={toggleWrap}
+            className="shrink-0 flex items-center gap-1 px-2"
+          />
+        </div>
+      )}
+
       {/* Language + SQL toolbar for untitled / external files (no project breadcrumb) */}
       {!isHtml && inlineContent == null && tabId && (isUntitled || (filePath && !projectName)) && (
         <div className="hidden md:flex items-center h-7 border-b border-border bg-background shrink-0 px-2">
@@ -937,7 +959,8 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
           setHtmlMode(mode);
         }}
           onRefresh={() => { setHtmlMode("preview"); setHtmlRevision((value) => value + 1); }} unsaved={unsaved}
-          onReloadCode={reloadFile} refreshing={refreshing}
+          onReloadCode={cardFileId ? undefined : reloadFile} refreshing={refreshing}
+          previewUrl={htmlPreviewUrl} downloadHref={cardFileId ? previewCardDownloadUrl(cardFileId) : undefined}
           breadcrumb={projectName && tabId ? <EditorBreadcrumb filePath={filePath} projectName={projectName} tabId={tabId} className="flex items-center min-w-0 overflow-x-auto scrollbar-none gap-0.5" /> : <span className="truncate text-xs text-muted-foreground">{basename(filePath)}</span>}
           filePath={filePath} projectName={projectName} wordWrap={wrapOn} onToggleWordWrap={toggleWrap}
           inlineBlame={inlineBlame} onToggleInlineBlame={canBlame ? toggleInlineBlame : undefined}
@@ -954,7 +977,7 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
         </>
       )}
       {htmlPreviewVisible && filePath && (
-        <HtmlPreview filePath={filePath} projectName={projectName} revision={htmlRevision} />
+        <HtmlPreview filePath={filePath} projectName={projectName} cardFileId={cardFileId} revision={htmlRevision} onUrl={setHtmlPreviewUrl} />
       )}
       {htmlPreviewVisible && !htmlCodeOpened ? null : isCsv && csvMode === "table" ? (
         <Suspense fallback={<div className="flex items-center justify-center h-full"><Loader2 className="size-5 animate-spin text-text-subtle" /></div>}>
