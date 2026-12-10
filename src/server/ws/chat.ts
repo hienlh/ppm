@@ -385,6 +385,11 @@ export interface SessionEntry extends BackgroundTaskState {
    * `mode_applied` and when the subprocess ends.
    */
   pendingLiveMode?: string;
+  /**
+   * Approval requests the provider withdrew this turn (`approval_withdrawn`). Smart approvals decide
+   * some calls asynchronously, and a card for a request withdrawn meanwhile must not be shown.
+   */
+  withdrawnApprovals?: Set<string>;
   /** Per-session model override; falls back to provider default when undefined */
   model?: string;
   /** Whether the persistent event consumer loop is running */
@@ -1234,6 +1239,11 @@ function offerProviderCard(
   sessionId: string, entry: SessionEntry, ev: Record<string, any>, providerEvent: Record<string, unknown>,
   rawQuestions: unknown, rememberReq: RememberRequest | null, hardLimits: HardLimitHit[] | undefined,
 ): void {
+  // A request the provider withdrew while Smart approvals were still deciding it (the judge) is dead.
+  if (entry.withdrawnApprovals?.has(String(ev.requestId))) {
+    log.info(`session=${sessionId} no card for ${String(ev.tool).slice(0, 60)}: its request ${ev.requestId} was withdrawn`);
+    return;
+  }
   const remember = rememberReq ? rememberedApprovals.offerFor(rememberReq) : null;
   // A question card carries its questions normalized, so every surface answers it by id:
   // Codex sends them so (read from its own request); Claude's are read off the tool input.
@@ -1326,6 +1336,8 @@ async function shellCheckThenAnswer(
   const { smartShellVerdict } = await import("../../services/smart-approval/smart-shell-readonly.ts");
   const verdict = await smartShellVerdict(claudeSmartCall(tool, ev.input), entry.projectPath);
   if (activeSessions.get(sessionId) !== entry || !entry.isStreamingActive) return;
+  // Withdrawn while it was checked (the turn stopped for a new mode): nothing is left to answer.
+  if (entry.withdrawnApprovals?.has(String(ev.requestId))) return;
   if (verdict.readOnly) {
     chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: "smart:read_only" });
     noteSmartApproved(sessionId, ev.requestId, tool, "read_only", verdict.readOnly);
@@ -2075,6 +2087,7 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
   // into it runs in this mode whatever it asked for.
   entry.liveMode = effectivePermissionMode(sessionId, providerId, permissionMode);
   entry.pendingLiveMode = undefined;
+  entry.withdrawnApprovals = undefined;
   ppmApprovals.cancelSession(sessionId, DB_APPROVAL_TURN_OVER);
   approvals.clearAll(sessionId, entry, APPROVAL_END.turnStarted);
   entry.turnEvents = [];
@@ -2172,6 +2185,8 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
       // the card leaves every device and the slot, so the next turn's card is not queued behind it.
       if (evType === "approval_withdrawn") {
         const requestId = String((ev as { requestId?: unknown }).requestId ?? "");
+        // Remembered too: Smart approvals may still be deciding this request, and must not show it.
+        if (requestId) (entry.withdrawnApprovals ??= new Set()).add(requestId);
         if (requestId && approvals.clear(sessionId, entry, requestId, APPROVAL_END.modeChanged, { announce: true })) {
           broadcast(sessionId, { type: "phase_changed", phase: entry.phase });
         }

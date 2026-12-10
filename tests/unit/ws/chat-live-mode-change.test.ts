@@ -10,7 +10,10 @@ import "../../test-setup.ts";
 import { chatService } from "../../../src/services/chat.service.ts";
 import { providerRegistry } from "../../../src/providers/registry.ts";
 import { applyChatPermissionMode, chatTargetMode, chatWebSocket, getSessionTurnState, modeChangeContinueMessage } from "../../../src/server/ws/chat.ts";
-import { getStoredPermissionModeAnyAlias, setSessionPermissionMode } from "../../../src/services/db.service.ts";
+import { getStoredPermissionModeAnyAlias, setSessionMetadata, setSessionPermissionMode } from "../../../src/services/db.service.ts";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { until } from "../../helpers/queued-turns-provider.ts";
 import type { AIProvider, ChatEvent, LiveModeSwitch, Session, SessionConfig, SendMessageOpts } from "../../../src/providers/provider.interface.ts";
 
@@ -37,6 +40,7 @@ class LiveModeProvider implements AIProvider {
     const id = crypto.randomUUID();
     const s: Session = { id, providerId: this.id, title: "Test", projectName: config.projectName, projectPath: config.projectPath, createdAt: new Date().toISOString() };
     this.sessions.set(id, s);
+    if (config.projectPath) setSessionMetadata(id, config.projectName, config.projectPath);
     return s;
   }
   async resumeSession(sessionId: string): Promise<Session> { return this.sessions.get(sessionId)!; }
@@ -96,11 +100,16 @@ function connect(sessionId: string, data: Record<string, unknown> = {}) {
   };
 }
 
-/** A chat with a turn running in `mode`. */
-async function runningChat(mode: string) {
-  const session = await chatService.createSession(provider.id, {});
+/** A chat with a turn running in `mode`; `inProject` gives it a project, which Smart approvals need. */
+async function runningChat(mode: string, inProject = false) {
+  const projectPath = inProject ? mkdtempSync(join(tmpdir(), "ppm-live-mode-")) : undefined;
+  if (projectPath) {
+    const { configService } = await import("../../../src/services/config.service.ts");
+    configService.set("projects", [...configService.get("projects"), { name: "live-mode", path: projectPath }] as never);
+  }
+  const session = await chatService.createSession(provider.id, projectPath ? { projectName: "live-mode", projectPath } : {});
   setSessionPermissionMode(session.id, mode);
-  const tab = connect(session.id);
+  const tab = connect(session.id, projectPath ? { projectName: "live-mode" } : {});
   await tab.send({ type: "message", content: "do the work", permissionMode: mode });
   await until(() => getSessionTurnState(session.id).running && provider.hasStreamingSession(session.id), "the turn to run");
   return { id: session.id, tab };
@@ -249,3 +258,17 @@ it("changing back while a stop is pending reaches the provider, and the lower mo
   expect(chatTargetMode(id, provider.id).mode).toBe("default");
 });
 
+it("no card for a request withdrawn while Smart approvals were still checking it", async () => {
+  const { id, tab } = await runningChat("default", true);
+  // `npm test` is no hard limit, so Ask checks it asynchronously before any card; the withdrawal
+  // lands while that check runs.
+  provider.emit(id,
+    { type: "approval_request", requestId: "checked-card", tool: "Bash", input: { command: "npm test" } },
+    { type: "approval_withdrawn", requestId: "checked-card" });
+  await Bun.sleep(400);
+  expect(tab.messages.some((m) => m.type === "approval_request" && m.requestId === "checked-card")).toBe(false);
+  // The slot is free: the next card shows at once.
+  provider.emit(id, { type: "approval_request", requestId: "next-card", tool: "Bash", input: { command: "rm -rf build" } });
+  await until(() => tab.messages.some((m) => m.type === "approval_request" && m.requestId === "next-card"), "the next card");
+  provider.emit(id, { type: "done", sessionId: id });
+});
