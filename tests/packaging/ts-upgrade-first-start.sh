@@ -41,12 +41,22 @@ db.executescript(open(sys.argv[2]).read())
 db.execute("PRAGMA user_version=90")
 db.execute("PRAGMA journal_mode=WAL")
 db.execute("INSERT INTO projects(path,name,sort_order) VALUES('/scratch/main','mainonly',0)")
+# A Secure vault item with one attachment (its file is written below), as 0.27 stores them: values stay sealed.
+db.execute("INSERT INTO vault_keys VALUES('secure','argon2id','{}',x'00',x'00',x'00',1,0,0)")
+db.execute("INSERT INTO vault_items VALUES('i-1','secure','api-key','other',NULL,x'00',x'00',1,1)")
+db.execute("INSERT INTO vault_attachments VALUES('a-1','i-1','secure','id','image/png',4,'0123456789abcdef0123456789abcdef',x'00',x'00',1,1)")
 db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 db.execute("PRAGMA wal_autocheckpoint=0")
 db.execute("INSERT INTO projects(path,name,sort_order) VALUES('/scratch/wal','walonly',1)")
 os._exit(0)
 EOF
 [ -s "$scratch/seed/ppm.db-wal" ] || fail "the seed left nothing in the WAL"
+# The rest of a used 0.27 folder (ppm/100 plan §7.2): the attachment's file, an extension's data folder under 0.27's
+# name for `@demo/ext`, and a script schedule's run folder.
+mkdir -p "$scratch/seed/vault-files" "$scratch/seed/extension-data/__demo__ext" "$scratch/seed/schedule-runs/ppm/7"
+printf 'seal' >"$scratch/seed/vault-files/0123456789abcdef0123456789abcdef.bin"
+echo '{"written":"by 0.27"}' >"$scratch/seed/extension-data/__demo__ext/data.json"
+echo 'export default async () => {}' >"$scratch/seed/schedule-runs/ppm/7/script-0.mjs"
 
 # Stand-ins for the service manager: they record what they were asked and do nothing.
 for tool in systemctl loginctl systemd-run; do
@@ -137,6 +147,7 @@ with open(sys.argv[2], \"ab\", buffering=0) as f:
       for i in $(seq 1 50); do [ -S /scratch/notify.sock ] && break; sleep 0.05; done
       # The launcher: a parent that names itself, as the entry file does (`; exit` keeps bash from exec'"'"'ing).
       env -i PATH=/usr/bin HOME=$H PPM_HOME=$H/.ppm NOTIFY_SOCKET=/scratch/notify.sock INVOCATION_ID=p97b-test \
+        PPM_DB_BACKUP_START_DELAY_MS=300 \
         bash -c "export PPM_SHIM_PID=\$\$ PPM_SHIM_ENTRY=/pkg/src/services/supervisor.ts; \"\$@\"; exit \$?" launcher \
         $bin __supervise__ "$PORT" 127.0.0.1 >/scratch/a.out 2>&1 &
       shim=$!; pids+=($shim)
@@ -173,8 +184,19 @@ with open(sys.argv[2], \"ab\", buffering=0) as f:
       imported $H/.ppm || fail "A: ppm-rs.db does not hold 0.27'"'"'s projects"
       ts_backup $H/.ppm >/scratch/a.after
       diff /scratch/a.before /scratch/a.after >&2 || fail "A: 0.27'"'"'s database was not kept byte for byte as its backup"
+      # The folders both builds use: the attachment is in this build'"'"'s vault folder, its first snapshot keeps it in a
+      # pool of its own (0.27'"'"'s snapshots prune ~/.ppm-backups/vault-files), the extension'"'"'s data stays under the
+      # name 0.27 gave it, and 0.27'"'"'s run folder is left as it was.
+      fid=0123456789abcdef0123456789abcdef
+      [ -f $H/.ppm/vault-files/$fid.bin ] || fail "A: the vault attachment is not in this build'"'"'s vault folder"
+      for i in $(seq 1 300); do [ -f $H/.ppm-backups/vault-files.ppm-rs/$fid.bin ] && break; sleep 0.1; done
+      [ -f $H/.ppm-backups/vault-files.ppm-rs/$fid.bin ] || { ls -R $H/.ppm-backups 2>&1 | head; fail "A: the start snapshot kept no vault file in vault-files.ppm-rs"; }
+      [ ! -e $H/.ppm-backups/vault-files ] || fail "A: this build wrote into 0.27'"'"'s vault pool"
+      [ -f $H/.ppm/extension-data/__demo__ext/data.json ] && [ ! -e $H/.ppm/extension-data/@demo ] \
+        || fail "A: the extension data folder was moved or doubled"
+      [ "$(cat $H/.ppm/schedule-runs/ppm/7/script-0.mjs)" = "export default async () => {}" ] || fail "A: 0.27'"'"'s run folder changed"
       kill -TERM $main; gone $main || fail "A: the supervisor did not stop"
-      echo "PASS A: systemd first start stops 0.27'"'"'s edge and tunnel, records it, takes over its unit, imports its database"
+      echo "PASS A: systemd first start stops 0.27'"'"'s edge and tunnel, records it, takes over its unit, imports its database, keeps its vault, extension and run folders"
 
       # ── B. no service manager: the handoff ───────────────────────────────────────────────────────────────────
       H=/scratch/b; new_home $H
