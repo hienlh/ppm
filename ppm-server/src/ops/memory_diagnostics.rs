@@ -940,11 +940,12 @@ pub(crate) fn start(s: Server) {
         let pid = std::process::id();
         loop {
             tokio::time::sleep(Duration::from_millis(watch_interval_ms)).await;
+            let scrubber = srv.vault.scrubber.clone();
             let (native, mut tree, chats) = tokio::task::spawn_blocking(move || {
                 (
                     read_native_memory(),
                     summarize_descendants(pid, 8),
-                    crate::chat_session_processes::chat_memory_usage(),
+                    crate::chat_session_processes::chat_memory_usage(&scrubber),
                 )
             })
             .await

@@ -26,8 +26,12 @@
 //! A kill at the cap: the slice's own `memory.events.local` counts `oom` (its limit was hit) and its
 //! `memory.events` counts `oom_kill` in the whole slice. The command that died is named from the
 //! monitor's previous reading, because the scope is gone a few milliseconds after the kill.
+//!
+//! A command line is tool text, and PPM writes it to ppm.log, the pulse file, notices and the chat, so
+//! it goes through the vault's turn scrubber as it is read (`command_text`), before any of them sees it.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::vault::scrubber::TurnSecretScrubber;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -139,6 +143,12 @@ pub fn command_of_argv(argv: &[String]) -> String {
 }
 
 /// One line, secrets masked, at most `max` characters.
+/// `command_of_argv` as PPM may write it anywhere: every vault value the turn scrubber holds (for any
+/// session) is replaced before the text is cut, redacted or shown.
+pub fn command_text(argv: &[String], scrubber: &TurnSecretScrubber) -> String {
+    scrubber.scrub(&command_of_argv(argv), None)
+}
+
 pub fn short_command(cmd: &str, max: usize) -> String {
     let flat = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     let flat = crate::basic::system_procs::redact_secrets(&flat);
@@ -222,12 +232,15 @@ pub fn detect_cap_kills(prev: Option<&HashMap<String, SliceUsage>>, now: &[Slice
         if s.cap_hits <= hits0 || s.oom_kills <= kills0 {
             continue;
         }
+        // A scope still there whose own `oom_kill` rose is certainly the one; failing that, the largest
+        // scope that went away since the last reading. That is a guess: a big job that ended normally in
+        // the same interval as a smaller command was killed would be named instead.
         let now_kills = |unit: &str| s.scopes.iter().find(|x| x.unit == unit).map(|x| x.oom_kills);
-        let culprit = before
-            .into_iter()
-            .flat_map(|p| p.scopes.iter())
-            .filter(|old| now_kills(&old.unit).is_none_or(|k| k > old.oom_kills))
+        let old_scopes = || before.into_iter().flat_map(|p| p.scopes.iter());
+        let culprit = old_scopes()
+            .filter(|old| now_kills(&old.unit).is_some_and(|k| k > old.oom_kills))
             .max_by_key(|old| old.mb)
+            .or_else(|| old_scopes().filter(|old| now_kills(&old.unit).is_none()).max_by_key(|old| old.mb))
             .cloned()
             .or_else(|| s.scopes.iter().filter(|x| x.oom_kills > 0).max_by_key(|x| x.mb).cloned());
         out.push(CapKill {
@@ -322,6 +335,15 @@ mod runtime {
     static CAP_GB: AtomicU64 = AtomicU64::new(u64::MAX);
     /// Slice → the cap last set on it.
     static APPLIED: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    /// Slices a failure was already logged for: the monitor retries every reading, the log says it once.
+    static WARNED: LazyLock<Mutex<std::collections::HashSet<String>>> =
+        LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+    fn warn_once(slice: &str, why: &str) {
+        if WARNED.lock().is_ok_and(|mut w| w.insert(slice.to_owned())) {
+            log_warn!("chat-mem", "could not set the memory cap on {slice}: {why} (retried quietly)");
+        }
+    }
 
     fn mb_of(dir: &Path, file: &str) -> i64 {
         fs::read_to_string(dir.join(file))
@@ -376,7 +398,7 @@ mod runtime {
             .collect()
     }
 
-    fn describe_unit(dir: &Path, unit: &str, mb: i64) -> ScopeUsage {
+    fn describe_unit(dir: &Path, unit: &str, mb: i64, scrubber: &TurnSecretScrubber) -> ScopeUsage {
         let mut usage = ScopeUsage {
             unit: unit.to_owned(),
             mb,
@@ -395,7 +417,7 @@ mod runtime {
         };
         let argv = argv_of(first.0);
         if !argv.is_empty() {
-            usage.command = Some(command_of_argv(&argv));
+            usage.command = Some(command_text(&argv, scrubber));
         }
         if let Some(big) = procs.iter().max_by_key(|(_, f)| f.2) {
             if big.0 != first.0 {
@@ -413,8 +435,8 @@ mod runtime {
     }
 
     /// Every chat slice of `instance` under `instance_dir`, emptied ones included (their counters are
-    /// still there), largest first.
-    pub(crate) fn read_slices(instance_dir: &Path, instance: &str) -> Vec<SliceUsage> {
+    /// still there), largest first. Commands come back scrubbed of vault values (`command_text`).
+    pub(crate) fn read_slices(instance_dir: &Path, instance: &str, scrubber: &TurnSecretScrubber) -> Vec<SliceUsage> {
         let mut out = Vec::new();
         let Ok(entries) = fs::read_dir(instance_dir) else {
             return out;
@@ -438,7 +460,7 @@ mod runtime {
                         }
                         let udir = u.path();
                         let mb = mb_of(&udir, "memory.current") + mb_of(&udir, "memory.swap.current");
-                        scopes.push(describe_unit(&udir, &unit, mb));
+                        scopes.push(describe_unit(&udir, &unit, mb, scrubber));
                     }
                 }
             }
@@ -472,18 +494,23 @@ mod runtime {
             .kill_on_drop(true)
             .output();
         match tokio::time::timeout(Duration::from_secs(10), run).await {
-            Ok(Ok(out)) if out.status.success() => true,
+            Ok(Ok(out)) if out.status.success() => {
+                if let Ok(mut w) = WARNED.lock() {
+                    w.remove(slice);
+                }
+                true
+            }
             Ok(Ok(out)) => {
                 let err: String = String::from_utf8_lossy(&out.stderr).trim().chars().take(200).collect();
-                log_warn!("chat-mem", "could not set the memory cap on {slice}: {err}");
+                warn_once(slice, &err);
                 false
             }
             Ok(Err(e)) => {
-                log_warn!("chat-mem", "could not set the memory cap on {slice}: {e}");
+                warn_once(slice, &e.to_string());
                 false
             }
             Err(_) => {
-                log_warn!("chat-mem", "could not set the memory cap on {slice}: systemctl timed out");
+                warn_once(slice, "systemctl timed out");
                 false
             }
         }
@@ -533,11 +560,13 @@ mod runtime {
         instance: &str,
         gb: u64,
         prev: Option<&HashMap<String, SliceUsage>>,
+        scrubber: &TurnSecretScrubber,
     ) -> (Vec<SliceUsage>, Vec<CapKill>) {
         let changed = CAP_GB.swap(gb, Ordering::Relaxed) != gb;
         let dir = instance_dir.to_path_buf();
         let inst = instance.to_owned();
-        let slices = tokio::task::spawn_blocking(move || read_slices(&dir, &inst))
+        let scrubber = scrubber.clone();
+        let slices = tokio::task::spawn_blocking(move || read_slices(&dir, &inst, &scrubber))
             .await
             .unwrap_or_default();
         let names: Vec<String> = slices.iter().map(|s| s.slice.clone()).collect();
@@ -555,6 +584,9 @@ mod runtime {
         CAP_GB.store(u64::MAX, Ordering::Relaxed);
         if let Ok(mut m) = APPLIED.lock() {
             m.clear();
+        }
+        if let Ok(mut w) = WARNED.lock() {
+            w.clear();
         }
     }
 }
@@ -645,6 +677,47 @@ mod tests {
         // A scope still alive whose own counter rose is the culprit when nothing vanished.
         let alive = slice("s1", 1, 1, vec![scope("ppmcmd-b7ee.scope", 9_000, 1, "npx jest"), scope("ppmcmd-mcp.scope", 300, 0, "x")]);
         assert_eq!(detect_cap_kills(Some(&prev), &[alive])[0].culprit.as_ref().unwrap().mb, 15_800);
+    }
+
+    #[test]
+    fn a_scope_whose_own_kill_count_rose_beats_a_bigger_one_that_ended() {
+        let before = slice(
+            "s1",
+            0,
+            0,
+            vec![scope("ppmcmd-build.scope", 12_000, 0, "cargo build"), scope("ppmcmd-jest.scope", 3_000, 0, "npx jest")],
+        );
+        let prev = HashMap::from([("s1".to_owned(), before)]);
+        // The build ended normally in the same interval as jest lost a process to the cap.
+        let after = slice("s1", 1, 1, vec![scope("ppmcmd-jest.scope", 800, 1, "npx jest")]);
+        let kills = detect_cap_kills(Some(&prev), &[after]);
+        assert_eq!(kills[0].culprit.as_ref().unwrap().unit, "ppmcmd-jest.scope");
+    }
+
+    #[test]
+    fn a_command_is_scrubbed_of_vault_values_before_anything_names_it() {
+        let secret = "p107-Sekret-4c9e1b77";
+        let scrubber = TurnSecretScrubber::default();
+        scrubber.hold("another-session", &[("Deploy key".into(), secret.into())]);
+        let line = format!("node push.js -H \"X-Key: {secret}\"");
+        let cmd = command_text(&argv(&["/bin/zsh", "-c", &format!("source /s && eval '{line}' < /dev/null")]), &scrubber);
+        assert!(!cmd.contains(secret) && cmd.contains("[vault:Deploy key]"), "{cmd}");
+        let mut culprit = scope("ppmcmd-b7ee.scope", 15_800, 0, &cmd);
+        culprit.biggest = Some(("node".into(), 15_200));
+        let kill = CapKill {
+            session_id: "bf0f588d-c19e-42df-b2ff-de96dad6083c".into(),
+            slice: "s1".into(),
+            kills: 1,
+            culprit: Some(culprit.clone()),
+        };
+        let text = cap_kill_text(&kill, "\"Push\" (ppm, bf0f588d)", 16);
+        for written in [describe_scope(&culprit), text.log, text.body, text.for_ai] {
+            assert!(!written.contains(secret), "{written}");
+            assert!(written.contains("[vault:Deploy key]"), "{written}");
+        }
+        // With nothing held the command is unchanged.
+        let plain = command_text(&argv(&["node", "x.js"]), &TurnSecretScrubber::default());
+        assert_eq!(plain, "node x.js");
     }
 
     #[test]

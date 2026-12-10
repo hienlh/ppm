@@ -216,13 +216,14 @@ pub fn start(server: Server) {
             tokio::time::sleep(Duration::from_millis(next_delay_ms)).await;
             let home = (*server.home).clone();
             let tracker = server.spawn_tracker.clone();
+            let scrubber = server.vault.scrubber.clone();
             let do_prune = !pruned;
             pruned = true;
             let tick = tokio::task::spawn_blocking(move || {
                 let commit = read_system_commit();
                 let tree = summarize_descendants(pid, &tracker, 8);
                 // The chats' commands by their slices: the process tree above leaves them out (ppm/107).
-                let chats: Vec<PulseChat> = crate::chat_session_processes::chat_memory_usage()
+                let chats: Vec<PulseChat> = crate::chat_session_processes::chat_memory_usage(&scrubber)
                     .iter()
                     .filter(|s| s.populated)
                     .take(8)

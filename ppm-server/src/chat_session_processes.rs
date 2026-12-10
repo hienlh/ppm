@@ -798,11 +798,11 @@ mod linux {
     }
 
     /// The chat slices of this instance as they stand, largest first; empty when commands are not tracked.
-    pub(super) fn chat_memory_usage() -> Vec<memory::SliceUsage> {
+    pub(super) fn chat_memory_usage(scrubber: &crate::vault::scrubber::TurnSecretScrubber) -> Vec<memory::SliceUsage> {
         let Some(t) = STATE.lock().ok().and_then(|s| s.tracking.clone()) else {
             return Vec::new();
         };
-        memory::read_slices(&t.instance_dir, &t.instance)
+        memory::read_slices(&t.instance_dir, &t.instance, scrubber)
     }
 
     /// Reads every chat slice each `MONITOR_INTERVAL_MS`: keeps the cap set on all of them and reports a
@@ -821,7 +821,15 @@ mod linux {
                     .await
                     .unwrap_or(memory::DEFAULT_CHAT_MEMORY_MAX_GB);
                 let (slices, kills) =
-                    memory::monitor_step(&t.systemctl, &t.instance_dir, &t.instance, gb, prev.as_ref()).await;
+                    memory::monitor_step(
+                        &t.systemctl,
+                        &t.instance_dir,
+                        &t.instance,
+                        gb,
+                        prev.as_ref(),
+                        &server.vault.scrubber,
+                    )
+                    .await;
                 for kill in kills {
                     tokio::spawn(report_cap_kill(server.clone(), kill, gb));
                 }
@@ -1332,14 +1340,16 @@ pub(crate) fn stop_chat_session_processes(session_id: &str) {
 }
 
 /// Every chat slice of this instance with what it holds, largest first (`memory.rs`). Empty off Linux or with
-/// commands untracked. Reads cgroupfs and `/proc`: call it off the async threads.
-pub(crate) fn chat_memory_usage() -> Vec<memory::SliceUsage> {
+/// commands untracked. Reads cgroupfs and `/proc`: call it off the async threads. Commands come back
+/// scrubbed of the vault values `scrubber` holds, since every caller writes them somewhere.
+pub(crate) fn chat_memory_usage(scrubber: &crate::vault::scrubber::TurnSecretScrubber) -> Vec<memory::SliceUsage> {
     #[cfg(target_os = "linux")]
     {
-        linux::chat_memory_usage()
+        linux::chat_memory_usage(scrubber)
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = scrubber;
         Vec::new()
     }
 }
@@ -1775,11 +1785,16 @@ done\n";
 
             assert!(linux::init_with(home.path(), &db_path, Arc::new(|| 0)).await);
             let (systemctl, instance_dir) = linux::tracking_for_test();
+            // A vault value the command carries: nothing PPM writes about the command may show it.
+            let secret = "p107-Sekret-77aa3b0d";
+            let scrubber = crate::vault::scrubber::TurnSecretScrubber::default();
+            scrubber.hold(&sid, &[("P107 key".into(), secret.into())]);
             let step = |gb: u64, prev: Option<HashMap<String, memory::SliceUsage>>| {
                 let (systemctl, instance_dir, instance) = (systemctl.clone(), instance_dir.clone(), instance.clone());
+                let scrubber = scrubber.clone();
                 async move {
                     let (slices, kills) =
-                        memory::monitor_step(&systemctl, &instance_dir, &instance, gb, prev.as_ref()).await;
+                        memory::monitor_step(&systemctl, &instance_dir, &instance, gb, prev.as_ref(), &scrubber).await;
                     let map: HashMap<String, memory::SliceUsage> =
                         slices.into_iter().map(|s| (s.slice.clone(), s)).collect();
                     (map, kills)
@@ -1810,7 +1825,9 @@ done\n";
 
             // A command run the way the CLI runs one: it holds 200 MB long enough to be read, then reaches for 1.5 GB.
             let child = StdCommand::new(env.get("CLAUDE_CODE_SHELL_PREFIX").unwrap())
-                .arg("python3 -c 'import time; a=bytearray(200<<20); time.sleep(3); b=b\"x\"*(1536<<20); print(\"survived\")'")
+                .arg(format!(
+                    "python3 -c 'import time; a=bytearray(200<<20); time.sleep(3); b=b\"x\"*(1536<<20); print(\"survived\")  # {secret}'"
+                ))
                 .env_clear()
                 .envs(&env)
                 .stdout(std::process::Stdio::piped())
@@ -1844,6 +1861,8 @@ done\n";
             let culprit = kill.culprit.as_ref().expect("the command that died");
             assert!(culprit.unit.starts_with("ppmcmd-"), "{culprit:?}");
             assert!(culprit.command.as_deref().unwrap().contains("bytearray(200<<20)"), "{culprit:?}");
+            assert!(!culprit.command.as_deref().unwrap().contains(secret), "{culprit:?}");
+            assert!(culprit.command.as_deref().unwrap().contains("[vault:P107 key]"), "{culprit:?}");
             // The next reading does not report it again.
             let (after2, again) = step(1, Some(after)).await;
             assert!(again.is_empty());
@@ -1873,6 +1892,7 @@ done\n";
             assert_eq!((kind.as_str(), session.as_str()), ("other", sid.as_str()));
             assert_eq!(title, "Chat command stopped at its 1 GB memory cap");
             assert!(body.contains(&sid[..8]) && body.contains("bytearray(200<<20)"), "{body}");
+            assert!(!body.contains(secret), "{body}");
 
             // A changed setting reaches the existing slice at the next reading, and 0 lifts the cap.
             let (after3, _) = step(2, Some(after2)).await;
