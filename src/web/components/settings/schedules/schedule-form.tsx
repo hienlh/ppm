@@ -135,13 +135,16 @@ export function ScheduleForm({
             />
           )}
         />
-        {!isSession && <Field label={form.kind === "script" ? "Permission mode (for ctx.ai.chat)" : "Permission mode"}>
+        {!isSession && <Field label={form.kind === "script" ? "Permission mode (for chats ctx.ai.chat opens)" : "Permission mode"}>
           <Select value={form.permissionMode} onValueChange={(v) => set("permissionMode", v)}>
             <SelectTrigger className="w-full min-h-11 md:min-h-9 text-xs"><SelectValue /></SelectTrigger>
             <SelectContent>
               {PERMISSION_MODES.map((m) => <SelectItem key={m} value={m}>{m}</SelectItem>)}
             </SelectContent>
           </Select>
+          {form.kind === "script" && (
+            <p className="text-[11px] text-muted-foreground">A chat that already exists keeps its own mode.</p>
+          )}
           {form.permissionMode === "bypassPermissions" && (
             <p className="text-[11px] text-warning">⚠ Unattended writes — agent can modify code and run commands</p>
           )}

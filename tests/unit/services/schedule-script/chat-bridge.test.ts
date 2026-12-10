@@ -12,8 +12,8 @@ import { providerRegistry } from "../../../../src/providers/registry.ts";
 import * as admin from "../../../../src/services/chat-session-admin.ts";
 import { chatService } from "../../../../src/services/chat.service.ts";
 import { configService } from "../../../../src/services/config.service.ts";
-import { getSessionProvider, setSessionTitle } from "../../../../src/services/db.service.ts";
-import { getSchedule, insertSchedule } from "../../../../src/services/scheduler-db.service.ts";
+import { getSessionPermissionMode, getSessionProvider, setSessionPermissionMode, setSessionTitle } from "../../../../src/services/db.service.ts";
+import { getSchedule, insertSchedule, updateSchedule } from "../../../../src/services/scheduler-db.service.ts";
 import { scheduleChat } from "../../../../src/services/schedule-script/chat-bridge.ts";
 import { cleanupAiTurns, collectFinishedTurns, getScheduleChat, startAiTurn } from "../../../../src/services/schedule-script/schedule-chat-db.ts";
 import type { Schedule } from "../../../../src/types/scheduler.ts";
@@ -164,6 +164,48 @@ describe("ctx.ai.chat", () => {
     expect(collectFinishedTurns(schedule.id)).toEqual([
       expect.objectContaining({ key: "bg", ok: false, error: "interrupted: PPM restarted" }),
     ]);
+  });
+
+  describe("permission mode", () => {
+    /** The mode each turn the mock provider ran was asked for, by session. */
+    let modes: Map<string, string | undefined>;
+    beforeEach(() => {
+      modes = new Map();
+      restores.splice(2).forEach((r) => r());
+      const mock = providerRegistry.get("mock")!;
+      const send = spyOn(mock, "sendMessage").mockImplementation(async function* (sid: string, _c: string, opts?: { permissionMode?: string }) {
+        modes.set(sid, opts?.permissionMode);
+        wrote.add(sid);
+        yield { type: "text", content: "Done." };
+        yield { type: "done", sessionId: sid, resultSubtype: "success" };
+      } as never);
+      restores.push(() => send.mockRestore());
+      updateSchedule(schedule.id, { permission_mode: "acceptEdits" });
+      schedule = getSchedule(schedule.id)!;
+    });
+
+    it("leaves a chat that already exists in its own mode, for this turn and the ones after", async () => {
+      const own = (await chatService.createSession("mock", { projectName: "demo", projectPath: projectDir })).id;
+      setSessionPermissionMode(own, "bypassPermissions");
+
+      expect(await chat("watch", { sessionId: own })).toMatchObject({ ok: true, sessionId: own });
+      expect(modes.get(own) ?? getSessionPermissionMode(own)).toBe("bypassPermissions");
+      expect(getSessionPermissionMode(own)).toBe("bypassPermissions");
+
+      // The key's own chat, picked again on a later run, is an existing chat as well.
+      modes.clear();
+      expect(await chat("watch")).toMatchObject({ ok: true, sessionId: own });
+      expect(modes.has(own)).toBe(true);
+      expect(modes.get(own) ?? getSessionPermissionMode(own)).toBe("bypassPermissions");
+      expect(getSessionPermissionMode(own)).toBe("bypassPermissions");
+    });
+
+    it("opens a new chat in the schedule's mode", async () => {
+      const made = await chat("fresh");
+      expect(made.ok).toBe(true);
+      expect(modes.get(made.sessionId!)).toBe("acceptEdits");
+      expect(getSessionPermissionMode(made.sessionId!)).toBe("acceptEdits");
+    });
   });
 
   it("refuses a project PPM does not have", async () => {
