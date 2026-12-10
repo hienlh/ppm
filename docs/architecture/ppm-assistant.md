@@ -1741,6 +1741,30 @@ chat resume them. Code in `src/services/restart-news/`.
   `tests/e2e/fixtures/assistant-restart-news-fixture.ts`. Run it in the capped `ppm-e2e-chromium`
   image with `PPM_ASSISTANT_WEB_DIR` and `PPM_RESTART_NEWS_SHOTS` set.
 
+### The chat a card is about, and `open_for_user`
+
+A manager's needs_decision, urgent, done or failed card names the chat doing its work, with an
+**Open chat** row (`card-working-chat.tsx`) and, on Telegram, an `Open chat · <title>` link built
+from `notificationLink` (never the LAN address). PPM works the chat out each time the card is read
+(`card-open-chat.ts`, the derived `card.openChat`, never stored): the chat the report named in
+`chat` (kept as `payload.aboutChat`) first, because the manager chose it for this very decision,
+then the chat working on the card's `task`, which is inferred and can change. Neither counts when it
+is the manager itself or a chat of another project; a card naming neither has no row.
+
+`open_for_user` (ppm-sessions, the current manager chat only; ordinary chats and the PPM Assistant
+never list it) opens one chat or one file of the manager's own project for the user. A file goes
+through the editor's read rules (`tab-target.ts`) and must resolve inside the project; URLs,
+terminals, folders and other projects are refused, nothing is read back, and a chat may make 6
+calls a minute. It opens only on the device the user last spoke to that manager from in the last
+15 minutes (`open-for-user/user-device-registry.ts`): a message typed in the chat, an OK, choice or
+reply on its card, or an Allow, Deny or answer on its approval or question card. A PPM tab is named
+by its per-tab id, carried on `/ws/global` and in card answers, and the request travels over that
+tab's `/ws/global` socket (`user_open`, answered by `user_open_result`), because the user usually
+answers from the Assistant, where no socket of the manager chat is open. Answered from Telegram, the
+user gets a link in that chat instead; with no recent device, or a tab that sent no id, the call
+answers `no-device` and nothing opens anywhere. e2e `node tests/e2e/card-open-chat-e2e.mjs`
+(`PPM_ASSISTANT_WEB_DIR`, `PPM_PLAYWRIGHT_MODULE`; desktop and a 390px phone).
+
 ### Files on report cards
 
 `report_to_assistant { files }` puts files from the machine on a card: a clip the chat rendered,
