@@ -63,11 +63,12 @@ export function globalSocketData(url: URL, token: string | null): { type: "globa
 
 /**
  * Sends to one socket of the browser tab with this id (the last one it opened); how many it went
- * to. Used for requests meant for the device the user is at, never for broadcasts.
+ * to. Used for requests meant for the device the user is at, never for broadcasts. A socket whose
+ * token has since been rotated gets nothing: the request names a chat or a file of the user's.
  */
 export function sendToGlobalClient(clientId: string, event: object): number {
   const json = JSON.stringify(event);
-  const sockets = [...clients].filter((ws) => ws.data.clientId === clientId).reverse();
+  const sockets = [...clients].filter((ws) => ws.data.clientId === clientId && tokenStillValid(ws)).reverse();
   for (const ws of sockets) {
     try {
       ws.send(json);
@@ -186,15 +187,16 @@ export const globalWebSocket = {
     // Minimal mode refuses `/api/logs`, and so this half of it too, even for a stale full-mode tab.
     if (msg.type === LOGS_SUBSCRIBE) return isMinimalMode() ? undefined : subscribeLogs(ws, () => tokenStillValid(ws));
     if (msg.type === LOGS_UNSUBSCRIBE) return unsubscribeLogs(ws);
-    // A person just touched some PPM tab's document. Checked explicitly (unlike the broadcasts
-    // above, which only ever originate server-side): this is the one message on this socket a
-    // client chooses to send, and presence must not be gameable by an unauthenticated one.
-    // A tab answering a manager's `open_for_user`: settles only a request sent to this very tab.
+    // A tab answering a manager's `open_for_user`: settles only a request sent to this very tab,
+    // and only while its token is still the current one.
     if (msg.type === USER_OPEN_RESULT_EVENT) {
       const result = parseUserOpenResult(msg);
-      if (result) userOpenBroker.settle(ws.data.clientId, result);
+      if (result && tokenStillValid(ws)) userOpenBroker.settle(ws.data.clientId, result);
       return;
     }
+    // A person just touched some PPM tab's document. Checked explicitly (unlike the broadcasts
+    // above, which only ever originate server-side): presence must not be gameable by an
+    // unauthenticated client.
     if (msg.type === "presence:input") {
       if (tokenStillValid(ws)) presenceTracker.noteUserInput();
       return;
