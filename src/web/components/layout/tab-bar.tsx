@@ -43,7 +43,7 @@ import { useNotificationStore, notificationColor } from "@/stores/notification-s
 import { useStreamingStore } from "@/stores/streaming-store";
 import { useTabOverflow, getHiddenUnreadDirection } from "@/hooks/use-tab-overflow";
 import { useSettingsStore } from "@/stores/settings-store";
-import { tabRowClass, tabAddButtonClass } from "@/lib/tab-bar-style";
+import { tabRowClass, tabAddButtonClass, tabAddPinnedClass } from "@/lib/tab-bar-style";
 import { DraggableTab } from "./draggable-tab";
 import { TabPopOutMenuItem } from "./tab-pop-out-menu-item";
 import { cn } from "@/lib/utils";
@@ -305,6 +305,34 @@ export const TabBar = memo(function TabBar({ panelId }: TabBarProps) {
     usePanelStore.getState().openTab({ type: "chat", title: "AI Chat", projectId: activeProject?.name ?? null, closable: true, metadata: activeProject ? { projectName: activeProject.name } : undefined }, effectivePanelId);
   }
 
+  /** + button — opens a terminal when in the dock, command palette otherwise */
+  const addButton = (
+    <button
+      onClick={() => {
+        if (minimalMode) {
+          openChat();
+        } else if (effectivePanelId === DOCK_PANEL_ID) {
+          // Dock-specific: open a new terminal directly in the dock
+          const project = useProjectStore.getState().activeProject;
+          usePanelStore.getState().openInDock({
+            type: "terminal",
+            title: "Terminal",
+            projectId: project?.name ?? null,
+            closable: true,
+            metadata: project ? { projectName: project.name } : undefined,
+          });
+        } else {
+          usePanelStore.getState().setFocusedPanel(effectivePanelId, false);
+          openCommandPalette();
+        }
+      }}
+      title={minimalMode ? "New chat" : effectivePanelId === DOCK_PANEL_ID ? "New terminal in dock" : "Open command palette (Shift+Shift)"}
+      className={tabWrap ? tabAddPinnedClass(editorTabStyle) : tabAddButtonClass(editorTabStyle)}
+    >
+      <Plus className="size-4" />
+    </button>
+  );
+
   return (
     <>
     <BarContextMenu>
@@ -434,33 +462,12 @@ export const TabBar = memo(function TabBar({ panelId }: TabBarProps) {
             <div className="w-0.5 h-6 bg-primary rounded-full" />
           )}
 
-          {/* + button — opens a terminal when in the dock, command palette otherwise */}
-          <button
-            onClick={() => {
-              if (minimalMode) {
-                openChat();
-              } else if (effectivePanelId === DOCK_PANEL_ID) {
-                // Dock-specific: open a new terminal directly in the dock
-                const project = useProjectStore.getState().activeProject;
-                usePanelStore.getState().openInDock({
-                  type: "terminal",
-                  title: "Terminal",
-                  projectId: project?.name ?? null,
-                  closable: true,
-                  metadata: project ? { projectName: project.name } : undefined,
-                });
-              } else {
-                usePanelStore.getState().setFocusedPanel(effectivePanelId, false);
-                openCommandPalette();
-              }
-            }}
-            title={minimalMode ? "New chat" : effectivePanelId === DOCK_PANEL_ID ? "New terminal in dock" : "Open command palette (Shift+Shift)"}
-            className={tabAddButtonClass(editorTabStyle)}
-          >
-            <Plus className="size-4" />
-          </button>
+          {!tabWrap && addButton}
         </div>
       </div>
+
+      {/* Wrap mode: the + sits beside the scroll area, pinned to the first row, so a tall tab area can never scroll it out of sight */}
+      {tabWrap && addButton}
 
       {/* Right scroll arrow (hidden in wrap mode) */}
       {!tabWrap && canScrollRight && (

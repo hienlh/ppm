@@ -65,10 +65,23 @@ export function tabRowClass(style: EditorTabStyle, tabWrap: boolean): string {
       : "";
   return cn(
     TAB_STYLES[style].row,
-    tabWrap ? "flex-wrap min-h-[41px]" + wrapRule : "h-[41px]",
+    tabWrap ? "flex-wrap min-h-[41px] pr-10" + wrapRule : "h-[41px]",
   );
 }
 
 export function tabAddButtonClass(style: EditorTabStyle): string {
   return TAB_STYLES[style].add;
+}
+
+/**
+ * The "+" in wrap mode: outside the scroll area, pinned over the top-right of the bar (the
+ * first row), where `tabRowClass` leaves room for it. It carries no rule of its own: the rows'
+ * hairline runs under it from the row background.
+ */
+export function tabAddPinnedClass(style: EditorTabStyle): string {
+  return cn(
+    TAB_STYLES[style].add,
+    "absolute right-0 z-10",
+    style === "default" ? "top-0" : "top-1.5 mr-2",
+  );
 }
