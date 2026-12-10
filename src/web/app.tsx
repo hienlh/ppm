@@ -7,6 +7,7 @@ import { TabPool } from "@/components/layout/tab-pool";
 import { Sidebar } from "@/components/layout/sidebar";
 import { StatusBar } from "@/components/layout/status-bar";
 import { WindowLayer } from "@/components/floating-window/window-layer";
+import { useToastPositionClearOfConsoleHost } from "@/components/console-host/console-host-frame-presence";
 import { TaskSheetHost } from "@/components/ppm-tasks/mobile/task-sheet-host";
 import { CLOSE_NAVIGATION } from "@/lib/ppm-tasks/close-navigation";
 import { MobileNav } from "@/components/layout/mobile-nav";
@@ -26,7 +27,9 @@ import { hydrateProjectCache, peekLastProjectRef } from "@/lib/browser-cache/pro
 // otherwise loads this module sits in a lazy chunk.
 import "@/lib/slash-items-cache";
 import { CardFileViewer } from "@/components/assistant/cards/card-file-viewer";
-import { useUrlSync, parseUrlState, autoOpenFromUrl, openAssistantFromAddress, openCardFileFromAddress, openFileBrowserFromAddress, openSettingsFromAddress, openVaultFromAddress, requestTurnJumpFromUrl } from "@/hooks/use-url-sync";
+import { RulesChangeViewerHost } from "@/components/assistant/cards/rules-change-viewer-host";
+import { useUrlSync, parseUrlState, autoOpenFromUrl, openAssistantFromAddress, openCardFileFromAddress, openRulesChangeFromAddress, openFileBrowserFromAddress, openSettingsFromAddress, openVaultFromAddress, requestTurnJumpFromUrl, openConsoleHostEnrolFromAddress } from "@/hooks/use-url-sync";
+import { addressWithoutEnrolLink, relayEnrolLinkFromAddress } from "@/remote-viewer/console-host/console-host-enrol-link";
 import { vaultLinkFromSearch } from "@/lib/vault-deep-link";
 import { settingsLinkFromSearch } from "@/lib/settings-deep-link";
 import { useGlobalKeybindings } from "@/hooks/use-global-keybindings";
@@ -82,6 +85,8 @@ export function App() {
   useFileIndexInvalidation();
   const [authState, setAuthState] = useState<AuthState>("checking");
   const isMobileViewport = useIsMobile();
+  // Moves to a corner clear of the Console Host's framed page while one is on screen.
+  const toastPosition = useToastPositionClearOfConsoleHost(isMobileViewport ? "top-center" : "bottom-left");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<SidebarActiveTab | undefined>();
   const [projectSheetOpen, setProjectSheetOpen] = useState(false);
@@ -125,6 +130,12 @@ export function App() {
   // Read at mount, before anything rewrites the address for the tabs it opens.
   const initialVaultLinkRef = useRef(vaultLinkFromSearch(window.location.search));
   const initialSettingsLinkRef = useRef(settingsLinkFromSearch(window.location.search));
+  const initialEnrolLinkRef = useRef(relayEnrolLinkFromAddress(window.location.search, window.location.hash));
+  // The code leaves the address bar at once, not after the projects load: a failed load or a reload
+  // would otherwise keep it there. The link itself waits in the ref until Remote Desktop can open.
+  useEffect(() => {
+    if (initialEnrolLinkRef.current) window.history.replaceState(null, "", addressWithoutEnrolLink(window.location.href));
+  }, []);
   // A notification's link to an extension command or panel; run once, after the boot project.
   const [bootDeepLink] = useState(takeDeepLinkFromLocation);
   const bootDeepLinkRanRef = useRef(false);
@@ -258,6 +269,8 @@ export function App() {
         if (urlState.filesPath) openFileBrowserFromAddress(urlState.filesPath);
         // A `/card-file/<id>` address (a Telegram card's file link) opens that file's viewer over the app.
         if (urlState.cardFileId) openCardFileFromAddress(urlState.cardFileId);
+        // A `/rules-change/<card id>` address (a Telegram rules card too long to approve there) opens that card.
+        if (urlState.rulesChangeCardId) openRulesChangeFromAddress(urlState.rulesChangeCardId);
         // ?openVault=<id> (a vault card's Telegram notice): Settings → Vault, on that item.
         const vaultLink = initialVaultLinkRef.current;
         initialVaultLinkRef.current = null;
@@ -266,6 +279,10 @@ export function App() {
         const settingsLink = initialSettingsLinkRef.current;
         initialSettingsLinkRef.current = null;
         if (settingsLink) openSettingsFromAddress(settingsLink);
+        // ?consoleHostEnrol=relay#code=… (an enrolment QR code): Remote Desktop, ready to enrol.
+        const enrolLink = initialEnrolLinkRef.current;
+        initialEnrolLinkRef.current = null;
+        if (enrolLink) openConsoleHostEnrolFromAddress(enrolLink);
       };
       if (projects.length === 0) {
         openAssistantFromUrl();
@@ -396,8 +413,9 @@ export function App() {
     <TooltipProvider>
       <div className="app-backdrop h-dvh flex flex-col text-foreground overflow-hidden relative">
         {!minimalMode && <>
-        {/* Beta ribbon — top-left on desktop, top-right on mobile */}
-        <div className="fixed z-50 overflow-hidden pointer-events-none max-md:right-0 max-md:top-0 md:left-0 md:top-0 w-10 h-10">
+        {/* Beta ribbon — top-left on desktop, top-right on mobile. Hidden on a phone while the
+            Console Host's page is framed under it (globals.css, `data-ppm-floating-chrome`). */}
+        <div data-ppm-floating-chrome="" className="fixed z-50 overflow-hidden pointer-events-none max-md:right-0 max-md:top-0 md:left-0 md:top-0 w-10 h-10">
           <div className="absolute flex items-center justify-center max-md:rotate-45 max-md:right-[-18px] max-md:top-[4px] md:-rotate-45 md:left-[-18px] md:top-[4px] w-[60px] bg-warning text-white text-[6px] font-bold leading-none py-[2.5px] shadow-sm">
             BETA
           </div>
@@ -405,7 +423,7 @@ export function App() {
 
         {/* Mobile device name badge — floating top-left */}
         {deviceName && (
-          <div className="md:hidden fixed left-0 top-0 z-50 px-2 py-0.5 bg-primary/80 text-primary-foreground text-[10px] font-medium rounded-br">
+          <div data-ppm-floating-chrome="" className="md:hidden fixed left-0 top-0 z-50 px-2 py-0.5 bg-primary/80 text-primary-foreground text-[10px] font-medium rounded-br">
             {deviceName}
           </div>
         )}
@@ -443,6 +461,7 @@ export function App() {
             {/* Floating windows — desktop only, self-gated; covers the working area. */}
             <WindowLayer />
       <CardFileViewer />
+      <RulesChangeViewerHost />
           </div>
         </div>
 
@@ -532,7 +551,7 @@ export function App() {
             terminal toolbar — a toast lands directly on the buttons that raised
             it — so phones get them out of the thumb zone instead. */}
         <Toaster
-          position={isMobileViewport ? "top-center" : "bottom-left"}
+          position={toastPosition}
           closeButton
           toastOptions={{
             className: "bg-surface border-border text-foreground",

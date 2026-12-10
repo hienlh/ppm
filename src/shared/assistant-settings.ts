@@ -99,6 +99,13 @@ export interface AssistantSettings {
   /** After every server restart, wake the Assistant with why it restarted and which chats it cut off. */
   restart_news: boolean;
   /**
+   * Every change an AI makes to rules waits for the user on a card before it is in force: a
+   * manager's own `.ppm/manager.md`, `org_rules_propose` on any layer, a new agent's first rules.
+   * Off, PPM judges each change itself (agent org chart on: in force at once, a note after, only a
+   * new duty in a layer other chats read waits; off: only a cautious addition goes in alone).
+   */
+  rule_changes_need_approval: boolean;
+  /**
    * Shell commands PPM can show only read inside a registered project or PPM's install folder
    * (and nowhere private) run without a card. Any other command still asks.
    */
@@ -170,6 +177,7 @@ export const DEFAULT_ASSISTANT_SETTINGS: AssistantSettings = {
   quiet_hours: { ...DEFAULT_QUIET_HOURS },
   digest: { ...DEFAULT_DIGEST },
   restart_news: true,
+  rule_changes_need_approval: true,
   auto_readonly_commands: true,
   act_on_own: false,
   db_write_connections: [],
@@ -337,6 +345,7 @@ export function readAssistantSettings(raw: unknown): { value: AssistantSettings;
   }
 
   const restartNews = readSwitch(raw, "restart_news", errors);
+  const ruleChangesNeedApproval = readSwitch(raw, "rule_changes_need_approval", errors);
   const autoReadonlyCommands = readSwitch(raw, "auto_readonly_commands", errors);
   const actOnOwn = readSwitch(raw, "act_on_own", errors);
 
@@ -360,6 +369,7 @@ export function readAssistantSettings(raw: unknown): { value: AssistantSettings;
       digest: readDigestSettings(raw.digest, errors),
       ...(timezone ? { timezone } : {}),
       restart_news: restartNews,
+      rule_changes_need_approval: ruleChangesNeedApproval,
       auto_readonly_commands: autoReadonlyCommands,
       act_on_own: actOnOwn,
       ...(permissionMode ? { permission_mode: permissionMode } : {}),
@@ -411,7 +421,7 @@ function readConnectionIds(value: unknown, errors: string[]): number[] {
   return unique.slice(0, ASSISTANT_DB_WRITE_CONNECTIONS_MAX);
 }
 
-type SwitchKey = "restart_news" | "auto_readonly_commands" | "act_on_own";
+type SwitchKey = "restart_news" | "rule_changes_need_approval" | "auto_readonly_commands" | "act_on_own";
 
 /** A true/false setting; absent or null keeps its default, anything else is reported. */
 function readSwitch(raw: Record<string, unknown>, key: SwitchKey, errors: string[]): boolean {

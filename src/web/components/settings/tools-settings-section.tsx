@@ -9,7 +9,8 @@ import { useSettingsChanged } from "@/hooks/use-settings-changed";
 import { DB_TOOLS } from "../../../shared/db-ai-tools";
 import { patchPpmToolSwitches, ppmToolOn, TERMINAL_TOOLS, type PpmTool } from "../../../shared/ppm-tools";
 import { FEATURE_INTROS_CHANGED_EVENT } from "../../../shared/feature-intros";
-import { useNewFeatureTools } from "./use-new-feature-tools";
+import { useNewFeatures } from "./use-new-features";
+import { NewFeaturesSettingsBlock } from "./new-features-settings-block";
 import { SESSION_HISTORY_TOOLS } from "../../../shared/session-history-tools";
 import { SESSION_COLLAB_TOOLS } from "../../../shared/session-collab";
 import { SESSION_SCHEDULE_CREATE_TOOL, SESSION_SCHEDULE_TOOLS } from "../../../shared/session-schedule-tools";
@@ -21,6 +22,8 @@ import type { SessionCollabSettings } from "../../../shared/session-collab-setti
 import { VAULT_TOOLS } from "../../../shared/vault";
 import { PPM_TASK_TOOLS } from "../../../shared/ppm-task-tools";
 import { CARD_TOOLS } from "../../../shared/card-withdraw";
+import { CHAT_MODE_TOOLS } from "../../../shared/chat-mode-tool";
+import { MEMORY_WAIT_TOOLS } from "../../../shared/memory-wait-tool";
 import { SectionHeader, SwitchRow } from "./settings-rows";
 import { SessionCollabSettingsControls } from "./session-collab-settings-controls";
 
@@ -179,6 +182,14 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Withdraw stale cards",
     note: "A manager chat takes back its cards a newer card replaced or you handled elsewhere (the Assistant too, when you ask it), saying why. Restore brings one back.",
   },
+  memory_wait: {
+    label: "Wait for memory",
+    note: "A chat that needs more free memory for a heavy job ends its turn and is woken once that much is free. PPM frees the chat's Claude process while it waits.",
+  },
+  session_set_mode: {
+    label: "Change a chat's mode",
+    note: "The PPM Assistant (any project) and a manager chat (its own project) switch one chat's permission mode. Stricter happens at once; more rights wait for your card, in PPM or on Telegram.",
+  },
   spec_status: {
     label: "Read the spec",
     note: "Reads where the chat's spec stands: each document, the tasks and their waves, the last test runs.",
@@ -296,6 +307,16 @@ const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }>
     tools: CARD_TOOLS,
   },
   {
+    title: "Chat modes",
+    intro: "Ordinary chats never get this tool. Giving a chat more rights always waits for you; no AI can allow it.",
+    tools: CHAT_MODE_TOOLS,
+  },
+  {
+    title: "Waiting for memory",
+    intro: "How a chat waits for free memory on this machine. It only ever wakes the chat that asked.",
+    tools: MEMORY_WAIT_TOOLS,
+  },
+  {
     title: "Spec mode",
     intro: "Requirements, design and tasks you approve step by step. Thorough checks run the tests the design names, in the project folder.",
     tools: SPEC_TOOLS,
@@ -322,7 +343,8 @@ export function ToolsSettingsSection() {
     }
   }, []);
 
-  const newTools = useNewFeatureTools();
+  const newFeatures = useNewFeatures();
+  const newTools = newFeatures.tools;
 
   useEffect(() => {
     void load();
@@ -375,6 +397,7 @@ export function ToolsSettingsSection() {
         PPM's own tools for the AI chat, with Claude, Codex and Antigravity alike. New chats get the tools that are
         on; turning one off also stops it in chats already open.
       </p>
+      <NewFeaturesSettingsBlock features={newFeatures.settings} />
       {GROUPS.map((group) => (
         <section key={group.title} className="space-y-3">
           <SectionHeader title={group.title}>{group.intro}</SectionHeader>

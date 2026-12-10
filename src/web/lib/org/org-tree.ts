@@ -164,13 +164,18 @@ export interface OrgReportGroup {
   nodes: OrgNode[];
 }
 
-/** A node's reports grouped by department, departments in first-seen order, the rest last. */
+/**
+ * A node's reports grouped by department, departments in first-seen order, the rest last. A report
+ * in its superior's own department joins the rest: it is drawn inside the region its superior already
+ * sits in, so the department reads as one region with its name once, not a second region nested in
+ * the first. Reports in two different branches still get a region each, under each superior.
+ */
 export function groupReports(node: OrgNode, departments: Map<string, OrgDepartment>): OrgReportGroup[] {
   const groups = new Map<string, OrgReportGroup>();
   const loose: OrgNode[] = [];
   for (const r of node.reports) {
     const dept = r.departmentId ? departments.get(r.departmentId) : undefined;
-    if (!dept) { loose.push(r); continue; }
+    if (!dept || dept.id === node.departmentId) { loose.push(r); continue; }
     const g = groups.get(dept.id) ?? { department: dept, nodes: [] };
     g.nodes.push(r);
     groups.set(dept.id, g);

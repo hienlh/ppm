@@ -1,0 +1,225 @@
+/**
+ * The whole console host viewer: the gate before a session, then the shared desktop or phone
+ * screen over the console host's sealed channel, with the console host's own controls on top.
+ *
+ * Used in two places with the same code: the service's own page on `:8444` (direct path, built
+ * into `native/ppm-console-host/ui/`), and PPM's Remote Desktop container on the relay path,
+ * which hands in `/ws/console-host-relay` as the URL and PPM's settings.
+ */
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { RemoteViewerDesktop } from "../remote-viewer-desktop";
+import { RemoteViewerMobile } from "../remote-viewer-mobile";
+import { useViewerScreenSwitch } from "../use-remote-viewer-screen";
+import type { RemoteViewerConnection, RemoteViewerHost, RemoteViewerSettings } from "../remote-viewer-contract";
+import type { QualityChoice } from "../../../shared/remote-desktop-quality";
+import type { Path } from "../transport/sealed-channel-format";
+import { localStoragePinStore, type ServicePinStore } from "../transport/service-key-pins";
+import { useConsoleHostConnection } from "./use-console-host-connection";
+import { consoleStatsExtra } from "./console-host-stats";
+import { ConsoleHostRelayCode } from "./console-host-relay-code";
+import { ConsoleHostEscape, escapeReasonFor, type ConsoleHostEscapeRoutes, type EscapeReason } from "./console-host-escape";
+import { KeyRound } from "@/lib/icons";
+import { ConsoleHostGate } from "./console-host-gate";
+import { ConsoleHostSessionBar, cappedControlHint, isCappedSession } from "./console-host-session-bar";
+import { useClickGuard, useFullscreenKeyboardLock } from "./use-click-guard";
+import { ConsoleHostFileDrop, type ConsoleHostFileHandlers } from "./console-host-file-drop";
+import { ConsoleHostActionConfirm, needsActionConfirm, sensitiveActionLabel } from "./console-host-action-confirm";
+
+export type ConsoleHostViewerSettings = RemoteViewerSettings & {
+  /** Remember a chosen rung; absent when the caller keeps no such preference. */
+  setQualityChoice?: (choice: QualityChoice) => void;
+  setCustomQuality?: (percent: number, fps: number) => void;
+};
+
+export interface ConsoleHostViewerProps {
+  /** `wss://…:8444/ws` on the direct path, PPM's `/ws/console-host-relay` on the relay. */
+  url: string;
+  path: Path;
+  settings: ConsoleHostViewerSettings;
+  /** Running inside another page's frame: turns on the click guard. */
+  embedded: boolean;
+  onClose?: () => void;
+  /** Phone or desktop screen; `auto` takes the phone (touch) screen below `md` or when the main
+   *  pointer is a finger, unless this device picked one by hand (`settings.viewerScreen`). */
+  layout?: "auto" | "desktop" | "mobile";
+  pins?: ServicePinStore;
+  /** Where sent files go and copied files come from: PPM, which moves them with the user's own
+   *  rights. Absent where there is no PPM to hand them to (the standalone page). */
+  files?: ConsoleHostFileHandlers;
+  /** Extra controls over the picture. */
+  overlays?: ReactNode;
+  /** Where a capped session can send someone for what it may not do (PPM's status of the
+   *  console host). Absent: only getting Tailscale is offered. */
+  escapeRoutes?: ConsoleHostEscapeRoutes;
+}
+
+export function ConsoleHostViewer({
+  url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays, escapeRoutes,
+}: ConsoleHostViewerProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const pinStore = useMemo(() => pins ?? localStoragePinStore(), [pins]);
+  const { connection, console: ch } = useConsoleHostConnection(canvasRef, {
+    url, path, pageOrigin: location.origin, pins: pinStore,
+    qualityChoice: settings.qualityChoice, customPercent: settings.customQualityPercent,
+    customFps: settings.customFps, clipboardSync: settings.clipboardSync,
+  });
+  const guard = useClickGuard(rootRef, ch.surface, embedded);
+  useFullscreenKeyboardLock();
+  // `auto` follows the main pointer as well as the width: a foldable opened flat is tablet-wide
+  // but driven by a finger (remote-viewer-screen-choice.ts). Swapping screens keeps the session.
+  const screenSwitch = useViewerScreenSwitch(settings.viewerScreen, layout === "auto" ? settings.setViewerScreen : undefined);
+  const mobile = layout === "mobile" || (layout === "auto" && screenSwitch.screen === "mobile");
+
+  // Remember a chosen rung where the caller keeps one; the console host itself starts each
+  // session on its own default, so the choice is re-sent when the session opens.
+  // A refusal of what only the machine's full rights can do opens a panel with the way there.
+  // The service names the surface, not the action, so the last Ctrl+Alt+Del or privacy request
+  // (within a few seconds) says which one it was.
+  const [escape, setEscape] = useState<EscapeReason | null>(null);
+  const lastAction = useRef<{ kind: "sas" | "privacy"; at: number } | null>(null);
+  const blocked = ch.lastBlocked;
+  useEffect(() => {
+    if (!blocked || blocked.reason !== "needs-direct") return;
+    const recent = lastAction.current && blocked.at - lastAction.current.at < 3_000 ? lastAction.current.kind : null;
+    setEscape({ kind: escapeReasonFor(blocked.surface, recent), at: blocked.at });
+  }, [blocked]);
+
+  const conn: RemoteViewerConnection = {
+    ...connection,
+    setPrivacyOn: (on) => { if (on) lastAction.current = { kind: "privacy", at: Date.now() }; connection.setPrivacyOn(on); },
+    setQuality: (choice) => { settings.setQualityChoice?.(choice); connection.setQuality(choice); },
+    setCustomQuality: (percent, fps) => { settings.setCustomQuality?.(percent, fps); connection.setCustomQuality(percent, fps); },
+  };
+
+  const caps = ch.session?.caps;
+  const capped = isCappedSession(ch.session);
+  const host: RemoteViewerHost = {
+    display: ch.display,
+    codecs: [],
+    hostModes: [],
+    canResizeHost: false,
+    audioReason: caps && !caps.audio ? "The machine has no sound to send." : null,
+    privacyReason: caps && !caps.privacy ? "The black screen is not available on this machine."
+      : capped ? "Privacy mode needs the machine's full rights. Open Remote Desktop over Tailscale." : null,
+    privacyCanBlank: caps?.privacy ?? false,
+    // The machine can do it, this session may not: a tap says where it can be done.
+    onPrivacyUnavailable: caps?.privacy && capped ? () => setEscape({ kind: "privacy", at: Date.now() }) : undefined,
+    cursorToggle: (caps as { cursor?: boolean } | undefined)?.cursor === true,
+    clipboardFix: null,
+    statsExtra: consoleStatsExtra(ch.stats, ch.rttMs),
+    menuNote: ch.passkeyId ? `This device's passkey: ${ch.passkeyId}` : null,
+    // Only a direct session may ask for a relay code, and only when the service says it gives them.
+    // A session with full rights may let another device in through PPM; an older service says
+    // `enrollCode: false` on the relay, so its viewers never see a button that would be refused.
+    menuActions: (path === "direct" || path === "relay") && caps?.enrollCode
+      ? [{ id: "relay-code", label: "Code for PPM (relay)", icon: <KeyRound className="size-3.5" />, onSelect: ch.requestRelayCode }]
+      : [],
+  };
+
+  if (ch.transportState !== "session") {
+    return (
+      <div ref={rootRef} className="h-full w-full">
+        <ConsoleHostGate
+          state={ch.transportState}
+          detail={ch.detail}
+          path={path}
+          onScan={ch.scan}
+          onEnroll={ch.enroll}
+          onReconnect={ch.reconnect}
+          preferScan={embedded}
+        />
+      </div>
+    );
+  }
+
+  const inputEnabled = ch.controlEnabled && guard.allowed;
+  // On the relay the service asks for a fingerprint per action on sensitive surfaces; offering the
+  // scan up front saves the first click from being refused. Hidden while a confirmation is open.
+  const confirmOpen = ch.confirm.open && ch.confirm.open.surface === ch.surface;
+  const confirmOffered = (caps as { confirm?: boolean } | undefined)?.confirm === true;
+  const actionConfirmOffered = confirmOffered
+    && needsActionConfirm(path, ch.surface) && !confirmOpen && !ch.confirm.needed;
+  const sas = caps?.sas ? () => { lastAction.current = { kind: "sas", at: Date.now() }; ch.sas(); } : undefined;
+  const bar = (
+    <ConsoleHostSessionBar
+      path={path}
+      surface={ch.surface}
+      controlEnabled={ch.controlEnabled}
+      onSetControl={ch.setControlEnabled}
+      onSas={sas}
+      onLock={(caps as { lock?: boolean } | undefined)?.lock === true ? ch.lock : undefined}
+      // needs-direct gets the panel with a way out instead of the short notice.
+      blocked={blocked && blocked.reason !== "needs-direct" ? blocked : null}
+      needsConfirm={guard.needsConfirm}
+      onConfirm={guard.confirm}
+      obscured={guard.obscured}
+      compact={mobile}
+      onApproveAction={actionConfirmOffered ? () => ch.requestConfirm("click") : undefined}
+      controlHint={cappedControlHint(capped, ch.surface)}
+      onControlBlocked={() => setEscape({ kind: escapeReasonFor(ch.surface), at: Date.now() })}
+    />
+  );
+
+  const needed = ch.confirm.needed;
+  const extra = (
+    <>
+      {bar}
+      {/* Only a service that offers per-action confirmation (`caps.confirm`) ever gets a prompt. */}
+      {needed && confirmOffered && (
+        <ConsoleHostActionConfirm
+          label={sensitiveActionLabel(ch.confirm.challenge?.surface ?? needed.surface, needed.kind, ch.confirm.challenge?.process)}
+          onApprove={ch.approveConfirm}
+          onCancel={ch.dismissConfirm}
+          compact={mobile}
+        />
+      )}
+      {files && <ConsoleHostFileDrop {...files} compact={mobile} />}
+      <ConsoleHostRelayCode state={ch.relayCode} onRetry={ch.requestRelayCode} onScan={ch.scanForRelayCode} onClose={ch.dismissRelayCode} compact={mobile} />
+      {escape && <ConsoleHostEscape reason={escape} path={path} routes={escapeRoutes} onClose={() => setEscape(null)} compact={mobile} />}
+      {overlays}
+    </>
+  );
+
+  return (
+    <div
+      ref={rootRef}
+      className="h-full w-full"
+      data-testid="console-host-viewer"
+      data-path={path}
+      // Focus inside (the enrol gate, the toolbar, the picture) owns the keyboard: PPM's shortcuts
+      // stand aside (src/web/lib/keyboard-owner.ts).
+      data-keyboard-owner="remote-viewer"
+      // What is on the wire, for diagnostics and the end-to-end tests.
+      data-video-codec={ch.video?.codec}
+      data-first-key={ch.video ? String(ch.video.firstKey) : undefined}
+      data-decoder={connection.decoderStatus}
+      data-encoder={ch.stats?.encoder}
+      data-quality={connection.quality.preset}
+    >
+      {mobile ? (
+        <RemoteViewerMobile
+          canvasRef={canvasRef}
+          connection={conn}
+          settings={settings}
+          host={host}
+          onClose={onClose ?? (() => {})}
+          inputEnabled={inputEnabled}
+          onSas={sas}
+          overlays={extra}
+          onUseDesktopControls={screenSwitch.switchToDesktop}
+        />
+      ) : (
+        <RemoteViewerDesktop
+          canvasRef={canvasRef}
+          connection={conn}
+          settings={settings}
+          host={host}
+          inputEnabled={inputEnabled}
+          overlays={extra}
+          onUseTouchControls={screenSwitch.switchToTouch}
+        />
+      )}
+    </div>
+  );
+}

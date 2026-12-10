@@ -10,6 +10,7 @@ import { useSettingsChanged } from "@/hooks/use-settings-changed";
 import { toast } from "sonner";
 import { ChevronDown } from "@/lib/icons";
 import { SwitchRow } from "./settings-rows";
+import { VoiceLanguageRow } from "./voice-language-row";
 import { VoiceWordsEditor } from "./voice-words-editor";
 import { VoiceSelfLearningSettings } from "./voice-self-learning-settings";
 import { VoiceTranscriptFixRows } from "./voice-transcript-fix-rows";
@@ -110,6 +111,7 @@ export function VoiceMessageSettings({ onEnabledChange }: { onEnabledChange?: (e
                 onChange={(vietnameseFixes) => void save({ vietnameseFixes })}
               />
             )}
+            <VoiceLanguageRow value={view.language} disabled={busy} onChange={(language) => void save({ language })} />
             <InfoRow label="Longest recording" value={formatVoiceDuration(VOICE_MAX_SECONDS)} />
             {!view.whisperReady && <InfoRow label="Whisper">Not installed on this host yet. Install it below; until then the mic offers the install.</InfoRow>}
           </>

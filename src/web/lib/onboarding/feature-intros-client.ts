@@ -4,14 +4,14 @@
  */
 import { api } from "@/lib/api-client";
 import { isPpmTool } from "../../../shared/ppm-tools";
-import { isFeatureUiPref, type FeatureIntro, type FeatureIntroAnswer, type FeatureIntroSetting, type FeatureIntrosView } from "../../../shared/feature-intros";
+import { isFeatureUiPref, type FeatureIntro, type FeatureIntroAnswer, type FeatureIntroAnswers, type FeatureIntroSetting, type FeatureIntrosView } from "../../../shared/feature-intros";
 import type { OnboardingStatus } from "./onboarding-types";
 
 const base = (id: string) => `/api/feature-intros/${encodeURIComponent(id)}`;
 
 const KNOWN_SETTINGS: readonly FeatureIntroSetting[] = [
   "assistant_permission_mode", "voice_messages", "voice_self_learning", "assistant_settings_tools", "remembered_approvals",
-  "web_browser", "telegram_card_desk", "agent_org",
+  "web_browser", "telegram_card_desk", "agent_org", "smart_approvals", "voice_replies",
 ];
 const isKnownSetting = (value: unknown): value is FeatureIntroSetting =>
   typeof value === "string" && (KNOWN_SETTINGS as readonly string[]).includes(value);
@@ -22,12 +22,12 @@ const isKnownSetting = (value: unknown): value is FeatureIntroSetting =>
  * an editor setting (`uiPref`), in Appearance.
  */
 export function featureIntroSettingsLink(intro: Pick<FeatureIntro, "setting" | "uiPref">): { category: "tools" | "assistant" | "voice" | "approvals" | "web-browser" | "appearance"; label: string; assistantTab?: "changes" | "sessions" } | null {
-  if (intro.uiPref) return { category: "appearance", label: "Decide in Settings → Appearance" };
+  if (intro.uiPref) return { category: "appearance", label: "Choose in Settings → Appearance instead" };
   // The org chart has no Settings pane of its own yet: the tour is the only place to decide.
   if (intro.setting === "agent_org") return null;
-  if (intro.setting === "remembered_approvals") return { category: "approvals", label: "Choose in Settings → Approvals instead" };
+  if (intro.setting === "remembered_approvals" || intro.setting === "smart_approvals") return { category: "approvals", label: "Choose in Settings → Approvals instead" };
   if (intro.setting === "web_browser") return { category: "web-browser", label: "Choose in Settings → Web Browser instead" };
-  if (intro.setting === "voice_messages" || intro.setting === "voice_self_learning") {
+  if (intro.setting === "voice_messages" || intro.setting === "voice_self_learning" || intro.setting === "voice_replies") {
     return { category: "voice", label: "Choose in Settings → Voice Input instead" };
   }
   if (intro.setting === "assistant_permission_mode") return { category: "assistant", label: "Choose in Settings → PPM Assistant instead" };
@@ -43,7 +43,12 @@ function parseIntro(raw: unknown): FeatureIntro | null {
   if (!Array.isArray(value.tools) || !value.tools.every(isPpmTool)) return null;
   // A feature that is one setting keeps it: the step links to where that setting lives.
   const setting = isKnownSetting(value.setting) ? { setting: value.setting } : {};
-  const intro: FeatureIntro = { id: value.id, title: value.title, body: value.body, tools: value.tools, ...setting, since: typeof value.since === "string" ? value.since : "" };
+  // An unknown or missing recommendation starts the switch off: never on by a guess.
+  const recommended: FeatureIntroAnswer = value.recommended === "on" ? "on" : "off";
+  const intro: FeatureIntro = {
+    id: value.id, title: value.title, body: value.body, tools: value.tools, ...setting, recommended,
+    since: typeof value.since === "string" ? value.since : "",
+  };
   if (isFeatureUiPref(value.uiPref)) intro.uiPref = value.uiPref;
   return intro;
 }
@@ -54,20 +59,30 @@ export function parseFeatureIntrosView(raw: unknown): FeatureIntrosView | null {
   const value = raw as Record<string, unknown>;
   if (!Array.isArray(value.pending) || typeof value.isExistingUser !== "boolean") return null;
   const newInSettings = Array.isArray(value.newInSettings) ? value.newInSettings.filter((id): id is string => typeof id === "string") : [];
+  const rawAnswers = value.newInSettingsAnswers && typeof value.newInSettingsAnswers === "object" ? value.newInSettingsAnswers as Record<string, unknown> : {};
+  const newInSettingsAnswers: Record<string, FeatureIntroAnswer> = {};
+  for (const id of newInSettings) {
+    const answer = rawAnswers[id];
+    if (answer === "on" || answer === "off") newInSettingsAnswers[id] = answer;
+  }
   return {
     pending: value.pending.map(parseIntro).filter((intro): intro is FeatureIntro => intro !== null),
     isExistingUser: value.isExistingUser,
     newInSettings,
+    newInSettingsAnswers,
   };
 }
 
 export const fetchFeatureIntros = async (): Promise<FeatureIntrosView | null> =>
   parseFeatureIntrosView(await api.get<unknown>("/api/feature-intros"));
 
-export const postFeatureIntroAnswer = (id: string, answer: FeatureIntroAnswer): Promise<unknown> =>
-  api.post(`${base(id)}/answer`, { answer });
+/** The one screen's Save: every switch on it in one request. */
+export const postFeatureIntroAnswers = (answers: FeatureIntroAnswers): Promise<unknown> =>
+  api.post("/api/feature-intros/answers", { answers });
 
-export const postFeatureIntroSkip = (id: string): Promise<unknown> => api.post(`${base(id)}/skip`);
+/** The one screen's "Later": one skip for each feature on it, in one request. */
+export const postFeatureIntroSkips = (ids: readonly string[]): Promise<unknown> =>
+  api.post("/api/feature-intros/skip", { ids });
 
 export const postFeatureIntroSeenInSettings = (id: string): Promise<unknown> => api.post(`${base(id)}/seen-in-settings`);
 

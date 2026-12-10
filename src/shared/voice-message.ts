@@ -141,6 +141,17 @@ export interface VoiceMessageConfig {
   words: string[];
   /** Keyed by project name; `__assistant__` for the PPM Assistant. */
   projects: Record<string, VoiceProjectWords>;
+  /**
+   * What Whisper listens for: `auto` (it says which language it heard) or a two-letter code. A row
+   * saved before this setting existed reads as `vi`, the language those installs always used;
+   * a new install starts on `auto` (`DEFAULT_CONFIG`).
+   */
+  language: string;
+}
+
+/** A Whisper language setting: `auto` or a two-letter code. */
+export function isVoiceLanguage(value: unknown): value is string {
+  return typeof value === "string" && /^(auto|[a-z]{2})$/.test(value);
 }
 
 export interface VoicePart { path: string; durationSec: number; transcript: string }

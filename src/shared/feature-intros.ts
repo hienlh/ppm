@@ -1,7 +1,12 @@
 /**
- * New PPM features introduced inside the onboarding tour, each asked once per install: turn it on
- * or turn it off. Adding a feature means adding an entry to `FEATURE_INTROS`; the tour, the
- * server routes and the tool defaults all read this list.
+ * New PPM features, each decided once per install: on or off. Adding a feature means adding an
+ * entry to `FEATURE_INTROS`; the tour, the server routes and the tool defaults all read this list.
+ *
+ * Who is asked: an install already in use (it has a chat) gets every feature it has not decided
+ * on one screen, each with a switch set to its {@link FeatureIntro.recommended} answer. A new
+ * install (no chat yet) is asked nothing: every feature takes its recommended answer, recorded as
+ * decided (`via: "install"`), and Settings marks them NEW for one visit. To that install the
+ * features are not new, so a question per feature only stood between it and PPM.
  *
  * A feature's tool switches are off until the user decides (`ppmToolOn` in `ppm-tools.ts`), and a
  * decision is always stored as explicit switches: Turn on / Turn off writes every tool of the
@@ -21,6 +26,7 @@ import type { PpmTool, PpmToolSwitches } from "./ppm-tools.ts";
 import { SESSION_HISTORY_TOOLS } from "./session-history-tools.ts";
 import { SESSION_COLLAB_TOOLS } from "./session-collab.ts";
 import { SESSION_SCHEDULE_PROPOSE_SCRIPT_TOOL, SESSION_SCHEDULE_TOOLS } from "./session-schedule-tools.ts";
+import { CHAT_MODE_TOOLS } from "./chat-mode-tool.ts";
 import { MEMORY_TOOLS } from "./memory-tools.ts";
 
 export interface FeatureIntro {
@@ -36,6 +42,13 @@ export interface FeatureIntro {
    * value already chosen in Settings settles the question (`feature-intros.service.ts`).
    */
   setting?: FeatureIntroSetting;
+  /**
+   * The answer a new install takes without being asked, and the switch's starting position on the
+   * screen an install in use answers. "off" for anything that spends the user's account with
+   * nobody watching, sends their data somewhere new, runs code on the machine, or acts for them
+   * without a card; the trailing comment on each entry says which.
+   */
+  recommended: FeatureIntroAnswer;
   /** The `ui_prefs` boolean the answer sets, for a feature that is an editor setting, not AI tools. */
   uiPref?: FeatureUiPref;
   /** When the feature arrived, for the record. */
@@ -48,11 +61,19 @@ export interface FeatureIntro {
  * asked only once voice messages are on (it means nothing without them).
  * `assistant_settings_tools`: `assistant.settings_tools`. `remembered_approvals`: `remembered_approvals.enabled`.
  * `web_browser`: `web_browser.enabled`. `telegram_card_desk`: `clawbot.card_desk`.
- * `agent_org`: `agent_org.enabled`.
+ * `agent_org`: `agent_org.enabled`. `smart_approvals`: `smart_approvals.enabled`; on also moves Ask
+ * chats to Smart, makes Smart every provider's default and turns on remembered approvals.
+ * `voice_replies`: `voice_reply.enabled`, asked only once voice messages are on, as self-learning is.
  */
 export type FeatureIntroSetting =
   | "assistant_permission_mode" | "voice_messages" | "voice_self_learning" | "assistant_settings_tools" | "remembered_approvals"
-  | "web_browser" | "telegram_card_desk" | "agent_org";
+  | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals" | "voice_replies";
+
+/**
+ * Settings that matter little until voice messages are on: the new-features screen asks about
+ * them only beside voice messages, or once those are on. Settings itself still switches them freely.
+ */
+export const VOICE_DEPENDENT_SETTINGS: readonly FeatureIntroSetting[] = ["voice_self_learning", "voice_replies"];
 
 /** The `ui_prefs` booleans a feature introduction may decide. Off while unset. */
 export const FEATURE_UI_PREFS = ["gutterChanges"] as const;
@@ -68,6 +89,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
       + "It stays off until you choose.",
     tools: [...SESSION_HISTORY_TOOLS, ...SESSION_COLLAB_TOOLS],
     since: "2026-11",
+    recommended: "off", // opens new sessions on the user's account
   },
   {
     // A question of its own: an install that turned the tools above on must not get these silently.
@@ -78,6 +100,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
       + "them. It stays off until you choose.",
     tools: SESSION_SCHEDULE_TOOLS.filter((t) => t !== SESSION_SCHEDULE_PROPOSE_SCRIPT_TOOL),
     since: "2026-11",
+    recommended: "off", // runs prompts on a timer, on the user's account, with nobody watching
   },
   {
     // A question of its own: turning prompts on never agreed to code that runs on this machine.
@@ -88,6 +111,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
       + "whole script, where and when it runs, and which chats it messages. It stays off until you choose.",
     tools: [SESSION_SCHEDULE_PROPOSE_SCRIPT_TOOL],
     since: "2026-11",
+    recommended: "off", // proposes code that runs on this machine
   },
   {
     id: "assistant-full-mode-2026-11",
@@ -99,6 +123,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     tools: [],
     setting: "assistant_permission_mode",
     since: "2026-11",
+    recommended: "off", // acts without approval cards
   },
   {
     id: "voice-messages-2026-11",
@@ -108,6 +133,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     tools: [],
     setting: "voice_messages",
     since: "2026-11",
+    recommended: "off", // sends what was said to Claude Haiku, on the user's account
   },
   {
     id: "voice-self-learning-2026-11",
@@ -119,6 +145,19 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     tools: [],
     setting: "voice_self_learning",
     since: "2026-11",
+    recommended: "on", // stays on this machine; means nothing until voice messages are on
+  },
+  {
+    id: "voice-replies-2026-12",
+    title: "Auto-listen to answers",
+    body: "Once the voice engine is installed (Settings → Voice Input), every answer has a Listen button beside Reply "
+      + "that reads a short spoken version of it on this machine. Turn this on to have the answer to each voice message "
+      + "read aloud and played by itself, and sent as a voice note on the PPM Assistant's Telegram bot. The written "
+      + "answer stays as it is; each spoken version uses one short Claude Haiku call.",
+    tools: [],
+    setting: "voice_replies",
+    since: "2026-12",
+    recommended: "off", // spends a Haiku call per answer on the user's account without being asked
   },
   {
     id: "assistant-settings-tools-2026-11",
@@ -130,6 +169,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     tools: [],
     setting: "assistant_settings_tools",
     since: "2026-11",
+    recommended: "on", // security, permissions, accounts and installs always ask
   },
   {
     id: "remembered-approvals-2026-11",
@@ -142,6 +182,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     tools: [],
     setting: "remembered_approvals",
     since: "2026-11",
+    recommended: "on", // a rule is made only by the user's own press, never for risky requests
   },
   {
     id: "web-browser-2026-11",
@@ -153,6 +194,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     tools: [],
     setting: "web_browser",
     since: "2026-11",
+    recommended: "off", // opens this machine's local services and network, also over the public link
   },
   {
     id: "telegram-card-desk-2026-11",
@@ -164,6 +206,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     tools: [],
     setting: "telegram_card_desk",
     since: "2026-11",
+    recommended: "on", // does nothing until Telegram is connected
   },
   {
     id: "agent-org-2026-11",
@@ -174,6 +217,30 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     tools: [],
     setting: "agent_org",
     since: "2026-11",
+    recommended: "on", // agents an AI proposes wait for approval
+  },
+  {
+    id: "chat-mode-tool-2026-11",
+    title: "The Assistant and manager chats can change a chat's mode",
+    body: "PPM Assistant, and a project's manager chat for that project, can switch one chat to another permission "
+      + "mode. Making a chat stricter happens at once; giving it more rights waits for you to allow a card in PPM or "
+      + "on Telegram, and Bypass is asked once per project. It stays off until you choose.",
+    tools: CHAT_MODE_TOOLS,
+    since: "2026-11",
+    recommended: "on", // making a chat stricter is immediate; more rights still wait for a card
+  },
+  {
+    id: "smart-approvals-2026-11",
+    title: "Smart mode: fewer approval cards",
+    body: "Edit automatically becomes Smart: reads and edits in the project run on their own, and a small AI on your "
+      + "account decides the rest. Messages to other people, production, hard-to-undo deletes, money, secrets and permission changes "
+      + "always ask in Smart and Ask; Bypass still runs everything with no card unless you turn that on in "
+      + "Settings → Approvals. Turn on moves your Ask chats to Smart, makes Smart the default "
+      + "for new chats and turns on Allow & remember.",
+    tools: [],
+    setting: "smart_approvals",
+    since: "2026-11",
+    recommended: "off", // a small AI on the user's account decides approvals: spends their usage and acts for them
   },
   {
     id: "ppm-memory-2026-11",
@@ -183,6 +250,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
       + "It stays off until you choose.",
     tools: MEMORY_TOOLS,
     since: "2026-11",
+    recommended: "off", // copies what every provider remembers into one store the AI writes without a card
   },
   {
     // An editor setting, not AI tools: every open editor re-reads git's index every few seconds.
@@ -194,6 +262,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     tools: [],
     uiPref: "gutterChanges",
     since: "2026-11",
+    recommended: "off", // every open editor would read git's index every few seconds
   },
 ];
 
@@ -201,16 +270,17 @@ export type FeatureIntroAnswer = "on" | "off";
 
 /**
  * How a feature's question ended: answered in the tour, switched off after the last allowed
- * skip, or settled because its switches were already set in Settings → Tools.
+ * skip, settled because its switches were already set in Settings → Tools, or given its
+ * recommended answer because the install was new (no chat yet) and so was never asked.
  */
-export type FeatureIntroResolution = "tour" | "skips" | "settings";
+export type FeatureIntroResolution = "tour" | "skips" | "settings" | "install";
 
 export interface FeatureIntroState {
   answer: FeatureIntroAnswer | null;
   skips: number;
   answeredAt?: string;
   via?: FeatureIntroResolution;
-  /** Settings → Tools was opened after the feature was switched off by skipping. */
+  /** Settings → Tools was opened after the feature was decided without the user (skipping, a new install). */
   seenInSettings?: boolean;
   /** When the last skip that counted was recorded; another within the window is not counted. */
   lastSkipAt?: string;
@@ -231,16 +301,27 @@ export const FEATURE_INTRO_SKIP_WINDOW_MS = 12 * 60 * 60 * 1000;
 /** `/ws/global` event sent after any change, so every open device can refresh. */
 export const FEATURE_INTROS_CHANGED_EVENT = "feature-intros:changed";
 
-/** What changed: a device answered, put the question off, opened Settings, or a switch settled it. */
-export type FeatureIntroChangeKind = "answer" | "skip" | "seen" | "settings";
+/**
+ * What changed: a device answered, put the question off, opened Settings, a switch settled it, or
+ * a new install was given the recommended answers.
+ */
+export type FeatureIntroChangeKind = "answer" | "skip" | "seen" | "settings" | "install";
 
-/** The payload of {@link FEATURE_INTROS_CHANGED_EVENT}; `id` is absent when several may have changed. */
+/**
+ * The payload of {@link FEATURE_INTROS_CHANGED_EVENT}. `id` names the one feature a change was
+ * about; `ids` the features one screen answered or put off together; neither when several may
+ * have changed.
+ */
 export interface FeatureIntrosChangedEvent {
   type: typeof FEATURE_INTROS_CHANGED_EVENT;
   change: FeatureIntroChangeKind;
   id?: string;
+  ids?: string[];
   answer?: FeatureIntroAnswer | null;
 }
+
+/** `POST /api/feature-intros/answers`: the one screen's switches, by feature id. */
+export type FeatureIntroAnswers = Record<string, FeatureIntroAnswer>;
 
 /** `GET /api/feature-intros`. */
 export interface FeatureIntrosView {
@@ -251,8 +332,13 @@ export interface FeatureIntrosView {
    * every git repository it finds, and the basic tour's first step picks one.
    */
   isExistingUser: boolean;
-  /** Switched off by skipping and not yet seen in Settings → Tools. */
+  /**
+   * Decided without the user — switched off by skipping, or given its recommended answer on a new
+   * install — and not yet seen in Settings → Tools, which marks them NEW.
+   */
   newInSettings: string[];
+  /** The answer each of {@link newInSettings} was given, so Settings can say on or off. */
+  newInSettingsAnswers: Record<string, FeatureIntroAnswer>;
 }
 
 export const featureIntroById = (id: string): FeatureIntro | undefined => FEATURE_INTROS.find((intro) => intro.id === id);

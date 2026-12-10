@@ -240,7 +240,7 @@ export function BranchReviewTab({ metadata, tabId }: BranchReviewTabProps) {
       <div className="py-1">
         {files.length === 0 && !loading && (
           <div className="px-3 py-6 text-center text-xs text-text-3">
-            {error ? "—" : "These branches have identical trees."}
+            {error ? "—" : `${head || "This branch"} has no changes since it branched from ${base || "the base"}. Uncommitted changes are not part of a branch review.`}
           </div>
         )}
         {tree.map((node) => (

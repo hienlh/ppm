@@ -38,7 +38,8 @@ export function OrgRulesScreen({ request }: { request: OpenOrgRulesInput }) {
   const [only, setOnly] = useState<OrgRuleScope | null>(null);
   const [selected, setSelected] = useState<OrgRuleScope | null>(request.layer ?? null);
   const [editing, setEditing] = useState<OrgRuleScope | null>(request.layer ?? null);
-  const [sheetFor, setSheetFor] = useState<OrgRuleScope | null>(null);
+  // A card asking for one layer opens its held change at once (the sheet shows only if that layer holds one).
+  const [sheetFor, setSheetFor] = useState<OrgRuleScope | null>(request.layer ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -46,7 +47,7 @@ export function OrgRulesScreen({ request }: { request: OpenOrgRulesInput }) {
 
   // Asked again (the org chart's button, a card): start from what was asked for.
   const requestKey = `${request.requestedAt ?? ""}|${request.sessionId ?? ""}|${request.project ?? ""}|${request.layer?.kind ?? ""}|${request.layer?.id ?? ""}`;
-  useEffect(() => { setEditing(request.layer ?? null); setSelected(request.layer ?? null); setOnly(null); setError(null); setPage("merged"); }, [requestKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setEditing(request.layer ?? null); setSelected(request.layer ?? null); setOnly(null); setError(null); setPage("merged"); setSheetFor(request.layer ?? null); }, [requestKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const view = merged.data;
   const layers = view?.layers ?? [];
@@ -72,6 +73,8 @@ export function OrgRulesScreen({ request }: { request: OpenOrgRulesInput }) {
   const decide = (layer: OrgRulesLayerView, action: "approve" | "revert") =>
     act(() => decideRulesLayer(layer.scope, action, layer.held!.hash), () => setSheetFor(null));
   const save = (text: string) => editing && act(() => saveRulesLayer(editing, text), () => setEditing(null));
+  // An earlier version, saved again as your own edit: how an AI's change is undone.
+  const restore = (scope: OrgRuleScope, text: string) => act(() => saveRulesLayer(scope, text), () => {});
   const edit = (scope: OrgRuleScope) => { setError(null); setSelected(scope); setEditing(scope); };
   const pick = (scope: OrgRuleScope) => {
     setSelected(scope);
@@ -138,12 +141,12 @@ export function OrgRulesScreen({ request }: { request: OpenOrgRulesInput }) {
             {page === "history" ? (
               <>
                 <LayerChips layers={layers} only={historyScope} onOnly={(s) => s && setSelected(s)} total={total} hideAll />
-                <LayerHistory entries={historyEntries} loading={detail.loading} />
+                <LayerHistory entries={historyEntries} loading={detail.loading} busy={busy} error={error} current={detail.data?.layer.accepted} onRestore={historyScope ? (text) => restore(historyScope, text) : undefined} />
               </>
             ) : editing && !isMobile ? (editor ?? <div className="flex justify-center p-6"><Loader2 className="size-5 animate-spin text-text-3" /></div>) : (
               <>
                 <p className="text-xs leading-relaxed text-text-3">
-                  Order: {layers.map((l) => l.label).join(" → ")}. A line badged “AI added” was written by an AI and let through because it only adds caution; saving its layer approves it.
+                  Order: {layers.map((l) => l.label).join(" → ")}. A line badged “AI added” was written by an AI and is in force; saving its layer approves it, and History can restore an earlier version.
                 </p>
                 {total === 0 && <p className="text-xs text-text-3" data-testid="org-rules-none">No layer holds a rule for this {isProject ? "project" : "chat"} yet.</p>}
                 <MergedSections layers={layers} only={only} selected={selected} onEdit={edit} />

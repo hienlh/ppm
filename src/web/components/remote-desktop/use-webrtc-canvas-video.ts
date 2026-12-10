@@ -20,7 +20,7 @@
  */
 import { useCallback, useRef, useState } from "react";
 import { getAuthToken } from "@/lib/api-client";
-import type { DecoderStatus } from "./use-h264-canvas-decoder";
+import type { DecoderStatus } from "@/remote-viewer/use-h264-canvas-decoder";
 
 /** MediaMTX answers 404 until the publisher's first packet lands, and a quality change
  *  respawns that publisher — so the handshake retries rather than failing the viewer. */
@@ -134,7 +134,10 @@ export function useWebrtcCanvasVideo(
           // Inside the size guard: one setState per resolution change, not per frame.
           setFrameSize({ width: video.videoWidth, height: video.videoHeight });
         }
-        if (!ctxRef.current) ctxRef.current = canvas.getContext("2d");
+        // Per canvas, not once: the viewer swaps its touch and desktop screens on the same
+        // connection, and each brings a canvas of its own. A context kept from the old one would
+        // go on painting a canvas no longer on the page.
+        if (ctxRef.current?.canvas !== canvas) ctxRef.current = canvas.getContext("2d");
         ctxRef.current?.drawImage(video, 0, 0, canvas.width, canvas.height);
         frameCountRef.current += 1;
       }

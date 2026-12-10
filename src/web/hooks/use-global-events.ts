@@ -28,6 +28,7 @@ import { SETTINGS_CHANGED_EVENT, isSettingsSection, settingsClientIdFrom } from 
 import { EXTENSIONS_CHANGED_EVENT } from "../../shared/extensions-events";
 import { handleExtensionsChanged } from "@/lib/extensions-live-refresh";
 import { handleSettingsChanged } from "@/lib/settings-live-refresh";
+import { checkServerVersion } from "@/lib/stale-web-version";
 
 /** How often the client pings — well under the server's own idle timeout, so a live but
  *  silent socket never gets reaped as dead. */
@@ -139,6 +140,8 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
       // Sent by the server on every (re)connect — re-arm watching for the project
       // that is active right now, which may have changed since the last connect.
       if (type === "global_ready") {
+        // A page left open across an upgrade runs the old bundle until it is reloaded.
+        checkServerVersion(data.version);
         if (projectRef.current) {
           client.send(JSON.stringify({ type: "watch", projectName: projectRef.current }));
         }
@@ -261,6 +264,7 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
         || type.startsWith("journal:")
         || type.startsWith("feature-intros:")
         || type.startsWith("approvals:")
+        || type.startsWith("voice-reply:")
         || type.startsWith("memory:")
         || type === "agent-activity"
         || type === SESSION_FILE_CHANGES_PUSH

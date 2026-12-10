@@ -1,0 +1,50 @@
+# Keeping ppm-rs in step with TypeScript PPM
+
+ppm-rs follows `hienlh/ppm` `main` through `local/test` in `~/Projects/ppm`: main plus our own work, rebased onto main. This file records how far each half of ppm-rs has come, and every group of main commits that is ported or still open. `scripts/ts-main-drift.sh` reads the SHAs below.
+
+## Synced
+
+- `main_synced`: `677f457df` — origin/main 2026-12-07 (v0.27.0-beta.4). Every main commit up to here is ported, or listed under Open below with its batch.
+- `local_test_synced`: `62d8b6e2b` — local/test rebased onto `677f457df` (2026-12-09; previous tip kept as `backup/local-test-20261209-prerebase` = `378c46f64`).
+- `web_base`: `ts-web` at `514cf1c2` (TS-Ref `62d8b6e2b`). It holds the TS web UI as TS has it; `p89-ts-sync` merged it at `5cffe229`. This web may reach `main` only after Batch 1a: see `plans/261209-ppm89-route-gate.md`.
+- Server reference: TS `76b70b9d1` (local/test 2026-12-02, which contains main up to `18a54bb24`, v0.27.0-beta.2) for most families. A few families are still at `b22b8718`; see the coverage docs.
+
+## How a sync runs
+
+1. **TS**: rebase local/test onto origin/main (kit in `~/.local/share/ppm-rebase/runs/<date>/`, brief in `BRIEF.md`). Check suites against a clean main baseline, then switch.
+2. **Web**: `scripts/ts-web-vendor.sh ~/Projects/ppm <new local/test>`, then `git merge ts-web`.
+   - The vendor commit is built in a private index. The merge is three-way against the TS web last recorded, so ppm-rs's own web edits survive.
+   - Then run `bun run build:web` and `tsc --noEmit`. tsc must show no errors beyond the 11 that 858fc9a0 already had, which are type-only imports of server files.
+   - `ts-web-vendor.sh` prints any `package.json` / `bun.lock` change. Carry those over by hand.
+3. **Routes**: `python3 -I scripts/api-drift.py --ts ~/Projects/ppm --ref <old> --target <new>`.
+   - It lists TS routes and WS message types added since `<old>`, each marked found or missing in `ppm-server/src`.
+   - Every `missing` row becomes a ticket or joins one in the table below.
+   - `--all` checks every route. Its `missing` rows include false ones: routes Rust builds with `format!` from a constant.
+4. **Server**: port each open group by behaviour, with paired contract tests against the new TS ref, and move the paired runners' `PPM_TS_REF` to it.
+5. **Record**: update the SHAs above and the table below in the same change.
+
+`scripts/ts-main-drift.sh [--prs]` lists what main gained since `main_synced`.
+- One row per merge, compared by patch-id, so our own PRs that main merges again under new SHAs count as "already in local/test".
+- Flags: migrations (MIG), new routes (ROUTE), socket changes (WS), MCP tool lists (TOOLS: a new tool needs its card) and Console Host (CH).
+
+## TS migration numbers do not apply here
+
+ppm-rs keeps its own schema:
+- `storage.rs` has `SCHEMA_VERSION` and idempotent DDL (`CREATE TABLE IF NOT EXISTS`, column adds), re-run whenever `user_version` is lower. The DB is snapshotted first.
+- The importer (`import/*.rs`) reads TS tables by name and never reads TS's `user_version`.
+
+So TS clashes such as local 84-86 under main's 87-88, or the feed moving to 91 on main, never reach ppm-rs. A TS migration is ported as tables or columns in `storage.rs` plus a `SCHEMA_VERSION` bump. Example: main's 89 `install_milestones` becomes version 4.
+
+## Open groups (main `5fff6a34d..677f457df`, plus the server gap `18a54bb24..5fff6a34d`)
+
+| Group | Main commits | What it is | Missing in ppm-rs | Batch | Status |
+|---|---|---|---|---|---|
+| A | ppm/162: 0ce7177bc, 2c1fe1d10, 89b842c3e, 508c725fd, 64efdba60, 69097dbc5 | New install asks nothing about new features; an upgrade answers on one screen; no familiarity question; the Cloudflare question only while a tunnel runs; migration 89 `install_milestones` | `POST /api/feature-intros/answers`, `/skip`; settle-new-install; the named-tunnel field; `install_milestones` | 1a | open |
+| B | ppm/170: 9594d6847, 1fdb15101, 791976de7 | The Assistant's Telegram bot takes documents and reads the sent file with no card | server only | 1b | open |
+| C | ppm/171: f5b0bc1c2, 5be4b1810; 9adc07422 | A card's files go to Telegram as a group, audio plays in place; the card desk lists held cards | server only | 1b | open |
+| D | ppm/167 (21 commits, 1db13b669..55874137c) | Deferred and withdrawn cards: a manager chat never stands still on a card | `GET /api/sessions-collab/deferred`; withdrawal and overdue logic in the chat socket | 2 | open |
+| E | ppm/175: 3d73c58b6, 39d72fb17 | Remote Desktop waits out a secure screen | server (Windows) | 1d | open |
+| F | ppm/173 | Touch viewer chosen by input | web only, comes with the web sync | web | in `ts-web` `514cf1c2` |
+| G | ppm/109 (~150 commits), ppm/176, ppm/177 | Console Host (Windows service, relay, viewer) | `PUT /api/console-host/files`, `ws/console-host-relay`, the relay and the service; `build:console-host-ui` | 4 (last, Opus) | **later**, not skipped |
+| H | ppm/161, 179, 180 (~30 commits) | Voice replies: sherpa-onnx TTS, Listen / Auto-listen, streamed sentences, Telegram voice | `/api/speech/tts/{status,install,uninstall,preview}`, `/api/speech/voice-reply-settings` (GET/PUT), `/api/speech/voice-replies` (GET, `/speak`, `/stream/:id`) | 3 | open |
+| small | a0f3b7b19, 2f5e290b0, 8f8f74782, f79a204d9 | session-review sees a file a shell command moves into place on Linux; Assistant Web Browser wording; the tour counts a chat once its provider resolves | server | 1c | open |

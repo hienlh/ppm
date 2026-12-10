@@ -1,65 +1,68 @@
 /**
- * Mobile full-screen remote-desktop viewer: canvas + pinch-zoom/pan stage, gesture engine
- * (`use-remote-desktop-touch`), virtual keyboard, and the bottom toolbar — hosted inside
- * `remote-desktop-mobile-sheet.tsx`'s plain full-viewport portal. Shares the exact WS/nonce/
- * ping/decode connection logic the desktop floating window uses
- * (`use-remote-desktop-connection`), so this is presentation + input wiring only, not a
- * parallel connection implementation.
+ * The phone viewer screen: canvas on a pinch-zoom/pan stage, the touch gesture engine
+ * (`use-remote-desktop-touch`), the virtual keyboard, the key bar and the bottom toolbar.
+ * Shared by PPM's full-screen sheet and the console host's page; it is handed a connection,
+ * settings and host knowledge (`remote-viewer-contract.ts`) and owns presentation and input
+ * wiring only.
  */
-import { useRef, useState, useCallback } from "react";
-import { RotateCw, MonitorX } from "@/lib/icons";
+import { useRef, useState, useCallback, type ReactNode } from "react";
 import { useVisualViewport } from "@/hooks/use-visual-viewport";
-import { useSettingsStore } from "@/stores/settings-store";
-import { useRemoteDesktopConnection } from "./use-remote-desktop-connection";
-import { usePictureProof } from "./use-picture-proof";
 import { useRemoteDesktopTouch, type RemoteDesktopInputMode } from "./use-remote-desktop-touch";
 import { useRemoteDesktopVirtualKeyboard } from "./use-remote-desktop-virtual-keyboard";
 import { RemoteDesktopMobileToolbar } from "./remote-desktop-mobile-toolbar";
-import {
-  nextQualityChoice, shortQualityLabel, type QualityChoice,
-} from "../../../shared/remote-desktop-quality";
+import { nextQualityChoice, shortQualityLabel } from "../../shared/remote-desktop-quality";
 import { RemoteDesktopMobileKeyBar } from "./remote-desktop-mobile-key-bar";
 import { RemoteDesktopMobileSettings } from "./remote-desktop-mobile-settings";
 import { useRemoteDesktopRecorder } from "./use-remote-desktop-recorder";
 import { saveCanvasScreenshot } from "./remote-desktop-recording";
 import { RemoteDesktopInputBlockedBar } from "./remote-desktop-input-blocked-bar";
+import { RemoteDesktopSecureScreenPanel } from "./remote-desktop-secure-screen-panel";
 import { RemoteDesktopStatsOverlay } from "./remote-desktop-stats-overlay";
 import { letterboxedContentRect } from "./remote-desktop-coords";
 import { CURSOR_SIZE_PX } from "./remote-desktop-cursor-size";
-import { useRemoteDesktopDisplayChoice } from "./use-remote-desktop-display-choice";
 import { RemoteDesktopClipboardNotice } from "./remote-desktop-clipboard-notice";
-import { useRemoteDesktopReadiness } from "./use-remote-desktop-readiness";
+import { ViewerStateOverlay, viewerOverlayMessage } from "./remote-viewer-desktop";
+import { MousePointer2 } from "@/lib/icons";
+import type { RemoteViewerConnection, RemoteViewerHost, RemoteViewerSettings } from "./remote-viewer-contract";
 
-export interface RemoteDesktopMobileViewProps {
+export interface RemoteViewerMobileProps {
+  canvasRef: React.RefObject<HTMLCanvasElement | null>;
+  connection: RemoteViewerConnection;
+  settings: RemoteViewerSettings;
+  host: RemoteViewerHost;
   onClose: () => void;
+  /** False keeps the picture and zoom but sends no tap or key: a view-only session. */
+  inputEnabled?: boolean;
+  /** A real Ctrl+Alt+Del: given by the console host, whose service can raise one. */
+  onSas?: () => void;
+  /** Rendered over the stage, under the toolbar (badges, notices). */
+  overlays?: ReactNode;
+  /** Switches this device to the desktop screen; offered in More when given
+   *  (`useViewerScreenSwitch` gives it only where that screen fits). */
+  onUseDesktopControls?: () => void;
 }
 
-export default function RemoteDesktopMobileView({ onClose }: RemoteDesktopMobileViewProps) {
+export function RemoteViewerMobile({
+  canvasRef, connection, settings, host, onClose, inputEnabled = true, onSas, overlays, onUseDesktopControls,
+}: RemoteViewerMobileProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [mode, setMode] = useState<RemoteDesktopInputMode>("mouse");
+  const mode: RemoteDesktopInputMode = settings.touchInputMode;
+  const { setTouchInputMode } = settings;
   const [keyBarOpen, setKeyBarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const display = useRemoteDesktopDisplayChoice();
+  const display = host.display;
 
   const {
-    connState, errorMessage, decoderStatus, decoderErrorMessage, sendMessage, reconnect,
-    getTotalBytes, getFrameCount, quality, setQuality, showCursor, setShowCursor,
+    connState, decoderStatus, sendMessage, reconnect,
+    getTotalBytes, getFrameCount, setQuality, showCursor, setShowCursor,
     audioOn, setAudioOn, getAudioTracks, privacyOn, privacyError, setPrivacyOn,
-    hostModeId, hostOriginalModeId, resolutionError, setHostMode, inputBlocked,
+    hostModeId, hostOriginalModeId, resolutionError, setHostMode, inputBlocked, secureScreen,
     pendingHostClipboard, clearHostClipboard, sendClipboard, requestHostClipboard,
-  } = useRemoteDesktopConnection(canvasRef, { displayId: display.displayId });
-  const statsVisible = useSettingsStore((s) => s.remoteDesktopStatsVisible);
-  const toggleStats = useSettingsStore((s) => s.toggleRemoteDesktopStatsVisible);
-  const clipboardSync = useSettingsStore((s) => s.remoteDesktopClipboardSync);
-  const setClipboardSync = useSettingsStore((s) => s.setRemoteDesktopClipboardSync);
-  const qualityChoice = useSettingsStore((st) => st.remoteDesktopQuality);
-  const cursorSize = useSettingsStore((st) => st.remoteDesktopCursorSize);
-  const setCursorSize = useSettingsStore((st) => st.setRemoteDesktopCursorSize);
+  } = connection;
+  const { clipboardSync, qualityChoice, cursorSize } = settings;
   const cursorPx = CURSOR_SIZE_PX[cursorSize];
   const streaming = connState === "streaming";
-  // A picture that keeps coming is what confirms the Windows safety net (the gate does the call).
-  usePictureProof(streaming, getFrameCount);
+  const inputLive = streaming && inputEnabled;
 
   // The toolbar's Right click button: on until the next one-finger tap uses it.
   const [rightClickArmed, setRightClickArmed] = useState(false);
@@ -69,7 +72,7 @@ export default function RemoteDesktopMobileView({ onClose }: RemoteDesktopMobile
     canvasRef,
     mode,
     sendMessage,
-    enabled: streaming,
+    enabled: inputLive,
     rightClickArmed,
     onRightClickUsed: disarmRightClick,
   });
@@ -85,9 +88,6 @@ export default function RemoteDesktopMobileView({ onClose }: RemoteDesktopMobile
     setPasteAttempted(true);
     sendClipboard(text, true);
   }, [sendClipboard]);
-  // One fetch, no polling — read only to explain a paste that had to fall back to typing, and
-  // an audio toggle the host cannot honour.
-  const { caps } = useRemoteDesktopReadiness(false);
   const recorder = useRemoteDesktopRecorder(canvasRef, getAudioTracks);
   // The key bar's sticky Ctrl/Alt/Win: while one is down, a letter typed on the soft keyboard
   // is sent as its key code so the host sees a shortcut, not a typed character.
@@ -95,26 +95,24 @@ export default function RemoteDesktopMobileView({ onClose }: RemoteDesktopMobile
   const onStickyHeldChange = useCallback((held: ReadonlySet<string>) => { stickyHeldRef.current = held; }, []);
   const comboHeld = useCallback(() => [...stickyHeldRef.current].some((code) => code !== "ShiftLeft"), []);
   const { inputRef: keyboardInputRef, show: showKeyboard } =
-    useRemoteDesktopVirtualKeyboard(sendMessage, streaming, clipboardSync ? onPasteText : undefined, comboHeld);
+    useRemoteDesktopVirtualKeyboard(sendMessage, inputLive, clipboardSync ? onPasteText : undefined, comboHeld);
 
   // Lifts the toolbar/key-bar row above the on-screen keyboard instead of the whole sheet
-  // shrinking to make room for it (that was the previous, since-reverted behavior — see
-  // remote-desktop-mobile-sheet.tsx's header comment for why it was wrong here).
+  // shrinking to make room for it (see remote-desktop-mobile-sheet.tsx's header comment).
   const viewportInsets = useVisualViewport(true);
   const keyboardInset = viewportInsets?.keyboardInset ?? 0;
 
-  const toggleMode = useCallback(() => setMode((m) => (m === "mouse" ? "touch" : "mouse")), []);
+  const toggleMode = useCallback(() => setTouchInputMode(mode === "mouse" ? "touch" : "mouse"), [mode, setTouchInputMode]);
+  // The host's own items, then the switch to the desktop screen (last: it leaves this screen).
+  const menuActions = [
+    ...(host.menuActions ?? []),
+    ...(onUseDesktopControls
+      ? [{ id: "desktop-controls", label: "Use desktop controls", icon: <MousePointer2 className="size-3.5" />, onSelect: onUseDesktopControls }]
+      : []),
+  ];
   const openKeyboard = useCallback(() => { showKeyboard(); setKeyBarOpen(true); }, [showKeyboard]);
 
-  const overlayMessage = decoderStatus === "unsupported"
-    ? decoderErrorMessage
-    : connState === "error"
-      ? errorMessage
-      : connState === "closed"
-        ? "Disconnected"
-        : connState === "connecting"
-          ? "Connecting…"
-          : null;
+  const overlayMessage = viewerOverlayMessage(connection);
 
   const stageStyle = { transform: `translate(${transform.panX}px, ${transform.panY}px) scale(${transform.scale})` };
 
@@ -125,8 +123,7 @@ export default function RemoteDesktopMobileView({ onClose }: RemoteDesktopMobile
   // what the gesture engine does for hit-testing (`letterboxedContentRect`), just forward
   // instead of inverse. Reading layout here (not in an effect) is fine: it only feeds a cosmetic
   // overlay position, recomputed on every render the cursor itself changes, which already
-  // happens on every drag frame.
-  // The right-click ring is placed the same way.
+  // happens on every drag frame. The right-click ring is placed the same way.
   const stagePosition = (frac: { xFrac: number; yFrac: number }) => {
     const canvas = canvasRef.current;
     if (!containerRef.current || !canvas?.width || !canvas.height) {
@@ -139,12 +136,11 @@ export default function RemoteDesktopMobileView({ onClose }: RemoteDesktopMobile
   const { left: cursorLeft, top: cursorTop } = stagePosition(virtualCursor ?? { xFrac: 0.5, yFrac: 0.5 });
 
   return (
-    <div className="relative h-full w-full bg-black" data-testid="remote-desktop-mobile-view" data-conn-state={connState}>
+    <div className="relative h-full w-full bg-black" data-testid="remote-desktop-mobile-view" data-conn-state={connState} data-keyboard-owner="remote-viewer">
       {/* Shrinks to the space above the on-screen keyboard (`bottom: keyboardInset`) so the
           whole desktop stays visible, just smaller — `object-contain` on the canvas then
-          refits the video into whatever's left, same as it does for the bottom toolbar/notch
-          insets on a normal phone. `top:0` + explicit `bottom` (not `inset-0`) is what lets
-          `bottom` do that shrinking; gesture hit-testing already reads this element's own
+          refits the video into whatever's left. `top:0` + explicit `bottom` (not `inset-0`) is
+          what lets `bottom` do that shrinking; gesture hit-testing reads this element's own
           `getBoundingClientRect()` fresh per gesture, so it stays correct as the box resizes. */}
       <div
         ref={containerRef}
@@ -156,11 +152,9 @@ export default function RemoteDesktopMobileView({ onClose }: RemoteDesktopMobile
             the canvas a definite box to be letterboxed within (`object-contain` needs one), and
             keeps the CSS transform's default `transform-origin: 50% 50%` exactly at this
             container's center — the same point `fractionFromZoomedPoint` assumes. `min-h-0
-            min-w-0` on the canvas defeats the flex-item automatic-minimum-size floor (a
-            well-known flexbox gotcha for replaced elements): without it, a flex item's implicit
-            `min-height/width: auto` can hold the canvas at its intrinsic capture resolution
-            despite `height/width: 100%`, which is what made the video render oversized and get
-            clipped instead of actually shrinking to fit. */}
+            min-w-0` on the canvas defeats the flex-item automatic-minimum-size floor: without
+            it, a flex item's implicit `min-height/width: auto` can hold the canvas at its
+            intrinsic capture resolution despite `height/width: 100%`. */}
         <div className="relative flex h-full w-full items-center justify-center" style={stageStyle}>
           <canvas
             ref={canvasRef}
@@ -195,22 +189,16 @@ export default function RemoteDesktopMobileView({ onClose }: RemoteDesktopMobile
         </div>
 
         {overlayMessage && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/70 text-sm text-white">
-            <MonitorX className="size-6 opacity-70" />
-            <span className="max-w-sm px-4 text-center">{overlayMessage}</span>
-            {(connState === "error" || connState === "closed") && decoderStatus !== "unsupported" && (
-              <button
-                onClick={reconnect}
-                className="flex items-center gap-1.5 rounded-md bg-white/10 px-3 py-1.5 hover:bg-white/20"
-              >
-                <RotateCw className="size-3.5" /> Reconnect
-              </button>
-            )}
-          </div>
+          <ViewerStateOverlay
+            message={overlayMessage}
+            canReconnect={(connState === "error" || connState === "closed") && decoderStatus !== "unsupported"}
+            onReconnect={reconnect}
+          />
         )}
 
         {/* Top of the stage: the bottom belongs to the toolbar and the on-screen keyboard. */}
         <RemoteDesktopInputBlockedBar blocked={inputBlocked} />
+        <RemoteDesktopSecureScreenPanel active={secureScreen} />
 
         {/* Hidden input the toolbar's Keyboard button focuses to bring up the soft keyboard —
             kept in normal layout flow (not display:none) since a hidden element cannot receive
@@ -234,6 +222,10 @@ export default function RemoteDesktopMobileView({ onClose }: RemoteDesktopMobile
         />
       </div>
 
+      {/* Outside the stage container: the touch engine takes every touch inside it (its touchstart
+          calls preventDefault), so a button in there would never get its click on a phone. */}
+      {overlays}
+
       {/* Floats above the on-screen keyboard via `keyboardInset` instead of the sheet shrinking
           to make room — `translateY` rather than `bottom` so it animates smoothly and needs no
           extra reflow. Sits at the true bottom (translateY(0)) once the keyboard is closed. */}
@@ -247,30 +239,36 @@ export default function RemoteDesktopMobileView({ onClose }: RemoteDesktopMobile
         <RemoteDesktopClipboardNotice
           pendingText={pendingHostClipboard}
           onDismiss={clearHostClipboard}
-          missingToolAction={pasteAttempted && caps && !caps.clipboard.available ? caps.clipboard.action : null}
+          missingToolAction={pasteAttempted ? host.clipboardFix : null}
+          onRunCommand={host.onRunCommand}
           onDismissMissingTool={() => setPasteAttempted(false)}
           positionClassName="mx-2 mb-1 max-w-[calc(100%-1rem)]"
         />
         {settingsOpen && (
           <RemoteDesktopMobileSettings
-            statsVisible={statsVisible}
-            onToggleStats={toggleStats}
+            statsVisible={settings.statsVisible}
+            onToggleStats={settings.toggleStats}
             showCursor={showCursor}
             onSetShowCursor={setShowCursor}
+            cursorToggle={host.cursorToggle !== false}
+            // An action opens something of its own (a dialog), which the panel would sit under.
+            menuNote={host.menuNote}
+            onPrivacyUnavailable={host.onPrivacyUnavailable && (() => { setSettingsOpen(false); host.onPrivacyUnavailable!(); })}
+            menuActions={menuActions.map((a) => ({ ...a, onSelect: () => { setSettingsOpen(false); a.onSelect(); } }))}
             cursorSize={cursorSize}
-            onSetCursorSize={setCursorSize}
+            onSetCursorSize={settings.setCursorSize}
             clipboardEnabled={clipboardSync}
-            onSetClipboardEnabled={setClipboardSync}
+            onSetClipboardEnabled={settings.setClipboardSync}
             audioOn={audioOn}
-            audioReason={caps && !caps.audio.available ? caps.audio.reason : null}
+            audioReason={host.audioReason}
             onSetAudioOn={setAudioOn}
             privacyOn={privacyOn}
-            privacyReason={privacyError ?? (caps && !caps.privacy.available ? caps.privacy.reason : null)}
-            hostModes={caps?.resolutions?.modes ?? []}
+            privacyReason={privacyError ?? host.privacyReason}
+            hostModes={host.hostModes}
             hostModeId={hostModeId}
             hostOriginalModeId={hostOriginalModeId}
             onSetHostMode={setHostMode}
-            canResizeHost={caps?.inputReady ?? false}
+            canResizeHost={host.canResizeHost}
             resolutionError={resolutionError}
             onSetPrivacyOn={setPrivacyOn}
             recording={recorder.recording}
@@ -284,6 +282,7 @@ export default function RemoteDesktopMobileView({ onClose }: RemoteDesktopMobile
             sendMessage={sendMessage}
             onCopyCombo={clipboardSync ? requestHostClipboard : undefined}
             onHeldChange={onStickyHeldChange}
+            onSas={onSas}
           />
         )}
         <RemoteDesktopMobileToolbar
@@ -306,9 +305,11 @@ export default function RemoteDesktopMobileView({ onClose }: RemoteDesktopMobile
       {/* Pushed below the app's top-left device-name pill + the notch safe-area (they overlap a
           plain top-1 position on the phone). */}
       <RemoteDesktopStatsOverlay
+        visible={settings.statsVisible}
         canvasRef={canvasRef}
         getFrameCount={getFrameCount}
         getTotalBytes={getTotalBytes}
+        extra={host.statsExtra}
         positionClassName="left-1 top-[calc(env(safe-area-inset-top,0px)+2.75rem)]"
       />
     </div>

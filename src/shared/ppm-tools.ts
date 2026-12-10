@@ -16,6 +16,8 @@ import { SESSION_SCHEDULE_TOOLS } from "./session-schedule-tools.ts";
 import { VAULT_TOOLS } from "./vault.ts";
 import { PPM_TASK_TOOLS } from "./ppm-task-tools.ts";
 import { CARD_TOOLS } from "./card-withdraw.ts";
+import { CHAT_MODE_TOOLS } from "./chat-mode-tool.ts";
+import { MEMORY_WAIT_TOOLS } from "./memory-wait-tool.ts";
 import { SPEC_TOOLS } from "./spec-tools.ts";
 import { answerFromSwitches, featureIntroOfTool } from "./feature-intros.ts";
 
@@ -37,7 +39,7 @@ export const TAB_TOOLS = [
 export const SESSION_TOOLS = [...SESSION_COLLAB_TOOLS, ...SESSION_SCHEDULE_TOOLS] as const;
 /** What `/api/specs-mcp` serves: Spec mode's steps (submit a document, start and finish tasks, test runs). */
 export const SPEC_MODE_TOOLS = SPEC_TOOLS;
-export const PPM_TOOLS = [...TAB_TOOLS, ...DB_TOOLS, ...SESSION_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...CARD_TOOLS, ...SPEC_MODE_TOOLS] as const;
+export const PPM_TOOLS = [...TAB_TOOLS, ...DB_TOOLS, ...SESSION_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...CARD_TOOLS, ...CHAT_MODE_TOOLS, ...MEMORY_WAIT_TOOLS, ...SPEC_MODE_TOOLS] as const;
 /** The two the single switch before these (`tab_tools`) turned on and off. */
 const LEGACY_TAB_TOOLS: readonly string[] = [OPEN_FILE_TOOL, OPEN_PREVIEW_TOOL];
 export type PpmTool = (typeof PPM_TOOLS)[number];

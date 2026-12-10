@@ -24,7 +24,7 @@ export const LAYER_KIND_NAME: Record<OrgRuleScopeKind, string> = {
 
 export const CHANGE_LABEL: Record<OrgRuleChange, string> = {
   user_edit: "Edited by you",
-  ai_added: "Line added by an AI",
+  ai_added: "Changed by an AI",
   ai_proposed: "Change proposed by an AI",
   approved: "Change approved",
   declined: "Change kept out",

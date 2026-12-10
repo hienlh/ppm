@@ -16,13 +16,14 @@
  * `matchesRule` decides again, for every request, everything `approvalPatternFor` decided when the
  * rule was made: a rule for `git status` never approves `git status && rm -rf x`.
  */
+import { HARD_LIMIT_LABELS, isWaivableHardLimit, type HardLimitCategory } from "./hard-limit-category.ts";
 import {
   COMMAND_JOINERS, DENIED_COMMANDS, DENIED_FLAGS, DENIED_GIT_FLAGS, DENIED_GIT_SUBCOMMANDS, DENIED_MCP_WORDS,
   DENIED_COMMAND_NAME_WORDS, DENIED_PACKAGE_SUBCOMMANDS, DENIED_PATH_PARTS, DENIED_TOOLS, IN_PLACE_EDITORS, IN_PLACE_FLAG,
   INLINE_CODE_FLAGS, INTERPRETERS, PACKAGE_MANAGERS, REMEMBERABLE_TOOLS, SUBCOMMAND_TOOLS,
 } from "./remembered-approval-denylist.ts";
 
-export const APPROVAL_RULE_KINDS = ["collab:create", "collab:pair_limit", "command", "file_edit", "tool", "mcp_tool"] as const;
+export const APPROVAL_RULE_KINDS = ["collab:create", "collab:pair_limit", "command", "file_edit", "tool", "mcp_tool", "hard_limit"] as const;
 export type ApprovalRuleKind = (typeof APPROVAL_RULE_KINDS)[number];
 
 /** A request as rememberable: what is stored and compared, and how it is named to the user. */
@@ -40,6 +41,12 @@ export interface ApprovalRequestShape {
   input: unknown;
   /** The project's folder: a file edit is remembered by its folder inside it. */
   projectPath: string;
+  /**
+   * The hard limits the request hits (Smart approvals). Such a request is remembered only as a
+   * `hard_limit` waiver for exactly these categories and this command or tool, never as an ordinary
+   * rule, and not at all when one of them is a message to other people.
+   */
+  hardLimits?: ReadonlyArray<{ category: HardLimitCategory }>;
 }
 
 /** The session tools' card (`ppm:session_collab`), named here to keep this module free of server code. */
@@ -47,11 +54,14 @@ const SESSION_COLLAB_TOOL = "ppm:session_collab";
 const SHELL_TOOLS = new Set(["Bash", "PowerShell", "Shell", "shell", "bash"]);
 const FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const MAX_PATTERN = 200;
+/** A waiver names its whole command or input, so it may be longer than an ordinary rule. */
+const MAX_WAIVER_PATTERN = 2000;
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
 /** The pattern a card's request can be remembered as; null when it can never be remembered. */
 export function approvalPatternFor(req: ApprovalRequestShape): ApprovalPattern | null {
+  if (req.hardLimits?.length) return hardLimitPattern(req);
   if (DENIED_TOOLS.has(req.tool)) return null;
   if (req.tool === SESSION_COLLAB_TOOL) return collabPattern(req.input);
   if (SHELL_TOOLS.has(req.tool)) return commandPattern(isObj(req.input) ? req.input.command : undefined);
@@ -73,13 +83,58 @@ export function matchesRule(rule: { kind: string; pattern: string }, req: Approv
   return now.pattern === rule.pattern;
 }
 
+/** Object keys in a fixed order, so the same input always reads the same. */
+function stableJson(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => stableJson(v, depth + 1));
+  return Object.fromEntries(Object.keys(value as Record<string, unknown>).sort()
+    .map((k) => [k, stableJson((value as Record<string, unknown>)[k], depth + 1)]));
+}
+
+/**
+ * A hard-limit waiver: these categories, for exactly this command or this tool call, in one project.
+ * The whole command and every argument are part of it: a waiver for `kubectl apply -f staging.yaml`
+ * must not cover `kubectl apply -f production.yaml`, nor one for `rm -rf /tmp/x` cover `rm -rf ~`.
+ * Compared exactly, so a waiver for production never covers a call that also deletes, and nothing
+ * waives a message to other people or a change to what an AI may do.
+ */
+function hardLimitPattern(req: ApprovalRequestShape): ApprovalPattern | null {
+  const categories = [...new Set((req.hardLimits ?? []).map((h) => h.category))].sort();
+  if (categories.length === 0 || categories.some((c) => !isWaivableHardLimit(c))) return null;
+  let base: string;
+  let shown: string;
+  if (SHELL_TOOLS.has(req.tool)) {
+    const command = isObj(req.input) && typeof req.input.command === "string" ? req.input.command.trim().replace(/[ \t]+/g, " ") : "";
+    if (!command) return null;
+    base = `${req.tool}:${command}`;
+    shown = command.length > 120 ? `${command.slice(0, 117)}...` : command;
+  } else {
+    if (req.tool === SESSION_COLLAB_TOOL || !req.tool) return null;
+    let args: string;
+    try {
+      args = JSON.stringify(stableJson(req.input ?? {}));
+    } catch {
+      return null;
+    }
+    base = `${req.tool}:${args}`;
+    shown = `${req.tool} with these exact arguments`;
+  }
+  const pattern = `${categories.join("+")}|${base}`;
+  if (pattern.length > MAX_WAIVER_PATTERN) return null;
+  const what = categories.map((c) => HARD_LIMIT_LABELS[c].toLowerCase()).join(" and ");
+  return { kind: "hard_limit", pattern, label: `Allow \`${shown}\` here, exactly as written, even though it counts as ${what}` };
+}
+
 function collabPattern(input: unknown): ApprovalPattern | null {
   if (!isObj(input)) return null;
   // The Assistant's own requests are answered one at a time, by design: never remembered.
   if (input.askedBy === "assistant") return null;
+  // A chat that would get more rights than the one asking for it is asked about every time.
+  if (input.kind === "create" && input.moreRightsThanCreator) return null;
   if (input.kind === "create") return { kind: "collab:create", pattern: "create", label: "Open a new chat in this project" };
   if (input.kind === "pair_limit") return { kind: "collab:pair_limit", pattern: "pair_limit", label: "Let two chats keep messaging each other" };
-  // An escalation (writing to a chat with more permissions), a message the Assistant sends, a schedule: never.
+  // An escalation (writing to a chat with more permissions), a message the Assistant sends, a schedule,
+  // a chat given a more permissive mode: never.
   return null;
 }
 

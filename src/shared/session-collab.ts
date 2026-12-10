@@ -14,6 +14,7 @@ import { SESSION_SCHEDULE_TOOLS } from "./session-schedule-tools.ts";
 import { VAULT_TOOLS } from "./vault.ts";
 import { PPM_TASK_TOOLS } from "./ppm-task-tools.ts";
 import { ORG_SESSION_TOOLS } from "./org-tools.ts";
+import { CHAT_MODE_TOOLS } from "./chat-mode-tool.ts";
 import { MANAGER_SPEC_TOOLS } from "./manager-approvals.ts";
 
 export const CREATE_SESSION_TOOL = "create_session";
@@ -38,7 +39,7 @@ export const REPORT_TO_ASSISTANT_TOOL = "report_to_assistant";
  * asked inside the tool) must not open a second "allow this tool" card on top.
  */
 export const SESSION_SERVER_TOOLS = [
-  ...SESSION_COLLAB_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS,
+  ...SESSION_COLLAB_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS, ...CHAT_MODE_TOOLS,
   ...MANAGER_SPEC_TOOLS,
 ] as const;
 
@@ -53,10 +54,13 @@ export const CODEX_SESSION_COLLAB_MCP_SERVER = "ppm_sessions";
  */
 export const SESSION_COLLAB_APPROVAL = "ppm:session_collab";
 
-export type SessionCollabApprovalKind = "create" | "pair_limit" | "escalation" | "message" | "schedule" | "org";
+export type SessionCollabApprovalKind = "create" | "pair_limit" | "escalation" | "message" | "schedule" | "org" | "mode";
 
-/** Where the mode a message or a new chat runs in came from, as a card states it. */
-export type SessionCollabModeSource = "running" | "stored" | "live" | "provider-default";
+/**
+ * Where the mode a message or a new chat runs in came from, as a card states it. `project-default`:
+ * the mode the chat's project starts its chats in (`chat-permission-mode.ts`).
+ */
+export type SessionCollabModeSource = "running" | "stored" | "live" | "project-default" | "provider-default";
 
 /**
  * Permission modes from least to most permissive, as PPM names them (`VALID_PERMISSION_MODES` in
@@ -111,6 +115,11 @@ export interface SessionCollabCreateApproval {
   manager?: true;
   /** The new chat is a Design chat for this existing design. */
   design?: { slug: string; title: string };
+  /**
+   * The new chat gets more rights than the chat asking for it (its project starts chats in a higher
+   * mode): the card says so, is answered once, and is never approved by a remembered rule.
+   */
+  moreRightsThanCreator?: { creatorMode: string };
 }
 
 /** Two sessions reached their limit of automatic messages; shown in the sending session. */
@@ -195,6 +204,26 @@ export interface SessionCollabBrowserApproval {
 }
 
 /**
+ * An AI (the PPM Assistant, or a manager chat for its own project) or the `ppm chat mode` command
+ * asks to give a chat a more permissive mode. Shown in the asking chat, or for the command in the
+ * chat being changed. The summary is built by the server from what it checked. Answered once or
+ * not at all; never by Full mode or a remembered rule.
+ */
+export interface SessionCollabModeApproval {
+  kind: "mode";
+  targetSessionId: string;
+  targetTitle: string;
+  projectName: string;
+  providerId: string;
+  /** The mode the chat runs in now, and the one asked for. */
+  fromMode: string;
+  toMode: string;
+  /** Who asked: the PPM Assistant, a manager chat, or the `ppm` command. */
+  askedBy: "assistant" | "manager" | "cli";
+  summary: ApprovalSummary;
+}
+
+/**
  * A project's manager chat asks, once, to manage the project's specs for the user: everything the
  * user can do in the Spec pane (`src/services/manager-approvals/`). Allowing it is kept for the
  * project until the user revokes it in Settings; it is never remembered as a rule.
@@ -205,6 +234,7 @@ export interface SessionCollabSpecManagerApproval {
 }
 
 export type SessionCollabApprovalInput =
+  | SessionCollabModeApproval
   | SessionCollabCreateApproval
   | SessionCollabPairLimitApproval
   | SessionCollabEscalationApproval
@@ -238,7 +268,7 @@ export const isSessionCollabAnswer = (value: unknown): value is SessionCollabAns
 export function sessionCollabApprovalInput(tool: string, input: unknown): SessionCollabApprovalInput | null {
   if (tool !== SESSION_COLLAB_APPROVAL || !input || typeof input !== "object") return null;
   const kind = (input as { kind?: unknown }).kind;
-  if (kind === "schedule" || kind === "org") {
+  if (kind === "schedule" || kind === "org" || kind === "mode") {
     const summary = (input as { summary?: unknown }).summary;
     return summary && typeof summary === "object" && typeof (summary as { headline?: unknown }).headline === "string"
       ? input as SessionCollabApprovalInput : null;
@@ -256,9 +286,11 @@ const ONCE_OR_DENY: readonly SessionCollabAnswer[] = ["allow_once", "deny"];
  * write into chats unasked from then on.
  */
 export function sessionCollabAnswersFor(card: SessionCollabApprovalKind | SessionCollabApprovalInput): readonly SessionCollabAnswer[] {
-  if (typeof card === "string") return card === "pair_limit" || card === "message" || card === "schedule" || card === "org" ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
-  if (card.kind === "pair_limit" || card.kind === "message" || card.kind === "schedule" || card.kind === "org" || card.kind === "spec_manager") return ONCE_OR_DENY;
-  return card.kind === "create" && card.askedBy === "assistant" ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
+  if (typeof card === "string") {
+    return card === "pair_limit" || card === "message" || card === "schedule" || card === "org" || card === "mode" ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
+  }
+  if (card.kind === "pair_limit" || card.kind === "message" || card.kind === "schedule" || card.kind === "org" || card.kind === "mode" || card.kind === "spec_manager") return ONCE_OR_DENY;
+  return card.kind === "create" && (card.askedBy === "assistant" || !!card.moreRightsThanCreator) ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
 }
 
 // ── Delivery rules ────────────────────────────────────────────────────────

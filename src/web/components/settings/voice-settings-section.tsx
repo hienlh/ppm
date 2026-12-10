@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { useSettingsStore, type VoiceEngine } from "@/stores/settings-store";
 import { RunInTerminalButton } from "./run-in-terminal-button";
 import { VoiceMessageSettings } from "./voice-message-settings";
+import { VoiceReplySettings } from "./voice-reply-settings";
 import { WhisperBuildChoice, WhisperGpuPanel } from "./whisper-gpu-settings";
 import { WhisperTestPanel } from "./whisper-test-panel";
 import type { InstallJob, SpeechStatus, WhisperBuild } from "./whisper-status-types";
@@ -143,6 +144,8 @@ export function VoiceSettingsSection() {
   return (
     <div className="space-y-6">
       <VoiceMessageSettings onEnabledChange={setVoiceMessagesOn} />
+      {/* Replies answer voice messages: without them there is nothing to answer. */}
+      {voiceMessagesOn && <VoiceReplySettings />}
 
       {!voiceMessagesOn && (
       <section className="space-y-3">
