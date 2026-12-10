@@ -3,7 +3,8 @@
  * database, the editor's read rules, the `/ws/global` broker, PPM's link for a phone and the
  * Assistant's Telegram bot. Loaded on the first call, so the endpoint's module stays light.
  */
-import { getSessionProjectPath, getSessionProvider, getSessionTitle, resolveMigratedSession } from "../db.service.ts";
+import { getSessionProjectPath, getSessionProvider, resolveMigratedSession } from "../db.service.ts";
+import { sessionDisplayTitle } from "../session-display-title.ts";
 import { managerChats } from "../assistant-managers/manager-chats.service.ts";
 import { notificationLink } from "../notification-link.ts";
 import { resolveTabTarget } from "../tab-tools-mcp/tab-target.ts";
@@ -24,7 +25,7 @@ export const liveOpenForUserEnv: OpenForUserEnv = {
     const sessionId = resolveMigratedSession(id);
     const projectPath = getSessionProjectPath(sessionId);
     if (!projectPath) return null;
-    return { sessionId, projectPath, providerId: getSessionProvider(sessionId) ?? "claude", title: getSessionTitle(sessionId)?.trim() || "Chat" };
+    return { sessionId, projectPath, providerId: getSessionProvider(sessionId) ?? "claude", title: sessionDisplayTitle(sessionId) || "Chat" };
   },
   resolveFile: (path, binding) => resolveTabTarget(path, binding),
   openInBrowser: (clientId, request) => userOpenBroker.open(clientId, request),

@@ -3,6 +3,7 @@
  * chat the report named before the chat working on its task, never the manager's own chat, never
  * a chat of another project, and nothing for a card that names neither.
  */
+import "../../test-setup.ts";
 import { describe, expect, it } from "bun:test";
 import { resolveCardOpenChat, type CardOpenChatEnv } from "../../../src/services/assistant-cards/card-open-chat.ts";
 import { pickCardOpenChat, type AssistantCardKind, type AssistantCardPayload } from "../../../src/shared/assistant-cards.ts";

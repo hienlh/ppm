@@ -77,7 +77,7 @@ describe("question card: the chat's own form", () => {
     await typeInto(other(), "  Neither: split it in two PRs  ");
     expect(option(2).getAttribute("aria-pressed")).toBe("false");
     await click(button("Submit"));
-    expect(posts).toEqual([{ url: "/api/assistant/cards/22222222-2222-2222-2222-222222222222/answer", body: { answersById: { q1: ["Neither: split it in two PRs"] } } }]);
+    expect(posts).toEqual([{ url: "/api/assistant/cards/22222222-2222-2222-2222-222222222222/answer", body: { answersById: { q1: ["Neither: split it in two PRs"] }, clientId: expect.any(String) } }]);
   });
 
   it("several questions: tabs, several choices, Other on a several-choice question, and a question with no options", async () => {
@@ -92,7 +92,7 @@ describe("question card: the chat's own form", () => {
     expect(view.container.textContent).toContain("Release note?");
     await typeInto(other(), "Fixes the login loop.");
     await click(button("Submit"));
-    expect(posts[0]!.body).toEqual({ answersById: { q1: ["unit", "e2e"], q2: ["Fixes the login loop."] } });
+    expect(posts[0]!.body).toEqual({ answersById: { q1: ["unit", "e2e"], q2: ["Fixes the login loop."] }, clientId: expect.any(String) });
   });
 
   it("Skip declines the question, as Skip in the chat does", async () => {
@@ -100,7 +100,7 @@ describe("question card: the chat's own form", () => {
       { id: "q1", question: "Ship?", multiSelect: false, allowsFreeText: true, options: [{ label: "Yes" }] },
     ])} />);
     await click(button("Skip"));
-    expect(posts[0]!.body).toEqual({ decision: "deny" });
+    expect(posts[0]!.body).toEqual({ decision: "deny", clientId: expect.any(String) });
   });
 
   it("gives no Other to a question that takes no typed text, and leaves a secret to the chat", async () => {

@@ -43,7 +43,7 @@ describe("assistant cards", () => {
     expect(buttons()).toEqual(["Allow", "Deny", "Open chat"]);
     expect(view.container.querySelector("[data-card-command]")?.textContent).toBe("npm publish");
     await click([...view.container.querySelectorAll("button")].find((b) => b.textContent?.includes("Allow"))!);
-    expect(posts).toEqual([{ url: "/api/assistant/cards/11111111-1111-1111-1111-111111111111/answer", body: { decision: "allow" } }]);
+    expect(posts).toEqual([{ url: "/api/assistant/cards/11111111-1111-1111-1111-111111111111/answer", body: { decision: "allow", clientId: expect.any(String) } }]);
     await view.unmount();
     view = await mount(<AssistantCard card={base({ kind: "approval", payload: { requestId: "r", deciding: { ...deciding, complete: false, incompleteReason: "Cut short." } } })} />);
     expect(buttons()).toEqual(["Deny", "Open chat"]);
@@ -119,7 +119,8 @@ describe("assistant cards", () => {
     await click(tiles[1]!);
     expect(posts).toEqual([]);
     await click(submit());
-    expect(posts[0]!.body).toEqual({ answersById: { q1: ["No"] } });
+    // The tab's id goes along: a manager's `open_for_user` opens on the tab its card was answered from.
+    expect(posts[0]!.body).toEqual({ answersById: { q1: ["No"] }, clientId: expect.any(String) });
   });
 
   it("answers every question of a card together, several choices where allowed", async () => {
@@ -138,7 +139,7 @@ describe("assistant cards", () => {
     await click(tile(2));
     expect(submit().textContent).toBe("Submit ✓");
     await click(submit());
-    expect(posts[0]!.body).toEqual({ answersById: { q1: ["Merge, off by default (Recommended)"], q2: ["#88", "#93"] } });
+    expect(posts[0]!.body).toEqual({ answersById: { q1: ["Merge, off by default (Recommended)"], q2: ["#88", "#93"] }, clientId: expect.any(String) });
   });
 
   it("folds long text only once it is measured longer than the fold, behind Show more", async () => {

@@ -23,6 +23,7 @@ mock.module("../../../src/web/components/assistant/open-manager-chat", () => ({
   },
 }));
 const { CardWorkingChat, workingChatCaption } = await import("../../../src/web/components/assistant/cards/card-working-chat");
+const { AssistantBackBar } = await import("../../../src/web/components/assistant/assistant-back-button");
 
 let view: Mounted | null = null;
 afterEach(async () => { await view?.unmount(); view = null; opened.length = 0; });
@@ -58,5 +59,16 @@ describe("CardWorkingChat", () => {
     expect(cls).toContain("h-7");
     expect(cls).toContain("max-md:h-[26px]");
     expect(cls).not.toMatch(/min-h-11|h-11/);
+  });
+});
+
+describe("the back bar of a chat a phone opened from a card", () => {
+  const returnTo = { kind: "assistant", project: null };
+  it("names the chat a card opened, and the manager chat as the manager", async () => {
+    view = await mount(<AssistantBackBar tabId="t1" metadata={{ projectName: "ppm", returnTo, returnTitle: "Fix the login" }} />);
+    expect(document.querySelector("[data-assistant-back-title]")?.textContent).toBe("Fix the login");
+    await view.unmount();
+    view = await mount(<AssistantBackBar tabId="t2" metadata={{ projectName: "ppm", returnTo }} />);
+    expect(document.querySelector("[data-assistant-back-title]")?.textContent).toBe("ppm · Manager");
   });
 });

@@ -5,7 +5,8 @@
  * that chat, and a renamed chat shows its new title. Only a chat of the card's own project counts:
  * a session id stored on a card is never a way into another project.
  */
-import { getSessionProjectPath, getSessionProvider, getSessionTitle, resolveMigratedSession } from "../db.service.ts";
+import { getSessionProjectPath, getSessionProvider, resolveMigratedSession } from "../db.service.ts";
+import { sessionDisplayTitle } from "../session-display-title.ts";
 import { projectKey as keyOf } from "../project-name-for-path.ts";
 import { getTask } from "../ppm-tasks/ppm-tasks-read.ts";
 import { pickCardOpenChat, type CardOpenChat } from "../../shared/assistant-cards.ts";
@@ -30,7 +31,7 @@ export const liveCardOpenChatEnv: CardOpenChatEnv = {
     return {
       sessionId, projectKey: keyOf(path),
       providerId: getSessionProvider(sessionId) ?? DEFAULT_PROVIDER,
-      title: getSessionTitle(sessionId)?.trim() || "Chat",
+      title: sessionDisplayTitle(sessionId) || "Chat",
     };
   },
   task(id) {
