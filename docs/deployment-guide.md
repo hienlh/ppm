@@ -614,6 +614,14 @@ Exit codes: **75** npm still does not show the version, **69** the last registry
 reach npm (the publish may be fine). Both leave no tag and no GitHub release, and both are
 finished with `--resume-from=npm`.
 
+To check a change to `release.sh` without releasing anything, run
+`bun test tests/integration/release-script-harness.test.ts` (about 30 s; needs Git Bash on
+Windows). It runs the real script in a scratch repository whose `origin` is a scratch bare
+repository, with stand-ins for npm, gh, the build steps, minisign and zip
+(`tests/fixtures/release-harness/fake-bin/`), through the four cases above: visible at once,
+visible after a few checks, still validating at the deadline, and a 409 on the same or another
+commit.
+
 ### Binary targets & artifact names
 
 | bun `--target` | Artifact | Installer archive |

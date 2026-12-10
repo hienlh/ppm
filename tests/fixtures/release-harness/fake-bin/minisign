@@ -1,0 +1,4 @@
+#!/bin/bash
+# Stand-in minisign for the release.sh harness: the reused viewer signature "verifies".
+echo "minisign $*" >> "${HARNESS_STATE:?}/calls"
+exit 0
