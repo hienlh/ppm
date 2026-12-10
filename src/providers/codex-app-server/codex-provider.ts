@@ -828,7 +828,17 @@ export class CodexAppServerProvider implements AIProvider {
     live.modeStop = { mode, sent: live.modeStop?.sent ?? false };
     log.info(`session=${live.threadId} permission mode is now ${mode}; stopping the running turn at a safe point`);
     this.stopAtSafePoint(live);
-    return { ok: true, takesEffect: "safe_point" };
+    if (live.modeStop?.sent) return { ok: true, takesEffect: "safe_point" };
+    // A spawned agent holds the safe point back for as long as it runs: interrupting the turn could
+    // cut the agent's own command. Said as it is, to the caller and on the chat's status line.
+    const agentRunning = [...(live.runningTools ?? [])].some((id) => id.startsWith("subagent-"));
+    if (agentRunning) {
+      live.channel.push({
+        type: "status_update", phase: "switching",
+        message: "The new mode applies once the running agent finishes; until then this turn keeps its old mode.",
+      });
+    }
+    return { ok: true, takesEffect: "safe_point", ...(agentRunning ? { waitingFor: "agent" as const } : {}) };
   }
 
   /** Interrupt the running turn for a new mode once no tool call runs (`atSafePoint`). */
@@ -867,6 +877,8 @@ export class CodexAppServerProvider implements AIProvider {
     }
     const queued = live.pendingTurns.length > 0;
     this.endTurn(live);
+    // The old policy is gone with the turn that kept it, whichever way that turn ended.
+    if (stop) live.channel.push({ type: "mode_applied", mode: stop.mode });
     if (stop?.sent && !queued) live.channel.push({ type: "mode_continue", mode: stop.mode });
   }
 

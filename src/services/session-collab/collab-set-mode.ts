@@ -42,11 +42,14 @@ export function sessionSetModeToolDefinition() {
 /**
  * When the change applies, for the caller: `now` (the running CLI took it: its next step runs in
  * it), `after_pause` (the running turn stops between two steps and PPM continues the chat in it),
+ * `after_agent` (a Codex chat runs a spawned agent: the turn keeps its old mode until the agent
+ * finishes, then pauses and goes on in the new one),
  * `next_message` (nothing was running, or an idle session was restarted), `next_turn` (it could not
  * switch live, so the running turn finishes in the old mode).
  */
-function takesEffect(result: { restart: string; live?: string }): "now" | "after_pause" | "next_message" | "next_turn" {
+function takesEffect(result: { restart: string; live?: string; waitingFor?: string }): "now" | "after_pause" | "after_agent" | "next_message" | "next_turn" {
   if (result.live === "next_tool_call") return "now";
+  if (result.live === "safe_point" && result.waitingFor === "agent") return "after_agent";
   if (result.live === "safe_point") return "after_pause";
   return result.restart === "after-turn" ? "next_turn" : "next_message";
 }

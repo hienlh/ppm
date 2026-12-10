@@ -282,9 +282,11 @@ describe("session_set_mode", () => {
   });
 
   it("tells the caller when the change applies", async () => {
-    for (const [live, expected] of [["next_tool_call", "now"], ["safe_point", "after_pause"], [undefined, "next_message"]] as const) {
+    for (const [live, waitingFor, expected] of [
+      ["next_tool_call", undefined, "now"], ["safe_point", undefined, "after_pause"], ["safe_point", "agent", "after_agent"], [undefined, undefined, "next_message"],
+    ] as const) {
       const w = world({ workerMode: "bypassPermissions" });
-      w.deps.change.apply = (id: string, mode: string) => ({ sessionId: id, restart: "none" as const, ...(live ? { live } : {}), mode });
+      w.deps.change.apply = (id: string) => ({ sessionId: id, restart: "none" as const, ...(live ? { live } : {}), ...(waitingFor ? { waitingFor } : {}) });
       const r = await sessionSetModeTool(w.env, w.callerOf(MANAGER), { session_id: WORKER, mode: "plan" }, signal(), w.deps);
       expect(JSON.parse(textOf(r)).takes_effect).toBe(expected);
     }

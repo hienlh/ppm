@@ -58,6 +58,7 @@ describe("changing a live codex chat's mode", () => {
   it("idle: the next turn starts in the new policy", async () => {
     const p: any = new CodexAppServerProvider();
     const { live, sent } = makeLive(p, "idle");
+    p.respawnOn = async () => {};
     expect(await p.setLivePermissionMode("idle", "bypassPermissions")).toEqual({ ok: true, takesEffect: "next_turn" });
     p.startTurn(live, "go on");
     await tick();
@@ -69,6 +70,7 @@ describe("changing a live codex chat's mode", () => {
   it("waits for a running command to finish, then stops the turn and asks the chat to go on", async () => {
     const p: any = new CodexAppServerProvider();
     const { live, sent, pushed } = await runningTurn(p, "busy");
+    p.respawnOn = async () => {};
     startCommand(p, live, "cmd-1");
 
     expect(await p.setLivePermissionMode("busy", "bypassPermissions")).toEqual({ ok: true, takesEffect: "safe_point" });
@@ -134,6 +136,41 @@ describe("changing a live codex chat's mode", () => {
     notify(p, live, "turn/completed", { turn: { id: "turn-1", status: "completed" } });
     await tick();
     expect(interrupts(sent)).toEqual([]);
+    expect(pushed.some((e) => e.type === "mode_continue")).toBe(false);
+    p.cleanupAll();
+  });
+
+  it("while a spawned agent runs, says the mode waits for it, and stops only once it is done", async () => {
+    const p: any = new CodexAppServerProvider();
+    const { live, sent, pushed } = await runningTurn(p, "agent", "bypassPermissions");
+    p.respawnOn = async () => {};
+    const agent = (kind: string) => ({ type: "subAgentActivity", id: `item-${kind}`, agentThreadId: "child-1", agentPath: "researcher", kind });
+    notify(p, live, "item/started", { item: agent("started") });
+
+    expect(await p.setLivePermissionMode("agent", "default")).toEqual({ ok: true, takesEffect: "safe_point", waitingFor: "agent" });
+    // Nothing is cut while the agent works, and the chat is told the turn keeps its old mode.
+    expect(interrupts(sent)).toEqual([]);
+    expect(pushed.find((e) => e.type === "status_update")?.message).toContain("once the running agent finishes");
+    expect(pushed.some((e) => e.type === "mode_applied")).toBe(false);
+
+    notify(p, live, "item/completed", { item: agent("completed") });
+    expect(interrupts(sent)).toHaveLength(1);
+    notify(p, live, "turn/completed", { turn: { id: "turn-1", status: "interrupted" } });
+    await tick();
+    const types = pushed.map((e) => e.type);
+    expect(types.indexOf("mode_applied")).toBeGreaterThan(types.lastIndexOf("done"));
+    expect(types.indexOf("mode_continue")).toBeGreaterThan(types.indexOf("mode_applied"));
+    p.cleanupAll();
+  });
+
+  it("puts the mode in force when the turn ends by itself before any safe point", async () => {
+    const p: any = new CodexAppServerProvider();
+    const { live, pushed } = await runningTurn(p, "self-ended");
+    startCommand(p, live, "cmd-9");
+    await p.setLivePermissionMode("self-ended", "default");
+    notify(p, live, "turn/completed", { turn: { id: "turn-1", status: "completed" } });
+    await tick();
+    expect(pushed.filter((e) => e.type === "mode_applied")).toEqual([{ type: "mode_applied", mode: "default" }]);
     expect(pushed.some((e) => e.type === "mode_continue")).toBe(false);
     p.cleanupAll();
   });

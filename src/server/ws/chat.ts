@@ -2155,6 +2155,11 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
         }
         continue;
       }
+      // The turn that kept the old policy is over: what Smart approvals read is the new mode now.
+      if (evType === "mode_applied") {
+        if (entry.liveMode !== undefined) entry.liveMode = String((ev as { mode?: unknown }).mode ?? entry.liveMode);
+        continue;
+      }
       // The provider stopped the turn at a safe point for a new mode: the chat goes on in it.
       if (evType === "mode_continue") {
         void continueAfterModeChange(sessionId, String((ev as { mode?: unknown }).mode ?? ""));
@@ -3498,6 +3503,8 @@ export interface AppliedChatMode {
   restart: "none" | "now" | "after-turn";
   /** Set when the running subprocess took the mode without a restart (`LiveModeSwitch`). */
   live?: "next_tool_call" | "safe_point" | "next_turn";
+  /** With `safe_point`: a spawned agent runs, and the turn keeps its old mode until it finishes. */
+  waitingFor?: "agent";
 }
 
 /**
@@ -3515,8 +3522,9 @@ async function followModeLive(id: string, entry: SessionEntry, mode: string): Pr
   if (!provider?.setLivePermissionMode || !provider.hasStreamingSession?.(id)) return null;
   const switched = await provider.setLivePermissionMode(id, mode);
   if (!switched.ok) return switched;
-  // Only while the same subprocess still runs: one that ended meanwhile took no mode.
-  if (entry.liveMode !== undefined) entry.liveMode = mode;
+  // Only while the same subprocess still runs: one that ended meanwhile took no mode. A provider
+  // that stops the turn first keeps the old policy until then, and says when it is gone (`mode_applied`).
+  if (entry.liveMode !== undefined && switched.takesEffect !== "safe_point") entry.liveMode = mode;
   if (entry.restartWhy?.reason === "permission_mode") {
     // An earlier change that could not go live was waiting for an idle moment; this one did.
     entry.bindingRestartPending = false;
@@ -3543,7 +3551,7 @@ export async function applyChatPermissionMode(sessionId: string, mode: string): 
   const provider = providerRegistry.get(entry.providerId);
   if (!provider?.hasStreamingSession?.(id) || entry.liveMode === mode) return { sessionId: id, restart: "none" };
   const switched = await followModeLive(id, entry, mode);
-  if (switched?.ok) return { sessionId: id, restart: "none", live: switched.takesEffect };
+  if (switched?.ok) return { sessionId: id, restart: "none", live: switched.takesEffect, ...(switched.waitingFor ? { waitingFor: switched.waitingFor } : {}) };
   // The subprocess may have ended while the switch was tried: then the next turn starts in the mode.
   if (!provider.hasStreamingSession?.(id) || entry.liveMode === undefined) return { sessionId: id, restart: "none" };
   entry.bindingRestartPending = true;

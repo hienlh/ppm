@@ -60,6 +60,8 @@ export interface AppliedMode {
   restart: "none" | "now" | "after-turn";
   /** The running subprocess took it without a restart: from its next tool call, or after a pause between two. */
   live?: "next_tool_call" | "safe_point" | "next_turn";
+  /** With `safe_point`: a spawned agent runs, so the turn keeps its old mode until the agent finishes. */
+  waitingFor?: "agent";
 }
 
 export interface ChatModeChangeRequest {
@@ -81,6 +83,7 @@ export type ChatModeChangeResult =
     allowedBy: "none" | "card" | "project";
     restart: "none" | "now" | "after-turn";
     live?: "next_tool_call" | "safe_point" | "next_turn";
+    waitingFor?: "agent";
   }
   | { ok: false; refusal: "assistant_session" | "bound" | "not_allowed"; message: string; from?: string; to?: string };
 
@@ -155,6 +158,7 @@ export async function changeChatMode(env: ChatModeChangeEnv, req: ChatModeChange
   return {
     ok: true, changed: true, sessionId: applied.sessionId, from, to: mode, raised, allowedBy, restart: applied.restart,
     ...(applied.live ? { live: applied.live } : {}),
+    ...(applied.waitingFor ? { waitingFor: applied.waitingFor } : {}),
   };
 }
 
@@ -164,8 +168,10 @@ export function describeModeChange(result: ChatModeChangeResult, title: string):
   if (!result.changed) return `"${title}" already runs in ${label(result.mode)}; nothing changed.`;
   const when = result.live === "next_tool_call"
     ? "It applies at once: the chat's next step, in the running turn too, runs in the new mode."
-    : result.live === "safe_point"
-      ? "It applies at once: the running turn stops between two steps (never mid-command) and PPM continues the chat in the new mode."
+    : result.live === "safe_point" && result.waitingFor === "agent"
+      ? "The chat is running an agent: its turn keeps the old mode until the agent finishes, then stops and PPM continues the chat in the new mode."
+      : result.live === "safe_point"
+      ? "It applies at once: the running turn stops between two steps, once no command is running, and PPM continues the chat in the new mode."
       : result.restart === "after-turn"
         ? "Its running turn finishes in the old mode; the new one applies from its next turn."
         : result.restart === "now"

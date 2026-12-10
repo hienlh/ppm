@@ -226,6 +226,7 @@ function setMode(ctx: PpmToolContext): PpmToolSummary {
     // steps first; the fallback waits for the running turn to end.
     ...(ctx.ok && answer?.takes_effect === "next_turn" ? { badge: "next turn" } : {}),
     ...(ctx.ok && answer?.takes_effect === "after_pause" ? { badge: "after a pause" } : {}),
+    ...(ctx.ok && answer?.takes_effect === "after_agent" ? { badge: "after its agent" } : {}),
     ...session,
   };
 }

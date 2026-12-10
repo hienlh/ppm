@@ -145,13 +145,16 @@ it("a turn stopped at a safe point goes on with PPM's continue, in the new mode"
   provider.answer = "safe_point";
   const { id, tab } = await runningChat("acceptEdits");
   expect((await applyChatPermissionMode(id, "bypassPermissions")).live).toBe("safe_point");
+  // Until the turn that keeps the old policy is over, what the chat's approvals read is the old mode.
+  expect(chatTargetMode(id, provider.id).mode).toBe("acceptEdits");
   // The provider stops the turn between two tool calls, then asks for the continue.
-  provider.emit(id, { type: "done", sessionId: id }, { type: "mode_continue", mode: "bypassPermissions" });
+  provider.emit(id, { type: "done", sessionId: id }, { type: "mode_applied", mode: "bypassPermissions" }, { type: "mode_continue", mode: "bypassPermissions" });
   const text = modeChangeContinueMessage("bypassPermissions");
   await until(() => provider.pushes.includes(text), "the continue");
   expect(text).toContain("Bypass permissions");
   // Every device draws it, as a message from PPM rather than one any of them typed.
   await until(() => tab.messages.some((m) => m.type === "user_message" && m.content === text), "the continue's echo");
+  expect(chatTargetMode(id, provider.id).mode).toBe("bypassPermissions");
   expect(tab.messages.some((m) => m.type === "mode_continue")).toBe(false);
   provider.emit(id, { type: "done", sessionId: id });
 });

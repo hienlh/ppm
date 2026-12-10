@@ -160,7 +160,14 @@ export interface WatchEventNotice {
  * per turn). `next_turn`: nothing was running; the next turn starts in it.
  */
 export type LiveModeSwitch =
-  | { ok: true; takesEffect: "next_tool_call" | "safe_point" | "next_turn" }
+  | {
+    ok: true; takesEffect: "next_tool_call" | "safe_point" | "next_turn";
+    /**
+     * `safe_point` only: a spawned agent is running, so no safe point comes until it finishes, and
+     * the turn keeps its old policy until then (an interrupt could cut the agent's own command).
+     */
+    waitingFor?: "agent";
+  }
   | { ok: false; reason: string };
 
 export interface AIProvider {
@@ -589,6 +596,11 @@ export type ChatEvent =
    * stopped for a new permission mode before the call ran — so the chat takes the card away.
    */
   | { type: "approval_withdrawn"; requestId: string }
+  /**
+   * A `safe_point` mode is now in force: the turn that kept the old policy is over (stopped for the
+   * mode, or ended by itself first). Until this the chat's live mode stays the old one.
+   */
+  | { type: "mode_applied"; mode: string }
   | { type: "team_detected"; teamName: string }
   | { type: "team_updated"; teamName: string; team: unknown }
   | { type: "team_inbox"; teamName: string; agent: string; messages: unknown[] }
