@@ -2773,6 +2773,7 @@ dependencies = [
  "icu_normalizer",
  "ignore",
  "jiff",
+ "libc",
  "lol_html",
  "markup5ever_rcdom",
  "md5",
