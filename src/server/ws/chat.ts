@@ -3882,10 +3882,8 @@ async function handOffToSession(sessionId: string, entry: SessionEntry, content:
     // A tab that sends no id (an older bundle) must not inherit the previous sender's.
     entry.lastSenderClientId = opts.sender.data.clientId;
     // The user wrote from this tab: a manager's `open_for_user` opens there (and nowhere, for a tab
-    // that sends no id, rather than on whichever device wrote before).
-    const clientId = opts.sender.data.clientId;
-    if (clientId) userDevices.note(sessionId, { kind: "browser", clientId, at: Date.now() });
-    else userDevices.forget(sessionId);
+    // that sends no id). A script schedule's loopback socket is not the user and changes nothing.
+    userDevices.fromChatSocket(sessionId, opts.sender.data, Date.now());
   } else {
     // The user is not at any PPM screen for this turn (Telegram, a watch, another session's AI):
     // the UI tools must answer "no device" rather than drive the screen the user last typed on,
@@ -4570,7 +4568,7 @@ export const chatWebSocket = {
       };
       const outcome = answerApprovalCore(sessionId, entry, requestId, answer, "ws");
       // A person answering the chat's own card from this tab: a manager's `open_for_user` opens here.
-      if (outcome === "answered" && !ws.data.origin && !ws.data.nonViewer) userDevices.answeredFromTab(sessionId, ws.data.clientId, Date.now());
+      if (outcome === "answered") userDevices.fromChatSocket(sessionId, ws.data, Date.now());
       if (outcome === "stale") {
         const stale: ApprovalStaleMessage = { type: "approval_stale", requestId, message: APPROVAL_NO_LONGER_VALID_MESSAGE };
         try { ws.send(JSON.stringify(stale)); } catch { /* socket gone */ }

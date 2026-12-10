@@ -50,6 +50,16 @@ export function createUserDeviceRegistry(freshMs = USER_DEVICE_FRESH_MS) {
       if (clientId) note(sessionId, { kind: "browser", clientId, at });
       else forget(sessionId);
     },
+    /**
+     * A chat socket sent the user's words or answered the chat's card. Only a person's tab counts:
+     * a loopback socket a program opened (a script schedule's `ai.chat`, the `ppm` CLI) carries an
+     * `origin` or is a non-viewer, and leaves the device as it was.
+     */
+    fromChatSocket(sessionId: string, socket: { clientId?: string; origin?: unknown; nonViewer?: boolean }, at: number): void {
+      if (socket.origin || socket.nonViewer) return;
+      if (socket.clientId) note(sessionId, { kind: "browser", clientId: socket.clientId, at });
+      else forget(sessionId);
+    },
     /** The device the user spoke from, while it is still recent; null otherwise. */
     current(sessionId: string, now: number): UserDevice | null {
       const device = devices.get(sessionId);

@@ -176,6 +176,21 @@ describe("open_for_user", () => {
 });
 
 describe("the device the user answered from", () => {
+  it("is a person's chat socket, never a program's loopback socket", () => {
+    const reg = createUserDeviceRegistry();
+    reg.note("s", { kind: "browser", clientId: "tab-user-123456", at: 1 });
+    // A script schedule's `ai.chat` (origin) and the CLI's stop (non-viewer) change nothing.
+    reg.fromChatSocket("s", { origin: "scheduler" }, 2);
+    reg.fromChatSocket("s", { nonViewer: true, clientId: "cli-1234567890" }, 3);
+    expect(reg.current("s", 4)).toEqual({ kind: "browser", clientId: "tab-user-123456", at: 1 });
+    reg.fromChatSocket("s", { clientId: "tab-other-12345" }, 5);
+    expect(reg.current("s", 6)).toEqual({ kind: "browser", clientId: "tab-other-12345", at: 5 });
+    // A person's tab with no id: no device rather than the earlier one.
+    reg.fromChatSocket("s", {}, 7);
+    expect(reg.current("s", 8)).toBeNull();
+  });
+
+
   it("is the PPM tab or the Telegram chat of a card answer, and nothing for a tab with no id", () => {
     expect(deviceOfActor({ channel: "ppm", clientId: "tab-1234abcd" }, 5)).toEqual({ kind: "browser", clientId: "tab-1234abcd", at: 5 });
     expect(deviceOfActor({ channel: "telegram", telegramChatId: "42" }, 5)).toEqual({ kind: "telegram", chatId: "42", at: 5 });
