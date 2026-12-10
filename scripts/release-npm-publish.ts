@@ -4,6 +4,7 @@
  *
  *   bun scripts/release-npm-publish.ts publish-state <npm exit code> <logs dir>
  *   bun scripts/release-npm-publish.ts wait <package> <version> <timeout seconds> [interval seconds]
+ *     exits 0 once visible, 75 if npm still does not show it, 69 if the last check could not ask npm
  *
  * Why this exists: since late 2026 npm runs an automated review ("Validating") on a version after it
  * accepts the upload. Until the review ends — about 17 minutes for 0.27.0 — the version answers E404
@@ -164,6 +165,14 @@ const shellQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /** Exit code for "not visible yet": the registry may still be validating. EX_TEMPFAIL. */
 export const EXIT_NOT_VISIBLE = 75;
+/** Exit code when the last check could not reach an answer (network, auth): EX_UNAVAILABLE. */
+export const EXIT_UNREACHABLE = 69;
+
+/** How the `wait` command exits for a finished wait. */
+export function waitExitCode(result: WaitResult): number {
+  if (result.visible) return 0;
+  return result.lastError ? EXIT_UNREACHABLE : EXIT_NOT_VISIBLE;
+}
 
 if (import.meta.main) {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -201,7 +210,7 @@ if (import.meta.main) {
       log: (line) => console.log(line),
     });
     if (!result.visible && result.lastError) console.log(`  last registry error: ${result.lastError}`);
-    process.exit(result.visible ? 0 : EXIT_NOT_VISIBLE);
+    process.exit(waitExitCode(result));
   } else {
     console.error("usage: bun scripts/release-npm-publish.ts publish-state <code> <logs dir> | wait <package> <version> <timeout s> [interval s]");
     process.exit(64);

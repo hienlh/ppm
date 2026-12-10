@@ -76,11 +76,20 @@ done
 NPM_WAIT_MIN="${PPM_RELEASE_NPM_WAIT_MIN:-30}"
 NPM_WAIT_INTERVAL_S="${PPM_RELEASE_NPM_WAIT_INTERVAL_S:-30}"
 case "$NPM_WAIT_MIN$NPM_WAIT_INTERVAL_S" in *[!0-9]*|"") echo "✗ PPM_RELEASE_NPM_WAIT_MIN / _INTERVAL_S must be whole numbers" >&2; exit 64 ;; esac
+# Base 10 explicitly: bash reads "08" as a bad octal number and would stop the run after compiling.
+NPM_WAIT_MIN=$((10#$NPM_WAIT_MIN)); NPM_WAIT_INTERVAL_S=$((10#$NPM_WAIT_INTERVAL_S))
+[ "$NPM_WAIT_INTERVAL_S" -ge 1 ] || { echo "✗ PPM_RELEASE_NPM_WAIT_INTERVAL_S must be at least 1" >&2; exit 64; }
 RELEASE_LOG_ROOT="${PPM_RELEASE_LOG_DIR:-$HOME/.ppm-release-logs}"
+# Which commit this machine uploaded to npm for a version. npm keeps no commit (gitHead is empty), so
+# when npm later answers 409 "previously staged", this record is the only way to know the staged
+# upload is the commit about to be tagged. PPM_RELEASE_NPM_COMMIT=<full sha> confirms it by hand
+# when the upload came from another machine or an older script.
+npm_record_file() { echo "$RELEASE_LOG_ROOT/$VERSION/npm-submitted.env"; }
 # Written beside the archives so a resumed run can tell they are this release's. Its name matches
 # `dist/ppm-*` in .npmignore, so a resumed publish never ships it.
 ARCHIVES_MARKER="dist/ppm-release-archives.env"
-EXIT_NPM_STILL_VALIDATING=75
+EXIT_NPM_STILL_VALIDATING=75   # npm does not show the version yet (EX_TEMPFAIL)
+EXIT_NPM_UNREACHABLE=69        # the last registry check failed outright (EX_UNAVAILABLE)
 
 if [ -z "$VERSION" ]; then
   VERSION=$(node -p "require('./package.json').version")
@@ -164,11 +173,9 @@ if [ -n "$RESUME_FROM" ] && [ -n "$TAG_COMMIT" ]; then
 elif [ -n "$RESUME_FROM" ]; then
   # No tag yet: the commit an earlier run built from. It must be on origin (the tag will point at
   # it), but origin may have moved on since — other machines push while npm reviews.
-  case "$BRANCH" in
-    HEAD) refuse "HEAD is detached and $TAG does not exist — check out the branch the release was cut from." ;;
-    *) git merge-base --is-ancestor HEAD "origin/$BRANCH" 2>/dev/null || \
-         refuse "HEAD ${HEAD_COMMIT:0:9} is not on origin/$BRANCH — a resumed release tags the commit an earlier run built." ;;
-  esac
+  # HEAD may be detached here (a checkout of the commit npm holds), so any origin branch counts.
+  [ -n "$(git branch -r --contains HEAD 2>/dev/null)" ] || \
+    refuse "HEAD ${HEAD_COMMIT:0:9} is on no origin branch — a resumed release tags the commit an earlier run built and pushed."
 else
   case "$CHANNEL:$BRANCH" in
     *:main) ;;
@@ -200,7 +207,19 @@ GH_RELEASE_EXISTS=0
 if [ -n "$RESUME_FROM" ]; then
   if gh release view "$TAG" >/dev/null 2>&1; then
     GH_RELEASE_EXISTS=1
-    echo "  -> GitHub release $TAG exists: its binaries stay as they are"
+    # A resumed run leaves an existing release's binaries alone, so it must already be whole: a
+    # missing archive or SHA256SUMS breaks `ppm upgrade` on that platform, and a draft is invisible.
+    GH_ASSETS=$(gh release view "$TAG" --json assets -q '.assets[].name' 2>/dev/null || true)
+    GH_DRAFT=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null || true)
+    MISSING=""
+    for name in ppm-darwin-arm64.tar.gz ppm-darwin-x64.tar.gz ppm-linux-x64.tar.gz ppm-linux-arm64.tar.gz ppm-windows-x64.zip SHA256SUMS; do
+      printf '%s\n' "$GH_ASSETS" | grep -qxF "$name" || MISSING="$MISSING $name"
+    done
+    if [ -n "$MISSING" ] || [ "$GH_DRAFT" != "false" ]; then
+      refuse "GitHub release $TAG is $([ "$GH_DRAFT" != "false" ] && echo "a draft or unreadable" || echo "missing:$MISSING") — a resumed run never uploads binaries; finish that release by hand (or delete it and run a full release)."
+    else
+      echo "  -> GitHub release $TAG exists with every archive: its binaries stay as they are"
+    fi
   elif [ ! -f "$ARCHIVES_MARKER" ] || [ ! -s dist/SHA256SUMS ]; then
     refuse "no GitHub release $TAG and no packaged archives in dist/ — a resumed run never compiles; run a full release instead."
   else
@@ -301,9 +320,10 @@ else
     else
       echo "  [dry-run] would commit + push regenerated assets/skills and the viewer package to origin/$BRANCH if they changed"
     fi
-  elif [ -n "$RESUME_FROM" ] && [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-    git status --short --untracked-files=no >&2
-    fail "rebuilding changed tracked files (above): npm would ship something $([ -n "$TAG_COMMIT" ] && echo "$TAG" || echo "${HEAD_COMMIT:0:9}") does not hold. A resumed release never commits — investigate first."
+  elif [ -n "$RESUME_FROM" ] && [ -n "$(git status --porcelain --untracked-files=no; git status --porcelain assets/skills native/ppm-console-host/ui)" ]; then
+    # Tracked changes anywhere, and new files too in the generated folders: npm would ship them.
+    { git status --short --untracked-files=no; git status --short assets/skills native/ppm-console-host/ui; } >&2
+    fail "rebuilding changed files (above): npm would ship something $([ -n "$TAG_COMMIT" ] && echo "$TAG" || echo "${HEAD_COMMIT:0:9}") does not hold. A resumed release never commits — investigate first."
   elif [ -n "$(git status --porcelain assets/skills native/ppm-console-host/ui native/ppm-console-host/ui-release.json native/ppm-console-host/ui-release.minisig)" ]; then
     echo "  -> skill assets changed — committing"
     # `-A` on the viewer package: a rebuild removes the old hashed files as well as adding new ones.
@@ -337,18 +357,42 @@ else
   npm publish --access public --ignore-scripts --tag "$DIST_TAG" --logs-dir "$PUBLISH_LOG_DIR" --logs-max=1000
   NPM_CODE=$?
   PUBLISH_STATE=""; PUBLISH_LOG=""; PUBLISH_ERROR=""
-  eval "$(bun scripts/release-npm-publish.ts publish-state "$NPM_CODE" "$PUBLISH_LOG_DIR")" \
-    || fail "could not read what npm publish did (exit $NPM_CODE) — its log is in $PUBLISH_LOG_DIR."
+  # Captured before eval: `eval "$(cmd)"` succeeds even when cmd fails, so a crash here would
+  # otherwise read as "npm publish failed" about an upload npm may well have accepted.
+  PS_OUT=$(bun scripts/release-npm-publish.ts publish-state "$NPM_CODE" "$PUBLISH_LOG_DIR") \
+    || fail "npm publish exited $NPM_CODE, and reading its log failed — do NOT publish again before checking $PUBLISH_LOG_DIR and npmjs.com's Version History."
+  eval "$PS_OUT"
   echo "  npm log: ${PUBLISH_LOG:-none written in $PUBLISH_LOG_DIR}"
+  NPM_RECORD=$(npm_record_file)
   case "$PUBLISH_STATE" in
     submitted)
-      echo "  -> npm accepted ${PKG_NAME}@${VERSION} as '$DIST_TAG'; it may review it for a while before showing it" ;;
-    staged)
-      echo "  -> npm already holds ${PKG_NAME}@${VERSION} under review (409 \"previously staged version\")."
-      echo "     An earlier attempt was submitted: nothing to publish again, and no retry." ;;
-    already-published)
-      echo "  -> ${PKG_NAME}@${VERSION} is already published (npm refused to publish over it)" ;;
+      printf 'NPM_SUBMITTED_COMMIT=%s\n' "$HEAD_COMMIT" > "$NPM_RECORD" \
+        || echo "  ! could not write $NPM_RECORD (a re-run will then ask you to confirm the commit)"
+      echo "  -> npm accepted ${PKG_NAME}@${VERSION} as '$DIST_TAG' from ${HEAD_COMMIT:0:9}; it may review it for a while before showing it" ;;
+    staged|already-published)
+      # npm holds this version but does not show it yet. It holds whatever was uploaded then, which
+      # is only safe to tag if that upload was this commit (npm records no commit of its own).
+      if [ "$PUBLISH_STATE" = "staged" ]; then
+        echo "  -> npm already holds ${PKG_NAME}@${VERSION} under review (409 \"previously staged version\"):"
+        echo "     an earlier attempt was submitted (đã nộp, đang duyệt). Not publishing again, no retry."
+      else
+        echo "  -> npm refused to publish over ${PKG_NAME}@${VERSION} (\"previously published\") though it does not show it yet."
+      fi
+      STAGED_COMMIT=$(sed -n 's/^NPM_SUBMITTED_COMMIT=//p' "$NPM_RECORD" 2>/dev/null)
+      if [ -n "${PPM_RELEASE_NPM_COMMIT:-}" ]; then
+        [ "$PPM_RELEASE_NPM_COMMIT" = "$HEAD_COMMIT" ] \
+          || fail "PPM_RELEASE_NPM_COMMIT is $PPM_RELEASE_NPM_COMMIT but HEAD is $HEAD_COMMIT — check out the commit npm holds and re-run."
+        echo "     You confirmed npm holds $HEAD_COMMIT (PPM_RELEASE_NPM_COMMIT)."
+      elif [ -z "$STAGED_COMMIT" ]; then
+        fail "npm holds $VERSION, but this machine has no record ($NPM_RECORD) of which commit was uploaded, so tagging HEAD ${HEAD_COMMIT:0:9} could ship binaries npm does not match. Check out the commit that was published, then re-run with PPM_RELEASE_NPM_COMMIT=<its full sha> (--resume-from=npm skips compiling)."
+      elif [ "$STAGED_COMMIT" != "$HEAD_COMMIT" ]; then
+        fail "npm holds $VERSION as uploaded from ${STAGED_COMMIT:0:9}, but HEAD is ${HEAD_COMMIT:0:9}. Run \`git checkout $STAGED_COMMIT\` and then: bash scripts/release.sh --resume-from=npm $VERSION"
+      else
+        echo "     It was uploaded from this commit (${HEAD_COMMIT:0:9}): going on."
+      fi ;;
     unconfirmed)
+      # If anything was uploaded, it was this commit.
+      printf 'NPM_SUBMITTED_COMMIT=%s\n' "$HEAD_COMMIT" > "$NPM_RECORD" 2>/dev/null || true
       echo "  ! npm exited 0 but its log shows no accepted upload. Going on: the registry check before"
       echo "    tagging decides. If $VERSION never appears, read the log above and npmjs.com's Version History." ;;
     *)
@@ -362,7 +406,7 @@ fi
 echo "[3/6] Compiling binaries..."
 if [ -n "$RESUME_FROM" ]; then
   echo "  -> resuming: no binary is compiled or packaged again"
-  echo "[4/6] Packaging... skipped ($([ "$GH_RELEASE_EXISTS" = "1" ] && echo "the GitHub release has them" || echo "using the checked archives in dist/"))"
+  echo "[4/6] Packaging... skipped ($([ "$GH_RELEASE_EXISTS" = "1" ] && echo "the GitHub release has them" || echo "the archives in dist/ are uploaded as they are"))"
 elif [ "$DRY_RUN" = "1" ]; then
   echo "  [dry-run] would compile ppm-darwin-arm64, ppm-darwin-x64, ppm-linux-x64, ppm-linux-arm64, ppm-windows-x64.exe"
   echo "[3b] Fetching per-platform Claude CLI..."
@@ -371,6 +415,8 @@ elif [ "$DRY_RUN" = "1" ]; then
   echo "  [dry-run] would write dist/ppm-*.tar.gz, dist/ppm-windows-x64.zip and dist/SHA256SUMS"
 else
   mkdir -p dist
+  # Until the new archives are hashed, dist/ holds no archives a resumed run may trust.
+  rm -f "$ARCHIVES_MARKER"
   TARGETS=(
     "bun-darwin-arm64:ppm-darwin-arm64"
     "bun-darwin-x64-baseline:ppm-darwin-x64"
@@ -481,20 +527,28 @@ else
   WAIT_CODE=$?
   if [ "$WAIT_CODE" = "0" ]; then
     echo "  -> ${PKG_NAME}@${VERSION} is on npm"
-  elif [ "$WAIT_CODE" = "$EXIT_NPM_STILL_VALIDATING" ]; then
+  elif [ "$WAIT_CODE" = "$EXIT_NPM_STILL_VALIDATING" ] || [ "$WAIT_CODE" = "$EXIT_NPM_UNREACHABLE" ]; then
     echo ""
-    echo "=== npm đang duyệt (Validating) ${PKG_NAME}@${VERSION} — this is not a failed publish ==="
-    echo "  npm accepted the upload but has not shown it after ${NPM_WAIT_MIN} min: its automated review is still"
-    echo "  running. Check Version History on https://www.npmjs.com/package/${PKG_NAME}?activeTab=versions"
+    if [ "$WAIT_CODE" = "$EXIT_NPM_UNREACHABLE" ]; then
+      echo "=== could not reach npm to check ${PKG_NAME}@${VERSION} (last error above) — the publish itself may be fine ==="
+    elif [ "${PUBLISH_STATE:-}" = "unconfirmed" ]; then
+      echo "=== ${PKG_NAME}@${VERSION} is not on npm after ${NPM_WAIT_MIN} min, and npm's log showed no accepted upload ==="
+      echo "  The publish may not have happened at all, or npm đang duyệt (Validating) it. Read the npm log"
+      echo "  below and Version History on https://www.npmjs.com/package/${PKG_NAME}?activeTab=versions"
+    else
+      echo "=== npm đang duyệt (Validating) ${PKG_NAME}@${VERSION} — this is not a failed publish ==="
+      echo "  npm holds the upload but has not shown it after ${NPM_WAIT_MIN} min: its automated review is still"
+      echo "  running. Check Version History on https://www.npmjs.com/package/${PKG_NAME}?activeTab=versions"
+    fi
     [ -z "${PUBLISH_LOG:-}" ] || echo "  npm log of the publish: $PUBLISH_LOG"
     echo "  Do NOT publish again (npm answers 409 \"previously staged\") and do not bump the version."
-    echo "  Nothing was tagged and no GitHub release was made."
+    echo "  This run made no tag and no GitHub release."
     if [ "$GH_RELEASE_EXISTS" != "1" ] && [ -z "$RESUME_FROM" ]; then
       echo "  The archives are packaged in dist/ ($ARCHIVES_MARKER); keep them."
     fi
     echo "  Once npmjs.com shows $VERSION, finish with (from this same checkout and commit):"
     echo "    bash scripts/release.sh --resume-from=npm $VERSION"
-    exit "$EXIT_NPM_STILL_VALIDATING"
+    exit "$WAIT_CODE"
   else
     fail "could not ask npm whether ${PKG_NAME}@${VERSION} is published (exit $WAIT_CODE)."
   fi
@@ -535,6 +589,8 @@ elif [ "$GH_RELEASE_EXISTS" = "1" ]; then
   echo "  -> resuming: $TAG keeps its binaries"
   gh release edit "$TAG" "${RELEASE_KIND[@]}" || fail "gh release edit failed."
 elif gh release view "$TAG" >/dev/null 2>&1; then
+  # Preflight did not see this release (gh failed then?); a resumed run never overwrites binaries.
+  [ -z "$RESUME_FROM" ] || fail "GitHub release $TAG exists after all — a resumed run does not overwrite its binaries. Check it, then re-run."
   gh release upload "$TAG" "${ARCHIVES[@]}" --clobber || fail "gh release upload failed."
   # A re-run fixes the kind too, in case the first attempt created it as the wrong one.
   gh release edit "$TAG" "${RELEASE_KIND[@]}" || fail "gh release edit failed."
