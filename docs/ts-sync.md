@@ -39,7 +39,7 @@ So TS clashes such as local 84-86 under main's 87-88, or the feed moving to 91 o
 
 | Group | Main commits | What it is | Missing in ppm-rs | Batch | Status |
 |---|---|---|---|---|---|
-| A | ppm/162: 0ce7177bc, 2c1fe1d10, 89b842c3e, 508c725fd, 64efdba60, 69097dbc5 | New install asks nothing about new features; an upgrade answers on one screen; no familiarity question; the Cloudflare question only while a tunnel runs; migration 89 `install_milestones` | `POST /api/feature-intros/answers`, `/skip`; settle-new-install; the named-tunnel field; `install_milestones` | 1a | open |
+| A | ppm/162: 0ce7177bc, 2c1fe1d10, 89b842c3e, 508c725fd, 64efdba60, 69097dbc5 | New install asks nothing about new features; an upgrade answers on one screen; no familiarity question; the Cloudflare question only while a tunnel runs; migration 89 `install_milestones` | — (`voice-replies-2026-12` intro waits for H) | 1a | ported (`p89-1a-intros`; paired `run-p89-feature-intros.sh`) |
 | B | ppm/170: 9594d6847, 1fdb15101, 791976de7 | The Assistant's Telegram bot takes documents and reads the sent file with no card | server only | 1b | open |
 | C | ppm/171: f5b0bc1c2, 5be4b1810; 9adc07422 | A card's files go to Telegram as a group, audio plays in place; the card desk lists held cards | server only | 1b | open |
 | D | ppm/167 (21 commits, 1db13b669..55874137c) | Deferred and withdrawn cards: a manager chat never stands still on a card | `GET /api/sessions-collab/deferred`; withdrawal and overdue logic in the chat socket | 2 | open |
@@ -48,3 +48,13 @@ So TS clashes such as local 84-86 under main's 87-88, or the feed moving to 91 o
 | G | ppm/109 (~150 commits), ppm/176, ppm/177 | Console Host (Windows service, relay, viewer) | `PUT /api/console-host/files`, `ws/console-host-relay`, the relay and the service; `build:console-host-ui` | 4 (last, Opus) | **later**, not skipped |
 | H | ppm/161, 179, 180 (~30 commits) | Voice replies: sherpa-onnx TTS, Listen / Auto-listen, streamed sentences, Telegram voice | `/api/speech/tts/{status,install,uninstall,preview}`, `/api/speech/voice-reply-settings` (GET/PUT), `/api/speech/voice-replies` (GET, `/speak`, `/stream/:id`) | 3 | open |
 | small | a0f3b7b19, 2f5e290b0, 8f8f74782, f79a204d9 | session-review sees a file a shell command moves into place on Linux; Assistant Web Browser wording; the tour counts a chat once its provider resolves | server | 1c | open |
+
+## Deliberate differences from TS
+
+A sync must keep these; a three-way merge of `ts-web` can bring the TS value back when TS edits the same line.
+
+| Where | ppm-rs | TS | Why | Ticket |
+|---|---|---|---|---|
+| `src/shared/web-browser-settings.ts` `AUTO_FPS_CAP` | 60 | 30 (b22b8718) | Auto pacing may reach 60 fps on a connection that carries it | ppm/90 (`p90-browser-input`) |
+| `bootstrap/intros.json` | no `voice-replies-2026-12` entry | has it | Voice replies are not ported; asking about them would turn on nothing | ppm/89 Batch 3 adds it |
+| `GET /api/speech/tts/status` and the other voice-reply routes | `speech/tts_stub.rs`: `supported: false`, writes answer 501 | the real engine | Same: the UI shows "Not available" instead of failing on HTML | ppm/89 Batch 3 replaces it |

@@ -13,6 +13,8 @@ Note: on ppm-rs an unknown **GET** `/api/...` answers the SPA's HTML with status
 
 ## Blocking: port in Batch 1a before the web goes to main or deploy
 
+**Status (`p89-1a-intros`):** all four ported. `GET /api/speech/tts/status` and the other voice-reply routes now answer on purpose (`speech/tts_stub.rs`: `supported: false`, writes 501), so the voice UI no longer depends on its callers catching a parse failure. Paired: `tests/contracts/run-p89-feature-intros.sh` (TS 62d8b6e2b).
+
 | Route / field | What the new web does without it (measured) | Port |
 |---|---|---|
 | `POST /api/feature-intros/answers` | "Save choices" on the "PPM has new features" screen fails with a red "Could not save your choices: Server error (HTTP 404)" and the screen stays (`smoke-intro-62d8b/3-after-features.png`). | 1a |

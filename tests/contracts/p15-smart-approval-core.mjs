@@ -410,7 +410,8 @@ try {
   const rSmartIntro = rIntros.json?.data?.pending?.find((x) => x.id === "smart-approvals-2026-11");
   check(
     "GET /api/feature-intros smart-approvals-2026-11 exact catalog parity",
-    !!tSmartIntro && !!rSmartIntro && deepEq(tSmartIntro, rSmartIntro),
+    // `recommended` arrived with ppm/162 (TS main 677f457df), after this suite's pin; ppm-rs carries it since ppm/89 1a.
+    !!tSmartIntro && !!rSmartIntro && deepEq(tSmartIntro, "recommended" in tSmartIntro ? rSmartIntro : { ...rSmartIntro, recommended: undefined }),
     `ts=${JSON.stringify(tSmartIntro)} rs=${JSON.stringify(rSmartIntro)}`,
   );
 

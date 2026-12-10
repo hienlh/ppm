@@ -65,6 +65,9 @@ case "$suite" in p8-org) default_ts_ref=b29023558e65c00e8d37662b9763a580e5009de6
 case "$suite" in basic-tab-drafts) default_ts_ref=ab4cd705c2bbae9a922227997e0dbf144ad7d5b2 ;; esac
 # basic-usage-refresh reads ppm/51 (Settings' refresh button asks Anthropic: GET /api/accounts/usage?refresh=1), on ~/Projects/ppm only.
 case "$suite" in basic-usage-refresh) default_ts_ref=b1376c2b442d8d8a2123225cbaf2ba4680a2e06a ;; esac
+# p1 reads ppm/89 1a: a new install settles every feature intro (`via: "install"`), `tunnelRunning` in the named-tunnel status;
+# local/test 62d8b6e2b = main 677f457df plus our commits, archived from the local checkout, never fetched.
+case "$suite" in p1) default_ts_ref=62d8b6e2b763845bdf0d4aaa6c7f339f6fc6a124 ;; esac
 ts_ref=${PPM_TS_REF:-$default_ts_ref}
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"

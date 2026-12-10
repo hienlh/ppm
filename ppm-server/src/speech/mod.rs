@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod gpu;
 pub mod install;
 pub mod transcribe;
+mod tts_stub;
 pub mod voice;
 pub mod voice_chat_learning;
 pub mod voice_hints;
@@ -56,6 +57,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/speech/gpu/check", post(post_gpu_check))
         .route("/api/speech/voice-learn", post(voice::post_voice_learn))
         .merge(audio_routes)
+        .merge(tts_stub::routes())
 }
 
 fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
