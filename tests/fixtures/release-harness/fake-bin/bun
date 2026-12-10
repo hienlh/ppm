@@ -1,0 +1,44 @@
+#!/bin/bash
+# Stand-in bun for the release.sh harness. The build steps (frontend, viewer package, binary
+# compile) are replaced by tiny files; everything else — the release's own TypeScript helpers —
+# runs on the real bun ($HARNESS_REAL_BUN), so the decisions under test are the shipped ones.
+set -u
+S="${HARNESS_STATE:?HARNESS_STATE is not set}"
+REAL="${HARNESS_REAL_BUN:?HARNESS_REAL_BUN is not set}"
+
+case "${1:-} ${2:-}" in
+  "run generate:skill"|"run build:console-host-ui") echo "bun $*" >> "$S/builds"; exit 0 ;;
+  "run build:web")
+    echo "bun $*" >> "$S/builds"
+    mkdir -p dist/web && echo "<!doctype html>" > dist/web/index.html
+    exit 0 ;;
+  "scripts/copy-monaco.ts "*|"scripts/precompress-web.ts "*) echo "bun $*" >> "$S/builds"; exit 0 ;;
+  "scripts/console-host-ui-release.ts prepare") printf 'UI_STATE=unchanged\nUI_VERSION=1.0.0\n'; exit 0 ;;
+esac
+
+if [ "${1:-}" = "build" ]; then
+  for a in "$@"; do
+    case "$a" in
+      --outfile=*) f="${a#--outfile=}"; mkdir -p "$(dirname "$f")"; echo "fake binary" > "$f"; echo "$f" >> "$S/compiles" ;;
+    esac
+  done
+  exit 0
+fi
+
+if [ "${1:-}" = "-e" ]; then
+  case "${2:-}" in
+    # The viewer-package check imports the real console-host code, which this small repo does not hold.
+    *checkBundledUi*) echo "  -> viewer package (harness), signed"; exit 0 ;;
+    # The refusal of a Bun that leaks on Windows protects the binaries it would build. The harness
+    # builds none, and the Docker suite still runs an older Bun, so the check passes here.
+    *bunRuntimeAdvisory*) exit 0 ;;
+  esac
+fi
+
+# Only the release's own helper scripts run on the real bun. Anything else (bun publish, bun x, a
+# new build step) is refused, so a future release.sh change cannot reach a real registry from here.
+case "${1:-}" in
+  scripts/release-*.ts) exec "$REAL" "$@" ;;
+esac
+echo "harness bun: refusing an unexpected call: bun $*" >&2
+exit 97

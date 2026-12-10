@@ -572,12 +572,55 @@ A real run performs, in order:
 1. **Channel** — `X.Y.Z` is stable (`latest`), `X.Y.Z-beta.N` is beta (`next`); anything else stops.
 2. **Preflight** — package.json version matches; the dist-tag would not move backwards; a beta is on `main`, a stable on `main` or `release/*`; clean tracked tree; in sync with the origin branch; Bun not a leaking version.
 3. **Regenerate skill assets + build frontend** (`generate:skill` + `build:web`). If `assets/skills/**` changed, it commits `chore: regenerate skill assets for vX` and pushes.
-4. **npm publish** with `--tag next` (beta) or `--tag latest` (stable) — idempotent; skipped if that version is already on npm. The tag is always named, so a beta can never land on `latest`.
+4. **npm publish** with `--tag next` (beta) or `--tag latest` (stable) — idempotent; skipped if that version is already on npm. The tag is always named, so a beta can never land on `latest`. npm's debug log of the publish is kept in `~/.ppm-release-logs/<version>/<time>/` (`PPM_RELEASE_LOG_DIR` to move it) and its path is printed. A 409 "Cannot publish over previously staged version" means npm already holds the version under review: the script says so and does not retry.
 5. **Compile binaries** for all targets.
 6. **Package** each binary with `dist/web` (`.tar.gz` for Unix, `.zip` for Windows). Names match the installers.
-7. **Tag + push** `vX`, then **create/update the GitHub Release** — `--prerelease` for a beta, `--latest` for a stable — and upload the archives.
+7. **Wait for npm** to show the version: `npm view <pkg>@<version> --prefer-online` every 30 s for at most 30 min (`PPM_RELEASE_NPM_WAIT_MIN`, `PPM_RELEASE_NPM_WAIT_INTERVAL_S`).
+8. **Tag + push** `vX`, then **create/update the GitHub Release** — `--prerelease` for a beta, `--latest` for a stable — and upload the archives.
 
 Every step is idempotent — safe to re-run if it fails partway (e.g. npm already published but binaries not yet uploaded); a re-run also corrects the GitHub release's kind.
+
+#### When npm says "Validating"
+
+npm reviews a version after accepting it. Until the review ends (about 17 minutes for 0.27.0),
+`npm view` answers E404, the dist-tags do not move, and publishing again is refused with 409
+"previously staged". None of that is a failed publish. The tag and the GitHub release are made only
+after npm shows the version, because binary installs and `ppm upgrade` read them: making them first
+would offer binary users a version npm users may never get, and a tag cannot be taken back.
+
+If the wait runs out, the script prints `npm đang duyệt (Validating)`, points at the package's
+Version History on npmjs.com, keeps the archives in `dist/` and exits **75** without tagging.
+Do not publish again and do not bump. Once npmjs.com shows the version, finish from the same
+checkout:
+
+```bash
+bash scripts/release.sh --resume-from=npm            # or with the version
+```
+
+`--resume-from=npm` compiles nothing and never re-uploads binaries: a GitHub release that already
+exists must have every archive and `SHA256SUMS` and not be a draft, and keeps them; otherwise it
+uploads the ones in `dist/`, which must be for this version and this commit
+(`dist/ppm-release-archives.env`) and match `SHA256SUMS`. It publishes only if npm has nothing yet,
+never commits, and stops if rebuilding the assets changes a file. When the tag already exists,
+check it out first (`git checkout vX.Y.Z`) so npm ships what the tag names.
+
+npm records no commit for a version, so the script keeps its own: each accepted upload writes
+`~/.ppm-release-logs/<version>/npm-submitted.env`. When a publish later gets the 409, the run goes
+on only if that record names HEAD; a different commit stops it with the `git checkout` to run, and
+no record (another machine, or a release made before this) stops it until you check out the
+published commit and confirm it with `PPM_RELEASE_NPM_COMMIT=<full sha>`.
+
+Exit codes: **75** npm still does not show the version, **69** the last registry check could not
+reach npm (the publish may be fine). Both leave no tag and no GitHub release, and both are
+finished with `--resume-from=npm`.
+
+To check a change to `release.sh` without releasing anything, run
+`bun test tests/integration/release-script-harness.test.ts` (about 30 s; needs Git Bash on
+Windows). It runs the real script in a scratch repository whose `origin` is a scratch bare
+repository, with stand-ins for npm, gh, the build steps, minisign and zip
+(`tests/fixtures/release-harness/fake-bin/`), through the four cases above: visible at once,
+visible after a few checks, still validating at the deadline, and a 409 on the same or another
+commit.
 
 ### Binary targets & artifact names
 

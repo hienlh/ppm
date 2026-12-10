@@ -1,0 +1,87 @@
+#!/bin/bash
+# Stand-in npm for the release.sh harness. Never reaches a registry: all state lives in
+# $HARNESS_STATE, which the test seeds and reads back.
+#
+#   view <pkg> dist-tags --json          -> {"latest": $HARNESS_STATE/latest}
+#   view <pkg>@<ver> version [...]       -> the version once published and its review is over,
+#                                           else E404 (what npm answers while "Validating")
+#   publish ... --logs-dir <dir> [...]   -> first time: accepted (a debug log with PUT 200);
+#                                           again: 409 "previously staged" while still in review
+#   pack <@scope/name-<plat>@ver>        -> a tarball holding package/claude[.exe]
+#
+# $HARNESS_STATE/review is how many more `view` calls answer E404 after publishing ("never" = all);
+# a file $HARNESS_STATE/unreachable makes every version lookup fail as if npm could not be reached.
+set -u
+S="${HARNESS_STATE:?HARNESS_STATE is not set — refusing to act as npm}"
+echo "npm $*" >> "$S/calls"
+
+write_log() { # <dir> <lines...>
+  local dir="$1"; shift
+  mkdir -p "$dir"
+  printf '%s\n' "$@" > "$dir/$(date -u +%Y-%m-%dT%H_%M_%S)_000Z-debug-0.log"
+}
+
+case "${1:-}" in
+  view)
+    target="${2:-}"
+    if [ "${3:-}" = "dist-tags" ]; then
+      printf '{"latest":"%s"}\n' "$(cat "$S/latest" 2>/dev/null || echo 0.0.1)"
+      exit 0
+    fi
+    version="${target##*@}"
+    if [ -f "$S/unreachable" ]; then
+      echo "npm error code ECONNREFUSED" >&2
+      echo "npm error errno ECONNREFUSED" >&2
+      exit 1
+    fi
+    if [ -f "$S/published" ]; then
+      review=$(cat "$S/review" 2>/dev/null || echo 0)
+      if [ "$review" = "never" ]; then :
+      elif [ "$review" -gt 0 ] 2>/dev/null; then echo $((review - 1)) > "$S/review"
+      else echo "$version"; exit 0
+      fi
+    fi
+    echo "npm error code E404" >&2
+    echo "npm error 404 No match found for version $version" >&2
+    exit 1 ;;
+  publish)
+    logs=""
+    prev=""
+    for a in "$@"; do
+      [ "$prev" = "--logs-dir" ] && logs="$a"
+      prev="$a"
+    done
+    [ -n "$logs" ] || { echo "harness npm: publish without --logs-dir" >&2; exit 2; }
+    echo publish >> "$S/publishes"
+    if [ -f "$S/published" ]; then
+      write_log "$logs" \
+        "40 notice Publishing to https://registry.npmjs.org/ with tag latest and public access" \
+        "42 http fetch PUT 409 https://registry.npmjs.org/harness 812ms" \
+        "50 error code E409" \
+        "51 error 409 Conflict - PUT https://registry.npmjs.org/harness - Cannot publish over previously staged version" \
+        "52 verbose exit 1"
+      echo "npm error code E409" >&2
+      exit 1
+    fi
+    git rev-parse HEAD > "$S/published"
+    cp "$S/review-after-publish" "$S/review" 2>/dev/null || echo 0 > "$S/review"
+    write_log "$logs" \
+      "40 notice Publishing to https://registry.npmjs.org/ with tag latest and public access" \
+      "42 http fetch PUT 200 https://registry.npmjs.org/harness 5310ms" \
+      "43 verbose exit 0"
+    echo "+ harness@published"
+    exit 0 ;;
+  pack)
+    spec="${2:-}"
+    name="${spec%@*}"; plat="${name##*-sdk-}"
+    tmp=$(mktemp -d)
+    mkdir -p "$tmp/package"
+    if [ "$plat" = "win32-x64" ]; then echo fake > "$tmp/package/claude.exe"; else echo fake > "$tmp/package/claude"; fi
+    out="harness-claude-$plat.tgz"
+    tar -czf "$out" -C "$tmp" package || exit 1
+    rm -rf "$tmp"
+    echo "$out"
+    exit 0 ;;
+esac
+echo "harness npm: unexpected call: $*" >&2
+exit 2

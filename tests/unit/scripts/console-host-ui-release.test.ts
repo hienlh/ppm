@@ -85,8 +85,12 @@ describe("release.sh never handles the key's password", () => {
     expect(sh).toContain("[ -t 0 ] && [ -t 1 ]");
     expect(sh).toContain('--key "$PPM_CONSOLE_UI_SIGNING_KEY"');
     // A reused signature is verified against the release key before it ships; failing stops the release.
-    const reuse = sh.slice(sh.indexOf('if [ "$UI_STATE" = "changed" ]; then'));
-    const elseBranch = reuse.slice(reuse.indexOf("\n  else\n"), reuse.indexOf("\n  fi\n"));
+    // The branch is found by the `if` line's own indentation, so nesting the block deeper keeps the check meaningful.
+    const ifAt = sh.indexOf('if [ "$UI_STATE" = "changed" ]; then');
+    const indent = sh.slice(sh.lastIndexOf("\n", ifAt) + 1, ifAt);
+    const reuse = sh.slice(ifAt);
+    const elseBranch = reuse.slice(reuse.indexOf(`\n${indent}else\n`), reuse.indexOf(`\n${indent}fi\n`));
+    expect(elseBranch.length).toBeGreaterThan(0);
     expect(elseBranch).toContain('minisign -V -q -p "$UI_PUB" -m native/ppm-console-host/ui/manifest.json -x native/ppm-console-host/ui/manifest.json.minisig');
     expect(elseBranch).toContain('fail "the reused viewer package signature does not verify with the release key."');
     // No variable holds it, no flag carries it, nothing is piped or fed into the signer.
