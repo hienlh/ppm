@@ -57,4 +57,5 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 |---|---|---|---|---|
 | `src/shared/web-browser-settings.ts` `AUTO_FPS_CAP` | 60 | 30 (b22b8718) | Auto pacing may reach 60 fps on a connection that carries it | ppm/90 (`p90-browser-input`) |
 | `bootstrap/intros.json` | no `voice-replies-2026-12` entry | has it | Voice replies are not ported; asking about them would turn on nothing | ppm/89 Batch 3 adds it |
+| `ai.chat_memory_max_gb`, `src/shared/memory-guard.ts` `chatMemoryMaxGB`, the "Memory cap per chat" field in `memory-guard-settings.tsx` | a per-chat memory cap on Linux (16 GB) | none | One chat's test run could take the whole machine; see `docs/deviations.md` | ppm/107 (`p107-chat-mem-cap`) |
 | `GET /api/speech/tts/status` and the other voice-reply routes | `speech/tts_stub.rs`: `supported: false`, writes answer 501 | the real engine | Same: the UI shows "Not available" instead of failing on HTML | ppm/89 Batch 3 replaces it |

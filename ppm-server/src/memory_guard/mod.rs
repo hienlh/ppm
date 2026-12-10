@@ -20,7 +20,7 @@ use config::{below_free_gb, memory_guard_settings, DEFAULT_MEMORY_WARN_FREE_GB};
 use idle_release::pressure_of;
 use pulse::{
     build_pulse_sample, fastest_growth, prune_pulses, summarize_descendants, write_pulse,
-    PulseSample, MAX_SAMPLES,
+    PulseChat, PulseSample, MAX_SAMPLES,
 };
 use rusqlite::OptionalExtension;
 use serde_json::Value;
@@ -112,36 +112,7 @@ impl MemoryGuard {
         let recent_slice: Vec<PulseSample> = self.recent.iter().cloned().collect();
         let growth = fastest_growth(&recent_slice);
         let growth_chat = match growth.as_ref().and_then(|g| g.session.clone()) {
-            Some(sid) => api::db(server.clone(), move |db| {
-                let title: Option<String> = db
-                    .query_row(
-                        "SELECT title FROM session_titles WHERE session_id=?1",
-                        [&sid],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .or_else(|| {
-                        db.query_row(
-                            "SELECT title FROM chat_sessions WHERE id=?1 AND title <> 'New Chat'",
-                            [&sid],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .ok()
-                        .flatten()
-                    });
-                let project: Option<String> = db
-                    .query_row(
-                        "SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END) FROM chat_sessions WHERE id=?1",
-                        [&sid],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                Ok(Some(GrowthChatInfo { title, project }))
-            })
-            .await
-            .ok()
-            .flatten(),
+            Some(sid) => chat_info(server, sid).await,
             None => None,
         };
 
@@ -191,6 +162,40 @@ impl MemoryGuard {
     }
 }
 
+/// A chat's title and project for messages that name it.
+pub(crate) async fn chat_info(server: &Server, sid: String) -> Option<GrowthChatInfo> {
+    api::db(server.clone(), move |db| {
+        let title: Option<String> = db
+            .query_row(
+                "SELECT title FROM session_titles WHERE session_id=?1",
+                [&sid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .or_else(|| {
+                db.query_row(
+                    "SELECT title FROM chat_sessions WHERE id=?1 AND title <> 'New Chat'",
+                    [&sid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
+        let project: Option<String> = db
+            .query_row(
+                "SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END) FROM chat_sessions WHERE id=?1",
+                [&sid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(Some(GrowthChatInfo { title, project }))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 fn watchdog_interval_override_ms() -> Option<u64> {
     std::env::var("PPM_MEM_WATCHDOG_INTERVAL_MS")
         .ok()
@@ -216,8 +221,15 @@ pub fn start(server: Server) {
             let tick = tokio::task::spawn_blocking(move || {
                 let commit = read_system_commit();
                 let tree = summarize_descendants(pid, &tracker, 8);
+                // The chats' commands by their slices: the process tree above leaves them out (ppm/107).
+                let chats: Vec<PulseChat> = crate::chat_session_processes::chat_memory_usage()
+                    .iter()
+                    .filter(|s| s.populated)
+                    .take(8)
+                    .map(PulseChat::from_usage)
+                    .collect();
                 let now_ms = jiff::Timestamp::now().as_millisecond();
-                let sample = build_pulse_sample(now_ms, commit, tree);
+                let sample = build_pulse_sample(now_ms, commit, tree, chats);
                 write_pulse(&home, pid, sample.clone());
                 if do_prune {
                     prune_pulses(&home, &HashSet::from([pid]), now_ms);

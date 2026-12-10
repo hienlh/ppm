@@ -179,6 +179,7 @@ mod tests {
                     }],
                     children_mb: Some(1200),
                     mcp_servers: Some(1),
+                    chats: Vec::new(),
                 },
                 PulseSample {
                     t: 40_000,
@@ -192,6 +193,7 @@ mod tests {
                     }],
                     children_mb: Some(3700),
                     mcp_servers: Some(1),
+                    chats: Vec::new(),
                 },
             ],
         };

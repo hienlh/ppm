@@ -199,6 +199,9 @@ pub(crate) struct TreeSummary {
     pub by_name: HashMap<String, (usize, u64)>,
     pub branches: Vec<ChildBranch>,
     pub mcp_servers: usize,
+    /// The chats' commands by their slices, already described (`describe_chats`); they are not in the counts
+    /// above, which follow the process tree minus every process inside a chat's slice (ppm/107).
+    pub chats: Option<String>,
 }
 
 impl TreeSummary {
@@ -313,13 +316,19 @@ pub(crate) fn summarize_descendants(root_pid: u32, limit: usize) -> Option<TreeS
     }
     while let Some((row, depth, branch_pid)) = queue.pop_front() {
         let pid = row.pid;
+        // A chat's command or MCP server is charged to its chat's slice (`chats`), not to the SDK host or CLI
+        // that started it: summing it here once named "bun" as the process behind 57 GB of a chat's jest.
+        let in_chat = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .ok()
+            .and_then(|t| t.lines().find_map(|l| l.strip_prefix("0::").map(str::to_owned)))
+            .is_some_and(|cg| crate::chat_session_processes::is_chat_command_cgroup(&cg));
         all.push(Desc {
             pid,
             ppid: row.ppid,
             depth,
             branch_pid,
             name: row.name,
-            private_mb: row.private_mb,
+            private_mb: if in_chat { 0 } else { row.private_mb },
             session: row.session,
         });
         if let Some(children) = by_ppid.remove(&pid) {
@@ -377,6 +386,7 @@ pub(crate) fn summarize_descendants(root_pid: u32, limit: usize) -> Option<TreeS
         by_name,
         branches: branch_list,
         mcp_servers,
+        chats: None,
     })
 }
 
@@ -424,10 +434,41 @@ pub(crate) fn describe_tree(tree: Option<&TreeSummary>) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ");
+    let chats = t.chats.as_deref().map(|c| format!(" | {c}")).unwrap_or_default();
     format!(
-        "children {} = {}MB [{names_str}] biggest: {biggest}",
+        "children {} = {}MB [{names_str}] biggest: {biggest}{chats}",
         t.count, t.private_mb
     )
+}
+
+/// `chats 3 = 31234MB biggest: "Fix the API" (nxsys, bf0f588d) 29000MB in `npx jest` (node 28000 MB) [ppmcmd-…]; …`
+/// for the populated chat slices, largest first. `labels` names a session as `chat_label` does.
+pub(crate) fn describe_chats(
+    usage: &[crate::chat_session_processes::memory::SliceUsage],
+    labels: &HashMap<String, String>,
+) -> Option<String> {
+    let live: Vec<_> = usage.iter().filter(|s| s.populated).collect();
+    if live.is_empty() {
+        return None;
+    }
+    let total: i64 = live.iter().map(|s| s.mb).sum();
+    let biggest = live
+        .iter()
+        .take(3)
+        .map(|s| {
+            let who = labels
+                .get(&s.session_id)
+                .cloned()
+                .unwrap_or_else(|| s.session_id.chars().take(8).collect());
+            let what = s
+                .top_scope()
+                .map(|u| format!(" in {} [{}]", crate::chat_session_processes::memory::describe_scope(u), u.unit))
+                .unwrap_or_default();
+            format!("{who} {}MB{what}", s.mb)
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(format!("chats {} = {total}MB biggest: {biggest}", live.len()))
 }
 
 // ---------------------------------------------------------------------------
@@ -893,16 +934,36 @@ pub(crate) fn start(s: Server) {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(WATCH_INTERVAL_MS)
         .max(1_000);
+    let srv = s.clone();
     tokio::spawn(async move {
         let mut state = WatchdogState::new(now_epoch_ms(), REQUEST_TRACKER.read());
         let pid = std::process::id();
         loop {
             tokio::time::sleep(Duration::from_millis(watch_interval_ms)).await;
-            let (native, tree) = tokio::task::spawn_blocking(move || {
-                (read_native_memory(), summarize_descendants(pid, 8))
+            let (native, mut tree, chats) = tokio::task::spawn_blocking(move || {
+                (
+                    read_native_memory(),
+                    summarize_descendants(pid, 8),
+                    crate::chat_session_processes::chat_memory_usage(),
+                )
             })
             .await
-            .unwrap_or_else(|_| (NativeMemory::default(), None));
+            .unwrap_or_else(|_| (NativeMemory::default(), None, Vec::new()));
+            if let Some(t) = tree.as_mut() {
+                let mut labels = HashMap::new();
+                for c in chats.iter().filter(|c| c.populated).take(3) {
+                    let info = crate::memory_guard::chat_info(&srv, c.session_id.clone()).await;
+                    labels.insert(
+                        c.session_id.clone(),
+                        crate::chat_session_processes::memory::chat_label(
+                            &c.session_id,
+                            info.as_ref().and_then(|i| i.title.as_deref()),
+                            info.as_ref().and_then(|i| i.project.as_deref()),
+                        ),
+                    );
+                }
+                t.chats = describe_chats(&chats, &labels);
+            }
             let reqs = REQUEST_TRACKER.read();
             let gauges = read_gauges();
             for (level, msg) in
@@ -1032,6 +1093,7 @@ Threads:\t12
             by_name: HashMap::new(),
             branches: vec![],
             mcp_servers: 0,
+            chats: None,
         };
         assert_eq!(describe_tree(Some(&empty)), "no children");
 
@@ -1049,12 +1111,59 @@ Threads:\t12
                 tree_mb: 650,
             }],
             mcp_servers: 1,
+            chats: None,
         };
         let desc = describe_tree(Some(&tree));
         assert!(desc.contains("children 2 = 1200MB"), "{desc}");
         assert!(desc.contains("claude x2 1200MB"), "{desc}");
         assert!(desc.contains("session=11111111"), "{desc}");
         assert!(desc.contains("650MB (own 500MB)"), "{desc}");
+    }
+
+    #[test]
+    fn describe_chats_names_the_chat_and_its_command() {
+        use crate::chat_session_processes::memory::{ScopeUsage, SliceUsage};
+        let slice = |sid: &str, mb, populated, scopes| SliceUsage {
+            session_id: sid.into(),
+            slice: format!("s-{sid}"),
+            mb,
+            populated,
+            cap_hits: 0,
+            oom_kills: 0,
+            scopes,
+        };
+        let jest = ScopeUsage {
+            unit: "ppmcmd-b7ee.scope".into(),
+            mb: 29_000,
+            oom_kills: 0,
+            command: Some("npx jest".into()),
+            biggest: Some(("node".into(), 28_000)),
+        };
+        let usage = vec![
+            slice("bf0f588d-c19e-42df-b2ff-de96dad6083c", 29_500, true, vec![jest]),
+            slice("306b886c-8021-4c89-9c25-898c64123810", 600, true, vec![]),
+            slice("117bc490-0000-4000-8000-000000000000", 3, false, vec![]),
+        ];
+        let labels = HashMap::from([(
+            "bf0f588d-c19e-42df-b2ff-de96dad6083c".to_owned(),
+            "\"Fix the API\" (nxsys, bf0f588d)".to_owned(),
+        )]);
+        assert_eq!(
+            describe_chats(&usage, &labels).as_deref(),
+            Some("chats 2 = 30100MB biggest: \"Fix the API\" (nxsys, bf0f588d) 29500MB in `npx jest` (node 28000 MB) [ppmcmd-b7ee.scope]; 306b886c 600MB")
+        );
+        assert_eq!(describe_chats(&usage[2..], &labels), None);
+        let mut tree = TreeSummary {
+            count: 1,
+            private_mb: 150,
+            by_name: HashMap::from([("bun".to_owned(), (1, 150))]),
+            branches: vec![],
+            mcp_servers: 0,
+            chats: describe_chats(&usage, &labels),
+        };
+        assert!(describe_tree(Some(&tree)).ends_with("| chats 2 = 30100MB biggest: \"Fix the API\" (nxsys, bf0f588d) 29500MB in `npx jest` (node 28000 MB) [ppmcmd-b7ee.scope]; 306b886c 600MB"));
+        tree.chats = None;
+        assert!(!describe_tree(Some(&tree)).contains("chats"));
     }
 
     #[test]
@@ -1178,6 +1287,7 @@ Threads:\t12
             by_name: HashMap::new(),
             branches: vec![],
             mcp_servers: 0,
+            chats: None,
         };
         let first = wd.evaluate("server", 1, t0 + 1_000, &native, Some(&tree), &reqs, &gauges);
         assert_eq!(first.len(), 2, "expected 1 self + 1 child warning, got {first:?}");
@@ -1202,6 +1312,7 @@ Threads:\t12
             by_name: HashMap::new(),
             branches: vec![],
             mcp_servers: 0,
+            chats: None,
         };
         let third = wd.evaluate(
             "server",

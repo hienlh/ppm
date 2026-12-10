@@ -247,6 +247,7 @@ export interface AISettings {
   memory_warn_free_gb?: number;
   memory_block_free_gb?: number;
   idle_cli_release_minutes?: number;
+  chat_memory_max_gb?: number;
   providers: Record<string, AIProviderSettings>;
 }
 

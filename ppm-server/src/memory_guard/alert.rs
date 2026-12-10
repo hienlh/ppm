@@ -71,7 +71,16 @@ pub fn low_memory_message(f: &LowMemoryFacts<'_>) -> (String, String) {
     let mut lines: Vec<String> = Vec::new();
     if let Some(g) = f.growth {
         let delta = g.to_mb - g.from_mb;
-        let who = if let Some(session) = g.session.as_deref() {
+        let slice_chat = g.pid == 0 && g.name == "chat";
+        let who = if let (true, Some(session)) = (slice_chat, g.session.as_deref()) {
+            // A chat's commands, counted by its slice (ppm/107): the chat by title and id.
+            let chat = crate::chat_session_processes::memory::chat_label(
+                session,
+                f.growth_chat.and_then(|c| c.title.as_deref()),
+                f.growth_chat.and_then(|c| c.project.as_deref()),
+            );
+            format!("chat {chat}")
+        } else if let Some(session) = g.session.as_deref() {
             let name = match f.growth_chat.and_then(|c| c.title.as_deref()).filter(|t| !t.is_empty()) {
                 Some(t) => format!("\"{t}\""),
                 None => session.chars().take(8).collect(),
@@ -85,13 +94,19 @@ pub fn low_memory_message(f: &LowMemoryFacts<'_>) -> (String, String) {
             let label = g.label.as_deref().unwrap_or(&g.name);
             format!("{label} (pid {})", g.pid)
         };
+        // What holds the most of a chat's commands: the command and its largest process, and the unit.
+        let most = g
+            .chat_unit
+            .as_ref()
+            .map(|u| format!(", most of it in {} ({} MB, {})", u.what, u.mb, u.unit))
+            .unwrap_or_default();
         if delta > 0 && g.seconds > 0 {
             lines.push(format!(
-                "Growing fastest: {who}, +{delta} MB in {} s (now {} MB).",
+                "Growing fastest: {who}, +{delta} MB in {} s (now {} MB){most}.",
                 g.seconds, g.to_mb
             ));
         } else {
-            lines.push(format!("Biggest: {who}, {} MB.", g.to_mb));
+            lines.push(format!("Biggest: {who}, {} MB{most}.", g.to_mb));
         }
     }
     if let Some(n) = f.mcp_servers.filter(|&n| n > 0) {
@@ -136,6 +151,49 @@ mod tests {
     }
 
     #[test]
+    fn low_memory_message_names_a_chat_counted_by_its_slice() {
+        let g = Growth {
+            pid: 0,
+            name: "chat".into(),
+            session: Some("bf0f588d-c19e-42df-b2ff-de96dad6083c".into()),
+            label: None,
+            from_mb: 9_000,
+            to_mb: 39_200,
+            seconds: 45,
+            chat_unit: Some(super::super::pulse::ChatUnit {
+                unit: "ppmcmd-b7ee5e0c.scope".into(),
+                what: "`npx jest` (node 38000 MB)".into(),
+                mb: 39_000,
+            }),
+        };
+        let chat = GrowthChatInfo { title: Some("Fix the API".into()), project: Some("nxsys".into()) };
+        fn facts<'a>(growth: &'a Growth, chat: &'a GrowthChatInfo) -> LowMemoryFacts<'a> {
+            LowMemoryFacts {
+                free_mb: 4 * 1024,
+                limit_mb: 120 * 1024,
+                level: AlertLevel::Warn,
+                block_gb: 10.0,
+                growth: Some(growth),
+                growth_chat: Some(chat),
+                mcp_servers: None,
+                released: 0,
+            }
+        }
+        let (_, body) = low_memory_message(&facts(&g, &chat));
+        assert_eq!(
+            body,
+            "Growing fastest: chat \"Fix the API\" (nxsys, bf0f588d), +30200 MB in 45 s (now 39200 MB), \
+             most of it in `npx jest` (node 38000 MB) (39000 MB, ppmcmd-b7ee5e0c.scope)."
+        );
+        let still = Growth { from_mb: 39_200, ..g.clone() };
+        let (_, body) = low_memory_message(&facts(&still, &chat));
+        assert_eq!(
+            body,
+            "Biggest: chat \"Fix the API\" (nxsys, bf0f588d), 39200 MB, most of it in `npx jest` (node 38000 MB) (39000 MB, ppmcmd-b7ee5e0c.scope)."
+        );
+    }
+
+    #[test]
     fn low_memory_message_formatting_matches_ts() {
         let g = Growth {
             pid: 42,
@@ -145,6 +203,7 @@ mod tests {
             from_mb: 1000,
             to_mb: 2500,
             seconds: 30,
+            chat_unit: None,
         };
         let chat = GrowthChatInfo {
             title: Some("Release build".into()),

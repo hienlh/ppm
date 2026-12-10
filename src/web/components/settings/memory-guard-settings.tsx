@@ -1,11 +1,12 @@
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
-  MAX_IDLE_CLI_RELEASE_MINUTES, MAX_MEMORY_FREE_GB, memoryGuardSettings, type MemoryGuardConfig,
+  MAX_CHAT_MEMORY_MAX_GB, MAX_IDLE_CLI_RELEASE_MINUTES, MAX_MEMORY_FREE_GB, memoryGuardSettings,
+  type MemoryGuardConfig,
 } from "../../../shared/memory-guard";
 
 /**
- * Settings → AI Provider: the memory guard's three numbers (`src/shared/memory-guard.ts`). Saved on
+ * Settings → AI Provider: the memory guard's numbers (`src/shared/memory-guard.ts`). Saved on
  * blur like the leftover-process field above them; an out-of-range number is brought into range,
  * and a cleared field shows the saved value again rather than looking saved.
  */
@@ -72,6 +73,11 @@ export function MemoryGuardSettingsFields({
         "ai-idle-cli-release", "Release a quiet chat's subprocess after (minutes, 0 = never)", current.idleCliReleaseMinutes, MAX_IDLE_CLI_RELEASE_MINUTES, 1,
         "Even with its tab open. The subprocess and its MCP servers take about 1.2 GB; the chat's next message starts a new one, which takes a few seconds.",
         (n) => onSave({ idle_cli_release_minutes: n }),
+      )}
+      {field(
+        "ai-chat-memory-max", "Memory cap per chat (GB, 0 = off)", current.chatMemoryMaxGB, MAX_CHAT_MEMORY_MAX_GB, 1,
+        "The most one chat's commands may hold at once, RAM and swap together: its test runs, builds, servers and MCP servers, not the chat's own Claude process. The command that crosses it is stopped by the kernel, and you and the chat are told which. A change applies to running chats within seconds. Linux with systemd only.",
+        (n) => onSave({ chat_memory_max_gb: n }),
       )}
     </>
   );

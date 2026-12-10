@@ -437,6 +437,13 @@ fn apply_changes(
                     )));
                 }
             }
+            "chat_memory_max_gb" => {
+                if crate::chat_session_processes::memory::valid_chat_memory_max_gb(&item).is_none() {
+                    return Err(api::bad(
+                        "chat_memory_max_gb must be a whole number of GB from 0 to 1024, 0 for off",
+                    ));
+                }
+            }
             "memory_warn_free_gb" | "memory_block_free_gb" => {
                 if !item
                     .as_f64()
