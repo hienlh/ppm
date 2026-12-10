@@ -750,6 +750,96 @@ pub(crate) fn done_suppressed(s: &Server, session_id: &str) -> bool {
         || s.spec_holds.suppresses(s, session_id)
 }
 
+/// Whether a chat owes the user a "Chat completed" (ppm/108): only once the chat is done and waits for them. One per
+/// chat, kept by its actor. The user writing sets `owed`; anything that makes the chat run again bumps `runs`, which
+/// voids a notification still waiting out its delay; sending one, or the user having read the chat, clears `owed`. So
+/// a chain of turns (follow-ups after background work, reports from other chats) sends at most one, at its end, and a
+/// turn nobody but another chat, PPM or a schedule opened sends none.
+#[derive(Clone, Default)]
+pub struct DoneGate(Arc<Mutex<DoneGateState>>);
+
+#[derive(Default)]
+struct DoneGateState {
+    owed: bool,
+    runs: u64,
+}
+
+/// The chat the moment a turn ends.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TurnEnd {
+    /// A message waits in the queue: its turn starts at once.
+    pub queued: bool,
+    /// Background work (a shell, a subagent, a monitor) still runs in the CLI, which carries on when it ends.
+    pub background: bool,
+    /// A card waits for the user; it has a notification of its own.
+    pub card: bool,
+    /// The turn stopped on an error ("Chat stopped"): the chat cannot go on by itself, whoever opened the turn.
+    pub stopped: bool,
+}
+
+/// Why a turn's end sends no "Chat completed".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoneSkip {
+    /// No message of the user's since the last one was sent or read.
+    NotAsked,
+    Queued,
+    Background,
+    Card,
+}
+
+/// A turn's end that may notify, if nothing changes before the delay is over.
+#[derive(Clone)]
+pub struct DoneDue {
+    gate: DoneGate,
+    runs: u64,
+    stopped: bool,
+}
+
+impl DoneGate {
+    /// A message of the user's reached the provider.
+    pub fn user_wrote(&self) {
+        self.0.lock().unwrap().owed = true;
+    }
+    /// The chat started running again.
+    pub fn ran(&self) {
+        self.0.lock().unwrap().runs += 1;
+    }
+    pub fn at_turn_end(&self, end: TurnEnd) -> Result<DoneDue, DoneSkip> {
+        let st = self.0.lock().unwrap();
+        if !st.owed && !end.stopped {
+            return Err(DoneSkip::NotAsked);
+        }
+        if end.queued {
+            return Err(DoneSkip::Queued);
+        }
+        if end.background {
+            return Err(DoneSkip::Background);
+        }
+        if end.card {
+            return Err(DoneSkip::Card);
+        }
+        Ok(DoneDue { gate: self.clone(), runs: st.runs, stopped: end.stopped })
+    }
+}
+
+impl DoneDue {
+    /// Still true after the delay: the chat has not run since, and the user is still owed it (or it stopped on an error).
+    pub fn still_due(&self) -> bool {
+        let st = self.gate.0.lock().unwrap();
+        st.runs == self.runs && (st.owed || self.stopped)
+    }
+    /// The user was told, or saw the chat: the next one waits for their next message.
+    pub fn settle(&self) {
+        self.gate.0.lock().unwrap().owed = false;
+    }
+    #[cfg(test)]
+    pub(crate) fn now() -> Self {
+        let gate = DoneGate::default();
+        gate.user_wrote();
+        gate.at_turn_end(TurnEnd::default()).unwrap()
+    }
+}
+
 /// Called when a chat turn finishes (`done` or cancel), synchronously reserving an unread-order
 /// ticket before the terminal event reaches clients, then marking it unread and broadcasting `done`.
 #[allow(clippy::too_many_arguments)]
@@ -762,11 +852,12 @@ pub fn on_chat_done(
     turn_stop: Option<Value>,
     is_extension: bool,
     notify_on_done: bool,
+    due: Result<DoneDue, DoneSkip>,
 ) {
     // Evaluate suppressors synchronously before `Lifecycle::TurnEnded` clears active wake/mirror state
     // (matching TS `ws/chat.ts:2212`).
     let suppressed = done_suppressed(&s, &session_id);
-    on_chat_done_sampled(s, project, session_id, provider_id, final_text, turn_stop, is_extension, notify_on_done, suppressed);
+    on_chat_done_sampled(s, project, session_id, provider_id, final_text, turn_stop, is_extension, notify_on_done, suppressed, due);
 }
 
 /// `on_chat_done` with the suppressors already sampled (`done_suppressed`), for a caller that holds a chat's `state`.
@@ -781,6 +872,7 @@ pub fn on_chat_done_sampled(
     is_extension: bool,
     notify_on_done: bool,
     suppressed: bool,
+    due: Result<DoneDue, DoneSkip>,
 ) {
     let ticket = s.unread_order.reserve();
     let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -797,6 +889,7 @@ pub fn on_chat_done_sampled(
             is_extension,
             notify_on_done,
             suppressed,
+            due,
             ticket,
         )
         .await;
@@ -814,6 +907,7 @@ async fn run_chat_done(
     is_extension: bool,
     notify_on_done: bool,
     suppressed: bool,
+    due: Result<DoneDue, DoneSkip>,
     ticket: UnreadTicket,
 ) -> Outcome {
     run_chat_done_inner(
@@ -826,6 +920,7 @@ async fn run_chat_done(
         is_extension,
         notify_on_done,
         suppressed,
+        due,
         ticket,
         #[cfg(test)]
         ProducerTestBarriers::default(),
@@ -844,6 +939,7 @@ async fn run_chat_done_inner(
     is_extension: bool,
     notify_on_done: bool,
     suppressed: bool,
+    due: Result<DoneDue, DoneSkip>,
     ticket: UnreadTicket,
     #[cfg(test)] mut barriers: ProducerTestBarriers,
 ) -> Outcome {
@@ -898,6 +994,13 @@ async fn run_chat_done_inner(
     if suppressed || done_suppressed(&s, &session_id) {
         return Outcome::Off;
     }
+    let due = match due {
+        Ok(due) => due,
+        Err(why) => {
+            log_debug!("notify", "session={session_id} turn done: no notification ({why:?})");
+            return Outcome::Off;
+        }
+    };
     let payload = done_payload(
         &project,
         &session_id,
@@ -909,12 +1012,25 @@ async fn run_chat_done_inner(
     let home = s.home.clone();
     let db_id = s.db_id;
     let sid_check = session_id.clone();
+    let (check, sent) = (due.clone(), due);
+    let still_unseen = move || {
+        if !check.still_due() {
+            log_debug!("notify", "session={sid_check} turn done: no notification (ran again)");
+            return false;
+        }
+        let unseen = unread_count_on_disk(&home, db_id, &sid_check);
+        if !unseen {
+            check.settle();
+        }
+        unseen
+    };
     broadcast(
         &s,
         "done",
         payload,
         Options {
-            still_unseen: Some(Box::new(move || unread_count_on_disk(&home, db_id, &sid_check))),
+            still_unseen: Some(Box::new(still_unseen)),
+            on_send: Some(Box::new(move || sent.settle())),
             unread_ticket: Some(ticket),
             #[cfg(test)]
             after_still_unseen_barrier: barriers.after_still_unseen.take(),
@@ -1166,6 +1282,7 @@ mod tests {
                 false,
                 false,
                 false,
+                Ok(DoneDue::now()),
                 ticket,
                 ProducerTestBarriers {
                     before_increment: Some((entered_tx, release_rx)),
@@ -1231,6 +1348,7 @@ mod tests {
                 false,
                 false,
                 false,
+                Ok(DoneDue::now()),
                 ticket,
                 ProducerTestBarriers {
                     before_increment: Some((entered_tx, release_rx)),
@@ -1380,6 +1498,7 @@ mod tests {
             false,
             false,
             false,
+            Ok(DoneDue::now()),
             done_ticket,
             ProducerTestBarriers::default(),
         )
@@ -1483,6 +1602,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        Ok(DoneDue::now()),
                         ticket,
                         barriers,
                     )
@@ -1551,6 +1671,7 @@ mod tests {
             false,
             false,
             true,
+            Ok(DoneDue::now()),
             ticket,
             ProducerTestBarriers::default(),
         )
@@ -1563,5 +1684,138 @@ mod tests {
         assert_eq!(ev["sessionId"], "sess-suppressed");
         let feed = crate::notifications::feed::list(&db, Some(20.0), None).unwrap();
         assert_eq!(feed["rows"].as_array().unwrap().len(), 0);
+    }
+    fn ended() -> TurnEnd {
+        TurnEnd::default()
+    }
+
+    #[test]
+    fn done_gate_waits_for_the_user() {
+        let gate = DoneGate::default();
+        // A turn only another chat, PPM or a schedule opened.
+        assert_eq!(gate.at_turn_end(ended()).err(), Some(DoneSkip::NotAsked));
+        gate.user_wrote();
+        assert!(gate.at_turn_end(ended()).unwrap().still_due());
+    }
+
+    #[test]
+    fn done_gate_holds_back_while_the_chat_still_has_work() {
+        let gate = DoneGate::default();
+        gate.user_wrote();
+        assert_eq!(gate.at_turn_end(TurnEnd { queued: true, ..ended() }).err(), Some(DoneSkip::Queued));
+        assert_eq!(gate.at_turn_end(TurnEnd { background: true, ..ended() }).err(), Some(DoneSkip::Background));
+        assert_eq!(gate.at_turn_end(TurnEnd { card: true, ..ended() }).err(), Some(DoneSkip::Card));
+        // Held back, not spent: the turn that ends the chain still notifies.
+        assert!(gate.at_turn_end(ended()).is_ok());
+    }
+
+    #[test]
+    fn done_gate_voids_a_waiting_one_when_the_chat_runs_again_and_keeps_the_debt() {
+        let gate = DoneGate::default();
+        gate.user_wrote();
+        let first = gate.at_turn_end(ended()).unwrap();
+        gate.ran();
+        assert!(!first.still_due(), "ran again during the delay");
+        let last = gate.at_turn_end(ended()).unwrap();
+        assert!(last.still_due(), "the chain's last turn end is still owed");
+    }
+
+    #[test]
+    fn done_gate_sends_one_per_message_of_the_user() {
+        let gate = DoneGate::default();
+        gate.user_wrote();
+        gate.user_wrote();
+        let due = gate.at_turn_end(ended()).unwrap();
+        due.settle();
+        assert!(!due.still_due());
+        // A report from another chat after that: nothing owed.
+        gate.ran();
+        assert_eq!(gate.at_turn_end(ended()).err(), Some(DoneSkip::NotAsked));
+        gate.user_wrote();
+        assert!(gate.at_turn_end(ended()).is_ok());
+    }
+
+    #[test]
+    fn done_gate_reports_an_error_stop_whoever_opened_the_turn_but_not_twice() {
+        let gate = DoneGate::default();
+        let stop = TurnEnd { stopped: true, ..ended() };
+        let due = gate.at_turn_end(stop).unwrap();
+        assert!(due.still_due());
+        assert_eq!(gate.at_turn_end(TurnEnd { queued: true, ..stop }).err(), Some(DoneSkip::Queued));
+        gate.ran();
+        assert!(!due.still_due(), "the chat went on after all");
+    }
+
+    async fn done_with(server: &Server, sid: &str, due: Result<DoneDue, DoneSkip>) -> Outcome {
+        let ticket = server.unread_order.reserve();
+        run_chat_done_inner(
+            server.clone(),
+            "proj".into(),
+            sid.into(),
+            "claude".into(),
+            Some("Answer".into()),
+            None,
+            false,
+            false,
+            false,
+            due,
+            ticket,
+            ProducerTestBarriers::default(),
+        )
+        .await
+    }
+
+    fn feed_len(server: &Server) -> usize {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        crate::notifications::feed::list(&db, Some(20.0), None).unwrap()["rows"].as_array().unwrap().len()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_nobody_asked_for_marks_unread_and_notifies_nobody() {
+        let (_dir, server) = setup_ordered_server(0, "sess-report");
+        assert_eq!(done_with(&server, "sess-report", Err(DoneSkip::NotAsked)).await, Outcome::Off);
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        assert_eq!(unread_count(&db, "sess-report"), 1, "the unread mark stays");
+        assert_eq!(feed_len(&server), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chat_that_runs_again_during_the_delay_is_not_notified() {
+        let (_dir, server) = setup_ordered_server(1, "sess-rerun");
+        let gate = DoneGate::default();
+        gate.user_wrote();
+        let due = gate.at_turn_end(ended()).unwrap();
+        let g2 = gate.clone();
+        let rerun = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            g2.ran();
+        });
+        assert_eq!(done_with(&server, "sess-rerun", Ok(due)).await, Outcome::Seen);
+        rerun.await.unwrap();
+        assert_eq!(feed_len(&server), 0);
+        assert!(gate.at_turn_end(ended()).is_ok(), "still owed to the chain's end");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sent_or_read_done_settles_the_debt() {
+        let (_dir, server) = setup_ordered_server(0, "sess-sent");
+        let gate = DoneGate::default();
+        gate.user_wrote();
+        assert_eq!(done_with(&server, "sess-sent", gate.at_turn_end(ended())).await, Outcome::Sent);
+        assert_eq!(gate.at_turn_end(ended()).err(), Some(DoneSkip::NotAsked));
+
+        let (_dir2, server) = setup_ordered_server(1, "sess-read");
+        let gate = DoneGate::default();
+        gate.user_wrote();
+        let read = {
+            let s = server.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                crate::basic::sessions::mark_session_read_ordered(s, "proj".into(), "sess-read".into()).await
+            })
+        };
+        assert_eq!(done_with(&server, "sess-read", gate.at_turn_end(ended())).await, Outcome::Seen);
+        assert!(read.await.unwrap().is_ok());
+        assert_eq!(gate.at_turn_end(ended()).err(), Some(DoneSkip::NotAsked), "read: nothing owed");
     }
 }
