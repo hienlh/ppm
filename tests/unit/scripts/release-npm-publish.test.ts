@@ -11,6 +11,8 @@ import { join, resolve } from "node:path";
 import {
   classifyPublish,
   EXIT_NOT_VISIBLE,
+  EXIT_UNREACHABLE,
+  waitExitCode,
   firstErrorLine,
   interpretNpmView,
   newestDebugLog,
@@ -240,6 +242,14 @@ describe("newestDebugLog + the publish-state command", () => {
   });
 });
 
+describe("waitExitCode", () => {
+  it("0 when visible, 75 when npm answered 'not there', 69 when the last check could not ask npm", () => {
+    expect(waitExitCode({ visible: true, checks: 1, lastError: null })).toBe(0);
+    expect(waitExitCode({ visible: false, checks: 60, lastError: null })).toBe(EXIT_NOT_VISIBLE);
+    expect(waitExitCode({ visible: false, checks: 60, lastError: "npm error code E401" })).toBe(EXIT_UNREACHABLE);
+  });
+});
+
 describe("release.sh wiring", () => {
   const release = Bun.file(resolve(import.meta.dir, "../../../scripts/release.sh"));
 
@@ -255,14 +265,31 @@ describe("release.sh wiring", () => {
     const tagAt = text.indexOf('echo "[5/6] Tagging');
     expect(waitAt).toBeGreaterThan(0);
     expect(tagAt).toBeGreaterThan(waitAt);
-    expect(text).toContain(`EXIT_NPM_STILL_VALIDATING=${EXIT_NOT_VISIBLE}`);
+    expect(text).toMatch(new RegExp(`EXIT_NPM_STILL_VALIDATING=${EXIT_NOT_VISIBLE}\\b`));
+    expect(text).toMatch(new RegExp(`EXIT_NPM_UNREACHABLE=${EXIT_UNREACHABLE}\\b`));
     expect(text).toContain("Validating");
   });
 
-  it("a resumed run compiles nothing", async () => {
+  it("a resumed run compiles nothing: the compile step's first branch is the resume one", async () => {
     const text = await release.text();
-    const compile = text.indexOf('echo "[3/6] Compiling binaries..."');
-    const branch = text.slice(compile, compile + 400);
-    expect(branch).toMatch(/if \[ -n "\$RESUME_FROM" \]; then\n\s+echo "  -> resuming: no binary is compiled/);
+    const after = text.slice(text.indexOf('echo "[3/6] Compiling binaries..."'));
+    expect(after.split("\n")[1]).toBe('if [ -n "$RESUME_FROM" ]; then');
+  });
+
+  it("does not eval the publish-state output directly (eval of a failed substitution succeeds)", async () => {
+    const text = await release.text();
+    expect(text).not.toMatch(/eval "\$\(bun scripts\/release-npm-publish\.ts/);
+    expect(text).toMatch(/PS_OUT=\$\(bun scripts\/release-npm-publish\.ts publish-state [^\n]*\) \\\n\s+\|\| fail/);
+  });
+
+  it("records the uploaded commit and checks it before trusting a 409 'staged'", async () => {
+    const text = await release.text();
+    const submitted = text.indexOf("    submitted)");
+    const staged = text.indexOf("    staged|already-published)");
+    expect(submitted).toBeGreaterThan(0);
+    expect(text.slice(submitted, staged)).toContain("NPM_SUBMITTED_COMMIT=%s");
+    const stagedBranch = text.slice(staged, text.indexOf("    unconfirmed)", staged));
+    expect(stagedBranch).toContain('[ "$STAGED_COMMIT" != "$HEAD_COMMIT" ]');
+    expect(stagedBranch).toContain("PPM_RELEASE_NPM_COMMIT");
   });
 });

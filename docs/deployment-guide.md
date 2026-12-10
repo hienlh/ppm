@@ -598,10 +598,21 @@ bash scripts/release.sh --resume-from=npm            # or with the version
 ```
 
 `--resume-from=npm` compiles nothing and never re-uploads binaries: a GitHub release that already
-exists keeps its archives; otherwise it uploads the ones in `dist/`, which must be for this version
-and this commit (`dist/ppm-release-archives.env`) and match `SHA256SUMS`. It publishes only if npm
-has nothing yet, never commits, and stops if rebuilding the assets changes a tracked file. When the
-tag already exists, check it out first (`git checkout vX.Y.Z`) so npm ships what the tag names.
+exists must have every archive and `SHA256SUMS` and not be a draft, and keeps them; otherwise it
+uploads the ones in `dist/`, which must be for this version and this commit
+(`dist/ppm-release-archives.env`) and match `SHA256SUMS`. It publishes only if npm has nothing yet,
+never commits, and stops if rebuilding the assets changes a file. When the tag already exists,
+check it out first (`git checkout vX.Y.Z`) so npm ships what the tag names.
+
+npm records no commit for a version, so the script keeps its own: each accepted upload writes
+`~/.ppm-release-logs/<version>/npm-submitted.env`. When a publish later gets the 409, the run goes
+on only if that record names HEAD; a different commit stops it with the `git checkout` to run, and
+no record (another machine, or a release made before this) stops it until you check out the
+published commit and confirm it with `PPM_RELEASE_NPM_COMMIT=<full sha>`.
+
+Exit codes: **75** npm still does not show the version, **69** the last registry check could not
+reach npm (the publish may be fine). Both leave no tag and no GitHub release, and both are
+finished with `--resume-from=npm`.
 
 ### Binary targets & artifact names
 
