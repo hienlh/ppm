@@ -50,6 +50,12 @@ pub struct Fcm {
     pub label: String,
     #[serde(default)]
     pub origin: String,
+    /// The app's Web Push keys (base64url): what `data.ppm` is encrypted for (RFC 8291). Rows saved before the
+    /// app sent keys have none, and such a device is sent a generic push with no content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p256dh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -209,6 +215,9 @@ pub struct NewFcm<'a> {
     pub token: &'a str,
     pub label: &'a str,
     pub origin: &'a str,
+    /// The app's `keys` (`p256dh`, `auth`). Whatever comes with the token replaces what was saved, so a device that
+    /// sends the token without keys is not left with a key it no longer holds.
+    pub keys: Option<(&'a str, &'a str)>,
     /// The subscription this device held before (its saved device id): a new token replaces that row and keeps its id.
     pub replace_id: Option<&'a str>,
 }
@@ -227,6 +236,8 @@ pub fn upsert_fcm(db: &mut Connection, new: NewFcm) -> rusqlite::Result<Fcm> {
             token: new.token.into(),
             label: new.label.into(),
             origin: new.origin.into(),
+            p256dh: new.keys.map(|k| k.0.to_owned()),
+            auth: new.keys.map(|k| k.1.to_owned()),
             created_at: match &existing {
                 Some(Sub::Fcm(f)) => f.created_at,
                 Some(Sub::Web(w)) => w.created_at,
@@ -340,12 +351,39 @@ mod tests {
             upsert_web(&mut db, web(&format!("https://e{i}"), "x")).unwrap();
         }
         assert_eq!(list(&db).len(), MAX_PUSH_DEVICES);
-        let phone = upsert_fcm(&mut db, NewFcm { token: "tok", label: "Pixel", origin: "", replace_id: None }).unwrap();
-        let moved = upsert_fcm(&mut db, NewFcm { token: "tok2", label: "Pixel", origin: "", replace_id: Some(&phone.id) }).unwrap();
+        let phone = upsert_fcm(&mut db, NewFcm { token: "tok", label: "Pixel", origin: "", keys: None, replace_id: None }).unwrap();
+        let moved = upsert_fcm(&mut db, NewFcm { token: "tok2", label: "Pixel", origin: "", keys: None, replace_id: Some(&phone.id) }).unwrap();
         assert_eq!(moved.id, phone.id);
         assert!(!remove(&mut db, Match { token: Some("tok"), ..Default::default() }).unwrap());
         assert!(remove(&mut db, Match { token: Some("tok2"), ..Default::default() }).unwrap());
         assert!(remove(&mut db, Match { endpoint: Some("https://e52"), ..Default::default() }).unwrap());
         assert!(!remove(&mut db, Match::default()).unwrap());
+    }
+    #[test]
+    fn the_same_token_again_overwrites_its_keys() {
+        let mut db = db();
+        let new = |keys| NewFcm { token: "tok", label: "Pixel", origin: "", keys, replace_id: None };
+        let first = upsert_fcm(&mut db, new(Some(("k1", "a1")))).unwrap();
+        assert_eq!((first.p256dh.as_deref(), first.auth.as_deref()), (Some("k1"), Some("a1")));
+        let again = upsert_fcm(&mut db, new(Some(("k2", "a2")))).unwrap();
+        assert_eq!(again.id, first.id);
+        match &list(&db)[..] {
+            [Sub::Fcm(f)] => assert_eq!((f.p256dh.as_deref(), f.auth.as_deref()), (Some("k2"), Some("a2"))),
+            other => panic!("one device expected, got {other:?}"),
+        }
+        let none = upsert_fcm(&mut db, new(None)).unwrap();
+        assert_eq!((none.p256dh, none.auth), (None, None));
+    }
+    #[test]
+    fn a_row_saved_before_keys_still_reads_and_writes_back_without_them() {
+        let mut db = db();
+        write(&db, SUBSCRIPTIONS_ROW, &json!([{"kind":"fcm","id":"i","token":"tok","label":"Pixel","origin":"","createdAt":5}])).unwrap();
+        match &list(&db)[..] {
+            [Sub::Fcm(f)] => assert!(f.p256dh.is_none() && f.auth.is_none()),
+            other => panic!("old row lost: {other:?}"),
+        }
+        record_outcome(&mut db, "i", Outcome::Success).unwrap();
+        let raw = read(&db, SUBSCRIPTIONS_ROW).unwrap();
+        assert!(raw[0].get("p256dh").is_none() && raw[0].get("auth").is_none());
     }
 }

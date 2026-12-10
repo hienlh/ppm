@@ -26,6 +26,10 @@ It resolves to `Sent`, `Off`, `Replaced` or `Seen`; a fire-and-forget producer s
   the fake Google peer, access token cached (renewed 5 min early, shared by concurrent sends, dropped on a 401), data-only FCM
   HTTP v1 message with `data.ppm` cut to 3500 bytes, UNREGISTERED / token-INVALID_ARGUMENT forget the device. Google's endpoints
   can be moved only to loopback (`PPM_FCM_OAUTH_BASE`, `PPM_FCM_API_BASE`).
+- Android push is end to end encrypted (ppm/94): the app sends `keys.p256dh`/`keys.auth` with its token (`upsert_fcm` replaces them with
+  every subscribe), and `data.ppm` is the payload cut to `MAX_ENCRYPTED_PLAINTEXT_BYTES` (2522), encrypted like Web Push and written
+  in base64url. No keys, or keys that cannot encrypt: `data: {"generic":"1"}`, no content. Bodies are checked by `fcm.rs` unit tests
+  (round trip with the receiver's key, the worst case, the app's own TS fixtures) and `scripts/check-web-push-fixture.mjs`.
 - The dispatcher sends push alongside Telegram and ntfy with the reference's tag rules (`ppm-<key>` for an own key, else the
   session, else the coalesce key, else random) and `Urgency: high` for approval/question/collab/spec events.
 - Vault value scrubbing (`s.vault.scrubber`), public link resolution (active tunnel -> active Tailscale Service -> localhost),
