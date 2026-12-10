@@ -365,7 +365,14 @@ fn ensure_pool(backups_dir: &Path, db_file: &str) -> io::Result<PathBuf> {
         if parse_backup_name(&name).is_none_or(|p| p.db_stem != stem) {
             continue;
         }
-        let Ok(ids) = snapshot_vault_file_ids(&entry.path(), false) else { continue };
+        let ids = match snapshot_vault_file_ids(&entry.path(), false) {
+            Ok(ids) => ids,
+            Err(e) => {
+                // The pool is made once: this snapshot's files stay only in the shared pool, which 0.27 may prune.
+                log_warn!("backup", "vault files of {name} not linked into {}: {e}", pool.display());
+                continue;
+            }
+        };
         for id in ids {
             let file = format!("{id}.bin");
             let (from, to) = (legacy.join(&file), pool.join(&file));

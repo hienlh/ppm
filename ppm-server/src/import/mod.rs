@@ -118,7 +118,7 @@ pub fn parse_cli_args(args: &[String], home: &Path) -> Result<ImportOptions> {
             "--include-large-dbs" => include_large_dbs = true,
             other => {
                 return Err(format!(
-                    "unknown import-snapshot argument: {other}\nusage: ppm-server import-snapshot [--from <snapshot.db>] [--source-home <dir>] [--json] [--include-large-dbs]"
+                    "unknown import-snapshot argument: {other}\nusage: ppm-server import-snapshot [--from <snapshot.db>] [--source-home <dir>] [--json] [--include-large-dbs]\n  --from a live ppm.db: stop PPM 0.27 first (a copy taken while it writes is refused)"
                 )
                 .into());
             }
@@ -943,6 +943,26 @@ pub(crate) fn build_db(
     Ok(())
 }
 
+/// `PRAGMA quick_check` on the private copy of the snapshot (with its `-wal`); anything but `ok` refuses the import.
+fn check_copy_consistent(copy: &Connection, source_db: &Path) -> Result<()> {
+    let first: std::result::Result<String, rusqlite::Error> =
+        copy.query_row("PRAGMA quick_check", [], |r| r.get(0));
+    match first {
+        Ok(answer) if answer == "ok" => Ok(()),
+        Ok(answer) => Err(not_consistent(source_db, &answer)),
+        Err(e) => Err(not_consistent(source_db, &e.to_string())),
+    }
+}
+
+fn not_consistent(source_db: &Path, why: &str) -> Box<dyn std::error::Error + Send + Sync> {
+    format!(
+        "the copy of {} is not consistent ({why}): it was probably written while it was copied. \
+         Stop PPM 0.27 and run this again; nothing was changed",
+        source_db.display()
+    )
+    .into()
+}
+
 pub fn run_import(opts: &ImportOptions) -> Result<ImportReport> {
     run_import_with_hooks(opts, sync_tree, |_| Ok(()), publish_dir_noreplace)
 }
@@ -988,6 +1008,9 @@ where
     let flags = if has_wal { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
     let source = Connection::open_with_flags(&copy, flags)?;
     source.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+    // The two copies above are not one atomic read: a PPM 0.27 still running can checkpoint between them, and its
+    // newer -wal applied over the older file reads as a database that is merely damaged. Refuse rather than import it.
+    check_copy_consistent(&source, &opts.source_db)?;
 
     // 2. Validate TS source schema & path invariants BEFORE locking or creating anything.
     validate_source_schema(&source)?;
@@ -1597,6 +1620,54 @@ mod tests {
             .query_row("SELECT count(*) FROM extension_state WHERE id='@gone/ext'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(orphans, 0);
+    }
+
+    /// `--from` a `ppm.db` that PPM 0.27 checkpointed between the copy of the file and the copy of its `-wal`: the
+    /// newer WAL over the older file is a damaged database, and the import refuses it, saying what to do.
+    #[test]
+    fn a_copy_taken_while_ppm_0_27_checkpoints_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let build = tmp.path().join("build");
+        fs::create_dir_all(&build).unwrap();
+        let conn = Connection::open(build.join("ppm.db")).unwrap();
+        let fill = |from: i64, to: i64| {
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM n WHERE i < ?2)
+                 INSERT INTO t(id, v) SELECT i, printf('%0200d', i) FROM n",
+                params![from, to],
+            )
+            .unwrap();
+        };
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX t_v ON t(v);",
+        )
+        .unwrap();
+        fill(1, 500);
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        let src_db = tmp.path().join("ppm.db");
+        fs::copy(build.join("ppm.db"), &src_db).unwrap(); // the file, read first
+        fill(501, 3000);
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap(); // 0.27 checkpoints meanwhile
+        fill(3001, 3010);
+        fs::copy(build.join("ppm.db-wal"), tmp.path().join("ppm.db-wal")).unwrap(); // then its -wal
+        drop(conn);
+        let before: Vec<Vec<u8>> = ["ppm.db", "ppm.db-wal"].iter().map(|f| fs::read(tmp.path().join(f)).unwrap()).collect();
+
+        let dest_home = tmp.path().join("dest-home");
+        let opts = ImportOptions {
+            source_db: src_db,
+            source_home: None,
+            dest_home: dest_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        };
+        let err = run_import(&opts).unwrap_err().to_string();
+        assert!(err.contains("is not consistent") && err.contains("Stop PPM 0.27 and run this again"), "{err}");
+        assert!(!dest_home.exists());
+        assert!(importing_leftovers(tmp.path()).is_empty());
+        let after: Vec<Vec<u8>> = ["ppm.db", "ppm.db-wal"].iter().map(|f| fs::read(tmp.path().join(f)).unwrap()).collect();
+        assert!(before == after, "the source was changed");
     }
 
     #[test]

@@ -75,6 +75,7 @@ PPM_RS_HOME="$HOME/.ppm-rs" "$HOME/.local/share/ppm-rs-release/current/ppm-serve
 
 Pass `--include-large-dbs` to `scripts/cutover.sh` to forward `--include-large-dbs` if you also want `search-index-v3.db` (~1 GB) and `session-trace.db` (~544 MB) snapshotted via `VACUUM INTO`.
 
+- **`--from` a live `ppm.db`:** stop PPM 0.27 first. Its `-wal` is copied with it, and a copy whose `PRAGMA quick_check` is not `ok` (written while it was copied) is refused with "Stop PPM 0.27 and run this again"; nothing is changed.
 - **Atomic publish & locking:** `import-snapshot` acquires an exclusive lock on `~/.ppm-rs.lock` (`0600`, `flock`), cleans up any stale `~/.ppm-rs.importing-*` left by a killed run, builds the checkpointed DB (`journal_mode=DELETE`), keys (`account.key`, `design-share.key`, `0600`), copied auxiliary directories (`codex-accounts/`, `antigravity-accounts/`, `memory/`, `avatars/`, `uploads/`, `extensions/`, `extension-data/`, `vault-files/`, etc.), and `query-audit.db` inside `~/.ppm-rs.importing-<pid>-<rand>`, fsyncs, and publishes `~/.ppm-rs` with a single atomic `rename()`.
 - **Exit codes:** `0` on full atomic publish + `PRAGMA foreign_key_check` == 0; non-zero on existing destination, overlapping paths, invalid schema, missing `account.key`, or any SQL/FK/IO error (only the temp `.importing-*` dir is removed; `~/.ppm` is never modified).
 - **Intentionally skipped:**
