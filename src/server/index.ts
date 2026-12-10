@@ -35,7 +35,7 @@ import { initAdapters } from "../services/database/init-adapters.ts";
 import { terminalWebSocket } from "./ws/terminal.ts";
 import { chatSocketData, chatWebSocket } from "./ws/chat.ts";
 import { extensionWebSocket } from "./ws/extensions.ts";
-import { globalWebSocket } from "./ws/global.ts";
+import { globalSocketData, globalWebSocket } from "./ws/global.ts";
 import { groupChatWebSocket } from "./ws/group-chat.ts";
 import { remoteDesktopWebSocket } from "./ws/remote-desktop.ts";
 import { consoleHostRelayUpgradeRefusal, consoleHostRelayWebSocket } from "./ws/console-host-relay.ts";
@@ -1273,7 +1273,7 @@ if (process.argv.includes("__serve__")) {
         // whose password/token has since been rotated.
         const authConfig = configService.get("auth");
         const token = authConfig.enabled ? (url.searchParams.get("token") ?? null) : null;
-        const upgraded = server.upgrade(req, { data: { type: "global", token } });
+        const upgraded = server.upgrade(req, { data: globalSocketData(url, token) });
         if (upgraded) return undefined;
         return upgradeFailed(url);
       }

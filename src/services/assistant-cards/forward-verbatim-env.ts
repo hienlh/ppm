@@ -13,6 +13,7 @@ import { chatControl } from "../chat-control/chat-control.ts";
 import { pairCounter } from "../session-collab/pair-counter.ts";
 import { assistantSendGuards } from "../session-collab/assistant-send-guards-live.ts";
 import { userWroteToManager } from "../ppm-tasks/ppm-tasks-wake-budget.ts";
+import { deviceOfActor, userDevices } from "../open-for-user/user-device-registry.ts";
 import { traceServerEvent } from "../session-trace/trace-recorder.ts";
 import { ASSISTANT_PROJECT_NAME } from "../../shared/assistant-project.ts";
 import type { AssistantCard } from "../../shared/assistant-cards.ts";
@@ -78,6 +79,12 @@ export const realForwardEnv: ForwardEnv = {
     pairCounter.resetForSession(sessionId);
     assistantSendGuards.userWrote(sessionId);
     userWroteToManager(sessionId);
+  },
+  noteDevice(sessionId, actor) {
+    // Answered from somewhere PPM cannot reach (an older tab): no earlier device stands in for it.
+    const device = deviceOfActor(actor, Date.now());
+    if (device) userDevices.note(sessionId, device);
+    else userDevices.forget(sessionId);
   },
   mainSession: mainSessionId,
   note: noteCardAnswered,

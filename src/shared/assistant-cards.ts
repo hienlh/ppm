@@ -316,6 +316,12 @@ export interface AssistantCardPayload {
   /** Report cards: the PPM task the manager said the card is about (`report_to_assistant` `task`). */
   aboutTask?: { taskId: string; ref: string; title?: string };
   /**
+   * needs_decision and urgent reports: the chat of the project, other than the manager itself, the
+   * report named as what the decision is about (`report_to_assistant` `chat`). Kept so the card can
+   * open it ({@link AssistantCard.openChat}); its title and provider are read live.
+   */
+  aboutChat?: { sessionId: string };
+  /**
    * A card whose `aboutTask` was closed since: the card stays open (only its author or the user
    * closes it), and says so. Cleared when the task is opened again.
    */
@@ -361,8 +367,46 @@ export interface AssistantCard {
    * Telegram chat could be reached when it was made), `pending` before it was decided.
    */
   outbound?: "pending" | "held" | "sent" | "skipped";
+  /**
+   * The chat doing the work a manager's report is about, worked out by PPM each time the card is
+   * read (never stored): what the card's "Open chat" row and the Telegram link open. Absent when the
+   * card names no chat other than the manager's own ({@link pickCardOpenChat}).
+   */
+  openChat?: CardOpenChat;
   createdAt: number;
   updatedAt: number;
+}
+
+/** A chat a card can open for the user, as PPM knows it now. */
+export interface CardOpenChat {
+  sessionId: string;
+  providerId: string;
+  title: string;
+  /** How the card names it: the chat the report named, or the chat working on the report's task. */
+  via: "chat" | "task";
+  /** The task's code when `via` is `task` (`ppm/12`). */
+  taskRef?: string;
+}
+
+/** The report kinds whose card offers the chat doing the work. */
+export const OPEN_CHAT_CARD_KINDS: readonly AssistantCardKind[] = ["needs_decision", "urgent", "done", "failed"];
+
+/**
+ * Which chat a manager's report card opens: the chat the report named (`aboutChat`) before the chat
+ * working on its task. The named chat wins because the manager chose it for this very decision when
+ * it filed the card, while a task's working chat is only inferred and can since have been handed to
+ * another chat (or back to the manager). Neither counts when it is the manager chat itself, which
+ * the card already opens, or a chat PPM no longer knows. Null when nothing is left.
+ */
+export function pickCardOpenChat(
+  card: { kind: AssistantCardKind; sessionId: string | null },
+  named: Omit<CardOpenChat, "via"> | null,
+  taskChat: Omit<CardOpenChat, "via"> | null,
+): CardOpenChat | null {
+  if (!OPEN_CHAT_CARD_KINDS.includes(card.kind)) return null;
+  if (named && named.sessionId !== card.sessionId) return { ...named, via: "chat" };
+  if (taskChat && taskChat.sessionId !== card.sessionId) return { ...taskChat, via: "task" };
+  return null;
 }
 
 export interface AssistantWaiting {

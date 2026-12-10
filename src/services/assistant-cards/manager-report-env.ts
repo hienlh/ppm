@@ -9,7 +9,7 @@ import { currentQuietWindowStart } from "../assistant-wake/wake-quiet-hours.ts";
 import { textResult, type Json } from "../mcp-http-endpoint.ts";
 import { assistantCards } from "./assistant-cards.service.ts";
 import { countSessionCardsSince, findOpenChatMirrorCard, findOpenSessionCardsWithText, findOpenUrgentTitled } from "./assistant-cards-db.ts";
-import { getDb, resolveMigratedSession } from "../db.service.ts";
+import { getDb, getSessionProjectPath, resolveMigratedSession } from "../db.service.ts";
 import { parseTaskRef, formatTaskRef } from "../../shared/ppm-tasks-refs.ts";
 import { withdrawCards } from "./card-withdraw.ts";
 import { cardWithdrawOn, liveWithdrawEnv, openCardsOfManager } from "./card-withdraw-env.ts";
@@ -65,6 +65,11 @@ export const reportEnv: ReportEnv = {
   create: (card) => assistantCards.create(card),
   withdrawOn: cardWithdrawOn,
   resolveTask: (projectPath, raw) => resolveProjectTask(projectPath, raw),
+  projectChat: (projectPath, raw) => {
+    const id = resolveMigratedSession(raw);
+    const path = getSessionProjectPath(id);
+    return path && projectKey(path) === projectKey(projectPath) ? id : null;
+  },
   withdraw: (caller, refs, reason, by, dryRun) =>
     withdrawCards(liveWithdrawEnv, { kind: "manager", sessionId: caller.sessionId, projectKey: projectKey(caller.projectPath) }, refs, reason, by, dryRun),
   markSupersedes: (cardId, replaced) => {

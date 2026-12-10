@@ -104,6 +104,7 @@ import { APPROVAL_OVERDUE_MS, APPROVAL_OVERDUE_REPEATS_MS } from "../../shared/a
 import { assistantProviderDefaults, onAssistantSettingsSaved, startupPermissionsChanged } from "../../services/assistant/assistant-settings.service.ts";
 import type { TurnReference } from "../../shared/chat-turn-ref.ts";
 import type { ReplyReference } from "../../shared/chat-reply.ts";
+import { userDevices } from "../../services/open-for-user/user-device-registry.ts";
 import { CHAT_CLIENT_ID_PARAM, CHAT_NON_VIEWER_PARAM, chatClientIdFrom } from "../../shared/chat-client-id.ts";
 import {
   CHAT_BUSY, UNATTENDED_TURN_REFUSAL, isUnattendedTurn, setChatControl, type ApprovalAnswer, type ChatMessageOrigin, type DeliverResult,
@@ -3880,6 +3881,11 @@ async function handOffToSession(sessionId: string, entry: SessionEntry, content:
     entry.lastSender = opts.sender;
     // A tab that sends no id (an older bundle) must not inherit the previous sender's.
     entry.lastSenderClientId = opts.sender.data.clientId;
+    // The user wrote from this tab: a manager's `open_for_user` opens there (and nowhere, for a tab
+    // that sends no id, rather than on whichever device wrote before).
+    const clientId = opts.sender.data.clientId;
+    if (clientId) userDevices.note(sessionId, { kind: "browser", clientId, at: Date.now() });
+    else userDevices.forget(sessionId);
   } else {
     // The user is not at any PPM screen for this turn (Telegram, a watch, another session's AI):
     // the UI tools must answer "no device" rather than drive the screen the user last typed on,

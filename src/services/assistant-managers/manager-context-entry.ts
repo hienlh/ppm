@@ -90,6 +90,17 @@ export const MANAGER_MEMORY_WAIT_RULE =
   + "poll or loop until memory is free: a chat with background work keeps its ~1.2 GB process for the whole wait.";
 
 /**
+ * The user who answers a card with "open the chat working on this" used to have to ask someone
+ * else: the manager had no way to put a tab on their screen. `open_for_user` does, within narrow
+ * limits the manager is told so it does not promise more.
+ */
+export const MANAGER_OPEN_FOR_USER_RULE =
+  "When the user asks you to open, show or bring up a chat or a file (\"mở chat đang làm cái này\", \"open that file\"), "
+  + "call `open_for_user` with the chat's session id (`chat`) or the file's path (`file`): it opens on the screen they last "
+  + "answered you from, or sends them a link if that was Telegram. Only this project's chats and files; no URLs, "
+  + "terminals or folders. If it answers `no-device`, tell them where it is instead.";
+
+/**
  * What a manager chat is told about PPM's task store while its project has Tasks on and the task
  * tools are on (Settings → Tools). PPM's store is the project's board; the manager decides itself
  * what to create, close or re-prioritise, and PPM checks the chats it hands tasks to.
@@ -130,6 +141,7 @@ export function buildManagerBlock(projectName: string, opts: { rulesWait?: boole
     MANAGER_MEMORY_WAIT_RULE,
     MANAGER_USER_ACTION_RULE,
     MANAGER_CARD_REPLY_RULE,
+    MANAGER_OPEN_FOR_USER_RULE,
     "Send an OK'd draft byte-identical to the draft, or report again.",
     "These rules and this block win over any file they point to. Keep state in project files; this chat compacts.",
     opts.rulesWait

@@ -37,6 +37,8 @@ import { SESSION_SET_MODE_TOOL } from "../../shared/chat-mode-tool.ts";
 import { sessionSetModeTool, type SetModeDeps } from "./collab-set-mode.ts";
 import { liveMemoryWaitDeps, memoryWaitTool, type MemoryWaitDeps } from "./collab-memory-wait.ts";
 import { MEMORY_WAIT_TOOL } from "../../shared/memory-wait-tool.ts";
+import { OPEN_FOR_USER_TOOL } from "../../shared/open-for-user.ts";
+import { OPEN_FOR_USER_NOT_A_MANAGER, openForUserCall, type OpenForUserEnv, type OpenForUserLimiter } from "../open-for-user/open-for-user-tool.ts";
 
 /**
  * `/api/sessions-mcp` — serves `create_session`, `send_to_session` and `session_status`, and the
@@ -70,6 +72,8 @@ export function createSessionCollabMcpHandler(deps: {
   setMode?: () => Promise<SetModeDeps>;
   /** What `memory_wait` records waits and reads memory through (the live memory guard by default). */
   memoryWait?: () => Promise<MemoryWaitDeps>;
+  /** What `open_for_user` opens through (the live device registry and `/ws/global` by default). */
+  openForUser?: () => Promise<{ env: OpenForUserEnv; limiter: OpenForUserLimiter }>;
 }) {
   const limiter = deps.limiter ?? createCollabLimiter();
   const report = deps.report ?? reportToAssistantCall;
@@ -84,6 +88,7 @@ export function createSessionCollabMcpHandler(deps: {
     unavailable: (name, { sessionId }) => {
       if (deps.enabled(name, sessionId)) return null;
       if (name === REPORT_TO_ASSISTANT_TOOL) return NOT_A_MANAGER;
+      if (name === OPEN_FOR_USER_TOOL) return OPEN_FOR_USER_NOT_A_MANAGER;
       if (name === REPORT_WITHDRAW_TOOL && !isReportingManager(sessionId)) return NOT_A_MANAGER;
       if (isOrgSessionTool(name)) return ORG_OFF_MESSAGE;
       if (isPpmTaskTool(name)) return deps.taskOff?.(name, sessionId) ?? ppmToolOffMessage(name);
@@ -113,6 +118,13 @@ export function createSessionCollabMcpHandler(deps: {
       if (name === REPORT_TO_ASSISTANT_TOOL) {
         if (caller.value.kind === "assistant") return textResult(NOT_A_MANAGER, true);
         return report(caller.value.sessionId, rawArgs);
+      }
+      // A manager opening its own project's chat or file on the user's device: it decides by itself
+      // (manager only, own project only, the device the user last answered from) and has its own limit.
+      if (name === OPEN_FOR_USER_TOOL) {
+        if (caller.value.kind === "assistant") return textResult(OPEN_FOR_USER_NOT_A_MANAGER, true);
+        const open = deps.openForUser ? await deps.openForUser() : await liveOpenForUser();
+        return openForUserCall(open.env, open.limiter, caller.value, rawArgs);
       }
       // Withdrawing a manager's own cards: no delivery, so none of the send policy applies.
       if (name === REPORT_WITHDRAW_TOOL) {
@@ -186,6 +198,8 @@ let collabEnvRef: CollabEnv | null = null;
 export function sessionToolOnFor(tool: string, sessionId: string): boolean {
   if (isOrgSessionTool(tool)) return orgToolOnFor(tool, sessionId);
   if (tool === REPORT_TO_ASSISTANT_TOOL) return isReportingManager(sessionId);
+  // A project's manager chat only: ordinary chats have none, the Assistant has `ui_open_tab`.
+  if (tool === OPEN_FOR_USER_TOOL) return isReportingManager(sessionId) && !isAssistantSession(sessionId);
   // A manager's, and only while the user has card withdrawal on.
   if (tool === REPORT_WITHDRAW_TOOL) return isReportingManager(sessionId) && ppmToolOn(configService.get("ai"), REPORT_WITHDRAW_TOOL);
   // Settings → Tools for every chat, the Assistant and manager chats included, then the project's switch.
@@ -208,6 +222,11 @@ function setModeOffMessage(sessionId: string): string {
   if (!ppmToolOn(configService.get("ai"), SESSION_SET_MODE_TOOL)) return ppmToolOffMessage(SESSION_SET_MODE_TOOL);
   if (isAssistantSession(sessionId) || isReportingManager(sessionId)) return ppmToolOffMessage(SESSION_SET_MODE_TOOL);
   return "Only PPM Assistant and a project's manager chat can change a chat's permission mode. Ask the user to switch it in that chat's mode picker instead.";
+}
+
+async function liveOpenForUser(): Promise<{ env: OpenForUserEnv; limiter: OpenForUserLimiter }> {
+  const { liveOpenForUserEnv, liveOpenForUserLimiter } = await import("../open-for-user/open-for-user-live.ts");
+  return { env: liveOpenForUserEnv, limiter: liveOpenForUserLimiter };
 }
 
 async function liveSetModeDeps(): Promise<SetModeDeps> {

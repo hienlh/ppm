@@ -17,7 +17,8 @@ import { assistantWakeQueue } from "../assistant-wake/assistant-wake-queue.ts";
 import { createCardWakeSource, createLateReplySource } from "../assistant-wake/manager-wake-sources.ts";
 import { memoryWaitNews } from "../assistant-wake/memory-wait-news-source.ts";
 import { createLogger } from "../logger.ts";
-import { assistantCards } from "./assistant-cards.service.ts";
+import { assistantCards, setCardOpenChatResolver } from "./assistant-cards.service.ts";
+import { resolveCardOpenChat } from "./card-open-chat.ts";
 import { CARD_RETENTION_MS, countSessionCardsSince, findOpenCardsBy, findOpenRequestCard, listOpenCardRows, pruneOldCardRows } from "./assistant-cards-db.ts";
 import { sweepStaleRulesCards } from "./rules-card-sweep.ts";
 import { budgetEventCard, rulesEventCard, type EventCardsDeps } from "./assistant-event-cards.ts";
@@ -84,6 +85,8 @@ async function runRulesCardSweep(): Promise<void> {
 
 export function startAssistantCards(): void {
   if (signals) return;
+  // A report card names the chat doing its work: worked out from the live sessions and tasks.
+  setCardOpenChatResolver((row) => resolveCardOpenChat(row));
   const lateReplies = createLateReplySource((id) => assistantWakeQueue.schedule(id));
   const eventDeps: EventCardsDeps = {
     cards: assistantCards, now: () => assistantClock.now(), openBy: (kind, field, value) => findOpenCardsBy(kind, field, value),
@@ -181,4 +184,5 @@ export function stopAssistantCards(): void {
   signals = null;
   memoryWaitNews.bind(null);
   setManagerAskedHook(null);
+  setCardOpenChatResolver(null);
 }

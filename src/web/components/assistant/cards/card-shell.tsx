@@ -21,6 +21,7 @@ import { cardWithdrawal, type AssistantCard } from "../../../../shared/assistant
 import { CardMenu } from "./card-menu";
 import { CardReplacesLine, CardTaskClosedLine, WithdrawnCardActions } from "./card-withdrawal-parts";
 import { CardFollowUpThread } from "./card-followup-thread";
+import { CardWorkingChat } from "./card-working-chat";
 import { MarkdownRenderer } from "@/components/shared/markdown-renderer";
 
 /**
@@ -205,9 +206,11 @@ export function CardShell({ card, look, children, actions, secondary, error, met
       {card.provenance && (
         <p className="px-3.5 pt-1.5 text-[11px] italic text-text-subtle" data-card-provenance="">{card.provenance}</p>
       )}
-      {children && (
+      {(children || card.openChat) && (
         <div className="space-y-2.5 px-3.5 pb-3 pt-2 text-sm leading-relaxed text-text-primary">
           {children}
+          {/* The chat doing the work the report is about: a row with Open chat. */}
+          <CardWorkingChat card={card} />
           <CardReplacesLine card={card} />
           <CardTaskClosedLine card={card} />
         </div>

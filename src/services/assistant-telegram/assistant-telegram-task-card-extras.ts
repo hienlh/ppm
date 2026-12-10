@@ -73,13 +73,18 @@ export interface TaskCardExtras {
 
 type ChatLink = (project: string, providerId: string | null, sessionId: string) => Promise<string>;
 
-/** What the card's tasks are and which chats work on them; null for a card that is not about tasks. */
-export async function taskCardExtras(card: Pick<AssistantCard, "payload" | "projectName">, chatLink: ChatLink): Promise<TaskCardExtras | null> {
+/**
+ * What the card's tasks are and which chats work on them; null for a card that names no chat. A
+ * manager's report that names the chat doing its work (`openChat`) gets its Open chat first.
+ */
+export async function taskCardExtras(card: Pick<AssistantCard, "payload" | "projectName"> & Partial<Pick<AssistantCard, "openChat">>, chatLink: ChatLink): Promise<TaskCardExtras | null> {
   const handed = card.payload.tasks ?? [];
   const changes = card.payload.taskChanges ?? [];
-  if (!handed.length && !changes.length) return null;
+  const working = card.openChat && card.projectName ? card.openChat : null;
+  if (!handed.length && !changes.length && !working) return null;
   const chats: Array<{ ref: string; project: string; sessionId: string }> = [];
   const seen = new Set<string>();
+  if (working) chats.push({ ref: working.title, project: card.projectName!, sessionId: working.sessionId });
   for (const t of handed) {
     if (seen.has(t.taskId)) continue;
     seen.add(t.taskId);

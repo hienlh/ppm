@@ -1,0 +1,55 @@
+/**
+ * Where the user last spoke to each chat from: a PPM browser tab (by its per-tab id) or a Telegram
+ * chat. Written when the user's own words reach a chat — a message typed in the chat, an answer or
+ * reply on one of its cards in PPM or on Telegram — and read by `open_for_user`, which opens a tab
+ * only on that device, or sends a link to that Telegram chat.
+ *
+ * Only the user's words move it: a schedule, another chat's message or a wake turn leaves it as it
+ * was. It is good for `USER_DEVICE_FRESH_MS` after it was written, so a manager that works for an
+ * hour after the user left does not open a tab on a screen nobody is looking at. Memory only: a
+ * restart forgets it, and the next thing the user says writes it again.
+ */
+import { USER_DEVICE_FRESH_MS } from "../../shared/open-for-user.ts";
+
+export type UserDevice =
+  | { kind: "browser"; clientId: string; at: number }
+  | { kind: "telegram"; chatId: string; at: number };
+
+const MAX_SESSIONS = 500;
+
+/**
+ * The device a card answer came from: the PPM tab, or the Telegram chat; null when it names neither
+ * (an older PPM tab sends no id, and is then not a device `open_for_user` can reach).
+ */
+export function deviceOfActor(actor: { channel: "ppm" | "telegram"; clientId?: string; telegramChatId?: string }, at: number): UserDevice | null {
+  if (actor.channel === "telegram") return actor.telegramChatId ? { kind: "telegram", chatId: actor.telegramChatId, at } : null;
+  return actor.clientId ? { kind: "browser", clientId: actor.clientId, at } : null;
+}
+
+export function createUserDeviceRegistry(freshMs = USER_DEVICE_FRESH_MS) {
+  const devices = new Map<string, UserDevice>();
+  return {
+    note(sessionId: string, device: UserDevice): void {
+      devices.delete(sessionId);
+      devices.set(sessionId, device);
+      // The oldest entries go first: a long-lived server must not keep every chat ever answered.
+      while (devices.size > MAX_SESSIONS) devices.delete(devices.keys().next().value!);
+    },
+    /** The device the user spoke from, while it is still recent; null otherwise. */
+    current(sessionId: string, now: number): UserDevice | null {
+      const device = devices.get(sessionId);
+      if (!device) return null;
+      return now - device.at <= freshMs ? device : null;
+    },
+    forget(sessionId: string): void {
+      devices.delete(sessionId);
+    },
+    clear(): void {
+      devices.clear();
+    },
+  };
+}
+
+export type UserDeviceRegistry = ReturnType<typeof createUserDeviceRegistry>;
+
+export const userDevices = createUserDeviceRegistry();

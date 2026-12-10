@@ -19,6 +19,7 @@ import { createSessionCollabMcpHandler, sessionToolOnFor } from "../../../src/se
 import { SESSION_TOOLS } from "../../../src/shared/ppm-tools.ts";
 import { REPORT_TO_ASSISTANT_TOOL } from "../../../src/shared/session-collab.ts";
 import { REPORT_WITHDRAW_TOOL } from "../../../src/shared/card-withdraw.ts";
+import { OPEN_FOR_USER_TOOL } from "../../../src/shared/open-for-user.ts";
 import { PPM_TASK_TOOLS } from "../../../src/shared/ppm-task-tools.ts";
 import type { AIProvider } from "../../../src/types/chat.ts";
 
@@ -71,7 +72,7 @@ it("attaches the session tools to a manager chat with every one switched off, an
   expect(await chatService.prepareSendOptions("claude", manager, "hi")).not.toHaveProperty("sessionCollabMcp");
 });
 
-it("lists the tools by the switches for the manager as for any chat, plus the report tool for the manager alone", async () => {
+it("lists the tools by the switches for the manager as for any chat, plus the report and open tools for the manager alone", async () => {
   const manager = chat();
   const ordinary = chat();
   await managerChats.assign(project.name, manager);
@@ -92,12 +93,13 @@ it("lists the tools by the switches for the manager as for any chat, plus the re
     return ((await res.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
   };
   // `memory_wait` is on by default for every chat the server is attached to.
-  expect((await list(manager)).sort()).toEqual([REPORT_TO_ASSISTANT_TOOL, REPORT_WITHDRAW_TOOL, MEMORY_WAIT_TOOL].sort());
+  // `open_for_user` is the manager's alone too, whatever the switches say; never an ordinary chat's.
+  expect((await list(manager)).sort()).toEqual([REPORT_TO_ASSISTANT_TOOL, REPORT_WITHDRAW_TOOL, OPEN_FOR_USER_TOOL, MEMORY_WAIT_TOOL].sort());
   expect(await list(ordinary)).toEqual([MEMORY_WAIT_TOOL]);
   configService.get("ai").ppm_tools = { ...configService.get("ai").ppm_tools, ...Object.fromEntries(SESSION_TOOLS.map((tool) => [tool, true])) };
-  expect((await list(manager)).sort()).toEqual([...SESSION_TOOLS, REPORT_TO_ASSISTANT_TOOL, REPORT_WITHDRAW_TOOL, MEMORY_WAIT_TOOL].sort());
+  expect((await list(manager)).sort()).toEqual([...SESSION_TOOLS, REPORT_TO_ASSISTANT_TOOL, REPORT_WITHDRAW_TOOL, OPEN_FOR_USER_TOOL, MEMORY_WAIT_TOOL].sort());
   expect((await list(ordinary)).sort()).toEqual([...SESSION_TOOLS, MEMORY_WAIT_TOOL].sort());
-  // Unassigned, the chat loses the report and withdraw tools at its next listing.
+  // Unassigned, the chat loses the report, withdraw and open tools at its next listing.
   managerChats.unassign(project.name);
   expect((await list(manager)).sort()).toEqual([...SESSION_TOOLS, MEMORY_WAIT_TOOL].sort());
 });
