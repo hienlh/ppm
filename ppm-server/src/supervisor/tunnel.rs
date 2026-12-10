@@ -290,16 +290,23 @@ pub fn cloudflared_log_path(home: &Path) -> PathBuf {
 
 /// Resolve the supervisor's SQLite database file for the given profile:
 /// - `None` (default) → `<home>/ppm-rs.db`
-/// - `Some(profile)` (e.g. `"dev"`) → `<home>/ppm.<profile>.db` (matching TS `ppm.<profile>.db`
-///   and `assistant::cli_reference::current_instance`).
+/// - `Some(profile)` (e.g. `"dev"`) → `<home>/ppm.<profile>.db` in a folder of ppm-rs's own (`PPM_RS_HOME`), and
+///   `<home>/ppm-rs.<profile>.db` in PPM 0.27's folder, where `ppm.<profile>.db` is 0.27's (`storage::db_file_name_in`).
 pub fn supervisor_db_path(home: &Path, profile: Option<&str>) -> Result<PathBuf, String> {
+    supervisor_db_path_in(crate::storage::home_kind(), home, profile)
+}
+
+fn supervisor_db_path_in(kind: crate::storage::HomeKind, home: &Path, profile: Option<&str>) -> Result<PathBuf, String> {
     match profile.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(home.join("ppm-rs.db")),
         Some(p) => {
             if p.contains('/') || p.contains('\\') || p.contains("..") || p.contains('\0') {
                 return Err(format!("invalid database profile: {p:?}"));
             }
-            Ok(home.join(format!("ppm.{p}.db")))
+            Ok(home.join(match kind {
+                crate::storage::HomeKind::RsHome => format!("ppm.{p}.db"),
+                crate::storage::HomeKind::TsHome => format!("ppm-rs.{p}.db"),
+            }))
         }
     }
 }
@@ -2240,6 +2247,20 @@ impl TunnelController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_supervisor_reads_the_same_profile_database_as_the_server_in_either_kind_of_folder() {
+        use crate::storage::{db_file_name_in, HomeKind};
+        let home = Path::new("/h");
+        for kind in [HomeKind::RsHome, HomeKind::TsHome] {
+            for profile in [None, Some("dev")] {
+                let want = home.join(db_file_name_in(kind, profile).unwrap());
+                assert_eq!(supervisor_db_path_in(kind, home, profile).unwrap(), want, "{kind:?} {profile:?}");
+            }
+        }
+        // In PPM 0.27's folder a profile never reads 0.27's own `ppm.<profile>.db`.
+        assert_eq!(supervisor_db_path_in(HomeKind::TsHome, home, Some("dev")).unwrap(), home.join("ppm-rs.dev.db"));
+    }
 
     #[test]
     fn read_tunnel_config_fresh_defaults_enabled_when_db_or_row_absent_and_errors_on_corrupt_db() {

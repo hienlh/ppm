@@ -523,7 +523,8 @@ impl MemoryHostClient {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = Command::new(exe)
             .arg("__memory__")
-            .env("PPM_RS_HOME", &*s.home)
+            .env(crate::storage::child_home_env().0, &*s.home)
+            .env_remove(crate::storage::child_home_env().1)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

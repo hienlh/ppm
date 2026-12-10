@@ -87,8 +87,8 @@ fn is_notify_family(cmd: &str) -> bool {
 }
 
 pub(crate) use ext_alias::{
-    help_page as extension_alias_help_page, names_alias as names_extension_alias, root_help_rows as extension_alias_help_rows,
-    run_alias as run_extension_alias,
+    help_page as extension_alias_help_page, name_shape as extension_alias_name_shape, names_alias as names_extension_alias,
+    root_help_rows as extension_alias_help_rows, run_alias as run_extension_alias,
 };
 
 pub(crate) fn owns_command(cmd: &str) -> bool {

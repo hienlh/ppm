@@ -78,6 +78,9 @@ pub fn take_over(rs_home: &Path) -> Result<Vec<String>, String> {
         if !is_ts_home(rs_home) {
             return Ok(Vec::new());
         }
+        if let Some(line) = refused_under_test(rs_home) {
+            return Ok(vec![line]);
+        }
         take_over_once(&here(rs_home))
     }
     #[cfg(not(unix))]
@@ -87,6 +90,14 @@ pub fn take_over(rs_home: &Path) -> Result<Vec<String>, String> {
         let _ = rs_home;
         Ok(Vec::new())
     }
+}
+
+/// A test run (ppm/100's guard: `cargo test`, a contract suite, a binary still in cargo's target folder) never stops
+/// 0.27's edge and tunnels or rewrites its unit in the user's real `~/.ppm`: the takeover is skipped with this log
+/// line, and the start goes on as if 0.27 had never been there.
+#[cfg(unix)]
+fn refused_under_test(home: &Path) -> Option<String> {
+    crate::import::adopt::refuse_real_folder_under_test(home).err().map(|e| format!("Not taking over PPM 0.27: {e}"))
 }
 
 /// True when `home` is 0.27's data folder: `PPM_HOME` when set, else `~/.ppm` (compared by their real paths). Never
@@ -120,16 +131,14 @@ fn is_ts_home_in(
 }
 
 /// Why nothing may use 0.27's data in `ts_home` yet: its server or supervisor is still running (read from its
-/// `status.json`, which is not written). `None` when neither is. For the other doors to 0.27's database: ppm/100's
-/// import (`storage::ts_adopt`) calls it when the Rust database is first opened outside the supervisor.
+/// `status.json`, which is not written). `None` when neither is. ppm/100's import (`storage::ts_adopt`) and every `ppm`
+/// command (`CliContext`) ask it before taking 0.27's data.
 #[cfg(unix)]
-#[allow(dead_code)] // its caller arrives with ppm/100
 pub(crate) fn ts_still_running(ts_home: &Path) -> Option<String> {
     still_running(&read_status(&ts_home.join("status.json")), &here(ts_home))
 }
 
 #[cfg(not(unix))]
-#[allow(dead_code)]
 pub(crate) fn ts_still_running(_ts_home: &Path) -> Option<String> {
     None
 }
@@ -584,6 +593,16 @@ mod tests {
         fs::write(&status_path, serde_json::json!({ "edgePid": second.pid() }).to_string()).unwrap();
         assert_eq!(take_over_once(&h).unwrap(), Vec::<String>::new());
         assert!(super::super::is_pid_running(second.pid()));
+    }
+
+    #[test]
+    fn a_test_run_skips_the_takeover_in_the_users_real_ppm_and_not_in_a_scratch_one() {
+        // Reads only: `refused_under_test` decides, and nothing here runs the takeover itself.
+        let real = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".ppm");
+        let line = refused_under_test(&real).expect("the real ~/.ppm is refused under cargo test");
+        assert!(line.starts_with("Not taking over PPM 0.27:") && line.contains("cargo test"), "{line}");
+        let scratch = tempfile::tempdir().unwrap();
+        assert_eq!(refused_under_test(&scratch.path().join(".ppm")), None);
     }
 
     /// 0.27's folder is `PPM_HOME`, else `~/.ppm`, and never while this build names a home of its own: its PPM

@@ -457,12 +457,23 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
     {
         cmd.args([option, command]);
     }
+    // See `terminal::spawn`: beside a ppm-rs-only home, `PPM_HOME` keeps a TS `ppm` out of the real `~/.ppm`; in TS's
+    // folder `PPM_HOME` alone names it.
+    let ppm_home = match crate::storage::home_kind() {
+        crate::storage::HomeKind::RsHome => {
+            cmd.env("PPM_RS_HOME", s.home.as_path());
+            s.home.join("cli")
+        }
+        crate::storage::HomeKind::TsHome => {
+            cmd.env_remove("PPM_RS_HOME");
+            s.home.to_path_buf()
+        }
+    };
     cmd.current_dir(cwd)
         .env_remove("PPM_AI_CHAT")
         .env("TERM", "dumb")
         .env("NO_COLOR", "1")
-        .env("PPM_HOME", s.home.join("cli"))
-        .env("PPM_RS_HOME", s.home.as_path())
+        .env("PPM_HOME", ppm_home)
         .stdin(Stdio::null())
         .stdout(write.try_clone().map_err(|e| bad(e.to_string()))?)
         .stderr(write);

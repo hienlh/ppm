@@ -4,7 +4,8 @@
 //!
 //! Supports Linux (systemd user unit), macOS (launchd LaunchAgent plist), and Windows
 //! (hidden VBScript wrapper + UTF-16LE Task Scheduler XML at Priority 5 with 2-minute watchdog
-//! repetition). Always refuses to modify the service manager when `PPM_RS_HOME` is isolated.
+//! repetition). Always refuses to modify the service manager when the data folder (`PPM_RS_HOME`, or `PPM_HOME` for
+//! a build that runs in `~/.ppm`) is isolated.
 use crate::storage;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -112,8 +113,23 @@ pub fn user_home_dir() -> storage::Result<PathBuf> {
         .ok_or_else(|| "HOME or USERPROFILE is required".into())
 }
 
+/// `~/.ppm-rs` for a build kept apart from TS (`PPM_RS_HOME`), `~/.ppm` for one that took over TS's folder.
 pub fn default_data_dir(user_home: &Path) -> PathBuf {
-    user_home.join(".ppm-rs")
+    user_home.join(home_dir_name())
+}
+
+fn home_dir_name() -> &'static str {
+    match storage::home_kind() {
+        storage::HomeKind::RsHome => ".ppm-rs",
+        storage::HomeKind::TsHome => ".ppm",
+    }
+}
+
+fn home_var() -> &'static str {
+    match storage::home_kind() {
+        storage::HomeKind::RsHome => "PPM_RS_HOME",
+        storage::HomeKind::TsHome => "PPM_HOME",
+    }
 }
 
 pub fn metadata_path(user_home: &Path) -> PathBuf {
@@ -160,10 +176,11 @@ fn normalize_path_for_compare(p: &Path) -> String {
     }
 }
 
-/// Returns `Some(override_value)` when `PPM_RS_HOME` (or `PPM_HOME`) points somewhere other than `<user_home>/.ppm-rs`.
+/// Returns `Some(override_value)` when the data folder's variable (`PPM_RS_HOME`, or `PPM_HOME` in `~/.ppm`) points
+/// somewhere other than its default folder under `user_home`.
 /// Service-manager files live under `$HOME` and are machine-global, so isolated runs refuse to modify them.
 pub fn isolated_home_override(user_home: &Path) -> Option<String> {
-    let raw = storage::home_override()?.to_string_lossy().into_owned();
+    let raw = env::var(home_var()).ok()?;
     if raw.trim().is_empty() {
         return None;
     }
@@ -182,7 +199,8 @@ pub fn is_isolated_home(user_home: &Path) -> bool {
 
 fn skip_isolated(action: &str, override_val: &str) -> String {
     let msg = format!(
-        "Auto-start {action} skipped: PPM_RS_HOME is isolated ({override_val}) — refusing to modify the real service manager"
+        "Auto-start {action} skipped: {} is isolated ({override_val}) — refusing to modify the real service manager",
+        home_var()
     );
     eprintln!("  {msg}");
     msg
