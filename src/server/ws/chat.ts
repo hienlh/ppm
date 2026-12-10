@@ -1988,8 +1988,9 @@ const byPersonOnSocket = (ws: ChatWsSocket): boolean => !ws.data.origin && !ws.d
 /** What the model reads after a turn was stopped to put a new mode in force. */
 export function modeChangeContinueMessage(mode: string): string {
   const label = isChatPermissionMode(mode) ? CHAT_MODE_LABELS[mode] : mode;
-  return `Continue where you left off. PPM paused the turn between two steps to switch this chat to ${label}; `
-    + "nothing was cut off mid-command, and every step from here runs in the new mode.";
+  return `Continue where you left off. PPM stopped the turn to switch this chat to ${label}, and every step from `
+    + "here runs in the new mode. It stopped once no command it knew of was running, but if your last step's result "
+    + "is missing or looks cut short, check it before relying on it.";
 }
 
 /**
