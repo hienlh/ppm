@@ -43,9 +43,6 @@ export const cardFilesDir = (): string => join(getPpmDir(), "card-files");
 export const cardFilePath = (id: string): string => join(cardFilesDir(), `${id}.bin`);
 /** A smaller copy of a video made for Telegram's upload limit, kept beside the original. */
 export const cardFileTelegramCopyPath = (id: string): string => join(cardFilesDir(), `${id}.telegram.mp4`);
-/** The "Smooth" copy of a video (`card-file-smooth.ts`), and the mark saying why there is none. */
-export const cardFileSmoothPath = (id: string): string => join(cardFilesDir(), `${id}.smooth.mp4`);
-export const cardFileSmoothMarkerPath = (id: string): string => join(cardFilesDir(), `${id}.smooth.json`);
 const metaPath = (id: string): string => join(cardFilesDir(), `${id}.json`);
 /**
  * Where Read puts a copy the editor may open, under the file's own name: in the chat uploads
@@ -159,7 +156,7 @@ export function readCardFileSync(id: string): StoredCardFile | null {
 /** Removes one copy (a report that was not filed); never throws. */
 export async function removeCardFile(id: string): Promise<void> {
   if (!CARD_FILE_ID_RE.test(id)) return;
-  for (const p of [cardFilePath(id), metaPath(id), cardFileTelegramCopyPath(id), cardFileSmoothPath(id), cardFileSmoothMarkerPath(id)]) {
+  for (const p of [cardFilePath(id), metaPath(id), cardFileTelegramCopyPath(id)]) {
     await rm(p, { force: true }).catch(() => {});
   }
   // The copy Read opened in the editor, if any (`card-file-open.ts`).
@@ -175,6 +172,12 @@ export async function pruneCardFiles(now = Date.now()): Promise<void> {
     if (name.endsWith(".part")) {
       const st = await stat(join(cardFilesDir(), name)).catch(() => null);
       if (st && now - st.mtimeMs > 60 * 60_000) await rm(join(cardFilesDir(), name), { force: true }).catch(() => {});
+      continue;
+    }
+    // What the card videos' "Smooth" copies left behind (`<id>.smooth.mp4`, its marker, a half-made
+    // copy, x264's pass logs): nothing makes or reads them any more.
+    if (/^[0-9a-f]{32}\.smooth\./.test(name)) {
+      await rm(join(cardFilesDir(), name), { force: true }).catch(() => {});
       continue;
     }
     const m = /^([0-9a-f]{32})\.bin$/.exec(name);

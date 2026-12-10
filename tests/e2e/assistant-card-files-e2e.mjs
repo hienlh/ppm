@@ -202,12 +202,6 @@ try {
   assert.match(compressed.text, new RegExp(`compressed from ${clipMb} MB`));
   ok(`Telegram: card lists the files with viewer links; picture and PDF as documents replying to it; the clip as a ${(compressed.file.bytes / 1048576).toFixed(1)} MB two-pass copy "compressed from ${clipMb} MB"`);
 
-  // The smooth copy is made in the background from the moment the card exists.
-  console.log("waiting for the smooth copy…");
-  const smoothNow = async () => (await fx.api(`/api/card-files/${card.payload.files[0].id}/info`)).data.smooth;
-  await until("smooth copy ready", async () => (await smoothNow()) === "ready", 15 * 60_000, 3000);
-  ok("the smooth copy (~4 Mbit/s, same resolution) was made in the background");
-
   const heights = (loc, sel = "[data-card-file-open], [data-card-file-download]") =>
     loc.evaluate((el, s) => [...el.querySelectorAll(s)].map((b) => Math.round(b.getBoundingClientRect().height)).filter((h) => h > 0), sel);
   const toggleHeights = (pg) => heights(pg.locator("[data-quality-toggle]:visible").first(), "[data-quality]");
