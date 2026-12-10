@@ -1,0 +1,38 @@
+#!/bin/bash
+# Stand-in gh for the release.sh harness: a "GitHub release" is a folder under
+# $HARNESS_STATE/gh/<tag>/ holding the uploaded files and the flags it was made with.
+set -u
+S="${HARNESS_STATE:?HARNESS_STATE is not set — refusing to act as gh}"
+echo "gh $*" >> "$S/calls"
+R="$S/gh"
+
+case "${1:-} ${2:-}" in
+  "repo view") echo "harness/ppm"; exit 0 ;;
+  "release view")
+    tag="${3:-}"
+    [ -d "$R/$tag" ] || { echo "release not found" >&2; exit 1; }
+    case "$*" in
+      *"--json assets"*) ls "$R/$tag/assets" ;;
+      *"--json isDraft"*) echo false ;;
+    esac
+    exit 0 ;;
+  "release create")
+    tag="$3"; shift 3
+    mkdir -p "$R/$tag/assets"
+    for a in "$@"; do [ -f "$a" ] && cp "$a" "$R/$tag/assets/"; done
+    echo "$*" > "$R/$tag/created-with"
+    exit 0 ;;
+  "release upload")
+    tag="$3"; shift 3
+    [ -d "$R/$tag" ] || exit 1
+    for a in "$@"; do [ -f "$a" ] && cp "$a" "$R/$tag/assets/"; done
+    echo "$*" >> "$R/$tag/uploaded-with"
+    exit 0 ;;
+  "release edit")
+    tag="$3"; shift 3
+    [ -d "$R/$tag" ] || exit 1
+    echo "$*" >> "$R/$tag/edited-with"
+    exit 0 ;;
+esac
+echo "harness gh: unexpected call: $*" >&2
+exit 2

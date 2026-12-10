@@ -352,7 +352,7 @@ else
   # npm keeps its own debug log of the command in a folder of this attempt's own, where later npm
   # commands cannot rotate it away; the console is left alone so a web-login prompt still reaches
   # the terminal (piping it through tee would take the TTY away from npm).
-  PUBLISH_LOG_DIR="$RELEASE_LOG_ROOT/$VERSION/$(date -u +%Y%m%dT%H%M%SZ)"
+  PUBLISH_LOG_DIR="$RELEASE_LOG_ROOT/$VERSION/$(date -u +%Y%m%dT%H%M%SZ)-$$"
   mkdir -p "$PUBLISH_LOG_DIR" || fail "could not create $PUBLISH_LOG_DIR for the npm log."
   npm publish --access public --ignore-scripts --tag "$DIST_TAG" --logs-dir "$PUBLISH_LOG_DIR" --logs-max=1000
   NPM_CODE=$?

@@ -1,0 +1,13 @@
+#!/bin/bash
+# Stand-in zip for the release.sh harness (`zip -qr <archive> <dir>`): writes the file list, which
+# is all the checksum and upload steps need, and does not depend on which zip the host has.
+set -u
+out=""; src=""
+for a in "$@"; do
+  case "$a" in
+    -*) ;;
+    *) if [ -z "$out" ]; then out="$a"; else src="$a"; fi ;;
+  esac
+done
+[ -n "$out" ] && [ -n "$src" ] || { echo "harness zip: usage" >&2; exit 2; }
+find "$src" -type f | sort > "$out"
