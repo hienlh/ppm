@@ -677,7 +677,7 @@ providerRegistry.getDefault = (() => claude) as typeof providerRegistry.getDefau
 
 const { app } = await import("../../../src/server/index");
 const { chatSocketData, chatWebSocket } = await import("../../../src/server/ws/chat");
-const { globalWebSocket } = await import("../../../src/server/ws/global");
+const { globalSocketData, globalWebSocket } = await import("../../../src/server/ws/global");
 const { terminalWebSocket } = await import("../../../src/server/ws/terminal");
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
@@ -774,7 +774,8 @@ async function testRoute(req: Request, path: string): Promise<Response> {
 }
 
 type SocketData =
-  | { type: "health" | "global" }
+  | { type: "health" }
+  | ReturnType<typeof globalSocketData>
   | ReturnType<typeof chatSocketData>
   | { type: "terminal"; id: string; projectName: string; cwd?: string };
 const server = Bun.serve<SocketData>({
@@ -784,7 +785,8 @@ const server = Bun.serve<SocketData>({
     if (url.pathname.startsWith("/__assistant-test/")) return testRoute(req, url.pathname);
     let data: SocketData | undefined;
     if (url.pathname === "/ws/health") data = { type: "health" };
-    else if (url.pathname === "/ws/global") data = { type: "global" };
+    // As the server reads it, `clientId` included: a manager's `open_for_user` finds the tab by it.
+    else if (url.pathname === "/ws/global") data = globalSocketData(url, null);
     else if (url.pathname.startsWith("/ws/project/")) {
       // As `src/server/index.ts` routes them.
       const parts = url.pathname.split("/");

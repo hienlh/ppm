@@ -8,6 +8,7 @@ import { aiRuleChangesWaitForApproval } from "../assistant/assistant-settings.se
 import { configService } from "../config.service.ts";
 import { ppmToolOn } from "../../shared/ppm-tools.ts";
 import { REPORT_WITHDRAW_TOOL } from "../../shared/card-withdraw.ts";
+import { OPEN_FOR_USER_TOOL } from "../../shared/open-for-user.ts";
 import { ppmTasksAttachFor } from "../ppm-tasks/tools/ppm-task-tool-caller.ts";
 import { RULES_FILE_MAX_BYTES } from "../../shared/assistant-limits.ts";
 import { isOrgEnabled } from "../org/org-settings.ts";
@@ -66,6 +67,7 @@ export async function managerRulesEntryFor(
   return managerContextEntry(row.projectName, approved, rules?.accepted ?? approved, {
     tasks: managerTasksOn(row.projectPath),
     withdraw: ppmToolOn(configService.get("ai") ?? {}, REPORT_WITHDRAW_TOOL),
+    openForUser: ppmToolOn(configService.get("ai") ?? {}, OPEN_FOR_USER_TOOL),
     rulesWait: aiRuleChangesWaitForApproval(),
     // The agent org chart sends the rules (this project's layer among them) in its own entry,
     // unless that entry cannot be built: then the manager keeps them here.

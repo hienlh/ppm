@@ -42,7 +42,7 @@ import { ButtonCodes } from "./assistant-telegram-button-codes.ts";
 import type { BridgeAction, CardPress } from "./assistant-telegram-actions.ts";
 import { AssistantTelegramInbound } from "./assistant-telegram-inbound.ts";
 import { AssistantTelegramCards } from "./assistant-telegram-cards.ts";
-import { assistantSessionLink, chatLink } from "./assistant-telegram-links.ts";
+import { assistantSessionLink, chatLink, placeLink } from "./assistant-telegram-links.ts";
 import { AssistantTelegramMirror, type MirrorCardSink } from "./assistant-telegram-mirror.ts";
 import { AssistantTelegramRelay } from "./assistant-telegram-relay.ts";
 import { AssistantTelegramDbNotices } from "./assistant-telegram-db-notices.ts";
@@ -373,6 +373,22 @@ export class AssistantTelegramBridge {
     run.codes.dropChat(chatId);
     run.inbound.forgetChat(chatId);
     run.state.forgetChat(chatId);
+  }
+
+  /**
+   * A manager's `open_for_user` when the user answered it from Telegram: one message with the link
+   * (a button when the address is public https, else in the text). False when the bot is not
+   * running or that chat is not connected, so nothing was queued.
+   */
+  sendLink(chatId: string, label: string, url: string): boolean {
+    const run = this.run;
+    if (!run || !canSendTo(chatId)) return false;
+    const link = placeLink(url, label);
+    const html = link.inline ?? `<b>${escapeTelegramHtml(label)}</b>`;
+    run.queue.enqueue(chatId, sendMessageTask(run.queue, chatId, {
+      html, ...(link.button ? { markup: { inline_keyboard: [[link.button]] } } : {}),
+    }, { label: "open for user", ifMaybeSent: "drop" }));
+    return true;
   }
 
   /** The agent org chart's switch moved: the bot's menu gains or loses `/team` now. */

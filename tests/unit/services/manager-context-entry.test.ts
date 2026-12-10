@@ -108,3 +108,11 @@ describe("managerContextEntry", () => {
     expect(DEFAULT_MANAGER_RULES_TEMPLATE).toContain("without the user's OK on a card");
   });
 });
+
+describe("open_for_user in the manager's instructions", () => {
+  it("is told only while the tool is on", async () => {
+    const { buildManagerBlock, MANAGER_OPEN_FOR_USER_RULE } = await import("../../../src/services/assistant-managers/manager-context-entry.ts");
+    expect(buildManagerBlock("ppm", { openForUser: true })).toContain(MANAGER_OPEN_FOR_USER_RULE);
+    expect(buildManagerBlock("ppm", {})).not.toContain("open_for_user");
+  });
+});

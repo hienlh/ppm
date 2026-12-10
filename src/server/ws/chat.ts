@@ -104,6 +104,7 @@ import { APPROVAL_OVERDUE_MS, APPROVAL_OVERDUE_REPEATS_MS } from "../../shared/a
 import { assistantProviderDefaults, onAssistantSettingsSaved, startupPermissionsChanged } from "../../services/assistant/assistant-settings.service.ts";
 import type { TurnReference } from "../../shared/chat-turn-ref.ts";
 import type { ReplyReference } from "../../shared/chat-reply.ts";
+import { userDevices } from "../../services/open-for-user/user-device-registry.ts";
 import { CHAT_CLIENT_ID_PARAM, CHAT_NON_VIEWER_PARAM, chatClientIdFrom } from "../../shared/chat-client-id.ts";
 import {
   CHAT_BUSY, UNATTENDED_TURN_REFUSAL, isUnattendedTurn, setChatControl, type ApprovalAnswer, type ChatMessageOrigin, type DeliverResult,
@@ -3880,6 +3881,9 @@ async function handOffToSession(sessionId: string, entry: SessionEntry, content:
     entry.lastSender = opts.sender;
     // A tab that sends no id (an older bundle) must not inherit the previous sender's.
     entry.lastSenderClientId = opts.sender.data.clientId;
+    // The user wrote from this tab: a manager's `open_for_user` opens there (and nowhere, for a tab
+    // that sends no id). A script schedule's loopback socket is not the user and changes nothing.
+    userDevices.fromChatSocket(sessionId, opts.sender.data, Date.now());
   } else {
     // The user is not at any PPM screen for this turn (Telegram, a watch, another session's AI):
     // the UI tools must answer "no device" rather than drive the screen the user last typed on,
@@ -4562,7 +4566,10 @@ export const chatWebSocket = {
         // Coerced against the card's own questions in answerApprovalCore; anything else is dropped there.
         ...(answersById && typeof answersById === "object" ? { answersById: answersById as Record<string, string[]> } : { answers: data }),
       };
-      if (answerApprovalCore(sessionId, entry, requestId, answer, "ws") === "stale") {
+      const outcome = answerApprovalCore(sessionId, entry, requestId, answer, "ws");
+      // A person answering the chat's own card from this tab: a manager's `open_for_user` opens here.
+      if (outcome === "answered") userDevices.fromChatSocket(sessionId, ws.data, Date.now());
+      if (outcome === "stale") {
         const stale: ApprovalStaleMessage = { type: "approval_stale", requestId, message: APPROVAL_NO_LONGER_VALID_MESSAGE };
         try { ws.send(JSON.stringify(stale)); } catch { /* socket gone */ }
       }

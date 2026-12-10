@@ -252,6 +252,34 @@ function memoryWait(ctx: PpmToolContext): PpmToolSummary {
   }
 }
 
+/**
+ * `open_for_user`: what a manager opened on the user's screen (a chat by its title, a file by its
+ * path) and what came of it — opened, a link sent on Telegram, no device, or why it was refused.
+ * The chat it named can be opened from the card. A refusal or an answer it cannot read falls back
+ * to what was asked.
+ */
+function openForUser(ctx: PpmToolContext): PpmToolSummary {
+  const answer = jsonAnswer(ctx.text);
+  const file = str(ctx.args.file) ?? str(answer?.file);
+  const chat = str(answer?.chat) ?? str(ctx.args.chat);
+  const title = str(answer?.title);
+  const what = file ? oneLine(file, 70) : title ? `“${oneLine(title, 60)}”` : chat ? oneLine(chat, 40) : undefined;
+  const session = !file && chat ? { session: { sessionId: chat } } : {};
+  const noun = file ? "file" : "chat";
+  switch (str(answer?.status)) {
+    case "opened": return { label: `Opened ${noun} for you`, detail: what, ...session };
+    case "link_sent": return { label: "Sent link on Telegram", detail: what, ...session };
+    case "no-device": return { label: "No device to open on", detail: what, ...session };
+    case "refused":
+    case "failed":
+    case "timeout": {
+      const why = str(answer?.message);
+      return { label: `Could not open ${noun}`, detail: joinParts(what, why && oneLine(why, 120)) };
+    }
+    default: return { label: labelFor(ctx, `Open ${noun} for you`, `Opened ${noun} for you`), detail: what, ...session };
+  }
+}
+
 export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
   switch (ctx.tool) {
     case "ui_open_file_browser": return openFileBrowser(ctx);
@@ -262,6 +290,7 @@ export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
     case "report_withdraw": return withdraw(ctx);
     case "session_set_mode": return setMode(ctx);
     case "memory_wait": return memoryWait(ctx);
+    case "open_for_user": return openForUser(ctx);
     default: return ctx.tool.startsWith("session_schedule_") ? schedule(ctx) : null;
   }
 }

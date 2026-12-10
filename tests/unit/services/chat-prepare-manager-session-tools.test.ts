@@ -12,13 +12,16 @@ import { join } from "node:path";
 import { chatService } from "../../../src/services/chat.service.ts";
 import { providerRegistry } from "../../../src/providers/registry.ts";
 import { configService } from "../../../src/services/config.service.ts";
-import { setSessionMetadata, setSessionProvider } from "../../../src/services/db.service.ts";
+import { setSessionAssistant, setSessionMetadata, setSessionProvider } from "../../../src/services/db.service.ts";
 import { setServerListenAddress } from "../../../src/services/server-listen-address.ts";
 import { managerChats } from "../../../src/services/assistant-managers/manager-chats.service.ts";
 import { createSessionCollabMcpHandler, sessionToolOnFor } from "../../../src/services/session-collab/session-collab-endpoint.ts";
 import { SESSION_TOOLS } from "../../../src/shared/ppm-tools.ts";
 import { REPORT_TO_ASSISTANT_TOOL } from "../../../src/shared/session-collab.ts";
 import { REPORT_WITHDRAW_TOOL } from "../../../src/shared/card-withdraw.ts";
+import { OPEN_FOR_USER_TOOL } from "../../../src/shared/open-for-user.ts";
+import { OPEN_FOR_USER_NOT_A_MANAGER } from "../../../src/services/open-for-user/open-for-user-tool.ts";
+import { ppmToolOffMessage } from "../../../src/shared/ppm-tools.ts";
 import { PPM_TASK_TOOLS } from "../../../src/shared/ppm-task-tools.ts";
 import type { AIProvider } from "../../../src/types/chat.ts";
 
@@ -92,6 +95,7 @@ it("lists the tools by the switches for the manager as for any chat, plus the re
     return ((await res.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
   };
   // `memory_wait` is on by default for every chat the server is attached to.
+  // `open_for_user` follows its own switch (a new feature: off until the user answers it).
   expect((await list(manager)).sort()).toEqual([REPORT_TO_ASSISTANT_TOOL, REPORT_WITHDRAW_TOOL, MEMORY_WAIT_TOOL].sort());
   expect(await list(ordinary)).toEqual([MEMORY_WAIT_TOOL]);
   configService.get("ai").ppm_tools = { ...configService.get("ai").ppm_tools, ...Object.fromEntries(SESSION_TOOLS.map((tool) => [tool, true])) };
@@ -110,4 +114,54 @@ it("attaches the server to an ordinary chat once its project has Tasks on and a 
   expect(await chatService.prepareSendOptions("claude", ordinary, "hi")).not.toHaveProperty("sessionCollabMcp");
   configService.get("ai").ppm_tools = { ...configService.get("ai").ppm_tools, ppm_task_list: true };
   expect((await chatService.prepareSendOptions("claude", ordinary, "hi")).sessionCollabMcp?.url).toBe("http://127.0.0.1:8126/api/sessions-mcp");
+});
+
+/** A session-tools endpoint whose token is the session id, answering `tools/list` and `tools/call`. */
+function endpoint() {
+  const handler = createSessionCollabMcpHandler({
+    resolveToken: (token) => (token ? { sessionId: token } as never : null),
+    env: () => { throw new Error("not called"); },
+    enabled: sessionToolOnFor,
+  });
+  const rpc = async (sessionId: string, method: string, params?: unknown) => {
+    const { Hono } = await import("hono");
+    const app = new Hono();
+    app.post("/mcp", handler);
+    const res = await app.request("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${sessionId}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) }),
+    });
+    return (await res.json()) as { result: { tools?: Array<{ name: string }>; content?: Array<{ text: string }>; isError?: boolean } };
+  };
+  return {
+    list: async (sessionId: string) => (await rpc(sessionId, "tools/list")).result.tools!.map((t) => t.name),
+    call: async (sessionId: string, args: unknown) => {
+      const { result } = await rpc(sessionId, "tools/call", { name: OPEN_FOR_USER_TOOL, arguments: args });
+      return { text: result.content?.[0]?.text ?? "", isError: result.isError === true };
+    },
+  };
+}
+
+it("open_for_user: listed and callable for the manager alone, and only while its switch is on", async () => {
+  const manager = chat();
+  const ordinary = chat();
+  const assistant = chat();
+  setSessionAssistant(assistant);
+  await managerChats.assign(project.name, manager);
+  const ep = endpoint();
+  // Unanswered, the new feature is off: not listed, and a call says so.
+  expect(await ep.list(manager)).not.toContain(OPEN_FOR_USER_TOOL);
+  expect(await ep.call(manager, { chat: ordinary })).toEqual({ text: ppmToolOffMessage(OPEN_FOR_USER_TOOL), isError: true });
+  configService.get("ai").ppm_tools = { ...configService.get("ai").ppm_tools, [OPEN_FOR_USER_TOOL]: true };
+  expect(await ep.list(manager)).toContain(OPEN_FOR_USER_TOOL);
+  // An ordinary chat and the PPM Assistant neither list it nor may call it, whatever they name.
+  for (const caller of [ordinary, assistant]) {
+    expect(await ep.list(caller)).not.toContain(OPEN_FOR_USER_TOOL);
+    expect(await ep.call(caller, { chat: manager })).toEqual({ text: OPEN_FOR_USER_NOT_A_MANAGER, isError: true });
+  }
+  // Switched off again, the manager loses it at its next listing.
+  configService.get("ai").ppm_tools = { ...configService.get("ai").ppm_tools, [OPEN_FOR_USER_TOOL]: false };
+  expect(await ep.list(manager)).not.toContain(OPEN_FOR_USER_TOOL);
+  expect((await ep.call(manager, { chat: ordinary })).isError).toBe(true);
 });

@@ -41,6 +41,8 @@ export interface ForwardTarget {
 export interface CardActor {
   channel: "ppm" | "telegram";
   deviceId?: string;
+  /** The PPM browser tab the user answered from (`chat-client-id.ts`): where `open_for_user` opens. */
+  clientId?: string;
   fetchSite?: string;
   telegramChatId?: string;
   /** The card's message in that Telegram chat the user replied to. */
@@ -84,6 +86,11 @@ export interface ForwardEnv {
   ): Promise<{ ok: true } | { ok: false; error: string }>;
   /** The user wrote to this chat: its pair counts start again. */
   userWrote(sessionId: string): void;
+  /**
+   * Where the user wrote from (a PPM tab, a Telegram chat), so a manager's `open_for_user` opens on
+   * that device. Absent where devices are not recorded.
+   */
+  noteDevice?(sessionId: string, actor: CardActor): void;
   mainSession(): string | null;
   /** What the user just answered, for the main Assistant session's next turn (`card-answer-notes.ts`). */
   note(assistantSessionId: string, note: CardAnswerNote): void;
@@ -201,6 +208,7 @@ export async function forwardUserWords(card: AssistantCard, text: string, how: F
   }
   following?.attach(delivered.delivered);
   env.userWrote(delivered.sessionId);
+  env.noteDevice?.(delivered.sessionId, actor);
   env.trace(delivered.sessionId, target.providerId, {
     cardId: card.id, channel: actor.channel, ok: how.ok === true,
     ...(how.choice ? { choice: how.choice.id } : {}),
@@ -290,6 +298,7 @@ export async function forwardUserWordsAboutTask(input: TaskWordsInput, env: Forw
   }
   following?.attach(delivered.delivered);
   env.userWrote(delivered.sessionId);
+  env.noteDevice?.(delivered.sessionId, actor);
   env.trace(delivered.sessionId, target.providerId, {
     taskId: taskRef.taskId, channel: actor.channel,
     ...(input.files?.length ? { fileCount: input.files.length } : {}),

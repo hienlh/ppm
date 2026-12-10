@@ -14,7 +14,7 @@ import { assistantClock } from "../assistant-wake/assistant-clock.ts";
 import {
   reportProvenanceLine, WAITING_CARD_KINDS,
   type AssistantCard, type AssistantCardAnswer, type AssistantCardKind, type AssistantCardPayload,
-  type AssistantCardsPage, type AssistantCardStatus, type AssistantWaiting, type CardFollowUp,
+  type AssistantCardsPage, type AssistantCardStatus, type AssistantWaiting, type CardFollowUp, type CardOpenChat,
 } from "../../shared/assistant-cards.ts";
 import {
   casCardStatus, getCardRow, insertCardRow, listCardRows, listOpenCardRows, patchOpenCardPayload, setAnsweredCardAnswer, setCardFollowUp, setCardWake,
@@ -52,6 +52,18 @@ export interface CardsEnv {
   now(): number;
   projects(): Array<{ name: string; path: string }>;
   announce(card: AssistantCard, waiting: AssistantWaiting, waitingMoved: boolean): void;
+  /** The chat a report card opens for the user (`card-open-chat.ts`); absent where none is worked out. */
+  openChat?(row: CardRow): CardOpenChat | null;
+}
+
+let openChatResolver: ((row: CardRow) => CardOpenChat | null) | null = null;
+
+/**
+ * Set by the cards' startup: how a card's chat is worked out from the live sessions and tasks. Kept
+ * out of this module's imports, which the task store reaches too. Null takes it away (tests, stop).
+ */
+export function setCardOpenChatResolver(resolver: ((row: CardRow) => CardOpenChat | null) | null): void {
+  openChatResolver = resolver;
 }
 
 const realEnv: CardsEnv = {
@@ -60,6 +72,7 @@ const realEnv: CardsEnv = {
   announce: (card, waiting, moved) => {
     void import("./assistant-cards-announce.ts").then(({ announceCard }) => announceCard(card, waiting, moved)).catch(() => {});
   },
+  openChat: (row) => openChatResolver?.(row) ?? null,
 };
 
 /** What `transition` reports: the card after the attempt, and whether this caller changed it. */
@@ -75,6 +88,18 @@ export function createAssistantCards(env: CardsEnv = realEnv) {
     return projects.find((p) => keyOf(p.path) === row.projectKey)?.name ?? row.payload.projectName ?? null;
   }
 
+  /** The card's chat, when it has one; a failed read leaves the card without it rather than unreadable. */
+  function openChatOf(row: CardRow): { openChat?: CardOpenChat } {
+    if (!env.openChat) return {};
+    try {
+      const chat = env.openChat(row);
+      return chat ? { openChat: chat } : {};
+    } catch (e) {
+      log.warn(`card ${row.id}: its chat could not be worked out: ${(e as Error).message}`);
+      return {};
+    }
+  }
+
   function toCard(row: CardRow, projects = env.projects()): AssistantCard {
     const { projectName: _stored, ...payload } = row.payload;
     const projectName = nameOf(row, projects);
@@ -88,6 +113,7 @@ export function createAssistantCards(env: CardsEnv = realEnv) {
       ...(row.followUps?.length ? { followUps: row.followUps } : {}),
       provenance: reportProvenanceLine(row.kind, projectName, payload.subagent === true, payload.detected === true, payload.byAssistant === true),
       outbound: row.outbound,
+      ...openChatOf(row),
       createdAt: row.createdAt, updatedAt: row.updatedAt,
     };
     // Judged on the card as shown (its project and provenance lines count towards what must fit).

@@ -15,6 +15,7 @@ import { VAULT_TOOLS } from "./vault.ts";
 import { PPM_TASK_TOOLS } from "./ppm-task-tools.ts";
 import { ORG_SESSION_TOOLS } from "./org-tools.ts";
 import { CHAT_MODE_TOOLS } from "./chat-mode-tool.ts";
+import { OPEN_FOR_USER_TOOLS } from "./open-for-user.ts";
 
 export const CREATE_SESSION_TOOL = "create_session";
 export const SEND_TO_SESSION_TOOL = "send_to_session";
@@ -34,7 +35,7 @@ export const isSessionCollabTool = (name: unknown): name is SessionCollabTool =>
 export const REPORT_TO_ASSISTANT_TOOL = "report_to_assistant";
 /** Every tool the session tools' server can serve. */
 export const SESSION_SERVER_TOOLS = [
-  ...SESSION_COLLAB_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS, ...CHAT_MODE_TOOLS,
+  ...SESSION_COLLAB_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS, ...CHAT_MODE_TOOLS, ...OPEN_FOR_USER_TOOLS,
 ] as const;
 
 export const CLAUDE_SESSION_COLLAB_MCP_SERVER = "ppm-sessions";

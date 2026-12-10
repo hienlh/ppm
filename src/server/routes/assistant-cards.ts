@@ -7,6 +7,7 @@ import { reviewRulesChange } from "../../services/assistant-cards/rules-change-r
 import { liveRulesChangeSources } from "../../services/assistant-cards/rules-change-review-live.ts";
 import { createLogger } from "../../services/logger.ts";
 import { ok, err } from "../../types/api.ts";
+import { chatClientIdFrom } from "../../shared/chat-client-id.ts";
 
 /**
  * PPM Assistant's cards (`/api/assistant/cards`, `/api/assistant/waiting`), behind PPM's auth.
@@ -107,11 +108,14 @@ const DEVICE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** The person's device and how the request reached PPM, for the session trace. */
 function actorOf(c: Context, body: unknown): CardActor {
-  const raw = body && typeof body === "object" ? (body as Record<string, unknown>).deviceId : undefined;
+  const fields = body && typeof body === "object" ? body as Record<string, unknown> : {};
+  const raw = fields.deviceId;
+  const clientId = chatClientIdFrom(typeof fields.clientId === "string" ? fields.clientId : undefined);
   const site = c.req.header("sec-fetch-site");
   return {
     channel: "ppm",
     ...(typeof raw === "string" && DEVICE_ID_RE.test(raw) ? { deviceId: raw } : {}),
+    ...(clientId ? { clientId } : {}),
     ...(site && /^[a-z-]{1,20}$/.test(site) ? { fetchSite: site } : {}),
   };
 }

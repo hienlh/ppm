@@ -107,6 +107,11 @@ export interface ReportEnv {
   withdrawOn?(): boolean;
   /** A task of the manager's project, by `ppm/76`, `#76` or `76`; a message saying why not otherwise. */
   resolveTask?(projectPath: string, ref: string): { taskId: string; ref: string; title: string } | { error: string };
+  /**
+   * The chat `chat` names, under the id it goes by now, when it is a chat of this project; null for
+   * any other id. Kept on the card so it can open that chat. Absent where chats are not looked up.
+   */
+  projectChat?(projectPath: string, sessionId: string): string | null;
   /** Withdraws `refs` for this manager, each replaced by `by`. */
   withdraw?(caller: ReportCaller, refs: readonly string[], reason: string, by: { id: string; title: string } | undefined, dryRun?: boolean): WithdrawItem[];
   /** Records on a card (one a report was merged into) which earlier cards it replaces. */
@@ -375,6 +380,13 @@ export function fileReport(env: ReportEnv, caller: ReportCaller, raw: unknown): 
     return finish({ ok: true, cardId: chatCard.id, kind: chatCard.kind, note: inferred ? `${CHAT_CARD_NOTE} ${CHAT_CARD_INFERRED_NOTE}` : CHAT_CARD_NOTE }, chatCard.title);
   }
 
+  // The chat the decision is about, so the card can open it; never the manager's own chat.
+  let aboutChat: { sessionId: string } | undefined;
+  if (typeof args.chat === "string") {
+    const named = env.projectChat?.(caller.projectPath, args.chat.trim()) ?? null;
+    if (named && named !== caller.sessionId) aboutChat = { sessionId: named };
+  }
+
   const title = cleanCardTitle(args.title);
   let kind: AssistantCardKind = requested;
   let note: string | undefined;
@@ -447,6 +459,7 @@ ${typeof args.body === "string" ? args.body : ""}`);
       ...(files?.length ? { files } : {}),
       ...(kind !== requested ? { urgentCapped: true } : {}),
       ...(aboutTask ? { aboutTask } : {}),
+      ...(aboutChat ? { aboutChat } : {}),
       ...(replaces.length ? { supersedes: replaces } : {}),
     },
     // A decision only waits for the user's answer; news wakes the Assistant.
@@ -562,7 +575,7 @@ export function reportToolDefinition() {
           type: "string",
           description: "needs_decision and urgent only: the session id of the chat this decision is about, when it is one "
             + "of this project's chats. If that chat is waiting on an approval or a question, the user already has its "
-            + "card and this report is not filed.",
+            + "card and this report is not filed; otherwise the card offers the user an Open chat for that chat.",
         },
         supersedes: {
           type: "string",
@@ -576,7 +589,7 @@ export function reportToolDefinition() {
           description: "Not with digest; only when the user turned on card withdrawal. The PPM task of this project the card "
             + "is about (`ppm/76`, `#76`). When the task is closed, a card about it is not cleared: it says the task was "
             + "closed and stays until the user dismisses it, so a done or failed report filed just before closing the task "
-            + "is still seen.",
+            + "is still seen. The card offers the user an Open chat for the chat working on the task.",
         },
         images: {
           type: "array", items: { type: "string" }, maxItems: REPORT_IMAGES_MAX,

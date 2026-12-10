@@ -37,16 +37,46 @@ import {
   handleAgentTranscriptClientClosed, handleAgentTranscriptPing,
   handleAgentTranscriptSubscribe, handleAgentTranscriptUnsubscribe,
 } from "../../services/agent-transcript/agent-transcript-hub.ts";
+import { CHAT_CLIENT_ID_PARAM, chatClientIdFrom } from "../../shared/chat-client-id.ts";
+import { parseUserOpenResult, USER_OPEN_RESULT_EVENT } from "../../shared/open-for-user.ts";
+import { userOpenBroker } from "../../services/open-for-user/open-for-user-broker.ts";
 import type {
   AgentActivitySubscribeMsg, AgentActivityUnsubscribeMsg,
   AgentTranscriptSubscribeMsg, AgentTranscriptUnsubscribeMsg,
 } from "../../shared/agent-transcript-protocol.ts";
 
 type GlobalWsSocket = {
-  /** Auth token snapshotted at upgrade (`server/index.ts`) — re-checked on every agent-transcript push. */
-  data: { type: string; token?: string | null };
+  /**
+   * Auth token snapshotted at upgrade (`server/index.ts`) — re-checked on every agent-transcript push.
+   * `clientId`: the browser tab, the same per-tab id its chat sockets carry (`chat-client-id.ts`), so
+   * a manager's `open_for_user` reaches the tab the user answered from. A routing hint, never a credential.
+   */
+  data: { type: string; token?: string | null; clientId?: string };
   send: (data: string) => number;
 };
+
+/** What a `/ws/global` socket carries, read from its upgrade URL: the one place every server reads it. */
+export function globalSocketData(url: URL, token: string | null): { type: "global"; token: string | null; clientId?: string } {
+  const clientId = chatClientIdFrom(url.searchParams.get(CHAT_CLIENT_ID_PARAM));
+  return { type: "global", token, ...(clientId ? { clientId } : {}) };
+}
+
+/**
+ * Sends to one socket of the browser tab with this id (the last one it opened); how many it went
+ * to. Used for requests meant for the device the user is at, never for broadcasts. A socket whose
+ * token has since been rotated gets nothing: the request names a chat or a file of the user's.
+ */
+export function sendToGlobalClient(clientId: string, event: object): number {
+  const json = JSON.stringify(event);
+  const sockets = [...clients].filter((ws) => ws.data.clientId === clientId && tokenStillValid(ws)).reverse();
+  for (const ws of sockets) {
+    try {
+      ws.send(json);
+      return 1;
+    } catch { /* going away; try an older socket of the same tab */ }
+  }
+  return 0;
+}
 
 const clients = new Set<GlobalWsSocket>();
 /** Project each client currently watches, so we can release its ref on switch/close. */
@@ -129,6 +159,8 @@ onDesignEvent((type, { projectPath, slug, requestId, screenshot }) => {
   });
 });
 
+userOpenBroker.setSender(sendToGlobalClient);
+
 export const globalWebSocket = {
   open(ws: GlobalWsSocket) {
     clients.add(ws);
@@ -155,9 +187,16 @@ export const globalWebSocket = {
     // Minimal mode refuses `/api/logs`, and so this half of it too, even for a stale full-mode tab.
     if (msg.type === LOGS_SUBSCRIBE) return isMinimalMode() ? undefined : subscribeLogs(ws, () => tokenStillValid(ws));
     if (msg.type === LOGS_UNSUBSCRIBE) return unsubscribeLogs(ws);
+    // A tab answering a manager's `open_for_user`: settles only a request sent to this very tab,
+    // and only while its token is still the current one.
+    if (msg.type === USER_OPEN_RESULT_EVENT) {
+      const result = parseUserOpenResult(msg);
+      if (result && tokenStillValid(ws)) userOpenBroker.settle(ws.data.clientId, result);
+      return;
+    }
     // A person just touched some PPM tab's document. Checked explicitly (unlike the broadcasts
-    // above, which only ever originate server-side): this is the one message on this socket a
-    // client chooses to send, and presence must not be gameable by an unauthenticated one.
+    // above, which only ever originate server-side): presence must not be gameable by an
+    // unauthenticated client.
     if (msg.type === "presence:input") {
       if (tokenStillValid(ws)) presenceTracker.noteUserInput();
       return;

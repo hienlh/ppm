@@ -14,6 +14,7 @@ import { chatService } from "../../../../src/services/chat.service.ts";
 import { configService } from "../../../../src/services/config.service.ts";
 import { startChatTurn } from "../../../../src/services/schedule-script/chat-loopback.ts";
 import { stripSharedContext } from "../../../../src/shared/provider-context.ts";
+import { userDevices } from "../../../../src/services/open-for-user/user-device-registry.ts";
 
 const restores: Array<() => void> = [];
 const sockets: any[] = [];
@@ -60,6 +61,17 @@ const turn = (sessionId: string, content = "review #1", timeoutMs = 2000) =>
   startChatTurn({ sessionId, projectName: "demo", content, permissionMode: "bypassPermissions", timeoutMs });
 
 describe("startChatTurn", () => {
+  it("leaves the device the user last wrote from as it was: a schedule's turn is not the user", async () => {
+    const id = await newSession();
+    script((sid) => [{ type: "text", content: "Done." }, { type: "done", sessionId: sid, resultSubtype: "success" }]);
+    userDevices.note(id, { kind: "browser", clientId: "tab-user-123456", at: Date.now() });
+    const t = turn(id);
+    expect(await t.sent).toBe(true);
+    expect((await t.done).ok).toBe(true);
+    expect(userDevices.current(id, Date.now())).toMatchObject({ kind: "browser", clientId: "tab-user-123456" });
+    userDevices.forget(id);
+  });
+
   it("sends the message once the session is idle, and returns the text after the last tool call", async () => {
     const id = await newSession();
     const sends = spy(chatService, "sendMessage");
