@@ -85,9 +85,12 @@ export async function taskCardExtras(card: Pick<AssistantCard, "payload" | "proj
   const chats: Array<{ ref: string; project: string; sessionId: string }> = [];
   const seen = new Set<string>();
   if (working) chats.push({ ref: working.title, project: card.projectName!, sessionId: working.sessionId });
+  // The working chat already has its button: a task worked on in that same chat adds no second one.
+  const isWorking = (sessionId: string | null | undefined) => !!working && sessionId === working.sessionId;
   for (const t of handed) {
     if (seen.has(t.taskId)) continue;
     seen.add(t.taskId);
+    if (isWorking(t.sessionId)) continue;
     const task = getTask(t.taskId);
     const project = task ? taskProjectName(task.projectKey) : card.projectName;
     if (project) chats.push({ ref: t.ref, project, sessionId: t.sessionId });
@@ -99,6 +102,7 @@ export async function taskCardExtras(card: Pick<AssistantCard, "payload" | "proj
     seen.add(task.id);
     const sessionId = task.workingSessionId ?? managerSessionFor(task.projectKey);
     const project = taskProjectName(task.projectKey);
+    if (isWorking(sessionId)) continue;
     if (sessionId) chats.push({ ref: formatTaskRef(task.number, project), project, sessionId });
   }
   const links = await Promise.all(chats.slice(0, CARD_OPEN_CHATS_MAX).map(async (c) => {

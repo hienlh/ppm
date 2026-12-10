@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import "../../../test-setup.ts";
-import { cardForTelegram, taskCardRows } from "../../../../src/services/assistant-telegram/assistant-telegram-task-card-extras.ts";
+import { cardForTelegram, taskCardExtras, taskCardRows } from "../../../../src/services/assistant-telegram/assistant-telegram-task-card-extras.ts";
 import { getDb } from "../../../../src/services/db.service.ts";
 import { createTask } from "../../../../src/services/ppm-tasks/ppm-tasks.service.ts";
 import { freshProject, PROJECT_PATH, USER } from "../ppm-tasks/ppm-tasks-fixture.ts";
@@ -17,6 +17,17 @@ const codes = () => new ButtonCodes<BridgeAction>();
 const texts = (rows: Array<Array<{ text: string }>>) => rows.flat().map((b) => b.text);
 
 describe("task card buttons", () => {
+  it("gives the chat a card is about one Open chat, even when a task listed on it works in that chat", async () => {
+    const card = {
+      projectName: "ppm",
+      openChat: { sessionId: "s-work", providerId: "claude", title: "Fix the login", via: "chat" as const },
+      payload: { tasks: [{ taskId: "no-such-1", sessionId: "s-work", ref: "ppm/1" }, { taskId: "no-such-2", sessionId: "s-other", ref: "ppm/2" }] },
+    };
+    const extras = await taskCardExtras(card, async (_p, _provider, sessionId) => `https://ppm.example.com/s/${sessionId}`);
+    expect(extras?.links.map((l) => l.button?.text)).toEqual(["Open chat · Fix the login", "Open chat · ppm/2"]);
+    expect(extras?.links.map((l) => l.button?.url)).toEqual(["https://ppm.example.com/s/s-work", "https://ppm.example.com/s/s-other"]);
+  });
+
   it("offers Undo only for a change the card's text shows, by its whole number", () => {
     const html = "- nxsys/2 \"Dọn log\": urgency · undo #120\n- …and 3 more";
     const { rows } = taskCardRows({ links: [], undos: [12, 120] }, "card-1", "1", html, codes());
