@@ -152,9 +152,14 @@ so it comes onto whichever grid is on screen. Where it is drawn depends on the d
   area that shrinks it and never covers it. It is still a tab in a `tab-host` window, but one whose
   payload says `assistantDock: true` (`lib/assistant-dock-window.ts`). The window layer and the
   window list skip that window, and `app.tsx` draws it as the column instead, through the window
-  panel's TabPool slot, so the chat moves in without remounting. It opens 440 px wide; its left edge
-  drags it between 320 and 720 px, never leaving the editor less than 480. The width is kept in the
-  window's payload, so per device. Hidden is the window's `minimized` state: a 36 px strip with the
+  panel's TabPool slot, so the chat moves in without remounting. Until the user drags it, it is a
+  third of the row it shares with the editor area (the window less the activity bar and an open
+  sidebar), so the editor split in two and the panel are three equal columns: 547 px beside a
+  1093 px editor at 1920 with the sidebar open, 623 px with it closed. It follows the window and
+  the sidebar as they change; nothing is saved for that. Its left edge drags it between 320 px and half the window
+  (never less than 720 as the cap), never leaving the editor less than 480. Only a drag saves a
+  width, in the window's payload, so per device; the bounds are applied on every draw and never
+  rewrite it, so a window shrunk and grown back gets the dragged width again. Hidden is the window's `minimized` state: a 36 px strip with the
   Bot button, the waiting count and a red dot while an urgent card waits. The panel takes no slot of
   the eight-window cap (`floatingWindowCount`) and is never the window `open()` raises at the cap;
   Minimize all leaves it as it is.

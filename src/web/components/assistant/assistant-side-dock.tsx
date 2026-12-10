@@ -4,11 +4,12 @@
  * see `lib/assistant-dock-window.ts`) in place of the floating window layer, by publishing that
  * window panel's TabPool slot, so the chat moves in without remounting.
  *
- * Shown, it is a resizable column (its left edge drags; the width is kept in the window's payload,
- * which is this device's own). Hidden (the window's `minimized` state, Ctrl+J), it leaves a 36px
- * strip with the waiting count and a red dot while an urgent card waits. Nothing is drawn on a
- * phone, where the Assistant is a tab, nor when there is no side panel (the Assistant closed, or
- * kept in the grid).
+ * Shown, it is a resizable column a third as wide as the row it shares with the editor area
+ * (three equal columns once the editor splits in two) until the user drags its left edge;
+ * a dragged width is kept in the window's payload, which is this device's own. Hidden (the
+ * window's `minimized` state, Ctrl+J), it leaves a 36px strip with the waiting count and a red
+ * dot while an urgent card waits. Nothing is drawn on a phone, where the Assistant is a tab, nor
+ * when there is no side panel (the Assistant closed, or kept in the grid).
  */
 import { useCallback, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Bot } from "@/lib/icons";
@@ -39,21 +40,33 @@ function useToggleLabel(action: "Show" | "Hide"): string {
 
 function DockPanel({ win }: { win: WindowRuntimeState }) {
   const asideRef = useRef<HTMLElement>(null);
-  // The width the editor area and the panel share: what the clamp keeps the editor's minimum of.
+  // The width the editor area and the panel share: a panel never dragged is a third of it, and the
+  // clamp keeps the editor's minimum of it. Their sum does not move when the panel does, so
+  // following it cannot feed back; it does move when the sidebar opens or closes.
   const [rowWidth, setRowWidth] = useState(0);
+  // The window's width: the cap is half of it. Read at once, so before the row is measured the
+  // default is a third of the window rather than the fixed fallback.
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [dragWidth, setDragWidth] = useState<number | null>(null);
-  const width = clampDockWidth(dragWidth ?? win.payload?.[ASSISTANT_DOCK_WIDTH_KEY], rowWidth);
+  const width = clampDockWidth(dragWidth ?? win.payload?.[ASSISTANT_DOCK_WIDTH_KEY], rowWidth, viewportWidth);
 
   useLayoutEffect(() => {
     const aside = asideRef.current;
     const editorArea = aside?.previousElementSibling as HTMLElement | null;
     if (!aside || !editorArea) return;
-    const measure = () => setRowWidth(editorArea.offsetWidth + aside.offsetWidth);
+    const measure = () => {
+      setRowWidth(editorArea.offsetWidth + aside.offsetWidth);
+      setViewportWidth(window.innerWidth);
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(editorArea);
     observer.observe(aside);
-    return () => observer.disconnect();
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
   }, []);
 
   const slotRef = useCallback((el: HTMLDivElement | null) => registerPanelSlot(windowPanelId(win.id), el), [win.id]);
@@ -69,7 +82,7 @@ function DockPanel({ win }: { win: WindowRuntimeState }) {
     const startWidth = width;
     let latest = startWidth;
     const onMove = (ev: PointerEvent) => {
-      latest = clampDockWidth(startWidth + (startX - ev.clientX), rowWidth);
+      latest = clampDockWidth(startWidth + (startX - ev.clientX), rowWidth, viewportWidth);
       setDragWidth(latest);
     };
     const onUp = () => {

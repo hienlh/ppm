@@ -21,7 +21,20 @@ export const ASSISTANT_DOCK_TAB_ID = "assistant";
 
 export const DOCK_WIDTH = {
   min: 320,
+  /**
+   * The widest the panel may be dragged, as a floor: on a wide window the cap is `maxShare` of
+   * it instead. Never below 720, so no width saved under the old fixed cap is cut down.
+   */
   max: 720,
+  /** The cap on a wide window: half of it, so a third (the default) always fits under it. */
+  maxShare: 1 / 2,
+  /**
+   * A panel the user has never dragged takes a third of the row it shares with the editor area
+   * (the window less the activity bar and an open sidebar), so the editor split in two and the
+   * panel are three equal columns.
+   */
+  defaultShare: 1 / 3,
+  /** The default when neither the row nor the window is known (0): in tests only. */
   initial: 440,
   /** What the editor area keeps at least, whatever the panel asks for. */
   editorMin: 480,
@@ -55,14 +68,35 @@ export function findAssistantDockWindow<W extends WindowLike>(windows: Record<st
   return Object.values(windows).find(isAssistantDockWindow);
 }
 
+/** The widest the panel may be in a window this wide: half of it, never under 720. */
+export function dockMaxWidth(viewportWidth = 0): number {
+  return Math.max(DOCK_WIDTH.max, Math.round(viewportWidth * DOCK_WIDTH.maxShare));
+}
+
 /**
- * The panel width to draw: the saved one, kept between the bounds and leaving the editor its
- * minimum. `rowWidth` is the width the editor area and the panel share; unknown (0) means "not
- * measured yet", and only the fixed bounds apply.
+ * The width of a panel the user has never dragged, before clamping: a third of the row the editor
+ * area and the panel share. Until that row is measured, a third of the window (the row's upper
+ * bound, so the first paint is never too wide), and without either the fixed initial width.
  */
-export function clampDockWidth(wanted: unknown, rowWidth = 0): number {
-  const asked = typeof wanted === "number" && Number.isFinite(wanted) ? wanted : DOCK_WIDTH.initial;
-  let width = Math.min(DOCK_WIDTH.max, Math.max(DOCK_WIDTH.min, Math.round(asked)));
+export function defaultDockWidth(rowWidth = 0, viewportWidth = 0): number {
+  const base = rowWidth > 0 ? rowWidth : viewportWidth;
+  return base > 0 ? Math.round(base * DOCK_WIDTH.defaultShare) : DOCK_WIDTH.initial;
+}
+
+/**
+ * The panel width to draw. `wanted` is the width saved by a drag; without one (the user never
+ * dragged) the panel is a third of the row it shares with the editor area, so it keeps that share
+ * as the window resizes and as the sidebar opens or closes.
+ * Either is kept between the bounds and leaves the editor its minimum. Clamping happens on every
+ * draw and never rewrites the saved width, so a window shrunk and grown back returns the panel to
+ * what the user chose.
+ *
+ * `rowWidth` is the width the editor area and the panel share; `viewportWidth` the window's. Either
+ * unknown (0) means "not measured yet", and only the bounds that do not need it apply.
+ */
+export function clampDockWidth(wanted: unknown, rowWidth = 0, viewportWidth = 0): number {
+  const asked = typeof wanted === "number" && Number.isFinite(wanted) ? wanted : defaultDockWidth(rowWidth, viewportWidth);
+  let width = Math.min(dockMaxWidth(viewportWidth), Math.max(DOCK_WIDTH.min, Math.round(asked)));
   if (rowWidth > 0) width = Math.min(width, rowWidth - DOCK_WIDTH.editorMin);
   return Math.max(DOCK_WIDTH.min, width);
 }
