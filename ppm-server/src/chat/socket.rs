@@ -1805,6 +1805,8 @@ struct Preview {
     bash_spies: super::bash_output::Spies,
     /// Set once a background task notification arrives after `done` until the follow-up turn ends.
     background_followup_active: bool,
+    /// Whether this chat owes the user a "Chat completed" (ppm/108).
+    done_gate: crate::notifications::chat_notify::DoneGate,
     /// MCP servers the CLI last reported connected: one of them asking for a sign-in later lost it (`mcpConnected`).
     mcp_connected: Vec<String>,
     /// The live Claude CLI's control channel, while one runs for this chat (`/btw`, `/context-usage`).
@@ -4537,7 +4539,13 @@ fn trace_origin(msg: &Value) -> &'static str {
 impl Turn {
     /// The trace's view of a message reaching the provider; true when it opened a run.
     fn trace_message(&self, msg: &Value) -> bool {
-        let restarted = std::mem::take(&mut self.preview.lock().unwrap().trace_run_ended);
+        let restarted = {
+            let mut p = self.preview.lock().unwrap();
+            if crate::assistant::full_mode::TurnOrigin::of_message(msg).is_user() {
+                p.done_gate.user_wrote();
+            }
+            std::mem::take(&mut p.trace_run_ended)
+        };
         let mut trace = self.trace.lock().unwrap();
         if restarted {
             trace.end(false);
@@ -5157,6 +5165,16 @@ impl Turn {
             let id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
             crate::notifications::chat_notify::done_suppressed(&self.server, &id)
         });
+        // The chat running again voids a "Chat completed" still waiting out its delay.
+        let runs = match event["type"].as_str() {
+            Some("turn_started" | "user_message") => true,
+            Some("text" | "thinking" | "tool_use") => event["parentToolUseId"].is_null(),
+            Some("phase_changed") => event["phase"] != "idle",
+            _ => false,
+        };
+        if runs {
+            self.preview.lock().unwrap().done_gate.ran();
+        }
         let mut s = self.state.lock().unwrap();
         match event["type"].as_str() {
             Some("turn_started") => self.preview.lock().unwrap().turn_id=event["turnId"].as_str().map(str::to_owned),
@@ -5215,6 +5233,15 @@ impl Turn {
                     )
                 };
                 let turn_stop = s.get("turnStop").filter(|v| !v.is_null()).cloned();
+                let due = {
+                    let preview = self.preview.lock().unwrap();
+                    preview.done_gate.at_turn_end(crate::notifications::chat_notify::TurnEnd {
+                        queued: self.queue_ready(),
+                        background: !preview.running_tasks.is_empty(),
+                        card: self.held_cards.iter().any(|id| s["pendingApproval"]["requestId"] == id.as_str()),
+                        stopped: turn_stop.as_ref().and_then(crate::notifications::chat_notify::describe_turn_stop).is_some(),
+                    })
+                };
                 // Reserve unread order before `publish_end` emits `Lifecycle::TurnEnded` (matching TS `ws/chat.ts:2212`); the
                 // suppressors were sampled before this chat's state was taken (`done_suppressed` above).
                 // A turn TS runs outside the chat socket notifies nobody ("Chat completed", unread): D-b's own
@@ -5229,6 +5256,7 @@ impl Turn {
                     is_extension,
                     notify_on_done,
                     done_suppressed.unwrap_or(false),
+                    due,
                 ); }
                 self.publish_end(event["resultSubtype"].as_str().unwrap_or_default(),Some(s["turnStop"].clone()));
                 let cancelled = self.cancel_origin.is_some() || event["resultSubtype"] == "interrupted";
@@ -9743,13 +9771,21 @@ impl Turn {
                                 }
                             }
                             {
-                            let (canonical_id, final_text, is_extension, notify_on_done) = {
+                            let (canonical_id, final_text, is_extension, notify_on_done, due) = {
+                                let st = self.state.lock().unwrap();
+                                let card = self.held_cards.iter().any(|id| st["pendingApproval"]["requestId"] == id.as_str());
                                 let p = self.preview.lock().unwrap();
                                 (
                                     p.canonical.clone().unwrap_or_else(|| self.id.clone()),
                                     (!p.final_text.is_empty()).then(|| p.final_text.clone()),
                                     p.is_extension,
                                     p.notify_on_done,
+                                    p.done_gate.at_turn_end(crate::notifications::chat_notify::TurnEnd {
+                                        queued: self.queue_ready(),
+                                        background: !p.running_tasks.is_empty(),
+                                        card,
+                                        stopped: false,
+                                    }),
                                 )
                             };
                             crate::notifications::chat_notify::on_chat_done(
@@ -9761,6 +9797,7 @@ impl Turn {
                                 None,
                                 is_extension,
                                 notify_on_done,
+                                due,
                             );
                         }
                         self.publish_end("stopped",None);
@@ -14508,6 +14545,10 @@ mod internal_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_suggestion_tests.rs"]
 mod suggestion_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_notify_done_tests.rs"]
+mod notify_done_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_send_now_tests.rs"]

@@ -197,8 +197,6 @@ macro_rules! plog {
 }
 
 /// `log_warn!("notify", "delivery of {kind} failed: {}", e)` for what was `eprintln!("[notify] delivery of …")`.
-// No line logs at debug today (the one there was is info in the reference); kept so the five levels stay one family.
-#[allow(unused_macros)]
 macro_rules! log_debug {
     ($tag:literal, $fmt:literal $($rest:tt)*) => { plog!(Debug, $tag, concat!("[", $tag, "] "), $fmt $($rest)*) };
 }
