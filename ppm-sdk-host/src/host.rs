@@ -157,6 +157,16 @@ impl std::fmt::Display for HostError {
 }
 
 /// What a query's watcher receives.
+/// What a query hears when PPM itself ended the host, on purpose: the idle recycle and the server's own shutdown.
+/// Every other `HostDied` message is a failure (a crash, a hang, a protocol error).
+pub const HOST_RECYCLED: &str = "Claude host was restarted; this turn was cut";
+pub const HOST_SHUTDOWN: &str = "Claude host stopped for a server shutdown";
+
+/// The host's end was PPM's own doing, not a failure.
+pub fn host_ended_on_purpose(message: &str) -> bool {
+    message == HOST_RECYCLED || message == HOST_SHUTDOWN
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueryEvent {
     Message(Value),
@@ -402,8 +412,8 @@ async fn supervise(shared: Arc<Shared>, mut control: mpsc::UnboundedReceiver<Con
             End::Died { message } => message.clone(),
             End::Hung => "Claude host stopped, it stopped answering; this turn was cut".to_owned(),
             End::Protocol(why) => format!("Claude host stopped, protocol error ({why}); this turn was cut"),
-            End::Recycled => "Claude host was restarted; this turn was cut".to_owned(),
-            End::Shutdown(_) => "Claude host stopped for a server shutdown".to_owned(),
+            End::Recycled => HOST_RECYCLED.to_owned(),
+            End::Shutdown(_) => HOST_SHUTDOWN.to_owned(),
             End::Fatal(why) => why.clone(),
         };
         after_death(&shared, gen, &message);

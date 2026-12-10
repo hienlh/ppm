@@ -6263,7 +6263,25 @@ impl Turn {
                         }
                     },_=>{}
                 }},
-                frame=conn.receive(),if retry_at.is_none()=>{let f=frame?;
+                frame=conn.receive(),if retry_at.is_none()=>{let f=match frame{
+                    Ok(f)=>f,
+                    // PPM ended the SDK host itself while the answered turn only waited on its background work: nothing
+                    // failed and nothing was being said, so the turn ends here without a red line.
+                    Err(_) if ends_without_error(conn.ended_on_purpose(),ended,self.preview.lock().unwrap().background_followup_active)=>{
+                        {
+                            let mut p=self.preview.lock().unwrap();
+                            p.warm=false;
+                            p.teardown_reason=Some("host_ended".into());
+                            p.running_tasks.clear();
+                            p.background_followup_active=false;
+                        }
+                        if let Some(spy) = nested_spy.as_mut() {
+                            for child in spy.stop_all() { self.emit(child); }
+                        }
+                        return Ok(());
+                    }
+                    Err(e)=>return Err(e),
+                };
                     if !matches!(f["type"].as_str(),Some("control_request"|"control_response")){self.trace.lock().unwrap().heard();}
                     // A turn with no PPM account (the CLI's own sign-in, a key) still waits out a rate limit or a server
                     // error 15/30/60 s, as TS does whatever the account; there is just no account to switch to or mark.
@@ -7125,6 +7143,11 @@ impl Turn {
             }
         }
     }
+}
+/// The end of a CLI's output is no error when PPM ended its SDK host on purpose and the turn had been answered: only
+/// background work, or the CLI's own follow-up turn that has not written yet, was left to read.
+fn ends_without_error(host_ended_on_purpose:bool,answered:bool,background_followup_active:bool)->bool{
+    host_ended_on_purpose&&(answered||background_followup_active)
 }
 async fn run(
     server:Server,

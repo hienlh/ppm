@@ -28,6 +28,7 @@ use ppm_sdk_host::{HostError, QueryEvent, SdkHost};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::watch;
@@ -104,6 +105,19 @@ pub(crate) struct Open {
 /// How the query ended: `None` while it runs.
 type Ended = Option<Result<(), String>>;
 
+/// How long a reader that hit the end of the output waits for the reason the query ended.
+const END_REASON_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The CLI's last stderr line, kept this long in a death's message.
+const STDERR_LINE_CHARS: usize = 300;
+
+/// A death's message with the CLI's last stderr line after it, unless it already says it.
+fn with_last_stderr(message: String, stderr: Option<&str>) -> String {
+    match stderr {
+        Some(line) if !message.contains(line) => format!("{message}: {line}"),
+        _ => message,
+    }
+}
+
 /// The host side of a connection: which query, its CLI's pid, how it ended.
 pub(crate) struct HostLink {
     host: SdkHost,
@@ -111,6 +125,8 @@ pub(crate) struct HostLink {
     session: String,
     pid: Option<u32>,
     ended: watch::Receiver<Ended>,
+    /// The host ended on purpose (an idle recycle, the server's own shutdown): PPM did it, nothing failed.
+    on_purpose: Arc<AtomicBool>,
     /// `query.close` was sent (or need not be): dropping the link does not send it again.
     closed: bool,
 }
@@ -123,6 +139,28 @@ impl HostLink {
     /// The query has ended (its CLI exited, or the host died).
     pub(crate) fn has_ended(&self) -> bool {
         self.ended.borrow().is_some()
+    }
+
+    /// The query ended because PPM ended the host on purpose, not because anything failed.
+    pub(crate) fn ended_on_purpose(&self) -> bool {
+        self.on_purpose.load(Ordering::SeqCst)
+    }
+
+    /// How the query ended, once its output has: the CLI's exit (code or signal, and its last stderr line) or why the
+    /// host went. `None` when nothing is said within [`END_REASON_WAIT`].
+    pub(crate) async fn end_reason(&self) -> Option<Result<(), String>> {
+        let mut ended = self.ended.clone();
+        let wait = async {
+            loop {
+                if let Some(result) = ended.borrow_and_update().clone() {
+                    return Some(result);
+                }
+                if ended.changed().await.is_err() {
+                    return None;
+                }
+            }
+        };
+        tokio::time::timeout(END_REASON_WAIT, wait).await.ok().flatten()
     }
 
     /// A Stop: TS `abortQuery` (`controller.done()`, `query.close()`) returns at once, so this sends `query.close`
@@ -344,12 +382,24 @@ pub(crate) async fn open(open: Open) -> io::Result<(HostLink, DuplexStream, Dupl
         }
     };
     let pid = opened["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+    Ok(link_up(host, q, session, pid, events))
+}
+
+/// The pump between the host's events and the frames Rust reads and writes, with the link that says how it ended.
+fn link_up(
+    host: SdkHost,
+    q: String,
+    session: String,
+    pid: Option<u32>,
+    events: tokio::sync::mpsc::UnboundedReceiver<QueryEvent>,
+) -> (HostLink, DuplexStream, DuplexStream) {
     let (rust_in, pump_in) = tokio::io::duplex(PIPE_BYTES);
     let (pump_out, rust_out) = tokio::io::duplex(PIPE_BYTES);
     let (ended_tx, ended) = watch::channel(None);
-    let pump = Pump { host: host.clone(), q: q.clone(), gens: Arc::new(Mutex::new(HashMap::new())) };
+    let on_purpose = Arc::new(AtomicBool::new(false));
+    let pump = Pump { host: host.clone(), q: q.clone(), gens: Arc::new(Mutex::new(HashMap::new())), on_purpose: on_purpose.clone() };
     tokio::spawn(pump.run(events, pump_in, pump_out, ended_tx));
-    Ok((HostLink { host, q, session, pid, ended, closed: false }, rust_in, rust_out))
+    (HostLink { host, q, session, pid, ended, on_purpose, closed: false }, rust_in, rust_out)
 }
 
 #[derive(Clone)]
@@ -358,6 +408,8 @@ struct Pump {
     q: String,
     /// The generation of each call Rust has not answered yet, by its id.
     gens: Arc<Mutex<HashMap<String, u64>>>,
+    /// Set before the output ends when the host went on purpose: [`HostLink::ended_on_purpose`].
+    on_purpose: Arc<AtomicBool>,
 }
 
 impl Pump {
@@ -371,6 +423,8 @@ impl Pump {
         let out = Arc::new(tokio::sync::Mutex::new(Some(output)));
         let reader = tokio::spawn(self.clone().read_rust(input, out.clone()));
         let mut end_error: Option<String> = None;
+        // The CLI's last stderr line: what a death says when the exit code does not.
+        let mut last_stderr: Option<String> = None;
         // On Unix the CLI's exit can arrive before the SDK's iterator has handed over the last messages it read; the
         // output ends once both the stream and the process have ended (or a short while after the exit).
         let (mut stream_ended, mut exited): (bool, Option<Result<(), String>>) = (false, None);
@@ -413,17 +467,24 @@ impl Pump {
                     after_exit = Some(Box::pin(tokio::time::sleep(std::time::Duration::from_secs(5))));
                 }
                 QueryEvent::HostDied { message, .. } => {
+                    self.on_purpose.store(ppm_sdk_host::host_ended_on_purpose(&message), Ordering::SeqCst);
                     let _ = ended.send(Some(Err(message)));
                     break;
                 }
                 QueryEvent::TooLarge => {
                     log_warn!("sdk-host", "a Claude message over 1 GiB was dropped (q {})", self.q);
                 }
-                QueryEvent::Spawned { .. } | QueryEvent::Stderr(_) => {}
+                QueryEvent::Stderr(line) => {
+                    let line = line.trim();
+                    if !line.is_empty() {
+                        last_stderr = Some(line.chars().take(STDERR_LINE_CHARS).collect());
+                    }
+                }
+                QueryEvent::Spawned { .. } => {}
             }
         }
         if let Some(result) = exited {
-            let _ = ended.send(Some(result.map_err(|e| end_error.clone().unwrap_or(e))));
+            let _ = ended.send(Some(result.map_err(|e| with_last_stderr(end_error.clone().unwrap_or(e), last_stderr.as_deref()))));
         }
         // The output ends: Rust reads "Claude closed its output", as from a CLI that exited.
         out.lock().await.take();
@@ -597,6 +658,78 @@ mod tests {
         assert_eq!(args["args"], json!(["a", "https://x/cb"]));
         let (_, args, _) = control_op("q", &json!({"subtype": "mcp_oauth_callback_url", "serverName": "a", "callbackUrl": "https://x/cb?code=1"})).unwrap();
         assert_eq!(args, json!({"q": "q", "method": "mcpSubmitOAuthCallbackUrl", "args": ["a", "https://x/cb?code=1"]}));
+    }
+
+    /// A connection over a pump the test feeds by hand: what the host says is exactly what is sent. The host itself
+    /// never starts (its script does not exist), which the pump does not need.
+    fn hand_fed() -> (tokio::sync::mpsc::UnboundedSender<QueryEvent>, crate::claude::Connection, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let host = SdkHost::start(ppm_sdk_host::Config::new(dir.path().join("no-such-host.ts"), dir.path().to_path_buf()));
+        let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let (link, input, output) = link_up(host, "q".into(), "session".into(), None, events);
+        (tx, crate::claude::Connection::from_host(link, input, output), dir)
+    }
+
+    /// ppm/109: a CLI that dies says how (exit code or signal) and its last stderr line, not just that its output ended.
+    #[tokio::test]
+    async fn a_dead_cli_reads_its_exit_and_last_stderr_line() {
+        let (tx, mut conn, _dir) = hand_fed();
+        tx.send(QueryEvent::Stderr("first line".into())).unwrap();
+        tx.send(QueryEvent::Stderr("  FATAL: out of memory \n".into())).unwrap();
+        tx.send(QueryEvent::Exit { code: Some(137), signal: None }).unwrap();
+        tx.send(QueryEvent::End { error: None }).unwrap();
+        let err = conn.receive().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(err.to_string(), "Claude exited unsuccessfully (exit 137): FATAL: out of memory");
+        assert!(!conn.ended_on_purpose());
+
+        let (tx, mut conn, _dir) = hand_fed();
+        tx.send(QueryEvent::Exit { code: None, signal: Some("SIGKILL".into()) }).unwrap();
+        tx.send(QueryEvent::End { error: None }).unwrap();
+        let err = conn.receive().await.unwrap_err();
+        assert_eq!(err.to_string(), "Claude exited unsuccessfully (SIGKILL)");
+    }
+
+    /// The SDK's own error for the end stays the message; the stderr line is added only when it does not say it already.
+    #[tokio::test]
+    async fn the_sdks_end_error_keeps_its_words_and_gains_the_stderr_line() {
+        let (tx, mut conn, _dir) = hand_fed();
+        tx.send(QueryEvent::Stderr("segfault".into())).unwrap();
+        tx.send(QueryEvent::End { error: Some(json!("Claude Code process exited with code 139")) }).unwrap();
+        tx.send(QueryEvent::Exit { code: Some(139), signal: None }).unwrap();
+        let err = conn.receive().await.unwrap_err();
+        assert_eq!(err.to_string(), "Claude Code process exited with code 139: segfault");
+    }
+
+    /// ppm/109, the case seen on 2026-12-10: the host stopped answering pings and was replaced, which cut every CLI on it.
+    /// The turn's error names that, and it is a failure (the CLI's background work really died).
+    #[tokio::test]
+    async fn a_host_that_hung_is_named_and_is_a_failure() {
+        let (tx, mut conn, _dir) = hand_fed();
+        tx.send(QueryEvent::HostDied { gen: 1, message: "Claude host stopped, it stopped answering; this turn was cut".into() }).unwrap();
+        let err = conn.receive().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(err.to_string(), "Claude host stopped, it stopped answering; this turn was cut");
+        assert!(!conn.ended_on_purpose());
+    }
+
+    /// ppm/109: a host PPM ended on purpose (the idle recycle, the server's shutdown) is not a failure.
+    #[tokio::test]
+    async fn a_host_ended_on_purpose_is_told_apart() {
+        for message in [ppm_sdk_host::host::HOST_RECYCLED, ppm_sdk_host::host::HOST_SHUTDOWN] {
+            let (tx, mut conn, _dir) = hand_fed();
+            tx.send(QueryEvent::HostDied { gen: 1, message: message.into() }).unwrap();
+            assert!(conn.receive().await.is_err());
+            assert!(conn.ended_on_purpose(), "{message}");
+        }
+    }
+
+    /// An output that ends with nothing said still reads as before, after the short wait for a reason.
+    #[tokio::test]
+    async fn an_end_with_no_reason_keeps_the_old_words() {
+        let (tx, mut conn, _dir) = hand_fed();
+        drop(tx);
+        assert_eq!(conn.receive().await.unwrap_err().to_string(), "Claude exited unsuccessfully");
     }
 
     /// The real host and pinned SDK over `ppm-sdk-host`'s fake CLI (bun on PATH), in a temp folder.
