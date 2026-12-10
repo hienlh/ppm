@@ -1,0 +1,2 @@
+# The stand-ins are bash scripts: a CRLF checkout (core.autocrlf on Windows) would stop them running.
+* text eol=lf

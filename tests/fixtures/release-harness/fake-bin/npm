@@ -9,7 +9,8 @@
 #                                           again: 409 "previously staged" while still in review
 #   pack <@scope/name-<plat>@ver>        -> a tarball holding package/claude[.exe]
 #
-# $HARNESS_STATE/review is how many more `view` calls answer E404 after publishing ("never" = all).
+# $HARNESS_STATE/review is how many more `view` calls answer E404 after publishing ("never" = all);
+# a file $HARNESS_STATE/unreachable makes every version lookup fail as if npm could not be reached.
 set -u
 S="${HARNESS_STATE:?HARNESS_STATE is not set — refusing to act as npm}"
 echo "npm $*" >> "$S/calls"
@@ -28,6 +29,11 @@ case "${1:-}" in
       exit 0
     fi
     version="${target##*@}"
+    if [ -f "$S/unreachable" ]; then
+      echo "npm error code ECONNREFUSED" >&2
+      echo "npm error errno ECONNREFUSED" >&2
+      exit 1
+    fi
     if [ -f "$S/published" ]; then
       review=$(cat "$S/review" 2>/dev/null || echo 0)
       if [ "$review" = "never" ]; then :
