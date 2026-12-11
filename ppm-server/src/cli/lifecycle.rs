@@ -750,6 +750,11 @@ async fn start_daemon(
         } else {
             st_sup == Some(supervisor_pid)
         };
+        // Data too old to take over: the supervisor stays up and waits (`supervisor::too_old`) with no server.
+        if fresh && data["state"] == "waiting" {
+            print_waiting(&data);
+            std::process::exit(1);
+        }
         if let (Some(sup), Some(srv)) = (st_sup, st_srv) {
             if fresh && srv > 0 {
                 if supervisor_pid == 0 {

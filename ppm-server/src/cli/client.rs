@@ -110,6 +110,11 @@ pub fn note_direct_write(db_path: &Path) -> Result<(), ClientError> {
     Ok(())
 }
 
+/// Whether the supervisor is waiting on data too old to take over (`supervisor::too_old` writes `state: "waiting"`).
+fn waits_on_old_data(home: &Path) -> bool {
+    crate::supervisor::state::read_status(home)["state"].as_str() == Some("waiting")
+}
+
 pub struct CliContext {
     pub home: PathBuf,
     pub profile: Option<String>,
@@ -123,24 +128,44 @@ impl CliContext {
     /// would answer from nothing, and only `ppm start` may import. Not while 0.27 still runs, so `ppm stop` and
     /// `ppm status` work then; a command that opens the database is refused by that open instead.
     pub fn from_profile(profile: Option<String>, strict_instance: Option<String>) -> Result<Self, String> {
-        Self::build(profile, strict_instance, false)
+        Self::build(profile, strict_instance, false, false)
+    }
+
+    /// `from_profile` for `status`, `stop`, `down` and `restart`, which read status.json rather than the database:
+    /// data too old to take over is not an error for them, since the supervisor waits on it and they say so
+    /// (`supervisor::too_old`). They still never import (ppm/262).
+    pub fn for_lifecycle(profile: Option<String>, strict_instance: Option<String>) -> Result<Self, String> {
+        Self::build(profile, strict_instance, false, true)
     }
 
     /// `ppm start`'s context: the one command that imports 0.27's data, before anything reads this version's
     /// database. Not while 0.27 still runs: the supervisor imports once its takeover has stopped it.
     pub fn from_profile_importing(profile: Option<String>, strict_instance: Option<String>) -> Result<Self, String> {
-        Self::build(profile, strict_instance, true)
+        Self::build(profile, strict_instance, true, true)
     }
 
-    fn build(profile: Option<String>, strict_instance: Option<String>, may_import: bool) -> Result<Self, String> {
+    fn build(
+        profile: Option<String>,
+        strict_instance: Option<String>,
+        may_import: bool,
+        too_old_ok: bool,
+    ) -> Result<Self, String> {
         let home = storage::data_home_path().map_err(|e| e.to_string())?;
         let db_file = storage::db_file_name(profile.as_deref()).map_err(|e| e.to_string())?;
         let db_path = home.join(&db_file);
         if storage::ts_adopt::ts_still_running(&home).is_none() {
-            if may_import {
-                storage::ts_adopt::adopt_if_needed(&home, &db_file).map_err(|e| e.to_string())?;
+            let done = if may_import {
+                storage::ts_adopt::adopt_if_needed(&home, &db_file).map(|_| ())
             } else {
-                storage::ts_adopt::refuse_unless_adopted(&home, &db_file).map_err(|e| e.to_string())?;
+                storage::ts_adopt::refuse_unless_adopted(&home, &db_file)
+            };
+            match done {
+                Ok(()) => {}
+                // Data too old to take over (ppm/95): the supervisor waits on it (`supervisor::too_old`, `state:
+                // "waiting"` in status.json), and `ppm status`, `start`, `stop`, `down` and `restart` read status.json and
+                // say what to do. Every other command is refused, or it would answer from an empty database.
+                Err(e) if too_old_ok && (e.downcast_ref::<storage::ts_adopt::TooOld>().is_some() || waits_on_old_data(&home)) => {}
+                Err(e) => return Err(e.to_string()),
             }
         }
         Ok(Self {
