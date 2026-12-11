@@ -725,6 +725,11 @@ impl ApprovalCards {
         };
         match result.as_deref() {
             Some("answered") => {
+                // Answered from this Telegram chat: a manager's `open_for_user` sends its link here.
+                crate::assistant::user_devices::DEVICES.note(
+                    &session,
+                    crate::assistant::user_devices::UserDevice::Telegram { chat_id: chat.clone(), at: jiff::Timestamp::now().as_millisecond() },
+                );
                 self.0.deps.codes.drop_group(&group);
                 self.0.armed.end_card(&key_of(&chat, &request), answered_why);
                 card.lock().unwrap().answering = false;

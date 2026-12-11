@@ -594,7 +594,9 @@ impl Bridge {
                     Some(Arc::new(move |card: &Value| {
                         let has_tasks = card["payload"]["tasks"].as_array().is_some_and(|a| !a.is_empty());
                         let has_changes = card["payload"]["taskChanges"].as_array().is_some_and(|a| !a.is_empty());
-                        if !has_tasks && !has_changes {
+                        // A report naming the chat doing its work gets an Open chat for it (`card_open_chat.rs`).
+                        let names_chat = card["payload"]["aboutChat"].is_object() || card["payload"]["aboutTask"].is_object();
+                        if !has_tasks && !has_changes && !names_chat {
                             return None;
                         }
                         let db = crate::storage::open_known(&ts.home, Some(ts.db_id)).ok()?;
