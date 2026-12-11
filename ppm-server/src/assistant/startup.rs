@@ -859,6 +859,8 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         Err(e) => log_warn!("assistant-cards", "could not open database for startup sweep: {e}"),
     }
     queue.tick();
+    // A card about a task follows the task: told it was closed, and kept until the user dismisses it.
+    let task_closure = super::card_task_closure::start(s.clone());
 
     let digest = Digest::new(digest_deps(&s, queue.clone()));
     digest.start();
@@ -870,7 +872,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     });
 
     stop_on_signals(s.clone());
-    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer]) });
+    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer, task_closure]) });
     *STARTED.lock().unwrap() = Some(started.clone());
     Some(started)
 }

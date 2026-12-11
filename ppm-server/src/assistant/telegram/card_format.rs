@@ -405,6 +405,10 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
         lines.push(format!("<i>{}</i>", escape_html(provenance)));
     }
     lines.push(format!("<b>{}</b>", clean(&one_line(s(card, "title")), &mut hidden)));
+    // A report sent after its task closed (held for the morning, say) says so, at every detail level.
+    if let Some(closed) = crate::assistant::card_task_closure::card_task_closed_text(card) {
+        lines.push(format!("<i>{}</i>", escape_html(&closed)));
+    }
     let mut buttons: Vec<Button> = Vec::new();
     let full = detail == Detail::Full;
     let empty = vec![];
@@ -518,6 +522,15 @@ pub fn format_manager_card(view: CardView, detail: Detail) -> Formatted {
     let decides = whole.buttons.iter().any(|b| b.op != Op::Revert);
     if !decides || visible_length(&whole.html) <= TELEGRAM_CARD_ROOM {
         return whole;
+    }
+    // "Task … was closed" is not part of the decision: it goes first, so closing a task never costs a card its whole
+    // decision (and with it OK, here and in PPM, which measures with this function).
+    if view.card["payload"].get("taskClosed").is_some_and(|v| !v.is_null()) {
+        let mut without = view.card.clone();
+        if let Some(payload) = without["payload"].as_object_mut() {
+            payload.remove("taskClosed");
+        }
+        return format_manager_card(CardView { card: &without, ..view }, detail);
     }
     if whole.buttons.iter().any(|b| b.op == Op::Choose) {
         for cap in DESCRIPTION_CAPS {
@@ -690,6 +703,39 @@ mod pressed_tests {
         let listed = format_manager_card(CardView { card: &pressed, ok_offered: false, file_link_base: None }, Detail::Full).html;
         assert!(listed.contains("✅ <b>2. Wait &lt;review&gt;</b>"), "{listed}");
         assert!(!listed.contains("✅ <b>1."));
+    }
+
+    /// `assistant-telegram-card-kinds.test.ts` "a card whose task was closed" (TS 660091e6e, 1ce028310).
+    #[test]
+    fn a_card_whose_task_was_closed_says_so_and_never_loses_its_ok() {
+        let about = json!({"taskId": "t-530", "ref": "Nxsys/530"});
+        let closed = json!({"aboutTask": about, "taskClosed": {"closedAs": "done", "at": 2}});
+        let shown = |kind: &str, status: &str, payload: Value, detail: Detail| {
+            let mut c = card(status, payload, Value::Null);
+            c["kind"] = json!(kind);
+            format_manager_card(CardView { card: &c, ok_offered: false, file_link_base: None }, detail).html
+        };
+        assert!(shown("done", "open", closed.clone(), Detail::Full).contains("Task Nxsys/530 was closed (done)."));
+        assert!(shown("failed", "open", closed.clone(), Detail::Title).contains("Task Nxsys/530 was closed"));
+        assert!(!shown("done", "dismissed", closed.clone(), Detail::Full).contains("was closed"));
+        assert!(!shown("done", "open", json!({"aboutTask": about}), Detail::Full).contains("was closed"));
+
+        // The line is not part of what the user decides on: across every length up to the limit, a closed task never
+        // takes OK away. Hidden characters count once toward the review limit but longer on Telegram, so the card
+        // reaches Telegram's room while still under it.
+        let hidden = "\u{200b}".repeat(60);
+        let (mut offered, mut refused) = (false, false);
+        for n in 2400..=3400 {
+            let draft = json!({"to": "#culi-devs", "text": format!("{}{hidden}", "d".repeat(n)), "sha256": "a".repeat(64)});
+            let open = card("open", json!({"draft": draft, "aboutTask": about}), Value::Null);
+            let shut = card("open", json!({"draft": draft, "aboutTask": about, "taskClosed": {"closedAs": "done", "at": 2}}), Value::Null);
+            let ok = crate::assistant::card_ok::card_ok_offered(&open);
+            assert_eq!(crate::assistant::card_ok::card_ok_offered(&shut), ok, "{n}");
+            offered |= ok;
+            refused |= !ok;
+        }
+        // The range crosses the point where the card stops fitting, or the loop proves nothing.
+        assert!(offered && refused);
     }
 
     /// `assistant-telegram-card-kinds.test.ts`: the place the draft replies into opens from the To line.

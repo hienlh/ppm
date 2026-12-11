@@ -78,6 +78,7 @@ pub(crate) mod git_history_tools;
 pub(crate) const ASSISTANT_PROJECT: &str = "__assistant__";
 pub(crate) mod cards;
 pub(crate) mod card_draft_link;
+pub(crate) mod card_task_closure;
 mod card_ok;
 pub(crate) mod card_actions;
 pub(crate) mod card_forward;
