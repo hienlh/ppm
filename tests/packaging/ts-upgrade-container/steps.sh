@@ -3,9 +3,11 @@
 # `ok …` lines and failing with `FAIL: …`. A user who installed node (/opt/node, nvm-like) and bun (~/.bun/bin) by hand,
 # whose npm installs globally into ~/.npm-global, and whose npm and bun both read the fake registry from their config.
 #
-#   steps.sh <step> [args]     T11_RS_VERSION names the 0.28 version under test
+#   steps.sh <step> [args]     T11_RS_VERSION names the 0.28 version under test, T11_TS_VERSION and T11_TS_SCHEMA the TS
+#                              release it starts from, T11_CHANNEL the update channel set on it (empty: none, as 0.26 has)
 set -u
 PORT=18750
+TS=${T11_TS_VERSION:-0.27.0}
 export PATH=/home/u/.npm-global/bin:/home/u/.bun/bin:/opt/node/bin:/usr/bin
 export NODE_EXTRA_CA_CERTS=/t11/peer.pem XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
 fail() { echo "FAIL: $*"; exit 1; }
@@ -38,20 +40,20 @@ install)
   # against a registry that holds one version per package (glide-data-grid wants react ≤18, 0.27 has 19), so its
   # install takes --legacy-peer-deps; 0.27 is published already and this is only the starting point.
   case "$2" in
-  npm) npm i -g --legacy-peer-deps --no-audit --no-fund @hienlh/ppm@0.27.0 >/tmp/install.log 2>&1 || { tail -20 /tmp/install.log; fail "npm install of 0.27.0"; } ;;
-  bun) bun i -g @hienlh/ppm@0.27.0 >/tmp/install.log 2>&1 || { tail -20 /tmp/install.log; fail "bun install of 0.27.0"; } ;;
+  npm) npm i -g --legacy-peer-deps --no-audit --no-fund "@hienlh/ppm@$TS" >/tmp/install.log 2>&1 || { tail -20 /tmp/install.log; fail "npm install of $TS"; } ;;
+  bun) bun i -g "@hienlh/ppm@$TS" >/tmp/install.log 2>&1 || { tail -20 /tmp/install.log; fail "bun install of $TS"; } ;;
   *) fail "install npm|bun" ;;
   esac
   v=$(ppm --version 2>/dev/null | tail -1)
-  [ "$v" = 0.27.0 ] || fail "ppm --version after the $2 install is '$v'"
-  ok "0.27.0 installed with $2 ($(readlink -f "$(command -v ppm)"))"
+  [ "$v" = "$TS" ] || fail "ppm --version after the $2 install is '$v'"
+  ok "$TS installed with $2 ($(readlink -f "$(command -v ppm)"))"
   ;;
 
 setup-027)
   ppm init -y >/tmp/init.log 2>&1 || { quiet </tmp/init.log | tail -5; fail "ppm init"; }
   mkdir -p ~/.ppm/bin && install -m 755 /t11/fake-cloudflared ~/.ppm/bin/cloudflared
   ppm projects add /home/u/proj --name t11proj 2>&1 | quiet >/dev/null
-  ppm config set update_channel beta >/dev/null 2>&1 || fail "ppm config set update_channel beta"
+  if [ -n "${T11_CHANNEL:-}" ]; then ppm config set update_channel "$T11_CHANNEL" >/dev/null 2>&1 || fail "ppm config set update_channel $T11_CHANNEL"; fi
   ppm autostart enable -p "$PORT" -s 2>&1 | quiet >/tmp/autostart.log
   grep -q "Auto-start enabled" /tmp/autostart.log || { cat /tmp/autostart.log; fail "ppm autostart enable"; }
   wait_health || fail "0.27 did not answer on $PORT after autostart enable"
@@ -59,7 +61,7 @@ setup-027)
   for _ in $(seq 30); do ppm status 2>&1 | grep -q 'Share:.*trycloudflare' && break; sleep 1; done
   ppm status 2>&1 | grep -q 'Share:.*trycloudflare' || fail "0.27's tunnel did not come up"
   ppm projects list 2>&1 | grep -q t11proj || fail "0.27 does not list the project"
-  ok "0.27 runs under systemd on $PORT with a project and a tunnel"
+  ok "$TS runs under systemd on $PORT with a project and a tunnel"
   ;;
 
 setup-027-unmanaged)
@@ -68,12 +70,12 @@ setup-027-unmanaged)
   ppm init -y >/tmp/init.log 2>&1 || { quiet </tmp/init.log | tail -5; fail "ppm init"; }
   mkdir -p ~/.ppm/bin && install -m 755 /t11/fake-cloudflared ~/.ppm/bin/cloudflared
   ppm projects add /home/u/proj --name t11proj 2>&1 | quiet >/dev/null
-  ppm config set update_channel beta >/dev/null 2>&1 || fail "ppm config set update_channel beta"
+  if [ -n "${T11_CHANNEL:-}" ]; then ppm config set update_channel "$T11_CHANNEL" >/dev/null 2>&1 || fail "ppm config set update_channel $T11_CHANNEL"; fi
   env -u INVOCATION_ID ppm start -p "$PORT" 2>&1 | quiet >/tmp/start.log
   wait_health || { cat /tmp/start.log; fail "0.27 did not answer on $PORT after ppm start"; }
   for _ in $(seq 30); do ppm status 2>&1 | grep -q 'Share:.*trycloudflare' && break; sleep 1; done
   ppm status 2>&1 | grep -q 'Share:.*trycloudflare' || fail "0.27's tunnel did not come up"
-  ok "0.27 runs from ppm start (no service manager) on $PORT with a project and a tunnel"
+  ok "$TS runs from ppm start (no service manager) on $PORT with a project and a tunnel"
   ;;
 
 upgrade-in-app)
@@ -81,7 +83,7 @@ upgrade-in-app)
   ppm upgrade 2>&1 | quiet >/tmp/upgrade.log
   grep -q "Upgraded to v$T11_RS_VERSION" /tmp/upgrade.log || { cat /tmp/upgrade.log; fail "ppm upgrade did not install $T11_RS_VERSION"; }
   sed -n 's/^\[upgrade\] //p' /tmp/upgrade.log | sed 's/^/   /'
-  ok "0.27's ppm upgrade reports v$T11_RS_VERSION installed"
+  ok "$TS's ppm upgrade reports v$T11_RS_VERSION installed"
   ;;
 
 npm-install-next)
@@ -105,7 +107,7 @@ expect-ts-027)
   v=$(ppm --version 2>/dev/null | tail -1)
   ok "after the restart the unit still runs: $(unit_exec)"
   ok "ppm --version: $v; bun's global folder holds $(sed -n 's/.*"version": "\(.*\)".*/\1/p' ~/.bun/install/global/node_modules/@hienlh/ppm/package.json 2>/dev/null | head -1)"
-  [ "$v" = 0.27.0 ] || fail "expected 0.27.0 to be back (the 0.27 defect), got $v"
+  [ "$v" = "$TS" ] || fail "expected $TS to be back (the 0.27 defect), got $v"
   ;;
 
 expect-rust)
@@ -130,11 +132,13 @@ expect-rust)
   grep -q 'Share: *https://t11-stand-in.trycloudflare.com' /tmp/status.txt || { cat /tmp/status.txt; fail "ppm status shows no tunnel"; }
   ok "ppm status: health ok, tunnel https://t11-stand-in.trycloudflare.com"
   ppm projects list 2>&1 | grep -q 't11proj.*/home/u/proj' || fail "the project is gone"
-  [ "$(ppm config get update_channel 2>/dev/null | tail -1)" = beta ] || fail "update_channel is not beta any more"
+  if [ -n "${T11_CHANNEL:-}" ]; then
+    [ "$(ppm config get update_channel 2>/dev/null | tail -1)" = "$T11_CHANNEL" ] || fail "update_channel is not $T11_CHANNEL any more"
+  fi
   ok "project and update_channel kept"
-  [ -f ~/.ppm/ppm-rs.db ] && ls ~/.ppm/ppm.db.bak-v90-* >/dev/null 2>&1 && [ ! -e ~/.ppm/ppm.db ] && [ -f ~/.ppm/ts-handover.json ] \
+  [ -f ~/.ppm/ppm-rs.db ] && ls ~/.ppm/ppm.db.bak-v"${T11_TS_SCHEMA:-90}"-* >/dev/null 2>&1 && [ ! -e ~/.ppm/ppm.db ] && [ -f ~/.ppm/ts-handover.json ] \
     || { ls ~/.ppm; fail "data home not as expected after the takeover"; }
-  ok "0.27's database imported into ppm-rs.db and kept as $(cd ~/.ppm && ls ppm.db.bak-v90-* | head -1)"
+  ok "$TS's database imported into ppm-rs.db and kept as $(cd ~/.ppm && ls ppm.db.bak-v* | head -1)"
   ;;
 
 second-restart)
