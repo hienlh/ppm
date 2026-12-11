@@ -204,6 +204,10 @@ pub(crate) struct PolicyContext {
     pub install_root: InstallRoot,
     /// Platform name for path/argv rules (`"linux"`, `"darwin"`, `"win32"`); host default when `None`.
     pub platform: Option<String>,
+    /// Real paths of the files the user sent this session from Telegram (`sent_file_grants.rs`):
+    /// a Read of exactly one of them, or a plain read-only command naming it, is allowed though it
+    /// lies in PPM's private folder. Glob, Grep and folder walks never count.
+    pub granted_files: Vec<PathBuf>,
 }
 
 impl PolicyContext {
@@ -394,6 +398,9 @@ pub(crate) fn assistant_tool_decision(tool_name: &str, input: &Value, ctx: &Poli
     let Some(target) = read_target(tool_name, input, ctx) else {
         return ToolDecision::Ask;
     };
+    if is_granted_file_read(tool_name, &target.resolved, ctx) {
+        return ToolDecision::Allow;
+    }
     if is_private_path(&target.resolved, &ctx.places, &target.roots) {
         return ToolDecision::Ask;
     }
@@ -410,15 +417,26 @@ pub(crate) fn assistant_tool_decision(tool_name: &str, input: &Value, ctx: &Poli
 /// Whether a Read, Glob, Grep or file write may reach a private root: what still asks when the
 /// user has let the Assistant act on its own. True for every other tool and for any unresolvable target.
 pub(crate) fn assistant_tool_touches_private(tool_name: &str, input: &Value, ctx: &PolicyContext) -> bool {
-    let target = match write_field(tool_name) {
+    let field = write_field(tool_name);
+    let target = match field {
         Some(field) => write_target(field, input, ctx),
         None => read_target(tool_name, input, ctx),
     };
     let Some(target) = target else {
         return true;
     };
+    if field.is_none() && is_granted_file_read(tool_name, &target.resolved, ctx) {
+        return false;
+    }
     is_private_path(&target.resolved, &ctx.places, &target.roots)
         || (target.recursive && private_root_within(&target.resolved, &ctx.places).is_some())
+}
+
+/// A Read of exactly one file the user sent this session; never a folder search.
+fn is_granted_file_read(tool_name: &str, resolved: &Path, ctx: &PolicyContext) -> bool {
+    tool_name == "Read"
+        && !super::sent_file_grants::names_alternate_stream(resolved)
+        && ctx.granted_files.iter().any(|g| g == resolved)
 }
 
 #[cfg(test)]
@@ -454,7 +472,7 @@ mod tests {
             std::os::unix::fs::symlink(home.join(".ssh/id_rsa"), proj.join("leak")).unwrap();
             std::os::unix::fs::symlink(home.join(".aws/missing"), proj.join("dangling")).unwrap();
         }
-        let ctx = PolicyContext {
+        let ctx = PolicyContext { granted_files: Vec::new(),
             cwd: Some(home.join(".ppm/assistant")),
             project_roots: vec![proj.clone()],
             places,
@@ -483,10 +501,41 @@ mod tests {
     }
 
     #[test]
+    fn a_file_the_user_sent_is_readable_by_its_exact_path_and_nothing_wider() {
+        use crate::assistant::readonly_shell::classify_bash_command;
+        let (_tmp, home, proj, places) = setup();
+        let uploads = home.join(".ppm/uploads");
+        std::fs::create_dir_all(&uploads).unwrap();
+        let sent = uploads.join("0123abcd-tg-notes.db");
+        std::fs::write(&sent, "data").unwrap();
+        let other = uploads.join("0123abcd-tg-other.txt");
+        std::fs::write(&other, "x").unwrap();
+        let mut ctx = PolicyContext { granted_files: Vec::new(), cwd: None, project_roots: vec![proj], places, install_root: InstallRoot::None, platform: None };
+        let read = |ctx: &PolicyContext, p: &Path| assistant_tool_decision("Read", &json!({"file_path": p}), ctx);
+        assert_eq!(read(&ctx, &sent), ToolDecision::Ask, "with no grant PPM's folder is private");
+        ctx.granted_files = vec![canonical_path(&sent).unwrap()];
+        assert_eq!(read(&ctx, &sent), ToolDecision::Allow);
+        assert!(!assistant_tool_touches_private("Read", &json!({"file_path": sent}), &ctx));
+        assert!(assistant_tool_touches_private("Write", &json!({"file_path": sent, "content": ""}), &ctx), "a grant is never a write");
+        assert_eq!(read(&ctx, &other), ToolDecision::Ask);
+        assert_eq!(assistant_tool_decision("Grep", &json!({"path": uploads, "pattern": "x"}), &ctx), ToolDecision::Ask);
+        assert_eq!(assistant_tool_decision("Glob", &json!({"path": uploads, "pattern": "*"}), &ctx), ToolDecision::Ask);
+        assert_eq!(assistant_tool_decision("Grep", &json!({"path": sent, "pattern": "x"}), &ctx), ToolDecision::Ask, "Grep never counts");
+        let shell = |cmd: String| classify_bash_command(&cmd, &ctx).is_ask();
+        let s = sent.display();
+        assert!(!shell(format!("cat {s}")), "a plain read of that file");
+        assert!(!shell(format!("head -n 5 {s}")));
+        assert!(shell(format!("cat {}", other.display())));
+        assert!(shell(format!("grep -r x {}", uploads.display())), "a walk of the folder still asks");
+        assert!(shell(format!("file {s}")), "libmagic parses it");
+        assert!(shell(format!("sqlite3 {s} 'SELECT 1'")), "SQLite parses it and runs its views");
+    }
+
+    #[test]
     fn ripgrep_config_path_forces_glob_and_grep_to_ask() {
         let (_tmp, _home, proj, mut places) = setup();
         places.env.insert("RIPGREP_CONFIG_PATH".into(), "/tmp/rg.conf".into());
-        let ctx = PolicyContext { cwd: None, project_roots: vec![proj.clone()], places, install_root: InstallRoot::None, platform: None };
+        let ctx = PolicyContext { granted_files: Vec::new(), cwd: None, project_roots: vec![proj.clone()], places, install_root: InstallRoot::None, platform: None };
         assert_eq!(assistant_tool_decision("Glob", &json!({"path": proj, "pattern": "*.txt"}), &ctx), ToolDecision::Ask);
         assert_eq!(assistant_tool_decision("Grep", &json!({"path": proj, "pattern": "hi"}), &ctx), ToolDecision::Ask);
     }
@@ -495,7 +544,7 @@ mod tests {
     fn home_registered_as_project_still_keeps_dot_entries_and_recursive_home_private() {
         let (_tmp, home, proj, places) = setup();
         std::fs::create_dir_all(home.join(".mozilla")).unwrap();
-        let ctx = PolicyContext {
+        let ctx = PolicyContext { granted_files: Vec::new(),
             cwd: None,
             project_roots: vec![home.clone(), proj.clone()],
             places: places.clone(),
@@ -531,7 +580,7 @@ mod tests {
         let outside_bin = sibling.join("ppm-server");
         assert_eq!(discover_ppm_install_root_from_exe(Some(&outside_bin)), None);
         assert_eq!(discover_ppm_install_root_from_exe(None), None);
-        let ctx_cwd_only = PolicyContext {
+        let ctx_cwd_only = PolicyContext { granted_files: Vec::new(),
             cwd: Some(install.clone()),
             project_roots: vec![proj.clone()],
             places: places.clone(),
@@ -553,7 +602,7 @@ mod tests {
         std::fs::write(no_src.join("package.json"), r#"{"name":"@hienlh/ppm"}"#).unwrap();
         assert_eq!(find_ppm_install_root(&no_src), None);
 
-        let ctx_ok = PolicyContext {
+        let ctx_ok = PolicyContext { granted_files: Vec::new(),
             cwd: None,
             project_roots: vec![proj.clone()],
             places: places.clone(),
@@ -575,7 +624,7 @@ mod tests {
         std::fs::write(ssh_install.join("package.json"), r#"{"name":"@hienlh/ppm"}"#).unwrap();
         std::fs::write(ssh_install.join("src/leak.txt"), "secret").unwrap();
         assert_eq!(find_ppm_install_root(&ssh_install), Some(ssh_install.clone()));
-        let ctx_ssh = PolicyContext {
+        let ctx_ssh = PolicyContext { granted_files: Vec::new(),
             cwd: None,
             project_roots: vec![proj.clone()],
             places: places.clone(),
@@ -596,7 +645,7 @@ mod tests {
         std::fs::write(overlap_install.join("src/in-overlap.txt"), "nope").unwrap();
         let mut overlap_places = places.clone();
         overlap_places.ppm_dir = nested_ppm;
-        let ctx_overlap = PolicyContext {
+        let ctx_overlap = PolicyContext { granted_files: Vec::new(),
             cwd: None,
             project_roots: vec![proj.clone()],
             places: overlap_places,
@@ -614,7 +663,7 @@ mod tests {
         std::fs::write(bun_install.join("package.json"), r#"{"name":"@hienlh/ppm"}"#).unwrap();
         std::fs::write(bun_install.join("src/ok.txt"), "ok").unwrap();
         std::fs::write(home.join(".bun/other.txt"), "private").unwrap();
-        let ctx_bun = PolicyContext {
+        let ctx_bun = PolicyContext { granted_files: Vec::new(),
             cwd: None,
             project_roots: vec![home.clone()],
             places,

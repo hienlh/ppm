@@ -811,7 +811,7 @@ impl ApprovalCards {
             }
         } else {
             if m.has_photo {
-                return Some("Send your answer as text, without a photo.".into());
+                return Some("Send your answer as text, without a photo or file.".into());
             }
             if text.is_empty() {
                 return Some("Send your answer as text.".into());
@@ -1519,7 +1519,7 @@ mod tests {
         let cancel = Rig::code(&r.sent_buttons(1), "Cancel");
         // Someone else's words (a forward) and a photo are never the answer; a photo after Other is told so.
         assert_eq!(r.cards.typed("5", &TypedMessage { not_the_users: true, ..words("x") }).await, None);
-        assert_eq!(r.cards.typed("5", &TypedMessage { has_photo: true, ..words("x") }).await.as_deref(), Some("Send your answer as text, without a photo."));
+        assert_eq!(r.cards.typed("5", &TypedMessage { has_photo: true, ..words("x") }).await.as_deref(), Some("Send your answer as text, without a photo or file."));
         assert_eq!(r.press(&cancel).await, "Cancelled. Your next message goes to the Assistant.");
         r.settle().await;
         assert!(r.last_edit()["text"].as_str().unwrap().ends_with("<i>Cancelled. Your next message goes to the Assistant.</i>"));

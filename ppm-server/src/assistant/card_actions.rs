@@ -15,6 +15,8 @@
 use super::card_images::{validate_reply_images, ValidImage};
 use super::card_ok::{card_ok_offered, OK_CARD_KINDS};
 use super::telegram::card_format::{js_space, units};
+use super::telegram::document_kind::{display_file_name, is_file_kind_label};
+use super::telegram::documents::{is_stored_telegram_file_path, SentFile};
 use super::telegram::ports::BoxFut;
 use serde_json::{json, Map, Value};
 
@@ -74,6 +76,8 @@ pub struct How {
     pub images: Vec<ValidImage>,
     /// The words were a voice message, the text its transcript: `{path, durationSec}`.
     pub voice: Option<Value>,
+    /// Files sent with a Telegram reply, already saved by the bridge (see `DeliverWords::files`).
+    pub files: Vec<SentFile>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +127,10 @@ pub trait Env: Send + Sync {
     /// Whether a turn already opened with the words sent under this id (they were taken in).
     fn turn_started(&self, _client_message_id: &str) -> bool {
         false
+    }
+    /// PPM's uploads folder, where the Telegram bridge saves the files a reply may name; none: no file is accepted.
+    fn uploads(&self) -> Option<std::path::PathBuf> {
+        None
     }
 }
 
@@ -621,6 +629,32 @@ pub fn is_stored_voice_path(path: &str) -> bool {
         && ["webm", "ogg", "oga", "opus", "m4a", "mp4", "wav", "mp3"].contains(&ext.to_ascii_lowercase().as_str())
 }
 
+/// As many files as an album holds.
+const MAX_REPLY_FILES: usize = 10;
+
+/// A reply's `files`: none when there are none, `Err` when they are not acceptable. Only the Telegram bridge sends files,
+/// and only ones it saved itself (`is_stored_telegram_file_path`): a body from PPM's REST route, or a path naming anything
+/// else, is refused rather than forwarded.
+fn sent_files(raw: Option<&Value>, actor: &Actor, uploads: Option<&std::path::Path>) -> Result<Vec<SentFile>, ()> {
+    let Some(raw) = raw else { return Ok(Vec::new()) };
+    let (Some(entries), Some(uploads)) = (raw.as_array(), uploads) else { return Err(()) };
+    if actor.channel != "telegram" || entries.len() > MAX_REPLY_FILES {
+        return Err(());
+    }
+    entries
+        .iter()
+        .map(|e| {
+            let (Some(path), Some(name), Some(label)) = (e["path"].as_str(), e["name"].as_str(), e["label"].as_str()) else { return Err(()) };
+            let bytes = e["bytes"].as_f64().filter(|b| b.is_finite() && *b >= 0.0).ok_or(())?;
+            if !is_stored_telegram_file_path(path, uploads) || !is_file_kind_label(label) {
+                return Err(());
+            }
+            // Cleaned again: the name goes into the note the chat reads.
+            Ok(SentFile { path: path.to_owned(), name: display_file_name(Some(name)), label: label.to_owned(), bytes: bytes as u64 })
+        })
+        .collect()
+}
+
 /// The user's reply to a card: words, images, or both (`{ text, images?, force?, confirmAge? }`). Images are checked
 /// whole here, before the card is touched; they are written to disk only by the forward, right before the words leave.
 ///
@@ -647,6 +681,7 @@ pub async fn reply_to_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value,
             return Err(fail(400, if actor.channel == "ppm" { "This recording could not be verified. Record it again." } else { "voice is not accepted here" }));
         }
     };
+    let files = sent_files(b.get("files"), &actor, env.uploads().as_deref()).map_err(|()| fail(400, "files are not accepted here"))?;
     let blank = text.trim_matches(js_space).is_empty();
     if voice.is_some() && blank {
         return Err(fail(400, "text is required"));
@@ -654,7 +689,7 @@ pub async fn reply_to_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value,
     let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
     // Decoding the images is the costly check, so it comes after the cheap ones.
     let images = validate_reply_images(&b["images"]).map_err(|e| fail(400, e))?;
-    if blank && images.is_empty() {
+    if blank && images.is_empty() && files.is_empty() {
         return Err(fail(400, "text is required"));
     }
     if actor.channel == "ppm" && !replies_to_manager(&card) {
@@ -688,7 +723,7 @@ pub async fn reply_to_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value,
         }
     }
     let supersede = answered && matches!(card["kind"].as_str(), Some("approval" | "question"));
-    let how = How { follow_up: followup_origin(&actor), actor, supersede, images, voice, ..How::default() };
+    let how = How { follow_up: followup_origin(&actor), actor, supersede, images, voice, files, ..How::default() };
     let forwarded = forward.forward(&card, text, how).await;
     if let Forwarded::Failed(error) = &forwarded {
         if answered {

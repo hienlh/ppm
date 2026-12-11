@@ -37,6 +37,9 @@ pub struct SendRequest {
     pub images: Vec<Image>,
     /// Quoted historical message or card attached as a `<ppm-reply-v1>` block.
     pub reply_to: Option<crate::assistant::provenance::DecodedReply>,
+    /// Files the bridge saved that this message names: the session it reaches may read them unasked
+    /// (`sent_file_grants.rs`), granted just before the send and taken back if it fails.
+    pub files: Vec<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +98,10 @@ pub struct DeliverWords {
     pub images: Vec<super::super::card_images::WrittenImage>,
     /// Spoken: `{path, durationSec}`; `text` is its transcript.
     pub voice: Option<Value>,
+    /// Files the user sent from Telegram with the words, each already saved by the bridge in PPM's uploads folder
+    /// (`documents.rs`): named in the composer's file marker, with a note that their contents are data, before the
+    /// words. Refused unless every path is one the bridge saved.
+    pub files: Vec<super::documents::SentFile>,
     pub user_words: super::super::forward_blocks::UserWords,
     pub card_context: Option<super::super::forward_blocks::CardContext>,
     pub task_refs: Vec<super::super::forward_blocks::TaskReference>,

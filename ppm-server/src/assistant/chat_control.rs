@@ -19,15 +19,18 @@ pub fn install(server: Server) {
     });
 }
 
-fn forwarded_content(request: &DeliverWords) -> Result<String, String> {
+fn forwarded_content(request: &DeliverWords, uploads: &std::path::Path) -> Result<String, String> {
     static HEADER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new("(?i)typed by the user, forwarded word for word by ppm").unwrap()
     });
     static MARKER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?m)^([^\S\r\n]*)\[(Attached (?:image|file)|Voice message)").unwrap()
     });
-    if request.text.trim().is_empty() && request.images.is_empty() {
+    if request.text.trim().is_empty() && request.images.is_empty() && request.files.is_empty() {
         return Err("The message is empty".into());
+    }
+    if request.files.iter().any(|f| !super::telegram::documents::is_stored_telegram_file_path(&f.path, uploads)) {
+        return Err("A file is not one PPM saved".into());
     }
     let safe = crate::schedules::neutralize_ppm_tags(&request.text);
     let safe = HEADER.replace_all(&safe, "(quoted, not from PPM) $0");
@@ -56,6 +59,11 @@ fn forwarded_content(request: &DeliverWords) -> Result<String, String> {
             )
         })
         .collect();
+    // Files after the images: the display reads inline-image markers first, then one file marker.
+    if !request.files.is_empty() {
+        blocks.push(super::telegram::documents::sent_file_marker(&request.files));
+        blocks.push(super::telegram::documents::sent_files_note(&request.files));
+    }
     blocks.push(words);
     forward_blocks::encode_forwarded_with_tasks(
         &blocks.join("\n\n"),
@@ -149,6 +157,12 @@ impl ChatControl for Control {
                 }
                 None => base,
             };
+            // Granted before the send so a Read early in the turn finds it; taken back if the send fails.
+            let grant_to = server.chats.assistant_canonical(&request.session_id);
+            let uploads = super::telegram::documents::uploads_dir(&server.home);
+            if !request.files.is_empty() {
+                server.sent_file_grants.grant(&grant_to, &request.files, &uploads);
+            }
             let queued = chat
                 .submit(json!({
                     "type": "message",
@@ -158,7 +172,12 @@ impl ChatControl for Control {
                     "priority": "next",
                     "_fromTelegram": request.origin == "telegram",
                 }))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    if !request.files.is_empty() {
+                        server.sent_file_grants.revoke(&grant_to, &request.files);
+                    }
+                    e.to_string()
+                })?;
             Ok(if queued {
                 Delivery::Queued
             } else {
@@ -196,7 +215,7 @@ impl ChatControl for Control {
     fn deliver_user_words(&self, request: DeliverWords) -> BoxFut<Result<Delivered, String>> {
         let server = self.0.clone();
         Box::pin(async move {
-            let content = forwarded_content(&request)?;
+            let content = forwarded_content(&request, &super::telegram::documents::uploads_dir(&server.home))?;
             let (name, path, session, provider) = (
                 request.project_name.clone(),
                 request.project_path.clone(),
@@ -333,6 +352,7 @@ mod card_withdrawal_tests {
             text: "Wait, use the other table".into(),
             images: Vec::new(),
             voice: None,
+            files: Vec::new(),
             user_words: forward_blocks::UserWords {
                 card_id: None,
                 channel: "telegram".into(),

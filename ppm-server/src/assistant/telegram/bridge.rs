@@ -402,10 +402,12 @@ impl Bridge {
             None => Arc::new(super::voice::NoVoice),
         },
         cards: Arc::new(match s {
-            Some(s) => CardReplies::new(Box::new(LiveActions(s.clone()))),
+            Some(s) => CardReplies::new(Box::new(LiveActions(s.clone()))).with_uploads(super::documents::uploads_dir(&s.home)),
             None => CardReplies::none(),
         }),
         scrubber: s.map(|s| s.vault.scrubber.clone()),
+        // Without a server (tests) there is no uploads folder, and a file is answered as one the bot cannot read.
+        uploads: s.map(|s| super::documents::uploads_dir(&s.home)),
     });
     let dispatch = {
         let inbound = inbound.clone();

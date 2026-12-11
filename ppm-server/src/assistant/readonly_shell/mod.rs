@@ -82,6 +82,14 @@ fn windows_text_refusal(raw: &str, target: &str) -> Option<&'static str> {
 /// Whether `raw` — a path exactly as the program will receive it — may be read unasked.
 /// Matches `readonly-path-check.ts:judgeReadPath`.
 pub(crate) fn judge_read_path(raw: &str, ctx: &PolicyContext, recursive: bool) -> ShellVerdict {
+    judge_read_path_as(raw, ctx, recursive, false)
+}
+
+/// `judge_read_path` for a program that `parses` the file rather than only printing it (`sqlite3`
+/// runs a database's own views and triggers through SQLite's parser, `file` runs libmagic over it):
+/// a file the user sent, which may be someone else's and built to attack that parser, is never
+/// granted to it. `recursive`: the program walks the folder (`find`, `grep -r`, `du`, `git`).
+pub(crate) fn judge_read_path_as(raw: &str, ctx: &PolicyContext, recursive: bool, parses: bool) -> ShellVerdict {
     if raw.is_empty() || raw != raw.trim() {
         return ShellVerdict::ask("a path is blank or has surrounding whitespace");
     }
@@ -99,6 +107,9 @@ pub(crate) fn judge_read_path(raw: &str, ctx: &PolicyContext, recursive: bool) -
     let Some(resolved) = canonical_path(&target) else {
         return ShellVerdict::ask(format!("{raw} cannot be resolved"));
     };
+    if !recursive && !parses && ctx.granted_files.iter().any(|g| *g == resolved) {
+        return ShellVerdict::readonly(format!("{raw} is a file the user sent to this conversation"));
+    }
     let roots = assistant_read_roots(&ctx.project_roots, &ctx.places, &ctx.install_root);
     if is_private_path(&resolved, &ctx.places, &roots) {
         return ShellVerdict::ask(format!("{raw} is private to the user"));
@@ -113,8 +124,12 @@ pub(crate) fn judge_read_path(raw: &str, ctx: &PolicyContext, recursive: bool) -
 }
 
 pub(crate) fn judge_read_paths(paths: &[String], ctx: &PolicyContext, recursive: bool) -> ShellVerdict {
+    judge_read_paths_as(paths, ctx, recursive, false)
+}
+
+pub(crate) fn judge_read_paths_as(paths: &[String], ctx: &PolicyContext, recursive: bool, parses: bool) -> ShellVerdict {
     for p in paths {
-        let v = judge_read_path(p, ctx, recursive);
+        let v = judge_read_path_as(p, ctx, recursive, parses);
         if v.is_ask() {
             return v;
         }

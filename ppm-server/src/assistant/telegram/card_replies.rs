@@ -18,7 +18,8 @@ use crate::assistant::{
 };
 use crate::notifications::escape_html;
 use serde_json::{json, Value};
-use std::sync::Mutex;
+use super::documents::{discard_stored_files, SentFile};
+use std::{path::PathBuf, sync::Mutex};
 
 /// What a reply to a card that was already decided is told: nothing is forwarded.
 pub const CLOSED_CARD_NOT_SENT: &str = "Not sent: this card was already decided or closed.";
@@ -55,6 +56,8 @@ pub struct CardReplyMessage {
     pub not_the_users: bool,
     /// The reply was a voice message the bridge stored and read; `text` is its transcript (`{path, durationSec, …}`).
     pub voice: Option<Value>,
+    /// Files sent with the reply, already saved by the bridge (`documents.rs`).
+    pub files: Vec<SentFile>,
 }
 
 /// The card store and actions, as the replies see them.
@@ -113,14 +116,20 @@ pub fn card_decided(card: &Value) -> bool {
     a["ok"] == true || truthy(&a["choice"]) || a.get("approved").is_some()
 }
 
+/// What a reply carries besides its words, kept whole while "Send anyway?" is asked.
+struct Extras {
+    images: Vec<Value>,
+    message_id: Option<i64>,
+    voice: Option<Value>,
+    files: Vec<SentFile>,
+}
+
 struct Waiting {
     id: String,
     chat: String,
     card_id: String,
     text: String,
-    images: Vec<Value>,
-    message_id: Option<i64>,
-    voice: Option<Value>,
+    extras: Extras,
 }
 
 /// What a reply or a press says back: a message to the chat (html, buttons already minted by the caller's `ask`).
@@ -132,6 +141,8 @@ pub struct Say {
 pub struct CardReplies {
     actions: Box<dyn Actions>,
     pending: Mutex<Vec<Waiting>>,
+    /// PPM's uploads folder, where the bridge saves a reply's files; a file no reply will name is removed from it.
+    uploads: Option<PathBuf>,
 }
 
 /// Telegram cuts a button's toast at 200 characters.
@@ -177,7 +188,17 @@ fn image_chars(images: &[Value]) -> usize {
 
 impl CardReplies {
     pub fn new(actions: Box<dyn Actions>) -> Self {
-        Self { actions, pending: Mutex::default() }
+        Self { actions, pending: Mutex::default(), uploads: None }
+    }
+    /// Removes the files of a reply that will not be sent from `uploads`.
+    pub fn with_uploads(mut self, uploads: PathBuf) -> Self {
+        self.uploads = Some(uploads);
+        self
+    }
+    fn discard(&self, files: &[SentFile]) {
+        if let Some(dir) = &self.uploads {
+            discard_stored_files(files, dir);
+        }
     }
     pub async fn find_card(&self, chat: &str, message_id: i64) -> Option<Value> {
         self.actions.find(chat, message_id).await
@@ -198,18 +219,23 @@ impl CardReplies {
 
     fn make_room(&self, incoming: usize) {
         let mut all = self.pending.lock().unwrap();
-        while !all.is_empty() && (all.len() >= MAX_PENDING || all.iter().map(|p| image_chars(&p.images)).sum::<usize>() + incoming > MAX_PENDING_IMAGE_CHARS) {
-            all.remove(0);
+        while !all.is_empty() && (all.len() >= MAX_PENDING || all.iter().map(|p| image_chars(&p.extras.images)).sum::<usize>() + incoming > MAX_PENDING_IMAGE_CHARS) {
+            // Its "Send anyway" can no longer be pressed: its files are named by nothing.
+            let oldest = all.remove(0);
+            self.discard(&oldest.extras.files);
         }
     }
 
-    fn body(text: &str, images: &[Value], voice: &Option<Value>, extra: Option<(&str, bool)>) -> Value {
+    fn body(text: &str, extras: &Extras, extra: Option<(&str, bool)>) -> Value {
         let mut b = json!({"text": text});
-        if !images.is_empty() {
-            b["images"] = json!(images);
+        if !extras.images.is_empty() {
+            b["images"] = json!(extras.images);
         }
-        if let Some(v) = voice {
+        if let Some(v) = &extras.voice {
             b["voice"] = v.clone();
+        }
+        if !extras.files.is_empty() {
+            b["files"] = json!(extras.files);
         }
         if let Some((k, v)) = extra {
             b[k] = json!(v);
@@ -224,18 +250,20 @@ impl CardReplies {
         let card_id = row["id"].as_str().unwrap_or_default().to_owned();
         let plain = |html: &str| say(Say { html: html.into(), markup: None });
         if m.not_the_users {
+            self.discard(&m.files);
             plain("A forwarded message cannot answer a card. Reply to the card with your own words.");
             return true;
         }
-        if m.text.trim().is_empty() && m.images.is_empty() {
-            plain("To answer a card, reply to it with text or a photo.");
+        if m.text.trim().is_empty() && m.images.is_empty() && m.files.is_empty() {
+            plain("To answer a card, reply to it with text, a photo or a file.");
             return true;
         }
+        let extras = Extras { images: m.images, message_id: m.message_id, voice: m.voice, files: m.files };
         let result = self
             .actions
-            .reply(&card_id, Self::body(&m.text, &m.images, &m.voice, None), Self::actor(chat, Some(m.reply_to_message_id), m.message_id))
+            .reply(&card_id, Self::body(&m.text, &extras, None), Self::actor(chat, Some(m.reply_to_message_id), extras.message_id))
             .await;
-        self.answered(chat, &card_id, result, m.text, m.images, m.message_id, m.voice, ask, say);
+        self.answered(chat, &card_id, result, m.text, extras, ask, say);
         true
     }
 
@@ -246,9 +274,7 @@ impl CardReplies {
         card_id: &str,
         result: Result<Sent, Fail>,
         text: String,
-        images: Vec<Value>,
-        message_id: Option<i64>,
-        voice: Option<Value>,
+        extras: Extras,
         ask: &(dyn Fn(&str, &str) -> String + Sync),
         say: &(dyn Fn(Say) + Sync),
     ) {
@@ -266,17 +292,21 @@ impl CardReplies {
         };
         // A decided card is not asked about: more words would be a second answer.
         if fail.error == "already_answered" || (fail.error == "confirm" && fail.card.as_ref().is_some_and(card_decided)) {
+            self.discard(&extras.files);
             plain(CLOSED_CARD_NOT_SENT.into());
             return;
         }
         if let (true, Some(question)) = (fail.error == "confirm", &fail.question) {
-            self.make_room(image_chars(&images));
+            // The photos and files are kept with the words: "Send anyway" sends the reply as it was written.
+            self.make_room(image_chars(&extras.images));
             let id = uuid::Uuid::new_v4().to_string();
-            self.pending.lock().unwrap().push(Waiting { id: id.clone(), chat: chat.into(), card_id: card_id.into(), text, images, message_id, voice });
+            self.pending.lock().unwrap().push(Waiting { id: id.clone(), chat: chat.into(), card_id: card_id.into(), text, extras });
             let code = ask(card_id, &id);
             say(Say { html: escape_html(question), markup: Some(json!({"inline_keyboard": [[{"text": "Send anyway", "callback_data": code}]]})) });
             return;
         }
+        // Only a reply sent, or one held for "Send anyway", keeps its files.
+        self.discard(&extras.files);
         plain(format!("⚠️ {}", escape_html(&fail.error)));
     }
 
@@ -330,7 +360,7 @@ impl CardReplies {
                 let now = self.actions.get(&press.card_id).await;
                 if let Some(card) = now.as_ref().filter(|c| card_decided(c)) {
                     let fail = Fail { status: 409, error: "already_answered".into(), card: Some(card.clone()), question: None };
-                    self.answered(chat, &press.card_id, Err(fail), w.text, w.images, w.message_id, w.voice, ask, say);
+                    self.answered(chat, &press.card_id, Err(fail), w.text, w.extras, ask, say);
                     return "Not sent.".into();
                 }
                 // A card still waiting: its age only, so a card decided in the meantime is refused by the action too.
@@ -338,10 +368,10 @@ impl CardReplies {
                 let extra = if now.as_ref().is_some_and(|c| c["status"] != "open") { ("force", true) } else { ("confirmAge", true) };
                 let result = self
                     .actions
-                    .reply(&press.card_id, Self::body(&w.text, &w.images, &w.voice, Some(extra)), Self::actor(chat, None, w.message_id))
+                    .reply(&press.card_id, Self::body(&w.text, &w.extras, Some(extra)), Self::actor(chat, None, w.extras.message_id))
                     .await;
                 let ok = result.is_ok();
-                self.answered(chat, &press.card_id, result, w.text, w.images, w.message_id, w.voice, ask, say);
+                self.answered(chat, &press.card_id, result, w.text, w.extras, ask, say);
                 if ok { "Sent.".into() } else { "Not sent.".into() }
             }
             "approve" | "revert" => {
@@ -437,7 +467,7 @@ mod tests {
         (CardReplies::new(Box::new(Shared(fake.clone()))), fake)
     }
     fn msg(text: &str) -> CardReplyMessage {
-        CardReplyMessage { text: text.into(), images: vec![], reply_to_message_id: 77, message_id: Some(78), not_the_users: false, voice: None }
+        CardReplyMessage { text: text.into(), images: vec![], reply_to_message_id: 77, message_id: Some(78), not_the_users: false, voice: None, files: vec![] }
     }
     fn fail(error: &str, status: u16, question: Option<&str>, card: Option<Value>) -> Result<Sent, Fail> {
         Err(Fail { status, error: error.into(), card, question: question.map(str::to_owned) })
@@ -477,7 +507,7 @@ mod tests {
         let (_, said) = reply(&r, CardReplyMessage { not_the_users: true, ..msg("x") }).await;
         assert!(said[0].html.starts_with("A forwarded message cannot answer a card"));
         let (_, said) = reply(&r, msg("  ")).await;
-        assert_eq!(said[0].html, "To answer a card, reply to it with text or a photo.");
+        assert_eq!(said[0].html, "To answer a card, reply to it with text, a photo or a file.");
         assert_eq!(fake.calls.lock().unwrap().len(), 1);
     }
 
@@ -521,7 +551,7 @@ mod tests {
 
         // Answered only in words: force.
         let (r3, fake) = rig(json!({"id":"c1","status":"answered","answer":{"by":"user","text":"x"}}), vec![Fake::sent("manager")]);
-        r3.pending.lock().unwrap().push(Waiting { id: "p".into(), chat: "5".into(), card_id: "c1".into(), text: "more".into(), images: vec![], message_id: None, voice: None });
+        r3.pending.lock().unwrap().push(Waiting { id: "p".into(), chat: "5".into(), card_id: "c1".into(), text: "more".into(), extras: Extras { images: vec![], message_id: None, voice: None, files: vec![] } });
         let press = CardPress { pending_id: Some("p".into()), ..press };
         assert_eq!(r3.press("5", &press, &|| (), &|_, _| String::new(), &|_| ()).await, "Sent.");
         assert!(fake.calls.lock().unwrap()[0].contains(r#""force":true"#));

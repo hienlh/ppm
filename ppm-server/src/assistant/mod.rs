@@ -59,6 +59,7 @@ pub(crate) mod settings_install_tools;
 pub(crate) mod route_call;
 pub(crate) mod private_paths;
 pub(crate) mod tool_policy;
+pub(crate) mod sent_file_grants;
 pub(crate) mod readonly_shell;
 pub(crate) mod shell_decision;
 pub(crate) mod project_scope;
