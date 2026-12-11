@@ -104,6 +104,8 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 | `ai.next_message_suggestions.claude_native` with a direct CLI | turning it on or off replaces a kept Claude CLI at its next turn | the kept CLI stays | ppm-rs passes `promptSuggestions` in the `initialize` request, which is part of the warm CLI's digest | ppm/89 P |
 | `hasBackgroundWork` in the suggestion gate | running tasks, or a background shell not stopped | also `backgroundToolUseIds` | ppm-rs keeps no separate set of background tool ids; a background Bash shows as a shell | ppm/89 P |
 | Telegram suggestion button | also under an answer that arrived whole (nothing streamed) | only under a streamed answer | The mirror writes a whole answer through a renderer of its own; it is the same answer to the person reading it | ppm/89 P |
+| `suggestions/service.rs` `turn_ended`, the chat's provider | read from `live_state().provider_id`; with no live handle it is empty, so a Claude chat with `claude_native` on falls back to a charged one-shot | the turn-end event's `providerId` | `Lifecycle::TurnEnded` carries no provider id; a turn end with no live handle is rare | ppm/89 P |
+| `suggestions/service.rs` `turn_ended`, who opened the turn | `TurnEnded.origin`; a turn with no message of its own (a CLI continuation) is `NotAPerson` and gets no suggestion | `liveState().turnOrigin`, which may still suggest | Stricter on purpose: nobody typed, so nobody waits for a next message | ppm/89 P |
 | `GET /api/speech/tts/status` and the other voice-reply routes | `speech/tts_stub.rs`: `supported: false`, writes answer 501 | the real engine | Same: the UI shows "Not available" instead of failing on HTML | ppm/89 Batch 3 replaces it |
 
 ## Follow-ups from reviews
@@ -111,6 +113,9 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 - V1 (cd406d0f): the suggestion and wake listeners read `ports::Lifecycle` from a `broadcast(512)`; on `Lagged` a `TurnEnded` can be lost, which for the wake tracker reads as an unanswered wake.
 - V1: `post_card` still writes its card row with a manual `INSERT` instead of the card store's writer.
 - V1: `background_end_detail` decodes with `from_utf16_lossy`, so a lone surrogate becomes U+FFFD in the detail line.
+- P (0818fb21): a `Lagged` on the lifecycle bus can lose a `turn_started`/`user_message`, so a suggestion is not withdrawn; the web clears it by phase and a Telegram press checks running and turn id, so only the display is affected.
+- P: after a Codex rename, the native-suggestion timer clears `awaiting_native` under the old id, leaving the new id's entry until the next withdraw. TS has the same bug.
+- P: `mirror.rs` `TurnEnded` builds a `renderer()` (with `check_trust`/`answer_turn`) even when there is neither final text nor footer, then skips it. Harmless, wasted work.
 
 ## Known gaps shared with TS
 

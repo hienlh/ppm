@@ -4398,14 +4398,14 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 }
                             }
                         }
-                        // The mode picker: the chat takes the mode now, a running turn included, rather than with the next
-                        // message. The user's own pick, so it needs no card, as a message carrying it never did. Only a
-                        // person's tab picks a chat's mode, and a PPM Assistant chat runs under its own setting.
                         // What became of a next-message suggestion (`used` / `dismissed`), for the back-off.
                         Some("suggestion_feedback")=>{
                             crate::suggestions::live::feedback(&v);
                             continue;
                         }
+                        // The mode picker: the chat takes the mode now, a running turn included, rather than with the next
+                        // message. The user's own pick, so it needs no card, as a message carrying it never did. Only a
+                        // person's tab picks a chat's mode, and a PPM Assistant chat runs under its own setting.
                         Some("set_permission_mode")=>{
                             let Some(mode)=v["mode"].as_str().filter(|m|super::permission_mode::is_chat_permission_mode(m)).map(str::to_owned) else {continue};
                             if non_viewer || has_query_origin || assistant {continue;}
