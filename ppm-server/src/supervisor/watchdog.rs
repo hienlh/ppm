@@ -9,7 +9,8 @@ use crate::{
     assistant::restart_news::StartReason,
     notifications, storage,
     supervisor::{
-        autostart,
+        autostart, instance_locks,
+        process_lock::{self, HoldResult},
         start_reason::{now_ms, write_restart_request},
         state::{log_file, read_status, status_written_at},
         is_pid_running, kill_process_tree_protecting, machine_uptime_s,
@@ -42,6 +43,8 @@ pub const EXHAUSTED_MB: i64 = 2048;
 const STATE_FILE: &str = "watchdog-state.json";
 /// The start reason of a run that finishes a 0.27 upgrade 0.27 could not hand over (`stalled_027`).
 const FINISH_027_UPGRADE: &str = "finish-027-upgrade";
+/// The longest one watchdog run may take (it holds the start lock meanwhile).
+const WATCHDOG_RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 const SUPERVISOR_IMAGES: &[&str] = &["bun", "ppm", "ppm-server"];
 
 // ─── Ensure-supervisor decision (pure) ───────────────────────────────────────
@@ -561,6 +564,43 @@ pub(crate) fn watchdog_log(home: &Path, level: &str, msg: &str) {
     }
 }
 
+/// The configuration autostart was set up with: `autostart.json` in the data folder, else the user's.
+fn autostart_config(home: &Path) -> Option<autostart::AutoStartConfig> {
+    fs::read_to_string(home.join("autostart.json"))
+        .ok()
+        .and_then(|raw| {
+            serde_json::from_str::<autostart::AutoStartMetadata>(
+                raw.trim_start_matches('\u{feff}'),
+            )
+            .ok()
+        })
+        .or_else(|| {
+            autostart::user_home_dir()
+                .ok()
+                .and_then(|uh| autostart::load_metadata(&uh))
+        })
+        .map(|m| m.config)
+}
+
+/// The profile PPM runs under: the running one's, else the one autostart was set up with.
+fn profile_of(status: &Value, auto_cfg: Option<&autostart::AutoStartConfig>) -> Option<String> {
+    status
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| auto_cfg.and_then(|c| c.profile.clone()))
+}
+
+/// Whether `pid` is a live process under a supervisor's image. An unreadable process table is a no: this names a
+/// process to kill (`instance_locks::supervisor_lock_holder`).
+pub(crate) fn is_live_supervisor_image(pid: u32) -> bool {
+    is_pid_running(pid)
+        && matches!(
+            inspect_process_image_and_start(pid),
+            ProcessLookup::Found { image, .. } if SUPERVISOR_IMAGES.contains(&image.as_str())
+        )
+}
+
 fn spawn_detached_supervisor(
     home: &Path,
     status: &Value,
@@ -635,20 +675,7 @@ fn spawn_detached_supervisor(
         }
     }
 
-    let auto_cfg = fs::read_to_string(home.join("autostart.json"))
-        .ok()
-        .and_then(|raw| {
-            serde_json::from_str::<autostart::AutoStartMetadata>(
-                raw.trim_start_matches('\u{feff}'),
-            )
-            .ok()
-        })
-        .or_else(|| {
-            autostart::user_home_dir()
-                .ok()
-                .and_then(|uh| autostart::load_metadata(&uh))
-        })
-        .map(|m| m.config);
+    let auto_cfg = autostart_config(home);
 
     let port = status
         .get("port")
@@ -664,11 +691,7 @@ fn spawn_detached_supervisor(
         .map(String::from)
         .or_else(|| auto_cfg.as_ref().map(|c| c.host.clone()))
         .unwrap_or_else(|| "0.0.0.0".into());
-    let profile = status
-        .get("profile")
-        .and_then(Value::as_str)
-        .map(String::from)
-        .or_else(|| auto_cfg.as_ref().and_then(|c| c.profile.clone()));
+    let profile = profile_of(status, auto_cfg.as_ref());
     let minimal = status.get("minimalMode").and_then(Value::as_bool) == Some(true)
         || auto_cfg.as_ref().is_some_and(|c| c.minimal);
 
@@ -839,6 +862,14 @@ pub fn run_ensure_supervisor_with(
         );
         return Ok(EnsureAction::None { reason: "another watchdog check is running".into() });
     };
+    // Taken before deciding anything (TS 5884e0be4): on 09/12/2026 a run still on its way to starting PPM after a
+    // boot was joined 12 s later by the next, which read the same stale status.json and started a second PPM beside
+    // it. A run that finds the lock held leaves the start to the one holding it.
+    let db_file = storage::db_file_name(profile_of(&read_status(home), autostart_config(home).as_ref()).as_deref())?;
+    let _start_lock = match instance_locks::hold_start_lock(home, &db_file) {
+        HoldResult::Busy { .. } => return Ok(EnsureAction::None { reason: "starting".into() }),
+        held => held,
+    };
     let status = read_status(home);
     let has_status = status.is_object() && !status.as_object().is_none_or(|m| m.is_empty());
     let written = status_written_at(home);
@@ -858,6 +889,8 @@ pub fn run_ensure_supervisor_with(
     if finishing_027 {
         supervisor_alive = false;
     }
+    // A supervisor status.json does not name (one just starting, or a stray) still holds the database.
+    supervisor_alive = supervisor_alive || process_lock::lock_held(&instance_locks::supervisor_lock_path(home, &db_file)).0;
 
     // Fast path when PPM is up: no memory read, no config, no DB.
     let commit = if !supervisor_alive && has_status {
@@ -1056,6 +1089,13 @@ pub fn run_ensure_supervisor_cli(args: &[String]) -> storage::Result<()> {
         }
         _ => {
             let home = storage::data_home()?;
+            // A run holds the start lock until it exits: one that hung would keep every later run from starting PPM.
+            let limit_home = home.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(WATCHDOG_RUN_LIMIT);
+                watchdog_log(&limit_home, "ERROR", "watchdog run did not finish within 5 minutes — exiting so the next run can start PPM");
+                std::process::exit(1);
+            });
             match run_ensure_supervisor(&home) {
                 Ok(_) => Ok(()),
                 Err(e) => {
@@ -1252,6 +1292,31 @@ mod tests {
         assert_eq!(c, SystemCommit { free_mb: 1000, limit_mb: 32000 });
         assert!(commit_exhausted(Some(&c)));
         assert_eq!(describe_commit(&c), "1.0 of 31.3 GB free");
+    }
+
+    /// TS 5884e0be4's start race: after a reboot two watchdog runs 12 s apart both found the old status.json
+    /// unanswered and both started PPM. A run now leaves the start to one already holding the start lock, and counts a
+    /// supervisor status.json does not name (one just starting) as running.
+    #[test]
+    fn a_run_leaves_a_start_in_progress_alone_and_sees_an_unnamed_supervisor() {
+        use crate::supervisor::process_lock::tests::{kill_hard, spawn_holder};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        // A previous run that died: nothing named in status.json is alive.
+        fs::write(home.join("status.json"), r#"{"state":"running","supervisorPid":999999,"profile":"p89"}"#).unwrap();
+        let db_file = storage::db_file_name(Some("p89")).unwrap();
+        let mut never = |_: &Path, _: usize| panic!("no give-up here");
+
+        let (starter, status) = spawn_holder(&instance_locks::start_lock_path(home, &db_file));
+        assert_eq!(status, "held");
+        assert_eq!(run_ensure_supervisor_with(home, &mut never).unwrap(), EnsureAction::None { reason: "starting".into() });
+        kill_hard(starter);
+
+        let (supervisor, status) = spawn_holder(&instance_locks::supervisor_lock_path(home, &db_file));
+        assert_eq!(status, "held");
+        assert_eq!(run_ensure_supervisor_with(home, &mut never).unwrap(), EnsureAction::None { reason: "running".into() });
+        kill_hard(supervisor);
+        assert!(!process_lock::lock_held(&instance_locks::start_lock_path(home, &db_file)).0, "the run let go of the start lock");
     }
 
     #[test]

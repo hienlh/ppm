@@ -15,6 +15,8 @@ use crate::{
         self,
         autostart::{self, AutoStartConfig, AutoStartPlatform},
         edge::parse_bind_ip,
+        instance_locks,
+        process_lock::{self, HoldResult},
         sd_notify,
         start_reason::{
             clear_restart_request, now_ms, parse_reason_arg, write_ordered_stop,
@@ -184,11 +186,33 @@ fn recorded_alive_set(home: &Path, status: &Value) -> HashSet<u32> {
     set
 }
 
-struct LockGuard(PathBuf);
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        state::release_lock(&self.0);
+/// A supervisor status.json does not name still holding this database (the second tree of 09/12/2026, which `ppm
+/// stop` could not see): starting would make a second PPM (TS 5884e0be4 + 8e4d7e556). A supervisor just stopped
+/// (`ppm down && ppm start`) or just handing over in a self-replace is gone, or named in status.json, within moments,
+/// so this waits a little first.
+async fn refuse_unnamed_supervisor(home: &Path, db_file: &str) {
+    let lock = instance_locks::supervisor_lock_path(home, db_file);
+    let unnamed = || {
+        let (held, holder) = process_lock::lock_held(&lock);
+        let recorded = state::read_status(home)["supervisorPid"].as_u64();
+        (held && (holder.is_none() || holder.map(u64::from) != recorded)).then_some(holder)
+    };
+    let mut sup = unnamed();
+    let until = Instant::now() + instance_locks::SUPERVISOR_LOCK_WAIT;
+    while sup.is_some() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        sup = unnamed();
     }
+    let Some(holder) = sup else { return };
+    if state::read_status(home)["state"] == "upgrading" {
+        let pid = holder.map(|p| format!(" PID {p}")).unwrap_or_default();
+        println!("\n  PPM is being upgraded (new supervisor{pid}). Check 'ppm status' in a moment.\n");
+        std::process::exit(0);
+    }
+    let pid = holder.map(|p| format!(" (PID {p})")).unwrap_or_default();
+    eprintln!("\n  ✗  A PPM supervisor{pid} is already running on {db_file}, but status.json does not name it.");
+    eprintln!("     Starting another would run PPM twice on one database. 'ppm stop --kill' stops it too.\n");
+    std::process::exit(1);
 }
 
 fn spawn_detached_supervisor(
@@ -491,11 +515,20 @@ async fn start_daemon(
         Err(e) => fail(&e),
     };
 
-    if !state::acquire_lock(home) {
-        println!("\n  Another 'ppm start' is already in progress. Exiting.\n");
-        std::process::exit(1);
-    }
-    let _lock = LockGuard(home.to_path_buf());
+    // One start at a time per database (TS 5884e0be4), held until this process exits.
+    let _start_lock = match instance_locks::hold_start_lock(home, db_file) {
+        HoldResult::Busy { holder_pid } => {
+            let by = holder_pid.map(|p| format!(" (PID {p})")).unwrap_or_default();
+            println!("\n  Another start of PPM is already in progress{by}. Exiting.\n");
+            std::process::exit(1);
+        }
+        HoldResult::Error(e) => {
+            eprintln!("  ⚠  Could not take the start lock ({e}); starting anyway.");
+            None
+        }
+        HoldResult::Held(lock) => Some(lock),
+    };
+    refuse_unnamed_supervisor(home, db_file).await;
 
     // ── Check for existing live supervisor ────────────────────────────────
     let status = state::read_status(home);
@@ -946,12 +979,20 @@ async fn hard_stop(home: &Path) {
     let edge_pid = status["edgePid"]
         .as_u64()
         .and_then(|n| u32::try_from(n).ok());
+    // A supervisor holding this database that status.json does not name (two started side by side before the
+    // one-supervisor lock, or one whose status was overwritten): nothing else stops it (TS 8e4d7e556).
+    let db_file = storage::db_file_name(status["profile"].as_str()).ok();
+    let stray_supervisor = db_file
+        .as_deref()
+        .and_then(|db| instance_locks::supervisor_lock_holder(home, db))
+        .filter(|&p| Some(p) != supervisor_pid);
 
     if supervisor_pid.is_none()
         && server_pid.is_none()
         && tunnel_pid.is_none()
         && edge_pid.is_none()
         && pid_from_file.is_none()
+        && stray_supervisor.is_none()
     {
         println!("No PPM daemon running.");
         cleanup_daemon_files(home);
@@ -971,6 +1012,12 @@ async fn hard_stop(home: &Path) {
     } else if let Some(fb) = pid_from_file {
         kill_tracked_pid(fb, "supervisor/server (pidfile)");
         wait_pid_exit(fb, Duration::from_secs(2)).await;
+    }
+
+    if let Some(stray) = stray_supervisor {
+        let db = db_file.as_deref().unwrap_or_default();
+        kill_tracked_pid(stray, &format!("supervisor status.json does not name, holding {db}"));
+        wait_pid_exit(stray, Duration::from_secs(1)).await;
     }
 
     if let Some(sp) = server_pid {

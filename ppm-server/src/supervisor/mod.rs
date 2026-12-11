@@ -7,6 +7,8 @@
 pub mod autostart;
 pub mod cloud_ws;
 pub mod edge;
+pub mod instance_locks;
+pub mod process_lock;
 pub mod recycle;
 pub mod sd_notify;
 pub mod self_replace;
@@ -1519,6 +1521,8 @@ impl Supervisor {
                 .env(STDIO_IS_LOG_ENV, "1");
             configure_detached(&mut cmd);
             let _gate = self.probe_spawn_gate.lock().await;
+            // The replacement takes the one-supervisor lock before anything else; it waits for this hand-over.
+            instance_locks::hand_off_supervisor_instance();
             cmd.spawn()
         }
         .await;
@@ -1527,6 +1531,7 @@ impl Supervisor {
             Ok(c) => c,
             Err(e) => {
                 self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped), None, cur_edge);
+                self.reclaim_supervisor_lock().await;
                 self.recover_failed_self_replace(&format!("spawn failed: {e}"));
                 return;
             }
@@ -1571,6 +1576,7 @@ impl Supervisor {
             ReplacementOutcome::Exited(code) => {
                 let _ = new_child.start_kill();
                 self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped), new_pid, cur_edge);
+                self.reclaim_supervisor_lock().await;
                 self.recover_failed_self_replace(&format!(
                     "New supervisor exited (code {:?}) before taking over",
                     code
@@ -1579,6 +1585,7 @@ impl Supervisor {
             ReplacementOutcome::Timeout => {
                 let _ = new_child.start_kill();
                 self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped), new_pid, cur_edge);
+                self.reclaim_supervisor_lock().await;
                 self.recover_failed_self_replace("New supervisor failed to start within 30s");
             }
         }
@@ -1647,6 +1654,29 @@ impl Supervisor {
                 Err(e) => sup.log("ERROR", &format!("v{to} never answered a health check, and v{from} cannot be staged: {e}")),
             }
         });
+    }
+
+    /// After a failed self-replace this supervisor carries on, holding the one-supervisor lock again. If a supervisor
+    /// still holds it (the replacement outlived the kill), that one runs the database: carrying on beside it would be
+    /// the two-PPMs case the lock exists to prevent, so this one exits.
+    async fn reclaim_supervisor_lock(&self) {
+        match instance_locks::reclaim_supervisor_instance(instance_locks::SUPERVISOR_LOCK_WAIT).await {
+            None | Some(instance_locks::Claim::Held) => {}
+            Some(instance_locks::Claim::Error(e)) => {
+                self.log("WARN", &format!("Could not take the supervisor lock back after a failed self-replace ({e})"));
+            }
+            Some(instance_locks::Claim::Busy { holder_pid }) => {
+                let by = holder_pid.map(|p| p.to_string()).unwrap_or_else(|| "unknown".into());
+                self.log(
+                    "ERROR",
+                    &format!(
+                        "Self-replace: supervisor PID {by} holds this database after all — leaving it to run PPM and exiting (PID {})",
+                        std::process::id()
+                    ),
+                );
+                std::process::exit(0);
+            }
+        }
     }
 
     fn recover_failed_self_replace(self: &Arc<Self>, reason: &str) {
@@ -2968,6 +2998,52 @@ fn take_over_ts_autostart(home: &Path, exe: &Path, opts: &SupervisorOpts, share:
     }
 }
 
+/// Takes the one-supervisor lock for this process's life, or exits when another supervisor holds the database.
+/// Under systemd or launchd exiting only makes the manager start this again every few seconds for as long as the other
+/// runs (Restart=always, KeepAlive), so there it waits for the lock instead, holding nothing, and takes over when the
+/// other supervisor goes.
+async fn claim_supervisor_lock(home: &Path, db_file: String) {
+    let mut claim = instance_locks::claim_supervisor_instance(home, &db_file, instance_locks::SUPERVISOR_LOCK_WAIT).await;
+    let by = |pid: &Option<u32>| pid.map(|p| format!(" (PID {p})")).unwrap_or_default();
+    if let (instance_locks::Claim::Busy { holder_pid }, Some(_)) = (&claim, service_manager_kind()) {
+        write_log_line(
+            home,
+            "WARN",
+            &format!("Another supervisor{} already runs PPM on {db_file} — waiting for it to exit before starting", by(holder_pid)),
+        );
+        while matches!(claim, instance_locks::Claim::Busy { .. }) {
+            // Type=notify gives a start 60 s (TimeoutStartSec): each wait asks for more, so systemd does not kill and
+            // restart this while it waits. No-op off systemd.
+            let _ = sd_notify("EXTEND_TIMEOUT_USEC=90000000");
+            let _ = sd_notify("STATUS=Waiting for another PPM supervisor on this database to exit");
+            claim = instance_locks::claim_supervisor_instance(home, &db_file, Duration::from_secs(60)).await;
+        }
+        write_log_line(
+            home,
+            "INFO",
+            &format!("The other supervisor exited — this one (PID {}) starts PPM on {db_file}", std::process::id()),
+        );
+    }
+    match claim {
+        instance_locks::Claim::Held => {}
+        instance_locks::Claim::Busy { holder_pid } => {
+            write_log_line(
+                home,
+                "ERROR",
+                &format!(
+                    "Another supervisor{} already runs PPM on {db_file} — this one (PID {}) exits without starting anything",
+                    by(&holder_pid),
+                    std::process::id()
+                ),
+            );
+            std::process::exit(0);
+        }
+        instance_locks::Claim::Error(e) => {
+            write_log_line(home, "WARN", &format!("Could not take the supervisor lock for {db_file} ({e}); starting without it"));
+        }
+    }
+}
+
 pub async fn run_supervisor(
     home: PathBuf,
     opts: SupervisorOpts,
@@ -2976,6 +3052,11 @@ pub async fn run_supervisor(
     if !home.exists() {
         fs::create_dir_all(&home)?;
     }
+
+    // One supervisor per database (TS 5884e0be4 + 8e4d7e556), taken before this process touches status.json or
+    // spawns anything. The lock dies with the process, so a crash never leaves it behind.
+    claim_supervisor_lock(&home, storage::db_file_name(opts.profile.as_deref())?).await;
+
     let _ = fs::remove_file(restarting_flag(&home));
     let _ = fs::remove_file(server_shutdown_file(&home));
     if let Some(dir) = std::env::current_exe().ok().and_then(|exe| crate::ops::release_upgrade::release_folder(&exe)) {
