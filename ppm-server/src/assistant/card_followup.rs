@@ -488,10 +488,11 @@ mod tests {
     #[test]
     fn the_reply_is_kept_whole_up_to_its_cap_and_a_reply_of_no_words_is_not_kept() {
         let fake = Fake::with("answered", None);
-        let long = "word ".repeat(400);
-        let kept = kept_reply(&fake, Some(&long));
+        let kept = kept_reply(&fake, Some(&"a".repeat(1300)));
         assert!(kept.ends_with('…'));
         assert_eq!(kept.chars().count(), CARD_FOLLOWUP_REPLY_MAX_CHARS + 1, "cut, then marked");
+        // A cut that ends on a space drops it before the mark.
+        assert_eq!(kept_reply(&fake, Some(&"word ".repeat(400))).chars().count(), CARD_FOLLOWUP_REPLY_MAX_CHARS);
         assert_eq!(kept_reply(&fake, Some("## Ship **now**")), "## Ship **now**", "kept as written, not flattened");
 
         let mut r = result("Done.");
