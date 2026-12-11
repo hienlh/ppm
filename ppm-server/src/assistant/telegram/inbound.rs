@@ -630,9 +630,20 @@ impl Inbound {
         let (Some(replied), Some(ref desk)) = (m.get("reply_to_message").filter(|v| v.is_object()), &self.deps.desk) else {
             return ThroughDesk::Message(m.clone());
         };
-        let Some(replied_id) = replied["message_id"].as_i64() else {
+        let Some(mut replied_id) = replied["message_id"].as_i64() else {
             return ThroughDesk::Message(m.clone());
         };
+        // A reply to a card's old message (sent while the card moved down, or to one Telegram would not delete) is a
+        // reply to the card where it is now.
+        let mut replied = replied.clone();
+        let mut m = std::borrow::Cow::Borrowed(m);
+        if let Some(moved) = desk.moved_message(chat, replied_id) {
+            log_info!("telegram", "Telegram chat {chat}: reply to card message {replied_id} goes to {moved}, where the card moved");
+            replied_id = moved;
+            replied["message_id"] = json!(moved);
+            m.to_mut()["reply_to_message"] = replied.clone();
+        }
+        let m = m.as_ref();
         let input = DeskReplyInput {
             sent_at: m["date"].as_i64().unwrap_or(0) * 1000,
             text: m["text"].as_str().or(m["caption"].as_str()).unwrap_or("").to_owned(),
@@ -1425,12 +1436,11 @@ impl Inbound {
                 }
                 return;
             }
-            let toast = self
-                .deps
-                .desk
-                .as_ref()
-                .map(|d| d.press(chat, press, &group))
-                .unwrap_or_else(|| "This button is no longer valid.".into());
+            let desk = self.deps.desk.clone();
+            let toast = match desk {
+                Some(d) => d.press(chat, press, &group).await,
+                None => "This button is no longer valid.".into(),
+            };
             let _ = client.answer_callback_query(id, Some(&toast)).await;
             return;
         }

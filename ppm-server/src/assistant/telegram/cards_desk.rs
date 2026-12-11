@@ -5,6 +5,10 @@
 use super::{
     buttons::Codes,
     card_format::js_space,
+    card_move::{
+        move_card_to_bottom, MovableCard, MoveHooks, MoveResult, MovedHook, RetiredHook, CARD_DONE_TOAST, CARD_MOVED_TOAST,
+        CARD_MOVE_FAILED_TOAST, CARD_MOVING_TOAST,
+    },
     client::{strip_html, Client, SendOptions},
     inbound::Action,
     ports::BoxFut,
@@ -17,9 +21,10 @@ use crate::{
     vault::scrubber::TurnSecretScrubber,
     Server,
 };
+use futures_util::future::{FutureExt, Shared};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -30,6 +35,13 @@ const PRESS_SEEN_MS: i64 = 15_000;
 const SNAPSHOTS_PER_DESK: usize = 40;
 const DESKS_REMEMBERED: usize = 200;
 const SNAPSHOT_MAX_AGE_MS: i64 = 24 * 60 * 60_000;
+/// How long a press waits for its move before the popup says it is on its way (a rate limit). Short: the chat's next
+/// messages are handled only after the press.
+const MOVE_TOAST_WAIT_MS: i64 = 3_000;
+/// A second press of the same card this soon after a move is the same tap twice: it moves nothing.
+const MOVE_LOCK_AFTER_MS: i64 = 10_000;
+/// Old card messages remembered after a move, per process (oldest dropped first).
+const MOVES_REMEMBERED: usize = 1000;
 pub const DESK_REPLY_LOOKBACK_MS: i64 = 3 * 60_000;
 
 pub const DESK_LIST_MAX: usize = 10;
@@ -197,11 +209,23 @@ pub struct DeskEntry {
     pub title: String,
     pub since: i64,
     pub urgent: bool,
+    /// The card's own message in this chat; None when it has none yet. "Bring the card down here" sends the card again
+    /// at the bottom of the chat and then sets this to the new message.
     pub message_id: Option<i64>,
+    /// The card was sent again as `new` (moved to the bottom): the source names `new` wherever it named `old` (its
+    /// record, its refs, its reminder). Called before the old message is deleted.
+    pub moved: Option<MovedHook>,
+    /// The old message after a move: deleted (true), or left saying the card moved down (false).
+    pub retired: Option<RetiredHook>,
     pub still_waiting: Arc<dyn Fn() -> bool + Send + Sync>,
     pub view: Arc<dyn Fn() -> Option<(String, Vec<Value>)> + Send + Sync>,
     pub groups: Vec<String>,
     pub answers: Vec<String>,
+}
+
+/// The same card put on the desk (not a later put under the same key): entries are cloned, their closures shared.
+fn same_entry(a: &DeskEntry, b: &DeskEntry) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(&a.still_waiting), Arc::as_ptr(&b.still_waiting))
 }
 
 pub fn sort_entries(entries: &[DeskEntry]) -> Vec<DeskEntry> {
@@ -367,19 +391,15 @@ fn nav_rows(entries: &[DeskEntry], index: usize, key_fn: &mut impl FnMut(&str, D
     }
 }
 
+/// "Bring the card down here" moves the card to the bottom of the chat (`card_move.rs`).
 fn jump_row(current: &DeskEntry, key_fn: &mut impl FnMut(&str, DeskPress) -> Value) -> Vec<Value> {
     match current.message_id {
         Some(_) => vec![Value::Array(vec![key_fn(
-            "↩ Go to the card's message",
+            "⬇️ Bring the card down here",
             DeskPress { op: "jump".into(), key: Some(current.key.clone()), held: None },
         )])],
         None => vec![],
     }
-}
-
-pub fn jump_html(e: &DeskEntry, scrubber: Option<&TurnSecretScrubber>) -> String {
-    let title = clean(&e.title, TITLE_MAX, scrubber);
-    format!("↑ {} {}", e.icon, if title.is_empty() { "This card" } else { &title })
 }
 
 // ---- reply matching -------------------------------------------------------------------------------------------------
@@ -815,6 +835,13 @@ struct State {
     history: Vec<(String, Vec<DeskSnapshot>)>,
     restored: HashSet<String>,
     known: Vec<String>,
+    /// Moves under way, by `chat:card key`: a second press waits for the first instead of moving again.
+    moving: HashMap<String, (u64, Shared<BoxFut<MoveResult>>)>,
+    move_seq: u64,
+    /// Where a card's old message went, `chat:old` → new: a reply to the old message (sent while the card moved, or to
+    /// an old one Telegram would not delete) is a reply to the card.
+    moved_to: HashMap<String, i64>,
+    moved_order: VecDeque<String>,
 }
 
 impl State {
@@ -1073,6 +1100,8 @@ impl CardsDesk {
         }
         let prefix = format!("{chat_id}:");
         st.history.retain(|(k, _)| !k.starts_with(&prefix));
+        st.moved_to.retain(|k, _| !k.starts_with(&prefix));
+        st.moved_order.retain(|k| !k.starts_with(&prefix));
         st.entries.remove(chat_id);
         st.restored.remove(chat_id);
         drop(st);
@@ -1196,7 +1225,7 @@ impl CardsDesk {
         );
     }
 
-    pub fn press(self: &Arc<Self>, chat_id: &str, press: &DeskPress, group: &str) -> String {
+    pub async fn press(self: &Arc<Self>, chat_id: &str, press: &DeskPress, group: &str) -> String {
         let now = self.deps.clock.now();
         let current_key = {
             let mut st = self.state.lock().unwrap();
@@ -1212,30 +1241,10 @@ impl CardsDesk {
         let list = self.waiting(chat_id);
         let at = current_key.as_deref().and_then(|k| list.iter().position(|e| e.key == k));
         if press.op == "jump" {
-            let Some(e) = list.iter().find(|x| Some(x.key.as_str()) == press.key.as_deref()) else {
-                return "This card is no longer waiting.".into();
+            let Some(e) = list.iter().find(|x| Some(x.key.as_str()) == press.key.as_deref()).filter(|e| e.message_id.is_some()) else {
+                return CARD_DONE_TOAST.into();
             };
-            let Some(msg_id) = e.message_id else {
-                return "This card is no longer waiting.".into();
-            };
-            let mut opts = SendTaskOptions::new("card desk jump");
-            opts.silent = Some(Arc::new(|| true));
-            opts.resend_once = false;
-            self.deps.queue.enqueue(
-                chat_id,
-                send_message_task(
-                    &self.deps.queue,
-                    chat_id,
-                    Message {
-                        html: format!("👆 {}", jump_html(e, self.deps.scrubber.as_ref())),
-                        markup: None,
-                        fallback_html: None,
-                        reply_to: Some(msg_id),
-                    },
-                    opts,
-                ),
-            );
-            return "Tap the quote to go to the card.".into();
+            return self.move_down(chat_id, e.clone()).await;
         }
         if list.is_empty() {
             return "Nothing is waiting.".into();
@@ -1256,6 +1265,130 @@ impl CardsDesk {
         }
         self.changed(chat_id, true, false);
         format!("{} of {}", next + 1, list.len())
+    }
+
+    /// "Bring the card down here": the card is sent again at the bottom of the chat, where the user is, and its old
+    /// message goes (`card_move.rs`). One move per card at a time.
+    async fn move_down(self: &Arc<Self>, chat_id: &str, e: DeskEntry) -> String {
+        let lock = format!("{chat_id}:{}", e.key);
+        let existing = self.state.lock().unwrap().moving.get(&lock).map(|(_, m)| m.clone());
+        let mv = match existing {
+            Some(m) => m,
+            None => {
+                // Answered already: said at once, without waiting behind the chat's other sends.
+                if !self.still_listed(chat_id, &e) {
+                    return CARD_DONE_TOAST.into();
+                }
+                let weak = Arc::downgrade(self);
+                let (w1, w2, chat1, chat2) = (weak.clone(), weak.clone(), chat_id.to_owned(), chat_id.to_owned());
+                let (e1, e2, e3) = (e.clone(), e.clone(), e.clone());
+                let card = MovableCard {
+                    key: e.key.clone(),
+                    message_id: e.message_id.unwrap_or_default(),
+                    still_waiting: Arc::new(move || w1.upgrade().is_some_and(|d| d.still_listed(&chat1, &e1))),
+                    view: e.view.clone(),
+                };
+                let hooks = MoveHooks {
+                    moved: Arc::new(move |old, new| {
+                        // The card's own records first: if they cannot follow, the desk keeps naming the old message too.
+                        if let Some(f) = &e2.moved {
+                            f(old, new)?;
+                        }
+                        if let Some(d) = w2.upgrade() {
+                            d.note_moved(&chat2, &e2, old, new);
+                        }
+                        Ok(())
+                    }),
+                    retired: Arc::new(move |old, deleted| {
+                        if let Some(f) = &e3.retired {
+                            f(old, deleted);
+                        }
+                    }),
+                };
+                let mv = move_card_to_bottom(&self.deps.queue, chat_id, card, hooks).shared();
+                let id = {
+                    let mut st = self.state.lock().unwrap();
+                    st.move_seq += 1;
+                    let id = st.move_seq;
+                    st.moving.insert(lock.clone(), (id, mv.clone()));
+                    id
+                };
+                // Presses are handled one after another, so a double tap's second press arrives once the first move is
+                // done: the lock outlives it a little, and that press gets the same answer. A failed move frees the
+                // card at once, so the next press tries again.
+                let (watched, clock) = (mv.clone(), self.deps.clock.clone());
+                tokio::spawn(async move {
+                    let release = move || {
+                        if let Some(d) = weak.upgrade() {
+                            let mut st = d.state.lock().unwrap();
+                            if st.moving.get(&lock).is_some_and(|(held, _)| *held == id) {
+                                st.moving.remove(&lock);
+                            }
+                        }
+                    };
+                    if watched.await == MoveResult::Moved {
+                        let _ = clock.set_timer(Box::new(release), MOVE_LOCK_AFTER_MS);
+                    } else {
+                        release();
+                    }
+                });
+                mv
+            }
+        };
+        let (tx, late) = tokio::sync::oneshot::channel::<()>();
+        let cancel = self.deps.clock.set_timer(
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+            MOVE_TOAST_WAIT_MS,
+        );
+        let result = tokio::select! {
+            r = mv => Some(r),
+            Ok(()) = late => None,
+        };
+        cancel();
+        match result {
+            None => CARD_MOVING_TOAST,
+            Some(MoveResult::Moved) => CARD_MOVED_TOAST,
+            Some(MoveResult::Ended) => CARD_DONE_TOAST,
+            Some(MoveResult::Failed) => CARD_MOVE_FAILED_TOAST,
+        }
+        .into()
+    }
+
+    /// The move's re-keying on the desk's side: the old message leads to the new one, and the entry names it.
+    fn note_moved(&self, chat_id: &str, e: &DeskEntry, old: i64, new: i64) {
+        let mut st = self.state.lock().unwrap();
+        let key = format!("{chat_id}:{old}");
+        if st.moved_to.insert(key.clone(), new).is_none() {
+            st.moved_order.push_back(key);
+        }
+        while st.moved_to.len() > MOVES_REMEMBERED {
+            let Some(oldest) = st.moved_order.pop_front() else { break };
+            st.moved_to.remove(&oldest);
+        }
+        if let Some(listed) = st.entries.get_mut(chat_id).and_then(|m| m.get_mut(&e.key)).filter(|x| same_entry(x, e)) {
+            listed.message_id = Some(new);
+        }
+    }
+
+    /// Whether this entry is still the card the desk lists under its key, and still waiting.
+    fn still_listed(&self, chat_id: &str, e: &DeskEntry) -> bool {
+        let listed = self.state.lock().unwrap().entries.get(chat_id).and_then(|m| m.get(&e.key)).is_some_and(|x| same_entry(x, e));
+        listed && (e.still_waiting)()
+    }
+
+    /// Where a card's old message went after a move (followed through several moves); None if it never moved.
+    pub fn moved_message(&self, chat_id: &str, message_id: i64) -> Option<i64> {
+        let st = self.state.lock().unwrap();
+        let mut id = message_id;
+        for _ in 0..50 {
+            match st.moved_to.get(&format!("{chat_id}:{id}")) {
+                Some(next) => id = *next,
+                None => break,
+            }
+        }
+        (id != message_id).then_some(id)
     }
 
     pub fn resend(self: &Arc<Self>, chat_id: &str) -> Option<String> {
@@ -1581,6 +1714,8 @@ mod tests {
             since,
             urgent,
             message_id: msg,
+            moved: None,
+            retired: None,
             still_waiting: Arc::new(|| true),
             view: Arc::new(move || Some((html.clone(), vec![]))),
             groups: vec![],
@@ -1624,7 +1759,7 @@ mod tests {
         let super::super::buttons::Take::Ok { action: Action::Desk(press), group } = codes.peek(Some(tab2), "5") else {
             panic!("missing desk code");
         };
-        assert_eq!(desk.press("5", &press, &group), "2 of 2");
+        assert_eq!(desk.press("5", &press, &group).await, "2 of 2");
         queue.when_idle().await;
         assert!(!fake.sent("editMessageText").is_empty());
 
@@ -1635,6 +1770,170 @@ mod tests {
         assert_eq!(fake.sent("unpinChatMessage").len(), 1);
         assert_eq!(fake.sent("editMessageText").last().unwrap()["text"], OFF_DESK_HTML);
         assert!(store.get("5").is_none());
+    }
+
+    struct MoveRig {
+        desk: Arc<CardsDesk>,
+        fake: Arc<Fake>,
+        queue: SendQueue,
+        codes: Arc<Codes<Action>>,
+        store: Arc<MemoryDeskStore>,
+    }
+
+    const BRING_DOWN: &str = "⬇️ Bring the card down here";
+
+    fn move_rig() -> MoveRig {
+        let fake = Fake::new();
+        let queue = SendQueue::new(Arc::new(client(&fake)), Options { can_send: Arc::new(|_| true), scale: |_| Duration::ZERO });
+        let codes = Arc::new(Codes::system_clock());
+        let store = Arc::new(MemoryDeskStore::default());
+        let desk = CardsDesk::new(CardsDeskDeps {
+            queue: queue.clone(),
+            codes: codes.clone(),
+            store: store.clone(),
+            enabled: Arc::new(|| true),
+            // Its timers never fire: a press waits for its move, and a moved card's lock is never released.
+            clock: Arc::new(FakeClock(AtomicI64::new(1_000_000))),
+            restore: None,
+            timing: DeskTiming { debounce_ms: 0, max_wait_ms: 0, remove_delay_ms: 0, min_gap_ms: 0 },
+            scrubber: None,
+        });
+        MoveRig { desk, fake, queue, codes, store }
+    }
+
+    impl MoveRig {
+        /// The desk's buttons as last drawn.
+        fn desk_rows(&self) -> Vec<Value> {
+            let id = self.store.get("5").expect("a desk");
+            let edits = self.fake.sent("editMessageText").into_iter().filter(|b| b["message_id"] == id);
+            let sent = self.fake.sent("sendMessage").into_iter().filter(|b| b["text"].as_str().is_some_and(|t| t.contains("Waiting for you")));
+            let last = sent.chain(edits).last().unwrap();
+            last["reply_markup"]["inline_keyboard"].as_array().cloned().unwrap_or_default()
+        }
+
+        /// Presses one of the desk's own buttons the way the inbound router does.
+        async fn press(&self, label: &str) -> String {
+            let rows = self.desk_rows();
+            let data = rows.iter().flat_map(|r| r.as_array().cloned().unwrap_or_default()).find(|b| b["text"] == label).unwrap()["callback_data"].as_str().unwrap().to_owned();
+            let super::super::buttons::Take::Ok { action: Action::Desk(press), group } = self.codes.peek(Some(&data), "5") else {
+                return "This button is no longer valid.".into();
+            };
+            self.desk.press("5", &press, &group).await
+        }
+    }
+
+    type Events = Arc<Mutex<Vec<String>>>;
+
+    fn movable(events: &Events, msg: i64, waiting: Arc<AtomicBool>, fail: bool) -> DeskEntry {
+        let (a, b) = (events.clone(), events.clone());
+        DeskEntry {
+            moved: Some(Arc::new(move |o, n| {
+                a.lock().unwrap().push(format!("moved {o}->{n}"));
+                if fail { Err("records".into()) } else { Ok(()) }
+            })),
+            retired: Some(Arc::new(move |o, d| b.lock().unwrap().push(format!("retired {o} deleted={d}")))),
+            still_waiting: Arc::new(move || waiting.load(Ordering::SeqCst)),
+            view: Arc::new(|| Some(("🔐 Allow deploy 1?".into(), vec![json!([{"text":"Allow","callback_data":"allow-1"}])]))),
+            ..entry("card:req-1", "🔐", Some("nxsys"), "Deploy 1", 900_000, false, Some(msg))
+        }
+    }
+
+    #[tokio::test]
+    async fn bring_down_sends_the_card_again_with_its_buttons_rekeys_and_then_deletes_the_old_message() {
+        let r = move_rig();
+        let events: Events = Arc::default();
+        r.desk.put("5", movable(&events, 77, Arc::new(AtomicBool::new(true)), false));
+        r.queue.when_idle().await;
+        let desk_id = r.store.get("5").unwrap();
+        assert_eq!(r.desk_rows().last().unwrap()[0]["text"], BRING_DOWN);
+        assert_eq!(r.press(BRING_DOWN).await, CARD_MOVED_TOAST);
+        r.queue.when_idle().await;
+        let copy = r.fake.sent("sendMessage").pop().unwrap();
+        assert_eq!(copy["text"], "🔐 Allow deploy 1?");
+        assert_eq!(copy["disable_notification"], true);
+        assert_eq!(copy["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "allow-1", "the card's own codes");
+        let new = desk_id + 1;
+        assert_eq!(*events.lock().unwrap(), vec![format!("moved 77->{new}"), "retired 77 deleted=true".into()]);
+        assert_eq!(r.fake.sent("deleteMessage")[0]["message_id"], 77);
+        assert_eq!(r.desk.card_message("5", "card:req-1"), Some(new));
+        // A reply to the old message is a reply to the card where it is now.
+        assert_eq!(r.desk.moved_message("5", 77), Some(new));
+        assert_eq!(r.desk.moved_message("5", new), None);
+        r.desk.forget_chat("5");
+        assert_eq!(r.desk.moved_message("5", 77), None);
+    }
+
+    #[tokio::test]
+    async fn a_refused_copy_leaves_the_card_where_it_was_and_the_next_press_tries_again() {
+        let r = move_rig();
+        let events: Events = Arc::default();
+        r.desk.put("5", movable(&events, 77, Arc::new(AtomicBool::new(true)), false));
+        r.queue.when_idle().await;
+        let sends = r.fake.sent("sendMessage").len();
+        r.fake.script("sendMessage", super::super::client::fake::refused(400, "Bad Request: chat is unavailable"));
+        assert_eq!(r.press(BRING_DOWN).await, CARD_MOVE_FAILED_TOAST);
+        r.queue.when_idle().await;
+        assert!(events.lock().unwrap().is_empty());
+        assert!(r.fake.sent("deleteMessage").is_empty());
+        assert_eq!(r.desk.card_message("5", "card:req-1"), Some(77));
+        assert_eq!(r.desk.moved_message("5", 77), None);
+        // Not locked by the failure.
+        assert_eq!(r.press(BRING_DOWN).await, CARD_MOVED_TOAST);
+        r.queue.when_idle().await;
+        assert_eq!(r.fake.sent("sendMessage").len(), sends + 2);
+        assert_eq!(events.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_old_message_telegram_will_not_delete_says_the_card_moved_down_with_no_buttons() {
+        let r = move_rig();
+        let events: Events = Arc::default();
+        r.desk.put("5", movable(&events, 77, Arc::new(AtomicBool::new(true)), false));
+        r.queue.when_idle().await;
+        r.fake.script("deleteMessage", super::super::client::fake::refused(400, "Bad Request: message can't be deleted for everyone"));
+        assert_eq!(r.press(BRING_DOWN).await, CARD_MOVED_TOAST);
+        r.queue.when_idle().await;
+        let edit = r.fake.sent("editMessageText").into_iter().find(|b| b["message_id"] == 77).unwrap();
+        assert_eq!(edit["text"], super::super::card_move::CARD_MOVED_DOWN_HTML);
+        assert!(edit.get("reply_markup").is_none());
+        assert_eq!(events.lock().unwrap().last().unwrap(), "retired 77 deleted=false");
+        let now = r.desk.card_message("5", "card:req-1").unwrap();
+        assert_ne!(now, 77);
+        assert_eq!(r.desk.moved_message("5", 77), Some(now));
+    }
+
+    #[tokio::test]
+    async fn a_double_tap_moves_the_card_once_and_records_that_cannot_follow_keep_the_old_message() {
+        let r = move_rig();
+        let events: Events = Arc::default();
+        r.desk.put("5", movable(&events, 77, Arc::new(AtomicBool::new(true)), true));
+        r.queue.when_idle().await;
+        let sends = r.fake.sent("sendMessage").len();
+        let (a, b) = tokio::join!(r.press(BRING_DOWN), r.press(BRING_DOWN));
+        assert_eq!((a.as_str(), b.as_str()), (CARD_MOVED_TOAST, CARD_MOVED_TOAST));
+        assert_eq!(r.press(BRING_DOWN).await, CARD_MOVED_TOAST);
+        r.queue.when_idle().await;
+        assert_eq!(r.fake.sent("sendMessage").len(), sends + 1);
+        // The card's records refused the new message: the old one is kept, and the desk still names it.
+        assert_eq!(events.lock().unwrap().len(), 1);
+        assert!(r.fake.sent("deleteMessage").is_empty());
+        assert_eq!(r.desk.card_message("5", "card:req-1"), Some(77));
+    }
+
+    #[tokio::test]
+    async fn an_answered_card_is_not_moved() {
+        let r = move_rig();
+        let events: Events = Arc::default();
+        let waiting = Arc::new(AtomicBool::new(true));
+        r.desk.put("5", movable(&events, 77, waiting.clone(), false));
+        r.desk.put("5", entry("card:req-2", "🔐", None, "Deploy 2", 950_000, false, Some(78)));
+        r.queue.when_idle().await;
+        let sends = r.fake.sent("sendMessage").len();
+        waiting.store(false, Ordering::SeqCst);
+        assert_eq!(r.press(BRING_DOWN).await, CARD_DONE_TOAST);
+        r.queue.when_idle().await;
+        assert_eq!(r.fake.sent("sendMessage").len(), sends);
+        assert!(events.lock().unwrap().is_empty());
     }
 
     #[test]

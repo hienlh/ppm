@@ -546,6 +546,17 @@ impl DbNotices {
                                 since,
                                 urgent: false,
                                 message_id: Some(message_id),
+                                // Sent again at the bottom of the chat: its reminder replies to the new message.
+                                moved: Some({
+                                    let (rem, chat) = (reminders.clone(), chat_id_s.clone());
+                                    Arc::new(move |old, new| {
+                                        if let Some(r) = &rem {
+                                            r.moved(&chat, old, new);
+                                        }
+                                        Ok(())
+                                    })
+                                }),
+                                retired: None,
                                 still_waiting: Arc::new(move || still_fn(&s, &r)),
                                 view: Arc::new(move || Some((hv.clone(), rv.clone()))),
                                 groups: vec![],

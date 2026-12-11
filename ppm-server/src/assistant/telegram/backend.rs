@@ -420,6 +420,8 @@ impl Backend for ServerBackend {
                         card,
                         title_only: None,
                         on_sent: None,
+                        on_moved: None,
+                        on_retired: None,
                         manager: false,
                         asked_on_phone: true,
                     })

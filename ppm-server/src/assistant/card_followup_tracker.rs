@@ -452,10 +452,6 @@ impl State {
         self.pending.iter_mut().find(|p| p.client_message_id == id && p.seq == seq)
     }
 
-    fn live(&self, id: &str, seq: u64) -> bool {
-        self.pending.iter().any(|p| p.client_message_id == id && p.seq == seq)
-    }
-
     /// Stops following a reply; its age-out timer is cancelled. The reply, when it was followed.
     fn forget(&mut self, id: &str, seq: u64) -> Option<Pending> {
         let at = self.pending.iter().position(|p| p.client_message_id == id && p.seq == seq)?;

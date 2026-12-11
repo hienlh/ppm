@@ -398,6 +398,18 @@ impl Client {
         self.transport.download(path, max_bytes).await
     }
 
+    /// Copy messages of this chat to its bottom, in order, without uploading anything again (an album stays an album).
+    /// The answer is the new messages' ids, in the same order; a message that could not be copied (deleted meanwhile)
+    /// is left out, so the count may be smaller.
+    pub async fn copy_messages(&self, chat_id: &str, message_ids: &[i64], silent: bool) -> Result<Vec<i64>, Failure> {
+        let mut body = json!({"chat_id":chat_id,"from_chat_id":chat_id,"message_ids":message_ids});
+        if silent {
+            body["disable_notification"] = json!(true);
+        }
+        let res = self.call("copyMessages", body, self.options.request_timeout_s).await?;
+        Ok(res.as_array().map(|a| a.iter().filter_map(|m| m["message_id"].as_i64()).collect()).unwrap_or_default())
+    }
+
     pub async fn delete_message(&self, chat_id: &str, message_id: i64) -> Reply {
         self.call("deleteMessage", json!({"chat_id":chat_id,"message_id":message_id}), self.options.request_timeout_s).await
     }
@@ -684,6 +696,16 @@ pub mod fake {
                 let mut id = self.next_id.lock().unwrap();
                 *id += 1;
                 json!({"ok":true,"result":{"message_id":*id}})
+            } else if method == "copyMessages" {
+                let count = self.calls.lock().unwrap().last().and_then(|(_, b)| b["message_ids"].as_array().map(Vec::len)).unwrap_or(0);
+                let mut id = self.next_id.lock().unwrap();
+                let made: Vec<Value> = (0..count)
+                    .map(|_| {
+                        *id += 1;
+                        json!({"message_id":*id})
+                    })
+                    .collect();
+                json!({"ok":true,"result":made})
             } else {
                 json!({"ok":true,"result":true})
             };
