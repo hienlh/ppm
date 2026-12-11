@@ -4,7 +4,7 @@ ppm-rs follows `hienlh/ppm` `main` through `local/test` in `~/Projects/ppm`: mai
 
 ## Synced
 
-- `main_synced`: `677f457df` — origin/main 2026-12-07 (v0.27.0-beta.4). Every main commit up to here is ported, or listed under Open below with its batch.
+- `main_synced`: `bf4c50172` — origin/main 2026-12-11 (v0.27.1+). Every main commit up to here is ported, or listed under Open below with its batch (both tables).
 - `local_test_synced`: `62d8b6e2b` — local/test rebased onto `677f457df` (2026-12-09; previous tip kept as `backup/local-test-20261209-prerebase` = `378c46f64`).
 - `web_base`: `ts-web` at `514cf1c2` (TS-Ref `62d8b6e2b`). It holds the TS web UI as TS has it; `p89-ts-sync` merged it at `5cffe229`. This web may reach `main` only after Batch 1a: see `plans/261209-ppm89-route-gate.md`.
 - Server reference: TS `76b70b9d1` (local/test 2026-12-02, which contains main up to `18a54bb24`, v0.27.0-beta.2) for most families. A few families are still at `b22b8718`; see the coverage docs.
@@ -43,11 +43,35 @@ So TS clashes such as local 84-86 under main's 87-88, or the feed moving to 91 o
 | B | ppm/170: 9594d6847, 1fdb15101, 791976de7 | The Assistant's Telegram bot takes documents and reads the sent file with no card | server only | 1b | ported (`p89-1b`; the read grant is in `assistant/sent_file_grants.rs`) |
 | C | ppm/171: f5b0bc1c2, 5be4b1810; 9adc07422 | A card's files go to Telegram as a group, audio plays in place; the card desk lists held cards | server only | 1b | ported (`p89-1b`) for card files and the desk; card photos (`assistant-telegram-card-photos.ts`) were never ported to ppm-rs and stay out |
 | D | ppm/167 (21 commits, 1db13b669..55874137c) | Deferred and withdrawn cards: a manager chat never stands still on a card | `GET /api/sessions-collab/deferred`; withdrawal and overdue logic in the chat socket | 2 | open |
-| E | ppm/175: 3d73c58b6, 39d72fb17 | Remote Desktop waits out a secure screen | server (Windows) | 1d | open |
+| E | ppm/175: 3d73c58b6, 39d72fb17 | Remote Desktop waits out a secure screen | server (Windows) | 1d | ported (`p89-1c`) |
 | F | ppm/173 | Touch viewer chosen by input | web only, comes with the web sync | web | in `ts-web` `514cf1c2` |
 | G | ppm/109 (~150 commits), ppm/176, ppm/177 | Console Host (Windows service, relay, viewer) | `PUT /api/console-host/files`, `ws/console-host-relay`, the relay and the service; `build:console-host-ui` | 4 (last, Opus) | **later**, not skipped |
 | H | ppm/161, 179, 180 (~30 commits) | Voice replies: sherpa-onnx TTS, Listen / Auto-listen, streamed sentences, Telegram voice | `/api/speech/tts/{status,install,uninstall,preview}`, `/api/speech/voice-reply-settings` (GET/PUT), `/api/speech/voice-replies` (GET, `/speak`, `/stream/:id`) | 3 | open |
 | small | a0f3b7b19, 2f5e290b0, 8f8f74782, f79a204d9 | session-review sees a file a shell command moves into place on Linux; Assistant Web Browser wording; the tour counts a chat once its provider resolves | server | 1c | already in ppm-rs: `filesystem_now` in `basic/file_changes/shell.rs` (0abad62c), the wording in `settings_refused.rs` (266bb849, same text as 62d8b6e2b), the tour fix in `src/web` from `ts-web` |
+
+## Open groups (main `677f457df..bf4c50172`, 139 commits without merges)
+
+| Group | Main commits | What it is | Missing in ppm-rs | Batch | Status |
+|---|---|---|---|---|---|
+| C2 | 1aad36382 | Ogg, FLAC and WAV card files go to Telegram as documents | server | 1e | ported (`p89-1e`) |
+| N | 5884e0be4, 8e4d7e556 | One PPM per database (OS-held start and supervisor locks); each Telegram update read once | server | 1e | ported (`p89-1e`; ppm-rs lock files are named after `ppm-rs.db`, so they never meet PPM 0.27's) |
+| W | 04e64dcd1, 1161b27fc, f775996d3, 1f1b0d8a2, 10f0a9444 | A turn the Claude CLI opened itself survives a rebuild and is never released unannounced | server | 1e | ported (`p89-1e`); the TS crash retry has no ppm-rs counterpart (N/A) |
+| Q | 091232d52, 6c1c26157, 493c42e88 | Memory guard sees heavy commands behind quoting, node options, PowerShell and cmd | server | 1e | ported (`p89-1e`) |
+| R | fc46cd25a, 163abea38; f383e6933, 282c6f4bd, 9ccf1c173; f42301c59; 54bc0676b; 4ad753328; abf544a78; 660091e6e, 1ce028310 | Git "not a repository" is a 409; schedule runs keep their turn; tasks read "the user" as `me`; agy rules from every folder; native app log names; `report_to_assistant` takes `draft`/`supersedes` as strings; cards stay when their task closes | the browser halves (git 409 stop-polling, schedule run links, the card's closed line in PPM) | 1e | ported (`p89-1e`) server side; 282c6f4bd and 4ad753328 were already in ppm-rs; 9ccf1c173 and the browser halves come with the web sync; a prompt schedule's own run (not a session schedule) does not record its turn yet |
+| T | 15 commits, b39b1f736 … ec41453b2, 246b1d2af, ec0080af9, d316a5bec | A chat's permission mode takes effect at once, mid-turn | Claude, Codex, socket | after 1e, one batch each | open |
+| S | ~16 commits, 400dbbd78 … 1824e9b41 | `open_for_user`; a manager's card opens the chat doing the work; replies in the user's language | new tool (needs its card), new feature intro | after 1e, one batch each | open |
+| V | 6 commits, 69d9b19fd … db55614c5 | PPM Tasks tells the manager when a wake goes unanswered, a turn fails or a memory wait drags | server | after 1e, one batch each | open |
+| P | 6 commits, 9c73a70ca … 061d92ede | Suggested next messages on the composer and Telegram | server + web | after 1e, one batch each | open |
+| J | a08156509, c0b73a8ec, 71f66327a, d7789e8a0 | Telegram "Bring the card down here" / "Go to the card's message"; the user's reply shown above the manager's answer | server | after 1e, one batch each | open |
+| O | 5e91518f6 (Rewind), b81a365bf, 6c1af229f, web parts | Rewind code to a message; the context meter reads the last call; long approval cards stay answerable | server + web | after 1e; Rewind in a batch of its own | open |
+| I/U | ~21 commits, c4ae2e7c0 … 339c7e7e5 | The Assistant as a right side panel (Ctrl+J); card files open in an editor tab | maybe a card-file read route | web | open |
+| M | 66df9ffcb, 57845a8ce, cd8225591, a6c5708be | Remote Desktop viewer in a separate window; controls never cover the remote screen | web | web | open |
+| pin, recent | 14c6f0e7a, 0e2161e92; ded6733d1 | Pinned tabs; recent projects | web | web | open |
+| X | f7f0f1165, 4bb800fbf, e59f523df, 9c483d85a, ba4b58144, bbf60140a, 063bb6556, 551e3334b | Windows installer and autostart fixes | to be compared with ppm-rs's own installer (read only, ppm/95) | after 1e | open |
+| K | 9bf9e26b5 … (7 commits) | Dev upgrade channel | TS's own upgrade path | — | on hold (the user decides) |
+| Y | c2dba1ce8, b9c636468, 998a049b5, 1a9b7f691, c12b04fd4 | `release.sh` | TS release only | — | skipped |
+| L | 9 commits | Console Host | joins G | 4 | later |
+| chore | b3e94580d, ef56681af, f7ec69f7e, 2d3f5821f | changelog, tests | — | — | skipped |
 
 ## Deliberate differences from TS
 

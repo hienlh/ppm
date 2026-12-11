@@ -64,6 +64,19 @@ pub struct CardView<'a> {
     pub file_link_base: Option<&'a str>,
 }
 
+/// "Task ppm/76 was closed (done)." on an open card whose task closed since it was filed, as every surface says it
+/// (`cardTaskClosedText`, TS 660091e6e); `None` when there is nothing to say. A card that has ended says nothing of it.
+pub fn card_task_closed_text(card: &Value) -> Option<String> {
+    let payload = &card["payload"];
+    let (closed, task) = (&payload["taskClosed"], &payload["aboutTask"]);
+    let status = card["status"].as_str().unwrap_or("open");
+    if status != "open" || !closed.is_object() || !task.is_object() {
+        return None;
+    }
+    let how = closed["closedAs"].as_str().map(|a| format!(" ({a})")).unwrap_or_default();
+    Some(format!("Task {} was closed{how}.", task["ref"].as_str().unwrap_or("")))
+}
+
 fn look(kind: &str) -> (&'static str, &'static str) {
     match kind {
         "needs_decision" => ("🔔", "Needs your decision"),
@@ -388,6 +401,10 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
         lines.push(format!("<i>{}</i>", escape_html(provenance)));
     }
     lines.push(format!("<b>{}</b>", clean(&one_line(s(card, "title")), &mut hidden)));
+    // A report sent after its task closed (held for the morning, say) says so, at every detail level.
+    if let Some(closed) = card_task_closed_text(card) {
+        lines.push(format!("<i>{}</i>", escape_html(&closed)));
+    }
     let mut buttons: Vec<Button> = Vec::new();
     let full = detail == Detail::Full;
     let empty = vec![];
@@ -501,6 +518,15 @@ pub fn format_manager_card(view: CardView, detail: Detail) -> Formatted {
     let decides = whole.buttons.iter().any(|b| b.op != Op::Revert);
     if !decides || visible_length(&whole.html) <= TELEGRAM_CARD_ROOM {
         return whole;
+    }
+    // "Task … was closed" is not part of the decision: it goes first, so closing a task never costs a card its whole
+    // decision (and with it OK, here and in PPM, which measures with this function).
+    if view.card["payload"]["taskClosed"].is_object() {
+        let mut card = view.card.clone();
+        if let Some(p) = card["payload"].as_object_mut() {
+            p.remove("taskClosed");
+        }
+        return format_manager_card(CardView { card: &card, ..view }, detail);
     }
     if whole.buttons.iter().any(|b| b.op == Op::Choose) {
         for cap in DESCRIPTION_CAPS {

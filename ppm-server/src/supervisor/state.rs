@@ -1,11 +1,10 @@
-//! Supervisor state machine, atomic `status.json`, lockfile, and `.supervisor-cmd` IPC
+//! Supervisor state machine, atomic `status.json`, and `.supervisor-cmd` IPC
 //! (`b22b8718:src/services/supervisor-state.ts`).
-use crate::network::supervisor_state::{atomic_write_json, parse_positive_pid, pid_alive};
+use crate::network::supervisor_state::atomic_write_json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -27,10 +26,6 @@ pub fn status_file(home: &Path) -> PathBuf {
 
 pub fn pid_file(home: &Path) -> PathBuf {
     home.join("ppm.pid")
-}
-
-pub fn lock_file(home: &Path) -> PathBuf {
-    home.join(".start-lock")
 }
 
 pub fn restarting_flag(home: &Path) -> PathBuf {
@@ -192,36 +187,6 @@ pub fn write_cmd(home: &Path, action: CmdAction, requested_by: Option<&str>) -> 
     atomic_write_json(&path, &Value::Object(payload)).is_ok()
 }
 
-/// Exclusive lockfile `.start-lock` preventing concurrent `ppm start` races.
-/// Reclaims a stale lock if the recorded PID is dead or unparseable.
-#[allow(dead_code)]
-pub fn acquire_lock(home: &Path) -> bool {
-    let path = lock_file(home);
-    let pid_str = std::process::id().to_string();
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut f) => f.write_all(pid_str.as_bytes()).is_ok(),
-        Err(_) => {
-            let existing = match fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(_) => return false,
-            };
-            if let Ok(raw_pid) = existing.trim().parse::<i64>() {
-                if let Some(pid) = parse_positive_pid(&json!(raw_pid)) {
-                    if pid_alive(pid) {
-                        return false;
-                    }
-                }
-            }
-            fs::write(&path, pid_str.as_bytes()).is_ok()
-        }
-    }
-}
-
-#[allow(dead_code)]
-pub fn release_lock(home: &Path) {
-    let _ = fs::remove_file(lock_file(home));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,24 +232,5 @@ mod tests {
         assert_eq!(st["state"], json!("running"));
         assert_eq!(st["pid"], json!(456));
         assert_eq!(st["serverPort"], json!(41234));
-    }
-
-    #[test]
-    fn start_lock_blocks_live_holder_and_reclaims_stale_pid() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(acquire_lock(dir.path()));
-        // Current process holds the lock, so a second acquire refuses
-        assert!(!acquire_lock(dir.path()));
-        release_lock(dir.path());
-        assert!(!lock_file(dir.path()).exists());
-
-        // Stale lock with a dead PID is reclaimed
-        fs::write(lock_file(dir.path()), "2147483000").unwrap();
-        assert!(acquire_lock(dir.path()));
-        assert_eq!(
-            fs::read_to_string(lock_file(dir.path())).unwrap(),
-            std::process::id().to_string()
-        );
-        release_lock(dir.path());
     }
 }

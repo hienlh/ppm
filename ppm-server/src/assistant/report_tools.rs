@@ -323,22 +323,24 @@ pub fn withdraw_reason(raw: Option<&Value>) -> Result<String, String> {
     Ok(cleaned)
 }
 
+/// Checks a list of card refs: 1 to `WITHDRAW_CARDS_MAX` ids, duplicates dropped. A string is read as one id or
+/// several separated by commas or spaces (`card_ref_list`).
 pub fn withdraw_refs(raw: Option<&Value>, field: &str) -> Result<Vec<String>, String> {
-    let Some(arr) = raw.and_then(Value::as_array) else {
-        return Err(format!("`{field}` is a list of 1 to {WITHDRAW_CARDS_MAX} card ids."));
+    // Worded for the field's own schema: `supersedes` is a string, `cards` a list.
+    let shape = if field == "supersedes" { ", as one string: \"id\" or \"id1, id2\"" } else { "" };
+    let refused = || format!("`{field}` is 1 to {WITHDRAW_CARDS_MAX} card ids{shape}.");
+    let Some(list) = raw.and_then(super::report_args::card_ref_list) else {
+        return Err(refused());
     };
-    if arr.is_empty() || arr.len() > WITHDRAW_CARDS_MAX {
-        return Err(format!("`{field}` is a list of 1 to {WITHDRAW_CARDS_MAX} card ids."));
+    if list.is_empty() || list.len() > WITHDRAW_CARDS_MAX {
+        return Err(refused());
     }
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for item in arr {
-        let Some(s) = item.as_str() else {
-            return Err(format!("`{field}` is a list of 1 to {WITHDRAW_CARDS_MAX} card ids."));
-        };
+    for s in &list {
         let trimmed = s.trim_matches(js_space);
         if trimmed.is_empty() || units(s) > 64 {
-            return Err(format!("`{field}` is a list of 1 to {WITHDRAW_CARDS_MAX} card ids."));
+            return Err(refused());
         }
         if seen.insert(trimmed.to_owned()) {
             out.push(trimmed.to_owned());
@@ -445,6 +447,7 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
         "title",
         "body",
         "draft",
+        "draft_to",
         "items",
         "images",
         "files",
@@ -475,27 +478,45 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
             return Some(format!("`body` is text of at most {REPORT_BODY_MAX} characters."));
         }
     }
+    // A `draft_to` still here found no `draft` to go with (normalizing folds it into the draft).
+    if args.contains_key("draft_to") && !args.contains_key("draft") {
+        return Some("`draft_to` goes with `draft`: put the message itself in `draft`.".into());
+    }
+    // Still here beside a draft object: that object named another recipient (see `normalize_report_args`).
+    if args.get("draft").is_some_and(Value::is_object) && args.contains_key("draft_to") {
+        return Some("`draft` and `draft_to` name different recipients: put the message alone in `draft` and its recipient in `draft_to`.".into());
+    }
+    if args.get("draft_to").is_some_and(|v| !v.is_string()) {
+        return Some("`draft_to` is text: who the draft goes to.".into());
+    }
     if let Some(draft) = args.get("draft") {
         if kind != "needs_decision" && kind != "urgent" {
             return Some("`draft` goes only with needs_decision or urgent.".into());
         }
+        if draft.is_string() {
+            return Some("Say who the draft goes to in `draft_to` (the message itself stays in `draft`).".into());
+        }
+        const SHAPE: &str = "`draft` is the message as text, and `draft_to` who it goes to.";
         let Some(d) = draft.as_object() else {
-            return Some("`draft` needs `to` and `text`.".into());
+            return Some(SHAPE.into());
         };
-        let (Some(to), Some(text)) = (
-            d.get("to").and_then(Value::as_str).filter(|s| !s.trim_matches(js_space).is_empty()),
-            d.get("text").and_then(Value::as_str).filter(|s| !s.trim_matches(js_space).is_empty()),
-        ) else {
-            return Some("`draft` needs `to` and `text`.".into());
+        let (Some(to), Some(text)) = (d.get("to").and_then(Value::as_str), d.get("text").and_then(Value::as_str)) else {
+            return Some(SHAPE.into());
         };
         if d.keys().any(|k| k != "to" && k != "text") {
-            return Some("`draft` has only `to` and `text`.".into());
+            return Some(SHAPE.into());
+        }
+        if to.trim_matches(js_space).is_empty() {
+            return Some("`draft_to` must name who the draft goes to.".into());
+        }
+        if text.trim_matches(js_space).is_empty() {
+            return Some("`draft` must hold the message.".into());
         }
         if units(to) > DRAFT_TO_MAX {
-            return Some(format!("`draft.to` is at most {DRAFT_TO_MAX} characters."));
+            return Some(format!("`draft_to` is at most {DRAFT_TO_MAX} characters."));
         }
         if units(text) > DRAFT_TEXT_MAX {
-            return Some(format!("`draft.text` is at most {DRAFT_TEXT_MAX} characters."));
+            return Some(format!("`draft` is at most {DRAFT_TEXT_MAX} characters."));
         }
     }
     if let Some(images) = args.get("images") {
@@ -1113,7 +1134,7 @@ pub(crate) async fn call_report(
     session_id: String,
     raw_args: Value,
 ) -> Result<Value, Failure> {
-    let args = raw_args.as_object().cloned().unwrap_or_default();
+    let args = raw_args.as_object().map(super::report_args::normalize_report_args).unwrap_or_default();
     let sid = session_id.clone();
     let (manager, allowed_dirs, ai) = api::db(s.clone(), move |db| {
         let manager = manager_for_session(db, &sid)?;

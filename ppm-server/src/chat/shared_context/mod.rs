@@ -917,6 +917,39 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_rules_in_each_folder_agy_loads_reach_other_providers_and_never_antigravity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let folders = [".agents", ".agent", "_agents", "_agent"];
+        for dir in folders {
+            fs::create_dir_all(proj.join(dir).join("rules")).unwrap();
+            fs::write(proj.join(dir).join("rules").join("style.md"), format!("AGY_RULE_IN_{dir}")).unwrap();
+        }
+        let build = |recipient| {
+            provider::build_shared_provider_context(
+                &proj,
+                provider::SharedProviderContextOptions {
+                    user_home: Some(&home),
+                    codex_homes: Some(&[]),
+                    extra_codex_homes: &[],
+                    recipient_provider_id: Some(recipient),
+                    ppm_memory: false,
+                    include_antigravity_sources: false,
+                },
+            )
+        };
+        for recipient in ["claude", "codex"] {
+            let context = build(recipient);
+            for dir in folders {
+                assert!(context.contains(&format!("AGY_RULE_IN_{dir}")), "{recipient} misses {dir}");
+            }
+        }
+        assert!(!build("antigravity").contains("AGY_RULE_IN_"));
+    }
+
+    #[test]
     fn provider_context_respects_recipient_exclusions_excerpt_and_nul_guard() {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("proj");

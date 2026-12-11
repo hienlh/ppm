@@ -771,6 +771,29 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
             }
         })
     };
+    // A card about a task follows the task: told it was closed, and kept until the user dismisses it.
+    let task_closure = {
+        let cards = LiveCards { s: s.clone(), told: told.clone() };
+        let mut rx = s.events.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let ids = match rx.recv().await {
+                    Ok(event) => super::card_task_closure::changed_task_ids(&event),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                };
+                if ids.is_empty() || !report_withdraw_on(&cards.s) {
+                    continue;
+                }
+                let Ok(db) = open(&cards.s) else { continue };
+                let task = |id: &str| super::card_task_closure::task_state(&db, id);
+                let open_cards = |ids: &[String]| super::card_task_closure::open_cards_about(&db, ids);
+                let patch = |id: &str, p: serde_json::Map<String, Value>| cards.patch_payload(id, p, "changed");
+                let deps = super::card_task_closure::Deps { on: true, now: now_ms(), task: &task, open_cards: &open_cards, patch: &patch };
+                super::card_task_closure::settle_task_cards(&ids, &deps);
+            }
+        })
+    };
     let (mp, cm, oc, sh, ex, rs) = (s.clone(), s.clone(), s.clone(), s.clone(), s.clone(), s.clone());
     let overdue_test_ms = std::env::var("PPM_APPROVAL_OVERDUE_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&ms| ms > 0);
     let signals = ManagerSignals::new(SignalDeps {
@@ -870,7 +893,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     });
 
     stop_on_signals(s.clone());
-    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer]) });
+    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer, task_closure]) });
     *STARTED.lock().unwrap() = Some(started.clone());
     Some(started)
 }

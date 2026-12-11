@@ -57,6 +57,8 @@ struct Flight {
     client: String,
     phase: Phase,
     run_id: Option<i64>,
+    /// The turn the provider named for this fire's message, kept on the run so the Schedules window can open it.
+    turn_id: Option<String>,
     opened: bool,
     worked: bool,
     early_end: Option<End>,
@@ -293,7 +295,7 @@ pub async fn pump(s: &Server, asked: String) {
         if g.flights.contains_key(&session) {
             return;
         }
-        g.flights.insert(session.clone(), Flight { schedule: schedule.clone(), chat: chat.clone(), client: client.clone(), phase: Phase::Sending, run_id: None, opened: false, worked: false, early_end: None, check: None, idle_checks: 0 });
+        g.flights.insert(session.clone(), Flight { schedule: schedule.clone(), chat: chat.clone(), client: client.clone(), phase: Phase::Sending, run_id: None, turn_id: None, opened: false, worked: false, early_end: None, check: None, idle_checks: 0 });
     }
     let reference = run_block::reference(&schedule, now_ms());
     let text = run_block::neutralize_ppm_tags(schedule["prompt"].as_str().unwrap_or(""));
@@ -369,7 +371,7 @@ fn ensure_watcher(s: &Server, session: &str, chat: &DeliveryChat) {
                         }
                     }
                 }
-                Some("turn_started") => on_turn_started(&s, &session, event["clientMessageId"].as_str()).await,
+                Some("turn_started") => on_turn_started(&s, &session, event["clientMessageId"].as_str(), event["turnId"].as_str()).await,
                 Some("text") | Some("tool_use") => {
                     let shows = event["type"] == "tool_use" || event["content"].as_str().is_some_and(|c| !c.trim().is_empty());
                     if shows {
@@ -417,17 +419,29 @@ fn ensure_watcher(s: &Server, session: &str, chat: &DeliveryChat) {
     });
 }
 
-async fn on_turn_started(s: &Server, session: &str, client: Option<&str>) {
-    let begin_now = {
+async fn on_turn_started(s: &Server, session: &str, client: Option<&str>, turn: Option<&str>) {
+    let (begin_now, recorded) = {
         let mut g = s.schedules.dispatch().0.lock().unwrap();
         match (g.flights.get_mut(session), client) {
             (Some(f), Some(c)) if f.client == c => {
                 f.opened = true;
-                f.phase == Phase::Queued
+                let mut recorded = None;
+                if let (Some(t), None) = (turn.filter(|t| !t.is_empty()), &f.turn_id) {
+                    f.turn_id = Some(t.to_owned());
+                    // The run may already be recorded: a message the chat took at once starts before its turn is named.
+                    recorded = f.run_id.map(|r| (r, t.to_owned()));
+                }
+                (f.phase == Phase::Queued, recorded)
             }
-            _ => false,
+            _ => (false, None),
         }
     };
+    if let Some((run, turn)) = recorded {
+        let done = q(s, move |db| db.execute("UPDATE schedule_runs SET turn_id=?1 WHERE id=?2", rusqlite::params![turn, run]).map(|_| ())).await;
+        if done.is_some() {
+            announce(s);
+        }
+    }
     if begin_now {
         begin(s, session).await;
     }
@@ -570,6 +584,7 @@ async fn begin(s: &Server, session: &str) {
     watch(s, session, FLIGHT_CHECK);
     let _ = recurring;
     let (id, sid) = (schedule["id"].as_i64().unwrap_or(0), session.to_owned());
+    let turn = s.schedules.dispatch().0.lock().unwrap().flights.get(session).and_then(|f| f.turn_id.clone());
     // Read again: the schedule may have been edited or deleted while its message went in.
     let run_id = q(s, move |db| {
         let Some(current) = store::get(db, id)? else { return Ok(None) };
@@ -577,7 +592,11 @@ async fn begin(s: &Server, session: &str) {
             db.execute("UPDATE schedules SET pending_since=NULL, updated_at=datetime('now') WHERE id=?", [id])?;
         }
         db.execute("UPDATE schedules SET last_run_at=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![store::iso_now(), id])?;
-        Ok(Some(store::insert_run(db, id, Some(&sid), "running")?))
+        let run = store::insert_run(db, id, Some(&sid), "running")?;
+        if let Some(turn) = turn {
+            db.execute("UPDATE schedule_runs SET turn_id=?1 WHERE id=?2", rusqlite::params![turn, run])?;
+        }
+        Ok(Some(run))
     })
     .await
     .flatten();
@@ -906,6 +925,7 @@ mod tests {
                     client: "schedule-1".into(),
                     phase: Phase::Started,
                     run_id: Some(7),
+                    turn_id: None,
                     opened: true,
                     worked: false,
                     early_end: None,
@@ -976,5 +996,54 @@ mod tests {
         assert_eq!(canonical(&db, thread), thread);
         assert_eq!(session::resolve_target(&db, orig).unwrap().session_id, thread);
         assert_eq!(session::resolve_target(&db, thread).unwrap().session_id, thread);
+    }
+
+    #[tokio::test]
+    async fn a_run_keeps_the_turn_its_chat_named_whether_the_run_or_the_turn_came_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let proj = dir.path().to_string_lossy().into_owned();
+        let (schedule, run) = {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,kind,target_session_id,enabled)
+                 VALUES('Turns','0 0 1 1 *','claude',?1,'ping','session','chat-1',1)",
+                [&proj],
+            )
+            .unwrap();
+            let schedule = db.last_insert_rowid();
+            (schedule, store::insert_run(&db, schedule, Some("chat-1"), "running").unwrap())
+        };
+        let flight = |run_id| Flight {
+            schedule: json!({"id": schedule}),
+            chat: Chat { session_id: "chat-1".into(), project: "demo".into(), provider: "claude".into() },
+            client: "schedule-1".into(),
+            phase: Phase::Started,
+            run_id,
+            turn_id: None,
+            opened: false,
+            worked: false,
+            early_end: None,
+            check: None,
+            idle_checks: 0,
+        };
+        let turn_of = |run: i64| -> Option<String> {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            db.query_row("SELECT turn_id FROM schedule_runs WHERE id=?1", [run], |r| r.get(0)).unwrap()
+        };
+        // The run is recorded first: the turn's id is written onto it when named.
+        server.schedules.dispatch().0.lock().unwrap().flights.insert("chat-1".into(), flight(Some(run)));
+        on_turn_started(&server, "chat-1", Some("someone-else"), Some("t-0")).await;
+        assert_eq!(turn_of(run), None, "another message's turn is not this run's");
+        on_turn_started(&server, "chat-1", Some("schedule-1"), Some("t-1")).await;
+        on_turn_started(&server, "chat-1", Some("schedule-1"), Some("t-2")).await;
+        assert_eq!(turn_of(run).as_deref(), Some("t-1"), "the first turn named is the run's");
+        // The turn is named first: the flight keeps it for the run it records.
+        server.schedules.dispatch().0.lock().unwrap().flights.insert("chat-1".into(), flight(None));
+        on_turn_started(&server, "chat-1", Some("schedule-1"), Some("t-3")).await;
+        assert_eq!(
+            server.schedules.dispatch().0.lock().unwrap().flights.get("chat-1").unwrap().turn_id.as_deref(),
+            Some("t-3")
+        );
     }
 }
