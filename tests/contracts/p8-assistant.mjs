@@ -5,9 +5,12 @@ import { Database } from "bun:sqlite";
 let reference;
 // A deliberate difference (docs/ts-sync.md, ppm/121): ppm-rs offers no OK on a card with no manager chat, since every
 // press on one is refused ("This card has no manager chat"); TS still offers it. The seeded cards here have no
-// session_id, so their okOffered is left out of both transcripts.
-const noManagerOk=v=>{
-  if(v&&typeof v==="object"&&!Array.isArray(v)&&"okOffered" in v&&v.sessionId==null){const {okOffered,...rest}=v;return rest;}
+// session_id: their okOffered is left out of the TS transcript, and ppm-rs must never send one.
+const noManagerOk=(v,rust)=>{
+  if(v&&typeof v==="object"&&!Array.isArray(v)&&"okOffered" in v&&v.sessionId==null){
+    assert.ok(!rust,"ppm-rs offered OK on a card with no manager chat: "+JSON.stringify(v));
+    const {okOffered,...rest}=v;return rest;
+  }
   return v;
 };
 for (const [port,home,file,query] of [
@@ -19,10 +22,11 @@ for (const [port,home,file,query] of [
   const {token}=db.query(query).get();
   db.close();
   const transcript=[];
+  const rust=file==="ppm-rs.db";
   async function request(method,path,body){
     const res=await fetch("http://127.0.0.1:"+port+"/api/assistant/"+path,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});
     const value=await res.json();
-    transcript.push([method,path,res.status,JSON.parse(JSON.stringify(value,(k,v)=>["createdAt","updatedAt","approvedAt"].includes(k)&&v!=null?"<time>":noManagerOk(v)))]);
+    transcript.push([method,path,res.status,JSON.parse(JSON.stringify(value,(k,v)=>["createdAt","updatedAt","approvedAt"].includes(k)&&v!=null?"<time>":noManagerOk(v,rust)))]);
     return value;
   }
   const settings=(await request("GET","settings")).data;
@@ -85,7 +89,7 @@ for (const [port,home,file,query] of [
     answers.close();
     const raw=async(path,text,headers={})=>{
       const res=await fetch("http://127.0.0.1:"+port+"/api/assistant/"+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json",...headers},body:text});
-      transcript.push(["POST",path+" (raw)",res.status,JSON.parse(JSON.stringify(await res.json(),(k,v)=>["createdAt","updatedAt"].includes(k)&&v!=null?"<time>":noManagerOk(v)))]);
+      transcript.push(["POST",path+" (raw)",res.status,JSON.parse(JSON.stringify(await res.json(),(k,v)=>["createdAt","updatedAt"].includes(k)&&v!=null?"<time>":noManagerOk(v,rust)))]);
     };
     for(const action of ["answer","ok","choose","reply"]){
       await request("POST","cards/not-a-card/"+action,{});
