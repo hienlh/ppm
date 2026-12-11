@@ -28,6 +28,8 @@ pub(crate) struct Limiter(Mutex<HashMap<String, Vec<i64>>>);
 impl Limiter {
     pub(crate) fn take(&self, session: &str, now: i64) -> bool {
         let mut calls = self.0.lock().unwrap();
+        // A chat with no call in the last minute holds nothing: the map does not grow with every manager ever seen.
+        calls.retain(|_, at| at.iter().any(|t| now - t < 60_000));
         let recent = calls.entry(session.to_owned()).or_default();
         recent.retain(|at| now - at < 60_000);
         if recent.len() >= PER_MINUTE {
@@ -207,7 +209,8 @@ pub(crate) async fn call(s: Server, project: String, session: String, args: Valu
         (Err(message), _) => return Ok(refuse(&message)),
     };
     let devices = &super::user_devices::DEVICES;
-    let device = devices.current(&caller, now).or_else(|| devices.current(&session, now));
+    // A renamed Codex manager may have been answered under either id: the latest answer is the device.
+    let device = [devices.current(&caller, now), devices.current(&session, now)].into_iter().flatten().max_by_key(UserDevice::at);
     let link_base = match device {
         Some(UserDevice::Telegram { .. }) => crate::notifications::public_base_url(&s)
             .await

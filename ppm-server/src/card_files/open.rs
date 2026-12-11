@@ -55,7 +55,13 @@ pub(crate) fn stored_record(home: &Path, id: &str) -> Option<StoredCardFile> {
 
 /// Names Windows keeps for devices, with or without an extension (`CON`, `nul.txt`, `COM1.log`).
 fn windows_device(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
+    // Windows ignores trailing spaces before the extension (`nul .txt` is NUL too).
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_lowercase();
+    if matches!(stem.as_str(), "conin$" | "conout$") {
+        return true;
+    }
+    // `COM¹`…`LPT³` are devices as well.
+    let stem: String = stem.chars().map(|c| match c { '¹' => '1', '²' => '2', '³' => '3', c => c }).collect();
     matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
         || ((stem.starts_with("com") || stem.starts_with("lpt"))
             && stem.len() > 3
@@ -308,6 +314,9 @@ mod tests {
         assert_eq!(view_file_name("nul.txt"), "_nul.txt");
         assert_eq!(view_file_name("com1.log"), "_com1.log");
         assert_eq!(view_file_name("console.md"), "console.md");
+        assert_eq!(view_file_name("CONOUT$"), "_CONOUT$");
+        assert_eq!(view_file_name("nul .txt"), "_nul .txt");
+        assert_eq!(view_file_name("com\u{b9}.log"), "_com\u{b9}.log");
     }
 
     #[test]

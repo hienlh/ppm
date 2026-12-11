@@ -98,6 +98,13 @@ impl Devices {
                     .map(|c| c.client_id.clone())
                     .or_else(|| entry.departed.iter().find(|(socket, _)| *socket == id).map(|(_, client_id)| client_id.clone()))
                     .flatten();
+                // The user typed to this chat from this tab: a manager's `open_for_user` opens there
+                // (`userDevices.fromChatSocket`). Only a viewer socket carries a sender, so a CLI stopping a turn never
+                // counts. A socket with no tab id leaves the device as it was: a script's loopback socket has none either.
+                if let Some(client_id) = &entry.last_sender_client_id {
+                    let device = super::user_devices::UserDevice::Browser { client_id: client_id.clone(), at: jiff::Timestamp::now().as_millisecond() };
+                    super::user_devices::DEVICES.note(session, device);
+                }
             }
             None => {
                 entry.last_sender = None;
@@ -239,6 +246,22 @@ mod tests {
         d.note_sender("s", Some(2), false);
         assert_eq!(d.deliver("s", &REQ(), true), 1);
         assert_eq!((laptop.got(), phone.got()), (0, 1));
+    }
+
+    #[test]
+    fn a_message_typed_from_a_tab_makes_it_the_device_open_for_user_opens_on() {
+        use super::super::user_devices::{UserDevice, DEVICES};
+        let d = Devices::default();
+        let (laptop, old) = (Fake::new(), Fake::new());
+        let session = "s-open-for-user-device";
+        d.connect(session, client(1, Some("tab-laptop-1"), true, &laptop));
+        d.connect(session, client(2, None, true, &old));
+        d.note_sender(session, Some(1), false);
+        let now = jiff::Timestamp::now().as_millisecond();
+        assert!(matches!(DEVICES.current(session, now), Some(UserDevice::Browser { client_id, .. }) if client_id == "tab-laptop-1"));
+        // A socket with no tab id (an older tab, a script's loopback socket) leaves the device as it was.
+        d.note_sender(session, Some(2), false);
+        assert!(matches!(DEVICES.current(session, now), Some(UserDevice::Browser { client_id, .. }) if client_id == "tab-laptop-1"));
     }
 
     #[test]

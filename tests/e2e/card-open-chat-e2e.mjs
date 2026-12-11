@@ -6,7 +6,8 @@
 //   3. the user replies to the card from this tab, and the manager's `open_for_user` opens the chat here;
 //   4. a chat of another project is refused;
 //   5. phone (390px): the row fits with a 26px button, Open chat opens the chat, and after a reply from the phone the
-//      manager opens a file there, and nothing opens on the desktop tab.
+//      manager opens a file there, and nothing opens on the desktop tab;
+//   6. typing to the manager from the desktop tab (no card) makes the desktop the device again.
 //
 //   PPM_RS_BINARY=<ppm-server> PPM_RS_WEB=<dist/web> PLAYWRIGHT_MODULE=<playwright-core>/index.mjs CHROME=<chrome> \
 //   CLAUDE_CLI=<claude> PORT=<free odd port> node tests/e2e/card-open-chat-e2e.mjs <out dir>
@@ -261,6 +262,20 @@ try {
   await shot(phone, "06-phone-open-file");
   assert.equal(await openedTab(page, "app.ts").count(), 0, "the file opened on the phone only");
   console.log("PASS 5 phone 390px: the row fits, Open chat opens it, and open_for_user opens a file on the phone");
+
+  // 6. Typing to the manager from the desktop tab makes the desktop the device again (no card answered).
+  await page.goto(`${base}/project/alpha/chat/claude/${manager}`);
+  const box = page.locator('textarea[aria-label="Message"]:visible').first();
+  await box.waitFor({ timeout: 30000 });
+  since = (await requests()).length;
+  await box.fill(`open the readme for me\n${tool("open_for_user", { file: "README.md" })}`);
+  await box.press("Enter");
+  const typed = await waitFor("open_for_user after typing answered", () => resultOf("open_for_user", since));
+  assert.equal(parsed(typed).status, "opened", typed.text);
+  await page.getByText("The alpha manager opened README.md.").first().waitFor({ timeout: 15000 });
+  assert.equal(await openedTab(phone, "README.md").count(), 0, "the file opened on the desktop only");
+  await shot(page, "07-desktop-typed-open-for-user");
+  console.log("PASS 6 typing to the manager from a tab makes that tab the device open_for_user opens on");
 
   const unexpected = pageErrors.filter((e) => !/serviceWorker/.test(e));
   assert.deepEqual(unexpected, [], "page errors");

@@ -34,7 +34,7 @@ pub(crate) enum UserDevice {
 }
 
 impl UserDevice {
-    fn at(&self) -> i64 {
+    pub(crate) fn at(&self) -> i64 {
         match self {
             Self::Browser { at, .. } | Self::Telegram { at, .. } => *at,
         }

@@ -1407,17 +1407,19 @@ mod tests {
 pub fn send_link(chat_id: &str, label: &str, url: &str) -> bool {
     use super::send_queue::{send_message_task, Message, SendTaskOptions};
     let run = BRIDGE.run.lock().unwrap();
-    let Some(r) = run.as_ref() else {
+    // The bridge runs, and still serves this chat (`canSendTo`): a chat disconnected since would drop the link unsent.
+    let Some(r) = run.as_ref().filter(|r| r.backend.can_send(chat_id)) else {
         return false;
     };
     let esc = crate::notifications::format::escape_html;
-    let (html, markup) = if url.starts_with("https://") {
-        (esc(label), Some(serde_json::json!({"inline_keyboard":[[{"text":label,"url":url}]]})))
-    } else {
-        (format!("{}: {}", esc(label), esc(url)), None)
-    };
+    let link = super::followup_format::place_link(url, label);
+    let html = link.inline.clone().unwrap_or_else(|| format!("<b>{}</b>", esc(label)));
+    let markup = link.button.as_ref().map(|(text, url)| serde_json::json!({"inline_keyboard":[[{"text":text,"url":url}]]}));
     let fallback_html = markup.is_some().then(|| format!("{}: {}", esc(label), esc(url)));
     let message = Message { html, markup, fallback_html, reply_to: None };
-    r.queue.enqueue(chat_id, send_message_task(&r.queue, chat_id, message, SendTaskOptions::new("open for user")));
+    // A send that may have arrived is not tried again (`ifMaybeSent: "drop"`): a link twice is worse than once.
+    let mut opts = SendTaskOptions::new("open for user");
+    opts.resend_once = false;
+    r.queue.enqueue(chat_id, send_message_task(&r.queue, chat_id, message, opts));
     true
 }

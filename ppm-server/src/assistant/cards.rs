@@ -60,18 +60,18 @@ fn sent(r:Result<card_actions::Sent,card_actions::Fail>)->(StatusCode,axum::Json
 async fn answer(State(s):State<Server>,Path(id):Path<String>,raw:Bytes)->ActionReply{
     card_id(&id)?;
     let body=json_body(&raw)?;
-    let live=card_live::Live::open(s).await;
-    Ok(changed(card_actions::answer_card(&id,&body,&live,&live,&live).await))
+    let live=card_live::Live::open(s.clone()).await;
+    Ok(shown(&s,changed(card_actions::answer_card(&id,&body,&live,&live,&live).await)).await)
 }
 async fn dismiss(State(s):State<Server>,Path(id):Path<String>)->ActionReply{
     card_id(&id)?;
-    let live=card_live::Live::open(s).await;
-    Ok(changed(card_actions::dismiss_card(&id,&live,&live).await))
+    let live=card_live::Live::open(s.clone()).await;
+    Ok(shown(&s,changed(card_actions::dismiss_card(&id,&live,&live).await)).await)
 }
 async fn restore(State(s):State<Server>,Path(id):Path<String>)->ActionReply{
     card_id(&id)?;
-    let live=card_live::Live::open(s).await;
-    Ok(changed(card_actions::restore_card(&id,&live).await))
+    let live=card_live::Live::open(s.clone()).await;
+    Ok(shown(&s,changed(card_actions::restore_card(&id,&live).await)).await)
 }
 async fn rules_change(State(s):State<Server>,Path(id):Path<String>)->Reply{
     card_id(&id)?;
@@ -108,17 +108,27 @@ async fn press(s:Server,id:String,req:axum::extract::Request,which:Press)->Actio
     let raw=axum::body::to_bytes(req.into_body(),MAX_REPLY_BODY_BYTES+1024*1024).await.map_err(|_|too_large())?;
     let body=json_body(&raw)?;
     let actor=actor_of(&headers,&body);
-    let live=card_live::Live::open(s).await;
+    let live=card_live::Live::open(s.clone()).await;
     let forward=live.forward();
-    Ok(sent(match which{
+    Ok(shown(&s,sent(match which{
         Press::Ok=>card_actions::ok_card(&id,&body,actor,&live,&live,&forward).await,
         Press::Choose=>card_actions::choose_card_option(&id,&body,actor,&live,&live,&forward).await,
         Press::Reply=>card_actions::reply_to_card(&id,&body,actor,&live,&live,&forward).await,
-    }))
+    })).await)
 }
 async fn ok_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Ok).await}
 async fn choose_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Choose).await}
 async fn reply_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Reply).await}
+
+/// The card a route answers with (`data.card`, on success or refusal), given its "Open chat" (`card_open_chat`) as the
+/// lists and the broadcast do: a reply that lands after the broadcast must not take the button away.
+async fn shown(s:&Server,(code,axum::Json(mut body)):(StatusCode,axum::Json<Value>))->(StatusCode,axum::Json<Value>){
+    // Read only: indexing a missing `data` mutably would add one to a body that has none.
+    let Some(card)=body.get("data").and_then(|d|d.get("card")).filter(|c|c.is_object()).cloned() else{return (code,axum::Json(body))};
+    let fallback=card.clone();
+    body["data"]["card"]=api::db(s.clone(),move|db|{let mut card=card;super::card_open_chat::attach(db,&mut card);Ok(card)}).await.unwrap_or(fallback);
+    (code,axum::Json(body))
+}
 
 pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
     let string=|name:&str|row.get::<_,String>(name);
