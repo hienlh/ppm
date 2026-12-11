@@ -330,6 +330,7 @@ mod tests {
             show_tool_calls: Arc::new(|| true),
             on_delivered: None,
             on_message: None,
+            on_final: None,
             now_ms: Arc::new(|| 0),
             prime_paths: None,
             silent: None,
