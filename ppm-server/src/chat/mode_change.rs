@@ -219,7 +219,7 @@ pub(crate) async fn change(
         let project = target.project_name.clone();
         api::db(s.clone(), move |db| Ok(super::permission_mode::record_project_bypass_approval(db, &project)?)).await?;
     }
-    let (session_id, applied) = s.chats.apply_permission_mode(s, &target.session_id, mode).await?;
+    let (session_id, applied) = s.chats.apply_permission_mode(s, &target.session_id, mode, crate::chat::socket::ModeAnnounce::All).await?;
     Ok(Change::Changed { session_id, from, to: mode, raised, allowed_by, restart: applied.restart, live: applied.live })
 }
 

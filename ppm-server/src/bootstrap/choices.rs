@@ -459,7 +459,7 @@ async fn batch(s: Server, kind: &'static str, ids: Vec<String>, answers: Option<
         }
         for id in &moved {
             let canonical = s.chats.canonical_of(id);
-            s.chats.put_mode_in_force(&s, id, &canonical, "acceptEdits").await;
+            s.chats.put_mode_in_force(&s, id, &canonical, "acceptEdits", crate::chat::socket::ModeAnnounce::All).await;
         }
         if smart_on {
             let _ = s.events.send(json!({"type":"approvals:rules_changed"}).to_string());
@@ -506,7 +506,7 @@ async fn change(
             // Off the database thread: a live subprocess is asked to take the mode, which waits on its answer.
             let (s2,moved)=(s.clone(),moved.clone());
             tokio::runtime::Handle::current().spawn(async move{
-                for id in &moved { let canonical=s2.chats.canonical_of(id); s2.chats.put_mode_in_force(&s2, id, &canonical, "acceptEdits").await; }
+                for id in &moved { let canonical=s2.chats.canonical_of(id); s2.chats.put_mode_in_force(&s2, id, &canonical, "acceptEdits", crate::chat::socket::ModeAnnounce::All).await; }
             });
             if item["setting"]=="smart_approvals" && state["answer"]=="on" {
                 let _ = s.events.send(json!({"type":"approvals:rules_changed"}).to_string());

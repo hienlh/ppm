@@ -78,7 +78,7 @@ impl Fixture {
             .unwrap();
     }
     async fn change_mode(&self, mode: &str) -> ModeInForce {
-        self.server.chats.apply_permission_mode(&self.server, &self.sid, mode).await.unwrap().1
+        self.server.chats.apply_permission_mode(&self.server, &self.sid, mode, crate::chat::socket::ModeAnnounce::All).await.unwrap().1
     }
     /// The `error` events left unread.
     fn errors(&mut self) -> Vec<Value> {
@@ -89,6 +89,20 @@ impl Fixture {
             }
         }
         found
+    }
+    /// Idle with its Claude CLI parked for the next turn: the phase goes idle a moment before the CLI is kept.
+    async fn parked(&mut self) {
+        self.idle().await;
+        for _ in 0..400 {
+            {
+                let p = self.chat.0.preview.lock().unwrap();
+                if p.warm && p.claude_control.is_some() && p.claude_live.is_some() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the CLI was never parked: {}", self.chat.state());
     }
     async fn idle(&mut self) {
         for _ in 0..400 {
@@ -152,7 +166,7 @@ async fn a_parked_claude_cli_is_switched_when_the_mode_changes_and_runs_the_next
     let mut f = fixture("claude").await;
     f.send("first", "default", "c-1");
     f.until_lines("inputs.jsonl", "the first turn", 1, |_| true).await;
-    f.idle().await;
+    f.parked().await;
     // The picker while the chat is idle: no message goes with it.
     let applied = f.change_mode("plan").await;
     assert_eq!(applied.restart, "none");
@@ -277,4 +291,42 @@ async fn a_mode_change_after_the_users_stop_applies_to_the_next_message() {
     tokio::time::sleep(Duration::from_millis(1800)).await;
     assert_eq!(f.requests("turn/interrupt").len(), 1);
     assert_eq!(f.lines("inputs.jsonl").len(), 1, "no continue");
+}
+
+/// TS b39b1f736 (`ws/chat.ts`): only a change made outside the chat's tabs is broadcast. A message that carries a mode tells
+/// no tab (the paired `basic-chat-ws-fields` suite: the sender's frames are `message_accepted`, `turn_started`, `done`);
+/// the picker tells every tab but its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_change_from_outside_the_chat_s_tabs_is_announced_to_all_of_them() {
+    use crate::chat::socket::ModeAnnounce;
+    let mut f = fixture("claude").await;
+    let announced = |f: &mut Fixture| {
+        let mut found = Vec::new();
+        while let Ok(ev) = f.events.try_recv() {
+            if ev["type"] == "permission_mode_changed" {
+                found.push(ev);
+            }
+        }
+        found
+    };
+    for (mode, announce) in [("plan", ModeAnnounce::Silent), ("acceptEdits", ModeAnnounce::Except(7)), ("default", ModeAnnounce::All)] {
+        f.server.chats.apply_permission_mode(&f.server, &f.sid, mode, announce).await.unwrap();
+        // The mode is the chat's either way.
+        assert_eq!(f.chat.state()["permissionMode"], mode);
+        let frames = announced(&mut f);
+        match announce {
+            ModeAnnounce::Silent => assert!(frames.is_empty(), "{frames:?}"),
+            ModeAnnounce::Except(socket) => {
+                assert_eq!(frames.len(), 1);
+                let frame = frames[0].clone();
+                assert_eq!(frame_for_socket(frame.clone(), socket), None, "the picker's own tab");
+                let other = frame_for_socket(frame, socket + 1).expect("another tab");
+                assert_eq!(other, json!({"type":"permission_mode_changed","sessionId":f.sid,"mode":mode}), "no server field leaves");
+            }
+            ModeAnnounce::All => {
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frame_for_socket(frames[0].clone(), 1), Some(json!({"type":"permission_mode_changed","sessionId":f.sid,"mode":mode})));
+            }
+        }
+    }
 }

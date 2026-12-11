@@ -1298,6 +1298,7 @@ impl Chats {
         server: &Server,
         session: &str,
         mode: &str,
+        announce: ModeAnnounce,
     ) -> Result<(String, ModeInForce), api::Failure> {
         let id = self.canonical_of(session);
         let (store_id, chosen) = (id.clone(), mode.to_owned());
@@ -1319,20 +1320,29 @@ impl Chats {
         let open: Vec<String> =
             self.entries().into_iter().filter_map(|(key, _)| key.rsplit_once('/').map(|(_, raw)| raw.to_owned())).collect();
         let live = aliases.iter().find(|a| open.contains(a)).map_or(session, String::as_str);
-        let applied = self.put_mode_in_force(server, live, &id, mode).await;
+        let applied = self.put_mode_in_force(server, live, &id, mode, announce).await;
         Ok((id, applied))
     }
     /// The live half of `applyChatPermissionMode`, for a mode already stored: the open chat adopts it and tells its tabs,
     /// and a live subprocess takes it where its provider can (`follow_mode_live`), its running turn included; one that
     /// cannot restarts at its first idle moment.
-    pub(crate) async fn put_mode_in_force(&self, server: &Server, session: &str, id: &str, mode: &str) -> ModeInForce {
+    pub(crate) async fn put_mode_in_force(&self, server: &Server, session: &str, id: &str, mode: &str, announce: ModeAnnounce) -> ModeInForce {
         let found = self.entries().into_iter().find(|(key, handle)| {
             let Some((_, raw)) = key.rsplit_once('/') else { return false };
             raw == session || raw == id || handle.preview.lock().unwrap().canonical.as_deref() == Some(id)
         });
         let Some((key, handle)) = found else { return ModeInForce::none() };
         handle.state.lock().unwrap()["permissionMode"] = json!(mode);
-        let _ = handle.events.send(json!({"type": "permission_mode_changed", "sessionId": id, "mode": mode}));
+        match announce {
+            ModeAnnounce::All => {
+                let _ = handle.events.send(json!({"type": "permission_mode_changed", "sessionId": id, "mode": mode}));
+            }
+            // The picker's own tab already shows the pick; the chat's other devices take it over (`EXCEPT_SOCKET`).
+            ModeAnnounce::Except(socket) => {
+                let _ = handle.events.send(json!({"type": "permission_mode_changed", "sessionId": id, "mode": mode, EXCEPT_SOCKET: socket}));
+            }
+            ModeAnnounce::Silent => {}
+        }
         self.follow_mode_or_restart(server, &key, &handle, mode).await
     }
     /// `followModeOrRestart`: hands a mode already stored to the chat's live subprocess, or restarts it at its first idle
@@ -1753,6 +1763,30 @@ pub(crate) struct CardPlace {
 /// always `default`, whatever the provider's setting or the message asked for.
 /// Where a chat's new mode took effect (`AppliedChatMode`). `restart` is `none` when no subprocess needs restarting (none
 /// runs, it already runs in the mode, or it took the mode live), else `now` or `after-turn`; `live` is what the running
+/// Who hears of a chat's new mode (`permission_mode_changed`). TS broadcasts it only for a change made outside the chat's
+/// tabs (`applyChatPermissionMode`); the picker tells every tab but its own, and a message that carries a mode tells none
+/// (the tab that sent it chose it, and the other tabs pick it up with the next greeting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModeAnnounce {
+    All,
+    Except(u64),
+    Silent,
+}
+
+/// A frame on a chat's events that every socket but the one named gets; the field never leaves the server.
+const EXCEPT_SOCKET: &str = "_exceptSocket";
+
+/// What a chat socket sends of one of the chat's events: nothing of a frame meant for the chat's other sockets only.
+fn frame_for_socket(mut v: Value, socket_id: u64) -> Option<Value> {
+    if v[EXCEPT_SOCKET].as_u64() == Some(socket_id) {
+        return None;
+    }
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove(EXCEPT_SOCKET);
+    }
+    Some(v)
+}
+
 /// subprocess said when it was asked to take the mode, if it was.
 #[derive(Debug)]
 pub(crate) struct ModeInForce {
@@ -4320,7 +4354,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                         state_mode.as_deref()!=Some(mode.as_str()) || (p.warm && p.target_mode()!=Some(mode.as_str()))
                                     };
                                     if differs {
-                                        match server.chats.apply_permission_mode(&server,&session,&mode).await {
+                                        match server.chats.apply_permission_mode(&server,&session,&mode,ModeAnnounce::Silent).await {
                                             Ok((_,applied))=>log_info!("chat", "session={session} a message carried mode {mode}: restart={} live={:?}",applied.restart,applied.live),
                                             Err(e)=>log_warn!("chat", "session={session} could not save permission mode: {}",e.1),
                                         }
@@ -4334,7 +4368,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                         Some("set_permission_mode")=>{
                             let Some(mode)=v["mode"].as_str().filter(|m|super::permission_mode::is_chat_permission_mode(m)).map(str::to_owned) else {continue};
                             if non_viewer || has_query_origin || assistant {continue;}
-                            match server.chats.apply_permission_mode(&server,&session,&mode).await {
+                            match server.chats.apply_permission_mode(&server,&session,&mode,ModeAnnounce::Except(socket_id)).await {
                                 Ok((_,applied))=>log_info!("chat", "session={session} mode picked in the UI: {mode} restart={} live={:?}",applied.restart,applied.live),
                                 Err(e)=>log_warn!("chat", "session={session} could not save permission mode: {}",e.1),
                             }
@@ -4497,7 +4531,9 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
             output=rx.recv()=>match output{
                 // A frame the replay just sent already holds is not sent again.
                 Ok(v) if v["streamSeq"].as_u64().is_some_and(|seq|seq<=replayed_through)=>{}
-                Ok(v)=>if ws.send(Message::Text(v.to_string().into())).await.is_err(){return},
+                Ok(v)=>if let Some(v)=frame_for_socket(v,socket_id){
+                    if ws.send(Message::Text(v.to_string().into())).await.is_err(){return}
+                },
                 Err(_)=>return
             }
         }
