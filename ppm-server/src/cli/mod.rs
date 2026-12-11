@@ -302,7 +302,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "logs" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };

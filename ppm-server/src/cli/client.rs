@@ -131,9 +131,9 @@ impl CliContext {
         Self::build(profile, strict_instance, false, false)
     }
 
-    /// `from_profile` for `status`, `stop`, `down` and `restart`, which read status.json rather than the database:
-    /// data too old to take over is not an error for them, since the supervisor waits on it and they say so
-    /// (`supervisor::too_old`). They still never import (ppm/262).
+    /// `from_profile` for `status`, `stop`, `down`, `restart` and `logs`, which read status.json and the log rather
+    /// than the database: data too old to take over is not an error for them, since the supervisor waits on it and
+    /// they say so (`supervisor::too_old`). They still never import (ppm/262).
     pub fn for_lifecycle(profile: Option<String>, strict_instance: Option<String>) -> Result<Self, String> {
         Self::build(profile, strict_instance, false, true)
     }

@@ -11,6 +11,11 @@
 //! The way out is two steps: the latest PPM 0.27, started once, brings the data up to its own schema; then this
 //! version again. When the npm package this binary came with is replaced (the user installed 0.27), the supervisor
 //! exits, so a service manager starts the new install at once; without one, `ppm start` does.
+//!
+//! The takeover from TS (`ts_upgrade`) ran before the import refused, and recorded that it did. That record is
+//! removed here: the user runs 0.27 again, and the start of this version after it must hand over from 0.27's
+//! supervisor and stop its edge and tunnel as the first start did, or 0.27's `ppm restart` handoff times out and its
+//! edge and tunnel keep running.
 use super::{sd_notify, state, write_log_line, SupervisorOpts};
 use crate::ops::upgrade::VERSION;
 use axum::{
@@ -49,19 +54,28 @@ pub(crate) fn instructions(ts_db: &str, ts_schema: i64) -> Vec<String> {
     ]
 }
 
-/// The version of the npm package this binary was installed with: the platform package's binary sits at
-/// `@hienlh/ppm-<platform>/ppm`, beside the main package `@hienlh/ppm`. `None` when it was not installed that way.
+/// The version of the npm package this binary was installed with, read from the main package `@hienlh/ppm`. bun
+/// installs the platform package beside it (`node_modules/@hienlh/ppm-<platform>/ppm`, the main package at
+/// `node_modules/@hienlh/ppm`); npm nests it inside (`@hienlh/ppm/node_modules/@hienlh/ppm-<platform>/ppm`). `None` when
+/// the binary was not installed either way.
 pub(crate) fn installed_main_version(exe: &Path) -> Option<String> {
-    let manifest = exe.parent()?.parent()?.join("ppm").join("package.json");
-    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(manifest).ok()?).ok()?;
-    v.get("version")?.as_str().map(str::to_owned)
+    let scope = exe.parent()?.parent()?;
+    let beside = scope.join("ppm").join("package.json");
+    let around = scope.parent().and_then(Path::parent).map(|main| main.join("package.json"));
+    [Some(beside), around].into_iter().flatten().find_map(|manifest| {
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(manifest).ok()?).ok()?;
+        (v.get("name")?.as_str()? == "@hienlh/ppm").then(|| v.get("version")?.as_str().map(str::to_owned))?
+    })
 }
 
-/// Whether the install the wait began in has been replaced: the main package names another version, or is gone, in
-/// two readings in a row (an install in progress can leave it missing for a moment). Never for a binary that was not
-/// installed from npm.
+/// Whether the install the wait began in has been replaced: the main package names another version in two readings in
+/// a row. A package that cannot be read (an install in progress removes it for a while) is never a reason, nor is a
+/// binary that was not installed from npm.
 pub(crate) fn install_replaced(at_start: Option<&str>, previous: Option<&str>, now: Option<&str>) -> bool {
-    matches!(at_start, Some(a) if previous != Some(a) && now != Some(a))
+    match (at_start, previous, now) {
+        (Some(a), Some(p), Some(n)) => p == n && n != a,
+        _ => false,
+    }
 }
 
 fn html_page(lines: &[String]) -> String {
@@ -112,6 +126,9 @@ fn exit_wait(home: &Path, why: &str) -> ! {
 pub(crate) async fn hold(home: &Path, opts: &SupervisorOpts, ts_db: &str, ts_schema: i64) -> ! {
     let lines = Arc::new(instructions(ts_db, ts_schema));
     let text = lines.join("\n");
+    if let Err(e) = super::ts_upgrade::forget(home) {
+        write_log_line(home, "WARN", &format!("Cannot remove {}: {e}", super::ts_upgrade::DONE_MARKER));
+    }
     write_log_line(home, "ERROR", &format!("Not starting, waiting: {}", lines[0]));
     eprintln!("✗ {text}");
     let _ = state::write_status(
@@ -180,7 +197,7 @@ pub(crate) async fn hold(home: &Path, opts: &SupervisorOpts, ts_db: &str, ts_sch
                         exit_wait(home, &format!(
                             "The PPM package was replaced ({} → {}): exiting so the new install starts",
                             at_start.as_deref().unwrap_or("?"),
-                            now.as_deref().unwrap_or("removed")
+                            now.as_deref().unwrap_or("?")
                         ));
                     }
                     previous = now;
@@ -221,7 +238,8 @@ mod tests {
     }
 
     #[test]
-    fn the_installed_version_is_read_from_the_main_package_beside_the_platform_package() {
+    fn the_installed_version_is_read_from_the_main_package_in_bun_and_npm_layouts() {
+        // bun: the platform package beside the main one.
         let dir = tempfile::tempdir().unwrap();
         let scope = dir.path().join("node_modules/@hienlh");
         fs::create_dir_all(scope.join("ppm-linux-x64")).unwrap();
@@ -230,19 +248,40 @@ mod tests {
         assert_eq!(installed_main_version(&exe), None);
         fs::write(scope.join("ppm/package.json"), r#"{"name":"@hienlh/ppm","version":"0.28.0-beta.1"}"#).unwrap();
         assert_eq!(installed_main_version(&exe).as_deref(), Some("0.28.0-beta.1"));
+        // bun's own global manifest two levels up is not the main package.
+        fs::write(dir.path().join("package.json"), r#"{"dependencies":{"@hienlh/ppm":"0.28.0"}}"#).unwrap();
+        assert_eq!(installed_main_version(&exe).as_deref(), Some("0.28.0-beta.1"));
+
+        // npm: the platform package nested in the main one.
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("lib/node_modules/@hienlh/ppm");
+        fs::create_dir_all(main.join("node_modules/@hienlh/ppm-linux-x64")).unwrap();
+        let exe = main.join("node_modules/@hienlh/ppm-linux-x64/ppm");
+        assert_eq!(installed_main_version(&exe), None);
+        fs::write(main.join("package.json"), r#"{"name":"@hienlh/ppm","version":"0.28.0"}"#).unwrap();
+        assert_eq!(installed_main_version(&exe).as_deref(), Some("0.28.0"));
+        // npm i -g @hienlh/ppm@0.27 rewrites the main package and drops the nested one: the old path still reads it.
+        fs::remove_dir_all(main.join("node_modules")).unwrap();
+        fs::write(main.join("package.json"), r#"{"name":"@hienlh/ppm","version":"0.27.0"}"#).unwrap();
+        assert_eq!(installed_main_version(&exe).as_deref(), Some("0.27.0"));
+
+        // Another package's manifest is never taken for ours.
+        fs::write(main.join("package.json"), r#"{"name":"other","version":"1.0.0"}"#).unwrap();
+        assert_eq!(installed_main_version(&exe), None);
         assert_eq!(installed_main_version(Path::new("/ppm")), None);
     }
 
     #[test]
-    fn the_install_counts_as_replaced_only_after_two_readings_away_from_the_start() {
+    fn the_install_counts_as_replaced_only_after_two_readings_of_another_version() {
         let v = Some("0.28.0");
         assert!(!install_replaced(v, v, v));
         assert!(!install_replaced(v, v, Some("0.27.0")), "one reading is not enough");
         assert!(!install_replaced(v, v, None), "a package missing for a moment during an install");
         assert!(install_replaced(v, Some("0.27.0"), Some("0.27.0")));
-        assert!(install_replaced(v, None, None), "removed for good");
-        assert!(!install_replaced(v, None, v), "back again");
-        assert!(!install_replaced(None, None, Some("0.27.0")), "not installed from npm: never");
+        assert!(!install_replaced(v, None, None), "unreadable twice is not a new version");
+        assert!(!install_replaced(v, None, Some("0.27.0")), "a reading after a gap is one reading");
+        assert!(!install_replaced(v, Some("0.27.0"), v), "back again");
+        assert!(!install_replaced(None, Some("0.27.0"), Some("0.27.0")), "not installed from npm: never");
     }
 
     #[test]

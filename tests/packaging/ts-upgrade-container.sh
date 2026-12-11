@@ -19,6 +19,12 @@
 #    build as `latest`: the supervisor waits instead of exiting (no restart loop, no import, no tunnel), saying so on
 #    the port and in `ppm status`; then the user follows its two steps as printed (`bun i -g @hienlh/ppm@0.27`, which
 #    ends the wait by itself, then this build and `ppm restart`) and lands here with 0.27's schema imported.
+# F-npm. as F for an npm install: 0.26's `ppm upgrade` would install with bun (B's defect, as old as 0.17.23), so the
+#    user installs this build by hand (`npm i -g @hienlh/ppm@latest`, `ppm restart`, which reports the wait); then
+#    `npm i -g @hienlh/ppm@0.27` ends the wait (the platform package is nested in the main one under npm), and the
+#    start after 0.27 takes over again, stopping 0.27's edge and tunnel.
+# G. as F with no service manager (`ppm start`): the wait ends once 0.27 is installed, the user runs `ppm start`, and
+#    this build's `ppm restart` makes 0.27 hand over to it, which needs the takeover the first start did to run again.
 #
 # A, D and E depend on the stubs scripts/npm-packages.ts puts in the main package (TS_IMPORT_STANDINS): without them the TS
 # supervisor hangs on its way out and nothing answers on the port.
@@ -43,7 +49,7 @@ work=${PPM_T11_WORK:-"$HOME/.cache/ppm-t11"}
 memory=${PPM_T11_MEMORY:-6g}
 image=localhost/ppm-t11-systemd:1
 scenarios=("$@")
-[ ${#scenarios[@]} -gt 0 ] || scenarios=(A C D E F)
+[ ${#scenarios[@]} -gt 0 ] || scenarios=(A C D E F F-npm G)
 fail() { echo "FAIL: $*" >&2; exit 1; }
 [ -x "$binary" ] || fail "no binary: $binary"
 [ -f "$web/index.html" ] || fail "no web UI at $web (set PPM_WEB_DIST)"
@@ -188,7 +194,27 @@ for s in "${scenarios[@]}"; do
       && step t11-too-old expect-rust systemd 90 && step t11-too-old second-restart || fail "scenario F"
     echo "PASS F: $ts_version (schema v$ts_schema) → $rs_version waits instead of looping; bun i -g @hienlh/ppm@0.27 ends the wait, then $rs_version takes over 0.27's data"
     ;;
-  *) fail "unknown scenario $s (A, B, C, D, E or F)" ;;
+  F-npm)
+    prepare_release "$too_old_tag" "$ts_tag"
+    boot t11-too-old-npm
+    step t11-too-old-npm install npm && step t11-too-old-npm setup-027 && step t11-too-old-npm npm-install-next latest \
+      && step t11-too-old-npm ppm-restart-waits && step t11-too-old-npm expect-waiting \
+      && step t11-too-old-npm follow-waiting npm && step t11-too-old-npm ppm-restart \
+      && step t11-too-old-npm expect-rust systemd 90 && step t11-too-old-npm expect-handover \
+      && step t11-too-old-npm second-restart || fail "scenario F-npm"
+    echo "PASS F-npm: npm install of $ts_version → npm i -g @hienlh/ppm@latest + ppm restart waits; npm i -g @hienlh/ppm@0.27 ends the wait, then $rs_version takes over again"
+    ;;
+  G)
+    prepare_release "$too_old_tag" "$ts_tag"
+    boot t11-too-old-manual
+    step t11-too-old-manual install bun && step t11-too-old-manual setup-027-unmanaged \
+      && step t11-too-old-manual upgrade-in-app && step t11-too-old-manual expect-waiting unmanaged \
+      && step t11-too-old-manual follow-waiting bun unmanaged && step t11-too-old-manual ppm-restart \
+      && step t11-too-old-manual expect-rust unmanaged 90 && step t11-too-old-manual expect-handover unmanaged \
+      || fail "scenario G"
+    echo "PASS G: $ts_version from ppm start (no service manager) → waits; 0.27 + ppm start, then ppm restart hands over from 0.27 again"
+    ;;
+  *) fail "unknown scenario $s (A, B, C, D, E, F, F-npm or G)" ;;
   esac
 done
 echo "PASS ts-upgrade-container ${scenarios[*]} ($ts_tag, $old_tag, $too_old_tag → $rs_version, offline, systemd user in a container)"
