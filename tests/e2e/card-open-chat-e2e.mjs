@@ -137,13 +137,32 @@ const openedTab = (pg, text) => pg.locator("[data-tab-item], [data-window-kind]"
 const cardOf = async (title) => waitFor("card " + title, async () =>
   ((await call("GET", "/api/assistant/cards"))[1]?.data?.cards ?? []).find((c) => c.title === title));
 
-/** A message typed into the manager's own chat: the script it carries is what the manager does next. */
-async function managerTurn(pg, script) {
-  await pg.goto(`${base}/project/alpha/chat/claude/${manager}`);
-  const box = pg.locator('textarea[aria-label="Message"]:visible');
-  await box.waitFor({ timeout: 30000 });
-  await box.fill(script);
-  await box.press("Enter");
+/**
+ * A message to the manager's own chat over its socket (no tab: it must not make any tab the user's device): the script
+ * it carries is what the manager does next. Resolves once the server has taken it.
+ */
+async function managerTurn(_pg, script) {
+  await new Promise((ok, no) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/project/alpha/chat/${manager}?providerId=claude&token=${encodeURIComponent(token)}`);
+    const timer = setTimeout(() => { ws.close(); no(Error("the manager chat did not take the message")); }, 30000);
+    let sent = false;
+    ws.onmessage = (e) => {
+      const f = JSON.parse(String(e.data));
+      if (!sent && f.type === "session_state") {
+        sent = true;
+        ws.send(JSON.stringify({ type: "message", clientMessageId: "e2e-" + Date.now(), content: script }));
+      } else if (sent && (f.type === "message_accepted" || f.type === "turn_started")) {
+        clearTimeout(timer);
+        ws.close();
+        ok();
+      } else if (f.type === "error") {
+        clearTimeout(timer);
+        ws.close();
+        no(Error("the manager chat refused the message: " + JSON.stringify(f)));
+      }
+    };
+    ws.onerror = () => { clearTimeout(timer); no(Error("socket")); };
+  });
 }
 /** The user's own words on a waiting decision (the card's "Other"), sent from this very tab. */
 async function replyInSet(pg, title, words, tap = false) {
