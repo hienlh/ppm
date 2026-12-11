@@ -10,7 +10,7 @@ use super::card_images::{write_reply_images, ValidImage, WrittenImage};
 use super::card_store;
 use super::telegram::ports::{self, BoxFut, DeliverWords, Delivered, Image, SendRequest};
 use crate::{api, Server};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -107,6 +107,9 @@ impl Env for Live {
     fn uploads(&self) -> Option<std::path::PathBuf> {
         Some(super::telegram::documents::uploads_dir(&self.s.home))
     }
+    fn answered_from(&self, session_id: &str, client_id: Option<&str>) {
+        self.s.open_for_user.devices.answered_from_tab(&self.s.chats.canonical_of(session_id), client_id, now_ms());
+    }
 }
 
 impl Chats for Live {
@@ -188,6 +191,11 @@ impl ForwardEnv for Live {
         if let Some(p) = ports::get() {
             p.control.user_wrote(session_id);
         }
+    }
+
+    fn note_device(&self, session_id: &str, actor: &super::card_actions::Actor) {
+        let actor = json!({"channel": actor.channel, "clientId": actor.client_id, "telegramChatId": actor.telegram_chat_id});
+        self.s.open_for_user.devices.note_actor(&self.s.chats.canonical_of(session_id), &actor, now_ms());
     }
 
     fn main_session(&self) -> BoxFut<Option<String>> {

@@ -463,8 +463,13 @@ pub async fn socket(
         return Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
     let ws = match upgrade_of(ws) { Ok(w) => w, Err(r) => return r };
+    // The browser tab, the same per-tab id its chat sockets carry: a manager's `open_for_user` reaches the tab the user
+    // answered from (`globalSocketData`). A routing hint, never a credential.
+    let client_id=crate::assistant::open_for_user::client_id_from(raw.as_deref().and_then(|q|q.split('&').find_map(|kv|kv.strip_prefix("clientId="))));
     ws.on_upgrade(move|mut ws|async move{
         let mut events=s.events.subscribe();
+        let (direct_tx,mut direct)=tokio::sync::mpsc::unbounded_channel::<String>();
+        let registered=client_id.clone().map(|id|s.open_for_user.globals.register(id,first_token(raw.as_deref()),direct_tx));
         let mut watch:Option<(String,std::sync::Arc<crate::files::watch::Subscription>)>=None;
         // Logs live tail: this socket's own cursor, polled once a second while it is subscribed.
         let mut tail:Option<crate::logs::live::Tail>=None;
@@ -491,6 +496,8 @@ pub async fn socket(
                 for f in frames { if ws.send(Message::Text(f.into())).await.is_err(){break 'socket;} }
             },
             event=events.recv()=>match event{Ok(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},Err(_)=>break},
+            // A request meant for this tab alone (`sendToGlobalClient`); its token was checked when it was sent.
+            Some(text)=direct.recv(), if registered.is_some() => if ws.send(Message::Text(text.into())).await.is_err(){break;},
             _=tail_tick.tick(), if tail.is_some() => {
                 // `/ws/global` checks its token at upgrade only: check again before every push.
                 if !s.token.is(first_token(raw.as_deref()).as_deref()) { tail=None; continue; }
@@ -500,6 +507,13 @@ pub async fn socket(
             msg=ws.recv()=>match msg{Some(Ok(Message::Text(t)))=>{if let Ok(msg)=serde_json::from_str::<Value>(&t) {
                     match msg["type"].as_str() {
                         Some("presence:input") => s.presence.record(),
+                        // A tab answering a manager's `open_for_user`: settles only a request sent to this very tab, and only
+                        // while its token is still the current one.
+                        Some(crate::assistant::open_for_user::USER_OPEN_RESULT_EVENT) => {
+                            if s.token.is(first_token(raw.as_deref()).as_deref()) || !auth_enabled(&s).await {
+                                s.open_for_user.broker.settle(client_id.as_deref(), &msg);
+                            }
+                        },
                         Some("watch") => {
                             let name=msg["projectName"].as_str().unwrap_or("");
                             if watch.as_ref().map(|(current,_)| current.as_str()) != Some(name) {
@@ -539,6 +553,7 @@ pub async fn socket(
                     }
                 }},Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,_=>()}
         }}
+        if let Some(id)=registered { s.open_for_user.globals.unregister(id); }
     })
 }
 

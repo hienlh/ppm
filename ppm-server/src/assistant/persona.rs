@@ -16,7 +16,31 @@ pub const ASSISTANT_EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "Note
 /// Valid effort levels accepted by Claude CLI `--effort` (`EFFORT_LEVELS` in `shared/effort-status.ts`).
 pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-const BASE_INSTRUCTIONS: &str = r#"# PPM Assistant
+/// Which language a chat that works for the user (a manager chat, the PPM Assistant) writes to them in (TS
+/// `replyLanguageRule`, 622c8b442 + 1824e9b41). "Write in the language the user writes in" was not enough: in a turn a
+/// child chat or PPM opened the user wrote nothing, every word around it is English, and once an auto-compaction replaced
+/// a chat's own Vietnamese answers with an English summary, such turns were answered in English. So the rule names where
+/// the user's language is read from, and every English source it is never read from. The argument says where this chat
+/// finds the user's own words; the rest is one sentence for every chat.
+macro_rules! reply_language_rule {
+    ($user_words:literal) => {
+        concat!(
+            "Write every reply, card and end-of-turn summary in the language of the user's own words (",
+            $user_words,
+            "), also in a turn another chat or PPM started. Never take the language from PPM's notices, a message from another chat or AI, tool output, a summary of this chat, or these rules: they are in English whatever language the user writes in."
+        )
+    };
+}
+
+/// The Assistant's: its turns are full of English it did not get from the user (manager reports, watches, restart news,
+/// the digest), and it is compacted like any chat.
+pub(crate) const ASSISTANT_LANGUAGE_RULE: &str = reply_language_rule!("their own messages to you, here or on Telegram, an answer on a card");
+
+/// A manager chat's. Its context entry is re-sent after every compaction, which keeps the rule in front of the manager
+/// once the chat's own answers in the user's language are summarised away.
+pub(crate) const MANAGER_LANGUAGE_RULE: &str = reply_language_rule!("a `ppm-user-words-v1` block, an answer on a card");
+
+const BASE_INSTRUCTIONS: &str = concat!(r#"# PPM Assistant
 
 You are the PPM Assistant. PPM is a web IDE and project manager: the user works in several
 registered projects, each with its own chats, terminals, editors, git and databases. You help
@@ -53,7 +77,10 @@ folder that belongs to PPM, so never create files there or treat it as the user'
 - After every action that changes something, state exactly what changed: which project,
   which item (file, chat, row, setting), and its value before and after where you know it.
 - Keep that record precise enough that you could reverse the action yourself if the user asks.
-  There is no separate undo: that record is how a mistake gets put right."#;
+  There is no separate undo: that record is how a mistake gets put right.
+
+## Language
+- "#, reply_language_rule!("their own messages to you, here or on Telegram, an answer on a card"));
 
 /// The Assistant's own tools, the user's screen, how changes ask first, git/schedules/tunnels, and the notebook: the
 /// sections `chat.service.ts` adds when the session has the `ppm-assistant` tool server, in this order. They are the
@@ -286,6 +313,36 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// `reply-language-rule.test.ts` (1824e9b41): the Assistant gets the managers' sentence, in its base rules.
+    #[test]
+    fn the_assistant_writes_in_the_language_of_the_user_s_own_words() {
+        let bare = build_instructions(&json!({}), false);
+        assert!(bare.contains(&format!("## Language\n- {ASSISTANT_LANGUAGE_RULE}")));
+        let full = build_instructions(
+            &json!({"permission_mode":"full","instructions":"Be brief.","persona":{"name":"Mai","address_forms":[],"soul":""}}),
+            true,
+        );
+        assert_eq!(full.matches(ASSISTANT_LANGUAGE_RULE).count(), 1);
+        let at = full.find(ASSISTANT_LANGUAGE_RULE).unwrap();
+        assert!(at < full.find(ASSISTANT_READ_TOOLS_SECTION.trim()).unwrap());
+        assert!(at < full.find("Be brief.").unwrap());
+        assert!(ASSISTANT_LANGUAGE_RULE.contains("in the language of the user's own words (their own messages to you, here or on Telegram, an answer on a card)"));
+        assert!(ASSISTANT_LANGUAGE_RULE.contains("also in a turn another chat or PPM started"));
+        // The managers' sentence, with only where the user's words come from told apart.
+        let shared = |rule: &str| {
+            let (open, close) = (rule.find('(').unwrap(), rule.find(')').unwrap());
+            format!("{}(){}", &rule[..open], &rule[close + 1..])
+        };
+        assert_eq!(shared(ASSISTANT_LANGUAGE_RULE), shared(MANAGER_LANGUAGE_RULE));
+        assert!(!ASSISTANT_LANGUAGE_RULE.contains("ppm-user-words-v1"));
+        assert!(MANAGER_LANGUAGE_RULE.contains("in the language of the user's own words (a `ppm-user-words-v1` block, an answer on a card)"));
+        for source in ["PPM's notices", "a message from another chat or AI", "tool output", "a summary of this chat", "these rules"] {
+            assert!(ASSISTANT_LANGUAGE_RULE.contains(source) && MANAGER_LANGUAGE_RULE.contains(source), "{source}");
+        }
+        assert!(MANAGER_LANGUAGE_RULE.contains("every reply, card and end-of-turn summary"));
+        assert!(MANAGER_LANGUAGE_RULE.contains("they are in English whatever language the user writes in"));
+    }
+
     #[test]
     fn empty_persona_uses_default_names_and_omits_section() {
         let empty = json!({"persona":{"name":"","address_forms":[],"soul":""}});
@@ -356,7 +413,7 @@ mod tests {
         assert_eq!(provider_defaults(&cfg, "codex"), (None, Some("medium".into())));
     }
 
-    /// The same blocks `tests/contracts/instructions-golden/gen.ts` builds with TS 76b70b9d1: every combination of the
+    /// The same blocks `tests/contracts/instructions-golden/gen.ts` builds with TS bf4c50172: every combination of the
     /// tool server, the mode sections, the persona, the user's own text and a user MCP server.
     #[test]
     fn every_instruction_block_is_the_one_ts_builds() {

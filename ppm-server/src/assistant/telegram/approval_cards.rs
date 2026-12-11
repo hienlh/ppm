@@ -719,10 +719,14 @@ impl ApprovalCards {
             (s.chat_id.clone(), s.request_id.clone(), s.session_id.clone(), s.group.clone())
         };
         let control = (self.0.deps.control)();
-        let result = match control {
+        let result = match &control {
             Some(c) => c.answer_approval(&session, &request, answer, "telegram").await,
             None => None,
         };
+        // Answered from this Telegram chat: a manager's `open_for_user` sends its link here.
+        if let (Some("answered"), Some(c)) = (result.as_deref(), &control) {
+            c.note_device(&session, &serde_json::json!({"channel":"telegram","telegramChatId":chat}));
+        }
         match result.as_deref() {
             Some("answered") => {
                 self.0.deps.codes.drop_group(&group);

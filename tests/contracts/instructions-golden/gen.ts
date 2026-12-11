@@ -1,7 +1,10 @@
 // Prints the byte length and sha256 of every Assistant instruction block TS builds, for `variants.json`.
-// Run it inside a checkout of the reference (src/ of TS 76b70b9d1), with a scratch PPM_HOME:
-//   git -C ~/Projects/ppm archive 76b70b9d1 src/services/assistant src/shared | tar -x -C <dir>
+// Run it inside a checkout of the reference (src/ of TS bf4c50172), with a scratch PPM_HOME:
+//   git -C ~/Projects/ppm archive bf4c50172 src/services/assistant src/shared | tar -x -C <dir>
 //   cp gen.ts <dir>/ && cd <dir> && PPM_HOME=$(mktemp -d) bun gen.ts > variants.json
+// Then, until batch G (Console Host) is ported, delete from <dir>/src/services/assistant/assistant-instructions-ops.ts
+// the bullet f04c72f11 added ("- Asked for the Remote Desktop link …", up to "- PPM's own settings and data"), and
+// run gen.ts on that: ppm-rs has no `ppm_status` → `remoteDesktop` yet, so it does not tell the Assistant about it.
 // The Rust test (`persona::tests::every_instruction_block_is_the_one_ts_builds`) builds the same variants from the
 // same settings and compares length and hash.
 import { createHash } from "node:crypto";

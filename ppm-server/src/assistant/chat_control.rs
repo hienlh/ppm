@@ -197,6 +197,9 @@ impl ChatControl for Control {
         self.0.collab_send_guards.user_wrote(&self.0, &[session_id, &canonical]);
         crate::tasks::wake_budget::on_user_wrote(&self.0, &[session_id, &canonical]);
     }
+    fn note_device(&self, session_id: &str, actor: &Value) {
+        self.0.open_for_user.devices.note_actor(&self.0.chats.canonical_of(session_id), actor, crate::notifications::now_ms());
+    }
     fn answer_approval(
         &self,
         session_id: &str,

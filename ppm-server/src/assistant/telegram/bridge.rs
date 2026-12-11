@@ -596,7 +596,9 @@ impl Bridge {
                     Some(Arc::new(move |card: &Value| {
                         let has_tasks = card["payload"]["tasks"].as_array().is_some_and(|a| !a.is_empty());
                         let has_changes = card["payload"]["taskChanges"].as_array().is_some_and(|a| !a.is_empty());
-                        if !has_tasks && !has_changes {
+                        // A report that may name the chat doing its work (`openChat`) is worked out from the database too.
+                        let may_open_chat = card["kind"].as_str().is_some_and(|k| crate::assistant::card_open_chat::OPEN_CHAT_CARD_KINDS.contains(&k));
+                        if !has_tasks && !has_changes && !may_open_chat {
                             return None;
                         }
                         let db = crate::storage::open_known(&ts.home, Some(ts.db_id)).ok()?;
@@ -956,6 +958,34 @@ pub fn refresh_commands() {
             let _ = client.set_my_commands(&bot_commands(backend.org_enabled())).await;
         });
     }
+}
+
+/// A manager's `open_for_user` when the user answered it from Telegram (TS `sendLink`): one message with the link, a
+/// button when the address is public https, else in the text. False when the bot is not running or that chat is not
+/// connected, so nothing was queued.
+pub async fn send_link(s: &Server, chat_id: &str, label: &str, url: &str) -> bool {
+    let queue = BRIDGE.run.lock().unwrap().as_ref().map(|r| r.queue.clone());
+    let Some(queue) = queue else { return false };
+    let id = chat_id.to_owned();
+    if !api::db(s.clone(), move |db| Ok(super::access::can_send_to(db, &id)?)).await.unwrap_or(false) {
+        return false;
+    }
+    let link = super::followup_format::place_link(url, label);
+    let bold = format!("<b>{}</b>", notifications::format::escape_html(label));
+    let message = match link.button {
+        Some((text, href)) => super::send_queue::Message {
+            html: bold.clone(),
+            markup: Some(serde_json::json!({"inline_keyboard": [[{"text": text, "url": href}]]})),
+            // Telegram refuses some URL buttons: the link still reaches the chat in the text.
+            fallback_html: Some(format!("{bold}\n{}", notifications::format::escape_html(url))),
+            reply_to: None,
+        },
+        None => super::send_queue::Message { html: link.inline.unwrap_or(bold), markup: None, fallback_html: None, reply_to: None },
+    };
+    let mut opts = super::send_queue::SendTaskOptions::new("open for user");
+    opts.resend_once = false;
+    queue.enqueue(chat_id, super::send_queue::send_message_task(&queue, chat_id, message, opts));
+    true
 }
 
 /// The pinned card desk's switch moved (Settings, or the feature's question): applied now.

@@ -96,6 +96,8 @@ pub(crate) mod card_notes;
 pub(crate) mod card_lookup;
 pub(crate) mod report_args;
 pub(crate) mod report_tools;
+pub(crate) mod open_for_user;
+pub(crate) mod card_open_chat;
 pub(crate) mod quiet_hours;
 pub(crate) mod sessions;
 pub(crate) mod managers;
