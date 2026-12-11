@@ -46,7 +46,10 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
   cost_usd              REAL,
   error                 TEXT,
   started_at            TEXT NOT NULL DEFAULT (datetime('now')),
-  ended_at              TEXT
+  ended_at              TEXT,
+  -- Which turn of its chat the run was (`turn_started`'s id, TS migration 90), so the Schedules window can open the
+  -- run where it is in the chat. Older runs and script ticks keep NULL.
+  turn_id               TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_schedule_runs_sched ON schedule_runs(schedule_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_schedule_runs_status ON schedule_runs(status);

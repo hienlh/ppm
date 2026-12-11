@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5; // 5: `schedule_runs.turn_id` (TS migration 90)
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -516,6 +516,9 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     }
     db.execute_batch(include_str!("group_chat/schema.sql"))?;
     db.execute_batch(include_str!("schedules/schema.sql"))?;
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('schedule_runs') WHERE name='turn_id')", [], |r| r.get::<_, bool>(0))? {
+        db.execute("ALTER TABLE schedule_runs ADD COLUMN turn_id TEXT", [])?;
+    }
     // TS `setSessionThinking` upserts for any id, with no chat row required: the first build of this table
     // referenced `chat_sessions`, so a database created then is rebuilt without that reference (ppm/31).
     if db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('chat_thinking_budgets'))", [], |r| r.get::<_, bool>(0))? {
@@ -536,6 +539,27 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_version_4_database_gains_the_schedule_runs_turn_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let has_turn = |c: &rusqlite::Connection| -> bool {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('schedule_runs') WHERE name='turn_id')", [], |r| r.get(0)).unwrap()
+        };
+        let path = {
+            let db = super::open(dir.path()).unwrap().detach();
+            assert!(has_turn(&db));
+            db.execute_batch("ALTER TABLE schedule_runs DROP COLUMN turn_id; PRAGMA user_version = 4;").unwrap();
+            assert!(!has_turn(&db));
+            db.path().map(std::path::PathBuf::from).unwrap()
+        };
+        let db = rusqlite::Connection::open(&path).unwrap();
+        assert!(!has_turn(&db));
+        drop(db);
+        let db = super::open(dir.path()).unwrap().detach();
+        assert!(has_turn(&db), "a database from before version 5 gets the column at its next open");
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), super::SCHEMA_VERSION);
+    }
 
     #[test]
     fn ppm_home_is_always_the_folder_a_run_uses_and_ppm_rs_home_wins_over_it() {

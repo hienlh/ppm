@@ -211,6 +211,10 @@ pub fn overviews(db: &Connection, home: &Path, live: &Live, rows: Vec<Value>) ->
         }
         if let Some(owner) = row["created_by_session_id"].as_str().filter(|o| !o.is_empty()) {
             v.insert("owner_title".into(), json!(title(owner)));
+            // An owner may be a Codex chat of a schedule saved under the default provider, or the Assistant chat that
+            // proposed it, and either opens wrongly as the schedule's own provider in its project (TS f383e6933).
+            v.insert("owner_provider_id".into(), json!(owner_provider(db, owner)));
+            v.insert("owner_is_assistant".into(), json!(crate::collab::is_assistant_session(db, owner).unwrap_or(false)));
         }
         let key = folder_key(row["project_path"].as_str().unwrap_or(""));
         let project = projects.iter().find(|(_, p)| folder_key(p) == key).map(|(n, _)| n.clone());
@@ -225,6 +229,13 @@ pub fn overviews(db: &Connection, home: &Path, live: &Live, rows: Vec<Value>) ->
 }
 
 /// `secretKeys`: the keys of the secrets saved; none when they cannot be read with this PPM's key.
+/// The provider a chat runs on (`getSessionProvider`), or `None` when PPM has no row for it.
+fn owner_provider(db: &Connection, id: &str) -> Option<&'static str> {
+    let row = crate::basic::sessions::row_of_provider_id(db, id).unwrap_or_else(|| id.to_owned());
+    let known: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1)", [&row], |r| r.get(0)).unwrap_or(false);
+    known.then(|| crate::basic::sessions::row_provider(db, &row))
+}
+
 pub fn secret_keys(home: &Path, row: &Value) -> Value {
     let keys = secrets::read(home, row["secrets_enc"].as_str()).map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
     json!(keys)
@@ -275,7 +286,7 @@ pub fn resolve_project(db: &Connection, name_or_path: &str) -> Option<(String, S
 pub fn plain_view(db: &Connection, home: &Path, live: &Live, row: Value) -> rusqlite::Result<Value> {
     let mut v = overviews(db, home, live, vec![row])?.remove(0);
     if let Some(o) = v.as_object_mut() {
-        for k in ["last_run", "project_name", "effective_permission_mode", "next_fires", "task", "target_title", "owner_title"] {
+        for k in ["last_run", "project_name", "effective_permission_mode", "next_fires", "task", "target_title", "owner_title", "owner_provider_id", "owner_is_assistant"] {
             o.remove(k);
         }
     }
@@ -301,6 +312,17 @@ mod tests {
     fn effective(db: &Connection, chats: Option<HashMap<String, ChatTargetState>>, row: &Value) -> Value {
         let live = Live { chats, ..Default::default() };
         Modes::new(db, &live).effective(row)
+    }
+
+    #[test]
+    fn an_owner_opens_on_its_own_provider_and_unknown_chats_name_none() {
+        let (_dir, db) = db();
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('x1','demo','Codex','2026-12-02T00:00:00.000Z')", []).unwrap();
+        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('x1','thread-x1')", []).unwrap();
+        assert_eq!(owner_provider(&db, "c1"), Some("claude"));
+        assert_eq!(owner_provider(&db, "x1"), Some("codex"));
+        assert_eq!(owner_provider(&db, "thread-x1"), Some("codex"), "a Codex thread id names its chat");
+        assert_eq!(owner_provider(&db, "nobody"), None);
     }
 
     #[test]
