@@ -141,8 +141,8 @@ pub(super) fn children(
         }
         counts[*parent] = json!(children.len());
         for (original, id) in children.into_iter().take(20) {
-            let provider = crate::basic::sessions::row_provider(db, &original);
-            let mut child = info(db, s, name, &id, provider)?;
+            let provider = crate::basic::sessions::recorded_provider(db, &original)?;
+            let mut child = info(db, s, name, &id, &provider)?;
             child["parentSessionId"] = json!(parent);
             rows.push(child);
         }

@@ -224,7 +224,7 @@ pub(super) fn resolve_chat_session(
                 project: r.get(2)?,
                 project_path: r.get(3)?,
                 title: r.get(4)?,
-                provider_id: crate::basic::sessions::row_provider(db, &r.get::<_, String>(5)?).to_owned(),
+                provider_id: crate::basic::sessions::recorded_provider(db, &r.get::<_, String>(5)?)?,
                 is_design: r.get(6)?,
             })
         },

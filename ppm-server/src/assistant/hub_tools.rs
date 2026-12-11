@@ -286,7 +286,7 @@ fn recorded_meta_in_db(db: &Connection, ids: &[String]) -> HashMap<String, ChatM
             .ok()
             .flatten();
         let (project, provider_id) = match row {
-            Some((row, proj)) => (proj, Some(crate::basic::sessions::row_provider(db, &row).to_owned())),
+            Some((row, proj)) => (proj, crate::basic::sessions::recorded_provider(db, &row).ok()),
             None => (None, None),
         };
         let title = watched_chat_title_in_db(db, id);

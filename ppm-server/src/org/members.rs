@@ -252,7 +252,7 @@ async fn create(s: Server, b: Value, new_chat: bool) -> Result<(StatusCode, Json
             if owner=="__assistant__"{return Err(api::bad("A PPM Assistant session cannot be an agent"));}
             if design{return Err(api::bad("A design chat cannot be an agent"));}
             if owner!=name{return Err(api::bad(format!("That chat belongs to another project, not {name}")));}
-            let id=canonical(&tx,sid)?;let provider=crate::basic::sessions::row_provider(&tx,&id).to_string();(id,provider)
+            let id=canonical(&tx,sid)?;let provider=crate::basic::sessions::recorded_provider(&tx,&id)?;(id,provider)
         };
         if row(&tx,&id).is_ok(){return Err(conflict("That chat is already an agent"));}
         capacity(&tx,&key,&name)?;

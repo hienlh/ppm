@@ -253,10 +253,11 @@ fn load_metadata(c: &Connection, ids: &[String]) -> rusqlite::Result<HashMap<Str
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
-            // The third column is the row id: the provider is `row_provider`'s to say.
+            // The third column is the row id: the provider is the one PPM recorded for it, as recorded.
             .map(|(project, title, row): (Option<String>, Option<String>, Option<String>)| {
-                (project, title, row.map(|row| super::sessions::row_provider(c, &row).to_owned()))
-            });
+                row.map(|row| super::sessions::recorded_provider(c, &row)).transpose().map(|provider| (project, title, provider))
+            })
+            .transpose()?;
 
         let via_provider = if direct.is_none() {
             super::sessions::row_of_provider_id(c, id).and_then(|orig_id| {
@@ -278,8 +279,9 @@ fn load_metadata(c: &Connection, ids: &[String]) -> rusqlite::Result<HashMap<Str
                 .optional()
                 .ok()
                 .flatten()
-                .map(|(orig, project, title, row): (String, Option<String>, Option<String>, Option<String>)| {
-                    (orig, project, title, row.map(|row| super::sessions::row_provider(c, &row).to_owned()))
+                .and_then(|(orig, project, title, row): (String, Option<String>, Option<String>, Option<String>)| {
+                    let provider = row.map(|row| super::sessions::recorded_provider(c, &row)).transpose().ok()?;
+                    Some((orig, project, title, provider))
                 })
             })
         } else {

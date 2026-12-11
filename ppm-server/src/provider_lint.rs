@@ -41,7 +41,7 @@
 //! - a `== "codex"` through a variable whose name has no `provider`/`prov` in it (`id == "codex"`);
 //! - `provider-two-way-compare` exempts the whole function once it names antigravity, cursor or mock anywhere,
 //!   so a function that handles a third provider in one branch and falls back to Claude in another passes.
-//! The test code and the `row_provider` body are exempt.
+//! The test code and the bodies of `row_provider` and `recorded_provider` (the tables it reads) are exempt.
 //!
 //! Allowing one site: `// provider-lint: allow(<reason>)` at the end of the line the site starts on, or alone on
 //! the line just above it (for a site inside a multi-line SQL string). The reason must not be empty. Use it for a
@@ -62,7 +62,8 @@ use std::sync::OnceLock;
 
 const MARKERS: &str = "codex_sessions|antigravity_sessions|cursor_sessions|other_chat_providers";
 /// The one function that may infer a provider from the tables.
-const SANCTIONED: (&str, &str) = ("basic/sessions.rs", "row_provider");
+/// `recorded_provider` reads the tables; `row_provider` is that answer as a name this build knows.
+const SANCTIONED: (&str, &[&str]) = ("basic/sessions.rs", &["row_provider", "recorded_provider"]);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Hit {
@@ -298,7 +299,7 @@ fn strip_exempt(rel: &str, raw: &mut String, shape: &mut String) {
         pos = z.max(end);
     }
     if rel == SANCTIONED.0 {
-        for f in functions(shape).into_iter().filter(|f| f.name == SANCTIONED.1) {
+        for f in functions(shape).into_iter().filter(|f| SANCTIONED.1.contains(&f.name.as_str())) {
             blank_range(raw, f.start, f.end);
             blank_range(shape, f.start, f.end);
         }
@@ -788,6 +789,9 @@ mod tests {
         let body = r#"pub(crate) fn row_provider(c:&C,row:&str)->&'static str{ q("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1)"); "claude" }"#;
         assert!(patterns("basic/sessions.rs", body).is_empty());
         assert_eq!(patterns("basic/other.rs", body), ["sql-marker-exists"]);
+        let recorded = r#"pub(crate) fn recorded_provider(c:&C,row:&str)->R<String>{ q("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1)"); }"#;
+        assert!(patterns("basic/sessions.rs", recorded).is_empty());
+        assert_eq!(patterns("basic/other.rs", recorded), ["sql-marker-exists"]);
         let sibling = format!("{body}\nfn row_id(c:&C){{ q(\"SELECT EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?1)\"); }}");
         assert_eq!(patterns("basic/sessions.rs", &sibling), ["sql-marker-exists"]);
     }

@@ -3860,9 +3860,10 @@ async fn open_session_inner(s:Server,project:String,session:String,requested:Pro
         let canonical_cur:Option<String>=db.query_row("SELECT id FROM cursor_sessions WHERE cli_id=?",[&session],|r|r.get(0)).optional()?;
         let session=canonical_codex.or(canonical_ag).or(canonical_cur).unwrap_or(session);
         // The provider PPM recorded for this chat (`row_provider` is the one door that infers it from the tables).
-        let kind=crate::basic::sessions::row_provider(db,&session);
-        if kind=="mock" {
-            return Err(api::bad(format!("Chat transport for provider \"{kind}\" is unavailable")));
+        let recorded=crate::basic::sessions::recorded_provider(db,&session)?;
+        let kind=crate::basic::sessions::known_provider(&recorded);
+        if !matches!(kind,"claude"|"codex"|"antigravity"|"cursor") {
+            return Err(api::bad(format!("Chat transport for provider \"{recorded}\" is unavailable")));
         }
         let assistant=db.query_row("SELECT provider,title FROM assistant_sessions WHERE id=?",[&session],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
         // `__internal__` is no project to every door but the folder opener (`chat::internal`); there the row must be internal.
