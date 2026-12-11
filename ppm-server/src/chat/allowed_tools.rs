@@ -79,7 +79,7 @@ pub(crate) const CLAUDE_DB_TOOLS: [&str; 3] = [
 ];
 
 /// Exact 34 `SESSION_SERVER_TOOLS` on `ppm-sessions` (pin `76b70b9d1`).
-pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 34] = [
+pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 35] = [
     // SESSION_COLLAB_TOOLS (4)
     "mcp__ppm-sessions__create_session",
     "mcp__ppm-sessions__send_to_session",
@@ -95,6 +95,8 @@ pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 34] = [
     // REPORT_TO_ASSISTANT_TOOL + CARD_TOOLS (2)
     "mcp__ppm-sessions__report_to_assistant",
     "mcp__ppm-sessions__report_withdraw",
+    // OPEN_FOR_USER_TOOLS (1)
+    "mcp__ppm-sessions__open_for_user",
     // VAULT_TOOLS (3)
     "mcp__ppm-sessions__vault_list",
     "mcp__ppm-sessions__vault_read",
