@@ -84,7 +84,6 @@ import type { Session, SessionInfo } from "../../../types/chat";
 import { specsApi, specStartBody, specStartFromMetadata, type SpecStartChoice } from "@/lib/api-specs";
 import { SPEC_PANE_EVENT, takeSpecPaneRequest } from "@/lib/open-spec-chat";
 import { useSessionSpec, useSpec } from "@/hooks/use-spec";
-import { useIsMobile } from "@/hooks/use-is-mobile";
 import { SpecWorkflowChip, SpecWorkflowContext, SpecWorkflowMenuSection, type SpecWorkflowState } from "@/components/spec/spec-workflow";
 import { SpecPane } from "@/components/spec/spec-pane";
 

@@ -2026,6 +2026,7 @@ export function useChat(
     send(JSON.stringify({ type: "queue_send_now" }));
   }, [send]);
   const clearTakenBack = useCallback(() => setTakenBack(null), []);
+  /**
    * The mode picker's choice, sent at once: the chat takes it now, a running turn included, rather
    * than with the next message. A socket that is down drops it, and the next message carries the
    * mode as before.

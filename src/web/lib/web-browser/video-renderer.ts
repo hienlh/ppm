@@ -103,7 +103,7 @@ export class VideoRenderer {
     // A frame acks its own unit and any older one that gave no picture, so a unit the decoder
     // dropped cannot leave every later ack one behind.
     const done: number[] = [];
-    while (this.pending.length && this.pending[0].ts <= frame.timestamp) done.push(this.pending.shift()!.seq);
+    while (this.pending.length && this.pending[0]!.ts <= frame.timestamp) done.push(this.pending.shift()!.seq);
     const canvas = this.canvas;
     if (canvas) {
       if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
