@@ -163,6 +163,16 @@ export const CARD_OPTION_DESCRIPTION_MAX = 300;
 /** A choice's id: short, lower-case, safe to show and to put in a message as it is. */
 export const CARD_OPTION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
+/** One chat an MCP sign-in card stands for, as PPM recorded it when the chat lost the server. */
+export interface McpSignInChat {
+  sessionId: string;
+  projectName: string | null;
+  /** Where the chat runs: the folder whose MCP configuration says whether it still has the server. */
+  projectPath?: string;
+  title?: string;
+  providerId?: string;
+}
+
 /** A draft message a manager asks the user to approve sending. */
 export interface CardDraft {
   to: string;
@@ -254,6 +264,12 @@ export interface AssistantCardPayload {
   design?: { slug: string };
   /** An MCP sign-in card (`answerInPpm: "mcp_sign_in"`): the server that needs signing in to. */
   mcpServer?: string;
+  /**
+   * An MCP sign-in card: every chat that called the server and lost it, in the order they did. One
+   * card per server stands for all of them. Absent on a card made before it existed, which stands
+   * for its own `sessionId` only (`mcpSignInChats`).
+   */
+  mcpChats?: McpSignInChat[];
   /**
    * Approval cards: what "approve this kind next time" would remember, and whether the card
    * suggests it (the user approved the same kind by hand often enough). Worked out by PPM.

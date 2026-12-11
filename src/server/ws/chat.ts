@@ -40,7 +40,8 @@ import {
   type BackgroundTaskState,
 } from "./chat-background-tasks.ts";
 import { cacheReleaseDelayMs, selectWarmIdleEvictions } from "../../services/subprocess-retention.ts";
-import { connectedServerNames, needsAuthServerNames, serversThatLostSignIn } from "../../services/mcp-oauth/mcp-oauth-redirect.ts";
+import { connectedServerNames, needsAuthServerNames } from "../../services/mcp-oauth/mcp-oauth-redirect.ts";
+import { confirmMcpSignInRefusal, mcpBlockedServers } from "./chat-mcp-blocked-calls.ts";
 import { mcpStatusEvent, registerMcpSignInSync } from "./chat-mcp-sign-in-sync.ts";
 import { refreshEffortStatus, sessionEffortStatus } from "./chat-effort-status.ts";
 import type { EffortStatus } from "../../shared/effort-status.ts";
@@ -407,8 +408,12 @@ export interface SessionEntry extends BackgroundTaskState {
   compactStatus?: "compacting" | null;
   /** MCP servers the subprocess reported as `needs-auth` at init — drives the chat's sign-in bar */
   mcpNeedsAuth?: string[];
-  /** MCP servers connected at the last init: one that needs a sign-in at the next has lost it mid-session. */
+  /** MCP servers connected at the last init: whose call coming back unauthorized names the server. */
   mcpConnected?: string[];
+  /** MCP calls waiting for their result, and the servers already told about (`chat-mcp-blocked-calls.ts`). */
+  mcpCallsInFlight?: Map<string, string>;
+  mcpSignInNoticed?: Set<string>;
+  mcpSignInChecked?: Set<string>;
   /** What the subprocess said at the last turn's start about the effort it sends — see chat-effort-status.ts */
   effortStatus?: EffortStatus;
   /** toolUseIds of Bash/Agent calls launched with run_in_background — their spy outlives the tool_result */
@@ -978,6 +983,25 @@ registerMemoryGauge("chat.clients", () => {
   for (const e of activeSessions.values()) n += e.clients.size;
   return n;
 });
+
+/**
+ * A call to `server` came back with an error that reads like an expired or revoked sign-in. The
+ * chat's CLI reconnects the server and says what it is now; only `needs-auth` is a lost sign-in:
+ * the chat's bar then lists the server and the Assistant gets its notice. Anything else (a wrong
+ * database password, a fetched page's 401, no live CLI) is left alone.
+ */
+async function confirmMcpSignInLost(sessionId: string, entry: SessionEntry, server: string): Promise<void> {
+  let status: string | null = null;
+  try {
+    const provider = providerRegistry.get(entry.providerId) as { reconnectMcpServer?: (s: string, n: string) => Promise<string | null> } | undefined;
+    status = (await provider?.reconnectMcpServer?.(sessionId, server)) ?? null;
+  } catch { /* unknown: nothing to tell */ }
+  if (status !== "needs-auth" || activeSessions.get(sessionId) !== entry) return;
+  if (!(entry.mcpNeedsAuth ??= []).includes(server)) entry.mcpNeedsAuth.push(server);
+  broadcast(sessionId, mcpStatusEvent(entry.mcpNeedsAuth));
+  const servers = confirmMcpSignInRefusal(entry, server);
+  if (servers.length) chatLifecycle.emit("mcp_sign_in_needed", { sessionId, servers, ...cardPlace(entry) });
+}
 
 registerMcpSignInSync({
   sessions: () => activeSessions.entries(),
@@ -2162,6 +2186,14 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
         continue;
       }
 
+      // A call (the chat's or a subagent's) refused for want of an MCP sign-in: the only time PPM says so.
+      if (evType === "tool_use" || evType === "tool_result") {
+        const { refused, suspect } = mcpBlockedServers(entry, ev);
+        if (refused.length) chatLifecycle.emit("mcp_sign_in_needed", { sessionId, servers: refused, ...cardPlace(entry) });
+        // Words that only look like a lost sign-in: the chat's CLI says whether it really is one.
+        for (const server of suspect) void confirmMcpSignInLost(sessionId, entry, server);
+      }
+
       // Child streams can outlive the root turn. Their content and terminal
       // events belong to the Agent card, never to the root turn's lifecycle.
       if (ev.parentToolUseId) {
@@ -2213,9 +2245,9 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
           if (Array.isArray(ev.mcpServers)) {
             entry.mcpNeedsAuth = needsAuthServerNames(ev.mcpServers);
             broadcast(sessionId, mcpStatusEvent(entry.mcpNeedsAuth));
-            const lost = serversThatLostSignIn(entry.mcpConnected, entry.mcpNeedsAuth);
+            // No notice here: a server needing a sign-in is the bar's to show until a call to it is
+            // refused (`mcpBlockedServers`). Signing in never waits on the user.
             entry.mcpConnected = connectedServerNames(ev.mcpServers);
-            if (lost.length) chatLifecycle.emit("mcp_sign_in_needed", { sessionId, servers: lost, ...cardPlace(entry) });
           }
           // Not awaited: the turn goes on while the CLI answers.
           void refreshEffortStatus({

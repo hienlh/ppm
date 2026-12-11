@@ -51,9 +51,10 @@ export interface ChatLifecycleEvents {
     projectName: string; providerId: string; projectPath?: string;
   };
   /**
-   * MCP servers that were working in this chat and now need a sign-in (they stopped answering
-   * mid-session). A server that already needed one when the chat started is not told: it is the
-   * chat's sign-in bar's to show.
+   * The chat called a tool of these MCP servers and was refused for want of a sign-in: the server
+   * reported `needs-auth`, or the call came back unauthorized. A server that is only configured,
+   * and never called, is not told: it is the chat's sign-in bar's to show. Told once per server per
+   * chat while PPM runs.
    */
   mcp_sign_in_needed: { sessionId: string; servers: string[]; projectName: string; providerId: string; projectPath?: string };
   /**

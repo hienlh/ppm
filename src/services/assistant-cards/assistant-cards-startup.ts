@@ -29,6 +29,8 @@ import { startCardDelivery } from "./card-delivery.ts";
 import { startCardReplyFollowups } from "./card-reply-followup.ts";
 import { startTaskWordsFollowups } from "./task-words-followup.ts";
 import { startCardAnswerNotes } from "./card-answer-notes-listener.ts";
+import { closeLegacyMcpSignInCards, startMcpSignInCardSweep } from "./mcp-sign-in-card-sweep-schedule.ts";
+import { isMcpSignInCard, MCP_SIGN_IN_NOTICE_KIND } from "../../shared/mcp-sign-in-card.ts";
 import { repliesBeingAnswered } from "./replies-being-answered.ts";
 import { createManagerSignals, type ManagerSignals } from "./manager-signals.ts";
 import { setManagerAskedHook } from "./manager-reply-expectations.ts";
@@ -100,6 +102,7 @@ export function startAssistantCards(): void {
     // A vault value the turn read never reaches the card store, its broadcast or a backup.
     scrub: (value, sessionId) => turnSecretScrubber.scrubIn(value, sessionId),
     openRequestCard: findOpenRequestCard,
+    openMcpSignInCard: (server) => findOpenCardsBy(MCP_SIGN_IN_NOTICE_KIND, "mcpServer", server)[0] ?? null,
     reportsSince: (sessionId, kinds, since) => countSessionCardsSince([sessionId], kinds, since),
     lateReply: (reply) => lateReplies.add(reply),
     // Started before the follow-ups below, so a turn's reply is still known when it ends.
@@ -123,10 +126,11 @@ export function startAssistantCards(): void {
       const main = mainSessionId();
       if (change === "created" && main) assistantWakeQueue.schedule(main);
     }),
-    // A server signed in to from any screen: every chat's card asking for that sign-in is settled.
+    // A server signed in to from any screen: every notice about that sign-in is settled.
     mcpOAuthFlows.onAuthorized((server) => {
       try {
-        for (const row of findOpenCardsBy("approval", "mcpServer", server)) {
+        for (const row of [...findOpenCardsBy(MCP_SIGN_IN_NOTICE_KIND, "mcpServer", server), ...findOpenCardsBy("approval", "mcpServer", server)]) {
+          if (!isMcpSignInCard(row)) continue;
           assistantCards.transition(row.id, "resolved", { by: "user", channel: "ppm", at: assistantClock.now(), note: `Signed in to ${server}` });
         }
       } catch (e) {
@@ -158,11 +162,20 @@ export function startAssistantCards(): void {
   stops.push(startTaskWordsFollowups());
   // Allow or Deny on a tool card, and a dismissal: news for the Assistant's next turn.
   stops.push(startCardAnswerNotes(assistantCards, mainSessionId));
+  // A sign-in card for a server its chats' projects no longer configure, or that works again, closes.
+  stops.push(startMcpSignInCardSweep());
   try {
     const pruned = pruneOldCardRows(assistantClock.now() - CARD_RETENTION_MS);
     if (pruned > 0) log.info(`${pruned} card(s) older than 90 days and no longer waiting removed`);
   } catch (e) {
     log.warn(`could not prune old cards: ${(e as Error).message}`);
+  }
+  try {
+    // Sign-in cards an older PPM filed as approvals: signing in never waits on the user, so they close.
+    const legacy = closeLegacyMcpSignInCards(assistantCards, () => assistantClock.now());
+    if (legacy > 0) log.info(`${legacy} MCP sign-in card(s) closed: signing in no longer waits on the user`);
+  } catch (e) {
+    log.warn(`could not close the old MCP sign-in cards: ${(e as Error).message}`);
   }
   try {
     sweepGoneRequestCards({ cards: assistantCards, control: chatControl, now: () => assistantClock.now() });

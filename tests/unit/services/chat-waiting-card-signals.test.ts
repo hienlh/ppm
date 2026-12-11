@@ -2,11 +2,11 @@
  * The cards a chat waits on, as the Assistant mirrors them: one queued behind another card has
  * nothing to press until it reaches the front (then the same card becomes answerable, no second
  * is made), one left unanswered too long says since when, a Design chat's is a link to its design,
- * and an MCP server that stopped working mid-session gets one sign-in card per project.
+ * and a call refused for want of an MCP sign-in gets one notice per server, waiting on nobody.
  */
 import { describe, expect, it } from "bun:test";
 import {
-  markOverdueCard, mcpSignInRequestId, mirrorCardInput, mirrorQueuedCard, promoteQueuedCard, raiseMcpSignInCards,
+  markOverdueCard, MCP_SIGN_IN_NOTICE_BODY, mirrorCardInput, mirrorQueuedCard, promoteQueuedCard, raiseMcpSignInCards,
   type CardOwner, type WaitingCardDeps,
 } from "../../../src/services/assistant-cards/chat-waiting-card-signals.ts";
 import type { CardRow } from "../../../src/services/assistant-cards/assistant-cards-db.ts";
@@ -23,8 +23,8 @@ function harness() {
       create: (input) => {
         created.push(input);
         const id = `card-${created.length}`;
-        const row = { id, kind: input.kind, payload: input.payload ?? {}, status: "open" } as unknown as CardRow;
-        rows.set(String(input.payload?.requestId), row);
+        const row = { id, kind: input.kind, sessionId: input.sessionId, payload: input.payload ?? {}, status: "open" } as unknown as CardRow;
+        rows.set(input.payload?.mcpServer ? `mcp:${input.payload.mcpServer}` : String(input.payload?.requestId), row);
         return { id } as never;
       },
       patchPayload: (id, patch, change) => {
@@ -34,6 +34,7 @@ function harness() {
       },
     },
     openRequestCard: (requestId) => rows.get(requestId) ?? null,
+    openMcpSignInCard: (server) => rows.get(`mcp:${server}`) ?? null,
   };
   return { deps, created, patched };
 }
@@ -93,15 +94,39 @@ describe("a Design chat's card", () => {
   });
 });
 
-describe("an MCP server that stopped working mid-session", () => {
-  it("gets one sign-in card per project and server", () => {
+describe("a call refused for want of an MCP sign-in", () => {
+  it("gets one notice per server, which waits on nobody and asks nothing", () => {
     const h = harness();
     raiseMcpSignInCards(owner, { ...place, servers: ["vanta", "linear"] }, h.deps);
     raiseMcpSignInCards(owner, { ...place, servers: ["vanta"] }, h.deps);
     expect(h.created.map((c) => c.payload?.mcpServer)).toEqual(["vanta", "linear"]);
-    expect(h.created[0]!.payload).toMatchObject({
-      requestId: mcpSignInRequestId("D:/Projects/nxsys", "vanta"), answerInPpm: "mcp_sign_in", chat: { title: "PIC" },
+    const vanta = h.created[0]!;
+    // A failed call, not an approval: outside the waiting counts, with no request to answer.
+    expect(vanta.kind).toBe("failed");
+    expect(vanta.title).toBe("vanta needs a sign-in");
+    expect(vanta.body).toBe(MCP_SIGN_IN_NOTICE_BODY);
+    expect(vanta.payload).toMatchObject({
+      mcpServer: "vanta", chat: { title: "PIC" }, detected: true,
+      mcpChats: [{ sessionId: "pic", projectName: "Nxsys", projectPath: "D:/Projects/nxsys", title: "PIC", providerId: "claude" }],
     });
+    expect(vanta.payload?.requestId).toBeUndefined();
+    expect(vanta.payload?.answerInPpm).toBeUndefined();
+    expect(vanta.wake).toBeFalsy();
+    expect(h.patched).toEqual([]);
+  });
+
+  it("adds a chat of another project to the server's open notice instead of making a second", () => {
+    const h = harness();
+    raiseMcpSignInCards(owner, { ...place, servers: ["vanta"] }, h.deps);
+    const personal: CardOwner = { projectName: "Personal", projectPath: "D:/Projects/personal", sessionId: "d7ea", chat: { title: "Notes", providerId: "claude" } };
+    raiseMcpSignInCards(personal, { sessionId: "d7ea", projectName: "Personal", providerId: "claude", servers: ["vanta"] }, h.deps);
+    raiseMcpSignInCards(personal, { sessionId: "d7ea", projectName: "Personal", providerId: "claude", servers: ["vanta"] }, h.deps);
+    expect(h.created).toHaveLength(1);
+    expect(h.patched).toHaveLength(1);
+    expect(h.patched[0]!.change).toBe("changed");
+    expect(h.patched[0]!.patch.mcpChats?.map((c) => [c.sessionId, c.projectPath])).toEqual([
+      ["pic", "D:/Projects/nxsys"], ["d7ea", "D:/Projects/personal"],
+    ]);
   });
 
   it("gets none for a chat whose cards nobody mirrors", () => {

@@ -79,6 +79,7 @@ inputs are sized by their content and are not covered here.
 - Body text: minimum `text-sm` (14px) on mobile, `text-xs` (12px) only for metadata/labels
 - Line spacing: `leading-relaxed` for readability on small screens
 - Padding: `p-4` minimum for content areas on mobile, `p-2` acceptable for compact lists
+- Card language: text PPM itself writes on a card (titles, labels, notes, buttons, the Telegram copy) stays in English; only text an AI wrote for the card follows the user's language
 
 ### 7. Layout Patterns
 - Mobile: single-column layout, full-width components

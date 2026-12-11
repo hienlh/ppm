@@ -1,9 +1,8 @@
 import { createLogger } from "../logger.ts";
 import { chatControl, type ChatControl } from "../chat-control/chat-control.ts";
 import { answersByIdError, type NormalizedQuestion } from "../../shared/approval-questions.ts";
-import {
-  ANSWERABLE_CARD_KINDS, DISMISSABLE_CARD_KINDS, type AssistantCard,
-} from "../../shared/assistant-cards.ts";
+import { ANSWERABLE_CARD_KINDS, type AssistantCard } from "../../shared/assistant-cards.ts";
+import { cardDismissable, isMcpSignInCard } from "../../shared/mcp-sign-in-card.ts";
 import { assistantClock } from "../assistant-wake/assistant-clock.ts";
 import { assistantCards, type AssistantCards } from "./assistant-cards.service.ts";
 import { listOpenCardRows } from "./assistant-cards-db.ts";
@@ -52,7 +51,7 @@ const ANSWER_IN_PPM_ERRORS: Record<NonNullable<AssistantCard["payload"]["answerI
   db_execute: "Answer this in the chat in PPM: it needs a password typed there.",
   vault: "Answer this in the chat in PPM: it needs a password typed there.",
   design: "Answer this in the design in PPM: a Design chat is answered where its canvas is.",
-  mcp_sign_in: "Sign in from the chat in PPM.",
+  mcp_sign_in: "Sign in from the chat in PPM, or skip the card.",
   review_in_ppm: "Allow this in the chat in PPM, where the whole script is shown; it can be denied there too.",
 };
 
@@ -111,8 +110,12 @@ export function answerCard(id: string, body: unknown, deps: CardActionDeps = rea
 export function dismissCard(id: string, deps: CardActionDeps = realDeps): CardActionResult {
   const found = openCard(deps, id);
   if (!found.ok) return found;
-  if (!DISMISSABLE_CARD_KINDS.includes(found.card.kind)) return { ok: false, status: 400, error: "This card cannot be dismissed" };
-  const moved = deps.cards.transition(id, "dismissed", { by: "user", channel: "ppm", at: deps.now() });
+  if (!cardDismissable(found.card)) return { ok: false, status: 400, error: "This card cannot be dismissed" };
+  // A sign-in card holds no chat up: skipping it leaves its chats going on without the server.
+  const server = isMcpSignInCard(found.card) ? found.card.payload.mcpServer : undefined;
+  const moved = deps.cards.transition(id, "dismissed", {
+    by: "user", channel: "ppm", at: deps.now(), ...(server ? { note: `Skipped: the chats go on without ${server}` } : {}),
+  });
   if (!moved.ok) return { ok: false, status: 409, error: "already_answered", ...(moved.card ? { card: moved.card } : {}) };
   return { ok: true, card: moved.card };
 }

@@ -18,6 +18,10 @@ export interface McpSignInSession {
   providerId: string;
   phase: string;
   mcpNeedsAuth?: string[];
+  /** Servers whose refused call this chat was already told about (`chat-mcp-blocked-calls.ts`). */
+  mcpSignInNoticed?: Set<string>;
+  /** Servers whose unauthorized-looking error was already checked with the CLI. */
+  mcpSignInChecked?: Set<string>;
 }
 
 export interface McpSignInSyncDeps {
@@ -36,7 +40,13 @@ export function mcpStatusEvent(needsAuth: string[] | undefined) {
 
 /** React to one successful sign-in. Exported for tests; production wires it via `register`. */
 export async function handleMcpAuthorized(serverName: string, deps: McpSignInSyncDeps): Promise<void> {
-  const affected = [...deps.sessions()].filter(([, s]) => s.mcpNeedsAuth?.includes(serverName));
+  const sessions = [...deps.sessions()];
+  // Signed in again: a later refusal is news once more, in every chat.
+  for (const [, s] of sessions) {
+    s.mcpSignInNoticed?.delete(serverName);
+    s.mcpSignInChecked?.delete(serverName);
+  }
+  const affected = sessions.filter(([, s]) => s.mcpNeedsAuth?.includes(serverName));
   await Promise.all(affected.map(async ([sessionId, s]) => {
     s.mcpNeedsAuth = s.mcpNeedsAuth!.filter((n) => n !== serverName);
     deps.broadcast(sessionId, mcpStatusEvent(s.mcpNeedsAuth));

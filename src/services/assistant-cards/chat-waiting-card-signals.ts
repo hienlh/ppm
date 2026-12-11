@@ -3,7 +3,8 @@ import type { ChatLifecycleEvents } from "../chat-control/chat-lifecycle.ts";
 import type { LiveApprovalCard } from "../chat-control/chat-control.ts";
 import { decidingInput } from "../chat-control/approval-deciding-input.ts";
 import { normalizeClaudeQuestions } from "../../shared/approval-questions.ts";
-import type { AssistantCardPayload } from "../../shared/assistant-cards.ts";
+import type { AssistantCardPayload, McpSignInChat } from "../../shared/assistant-cards.ts";
+import { MCP_SIGN_IN_NOTICE_KIND, mcpSignInChats } from "../../shared/mcp-sign-in-card.ts";
 import { cleanCardTitle } from "./card-text-cleaning.ts";
 import type { AssistantCards, NewCard } from "./assistant-cards.service.ts";
 import type { CardRow } from "./assistant-cards-db.ts";
@@ -11,8 +12,8 @@ import type { CardRow } from "./assistant-cards-db.ts";
 /**
  * The cards a chat waits on, as the PPM Assistant mirrors them (`manager-signals.ts` listens and
  * calls these): one built the same way whether the card is in front of the chat or queued behind
- * another, a queued one moved to the front, one left unanswered too long, and an MCP server that
- * stopped working mid-session and needs a sign-in.
+ * another, a queued one moved to the front, one left unanswered too long — and, waiting on nobody,
+ * the notice that a chat's call to an MCP server was refused for want of a sign-in.
  *
  * A Design chat's card is a link only: answered in its design's tab, never off it.
  */
@@ -29,6 +30,8 @@ export interface CardOwner {
 export interface WaitingCardDeps {
   cards: Pick<AssistantCards, "create" | "patchPayload">;
   openRequestCard(requestId: string): CardRow | null;
+  /** The open sign-in notice of an MCP server; none when left out. */
+  openMcpSignInCard?(server: string): CardRow | null;
   /** Takes vault values out of what the card stores; unchanged when left out. */
   scrub?<T>(value: T, sessionId: string): T;
 }
@@ -36,7 +39,8 @@ export interface WaitingCardDeps {
 const log = createLogger("assistant-cards");
 
 export const DESIGN_REASON = "Answer it in the design in PPM: a Design chat is answered where its canvas is.";
-export const MCP_SIGN_IN_REASON = "Sign in from the chat in PPM; the chat cannot use the server until then.";
+/** What a sign-in notice says under its title. */
+export const MCP_SIGN_IN_NOTICE_BODY = "A chat called one of its tools and was refused: the server is not signed in. Sign in from Settings or the chat's sign-in bar when you need it; until then the chat goes on without it.";
 
 /** The card mirroring `card` of the chat, ready to be stored. */
 export function mirrorCardInput(
@@ -92,28 +96,41 @@ export function markOverdueCard(p: ChatLifecycleEvents["approval_overdue"], deps
   deps.cards.patchPayload(row.id, { waitingSince: p.shownAt, overdueRound: round, ...(p.scheduled ? { scheduledTurn: true } : {}) }, "overdue");
 }
 
-/** The request id an MCP sign-in card is kept under: one open card per project and server. */
-export const mcpSignInRequestId = (projectPath: string, server: string): string => `mcp-sign-in:${projectPath}:${server}`;
-
-/** MCP servers that stopped working in a chat: one card each, unless one already waits. */
+/**
+ * A chat called a tool of an MCP server and was refused for want of a sign-in (`chat.ts` says so
+ * only then): a notice, one per server whichever project. A chat running into a server that already
+ * has an open notice is added to that notice's chats. The notice waits on nobody: the user signs in
+ * when they need the server, or dismisses it.
+ */
 export function raiseMcpSignInCards(owner: CardOwner | null, p: ChatLifecycleEvents["mcp_sign_in_needed"], deps: WaitingCardDeps): void {
   if (!owner) return;
+  const chat: McpSignInChat = {
+    sessionId: owner.sessionId, projectName: owner.projectName, projectPath: owner.projectPath,
+    ...(owner.chat ? { title: owner.chat.title, providerId: owner.chat.providerId } : {}),
+  };
   for (const server of p.servers) {
-    const requestId = mcpSignInRequestId(owner.projectPath, server);
-    if (deps.openRequestCard(requestId)) continue;
-    const title = cleanCardTitle(`Sign in to ${server}`, "MCP sign-in");
+    const open = deps.openMcpSignInCard?.(server) ?? null;
+    if (open) {
+      const chats = mcpSignInChats(open);
+      if (!chats.some((c) => c.sessionId === chat.sessionId)) {
+        deps.cards.patchPayload(open.id, { mcpChats: [...chats, chat] }, "changed");
+        log.info(`session=${p.sessionId} a call to MCP server ${server} was refused for want of a sign-in; added to card ${open.id}`);
+      }
+      continue;
+    }
     deps.cards.create({
-      kind: "approval",
+      kind: MCP_SIGN_IN_NOTICE_KIND,
       projectName: owner.projectName, projectPath: owner.projectPath, sessionId: owner.sessionId,
-      title,
+      title: cleanCardTitle(`${server} needs a sign-in`, "MCP sign-in"),
+      body: MCP_SIGN_IN_NOTICE_BODY,
       payload: {
-        requestId,
-        answerInPpm: "mcp_sign_in",
         mcpServer: server,
-        deciding: { kind: "mcp_sign_in", title, facts: [], text: "", complete: false, incompleteReason: MCP_SIGN_IN_REASON },
+        mcpChats: [chat],
+        // PPM saw it itself: no manager wrote it, so the card carries no manager's provenance line.
+        detected: true,
         ...(owner.chat ? { chat: owner.chat } : {}),
       },
     });
-    log.info(`session=${p.sessionId} MCP server ${server} needs a sign-in again`);
+    log.info(`session=${p.sessionId} a call to MCP server ${server} was refused for want of a sign-in`);
   }
 }
