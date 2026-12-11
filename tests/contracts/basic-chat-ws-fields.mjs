@@ -60,7 +60,7 @@ const asked = (bodies, marker) => bodies
  * newest user message of the history. A `deviation` case (docs/deviations.md) compares nothing: its caller checks each
  * side's own outcome.
  */
-async function wsCase(label, ids, send, { project = "proj", marker, history = true, until = ended, settle = 400, between, deviation = false, framesFrom } = {}) {
+async function wsCase(label, ids, send, { project = "proj", marker, history = true, until = ended, settle = 400, between, deviation = false, framesFrom, normalize = (l) => l } = {}) {
   const got = {};
   for (const side of SIDES) {
     await fixture("/bodies?clear=1");
@@ -75,7 +75,7 @@ async function wsCase(label, ids, send, { project = "proj", marker, history = tr
     await idle(label + " (" + side + ")");
     got[side] = {
       ended: !!end,
-      frames: view(side, outcome(sock.frames.slice(framesFrom ? framesFrom() : from))),
+      frames: view(side, normalize(outcome(sock.frames.slice(framesFrom ? framesFrom() : from)))),
       asked: marker ? view(side, asked((await fixture("/bodies")).bodies, marker)) : null,
       history: history ? view(side, await lastUser(side, project, ids[side])) : null,
     };
@@ -198,16 +198,35 @@ await greeting("model, effort, thinking: the greeting at the end", settings);
 
 // ---------------------------------------------------------------- queued, sendNow, queue_send_now
 const queue = await make("QUEUE");
+// queue_send_now stops the running turn (its `done`) and starts one for the queued message: the case waits for that
+// turn's own `done`, the first one after the queued message is shown (ppm/105: stopping at the stopped turn's `done`
+// left the new turn's end to the 400 ms settle, there on one side and missing on the other). In that new turn TS
+// announces `turn_started` before or after `queue_state` and `user_message`, depending on which of its streams answers
+// first (both seen; ppm-rs always after `user_message`), so the frames after the stopped turn's end are compared with
+// its `turn_started` put first.
+const queued = { sock: null };
+const newTurnFirst = (list) => {
+  const stop = list.findIndex((f) => f.type === "done");
+  if (stop < 0) return list;
+  const after = list.slice(stop + 1);
+  return [...list.slice(0, stop + 1), ...after.filter((f) => f.type === "turn_started"), ...after.filter((f) => f.type !== "turn_started")];
+};
 await wsCase("queue_send_now: a queued message read at once", queue, (s) => s.send(msg("slow fixture answer queue-1")), {
   marker: "queue-",
   between: async (sock) => {
+    queued.sock = sock;
     await sock.until((f) => f.type === "turn_started", 15000);
     await Bun.sleep(800);
     sock.send(msg("queued words queue-2", { queued: true }));
     await sock.until((f) => f.type === "queue_state", 5000);
     sock.send({ type: "queue_send_now" });
   },
-  until: (f) => f.type === "done",
+  until: (f) => {
+    if (f.type !== "done") return false;
+    const at = queued.sock.frames.indexOf(f);
+    return queued.sock.frames.slice(0, at).some((g) => g.type === "user_message" && String(g.content ?? "").includes("queue-2"));
+  },
+  normalize: newTurnFirst,
 });
 await idle("after the queue");
 // Two queued messages, the first about a task, held by a Stop and sent as one (ppm/77): TS `mergeEntries` decodes every
