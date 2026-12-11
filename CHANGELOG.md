@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.27.3] - 2026-12-11
+
+### Fixed
+
+- **Upgrade works on a machine where npm installed PPM**: it used to install with bun beside the running copy, so PPM restarted on the old version. Install 0.27.3 itself by hand once: `npm i -g @hienlh/ppm@0.27.3`.
+- **PPM no longer hangs while restarting for an upgrade** when the new version leaves out a file the old one still loads (seen when moving to 0.28).
+- **A failed upgrade says why**: the end of npm's or bun's output, and what to run by hand when PPM may not write to the install folder.
+
 ## [0.27.2] - 2026-12-10
 
 ### Fixed
