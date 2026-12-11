@@ -130,14 +130,23 @@ pub async fn fetch_document(client: &Client, doc: &Value, dir: &Path) -> Result<
     if !STORED_NAME.is_match(&stored) {
         return Err(not_saved());
     }
-    if std::fs::create_dir_all(dir).is_err() {
+    if tokio::fs::create_dir_all(dir).await.is_err() {
         return Err(not_saved());
     }
     let full = dir.join(&stored);
-    // `create_new`: never over an existing file.
-    let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&full).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes));
+    // `create_new`: never over an existing file. A name already taken is refused and that file left alone; only a file
+    // this call created and could not fill is removed again.
+    let Ok(mut file) = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&full).await else {
+        return Err(not_saved());
+    };
+    let written = async {
+        tokio::io::AsyncWriteExt::write_all(&mut file, &bytes).await?;
+        tokio::io::AsyncWriteExt::flush(&mut file).await
+    }
+    .await;
+    drop(file);
     if written.is_err() {
-        let _ = std::fs::remove_file(&full);
+        let _ = tokio::fs::remove_file(&full).await;
         return Err(not_saved());
     }
     mark_from_internet(&full);
