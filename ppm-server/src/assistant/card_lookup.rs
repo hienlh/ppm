@@ -174,7 +174,12 @@ fn whole(card: &Value, deps: &Deps, hidden: bool) -> Result<Value, String> {
             shown.insert("choices".into(), Value::Array(choices));
         }
         if truthy(&p["draft"]) {
-            shown.insert("draft".into(), json!({"to": p["draft"]["to"], "text": clip(p["draft"]["text"].as_str().unwrap_or(""), DRAFT_MAX)}));
+            let mut draft = json!({"to": p["draft"]["to"]});
+            if let Some(link) = p["draft"]["link"].as_str() {
+                draft["link"] = json!(link);
+            }
+            draft["text"] = json!(clip(p["draft"]["text"].as_str().unwrap_or(""), DRAFT_MAX));
+            shown.insert("draft".into(), draft);
         }
     }
     if let Some(answer) = answer_facts(card, hidden, zone) {

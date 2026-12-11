@@ -7,6 +7,7 @@ mod lifecycle;
 pub(crate) mod list;
 pub(crate) mod mcp_create;
 mod mcp_format;
+mod member_name;
 mod mcp_scope;
 pub(crate) mod mcp_tools;
 pub(crate) mod store;

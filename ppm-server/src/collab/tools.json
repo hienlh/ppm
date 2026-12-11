@@ -439,23 +439,16 @@
           "description": "Not with digest. Details, at most 2000 characters, in Markdown (no HTML): short sections, `-` bullets, **bold** for what matters, `code` for file names, commands and ids. About six lines, one action per card. Never list choices here (\"(1)… (2)…\", \"A) … B) …\"): put them in `options`."
         },
         "draft": {
-          "type": "object",
-          "description": "needs_decision and urgent only: the message you would send if the user says OK. Sent exactly as written.",
-          "properties": {
-            "to": {
-              "type": "string",
-              "description": "Who it goes to, at most 200 characters."
-            },
-            "text": {
-              "type": "string",
-              "description": "The message, at most 4000 characters."
-            }
-          },
-          "required": [
-            "to",
-            "text"
-          ],
-          "additionalProperties": false
+          "type": "string",
+          "description": "needs_decision and urgent only: the message you would send if the user says OK, as plain text, at most 4000 characters. Sent exactly as written. Needs `draft_to`; add `draft_link` when it replies into a thread, PR, issue or ticket."
+        },
+        "draft_to": {
+          "type": "string",
+          "description": "Who `draft` goes to (a person, a channel, a Jira issue), at most 200 characters."
+        },
+        "draft_link": {
+          "type": "string",
+          "description": "With `draft`: when the draft replies into a Slack thread, a pull request, a GitHub issue or a Jira ticket, the permalink of that place (https://…), so the user can open it from the card before saying OK. Only an https URL is taken, at most 2000 characters; anything else is left off the card."
         },
         "options": {
           "type": "array",
@@ -498,17 +491,12 @@
           "description": "needs_decision and urgent only: the session id of the chat this decision is about, when it is one of this project's chats. If that chat is waiting on an approval or a question, the user already has its card and this report is not filed."
         },
         "supersedes": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "minItems": 1,
-          "maxItems": 5,
-          "description": "Not with digest; only when the user turned on card withdrawal. Ids of your earlier cards this card replaces (the user asked again, or the question changed): they are withdrawn, and each says it was replaced by this one. Only your own open reports; at most 5 withdrawn per turn."
+          "type": "string",
+          "description": "Not with digest; only when the user turned on card withdrawal. The id of an earlier card of yours this card replaces (the user asked again, or the question changed), or up to 5 ids separated by commas: they are withdrawn, and each says it was replaced by this one. Only your own open reports; at most 5 withdrawn per turn."
         },
         "task": {
           "type": "string",
-          "description": "Not with digest; only when the user turned on card withdrawal. The PPM task of this project the card is about (`ppm/76`, `#76`). When the task is closed, a done or failed card about it is cleared, and a decision card says the task was closed."
+          "description": "Not with digest; only when the user turned on card withdrawal. The PPM task of this project the card is about (`ppm/76`, `#76`). When the task is closed, a card about it is not cleared: it says the task was closed and stays until the user dismisses it, so a done or failed report filed just before closing the task is still seen."
         },
         "images": {
           "type": "array",
@@ -630,7 +618,7 @@
         "project": { "type": "string", "description": "The project's name. Leave out for your own project; the PPM Assistant may leave it out to list every project with Tasks on." },
         "status_group": { "type": "string", "enum": ["not_started", "active", "waiting", "closed"], "description": "Only tasks whose status is in this group." },
         "type": { "type": "string", "description": "Only tasks of this type." },
-        "person": { "type": "string", "description": "Only tasks assigned to or waiting on this member (name or id, or `me`)." },
+        "person": { "type": "string", "description": "Only tasks assigned to or waiting on this member (name or id, or `me` for the user who owns PPM (never their name: they are not a member))." },
         "tag": { "type": "string", "description": "Only tasks with this tag." },
         "urgency": { "type": "string", "enum": ["now", "today", "week", "later"], "description": "Only tasks at this effective urgency." },
         "query": { "type": "string", "maxLength": 200, "description": "Text to find in title, why, next step and notes." },
@@ -682,8 +670,8 @@
         "notes": { "type": ["string", "null"], "maxLength": 16000, "description": "Longer notes." },
         "due_date": { "type": ["string", "null"], "description": "YYYY-MM-DD, or null to clear." },
         "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 20 },
-        "assignee": { "type": ["string", "null"], "description": "A member's name or id, `me` for the user, or null." },
-        "waiting_on": { "type": ["string", "null"], "description": "Who the task waits on: a member's name or id, `me`, or null." },
+        "assignee": { "type": ["string", "null"], "description": "A member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null." },
+        "waiting_on": { "type": ["string", "null"], "description": "Who the task waits on: a member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null. A person, never a chat: the chat doing the work is working_session." },
         "parent": { "type": ["string", "null"], "description": "The parent task (`project/123`, `#123` or id), or null." },
         "working_session": { "type": ["string", "null"], "description": "The chat doing the task: `self` (this chat), a PPM chat id of the same project, or null (the manager does it)." },
         "fields": { "type": "object", "additionalProperties": { "type": ["string", "number", "null"] }, "description": "Custom field values by key; null removes a key. Keys the project has not declared are kept as they are." },
@@ -739,8 +727,8 @@
         "notes": { "type": ["string", "null"], "maxLength": 16000, "description": "Longer notes." },
         "due_date": { "type": ["string", "null"], "description": "YYYY-MM-DD, or null to clear." },
         "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 20 },
-        "assignee": { "type": ["string", "null"], "description": "A member's name or id, `me` for the user, or null." },
-        "waiting_on": { "type": ["string", "null"], "description": "Who the task waits on: a member's name or id, `me`, or null." },
+        "assignee": { "type": ["string", "null"], "description": "A member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null." },
+        "waiting_on": { "type": ["string", "null"], "description": "Who the task waits on: a member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null. A person, never a chat: the chat doing the work is working_session." },
         "parent": { "type": ["string", "null"], "description": "The parent task (`project/123`, `#123` or id), or null." },
         "working_session": { "type": ["string", "null"], "description": "The chat doing the task: `self` (this chat), a PPM chat id of the same project, or null (the manager does it)." },
         "fields": { "type": "object", "additionalProperties": { "type": ["string", "number", "null"] }, "description": "Custom field values by key; null removes a key. Keys the project has not declared are kept as they are." },

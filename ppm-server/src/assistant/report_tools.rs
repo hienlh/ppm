@@ -68,6 +68,9 @@ pub const DIGEST_ITEMS_REQUIRED: &str = "A digest needs `items`: one short line 
 pub const DIGEST_BODY_REFUSED: &str = "`body` does not go with digest: only `items` reach the digest card. Put each line in `items` (at most 12, 200 characters each) and call again without `body`.";
 pub const DIGEST_NOT_ASKED: &str = "No morning digest was asked of this chat; use done, failed, needs_decision or urgent.";
 pub const SAME_REPORT_NOTE: &str = "The same report is already on the user's card, still open; it was not filed again.";
+/// Told to a manager whose `draft_link` was left off the card.
+pub const DRAFT_LINK_IGNORED_NOTE: &str = "`draft_link` was not an https URL, so the card shows the recipient without a link. Pass the permalink of the thread, PR, issue or ticket, starting with https://.";
+pub const DRAFT_LINK_WITHOUT_DRAFT_NOTE: &str = "`draft_link` goes with `draft`: it was left off this card.";
 pub const CHAT_CARD_NOTE: &str = "That chat's own card is already in front of the user (Waiting on you in the PPM Assistant, and Telegram when it is connected), where they answer it directly, so this report was not filed. The chat goes on by itself once they answer; check on it afterwards rather than reporting the card again.";
 pub const CHAT_CARD_INFERRED_NOTE: &str = "It was taken to be about that card because it names that chat's session id. If it is about something else, report it again naming the chat by its title instead of its id.";
 
@@ -323,28 +326,141 @@ pub fn withdraw_reason(raw: Option<&Value>) -> Result<String, String> {
     Ok(cleaned)
 }
 
+/// What a card id or an id prefix looks like (`CARD_REF_SHAPE`).
+static CARD_REF_SHAPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[0-9a-f][0-9a-f-]{7,35}$").unwrap());
+
+/// The card ids a tool field names, as a list, or `None` when it names none in a shape we read (`cardRefList`).
+///
+/// `report_to_assistant`'s `supersedes` is a string field: a Claude tool call writes a string-typed value verbatim
+/// and quotes it for the model, but splices any other value into the call's JSON as written, so a schema saying
+/// "array" let a model that wrote one bare id (`"supersedes": 916285e9-…`) produce input that never parsed. So a
+/// string is the field's form (one id, several separated by commas or spaces, or the text of a JSON array) and a real
+/// array (an older chat's schema, Codex) is still read.
+pub fn card_ref_list(raw: &Value) -> Option<Vec<String>> {
+    let strings = |arr: &[Value]| arr.iter().map(|r| r.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
+    if let Value::Array(arr) = raw {
+        return strings(arr);
+    }
+    let text = raw.as_str()?.trim_matches(js_space);
+    if text.starts_with('[') {
+        if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+            return parsed.as_array().and_then(|arr| strings(arr));
+        }
+        // Not JSON: read it as a list of ids below.
+    }
+    let inner = text.strip_prefix('[').unwrap_or(text);
+    let inner = inner.strip_suffix(']').unwrap_or(inner);
+    let tokens: Vec<&str> = inner
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .map(|t| t.trim_matches(['"', '\'', '`']))
+        .filter(|t| !t.is_empty())
+        .collect();
+    // A card is named by its id or an 8+ character prefix of it: when some words look like that, the rest are prose
+    // around them ("916285e9 — the question changed"), not more cards.
+    let ids: Vec<&str> = tokens.iter().copied().filter(|t| CARD_REF_SHAPE.is_match(t)).collect();
+    let mut seen = HashSet::new();
+    Some(
+        if ids.is_empty() { tokens } else { ids }
+            .into_iter()
+            .filter(|t| seen.insert(*t))
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// Checks a list of card refs: 1 to `WITHDRAW_CARDS_MAX` strings, duplicates dropped. A string is read as one id or
+/// several separated by commas or spaces (`card_ref_list`).
 pub fn withdraw_refs(raw: Option<&Value>, field: &str) -> Result<Vec<String>, String> {
-    let Some(arr) = raw.and_then(Value::as_array) else {
-        return Err(format!("`{field}` is a list of 1 to {WITHDRAW_CARDS_MAX} card ids."));
+    // Worded for the field's own schema: `supersedes` is a string, `cards` a list.
+    let shape = if field == "supersedes" { r#", as one string: "id" or "id1, id2""# } else { "" };
+    let refused = || format!("`{field}` is 1 to {WITHDRAW_CARDS_MAX} card ids{shape}.");
+    let Some(list) = raw.and_then(card_ref_list) else {
+        return Err(refused());
     };
-    if arr.is_empty() || arr.len() > WITHDRAW_CARDS_MAX {
-        return Err(format!("`{field}` is a list of 1 to {WITHDRAW_CARDS_MAX} card ids."));
+    if list.is_empty() || list.len() > WITHDRAW_CARDS_MAX {
+        return Err(refused());
     }
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for item in arr {
-        let Some(s) = item.as_str() else {
-            return Err(format!("`{field}` is a list of 1 to {WITHDRAW_CARDS_MAX} card ids."));
-        };
+    for s in &list {
         let trimmed = s.trim_matches(js_space);
         if trimmed.is_empty() || units(s) > 64 {
-            return Err(format!("`{field}` is a list of 1 to {WITHDRAW_CARDS_MAX} card ids."));
+            return Err(refused());
         }
         if seen.insert(trimmed.to_owned()) {
             out.push(trimmed.to_owned());
         }
     }
     Ok(out)
+}
+
+/// A `{ to, text }` object written inside the `draft` string, or `None` when the string is the message. Only the old
+/// shape exactly: a message that merely starts with "{" stays the message.
+fn draft_object_in(text: &str) -> Option<Map<String, Value>> {
+    let t = text.trim_matches(js_space);
+    if !t.starts_with('{') {
+        return None;
+    }
+    let parsed: Map<String, Value> = serde_json::from_str(t).ok()?;
+    (parsed.get("text").is_some_and(Value::is_string) && parsed.keys().all(|k| k == "to" || k == "text")).then_some(parsed)
+}
+
+fn is_blank(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str).is_some_and(|s| s.trim_matches(js_space).is_empty())
+}
+
+/// `report_to_assistant`'s fields read into the one shape `field_error` checks (`normalizeReportArgs`): `draft` and
+/// `draft_to` folded into `draft: { to, text }`, `supersedes` into a list. Anything it cannot read is left as it was,
+/// for the field check to name. Idempotent.
+///
+/// A Claude tool call writes a string-typed field verbatim and the CLI quotes it, but any other field is spliced into
+/// the call's JSON exactly as the model wrote it. When the schema said `draft` was an object and `supersedes` an array,
+/// a model that wrote the message itself or one bare card id produced input the CLI refused before PPM saw anything,
+/// with an error quoting only its first 200 bytes, so the model sent the same call again (104 of 114 such failures in
+/// the reference's transcripts). The old forms are still read: a chat keeps the schema it started with, Codex calls
+/// tools with real JSON, and a model used to the old shape may put it inside the new string.
+pub fn normalize_report_args(raw: &Map<String, Value>) -> Map<String, Value> {
+    let mut args = raw.clone();
+    // A blank string in an optional string field means "none": refusing a whole urgent report for `"supersedes": ""`
+    // would lose it over nothing.
+    if is_blank(args.get("supersedes")) {
+        args.remove("supersedes");
+    }
+    if is_blank(args.get("draft_to")) && !args.contains_key("draft") {
+        args.remove("draft_to");
+    }
+    if is_blank(args.get("draft_link")) || args.get("draft_link").is_some_and(Value::is_null) {
+        args.remove("draft_link");
+    }
+    if let Some(list) = args.get("supersedes").filter(|v| v.is_string()).and_then(card_ref_list) {
+        args.insert("supersedes".into(), json!(list));
+    }
+    let to = args.get("draft_to").and_then(Value::as_str).map(str::to_owned);
+    let mut draft = args.get("draft").cloned();
+    if let Some(Value::String(text)) = &draft {
+        draft = match (draft_object_in(text), &to) {
+            (Some(obj), _) => Some(Value::Object(obj)),
+            (None, Some(to)) => Some(json!({"to": to, "text": text})),
+            (None, None) => draft,
+        };
+    }
+    if let (Some(Value::Object(d)), Some(to)) = (&mut draft, &to) {
+        if !d.contains_key("to") {
+            d.insert("to".into(), json!(to));
+        }
+    }
+    if let Some(d) = &draft {
+        args.insert("draft".into(), d.clone());
+    }
+    // `draft_to` stays only when nothing took it (the check then says it needs a `draft`) or when it names someone
+    // else than the draft itself does: the card must never show one recipient while the manager was told another, so
+    // the check refuses rather than picking one.
+    if let Some(Value::Object(d)) = &draft {
+        if to.is_none() || d.get("to").and_then(Value::as_str) == to.as_deref() {
+            args.remove("draft_to");
+        }
+    }
+    args
 }
 
 fn report_files_error(args: &Map<String, Value>) -> Option<String> {
@@ -439,12 +555,16 @@ fn options_error(args: &Map<String, Value>) -> Option<String> {
     None
 }
 
+/// Why the report's fields are refused, or `None`; checks fields already read by `normalize_report_args`.
 pub fn field_error(args: &Map<String, Value>) -> Option<String> {
     const ALLOWED: &[&str] = &[
         "kind",
         "title",
         "body",
         "draft",
+        "draft_to",
+        // Never refused: one that is not an https URL is left off the card (`execute_report_tx`).
+        "draft_link",
         "items",
         "images",
         "files",
@@ -475,27 +595,45 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
             return Some(format!("`body` is text of at most {REPORT_BODY_MAX} characters."));
         }
     }
+    // A `draft_to` still here found no `draft` to go with (normalizing folds it into the draft).
+    if args.contains_key("draft_to") && !args.contains_key("draft") {
+        return Some("`draft_to` goes with `draft`: put the message itself in `draft`.".into());
+    }
+    // Still here beside a draft object: that object named another recipient (see `normalize_report_args`).
+    if args.get("draft").is_some_and(Value::is_object) && args.contains_key("draft_to") {
+        return Some("`draft` and `draft_to` name different recipients: put the message alone in `draft` and its recipient in `draft_to`.".into());
+    }
+    if args.get("draft_to").is_some_and(|v| !v.is_string()) {
+        return Some("`draft_to` is text: who the draft goes to.".into());
+    }
     if let Some(draft) = args.get("draft") {
         if kind != "needs_decision" && kind != "urgent" {
             return Some("`draft` goes only with needs_decision or urgent.".into());
         }
+        if draft.is_string() {
+            return Some("Say who the draft goes to in `draft_to` (the message itself stays in `draft`).".into());
+        }
+        const SHAPE: &str = "`draft` is the message as text, and `draft_to` who it goes to.";
         let Some(d) = draft.as_object() else {
-            return Some("`draft` needs `to` and `text`.".into());
+            return Some(SHAPE.into());
         };
-        let (Some(to), Some(text)) = (
-            d.get("to").and_then(Value::as_str).filter(|s| !s.trim_matches(js_space).is_empty()),
-            d.get("text").and_then(Value::as_str).filter(|s| !s.trim_matches(js_space).is_empty()),
-        ) else {
-            return Some("`draft` needs `to` and `text`.".into());
+        let (Some(to), Some(text)) = (d.get("to").and_then(Value::as_str), d.get("text").and_then(Value::as_str)) else {
+            return Some(SHAPE.into());
         };
         if d.keys().any(|k| k != "to" && k != "text") {
-            return Some("`draft` has only `to` and `text`.".into());
+            return Some(SHAPE.into());
+        }
+        if to.trim_matches(js_space).is_empty() {
+            return Some("`draft_to` must name who the draft goes to.".into());
+        }
+        if text.trim_matches(js_space).is_empty() {
+            return Some("`draft` must hold the message.".into());
         }
         if units(to) > DRAFT_TO_MAX {
-            return Some(format!("`draft.to` is at most {DRAFT_TO_MAX} characters."));
+            return Some(format!("`draft_to` is at most {DRAFT_TO_MAX} characters."));
         }
         if units(text) > DRAFT_TEXT_MAX {
-            return Some(format!("`draft.text` is at most {DRAFT_TEXT_MAX} characters."));
+            return Some(format!("`draft` is at most {DRAFT_TEXT_MAX} characters."));
         }
     }
     if let Some(images) = args.get("images") {
@@ -1113,7 +1251,7 @@ pub(crate) async fn call_report(
     session_id: String,
     raw_args: Value,
 ) -> Result<Value, Failure> {
-    let args = raw_args.as_object().cloned().unwrap_or_default();
+    let args = raw_args.as_object().map(normalize_report_args).unwrap_or_default();
     let sid = session_id.clone();
     let (manager, allowed_dirs, ai) = api::db(s.clone(), move |db| {
         let manager = manager_for_session(db, &sid)?;
@@ -1556,12 +1694,31 @@ fn execute_report_tx(
         }
     }
 
+    // Where the draft replies into, as a link on the card's "to" line; never a reason to refuse. Not part of the
+    // draft's hash: it is where the user looks, not what is sent.
+    let has_draft = args.get("draft").is_some_and(Value::is_object);
+    let draft_link = args.get("draft_link").filter(|_| has_draft).and_then(super::card_draft_link::safe_https_url);
+    let link_note = match (args.contains_key("draft_link"), &draft_link) {
+        (false, _) | (true, Some(_)) => None,
+        _ if has_draft => Some(DRAFT_LINK_IGNORED_NOTE),
+        _ => Some(DRAFT_LINK_WITHOUT_DRAFT_NOTE),
+    };
     let draft = args.get("draft").and_then(Value::as_object).map(|d| {
         let to = neutral(d["to"].as_str().unwrap_or("").trim_matches(js_space));
         let text = neutral(d["text"].as_str().unwrap_or(""));
         let sha = draft_sha256(&to, &text);
-        json!({"to": to, "text": text, "sha256": sha})
+        let mut draft = json!({"to": to, "text": text, "sha256": sha});
+        if let Some(ref link) = draft_link {
+            draft["link"] = json!(link);
+        }
+        draft
     });
+    if let Some(ln) = link_note {
+        note = Some(match note {
+            Some(n) => format!("{n} {ln}"),
+            None => ln.into(),
+        });
+    }
 
     let options = args.get("options").and_then(Value::as_array).map(|arr| {
         arr.iter()
@@ -1642,7 +1799,10 @@ fn execute_report_tx(
                 open["id"].as_str().unwrap_or("").to_owned(),
                 kind,
                 open["title"].as_str().unwrap_or("").to_owned(),
-                Some(SAME_REPORT_NOTE.into()),
+                Some(match link_note {
+                    Some(ln) => format!("{SAME_REPORT_NOTE} {ln}"),
+                    None => SAME_REPORT_NOTE.into(),
+                }),
                 false,
                 taken_files,
                 announcements,
@@ -2000,6 +2160,79 @@ mod tests {
         assert!(!lists_choices_in_text("Step (1) done. Call f(a) and g(b)."));
     }
 
+    /// `card-ref-list.test.ts` (TS abf544a78).
+    #[test]
+    fn card_ref_list_reads_the_forms_models_write() {
+        let list = |v: Value| card_ref_list(&v);
+        let ids = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(list(json!("916285e9-43c9-421c-9d97-d5d5b8dff56c")), ids(&["916285e9-43c9-421c-9d97-d5d5b8dff56c"]));
+        assert_eq!(list(json!(" a, b ;c  d ")), ids(&["a", "b", "c", "d"]));
+        assert_eq!(list(json!(r#"["a", "b"]"#)), ids(&["a", "b"]));
+        assert_eq!(list(json!("[a, 'b']")), ids(&["a", "b"]));
+        assert_eq!(list(json!("")), ids(&[]));
+        // Prose around ids: only the id-like words, without repeats.
+        assert_eq!(list(json!("916285e9 — the question changed")), ids(&["916285e9"]));
+        assert_eq!(list(json!("916285e9, a9d096cb-8e1f and 916285e9")), ids(&["916285e9", "a9d096cb-8e1f"]));
+        // A real list is kept; nothing else is read.
+        assert_eq!(list(json!(["a", "b"])), ids(&["a", "b"]));
+        assert_eq!(list(json!(["a", 1])), None);
+        assert_eq!(list(json!("[1, 2]")), None);
+        assert_eq!(list(json!(7)), None);
+        assert_eq!(list(Value::Null), None);
+        // `supersedes` names its string form when refused.
+        assert_eq!(
+            withdraw_refs(Some(&json!("")), "supersedes").unwrap_err(),
+            r#"`supersedes` is 1 to 5 card ids, as one string: "id" or "id1, id2"."#
+        );
+        assert_eq!(withdraw_refs(Some(&json!("a b")), "supersedes").unwrap(), vec!["a", "b"]);
+    }
+
+    /// `manager-report-tool.test.ts` "draft as text" (TS abf544a78): `draft` is the message, `draft_to` its
+    /// recipient; the old object (also written inside the string) is still read, and every refusal names its field.
+    #[test]
+    fn report_draft_is_text_with_draft_to() {
+        let norm = |v: Value| normalize_report_args(v.as_object().unwrap());
+        let text = "Thanks, the December fix is in.\n\n\"Quoted\" line, a {brace} and a tab\t.";
+        let flat = norm(json!({"kind":"needs_decision","title":"Reply to Jim?","draft":text,"draft_to":"Jim"}));
+        let old = norm(json!({"kind":"needs_decision","title":"Reply to Jim?","draft":{"to":"Jim","text":text}}));
+        assert_eq!(flat, old);
+        assert_eq!(flat["draft"], json!({"to":"Jim","text":text}));
+        assert!(field_error(&flat).is_none());
+        // Normalizing twice changes nothing.
+        assert_eq!(normalize_report_args(&flat), flat);
+
+        let inside = norm(json!({"kind":"urgent","title":"a","draft":r##"{"to":"#dev","text":"Hi"}"##}));
+        assert_eq!(inside["draft"]["to"], "#dev");
+        let filled = norm(json!({"kind":"urgent","title":"b","draft":{"text":"Hi"},"draft_to":"#ops"}));
+        assert_eq!(filled["draft"], json!({"text":"Hi","to":"#ops"}));
+        assert!(filled.get("draft_to").is_none());
+        // A message that only starts with a brace stays the message.
+        let brace = norm(json!({"kind":"urgent","title":"c","draft":"{not json} hi","draft_to":"Al"}));
+        assert_eq!(brace["draft"]["text"], "{not json} hi");
+
+        let msg = |args: Value| {
+            let mut all = json!({"kind":"needs_decision","title":"x"});
+            all.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+            field_error(&norm(all)).unwrap_or_else(|| "filed".into())
+        };
+        assert!(msg(json!({"draft":"Hello"})).contains("`draft_to`"));
+        assert!(msg(json!({"draft_to":"Jim"})).contains("`draft_to` goes with `draft`"));
+        assert!(msg(json!({"draft":"Hello","draft_to":"  "})).contains("`draft_to` must name"));
+        assert!(msg(json!({"draft":"  ","draft_to":"Jim"})).contains("`draft` must hold"));
+        assert!(msg(json!({"draft":"x".repeat(5000),"draft_to":"Jim"})).contains("`draft` is at most"));
+        assert!(msg(json!({"draft":{"to":"a","text":"b","cc":"c"}})).contains("`draft_to`"));
+        // Two recipients: never pick one silently.
+        assert!(msg(json!({"draft":r#"{"to":"A","text":"Hi"}"#,"draft_to":"B"})).contains("different recipients"));
+        assert!(msg(json!({"draft":"Hi","draft_to":7})).contains("`draft_to` is text"));
+        assert!(field_error(&norm(json!({"kind":"done","title":"x","draft":"Hi","draft_to":"Jim"}))).is_some());
+
+        // A blank `supersedes` or a blank lone `draft_to` is read as left out.
+        assert!(field_error(&norm(json!({"kind":"urgent","title":"Now","supersedes":" "}))).is_none());
+        assert!(field_error(&norm(json!({"kind":"urgent","title":"Later","draft_to":""}))).is_none());
+        // A string `supersedes` becomes its list.
+        assert_eq!(norm(json!({"kind":"urgent","title":"t","supersedes":"916285e9, a9d096cb"}))["supersedes"], json!(["916285e9","a9d096cb"]));
+    }
+
     #[test]
     fn validates_report_fields_and_options() {
         assert!(field_error(json!({"kind":"digest","title":"x","body":"y","items":[]}).as_object().unwrap())
@@ -2068,6 +2301,75 @@ mod tests {
             params![id, kind, project_key, session_id, title, status, answer_json, created_at],
         )
         .unwrap();
+    }
+
+    /// `manager-report-tool.test.ts` "draft_link": the thread, PR or ticket a draft replies into, so the user can open
+    /// it from the card: an https link or nothing, and never a reason to refuse the report.
+    #[test]
+    fn draft_link_is_kept_outside_the_hash_left_off_with_a_note_or_dropped() {
+        const SLACK: &str = "https://nxsys.slack.com/archives/C01ABCD/p1733900000123456";
+        let file = |extra: Value| {
+            let (_dir, home, db_path, caller) = setup_file_db();
+            let mut raw = json!({"kind":"needs_decision","title":"Reply in the thread?","draft":"Fixed, deploying now.","draft_to":"#culi-devs thread"});
+            for (k, v) in extra.as_object().unwrap() {
+                raw[k] = v.clone();
+            }
+            let args = normalize_report_args(raw.as_object().unwrap());
+            assert_eq!(field_error(&args), None);
+            let mut conn = Connection::open(&db_path).unwrap();
+            let requested = args["kind"].as_str().unwrap().to_owned();
+            let out = execute_report_tx(&mut conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new()).unwrap();
+            assert!(out.ok, "{}", out.body);
+            let body: Value = serde_json::from_str(&out.body).unwrap();
+            let payload: Value = conn
+                .query_row("SELECT payload_json FROM assistant_cards", [], |r| r.get::<_, String>(0))
+                .map(|t| serde_json::from_str(&t).unwrap())
+                .unwrap();
+            (body, payload)
+        };
+        let (body, payload) = file(json!({"draft_link": format!(" {SLACK} ")}));
+        assert!(body.get("note").is_none(), "{body}");
+        assert_eq!(payload["draft"]["link"], SLACK);
+        assert_eq!(payload["draft"]["sha256"], draft_sha256("#culi-devs thread", "Fixed, deploying now."));
+
+        for bad in [json!("javascript:alert(1)"), json!("http://example.com/x"), json!("C01ABCD/1733900000.123456"), json!(7)] {
+            let (body, payload) = file(json!({"draft_link": bad}));
+            assert_eq!(body["note"], DRAFT_LINK_IGNORED_NOTE, "{bad}");
+            assert!(payload["draft"].get("link").is_none());
+        }
+
+        // A blank one is read as left out.
+        let (body, payload) = file(json!({"draft_link": "  "}));
+        assert!(body.get("note").is_none(), "{body}");
+        assert!(payload["draft"].get("link").is_none());
+    }
+
+    /// A lone `draft_link` (no draft) is dropped with a note.
+    #[test]
+    fn a_draft_link_without_a_draft_is_dropped_with_a_note() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let raw = json!({"kind":"done","title":"Shipped","draft_link":"https://github.com/o/r/pull/7"});
+        let args = normalize_report_args(raw.as_object().unwrap());
+        assert_eq!(field_error(&args), None);
+        let mut conn = Connection::open(&db_path).unwrap();
+        let out = execute_report_tx(&mut conn, &home, &caller, &args, "done", &[], true, None, 1_765_000_000_000, &HashMap::new()).unwrap();
+        let body: Value = serde_json::from_str(&out.body).unwrap();
+        assert_eq!(body["note"], DRAFT_LINK_WITHOUT_DRAFT_NOTE);
+        let payload: String = conn.query_row("SELECT payload_json FROM assistant_cards", [], |r| r.get(0)).unwrap();
+        assert!(!payload.contains("draft"), "{payload}");
+    }
+
+    /// "is listed in the tool's schema with what to pass".
+    #[test]
+    fn draft_link_is_in_the_tool_schema() {
+        let tools: Value = serde_json::from_str(include_str!("../collab/tools.json")).unwrap();
+        let report = tools.as_array().into_iter().flatten().chain(tools["tools"].as_array().into_iter().flatten())
+            .find(|t| t["name"] == "report_to_assistant")
+            .expect("report_to_assistant in tools.json");
+        let description = report["inputSchema"]["properties"]["draft_link"]["description"].as_str().unwrap();
+        for word in ["permalink", "Slack thread", "https"] {
+            assert!(description.contains(word), "{word}");
+        }
     }
 
     #[test]

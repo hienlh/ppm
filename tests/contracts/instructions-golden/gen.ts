@@ -4,6 +4,9 @@
 //   cp gen.ts <dir>/ && cd <dir> && PPM_HOME=$(mktemp -d) bun gen.ts > variants.json
 // The Rust test (`persona::tests::every_instruction_block_is_the_one_ts_builds`) builds the same variants from the
 // same settings and compares length and hash.
+// Since main bf4c50172 the base rules end with a `## Language` section (`ASSISTANT_LANGUAGE_RULE`), which 76b70b9d1
+// lacks: apply that commit's assistant-instructions.ts diff and its reply-language-rule.ts to the archive before running
+// this. The current variants.json carries it; the bare instructions were checked byte for byte against main 2f33397f9.
 import { createHash } from "node:crypto";
 import {
   ASSISTANT_READ_TOOLS_SECTION,

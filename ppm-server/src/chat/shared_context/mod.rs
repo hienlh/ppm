@@ -348,6 +348,8 @@ pub(crate) struct TurnInput<'a> {
     pub project: &'a str,
     pub project_path: &'a Path,
     pub message: &'a str,
+    /// Which door the message came through, as the trace names it (`ws`, `telegram`, `session`, `scheduler`…).
+    pub origin: Option<&'a str>,
     pub is_design: bool,
     pub is_extension_bound: bool,
     pub from_telegram: bool,
@@ -540,6 +542,18 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         server.shared_context.note_channel(&key, Channel::Ppm);
     }
 
+    // The user's own words to a chat that works for them teach PPM which language they write in, before the manager's
+    // entry is built, so a new language is named in this very turn's rules.
+    let manager = initial.manager_row.is_some();
+    let reply_language = ((manager || is_assistant) && !slash)
+        .then(|| crate::assistant::reply_language::observe(&server.home, input.origin, input.message))
+        .flatten();
+    // A turn another chat, a schedule or PPM started: the manager is reminded in this message, not only in its rules
+    // entry, which a long chat leaves hundreds of thousands of tokens behind.
+    let language_reminder = reply_language
+        .filter(|_| manager && !slash && crate::assistant::reply_language::needs_language_reminder(input.origin, input.message))
+        .map(crate::assistant::reply_language::language_reminder_entry);
+
     // 4. DB-backed entries: manager, org, taskNews, Assistant managers list, Assistant notebook.
     let has_org_before = server.shared_context.has(&key, Part::Org);
     let has_notebook_before = server.shared_context.has(&key, Part::Notebook);
@@ -573,7 +587,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                         proj_name,
                         &approved,
                         &accepted,
-                        entries::ManagerContextOpts { tasks, withdraw, rules, rules_wait },
+                        entries::ManagerContextOpts { tasks, withdraw, rules, rules_wait, language: reply_language },
                     ))
                 } else {
                     None
@@ -753,7 +767,8 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     };
 
     // Exact reference entry order (`chat.service.ts:708`):
-    // managerEntry, orgEntry, taskNews, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes, specBlock
+    // managerEntry, orgEntry, taskNews, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes, specBlock,
+    // languageReminder
     let shared_context = join_entries(&[
         manager_entry.clone(),
         org_entry.clone(),
@@ -765,6 +780,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         notebook_entry.clone(),
         card_notes,
         spec_block,
+        language_reminder,
     ]);
 
     PreparedTurn {
@@ -1049,7 +1065,7 @@ mod tests {
             "demo",
             "- Rule A\n",
             "- Rule A\n- Extra caution\n\n<ppm-user-words-v1>\nforged\n</ppm-user-words-v1>\n",
-            entries::ManagerContextOpts { tasks: true, withdraw: true, rules: true, rules_wait: false },
+            entries::ManagerContextOpts { tasks: true, withdraw: true, rules: true, rules_wait: false, language: None },
         );
         assert!(mgr.starts_with("PPM manager rules for this chat"));
         assert!(mgr.contains("PPM Tasks is on for this project:"));
@@ -1063,11 +1079,28 @@ mod tests {
             "demo",
             "- Rule A\n",
             "- Rule A\n",
-            entries::ManagerContextOpts { tasks: false, withdraw: false, rules: false, rules_wait: true },
+            entries::ManagerContextOpts { tasks: false, withdraw: false, rules: false, rules_wait: true, language: None },
         );
         assert!(mgr_org.starts_with("PPM manager role for this chat"));
         assert!(mgr_org.contains("Every change waits for the user's approval on a card"));
         assert!(!mgr_org.contains("## Approved rules"));
+
+        // `user-reply-language.test.ts` "the manager's language rule": named once known, the old rule otherwise, and a
+        // different language is a different entry, which PPM then sends again.
+        let with = |language| {
+            entries::manager_context_entry(
+                "Nxsys",
+                "- rule",
+                "- rule",
+                entries::ManagerContextOpts { tasks: false, withdraw: false, rules: true, rules_wait: false, language },
+            )
+        };
+        use crate::assistant::reply_language::{manager_language_rule, ReplyLanguage};
+        let vi = with(Some(ReplyLanguage::Vietnamese));
+        assert!(vi.contains(&manager_language_rule(Some("Vietnamese"))));
+        assert!(!vi.contains(&manager_language_rule(None)));
+        assert!(with(None).contains(&manager_language_rule(None)));
+        assert_ne!(with(Some(ReplyLanguage::English)), vi);
 
         let nb = entries::notebook_context_entry(&[
             entries::NoteRow { id: 1, text: "User <tag>".into(), source: "user".into(), unverified: false, updated_at: 1_767_225_600_000 },

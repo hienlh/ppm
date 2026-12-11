@@ -32,6 +32,8 @@ pub const DEFAULT_PROPOSAL_MODE: &str = "bypassPermissions";
 
 pub const SCRIPT_UNATTENDED_WARNING: &str = "Nobody watches this: the script runs on this machine as you — your files, your network, your accounts — every time it fires, and no one checks a run before it happens. Allow it only if you have read all of it.";
 pub const SCRIPT_REVIEW_IN_PPM: &str = "A script schedule runs code unattended, so it can only be allowed in PPM, where the whole script is shown. It can be denied from here.";
+/// A script schedule's mode is for the chats its `ctx.ai.chat` opens; one it sends to keeps its own (`SCRIPT_MODE_NOTE`).
+pub const SCRIPT_MODE_NOTE: &str = " — a chat that already exists keeps its own mode";
 const BYPASS_WARNING: &str = "Every run executes every tool without asking, with nobody watching.";
 
 /// The most chats a card lists by name; more are counted.
@@ -884,11 +886,11 @@ pub fn script_proposal_summary(
         ));
     }
     facts.push(fact(
-        "Its AI turns run in",
+        "Chats it opens run in",
         &format!(
-            "{}{}",
+            "{}{}{SCRIPT_MODE_NOTE}",
             mode_label(&p.permission_mode),
-            if p.mode_chosen { "" } else { " — the default, as in the Settings form" }
+            if p.mode_chosen { "" } else { " (the default, as in the Settings form)" }
         ),
         bypass.then_some("warning"),
     ));
@@ -1008,7 +1010,13 @@ pub fn schedule_toggle_summary(
             None,
         ));
     }
-    if enabled && kind_raw != "session" {
+    if enabled && kind_raw == "script" {
+        facts.push(fact(
+            "Chats it opens run in",
+            &format!("{}{SCRIPT_MODE_NOTE}", mode_label(mode)),
+            bypass.then_some("warning"),
+        ));
+    } else if enabled && kind_raw != "session" {
         facts.push(fact(
             "Its AI turns run in",
             mode_label(mode),
@@ -1588,6 +1596,8 @@ mod tests {
         assert_eq!(fact_val("Input py"), format!("\"{win_path}\""));
         assert_eq!(fact_val("Sends to chat"), format!("QL Review PR ({CHAT})"));
         assert_eq!(fact_val("Timeout"), "5 minutes per run, then it is stopped");
+        // The mode is for the chats the script opens; one it sends to keeps its own.
+        assert!(fact_val("Chats it opens run in").ends_with(SCRIPT_MODE_NOTE));
 
         // Deciding input + Telegram formatter never allow a script card.
         let via_assistant = deciding_input(&json!({"tool": "schedule_propose_script", "input": {}, "summary": summary}));

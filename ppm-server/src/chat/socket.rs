@@ -2958,6 +2958,37 @@ fn a_reply_reaches_the_lifecycle_text_once() {
     assert_eq!((rest, found.is_some()), ("này á", true));
 }
 
+/// Whether a message would open the chat (`opensChat`): no mode of its own yet, no turn running and no subprocess kept
+/// for it (a parked Claude CLI or a live Codex thread). Only then may a socket that is not a person's give it a mode.
+fn opens_chat(h: &Handle) -> bool {
+    let state = h.state.lock().unwrap();
+    let no_mode = state["permissionMode"].as_str().is_none_or(str::is_empty);
+    let idle = state["phase"].as_str().is_none_or(|p| p == "idle");
+    drop(state);
+    let preview = h.preview.lock().unwrap();
+    no_mode && idle && preview.claude_control.is_none() && !preview.warm
+}
+
+/// `chat-live-mode-change.test.ts` (TS ec0080af9): a script's socket keeps a chat's stored mode, and still gives the mode
+/// to a chat it opens.
+#[cfg(test)]
+#[tokio::test]
+async fn a_non_person_socket_gives_a_mode_only_to_a_chat_it_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = crate::test_server(dir.path().join("home"));
+    let (_commands, state) = s.chats.insert_test_handle(&s, "demo", dir.path().join("demo"), "s1", "idle");
+    let h = s.chats.live_handle("demo", "s1").unwrap();
+    assert!(opens_chat(&h), "a new idle chat with no mode is opened by the message");
+    state.lock().unwrap()["permissionMode"] = json!("acceptEdits");
+    assert!(!opens_chat(&h), "a chat with a stored mode keeps it");
+    state.lock().unwrap()["permissionMode"] = Value::Null;
+    state.lock().unwrap()["phase"] = json!("streaming");
+    assert!(!opens_chat(&h), "a running chat keeps the mode it runs in");
+    state.lock().unwrap()["phase"] = json!("idle");
+    h.preview.lock().unwrap().warm = true;
+    assert!(!opens_chat(&h), "an idle chat with a live Codex thread keeps the mode that thread runs in");
+}
+
 /// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options
 /// of PPM's own turns among them), and the mark that it came from a person's socket.
 pub(super) fn strip_server_fields(v: &mut Value) {
@@ -4136,6 +4167,13 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 let _ = ws.send(Message::Text(json!({"type":"error","message":"Session was deleted"}).to_string().into())).await;
                                 return;
                             }
+                            // A socket that is not a person's (a script's loopback, a non-viewer) gives a chat its mode only when
+                            // it opens the chat. Stored into a chat that has one, it reaches the user's tab with the next greeting
+                            // and the user's next message carries it into the running turn, with nobody having chosen it.
+                            if (non_viewer || has_query_origin) && v["permissionMode"].is_string() && !opens_chat(&h) {
+                                log_info!("chat", "session={session} kept its own mode: a message from a non-person socket carried {}", v["permissionMode"]);
+                                if let Some(obj)=v.as_object_mut(){obj.remove("permissionMode");}
+                            }
                             // The reply, turn and task references the person attached and the images: checked, the references written into the message,
                             // the turn references granted to this chat's AI (browser frames only).
                             if let crate::tab_tools::Admitted::Reject(frame)=crate::tab_tools::admit_turn_refs(&server,&h.project,&h.project_path.to_string_lossy(),&session,h.provider.as_str(),&mut v,&grant_scope,has_query_origin).await{
@@ -4578,6 +4616,7 @@ impl Turn {
                 project: &self.project,
                 project_path: &self.cwd,
                 message: msg["content"].as_str().unwrap_or(""),
+                origin: Some(trace_origin(msg)),
                 is_design,
                 is_extension_bound,
                 from_telegram: msg["_fromTelegram"] == true,

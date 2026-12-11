@@ -46,6 +46,13 @@ fn duration_text(ms: u64) -> String {
     }
 }
 
+/// The mode a `ctx.ai.chat` turn carries: the schedule's, only into a chat it just opened. A mode sent with a message is
+/// sticky (the chat stores it as its own), so sending it into a chat that already exists would move that chat, and every
+/// later turn in it, the user's included, onto the schedule's mode (`chat-bridge.ts`).
+fn turn_mode(schedule: &Value, is_new: bool) -> Option<String> {
+    is_new.then(|| schedule["permission_mode"].as_str().map(str::to_owned)).flatten()
+}
+
 /// `startChatTurn`: one message sent into the chat, read to the turn's end.
 fn start_turn(chat: DeliveryChat, session: String, content: String, mode: Option<String>, timeout_ms: u64) -> Turn {
     let (sent_tx, sent_rx) = oneshot::channel();
@@ -345,7 +352,7 @@ pub async fn chat(s: &Server, schedule: &Value, key: &str, prompt: &str, opts: &
             .map_err(|e| e.1)?
     };
     let timeout_ms = opts.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-    let mode = schedule["permission_mode"].as_str().map(str::to_owned);
+    let mode = turn_mode(schedule, is_new);
     let Turn { sent, done } = start_turn(chat, session.clone(), prompt.to_owned(), mode, timeout_ms);
     let parts = Settle { schedule: id, key: key.to_owned(), title: opts.title.clone(), project, is_new, bound: bound.clone() };
     let server = s.clone();
@@ -432,4 +439,19 @@ pub fn cleanup_turns(db: &Connection) -> rusqlite::Result<()> {
     db.execute("UPDATE schedule_ai_turns SET status='error',error='interrupted: PPM restarted',finished_at=datetime('now') WHERE status='running'", [])?;
     db.execute("DELETE FROM schedule_ai_turns WHERE started_at < datetime('now','-30 days')", [])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `chat-bridge.test.ts` "permission mode": a chat that already exists keeps its own mode, for this turn and the
+    /// ones after (the script names it, or it is the key's chat from an earlier run); a new chat opens in the schedule's.
+    #[test]
+    fn only_a_chat_the_script_opens_gets_the_schedule_mode() {
+        let schedule = json!({"permission_mode": "acceptEdits"});
+        assert_eq!(turn_mode(&schedule, false), None);
+        assert_eq!(turn_mode(&schedule, true).as_deref(), Some("acceptEdits"));
+        assert_eq!(turn_mode(&json!({}), true), None);
+    }
 }
