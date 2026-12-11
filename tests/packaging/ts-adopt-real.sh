@@ -77,6 +77,34 @@ echo "$out" | grep -q '0.26.52' || fail "the refusal does not say what to do: $o
 [ -z "$(ls -a "$home" | grep importing || true)" ] || fail "a refused import left a stage folder"
 echo "ok v87: refused ($out)"
 
+# ppm/112: `ppm backup` and `ppm restore` take the same path as every other command. On data too old to import (the
+# supervisor waits on it), a restore would put a ppm-rs.db beside ppm.db, and the next start would never import it.
+snap="$work/snap-ppm-rs.db"
+cp "$work/home-90/.ppm/ppm-rs.db.after-0.28" "$snap"
+for cmd in "restore $snap" "restore --force $snap" "backup"; do
+    # shellcheck disable=SC2086 # the command's words
+    if out=$(run_in "$home" "$bin" $cmd 2>&1); then fail "ppm $cmd went ahead on a v87 database: $out"; fi
+    echo "$out" | grep -q '0.26.52' || fail "ppm $cmd does not say what to do: $out"
+    [ "$(state)" = "$before" ] && [ ! -e "$home/ppm-rs.db" ] || fail "ppm $cmd changed the folder: $(ls -a "$home" | tr '\n' ' ')"
+done
+out=$(run_in "$home" "$bin" restore --list 2>&1) || fail "ppm restore --list failed on a v87 database: $out"
+echo "ok v87: ppm restore and ppm backup refused, restore --list answers"
+
+# While PPM 0.27 runs, nothing takes its data over; a restore must not put a ppm-rs.db beside it either. 0.27's server
+# is a stand-in that only looks like one (`… __serve__`), named in its status.json.
+home="$work/home-running"
+mkdir -p "$home"
+cp "$work/home-90/.ppm/ppm.db" "$home/ppm.db"
+sh -c 'sleep 60; :' __serve__ 4290 &
+ts_server=$!
+printf '{"pid": %s, "port": 4290}\n' "$ts_server" >"$home/status.json"
+before=$(state)
+out=$(run_in "$home" "$bin" restore "$snap" 2>&1) && { kill "$ts_server"; fail "ppm restore went ahead while 0.27 runs: $out"; }
+kill "$ts_server"
+echo "$out" | grep -q 'still running' || fail "ppm restore does not say 0.27 runs: $out"
+[ "$(state)" = "$before" ] && [ ! -e "$home/ppm-rs.db" ] || fail "ppm restore changed the folder: $(ls -a "$home" | tr '\n' ' ')"
+echo "ok v90 with 0.27 running: ppm restore refused"
+
 # PPM_RS_HOME keeps this build in a folder of its own: no `.ppm` is touched, not PPM_HOME's, not ~/.ppm.
 ts_like="$work/user/.ppm"
 mkdir -p "$ts_like" "$work/rs"
