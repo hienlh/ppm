@@ -42,6 +42,7 @@ export function normalizeReportArgs(raw: Record<string, unknown>): Record<string
   // `"supersedes": ""` would lose it over nothing.
   if (isBlank(args.supersedes)) delete args.supersedes;
   if (isBlank(args.draft_to) && args.draft === undefined) delete args.draft_to;
+  if (isBlank(args.draft_link) || args.draft_link === null) delete args.draft_link;
   if (typeof args.supersedes === "string") {
     const list = cardRefList(args.supersedes);
     if (list) args.supersedes = list;

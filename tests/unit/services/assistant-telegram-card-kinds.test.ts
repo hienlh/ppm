@@ -54,6 +54,38 @@ describe("a needs-decision card on Telegram", () => {
     expect(f.buttons).toEqual([]);
   });
 
+  // The place the draft replies into opens from the To line (ppm/253).
+  const draftWith = (to: string, link?: string) =>
+    card({ payload: { draft: { to, text: "Fixed.", sha256: "a".repeat(64), ...(link ? { link } : {}) } } });
+  const toLine = (html: string) => html.split("\n").find((l) => l.startsWith("<b>To:</b>"))!;
+
+  it("links the To line to the draft's permalink, escaped for the attribute", () => {
+    const link = "https://nxsys.slack.com/archives/C01/p17?thread_ts=1.2&cid=C01";
+    const html = formatManagerCard(draftWith("#culi-devs <thread>", link), "full").html;
+    expect(toLine(html)).toBe(`<b>To:</b> <a href="https://nxsys.slack.com/archives/C01/p17?thread_ts=1.2&amp;cid=C01">#culi-devs &lt;thread&gt;</a>`);
+    expect(visible(html)).toContain("To: #culi-devs <thread>");
+  });
+
+  it("links a URL written in the recipient when there is no permalink", () => {
+    const html = formatManagerCard(draftWith("PR https://github.com/o/r/pull/7"), "full").html;
+    expect(toLine(html)).toBe(`<b>To:</b> PR <a href="https://github.com/o/r/pull/7">https://github.com/o/r/pull/7</a>`);
+    visible(html);
+  });
+
+  it("never links javascript:, http or a recipient with no URL", () => {
+    for (const [to, link] of [["#ops", "javascript:alert(1)"], ["see http://example.com", undefined], ["Jim", undefined]] as const) {
+      const line = toLine(formatManagerCard(draftWith(to, link), "full").html);
+      expect(line).not.toContain("<a ");
+      expect(line).not.toContain("javascript");
+    }
+  });
+
+  it("keeps a link whose address looks like a secret off Telegram", () => {
+    const link = "https://hooks.slack.com/services/T/B/x?token=ghp_x";
+    const line = toLine(formatManagerCard(draftWith("#ops", link), "full").html);
+    expect(line).toBe("<b>To:</b> #ops");
+  });
+
   it("says OK, not OK, send, when there is no draft", () => {
     expect(formatManagerCard(card({ payload: {} }), "full").buttons).toEqual([{ text: "OK", op: "ok" }]);
   });
