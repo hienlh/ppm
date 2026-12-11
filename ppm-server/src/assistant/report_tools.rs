@@ -68,6 +68,9 @@ pub const DIGEST_ITEMS_REQUIRED: &str = "A digest needs `items`: one short line 
 pub const DIGEST_BODY_REFUSED: &str = "`body` does not go with digest: only `items` reach the digest card. Put each line in `items` (at most 12, 200 characters each) and call again without `body`.";
 pub const DIGEST_NOT_ASKED: &str = "No morning digest was asked of this chat; use done, failed, needs_decision or urgent.";
 pub const SAME_REPORT_NOTE: &str = "The same report is already on the user's card, still open; it was not filed again.";
+/// Told to a manager whose `draft_link` was left off the card.
+pub const DRAFT_LINK_IGNORED_NOTE: &str = "`draft_link` was not an https URL, so the card shows the recipient without a link. Pass the permalink of the thread, PR, issue or ticket, starting with https://.";
+pub const DRAFT_LINK_WITHOUT_DRAFT_NOTE: &str = "`draft_link` goes with `draft`: it was left off this card.";
 pub const CHAT_CARD_NOTE: &str = "That chat's own card is already in front of the user (Waiting on you in the PPM Assistant, and Telegram when it is connected), where they answer it directly, so this report was not filed. The chat goes on by itself once they answer; check on it afterwards rather than reporting the card again.";
 pub const CHAT_CARD_INFERRED_NOTE: &str = "It was taken to be about that card because it names that chat's session id. If it is about something else, report it again naming the chat by its title instead of its id.";
 
@@ -426,6 +429,9 @@ pub fn normalize_report_args(raw: &Map<String, Value>) -> Map<String, Value> {
     if is_blank(args.get("draft_to")) && !args.contains_key("draft") {
         args.remove("draft_to");
     }
+    if is_blank(args.get("draft_link")) || args.get("draft_link").is_some_and(Value::is_null) {
+        args.remove("draft_link");
+    }
     if let Some(list) = args.get("supersedes").filter(|v| v.is_string()).and_then(card_ref_list) {
         args.insert("supersedes".into(), json!(list));
     }
@@ -557,6 +563,8 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
         "body",
         "draft",
         "draft_to",
+        // Never refused: one that is not an https URL is left off the card (`execute_report_tx`).
+        "draft_link",
         "items",
         "images",
         "files",
@@ -1686,12 +1694,31 @@ fn execute_report_tx(
         }
     }
 
+    // Where the draft replies into, as a link on the card's "to" line; never a reason to refuse. Not part of the
+    // draft's hash: it is where the user looks, not what is sent.
+    let has_draft = args.get("draft").is_some_and(Value::is_object);
+    let draft_link = args.get("draft_link").filter(|_| has_draft).and_then(super::card_draft_link::safe_https_url);
+    let link_note = match (args.contains_key("draft_link"), &draft_link) {
+        (false, _) | (true, Some(_)) => None,
+        _ if has_draft => Some(DRAFT_LINK_IGNORED_NOTE),
+        _ => Some(DRAFT_LINK_WITHOUT_DRAFT_NOTE),
+    };
     let draft = args.get("draft").and_then(Value::as_object).map(|d| {
         let to = neutral(d["to"].as_str().unwrap_or("").trim_matches(js_space));
         let text = neutral(d["text"].as_str().unwrap_or(""));
         let sha = draft_sha256(&to, &text);
-        json!({"to": to, "text": text, "sha256": sha})
+        let mut draft = json!({"to": to, "text": text, "sha256": sha});
+        if let Some(ref link) = draft_link {
+            draft["link"] = json!(link);
+        }
+        draft
     });
+    if let Some(ln) = link_note {
+        note = Some(match note {
+            Some(n) => format!("{n} {ln}"),
+            None => ln.into(),
+        });
+    }
 
     let options = args.get("options").and_then(Value::as_array).map(|arr| {
         arr.iter()
@@ -1772,7 +1799,10 @@ fn execute_report_tx(
                 open["id"].as_str().unwrap_or("").to_owned(),
                 kind,
                 open["title"].as_str().unwrap_or("").to_owned(),
-                Some(SAME_REPORT_NOTE.into()),
+                Some(match link_note {
+                    Some(ln) => format!("{SAME_REPORT_NOTE} {ln}"),
+                    None => SAME_REPORT_NOTE.into(),
+                }),
                 false,
                 taken_files,
                 announcements,
@@ -2271,6 +2301,75 @@ mod tests {
             params![id, kind, project_key, session_id, title, status, answer_json, created_at],
         )
         .unwrap();
+    }
+
+    /// `manager-report-tool.test.ts` "draft_link": the thread, PR or ticket a draft replies into, so the user can open
+    /// it from the card: an https link or nothing, and never a reason to refuse the report.
+    #[test]
+    fn draft_link_is_kept_outside_the_hash_left_off_with_a_note_or_dropped() {
+        const SLACK: &str = "https://nxsys.slack.com/archives/C01ABCD/p1733900000123456";
+        let file = |extra: Value| {
+            let (_dir, home, db_path, caller) = setup_file_db();
+            let mut raw = json!({"kind":"needs_decision","title":"Reply in the thread?","draft":"Fixed, deploying now.","draft_to":"#culi-devs thread"});
+            for (k, v) in extra.as_object().unwrap() {
+                raw[k] = v.clone();
+            }
+            let args = normalize_report_args(raw.as_object().unwrap());
+            assert_eq!(field_error(&args), None);
+            let mut conn = Connection::open(&db_path).unwrap();
+            let requested = args["kind"].as_str().unwrap().to_owned();
+            let out = execute_report_tx(&mut conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new()).unwrap();
+            assert!(out.ok, "{}", out.body);
+            let body: Value = serde_json::from_str(&out.body).unwrap();
+            let payload: Value = conn
+                .query_row("SELECT payload_json FROM assistant_cards", [], |r| r.get::<_, String>(0))
+                .map(|t| serde_json::from_str(&t).unwrap())
+                .unwrap();
+            (body, payload)
+        };
+        let (body, payload) = file(json!({"draft_link": format!(" {SLACK} ")}));
+        assert!(body.get("note").is_none(), "{body}");
+        assert_eq!(payload["draft"]["link"], SLACK);
+        assert_eq!(payload["draft"]["sha256"], draft_sha256("#culi-devs thread", "Fixed, deploying now."));
+
+        for bad in [json!("javascript:alert(1)"), json!("http://example.com/x"), json!("C01ABCD/1733900000.123456"), json!(7)] {
+            let (body, payload) = file(json!({"draft_link": bad}));
+            assert_eq!(body["note"], DRAFT_LINK_IGNORED_NOTE, "{bad}");
+            assert!(payload["draft"].get("link").is_none());
+        }
+
+        // A blank one is read as left out.
+        let (body, payload) = file(json!({"draft_link": "  "}));
+        assert!(body.get("note").is_none(), "{body}");
+        assert!(payload["draft"].get("link").is_none());
+    }
+
+    /// A lone `draft_link` (no draft) is dropped with a note.
+    #[test]
+    fn a_draft_link_without_a_draft_is_dropped_with_a_note() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let raw = json!({"kind":"done","title":"Shipped","draft_link":"https://github.com/o/r/pull/7"});
+        let args = normalize_report_args(raw.as_object().unwrap());
+        assert_eq!(field_error(&args), None);
+        let mut conn = Connection::open(&db_path).unwrap();
+        let out = execute_report_tx(&mut conn, &home, &caller, &args, "done", &[], true, None, 1_765_000_000_000, &HashMap::new()).unwrap();
+        let body: Value = serde_json::from_str(&out.body).unwrap();
+        assert_eq!(body["note"], DRAFT_LINK_WITHOUT_DRAFT_NOTE);
+        let payload: String = conn.query_row("SELECT payload_json FROM assistant_cards", [], |r| r.get(0)).unwrap();
+        assert!(!payload.contains("draft"), "{payload}");
+    }
+
+    /// "is listed in the tool's schema with what to pass".
+    #[test]
+    fn draft_link_is_in_the_tool_schema() {
+        let tools: Value = serde_json::from_str(include_str!("../collab/tools.json")).unwrap();
+        let report = tools.as_array().into_iter().flatten().chain(tools["tools"].as_array().into_iter().flatten())
+            .find(|t| t["name"] == "report_to_assistant")
+            .expect("report_to_assistant in tools.json");
+        let description = report["inputSchema"]["properties"]["draft_link"]["description"].as_str().unwrap();
+        for word in ["permalink", "Slack thread", "https"] {
+            assert!(description.contains(word), "{word}");
+        }
     }
 
     #[test]

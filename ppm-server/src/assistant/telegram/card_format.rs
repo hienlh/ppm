@@ -132,6 +132,23 @@ pub fn clean(text: &str, hidden: &mut usize) -> String {
     escape_html(&redacted)
 }
 
+/// A draft's recipient as Telegram HTML, the place it replies into as a link (`draftToHtml`). The address is escaped for
+/// the attribute; one that redaction would touch stays plain text, so a secret in a URL never reaches Telegram inside a
+/// link either.
+pub fn draft_to_html(draft: &Value, hidden: &mut usize) -> String {
+    let to = one_line(s(draft, "to"));
+    crate::assistant::card_draft_link::draft_to_parts(&to, draft["link"].as_str())
+        .into_iter()
+        .map(|part| {
+            let text = clean(&part.text, hidden);
+            match part.href {
+                Some(href) if redact_secrets(&href).1 == 0 => format!("<a href=\"{}\">{text}</a>", escape_html(&href)),
+                _ => text,
+            }
+        })
+        .collect()
+}
+
 fn body_html(text: &str, hidden: &mut usize) -> String {
     let (redacted, n) = redact_secrets(&truncate_text(&escape_hidden_characters(text), BODY_MAX));
     *hidden += n;
@@ -414,7 +431,7 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
         let draft = &payload["draft"];
         if full && draft.is_object() {
             let text = if view.ok_offered { s(draft, "text").to_owned() } else { preview(s(draft, "text")) };
-            lines.push(format!("<b>To:</b> {}", clean(&one_line(s(draft, "to")), &mut hidden)));
+            lines.push(format!("<b>To:</b> {}", draft_to_html(draft, &mut hidden)));
             lines.push(format!("<pre>{}</pre>", clean(&text, &mut hidden)));
             if !view.ok_offered {
                 lines.push(format!("⚠️ {}", escape_html(TOO_LONG_NOTE)));
@@ -673,6 +690,34 @@ mod pressed_tests {
         let listed = format_manager_card(CardView { card: &pressed, ok_offered: false, file_link_base: None }, Detail::Full).html;
         assert!(listed.contains("✅ <b>2. Wait &lt;review&gt;</b>"), "{listed}");
         assert!(!listed.contains("✅ <b>1."));
+    }
+
+    /// `assistant-telegram-card-kinds.test.ts`: the place the draft replies into opens from the To line.
+    #[test]
+    fn the_to_line_links_the_place_the_draft_replies_into() {
+        let to_line = |to: &str, link: Option<&str>| {
+            let mut d = json!({"to": to, "text": "Fixed.", "sha256": "a".repeat(64)});
+            if let Some(l) = link {
+                d["link"] = json!(l);
+            }
+            let c = card("open", json!({"draft": d}), Value::Null);
+            let html = format_manager_card(CardView { card: &c, ok_offered: true, file_link_base: None }, Detail::Full).html;
+            html.lines().find(|l| l.starts_with("<b>To:</b>")).unwrap().to_owned()
+        };
+        assert_eq!(
+            to_line("#culi-devs <thread>", Some("https://nxsys.slack.com/archives/C01/p17?thread_ts=1.2&cid=C01")),
+            r#"<b>To:</b> <a href="https://nxsys.slack.com/archives/C01/p17?thread_ts=1.2&amp;cid=C01">#culi-devs &lt;thread&gt;</a>"#
+        );
+        assert_eq!(
+            to_line("PR https://github.com/o/r/pull/7", None),
+            r#"<b>To:</b> PR <a href="https://github.com/o/r/pull/7">https://github.com/o/r/pull/7</a>"#
+        );
+        for (to, link) in [("#ops", Some("javascript:alert(1)")), ("see http://example.com", None), ("Jim", None)] {
+            let line = to_line(to, link);
+            assert!(!line.contains("<a ") && !line.contains("javascript"), "{line}");
+        }
+        // A link whose address looks like a secret stays off Telegram.
+        assert_eq!(to_line("#ops", Some("https://hooks.slack.com/services/T/B/x?token=ghp_x")), "<b>To:</b> #ops");
     }
 
     #[test]
