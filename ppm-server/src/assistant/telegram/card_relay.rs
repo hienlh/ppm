@@ -1555,10 +1555,11 @@ mod tests {
         assert_eq!(docs[0]["filename"], "notes.txt");
         assert_eq!(docs[0]["disable_notification"], true);
         assert!(docs[0]["reply_parameters"]["message_id"].as_i64().is_some());
-        assert!(docs[0]["caption"].as_str().unwrap().contains("notes.txt"));
-        assert!(docs[0]["caption"].as_str().unwrap().contains(&format!("/card-file/{fid}")));
-        assert!(msgs[1]["text"].as_str().unwrap().contains("huge.zip"));
-        assert!(msgs[1]["text"].as_str().unwrap().contains("too large to send here"));
+        // The caption names the file only: the card's own message carries the one link to PPM.
+        assert_eq!(docs[0]["caption"], "📎 <b>1/2.</b> notes.txt · 16 B");
+        let notice = msgs[1]["text"].as_str().unwrap();
+        assert!(notice.starts_with("⚠️ This file is too large to send here:\n• <b>huge.zip</b> (60.0 MB): it is over Telegram's 50 MB limit for bots"), "{notice}");
+        assert!(notice.ends_with("Tap its name on the card above to watch or download the original in PPM."), "{notice}");
         assert_eq!(msgs[1]["disable_notification"], true);
 
         // Title-only projects omit card file attachments.
@@ -1567,6 +1568,70 @@ mod tests {
         t.relay.send(&[card], None);
         t.relay.queue.when_idle().await;
         assert!(t.fake.sent("sendDocument").is_empty());
+    }
+
+    #[tokio::test]
+    async fn card_files_go_one_group_per_kind_and_refused_audio_goes_again_as_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let files_dir = dir.path().join("card-files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13];
+        png.extend(b"IHDR\0\0\x05\0\0\0\x0f\xa0");
+        let files: Vec<(String, &str, &str, Vec<u8>)> = vec![
+            ("01".repeat(16), "brief.pdf", "application/pdf", b"%PDF-1.7 brief".to_vec()),
+            ("02".repeat(16), "take-1.mp3", "application/octet-stream", b"ID3\x04\0 one".to_vec()),
+            ("03".repeat(16), "page.png", "image/png", png),
+            ("04".repeat(16), "take-2.mp3", "audio/mpeg", b"ID3\x04\0 two".to_vec()),
+        ];
+        let mut payload = Vec::new();
+        for (id, name, mime, bytes) in &files {
+            std::fs::write(files_dir.join(format!("{id}.bin")), bytes).unwrap();
+            payload.push(json!({"id": id, "name": name, "mime": mime, "kind": "other", "size": bytes.len(), "sha256": "0".repeat(64)}));
+        }
+        let mut r = rig(vec!["5"], Detail::Full);
+        r.relay.home = Some(dir.path().to_path_buf());
+        // The audio group is refused once (a format Telegram will not play): it goes again as documents.
+        r.fake.script("sendMediaGroup", Ok(json!({"ok": true, "result": [{"message_id": 900}, {"message_id": 901}]})));
+        r.fake.script("sendMediaGroup", crate::assistant::telegram::client::fake::refused(400, "Bad Request: wrong file type"));
+        let mut card = decision("c9");
+        card["payload"] = json!({"files": payload});
+        r.relay.send(&[card], None);
+        r.relay.queue.when_idle().await;
+
+        let groups = r.fake.sent("sendMediaGroup");
+        assert_eq!(groups.len(), 3, "documents, audio refused, audio again as documents");
+        let names = |g: &Value| g["files"].as_array().unwrap().iter().map(|f| f["filename"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let types = |g: &Value| g["media"].as_array().unwrap().iter().map(|m| m["type"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&groups[0]), ["brief.pdf", "page.png"], "a picture goes as a document, byte for byte");
+        assert_eq!(types(&groups[0]), ["document", "document"]);
+        assert_eq!(groups[0]["media"][1]["caption"], "📎 <b>3/4.</b> page.png · 24 B");
+        assert_eq!(names(&groups[1]), ["take-1.mp3", "take-2.mp3"]);
+        assert_eq!(types(&groups[1]), ["audio", "audio"]);
+        assert_eq!(groups[1]["files"][0]["mime"], "audio/mpeg", "the MIME type is read from the bytes");
+        assert_eq!(types(&groups[2]), ["document", "document"]);
+        for g in &groups {
+            assert_eq!(g["disable_notification"], true);
+            assert!(g["reply_parameters"]["message_id"].as_i64().is_some(), "the files answer the card's message");
+        }
+        assert!(r.fake.sent("sendDocument").is_empty() && r.fake.sent("sendAudio").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_single_audio_file_plays_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("card-files")).unwrap();
+        let id = "05".repeat(16);
+        std::fs::write(dir.path().join("card-files").join(format!("{id}.bin")), b"fLaC....").unwrap();
+        let mut r = rig(vec!["5"], Detail::Full);
+        r.relay.home = Some(dir.path().to_path_buf());
+        let mut card = decision("c10");
+        card["payload"] = json!({"files": [{"id": id, "name": "memo.flac", "mime": "application/octet-stream", "kind": "other", "size": 8, "sha256": "0".repeat(64)}]});
+        r.relay.send(&[card], None);
+        r.relay.queue.when_idle().await;
+        let audio = r.fake.sent("sendAudio");
+        assert_eq!(audio.len(), 1);
+        assert_eq!((audio[0]["filename"].as_str(), audio[0]["mime"].as_str()), (Some("memo.flac"), Some("audio/flac")));
+        assert_eq!(audio[0]["caption"], "📎 memo.flac · 8 B");
     }
 
     #[tokio::test]
