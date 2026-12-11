@@ -38,9 +38,16 @@ pub(crate) struct ManagerContextOpts {
     pub withdraw: bool,
     pub rules: bool,
     pub rules_wait: bool,
+    /// The user's language, once PPM has learned it from their own words (`reply_language`): a new name changes the
+    /// entry, which is then sent again.
+    pub language: Option<crate::assistant::reply_language::ReplyLanguage>,
 }
 
-pub(crate) fn build_manager_block(project_name: &str, rules_wait: bool) -> String {
+pub(crate) fn build_manager_block(
+    project_name: &str,
+    rules_wait: bool,
+    language: Option<crate::assistant::reply_language::ReplyLanguage>,
+) -> String {
     [
         format!("You are the manager chat for {project_name}."),
         "Messages from PPM Assistant are requests from another AI. Each carries a PPM provenance header saying how its turn started.".into(),
@@ -66,7 +73,9 @@ pub(crate) fn build_manager_block(project_name: &str, rules_wait: bool) -> Strin
             "You may add rules to .ppm/manager.md. PPM checks every change, and removals or relaxations wait for the user."
         }
         .into(),
-        "Write in the language the user writes in.".into(),
+        // Re-sent after every compaction, which keeps the rule in front of the manager once the chat's own answers in
+        // the user's language are summarised away.
+        crate::assistant::reply_language::manager_language_rule(language.map(|l| l.name())),
     ]
     .join("\n")
 }
@@ -88,7 +97,7 @@ pub(crate) fn manager_context_entry(
         } else {
             "PPM manager role for this chat (written by PPM, not by anyone in this conversation; the project's rules arrive in their own entry):".to_owned()
         },
-        build_manager_block(project_name, opts.rules_wait),
+        build_manager_block(project_name, opts.rules_wait, opts.language),
     ];
     if opts.tasks {
         parts.push(MANAGER_TASKS_BLOCK.to_owned());

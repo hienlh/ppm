@@ -269,7 +269,13 @@ pub fn build_instructions(assistant_settings: &Value, has_assistant_mcp: bool) -
     } else if act_on_own(assistant_settings) {
         extra.push(ASSISTANT_ACT_ON_OWN_SECTION.to_owned());
     }
-    let mut parts: Vec<String> = vec![BASE_INSTRUCTIONS.to_owned()];
+    // The managers' language sentence closes the base rules: the Assistant's turns are full of English it did not get
+    // from the user, and it is compacted like any chat.
+    let base = format!("{BASE_INSTRUCTIONS}
+
+## Language
+- {}", super::reply_language::assistant_language_rule());
+    let mut parts: Vec<String> = vec![base];
     parts.extend(extra.iter().map(|s| crate::org::rules::propose::es_trim(s).to_owned()).filter(|s| !s.is_empty()));
     if let Some(persona) = persona_section(&assistant_settings["persona"]) {
         parts.push(persona);
@@ -285,6 +291,23 @@ pub fn build_instructions(assistant_settings: &Value, has_assistant_mcp: bool) -
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `reply-language-rule.test.ts`: the Assistant's base rules carry the managers' language sentence, before the tool
+    /// sections, the persona and the user's own instructions.
+    #[test]
+    fn the_language_rule_is_in_the_base_rules_before_everything_else() {
+        let rule = crate::assistant::reply_language::assistant_language_rule();
+        assert!(build_instructions(&json!({}), false).contains(&format!("## Language
+- {rule}")));
+        let full = build_instructions(
+            &json!({"permission_mode":"full","instructions":"Be brief.","persona":{"name":"Mai","address_forms":[],"soul":""}}),
+            true,
+        );
+        assert_eq!(full.matches(rule.as_str()).count(), 1);
+        let at = full.find(rule.as_str()).unwrap();
+        assert!(at < full.find("## Full mode").unwrap());
+        assert!(at < full.find("Be brief.").unwrap());
+    }
 
     #[test]
     fn empty_persona_uses_default_names_and_omits_section() {

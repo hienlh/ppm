@@ -4578,6 +4578,7 @@ impl Turn {
                 project: &self.project,
                 project_path: &self.cwd,
                 message: msg["content"].as_str().unwrap_or(""),
+                origin: Some(trace_origin(msg)),
                 is_design,
                 is_extension_bound,
                 from_telegram: msg["_fromTelegram"] == true,
