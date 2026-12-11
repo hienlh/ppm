@@ -20,6 +20,7 @@ pub mod connect;
 pub mod db_notices;
 pub mod document_kind;
 pub mod documents;
+pub mod media;
 pub mod deciding_input;
 pub mod card_followups;
 pub mod cards_desk;
