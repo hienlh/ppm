@@ -204,8 +204,11 @@ impl CardOps for LiveCards {
     }
 
     fn patch_payload(&self, id: &str, patch: serde_json::Map<String, Value>, change: &'static str) {
-        let Ok(db) = open(&self.s) else { return };
-        let stored: Option<Option<String>> = db.query_row("SELECT payload_json FROM assistant_cards WHERE id=?1 AND status='open'", [id], |r| r.get(0)).optional().ok().flatten();
+        let Ok(mut db) = open(&self.s) else { return };
+        // Read and written in one write transaction: two patches at once (the task-closure listener and a manager's
+        // report) would otherwise each merge into the same old payload, and the later write would drop the other's keys.
+        let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else { return };
+        let stored: Option<Option<String>> = tx.query_row("SELECT payload_json FROM assistant_cards WHERE id=?1 AND status='open'", [id], |r| r.get(0)).optional().ok().flatten();
         let Some(raw) = stored else { return };
         let mut payload: Value = raw.and_then(|r| serde_json::from_str(&r).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
         let merged = payload.as_object_mut().expect("an object");
@@ -216,7 +219,8 @@ impl CardOps for LiveCards {
                 merged.insert(k, v);
             }
         }
-        if db.execute("UPDATE assistant_cards SET payload_json=?1,updated_at=?2 WHERE id=?3 AND status='open'", rusqlite::params![payload.to_string(), now_ms(), id]).unwrap_or(0) > 0 {
+        let written = tx.execute("UPDATE assistant_cards SET payload_json=?1,updated_at=?2 WHERE id=?3 AND status='open'", rusqlite::params![payload.to_string(), now_ms(), id]).unwrap_or(0) > 0;
+        if written && tx.commit().is_ok() {
             self.tell(&db, id, Some(false), change);
         }
     }
@@ -777,15 +781,17 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         let mut rx = s.events.subscribe();
         tokio::spawn(async move {
             loop {
-                let ids = match rx.recv().await {
-                    Ok(event) => super::card_task_closure::changed_task_ids(&event),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                let (ids, lagged) = match rx.recv().await {
+                    Ok(event) => (super::card_task_closure::changed_task_ids(&event), false),
+                    // Task changes were dropped: every task an open card is about is settled again instead.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => (Vec::new(), true),
                     Err(_) => break,
                 };
-                if ids.is_empty() || !report_withdraw_on(&cards.s) {
+                if (ids.is_empty() && !lagged) || !report_withdraw_on(&cards.s) {
                     continue;
                 }
                 let Ok(db) = open(&cards.s) else { continue };
+                let ids = if lagged { super::card_task_closure::tasks_with_open_cards(&db) } else { ids };
                 let task = |id: &str| super::card_task_closure::task_state(&db, id);
                 let open_cards = |ids: &[String]| super::card_task_closure::open_cards_about(&db, ids);
                 let patch = |id: &str, p: serde_json::Map<String, Value>| cards.patch_payload(id, p, "changed");

@@ -75,6 +75,17 @@ pub fn task_state(db: &rusqlite::Connection, id: &str) -> Option<TaskState> {
     .flatten()
 }
 
+/// Every task an open card is about: what is settled again when task changes were missed.
+pub fn tasks_with_open_cards(db: &rusqlite::Connection) -> Vec<String> {
+    let Ok(mut stmt) = db.prepare(
+        "SELECT DISTINCT json_extract(payload_json, '$.aboutTask.taskId') FROM assistant_cards
+         WHERE status = 'open' AND json_extract(payload_json, '$.aboutTask.taskId') IS NOT NULL",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+}
+
 pub fn open_cards_about(db: &rusqlite::Connection, task_ids: &[String]) -> Vec<(String, Value)> {
     let Ok(mut stmt) = db.prepare(
         "SELECT id, payload_json FROM assistant_cards
@@ -126,6 +137,24 @@ mod tests {
         );
         let off = Deps { on: false, ..deps };
         assert_eq!(settle_task_cards(&["t1".into()], &off), 0, "card withdrawal off: nothing");
+    }
+
+    #[test]
+    fn missed_changes_are_made_up_from_every_task_an_open_card_is_about() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE assistant_cards(id TEXT, status TEXT, payload_json TEXT, created_at INTEGER)").unwrap();
+        for (id, status, payload) in [
+            ("a", "open", r#"{"aboutTask":{"taskId":"t1"}}"#),
+            ("b", "open", r#"{"aboutTask":{"taskId":"t1"}}"#),
+            ("c", "open", r#"{"aboutTask":{"taskId":"t2"}}"#),
+            ("d", "dismissed", r#"{"aboutTask":{"taskId":"t3"}}"#),
+            ("e", "open", r#"{"title":"no task"}"#),
+        ] {
+            db.execute("INSERT INTO assistant_cards VALUES (?1,?2,?3,0)", [id, status, payload]).unwrap();
+        }
+        let mut ids = tasks_with_open_cards(&db);
+        ids.sort();
+        assert_eq!(ids, vec!["t1", "t2"]);
     }
 
     #[test]

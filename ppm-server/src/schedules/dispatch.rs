@@ -585,6 +585,7 @@ async fn begin(s: &Server, session: &str) {
     let _ = recurring;
     let (id, sid) = (schedule["id"].as_i64().unwrap_or(0), session.to_owned());
     let turn = s.schedules.dispatch().0.lock().unwrap().flights.get(session).and_then(|f| f.turn_id.clone());
+    let turn_written = turn.is_some();
     // Read again: the schedule may have been edited or deleted while its message went in.
     let run_id = q(s, move |db| {
         let Some(current) = store::get(db, id)? else { return Ok(None) };
@@ -600,10 +601,22 @@ async fn begin(s: &Server, session: &str) {
     })
     .await
     .flatten();
-    if let Some(f) = s.schedules.dispatch().0.lock().unwrap().flights.get_mut(session) {
-        f.run_id = run_id;
-    }
+    attach_run(s, session, run_id, turn_written).await;
     announce(s);
+}
+
+/// Puts the run `begin` recorded on its flight. A turn named while the run was being written found no run to put
+/// its id on and only kept it on the flight; it is written now, or the run would never know its turn.
+async fn attach_run(s: &Server, session: &str, run_id: Option<i64>, turn_written: bool) {
+    let late = {
+        let mut g = s.schedules.dispatch().0.lock().unwrap();
+        let Some(f) = g.flights.get_mut(session) else { return };
+        f.run_id = run_id;
+        run_id.zip(f.turn_id.clone().filter(|_| !turn_written))
+    };
+    if let Some((run, turn)) = late {
+        q(s, move |db| db.execute("UPDATE schedule_runs SET turn_id=?1 WHERE id=?2", rusqlite::params![turn, run]).map(|_| ())).await;
+    }
 }
 
 /// `turnFailed`: the provider threw, or an error (not the user, not the turn limit) cut it off.
@@ -1045,5 +1058,27 @@ mod tests {
             server.schedules.dispatch().0.lock().unwrap().flights.get("chat-1").unwrap().turn_id.as_deref(),
             Some("t-3")
         );
+        // The turn is named while `begin` writes the run: it read no turn, the turn found no run yet. Once the run is
+        // put on the flight, the turn is written onto it.
+        let late = {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            store::insert_run(&db, schedule, Some("chat-1"), "running").unwrap()
+        };
+        server.schedules.dispatch().0.lock().unwrap().flights.insert("chat-1".into(), flight(None));
+        on_turn_started(&server, "chat-1", Some("schedule-1"), Some("t-4")).await;
+        assert_eq!(turn_of(late), None, "no run yet when the turn was named");
+        attach_run(&server, "chat-1", Some(late), false).await;
+        assert_eq!(turn_of(late).as_deref(), Some("t-4"));
+        assert_eq!(server.schedules.dispatch().0.lock().unwrap().flights.get("chat-1").unwrap().run_id, Some(late));
+        // A turn `begin` already wrote is not written again.
+        let first = {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            let run = store::insert_run(&db, schedule, Some("chat-1"), "running").unwrap();
+            db.execute("UPDATE schedule_runs SET turn_id='t-5' WHERE id=?1", [run]).unwrap();
+            run
+        };
+        server.schedules.dispatch().0.lock().unwrap().flights.get_mut("chat-1").unwrap().turn_id = Some("t-other".into());
+        attach_run(&server, "chat-1", Some(first), true).await;
+        assert_eq!(turn_of(first).as_deref(), Some("t-5"));
     }
 }
