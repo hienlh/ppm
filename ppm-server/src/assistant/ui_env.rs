@@ -40,7 +40,7 @@ fn session_facts(db: &Connection, id: &str) -> rusqlite::Result<Option<SessionFa
     Ok(Some(SessionFacts {
         assistant: project == super::ASSISTANT_PROJECT || assistant(&original)?,
         id: current,
-        provider: Some(crate::basic::sessions::row_provider(db, &original).into()),
+        provider: Some(crate::basic::sessions::recorded_provider(db, &original)?),
         project,
         design_slug,
         title,

@@ -608,7 +608,9 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
         let stored: Option<String> = c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [&id], |r| r.get(0)).optional()?;
         let title = Some(stored.unwrap_or_else(|| titled(path, chat_kind == "codex")));
         let updated = file.as_ref().and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| iso(d.as_millis() as i64));
-        out.push(SessionInfo { history_id: id.clone(), id, provider: chat_kind.into(), title, created, updated, path: file });
+        // Reported as recorded: a provider this build does not run keeps its own name, never "claude".
+        let provider = crate::basic::sessions::recorded_provider(c, &id)?;
+        out.push(SessionInfo { history_id: id.clone(), id, provider, title, created, updated, path: file });
     }
     for (id, title, created, updated) in agy_disk {
         if seen.insert(id.clone()) {

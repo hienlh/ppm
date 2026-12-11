@@ -156,7 +156,7 @@ pub(crate) fn promotable_chat(db: &Connection, name: &str, sid: &str) -> Result<
     if row(db, &id).is_ok() {
         return Err(conflict("That chat is already an agent"));
     }
-    Ok((id, crate::basic::sessions::row_provider(db, &row_id).to_owned()))
+    Ok((id, crate::basic::sessions::recorded_provider(db, &row_id)?))
 }
 
 /// The chat that opened `id` (`create_session`), by the id it goes by; None when nobody did.

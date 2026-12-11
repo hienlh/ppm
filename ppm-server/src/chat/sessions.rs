@@ -34,8 +34,8 @@ fn spec_binding(db: &rusqlite::Connection, name: &str, id: &str) -> rusqlite::Re
         [name, id], |row| Ok(json!({
             "slug": row.get::<_, String>(0)?,
             "taskId": row.get::<_, Option<String>>(1)?,
-            // The chat's row, if PPM has one: its provider is `row_provider`'s to say.
-            "providerId": row.get::<_, Option<String>>(2)?.map(|chat| crate::basic::sessions::row_provider(db, &chat)),
+            // The chat's row, if PPM has one: its provider as PPM recorded it (`recorded_provider`).
+            "providerId": row.get::<_, Option<String>>(2)?.map(|chat| crate::basic::sessions::recorded_provider(db, &chat)).transpose()?,
         })),
     ).optional()
 }
@@ -311,10 +311,10 @@ pub(crate) fn list_sessions_inner(
                 pinned: r.get(4)?,
                 tag,
                 archive: r.get(6)?,
-                // An Assistant session says its provider itself; any other chat's is `row_provider`'s to say.
+                // An Assistant session says its provider itself; any other chat's is the one PPM recorded for it, as recorded.
                 provider: match r.get::<_, String>(7)? {
                     own if !own.is_empty() => own,
-                    _ => crate::basic::sessions::row_provider(db, &r.get::<_, String>(10)?).to_owned(),
+                    _ => crate::basic::sessions::recorded_provider(db, &r.get::<_, String>(10)?)?,
                 },
                 rowid: r.get(8)?,
                 backing_path: r.get::<_, Option<String>>(9)?.filter(|p| !p.is_empty()),
@@ -820,12 +820,12 @@ mod tests {
         fs::create_dir_all(&proj).unwrap();
         let db = crate::storage::open(&home).unwrap();
         db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy().as_ref()]).unwrap();
-        for id in ["row-claude", "row-codex", "row-agy", "row-cur"] {
+        for id in ["row-claude", "row-codex", "row-agy", "row-cur", "row-gemini"] {
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Chat','2026-12-08T00:00:00.000Z')", [id]).unwrap();
             db.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?1,'demo','spec-1',NULL)", [id]).unwrap();
         }
         db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('row-codex','thread-1')", []).unwrap();
-        db.execute("INSERT INTO other_chat_providers(id,provider) VALUES('row-agy','antigravity'),('row-cur','cursor')", []).unwrap();
+        db.execute("INSERT INTO other_chat_providers(id,provider) VALUES('row-agy','antigravity'),('row-cur','cursor'),('row-gemini','gemini')", []).unwrap();
         db.execute("INSERT INTO antigravity_sessions(id,acp_id) VALUES('row-agy','acp-1')", []).unwrap();
         db.execute("INSERT INTO cursor_sessions(id,cli_id) VALUES('row-cur','cli-1')", []).unwrap();
         let provider = |id: &str| spec_binding(&db, "demo", id).unwrap().map(|b| b["providerId"].clone());
@@ -834,6 +834,8 @@ mod tests {
         assert_eq!(provider("thread-1"), Some(json!("codex")));
         assert_eq!(provider("row-agy"), Some(json!("antigravity")));
         assert_eq!(provider("row-cur"), Some(json!("cursor")));
+        // A provider this build does not run keeps its own name (the TS import wrote it as found), never "claude".
+        assert_eq!(provider("row-gemini"), Some(json!("gemini")));
         assert_eq!(provider("nobody"), None);
     }
 

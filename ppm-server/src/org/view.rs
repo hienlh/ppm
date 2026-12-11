@@ -228,8 +228,8 @@ pub(super) fn children(
         counts[*parent] = json!(ranks.len());
         active[*parent] = json!(ranks.iter().filter(|r| r.in_use).count());
         for rank in rank_children(ranks).into_iter().take(CHILDREN_LISTED) {
-            let provider = crate::basic::sessions::row_provider(db, &rank.original);
-            let mut child = info(db, s, name, &rank.id, provider)?;
+            let provider = crate::basic::sessions::recorded_provider(db, &rank.original)?;
+            let mut child = info(db, s, name, &rank.id, &provider)?;
             child["parentSessionId"] = json!(parent);
             child["lastActiveAt"] = json!(rank.last_active);
             child["inUse"] = json!(rank.in_use);

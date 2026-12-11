@@ -180,12 +180,11 @@ pub fn resolve_target(db: &Connection, session: &str) -> Result<Target, String> 
     }
     let Some((project, path)) = row else { return Err("The chat this schedule runs in no longer exists.".into()) };
     let Some(path) = path else { return Err("The chat's project is no longer registered in PPM.".into()) };
-    let provider = crate::basic::sessions::row_provider(db, &id);
+    let provider = crate::basic::sessions::known_provider(&crate::basic::sessions::recorded_provider(db, &id).map_err(|e| e.to_string())?);
     if !SCHEDULE_PROVIDERS.contains(&provider) {
         return Err("The chat runs on a provider schedules cannot reach.".into());
     }
     let current_id: String = if provider == "codex" { // provider-lint: allow(TS session-schedule-target.ts:21 SCHEDULE_PROVIDERS is claude and codex, and only a Codex chat goes by a thread id)
-        
         db.query_row(
             "SELECT thread_id FROM codex_sessions WHERE id=? AND thread_id IS NOT NULL AND thread_id <> ''",
             [&id],
@@ -432,7 +431,18 @@ mod tests {
         db1.execute_batch("DROP TABLE assistant_sessions;").unwrap();
         let err1 = resolve_target(&db1, ok_chat).err().expect("assistant_sessions error must propagate");
         assert!(err1.contains("assistant_sessions"), "unexpected error: {err1}");
-        // The provider comes from `row_provider`, which reads a missing provider table as "no row" (ppm/70), so only the
-        // assistant check above still propagates a broken table.
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let db2 = crate::storage::open(dir2.path()).unwrap();
+        let proj2 = dir2.path().to_string_lossy().into_owned();
+        db2.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj2]).unwrap();
+        db2.execute(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Normal','2026-12-02T00:00:00.000Z')",
+            [ok_chat],
+        )
+        .unwrap();
+        db2.execute_batch("DROP TABLE other_chat_providers;").unwrap();
+        let err2 = resolve_target(&db2, ok_chat).err().expect("other_chat_providers error must propagate");
+        assert!(err2.contains("other_chat_providers"), "unexpected error: {err2}");
     }
 }
