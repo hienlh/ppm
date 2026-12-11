@@ -7,8 +7,12 @@
 
 import { parseRestartNews, type RestartNewsPayload } from "./restart-news.ts";
 
-/** `restart`: PPM's server restarted; its payload says why and which chats were cut off mid-turn. */
-export type WakeNewsKind = "report" | "late_reply" | "restart";
+/**
+ * `restart`: PPM's server restarted; its payload says why and which chats were cut off mid-turn.
+ * `memory_wait`: a chat has waited long for free memory (`memory_wait`); `text` is PPM's one line
+ * about it, `project` and `sessionId` the waiting chat's.
+ */
+export type WakeNewsKind = "report" | "late_reply" | "restart" | "memory_wait";
 export type WakeReportKind = "done" | "failed" | "urgent" | "digest";
 
 export interface WakeNewsNotice {
@@ -24,7 +28,7 @@ export interface WakeNewsNotice {
   title?: string;
   body?: string;
   items?: string[];
-  /** Late-reply news only: the manager's final answer. */
+  /** Late-reply news: the manager's final answer. Memory-wait news: PPM's line about the wait. */
   text?: string;
   /**
    * Late-reply news only: the same turn answered the user's reply on a card, and PPM already sent
@@ -54,7 +58,7 @@ export function parseWakeNews(raw: unknown): WakeNewsNotice[] | null {
   for (const item of raw) {
     if (!item || typeof item !== "object") return null;
     const e = item as Record<string, unknown>;
-    if (e.kind !== "report" && e.kind !== "late_reply" && e.kind !== "restart") return null;
+    if (e.kind !== "report" && e.kind !== "late_reply" && e.kind !== "restart" && e.kind !== "memory_wait") return null;
     if (!str(e.key, 100) || !str(e.project, 300) || !str(e.sessionId, 200)) return null;
     if (typeof e.at !== "number" || !Number.isFinite(e.at)) return null;
     if (e.kind === "restart") {
@@ -64,6 +68,7 @@ export function parseWakeNews(raw: unknown): WakeNewsNotice[] | null {
       continue;
     }
     if (e.restart !== undefined) return null;
+    if (e.kind === "memory_wait" && !str(e.text, 1000)) return null;
     if (e.kind === "report" && !REPORT_KINDS.includes(e.reportKind as WakeReportKind)) return null;
     for (const k of ["title", "body", "text"] as const) if (e[k] !== undefined && !str(e[k])) return null;
     if (e.items !== undefined && (!Array.isArray(e.items) || e.items.length > MAX_ITEMS || !e.items.every((i) => str(i, 1000)))) return null;

@@ -2,6 +2,7 @@ import { Fragment, useState, useCallback, useMemo, useEffect, useRef, type React
 import type { AnswersById, NormalizedQuestion, QuestionOption } from "../../../shared/approval-questions";
 import { QuestionOptionPreview, hasOptionPreviews, previewOptionIndex } from "./question-option-preview";
 import { QuestionOptionTile, QuestionOtherRow, QuestionTabStrip, questionFrameClass, questionInputClass } from "./question-form-parts";
+import { ApprovalActions } from "./approval-card-long-content";
 
 /* ── Types ── */
 // One shape for Claude's and Codex's questions; the answer goes back by question id and the
@@ -318,44 +319,46 @@ export function QuestionCard({ questions, onSubmit, onSkip, autoFocus = true, ot
         </div>
       )}
 
-      {/* Buttons */}
-      <div className="flex gap-2 justify-end pt-1">
-        {hasMultiple && (
-          <>
-            <button
-              className="px-3 py-1.5 text-xs rounded border border-border bg-background text-text-primary hover:bg-surface-elevated disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-              onClick={form.goToPrevTab}
-              disabled={form.activeTab === 0}
-              tabIndex={-1}
-            >
-              ← Prev
-            </button>
-            <button
-              className="px-3 py-1.5 text-xs rounded border border-border bg-background text-text-primary hover:bg-surface-elevated disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-              onClick={form.goToNextTab}
-              disabled={form.activeTab === questions.length - 1}
-              tabIndex={-1}
-            >
-              Next →
-            </button>
-          </>
-        )}
-        <button
-          onClick={onSkip}
-          className="px-4 py-1.5 rounded border border-border bg-background text-text-secondary text-xs hover:bg-surface-elevated transition-colors"
-          tabIndex={-1}
-        >
-          Skip
-        </button>
-        <button
-          onClick={handleSubmit}
-          disabled={!form.allAnswered}
-          className="px-4 py-1.5 rounded bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/80 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-          tabIndex={-1}
-        >
-          Submit {form.allAnswered ? "✓" : `(${questions.filter((_, i) => form.hasAnswer(i)).length}/${questions.length})`}
-        </button>
-      </div>
+      {/* Buttons, kept in view however long the questions and their previews are */}
+      <ApprovalActions tone="primary">
+        <div className="flex gap-2 justify-end">
+          {hasMultiple && (
+            <>
+              <button
+                className="px-3 py-1.5 text-xs rounded border border-border bg-background text-text-primary hover:bg-surface-elevated disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                onClick={form.goToPrevTab}
+                disabled={form.activeTab === 0}
+                tabIndex={-1}
+              >
+                ← Prev
+              </button>
+              <button
+                className="px-3 py-1.5 text-xs rounded border border-border bg-background text-text-primary hover:bg-surface-elevated disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                onClick={form.goToNextTab}
+                disabled={form.activeTab === questions.length - 1}
+                tabIndex={-1}
+              >
+                Next →
+              </button>
+            </>
+          )}
+          <button
+            onClick={onSkip}
+            className="px-4 py-1.5 rounded border border-border bg-background text-text-secondary text-xs hover:bg-surface-elevated transition-colors"
+            tabIndex={-1}
+          >
+            Skip
+          </button>
+          <button
+            onClick={handleSubmit}
+            disabled={!form.allAnswered}
+            className="px-4 py-1.5 rounded bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/80 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            tabIndex={-1}
+          >
+            Submit {form.allAnswered ? "✓" : `(${questions.filter((_, i) => form.hasAnswer(i)).length}/${questions.length})`}
+          </button>
+        </div>
+      </ApprovalActions>
     </div>
   );
 }

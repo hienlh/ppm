@@ -28,6 +28,7 @@ import { SESSION_COLLAB_TOOLS } from "./session-collab.ts";
 import { SESSION_SCHEDULE_PROPOSE_SCRIPT_TOOL, SESSION_SCHEDULE_TOOLS } from "./session-schedule-tools.ts";
 import { CHAT_MODE_TOOLS } from "./chat-mode-tool.ts";
 import { MEMORY_TOOLS } from "./memory-tools.ts";
+import { OPEN_FOR_USER_TOOLS } from "./open-for-user.ts";
 
 export interface FeatureIntro {
   /** Stable for the life of the install: the answer is stored under it. */
@@ -64,10 +65,12 @@ export interface FeatureIntro {
  * `agent_org`: `agent_org.enabled`. `smart_approvals`: `smart_approvals.enabled`; on also moves Ask
  * chats to Smart, makes Smart every provider's default and turns on remembered approvals.
  * `voice_replies`: `voice_reply.enabled`, asked only once voice messages are on, as self-learning is.
+ * `next_message_suggestions`: `ai.next_message_suggestions.enabled`.
  */
 export type FeatureIntroSetting =
   | "assistant_permission_mode" | "voice_messages" | "voice_self_learning" | "assistant_settings_tools" | "remembered_approvals"
-  | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals" | "voice_replies";
+  | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals" | "voice_replies"
+  | "next_message_suggestions";
 
 /**
  * Settings that matter little until voice messages are on: the new-features screen asks about
@@ -263,6 +266,28 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     uiPref: "gutterChanges",
     since: "2026-11",
     recommended: "off", // every open editor would read git's index every few seconds
+  },
+  {
+    id: "next-message-suggestions-2026-12",
+    title: "Suggested next message",
+    body: "After an answer to something you typed, PPM suggests what you will probably send next: grey text in the "
+      + "message box that Tab or → puts in (it never sends on its own), a chip on a phone, a button on the PPM "
+      + "Assistant's Telegram. Each suggestion is one short Claude Haiku call on your account, capped at $0.50 a day; "
+      + "the cap and the model are in Settings → AI Provider.",
+    tools: [],
+    setting: "next_message_suggestions",
+    since: "2026-12",
+    recommended: "off", // spends a Haiku call per answer on the user's account
+  },
+  {
+    id: "open-for-user-2026-12",
+    title: "Manager chats open a chat or file for you",
+    body: "When you ask a project's manager chat to open something (\"open the chat working on this\"), it opens that "
+      + "project's chat or file on the screen you last answered it from, or sends you the link on Telegram if you "
+      + "answered there. It cannot open URLs, terminals or anything of another project, and it does not read your screen.",
+    tools: OPEN_FOR_USER_TOOLS,
+    since: "2026-12",
+    recommended: "on", // opens only what the user asked for, of the manager's own project, on the device they used
   },
 ];
 

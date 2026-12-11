@@ -88,11 +88,24 @@ export interface AssistantCardAnswer {
   withdrawn?: CardWithdrawal;
 }
 
-/** The manager's answer to a reply on a card, shown under the card. */
+/**
+ * One round of the user's reply on a card and the manager's answer to it, shown under the card.
+ * The round is kept from the moment the reply is sent (`state: "waiting"`), and the answer is put
+ * into the same round when it comes.
+ */
 export interface CardFollowUp {
-  /** The turn's answer; empty when the manager answered with a new card (`newCards`). */
+  /** The id the reply was sent under: the round the answer belongs to. Absent on older rounds. */
+  id?: string;
+  /**
+   * Absent once answered. `waiting`: sent, no answer yet. `stopped`: the manager's turn was stopped
+   * or failed before it answered. `unanswered`: no answer came back to the card (the turn wrote
+   * nothing, or PPM could not tell which turn answered); the manager chat has what happened.
+   */
+  state?: CardFollowUpState;
+  /** The turn's answer; empty when the manager answered with a new card (`newCards`), or none yet. */
   text: string;
   truncated: boolean;
+  /** When the answer came; for a round with no answer, when the reply was sent. */
   at: number;
   /**
    * The cards the manager opened to answer: then they are the answer, and only they are named here
@@ -100,12 +113,27 @@ export interface CardFollowUp {
    */
   newCards?: Array<{ id: string; title: string }>;
   /**
-   * The start of the user's reply this answers, as plain text (`markdownPreview`, at most
-   * `CARD_REPLY_PREVIEW_CHARS`) after the vault scrubber: a folded card shows it beside the answer.
-   * Absent on answers kept before it was stored, and on a reply of images only.
+   * The user's reply this answers, after the vault scrubber, cut to `CARD_FOLLOWUP_REPLY_MAX_CHARS`
+   * (ending in "…" then): the card shows it above the answer, a folded card one line of it.
+   * Older answers hold only a one-line plain-text preview here, the oldest nothing; a reply of
+   * images only has none.
    */
   reply?: string;
+  /** When the user sent that reply, on the Assistant's clock; absent on older answers. */
+  repliedAt?: number;
 }
+
+/**
+ * The rounds of reply and answer a card shows, in the order the replies were sent: `followUps`
+ * when the server kept them, else the one `followUp` an older server sent.
+ */
+export function followUpRounds(card: Pick<AssistantCard, "followUp" | "followUps">): CardFollowUp[] {
+  if (card.followUps?.length) return card.followUps;
+  return card.followUp ? [card.followUp] : [];
+}
+
+export const CARD_FOLLOWUP_STATES = ["waiting", "stopped", "unanswered"] as const;
+export type CardFollowUpState = (typeof CARD_FOLLOWUP_STATES)[number];
 
 /** A design screenshot on a card: the kept shot's id and what it shows. */
 export interface CardImage {
@@ -135,11 +163,27 @@ export const CARD_OPTION_DESCRIPTION_MAX = 300;
 /** A choice's id: short, lower-case, safe to show and to put in a message as it is. */
 export const CARD_OPTION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
+/** One chat an MCP sign-in card stands for, as PPM recorded it when the chat lost the server. */
+export interface McpSignInChat {
+  sessionId: string;
+  projectName: string | null;
+  /** Where the chat runs: the folder whose MCP configuration says whether it still has the server. */
+  projectPath?: string;
+  title?: string;
+  providerId?: string;
+}
+
 /** A draft message a manager asks the user to approve sending. */
 export interface CardDraft {
   to: string;
   text: string;
   sha256: string;
+  /**
+   * The permalink of the thread, PR, issue or ticket the draft replies into (`draft_link`), checked
+   * by `safeHttpsUrl` (`card-draft-link.ts`). Not part of `sha256`: it is where the user looks, not
+   * what is sent.
+   */
+  link?: string;
 }
 
 /** What a card carries beyond its title and body; every field is optional and kind-specific. */
@@ -223,6 +267,12 @@ export interface AssistantCardPayload {
   /** An MCP sign-in card (`answerInPpm: "mcp_sign_in"`): the server that needs signing in to. */
   mcpServer?: string;
   /**
+   * An MCP sign-in card: every chat that called the server and lost it, in the order they did. One
+   * card per server stands for all of them. Absent on a card made before it existed, which stands
+   * for its own `sessionId` only (`mcpSignInChats`).
+   */
+  mcpChats?: McpSignInChat[];
+  /**
    * Approval cards: what "approve this kind next time" would remember, and whether the card
    * suggests it (the user approved the same kind by hand often enough). Worked out by PPM.
    */
@@ -290,8 +340,14 @@ export interface AssistantCardPayload {
   /** Report cards: the PPM task the manager said the card is about (`report_to_assistant` `task`). */
   aboutTask?: { taskId: string; ref: string; title?: string };
   /**
-   * A waiting card whose `aboutTask` was closed since: the card still waits (only its author or the
-   * user closes it), and says so. Cleared when the task is opened again.
+   * needs_decision and urgent reports: the chat of the project, other than the manager itself, the
+   * report named as what the decision is about (`report_to_assistant` `chat`). Kept so the card can
+   * open it ({@link AssistantCard.openChat}); its title and provider are read live.
+   */
+  aboutChat?: { sessionId: string };
+  /**
+   * A card whose `aboutTask` was closed since: the card stays open (only its author or the user
+   * closes it), and says so. Cleared when the task is opened again.
    */
   taskClosed?: { closedAs: "done" | "dropped" | null; at: number };
 }
@@ -316,6 +372,12 @@ export interface AssistantCard {
    * none may be made up for it.
    */
   followUp?: CardFollowUp;
+  /**
+   * Every round of reply and answer the card keeps, in the order the replies were sent, at most
+   * `CARD_FOLLOWUP_ROUNDS_MAX`: answered ones, and ones still waiting (or that got no answer).
+   * `followUp` is the latest answered one. Absent when there is none.
+   */
+  followUps?: CardFollowUp[];
   /** Server-written line separating a manager's own words from PPM's ("Written by the X manager AI"). */
   provenance: string | null;
   /**
@@ -329,8 +391,46 @@ export interface AssistantCard {
    * Telegram chat could be reached when it was made), `pending` before it was decided.
    */
   outbound?: "pending" | "held" | "sent" | "skipped";
+  /**
+   * The chat doing the work a manager's report is about, worked out by PPM each time the card is
+   * read (never stored): what the card's "Open chat" row and the Telegram link open. Absent when the
+   * card names no chat other than the manager's own ({@link pickCardOpenChat}).
+   */
+  openChat?: CardOpenChat;
   createdAt: number;
   updatedAt: number;
+}
+
+/** A chat a card can open for the user, as PPM knows it now. */
+export interface CardOpenChat {
+  sessionId: string;
+  providerId: string;
+  title: string;
+  /** How the card names it: the chat the report named, or the chat working on the report's task. */
+  via: "chat" | "task";
+  /** The task's code when `via` is `task` (`ppm/12`). */
+  taskRef?: string;
+}
+
+/** The report kinds whose card offers the chat doing the work. */
+export const OPEN_CHAT_CARD_KINDS: readonly AssistantCardKind[] = ["needs_decision", "urgent", "done", "failed"];
+
+/**
+ * Which chat a manager's report card opens: the chat the report named (`aboutChat`) before the chat
+ * working on its task. The named chat wins because the manager chose it for this very decision when
+ * it filed the card, while a task's working chat is only inferred and can since have been handed to
+ * another chat (or back to the manager). Neither counts when it is the manager chat itself, which
+ * the card already opens, or a chat PPM no longer knows. Null when nothing is left.
+ */
+export function pickCardOpenChat(
+  card: { kind: AssistantCardKind; sessionId: string | null },
+  named: Omit<CardOpenChat, "via"> | null,
+  taskChat: Omit<CardOpenChat, "via"> | null,
+): CardOpenChat | null {
+  if (!OPEN_CHAT_CARD_KINDS.includes(card.kind)) return null;
+  if (named && named.sessionId !== card.sessionId) return { ...named, via: "chat" };
+  if (taskChat && taskChat.sessionId !== card.sessionId) return { ...taskChat, via: "task" };
+  return null;
 }
 
 export interface AssistantWaiting {
@@ -355,6 +455,17 @@ export function isNoReplyText(text: string | null | undefined): boolean {
 /** The withdrawal on a card its author took back; null for any other card. */
 export function cardWithdrawal(card: { status: AssistantCardStatus; answer: AssistantCardAnswer | null }): CardWithdrawal | null {
   return card.status === "dismissed" && card.answer?.withdrawn ? card.answer.withdrawn : null;
+}
+
+/**
+ * "Task ppm/76 was closed (done)." on an open card whose task closed since it was filed, as every
+ * surface says it; null when there is nothing to say. A card that has ended says nothing of it.
+ */
+export function cardTaskClosedText(card: { status?: AssistantCardStatus; payload: Pick<AssistantCardPayload, "taskClosed" | "aboutTask"> }): string | null {
+  const closed = card.payload.taskClosed;
+  const task = card.payload.aboutTask;
+  if ((card.status ?? "open") !== "open" || !closed || !task) return null;
+  return `Task ${task.ref} was closed${closed.closedAs ? ` (${closed.closedAs})` : ""}.`;
 }
 
 /** The server-written line on a report card the PPM Assistant wrote itself. */

@@ -8,9 +8,13 @@
  * - the old Remote Desktop (`legacy`), only while the service is not installed or is off.
  *
  * The frame is only ever told its size (`fit`); everything a person does happens inside it.
+ *
+ * "Open in new window" moves the session to a browser window of its own (`?remoteDesktopWindow=1`,
+ * `remote-desktop-window-app.tsx`); while that window holds it, every box of this PPM says so
+ * instead of connecting (`use-remote-desktop-window-handoff.ts`), so the host never gets two.
  */
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Loader2, MonitorX, RotateCw, ExternalLink } from "@/lib/icons";
+import { AppWindow, Loader2, MonitorX, RotateCw, ExternalLink } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
@@ -21,6 +25,11 @@ import { ConsoleHostRelayView } from "./console-host-relay-view";
 import { ConsoleHostBar, type BarNote } from "./console-host-bar";
 import { parseFrameFileMessage, sendFilesToMachine } from "./console-host-file-actions";
 import { onToastHiddenOverConsoleHost, useConsoleHostFrameMark } from "./console-host-frame-presence";
+import { useRemoteDesktopWindowHandoff, type RemoteDesktopWindowHandoff } from "./use-remote-desktop-window-handoff";
+import { ConsoleHostTailscaleLink } from "@/remote-viewer/console-host/console-host-tailscale-link";
+
+/** Said when `window.open` gets no window back, which is how a pop-up blocker answers. */
+export const POPUP_BLOCKED_TEXT = "The browser blocked the new window. Allow pop-ups for this PPM address, then press the button again.";
 
 const BLOCKED_TEXT: Partial<Record<PathChoiceReason, string>> = {
   "relay-off":
@@ -31,7 +40,22 @@ const BLOCKED_TEXT: Partial<Record<PathChoiceReason, string>> = {
     "This PPM address changes every time PPM starts, so a passkey cannot be kept for it. Set up a fixed address in Settings → Remote Access, or use a device on your tailnet.",
 };
 
-export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; onClose?: () => void }) {
+export function ConsoleHostContainer({ legacy, onClose, holderWindow = false }: {
+  legacy: ReactNode;
+  onClose?: () => void;
+  /** This box is the separate Remote Desktop window: it holds the session, offers no new window. */
+  holderWindow?: boolean;
+}) {
+  const handoff = useRemoteDesktopWindowHandoff({ holder: holderWindow });
+  if (handoff.elsewhere) return <ElsewhereBox handoff={handoff} holderWindow={holderWindow} onClose={onClose} />;
+  return <ConsoleHostBox legacy={legacy} onClose={onClose} onOpenWindow={holderWindow ? undefined : handoff.popOut} />;
+}
+
+function ConsoleHostBox({ legacy, onClose, onOpenWindow }: {
+  legacy: ReactNode;
+  onClose?: () => void;
+  onOpenWindow?: () => boolean;
+}) {
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
   const { state, retry } = useConsoleHostPath(frameRef);
@@ -92,6 +116,9 @@ export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; o
       filesOpen={filesOpen}
       onFilesOpenChange={setFilesOpen}
       onClose={onClose}
+      onOpenWindow={onOpenWindow && (choice?.path === "direct" || choice?.path === "relay")
+        ? () => { if (!onOpenWindow()) setNote({ text: POPUP_BLOCKED_TEXT, tone: "error" }); }
+        : undefined}
     />
   );
   if (choice?.path === "relay") {
@@ -152,6 +179,8 @@ export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; o
           <Button variant="secondary" className={TEXT_BUTTON} onClick={retry}>
             <RotateCw className="size-3.5" />Try again
           </Button>
+          {/* Every reason here comes down to "use a device on your tailnet": say where. */}
+          <ConsoleHostTailscaleLink origin={origin} title="On a device with Tailscale" className="w-full max-w-sm" />
         </Panel>
       )}
     </div>
@@ -159,9 +188,43 @@ export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; o
   );
 }
 
+/** In place of the viewer while another window holds the session: nothing here connects. */
+function ElsewhereBox({ handoff, holderWindow, onClose }: {
+  handoff: RemoteDesktopWindowHandoff;
+  holderWindow: boolean;
+  onClose?: () => void;
+}) {
+  const { elsewhere, bringBack, showOther } = handoff;
+  const text = elsewhere === "open" ? "Remote Desktop is open in another window."
+    : elsewhere === "closed" ? "The other Remote Desktop window was closed."
+    : "Remote Desktop went back to PPM's window. You can close this one.";
+  return (
+    <div className="flex h-full w-full flex-col bg-black" data-testid="console-host-shell">
+      <ConsoleHostBar label="Remote Desktop" actions={false} filesOpen={false} onFilesOpenChange={() => {}} onClose={onClose} />
+      <div className="relative min-h-0 w-full flex-1 bg-black" data-testid="console-host-container" data-path="elsewhere" data-elsewhere={elsewhere ?? undefined}>
+        <Panel>
+          <AppWindow className="size-6 opacity-70" />
+          <span className="max-w-sm" data-testid="console-host-elsewhere">{text}</span>
+          <div className="flex flex-wrap justify-center gap-2">
+            {elsewhere === "open" && showOther && !holderWindow && (
+              <Button variant="secondary" className={TEXT_BUTTON} onClick={showOther} data-testid="console-host-show-window">
+                <ExternalLink className="size-3.5" />Show that window
+              </Button>
+            )}
+            <Button variant="secondary" className={TEXT_BUTTON} onClick={bringBack} data-testid="console-host-bring-back">
+              <RotateCw className="size-3.5" />{elsewhere === "open" ? "Bring it back here" : "Open here"}
+            </Button>
+          </div>
+        </Panel>
+      </div>
+    </div>
+  );
+}
+
 function Panel({ children }: { children: ReactNode }) {
   return (
-    <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-4 text-center text-sm text-white">
+    // Scrolls on a short phone screen; the auto margins keep it centred while it fits.
+    <div className="absolute inset-0 flex flex-col items-center gap-3 overflow-y-auto px-4 py-4 text-center text-sm text-white [&>:first-child]:mt-auto [&>:last-child]:mb-auto">
       {children}
     </div>
   );

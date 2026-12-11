@@ -24,6 +24,7 @@ import type { EffortStatus } from "../../../shared/effort-status";
 import type { ModelOption } from "../../../types/chat";
 import { LOG_ONLY_IDLE_MINUTES, leftoverIdleMinutes, MAX_LEFTOVER_IDLE_MINUTES } from "../../../shared/leftover-processes";
 import { MemoryGuardSettingsFields } from "./memory-guard-settings";
+import { NextMessageSuggestionsSettings } from "./next-message-suggestions-settings";
 import type { ProviderProbeStatus } from "../../../providers/provider-probe";
 
 const PERMISSION_MODE_OPTIONS = [
@@ -308,6 +309,13 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
         labelSize={labelSize}
         fieldGap={fieldGap}
         onSave={(patch) => handleSettingsSave(patch)}
+      />
+
+      <NextMessageSuggestionsSettings
+        providers={providerTabs.filter((p) => !probeStatuses.some((st) => st.id === p.id && !st.registered))}
+        compact={compact}
+        labelSize={labelSize}
+        fieldGap={fieldGap}
       />
 
       {/* Provider tabs */}

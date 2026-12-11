@@ -17,6 +17,7 @@ import {
 import { ProviderBadge } from "./provider-selector";
 import { APPROVAL_BUTTON, SummaryBody } from "./approval-card";
 import { RememberApprovalControl } from "./remember-approval-control";
+import { ApprovalActions, CappedBlock } from "./approval-card-long-content";
 import type { CardRememberOffer } from "../../../shared/remembered-approvals";
 
 const MODE_LABELS: Record<string, string> = {
@@ -104,29 +105,32 @@ export function CollabApprovalCard({ requestId, input, remember }: {
         <span>{heading(input)}</span>
       </div>
       <CollabApprovalBody input={input} />
-      {/* Stacked bottom-up on a phone: the main answer nearest the thumb, Deny furthest from it. */}
-      <div className="flex flex-col-reverse gap-2 md:flex-row" data-collab-approval-actions="">
-        {sessionCollabAnswersFor(input).map((choice) => (
-          <button
-            key={choice}
-            type="button"
-            disabled={busy}
-            onClick={() => void answer(choice)}
-            className={cn(
-              APPROVAL_BUTTON,
-              choice === "deny"
-                ? "border border-border text-text-primary can-hover:hover:bg-panel-2"
-                : choice === "allow_once"
-                  ? "bg-warning text-white can-hover:hover:bg-warning/80"
-                  : "border border-warning/50 text-warning can-hover:hover:bg-warning/10",
-            )}
-          >
-            {answerLabel(input, choice)}
-          </button>
-        ))}
-      </div>
-      {remember && <RememberApprovalControl offer={remember} disabled={busy} onRemember={() => void answer("allow_once", true)} />}
-      {error && <p className="text-xs text-error">{error}</p>}
+      {/* Kept in view however long the card is. Stacked bottom-up on a phone: the main answer
+          nearest the thumb, Deny furthest from it. */}
+      <ApprovalActions>
+        <div className="flex flex-col-reverse gap-2 md:flex-row" data-collab-approval-actions="">
+          {sessionCollabAnswersFor(input).map((choice) => (
+            <button
+              key={choice}
+              type="button"
+              disabled={busy}
+              onClick={() => void answer(choice)}
+              className={cn(
+                APPROVAL_BUTTON,
+                choice === "deny"
+                  ? "border border-border text-text-primary can-hover:hover:bg-panel-2"
+                  : choice === "allow_once"
+                    ? "bg-warning text-white can-hover:hover:bg-warning/80"
+                    : "border border-warning/50 text-warning can-hover:hover:bg-warning/10",
+              )}
+            >
+              {answerLabel(input, choice)}
+            </button>
+          ))}
+        </div>
+        {remember && <RememberApprovalControl offer={remember} disabled={busy} onRemember={() => void answer("allow_once", true)} />}
+        {error && <p className="text-xs text-error">{error}</p>}
+      </ApprovalActions>
     </div>
   );
 }
@@ -221,19 +225,20 @@ function CollabApprovalBody({ input }: { input: SessionCollabApprovalInput }) {
 }
 
 /**
- * Everything the user is approving, line breaks kept, in a box that scrolls rather than pushing
- * the buttons off screen. Nothing is cut: what is shown is exactly what would be delivered.
+ * Everything the user is approving, line breaks kept, in a box that scrolls inside until the
+ * reader expands it. Nothing is cut: what is shown is exactly what would be delivered.
  */
 function WholeText({ label, text }: { label: string; text: string }) {
   return (
     <div className="space-y-1">
       <p className="text-xs text-text-subtle">{label} ({lengthLabel(text)}):</p>
-      <pre
-        data-collab-approval-text
-        className="text-xs font-mono text-text-secondary overflow-auto max-h-60 whitespace-pre-wrap break-words bg-background rounded p-2 border border-border"
+      <CappedBlock
+        text={text}
+        className="text-xs font-mono text-text-secondary whitespace-pre-wrap break-words bg-background rounded p-2 border border-border"
+        capClassName="max-h-60 overflow-auto"
       >
-        {text}
-      </pre>
+        <span data-collab-approval-text>{text}</span>
+      </CappedBlock>
     </div>
   );
 }

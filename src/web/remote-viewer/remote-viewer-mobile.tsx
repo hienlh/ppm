@@ -4,9 +4,15 @@
  * Shared by PPM's full-screen sheet and the console host's page; it is handed a connection,
  * settings and host knowledge (`remote-viewer-contract.ts`) and owns presentation and input
  * wiring only.
+ *
+ * The stage (the picture) is fitted between the host's control strip at the top and the bottom
+ * bar, never under them: a control drawn over the picture hides the host's own (the Windows Start
+ * button and taskbar at the bottom, a window's buttons in the top corners) and takes the tap meant
+ * for them. Panels that open on demand (More, the key bar's extras) still lie over it.
  */
 import { useRef, useState, useCallback, type ReactNode } from "react";
 import { useVisualViewport } from "@/hooks/use-visual-viewport";
+import { useElementHeight } from "@/hooks/use-element-height";
 import { useRemoteDesktopTouch, type RemoteDesktopInputMode } from "./use-remote-desktop-touch";
 import { useRemoteDesktopVirtualKeyboard } from "./use-remote-desktop-virtual-keyboard";
 import { RemoteDesktopMobileToolbar } from "./remote-desktop-mobile-toolbar";
@@ -23,6 +29,7 @@ import { CURSOR_SIZE_PX } from "./remote-desktop-cursor-size";
 import { RemoteDesktopClipboardNotice } from "./remote-desktop-clipboard-notice";
 import { ViewerStateOverlay, viewerOverlayMessage } from "./remote-viewer-desktop";
 import { MousePointer2 } from "@/lib/icons";
+import { cn } from "@/lib/utils";
 import type { RemoteViewerConnection, RemoteViewerHost, RemoteViewerSettings } from "./remote-viewer-contract";
 
 export interface RemoteViewerMobileProps {
@@ -35,16 +42,24 @@ export interface RemoteViewerMobileProps {
   inputEnabled?: boolean;
   /** A real Ctrl+Alt+Del: given by the console host, whose service can raise one. */
   onSas?: () => void;
-  /** Rendered over the stage, under the toolbar (badges, notices). */
+  /** Rendered over the stage, under the toolbar: things that come and go (notices, prompts). */
   overlays?: ReactNode;
+  /** The host's own controls, in a strip above the stage. */
+  controlsTop?: ReactNode;
+  /** The strip is at the top of the screen and pads for the notch. False when the page puts a
+   *  bar of its own above the viewer that already does (PPM's relay view). */
+  controlsTopSafeArea?: boolean;
   /** Switches this device to the desktop screen; offered in More when given
    *  (`useViewerScreenSwitch` gives it only where that screen fits). */
   onUseDesktopControls?: () => void;
 }
 
 export function RemoteViewerMobile({
-  canvasRef, connection, settings, host, onClose, inputEnabled = true, onSas, overlays, onUseDesktopControls,
+  canvasRef, connection, settings, host, onClose, inputEnabled = true, onSas, overlays, controlsTop, controlsTopSafeArea = true, onUseDesktopControls,
 }: RemoteViewerMobileProps) {
+  // The strip above and the bar below take their own room: the stage ends where they begin.
+  const [topStripRef, topStripHeight] = useElementHeight<HTMLDivElement>();
+  const [bottomBarRef, bottomBarHeight] = useElementHeight<HTMLDivElement>();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mode: RemoteDesktopInputMode = settings.touchInputMode;
   const { setTouchInputMode } = settings;
@@ -142,10 +157,22 @@ export function RemoteViewerMobile({
           refits the video into whatever's left. `top:0` + explicit `bottom` (not `inset-0`) is
           what lets `bottom` do that shrinking; gesture hit-testing reads this element's own
           `getBoundingClientRect()` fresh per gesture, so it stays correct as the box resizes. */}
+      {controlsTop && (
+        <div
+          ref={topStripRef}
+          className={cn(
+            "absolute inset-x-0 top-0 z-40 flex flex-wrap items-center gap-1.5 bg-neutral-900 px-2 pb-1.5",
+            controlsTopSafeArea ? "pt-[calc(env(safe-area-inset-top,0px)+0.375rem)]" : "pt-1.5",
+          )}
+          data-testid="remote-desktop-mobile-controls-strip"
+        >
+          {controlsTop}
+        </div>
+      )}
       <div
         ref={containerRef}
-        className="absolute inset-x-0 top-0 flex items-center justify-center overflow-hidden"
-        style={{ touchAction: "none", bottom: keyboardInset }}
+        className="absolute inset-x-0 flex items-center justify-center overflow-hidden"
+        style={{ touchAction: "none", top: controlsTop ? topStripHeight : 0, bottom: keyboardInset + bottomBarHeight }}
         data-testid="remote-desktop-mobile-stage-container"
       >
         {/* `h-full w-full` on both this stage and the canvas below is load-bearing: it gives
@@ -277,6 +304,9 @@ export function RemoteViewerMobile({
             onScreenshot={() => void saveCanvasScreenshot(canvasRef.current)}
           />
         )}
+        {/* Measured: the stage ends above the key bar and the toolbar. The panels above (More,
+            the clipboard notice) open over the picture on demand and are not counted. */}
+        <div ref={bottomBarRef}>
         {keyBarOpen && (
           <RemoteDesktopMobileKeyBar
             sendMessage={sendMessage}
@@ -300,18 +330,33 @@ export function RemoteViewerMobile({
           onToggleSettings={() => setSettingsOpen((open) => !open)}
           onClose={onClose}
         />
+        </div>
       </div>
 
-      {/* Pushed below the app's top-left device-name pill + the notch safe-area (they overlap a
-          plain top-1 position on the phone). */}
-      <RemoteDesktopStatsOverlay
-        visible={settings.statsVisible}
-        canvasRef={canvasRef}
-        getFrameCount={getFrameCount}
-        getTotalBytes={getTotalBytes}
-        extra={host.statsExtra}
-        positionClassName="left-1 top-[calc(env(safe-area-inset-top,0px)+2.75rem)]"
-      />
+      {/* With a strip above the stage the stats start just under it, however many rows it wraps
+          to; without one they are pushed below the app's top-left device-name pill + the notch
+          safe-area (they overlap a plain top-1 position on the phone). */}
+      {controlsTop ? (
+        <div className="pointer-events-none absolute inset-x-0 h-0" style={{ top: topStripHeight }}>
+          <RemoteDesktopStatsOverlay
+            visible={settings.statsVisible}
+            canvasRef={canvasRef}
+            getFrameCount={getFrameCount}
+            getTotalBytes={getTotalBytes}
+            extra={host.statsExtra}
+            positionClassName="left-1 top-1"
+          />
+        </div>
+      ) : (
+        <RemoteDesktopStatsOverlay
+          visible={settings.statsVisible}
+          canvasRef={canvasRef}
+          getFrameCount={getFrameCount}
+          getTotalBytes={getTotalBytes}
+          extra={host.statsExtra}
+          positionClassName="left-1 top-[calc(env(safe-area-inset-top,0px)+2.75rem)]"
+        />
+      )}
     </div>
   );
 }

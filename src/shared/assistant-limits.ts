@@ -60,6 +60,15 @@ export const CARD_REPLY_MAX_CHARS = 8000;
 export const CARD_FOLLOWUP_MAX_CHARS = 1500;
 
 /**
+ * Most of the user's own reply kept beside the manager's answer to it (the card in PPM, and the
+ * quote above the answer on Telegram); the reply itself went to the manager chat whole.
+ */
+export const CARD_FOLLOWUP_REPLY_MAX_CHARS = 1000;
+
+/** The rounds of reply and answer a card keeps, newest last; older ones are only in the chat. */
+export const CARD_FOLLOWUP_ROUNDS_MAX = 10;
+
+/**
  * How long after a reply typed on Telegram its answer still rings whatever "quiet while I'm at PPM"
  * and quiet hours say: the user is holding the phone for minutes, not hours. A later answer (the
  * reply started a long task) follows the quiet rules: silent while at PPM or in quiet hours.

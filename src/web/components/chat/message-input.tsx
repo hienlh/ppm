@@ -1,7 +1,7 @@
 import { usePanelStore } from "@/stores/panel-store";
 import { useProjectStore } from "@/stores/project-store";
-import { useState, useRef, useCallback, useEffect, memo, type KeyboardEvent, type DragEvent, type ClipboardEvent } from "react";
-import { ArrowUp, Square, Paperclip, Loader2, Mic, MicOff, Bot, X, Sparkles } from "@/lib/icons";
+import { useState, useRef, useCallback, useEffect, useId, memo, type KeyboardEvent, type DragEvent, type ClipboardEvent } from "react";
+import { ArrowUp, Square, Paperclip, Loader2, Mic, MicOff, Bot, X } from "@/lib/icons";
 import { useVoiceInput } from "@/hooks/use-voice-input";
 import { useWhisperVoiceInput } from "@/hooks/use-whisper-voice-input";
 import { useVoiceMessageComposer } from "@/hooks/use-voice-message-composer";
@@ -47,6 +47,8 @@ import { insertLikeTyping, pasteWithoutTurnLinks } from "./composer-turn-link-pa
 import { PromptCacheChip } from "./prompt-cache-chip";
 import type { PromptCacheState } from "../../../shared/prompt-cache-idle";
 import type { EffortStatus } from "../../../shared/effort-status";
+import { acceptsSuggestionKey, typingDismissesSuggestion, type ChatSuggestion } from "@/lib/next-message-suggestion";
+import { COMPOSER_DESKTOP_TEXT_BOX, ComposerSuggestionGhost } from "./composer-suggestion-ghost";
 
 /**
  * Base64 payload for an image file, or undefined when it cannot be read.
@@ -215,8 +217,17 @@ interface MessageInputProps {
   offline?: boolean;
   /** Placeholder while idle, when the chat has something to say about the next message. */
   idlePlaceholder?: string;
-  /** Claude's guess at the next prompt: the empty composer shows it, Tab (or a tap on a phone) takes it. */
-  suggestion?: string | null;
+  /**
+   * The next-message suggestion to offer, already decided to be shown (an idle chat, an empty
+   * box); null for none. Drawn as ghost text on a desktop; a phone shows the chat's chip instead.
+   */
+  suggestion?: ChatSuggestion | null;
+  /** The suggestion was put in the box (Tab or the right arrow). */
+  onSuggestionUsed?: (id: string) => void;
+  /** Typing in the box replaced the suggestion. */
+  onSuggestionDismissed?: (id: string) => void;
+  /** The text box became empty, or stopped being empty (whitespace counts as text). */
+  onEmptyChange?: (empty: boolean) => void;
 }
 
 export const MessageInput = memo(function MessageInput({
@@ -280,6 +291,9 @@ export const MessageInput = memo(function MessageInput({
   idlePlaceholder,
   configurationPending = false,
   suggestion = null,
+  onSuggestionUsed,
+  onSuggestionDismissed,
+  onEmptyChange,
 }: MessageInputProps) {
   // A chat an extension bound runs in the mode the server clamped it to, and offers only those modes.
   const { mode: boundAwareMode, allowedModeIds } = composerModeFor(permissionMode, boundPermissionMode);
@@ -288,6 +302,10 @@ export const MessageInput = memo(function MessageInput({
   // This eliminates React re-render on every keystroke — critical for Chromium on iPad.
   const valueRef = useRef(initialValue ?? "");
   const [hasText, setHasText] = useState(() => (initialValue ?? "").trim().length > 0);
+  // Exactly empty, not just blank: a suggestion is only drawn where nothing at all was typed.
+  const [boxEmpty, setBoxEmpty] = useState(() => !(initialValue ?? ""));
+  useEffect(() => { onEmptyChange?.(boxEmpty); }, [boxEmpty, onEmptyChange]);
+  const suggestionDescriptionId = useId();
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   // Selected subagent — rendered as a removable chip, prepended as natural
   // language on send so the model delegates via the Task tool.
@@ -324,6 +342,7 @@ export const MessageInput = memo(function MessageInput({
     if (textareaRef.current) textareaRef.current.value = newValue;
     if (mobileTextareaRef.current) mobileTextareaRef.current.value = newValue;
     setHasText(newValue.trim().length > 0);
+    setBoxEmpty(newValue === "");
   }, []);
 
   /** Get the currently visible textarea */
@@ -358,7 +377,7 @@ export const MessageInput = memo(function MessageInput({
       requestAnimationFrame(() => { ta.selectionStart = ta.selectionEnd = text.length; });
       if (needsJsResize.current) {
         ta.style.height = "auto";
-        ta.style.height = Math.min(ta.scrollHeight, ta === mobileTextareaRef.current ? 80 : 160) + "px";
+        ta.style.height = Math.min(ta.scrollHeight, ta === mobileTextareaRef.current ? 128 : 160) + "px";
       }
       return true;
     },
@@ -975,20 +994,41 @@ export const MessageInput = memo(function MessageInput({
     };
   }, []);
 
-  /** The suggestion is offered only on an empty, idle composer. */
-  const offeredSuggestion = !isStreaming && !offline && !disabled && !hasText && !agentTag && suggestion ? suggestion : null;
+  /** Put the shown suggestion in the box, caret at its end. Never sends it. */
   const acceptSuggestion = useCallback(() => {
-    if (!offeredSuggestion) return;
-    writeTextareas(offeredSuggestion);
-    onContentChange?.(offeredSuggestion, attachments.filter((a) => a.status === "ready" && a.serverPath).map((a) => ({ name: a.name, path: a.serverPath! })));
+    if (!suggestion) return;
+    const text = suggestion.text;
+    writeTextareas(text);
+    historyIdxRef.current = -1;
+    onSuggestionUsed?.(suggestion.id);
+    onContentChange?.(text, attachments.filter((a) => a.status === "ready" && a.serverPath).map((a) => ({ name: a.name, path: a.serverPath! })));
     const ta = getVisibleTextarea();
     if (!ta) return;
     ta.focus();
-    requestAnimationFrame(() => { ta.selectionStart = ta.selectionEnd = offeredSuggestion.length; });
-  }, [offeredSuggestion, writeTextareas, onContentChange, attachments, getVisibleTextarea]);
+    ta.selectionStart = ta.selectionEnd = text.length;
+    if (needsJsResize.current) {
+      ta.style.height = "auto";
+      ta.style.height = Math.min(ta.scrollHeight, ta === mobileTextareaRef.current ? 128 : 160) + "px";
+    }
+  }, [suggestion, writeTextareas, onSuggestionUsed, onContentChange, attachments, getVisibleTextarea]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
+      // Tab, or the right arrow at the end of the empty box, takes the suggestion. Checked first:
+      // Shift+Tab and Enter are refused by `acceptsSuggestionKey` and keep their usual meaning.
+      const ta = e.currentTarget;
+      if (acceptsSuggestionKey({
+        key: e.key, shiftKey: e.shiftKey, altKey: e.altKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey,
+        isComposing: e.nativeEvent.isComposing,
+        shown: !!suggestion && !disabled,
+        boxEmpty: valueRef.current === "",
+        caretAtEnd: ta.selectionStart === ta.value.length && ta.selectionEnd === ta.value.length,
+        pickerOpen: slashPickerOpenRef.current || filePickerOpenRef.current,
+      })) {
+        e.preventDefault();
+        acceptSuggestion();
+        return;
+      }
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         const now = !!isStreaming && (e.ctrlKey || e.metaKey);
@@ -1011,12 +1051,6 @@ export const MessageInput = memo(function MessageInput({
         if (recallHistory(e.key === "ArrowUp" ? 1 : -1)) e.preventDefault();
         return;
       }
-      // Tab on an empty composer takes Claude's suggested next prompt.
-      if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && offeredSuggestion && valueRef.current === "") {
-        e.preventDefault();
-        acceptSuggestion();
-        return;
-      }
       // Shift+Tab: cycle permission mode (nothing to cycle when the server fixes it)
       if (e.shiftKey && e.key === "Tab") {
         e.preventDefault();
@@ -1028,7 +1062,7 @@ export const MessageInput = memo(function MessageInput({
         onModeChange?.(next);
       }
     },
-    [handleSend, boundAwareMode, allowedModeIds, onModeChange, permissionLocked, recallHistory, agentTag, turnChips, isStreaming, attachments.length, onSendNow, offeredSuggestion, acceptSuggestion],
+    [handleSend, boundAwareMode, allowedModeIds, onModeChange, permissionLocked, recallHistory, agentTag, turnChips, isStreaming, attachments.length, onSendNow, suggestion, disabled, acceptSuggestion],
   );
 
   const updatePickerState = useCallback(
@@ -1084,7 +1118,7 @@ export const MessageInput = memo(function MessageInput({
     resizeRafRef.current = requestAnimationFrame(() => {
       resizeRafRef.current = 0;
       el.style.height = "auto";
-      el.style.height = Math.min(el.scrollHeight, el === mobileTextareaRef.current ? 80 : 160) + "px";
+      el.style.height = Math.min(el.scrollHeight, el === mobileTextareaRef.current ? 128 : 160) + "px";
     });
   }, []);
 
@@ -1101,13 +1135,16 @@ export const MessageInput = memo(function MessageInput({
       if (other) other.value = text;
       // Only trigger re-render on empty↔non-empty transition (for send button state)
       setHasText(text.trim().length > 0);
+      setBoxEmpty(text === "");
+      // Typing over a suggestion turns it down; the parent stops offering it, so this says it once.
+      if (suggestion && typingDismissesSuggestion(true, text)) onSuggestionDismissed?.(suggestion.id);
       // Update picker state (slash/file autocomplete)
       updatePickerState(text, el.selectionStart);
       // Notify parent for draft auto-save (debounced in hook)
       onContentChange?.(text, attachments.filter((a) => a.status === "ready" && a.serverPath).map((a) => ({ name: a.name, path: a.serverPath! })));
       scheduleResize(el);
     },
-    [updatePickerState, onContentChange, attachments, scheduleResize],
+    [updatePickerState, onContentChange, attachments, scheduleResize, suggestion, onSuggestionDismissed],
   );
 
   /** Handle paste — intercept images from clipboard */
@@ -1172,7 +1209,9 @@ export const MessageInput = memo(function MessageInput({
   // Review on and the transcript not there yet: nothing to read, so nothing to send.
   const voiceHolds = voiceMsg.decide() === "hold";
   const showCancel = isStreaming && !hasContent;
-  const placeholder = offline ? "Will send when reconnected..." : isStreaming ? "Queue a message, or Stop..." : offeredSuggestion ?? idlePlaceholder ?? "Ask anything...";
+  const placeholder = offline ? "Will send when reconnected..." : isStreaming ? "Queue a message, or Stop..." : idlePlaceholder ?? "Ask anything...";
+  // The desktop box draws the suggestion where its placeholder would be; a phone has the chip.
+  const ghost = suggestion && !disabled ? suggestion : null;
 
   return (
     <div data-onboarding="chat-input" ref={composerRootRef}>
@@ -1216,19 +1255,6 @@ export const MessageInput = memo(function MessageInput({
           onRemove={removeAttachment}
           extra={voiceMsg.draft ? <VoiceMessageChip draft={voiceMsg.draft} onRemove={voiceMsg.remove} /> : null}
         />
-        {/* A phone has no Tab: the suggestion is a tap above the textarea there. */}
-        {offeredSuggestion && (
-          <button
-            type="button"
-            data-testid="prompt-suggestion-chip"
-            onClick={(e) => { e.stopPropagation(); acceptSuggestion(); }}
-            className="mx-2 mt-2 flex h-[26px] max-w-[calc(100%-1rem)] items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 text-xs text-text-secondary md:hidden"
-            title="Use this suggestion"
-          >
-            <Sparkles className="size-3.5 shrink-0" />
-            <span className="truncate">{offeredSuggestion}</span>
-          </button>
-        )}
         {/* The textarea on top — one per layout, since a phone keeps it shorter — and one bar below. */}
         <textarea
           ref={mobileTextareaRef}
@@ -1243,19 +1269,24 @@ export const MessageInput = memo(function MessageInput({
           aria-label="Message"
           className="block w-full resize-none bg-transparent px-3 pb-0 pt-2 text-sm leading-relaxed text-foreground placeholder:text-text-subtle focus:outline-none disabled:opacity-50 min-h-12 max-h-32 [field-sizing:content] md:hidden"
         />
-        <textarea
-          ref={textareaRef}
-          defaultValue={initialValue ?? ""}
-          onChange={handleTextareaChange}
-          onKeyDown={handleKeyDown}
-          onPaste={handlePaste}
-          onDragOver={handleDragOver}
-          placeholder={offeredSuggestion ? placeholder + "  (Tab)" : placeholder}
-          disabled={disabled}
-          rows={1}
-          aria-label="Message"
-          className="hidden w-full resize-none bg-transparent px-3.5 pb-1 pt-3 text-sm leading-relaxed text-foreground placeholder:text-text-subtle focus:outline-none disabled:opacity-50 max-h-[160px] min-h-12 [field-sizing:content] md:block"
-        />
+        {/* The desktop box shares one grid cell with the suggestion's ghost text, which lies under it. */}
+        <div className="hidden md:grid">
+          {ghost && <ComposerSuggestionGhost text={ghost.text} descriptionId={suggestionDescriptionId} />}
+          <textarea
+            ref={textareaRef}
+            defaultValue={initialValue ?? ""}
+            onChange={handleTextareaChange}
+            onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
+            onDragOver={handleDragOver}
+            placeholder={ghost ? "" : placeholder}
+            disabled={disabled}
+            rows={1}
+            aria-label="Message"
+            aria-describedby={ghost ? suggestionDescriptionId : undefined}
+            className={`block w-full resize-none self-stretch bg-transparent [grid-area:1/1] ${COMPOSER_DESKTOP_TEXT_BOX} text-foreground placeholder:text-text-subtle focus:outline-none disabled:opacity-50 max-h-[160px] min-h-12 [field-sizing:content]`}
+          />
+        </div>
         {/* The voice message's transcript: its own block under what was typed, never merged into it. */}
         {voiceMsg.draft && (
           <VoiceTranscriptBlock

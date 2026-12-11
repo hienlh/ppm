@@ -1,8 +1,8 @@
 import { useEffect, useRef } from "react";
 
 /**
- * The browser's own video player, for every file the browser decodes itself: the File Explorer's
- * preview tab and a report card's file viewer (`/card-file/<id>`).
+ * The browser's own video player, for every file the browser decodes itself: the editor's video
+ * preview, whether opened from the File Explorer or from a report card (`/card-file/<id>`).
  *
  * The native controls are the point. They replaced a hand-drawn control bar with two faults found
  * on a phone. Its picture area toggled play on every tap (`click` with `detail === 1`), and iOS
