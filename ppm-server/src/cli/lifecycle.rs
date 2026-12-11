@@ -339,6 +339,16 @@ async fn wait_for_server_ready(home: &Path, port: u16) -> Option<u32> {
     None
 }
 
+/// What `ppm start` and `ppm restart` say to a supervisor waiting on data too old to take over
+/// (`supervisor::too_old`): the reason it wrote, which holds the steps. Restarting changes nothing until they are done.
+fn print_waiting(status: &serde_json::Value) {
+    println!("\n  PPM did not start and is waiting:\n");
+    for line in status["pauseReason"].as_str().unwrap_or("its data is too old to take over").lines() {
+        println!("  {line}");
+    }
+    println!();
+}
+
 /// `ppm restart` while PPM 0.27's supervisor still runs (see `cmd_restart`): SIGUSR1 alone, 0.27's upgrade signal, with
 /// no `.supervisor-cmd` (0.27 does not read it on Unix, and this build's supervisor would act on it at its first
 /// SIGUSR2), then a wait for a supervisor that is not 0.27's to run a server. The first start imports 0.27's
@@ -549,6 +559,10 @@ async fn start_daemon(
                 "upgrading" => {
                     println!("  Supervisor is currently upgrading. Please wait...");
                     return;
+                }
+                "waiting" => {
+                    print_waiting(&status);
+                    std::process::exit(1);
                 }
                 _ => {}
             }
@@ -1298,6 +1312,10 @@ pub(crate) async fn cmd_restart(ctx: &CliContext, args: &[String]) {
     }
 
     let cur_state = status["state"].as_str().unwrap_or("");
+    if cur_state == "waiting" {
+        print_waiting(&status);
+        std::process::exit(1);
+    }
     if cur_state == "paused" && !force {
         println!("\n  Server is paused (crashed too many times).");
         println!("  Use 'ppm restart --force' to resume.\n");

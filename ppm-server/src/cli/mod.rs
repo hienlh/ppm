@@ -684,6 +684,20 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
         return;
     }
 
+    // A supervisor waiting on data too old to take over (`supervisor::too_old`): no server, the reason says what to do.
+    if supervisor_alive && state.as_deref() == Some("waiting") {
+        println!("\n  PPM daemon status\n");
+        if let Some(spid) = supervisor_pid {
+            println!("  Supervisor: waiting (PID: {spid})");
+        }
+        println!("  State:   WAITING — PPM did not start\n");
+        for line in pause_reason.as_deref().unwrap_or("unknown reason").lines() {
+            println!("  {line}");
+        }
+        println!();
+        return;
+    }
+
     if !running && !tunnel_alive {
         println!("  PPM is not running.");
         return;

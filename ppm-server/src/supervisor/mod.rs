@@ -15,6 +15,7 @@ pub mod share_host_gateway;
 pub mod start_reason;
 pub mod state;
 pub mod stopped_page;
+pub(crate) mod too_old;
 pub mod tunnel;
 pub mod ts_upgrade;
 pub mod watchdog;
@@ -2859,14 +2860,23 @@ pub async fn run_supervisor(
                 write_log_line(
                     &home,
                     "INFO",
-                    &format!("Imported PPM 0.27's data (schema v{ts_schema}, {projects} projects) into {db_file}; its database is kept as {backup}"),
+                    &format!(
+                        "Imported {}'s data (schema v{ts_schema}, {projects} projects) into {db_file}; its database is kept as {backup}",
+                        storage::ts_adopt::ts_release_of(ts_schema)
+                    ),
                 );
                 for w in &report.warnings {
                     write_log_line(&home, "WARN", &format!("Import: {w}"));
                 }
             }
             Ok(storage::ts_adopt::Adopted::Finished { backup }) => {
-                write_log_line(&home, "INFO", &format!("Finished adopting PPM 0.27's data; its database is kept as {backup}"));
+                write_log_line(&home, "INFO", &format!("Finished adopting the TS data; its database is kept as {backup}"));
+            }
+            // Data from before 0.26.52: wait, telling the user what to do, rather than exit and be started again
+            // every few seconds by the service manager.
+            Err(e) if e.downcast_ref::<storage::ts_adopt::TooOld>().is_some() => {
+                let old = e.downcast_ref::<storage::ts_adopt::TooOld>().expect("matched above");
+                too_old::hold(&home, &opts, &old.ts_db, old.ts_schema).await;
             }
             Err(e) => {
                 write_log_line(&home, "ERROR", &format!("Not starting: {e}"));
