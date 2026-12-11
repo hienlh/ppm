@@ -1421,11 +1421,18 @@ in `assistant_cards` (migration 65) and announced on `/ws/global` as `assistant:
   `approval_overdue`: its mirror says "waiting since hh:mm" (`payload.waitingSince`), and Telegram
   gets one more message with a sound whether or not the user is at PPM (`sink.overdue`), or the
   card itself if it never went out. A turn a schedule started (`scheduledTurn`) rings through
-  quiet hours too, since nobody is at that chat and its schedule is stuck behind the card. An MCP
-  server connected at a chat's previous init that needs a sign-in at the next
-  (`mcp_sign_in_needed`, never one that needed it from the start) gets one link-only card per
-  project and server (`answerInPpm: "mcp_sign_in"`), settled when it is signed in to from any
-  screen. Every send to Telegram, and every silent skip in the relay, is logged, and the mirror
+  quiet hours too, since nobody is at that chat and its schedule is stuck behind the card.
+  Signing in to an MCP server never waits on the user. A chat whose call to a server is refused
+  for want of a sign-in (a tool of a server its init reported `needs-auth`, or a call that came
+  back unauthorized: `chat-mcp-blocked-calls.ts` → `mcp_sign_in_needed`, once per server per chat)
+  gets a notice: a `failed` card with `payload.mcpServer` and `detected`, one per server, other
+  chats joining its `mcpChats`. It is outside the waiting counts, never sent to Telegram, dismissed
+  with one press, and settled when the server is signed in to from any screen; a sweep
+  (`mcp-sign-in-card-sweep*.ts`, a minute after a notice changes and every 30 minutes while one is
+  open) drops the chats whose project no longer configures the server, or where it works again. A
+  server only configured, never called, makes nothing: the chat's sign-in bar shows it, and shows
+  a server with an open notice even when the user hid it there. Sign-in cards an older PPM filed as
+  approvals (`answerInPpm: "mcp_sign_in"`) close when the cards start. Every send to Telegram, and every silent skip in the relay, is logged, and the mirror
   says whether it was sent, held for quiet hours or skipped (`card.outbound`). A schedule's
   `ctx.ai.chat` answers `busy` with `waitingOn` when its chat is stopped on a card. A turn another chat or PPM opened is one the user did not
   watch, so the block PPM puts in every manager turn (`MANAGER_USER_ACTION_RULE` in

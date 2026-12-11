@@ -271,3 +271,15 @@ describe("matching a reply to a card", () => {
     expect(findCardByTelegramRef("100", 1)?.id).toBe(c.id);
   });
 });
+
+describe("an MCP sign-in notice", () => {
+  it("stays in PPM: signing in never waits on the user, so nothing rings for it", () => {
+    const notice = cards.create({
+      kind: "failed", projectName: "api", projectPath: "/p/api", sessionId: "chat-1", title: "vanta needs a sign-in",
+      payload: { mcpServer: "vanta", mcpChats: [{ sessionId: "chat-1", projectName: "api" }] },
+    });
+    const report = card("failed", "The manager chat stopped");
+    expect(sent).toEqual([{ ids: [report.id] }]);
+    expect(outbound(notice.id)).not.toBe("sent");
+  });
+});

@@ -56,6 +56,8 @@ export interface ManagerSignalsDeps {
    */
   scrub?<T>(value: T, sessionId: string): T;
   openRequestCard(requestId: string): CardRow | null;
+  /** The open sign-in card of an MCP server, whatever request id it carries; by request id when left out. */
+  openMcpSignInCard?(server: string): CardRow | null;
   reportsSince(sessionId: string, kinds: readonly AssistantCardKind[], since: number): number;
   lateReply(reply: LateReply): void;
   /**
@@ -116,6 +118,7 @@ export function createManagerSignals(deps: ManagerSignalsDeps) {
 
   const waiting: WaitingCardDeps = {
     cards: deps.cards, openRequestCard: deps.openRequestCard, ...(deps.scrub ? { scrub: deps.scrub } : {}),
+    ...(deps.openMcpSignInCard ? { openMcpSignInCard: deps.openMcpSignInCard } : {}),
   };
 
   function onApprovalShown(p: ChatLifecycleEvents["approval_shown"]): void {

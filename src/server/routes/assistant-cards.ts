@@ -8,6 +8,8 @@ import { liveRulesChangeSources } from "../../services/assistant-cards/rules-cha
 import { createLogger } from "../../services/logger.ts";
 import { ok, err } from "../../types/api.ts";
 import { chatClientIdFrom } from "../../shared/chat-client-id.ts";
+import { listOpenCardRows } from "../../services/assistant-cards/assistant-cards-db.ts";
+import { isMcpSignInCard, MCP_SIGN_IN_NOTICE_KIND } from "../../shared/mcp-sign-in-card.ts";
 
 /**
  * PPM Assistant's cards (`/api/assistant/cards`, `/api/assistant/waiting`), behind PPM's auth.
@@ -54,6 +56,20 @@ assistantCardRoutes.get("/cards/open", (c) => {
   if (project !== undefined && (project.length === 0 || project.length > 200)) return c.json(err("project is a project's name"), 400);
   try {
     return c.json(ok({ cards: assistantCards.openCards(project) }));
+  } catch (e) {
+    return c.json(err((e as Error).message), 500);
+  }
+});
+
+/**
+ * The open MCP sign-in notices (oldest first). They wait on nobody, so `/cards/open` leaves them
+ * out; a chat's sign-in bar reads them to show a server a call of that chat was refused for, even
+ * one the user hid from the bar.
+ */
+assistantCardRoutes.get("/cards/mcp-sign-in", (c) => {
+  try {
+    const rows = listOpenCardRows([MCP_SIGN_IN_NOTICE_KIND]).filter(isMcpSignInCard);
+    return c.json(ok({ cards: rows.map((row) => assistantCards.toCard(row)) }));
   } catch (e) {
     return c.json(err((e as Error).message), 500);
   }

@@ -23,6 +23,7 @@ import { createLogger } from "../logger.ts";
 import { assistantClock, type AssistantClock, type Cancel } from "../assistant-wake/assistant-clock.ts";
 import { currentQuietWindowEnd } from "../assistant-wake/wake-quiet-hours.ts";
 import { WAITING_CARD_KINDS, type AssistantCard } from "../../shared/assistant-cards.ts";
+import { isMcpSignInCard } from "../../shared/mcp-sign-in-card.ts";
 import { assistantCards, type AssistantCards } from "./assistant-cards.service.ts";
 import { getCardRow, type CardOutbound, type CardRow } from "./assistant-cards-db.ts";
 import { listHeldCardRows, listUnsentWaitingCardRows, setCardOutbound } from "./assistant-cards-outbound-db.ts";
@@ -125,6 +126,8 @@ export function createCardOutbound(deps: CardOutboundDeps = realDeps) {
   function onCreated(card: AssistantCard): void {
     // A card waiting behind another of its chat has no buttons yet: it goes out once in front.
     if (card.payload.queued) return;
+    // An MCP sign-in notice stays in PPM: signing in never waits on the user, so nothing rings for it.
+    if (isMcpSignInCard(card)) return;
     const now = deps.clock.now();
     if (!sink?.ready()) {
       log.info(`card ${card.id} not sent to Telegram: no Telegram chat can be reached`);
