@@ -58,6 +58,8 @@ import { QueuedMessagesStack } from "./queued-messages-stack";
 import { SlashCommandPicker, type SlashItem } from "./slash-command-picker";
 import { FilePicker } from "./file-picker";
 import { ChatFooterTools } from "./chat-footer-tools";
+import { ComposerSuggestionChip } from "./composer-suggestion-chip";
+import { suggestionToShow } from "@/lib/next-message-suggestion";
 import { buildMessageWithAttachments } from "./build-message-with-attachments";
 import { NewChatProviderGate, useNewChatPreparation } from "./new-chat-provider-gate";
 import { UserBubble } from "./message-user-bubble";
@@ -610,7 +612,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     mcpNeedsAuth,
     turnStop,
     aiApprovedMarks,
-    promptSuggestion,
+    suggestion,
+    sendSuggestionFeedback,
     sessionPermission,
     boundPermissionMode,
     statusMessage,
@@ -838,6 +841,38 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
    * composer was prefilled with, and a value that does not change applies nothing.
    */
   const [restore, setRestore] = useState<{ text: string; nonce: number; replace?: boolean } | null>(null);
+
+  // The next-message suggestion: ghost text in the desktop box, a chip in the context row on a
+  // phone. Shown while the chat is idle and the box is empty, and never again once this tab used
+  // or turned it down — feedback for one suggestion goes out once (the ref guards double events).
+  const isMobile = useIsMobile();
+  const [composerEmpty, setComposerEmpty] = useState(true);
+  const [handledSuggestionId, setHandledSuggestionId] = useState<string | null>(null);
+  const handledSuggestionRef = useRef<string | null>(null);
+  const shownSuggestion = suggestionToShow({
+    suggestion,
+    handledId: handledSuggestionId,
+    idle: phase === "idle",
+    composerEmpty,
+    disabled: firstSendPending || !!composerOverride,
+  });
+  const settleSuggestion = useCallback((id: string, action: "used" | "dismissed" | null) => {
+    if (handledSuggestionRef.current === id) return;
+    handledSuggestionRef.current = id;
+    setHandledSuggestionId(id);
+    if (action) sendSuggestionFeedback(id, action);
+  }, [sendSuggestionFeedback]);
+  const handleSuggestionUsed = useCallback((id: string) => settleSuggestion(id, "used"), [settleSuggestion]);
+  const handleSuggestionDismissed = useCallback((id: string) => settleSuggestion(id, "dismissed"), [settleSuggestion]);
+  /** The phone chip: the text goes into the box through the same path a returned message takes. */
+  const takeSuggestionFromChip = useCallback(() => {
+    if (!shownSuggestion) return;
+    settleSuggestion(shownSuggestion.id, "used");
+    setRestore({ text: shownSuggestion.text, nonce: Date.now(), replace: true });
+  }, [shownSuggestion, settleSuggestion]);
+  const hideSuggestionAfterTurnOff = useCallback(() => {
+    if (shownSuggestion) settleSuggestion(shownSuggestion.id, null);
+  }, [shownSuggestion, settleSuggestion]);
 
   /**
    * Give an unsent message back to the user.
@@ -1677,6 +1712,9 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             data-footer-chips=""
             className="footer-chips scrollbar-none -my-2.5 flex min-w-0 items-center gap-1.5 overflow-x-auto overflow-y-hidden overscroll-x-contain py-2.5 @max-[420px]/chat:gap-1 max-md:gap-1"
           >
+            {isMobile && shownSuggestion && (
+              <ComposerSuggestionChip text={shownSuggestion.text} onUse={takeSuggestionFromChip} onTurnedOff={hideSuggestionAfterTurnOff} />
+            )}
             {contextChip}
             {tasksSummary && <ManagerTasksChip summary={tasksSummary} />}
             <ActivityChip
@@ -1864,7 +1902,10 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             promptCache={promptCache}
             offline={connectionStage !== "hidden"}
             idlePlaceholder={phase === "idle" && turnStop && isSessionMissingStop(turnStop) ? "Message to start fresh…" : undefined}
-            suggestion={providerId === "claude" ? promptSuggestion : null}
+            suggestion={shownSuggestion}
+            onSuggestionUsed={handleSuggestionUsed}
+            onSuggestionDismissed={handleSuggestionDismissed}
+            onEmptyChange={setComposerEmpty}
             workflowSlot={workflowChip}
             modeMenuFooter={workflowMenu}
           />

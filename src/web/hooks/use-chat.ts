@@ -49,6 +49,8 @@ import { noteServerTime, serverNowIso } from "@/lib/server-clock";
 import { VAULT_CARD_APPROVAL, VAULT_NOTIFICATION_BODY } from "../../shared/vault";
 import type { AutoApprovedEvent } from "../../shared/remembered-approvals";
 import { marksFromGreeting } from "../components/chat/ai-approved-marks-context";
+import { isSuggestionStale, rememberTurnId, suggestionFromWire, type ChatSuggestion } from "@/lib/next-message-suggestion";
+import type { SuggestionFeedbackMessage } from "../../shared/next-message-suggestions";
 import type { QueuedMessage } from "../../shared/chat-queue";
 
 /** The toast a session-collaboration card raises while its chat is not on screen. */
@@ -169,8 +171,13 @@ interface UseChatReturn {
   turnStop: TurnStop | null;
   /** The calls Smart's judge let run, by tool call id: the "AI-approved" marks, kept across reloads. */
   aiApprovedMarks: ReadonlyMap<string, AutoApprovedEvent>;
-  /** Claude's guess at the next prompt, until a turn starts or a message is sent. */
-  promptSuggestion: string | null;
+  /**
+   * The message PPM expects the person to send next, while the chat is idle; null otherwise.
+   * Cleared when a message is sent, when a turn starts, and when the server withdraws it.
+   */
+  suggestion: ChatSuggestion | null;
+  /** Tell the server what became of a suggestion (it backs off after repeated dismissals). */
+  sendSuggestionFeedback: (id: string, action: SuggestionFeedbackMessage["action"]) => void;
   /** The git worktree this chat runs in, once its CLI reported one. */
   worktree: SessionWorktree | null;
   /** A new Claude chat's choice to run in a worktree of its own, sent with its first message. */
@@ -325,8 +332,9 @@ export function useChat(
   const [mcpNeedsAuth, setMcpNeedsAuth] = useState<string[]>([]);
   const [turnStop, setTurnStop] = useState<TurnStop | null>(null);
   const [aiApprovedMarks, setAiApprovedMarks] = useState<ReadonlyMap<string, AutoApprovedEvent>>(() => new Map());
-  /** Claude's guess at the next prompt, offered by the composer until a turn starts. */
-  const [promptSuggestion, setPromptSuggestion] = useState<string | null>(null);
+  const [suggestion, setSuggestion] = useState<ChatSuggestion | null>(null);
+  /** Turn ids this socket saw start, newest last: a suggestion for an older one is out of date. */
+  const seenTurnIdsRef = useRef<string[]>([]);
   const [worktree, setWorktree] = useState<SessionWorktree | null>(null);
   const [worktreeWanted, setWorktreeWantedState] = useState(false);
   const worktreeWantedRef = useRef(false);
@@ -1272,8 +1280,24 @@ export function useChat(
       const { turnId, clientMessageId } = data as unknown as { turnId?: unknown; clientMessageId?: unknown };
       if (typeof turnId === "string") {
         currentTurnIdRef.current = turnId;
+        seenTurnIdsRef.current = rememberTurnId(seenTurnIdsRef.current, turnId);
         if (typeof clientMessageId === "string") useTurnBindingStore.getState().bind(clientMessageId, turnId);
       }
+      // A new turn: whatever was suggested after the last one no longer applies.
+      setSuggestion(null);
+      return;
+    }
+
+    // The message PPM expects next, after a turn ended. Sent unbuffered; a reconnect gets the
+    // current one in `session_state`. One that follows a turn this tab saw superseded is dropped.
+    if ((data as any).type === "next_message_suggestion") {
+      const next = suggestionFromWire(data);
+      if (next && !isSuggestionStale(next.turnId, seenTurnIdsRef.current)) setSuggestion(next);
+      return;
+    }
+    if ((data as any).type === "next_message_suggestion_cleared") {
+      const clearedId = (data as unknown as { id?: unknown }).id;
+      setSuggestion((cur) => (cur && cur.id === clearedId ? null : cur));
       return;
     }
 
@@ -1348,12 +1372,6 @@ export function useChat(
       return;
     }
 
-    if ((data as any).type === "prompt_suggestion") {
-      const suggestion = (data as any).suggestion;
-      if (typeof suggestion === "string" && phaseRef.current === "idle") setPromptSuggestion(suggestion);
-      return;
-    }
-
     if ((data as any).type === "effort_status") {
       setEffortStatus(((data as any).status as EffortStatus | undefined) ?? null);
       return;
@@ -1384,9 +1402,8 @@ export function useChat(
       const wasActive = phaseRef.current !== "idle";
       if (!wasActive && p !== "idle") turnFinalizedRef.current = false;
       if (p !== "idle") historyActivityRef.current++;
-      // A new turn is running, so the last one's stop no longer describes the session.
-      if (p !== "idle") setTurnStop(null);
-      if (p !== "idle") setPromptSuggestion(null);
+      // A new turn is running, so the last one's stop (and its suggestion) no longer describe the session.
+      if (p !== "idle") { setTurnStop(null); setSuggestion(null); }
       setPhase(p);
       phaseRef.current = p;
       setConnectingElapsed(p === "connecting" ? ((data as any).elapsed ?? 0) : 0);
@@ -1469,6 +1486,13 @@ export function useChat(
       // says how the last turn ended. A greeting without the field (a model switch) keeps it.
       if (p !== "idle") setTurnStop(null);
       else if ("turnStop" in state) setTurnStop((state.turnStop as TurnStop | null) ?? null);
+      // The server sends the current suggestion only while idle; a greeting without the field
+      // (a model switch) leaves the one shown alone.
+      if (p !== "idle") setSuggestion(null);
+      else if ("suggestion" in state) {
+        const greeted = suggestionFromWire(state.suggestion);
+        setSuggestion(greeted && !isSuggestionStale(greeted.turnId, seenTurnIdsRef.current) ? greeted : null);
+      }
       // Read back from the session trace on every connect: the transcript has no record of them.
       if ("aiApproved" in state) setAiApprovedMarks(marksFromGreeting(state.aiApproved));
       // The server is the only holder of when the cache was last written and how big the
@@ -1670,9 +1694,10 @@ export function useChat(
     // Another session's subprocess saw another MCP state; its session_state brings its own.
     setMcpNeedsAuth([]);
     setTurnStop(null);
-    setPromptSuggestion(null);
     setWorktree(null);
     currentTurnIdRef.current = null;
+    seenTurnIdsRef.current = [];
+    setSuggestion(null);
     setEffortStatus(undefined);
     // Clear ephemeral pre-compact expansions on session change
     setExpansions(new Map());
@@ -1831,9 +1856,9 @@ export function useChat(
       // The bubble drawn now; the server's `message_accepted` replaces it with the stored text.
       const encodedContent = encodeMessageBlocks(content, { replyTo: opts?.replyTo, turnRefs });
       historyActivityRef.current++;
-      // Whatever ended the last turn, this message moves the session past it.
+      // Whatever ended the last turn, this message moves the session past it — and past its suggestion.
       setTurnStop(null);
-      setPromptSuggestion(null);
+      setSuggestion(null);
 
       // Random as well as ordered: `turn_started` hands this id back, and a binding keyed by it
       // must never match a message another tab sent in the same millisecond.
@@ -1912,6 +1937,14 @@ export function useChat(
       }));
     },
     [send, isConnected, connectedSessionId, turnSettings],
+  );
+
+  const sendSuggestionFeedback = useCallback(
+    (id: string, action: SuggestionFeedbackMessage["action"]) => {
+      const message: SuggestionFeedbackMessage = { type: "suggestion_feedback", id, action };
+      send(JSON.stringify(message));
+    },
+    [send],
   );
 
   const setModel = useCallback(
@@ -2239,7 +2272,8 @@ export function useChat(
     mcpNeedsAuth,
     turnStop,
     aiApprovedMarks,
-    promptSuggestion,
+    suggestion,
+    sendSuggestionFeedback,
     worktree,
     worktreeWanted,
     setWorktreeWanted,
