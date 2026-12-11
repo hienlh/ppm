@@ -120,6 +120,17 @@ pub struct CliContext {
 
 impl CliContext {
     pub fn from_profile(profile: Option<String>, strict_instance: Option<String>) -> Result<Self, String> {
+        Self::build(profile, strict_instance, false)
+    }
+
+    /// `from_profile` for `status`, `start`, `stop`, `down` and `restart`, which read status.json rather than the
+    /// database: data too old to take over is not an error for them, since the supervisor waits on it and they say
+    /// so (`supervisor::too_old`). Every other command is refused, or it would answer from an empty database.
+    pub fn for_lifecycle(profile: Option<String>, strict_instance: Option<String>) -> Result<Self, String> {
+        Self::build(profile, strict_instance, true)
+    }
+
+    fn build(profile: Option<String>, strict_instance: Option<String>, too_old_ok: bool) -> Result<Self, String> {
         let home = storage::data_home_path().map_err(|e| e.to_string())?;
         let db_file = storage::db_file_name(profile.as_deref()).map_err(|e| e.to_string())?;
         let db_path = home.join(&db_file);
@@ -129,9 +140,7 @@ impl CliContext {
         if storage::ts_adopt::ts_still_running(&home).is_none() {
             match storage::ts_adopt::adopt_if_needed(&home, &db_file) {
                 Ok(_) => {}
-                // Data too old to take over: the supervisor waits on it, and `ppm status`, `start`, `restart` and
-                // `stop` read status.json and say what to do. A command that opens the database is refused there.
-                Err(e) if e.downcast_ref::<storage::ts_adopt::TooOld>().is_some() => {}
+                Err(e) if too_old_ok && e.downcast_ref::<storage::ts_adopt::TooOld>().is_some() => {}
                 Err(e) => return Err(e.to_string()),
             }
         }

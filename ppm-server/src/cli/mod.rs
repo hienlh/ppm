@@ -195,7 +195,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "status" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -211,7 +211,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "start" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -221,7 +221,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "stop" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -231,7 +231,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "down" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -241,7 +241,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "restart" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
