@@ -196,9 +196,12 @@ let upgradeInProgress = false;
  *  check just found — `bun install -g pkg@new` then fails with "No version
  *  matching … (but package exists)" until the cache happens to expire.
  *
- *  npm installs into the prefix this copy runs from (`--prefix`), with that prefix's own npm when
- *  it has one: the unit and the `ppm` on PATH point there, and another npm found first on PATH
- *  (or its configured prefix) would put the new version beside it instead. */
+ *  npm installs into the prefix this copy runs from, with that prefix's own npm when it has one:
+ *  the unit and the `ppm` on PATH point there, and another npm found first on PATH (or its
+ *  configured prefix) would put the new version beside it instead. The prefix goes in through
+ *  the environment (`upgradeSpawnEnv`), never as `--prefix <path>`: on Windows Bun runs
+ *  `npm.cmd` through cmd.exe, and a quoted `.cmd` path plus a quoted argument that both hold a
+ *  space (`C:\Users\Games Room\AppData\Roaming\npm`) split the command line apart. */
 export function buildUpgradeCommand(
   method: "bun" | "npm",
   pkg: string,
@@ -206,16 +209,39 @@ export function buildUpgradeCommand(
 ): string[] {
   if (method === "bun") return [process.execPath, "install", "-g", "--no-cache", pkg];
   const platform = opts?.platform ?? process.platform;
-  const prefix = npmPrefixOf(opts?.packageRoot ?? PACKAGE_ROOT, platform);
-  if (prefix === null) return [resolveNpmBin(), "install", "-g", pkg];
-  return [npmInPrefix(prefix, platform, opts?.exists) ?? resolveNpmBin(), "install", "-g", "--prefix", prefix, pkg];
+  const prefix = npmPrefixOf(opts?.packageRoot ?? PACKAGE_ROOT, platform, opts?.exists);
+  const npm = prefix === null ? null : npmInPrefix(prefix, platform, opts?.exists);
+  return [npm ?? resolveNpmBin(), "install", "-g", pkg];
 }
 
 /** The environment the install runs in: the installer's folder first on PATH, under the key the
- *  environment already uses (Windows spells it `Path`, and a second `PATH` key beside it is ambiguous). */
-export function upgradeSpawnEnv(installer: string, env: NodeJS.ProcessEnv = process.env): Record<string, string | undefined> {
+ *  environment already uses, and for npm `npm_config_prefix` naming the prefix to install into. */
+export function upgradeSpawnEnv(
+  installer: string,
+  npmPrefix: string | null = null,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string | undefined> {
   const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
-  return { ...env, [key]: pathWithInstallerDir(installer, env[key], delimiter) };
+  const out: Record<string, string | undefined> = { ...env, [key]: pathWithInstallerDir(installer, env[key], delimiter) };
+  if (npmPrefix !== null) out.npm_config_prefix = npmPrefix;
+  return out;
+}
+
+/** What the user is told when the install fails: the end of npm's or bun's output (warnings come
+ *  first and push the error out of the head), and for a permission refusal what to run instead. */
+export function describeInstallFailure(
+  exitCode: number,
+  stderr: string,
+  pkg: string,
+  method: "bun" | "npm",
+  npmPrefix: string | null,
+): string {
+  const tail = stderr.trim().slice(-300);
+  const denied = /\b(EACCES|EPERM)\b/.test(stderr);
+  const hint = denied
+    ? ` — PPM cannot write to ${npmPrefix ?? "the install folder"}. Upgrade by hand with \`${method} install -g ${pkg}\`, as the user (or with the rights) that first installed PPM, then restart it.`
+    : "";
+  return `Install failed (exit ${exitCode}): ${tail}${hint}`;
 }
 
 /** Install the latest version. bun/npm reinstall globally; binary installs
@@ -257,14 +283,17 @@ export async function applyUpgrade(deps?: {
   upgradeInProgress = true;
   const pkg = `@hienlh/ppm@${update.latest}`;
   const cmd = buildUpgradeCommand(method, pkg, { packageRoot: location.packageRoot, platform: location.platform });
+  const npmPrefix = method === "npm" ? npmPrefixOf(location.packageRoot, location.platform) : null;
 
   try {
     const startedAt = Date.now();
-    const proc = spawnFn({ cmd, stdout: "pipe", stderr: "pipe", env: upgradeSpawnEnv(cmd[0]!) });
+    const proc = spawnFn({ cmd, stdout: "pipe", stderr: "pipe", env: upgradeSpawnEnv(cmd[0]!, npmPrefix) });
     const exitCode = await proc.exited;
     if (exitCode !== 0) {
-      const stderr = await new Response(proc.stderr).text();
-      return { success: false, error: `Install failed (exit ${exitCode}): ${stderr.slice(0, 200)}` };
+      const stderr = proc.stderr ? await new Response(proc.stderr).text() : "";
+      const where = npmPrefix ? ` (npm_config_prefix=${npmPrefix})` : "";
+      log.warn(`Upgrade install via ${method} failed (exit ${exitCode}): ${cmd.join(" ")}${where}\n${stderr}`);
+      return { success: false, error: describeInstallFailure(exitCode, stderr, pkg, method, npmPrefix) };
     }
     log.info(`Upgrade installed via ${method}: v${VERSION} → v${update.latest} in ${Date.now() - startedAt}ms`);
     return { success: true, newVersion: update.latest };

@@ -46,19 +46,31 @@ describe("detectInstallMethod", () => {
 });
 
 describe("npmPrefixOf", () => {
+  const all = () => true;
+
   it("strips lib/node_modules/@hienlh/ppm on Linux and macOS", () => {
-    expect(npmPrefixOf("/usr/local/lib/node_modules/@hienlh/ppm", "linux")).toBe("/usr/local");
-    expect(npmPrefixOf("/opt/homebrew/lib/node_modules/@hienlh/ppm/", "darwin")).toBe("/opt/homebrew");
+    expect(npmPrefixOf("/usr/local/lib/node_modules/@hienlh/ppm", "linux", all)).toBe("/usr/local");
+    expect(npmPrefixOf("/opt/homebrew/lib/node_modules/@hienlh/ppm/", "darwin", all)).toBe("/opt/homebrew");
   });
 
-  it("strips node_modules/@hienlh/ppm on Windows", () => {
-    expect(npmPrefixOf("C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@hienlh\\ppm", "win32"))
-      .toBe("C:\\Users\\u\\AppData\\Roaming\\npm");
+  it("strips node_modules/@hienlh/ppm on Windows, spaces and all", () => {
+    expect(npmPrefixOf("C:\\Users\\Games Room\\AppData\\Roaming\\npm\\node_modules\\@hienlh\\ppm", "win32", all))
+      .toBe("C:\\Users\\Games Room\\AppData\\Roaming\\npm");
+  });
+
+  it("needs the ppm launcher npm -g writes, at the place npm writes it", () => {
+    const seen: string[] = [];
+    const only = (want: string) => (p: string) => { seen.push(p); return p === want; };
+    expect(npmPrefixOf("/usr/local/lib/node_modules/@hienlh/ppm", "linux", only("/usr/local/bin/ppm"))).toBe("/usr/local");
+    expect(npmPrefixOf("C:\\npm\\node_modules\\@hienlh\\ppm", "win32", only("C:\\npm\\ppm.cmd"))).toBe("C:\\npm");
+    expect(seen).toEqual(["/usr/local/bin/ppm", "C:\\npm\\ppm.cmd"]);
   });
 
   it("answers null for a layout npm -g does not make", () => {
-    expect(npmPrefixOf("/home/u/ppm", "linux")).toBeNull();
-    expect(npmPrefixOf("/srv/app/node_modules/@hienlh/ppm", "linux")).toBeNull(); // a project dependency
+    expect(npmPrefixOf("/home/u/ppm", "linux", all)).toBeNull();
+    expect(npmPrefixOf("/srv/app/node_modules/@hienlh/ppm", "linux", all)).toBeNull(); // a project dependency
+    // Same shape as npm's on Windows, but no ppm.cmd beside it: a project, a yarn or pnpm folder.
+    expect(npmPrefixOf("C:\\proj\\node_modules\\@hienlh\\ppm", "win32", () => false)).toBeNull();
   });
 });
 

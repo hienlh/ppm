@@ -2184,10 +2184,16 @@ type CloudWsModule = typeof import("./cloud-ws.service.ts");
  * exiting for systemd or launchd to restart it on the new version. Not loaded means not connected.
  */
 let cloudWs: CloudWsModule | null = null;
+/**
+ * The one import, kept whether it worked or not: a failed import is never tried again, because on
+ * Bun 1.3.x that second try is the one that never settles (the cloud monitor would then stick a
+ * callback each minute). A supervisor that could not load the module runs without Cloud.
+ */
+let cloudWsLoad: Promise<CloudWsModule> | null = null;
 
-async function loadCloudWs(): Promise<CloudWsModule> {
-  cloudWs ??= await import("./cloud-ws.service.ts");
-  return cloudWs;
+function loadCloudWs(): Promise<CloudWsModule> {
+  cloudWsLoad ??= import("./cloud-ws.service.ts").then((m) => (cloudWs = m));
+  return cloudWsLoad;
 }
 
 /** Notify Cloud of supervisor state change via WS */
