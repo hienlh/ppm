@@ -70,6 +70,26 @@ export const MAIN_OS = ["darwin", "linux"];
  */
 export const TS_ENTRY_FILES = ["src/services/supervisor.ts", "src/index.ts"];
 
+/**
+ * Files a TS 0.27 supervisor still imports after the upgrade has replaced its package with this one, kept at their
+ * paths as inert stand-ins. Upgrading under systemd or launchd, 0.27.0–0.27.2 `await import("./cloud-ws.service.ts")`
+ * to disconnect PPM Cloud just before exiting for the restart, and on Bun 1.3 importing again a module whose file was
+ * deleted never settles: the old supervisor hangs instead of exiting and the new build never starts. Each stand-in
+ * exports only the names those supervisors take from it (`connect`, `onCommand`, `disconnect`, `send`,
+ * `isConnected`) and does nothing; the Rust build has its own Cloud connection.
+ */
+export const TS_IMPORT_STANDINS: Record<string, string> = {
+  "src/services/cloud-ws.service.ts": `// Stand-in kept for TS 0.27 supervisors that import it while handing over to the Rust build (scripts/npm-packages.ts).
+export function connect(_opts?: unknown): void {}
+export function disconnect(): void {}
+export function send(_msg?: unknown): void {}
+export function onCommand(_handler?: unknown): void {}
+export function isConnected(): boolean {
+  return false;
+}
+`,
+};
+
 export function readPackageName(): string {
   const src = readFileSync(join(repo, "ppm-server/src/ops/upgrade.rs"), "utf8");
   const m = src.match(/^pub const NPM_PACKAGE: &str = "([^"]+)";$/m);
@@ -408,6 +428,10 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
   for (const entry of TS_ENTRY_FILES) {
     mkdirSync(dirname(join(main, entry)), { recursive: true });
     writeFileSync(join(main, entry), tsEntryLauncher(name, platforms, entry));
+  }
+  for (const [file, source] of Object.entries(TS_IMPORT_STANDINS)) {
+    mkdirSync(dirname(join(main, file)), { recursive: true });
+    writeFileSync(join(main, file), source);
   }
   copyLegal(main);
   writeFileSync(join(main, "README.md"), README(name));
