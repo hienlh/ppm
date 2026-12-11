@@ -4,7 +4,9 @@
 //! obeyed, escaped for Telegram's HTML through the Markdown formatter the Assistant's answers use. Redaction runs before the
 //! cut, so a secret straddling the cut cannot leave half of itself behind.
 //!
-//! - `full`: the answer, cut to `CARD_FOLLOWUP_MAX_CHARS` with "see the chat" and a link.
+//! - `full`: the user's reply as a quote (cut to `FOLLOWUP_REPLY_QUOTE_CHARS`), then the answer, cut to
+//!   `CARD_FOLLOWUP_MAX_CHARS` with "see the chat" and a link. The reply is redacted the same way: the card's copy is already
+//!   vault-scrubbed, but a token the user pasted is not a vault value.
 //! - `title`: no answer text at all — only that the manager answered, and the link.
 //! - a stopped or failed turn: only that it stopped before answering, and the link.
 use super::{
@@ -24,6 +26,8 @@ pub const OPEN_IN_PPM: &str = "Open in PPM";
 pub const FOLLOWUP_LABEL: &str = "💬 <b>The manager's answer to your reply</b>";
 pub const FOLLOWUP_CUT_NOTE: &str = "… see the chat for the rest.";
 pub const FOLLOWUP_TITLE_ONLY_NOTE: &str = "The manager answered your reply; the details stay in PPM for this project.";
+/// Most of the user's reply quoted above the answer; the whole of what the card keeps is in PPM.
+pub const FOLLOWUP_REPLY_QUOTE_CHARS: usize = 400;
 pub const FOLLOWUP_STOPPED_NOTE: &str = "The manager's turn was stopped before it answered; see the chat.";
 pub const NEW_CARD_POINTER_LABEL: &str = "↩ The manager answered with a new card:";
 
@@ -107,11 +111,14 @@ pub struct FollowupFormatInput<'a> {
     pub label_html: Option<&'a str>,
     /// What a title-only project says in place of the answer.
     pub title_only_note: Option<&'a str>,
+    /// The user's reply this answers, as the card keeps it (vault-scrubbed, cut): quoted above the answer at the `full`
+    /// detail level only, since a title-only project keeps its words in PPM.
+    pub reply: Option<&'a str>,
 }
 
 impl<'a> FollowupFormatInput<'a> {
     pub fn new(text: &'a str, detail: Detail) -> Self {
-        FollowupFormatInput { text, overflow: false, detail, project_name: None, url: None, stopped: false, label_html: None, title_only_note: None }
+        FollowupFormatInput { text, overflow: false, detail, project_name: None, url: None, stopped: false, label_html: None, title_only_note: None, reply: None }
     }
 }
 
@@ -124,6 +131,9 @@ pub fn format_card_followup(input: &FollowupFormatInput) -> FormattedFollowup {
     }
     let mut lines = vec![input.label_html.map_or_else(|| format!("{FOLLOWUP_LABEL}{project}"), str::to_owned)];
     if input.detail == Detail::Full {
+        if let Some(quote) = reply_quote(input.reply, &mut hidden) {
+            lines.push(quote);
+        }
         let (text, n) = redact_secrets(&escape_hidden_characters(input.text));
         hidden += n;
         let (cut, truncated) = cut_followup_text(&text, CARD_FOLLOWUP_MAX_CHARS, input.overflow);
@@ -138,6 +148,22 @@ pub fn format_card_followup(input: &FollowupFormatInput) -> FormattedFollowup {
         lines.push(format!("<i>🔒 {hidden} secret-looking value{} hidden.</i>", if hidden == 1 { "" } else { "s" }));
     }
     with_link(&lines.join("\n"), input.url)
+}
+
+/// The user's reply as a Telegram quote: hidden characters shown, secrets redacted, then cut.
+fn reply_quote(reply: Option<&str>, hidden: &mut usize) -> Option<String> {
+    let words = reply?.trim_matches(crate::assistant::telegram::card_format::js_space);
+    if words.is_empty() {
+        return None;
+    }
+    let (redacted, n) = redact_secrets(&escape_hidden_characters(words));
+    *hidden += n;
+    let (cut, truncated) = cut_followup_text(&redacted, FOLLOWUP_REPLY_QUOTE_CHARS, false);
+    if cut.is_empty() {
+        return None;
+    }
+    let text = if truncated && !cut.ends_with('…') { format!("{cut}…") } else { cut };
+    Some(format!("<blockquote>{}</blockquote>", escape_html(&text)))
 }
 
 /// The one line for a manager that answered with a card which did not go under the user's message (held for quiet hours,
@@ -162,5 +188,43 @@ pub fn with_link(html: &str, url: Option<&str>) -> FormattedFollowup {
         html: html.to_owned(),
         markup: Some(json!({"inline_keyboard": [[{"text": text, "url": address}]]})),
         fallback_html: Some(format!("{html}\n\n{}: {}", escape_html(&text), escape_html(&address))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input<'a>(text: &'a str, reply: Option<&'a str>) -> FollowupFormatInput<'a> {
+        let mut f = FollowupFormatInput::new(text, Detail::Full);
+        f.project_name = Some("ppm");
+        f.reply = reply;
+        f
+    }
+
+    #[test]
+    fn the_user_s_reply_is_quoted_above_the_answer_escaped_redacted_and_cut() {
+        let html = format_card_followup(&input("Em đã chuyển **Done**.", Some("Chuyển <b>Done</b> nhé & comment"))).html;
+        assert_eq!(
+            html.split('\n').take(3).collect::<Vec<_>>(),
+            vec![
+                "💬 <b>The manager's answer to your reply</b> · ppm",
+                "<blockquote>Chuyển &lt;b&gt;Done&lt;/b&gt; nhé &amp; comment</blockquote>",
+                "Em đã chuyển <b>Done</b>.",
+            ]
+        );
+        let long_reply = "chữ ".repeat(FOLLOWUP_REPLY_QUOTE_CHARS);
+        let long = format_card_followup(&input("ok", Some(&long_reply))).html;
+        let quoted = long.split("<blockquote>").nth(1).unwrap().split("</blockquote>").next().unwrap();
+        assert!(quoted.ends_with('…'));
+        assert!(quoted.encode_utf16().count() <= FOLLOWUP_REPLY_QUOTE_CHARS + 1);
+        // No reply, no quote; a stopped turn says only that it stopped; a title-only project keeps the words in PPM.
+        assert!(!format_card_followup(&input("ok", None)).html.contains("<blockquote>"));
+        let mut stopped = input("", Some("why?"));
+        stopped.stopped = true;
+        assert!(!format_card_followup(&stopped).html.contains("why?"));
+        let mut title = input("ok", Some("why?"));
+        title.detail = Detail::Title;
+        assert!(!format_card_followup(&title).html.contains("why?"));
     }
 }

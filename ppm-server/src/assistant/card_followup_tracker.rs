@@ -136,6 +136,8 @@ pub struct NewCard {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FollowupResult {
     pub card_id: String,
+    /// The id the reply was sent under: the round on the card this answer belongs to.
+    pub client_message_id: Option<String>,
     pub origin: Origin,
     /// The manager chat, as the turn's events named it.
     pub session_id: String,
@@ -190,6 +192,37 @@ impl Unanswered {
     }
 }
 
+/// A reply is being sent: the card can show it at once, waiting for its answer (TS `onWaiting`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waiting {
+    pub card_id: String,
+    pub client_message_id: String,
+    /// The words as typed (not yet scrubbed or cut).
+    pub reply: Option<String>,
+    pub replied_at: i64,
+}
+
+/// Why no answer is delivered for a reply, for now or for good (TS `FollowupDropReason`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DropReason {
+    /// The send failed.
+    Abandoned,
+    /// Its turn wrote nothing.
+    NoAnswer,
+    /// Another turn ran first.
+    Unanswered,
+    /// It aged out.
+    Expired,
+}
+
+/// A reply no answer was delivered for (TS `onDropped`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dropped {
+    pub card_id: String,
+    pub client_message_id: String,
+    pub why: DropReason,
+}
+
 /// A reply a card answers: made by the manager chat while the turn that read the reply runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnsweredReply {
@@ -211,6 +244,17 @@ pub trait Deps: Send + Sync + 'static {
         false
     }
     fn on_unanswered(&self, _reply: Unanswered) {}
+    /// A reply is being sent: called from `expect`, after it is registered, before the send. Must not block.
+    fn on_waiting(&self, _reply: Waiting) {}
+    /// Whether `on_dropped` is wanted: then each reply also ages out on a timer of its own.
+    fn wants_dropped(&self) -> bool {
+        false
+    }
+    /// No answer is delivered for a reply, for now or for good: the send failed, its turn wrote nothing, another turn ran
+    /// first, or it aged out. Only `Unanswered` without `wants_unanswered` keeps the reply followed: its own turn may still
+    /// be named later, and its answer then comes through `deliver` all the same. A stopped turn is not one of these: it is
+    /// delivered, with `stopped`.
+    fn on_dropped(&self, _reply: Dropped) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -371,6 +415,14 @@ struct Pending {
     at: i64,
     new_cards: Vec<NewCard>,
     reply: Option<String>,
+    /// Cancels the reply's age-out timer, once it no longer needs one.
+    cancel_expiry: Option<Cancel>,
+}
+
+impl Pending {
+    fn dropped(&self, why: DropReason) -> Effect {
+        Effect::Dropped(Dropped { card_id: self.card_id.clone(), client_message_id: self.client_message_id.clone(), why })
+    }
 }
 
 #[derive(Default)]
@@ -404,11 +456,15 @@ impl State {
         self.pending.iter().any(|p| p.client_message_id == id && p.seq == seq)
     }
 
-    fn forget(&mut self, id: &str, seq: u64) {
-        if self.live(id, seq) {
-            self.pending.retain(|p| !(p.client_message_id == id && p.seq == seq));
-            self.rewatch();
+    /// Stops following a reply; its age-out timer is cancelled. The reply, when it was followed.
+    fn forget(&mut self, id: &str, seq: u64) -> Option<Pending> {
+        let at = self.pending.iter().position(|p| p.client_message_id == id && p.seq == seq)?;
+        let mut p = self.pending.remove(at);
+        if let Some(cancel) = p.cancel_expiry.take() {
+            cancel();
         }
+        self.rewatch();
+        Some(p)
     }
 
     /// The replies a turn of this chat is answering now: gathering their turn — named and running, or pushed into the
@@ -426,11 +482,26 @@ impl State {
             .collect()
     }
 
-    fn prune(&mut self, deps: &dyn Deps, config: &Config) {
+    fn prune(&mut self, deps: &dyn Deps, config: &Config, out: &mut Vec<Effect>) {
         let now = deps.now();
-        self.pending.retain(|p| now - p.at <= config.max_age_ms);
+        let mut gone: Vec<Pending> = Vec::new();
+        let mut kept: Vec<Pending> = Vec::new();
+        for p in std::mem::take(&mut self.pending) {
+            if now - p.at > config.max_age_ms {
+                gone.push(p);
+            } else {
+                kept.push(p);
+            }
+        }
+        self.pending = kept;
         while self.pending.len() > MAX_PENDING {
-            self.pending.remove(0);
+            gone.push(self.pending.remove(0));
+        }
+        for mut p in gone {
+            if let Some(cancel) = p.cancel_expiry.take() {
+                cancel();
+            }
+            out.push(p.dropped(DropReason::Expired));
         }
         self.rewatch();
     }
@@ -440,6 +511,8 @@ impl State {
 enum Effect {
     Deliver(FollowupResult),
     Unanswered(Unanswered),
+    Waiting(Waiting),
+    Dropped(Dropped),
     /// Judge an unnamed reply after the grace.
     Judge { id: String, seq: u64, buffer: Buffer, ended_turn: Option<String> },
 }
@@ -485,6 +558,8 @@ impl Inner {
             match effect {
                 Effect::Deliver(r) => self.deps.deliver(r),
                 Effect::Unanswered(u) => self.deps.on_unanswered(u),
+                Effect::Waiting(w) => self.deps.on_waiting(w),
+                Effect::Dropped(d) => self.deps.on_dropped(d),
                 Effect::Judge { id, seq, buffer, ended_turn } => {
                     let me = self.clone();
                     // The timer's handle is not kept: a judged reply is dropped by `live` when it is gone.
@@ -498,6 +573,7 @@ impl Inner {
         let Some(p) = st.pending.iter().find(|p| p.client_message_id == id && p.seq == seq) else { return };
         let mut result = FollowupResult {
             card_id: p.card_id.clone(),
+            client_message_id: Some(p.client_message_id.clone()),
             origin: p.origin.clone(),
             session_id: session.to_owned(),
             text: String::new(),
@@ -509,7 +585,7 @@ impl Inner {
             reply: p.reply.clone(),
         };
         let has_cards = !p.new_cards.is_empty();
-        st.forget(id, seq);
+        let Some(p) = st.forget(id, seq) else { return };
         if buffer.stopped {
             result.stopped = true;
             result.error = buffer.error.clone();
@@ -519,6 +595,7 @@ impl Inner {
         let text = buffer.text.trim_matches(js_space);
         // A turn that answered with a card and wrote nothing else still answered.
         if text.is_empty() && !has_cards && !self.config.deliver_empty {
+            out.push(p.dropped(DropReason::NoAnswer));
             return;
         }
         result.text = text.to_owned();
@@ -535,6 +612,22 @@ impl Inner {
         out.push(Effect::Judge { id: p.client_message_id.clone(), seq: p.seq, buffer, ended_turn });
     }
 
+    /// A reply's own age-out timer fired.
+    fn expired(self: &Arc<Self>, id: &str, seq: u64) {
+        let mut out = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap();
+            let Some(p) = st.pending.iter().find(|p| p.client_message_id == id && p.seq == seq) else { return };
+            if self.deps.now() - p.at < self.config.max_age_ms {
+                return;
+            }
+            if let Some(p) = st.forget(id, seq) {
+                out.push(p.dropped(DropReason::Expired));
+            }
+        }
+        self.run(out);
+    }
+
     fn judged(self: &Arc<Self>, id: &str, seq: u64, buffer: Buffer, ended_turn: Option<String>) {
         let mut out = Vec::new();
         {
@@ -549,8 +642,14 @@ impl Inner {
                 self.finish(&mut st, id, seq, &buffer, &session, &mut out);
             } else if self.deps.wants_unanswered() {
                 let (card_id, origin, at) = (p.card_id.clone(), p.origin.clone(), p.at);
-                st.forget(id, seq);
-                out.push(Effect::Unanswered(Unanswered { card_id, origin, session_id: session, replied_at: at }));
+                if let Some(p) = st.forget(id, seq) {
+                    out.push(Effect::Unanswered(Unanswered { card_id, origin, session_id: session, replied_at: at }));
+                    out.push(p.dropped(DropReason::Unanswered));
+                }
+            } else {
+                // Without that hook the reply keeps waiting for its own turn to be named (or to age out), but whoever shows
+                // it is told no answer is coming from the turn that just ended.
+                out.push(p.dropped(DropReason::Unanswered));
             }
         }
         self.run(out);
@@ -566,8 +665,9 @@ impl FollowupTracker {
     /// turn named — or even ended — before the send returns is still theirs.
     pub fn expect(&self, input: Expect) -> FollowupHandle {
         let inner = &self.0;
+        let mut out = Vec::new();
         let mut st = inner.state.lock().unwrap();
-        st.prune(&*inner.deps, &inner.config);
+        st.prune(&*inner.deps, &inner.config, &mut out);
         let reply = input.reply.as_deref().map(|r| prefix(r.trim_matches(js_space), FOLLOWUP_REPLY_KEEP).to_owned()).filter(|r| !r.is_empty());
         let seq = st.next_seq;
         st.next_seq += 1;
@@ -587,13 +687,34 @@ impl FollowupTracker {
             at: inner.deps.now(),
             new_cards: Vec::new(),
             reply,
+            cancel_expiry: None,
         };
+        let waiting = Waiting { card_id: p.card_id.clone(), client_message_id: p.client_message_id.clone(), reply: input.reply.clone(), replied_at: p.at };
         // A Map keeps the first position of a key it sets again.
         match st.pending.iter().position(|q| q.client_message_id == p.client_message_id) {
-            Some(at) => st.pending[at] = p,
+            Some(at) => {
+                if let Some(cancel) = st.pending[at].cancel_expiry.take() {
+                    cancel();
+                }
+                st.pending[at] = p;
+            }
             None => st.pending.push(p),
         }
         st.rewatch();
+        drop(st);
+        // Aged out on a timer of its own, so a reply nobody answers is given up even when no other reply comes to prune it.
+        // Judged on the clock when it fires, not merely on firing.
+        if inner.deps.wants_dropped() {
+            let (me, id) = (inner.clone(), input.client_message_id.clone());
+            let cancel = inner.deps.set_timer(Box::new(move || me.expired(&id, seq)), inner.config.max_age_ms);
+            let mut st = inner.state.lock().unwrap();
+            match st.find(&input.client_message_id, seq) {
+                Some(p) => p.cancel_expiry = Some(cancel),
+                None => cancel(),
+            }
+        }
+        out.push(Effect::Waiting(waiting));
+        inner.run(out);
         FollowupHandle { inner: inner.clone(), id: input.client_message_id, seq }
     }
 
@@ -757,6 +878,7 @@ impl FollowupHandle {
     }
 
     pub fn abandon(&self) {
-        self.inner.state.lock().unwrap().forget(&self.id, self.seq);
+        let dropped = self.inner.state.lock().unwrap().forget(&self.id, self.seq).map(|p| p.dropped(DropReason::Abandoned));
+        self.inner.run(dropped.into_iter().collect());
     }
 }

@@ -4,12 +4,18 @@
  * shown — it repeated what the card says, and the two read as the same answer twice.
  */
 import { ArrowRight } from "@/lib/icons";
+import { cn } from "@/lib/utils";
+import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { focusWaitingCards, useOpenCards } from "@/stores/assistant-open-cards-store";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { cardTime } from "./card-shell";
 
 export const NEW_CARD_FOLLOWUP_NOTE = "The manager answered your reply with a new card";
 
+/**
+ * The new cards of one round of reply and answer; drawn inside that round's box
+ * (`card-followup-thread.tsx`), which also holds the user's reply above it.
+ */
 export function FollowUpNewCards({ card, newCards, at }: {
   card: AssistantCard;
   newCards: Array<{ id: string; title: string }>;
@@ -19,7 +25,7 @@ export function FollowUpNewCards({ card, newCards, at }: {
   const open = useOpenCards(false);
   const waiting = new Set((open ?? []).map((c) => c.id));
   return (
-    <div className="mx-3.5 mb-3 rounded-md border border-border bg-panel-2 px-2.5 py-2 text-sm" data-card-followup="" data-card-followup-new-cards="">
+    <div data-card-followup-new-cards="">
       <p className="pb-1 text-[11px] font-medium text-text-subtle">
         {NEW_CARD_FOLLOWUP_NOTE} · {cardTime(at)}
       </p>
@@ -32,7 +38,8 @@ export function FollowUpNewCards({ card, newCards, at }: {
               <button
                 type="button"
                 onClick={() => focusWaitingCards(card.projectName, c.id)}
-                className="ml-auto inline-flex min-h-11 shrink-0 items-center px-1 text-xs font-medium text-primary md:min-h-7"
+                // A text button: 28px, 26px on a phone (docs/design-guidelines.md rule 3; no 44px minimum).
+                className={cn("ml-auto inline-flex shrink-0 items-center px-1 text-xs font-medium text-primary", TEXT_CONTROL_HEIGHT)}
                 aria-label={`Go to "${c.title}", waiting on you`}
               >
                 Show
