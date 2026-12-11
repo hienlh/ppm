@@ -413,7 +413,7 @@ mod card_outbound_trace {
                 .lock()
                 .unwrap()
                 .values()
-                .filter(|r| matches!(r["outbound"].as_str(), Some("pending" | "skipped")) && r["status"] == "open" && matches!(r["kind"].as_str(), Some("approval" | "question")) && !truthy(&r["payload"]["queued"]))
+                .filter(|r| matches!(r["outbound"].as_str(), Some("pending" | "skipped")) && r["status"] == "open" && r["kind"].as_str().is_some_and(|k| super::super::card_store::WAITING_CARD_KINDS.contains(&k)) && !truthy(&r["payload"]["queued"]))
                 .cloned()
                 .collect();
             rows.sort_by_key(|r| (r["createdAt"].as_i64(), r["order"].as_i64()));
@@ -450,6 +450,9 @@ mod card_outbound_trace {
         }
         fn overdue(&self, card: &Value) {
             self.0.calls.lock().unwrap().push(json!({"overdue":card["id"]}));
+        }
+        fn list_held(&self, card: &Value) {
+            self.0.calls.lock().unwrap().push(json!({"listHeld":card["id"]}));
         }
     }
 
@@ -576,4 +579,5 @@ mod card_outbound_trace {
     }
     scenario!(card_outbound_trace_gate, "gate");
     scenario!(card_outbound_trace_no_catch_up, "no-catch-up");
+    scenario!(card_outbound_trace_held_desk, "held-desk");
 }

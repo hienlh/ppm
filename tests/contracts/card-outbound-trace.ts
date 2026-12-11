@@ -1,4 +1,4 @@
-// Runs the card outbound gate (`createCardOutbound`, b22b8718 at ~/Projects/ppm) with a fake store, clock and sink and prints, per
+// Runs the card outbound gate (`createCardOutbound`, 62d8b6e2b at ~/Projects/ppm) with a fake store, clock and sink and prints, per
 // step, what went to the phone, what the gate wrote into the store, and how many timers it holds.
 // Usage: PPM_HOME=$(mktemp -d) bun card-outbound-trace.ts card-outbound-traces/<name>.json > card-outbound-traces/<name>.golden.json
 // The Rust gate (ppm-server/src/assistant/card_outbound.rs, `card_outbound_trace` tests) replays the same scenario and must print the same.
@@ -7,6 +7,9 @@ import { readFileSync } from "node:fs";
 const REF = "/home/thawngho/Projects/ppm";
 await import(`${REF}/tests/test-setup.ts`);
 const { createCardOutbound } = await import(`${REF}/src/services/assistant-cards/card-outbound.ts`);
+
+// The kinds `listUnsentWaitingCardRows` catches up (every waiting kind since TS 9adc07422).
+const { WAITING_CARD_KINDS: WAITING } = await import(`${REF}/src/shared/assistant-cards.ts`);
 
 const scenario = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as { start: number; noUnsent?: boolean; steps: Array<Record<string, any>> };
 
@@ -43,7 +46,7 @@ const deps: any = {
     unsentWaiting: () => {
       if (unsentThrows) throw new Error("unreadable");
       return [...rows.values()].filter((r) => (r.outbound === "pending" || r.outbound === "skipped") && r.status === "open"
-        && (r.kind === "approval" || r.kind === "question") && !r.payload.queued).sort((a, b) => a.createdAt - b.createdAt || a.order - b.order);
+        && WAITING.includes(r.kind) && !r.payload.queued).sort((a, b) => a.createdAt - b.createdAt || a.order - b.order);
     },
   }),
   row: (id: string) => rows.get(id) ?? null,
@@ -57,6 +60,7 @@ const sink = {
   send: (cards: any[], header?: string) => calls.push({ send: cards.map((c) => c.id), ...(header !== undefined ? { header } : {}) }),
   changed: (card: any) => calls.push({ changed: card.id }),
   overdue: (card: any) => calls.push({ overdue: card.id }),
+  listHeld: (card: any) => calls.push({ listHeld: card.id }),
 };
 
 const out: any[] = [];

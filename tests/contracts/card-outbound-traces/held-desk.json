@@ -1,0 +1,28 @@
+{
+ "start": 1000000,
+ "steps": [
+  {"op": "attach"},
+  {"op": "quiet", "end": 4600000},
+  {"op": "card", "label": "r", "kind": "rules_change"},
+  {"op": "event", "card": "r", "change": "created"},
+  {"op": "card", "label": "news", "kind": "done"},
+  {"op": "event", "card": "news", "change": "created"},
+  {"op": "card", "label": "r2", "kind": "rules_change"},
+  {"op": "event", "card": "r2", "change": "created"},
+  {"op": "event", "card": "r2", "change": "answered", "fields": {"status": "answered", "answer": {"by": "user", "channel": "ppm", "note": "Change approved"}}},
+  {"op": "quiet", "end": null},
+  {"op": "advance", "ms": 3660000},
+  {"op": "ready", "value": false},
+  {"op": "card", "label": "r3", "kind": "rules_change"},
+  {"op": "event", "card": "r3", "change": "created"},
+  {"op": "card", "label": "d", "kind": "needs_decision"},
+  {"op": "event", "card": "d", "change": "created"},
+  {"op": "card", "label": "n2", "kind": "done"},
+  {"op": "event", "card": "n2", "change": "created"},
+  {"op": "ready", "value": true},
+  {"op": "catchUp"},
+  {"op": "card", "label": "b", "kind": "budget", "outbound": "skipped"},
+  {"op": "quiet", "end": 9000000},
+  {"op": "catchUp"}
+ ]
+}

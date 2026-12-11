@@ -1,0 +1,406 @@
+[
+ {
+  "step": 0,
+  "op": "attach",
+  "calls": [],
+  "timers": [],
+  "outbound": {},
+  "listening": true
+ },
+ {
+  "step": 1,
+  "op": "quiet",
+  "calls": [],
+  "timers": [],
+  "outbound": {},
+  "listening": true
+ },
+ {
+  "step": 2,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "r": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 3,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "r",
+    "to": "held",
+    "at": 1000000
+   },
+   {
+    "listHeld": "r"
+   }
+  ],
+  "timers": [
+   4600000
+  ],
+  "outbound": {
+   "r": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 4,
+  "op": "card",
+  "calls": [],
+  "timers": [
+   4600000
+  ],
+  "outbound": {
+   "r": "held",
+   "news": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 5,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "news",
+    "to": "held",
+    "at": 1000000
+   }
+  ],
+  "timers": [
+   4600000
+  ],
+  "outbound": {
+   "r": "held",
+   "news": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 6,
+  "op": "card",
+  "calls": [],
+  "timers": [
+   4600000
+  ],
+  "outbound": {
+   "r": "held",
+   "news": "held",
+   "r2": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 7,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "r2",
+    "to": "held",
+    "at": 1000000
+   },
+   {
+    "listHeld": "r2"
+   }
+  ],
+  "timers": [
+   4600000
+  ],
+  "outbound": {
+   "r": "held",
+   "news": "held",
+   "r2": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 8,
+  "op": "event",
+  "calls": [
+   {
+    "changed": "r2"
+   }
+  ],
+  "timers": [
+   4600000
+  ],
+  "outbound": {
+   "r": "held",
+   "news": "held",
+   "r2": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 9,
+  "op": "quiet",
+  "calls": [],
+  "timers": [
+   4600000
+  ],
+  "outbound": {
+   "r": "held",
+   "news": "held",
+   "r2": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 10,
+  "op": "advance",
+  "calls": [
+   {
+    "outbound": "r2",
+    "to": "skipped",
+    "at": 4600000
+   },
+   {
+    "outbound": "r",
+    "to": "sent",
+    "at": 4600000
+   },
+   {
+    "outbound": "news",
+    "to": "sent",
+    "at": 4600000
+   },
+   {
+    "send": [
+     "r",
+     "news"
+    ],
+    "header": "While you were away: 2 items"
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 11,
+  "op": "ready",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 12,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped",
+   "r3": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 13,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "r3",
+    "to": "skipped",
+    "at": 4660000
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped",
+   "r3": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 14,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped",
+   "r3": "skipped",
+   "d": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 15,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "d",
+    "to": "skipped",
+    "at": 4660000
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped",
+   "r3": "skipped",
+   "d": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 16,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped",
+   "r3": "skipped",
+   "d": "skipped",
+   "n2": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 17,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "n2",
+    "to": "skipped",
+    "at": 4660000
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped",
+   "r3": "skipped",
+   "d": "skipped",
+   "n2": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 18,
+  "op": "ready",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped",
+   "r3": "skipped",
+   "d": "skipped",
+   "n2": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 19,
+  "op": "catchUp",
+  "calls": [
+   {
+    "outbound": "r3",
+    "to": "sent",
+    "at": 4660000
+   },
+   {
+    "outbound": "d",
+    "to": "sent",
+    "at": 4660000
+   },
+   {
+    "send": [
+     "r3",
+     "d"
+    ],
+    "header": "Still waiting for you: 2 items"
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped",
+   "r3": "sent",
+   "d": "sent",
+   "n2": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 20,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped",
+   "r3": "sent",
+   "d": "sent",
+   "n2": "skipped",
+   "b": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 21,
+  "op": "quiet",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped",
+   "r3": "sent",
+   "d": "sent",
+   "n2": "skipped",
+   "b": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 22,
+  "op": "catchUp",
+  "calls": [
+   {
+    "outbound": "b",
+    "to": "held",
+    "at": 4660000
+   },
+   {
+    "listHeld": "b"
+   }
+  ],
+  "timers": [
+   9000000
+  ],
+  "outbound": {
+   "r": "sent",
+   "news": "sent",
+   "r2": "skipped",
+   "r3": "sent",
+   "d": "sent",
+   "n2": "skipped",
+   "b": "held"
+  },
+  "listening": true
+ }
+]
