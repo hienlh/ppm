@@ -139,7 +139,34 @@ fn user_home() -> Result<PathBuf> {
         .filter(|v| !v.is_empty())
         .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
         .ok_or("HOME or USERPROFILE is required")?;
-    Ok(PathBuf::from(home_env).canonicalize()?)
+    let real = PathBuf::from(home_env).canonicalize()?;
+    #[cfg(windows)]
+    let real = without_verbatim_prefix(real);
+    Ok(real)
+}
+
+/// `C:\Users\PC` for the `\\?\C:\Users\PC` that `canonicalize` answers on Windows (and `\\server\share` for
+/// `\\?\UNC\server\share`). The data folder is built from the user's home, and with the prefix every path under it
+/// carried it too: Bun cannot import a module named `\\?\C:\…\script-….mjs`, so every script schedule failed with
+/// "Cannot find module" on a machine whose data folder came from the home (no `PPM_HOME`). Anything else is returned
+/// as it is: a verbatim path whose plain form would mean something else (`\\?\C:\a\..\b`, a device path) is kept.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else { return path };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest)
+            if rest.len() >= 3
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && &rest[1..3] == r":\"
+                && !rest.split('\\').any(|part| part == "." || part == "..") =>
+        {
+            PathBuf::from(rest)
+        }
+        _ => path,
+    }
 }
 
 /// `path` with its folder replaced by the folder's real path and its file name kept as written, for a file opened with
@@ -673,6 +700,21 @@ mod tests {
             assert!(replaces, "a database at version {older} has learn_items.replaces_item after its next open");
             assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), super::SCHEMA_VERSION);
         }
+    }
+
+    #[test]
+    fn a_verbatim_drive_or_unc_path_loses_its_prefix_and_nothing_else_changes() {
+        use super::without_verbatim_prefix as plain;
+        use std::path::PathBuf;
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(plain(p(r"\\?\C:\Users\PC")), p(r"C:\Users\PC"));
+        assert_eq!(plain(p(r"\\?\d:\ppm-rs-trial\home")), p(r"d:\ppm-rs-trial\home"));
+        assert_eq!(plain(p(r"\\?\UNC\nas\share\ppm")), p(r"\\nas\share\ppm"));
+        // Kept: already plain, a device path, or a verbatim path whose plain form would be read differently.
+        assert_eq!(plain(p(r"C:\Users\PC")), p(r"C:\Users\PC"));
+        assert_eq!(plain(p(r"\\?\Volume{1234}\x")), p(r"\\?\Volume{1234}\x"));
+        assert_eq!(plain(p(r"\\?\C:\a\..\b")), p(r"\\?\C:\a\..\b"));
+        assert_eq!(plain(p("/home/pc")), p("/home/pc"));
     }
 
     #[test]
