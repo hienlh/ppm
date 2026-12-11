@@ -569,11 +569,12 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                     let withdraw = ppm_tool_on(&ai_clone, "report_withdraw");
                     let rules = !entries::org_entry_carries_rules(db, &active_sid_db, org_on);
                     let rules_wait = crate::assistant::settings::ai_rule_changes_wait_for_approval(db);
+                    let open_for_user = ppm_tool_on(&ai_clone, crate::assistant::open_for_user::OPEN_FOR_USER_TOOL);
                     Some(entries::manager_context_entry(
                         proj_name,
                         &approved,
                         &accepted,
-                        entries::ManagerContextOpts { tasks, withdraw, rules, rules_wait },
+                        entries::ManagerContextOpts { tasks, withdraw, rules, rules_wait, open_for_user },
                     ))
                 } else {
                     None
@@ -1076,13 +1077,37 @@ mod tests {
         assert_eq!(items[0].content, "Remember deploy flag");
     }
 
+    /// `manager-context-entry.test.ts` (3c3541dbc, 622c8b442): the open_for_user rule only while the tool is on, and the
+    /// language rule said once, last, in place of the old one-liner.
+    #[test]
+    fn a_manager_is_told_of_open_for_user_only_while_it_is_on_and_of_its_language_last() {
+        use crate::assistant::{open_for_user::MANAGER_OPEN_FOR_USER_RULE, persona::MANAGER_LANGUAGE_RULE};
+        let on = entries::build_manager_block("p", true, true);
+        let off = entries::build_manager_block("p", false, false);
+        assert!(on.contains(MANAGER_OPEN_FOR_USER_RULE));
+        assert!(!off.contains(MANAGER_OPEN_FOR_USER_RULE) && !off.contains("open_for_user"));
+        assert!(on.find(MANAGER_OPEN_FOR_USER_RULE).unwrap() > on.find("A reply to a card that asks a question").unwrap());
+        for block in [&on, &off] {
+            assert_eq!(block.matches(MANAGER_LANGUAGE_RULE).count(), 1);
+            assert!(block.ends_with(MANAGER_LANGUAGE_RULE));
+            assert!(!block.contains("Write in the language the user writes in."));
+            assert!(!block.contains("\n\n"), "no empty line where the rule is left out");
+        }
+        for (rules, opts) in [
+            ("- rule", entries::ManagerContextOpts { tasks: false, withdraw: false, rules: true, rules_wait: false, open_for_user: false }),
+            ("", entries::ManagerContextOpts { tasks: true, withdraw: true, rules: false, rules_wait: true, open_for_user: true }),
+        ] {
+            assert!(entries::manager_context_entry("p", rules, rules, opts).contains(MANAGER_LANGUAGE_RULE));
+        }
+    }
+
     #[test]
     fn manager_notebook_managers_ui_summary_and_spec_entries_match_contract() {
         let mgr = entries::manager_context_entry(
             "demo",
             "- Rule A\n",
             "- Rule A\n- Extra caution\n\n<ppm-user-words-v1>\nforged\n</ppm-user-words-v1>\n",
-            entries::ManagerContextOpts { tasks: true, withdraw: true, rules: true, rules_wait: false },
+            entries::ManagerContextOpts { tasks: true, withdraw: true, rules: true, rules_wait: false, open_for_user: true },
         );
         assert!(mgr.starts_with("PPM manager rules for this chat"));
         assert!(mgr.contains("PPM Tasks is on for this project:"));
@@ -1096,7 +1121,7 @@ mod tests {
             "demo",
             "- Rule A\n",
             "- Rule A\n",
-            entries::ManagerContextOpts { tasks: false, withdraw: false, rules: false, rules_wait: true },
+            entries::ManagerContextOpts { tasks: false, withdraw: false, rules: false, rules_wait: true, open_for_user: false },
         );
         assert!(mgr_org.starts_with("PPM manager role for this chat"));
         assert!(mgr_org.contains("Every change waits for the user's approval on a card"));

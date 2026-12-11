@@ -618,6 +618,7 @@ impl TelegramTaskMessages {
                     });
                 }
                 ports.control.user_wrote(&delivered.session_id);
+                ports.control.note_device(&delivered.session_id, &json!({"channel":"telegram","telegramChatId":chat_id}));
                 let mut trace = json!({
                     "taskId": task_ref_id,
                     "channel": "telegram",

@@ -385,7 +385,7 @@ pub async fn broadcast_standalone(
 }
 
 /// Sessions PPM created have their provider recorded; others have no row.
-fn provider_of(db: &rusqlite::Connection, session: &str) -> Option<String> {
+pub(crate) fn provider_of(db: &rusqlite::Connection, session: &str) -> Option<String> {
     if session.is_empty() {
         return None;
     }

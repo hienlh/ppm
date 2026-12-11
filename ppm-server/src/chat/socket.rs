@@ -4161,6 +4161,10 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
     let (device_tx,mut device_rx)=mpsc::channel(16);
     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or_default().to_owned();
     // Every chat's socket is a device: the Assistant's screen tools and the tab tools of any chat both reach the user through it.
+    // Where a manager's `open_for_user` opens: the tab the user writes or answers from (`fromChatSocket`). A program's
+    // loopback socket (an `origin`, or a non-viewer) is not the user and moves nothing.
+    let tab_id=client_id.clone();
+    let note_user_device=|server:&Server,session:&str|server.open_for_user.devices.from_chat_socket(&server.chats.canonical_of(session),tab_id.as_deref(),non_viewer||has_query_origin,chrono::Utc::now().timestamp_millis());
     let _registration={
         server.devices.connect(&server.chats.canonical_of(&session),Client{id:socket_id,client_id,non_viewer,socket:Arc::new(DeviceSocket(device_tx))});
         DeviceRegistration(server.clone(),session.clone(),socket_id)
@@ -4295,7 +4299,11 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             // Never persist or announce card resolution here: only the actor loop persists it after the provider
                             // actually receives the decision (so actor exit while waiting on a full mailbox leaves the card open).
                             match dispatch_ws_provider_approval(&h.state, &h.cards, &h.commands, &h.deleted_signal, &id, v).await {
-                                WsApprovalHandoff::Dispatched => continue,
+                                WsApprovalHandoff::Dispatched => {
+                                    // A person answering the chat's own card from this tab: a manager's `open_for_user` opens here.
+                                    note_user_device(&server,&session);
+                                    continue;
+                                }
                                 WsApprovalHandoff::Busy | WsApprovalHandoff::Stale => {
                                     let stale = json!({"type":"approval_stale","requestId":&id,"message":APPROVAL_NO_LONGER_VALID_MESSAGE});
                                     if ws.send(Message::Text(stale.to_string().into())).await.is_err() { return; }
@@ -4318,6 +4326,8 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 continue;
                             }
                             server.assistant_approvals.withdraw_session(&session,crate::assistant::approval_broker::TYPED_INSTEAD);
+                            // The user wrote from this tab (and nowhere reachable, for a tab that sends no id).
+                            note_user_device(&server,&session);
                             // A message's model, effort and thinking picks are kept for the chat (`ws/chat.ts`, the message's
                             // `model`/`effort`/`thinking`), before the turn reads them.
                             {

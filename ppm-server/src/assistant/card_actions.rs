@@ -39,6 +39,8 @@ pub struct Actor {
     /// `ppm` or `telegram`.
     pub channel: String,
     pub device_id: Option<String>,
+    /// The PPM browser tab the user answered from (`?clientId=`): where `open_for_user` opens.
+    pub client_id: Option<String>,
     pub fetch_site: Option<String>,
     pub telegram_chat_id: Option<String>,
     /// The card's message in that Telegram chat the user replied to.
@@ -132,6 +134,9 @@ pub trait Env: Send + Sync {
     fn uploads(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// The user answered the chat's card from this PPM tab (its id, when it sent one): where that chat's `open_for_user`
+    /// opens next. Nothing where devices are not recorded.
+    fn answered_from(&self, _session_id: &str, _client_id: Option<&str>) {}
 }
 
 pub trait Forward: Send + Sync {
@@ -363,6 +368,8 @@ pub async fn answer_card<C: Cards, E: Env, H: Chats>(id: &str, body: &Value, car
     let at = env.now();
     let conflict = |moved: Transition| Fail { status: 409, error: "already_answered".into(), card: moved.card, question: None };
     if outcome == "answered" {
+        // The chat whose card this is (a manager's own card names the manager; a mirror, its own chat).
+        env.answered_from(session_id, crate::assistant::open_for_user::client_id_from(b["clientId"].as_str()).as_deref());
         let moved = cards.transition(id, "answered", Some(json!({"by":"user","channel":"ppm","at":at,"approved":answer["approved"]}))).await;
         return match moved {
             Transition { ok: true, card: Some(card) } => Ok(Changed { card, stale: false }),
@@ -772,6 +779,8 @@ mod tests {
         started: Vec<String>,
         calls: Vec<Value>,
         labels: BTreeMap<String, String>,
+        /// `Env::answered_from`: the chat and the tab each answer came from.
+        answered_from: Vec<(String, Option<String>)>,
     }
 
     impl Cards for Rig {
@@ -813,6 +822,9 @@ mod tests {
         fn turn_started(&self, id: &str) -> bool {
             self.forwards.lock().unwrap().started.iter().any(|s| s == id)
         }
+        fn answered_from(&self, session_id: &str, client_id: Option<&str>) {
+            self.forwards.lock().unwrap().answered_from.push((session_id.to_owned(), client_id.map(str::to_owned)));
+        }
     }
 
     impl Chats for Rig {
@@ -841,7 +853,7 @@ mod tests {
 
     fn actor_json(a: &Actor) -> Value {
         let mut v = json!({"channel": a.channel});
-        let fields = [("deviceId", a.device_id.as_ref().map(|s| json!(s))), ("fetchSite", a.fetch_site.as_ref().map(|s| json!(s))),
+        let fields = [("deviceId", a.device_id.as_ref().map(|s| json!(s))), ("clientId", a.client_id.as_ref().map(|s| json!(s))), ("fetchSite", a.fetch_site.as_ref().map(|s| json!(s))),
             ("telegramChatId", a.telegram_chat_id.as_ref().map(|s| json!(s))), ("telegramReplyTo", a.telegram_reply_to.map(|n| json!(n))),
             ("telegramMessageId", a.telegram_message_id.map(|n| json!(n)))];
         for (key, value) in fields {
@@ -921,6 +933,7 @@ mod tests {
         Actor {
             channel: v["channel"].as_str().unwrap_or("ppm").into(),
             device_id: v["deviceId"].as_str().map(str::to_owned),
+            client_id: v["clientId"].as_str().map(str::to_owned),
             fetch_site: v["fetchSite"].as_str().map(str::to_owned),
             telegram_chat_id: v["telegramChatId"].as_str().map(str::to_owned),
             telegram_reply_to: v["telegramReplyTo"].as_i64(),
@@ -1138,6 +1151,40 @@ mod tests {
         assert!(stale_ok.stale);
         assert_eq!(stale_ok.card["status"], "resolved");
         assert_eq!(stale_ok.card["answer"]["note"], "No longer waiting");
+        // None of these reached the chat: no device is recorded for it.
+        assert!(rig.forwards.lock().unwrap().answered_from.is_empty());
+    }
+
+    /// `open-for-user-answer-device.test.ts` (4d62fae81): an answer that reached the chat names the tab it came from
+    /// (none for a tab that sends no id, or a malformed one).
+    #[tokio::test]
+    async fn an_answered_card_records_the_tab_the_user_answered_from() {
+        let rig = Rig {
+            db: Arc::new(Mutex::new(super::super::card_store::memory_db())),
+            now: Arc::new(AtomicI64::new(1000)),
+            zone: None,
+            chats: Arc::new(Mutex::new(ChatsState { available: true, outcomes: VecDeque::new(), calls: Vec::new() })),
+            forwards: Arc::new(Mutex::new(ForwardState::default())),
+        };
+        let ids = ["00000000-0000-4000-8000-000000007781", "00000000-0000-4000-8000-000000007782", "00000000-0000-4000-8000-000000007783"];
+        for (i, cid) in ids.iter().enumerate() {
+            rig.db.lock().unwrap().execute(
+                "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+                 VALUES(?1, 'approval', '/p', 'mgr', 'Run', 'Body', 'open', ?2, 100, 100)",
+                rusqlite::params![cid, json!({"requestId":format!("r{i}"),"deciding":{"complete":true}}).to_string()],
+            ).unwrap();
+        }
+        for (cid, body) in ids.iter().zip([
+            json!({"decision":"allow","clientId":"tab-aaaaaaaa"}),
+            json!({"decision":"deny"}),
+            json!({"decision":"deny","clientId":"<tab>"}),
+        ]) {
+            assert!(answer_card(cid, &body, &rig, &rig, &rig).await.is_ok());
+        }
+        assert_eq!(
+            rig.forwards.lock().unwrap().answered_from,
+            vec![("mgr".to_owned(), Some("tab-aaaaaaaa".to_owned())), ("mgr".to_owned(), None), ("mgr".to_owned(), None)]
+        );
     }
 
     /// The chat's actor owns the durable answer of a card it answered the provider for: the HTTP caller then finds the

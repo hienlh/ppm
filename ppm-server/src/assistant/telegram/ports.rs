@@ -82,6 +82,9 @@ pub trait ChatControl: Send + Sync {
     }
     /// The user wrote to this chat: its pair counts and send guards start again.
     fn user_wrote(&self, _session_id: &str) {}
+    /// Where the user's words or answer came from (`deviceOfActor`: a PPM tab's `clientId`, or a Telegram chat), so a
+    /// manager's `open_for_user` opens on that device; an actor naming neither leaves no device standing in.
+    fn note_device(&self, _session_id: &str, _actor: &Value) {}
     /// Records an event PPM itself caused in a session's trace (TS `traceServerEvent`).
     fn server_trace(&self, _session_id: &str, _provider_id: &str, _kind: &str, _payload: &Value) {}
 }

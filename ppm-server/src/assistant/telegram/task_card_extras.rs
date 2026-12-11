@@ -114,7 +114,8 @@ pub fn card_for_telegram(db: &Connection, card: &Value) -> Value {
     out
 }
 
-/// Computes `Open chat` links and candidate `Undo` history IDs for a task-related Assistant card.
+/// Computes `Open chat` links and candidate `Undo` history IDs for an Assistant card that names a chat; none for a card
+/// that names none. A manager's report that names the chat doing its work (`openChat`) gets its Open chat first.
 pub fn task_card_extras(
     db: &Connection,
     card: &Value,
@@ -122,16 +123,27 @@ pub fn task_card_extras(
 ) -> Option<TaskCardExtras> {
     let handed = card["payload"]["tasks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let changes = card["payload"]["taskChanges"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    if handed.is_empty() && changes.is_empty() {
+    let open_chat = if card["openChat"].is_object() { Some(card["openChat"].clone()) } else { crate::assistant::card_open_chat::resolve(db, card) };
+    let project_name = card["projectName"].as_str().filter(|s| !s.is_empty());
+    let working = open_chat.filter(|_| project_name.is_some());
+    if handed.is_empty() && changes.is_empty() && working.is_none() {
         return None;
     }
     let mut chats: Vec<(String, String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    if let (Some(w), Some(project)) = (&working, project_name) {
+        chats.push((w["title"].as_str().unwrap_or("Chat").to_owned(), project.to_owned(), w["sessionId"].as_str().unwrap_or_default().to_owned()));
+    }
+    // The working chat already has its button: a task worked on in that same chat adds no second one.
+    let is_working = |sid: Option<&str>| working.as_ref().is_some_and(|w| sid.is_some() && w["sessionId"].as_str() == sid);
     for t in handed {
         let (Some(tid), Some(sid)) = (t["taskId"].as_str(), t["sessionId"].as_str()) else {
             continue;
         };
         if !seen.insert(tid.to_owned()) {
+            continue;
+        }
+        if is_working(Some(sid)) {
             continue;
         }
         let project = raw_task_brief(db, tid)
@@ -151,10 +163,13 @@ pub fn task_card_extras(
         if !seen.insert(tid.clone()) {
             continue;
         }
-        let Some((pk, number, _, working)) = raw_task_brief(db, &tid) else { continue };
-        let session_id = working
+        let Some((pk, number, _, working_chat)) = raw_task_brief(db, &tid) else { continue };
+        let session_id = working_chat
             .filter(|s| !s.is_empty())
             .or_else(|| store::manager_chat(db, &pk).map(|m| m.session_id));
+        if is_working(session_id.as_deref()) {
+            continue;
+        }
         if let Some(sid) = session_id {
             let project = store::project_name_for_key(db, &pk);
             chats.push((format_task_ref(number, &project), project, sid));

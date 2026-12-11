@@ -293,6 +293,10 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     is_manager && !is_assistant
                 } else if name == "report_withdraw" {
                     is_manager && !is_assistant && crate::assistant::report_tools::withdraw_on(&ai)
+                } else if name == crate::assistant::open_for_user::OPEN_FOR_USER_TOOL {
+                    // A project's manager chat only, while the user has it on: ordinary chats have none, the Assistant has
+                    // `ui_open_tab`.
+                    is_manager && !is_assistant && crate::collab::enabled(&ai, name)
                 } else if super::manager_actions::is_tool(name) {
                     is_manager && !is_assistant
                 } else if crate::tasks::mcp_tools::is_task_tool(name) {
@@ -329,6 +333,12 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                 if !enabled(tool) {
                     if sessions && (tool == "report_to_assistant" || (tool == "report_withdraw" && (!is_manager || is_assistant))) {
                         text_result(crate::assistant::report_tools::NOT_A_MANAGER, true)
+                    } else if sessions && tool == crate::assistant::open_for_user::OPEN_FOR_USER_TOOL {
+                        if crate::collab::enabled(&ai, tool) {
+                            text_result(crate::assistant::open_for_user::NOT_A_MANAGER, true)
+                        } else {
+                            text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."), true)
+                        }
                     } else if sessions && crate::collab::org_tools::is_org_tool(tool) {
                         text_result(crate::collab::org_tools::ORG_OFF_MESSAGE, true)
                     } else if sessions && super::manager_actions::is_tool(tool) {
@@ -364,6 +374,10 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::assistant::report_tools::call_report(s, session, args).await
                         } else if tool == "report_withdraw" {
                             crate::assistant::report_tools::call_withdraw(s, session, args).await
+                        } else if tool == crate::assistant::open_for_user::OPEN_FOR_USER_TOOL {
+                            // It decides by itself (manager only, own project only, the device the user last answered
+                            // from) and has its own limit.
+                            crate::assistant::open_for_user::call(&s, &project, &session, args).await
                         } else if crate::collab::org_tools::is_org_tool(tool) {
                             crate::collab::org_tools::call(s, project, session, tool, args).await
                         } else if super::manager_actions::is_tool(tool) {
@@ -613,6 +627,50 @@ mod antigravity_vault_tests {
             assert_eq!(refused["result"]["isError"], true, "{refused}");
             assert_eq!(refused["result"]["content"][0]["text"], VAULT_NOT_FOR_ANTIGRAVITY, "{refused}");
         }
+    }
+
+    /// `chat-prepare-manager-session-tools.test.ts` (3c3541dbc): `open_for_user` is a manager chat's alone, and only
+    /// while it is on in Settings → Tools; a call it is not offered for says which of the two it was.
+    #[tokio::test]
+    async fn open_for_user_is_offered_to_a_manager_chat_while_it_is_on() {
+        use crate::assistant::open_for_user::{NOT_A_MANAGER, OPEN_FOR_USER_TOOL};
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let set = |on: bool| {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES('ai',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [json!({"ppm_tools":{"open_for_user":on,"send_to_session":true}}).to_string()],
+            )
+            .unwrap();
+        };
+        {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            let path = s.home.join("alpha").to_string_lossy().into_owned();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha',?,0)", [&path]).unwrap();
+            db.execute(
+                "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES (?1,?1,'mgr-1','claude','user',1)",
+                [&path],
+            )
+            .unwrap();
+        }
+        set(true);
+        s.sessions_tokens.insert_test("tok-mgr", "alpha", "mgr-1");
+        s.sessions_tokens.insert_test("tok-plain", "alpha", "plain-1");
+        let app = Router::new().route("/api/sessions-mcp", post(sessions)).with_state(s.clone());
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":OPEN_FOR_USER_TOOL,"arguments":{"file":"a.rs"}}});
+
+        assert!(tool_names(&post_mcp(&app, "tok-mgr", list.clone()).await).iter().any(|n| n == OPEN_FOR_USER_TOOL));
+        let plain = tool_names(&post_mcp(&app, "tok-plain", list.clone()).await);
+        assert!(!plain.iter().any(|n| n == OPEN_FOR_USER_TOOL) && plain.iter().any(|n| n == "send_to_session"), "{plain:?}");
+        assert_eq!(post_mcp(&app, "tok-plain", call.clone()).await["result"]["content"][0]["text"], NOT_A_MANAGER);
+
+        set(false);
+        assert!(!tool_names(&post_mcp(&app, "tok-mgr", list).await).iter().any(|n| n == OPEN_FOR_USER_TOOL));
+        let off = post_mcp(&app, "tok-mgr", call).await;
+        assert_eq!(off["result"]["isError"], true);
+        assert!(off["result"]["content"][0]["text"].as_str().unwrap().contains("Settings → Tools"), "{off}");
     }
 
     #[test]

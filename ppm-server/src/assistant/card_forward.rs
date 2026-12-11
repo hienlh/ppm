@@ -38,6 +38,8 @@ pub trait ForwardEnv: Send + Sync {
     /// `files`: the saved files the message names, which the main session may then read unasked.
     fn send_to_assistant(&self, text: String, card: Value, images: Vec<Image>, files: Vec<std::path::PathBuf>) -> BoxFut<Result<(), String>>;
     fn user_wrote(&self, session_id: &str);
+    /// Where the user wrote from (a PPM tab, a Telegram chat), so a manager's `open_for_user` opens on that device.
+    fn note_device(&self, _session_id: &str, _actor: &super::card_actions::Actor) {}
     fn main_session(&self) -> BoxFut<Option<String>>;
     /// One answer for the main Assistant session's next turn (`card_notes`).
     fn note(&self, main_session: &str, note: CardAnswerNote);
@@ -172,6 +174,7 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
         });
     }
     env.user_wrote(&delivered.session_id);
+    env.note_device(&delivered.session_id, actor);
     let mut trace = json!({"cardId":card_id,"channel":actor.channel,"ok":how.ok});
     if let Some((id, _)) = &how.choice {
         trace["choice"] = json!(id);
@@ -417,6 +420,7 @@ mod tests {
         let actor = Actor {
             channel: a["channel"].as_str().unwrap_or("ppm").into(),
             device_id: a["deviceId"].as_str().map(str::to_owned),
+            client_id: a["clientId"].as_str().map(str::to_owned),
             fetch_site: a["fetchSite"].as_str().map(str::to_owned),
             telegram_chat_id: a["telegramChatId"].as_str().map(str::to_owned),
             telegram_reply_to: a["telegramReplyTo"].as_i64(),

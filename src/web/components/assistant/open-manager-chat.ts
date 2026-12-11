@@ -67,12 +67,13 @@ async function openOnPhone(target: ManagerChatRef): Promise<void> {
     metadata: { projectName: target.projectName, sessionId: target.sessionId, providerId: providerOf(target) },
   });
   const returnTo: AssistantReturn = { kind: "assistant", project: from === target.projectName ? null : from };
-  if (id) patchTabMetadata(id, { returnTo, returnNote: true });
+  // Another chat of the project (a card's "Open chat") names itself in the back bar, not "Manager".
+  if (id) patchTabMetadata(id, { returnTo, returnNote: true, ...(target.chat ? { returnTitle: target.chat.title } : {}) });
 }
 
 /** "‹ Assistant": back to the project the chip was tapped in, with the Assistant on screen. */
 export async function returnToAssistant(tabId: string, returnTo: AssistantReturn): Promise<void> {
-  patchTabMetadata(tabId, { returnTo: undefined, returnNote: undefined });
+  patchTabMetadata(tabId, { returnTo: undefined, returnNote: undefined, returnTitle: undefined });
   if (returnTo.project) await showProjectTab(returnTo.project, null, null);
   openAssistant();
 }
