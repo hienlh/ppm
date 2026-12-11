@@ -155,6 +155,31 @@ enum Proc {
     Host(crate::claude_host::HostLink),
 }
 
+/// `--system-prompt <text>` and `--append-system-prompt <text>` as `--…-file <path>`, the text written to a file of its
+/// own in `dir` (the user's temporary folder, private to the account on Windows). The files must outlive the CLI's
+/// start; the caller keeps them. Every other argument is passed as it is.
+fn prompts_as_files(args: &[&str], dir: &Path) -> io::Result<(Vec<String>, Vec<tempfile::NamedTempFile>)> {
+    use std::io::Write as _;
+    let mut out = Vec::with_capacity(args.len());
+    let mut files = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if matches!(*arg, "--system-prompt" | "--append-system-prompt") {
+            if let Some(text) = it.next() {
+                let mut file = tempfile::Builder::new().prefix("ppm-prompt-").suffix(".txt").tempfile_in(dir)?;
+                file.write_all(text.as_bytes())?;
+                file.flush()?;
+                out.push(format!("{arg}-file"));
+                out.push(file.path().to_string_lossy().into_owned());
+                files.push(file);
+                continue;
+            }
+        }
+        out.push((*arg).to_owned());
+    }
+    Ok((out, files))
+}
+
 /// Newline-delimited JSON on the pinned Claude CLI's stdio transport. Through the SDK host the same frames are
 /// carried by `claude_host`, which turns them into host ops and the host's events back into the CLI's frames.
 pub struct Connection {
@@ -172,6 +197,8 @@ pub struct Connection {
     /// A chat's shell-change tracker (`file_changes/shell.rs`): sees each shell call's PreToolUse request as it is read
     /// and takes the call's snapshot just before the answer that lets it run is written.
     shell: Option<std::sync::Arc<crate::basic::file_changes::shell::ShellCapture>>,
+    /// The system prompts handed to the CLI as files (`prompts_as_files`), removed when the connection goes.
+    prompt_files: Vec<tempfile::NamedTempFile>,
 }
 
 #[derive(Default)]
@@ -352,6 +379,14 @@ impl Connection {
         for (k, v) in extra_env {
             command.env(k, v);
         }
+        // Windows refuses a command line over 32,767 characters ("The filename or extension is too long", os error
+        // 206), and the PPM Assistant's instructions alone pass that: every Assistant turn, Telegram's included, failed
+        // at spawn. The prompts go to the CLI as files there instead.
+        let (args, prompt_files) = if cfg!(windows) {
+            prompts_as_files(args, &std::env::temp_dir())?
+        } else {
+            (args.iter().map(|a| (*a).to_owned()).collect(), Vec::new())
+        };
         let mut child = command
             .args([
                 "-p",
@@ -363,7 +398,7 @@ impl Connection {
                 "--permission-prompt-tool",
                 "stdio",
             ])
-            .args(args)
+            .args(&args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -374,7 +409,9 @@ impl Connection {
         let tree = crate::win_proc_tree::CliProcessTree::attach(child.id());
         let input = ProviderInput::new(child.stdin.take().expect("piped stdin"));
         let output: Box<dyn AsyncRead + Send + Sync + Unpin> = Box::new(child.stdout.take().expect("piped stdout"));
-        Ok(Self::with(Proc::Cli { child, #[cfg(windows)] tree }, input, output))
+        let mut conn = Self::with(Proc::Cli { child, #[cfg(windows)] tree }, input, output);
+        conn.prompt_files = prompt_files;
+        Ok(conn)
     }
 
     fn with(proc: Proc, input: ProviderInput, output: Box<dyn AsyncRead + Send + Sync + Unpin>) -> Self {
@@ -387,6 +424,7 @@ impl Connection {
             last_frame_len: 0,
             router: RouterCloser::default(),
             shell: None,
+            prompt_files: Vec::new(),
         }
     }
 
@@ -883,6 +921,26 @@ pub(crate) async fn read_one_shot(
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn long_system_prompts_go_to_the_cli_as_files_and_nothing_else_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        // Over Windows' 32,767-character command line on its own.
+        let long = "x".repeat(40_000);
+        let args = ["--resume", "s1", "--append-system-prompt", long.as_str(), "--system-prompt", "short", "--max-turns", "3"];
+        let (out, files) = prompts_as_files(&args, dir.path()).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(&out[..2], ["--resume", "s1"]);
+        assert_eq!(out[2], "--append-system-prompt-file");
+        assert_eq!(std::fs::read_to_string(&out[3]).unwrap(), long);
+        assert_eq!(out[4], "--system-prompt-file");
+        assert_eq!(std::fs::read_to_string(&out[5]).unwrap(), "short");
+        assert_eq!(&out[6..], ["--max-turns", "3"]);
+        assert!(out.iter().map(String::len).sum::<usize>() < 2_000);
+        // A flag with no value after it is left alone rather than invented.
+        let (out, files) = prompts_as_files(&["--append-system-prompt"], dir.path()).unwrap();
+        assert_eq!((out, files.len()), (vec!["--append-system-prompt".to_owned()], 0));
+    }
 
     #[test]
     fn strip_claude_child_env_removes_embedded_search_tools_for_all_chats_and_ripgrep_for_assistant() {
