@@ -39,6 +39,7 @@ impl SentFileGrants {
         if session_id.is_empty() || paths.is_empty() {
             return;
         }
+        let real_uploads = canonical_path(uploads);
         let mut map = self.by_session.lock().unwrap();
         let mut list = match map.iter().position(|(k, _)| k == session_id) {
             Some(i) => map.remove(i).1,
@@ -50,6 +51,15 @@ impl SentFileGrants {
                 continue;
             }
             if let Some(real) = canonical_path(path) {
+                // Checked again as resolved: a saved file swapped for a link between the check
+                // above and `canonical_path` would otherwise grant whatever the link names.
+                let still_stored = real_uploads
+                    .as_deref()
+                    .is_some_and(|u| real.to_str().is_some_and(|p| is_stored_telegram_file_path(p, u)));
+                if !still_stored {
+                    plog!(Warn, "assistant-policy", "[WARN] ", "session={session_id}: a file grant that no longer resolves to a saved Telegram file was refused");
+                    continue;
+                }
                 if !list.contains(&real) {
                     list.push(real);
                 }
@@ -121,6 +131,9 @@ impl SentFileGrants {
 /// a colon after the root counts on every platform, as in TS).
 pub(crate) fn names_alternate_stream(resolved: &Path) -> bool {
     let s = resolved.to_string_lossy();
+    // `canonicalize` on Windows answers `\\?\C:\…` (or `\\?\UNC\server\share\…`); the
+    // prefix's `?` is no stream name, so the root is read after it.
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
     let b = s.as_bytes();
     let root_len = if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
         3
@@ -161,6 +174,7 @@ mod tests {
         assert!(g.for_sessions(&["s1"]).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_grant_is_kept_as_the_real_path_and_a_symlink_is_never_granted() {
         let tmp = tempfile::tempdir().unwrap();
@@ -174,6 +188,22 @@ mod tests {
         assert!(g.for_sessions(&["s1"]).is_empty(), "a link the bridge never wrote is refused");
         g.grant("s1", &[sent.clone()], &uploads);
         assert_eq!(g.for_sessions(&["s1"]), [sent]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ppm_folder_reached_through_a_link_still_grants_its_saved_file() {
+        // macOS: `/tmp` → `/private/tmp`. The re-check after resolving compares real paths.
+        let tmp = tempfile::tempdir().unwrap();
+        let real_tmp = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(real_tmp.join("home")).unwrap();
+        std::os::unix::fs::symlink(real_tmp.join("home"), real_tmp.join("link")).unwrap();
+        let uploads = real_tmp.join("link/uploads");
+        std::fs::create_dir(&uploads).unwrap();
+        let sent = stored(&uploads, "0123abcd-tg-a.txt");
+        let g = SentFileGrants::default();
+        g.grant("s1", &[sent], &uploads);
+        assert_eq!(g.for_sessions(&["s1"]), [real_tmp.join("home/uploads/0123abcd-tg-a.txt")]);
     }
 
     #[test]
@@ -214,5 +244,10 @@ mod tests {
         assert!(names_alternate_stream(Path::new("/up/a.txt:secret")));
         assert!(!names_alternate_stream(Path::new("C:\\up\\a.txt")));
         assert!(!names_alternate_stream(Path::new("/up/0123abcd-tg-a.txt")));
+        // What `canonicalize` answers on Windows.
+        assert!(!names_alternate_stream(Path::new(r"\\?\C:\up\0123abcd-tg-a.txt")));
+        assert!(names_alternate_stream(Path::new(r"\\?\C:\up\a.txt:secret")));
+        assert!(!names_alternate_stream(Path::new(r"\\?\UNC\server\share\a.txt")));
+        assert!(names_alternate_stream(Path::new(r"\\?\UNC\server\share\a.txt:secret")));
     }
 }

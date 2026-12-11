@@ -227,6 +227,11 @@ struct SessionState {
     #[cfg(any(windows, test))]
     input_block_sub: Option<super::win32_input::InputBlockSubscription>,
     display_lease: Option<Arc<super::win32_helper::lease::VirtualDisplayLease>>,
+    /// Set while the PC shows a secure screen this path cannot capture (UAC, lock, sign-in,
+    /// Ctrl+Alt+Del); the session waits instead of ending (`secure_screen.rs`).
+    secure_wait: Option<tokio::task::AbortHandle>,
+    last_secure_resume_at: u64,
+    secure_resume_failures: u32,
     closed: bool,
 }
 
@@ -920,6 +925,10 @@ impl RemoteDesktopSession {
                     )
                 };
                 #[cfg(windows)]
+                if sess_w.wait_for_secure_screen(&reason) {
+                    return;
+                }
+                #[cfg(windows)]
                 let explained = super::win32_capture::explain_current_capture_failure(&reason);
                 #[cfg(not(windows))]
                 let explained = explain_capture_failure(&reason);
@@ -935,6 +944,93 @@ impl RemoteDesktopSession {
             self.announce_webrtc();
         }
         Ok(())
+    }
+
+    /// The capture died. If the PC shows a secure screen (a UAC prompt, the lock or sign-in
+    /// screen, Ctrl+Alt+Del), keep the session, tell the viewer, and capture again once the screen
+    /// closes. False for any other failure, which then ends the session as before. Port of
+    /// `waitForSecureScreen` (TS 3d73c58b6, 39d72fb17).
+    #[cfg(windows)]
+    fn wait_for_secure_screen(self: &Arc<Self>, reason: &str) -> bool {
+        use super::secure_screen as ss;
+        let session = super::win32_session::read_windows_session().map(|s| s.state);
+        if session == Some(super::win32_session::WindowsConnectState::Disconnected) {
+            return false;
+        }
+        let wait = {
+            let mut st = self.state.lock().unwrap();
+            let last = st.last_secure_resume_at;
+            !st.closed
+                && ss::should_wait(now_ms(), last, &mut st.secure_resume_failures, || {
+                    ss::is_secure_screen_failure(reason, session, ss::read_input_desktop())
+                })
+        };
+        if !wait {
+            return false;
+        }
+        log_info!("remote-desktop", "secure screen on the PC (UAC prompt, lock or sign-in screen): waiting for it to close");
+        self.start_secure_wait(ss::read_input_desktop, Duration::from_millis(ss::SECURE_SCREEN_POLL_MS));
+        true
+    }
+
+    /// Tells the viewer and polls `read` every `poll` (a second) until `resume_due`; the first
+    /// look is a poll away, never immediate, because a capture retried the instant a prompt
+    /// closes can still be refused once.
+    #[cfg(any(windows, test))]
+    fn start_secure_wait(
+        self: &Arc<Self>,
+        read: impl Fn() -> super::secure_screen::InputDesktopState + Send + 'static,
+        poll: Duration,
+    ) {
+        use super::secure_screen as ss;
+        self.ws.send_json(&json!({ "type": "secureScreen", "active": true }));
+        let me = self.clone();
+        let task = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(poll).await;
+                if me.state.lock().unwrap().closed {
+                    return;
+                }
+                if ss::resume_due(read(), started.elapsed().as_millis() as u64) {
+                    break;
+                }
+            }
+            me.resume_after_secure_screen().await;
+        });
+        let mut st = self.state.lock().unwrap();
+        if st.closed {
+            task.abort();
+            return;
+        }
+        st.secure_wait = Some(task.abort_handle());
+    }
+
+    #[cfg(any(windows, test))]
+    async fn resume_after_secure_screen(self: &Arc<Self>) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.secure_wait = None;
+            if st.closed {
+                return;
+            }
+            st.last_secure_resume_at = now_ms();
+            // Held like a restart, so a quality change or the adaptive ladder cannot start a
+            // second grabber while this one is still coming up.
+            st.switching_capture = true;
+        }
+        log_info!("remote-desktop", "secure screen closed: capturing again");
+        self.ws.send_json(&json!({ "type": "secureScreen", "active": false }));
+        let started = self.begin_capture().await;
+        self.state.lock().unwrap().switching_capture = false;
+        if let Err(e) = started {
+            log_error!("remote-desktop", "capture after the secure screen failed: {e}");
+            self.ws.send_json(&json!({
+                "type": "error",
+                "message": super::secure_screen::RESUME_FAILED_MESSAGE,
+            }));
+            self.close("capture-exit");
+        }
     }
 
     fn consider_ratio_scale(self: &Arc<Self>) {
@@ -982,6 +1078,7 @@ impl RemoteDesktopSession {
             if st.closed || st.capture_generation != gen {
                 return;
             }
+            st.secure_resume_failures = 0;
             let mut cfg = None;
             if !st.sent_config {
                 let Some(c) = codec else {
@@ -1056,6 +1153,12 @@ impl RemoteDesktopSession {
         let prev = {
             let mut st = self.state.lock().unwrap();
             if st.closed || st.switching_capture {
+                return false;
+            }
+            // No capture runs while a secure screen is up: the setting is kept for the capture
+            // that starts when it closes, rather than spawning an ffmpeg Windows will refuse.
+            if st.secure_wait.is_some() {
+                mutate(&mut st);
                 return false;
             }
             st.switching_capture = true;
@@ -1619,6 +1722,9 @@ impl RemoteDesktopSession {
                 return None;
             }
             st.closed = true;
+            if let Some(wait) = st.secure_wait.take() {
+                wait.abort();
+            }
             display_lease = st.display_lease.take();
             #[cfg(any(windows, test))]
             {
@@ -1776,6 +1882,9 @@ impl RemoteDesktopSessionHub {
                 #[cfg(any(windows, test))]
                 input_block_sub: None,
                 display_lease: None,
+                secure_wait: None,
+                last_secure_resume_at: 0,
+                secure_resume_failures: 0,
                 closed: false,
             }),
             exited: Arc::new(Notify::new()),
@@ -1868,6 +1977,9 @@ mod tests {
                 last_clipboard_text: None,
                 input_block_sub: None,
                 display_lease: None,
+                secure_wait: None,
+                last_secure_resume_at: 0,
+                secure_resume_failures: 0,
                 closed: false,
             }),
             exited: Arc::new(Notify::new()),
@@ -1884,6 +1996,63 @@ mod tests {
             queued_bytes: Arc::new(AtomicUsize::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// TS 3d73c58b6: a quality change while a secure screen is up starts no ffmpeg (Windows would
+    /// refuse it); the setting waits for the capture that follows the screen.
+    #[tokio::test]
+    async fn a_quality_change_during_a_secure_screen_is_kept_for_the_capture_after_it() {
+        let sess = test_session(quiet_ws(), 0);
+        sess.start_secure_wait(
+            || super::super::secure_screen::InputDesktopState::Secure,
+            Duration::from_millis(super::super::secure_screen::SECURE_SCREEN_POLL_MS),
+        );
+        let gen = sess.state.lock().unwrap().capture_generation;
+        let next = CustomQuality { percent: 50, fps: 30 };
+        assert!(!sess.restart_capture(move |st| st.custom = Some(next)).await);
+        let st = sess.state.lock().unwrap();
+        assert_eq!(st.custom, Some(next));
+        assert_eq!(st.capture_generation, gen, "no capture was started");
+        assert!(!st.switching_capture);
+    }
+
+    #[tokio::test]
+    async fn the_viewer_is_told_of_a_secure_screen_and_closing_ends_the_wait() {
+        use super::super::secure_screen::InputDesktopState;
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (frame_tx, _frame_rx) = mpsc::channel(2);
+        let ws = RemoteDesktopSocketHandle {
+            ctrl_tx,
+            frame_tx,
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let sess = test_session(ws, 0);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        sess.start_secure_wait(
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                InputDesktopState::Secure
+            },
+            Duration::from_millis(20),
+        );
+        match ctrl_rx.recv().await.unwrap() {
+            OutboundControl::Text(t) => {
+                assert_eq!(serde_json::from_str::<Value>(&t).unwrap(), json!({ "type": "secureScreen", "active": true }));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "the first look is a poll away");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let polled = reads.load(Ordering::SeqCst);
+        assert!(polled >= 3, "polled {polled} times while the screen is up");
+        assert!(sess.state.lock().unwrap().secure_wait.is_some(), "a secure screen keeps waiting");
+
+        let _ = sess.close("client-stop");
+        assert!(sess.state.lock().unwrap().secure_wait.is_none());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(reads.load(Ordering::SeqCst), polled, "a closed session stops polling");
     }
 
     /// TS 3d73c58b6: the synced web sends the pinned rung only inside `auth`, so it must reach

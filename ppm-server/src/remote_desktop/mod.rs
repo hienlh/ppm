@@ -6,6 +6,8 @@ pub(crate) mod displays_win32;
 pub(crate) mod host;
 pub(crate) mod quality;
 pub(crate) mod relay;
+#[cfg(any(windows, test))]
+pub(crate) mod secure_screen;
 pub(crate) mod session;
 #[cfg(any(windows, test))]
 pub(crate) mod win32_capture;
