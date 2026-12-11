@@ -400,14 +400,44 @@ WantedBy=default.target\n"
     )
 }
 
+/// Quote one argument the way `CommandLineToArgvW` (and the C runtime) splits it back: as-is when it has no space,
+/// tab or quote; otherwise wrapped in quotes, with each `"` and the backslashes before it (or before the closing
+/// quote) escaped. Joining unquoted words broke as soon as an argument held a space (a path under `C:\Users\Văn A`).
+pub fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
 /// Generate Windows hidden VBScript wrapper running the watchdog check (`__ensure_supervisor__`).
 pub fn generate_vbs_wrapper(cmd: &[String]) -> String {
     let exe = cmd.first().map(String::as_str).unwrap_or("");
-    let args = if cmd.len() > 1 {
-        cmd[1..].join(" ")
-    } else {
-        String::new()
-    };
+    let args = cmd
+        .iter()
+        .skip(1)
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
         "Set objShell = CreateObject(\"WScript.Shell\")\nobjShell.Run \"\"\"{}\"\" {}\", 0, False\n",
         exe.replace('\\', "\\\\"),
@@ -415,11 +445,60 @@ pub fn generate_vbs_wrapper(cmd: &[String]) -> String {
     )
 }
 
+/// The bytes of `run-ppm.vbs`: the watchdog wrapper as UTF-16LE with a BOM, the one encoding Windows Script Host
+/// reads whatever the ANSI code page (TS `encodeVbsFile`).
+pub fn vbs_file_bytes(exe_path: &Path) -> Vec<u8> {
+    encode_utf16le_bom(&generate_vbs_wrapper(&build_watchdog_command(exe_path)))
+}
+
+/// The account the task runs as: the name Windows gives this process's account (`readWindowsAccountName` in TS,
+/// `GetUserNameExW(NameSamCompatible)`), and only when that is unknown the environment. Over SSH on a workgroup
+/// machine `USERDOMAIN` names the workgroup, and schtasks refuses `WORKGROUP\user` ("No mapping between account
+/// names and security IDs"); the account is `<COMPUTERNAME>\user`.
 pub fn get_current_windows_user_id() -> String {
+    let account = read_windows_account_name();
     let user = env::var("USERNAME").ok();
     let domain = env::var("USERDOMAIN").ok();
     let computer = env::var("COMPUTERNAME").ok();
-    get_windows_user_id_from(user.as_deref(), domain.as_deref(), computer.as_deref())
+    pick_windows_user_id(account.as_deref(), user.as_deref(), domain.as_deref(), computer.as_deref())
+}
+
+/// `account` (Windows' own `DOMAIN\user`) wins whenever it names a domain; otherwise the environment's guess.
+pub fn pick_windows_user_id(
+    account: Option<&str>,
+    username: Option<&str>,
+    userdomain: Option<&str>,
+    computername: Option<&str>,
+) -> String {
+    match account {
+        Some(a) if a.contains('\\') => a.to_string(),
+        _ => get_windows_user_id_from(username, userdomain, computername),
+    }
+}
+
+/// This process's account as `DOMAIN\user` (the computer name for a local account), from its token. `None` off
+/// Windows and whenever the call fails.
+#[cfg(windows)]
+pub fn read_windows_account_name() -> Option<String> {
+    #[link(name = "secur32")]
+    extern "system" {
+        fn GetUserNameExW(name_format: i32, buffer: *mut u16, size: *mut u32) -> u8;
+    }
+    const NAME_SAM_COMPATIBLE: i32 = 2;
+    let mut buf = [0u16; 512];
+    let mut size = buf.len() as u32;
+    // SAFETY: `buf` holds `size` u16s and outlives the call; on success `size` is the length without the null.
+    let ok = unsafe { GetUserNameExW(NAME_SAM_COMPATIBLE, buf.as_mut_ptr(), &mut size) };
+    if ok == 0 || size as usize > buf.len() {
+        return None;
+    }
+    let name = String::from_utf16(&buf[..size as usize]).ok()?;
+    name.contains('\\').then_some(name)
+}
+
+#[cfg(not(windows))]
+pub fn read_windows_account_name() -> Option<String> {
+    None
 }
 
 pub fn get_windows_user_id_from(
@@ -941,7 +1020,9 @@ fn enable_windows(
     let vbs_str = vbs_path.to_string_lossy().into_owned();
     let xml_str = xml_path.to_string_lossy().into_owned();
 
-    fs::write(&vbs_path, generate_vbs_wrapper(&build_watchdog_command(exe_path)))?;
+    // Windows Script Host reads a file without a BOM in the ANSI code page, so a path outside it (`C:\Users\Hiền`)
+    // reached wscript mangled and the task never started PPM; UTF-16LE with a BOM is read as written (TS bbf60140a).
+    fs::write(&vbs_path, vbs_file_bytes(exe_path))?;
     // Task Scheduler requires UTF-16LE with BOM (0xFF 0xFE).
     let xml = generate_task_xml(&vbs_str, &get_current_windows_user_id());
     fs::write(&xml_path, encode_utf16le_bom(&xml))?;
@@ -1626,6 +1707,103 @@ mod tests {
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(String::from_utf16(&units).unwrap(), xml);
+    }
+
+    /// `CommandLineToArgvW`'s splitting rules (outside quotes a space ends an argument; 2n backslashes before a quote
+    /// are n backslashes and the quote toggles; 2n+1 are n and a literal quote), to read back what `quote_windows_arg`
+    /// wrote.
+    fn split_windows_args(line: &str) -> Vec<String> {
+        let chars: Vec<char> = line.chars().collect();
+        let (mut out, mut cur, mut quoted, mut started, mut i) = (Vec::new(), String::new(), false, false, 0);
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' {
+                let n = chars[i..].iter().take_while(|&&x| x == '\\').count();
+                if chars.get(i + n) == Some(&'"') {
+                    cur.push_str(&"\\".repeat(n / 2));
+                    if n % 2 == 1 {
+                        cur.push('"');
+                    } else {
+                        quoted = !quoted;
+                    }
+                    i += n + 1;
+                } else {
+                    cur.push_str(&"\\".repeat(n));
+                    i += n;
+                }
+                started = true;
+                continue;
+            }
+            if c == '"' {
+                quoted = !quoted;
+                started = true;
+            } else if (c == ' ' || c == '\t') && !quoted {
+                if started {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            } else {
+                cur.push(c);
+                started = true;
+            }
+            i += 1;
+        }
+        if started {
+            out.push(cur);
+        }
+        out
+    }
+
+    #[test]
+    fn a_windows_argument_is_quoted_so_it_splits_back_unchanged() {
+        assert_eq!(quote_windows_arg("__ensure_supervisor__"), "__ensure_supervisor__");
+        assert_eq!(quote_windows_arg(r"C:\Users\Văn A\x"), r#""C:\Users\Văn A\x""#);
+        assert_eq!(quote_windows_arg(""), r#""""#);
+        let args = [
+            "plain",
+            r"C:\Users\Hiền\.ppm-rs",
+            r"C:\Program Files\dir\",
+            r#"say "hi""#,
+            r#"a\"b"#,
+            r"back\\slash",
+            "",
+            "tab\there",
+        ];
+        let line = args.iter().map(|a| quote_windows_arg(a)).collect::<Vec<_>>().join(" ");
+        assert_eq!(split_windows_args(&line), args, "{line}");
+    }
+
+    #[test]
+    fn the_wrapper_quotes_an_argument_holding_a_space_and_doubles_its_quotes_for_vbscript() {
+        let vbs = generate_vbs_wrapper(&[r"C:\Users\Hiền\ppm.exe".into(), "__x__".into(), r"C:\Users\Văn A\home".into()]);
+        assert!(
+            vbs.contains(r#"objShell.Run """C:\\Users\\Hiền\\ppm.exe"" __x__ ""C:\Users\Văn A\home""", 0, False"#),
+            "{vbs}"
+        );
+    }
+
+    #[test]
+    fn run_ppm_vbs_is_utf16le_with_a_bom_so_a_non_ascii_path_survives() {
+        let bytes = vbs_file_bytes(Path::new(r"C:\Users\Hiền\AppData\ppm-server.exe"));
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let text = String::from_utf16(&units).unwrap();
+        assert!(text.contains(r"C:\\Users\\Hiền\\AppData\\ppm-server.exe"), "{text}");
+        assert!(text.contains("__ensure_supervisor__"));
+    }
+
+    #[test]
+    fn the_task_account_is_the_one_windows_names_never_the_workgroup() {
+        // Over SSH on a workgroup machine: USERDOMAIN=WORKGROUP, but the token names the computer.
+        assert_eq!(
+            pick_windows_user_id(Some(r"BOX\Hiền"), Some("Hiền"), Some("WORKGROUP"), Some("BOX")),
+            r"BOX\Hiền"
+        );
+        assert_eq!(pick_windows_user_id(None, Some("alice"), Some("MYPC"), Some("BOX")), r"MYPC\alice");
+        assert_eq!(pick_windows_user_id(Some("alice"), Some("alice"), None, Some("BOX")), r"BOX\alice");
+        if !cfg!(windows) {
+            assert_eq!(read_windows_account_name(), None);
+        }
     }
 
     #[test]
