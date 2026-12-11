@@ -8,7 +8,7 @@
 //!   manager identity inside its SQLite transaction (failing closed on DB errors).
 //! - Write tools share a 60-writes/min sliding-window rate limiter per chat session.
 use super::{
-    config, detail, history, lifecycle, list, mcp_create, mcp_format, mcp_scope, wake, write,
+    config, detail, history, lifecycle, list, mcp_create, mcp_format, mcp_scope, member_name, wake, write,
 };
 use crate::{
     api,
@@ -581,7 +581,7 @@ fn member_id_for(
             "A member is named by name or id, `me` for the user, or null.".into(),
         ));
     };
-    if same_name(s, "me") || same_name(s, "you") {
+    if same_name(s, "me") {
         return Ok(Resolve::Ok(Some("me".into())));
     }
     let mut stmt = db.prepare(
@@ -590,26 +590,19 @@ fn member_id_for(
     let members: Vec<(String, String)> = stmt
         .query_map([project_key], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if let Some((id, _)) = members
-        .iter()
-        .find(|(id, _)| id == s)
-        .or_else(|| members.iter().find(|(_, name)| same_name(name, s)))
-    {
+    if let Some((id, _)) = member_name::members_named(&members, s).first() {
         return Ok(Resolve::Ok(Some(id.clone())));
     }
-    let names = if members.is_empty() {
-        "none".to_owned()
-    } else {
-        members
-            .iter()
-            .map(|(_, n)| mcp_format::clean(n, 100))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    Ok(Resolve::Refuse(format!(
-        "No member \"{}\" in this project. Members: {names} (add one with ppm_task_project_update).",
-        mcp_format::clean(s, 100)
-    )))
+    // Only after the members: a member really called "Owner" or "User" keeps their name.
+    if member_name::names_the_user(s) {
+        return Ok(Resolve::Ok(Some("me".into())));
+    }
+    // The JSON null written as text: there is no member of that name to mean instead.
+    if same_name(s, "null") {
+        return Ok(Resolve::Ok(None));
+    }
+    let names: Vec<String> = members.into_iter().map(|(_, n)| n).collect();
+    Ok(Resolve::Refuse(member_name::no_member_message(s, &names, "this project")))
 }
 
 fn js_val_str(v: &Value) -> String {
@@ -1156,19 +1149,24 @@ async fn call_list(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            // Members first, then the ways of naming the user: a member called "Owner" keeps their name.
             let mut ids: HashSet<String> = HashSet::new();
-            if same_name(person, "me") {
-                ids.insert("me".into());
-            } else {
-                let mut mstmt = tx.prepare("SELECT id, name FROM task_members WHERE project_key=?")?;
+            let mut live_names: Vec<String> = Vec::new();
+            if !same_name(person, "me") {
+                let mut mstmt = tx.prepare(
+                    "SELECT id, name, archived_at IS NOT NULL FROM task_members WHERE project_key=? ORDER BY position, name",
+                )?;
                 for s in &scope {
-                    for row in mstmt.query_map([&s.key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-                        let (mid, mname) = row?;
-                        if mid == person || same_name(&mname, person) {
-                            ids.insert(mid);
-                        }
-                    }
+                    let rows = mstmt
+                        .query_map([&s.key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let members: Vec<(String, String)> = rows.iter().map(|(id, n, _)| (id.clone(), n.clone())).collect();
+                    ids.extend(member_name::members_named(&members, person).into_iter().map(|(id, _)| id.clone()));
+                    live_names.extend(rows.into_iter().filter(|(_, _, archived)| !archived).map(|(_, n, _)| n));
                 }
+            }
+            if ids.is_empty() && member_name::names_the_user(person) {
+                ids.insert("me".into());
             }
             if ids.is_empty() {
                 let where_text = if scope.len() == 1 {
@@ -1176,10 +1174,7 @@ async fn call_list(
                 } else {
                     "these projects"
                 };
-                return Ok(text_result(
-                    &format!("No member \"{}\" in {where_text}.", mcp_format::clean(person, 100)),
-                    false,
-                ));
+                return Ok(text_result(&member_name::no_member_message(person, &live_names, where_text), false));
             }
             tasks.retain(|t| {
                 t["assigneeMemberId"].as_str().is_some_and(|id| ids.contains(id))

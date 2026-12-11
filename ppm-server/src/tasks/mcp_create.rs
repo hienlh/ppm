@@ -6,7 +6,7 @@
 //! exclusion, and current target-project manager identity from successful reads inside the
 //! `BEGIN IMMEDIATE` creation transaction (failing closed on any DB error), commits the task + history
 //! row first, and emits `TaskCreatedEvent` only after `tx.commit()` succeeds.
-use super::{list, store, write};
+use super::{list, member_name, store, write};
 use crate::{
     api,
     assistant::{
@@ -354,7 +354,7 @@ fn resolve_member(
             "A member is named by name or id, `me` for the user, or null.".into(),
         ));
     };
-    if s.eq_ignore_ascii_case("me") || s.eq_ignore_ascii_case("you") {
+    if s.eq_ignore_ascii_case("me") {
         return Ok(Resolve::Ok(json!("me")));
     }
     let mut stmt = db.prepare(
@@ -363,26 +363,19 @@ fn resolve_member(
     let members: Vec<(String, String)> = stmt
         .query_map([project_key], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if let Some((id, _)) = members
-        .iter()
-        .find(|(id, _)| id == s)
-        .or_else(|| members.iter().find(|(_, name)| name.eq_ignore_ascii_case(s)))
-    {
+    if let Some((id, _)) = member_name::members_named(&members, s).first() {
         return Ok(Resolve::Ok(json!(id)));
     }
-    let names = if members.is_empty() {
-        "none".to_owned()
-    } else {
-        members
-            .iter()
-            .map(|(_, n)| clean_inline(n, 100))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    Ok(Resolve::Refuse(format!(
-        "No member \"{}\" in this project. Members: {names} (add one with ppm_task_project_update).",
-        clean_inline(s, 100)
-    )))
+    // Only after the members: a member really called "Owner" or "User" keeps their name.
+    if member_name::names_the_user(s) {
+        return Ok(Resolve::Ok(json!("me")));
+    }
+    // The JSON null written as text: there is no member of that name to mean instead.
+    if s.eq_ignore_ascii_case("null") {
+        return Ok(Resolve::Ok(Value::Null));
+    }
+    let names: Vec<String> = members.into_iter().map(|(_, n)| n).collect();
+    Ok(Resolve::Refuse(member_name::no_member_message(s, &names, "this project")))
 }
 
 fn resolve_parent(
