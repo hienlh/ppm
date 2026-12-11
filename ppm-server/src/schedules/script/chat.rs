@@ -4,6 +4,8 @@
 //! key → chat. A new chat whose first turn wrote nothing is deleted again rather than left empty in
 //! the project's list. A name is given once, after the first turn, and changed later only when the
 //! script asks for a different one than it gave before: a name the user typed since is theirs.
+//!
+//! Only a new chat gets the schedule's permission mode; a chat that already exists keeps its own (TS ec41453b2).
 use super::ctx::ChatOptions;
 use crate::{api, chat::socket::DeliveryChat, Server};
 use rusqlite::{Connection, OptionalExtension};
@@ -47,6 +49,11 @@ fn duration_text(ms: u64) -> String {
 }
 
 /// `startChatTurn`: one message sent into the chat, read to the turn's end.
+/// The mode `ctx.ai.chat`'s message carries: the schedule's for a chat it opens, none for one that exists.
+fn turn_mode(schedule: &Value, is_new: bool) -> Option<String> {
+    schedule["permission_mode"].as_str().filter(|_| is_new).map(str::to_owned)
+}
+
 fn start_turn(chat: DeliveryChat, session: String, content: String, mode: Option<String>, timeout_ms: u64) -> Turn {
     let (sent_tx, sent_rx) = oneshot::channel();
     let done = tokio::spawn(async move {
@@ -345,7 +352,10 @@ pub async fn chat(s: &Server, schedule: &Value, key: &str, prompt: &str, opts: &
             .map_err(|e| e.1)?
     };
     let timeout_ms = opts.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-    let mode = schedule["permission_mode"].as_str().map(str::to_owned);
+    // The schedule's mode is for the chats it opens. A mode sent with a message is sticky (the chat handler stores it as
+    // the chat's own), so sending it into a chat that already exists would move that chat, and every later turn in it,
+    // the user's included, onto the schedule's mode.
+    let mode = turn_mode(schedule, is_new);
     let Turn { sent, done } = start_turn(chat, session.clone(), prompt.to_owned(), mode, timeout_ms);
     let parts = Settle { schedule: id, key: key.to_owned(), title: opts.title.clone(), project, is_new, bound: bound.clone() };
     let server = s.clone();
@@ -432,4 +442,19 @@ pub fn cleanup_turns(db: &Connection) -> rusqlite::Result<()> {
     db.execute("UPDATE schedule_ai_turns SET status='error',error='interrupted: PPM restarted',finished_at=datetime('now') WHERE status='running'", [])?;
     db.execute("DELETE FROM schedule_ai_turns WHERE started_at < datetime('now','-30 days')", [])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// TS ec41453b2: a mode sent with a message is the chat's from then on, so only a chat the script opens gets the
+    /// schedule's; one it sends to keeps its own.
+    #[test]
+    fn only_a_chat_the_script_opens_takes_the_schedule_s_mode() {
+        let schedule = json!({"permission_mode": "bypassPermissions"});
+        assert_eq!(turn_mode(&schedule, true).as_deref(), Some("bypassPermissions"));
+        assert_eq!(turn_mode(&schedule, false), None);
+        assert_eq!(turn_mode(&json!({}), true), None);
+    }
 }
