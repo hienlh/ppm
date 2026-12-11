@@ -91,6 +91,7 @@ pub(crate) mod forward_blocks;
 pub(crate) mod chat_control;
 mod card_images;
 pub(crate) mod card_store;
+pub(crate) mod card_task_closure;
 pub(crate) mod card_notes;
 pub(crate) mod card_lookup;
 pub(crate) mod report_args;
