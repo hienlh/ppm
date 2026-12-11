@@ -21,13 +21,42 @@ pub(crate) struct FindingTask {
     pub project_key: String,
 }
 
+/// What a finding is about: a handed-off task's state (the checker's own), or a chat of the manager's that
+/// `chat_alerts.rs` found in trouble — its turn failed, it has waited long for free memory, or a wake of it went
+/// unanswered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FindingState {
+    Task(State),
+    TurnFailed,
+    MemoryWait,
+    WakeUnanswered,
+}
+
+impl FindingState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            FindingState::Task(s) => s.as_str(),
+            FindingState::TurnFailed => "turn_failed",
+            FindingState::MemoryWait => "memory_wait",
+            FindingState::WakeUnanswered => "wake_unanswered",
+        }
+    }
+    /// One of the kinds `chat_alerts.rs` finds about a chat, as opposed to a task's own states.
+    pub(crate) fn is_chat(self) -> bool {
+        !matches!(self, FindingState::Task(_))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Finding {
-    pub task: FindingTask,
+    /// The task the chat works on; `None` for a chat finding about a chat that works on none.
+    pub task: Option<FindingTask>,
+    pub project_key: String,
     pub session_id: String,
     pub chat_title: Option<String>,
-    pub state: State,
-    pub reason: &'static str,
+    pub state: FindingState,
+    /// Why, in a few words; for a chat finding, already cleaned (it may carry an error or a note).
+    pub reason: String,
     /// When the state's episode began (stalled: the last progress).
     pub since: i64,
     pub quoted: Vec<String>,
@@ -64,9 +93,32 @@ pub(crate) fn quotable_lines(lines: &[TranscriptLine]) -> Vec<String> {
         if !forms.insert(form) {
             continue;
         }
-        out.insert(0, clean(&crate::logs::redact::redact_log_text(&line.text), MAX_QUOTED_CHARS).replace('"', "'"));
+        out.insert(0, cleaned_detail(&line.text, MAX_QUOTED_CHARS));
     }
     out
+}
+
+/// The retry key of a finding: a task's state by its task, a chat finding by its chat and kind even when it names a task
+/// (the task's own look clears its key whenever it finds nothing to tell).
+pub(crate) fn finding_key(f: &Finding) -> String {
+    match &f.task {
+        Some(t) if !f.state.is_chat() => t.id.clone(),
+        _ => format!("chat:{}:{}", f.state.as_str(), f.session_id),
+    }
+}
+
+/// A finding's error or note, cut and cleaned for a line: redacted, PPM tags defused, quotes made single.
+pub(crate) fn cleaned_detail(text: &str, max: usize) -> String {
+    clean(&crate::logs::redact::redact_log_text(text), max).replace('"', "'")
+}
+
+fn what(f: &Finding, now: i64) -> String {
+    match f.state {
+        FindingState::Task(State::Stalled) => format!("stalled, no new output for {} min", minutes(now - f.since)),
+        FindingState::TurnFailed => format!("its turn failed ({}); it stopped there and nothing will restart it", f.reason),
+        FindingState::MemoryWait | FindingState::WakeUnanswered => f.reason.clone(),
+        FindingState::Task(_) => format!("finished without a result ({})", f.reason),
+    }
 }
 
 /// `formatTaskRef`.
@@ -74,18 +126,14 @@ pub(crate) fn task_ref(number: i64, project_name: &str) -> String {
     crate::assistant::telegram::tasks_deck::format_task_ref(number, project_name)
 }
 
-/// "ppm/12 "Fix login" — chat "Login fix" (abc…): stalled, no new output for 40 min".
+/// "ppm/12 "Fix login" — chat "Login fix" (abc…): stalled, no new output for 40 min"; a chat finding has no task part.
 pub(crate) fn finding_headline(f: &Finding, project_name: &str, now: i64) -> String {
-    let what = if f.state == State::Stalled {
-        format!("stalled, no new output for {} min", minutes(now - f.since))
-    } else {
-        format!("finished without a result ({})", f.reason)
-    };
     let chat = match &f.chat_title {
         Some(t) if !t.is_empty() => format!("chat \"{}\" ({})", clean(t, 100), f.session_id),
         _ => format!("chat {}", f.session_id),
     };
-    format!("- {} \"{}\" — {chat}: {what}", task_ref(f.task.number, project_name), clean(&f.task.title, 200))
+    let task = f.task.as_ref().map(|t| format!("{} \"{}\" — ", task_ref(t.number, project_name), clean(&t.title, 200))).unwrap_or_default();
+    format!("- {task}{chat}: {}", what(f, now))
 }
 
 /// What a wake about handed-off work asks of the manager; its last line.
@@ -169,7 +217,8 @@ fn blank_line_split(body: &str) -> &str {
 /// The fallback card: no quoted output, only which tasks need a look and why.
 pub(crate) fn card_text(findings: &[Finding], project_name: &str, now: i64, why: &str) -> (String, String) {
     let n = findings.len();
-    let title = format!("{n} handed-off task{} a look", if n == 1 { " needs" } else { "s need" });
+    let what = if findings.iter().all(|f| f.task.is_some()) { "handed-off task" } else { "handed-off chat" };
+    let title = format!("{n} {what}{} a look", if n == 1 { " needs" } else { "s need" });
     let mut body: Vec<String> = findings
         .iter()
         .map(|f| {

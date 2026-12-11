@@ -79,11 +79,16 @@ impl MemoryGuard {
             let why = d.why.as_str();
             let asked = d.wait.free_gb;
             tokio::spawn(async move {
-                match crate::chat::socket::wake_for_memory(s, project, session.clone(), provider, msg)
+                let sent_at = jiff::Timestamp::now().as_millisecond();
+                match crate::chat::socket::wake_for_memory(s.clone(), project.clone(), session.clone(), provider.clone(), msg)
                     .await
                 {
-                    Ok(_) => log_info!("memory-guard", "session={session} woken ({why}) after waiting for {asked} GB free"
-                    ),
+                    Ok(queued) => {
+                        log_info!("memory-guard", "session={session} woken ({why}) after waiting for {asked} GB free");
+                        // Once the chat has it, the lifecycle hears of it, so a wake no turn ever answers is told to its
+                        // manager (`sendMemoryWake`).
+                        announce_memory_wake(&s, &session, why, asked, sent_at, queued, project, provider);
+                    }
                     Err(e) => log_warn!("memory-guard", "session={session} could not be woken ({why}): {}",
                         e.1
                     ),
@@ -201,6 +206,41 @@ fn watchdog_interval_override_ms() -> Option<u64> {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&ms| ms >= 50)
+}
+
+/// The lifecycle's `woken` for a memory wake the chat now has.
+#[allow(clippy::too_many_arguments)]
+fn announce_memory_wake(s: &Server, session: &str, why: &str, asked: f64, sent_at: i64, queued: bool, project_name: String, provider_id: String) {
+    let Some(ports) = crate::assistant::telegram::ports::get() else { return };
+    let _ = ports.lifecycle.send(crate::assistant::telegram::ports::Lifecycle::Woken {
+        session_id: s.chats.canonical_of(session),
+        kind: crate::assistant::telegram::ports::WokenKind::Memory,
+        detail: memory_wake_detail(why, asked),
+        queued,
+        sent_at: Some(sent_at),
+        project_name,
+        provider_id,
+    });
+}
+
+/// What a memory wake says it was (`sendMemoryWake`): memory came back, or the wait ran out first.
+fn memory_wake_detail(why: &str, asked: f64) -> String {
+    let asked = if asked.fract() == 0.0 { format!("{}", asked as i64) } else { format!("{asked}") };
+    if why == "free" {
+        format!("memory came back ({asked} GB free asked)")
+    } else {
+        format!("its memory wait ran out ({asked} GB free asked)")
+    }
+}
+
+/// `memory-guard-wake-announce.test.ts`, the line the wake carries (only a wake that reached the chat is announced: the
+/// `Ok` arm of the send).
+#[cfg(test)]
+#[test]
+fn a_memory_wake_says_whether_memory_came_back_or_the_wait_ran_out() {
+    assert_eq!(memory_wake_detail("free", 12.0), "memory came back (12 GB free asked)");
+    assert_eq!(memory_wake_detail("expired", 12.0), "its memory wait ran out (12 GB free asked)");
+    assert_eq!(memory_wake_detail("free", 1.5), "memory came back (1.5 GB free asked)");
 }
 
 /// Starts the server's always-on memory watchdog + `MemoryGuard` background task.

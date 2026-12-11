@@ -572,7 +572,7 @@ pub async fn ok_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value, actor
     };
     let note = format!("OK given {}", actor.where_());
     // The checker's card asks "tell the manager about this now?": the OK sends the findings it shows.
-    let checker = !has_draft && card["kind"] == "needs_decision" && card["payload"]["detected"] == true && card["payload"]["tasks"].as_array().is_some_and(|t| !t.is_empty());
+    let checker = !has_draft && crate::tasks::child_check::findings::is_checker_card(&card);
     let via = if checker && forward.has_checker_wake() { Via::Checker } else { Via::Forward };
     answer_by_press(&card, json!({"ok":true,"note":note}), "OK", how, via, cards, env, forward).await
 }

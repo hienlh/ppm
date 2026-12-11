@@ -7,11 +7,12 @@ const NOW: i64 = 1_795_770_000_000;
 
 fn finding(id: &str, n: i64, title: &str, chat: &str, state: State) -> Finding {
     Finding {
-        task: FindingTask { id: id.into(), number: n, title: title.into(), project_key: "/p/ppm".into() },
+        task: Some(FindingTask { id: id.into(), number: n, title: title.into(), project_key: "/p/ppm".into() }),
+        project_key: "/p/ppm".into(),
         session_id: chat.into(),
         chat_title: Some(format!("ppm/{n} chat")),
-        state,
-        reason: if state == State::Stalled { "no new output" } else { "went idle" },
+        state: FindingState::Task(state),
+        reason: if state == State::Stalled { "no new output" } else { "went idle" }.into(),
         since: NOW - 40 * MIN,
         quoted: vec![],
     }

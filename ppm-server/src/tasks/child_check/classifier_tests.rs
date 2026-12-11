@@ -9,6 +9,7 @@ fn obs(f: impl FnOnce(&mut Observation)) -> Observation {
         exists: true,
         card: false,
         running: true,
+        memory_wait: false,
         last_progress_at: None,
         last_activity_at: None,
         handed_off_at: 0,
@@ -29,6 +30,18 @@ fn a_running_turn_is_running_until_an_interval_passes_without_progress_then_stal
     assert_eq!(classify(&obs(|o| (o.last_progress_at, o.now) = (Some(10 * MIN), 39 * MIN))).state, State::Running);
     let v = classify(&obs(|o| (o.last_progress_at, o.now) = (Some(10 * MIN), 40 * MIN)));
     assert_eq!(v, Verdict { state: State::Stalled, since: 10 * MIN, reason: "no new output" });
+}
+
+#[test]
+fn an_idle_chat_waiting_for_memory_is_waiting_memory_which_is_never_alerted_not_went_idle() {
+    let v = classify(&obs(|o| (o.running, o.memory_wait, o.last_activity_at, o.now) = (false, true, Some(10 * MIN), 5 * N)));
+    assert_eq!(v.state, State::WaitingMemory);
+    assert!(!should_alert(&v, &AlertMemory::default(), 5 * N, N));
+    // Stored as `running` (the column takes the four states the UI shows), so it is looked at again at the next tick
+    // and reported as usual once the wait is over.
+    assert_eq!(v.state.stored(), State::Running);
+    // A card still comes first: the user is needed either way.
+    assert_eq!(classify(&obs(|o| (o.card, o.memory_wait) = (true, true))).state, State::WaitingCard);
 }
 
 #[test]

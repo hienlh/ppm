@@ -8,15 +8,21 @@
 //! spent — one Assistant card says the same instead. A busy manager is asked again each tick, and after 15 tries the
 //! card goes out instead.
 //!
+//! The same tick tells what `chat_alerts.rs` found about the manager's chats themselves — a turn that failed, a memory
+//! wait that lasts, a wake nobody answered — through the same wake and fallback, and keeps a chat's memory wait from
+//! reading as "went idle" (`waiting_memory`).
+//!
 //! What it stores is the reference's `task_child_checks` row, column for column, so a database the reference wrote
 //! reads back as it wrote it (its times may carry a fraction: a file's mtime).
-use super::classifier::{check_due, classify, should_alert, AlertMemory, CheckMemory, Observation, State};
-use super::findings::{card_text, fold_spaces, quotable_lines, task_ref, wake_lines, Finding, FindingTask};
-use super::normalizer::utf16_prefix;
+use super::chat_alerts::{ChatAlerts, ChatTarget, MemoryWaitNews};
+use super::classifier::{check_due, classify, should_alert, AlertMemory, CheckMemory, Observation, State, WENT_IDLE};
+use super::findings::{finding_key, quotable_lines, Finding, FindingState, FindingTask};
 use super::reader::{judge_progress, parse_recent_forms, read_appended, recent_forms_json};
-use crate::assistant::telegram::ports::Live;
+use super::wake_debts::{TurnEnded, Woken};
+use crate::assistant::telegram::ports::{Lifecycle, Live, Outcome};
+use crate::memory_guard::waits::MemoryWait;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
@@ -24,8 +30,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 pub(crate) const CHECK_TICK_MS: u64 = 60_000;
-/// Ticks a finding waits for a busy manager before it goes out as a card instead.
-pub(crate) const MAX_BUSY_TRIES: u32 = 15;
+#[cfg(test)]
+pub(crate) use super::teller::MAX_BUSY_TRIES;
 
 /// Where a chat's transcript is.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,7 +62,8 @@ pub(crate) enum WakeAnswer {
 }
 
 /// What the checker reads and does, behind one interface so tests replay it on a fake clock. The live version only
-/// looks at the child (its live state and its files) and only ever talks to the manager or posts an Assistant card.
+/// looks at the child (its live state and its files) and only ever talks to the manager, posts an Assistant card, or
+/// hands the Assistant a line of news.
 /// A future the checker awaits: owned, so a tick's future stays `Send` whatever it borrows.
 pub(crate) type Fut<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
@@ -73,6 +80,18 @@ pub(crate) trait Env: Send + Sync {
     /// `tasks`: which tasks the card is about and the chat on each, for an "Open chat" per task.
     fn post_card(&self, project_key: &str, project_name: &str, manager: Option<String>, title: String, body: String, tasks: Vec<Value>) -> Fut<()>;
     fn emit(&self, project_keys: Vec<String>);
+    /// The id a session goes by now (a provider may migrate it).
+    fn resolve(&self, session_id: &str) -> String;
+    /// Whose a chat is (`chat_target.rs`); `None` for an Assistant session or an unknown chat.
+    fn chat_target(&self, session_id: &str) -> Fut<Option<ChatTarget>>;
+    /// The chats waiting for free memory now.
+    fn memory_waits(&self) -> Vec<MemoryWait>;
+    /// Woken from a memory wait moments ago: its wake message may not have started its turn yet.
+    fn recently_woken(&self, session_id: &str) -> bool;
+    /// Free commit in MB now; `None` when it cannot be read.
+    fn free_mb(&self) -> Option<i64>;
+    /// Lines of news for the PPM Assistant's main session.
+    fn tell_assistant(&self, news: Vec<MemoryWaitNews>);
 }
 
 /// A task the checker looks at (`listTasksNeedingCheck`).
@@ -177,7 +196,7 @@ fn needing_check(db: &Connection, today: &str) -> rusqlite::Result<Vec<Needing>>
 }
 
 /// `managerSessionFor`: the project's manager chat by the id it goes by now.
-fn manager_session_for(db: &Connection, project_key: &str) -> Option<String> {
+pub(crate) fn manager_session_for(db: &Connection, project_key: &str) -> Option<String> {
     let id: String = db.query_row("SELECT session_id FROM manager_chats WHERE project_key=?", [project_key], |r| r.get(0)).optional().ok()??;
     Some(crate::basic::sessions::live_id(db, &id))
 }
@@ -192,25 +211,80 @@ fn today_of(now: i64) -> String {
 }
 
 #[derive(Clone, Debug, Default)]
-struct Retry {
-    tries: u32,
-    quoted: Vec<String>,
+pub(super) struct Retry {
+    pub(super) tries: u32,
+    pub(super) quoted: Vec<String>,
 }
 
 pub(crate) struct Runner<E: Env> {
-    env: E,
-    /// Findings not told yet because the manager was busy: tries so far and the lines to quote.
-    retry: Mutex<HashMap<String, Retry>>,
+    pub(super) env: E,
+    /// Findings not told yet because the manager was busy, by `finding_key`: tries so far and the lines to quote.
+    pub(super) retry: Mutex<HashMap<String, Retry>>,
+    pub(super) alerts: Mutex<ChatAlerts>,
     ticking: AtomicBool,
+}
+
+/// Lets the next tick run however this one ended, a panic included.
+struct Ticking<'a>(&'a AtomicBool);
+
+impl Drop for Ticking<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl<E: Env> Runner<E> {
     pub(crate) fn new(env: E) -> Self {
-        Self { env, retry: Mutex::default(), ticking: AtomicBool::new(false) }
+        Self { env, retry: Mutex::default(), alerts: Mutex::default(), ticking: AtomicBool::new(false) }
+    }
+
+    /// What a chat says on the lifecycle bus, for the chat alerts (`start` subscribes): failed turns, messages, wakes,
+    /// cards, renames. Only recorded; the tick does the work.
+    pub(crate) fn on_lifecycle(&self, event: &Lifecycle) {
+        let now = self.env.now();
+        match event {
+            Lifecycle::TurnEnded { session_id, outcome, error, cancelled_by, turn_still_running, stop, .. } => {
+                let id = self.env.resolve(session_id);
+                let p = TurnEnded {
+                    session_id: id.clone(),
+                    turn_still_running: *turn_still_running,
+                    cancelled_by: cancelled_by.clone(),
+                    outcome: match outcome {
+                        Outcome::Done => "done",
+                        Outcome::Stopped => "stopped",
+                        Outcome::Failed => "failed",
+                    },
+                    error: error.clone(),
+                    stop: stop.clone(),
+                };
+                self.alerts.lock().unwrap().turn_ended(&id, &p, now);
+            }
+            Lifecycle::UserMessage { session_id, .. } => {
+                let id = self.env.resolve(session_id);
+                self.alerts.lock().unwrap().user_message(&id);
+            }
+            Lifecycle::Woken { session_id, kind, detail, queued, sent_at, .. } => {
+                let id = self.env.resolve(session_id);
+                let p = Woken { session_id: id.clone(), kind: *kind, detail: detail.clone(), queued: *queued, sent_at: *sent_at };
+                self.alerts.lock().unwrap().woken(&id, &p, now);
+            }
+            Lifecycle::ApprovalShown { session_id, .. } => {
+                let id = self.env.resolve(session_id);
+                self.alerts.lock().unwrap().card_shown(&id);
+            }
+            Lifecycle::Migrated { old_session_id, new_session_id } => {
+                self.alerts.lock().unwrap().migrated(old_session_id, new_session_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn busy(&self, session_id: &str) -> bool {
+        self.env.live(session_id).is_some_and(|l| l.running || l.card)
     }
 
     /// Looks at one task's child; stores what it saw and returns a finding when one is due, and whether its state moved.
-    async fn check_one(&self, n: &Needing, row: Option<&Row>, now: i64) -> Result<(Option<Finding>, bool), String> {
+    async fn check_one(&self, n: &Needing, row: Option<&Row>, now: i64, memory_wait: bool) -> Result<(Option<Finding>, bool), String> {
         let id = n.working_session_id.clone();
         let facts = self.env.session(&id).await;
         let live = if facts.is_some() { self.env.live(&id) } else { None };
@@ -239,6 +313,7 @@ impl<E: Env> Runner<E> {
             exists: facts.is_some(),
             card: live.as_ref().is_some_and(|l| l.card),
             running: live.as_ref().is_some_and(|l| l.running),
+            memory_wait,
             last_progress_at,
             last_activity_at: max_opt(&[read.as_ref().map(|r| r.mtime_ms), subagents]),
             handed_off_at: n.handed_off_at,
@@ -247,7 +322,8 @@ impl<E: Env> Runner<E> {
         });
         let transcript_offset = read.as_ref().map(|r| r.offset as i64).or(row.and_then(|r| r.transcript_offset));
         let alert = row.map(Row::alert).unwrap_or_default();
-        let (task_id, state, forms) = (n.task.id.clone(), verdict.state.as_str(), recent_forms_json(&recent));
+        let stored = verdict.state.stored();
+        let (task_id, state, forms) = (n.task.id.clone(), stored.as_str(), recent_forms_json(&recent));
         let (sid, row_alerts, row_alert_at, row_alert_state) =
             (id.clone(), alert.alerts, alert.last_alert_at, row.and_then(|r| r.last_alert_state.clone()));
         self.env
@@ -268,88 +344,29 @@ impl<E: Env> Runner<E> {
             // A retry's read starts after the lines the first try saw: quote those again.
             let quoted = if fresh.is_empty() { self.retry.lock().unwrap().get(&n.task.id).map(|r| r.quoted.clone()).unwrap_or_default() } else { fresh };
             finding = Some(Finding {
-                task: n.task.clone(),
+                task: Some(n.task.clone()),
+                project_key: n.task.project_key.clone(),
                 session_id: id,
                 chat_title: facts.and_then(|f| f.title),
-                state: verdict.state,
-                reason: verdict.reason,
+                state: FindingState::Task(stored),
+                reason: verdict.reason.to_owned(),
                 since: verdict.since,
                 quoted,
             });
         } else {
             self.retry.lock().unwrap().remove(&n.task.id); // nothing to tell any more (progress resumed, or a card came up)
         }
-        Ok((finding, row.is_none_or(|r| r.state != verdict.state.as_str())))
-    }
-
-    async fn record_alerts(&self, findings: &[Finding], now: i64) -> Result<(), String> {
-        let told: Vec<(String, &'static str)> = findings.iter().map(|f| (f.task.id.clone(), f.state.as_str())).collect();
-        {
-            let mut retry = self.retry.lock().unwrap();
-            for (id, _) in &told {
-                retry.remove(id);
-            }
-        }
-        self.env
-            .db(move |db| {
-                let mut q = db.prepare("UPDATE task_child_checks SET alerts = alerts + 1, last_alert_at = ?1, last_alert_state = ?2 WHERE task_id = ?3")?;
-                for (id, state) in &told {
-                    q.execute(params![now, state, id])?;
-                }
-                Ok(())
-            })
-            .await
-    }
-
-    async fn card(&self, key: &str, name: &str, findings: &[Finding], now: i64, why: &str, manager: Option<String>) -> Result<(), String> {
-        let (title, body) = card_text(findings, name, now, why);
-        let tasks = findings
-            .iter()
-            .map(|f| {
-                json!({"taskId":f.task.id,"sessionId":f.session_id,"ref":task_ref(f.task.number, name),
-                    "title":utf16_prefix(&fold_spaces(&f.task.title), 200)})
-            })
-            .collect();
-        self.env.post_card(key, name, manager, title, body, tasks).await;
-        self.record_alerts(findings, now).await
-    }
-
-    async fn tell(&self, key: &str, findings: &[Finding], now: i64) -> Result<(), String> {
-        let k = key.to_owned();
-        let (name, manager) = self.env.db(move |db| Ok((crate::tasks::wake::project_name_of(db, &k)?, manager_session_for(db, &k)))).await?;
-        let tries = {
-            let retry = self.retry.lock().unwrap();
-            findings.iter().map(|f| retry.get(&f.task.id).map_or(0, |r| r.tries)).max().unwrap_or(0)
-        };
-        if tries >= MAX_BUSY_TRIES {
-            let why = format!("The manager chat has been busy for {tries} minutes, so PPM did not wake it.");
-            return self.card(key, &name, findings, now, &why, manager).await;
-        }
-        match self.env.wake(key, wake_lines(findings, &name, now)).await {
-            WakeAnswer::Sent => self.record_alerts(findings, now).await,
-            WakeAnswer::Budget => self.card(key, &name, findings, now, "PPM did not wake the manager: its send budget is used up for now.", manager).await,
-            WakeAnswer::NoSession => self.card(key, &name, findings, now, "This project has no manager chat to look into it.", None).await,
-            // Busy, or the wake failed: nothing was told; ask again at the next tick.
-            WakeAnswer::Again => {
-                let mut retry = self.retry.lock().unwrap();
-                for f in findings {
-                    let r = retry.entry(f.task.id.clone()).or_default();
-                    r.tries += 1;
-                    r.quoted = f.quoted.clone();
-                }
-                Ok(())
-            }
-        }
+        Ok((finding, row.is_none_or(|r| r.state != stored.as_str())))
     }
 
     pub(crate) async fn tick(&self) {
         if self.ticking.swap(true, Ordering::SeqCst) {
             return;
         }
+        let _ticking = Ticking(&self.ticking);
         if let Err(e) = self.tick_once().await {
             log_warn!("ppm-tasks", "task checks failed: {e}");
         }
-        self.ticking.store(false, Ordering::SeqCst);
     }
 
     async fn tick_once(&self) -> Result<(), String> {
@@ -381,13 +398,16 @@ impl<E: Env> Runner<E> {
             .await?;
         {
             let mut retry = self.retry.lock().unwrap();
-            retry.retain(|id, _| wanted.contains(id));
+            retry.retain(|key, _| key.starts_with("chat:") || wanted.contains(key));
             for task in &stale {
                 retry.remove(task);
                 rows.remove(task);
             }
         }
         rows.retain(|id, _| wanted.contains(id));
+        let waits: Vec<MemoryWait> =
+            self.env.memory_waits().into_iter().map(|w| MemoryWait { session_id: self.env.resolve(&w.session_id), ..w }).collect();
+        let waiting: HashSet<String> = waits.iter().map(|w| w.session_id.clone()).collect();
         let mut findings: Vec<(String, Vec<Finding>)> = vec![];
         let mut moved = BTreeSet::new();
         for n in &needing {
@@ -396,7 +416,9 @@ impl<E: Env> Runner<E> {
             if !retrying && !check_due(row.map(Row::memory).as_ref(), n.handed_off_at, now, n.interval_ms) {
                 continue;
             }
-            match self.check_one(n, row, now).await {
+            let child = self.env.resolve(&n.working_session_id);
+            let memory_wait = waiting.contains(&child) || self.env.recently_woken(&child);
+            match self.check_one(n, row, now, memory_wait).await {
                 Ok((finding, m)) => {
                     if m {
                         moved.insert(n.task.project_key.clone());
@@ -411,6 +433,7 @@ impl<E: Env> Runner<E> {
                 Err(e) => log_warn!("ppm-tasks", "check of task {} failed: {e}", n.task.id),
             }
         }
+        self.add_chat_findings(&mut findings, &waits, now).await;
         for (key, list) in &findings {
             if let Err(e) = self.tell(key, list, now).await {
                 log_warn!("ppm-tasks", "telling the manager of {key} failed: {e}");
@@ -421,8 +444,51 @@ impl<E: Env> Runner<E> {
         }
         Ok(())
     }
+
+    /// The chat alerts' findings join their project's. A task's "went idle" about a chat they speak for (a failure told
+    /// now, or told before with nobody writing to the chat since) is dropped, so the manager hears of one stopped chat
+    /// once; a stall or a deleted chat is still told.
+    async fn add_chat_findings(&self, findings: &mut Vec<(String, Vec<Finding>)>, waits: &[MemoryWait], now: i64) {
+        let busy = |id: &str| self.busy(id);
+        let candidates = self.alerts.lock().unwrap().candidates(waits, now, &busy);
+        let mut targets = HashMap::new();
+        for id in candidates {
+            let t = self.env.chat_target(&id).await;
+            targets.insert(id, t);
+        }
+        let chat = {
+            let mut free = || self.env.free_mb();
+            self.alerts.lock().unwrap().collect(waits, &targets, &mut free, now, &busy)
+        };
+        if !chat.news.is_empty() {
+            self.env.tell_assistant(chat.news);
+        }
+        let spoken: HashSet<String> = chat.findings.iter().map(|f| f.session_id.clone()).collect();
+        let repeats = |f: &Finding| {
+            if f.state != FindingState::Task(State::FinishedNoReport) || f.reason != WENT_IDLE {
+                return false;
+            }
+            let id = self.env.resolve(&f.session_id);
+            spoken.contains(&id) || self.alerts.lock().unwrap().covers(&id)
+        };
+        for (_, list) in findings.iter_mut() {
+            list.retain(|f| !repeats(f));
+        }
+        findings.retain(|(_, list)| !list.is_empty());
+        let keys: HashSet<String> = chat.findings.iter().map(finding_key).collect();
+        self.retry.lock().unwrap().retain(|key, _| !key.starts_with("chat:") || keys.contains(key));
+        for f in chat.findings {
+            match findings.iter_mut().find(|(k, _)| *k == f.project_key) {
+                Some((_, list)) => list.push(f),
+                None => findings.push((f.project_key.clone(), vec![f])),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "runner_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "chat_alerts_tests.rs"]
+mod chat_alerts_tests;

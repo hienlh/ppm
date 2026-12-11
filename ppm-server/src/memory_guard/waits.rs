@@ -271,6 +271,13 @@ impl MemoryWaits {
         g.waits.get(session_id).cloned()
     }
 
+    /// Every chat waiting for free memory now.
+    pub fn list(&self) -> Vec<MemoryWait> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.load();
+        g.waits.values().cloned().collect()
+    }
+
     pub fn is_waiting(&self, session_id: &str) -> bool {
         let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         g.load();
