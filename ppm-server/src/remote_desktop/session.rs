@@ -251,6 +251,32 @@ pub struct CreateSessionOpts {
     pub webrtc: bool,
     /// The virtual display lease a Windows session holds while it runs (`virtual-display-lease.ts`).
     pub display_lease: Option<Arc<super::win32_helper::lease::VirtualDisplayLease>>,
+    /// The rung this device restores, `auth.quality` as received (TS 3d73c58b6); see
+    /// `apply_initial_quality`.
+    pub quality: Option<Value>,
+}
+
+/// Port of `setInitialQuality`: the client's pinned rung, applied before the first ffmpeg
+/// starts. It used to arrive as a `quality` message right after `auth`, which restarted the
+/// capture a few ms after it began; the synced web now sends it only inside `auth`. A rung
+/// that is not an object, or arrives once a capture runs, changes nothing; `custom` is
+/// re-clamped like the `quality` message.
+fn apply_initial_quality(st: &mut SessionState, q: Option<&Value>) {
+    let Some(q) = q.filter(|q| q.is_object()) else { return };
+    if st.capture.is_some() {
+        return;
+    }
+    let preset = q.get("preset").and_then(Value::as_str);
+    if preset == Some("custom") {
+        st.custom = Some(CustomQuality {
+            percent: clamp_custom_quality_percent(q.get("percent").and_then(Value::as_f64), true),
+            fps: clamp_custom_fps(q.get("fps").and_then(Value::as_f64)),
+        });
+        return;
+    }
+    if let Some(chosen) = QualityPresetId::parse(preset) {
+        st.preset = chosen;
+    }
 }
 
 impl RemoteDesktopSession {
@@ -1756,6 +1782,7 @@ impl RemoteDesktopSessionHub {
             has_exited: AtomicBool::new(false),
         });
 
+        apply_initial_quality(&mut sess.state.lock().unwrap(), opts.quality.as_ref());
         // A virtual display PPM turned on stays on while any session runs.
         if let Some(lease) = opts.display_lease.filter(|_| host::node_platform() == "win32") {
             lease.acquire();
@@ -1846,6 +1873,48 @@ mod tests {
             exited: Arc::new(Notify::new()),
             has_exited: AtomicBool::new(false),
         })
+    }
+
+    fn quiet_ws() -> RemoteDesktopSocketHandle {
+        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
+        let (frame_tx, _frame_rx) = mpsc::channel(2);
+        RemoteDesktopSocketHandle {
+            ctrl_tx,
+            frame_tx,
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// TS 3d73c58b6: the synced web sends the pinned rung only inside `auth`, so it must reach
+    /// the session before the first capture or every connect opens at Balanced.
+    #[test]
+    fn the_rung_pinned_in_auth_is_applied_before_the_first_capture() {
+        let sess = test_session(quiet_ws(), 0);
+        let mut st = sess.state.lock().unwrap();
+        apply_initial_quality(&mut st, Some(&json!({ "preset": "low" })));
+        assert_eq!((st.preset, st.custom), (QualityPresetId::Low, None));
+
+        apply_initial_quality(&mut st, Some(&json!({ "preset": "custom", "percent": 1e9, "fps": 1e9 })));
+        assert_eq!(
+            st.custom,
+            Some(CustomQuality {
+                percent: clamp_custom_quality_percent(Some(1e9), true),
+                fps: clamp_custom_fps(Some(1e9)),
+            }),
+            "custom is re-clamped like the quality message",
+        );
+        assert_eq!(st.preset, QualityPresetId::Low, "custom leaves the rung under it alone");
+    }
+
+    #[test]
+    fn an_absent_or_odd_auth_rung_changes_nothing() {
+        let sess = test_session(quiet_ws(), 0);
+        let mut st = sess.state.lock().unwrap();
+        for q in [None, Some(json!("low")), Some(json!({ "preset": "ultra" })), Some(json!({ "preset": 3 })), Some(json!({}))] {
+            apply_initial_quality(&mut st, q.as_ref());
+            assert_eq!((st.preset, st.custom), (QualityPresetId::Balanced, None), "{q:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
