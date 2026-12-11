@@ -162,7 +162,7 @@ async fn a_reply_answers_the_decision_for_good_and_the_card_filed_for_it_is_a_re
             for key in ["options", "draft", "does", "irreversible", "answersCard", "rev"] {
                 assert!(card["payload"][key].is_null(), "{key} is not carried over");
             }
-            let phone = format_manager_card(CardView { card: &card, ok_offered: true, file_link_base: None }, Detail::Full);
+            let phone = format_manager_card(CardView { card: &card, ok_offered: true, file_link_base: None, no_manager: false }, Detail::Full);
             assert_eq!(phone.buttons.iter().filter(|b| matches!(b.op, Op::Choose | Op::Ok)).count(), 0, "nothing to press on it");
             // Nothing can be chosen on either card: the reply was the answer.
             assert!(choose_card_option(&filed, &json!({"optionId":"a"}), Actor::default(), &rig, &rig, &rig).await.is_err());
@@ -182,7 +182,7 @@ async fn a_decision_the_manager_files_itself_keeps_its_choices_and_a_press_on_it
         let card = rig.get(&filed).await.unwrap();
         assert_eq!((card["kind"].as_str(), card["status"].as_str()), (Some("needs_decision"), Some("open")));
         assert_eq!(card["payload"]["replyTo"]["replyId"], "r");
-        let phone = format_manager_card(CardView { card: &card, ok_offered: true, file_link_base: None }, Detail::Full);
+        let phone = format_manager_card(CardView { card: &card, ok_offered: true, file_link_base: None, no_manager: false }, Detail::Full);
         assert_eq!(phone.buttons.iter().filter(|b| matches!(b.op, Op::Choose)).count(), 2);
         if channel == "telegram" {
             assert!(phone_press_on(&rig, &filed, "choose").await.contains("First"));
