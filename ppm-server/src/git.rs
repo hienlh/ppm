@@ -104,6 +104,54 @@ pub fn routes() -> Router<Server> {
         .route("/api/project/{name}/git/diff-stat", get(diff))
         .route("/api/project/{name}/git/stage", post(stage))
         .route("/api/project/{name}/git/unstage", post(stage))
+        .layer(axum::middleware::map_response(not_a_git_repo_answer))
+}
+
+/// The `code` on a git route's error body when git found no repository there (`git-not-a-repo.ts`, TS 163abea38 +
+/// fc46cd25a). Every git route used to turn that answer into a 500, and the UI polls git status every few seconds, so
+/// one folder that only looked like a repository produced a server error every ten seconds for as long as a tab was
+/// open. The browser stops asking that folder on this code until someone scans again.
+pub(crate) const NOT_A_GIT_REPO_CODE: &str = "NOT_A_GIT_REPO";
+pub(crate) const NOT_A_GIT_REPO_MESSAGE: &str = "This folder is not a git repository.";
+const REPO_NOT_A_GIT_REPO: &str = "repo is not a git repository";
+
+/// True only for git's "found no repository at all" wording: `(or any of the parent directories)`, or `(or any parent
+/// up to mount point …)` when the search stopped at a filesystem boundary. Not the bare phrase: a valid repository
+/// whose submodule lost its git directory makes `git status` fail with `fatal: not a git repository:
+/// s/../.git/modules/s` while log and blame still answer. English only: a localised git keeps the old 500.
+pub(crate) fn is_not_a_git_repo_message(message: &str) -> bool {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)not a git repository \(or any (?:of the parent directories|parent up to mount point)").unwrap()
+    });
+    RE.is_match(message)
+}
+
+/// How a git route answers when the git command behind it found no repository: 409 with `code` and git's own words
+/// in `detail`, instead of a 500 (`gitFailure`); the `?repo=` guard's 400 carries the same `code`
+/// (`notAGitRepoBody`). Every other failure is left as it was. Done once here rather than at each route's error path,
+/// which in this port are many (`Failure` carries only a status and a message).
+async fn not_a_git_repo_answer(res: axum::response::Response) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let status = res.status();
+    if status != StatusCode::INTERNAL_SERVER_ERROR && status != StatusCode::BAD_REQUEST {
+        return res;
+    }
+    let (parts, body) = res.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"error":"could not read the error"}))).into_response();
+    };
+    let error = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v["error"].as_str().map(str::to_owned));
+    match error {
+        Some(e) if status == StatusCode::INTERNAL_SERVER_ERROR && is_not_a_git_repo_message(&e) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"error":NOT_A_GIT_REPO_MESSAGE,"code":NOT_A_GIT_REPO_CODE,"detail":e.trim()})),
+        )
+            .into_response(),
+        Some(e) if status == StatusCode::BAD_REQUEST && e == REPO_NOT_A_GIT_REPO => {
+            (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":e,"code":NOT_A_GIT_REPO_CODE}))).into_response()
+        }
+        _ => axum::response::Response::from_parts(parts, axum::body::Body::from(bytes)),
+    }
 }
 
 type Params = HashMap<String, String>;
@@ -119,8 +167,8 @@ async fn repo(s: Server, name: String, params: &Params) -> Result<PathBuf, Failu
     if !crate::platform::path_starts_with_root(&path, &root) {
         return Err(bad("repo is outside the project"));
     }
-    if !path.join(".git").exists() {
-        return Err(bad("repo is not a git repository"));
+    if !crate::git_repos::is_git_repo(&path) {
+        return Err(bad(REPO_NOT_A_GIT_REPO));
     }
     Ok(path)
 }
@@ -551,6 +599,34 @@ async fn worktree_run(s: Server, name: String, q: Params, uri: axum::http::Uri, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_git_finding_no_repository_at_all_is_not_a_repository() {
+        assert!(is_not_a_git_repo_message("fatal: not a git repository (or any of the parent directories): .git"));
+        assert!(is_not_a_git_repo_message("fatal: not a git repository (or any parent up to mount point /)\nStopping at filesystem boundary"));
+        // A repository whose submodule lost its git directory is still a repository.
+        assert!(!is_not_a_git_repo_message("fatal: not a git repository: s/../.git/modules/s"));
+    }
+
+    #[tokio::test]
+    async fn git_s_no_repository_answer_is_a_409_with_its_code_and_other_failures_stay() {
+        use axum::response::IntoResponse;
+        async fn body(r: axum::response::Response) -> (StatusCode, Value) {
+            let status = r.status();
+            let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+        let git = "fatal: not a git repository (or any of the parent directories): .git\n";
+        let r = not_a_git_repo_answer(Failure(StatusCode::INTERNAL_SERVER_ERROR, git.into()).into_response()).await;
+        assert_eq!(
+            body(r).await,
+            (StatusCode::CONFLICT, json!({"ok":false,"error":NOT_A_GIT_REPO_MESSAGE,"code":NOT_A_GIT_REPO_CODE,"detail":git.trim()}))
+        );
+        let r = not_a_git_repo_answer(bad(REPO_NOT_A_GIT_REPO).into_response()).await;
+        assert_eq!(body(r).await, (StatusCode::BAD_REQUEST, json!({"ok":false,"error":REPO_NOT_A_GIT_REPO,"code":NOT_A_GIT_REPO_CODE})));
+        let r = not_a_git_repo_answer(Failure(StatusCode::INTERNAL_SERVER_ERROR, "fatal: bad revision".into()).into_response()).await;
+        assert_eq!(body(r).await, (StatusCode::INTERNAL_SERVER_ERROR, json!({"ok":false,"error":"fatal: bad revision"})));
+    }
+
     use super::*;
     use std::path::Path;
 
