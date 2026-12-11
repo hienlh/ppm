@@ -64,6 +64,7 @@ const RUNS_COLS: &[&str] = &[
     "error",
     "started_at",
     "ended_at",
+    "turn_id",
 ];
 
 const CHATS_COLS: &[&str] = &[
