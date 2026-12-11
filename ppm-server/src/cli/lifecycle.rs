@@ -395,6 +395,44 @@ async fn wait_for_server_ready(home: &Path, port: u16) -> Option<u32> {
     None
 }
 
+/// `ppm restart` while PPM 0.27's supervisor still runs (see `cmd_restart`): SIGUSR1 alone, 0.27's upgrade signal, with
+/// no `.supervisor-cmd` (0.27 does not read it on Unix, and this build's supervisor would act on it at its first
+/// SIGUSR2), then a wait for a supervisor that is not 0.27's to run a server. The first start imports 0.27's
+/// database, hence the longer wait.
+#[cfg(unix)]
+async fn restart_from_ts(ctx: &CliContext, ts_pid: u32, reason: &crate::assistant::restart_news::StartReason) -> ! {
+    println!("\n  PPM 0.27 is still running from before the update: restarting it into v{VERSION}...\n");
+    leave_reason(&ctx.home, reason);
+    let signalled = ProcessId::from_u32(ts_pid)
+        .ok_or_else(|| io::Error::other("invalid pid"))
+        .and_then(platform::signal_usr1);
+    if let Err(e) = signalled {
+        clear_restart_request(&ctx.home);
+        fail(&format!("Failed to signal PPM 0.27's supervisor (PID {ts_pid}): {e}"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let data = state::read_status(&ctx.home);
+        let pid_of = |key: &str| data[key].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|p| *p > 0);
+        let (Some(sup), Some(srv)) = (pid_of("supervisorPid"), pid_of("pid")) else { continue };
+        if sup != ts_pid
+            && supervisor::is_pid_running(sup)
+            && supervisor::is_pid_running(srv)
+            && !crate::supervisor::ts_upgrade::is_ts_supervisor(sup)
+            && data["state"].as_str() == Some("running")
+        {
+            println!("  ✓  Restart complete: v{VERSION} (supervisor PID: {sup}, server PID: {srv})");
+            if let Some(url) = data["shareUrl"].as_str().filter(|s| !s.is_empty()) {
+                println!("  ➜  Share:   {url}");
+            }
+            std::process::exit(0);
+        }
+    }
+    eprintln!("  ⚠  PPM 0.27 did not hand over to v{VERSION} within 90 s. Check: ppm logs");
+    std::process::exit(1);
+}
+
 async fn wait_for_new_supervisor(home: &Path, old_supervisor_pid: u32) -> bool {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
@@ -1361,6 +1399,17 @@ pub(crate) async fn cmd_restart(ctx: &CliContext, args: &[String]) {
         )
         .await;
         return;
+    }
+
+    // PPM 0.27's supervisor, still running after `npm i -g` put this build in its package: restarting only its server
+    // runs 0.27's server entry, which is gone (13 crashes, then paused), so it is asked to replace itself, as its own
+    // updater does. It exits for systemd or launchd to start the unit again, or starts its entry and hands over; both
+    // land in this build, which takes over. Paused or not.
+    #[cfg(unix)]
+    {
+        if crate::supervisor::ts_upgrade::is_ts_supervisor(sup_pid) {
+            restart_from_ts(ctx, sup_pid, &req_reason).await;
+        }
     }
 
     let cur_state = status["state"].as_str().unwrap_or("");

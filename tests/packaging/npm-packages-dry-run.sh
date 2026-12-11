@@ -114,6 +114,22 @@ for entry in src/services/supervisor.ts src/index.ts; do
   [ "$code" -eq 7 ] || fail "$entry exit code $code"
 done
 
+# The modules TS 0.27's supervisor imports while it exits to upgrade (TS_IMPORT_STANDINS) are in the main package, import
+# nothing (a missing file pulled in would hang 0.27 as the missing module did), and export what 0.27 calls.
+for stub in src/services/cloud-ws.service.ts src/services/ppm-instance-locks.ts; do
+  grep -qx "package/$stub" "$scratch/main.list" || fail "$stub not in the main package"
+  if grep -qE '^[[:space:]]*(import|export .* from)|require\(' "$scratch/inst/node_modules/$name/$stub"; then fail "$stub imports something"; fi
+done
+STUBS="$scratch/inst/node_modules/$name/src/services" bun -e '
+const d = process.env.STUBS;
+const ws = await import(`${d}/cloud-ws.service.ts`);
+const locks = await import(`${d}/ppm-instance-locks.ts`);
+ws.disconnect(); ws.connect({}); ws.send({}); ws.onCommand(() => {});
+if (ws.isConnected() !== false) throw new Error("isConnected");
+locks.handOffSupervisorInstance();
+if ((await locks.reclaimSupervisorInstance()) !== null) throw new Error("reclaimSupervisorInstance");
+' || fail "the exit stubs do not export what 0.27 calls"
+
 # The integrity npm records for a tarball is the `sha512-<base64>` of its bytes, which the updater checks
 # (`verify_integrity`): the dry run prints npm's, compared here with one computed independently.
 ours="sha512-$(openssl dgst -sha512 -binary "$here_tgz" | base64 -w0)"

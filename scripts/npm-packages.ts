@@ -75,12 +75,15 @@ export const MAIN_OS = ["darwin", "linux", "win32"];
 export const TS_ENTRY_FILES = ["src/services/supervisor.ts", "src/index.ts"];
 
 /**
- * Files a TS 0.27 supervisor still imports after the upgrade has replaced its package with this one, kept at their
- * paths as inert stand-ins. Upgrading under systemd or launchd, 0.27.0–0.27.2 `await import("./cloud-ws.service.ts")`
- * to disconnect PPM Cloud just before exiting for the restart, and on Bun 1.3 importing again a module whose file was
- * deleted never settles: the old supervisor hangs instead of exiting and the new build never starts. Each stand-in
- * exports only the names those supervisors take from it (`connect`, `onCommand`, `disconnect`, `send`,
- * `isConnected`) and does nothing; the Rust build has its own Cloud connection.
+ * Modules a TS 0.27 supervisor still `await import()`s on its way out of an upgrade, after npm or bun has replaced its
+ * package with this one, kept at their paths as inert stand-ins: `cloud-ws.service.ts` just before `process.exit(0)`
+ * under systemd and launchd (0.27.0–0.27.2 `selfReplace`, b22b8718 supervisor.ts:2047, to disconnect PPM Cloud), and
+ * `ppm-instance-locks.ts` when it hands over without a service manager (:2105, and :1962 when that fails). On Bun 1.3
+ * an import of a file that is gone never settles — neither resolves nor rejects, so its `catch {}` never runs — and
+ * 0.27 hangs with the port dead instead of exiting, so the new build never starts (ppm/95 T11,
+ * tests/packaging/ts-upgrade-container.sh A). Each stand-in exports what any 0.27 caller takes from it, as no-ops,
+ * and imports nothing: a stand-in that pulled in another missing file would hang the same way. The Rust build has its
+ * own Cloud connection and instance locks.
  */
 export const TS_IMPORT_STANDINS: Record<string, string> = {
   "src/services/cloud-ws.service.ts": `// Stand-in kept for TS 0.27 supervisors that import it while handing over to the Rust build (scripts/npm-packages.ts).
@@ -90,6 +93,12 @@ export function send(_msg?: unknown): void {}
 export function onCommand(_handler?: unknown): void {}
 export function isConnected(): boolean {
   return false;
+}
+`,
+  "src/services/ppm-instance-locks.ts": `// Stand-in kept for TS 0.27 supervisors that import it while handing over to the Rust build (scripts/npm-packages.ts).
+export function handOffSupervisorInstance(): void {}
+export async function reclaimSupervisorInstance(): Promise<null> {
+  return null;
 }
 `,
 };

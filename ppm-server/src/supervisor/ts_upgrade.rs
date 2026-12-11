@@ -446,6 +446,19 @@ pub(crate) fn stop(p: &crate::platform::PinnedProcess) -> bool {
     gone(Duration::from_secs(2))
 }
 
+/// True when `pid` is PPM 0.27's supervisor (`bun run <pkg>/src/services/supervisor.ts __supervise__ …`), still
+/// running after `npm i -g` put this build in its package. `ppm restart` then asks it to self-replace rather than to
+/// restart its server, whose entry is gone (ppm/95 T11).
+#[cfg(unix)]
+pub(crate) fn is_ts_supervisor(pid: u32) -> bool {
+    proc_info::args(pid).is_some_and(|args| runs_ts_supervisor(&args))
+}
+
+fn runs_ts_supervisor(args: &[String]) -> bool {
+    args.iter().any(|a| a == "__supervise__")
+        && args.iter().any(|a| a.ends_with("/src/services/supervisor.ts") || a.ends_with("\\src\\services\\supervisor.ts"))
+}
+
 /// Sets `supervisorPid` in 0.27's `status.json` and nothing else, by an atomic rename like 0.27's own writes.
 pub fn write_supervisor_pid(status_path: &Path, pid: u32) -> Result<(), String> {
     let raw = fs::read_to_string(status_path).map_err(|e| format!("cannot read {}: {e}", status_path.display()))?;
@@ -876,6 +889,29 @@ mod tests {
         );
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "no temp file left beside it");
+    }
+
+    #[test]
+    fn a_ts_supervisor_is_bun_running_the_ts_entry_in_supervise_mode() {
+        let args = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let pkg = "/home/u/.npm-global/lib/node_modules/@hienlh/ppm";
+        assert!(runs_ts_supervisor(&args(&format!(
+            "/home/u/.bun/bin/bun run {pkg}/src/services/supervisor.ts __supervise__ 8080 0.0.0.0 --share"
+        ))));
+        // This build under 0.27's unit (the launcher's child) and on its own: not 0.27's supervisor.
+        assert!(!runs_ts_supervisor(&args(&format!(
+            "{pkg}/node_modules/@hienlh/ppm-linux-x64/ppm __supervise__ 8080 0.0.0.0 --share"
+        ))));
+        // 0.27's server and edge, run from the same package, are not its supervisor.
+        assert!(!runs_ts_supervisor(&args(&format!("/home/u/.bun/bin/bun run {pkg}/src/server/index.ts __serve__ 0 127.0.0.1"))));
+        assert!(!runs_ts_supervisor(&args(&format!(
+            "/home/u/.bun/bin/bun run {pkg}/src/services/edge-forwarder.ts __edge__ 8080 0.0.0.0"
+        ))));
+    }
+
+    #[test]
+    fn this_process_is_not_a_ts_supervisor() {
+        assert!(!is_ts_supervisor(std::process::id()));
     }
 
     struct Proc(Child);
