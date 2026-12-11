@@ -25,6 +25,7 @@
 #    start after 0.27 takes over again, stopping 0.27's edge and tunnel.
 # G. as F with no service manager (`ppm start`): the wait ends once 0.27 is installed, the user runs `ppm start`, and
 #    this build's `ppm restart` makes 0.27 hand over to it, which needs the takeover the first start did to run again.
+#    0.27's `ppm start` would start through the unit 0.26's `ppm start` registered, so autostart is disabled first.
 #
 # A, D and E depend on the stubs scripts/npm-packages.ts puts in the main package (TS_IMPORT_STANDINS): without them the TS
 # supervisor hangs on its way out and nothing answers on the port.

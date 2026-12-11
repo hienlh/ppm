@@ -218,7 +218,13 @@ follow-waiting)
     for _ in $(seq 60); do kill -0 "$waiting" 2>/dev/null || break; sleep 1; done
     kill -0 "$waiting" 2>/dev/null && fail "the waiting supervisor $waiting did not exit after 0.27 was installed"
     ok "the wait ended by itself (supervisor $waiting exited)"
+    # 0.26's `ppm start` registered a unit beside the supervisor it spawned, and 0.27's `ppm start` starts through a
+    # registered unit; with it gone, 0.27 runs with no service manager, as on a machine with no systemd user manager.
+    ppm autostart disable 2>&1 | quiet >/tmp/autostart-off.log
     env -u INVOCATION_ID ppm start -p "$PORT" 2>&1 | quiet >/tmp/start-027.log
+    sup=$(sed -n 's/.*"supervisorPid": *\([0-9]*\).*/\1/p' ~/.ppm/status.json)
+    tr '\0' '\n' <"/proc/$sup/environ" | grep -q '^INVOCATION_ID=' && fail "0.27's supervisor $sup runs under systemd"
+    ok "0.27 started by ppm start, outside any unit (supervisor $sup)"
   fi
   for _ in $(seq 120); do
     health >/dev/null && case "$(ppm --version 2>/dev/null | tail -1)" in 0.27.*) break ;; esac
