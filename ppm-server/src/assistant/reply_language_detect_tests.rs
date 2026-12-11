@@ -116,6 +116,8 @@ fn reads_none_of_ppm_file_markers_notes_or_the_forwarded_reply_line() {
     assert_eq!(lang(Some("telegram"), &with_sent_files("OK", &files)), None);
     assert_eq!(lang(Some("telegram"), &with_sent_files("Xem file này giúp anh", &files)), Some("Vietnamese"));
     assert_eq!(lang(Some("telegram"), "(My reply to the needs_decision card in project Nxsys.)\n\nOK"), None);
+    // A line ending in \r\n is still a whole line, as JS's `m` flag reads it.
+    assert_eq!(user_text_of("(My reply to the needs_decision card.)\r\nđược"), "được");
     assert_eq!(user_text_of("[Attached files:\nC:/a\nC:/b\n]\n\nđược"), "được");
 }
 

@@ -67,9 +67,9 @@ const MIN_ENGLISH_FUNCTION_WORDS: usize = 3;
 static QUOTING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?m)["“”`]|^\s*>"#).unwrap());
 /// A whole line PPM writes around the user's words: a `[…]` marker, or a `(…)` note for the model.
 static PPM_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^[^\S\r\n]*(?:\[[^\]\r\n]*\]|\([^\r\n]*\))[^\S\r\n]*$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?mR)^[^\S\r\n]*(?:\[[^\]\r\n]*\]|\([^\r\n]*\))[^\S\r\n]*$").unwrap());
 /// The several-files marker, which spans lines (`sent-file-message.ts`).
-static FILES_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\[Attached files:\n[\s\S]*?\n\]$").unwrap());
+static FILES_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?mR)^\[Attached files:\n[\s\S]*?\n\]$").unwrap());
 
 fn letters_in(text: &str, set: &str) -> usize {
     text.chars().filter(|c| c.to_lowercase().any(|l| set.contains(l))).count()

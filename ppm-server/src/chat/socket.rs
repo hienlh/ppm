@@ -2958,14 +2958,15 @@ fn a_reply_reaches_the_lifecycle_text_once() {
     assert_eq!((rest, found.is_some()), ("này á", true));
 }
 
-/// Whether a message would open the chat (`opensChat`): no mode of its own yet, no turn running and no CLI kept for it.
-/// Only then may a socket that is not a person's give it a mode.
+/// Whether a message would open the chat (`opensChat`): no mode of its own yet, no turn running and no subprocess kept
+/// for it (a parked Claude CLI or a live Codex thread). Only then may a socket that is not a person's give it a mode.
 fn opens_chat(h: &Handle) -> bool {
     let state = h.state.lock().unwrap();
     let no_mode = state["permissionMode"].as_str().is_none_or(str::is_empty);
     let idle = state["phase"].as_str().is_none_or(|p| p == "idle");
     drop(state);
-    no_mode && idle && h.preview.lock().unwrap().claude_control.is_none()
+    let preview = h.preview.lock().unwrap();
+    no_mode && idle && preview.claude_control.is_none() && !preview.warm
 }
 
 /// `chat-live-mode-change.test.ts` (TS ec0080af9): a script's socket keeps a chat's stored mode, and still gives the mode
@@ -2983,6 +2984,9 @@ async fn a_non_person_socket_gives_a_mode_only_to_a_chat_it_opens() {
     state.lock().unwrap()["permissionMode"] = Value::Null;
     state.lock().unwrap()["phase"] = json!("streaming");
     assert!(!opens_chat(&h), "a running chat keeps the mode it runs in");
+    state.lock().unwrap()["phase"] = json!("idle");
+    h.preview.lock().unwrap().warm = true;
+    assert!(!opens_chat(&h), "an idle chat with a live Codex thread keeps the mode that thread runs in");
 }
 
 /// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options

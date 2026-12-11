@@ -17,7 +17,7 @@ pub(crate) const DRAFT_LINK_MAX: usize = 2000;
 
 /// A URL inside running text, without the punctuation that usually follows one in a sentence.
 static HTTPS_IN_TEXT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\bhttps://[^\s<>()"'`]*[^\s<>().,;:!?'"`]"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"(?i)(?-u:\b)https://[^\s<>()"'`]*[^\s<>().,;:!?'"`]"#).unwrap());
 
 /// `raw` as a safe https link, or `None` when it is not one.
 pub(crate) fn safe_https_url(raw: &Value) -> Option<String> {
@@ -114,6 +114,8 @@ mod tests {
         let pr = "https://github.com/o/r/pull/7";
         assert_eq!(draft_to_parts(&format!("PR {pr}."), None), vec![plain("PR "), link(pr, pr), plain(".")]);
         assert_eq!(draft_to_parts(SLACK, None), vec![link(SLACK, SLACK)]);
+        // JS's `\b` is ASCII: a URL right after a non-ASCII letter is still found.
+        assert_eq!(draft_to_parts(&format!("é{pr}"), None), vec![plain("é"), link(pr, pr)]);
     }
 
     #[test]
