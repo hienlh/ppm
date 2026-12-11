@@ -574,6 +574,8 @@ async fn run() -> storage::Result<()> {
     // Deferred cards (a script schedule waiting to be allowed in PPM): armed again, overdue ones expire.
     collab::deferred_live::start(&root);
     specs::manager_hold::start((*root).clone());
+    // The handed-off work checker: one timer for every project.
+    tasks::child_check::live::start((*root).clone());
     memory_guard::start((*root).clone());
     basic::mcp_auth::start_chat_sync((*root).clone());
     assistant::telegram::bridge::sync(&root, false).await;

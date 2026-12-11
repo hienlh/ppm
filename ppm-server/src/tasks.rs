@@ -1,3 +1,4 @@
+pub(crate) mod child_check;
 mod config;
 mod decide;
 mod detail;
@@ -412,6 +413,11 @@ mod alias_tests {
         assert_eq!(links[1]["state"]["providerId"], "codex");
         assert_eq!(links[1]["state"]["title"], "Codex Migrated");
         assert_eq!(links[1]["state"]["state"], "idle");
+
+        // A row the reference wrote: its times may carry a fraction (a subagent file's mtime) and read as whole ms.
+        db.execute("UPDATE task_child_checks SET checked_at=2000.75,last_progress_at=1500.5 WHERE task_id='t-ag-live'", []).unwrap();
+        let t_ag_ts = list::one_at(&db, &chats, "t-ag-live", "2026-12-03").unwrap().unwrap();
+        assert_eq!(t_ag_ts["workingSession"]["session"]["check"], json!({"state":"running","since":1500,"lastProgressAt":1500}));
 
         // input::normalize accepts orig or live aliases and canonicalizes to live_id.
         let norm_ag = input::normalize(

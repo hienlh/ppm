@@ -622,7 +622,7 @@ fn child_check_for(db: &Connection, task: &Value) -> rusqlite::Result<Option<mcp
     let task_id = task["id"].as_str().unwrap_or("");
     let row: Option<(String, String, i64, Option<i64>)> = db
         .query_row(
-            "SELECT session_id, state, checked_at, last_progress_at FROM task_child_checks WHERE task_id=?",
+            "SELECT session_id, state, CAST(checked_at AS INTEGER), CAST(last_progress_at AS INTEGER) FROM task_child_checks WHERE task_id=?",
             [task_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -2583,6 +2583,18 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    /// A row the reference wrote: its times may carry a fraction (a subagent file's mtime) and read as whole ms.
+    #[test]
+    fn child_check_for_reads_a_row_the_reference_wrote_with_fractional_times() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch("CREATE TABLE codex_sessions(id TEXT,thread_id TEXT); CREATE TABLE antigravity_sessions(id TEXT,acp_id TEXT); CREATE TABLE cursor_sessions(id TEXT,cli_id TEXT);").unwrap();
+        db.execute("INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,created_at,updated_at) VALUES('t','/p',1,'T','s','later','should',0,0)", []).unwrap();
+        db.execute("INSERT INTO task_child_checks(task_id,session_id,state,checked_at,last_progress_at) VALUES('t','child','stalled',2000.75,1500.5)", []).unwrap();
+        let c = child_check_for(&db, &json!({"id":"t","workingSessionId":"child"})).unwrap().unwrap();
+        assert_eq!((c.state.as_str(), c.checked_at, c.last_progress_at), ("stalled", 2000, Some(1500)));
     }
 
     #[test]

@@ -93,7 +93,7 @@ fn decorate(
             }
         }
         if assigned.is_some() {
-            check=db.query_row("SELECT state,CASE WHEN state='waiting_card' THEN checked_at ELSE coalesce(last_progress_at,?4,checked_at) END,last_progress_at FROM task_child_checks WHERE task_id=?1 AND (session_id=?2 OR session_id=?3) ORDER BY checked_at DESC LIMIT 1",rusqlite::params![id,live_id,row_id,t["handedOffAt"].as_i64()],|r|Ok(json!({"state":r.get::<_,String>(0)?,"since":r.get::<_,i64>(1)?,"lastProgressAt":r.get::<_,Option<i64>>(2)?}))).optional()?.unwrap_or(Value::Null);
+            check=db.query_row("SELECT state,CAST(CASE WHEN state='waiting_card' THEN checked_at ELSE coalesce(last_progress_at,?4,checked_at) END AS INTEGER),CAST(last_progress_at AS INTEGER) FROM task_child_checks WHERE task_id=?1 AND (session_id=?2 OR session_id=?3) ORDER BY checked_at DESC LIMIT 1",rusqlite::params![id,live_id,row_id,t["handedOffAt"].as_i64()],|r|Ok(json!({"state":r.get::<_,String>(0)?,"since":r.get::<_,i64>(1)?,"lastProgressAt":r.get::<_,Option<i64>>(2)?}))).optional()?.unwrap_or(Value::Null);
             state["check"] = check.clone();
             json!({"kind":"session","session":state})
         } else {

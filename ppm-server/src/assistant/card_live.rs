@@ -4,7 +4,8 @@
 use super::card_actions::{Cards, Chats, Env, Transition};
 use super::card_followup;
 use super::card_followup_tracker::{Expect, FollowupHandle};
-use super::card_forward::{ForwardEnv, ForwardTarget, LiveForward};
+use super::card_forward::{CheckerWake, ForwardEnv, ForwardTarget, LiveForward};
+use crate::tasks::wake::{DeliveryOutcome, Wake};
 use super::card_notes::{note_card_answered, CardAnswerNote};
 use super::card_images::{write_reply_images, ValidImage, WrittenImage};
 use super::card_store;
@@ -205,6 +206,35 @@ impl ForwardEnv for Live {
 
     fn note(&self, main_session: &str, note: CardAnswerNote) {
         note_card_answered(main_session, note);
+    }
+
+    fn can_wake_checker(&self) -> bool {
+        true
+    }
+
+    fn checker_wake(&self, project_key: &str, lines: Vec<String>, client_message_id: String) -> BoxFut<CheckerWake> {
+        let (s, key) = (self.s.clone(), project_key.to_owned());
+        Box::pin(async move {
+            let asked = Wake {
+                actor_label: "You".into(),
+                ppm: false,
+                by_user: true,
+                unattended: false,
+                over_budget_once: true,
+                extra_lines: lines,
+                client_message_id: Some(client_message_id),
+            };
+            let refused = |reason, error| CheckerWake::Refused { reason, error };
+            match crate::tasks::wake::wake(s, key, asked).await {
+                Ok(DeliveryOutcome::Sent { session, delivered }) => CheckerWake::Sent { session_id: session, delivered: delivered.into() },
+                Ok(DeliveryOutcome::NoSession) => refused("no_session", None),
+                Ok(DeliveryOutcome::Nothing) => refused("nothing", None),
+                Ok(DeliveryOutcome::Busy) => refused("busy", Some("busy".into())),
+                Ok(DeliveryOutcome::Budget(e)) => refused("budget", Some(e)),
+                Ok(DeliveryOutcome::Error(e)) => refused("error", Some(e)),
+                Err(failure) => refused("error", Some(failure.1)),
+            }
+        })
     }
 
     fn trace(&self, session_id: &str, provider_id: &str, payload: Value) {
