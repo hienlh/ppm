@@ -138,7 +138,50 @@ pub(crate) fn ts_still_running(ts_home: &Path) -> Option<String> {
     still_running(&read_status(&ts_home.join("status.json")), &here(ts_home))
 }
 
-#[cfg(not(unix))]
+/// Windows: 0.27 runs under `bun.exe`, and this build is `ppm.exe`, so a live PID that `status.json` names as the server
+/// or supervisor and whose image is `bun` is 0.27's. Without this check a `ppm` command (or the first start) imported
+/// 0.27's `ppm.db` while 0.27 still held it open: Windows then refuses the rename to the backup name, after the commit
+/// point, and 0.27 keeps writing rows that only its backup holds. The takeover itself stays manual on Windows
+/// (`docs/windows-switch.md`).
+#[cfg(windows)]
+pub(crate) fn ts_still_running(ts_home: &Path) -> Option<String> {
+    let status = read_status(&ts_home.join("status.json"));
+    let own = std::process::id();
+    let pids: Vec<(u32, &str)> = [("pid", "server"), ("supervisorPid", "supervisor")]
+        .into_iter()
+        .filter_map(|(key, what)| pid_at(&status, key).map(|pid| (pid, what)))
+        .filter(|&(pid, _)| pid != own && super::is_pid_running(pid))
+        .collect();
+    if pids.is_empty() {
+        return None;
+    }
+    let list = crate::win_proc_tree::reaper::read_windows_process_list();
+    windows_ts_running(&pids, |pid| list.as_ref().map(|l| l.iter().find(|e| e.pid == pid).map(|e| e.name.clone())))
+}
+
+/// `ts_still_running` on Windows from a lookup of each PID's image name (`None` = the process table could not be
+/// read, `Some(None)` = no such process). An unreadable table counts as running: refusing costs a retry, importing
+/// under a live 0.27 costs the rename.
+#[cfg(any(windows, test))]
+fn windows_ts_running(pids: &[(u32, &str)], image_of: impl Fn(u32) -> Option<Option<String>>) -> Option<String> {
+    for &(pid, what) in pids {
+        let running = match image_of(pid) {
+            None => true,
+            Some(None) => false,
+            Some(Some(image)) => {
+                let image = image.to_ascii_lowercase();
+                let base = image.rsplit(['/', '\\']).next().unwrap_or(&image);
+                base.trim_end_matches(".exe") == "bun"
+            }
+        };
+        if running {
+            return Some(format!("PPM 0.27's {what} is still running (PID {pid})"));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn ts_still_running(_ts_home: &Path) -> Option<String> {
     None
 }
@@ -393,6 +436,30 @@ mod proc_info {
     #[cfg(not(target_os = "linux"))]
     pub fn is_cloudflared(pid: u32) -> bool {
         exe(pid).is_some_and(|p| p.file_name().is_some_and(|n| n == "cloudflared"))
+    }
+}
+
+#[cfg(test)]
+mod windows_check_tests {
+    use super::windows_ts_running;
+
+    #[test]
+    fn a_live_bun_named_in_status_is_ts_and_anything_else_is_not() {
+        let pids = [(10, "server"), (20, "supervisor")];
+        let image = |server: Option<&str>, sup: Option<&str>| {
+            let (a, b) = (server.map(str::to_owned), sup.map(str::to_owned));
+            move |pid: u32| Some(if pid == 10 { a.clone() } else { b.clone() })
+        };
+        assert_eq!(windows_ts_running(&pids, image(Some("bun"), None)).as_deref(), Some("PPM 0.27's server is still running (PID 10)"));
+        assert_eq!(
+            windows_ts_running(&pids, image(Some("ppm"), Some(r"C:\Users\PC\.bun\bin\BUN.EXE"))).as_deref(),
+            Some("PPM 0.27's supervisor is still running (PID 20)")
+        );
+        // This build's own processes, or a PID now reused by something else, or gone: not 0.27.
+        assert_eq!(windows_ts_running(&pids, image(Some("ppm"), Some("cloudflared"))), None);
+        assert_eq!(windows_ts_running(&pids, image(None, None)), None);
+        // A process table that cannot be read refuses rather than import under a live 0.27.
+        assert!(windows_ts_running(&pids, |_| None).is_some());
     }
 }
 

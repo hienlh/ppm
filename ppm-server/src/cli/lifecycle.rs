@@ -229,6 +229,8 @@ fn spawn_detached_process(home: &Path, args: &[String]) -> Result<u32, String> {
         .map_err(|e| format!("cannot clone ppm.log fd: {e}"))?;
     cmd.stdout(Stdio::from(log_out));
     cmd.stderr(Stdio::from(log_err));
+    // Its stderr is `ppm.log`: without this the supervisor wrote every line twice, once to the file and once to stderr.
+    cmd.env(crate::supervisor::STDIO_IS_LOG_ENV, "1");
 
     #[cfg(unix)]
     {
@@ -249,6 +251,8 @@ fn spawn_detached_process(home: &Path, args: &[String]) -> Result<u32, String> {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
+        // A piped `ppm start` returned only when the supervisor exited: it inherited the caller's pipe.
+        crate::storage::platform_win::clear_std_handles_inherit();
     }
 
     let child = cmd

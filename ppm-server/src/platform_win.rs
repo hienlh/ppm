@@ -521,6 +521,34 @@ pub(crate) fn clear_socket_inherit<S: std::os::windows::io::AsRawSocket>(socket:
     unsafe { SetHandleInformation(raw, HANDLE_FLAG_INHERIT, 0) != 0 }
 }
 
+/// Makes this process's own stdin, stdout and stderr non-inheritable, before it starts a process meant to outlive it.
+///
+/// `std::process::Command` spawns with `bInheritHandles = TRUE`, so the child gets a copy of every inheritable handle,
+/// whatever its own stdio was set to. A `ppm start` run with its output piped (a script, a CI step, an AI tool's shell)
+/// holds that pipe's write end as its stdout; the supervisor inherited it, kept it open for its whole life, and the
+/// caller waited for an end of file that never came. The child's own stdio is unaffected: `std` duplicates the handles
+/// it is given into fresh inheritable copies.
+#[cfg(windows)]
+pub(crate) fn clear_std_handles_inherit() {
+    use std::ffi::c_void;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE.
+    const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+    #[link(name = "kernel32")]
+    extern "system" {
+        // `isize`, as `cli/lifecycle.rs` and `cli/slice_d/secret.rs` declare it: one symbol, one signature.
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn SetHandleInformation(h_object: *mut c_void, dw_mask: u32, dw_flags: u32) -> i32;
+    }
+    for which in STD_HANDLES {
+        let h = unsafe { GetStdHandle(which) };
+        // INVALID_HANDLE_VALUE (-1) or no handle at all (a detached process).
+        if h != 0 && h != -1 {
+            unsafe { SetHandleInformation(h as *mut c_void, HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
 pub(crate) fn mtime_ns_u128(meta: &fs::Metadata) -> u128 {
     #[cfg(unix)]
     {
