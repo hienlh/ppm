@@ -197,7 +197,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "status" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -213,7 +213,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "start" => {
-            // The one command that may move 0.27's data in (ppm/262).
+            // The one command that may move 0.27's data in (ppm/262); data too old to take over passes, and the supervisor waits on it (ppm/95).
             let ctx = match CliContext::from_profile_importing(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
@@ -224,7 +224,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "stop" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -234,7 +234,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "down" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -244,7 +244,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "restart" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
