@@ -18,6 +18,9 @@ pub const REVIEW_FIT_MAX: usize = 3500;
 pub const TOO_LONG_NOTE: &str = "Too long to review here — open it in PPM to decide.";
 pub const CHOICES_IN_PPM_NOTE: &str = "Too long to choose from with a button, or a part was hidden — reply with your choice in your own words.";
 pub const REPLY_HINT: &str = "Reply to this message to answer in your own words.";
+/// A decision card with no manager chat to take an answer (ppm/121): no button can answer it, and a reply goes to the
+/// Assistant as an ordinary message (`forward_user_words`), so this line replaces the too-long notes and [`REPLY_HINT`].
+pub const NO_MANAGER_HINT: &str = "This project has no manager chat, so no button answers this card. Reply to this message to tell the Assistant.";
 pub const DESCRIPTIONS_CUT_NOTE: &str = "Some descriptions are cut to fit Telegram; the whole text is on the card in PPM.";
 const RULES_IN_PPM_NOTE: &str = "Not the whole change, or too long to review here — open it in PPM to see it whole and approve it.";
 const RULES_IN_PPM_LINK: &str = "Open the whole change in PPM";
@@ -62,6 +65,8 @@ pub struct CardView<'a> {
     pub card: &'a Value,
     pub ok_offered: bool,
     pub file_link_base: Option<&'a str>,
+    /// A decision card with no manager chat to forward an answer to (`!replies_to_manager`); the TS corpus has none.
+    pub no_manager: bool,
 }
 
 /// "Task ppm/76 was closed (done)." on an open card whose task closed since it was filed, as every surface says it
@@ -433,7 +438,7 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
             let text = if view.ok_offered { s(draft, "text").to_owned() } else { preview(s(draft, "text")) };
             lines.push(format!("<b>To:</b> {}", clean(&one_line(s(draft, "to")), &mut hidden)));
             lines.push(format!("<pre>{}</pre>", clean(&text, &mut hidden)));
-            if !view.ok_offered {
+            if !view.ok_offered && !view.no_manager {
                 lines.push(format!("⚠️ {}", escape_html(TOO_LONG_NOTE)));
             }
         }
@@ -442,7 +447,7 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
                 for (i, o) in options.iter().enumerate() {
                     buttons.push(Button { text: format!("{}. {}", i + 1, escape_hidden_characters(&one_line(s(o, "label")))), op: Op::Choose, option_id: Some(s(o, "id").to_owned()) });
                 }
-            } else {
+            } else if !view.no_manager {
                 lines.push(format!("⚠️ {}", escape_html(CHOICES_IN_PPM_NOTE)));
             }
         }
@@ -453,7 +458,7 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
             buttons.push(Button { text: if draft.is_object() { "OK, send" } else { "OK" }.into(), op: Op::Ok, option_id: None });
         }
         if full {
-            lines.push(format!("<i>{REPLY_HINT}</i>"));
+            lines.push(format!("<i>{}</i>", if view.no_manager { NO_MANAGER_HINT } else { REPLY_HINT }));
         }
     } else if kind == "digest" && full {
         if payload["projects"].is_array() {
@@ -622,7 +627,7 @@ mod tests {
     use serde_json::json;
 
     fn view(card: &Value, ok: bool) -> CardView<'_> {
-        CardView { card, ok_offered: ok, file_link_base: None }
+        CardView { card, ok_offered: ok, file_link_base: None, no_manager: false }
     }
 
     #[test]
@@ -655,6 +660,24 @@ mod tests {
         let out = format_manager_card(view(&card, true), Detail::Full);
         assert!(out.buttons.is_empty());
         assert!(out.html.contains(TOO_LONG_NOTE));
+    }
+
+    #[test]
+    fn a_decision_card_with_no_manager_chat_says_so_instead_of_the_too_long_notes() {
+        // The handed-off work checker's card in a project with no manager chat (ppm/121): no OK, no choice buttons, and
+        // neither "open it in PPM to decide" nor "reply with your choice" — a reply goes to the Assistant.
+        let card = json!({"kind":"needs_decision","title":"1 handed-off task needs a look","body":"T-1 reports done.",
+            "payload":{"draft":{"to":"a","text":"hi","sha256":"0"},"options":[{"id":"a","label":"Alpha"}]}});
+        let lone = CardView { no_manager: true, ..view(&card, false) };
+        let out = format_manager_card(lone, Detail::Full);
+        assert!(out.buttons.is_empty());
+        assert!(out.html.contains(NO_MANAGER_HINT));
+        for note in [TOO_LONG_NOTE, CHOICES_IN_PPM_NOTE, REPLY_HINT] {
+            assert!(!out.html.contains(note), "{note}");
+        }
+        // The same card with a manager chat keeps the usual notes.
+        let usual = format_manager_card(view(&card, false), Detail::Full).html;
+        assert!(usual.contains(TOO_LONG_NOTE) && usual.contains(CHOICES_IN_PPM_NOTE) && usual.contains(REPLY_HINT) && !usual.contains(NO_MANAGER_HINT));
     }
 
     #[test]
@@ -696,7 +719,7 @@ mod pressed_tests {
         let pressed = card("answered", choices(), json!({"by": "user", "channel": "telegram", "at": AT, "choice": {"id": "wait", "label": "Wait <review>"}, "note": "x"}));
         assert_eq!(card_end_line_with(&pressed, &opts(Detail::Full, AT + 60_000)), "✅ <b>You chose: 2. Wait &lt;review&gt;</b>\n<i>on Telegram · 20:33</i>");
         // The list on the card marks it too.
-        let listed = format_manager_card(CardView { card: &pressed, ok_offered: false, file_link_base: None }, Detail::Full).html;
+        let listed = format_manager_card(CardView { card: &pressed, ok_offered: false, file_link_base: None, no_manager: false }, Detail::Full).html;
         assert!(listed.contains("✅ <b>2. Wait &lt;review&gt;</b>"), "{listed}");
         assert!(!listed.contains("✅ <b>1."));
     }
