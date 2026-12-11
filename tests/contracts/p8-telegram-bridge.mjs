@@ -246,11 +246,12 @@ async function scenario(label,port,token,peer,home,file){
   assert.ok(deskEdit2 && deskEdit2[1].text.includes("• 2 •") || JSON.stringify(deskEdit2).includes("• 2 •"));
   rec("card desk switch tab 2",deskTab2);
 
-  // Jump to card 2's message from the desk.
-  const jumpBtn=deskEdit2[1].reply_markup.inline_keyboard.flat().find(b=>b.text.includes("Go to the card"));
+  // Bring card 2 down to the bottom of the chat from the desk: a silent copy, the old message deleted, the toast.
+  // A reference before TS a08156509 still has "Go to the card's message": a quoting line and the toast.
+  const jumpBtn=deskEdit2[1].reply_markup.inline_keyboard.flat().find(b=>/Bring the card down|Go to the card/.test(b.text));
   assert.ok(jumpBtn,"jump button missing");
   await press({from:owner,data:jumpBtn.callback_data,message:{message_id:deskMsgId,chat:privateChat}});
-  const deskJump=await next(2,"desk jump to card 2");
+  const deskJump=await next(jumpBtn.text.includes("Bring the card down")?3:2,"desk brings card 2 down");
   rec("card desk jump",deskJump);
 
   // /cards resends & repins the desk at the bottom and retires the old desk message.

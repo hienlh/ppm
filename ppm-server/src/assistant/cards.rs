@@ -136,6 +136,7 @@ pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
         else{Some(format!("Written by the {name} manager AI"))};
     let mut answer:Value=optional("answer_json")?.and_then(|s|serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
     let follow=answer.as_object_mut().and_then(|o|o.remove("followUp"));
+    let rounds=answer.as_object_mut().and_then(|o|o.remove("followUps"));
     if !answer["by"].is_string(){answer=Value::Null;}
     let title=string("title")?;
     let body=string("body")?;
@@ -143,7 +144,9 @@ pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
         "sessionId":optional("session_id")?,"title":title,"body":body,"payload":payload,"status":string("status")?,
         "answer":answer,"outbound":string("outbound")?,"provenance":provenance,"createdAt":row.get::<_,i64>("created_at")?,
         "updatedAt":row.get::<_,i64>("updated_at")?});
+    let rounds=super::card_store::parse_follow_ups(rounds.as_ref().unwrap_or(&Value::Null),follow.as_ref().unwrap_or(&Value::Null));
     if let Some(f)=follow.filter(|v|v["text"].is_string() && v["truncated"].is_boolean() && v["at"].is_number()){result["followUp"]=f;}
+    if !rounds.is_empty(){result["followUps"]=Value::Array(rounds);}
     if super::card_ok::card_ok_shown(&result){result["okOffered"]=json!(true);}
     Ok(result)
 }

@@ -11,6 +11,7 @@ pub mod bots;
 pub mod bridge;
 pub mod buttons;
 pub mod card_format;
+pub mod card_move;
 pub mod card_relay;
 pub mod card_reminders;
 pub mod card_replies;

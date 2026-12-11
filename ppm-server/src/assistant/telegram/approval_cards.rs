@@ -17,6 +17,7 @@ use super::{
     buttons::Codes,
     card_format::{js_space, prefix, visible_length},
     card_reminders::{CardReminders, ReminderRequest},
+    card_move::{MovedHook, RetiredHook},
     cards_desk::{CardsDesk, DeskEntry},
     deciding_input::deciding_input,
     followup_format::{place_link, OPEN_IN_PPM},
@@ -87,6 +88,10 @@ pub struct Relayed {
     pub title_only: Option<String>,
     /// Called with the message id once the card is on the phone (replies to it are matched by it).
     pub on_sent: Option<Arc<dyn Fn(i64) + Send + Sync>>,
+    /// The pinned desk sent the card again at the bottom as `new`: replies to it are matched by it now.
+    pub on_moved: Option<MovedHook>,
+    /// The old message after that move: deleted (true), or left saying the card moved down (false).
+    pub on_retired: Option<RetiredHook>,
     /// A project's manager chat: its turn is stopped on this card, so the headline says so.
     pub manager: bool,
     /// Never silent: the user asked for it on the phone (`/status`).
@@ -98,6 +103,8 @@ struct How {
     question_headline: String,
     title_only: Option<String>,
     on_sent: Option<Arc<dyn Fn(i64) + Send + Sync>>,
+    on_moved: Option<MovedHook>,
+    on_retired: Option<RetiredHook>,
     asked_on_phone: bool,
     project: Option<String>,
     provider: Option<String>,
@@ -295,6 +302,8 @@ impl ApprovalCards {
                 question_headline: format!("{name} asks"),
                 title_only: None,
                 on_sent: None,
+                on_moved: None,
+                on_retired: None,
                 asked_on_phone: false,
                 project: None,
                 provider: None,
@@ -321,6 +330,8 @@ impl ApprovalCards {
                 question_headline,
                 title_only: r.title_only,
                 on_sent: r.on_sent,
+                on_moved: r.on_moved,
+                on_retired: r.on_retired,
                 asked_on_phone: r.asked_on_phone,
                 project: Some(r.target_project),
                 provider: r.target_provider,
@@ -471,6 +482,7 @@ impl ApprovalCards {
         }
         let (me, c, chat_s, on_sent, req_s, group_sent, key_sent) =
             (self.clone(), card.clone(), chat.to_owned(), how.on_sent.clone(), request_id.clone(), group.clone(), key.clone());
+        let (on_moved, on_retired) = (how.on_moved.clone(), how.on_retired.clone());
         opts.on_sent = Some(Arc::new(move |message_id, was_silent| {
             let (done, moved, is_q) = {
                 let mut s = c.lock().unwrap();
@@ -515,6 +527,32 @@ impl ApprovalCards {
                             since: (me.0.deps.now)(),
                             urgent: false,
                             message_id: Some(message_id),
+                            // Sent again at the bottom of the chat: every later edit, end line and reply uses the new message.
+                            moved: Some({
+                                let (me_m, c_m, chat_m, on_moved) = (me.clone(), c.clone(), chat_s.clone(), on_moved.clone());
+                                Arc::new(move |old, new| {
+                                    c_m.lock().unwrap().message_id = Some(new);
+                                    me_m.0.deps.state.add(&chat_m, Kind::Cards, new);
+                                    if let Some(rem) = &me_m.0.deps.reminders {
+                                        rem.moved(&chat_m, old, new);
+                                    }
+                                    match &on_moved {
+                                        Some(f) => f(old, new),
+                                        None => Ok(()),
+                                    }
+                                })
+                            }),
+                            // The old message leaves the saved list only once it is gone or has no buttons left: a restart
+                            // in between still clears its buttons.
+                            retired: Some({
+                                let (me_r, chat_r, on_retired) = (me.clone(), chat_s.clone(), on_retired.clone());
+                                Arc::new(move |old, deleted| {
+                                    me_r.0.deps.state.remove(&chat_r, Kind::Cards, old);
+                                    if let Some(f) = &on_retired {
+                                        f(old, deleted);
+                                    }
+                                })
+                            }),
                             still_waiting: Arc::new(move || {
                                 !c_w.lock().unwrap().done
                                     && me_w.0.cards.lock().unwrap().get(&k_w).is_some_and(|x| Arc::ptr_eq(x, &c_w))
@@ -920,7 +958,9 @@ impl ApprovalCards {
             let s = card.lock().unwrap();
             (s.chat_id.clone(), s.message_id, s.group.clone())
         };
-        let Some(message_id) = message_id else { return };
+        if message_id.is_none() {
+            return;
+        }
         if let Some(desk) = &self.0.deps.desk {
             desk.changed(&chat, false, false);
         }
@@ -930,14 +970,15 @@ impl ApprovalCards {
         let run = Arc::new(move |client: Arc<super::client::Client>| {
             let (c, attempts, chat) = (c.clone(), attempts.clone(), chat_run.clone());
             Box::pin(async move {
-                let (done, html, rows) = {
+                // The message is read when it runs: the pinned desk may have moved the card to a new message meanwhile.
+                let (done, message_id, html, rows) = {
                     let s = c.lock().unwrap();
                     let (html, rows) = s.view();
-                    (s.done, html, rows)
+                    (s.done, s.message_id, html, rows)
                 };
-                if done {
+                let Some(message_id) = message_id.filter(|_| !done) else {
                     return Outcome::Done;
-                }
+                };
                 let n = {
                     let mut a = attempts.lock().unwrap();
                     *a += 1;
@@ -1380,6 +1421,8 @@ mod tests {
             card: bash("r1", "rm -rf /"),
             title_only: Some("Deploy to production".into()),
             on_sent: Some(Arc::new(move |id| *log.lock().unwrap() = Some(id))),
+            on_moved: None,
+            on_retired: None,
             manager: true,
             asked_on_phone: false,
         });

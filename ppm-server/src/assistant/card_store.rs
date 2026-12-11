@@ -107,9 +107,20 @@ pub fn cas(db: &mut Connection, id: &str, from: &str, to: &str, answer: Option<&
 
 pub(crate) fn cas_in(tx: &rusqlite::Transaction<'_>, id: &str, from: &str, to: &str, answer: Option<&Value>, now: i64) -> rusqlite::Result<Moved> {
     let Some(before) = read(&tx, id)? else { return Ok(Moved { ok: false, card: None, waiting_moved: false }) };
+    // The rounds of reply and answer under the card outlive a change of status (a card opened again because one reply's
+    // words never arrived still shows the others): carried into the new answer.
+    let old: Option<Option<String>> =
+        tx.query_row("SELECT answer_json FROM assistant_cards WHERE id=? AND status=?", params![id, from], |r| r.get(0)).optional()?;
+    let old = old.flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object).unwrap_or(Value::Null);
+    let mut json = answer.cloned().filter(Value::is_object);
+    for key in ["followUps", "followUp"] {
+        if let Some(kept) = old.get(key) {
+            json.get_or_insert_with(|| json!({}))[key] = kept.clone();
+        }
+    }
     let changed = tx.execute(
         "UPDATE assistant_cards SET status=?,answer_json=?,updated_at=? WHERE id=? AND status=?",
-        params![to, answer.map(Value::to_string), now, id, from],
+        params![to, json.as_ref().map(Value::to_string), now, id, from],
     )?;
     if changed == 0 {
         return Ok(Moved { ok: false, card: read(&tx, id)?, waiting_moved: false });
@@ -163,14 +174,149 @@ pub async fn announce(s: &Server, card: &Value, waiting_moved: bool, change: &'s
     let _ = changes().send(CardChange { card: card.clone(), change });
 }
 
-/// Puts the manager's answer to a reply under a card that no longer waits — answered by that reply, or closed before it and
-/// replied to anyway. A card with no answer (a done report) gets the follow-up alone: no answer is made up for it. False for
-/// an open card or one that is gone.
+/// The rounds of reply and answer a card keeps, newest last; older ones are only in the chat (TS `CARD_FOLLOWUP_ROUNDS_MAX`).
+pub const CARD_FOLLOWUP_ROUNDS_MAX: usize = 10;
+/// The states of a round with no answer (TS `CARD_FOLLOWUP_STATES`): sent and waiting, its turn stopped, or no answer came.
+const CARD_FOLLOWUP_STATES: [&str; 3] = ["waiting", "stopped", "unanswered"];
+
+/// One kept round of reply and answer, with only the fields a round has (TS `parseFollowUp`); `None` when it is not one.
+pub(crate) fn parse_follow_up(v: &Value) -> Option<Value> {
+    let (text, truncated, at) = (v.get("text")?.as_str()?, v.get("truncated")?.as_bool()?, v.get("at")?);
+    if !at.is_number() {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(id) = v["id"].as_str().filter(|s| !s.is_empty()) {
+        out.insert("id".into(), json!(id));
+    }
+    if let Some(state) = v["state"].as_str().filter(|s| CARD_FOLLOWUP_STATES.contains(s)) {
+        out.insert("state".into(), json!(state));
+    }
+    out.insert("text".into(), json!(text));
+    out.insert("truncated".into(), json!(truncated));
+    out.insert("at".into(), at.clone());
+    let new_cards: Vec<Value> = v["newCards"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some(json!({"id": c.get("id")?.as_str()?, "title": c.get("title")?.as_str()?})))
+        .collect();
+    if !new_cards.is_empty() {
+        out.insert("newCards".into(), Value::Array(new_cards));
+    }
+    if let Some(reply) = v["reply"].as_str().filter(|s| !s.is_empty()) {
+        out.insert("reply".into(), json!(reply));
+    }
+    if v["repliedAt"].is_number() {
+        out.insert("repliedAt".into(), v["repliedAt"].clone());
+    }
+    Some(Value::Object(out))
+}
+
+/// The rounds kept under a card, oldest first. A card answered before rounds were kept has only `followUp`, which is then
+/// its one round (TS `parseFollowUps`).
+pub(crate) fn parse_follow_ups(rounds: &Value, latest: &Value) -> Vec<Value> {
+    let rounds: Vec<Value> = rounds.as_array().into_iter().flatten().filter_map(parse_follow_up).collect();
+    if rounds.is_empty() {
+        return parse_follow_up(latest).into_iter().collect();
+    }
+    rounds
+}
+
+/// Keeps a round of reply and answer under a card that no longer waits — answered by that reply, or closed before it and
+/// replied to anyway. A round with an `id` already kept is replaced in place (its answer came, or it ended without one), so
+/// rounds stay in the order the replies were sent; any other is added after them, and only the newest
+/// `CARD_FOLLOWUP_ROUNDS_MAX` are kept. An answered round (no `state`) is also the card's `followUp`. A card with no answer
+/// (a done report) gets the rounds alone: no answer is made up for it. False for an open card or one that is gone.
 pub fn set_follow_up(db: &Connection, id: &str, follow_up: &Value, now: i64) -> rusqlite::Result<bool> {
-    Ok(db.execute(
-        "UPDATE assistant_cards SET answer_json=json_set(COALESCE(answer_json,'{}'),'$.followUp',json(?)),updated_at=? WHERE id=? AND status!='open'",
-        params![follow_up.to_string(), now, id],
-    )? > 0)
+    edit_card_rounds(db, id, now, |mut rounds| {
+        let at = follow_up["id"].as_str().and_then(|fid| rounds.iter().position(|r| r["id"].as_str() == Some(fid)));
+        match at {
+            Some(i) => rounds[i] = follow_up.clone(),
+            None => rounds.push(follow_up.clone()),
+        }
+        let latest = follow_up.get("state").is_none().then(|| follow_up.clone());
+        Some((rounds, latest))
+    })
+}
+
+/// Takes a round off a card (its words never reached the manager chat); false when there was none.
+pub fn drop_follow_up_round(db: &Connection, id: &str, round_id: &str, now: i64) -> rusqlite::Result<bool> {
+    edit_card_rounds(db, id, now, |rounds| {
+        let before = rounds.len();
+        let left: Vec<Value> = rounds.into_iter().filter(|r| r["id"].as_str() != Some(round_id)).collect();
+        (left.len() != before).then_some((left, None))
+    })
+}
+
+/// Rounds still `waiting` on any card: nothing follows them once the process that sent them is gone (the tracker is in
+/// memory), so at start they are said to have had no answer back. Returns how many cards changed.
+pub fn settle_orphan_waiting_rounds(db: &Connection, now: i64) -> rusqlite::Result<usize> {
+    let ids: Vec<String> = db
+        .prepare(r#"SELECT id FROM assistant_cards WHERE status != 'open' AND answer_json LIKE '%"state":"waiting"%'"#)?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut settled = 0;
+    for id in ids {
+        let changed = edit_card_rounds(db, &id, now, |rounds| {
+            if !rounds.iter().any(|r| r["state"] == "waiting") {
+                return None;
+            }
+            let rounds = rounds
+                .into_iter()
+                .map(|mut r| {
+                    if r["state"] == "waiting" {
+                        r["state"] = json!("unanswered");
+                    }
+                    r
+                })
+                .collect();
+            Some((rounds, None))
+        })?;
+        if changed {
+            settled += 1;
+        }
+    }
+    Ok(settled)
+}
+
+/// The newest `CARD_FOLLOWUP_ROUNDS_MAX` rounds. A round still waiting is the last to go: its answer is on its way, and
+/// dropped it would come back at the end, out of order, pushing out another.
+fn cap_rounds(mut rounds: Vec<Value>) -> Vec<Value> {
+    while rounds.len() > CARD_FOLLOWUP_ROUNDS_MAX {
+        let settled = rounds.iter().position(|r| r["state"] != "waiting").unwrap_or(0);
+        rounds.remove(settled);
+    }
+    rounds
+}
+
+/// Reads a card's rounds, lets `edit` change them, and writes them back in one transaction, so two rounds landing together
+/// are both kept. `edit` returns `None` to change nothing; with a latest round, `followUp` is set to it too.
+fn edit_card_rounds(
+    db: &Connection,
+    id: &str,
+    now: i64,
+    edit: impl FnOnce(Vec<Value>) -> Option<(Vec<Value>, Option<Value>)>,
+) -> rusqlite::Result<bool> {
+    let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let stored: Option<Option<String>> =
+        tx.query_row("SELECT answer_json FROM assistant_cards WHERE id=? AND status!='open'", [id], |r| r.get(0)).optional()?;
+    let Some(stored) = stored else { return Ok(false) };
+    let raw = stored.and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object).unwrap_or(Value::Null);
+    let Some((rounds, latest)) = edit(parse_follow_ups(&raw["followUps"], &raw["followUp"])) else { return Ok(false) };
+    let rounds = Value::Array(cap_rounds(rounds));
+    let changed = match latest {
+        Some(latest) => tx.execute(
+            "UPDATE assistant_cards SET answer_json=json_set(COALESCE(answer_json,'{}'),'$.followUps',json(?),'$.followUp',json(?)),updated_at=? WHERE id=? AND status!='open'",
+            params![rounds.to_string(), latest.to_string(), now, id],
+        )?,
+        None => tx.execute(
+            "UPDATE assistant_cards SET answer_json=json_set(COALESCE(answer_json,'{}'),'$.followUps',json(?)),updated_at=? WHERE id=? AND status!='open'",
+            params![rounds.to_string(), now, id],
+        )?,
+    };
+    tx.commit()?;
+    Ok(changed > 0)
 }
 
 /// What `announce` tells every PPM screen, without the card listeners: a follow-up changes nothing about whether the card
