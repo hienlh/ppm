@@ -150,8 +150,12 @@ pub(crate) mod tests {
     use std::process::{Child, Command, Stdio};
 
     const HOLDER_ENV: &str = "PPM_TEST_PROCESS_LOCK_HOLD";
-    /// When set (ms since the epoch), the child waits for that instant before asking, so several ask at once.
+    /// When set (ms since the epoch), the child waits for that instant before asking, so several ask at once, and then
+    /// asks through `hold` for `RACE_WAIT`, as the supervisor does: under `BEGIN EXCLUSIVE` with no busy timeout (TS's
+    /// `process-lock.ts` too) every racer can find another's shared lock in its way, so a single `try_hold` each may
+    /// leave all of them busy (ppm/113).
     const AT_ENV: &str = "PPM_TEST_PROCESS_LOCK_AT";
+    const RACE_WAIT: Duration = Duration::from_secs(3);
 
     /// Run by `spawn_holder` in a child test process: takes the lock named in the environment, says so, and keeps it
     /// until killed.
@@ -159,11 +163,17 @@ pub(crate) mod tests {
     #[ignore = "a child process of the cross-process lock tests"]
     fn lock_holder_child() {
         let Some(path) = std::env::var_os(HOLDER_ENV) else { return };
-        if let Some(at) = std::env::var(AT_ENV).ok().and_then(|v| v.parse::<u128>().ok()) {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-            std::thread::sleep(Duration::from_millis(at.saturating_sub(now) as u64));
-        }
-        match try_hold(Path::new(&path)) {
+        let at = std::env::var(AT_ENV).ok().and_then(|v| v.parse::<u128>().ok());
+        let answer = match at {
+            Some(at) => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+                std::thread::sleep(Duration::from_millis(at.saturating_sub(now) as u64));
+                let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+                rt.block_on(hold(Path::new(&path), RACE_WAIT, Duration::from_millis(50)))
+            }
+            None => try_hold(Path::new(&path)),
+        };
+        match answer {
             HoldResult::Held(lock) => {
                 println!("LOCK-STATUS held {}", std::process::id());
                 std::thread::sleep(Duration::from_secs(120));
