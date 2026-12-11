@@ -543,6 +543,7 @@ pub async fn ws_upgrade(
                                 .map(str::to_string),
                             webrtc: parsed.get("webrtc").and_then(Value::as_bool) == Some(true),
                             display_lease: Some(s.remote_desktop.lease.clone()),
+                            quality: parsed.get("quality").cloned(),
                         };
                         match s
                             .remote_desktop
@@ -1159,6 +1160,7 @@ mod tests {
                     encoder: None,
                     webrtc: false,
                     display_lease: None,
+                    quality: None,
                 },
             )
             .await
