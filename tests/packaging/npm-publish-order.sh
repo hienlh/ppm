@@ -3,6 +3,7 @@
 # nothing reaches npmjs.org. Stand-in binaries for two platforms are laid out and packed by scripts/npm-packages.ts
 # --pack, as the publish workflow does, then:
 # - `--dry-run` uploads nothing;
+# - NPM_DIST_TAG puts a prerelease on another dist-tag, and `latest` is refused for one;
 # - a beta goes to `next`, every platform package before the main package, and `npm install -g` of the main package
 #   from that registry then installs this machine's platform package;
 # - a re-run (after a partial publish) skips what is there and publishes the rest;
@@ -93,6 +94,13 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
       [ -z "$(published)" ] || fail "the dry run published: $(published)"
       curl -fs "http://127.0.0.1:$PORT/@hienlh%2fppm" >/dev/null && fail "the dry run left @hienlh/ppm on the registry"
       echo "PASS --dry-run uploads nothing"
+
+      NPM_DIST_TAG=rust-beta bash /tools/npm-publish.sh /scratch/beta/tarballs --dry-run >/scratch/dry-tag.log 2>&1 || { cat /scratch/dry-tag.log; fail "dry run to rust-beta"; }
+      grep -q "to dist-tag rust-beta (dry run)" /scratch/dry-tag.log || { cat /scratch/dry-tag.log; fail "NPM_DIST_TAG did not choose the dist-tag"; }
+      NPM_DIST_TAG=latest bash /tools/npm-publish.sh /scratch/beta/tarballs --dry-run >/scratch/dry-latest.log 2>&1 && { cat /scratch/dry-latest.log; fail "a prerelease went to latest"; }
+      grep -q "never goes to latest" /scratch/dry-latest.log || { cat /scratch/dry-latest.log; fail "refused, but not for latest"; }
+      [ -z "$(published)" ] || fail "the dist-tag dry runs published: $(published)"
+      echo "PASS NPM_DIST_TAG puts a prerelease on its dist-tag, never on latest"
 
       bash /tools/npm-publish.sh /scratch/partial >/scratch/partial.log 2>&1 && { cat /scratch/partial.log; fail "published a main package naming a missing platform package"; }
       grep -q "the main package names" /scratch/partial.log || { cat /scratch/partial.log; fail "refused, but not for the missing platform package"; }

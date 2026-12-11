@@ -4,6 +4,11 @@
 # package it does not have. All of them go to one dist-tag: `next` for a prerelease (0.28.0-beta.N), `latest`
 # otherwise, which is what the updater reads for the beta and stable channels (`ops/upgrade.rs` `channel_target`).
 #
+# NPM_DIST_TAG puts a prerelease on another dist-tag instead of `next`, one no update channel follows (TS 0.27's or
+# this build's), so it is installed only by name: a build handed to a tester while every 0.27 machine on the beta
+# channel stays where it is. A prerelease is never put on `latest`, which `npm install -g @hienlh/ppm` installs, and a
+# release always goes to `latest`.
+#
 # A version the registry already has is skipped, so a re-run after a partial publish finishes the rest. A tarball whose
 # integrity differs from the published one (another build of the same version) stops the run before anything more is
 # published: npm never lets a version be published twice, and the rest would mix two builds under one version.
@@ -48,7 +53,19 @@ named=$(manifest "$main" | node -e 'const m = JSON.parse(require("fs").readFileS
 have=$(for t in "${platforms[@]}"; do manifest "$t" | field name; echo; done | sort)
 [ "$named" = "$have" ] || { printf 'the main package names:\n%s\nbut the platform tarballs are:\n%s\n' "$named" "$have" >&2; exit 1; }
 
-case "$version" in *-*) tag=next ;; *) tag=latest ;; esac
+case "$version" in
+    *-*)
+        tag=${NPM_DIST_TAG:-next}
+        # npm refuses a dist-tag that parses as a semver range, so a plain lowercase name is all this takes.
+        [[ "$tag" =~ ^[a-z][a-z0-9-]{0,39}$ ]] || { echo "NPM_DIST_TAG $tag: not a dist-tag name (lowercase, a-z0-9-)" >&2; exit 1; }
+        [ "$tag" != latest ] || { echo "$version is a prerelease: it never goes to latest" >&2; exit 1; }
+        ;;
+    *)
+        tag=latest
+        [ -z "${NPM_DIST_TAG:-}" ] || [ "$NPM_DIST_TAG" = latest ] \
+            || { echo "$version is a release: it goes to latest, not NPM_DIST_TAG $NPM_DIST_TAG" >&2; exit 1; }
+        ;;
+esac
 flags=(--access public --tag "$tag")
 [ "${NPM_PUBLISH_PROVENANCE:-}" != 1 ] || flags+=(--provenance)
 [ -z "$dry" ] || flags+=("$dry")

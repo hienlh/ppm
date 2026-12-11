@@ -70,7 +70,11 @@ Ubuntu 20.04.
 - publishes every platform package, then the main package, so the registry never has a main package naming a
   platform package it lacks; it refuses a folder where the main package names a platform package that is not there;
 - uses one dist-tag for all of them: `next` for a prerelease (`0.28.0-beta.N`, the beta channel), `latest` for a
-  release (the stable channel);
+  release (the stable channel). The repository variable `NPM_PRERELEASE_DIST_TAG` (Settings → Secrets and variables →
+  Actions → Variables) puts prereleases on another dist-tag, e.g. `rust-beta`, that no update channel follows: the
+  build is then installed only by name (`npm install -g @hienlh/ppm@<version>`) and no 0.27 machine on the beta channel
+  is offered it. The run's summary names the dist-tag before the `npm` environment asks for approval; a prerelease is
+  never put on `latest`;
 - skips a version the registry already has, so re-running the job after a partial publish finishes it; a package
   already published from *another* build (different integrity) stops the run before anything more goes up, so one
   version never mixes two builds;
