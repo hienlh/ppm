@@ -128,6 +128,7 @@ async fn rig(first: Value) -> Rig {
             Box::new(Vec::new),
         ))),
         bash_spy_tasks: Default::default(),
+        mode_continue: None,
     };
     server.chats.0.lock().unwrap().insert(
         format!("demo/{sid}"),

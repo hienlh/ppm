@@ -104,7 +104,6 @@ pub(crate) struct Plan {
     pub(crate) tab_access: Option<crate::tab_tools::Access>,
     pub(crate) assistant_access: Option<crate::assistant::mcp::Access>,
     pub(crate) attached_ppm_mcp: super::allowed_tools::AttachedPpmMcp,
-    pub(crate) design_policy: bool,
     pub(crate) design_check_tool: Option<&'static str>,
     /// What the SDK host's options carry where the argv has flags (`host_options`).
     pub(crate) allowed_tools: Vec<String>,
@@ -159,6 +158,11 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
         "--model",
         model,
     ];
+    // A chat's mode can change while its CLI runs (`live_mode.rs`); the CLI switches to Bypass only when started allowing
+    // it. A policy session's mode is its policy's and never changes.
+    if !restricted && policy.is_none() {
+        args.insert(5, super::live_mode::ALLOW_SWITCH_FLAG);
+    }
     // The thinking flags the reference's SDK puts on the CLI's command line from `thinking` (`host_options`), in its
     // order: without `--thinking-display` the CLI asks for `display: "updates"` and its `thinking_delta`s come back empty.
     let thinking_flags = thinking_args(&thinking_config(provider));
@@ -240,7 +244,7 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     let session_instructions = assistant_instructions.clone().or_else(|| design_access.as_ref().map(|a| a.instructions.clone()));
     let extension_instructions = binding["instructions"].as_str().map(str::to_owned);
     let args = args.into_iter().map(str::to_owned).collect();
-    Ok(Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, attached_ppm_mcp, design_policy, design_check_tool,
+    Ok(Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, attached_ppm_mcp, design_check_tool,
         allowed_tools, disallowed_tools, session_instructions, extension_instructions, worktree })
 }
 
@@ -381,7 +385,8 @@ pub(crate) fn host_options(plan: &Plan, i: OptionInputs<'_>) -> io::Result<Value
         o.insert("strictMcpConfig".into(), json!(true));
     }
     o.insert("permissionMode".into(), json!(i.mode));
-    o.insert("allowDangerouslySkipPermissions".into(), json!(i.mode == "bypassPermissions"));
+    // TS `modeSwitchable`: a switchable CLI is started allowing a later switch to Bypass (`live_mode.rs`).
+    o.insert("allowDangerouslySkipPermissions".into(), json!(i.mode == "bypassPermissions" || (!i.restricted && !i.extension_policy)));
     if let Some(model) = model {
         o.insert("model".into(), json!(model));
     }

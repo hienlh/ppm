@@ -14,25 +14,26 @@ const LIMIT:u64=5*1024*1024;
 #[derive(Clone,Debug,PartialEq)]
 pub(crate) enum Source { Bytes(Vec<u8>), Absent, TooLarge }
 
-/// The CLI's hooks for a chat. `hard_limits`: Bypass's one check (`hardLimitHook`), installed last
-/// and only while "Always-ask limits also in Bypass" is on when the CLI starts. A shell call's bracket
-/// (`shell.rs`) starts from the hook that answers its PreToolUse and ends at `capture-shell`.
-pub(crate) fn hooks(bypass:bool,hard_limits:bool)->Value {
+/// The CLI's hooks for a chat. A switchable chat's mode can change while its CLI runs (`chat/live_mode.rs`), and the
+/// CLI's hooks are fixed when it starts, so it gets every PreToolUse hook either mode uses and each stands aside in the
+/// mode it is not for, read per call (TS `buildToolHooks`' `bypass()`): Bypass's heavy-command gate and its hard-limit
+/// check (`hardLimitHook`, which also stands aside while "Always-ask limits also in Bypass" is off), and every other
+/// mode's permission hook (`approve-write`). A PPM Assistant chat or an extension-bound one never runs in Bypass and gets
+/// the permission hook alone. A shell call's bracket (`shell.rs`) starts from the hook that answers its PreToolUse and
+/// ends at `capture-shell`.
+pub(crate) fn hooks(switchable:bool)->Value {
     let matcher=json!({"matcher":"Write|Edit|MultiEdit|NotebookEdit","hookCallbackIds":["capture-write"]});
     let shell=json!({"matcher":super::shell::SHELL_TOOLS_MATCHER,"hookCallbackIds":[super::shell::END_CALLBACK]});
     let mut pre=vec![matcher.clone()];
-    if bypass {
+    if switchable {
         pre.push(json!({
             "matcher":super::shell::SHELL_TOOLS_MATCHER,
             "hookCallbackIds":["heavy-gate"],
             "timeout":crate::memory_guard::heavy_gate::SHELL_GATE_HOOK_TIMEOUT_SECONDS
         }));
-        if hard_limits {
-            pre.push(json!({"matcher":".*","hookCallbackIds":["hard-limit"],"timeout":PERMISSION_HOOK_TIMEOUT_SECONDS}));
-        }
-    } else {
-        pre.push(json!({"hookCallbackIds":["approve-write"]}));
+        pre.push(json!({"matcher":".*","hookCallbackIds":["hard-limit"],"timeout":PERMISSION_HOOK_TIMEOUT_SECONDS}));
     }
+    pre.push(json!({"hookCallbackIds":["approve-write"]}));
     json!({"subtype":"initialize","hooks":{"PreToolUse":pre,"PostToolUse":[shell.clone(),matcher.clone()],"PostToolUseFailure":[shell,matcher]}})
 }
 

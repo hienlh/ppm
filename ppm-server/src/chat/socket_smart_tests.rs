@@ -102,6 +102,7 @@ async fn run_turn_in(project: &str, server: &Server, proj: &std::path::Path, dir
             Box::new(Vec::new),
         ))),
         bash_spy_tasks: Default::default(),
+        mode_continue: None,
     };
     server.chats.0.lock().unwrap().insert(
         format!("{project}/{sid}"),

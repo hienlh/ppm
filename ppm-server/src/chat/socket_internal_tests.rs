@@ -454,6 +454,7 @@ async fn a_spy_ends_with_the_actor_that_started_it() {
             Box::new(Vec::new),
         ))),
         bash_spy_tasks: Default::default(),
+        mode_continue: None,
     };
     let tasks = tmp.path().join("tasks");
     std::fs::create_dir_all(&tasks).unwrap();
