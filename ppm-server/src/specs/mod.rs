@@ -8,6 +8,8 @@ mod submit;
 pub(crate) mod scheduler;
 #[cfg(test)]
 mod manager_review_tests;
+#[cfg(test)]
+mod stale_binding_tests;
 use crate::{
     api::{self, Failure},
     files::project::Project,
@@ -350,9 +352,11 @@ pub(crate) fn create_in_project(
     } else {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous=tx.query_row("SELECT slug FROM spec_session_bindings WHERE project=? AND session_id IN (?,(SELECT id FROM codex_sessions WHERE thread_id=?),(SELECT thread_id FROM codex_sessions WHERE id=?))",rusqlite::params![name,session,session,session],|r|r.get::<_,String>(0)).optional()?;
-        if let Some(bound) =
-            previous.filter(|v| valid(v) && state_dir.join(format!("{v}.json")).is_file())
-        {
+        // Still "driving" a spec only while the spec exists the way `read::load` finds it: its folder
+        // is gone when the user deleted it, and the state file in the PPM home outlives that.
+        if let Some(bound) = previous.filter(|v| {
+            valid(v) && state_dir.join(format!("{v}.json")).is_file() && directory(&parent, v).is_ok()
+        }) {
             return Err(Failure(
                 StatusCode::CONFLICT,
                 format!("This chat already drives the spec \"{bound}\""),
