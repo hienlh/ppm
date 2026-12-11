@@ -10,7 +10,7 @@ use super::{
     card_open_chat::ChatInfo,
     project_scope::Listed,
     tab_target::{resolve_target, Rules},
-    user_devices::{OpenOutcome, UserDevice},
+    user_devices::{OpenOutcome, UserDevice, USER_OPEN_EVENT},
 };
 use crate::{mcp_http::text_result, Server};
 use serde_json::{json, Map, Value};
@@ -65,8 +65,8 @@ impl Target {
     pub(crate) fn request(&self) -> Value {
         match self {
             Self::Chat { project, session_id, provider_id, title } => json!({
-                "type":"user_open","kind":"chat","projectName":project,"sessionId":session_id,"providerId":provider_id,"title":title}),
-            Self::File { project, file_path } => json!({"type":"user_open","kind":"file","projectName":project,"filePath":file_path}),
+                "type":USER_OPEN_EVENT,"kind":"chat","projectName":project,"sessionId":session_id,"providerId":provider_id,"title":title}),
+            Self::File { project, file_path } => json!({"type":USER_OPEN_EVENT,"kind":"file","projectName":project,"filePath":file_path}),
         }
     }
 }
