@@ -629,7 +629,7 @@ mod tests {
         }
         let mut db = crate::storage::open_known(dir.path(), None).unwrap();
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, crate::storage::SCHEMA_VERSION);
         let milestone: i64 = db.query_row("SELECT count(*) FROM install_milestones WHERE name='first_chat'", [], |r| r.get(0)).unwrap();
         assert_eq!(milestone, 1, "an install that already has a chat is backfilled");
         let chats: i64 = db.query_row("SELECT count(*) FROM chat_sessions", [], |r| r.get(0)).unwrap();

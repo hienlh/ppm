@@ -621,12 +621,20 @@ mod repos_tests {
     async fn repos_preserves_registered_symlink_path_while_confining_canonical_ppm_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let real_root = tmp.path().join("real-root");
-        std::fs::create_dir_all(real_root.join("child/.git")).unwrap();
+        // A repository as git counts one: HEAD, objects and refs (`git_repos::is_git_repo`).
+        for part in ["objects", "refs"] {
+            std::fs::create_dir_all(real_root.join("child/.git").join(part)).unwrap();
+        }
+        std::fs::write(real_root.join("child/.git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         let link_root = tmp.path().join("link-root");
         symlink(&real_root, &link_root).unwrap();
 
         let ppm_target = tmp.path().join(".ppm/secret");
-        std::fs::create_dir_all(ppm_target.join("leaked/.git")).unwrap();
+        // A repository as git counts one: HEAD, objects and refs (`git_repos::is_git_repo`).
+        for part in ["objects", "refs"] {
+            std::fs::create_dir_all(ppm_target.join("leaked/.git").join(part)).unwrap();
+        }
+        std::fs::write(ppm_target.join("leaked/.git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         let ppm_link = tmp.path().join("innocent-link");
         symlink(&ppm_target, &ppm_link).unwrap();
 
