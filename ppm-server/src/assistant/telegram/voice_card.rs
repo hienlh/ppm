@@ -68,7 +68,7 @@ pub fn voice_status_html(follows_photo_at: Option<&str>, audio_file: bool) -> St
     }
 }
 
-/// The reply to a voice message while the feature is off — said plainly, instead of the generic "text and photos only".
+/// The reply to a voice message while the feature is off — said plainly, instead of the generic "text, photos and files only".
 /// The button to turn it on is offered by the caller only when Whisper is installed; without it the reply says where to
 /// install.
 pub fn voice_off_html(whisper_ready: bool) -> String {

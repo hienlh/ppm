@@ -104,6 +104,9 @@ impl Env for Live {
     fn zone(&self) -> Option<String> {
         self.zone.clone()
     }
+    fn uploads(&self) -> Option<std::path::PathBuf> {
+        Some(super::telegram::documents::uploads_dir(&self.s.home))
+    }
 }
 
 impl Chats for Live {
@@ -153,7 +156,7 @@ impl ForwardEnv for Live {
         }
     }
 
-    fn send_to_assistant(&self, text: String, card: Value, images: Vec<Image>) -> BoxFut<Result<(), String>> {
+    fn send_to_assistant(&self, text: String, card: Value, images: Vec<Image>, files: Vec<std::path::PathBuf>) -> BoxFut<Result<(), String>> {
         let s = self.s.clone();
         Box::pin(async move {
             let Some(p) = ports::get() else { return Err("There is no main Assistant session to send it to.".to_owned()) };
@@ -175,7 +178,7 @@ impl ForwardEnv for Live {
                 super::telegram::reply_quote::card_reply_reference(&card, &session_id, &provider_id, Some(&scrubber))
             });
             p.control
-                .send_user_message(SendRequest { session_id, text, origin: "telegram", provider_id, images, reply_to })
+                .send_user_message(SendRequest { session_id, text, origin: "telegram", provider_id, images, reply_to, files })
                 .await
                 .map(|_| ())
         })

@@ -107,6 +107,8 @@ pub struct BundleData {
     pub update_ids: Vec<i64>,
     pub parts: Vec<String>,
     pub images: Vec<Image>,
+    /// Files sent in the burst, already saved by the bridge (`documents.rs`).
+    pub files: Vec<super::documents::SentFile>,
     pub quote: Option<super::reply_quote::TelegramQuote>,
     pub voice: Option<String>,
     pub words: Option<VoiceWordsAim>,
@@ -116,7 +118,7 @@ pub type Bundle = Arc<Mutex<BundleData>>;
 
 pub fn has_rest(bundle: &Bundle) -> bool {
     let b = bundle.lock().unwrap();
-    !b.images.is_empty() || b.parts.iter().any(|p| !p.trim().is_empty())
+    !b.images.is_empty() || !b.files.is_empty() || b.parts.iter().any(|p| !p.trim().is_empty())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -744,7 +746,7 @@ mod tests {
         t.r.settle().await;
         let reply = t.r.fake.sent("sendMessage").pop().unwrap();
         assert!(reply["text"].as_str().unwrap().contains("Voice messages are turned off in PPM") && reply["text"].as_str().unwrap().contains("nothing was sent"));
-        assert!(!reply["text"].as_str().unwrap().contains("text and photos only"));
+        assert!(!reply["text"].as_str().unwrap().contains(super::super::inbound::UNREADABLE_MESSAGE_NOTE));
         assert!(t.v.processed.lock().unwrap().is_empty());
         let card = json!({"reply_markup": reply["reply_markup"]});
         let p = t.press(&card, "Turn on voice messages", 90);

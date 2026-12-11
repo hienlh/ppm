@@ -13,6 +13,7 @@ use super::card_notes::{CardAnswerNote, NoteChannel, NotedCardAnswer};
 use super::forward_blocks::{card_context_from, CardContext, UserWords};
 use super::card_followup_tracker::{Expect, FollowupHandle, Origin};
 use super::telegram::ports::{BoxFut, Delivery, DeliverWords, Delivered, Image};
+use super::telegram::documents::with_sent_files;
 use super::telegram::voice_card::{encode_voice_part, VoicePart};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -34,7 +35,8 @@ pub trait ForwardEnv: Send + Sync {
     fn manager_target(&self, card: &Value) -> BoxFut<Option<ForwardTarget>>;
     fn deliver(&self, words: DeliverWords) -> BoxFut<Result<Delivered, String>>;
     /// An ordinary message from the user to the main Assistant session, typed on Telegram; `card` is the one it replies to.
-    fn send_to_assistant(&self, text: String, card: Value, images: Vec<Image>) -> BoxFut<Result<(), String>>;
+    /// `files`: the saved files the message names, which the main session may then read unasked.
+    fn send_to_assistant(&self, text: String, card: Value, images: Vec<Image>, files: Vec<std::path::PathBuf>) -> BoxFut<Result<(), String>>;
     fn user_wrote(&self, session_id: &str);
     fn main_session(&self) -> BoxFut<Option<String>>;
     /// One answer for the main Assistant session's next turn (`card_notes`).
@@ -99,8 +101,9 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
             Some(v) => encode_voice_part(&VoicePart { path: v["path"].as_str().unwrap_or("").into(), duration_sec: v["durationSec"].as_f64().unwrap_or(0.0), transcript: text.to_owned() }),
             None => text.to_owned(),
         };
-        let message = format!("(My reply to the {} card{project}.)\n\n{said}", kind_name(kind));
-        return match env.send_to_assistant(message, card.clone(), images).await {
+        // Files lead the message, so the chat draws them as attachments.
+        let message = with_sent_files(&format!("(My reply to the {} card{project}.)\n\n{said}", kind_name(kind)), &how.files);
+        return match env.send_to_assistant(message, card.clone(), images, how.files.iter().map(|f| std::path::PathBuf::from(&f.path)).collect()).await {
             Ok(()) => Forwarded::Assistant,
             Err(e) => Forwarded::Failed(e),
         };
@@ -141,6 +144,7 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
             text: text.to_owned(),
             images: written.clone(),
             voice: how.voice.clone(),
+            files: how.files.clone(),
             user_words,
             card_context,
             task_refs: Vec::new(),
@@ -177,6 +181,9 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
     }
     if how.voice.is_some() {
         trace["voice"] = json!(true);
+    }
+    if !how.files.is_empty() {
+        trace["fileCount"] = json!(how.files.len());
     }
     for (key, value) in [("deviceId", &actor.device_id), ("fetchSite", &actor.fetch_site), ("telegramChatId", &actor.telegram_chat_id)] {
         if let Some(v) = value.as_ref().filter(|v| !v.is_empty()) {
@@ -375,7 +382,7 @@ mod tests {
             };
             Box::pin(async move { result })
         }
-        fn send_to_assistant(&self, text: String, card: Value, images: Vec<Image>) -> BoxFut<Result<(), String>> {
+        fn send_to_assistant(&self, text: String, card: Value, images: Vec<Image>, _files: Vec<std::path::PathBuf>) -> BoxFut<Result<(), String>> {
             self.push(json!({"assistant":{"text":text,"card":card["id"],"images":if images.is_empty(){Value::Null}else{Value::Array(images.iter().map(|i|json!(i.media_type)).collect())}}}));
             let result = if self.env()["assistant"]["ok"] == false { Err(self.env()["assistant"]["error"].as_str().unwrap_or("").to_owned()) } else { Ok(()) };
             Box::pin(async move { result })
@@ -437,6 +444,7 @@ mod tests {
             follow_up: None,
             images,
             voice: h.get("voice").filter(|v| v.is_object()).cloned(),
+            files: h.get("files").and_then(|f| serde_json::from_value(f.clone()).ok()).unwrap_or_default(),
         }
     }
 

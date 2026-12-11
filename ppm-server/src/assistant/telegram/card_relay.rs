@@ -33,6 +33,8 @@ use crate::{
         quiet_hours::{window_end, Quiet},
     },
     card_files::stage::TELEGRAM_UPLOAD_MAX_BYTES,
+    assistant::telegram::client::GroupItem,
+    assistant::telegram::media::{group_media, telegram_audio, MediaAs},
     notifications::escape_html,
     vault::scrubber::TurnSecretScrubber,
     Server,
@@ -66,6 +68,17 @@ fn waits_on_user(card: &Value) -> bool {
     card["status"] == "open"
         && WAITING_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or_default())
 }
+
+/// A card listed on the desk without its message: approvals and questions are listed by the relay that
+/// shows them (their request lives in the chat), and a card answered only in PPM has its own notice.
+fn desk_listable(card: &Value) -> bool {
+    let kind = card["kind"].as_str().unwrap_or_default();
+    let answer_in_ppm = card["payload"].get("answerInPpm").is_some_and(|v| !v.is_null() && *v != Value::Bool(false) && v.as_str() != Some(""));
+    waits_on_user(card) && kind != "approval" && kind != "question" && !answer_in_ppm
+}
+
+/// Kinds whose card, sent silently, rings once more if it is still open later.
+const REMINDED_KINDS: &[&str] = &["needs_decision", "rules_change"];
 
 /// Whether the card is sent as a notice rather than relayed with buttons (`isLinkOnlyCard`).
 pub fn is_link_only_card(card: &Value) -> bool {
@@ -212,37 +225,189 @@ fn group_of(card_id: &str, chat: &str) -> String {
     format!("mcard:{card_id}:{chat}")
 }
 
-/// Caption under a card file sent via `sendDocument` (TS `cardFileCaption`).
-pub fn card_file_caption(file: &Value, index: usize, total: usize, view_link: Option<&str>) -> String {
+/// The caption under a card file: its number, name and size (TS `cardFileCaption`). The card's own
+/// message is the one place with a link to PPM.
+pub fn card_file_caption(file: &Value, index: usize, total: usize) -> String {
     let number = if total > 1 {
         format!("<b>{}/{total}.</b> ", index + 1)
     } else {
         String::new()
     };
     let size = format_file_size(file["size"].as_u64().unwrap_or(0));
-    let link = match view_link {
-        Some(url) => format!("\n<a href=\"{}\">▶ Open in PPM</a>", escape_html(url)),
-        None => String::new(),
-    };
-    format!(
-        "📎 {number}{} · {size}{link}",
-        escape_html(file["name"].as_str().unwrap_or(""))
-    )
+    format!("📎 {number}{} · {size}", escape_html(file["name"].as_str().unwrap_or("")))
 }
 
-/// Fallback message sent when a file is over Telegram's 50 MB Bot API limit (TS `tooLargeHtml`).
-pub fn too_large_html(file: &Value, why: &str, url: Option<&str>, view_link: Option<&str>) -> String {
-    let where_ = match (view_link, url) {
-        (Some(v), _) => format!("<a href=\"{}\">open it in PPM</a> (the original, nothing compressed)", escape_html(v)),
-        (None, Some(u)) => format!("<a href=\"{}\">open the card in PPM</a>", escape_html(u)),
-        (None, None) => "open the card in PPM (PPM Assistant → the card)".into(),
+/// The one message naming the files Telegram cannot take, and why (TS `tooLargeHtml`).
+pub fn too_large_html(files: &[(&Value, &str)], linked: bool) -> String {
+    // No link of its own: the card's message above carries the one link to PPM.
+    let where_ = if linked {
+        "Tap its name on the card above to watch or download the original in PPM."
+    } else {
+        "Open the card in PPM to get it (PPM Assistant → the card)."
     };
-    format!(
-        "⚠️ <b>{}</b> ({}) is too large to send here: {}. To watch or download it, {where_}.",
-        escape_html(file["name"].as_str().unwrap_or("")),
-        format_file_size(file["size"].as_u64().unwrap_or(0)),
-        escape_html(why)
-    )
+    let head = if files.len() == 1 {
+        "⚠️ This file is too large to send here:".to_owned()
+    } else {
+        format!("⚠️ These {} files are too large to send here:", files.len())
+    };
+    let mut lines = vec![head];
+    for (file, why) in files {
+        lines.push(format!(
+            "• <b>{}</b> ({}): {}",
+            escape_html(file["name"].as_str().unwrap_or("")),
+            format_file_size(file["size"].as_u64().unwrap_or(0)),
+            escape_html(why)
+        ));
+    }
+    lines.push(where_.to_owned());
+    lines.join("\n")
+}
+
+const TOO_LARGE: &str = "it is over Telegram's 50 MB limit for bots";
+const NO_FFMPEG: &str = "it is over Telegram's 50 MB limit for bots, and ffmpeg is not installed on the PPM host to make it smaller";
+
+/// One file of a group; its bytes are read only when the group is sent.
+#[derive(Clone)]
+struct BatchItem {
+    as_: MediaAs,
+    filename: String,
+    mime: String,
+    caption: String,
+    size: u64,
+    path: std::path::PathBuf,
+}
+
+/// What one message carries: a group of files (one or more), or a line of text.
+#[derive(Clone)]
+enum Batch {
+    Media(Vec<BatchItem>),
+    Text(String),
+}
+
+/// The first bytes of a file: enough to tell audio from anything else.
+fn file_head(path: &std::path::Path) -> Vec<u8> {
+    use std::io::Read;
+    let mut buf = vec![0u8; 64];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
+    buf.truncate(n);
+    buf
+}
+
+/// The task sending one batch (TS `mediaBatchTask`). A batch whose upload may have arrived is sent
+/// once more and never a third time; an audio group Telegram refuses outright (400) goes again at
+/// once as documents; anything else is retried as any message is. A file no longer readable is left out.
+fn media_batch_task(chat: &str, batch: Batch, label: String, reply_slot: Arc<Mutex<Option<i64>>>) -> Task {
+    // (attempts, maybe delivered once, audio sent as documents)
+    let state = Arc::new(Mutex::new((0u32, false, false)));
+    let chat = chat.to_owned();
+    let log_label = label.clone();
+    Task {
+        key: None,
+        final_: true,
+        label,
+        run: Arc::new(move |client: Arc<Client>| {
+            let (chat, batch, reply_slot, state, label) = (chat.clone(), batch.clone(), reply_slot.clone(), state.clone(), log_label.clone());
+            Box::pin(async move {
+                loop {
+                    let (attempts, as_documents) = {
+                        let mut st = state.lock().unwrap();
+                        st.0 += 1;
+                        (st.0, st.2)
+                    };
+                    let reply_to = *reply_slot.lock().unwrap();
+                    let opts = SendOptions { reply_markup: None, reply_to, silent: true };
+                    let mut had_audio = false;
+                    let res = match &batch {
+                        Batch::Text(html) => client.send_message(&chat, html, &opts).await,
+                        Batch::Media(items) => {
+                            let mut uploads = Vec::new();
+                            for item in items {
+                                match tokio::fs::read(&item.path).await {
+                                    Ok(bytes) if !bytes.is_empty() => {
+                                        let as_ = if as_documents { MediaAs::Document } else { item.as_ };
+                                        had_audio |= as_ == MediaAs::Audio;
+                                        uploads.push(GroupItem { as_, filename: item.filename.clone(), mime: item.mime.clone(), bytes, caption: Some(item.caption.clone()) });
+                                    }
+                                    _ => log_info!("telegram", "{label}: a file of a card could not be read any more; left out"),
+                                }
+                            }
+                            match uploads.len() {
+                                0 => return Outcome::Done,
+                                1 => {
+                                    let u = uploads.pop().unwrap();
+                                    if u.as_ == MediaAs::Audio {
+                                        client.send_audio(&chat, u.bytes, &u.filename, &u.mime, u.caption.as_deref(), &opts).await
+                                    } else {
+                                        client.send_document(&chat, u.bytes, &u.filename, &u.mime, u.caption.as_deref(), &opts).await
+                                    }
+                                }
+                                _ => client.send_media_group(&chat, uploads, &opts).await,
+                            }
+                        }
+                    };
+                    match res {
+                        Ok(_) => return Outcome::Done,
+                        Err(f) if f.maybe_sent => {
+                            let again = std::mem::replace(&mut state.lock().unwrap().1, true);
+                            if again {
+                                return Outcome::Failed(format!("Telegram did not answer ({}); it may have arrived, so it is not sent again", f.description));
+                            }
+                            log_info!("telegram", "{label}: Telegram did not answer ({}); sending it once more in {}s, it may arrive twice", f.description, MAYBE_SENT_RESEND.as_secs());
+                            return Outcome::Retry { after: MAYBE_SENT_RESEND, why: f.description.clone() };
+                        }
+                        Err(f) if f.error_code == Some(400) && had_audio => {
+                            log_info!("telegram", "{label}: Telegram refused audio ({}); sending it as documents", f.description);
+                            state.lock().unwrap().2 = true;
+                        }
+                        Err(f) => return outcome_of(&Err(f), attempts),
+                    }
+                }
+            })
+        }),
+        on_dropped: None,
+    }
+}
+
+/// A card's file tasks, in the order they are queued (TS `cardFileSends`): one per group of the files
+/// that can go (`media::group_media`: audio together, everything else as documents, which reach the
+/// phone byte for byte), then one message naming those too large. A copy already pruned is left out.
+fn card_file_tasks(chat: &str, home: &std::path::Path, kind: &str, files: &[Value], reply_slot: Arc<Mutex<Option<i64>>>, linked: bool) -> Vec<Task> {
+    let total = files.len();
+    let mut items = Vec::new();
+    let mut refused: Vec<(&Value, &str)> = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let file_id = file["id"].as_str().unwrap_or_default();
+        if !crate::card_files::valid_id(file_id) {
+            continue;
+        }
+        let path = home.join("card-files").join(format!("{file_id}.bin"));
+        if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            continue;
+        }
+        let size = file["size"].as_u64().unwrap_or(0);
+        if size > TELEGRAM_UPLOAD_MAX_BYTES {
+            refused.push((file, if file["kind"] == "video" { NO_FFMPEG } else { TOO_LARGE }));
+            continue;
+        }
+        let audio = telegram_audio(&file_head(&path));
+        items.push(BatchItem {
+            as_: if audio.is_some() { MediaAs::Audio } else { MediaAs::Document },
+            filename: file["name"].as_str().unwrap_or("file").to_owned(),
+            mime: audio.map(str::to_owned).unwrap_or_else(|| file["mime"].as_str().unwrap_or("application/octet-stream").to_owned()),
+            caption: card_file_caption(file, index, total),
+            size,
+            path,
+        });
+    }
+    let label = format!("{kind} card files");
+    let mut tasks: Vec<Task> = group_media(items, |i| (i.as_, i.size))
+        .into_iter()
+        .map(|group| media_batch_task(chat, Batch::Media(group), label.clone(), reply_slot.clone()))
+        .collect();
+    if !refused.is_empty() {
+        tasks.push(media_batch_task(chat, Batch::Text(too_large_html(&refused, linked)), label, reply_slot));
+    }
+    tasks
 }
 
 impl Relay {
@@ -406,7 +571,7 @@ impl Relay {
         &self,
         chat: &str,
         card: &Value,
-        message_id: i64,
+        message_id: Option<i64>,
         html: String,
         rows: Vec<Value>,
         group: Option<String>,
@@ -442,7 +607,7 @@ impl Relay {
                 title,
                 since: card["createdAt"].as_i64().unwrap_or_else(now_ms),
                 urgent: kind == "urgent",
-                message_id: Some(message_id),
+                message_id,
                 still_waiting,
                 view: Arc::new(move || Some((view_html.clone(), view_rows.clone()))),
                 groups: group.into_iter().collect(),
@@ -458,16 +623,14 @@ impl Relay {
         };
         for card in open_cards() {
             let id = card["id"].as_str().unwrap_or_default();
-            let kind = card["kind"].as_str().unwrap_or_default();
-            if !waits_on_user(&card) || kind == "approval" || kind == "question" {
+            if !desk_listable(&card) || desk.has(chat, &mcard_desk_key(id)) {
                 continue;
             }
-            if desk.has(chat, &mcard_desk_key(id)) {
+            // A card held for the end of quiet hours has no message yet, and is listed all the same.
+            let message_id = self.store.refs(id).into_iter().find(|(c, _)| c == chat).map(|(_, m)| m);
+            if message_id.is_none() && card["outbound"] != "held" {
                 continue;
             }
-            let Some((_, message_id)) = self.store.refs(id).into_iter().find(|(c, _)| c == chat) else {
-                continue;
-            };
             let detail = (self.detail_of)(&card);
             let base = self.base_for(&card);
             let url = self.chat_link.as_ref().and_then(|f| f(&card));
@@ -698,7 +861,7 @@ impl Relay {
                 }
             }
             // A decision sent silently gets one reminder if it is still open later.
-            if was_silent && card_sent["kind"] == "needs_decision" {
+            if was_silent && REMINDED_KINDS.contains(&card_sent["kind"].as_str().unwrap_or_default()) {
                 if let Some(ref rem) = reminders_sent {
                     let raw_title = card_sent["title"].as_str().unwrap_or("");
                     let title = match &scrubber_sent {
@@ -840,89 +1003,7 @@ impl Relay {
                 self.home.as_ref(),
                 card["payload"]["files"].as_array().filter(|f| !f.is_empty()),
             ) {
-                let total = files.len();
-                for (index, file) in files.iter().enumerate() {
-                    let file_id = file["id"].as_str().unwrap_or_default().to_owned();
-                    if !crate::card_files::valid_id(&file_id) {
-                        continue;
-                    }
-                    let path = home.join("card-files").join(format!("{file_id}.bin"));
-                    let file_val = file.clone();
-                    let chat_f = chat.to_owned();
-                    let view_link = base.as_ref().map(|b| format!("{b}/card-file/{file_id}"));
-                    let url_f = url.clone();
-                    let reply_slot = card_msg_id.clone();
-                    let label = format!("{kind} card file");
-                    let state = Arc::new(Mutex::new((0u32, false)));
-                    let task = Task {
-                        key: None,
-                        final_: true,
-                        label: label.clone(),
-                        run: Arc::new(move |client: Arc<Client>| {
-                            let (path, file_val, chat_f, view_link, url_f, reply_slot, state) = (
-                                path.clone(),
-                                file_val.clone(),
-                                chat_f.clone(),
-                                view_link.clone(),
-                                url_f.clone(),
-                                reply_slot.clone(),
-                                state.clone(),
-                            );
-                            Box::pin(async move {
-                                let attempts = {
-                                    let mut st = state.lock().unwrap();
-                                    st.0 += 1;
-                                    st.0
-                                };
-                                let reply_to = *reply_slot.lock().unwrap();
-                                let send_opts = SendOptions { reply_markup: None, reply_to, silent: true };
-                                let size = file_val["size"].as_u64().unwrap_or(0);
-                                if !path.is_file() {
-                                    return Outcome::Done;
-                                }
-                                let res = if size > TELEGRAM_UPLOAD_MAX_BYTES {
-                                    let why = if file_val["kind"] == "video" {
-                                        "it is over Telegram's 50 MB limit for bots, and ffmpeg is not installed on the PPM host to make it smaller"
-                                    } else {
-                                        "it is over Telegram's 50 MB limit for bots"
-                                    };
-                                    let html = too_large_html(&file_val, why, url_f.as_deref(), view_link.as_deref());
-                                    client.send_message(&chat_f, &html, &send_opts).await
-                                } else {
-                                    let Ok(bytes) = tokio::fs::read(&path).await else {
-                                        return Outcome::Failed("the file could not be read".into());
-                                    };
-                                    let caption = card_file_caption(&file_val, index, total, view_link.as_deref());
-                                    let filename = file_val["name"].as_str().unwrap_or("file");
-                                    let mime = file_val["mime"].as_str().unwrap_or("application/octet-stream");
-                                    client
-                                        .send_document(&chat_f, bytes, filename, mime, Some(&caption), &send_opts)
-                                        .await
-                                };
-                                match &res {
-                                    Ok(_) => Outcome::Done,
-                                    Err(f) if f.maybe_sent => {
-                                        let again = {
-                                            let mut st = state.lock().unwrap();
-                                            let was = st.1;
-                                            st.1 = true;
-                                            was
-                                        };
-                                        if again {
-                                            Outcome::Failed(format!(
-                                                "Telegram did not answer ({}); it may have arrived, so it is not sent again",
-                                                f.description
-                                            ))
-                                        } else {
-                                            Outcome::Retry { after: MAYBE_SENT_RESEND, why: f.description.clone() }
-                                        }
-                                    }
-                                    Err(f) => outcome_of(&Err(f.clone()), attempts),
-                                }
-                            })
-                        }),
-                        on_dropped: None,
-                    };
+                for task in card_file_tasks(chat, home, &kind, files, card_msg_id.clone(), base.is_some()) {
                     self.queue.enqueue(chat, task);
                 }
             }
@@ -933,6 +1014,31 @@ impl Relay {
 impl Sink for Relay {
     fn ready(&self) -> bool {
         !(self.recipients)().is_empty()
+    }
+
+    /// A card waiting on the user that quiet hours hold back: listed on every reachable chat's desk now,
+    /// with its own buttons but no message of its own yet. An edit of the desk rings nothing; when the
+    /// window ends its message goes out and that entry replaces this one (same key).
+    fn list_held(&self, card: &Value) {
+        let Some(ref desk) = self.desk else { return };
+        if !desk_listable(card) {
+            return;
+        }
+        let id = card["id"].as_str().unwrap_or_default();
+        let detail = (self.detail_of)(card);
+        let base = self.base_for(card);
+        let url = self.chat_link.as_ref().and_then(|f| f(card));
+        let rewritten = self.rewrite_card.as_ref().map(|f| f(card));
+        let shown = rewritten.as_ref().unwrap_or(card);
+        let extras = self.task_extras.as_ref().and_then(|f| f(card));
+        for chat in (self.recipients)() {
+            // Already there: sent meanwhile (the window ended), or listed by a restore.
+            if desk.has(&chat, &mcard_desk_key(id)) || self.is_open.as_ref().is_some_and(|f| !f(id)) {
+                continue;
+            }
+            let (html, rows, _) = self.message(&chat, shown, detail, url.as_deref(), base.as_deref(), extras.as_ref());
+            self.put_on_desk(&chat, card, None, html, rows, Some(group_of(id, &chat)));
+        }
     }
 
     fn send(&self, cards: &[Value], header: Option<&str>) {
@@ -1198,7 +1304,7 @@ impl Deps for LiveDeps {
     }
 
     fn unsent_waiting(&self) -> Option<Result<Vec<Value>, String>> {
-        let clause = "c.outbound IN ('pending','skipped') AND c.status='open' AND c.kind IN ('approval','question') AND COALESCE(json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.queued'),0)=0 ORDER BY c.created_at, c.rowid";
+        let clause = "c.outbound IN ('pending','skipped') AND c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget') AND COALESCE(json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.queued'),0)=0 ORDER BY c.created_at, c.rowid";
         Some(open(&self.s).and_then(|db| cards_where(&db, clause).map_err(|e| e.to_string())))
     }
 
@@ -1483,10 +1589,11 @@ mod tests {
         assert_eq!(docs[0]["filename"], "notes.txt");
         assert_eq!(docs[0]["disable_notification"], true);
         assert!(docs[0]["reply_parameters"]["message_id"].as_i64().is_some());
-        assert!(docs[0]["caption"].as_str().unwrap().contains("notes.txt"));
-        assert!(docs[0]["caption"].as_str().unwrap().contains(&format!("/card-file/{fid}")));
-        assert!(msgs[1]["text"].as_str().unwrap().contains("huge.zip"));
-        assert!(msgs[1]["text"].as_str().unwrap().contains("too large to send here"));
+        // The caption names the file only: the card's own message carries the one link to PPM.
+        assert_eq!(docs[0]["caption"], "📎 <b>1/2.</b> notes.txt · 16 B");
+        let notice = msgs[1]["text"].as_str().unwrap();
+        assert!(notice.starts_with("⚠️ This file is too large to send here:\n• <b>huge.zip</b> (60.0 MB): it is over Telegram's 50 MB limit for bots"), "{notice}");
+        assert!(notice.ends_with("Tap its name on the card above to watch or download the original in PPM."), "{notice}");
         assert_eq!(msgs[1]["disable_notification"], true);
 
         // Title-only projects omit card file attachments.
@@ -1495,6 +1602,70 @@ mod tests {
         t.relay.send(&[card], None);
         t.relay.queue.when_idle().await;
         assert!(t.fake.sent("sendDocument").is_empty());
+    }
+
+    #[tokio::test]
+    async fn card_files_go_one_group_per_kind_and_refused_audio_goes_again_as_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let files_dir = dir.path().join("card-files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13];
+        png.extend(b"IHDR\0\0\x05\0\0\0\x0f\xa0");
+        let files: Vec<(String, &str, &str, Vec<u8>)> = vec![
+            ("01".repeat(16), "brief.pdf", "application/pdf", b"%PDF-1.7 brief".to_vec()),
+            ("02".repeat(16), "take-1.mp3", "application/octet-stream", b"ID3\x04\0 one".to_vec()),
+            ("03".repeat(16), "page.png", "image/png", png),
+            ("04".repeat(16), "take-2.mp3", "audio/mpeg", b"ID3\x04\0 two".to_vec()),
+        ];
+        let mut payload = Vec::new();
+        for (id, name, mime, bytes) in &files {
+            std::fs::write(files_dir.join(format!("{id}.bin")), bytes).unwrap();
+            payload.push(json!({"id": id, "name": name, "mime": mime, "kind": "other", "size": bytes.len(), "sha256": "0".repeat(64)}));
+        }
+        let mut r = rig(vec!["5"], Detail::Full);
+        r.relay.home = Some(dir.path().to_path_buf());
+        // The audio group is refused once (a format Telegram will not play): it goes again as documents.
+        r.fake.script("sendMediaGroup", Ok(json!({"ok": true, "result": [{"message_id": 900}, {"message_id": 901}]})));
+        r.fake.script("sendMediaGroup", crate::assistant::telegram::client::fake::refused(400, "Bad Request: wrong file type"));
+        let mut card = decision("c9");
+        card["payload"] = json!({"files": payload});
+        r.relay.send(&[card], None);
+        r.relay.queue.when_idle().await;
+
+        let groups = r.fake.sent("sendMediaGroup");
+        assert_eq!(groups.len(), 3, "documents, audio refused, audio again as documents");
+        let names = |g: &Value| g["files"].as_array().unwrap().iter().map(|f| f["filename"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let types = |g: &Value| g["media"].as_array().unwrap().iter().map(|m| m["type"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&groups[0]), ["brief.pdf", "page.png"], "a picture goes as a document, byte for byte");
+        assert_eq!(types(&groups[0]), ["document", "document"]);
+        assert_eq!(groups[0]["media"][1]["caption"], "📎 <b>3/4.</b> page.png · 24 B");
+        assert_eq!(names(&groups[1]), ["take-1.mp3", "take-2.mp3"]);
+        assert_eq!(types(&groups[1]), ["audio", "audio"]);
+        assert_eq!(groups[1]["files"][0]["mime"], "audio/mpeg", "the MIME type is read from the bytes");
+        assert_eq!(types(&groups[2]), ["document", "document"]);
+        for g in &groups {
+            assert_eq!(g["disable_notification"], true);
+            assert!(g["reply_parameters"]["message_id"].as_i64().is_some(), "the files answer the card's message");
+        }
+        assert!(r.fake.sent("sendDocument").is_empty() && r.fake.sent("sendAudio").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_single_audio_file_plays_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("card-files")).unwrap();
+        let id = "05".repeat(16);
+        std::fs::write(dir.path().join("card-files").join(format!("{id}.bin")), b"fLaC....").unwrap();
+        let mut r = rig(vec!["5"], Detail::Full);
+        r.relay.home = Some(dir.path().to_path_buf());
+        let mut card = decision("c10");
+        card["payload"] = json!({"files": [{"id": id, "name": "memo.flac", "mime": "application/octet-stream", "kind": "other", "size": 8, "sha256": "0".repeat(64)}]});
+        r.relay.send(&[card], None);
+        r.relay.queue.when_idle().await;
+        let audio = r.fake.sent("sendAudio");
+        assert_eq!(audio.len(), 1);
+        assert_eq!((audio[0]["filename"].as_str(), audio[0]["mime"].as_str()), (Some("memo.flac"), Some("audio/flac")));
+        assert_eq!(audio[0]["caption"], "📎 memo.flac · 8 B");
     }
 
     #[tokio::test]

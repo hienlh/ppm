@@ -449,6 +449,7 @@ pub(crate) fn codex_assistant_approval_answer(
     user_started: bool,
     project_roots: Vec<PathBuf>,
     places: Places,
+    granted_files: Vec<PathBuf>,
 ) -> CodexApprovalAnswer {
     codex_assistant_approval_answer_in(
         method,
@@ -458,6 +459,7 @@ pub(crate) fn codex_assistant_approval_answer(
         project_roots,
         places,
         InstallRoot::Discover,
+        granted_files,
     )
 }
 
@@ -469,6 +471,7 @@ pub(crate) fn codex_assistant_approval_answer_in(
     project_roots: Vec<PathBuf>,
     places: Places,
     install_root: InstallRoot,
+    granted_files: Vec<PathBuf>,
 ) -> CodexApprovalAnswer {
     if matches!(method, "item/fileChange/requestApproval" | "applyPatchApproval") {
         return if switches.act_on_own && user_started {
@@ -498,7 +501,7 @@ pub(crate) fn codex_assistant_approval_answer_in(
             reason: "the command is not wrapped in a shell PPM recognises".into(),
         };
     };
-    let ctx = PolicyContext { cwd: None, project_roots, places, install_root, platform: None };
+    let ctx = PolicyContext { granted_files, cwd: None, project_roots, places, install_root, platform: None };
     match judge_shell_script(unwrapped.shell, &unwrapped.script, &ctx) {
         ShellVerdict::Readonly(reason) => {
             let item_id = params
@@ -552,7 +555,7 @@ fn parse_cli_context(v: &Value) -> PolicyContext {
         Some(_) => InstallRoot::None,
     };
     let platform = v["platform"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-    PolicyContext {
+    PolicyContext { granted_files: Vec::new(),
         cwd,
         project_roots,
         places: Places { home, ppm_dir, backups, env },
@@ -624,7 +627,7 @@ pub(crate) fn run_judge_shell_cli() -> std::io::Result<()> {
                     user_started,
                     ctx.project_roots,
                     ctx.places,
-                    ctx.install_root,
+                    ctx.install_root, ctx.granted_files,
                 ) {
                     CodexApprovalAnswer::Accept { reason, .. } => json!({ "answer": "accept", "reason": reason }),
                     CodexApprovalAnswer::Decline { reason } => json!({ "answer": "decline", "reason": reason }),
@@ -659,7 +662,7 @@ mod tests {
             backups: vec![home.join(".ppm-backups")],
             env: HashMap::new(),
         };
-        let ctx = PolicyContext {
+        let ctx = PolicyContext { granted_files: Vec::new(),
             cwd: Some(home.join(".ppm/assistant")),
             project_roots: vec![proj.clone()],
             places,
@@ -812,7 +815,7 @@ mod tests {
                 ro,
                 true,
                 vec![proj.clone()],
-                ctx.places.clone(),
+                ctx.places.clone(), Vec::new(),
             ),
             CodexApprovalAnswer::Accept { item_id: Some(ref id), .. } if id == "it-1"
         ));
@@ -823,7 +826,7 @@ mod tests {
                 ro,
                 true,
                 vec![proj.clone()],
-                ctx.places.clone(),
+                ctx.places.clone(), Vec::new(),
             ),
             CodexApprovalAnswer::Decline { .. }
         ));
@@ -834,7 +837,7 @@ mod tests {
                 full,
                 true,
                 vec![proj.clone()],
-                ctx.places.clone(),
+                ctx.places.clone(), Vec::new(),
             ),
             CodexApprovalAnswer::Card { .. }
         ));
@@ -882,7 +885,7 @@ mod tests {
                             switches,
                             user_started,
                             vec![proj.clone()],
-                            ctx.places.clone(),
+                            ctx.places.clone(), Vec::new(),
                         );
                         assert!(
                             matches!(ans, CodexApprovalAnswer::Card { .. }),
@@ -918,7 +921,7 @@ mod tests {
             crate::assistant::tool_policy::discover_ppm_install_root_from_exe(Some(&sibling.join("ppm-server"))),
             None
         );
-        let ctx_cwd_repo_bin_outside = PolicyContext {
+        let ctx_cwd_repo_bin_outside = PolicyContext { granted_files: Vec::new(),
             cwd: Some(install.clone()),
             install_root: InstallRoot::Discover,
             ..ctx_base.clone()
@@ -939,11 +942,11 @@ mod tests {
                 true,
                 vec![proj.clone()],
                 ctx_base.places.clone(),
-                InstallRoot::Discover,
+                InstallRoot::Discover, Vec::new(),
             ),
             CodexApprovalAnswer::Card { .. }
         ));
-        let ctx_inst = PolicyContext {
+        let ctx_inst = PolicyContext { granted_files: Vec::new(),
             install_root: InstallRoot::Path(discovered.clone()),
             ..ctx_base.clone()
         };
@@ -965,7 +968,7 @@ mod tests {
                 true,
                 vec![proj.clone()],
                 ctx_base.places.clone(),
-                InstallRoot::Path(discovered.clone()),
+                InstallRoot::Path(discovered.clone()), Vec::new(),
             ),
             CodexApprovalAnswer::Accept { .. }
         ));
@@ -987,7 +990,7 @@ mod tests {
                 true,
                 vec![proj.clone()],
                 ctx_base.places.clone(),
-                InstallRoot::Path(discovered),
+                InstallRoot::Path(discovered), Vec::new(),
             ),
             CodexApprovalAnswer::Card { .. }
         ));
@@ -998,7 +1001,7 @@ mod tests {
         std::fs::write(ssh_inst.join("package.json"), r#"{"name":"@hienlh/ppm"}"#).unwrap();
         let ssh_file = ssh_inst.join("src/leak.txt");
         std::fs::write(&ssh_file, "secret\n").unwrap();
-        let ctx_ssh = PolicyContext {
+        let ctx_ssh = PolicyContext { granted_files: Vec::new(),
             install_root: InstallRoot::Path(ssh_inst.clone()),
             ..ctx_base.clone()
         };
@@ -1018,7 +1021,7 @@ mod tests {
                 true,
                 vec![proj.clone()],
                 ctx_base.places.clone(),
-                InstallRoot::Path(ssh_inst),
+                InstallRoot::Path(ssh_inst), Vec::new(),
             ),
             CodexApprovalAnswer::Card { .. }
         ));
@@ -1032,7 +1035,7 @@ mod tests {
         std::fs::write(&overlap_file, "nope\n").unwrap();
         let mut overlap_places = ctx_base.places.clone();
         overlap_places.ppm_dir = nested_ppm;
-        let ctx_overlap = PolicyContext {
+        let ctx_overlap = PolicyContext { granted_files: Vec::new(),
             places: overlap_places.clone(),
             install_root: InstallRoot::Path(overlap_inst.clone()),
             ..ctx_base
@@ -1053,7 +1056,7 @@ mod tests {
                 true,
                 vec![proj],
                 overlap_places,
-                InstallRoot::Path(overlap_inst),
+                InstallRoot::Path(overlap_inst), Vec::new(),
             ),
             CodexApprovalAnswer::Card { .. }
         ));

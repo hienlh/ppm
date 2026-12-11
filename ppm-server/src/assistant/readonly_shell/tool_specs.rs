@@ -2,7 +2,7 @@
 //! Exact port of `services/assistant/readonly-shell/readonly-tool-specs.ts` (pin `b22b8718`).
 use super::{
     argv::{flag_values, has_flag, parse_argv, FlagSpec, ValueKind},
-    judge_read_path, judge_read_paths, judge_working_directory, ShellVerdict,
+    judge_read_paths, judge_working_directory, ShellVerdict,
 };
 use crate::{
     assistant::tool_policy::PolicyContext,
@@ -194,7 +194,8 @@ pub(crate) fn judge_sqlite3_argv(args: &[String], ctx: &PolicyContext) -> ShellV
             return ShellVerdict::ask(format!("the SQL is not proven to only read: {reason}"));
         }
     }
-    judge_read_path(database, ctx, false)
+    // SQLite parses the database and runs its stored views: a file the user sent is not granted here.
+    super::judge_read_path_as(database, ctx, false, true)
 }
 
 pub(crate) fn judge_docker_argv(args: &[String], _ctx: &PolicyContext) -> ShellVerdict {

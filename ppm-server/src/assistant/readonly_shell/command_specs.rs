@@ -620,7 +620,8 @@ fn judge_simple(name: &str, spec: &SimpleSpec, args: &[String], ctx: &PolicyCont
             ShellVerdict::readonly("every part of the command only reads")
         }
     } else {
-        judge_read_paths(&paths, ctx, recursive)
+        // `file` runs libmagic over the contents: a file the user sent is not granted to it.
+        super::judge_read_paths_as(&paths, ctx, recursive, name == "file")
     }
 }
 

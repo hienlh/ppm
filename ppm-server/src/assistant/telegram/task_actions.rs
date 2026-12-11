@@ -852,6 +852,7 @@ mod tests {
             voice: Arc::new(NoVoice),
             cards: Arc::new(CardReplies::none()),
             scrubber: None,
+            uploads: None,
         });
         Rig { _dir: dir, server, inbound, fake, control, queue, now, created, approvals, lifecycle }
     }

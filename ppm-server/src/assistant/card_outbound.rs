@@ -27,6 +27,9 @@ pub trait Sink: Send + Sync {
     fn changed(&self, card: &Value);
     /// A card sent earlier has stood unanswered past the overdue limit: one more message, with a sound.
     fn overdue(&self, _card: &Value) {}
+    /// A card waiting on the user was held for the end of quiet hours: listed on the pinned desk now,
+    /// which an edit does without a sound, so it is not out of sight until the window ends.
+    fn list_held(&self, _card: &Value) {}
 }
 
 pub type Listener = Arc<dyn Fn(&Value, &str) + Send + Sync>;
@@ -140,6 +143,7 @@ impl CardOutbound {
         let end = if self.rings_now(card) { None } else { self.safe_quiet_end() };
         if let Some(end) = end {
             self.deps.set_outbound(id, "held", now);
+            self.list_held(card);
             if self.st.lock().unwrap().timer.is_none() {
                 self.schedule(end);
             }
@@ -194,7 +198,8 @@ impl CardOutbound {
     }
 
     fn on_changed(self: &Arc<Self>, card: &Value) {
-        let sent = self.outbound_of(card["id"].as_str().unwrap_or("")).as_deref() == Some("sent");
+        let outbound = self.outbound_of(card["id"].as_str().unwrap_or(""));
+        let sent = outbound.as_deref() == Some("sent");
         // Answered on the phone, then opened again because the words never arrived: the copy there has lost its buttons, so
         // the card goes out once more, saying why.
         if card["status"] == "open" && truthy(&card["answer"]["note"]) {
@@ -208,10 +213,21 @@ impl CardOutbound {
         if shown(&card["status"]) {
             return;
         }
-        if sent {
+        // A held card has no message to rewrite, but may be listed on the desk: it leaves there now.
+        if sent || outbound.as_deref() == Some("held") {
             if let Some(sink) = self.sink() {
                 sink.changed(card);
             }
+        }
+    }
+
+    /// Puts a held card waiting on the user on the pinned desk; a failure there never stops it being held.
+    fn list_held(&self, card: &Value) {
+        if !card["kind"].as_str().is_some_and(|k| super::card_store::WAITING_CARD_KINDS.contains(&k)) {
+            return;
+        }
+        if let Some(sink) = self.sink() {
+            sink.list_held(card);
         }
     }
 
@@ -240,7 +256,7 @@ impl CardOutbound {
         sink.send(&sendable, Some(&away_header(sendable.len())));
     }
 
-    /// Sends the open approvals and questions that never went out, now that a chat can be reached; in quiet hours they are
+    /// Sends the open cards waiting on the user that never went out, now that a chat can be reached; in quiet hours they are
     /// held for the window's end like any card made then. A chat may have become reachable (connected, bound): call again.
     pub fn catch_up(self: &Arc<Self>) {
         let Some(sink) = self.ready_sink() else { return };
@@ -256,6 +272,7 @@ impl CardOutbound {
         if let Some(end) = self.safe_quiet_end() {
             for row in &rows {
                 self.deps.set_outbound(row["id"].as_str().unwrap_or(""), "held", now);
+                self.list_held(&self.deps.to_card(row));
             }
             if self.st.lock().unwrap().timer.is_none() {
                 self.schedule(end);
@@ -396,7 +413,7 @@ mod card_outbound_trace {
                 .lock()
                 .unwrap()
                 .values()
-                .filter(|r| matches!(r["outbound"].as_str(), Some("pending" | "skipped")) && r["status"] == "open" && matches!(r["kind"].as_str(), Some("approval" | "question")) && !truthy(&r["payload"]["queued"]))
+                .filter(|r| matches!(r["outbound"].as_str(), Some("pending" | "skipped")) && r["status"] == "open" && r["kind"].as_str().is_some_and(|k| super::super::card_store::WAITING_CARD_KINDS.contains(&k)) && !truthy(&r["payload"]["queued"]))
                 .cloned()
                 .collect();
             rows.sort_by_key(|r| (r["createdAt"].as_i64(), r["order"].as_i64()));
@@ -433,6 +450,9 @@ mod card_outbound_trace {
         }
         fn overdue(&self, card: &Value) {
             self.0.calls.lock().unwrap().push(json!({"overdue":card["id"]}));
+        }
+        fn list_held(&self, card: &Value) {
+            self.0.calls.lock().unwrap().push(json!({"listHeld":card["id"]}));
         }
     }
 
@@ -559,4 +579,5 @@ mod card_outbound_trace {
     }
     scenario!(card_outbound_trace_gate, "gate");
     scenario!(card_outbound_trace_no_catch_up, "no-catch-up");
+    scenario!(card_outbound_trace_held_desk, "held-desk");
 }

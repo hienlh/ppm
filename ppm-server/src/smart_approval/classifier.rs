@@ -159,7 +159,7 @@ fn policy_context_for(
         ppm_dir: ppm,
         env: env_map,
     };
-    PolicyContext {
+    PolicyContext { granted_files: Vec::new(),
         cwd: Some(PathBuf::from(cwd.unwrap_or(project_root))),
         project_roots: vec![PathBuf::from(project_root)],
         places,

@@ -199,6 +199,8 @@ pub struct TaskWordsMessage {
     pub not_the_users: bool,
     pub has_photo: bool,
     pub voice: Option<Value>,
+    /// Files sent with the words, already saved by the bridge (`documents.rs`).
+    pub files: Vec<super::documents::SentFile>,
 }
 
 struct Armed {
@@ -293,14 +295,18 @@ impl TelegramTaskMessages {
             );
             return;
         }
-        if m.text.trim().is_empty() {
-            self.say(chat_id, "Only text goes to a task's chat. Write your message as text.", false);
+        if m.text.trim().is_empty() && m.files.is_empty() {
+            self.say(chat_id, "Only text and files go to a task's chat. Write your message as text.", false);
             return;
         }
         if live_prompt_id.is_some() {
             self.disarm(chat_id);
         }
         let (ok, html) = self.send_words(chat_id, &aim, &m).await;
+        // A file that did not reach the task's chat is named by nothing.
+        if !ok {
+            super::documents::discard_stored_files(&m.files, &super::documents::uploads_dir(&self.server.home));
+        }
         if m.has_photo && ok {
             self.say(chat_id, "The photo was not sent: only text goes to a task's chat.", false);
         }
@@ -586,6 +592,7 @@ impl TelegramTaskMessages {
             text: m.text.clone(),
             images: Vec::new(),
             voice: m.voice.clone(),
+            files: m.files.clone(),
             user_words: UserWords {
                 card_id: None,
                 channel: "telegram".into(),

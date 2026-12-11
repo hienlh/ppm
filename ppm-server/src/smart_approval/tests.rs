@@ -386,7 +386,7 @@ fn classifier_read_only_project_edits_agent_rules_pr_discussion_and_smart_shell(
 
     // Readonly shell smart policy: gh reads, git fetch, SMART_READS.
     std::fs::create_dir_all(PathBuf::from(&root).join(".git")).unwrap();
-    let pctx = PolicyContext {
+    let pctx = PolicyContext { granted_files: Vec::new(),
         cwd: Some(PathBuf::from(&root)),
         project_roots: vec![PathBuf::from(&root)],
         places: Places {

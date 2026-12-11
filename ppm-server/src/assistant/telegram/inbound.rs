@@ -16,6 +16,7 @@ use super::{
     cards_desk::{CardsDesk, DeskHeldReplies, DeskPress, DeskReplyInput, DeskReplyRoute},
     client::{Client, SendOptions},
     commands::{self, Ctx},
+    documents::{discard_stored_files, take_documents, with_sent_files, SentFile},
     photos::{fetch_photo, fetch_photos, Cap, DEFAULT_CAP},
     ports::{self, BoxFut, Delivery, Image, SendRequest},
     own_answers,
@@ -52,6 +53,12 @@ pub const CARD_ALBUM_DEBOUNCE_MS: u64 = 1200;
 pub const BACKLOG_PHOTO_ONLY_NOTE: &str = "A photo sent while PPM was off cannot answer a card. Send it again as a reply to the card.";
 /// Said beside the backlog question when such a reply also had words: only they are kept.
 pub const BACKLOG_PHOTO_DROPPED_NOTE: &str = "The photo sent with it while PPM was off is not kept; only the words can be sent. Send the photo again as a reply to the card if it matters.";
+/// As [`BACKLOG_PHOTO_ONLY_NOTE`], for a file: it is not downloaded.
+pub const BACKLOG_FILE_ONLY_NOTE: &str = "A file sent while PPM was off cannot answer a card. Send it again as a reply to the card.";
+/// As [`BACKLOG_PHOTO_DROPPED_NOTE`], for a file.
+pub const BACKLOG_FILE_DROPPED_NOTE: &str = "The file sent with it while PPM was off is not kept; only the words can be sent. Send the file again as a reply to the card if it matters.";
+/// What a message the bot can do nothing with is told.
+pub const UNREADABLE_MESSAGE_NOTE: &str = "I can read text, photos and files only.";
 const MAX_IMAGES: usize = 5;
 const MAX_PENDING_BACKLOG: usize = 50;
 const MAX_REFUSALS: usize = 1000;
@@ -89,6 +96,7 @@ struct Pending {
     chat_id: String,
     text: String,
     images: Vec<Image>,
+    files: Vec<SentFile>,
     card: Option<CardReplyMessage>,
     quote: Option<TelegramQuote>,
 }
@@ -147,6 +155,8 @@ pub struct Deps {
     pub scrubber: Option<crate::vault::scrubber::TurnSecretScrubber>,
     /// `/team` (the agent org chart deck).
     pub team: Option<Arc<TelegramTeam>>,
+    /// PPM's uploads folder, where a file sent "as a file" is saved (`documents.rs`); none: files are not taken.
+    pub uploads: Option<std::path::PathBuf>,
 }
 
 pub struct Inbound {
@@ -173,6 +183,8 @@ struct CardAnswerOutcome {
     text: String,
     images: Vec<Image>,
     photos_tried: bool,
+    files: Vec<SentFile>,
+    files_tried: bool,
 }
 
 /// Who a forwarded message came from; None when the sender wrote it.
@@ -334,9 +346,9 @@ impl Inbound {
     /// Sends a bundle as one message, the voice part (if any) last, and confirms its updates.
     /// A voice that answers a card or a task goes there instead (`answer_with_voice`).
     pub(super) async fn deliver_bundle(self: &Arc<Self>, chat: &str, bundle: &Bundle, voice: Option<VoicePart>) {
-        let (mut parts, images, words, quote) = {
+        let (mut parts, images, files, words, quote) = {
             let b = bundle.lock().unwrap();
-            (b.parts.clone(), b.images.clone(), b.words.clone(), b.quote.clone())
+            (b.parts.clone(), b.images.clone(), b.files.clone(), b.words.clone(), b.quote.clone())
         };
         if let (Some(aim), Some(v)) = (words, voice.as_ref()) {
             self.answer_with_voice(chat, &aim, v, quote).await;
@@ -349,8 +361,8 @@ impl Inbound {
         if !images.is_empty() {
             self.photo_sent_at.lock().unwrap().insert(chat.to_owned(), self.now());
         }
-        if !parts.is_empty() || !images.is_empty() {
-            self.deliver(chat, parts.join("\n\n"), images, quote).await;
+        if !parts.is_empty() || !images.is_empty() || !files.is_empty() {
+            self.deliver(chat, parts.join("\n\n"), images, quote, files).await;
         }
         self.confirm(bundle);
     }
@@ -401,6 +413,7 @@ impl Inbound {
                     message_id: Some(aim.message_id),
                     not_the_users: false,
                     voice: Some(json!({"path": voice.path, "durationSec": voice.duration_sec})),
+                    files: Vec::new(),
                 };
                 let me = self.clone();
                 let chat_s = chat.to_owned();
@@ -434,6 +447,7 @@ impl Inbound {
                             not_the_users: false,
                             has_photo: false,
                             voice: Some(json!({"path": voice.path, "durationSec": voice.duration_sec})),
+                            files: Vec::new(),
                         },
                         task_aim,
                     )
@@ -441,7 +455,7 @@ impl Inbound {
                 return;
             }
         }
-        self.deliver(chat, encode_voice_part(voice), vec![], quote).await;
+        self.deliver(chat, encode_voice_part(voice), vec![], quote, vec![]).await;
     }
 
     pub fn dispatch(self: &Arc<Self>, update: Value) {
@@ -553,6 +567,8 @@ impl Inbound {
             }
         };
         if let Some(bundle) = gathered {
+            let files = std::mem::take(&mut bundle.lock().unwrap().files);
+            self.discard(&files);
             self.confirm(&bundle);
         }
         if let Some(album) = album {
@@ -560,7 +576,13 @@ impl Inbound {
                 (self.deps.delivered)(id);
             }
         }
-        self.backlog.lock().unwrap().retain(|(_, p)| p.chat_id != chat);
+        let dropped: Vec<SentFile> = {
+            let mut all = self.backlog.lock().unwrap();
+            let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|(_, p)| p.chat_id == chat);
+            *all = kept;
+            gone.into_iter().flat_map(|(_, p)| p.files).collect()
+        };
+        self.discard(&dropped);
         self.forget_refusals(chat);
         self.photo_sent_at.lock().unwrap().remove(chat);
         self.voice.forget_chat(chat);
@@ -639,6 +661,19 @@ impl Inbound {
 
     /// True when the update was gathered (its delivery is reported on flush).
     async fn message(self: &Arc<Self>, chat: &str, m: &Value, update_id: i64) -> bool {
+        // Telegram also fills `document` for a GIF (`animation`), a video or a sticker, for older clients: those are not
+        // files the user attached, and stay as they were before files were read.
+        let without_document;
+        let m = if m["document"].is_object() && ["animation", "video", "sticker", "voice", "audio"].iter().any(|k| m[*k].is_object()) {
+            let mut copy = m.clone();
+            if let Some(o) = copy.as_object_mut() {
+                o.remove("document");
+            }
+            without_document = copy;
+            &without_document
+        } else {
+            m
+        };
         let text = m["text"].as_str().or(m["caption"].as_str()).unwrap_or("");
         // A tapped connect link connects the chat itself, so it comes before the access check.
         if text.starts_with("/start") && self.deps.backend.connect(&self.deps.token, m).await {
@@ -730,12 +765,14 @@ impl Inbound {
         }
 
         let has_photo = m["photo"].as_array().is_some_and(|p| !p.is_empty());
+        let has_document = m["document"].is_object();
         // An answer in the user's own words to a chat's question card: a reply to it, or the message after its ✏️ Other. One
         // sent while PPM was off is not: it goes on and is asked about below.
         if (self.deps.now_ms)() - m["date"].as_i64().unwrap_or(0) * 1000 <= BACKLOG_AGE_MS {
             let said = self.deps.approvals.typed(
                 chat,
-                &TypedMessage { text: text.to_owned(), reply_to_message_id: m["reply_to_message"]["message_id"].as_i64(), not_the_users: from.is_some(), has_photo },
+                // A file goes on with its words, as a photo does: neither is a typed answer.
+                &TypedMessage { text: text.to_owned(), reply_to_message_id: m["reply_to_message"]["message_id"].as_i64(), not_the_users: from.is_some(), has_photo: has_photo || has_document },
             ).await;
             if let Some(said) = said {
                 self.flush(chat).await;
@@ -748,10 +785,12 @@ impl Inbound {
         let recent = (self.deps.now_ms)() - m["date"].as_i64().unwrap_or(0) * 1000 <= BACKLOG_AGE_MS;
         let replied = m["reply_to_message"]["message_id"].as_i64();
         let mut prefetched: Option<Option<Image>> = None;
+        // Likewise the files: fetched and the user told once, whatever path the message ends on.
+        let mut prefetched_files: Option<Vec<SentFile>> = None;
         if let Some(replied) = replied {
             if self.deps.cards.is_card_message(chat, replied).await {
                 self.flush(chat).await;
-                if has_photo {
+                if has_photo || has_document {
                     if let Some(group_id) = m["media_group_id"].as_str().filter(|s| !s.is_empty()) {
                         // The first photo of an album: the rest arrive as updates of their own, and the reply goes
                         // once with all of them.
@@ -779,6 +818,9 @@ impl Inbound {
                 if answered.photos_tried {
                     prefetched = Some(answered.images.into_iter().next());
                 }
+                if answered.files_tried {
+                    prefetched_files = Some(answered.files);
+                }
             }
         }
         // A reply to a task card, or the message after "Message about this task" (or "Ask manager"),
@@ -788,6 +830,16 @@ impl Inbound {
             if let Some(tb) = &self.deps.tasks {
                 if let Some(aim) = tb.messages.wants(chat, replied) {
                     self.flush(chat).await;
+                    let not_the_users = from.is_some() || m["via_bot"].is_object();
+                    // Someone else's file is refused with its words, so it is not downloaded first.
+                    let files = if not_the_users {
+                        Vec::new()
+                    } else {
+                        match prefetched_files.take() {
+                            Some(f) => f,
+                            None => self.documents_of(chat, std::slice::from_ref(m)).await,
+                        }
+                    };
                     tb.messages
                         .take(
                             chat,
@@ -795,9 +847,10 @@ impl Inbound {
                                 text: text.to_owned(),
                                 message_id: m["message_id"].as_i64().unwrap_or(0),
                                 reply_to_message_id: replied,
-                                not_the_users: from.is_some() || m["via_bot"].is_object(),
+                                not_the_users,
                                 has_photo,
                                 voice: None,
+                                files,
                             },
                             aim,
                         )
@@ -815,13 +868,18 @@ impl Inbound {
                 Err(reason) => self.reply(chat, format!("⚠️ {}", escape_html(&reason)), None),
             }
         }
+        let files = match prefetched_files {
+            Some(f) => f,
+            None => self.documents_of(chat, std::slice::from_ref(m)).await,
+        };
         let part = match &from {
             Some(f) => wrap_forwarded(f, text),
             None => text.to_owned(),
         };
-        if part.trim().is_empty() && image.is_none() {
-            if !has_photo {
-                self.reply(chat, "I can read text and photos only.".into(), None);
+        if part.trim().is_empty() && image.is_none() && files.is_empty() {
+            // A photo or a file that could not be fetched was already explained.
+            if !has_photo && !has_document {
+                self.reply(chat, UNREADABLE_MESSAGE_NOTE.into(), None);
             }
             return false;
         }
@@ -829,7 +887,7 @@ impl Inbound {
         let date = m["date"].as_i64().unwrap_or(0);
         if (self.deps.now_ms)() - date * 1000 > BACKLOG_AGE_MS {
             self.flush(chat).await;
-            self.ask_about_backlog(chat, date, part, image.into_iter().collect(), update_id, None, quote);
+            self.ask_about_backlog(chat, date, part, image.into_iter().collect(), update_id, None, quote, files);
             return false;
         }
         // A burst answers at most one message: a reply to another one sends what was gathered first.
@@ -857,6 +915,7 @@ impl Inbound {
                 g.parts.push(part);
             }
             g.images.extend(image);
+            g.files.extend(files);
             if g.quote.is_none() {
                 g.quote = quote;
             }
@@ -924,14 +983,21 @@ impl Inbound {
             .iter()
             .filter_map(|m| m["photo"].as_array().filter(|p| !p.is_empty()).cloned())
             .collect();
+        let documents: Vec<Value> = messages.iter().filter(|m| m["document"].is_object()).cloned().collect();
         let date = first["date"].as_i64().unwrap_or(0);
         if (self.deps.now_ms)() - date * 1000 > BACKLOG_AGE_MS {
-            if !photos.is_empty() && text.trim().is_empty() {
-                self.reply(chat, BACKLOG_PHOTO_ONLY_NOTE.into(), None);
-                return CardAnswerOutcome { handled: true, text, images: vec![], photos_tried: false };
+            // A backlog reply is asked about with its words only: its photos are not held for hours, and its files are
+            // not downloaded for a reply that may never be sent.
+            let none = |text: String| CardAnswerOutcome { handled: true, text, images: vec![], photos_tried: false, files: vec![], files_tried: false };
+            if (!photos.is_empty() || !documents.is_empty()) && text.trim().is_empty() {
+                self.reply(chat, if photos.is_empty() { BACKLOG_FILE_ONLY_NOTE } else { BACKLOG_PHOTO_ONLY_NOTE }.into(), None);
+                return none(text);
             }
             if !photos.is_empty() {
                 self.reply(chat, BACKLOG_PHOTO_DROPPED_NOTE.into(), None);
+            }
+            if !documents.is_empty() {
+                self.reply(chat, BACKLOG_FILE_DROPPED_NOTE.into(), None);
             }
             let backlog_text = match &from {
                 Some(f) => wrap_forwarded(f, &text),
@@ -944,11 +1010,12 @@ impl Inbound {
                 message_id: first["message_id"].as_i64(),
                 not_the_users,
                 voice: None,
+                files: vec![],
             };
             // Quoted too: when Run comes, the card may no longer take replies and the words go to the Assistant.
             let quote = self.quote_of(chat, first).await;
-            self.ask_about_backlog(chat, date, backlog_text, vec![], update_id, Some(card), quote);
-            return CardAnswerOutcome { handled: true, text, images: vec![], photos_tried: false };
+            self.ask_about_backlog(chat, date, backlog_text, vec![], update_id, Some(card), quote, vec![]);
+            return none(text);
         }
         let mut images: Vec<Image> = vec![];
         let mut card_images: Vec<Value> = vec![];
@@ -964,13 +1031,21 @@ impl Inbound {
             if fetched.dropped > 0 {
                 self.reply(chat, format!("Only the first {MAX_IMAGES} photos were sent."), None);
             }
-            if text.trim().is_empty() && fetched.images.is_empty() {
-                return CardAnswerOutcome { handled: true, text, images: vec![], photos_tried };
-            }
             for img in fetched.images {
                 card_images.push(json!({"data": img.data, "mediaType": img.media_type}));
                 images.push(img);
             }
+        }
+        // A forwarded file is refused along with its words, so it is not downloaded first either.
+        let mut files = vec![];
+        let mut files_tried = false;
+        if !documents.is_empty() && !not_the_users {
+            files = self.documents_of(chat, &documents).await;
+            files_tried = true;
+        }
+        // Nothing left to send: the user was told why, and an empty reply is never sent.
+        if (photos_tried || files_tried) && text.trim().is_empty() && images.is_empty() && files.is_empty() {
+            return CardAnswerOutcome { handled: true, text, images, photos_tried, files, files_tried };
         }
         let reply = CardReplyMessage {
             text: text.clone(),
@@ -979,9 +1054,10 @@ impl Inbound {
             message_id: first["message_id"].as_i64(),
             not_the_users,
             voice: None,
+            files: files.clone(),
         };
         let handled = self.send_card_reply(chat, reply).await;
-        CardAnswerOutcome { handled, text, images, photos_tried }
+        CardAnswerOutcome { handled, text, images, photos_tried, files, files_tried }
     }
 
     fn arm_album(self: &Arc<Self>, chat: &str, album_id: u64) {
@@ -1023,7 +1099,7 @@ impl Inbound {
         let answered = self.answer_card_messages(chat, &messages, album.reply_to, first_update).await;
         if !answered.handled {
             let quote = self.quote_of(chat, &messages[0]).await;
-            self.deliver(chat, answered.text, answered.images, quote).await;
+            self.deliver(chat, answered.text, answered.images, quote, answered.files).await;
         }
         for id in album.update_ids {
             (self.deps.delivered)(id);
@@ -1178,9 +1254,37 @@ impl Inbound {
         self.reply(chat, voice_off_html(ready), markup);
     }
 
-    async fn deliver(&self, chat: &str, text: String, mut images: Vec<Image>, quote: Option<TelegramQuote>) {
+    /// Removes saved files nothing will refer to: a message that was not sent, a backlog message skipped.
+    fn discard(&self, files: &[SentFile]) {
+        if let Some(dir) = &self.deps.uploads {
+            discard_stored_files(files, dir);
+        }
+    }
+
+    /// The files of these messages, fetched and saved; the user is told about each.
+    async fn documents_of(&self, chat: &str, messages: &[Value]) -> Vec<SentFile> {
+        if !messages.iter().any(|m| m["document"].is_object()) {
+            return Vec::new();
+        }
+        let Some(dir) = &self.deps.uploads else {
+            self.reply(chat, UNREADABLE_MESSAGE_NOTE.into(), None);
+            return Vec::new();
+        };
+        take_documents(&self.deps.client, messages, dir, &|html| self.reply(chat, html, None)).await
+    }
+
+    async fn deliver(&self, chat: &str, text: String, images: Vec<Image>, quote: Option<TelegramQuote>, files: Vec<SentFile>) {
+        let sent = self.deliver_inner(chat, text, images, quote, &files).await;
+        // Named by no message: a file that did not go out is not kept.
+        if !sent {
+            self.discard(&files);
+        }
+    }
+
+    async fn deliver_inner(&self, chat: &str, text: String, mut images: Vec<Image>, quote: Option<TelegramQuote>, files: &[SentFile]) -> bool {
         let Some(ports) = ports::get() else {
-            return self.reply(chat, "⚠️ PPM's chat service is not running.".into(), None);
+            self.reply(chat, "⚠️ PPM's chat service is not running.".into(), None);
+            return false;
         };
         if images.len() > MAX_IMAGES {
             self.reply(chat, format!("Only the first {MAX_IMAGES} photos were sent."), None);
@@ -1188,7 +1292,10 @@ impl Inbound {
         }
         let bound = match self.deps.backend.ensure_bound(chat).await {
             Ok(b) => b,
-            Err(e) => return self.reply(chat, format!("⚠️ {}", escape_html(&e)), None),
+            Err(e) => {
+                self.reply(chat, format!("⚠️ {}", escape_html(&e)), None);
+                return false;
+            }
         };
         let reply_to = quote
             .as_ref()
@@ -1197,16 +1304,21 @@ impl Inbound {
             .control
             .send_user_message(SendRequest {
                 session_id: bound.session_id,
-                text,
+                // The files lead the message, in the composer's marker, so the chat draws them as attachments.
+                text: with_sent_files(&text, files),
                 origin: "telegram",
                 provider_id: bound.provider_id,
                 images,
                 reply_to,
+                files: files.iter().map(|f| std::path::PathBuf::from(&f.path)).collect(),
             })
             .await;
         match sent {
-            Ok(Delivery::Inserted | Delivery::Queued | Delivery::Started) => {}
-            Err(e) => self.reply(chat, format!("⚠️ Not sent: {}", escape_html(&e)), None),
+            Ok(Delivery::Inserted | Delivery::Queued | Delivery::Started) => true,
+            Err(e) => {
+                self.reply(chat, format!("⚠️ Not sent: {}", escape_html(&e)), None);
+                false
+            }
         }
     }
 
@@ -1219,15 +1331,19 @@ impl Inbound {
         update_id: i64,
         card: Option<CardReplyMessage>,
         quote: Option<TelegramQuote>,
+        files: Vec<SentFile>,
     ) {
         let pending_id = format!("{chat}:{update_id}");
-        {
+        let dropped: Vec<SentFile> = {
             let mut all = self.backlog.lock().unwrap();
+            let mut dropped = Vec::new();
             while all.len() >= MAX_PENDING_BACKLOG {
-                all.remove(0);
+                dropped.extend(all.remove(0).1.files);
             }
-            all.push((pending_id.clone(), Pending { chat_id: chat.to_owned(), text: text.clone(), images, card, quote }));
-        }
+            all.push((pending_id.clone(), Pending { chat_id: chat.to_owned(), text: text.clone(), images, files, card, quote }));
+            dropped
+        };
+        self.discard(&dropped);
         let group = format!("backlog:{pending_id}");
         let button = |label: &str, run: bool| json!({"text":label,"callback_data":self.deps.codes.mint(chat, &group, Action::Backlog { pending_id: pending_id.clone(), run })});
         let markup = json!({"inline_keyboard":[[button("Run", true), button("Skip", false)]]});
@@ -1397,13 +1513,20 @@ impl Inbound {
                 };
                 let toast = if pending.is_none() { "This button is no longer valid." } else if run { "Sending it now." } else { "Skipped." };
                 let _ = client.answer_callback_query(id, Some(toast)).await;
-                if let (Some(p), true) = (pending, run) {
-                    if let Some(card) = p.card {
-                        if self.send_card_reply(chat, card).await {
-                            return;
+                match (pending, run) {
+                    (Some(p), true) => {
+                        // A reply to a card that waited while PPM was off still answers that card.
+                        if let Some(card) = p.card {
+                            if self.send_card_reply(chat, card).await {
+                                self.discard(&p.files);
+                                return;
+                            }
                         }
+                        self.deliver(chat, p.text, p.images, p.quote, p.files).await;
                     }
-                    self.deliver(chat, p.text, p.images, p.quote).await;
+                    // Skipped: its files are named by nothing and go.
+                    (Some(p), false) => self.discard(&p.files),
+                    (None, _) => {}
                 }
             }
         }
@@ -1541,6 +1664,8 @@ pub mod tests {
         pub cancelled: Mutex<Vec<String>>,
         /// Approvals answered through `answer_approval`: session, request, the answer.
         pub answered: Mutex<Vec<(String, String, Value)>>,
+        /// When set, every message is refused with this error.
+        pub refuse: Mutex<Option<String>>,
     }
     impl ChatControl for FakeControl {
         fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, _: &'static str) -> BoxFut<Option<String>> {
@@ -1548,6 +1673,9 @@ pub mod tests {
             Box::pin(async { Some("answered".into()) })
         }
         fn send_user_message(&self, r: SendRequest) -> BoxFut<Result<Delivery, String>> {
+            if let Some(e) = self.refuse.lock().unwrap().clone() {
+                return Box::pin(async move { Err(e) });
+            }
             self.images.lock().unwrap().push(r.images);
             self.replies.lock().unwrap().push(r.reply_to);
             self.sent.lock().unwrap().push((r.session_id, r.text, r.origin));
@@ -1570,6 +1698,8 @@ pub mod tests {
         pub delivered: Arc<Mutex<Vec<i64>>>,
         pub now: Arc<AtomicI64>,
         pub queue: SendQueue,
+        /// The uploads folder the bridge saves files in; removed with the rig.
+        pub uploads: tempfile::TempDir,
     }
 
     pub fn rig() -> Rig {
@@ -1581,6 +1711,11 @@ pub mod tests {
     }
 
     pub fn rig_full(voice: Arc<dyn VoiceDeps>, cards: Arc<CardReplies>) -> Rig {
+        rig_in(voice, cards, tempfile::tempdir().unwrap())
+    }
+
+    /// A rig whose bridge saves files in `uploads` (where its card replies may also remove them).
+    pub fn rig_in(voice: Arc<dyn VoiceDeps>, cards: Arc<CardReplies>, uploads: tempfile::TempDir) -> Rig {
         let fake = Fake::new();
         let backend = Arc::new(FakeBackend { allowed_user: Mutex::new(Some(5)), ..Default::default() });
         let control = Arc::new(FakeControl::default());
@@ -1616,8 +1751,9 @@ pub mod tests {
             tasks: None,
             scrubber: None,
             team: None,
+            uploads: Some(uploads.path().to_path_buf()),
         });
-        Rig { inbound, fake, backend, control, delivered, now, queue }
+        Rig { inbound, fake, backend, control, delivered, now, queue, uploads }
     }
 
     impl Rig {
@@ -1996,6 +2132,7 @@ pub mod tests {
             voice: Arc::new(super::super::voice::NoVoice),
             cards: Arc::new(CardReplies::none()),
             scrubber: None,
+            uploads: None,
         });
 
         approvals.shown(
@@ -2111,6 +2248,7 @@ pub mod tests {
             voice: Arc::new(super::super::voice::NoVoice),
             cards: Arc::new(CardReplies::new(Box::new(SharedActions(actions.clone())))),
             scrubber: None,
+            uploads: None,
         });
 
         // Send 6 album photos replying to card message 77 (first two out of message_id order).
@@ -2279,6 +2417,7 @@ pub mod tests {
             voice: Arc::new(super::super::voice::NoVoice),
             cards: Arc::new(CardReplies::new(Box::new(VanishingCardActions { present: present.clone() }))),
             scrubber: None,
+            uploads: None,
         });
 
         let replied_card_msg = json!({
@@ -2326,5 +2465,166 @@ pub mod tests {
         let q = replies[0].as_ref().expect("fallback delivery must include quoteOf(first)");
         assert_eq!(q.message_id, "telegram-outside:5:77");
         assert!(q.quote.contains("Manager card text before vanishing"), "unexpected quote: {}", q.quote);
+    }
+
+    /// A message carrying a document, as Telegram sends one "as a file".
+    fn document(r: &Rig, update_id: i64, caption: &str, doc: Value) -> Value {
+        let mut u = r.text(update_id, "");
+        let m = u["message"].as_object_mut().unwrap();
+        m.remove("text");
+        if !caption.is_empty() {
+            m.insert("caption".into(), json!(caption));
+        }
+        m.insert("document".into(), doc);
+        u
+    }
+
+    fn saved_files(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_document_is_saved_named_in_the_message_as_data_and_acknowledged() {
+        let _g = PORTS_LOCK.lock().await;
+        let r = rig();
+        r.fake.add_file("d1", "documents/file_1.pdf", b"%PDF-1.4 contract");
+        r.inbound.dispatch(document(&r, 1, "Xem giúp anh", json!({"file_id":"d1","file_name":"Dev Contract.pdf","mime_type":"application/pdf","file_size":17})));
+        r.settle().await;
+        let names = saved_files(r.uploads.path());
+        assert_eq!(names.len(), 1);
+        assert!(regex::Regex::new(r"^[0-9a-f]{8}-tg-Dev_Contract\.pdf$").unwrap().is_match(&names[0]), "{names:?}");
+        let path = r.uploads.path().join(&names[0]);
+        let sent = r.control.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.starts_with(&format!("[Attached file: {}]\n\n(The user sent this file from Telegram: \"Dev Contract.pdf\" (PDF document, 17 B).", path.display())), "{}", sent[0].1);
+        assert!(sent[0].1.ends_with("\n\nXem giúp anh"));
+        assert_eq!(r.fake.texts(), ["📎 Received file <b>Dev Contract.pdf</b>."]);
+        assert_eq!(*r.delivered.lock().unwrap(), [1]);
+    }
+
+    #[tokio::test]
+    async fn a_document_over_20_mb_is_refused_unfetched_and_the_words_still_go() {
+        let _g = PORTS_LOCK.lock().await;
+        let r = rig();
+        r.inbound.dispatch(document(&r, 1, "", json!({"file_id":"big","file_name":"big.pdf","file_size":21 * 1024 * 1024})));
+        r.inbound.dispatch(document(&r, 2, "read this", json!({"file_id":"gone","file_name":"gone.pdf"})));
+        r.settle().await;
+        assert_eq!(r.fake.sent("getFile").len(), 1, "the large one was never asked for");
+        let t = r.fake.texts();
+        assert!(t[0].starts_with("⚠️ “big.pdf” was not received: it is larger than 20 MB"), "{t:?}");
+        assert_eq!(t[1], "⚠️ Telegram did not hand over “gone.pdf”.");
+        let sent = r.control.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, "read this");
+        assert!(saved_files(r.uploads.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_gif_or_video_telegram_also_files_as_a_document_is_not_taken_as_a_file() {
+        let _g = PORTS_LOCK.lock().await;
+        let r = rig();
+        r.fake.add_file("a1", "animations/a.mp4", b"\0\0\0 ftypmp4");
+        let mut gif = document(&r, 1, "", json!({"file_id":"a1","file_name":"a.mp4"}));
+        gif["message"]["animation"] = json!({"file_id":"a1"});
+        r.inbound.dispatch(gif);
+        r.settle().await;
+        assert!(r.fake.sent("getFile").is_empty());
+        assert_eq!(r.fake.texts(), [UNREADABLE_MESSAGE_NOTE]);
+        assert!(r.control.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_document_is_deleted_again_when_its_message_cannot_be_sent_or_is_skipped() {
+        let _g = PORTS_LOCK.lock().await;
+        let r = rig();
+        r.fake.add_file("d1", "documents/a.txt", b"notes");
+        *r.control.refuse.lock().unwrap() = Some("busy".into());
+        r.inbound.dispatch(document(&r, 1, "", json!({"file_id":"d1","file_name":"a.txt"})));
+        r.settle().await;
+        assert!(r.fake.texts().last().unwrap().starts_with("⚠️ Not sent: busy"));
+        assert!(saved_files(r.uploads.path()).is_empty(), "a file no message names is removed");
+        *r.control.refuse.lock().unwrap() = None;
+        // Sent while PPM was off: saved, asked about, then removed when skipped.
+        let mut old = document(&r, 2, "old notes", json!({"file_id":"d1","file_name":"a.txt"}));
+        old["message"]["date"] = json!(r.now.load(Ordering::Relaxed) / 1000 - 3600);
+        r.inbound.dispatch(old);
+        r.settle().await;
+        assert_eq!(saved_files(r.uploads.path()).len(), 1);
+        let asked = r.fake.sent("sendMessage").pop().unwrap();
+        let skip = asked["reply_markup"]["inline_keyboard"][0][1]["callback_data"].as_str().unwrap().to_owned();
+        r.inbound.dispatch(json!({"update_id":3,"callback_query":{"id":"q","data":skip,"from":{"id":5},"message":{"message_id":9,"chat":{"id":5,"type":"private"}}}}));
+        r.settle().await;
+        assert!(saved_files(r.uploads.path()).is_empty());
+        assert!(r.control.sent.lock().unwrap().is_empty());
+    }
+
+    /// One card shown as message 77 whose replies are recorded, then accepted or refused.
+    struct FileCard {
+        log: Mutex<Vec<Value>>,
+        refuse: bool,
+    }
+    impl super::super::card_replies::Actions for FileCard {
+        fn find(&self, chat: &str, message_id: i64) -> BoxFut<Option<Value>> {
+            let hit = chat == "5" && message_id == 77;
+            Box::pin(async move { hit.then(|| json!({"id":"c1","status":"open"})) })
+        }
+        fn get(&self, _: &str) -> BoxFut<Option<Value>> {
+            Box::pin(async { Some(json!({"id":"c1","status":"open"})) })
+        }
+        fn ok(&self, _: &str, _: Value, _: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> {
+            unreachable!()
+        }
+        fn choose(&self, _: &str, _: Value, _: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> {
+            unreachable!()
+        }
+        fn reply(&self, _: &str, body: Value, _: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> {
+            self.log.lock().unwrap().push(body);
+            let refuse = self.refuse;
+            Box::pin(async move {
+                if refuse {
+                    Err(crate::assistant::card_actions::Fail { status: 400, error: "files are not accepted here".into(), card: None, question: None })
+                } else {
+                    Ok(crate::assistant::card_actions::Sent { card: json!({}), to: "manager", project_name: Some("ppm".into()) })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_document_replying_to_a_card_goes_to_the_card_and_is_deleted_if_the_card_refuses_it() {
+        let _g = PORTS_LOCK.lock().await;
+        for refuse in [false, true] {
+            struct Shared(Arc<FileCard>);
+            impl super::super::card_replies::Actions for Shared {
+                fn find(&self, c: &str, m: i64) -> BoxFut<Option<Value>> { self.0.find(c, m) }
+                fn get(&self, id: &str) -> BoxFut<Option<Value>> { self.0.get(id) }
+                fn ok(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> { self.0.ok(id, b, a) }
+                fn choose(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> { self.0.choose(id, b, a) }
+                fn reply(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> { self.0.reply(id, b, a) }
+            }
+            let card = Arc::new(FileCard { log: Mutex::default(), refuse });
+            let uploads = tempfile::tempdir().unwrap();
+            let cards = CardReplies::new(Box::new(Shared(card.clone()))).with_uploads(uploads.path().to_path_buf());
+            let r = rig_in(Arc::new(super::super::voice::NoVoice), Arc::new(cards), uploads);
+            r.fake.add_file("d1", "documents/r.pdf", b"%PDF-1.7 report");
+            let mut reply = document(&r, 1, "", json!({"file_id":"d1","file_name":"r.pdf"}));
+            reply["message"]["reply_to_message"] = json!({"message_id":77});
+            // Someone else's file, forwarded: refused by the card with its words, never downloaded.
+            let mut forwarded = document(&r, 2, "", json!({"file_id":"d1","file_name":"r.pdf"}));
+            forwarded["message"]["reply_to_message"] = json!({"message_id":77});
+            forwarded["message"]["forward_origin"] = json!({"type":"user","sender_user":{"first_name":"Bob"}});
+            r.inbound.dispatch(reply);
+            r.inbound.dispatch(forwarded);
+            r.settle().await;
+            assert_eq!(r.fake.sent("getFile").len(), 1, "the forwarded file was not fetched");
+            let log = card.log.lock().unwrap().clone();
+            assert_eq!(log.len(), 1);
+            let file = &log[0]["files"][0];
+            assert_eq!((file["name"].as_str(), file["label"].as_str(), file["bytes"].as_u64()), (Some("r.pdf"), Some("PDF document"), Some(15)));
+            assert_eq!(saved_files(r.uploads.path()).len(), usize::from(!refuse), "refuse={refuse}");
+            assert!(r.control.sent.lock().unwrap().is_empty(), "a reply to a card never reaches the Assistant");
+        }
     }
 }

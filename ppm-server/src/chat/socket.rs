@@ -110,7 +110,9 @@ async fn decide_assistant_claude(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| session_cwd.to_owned());
-    let ctx = PolicyContext {
+    // Files the user sent this session from Telegram, readable unasked; read per call.
+    let canonical = server.chats.assistant_canonical(session_id);
+    let ctx = PolicyContext { granted_files: server.sent_file_grants.for_sessions(&[session_id, &canonical]),
         cwd: Some(cwd),
         project_roots,
         places: Places::live_for_cli(&server.home, true),
@@ -5311,6 +5313,7 @@ impl Turn {
                     if let (Some(old),Some(new))=(event["oldSessionId"].as_str(),event["newSessionId"].as_str()){
                         self.server.assistant_provenance.migrated(old,new);
                         self.server.full_mode.migrated(old,new);
+                        self.server.sent_file_grants.migrated(old,new);
                         self.server.task_unattended.migrated(old,new);
                     }
                 }
@@ -7822,6 +7825,7 @@ impl Turn {
             if self.project=="__assistant__"{
                 self.server.assistant_provenance.migrated(&self.id,&canonical);
                 self.server.full_mode.migrated(&self.id,&canonical);
+                self.server.sent_file_grants.migrated(&self.id,&canonical);
             }
         }
         if thread.is_none(){
@@ -8202,6 +8206,8 @@ impl Turn {
                                         codex_turn_origin.is_user(),
                                         project_roots,
                                         places,
+                                        // Files the user sent this session from Telegram: a command reading one of them is a read.
+                                        self.server.sent_file_grants.for_sessions(&[canonical.as_str()]),
                                     ) {
                                         crate::assistant::shell_decision::CodexApprovalAnswer::Accept { reason, item_id } => {
                                             if let Some(ref uid) = item_id {

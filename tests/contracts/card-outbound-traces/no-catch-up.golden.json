@@ -103,6 +103,9 @@
     "outbound": "y",
     "to": "held",
     "at": 5000000
+   },
+   {
+    "listHeld": "y"
    }
   ],
   "timers": [
@@ -178,4 +181,3 @@
   "listening": false
  }
 ]
-
