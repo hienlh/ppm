@@ -1562,6 +1562,8 @@ impl Chats {
     /// which no CLI that is alive between turns has, so that branch never runs and is not ported.
     pub(crate) fn mcp_signed_in(&self, server_name: &str) {
         for (_, handle) in self.entries() {
+            // Every chat: a refusal after this sign-in is news again (TS `handleMcpAuthorized`).
+            handle.preview.lock().unwrap().mcp_calls.signed_in(server_name);
             // An internal turn (group, schedule, proxy) is not in TS's `activeSessions`.
             if handle.is_deleted() || handle.preview.lock().unwrap().origin == Some(crate::assistant::full_mode::TurnOrigin::Internal) {
                 continue;
@@ -1996,8 +1998,9 @@ struct Preview {
     background_followup_active: bool,
     /// Whether this chat owes the user a "Chat completed" (ppm/108).
     done_gate: crate::notifications::chat_notify::DoneGate,
-    /// MCP servers the CLI last reported connected: one of them asking for a sign-in later lost it (`mcpConnected`).
-    mcp_connected: Vec<String>,
+    /// What the CLI's last `init` said of each MCP server, and which refused calls this chat was already told about
+    /// (TS `chat-mcp-blocked-calls.ts`): a sign-in notice is made only when the chat really calls a tool that is refused.
+    mcp_calls: crate::assistant::mcp_sign_in_notice::CallState,
     /// The live Claude CLI's control channel, while one runs for this chat (`/btw`, `/context-usage`).
     claude_control: Option<crate::claude::Controller>,
     /// What the chat's context is measured by, for `done`'s `contextWindowPct`; kept across turns.
@@ -4234,11 +4237,22 @@ async fn pick_answer(server: &Server, h: &Handle, assistant: bool) -> Value {
     reply
 }
 
+/// The person answered a card in the chat itself: this tab is the device they are on now, so a file the Assistant opens
+/// "for the user" lands there (TS `chat.ts`, `noteUserDevice` on an answered approval).
+fn note_answering_device(server: &Server, session: &str, client: Option<&str>) {
+    use crate::assistant::user_devices::{UserDevice, DEVICES};
+    if let Some(client) = client {
+        DEVICES.note(&server.chats.canonical_of(session), UserDevice::Browser { client_id: client.to_owned(), at: jiff::Timestamp::now().as_millisecond() });
+    }
+}
+
 async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::GrantScope, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool,has_query_origin:bool) {
     use crate::assistant::{device_broker,requesting_device::Client};
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
     let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
     let (device_tx,mut device_rx)=mpsc::channel(16);
+    // The tab's own id, for `note_answering_device`: a person's tab, never a non-viewer or a loopback socket a server door opened.
+    let answering_client=client_id.clone().filter(|_|!non_viewer && !has_query_origin);
     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or_default().to_owned();
     // Every chat's socket is a device: the Assistant's screen tools and the tab tools of any chat both reach the user through it.
     let _registration={
@@ -4356,6 +4370,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 let settled = server.assistant_approvals.settle(&session, &id, approved)
                                     || canonical.as_deref().is_some_and(|c| c != session && server.assistant_approvals.settle(c, &id, approved));
                                 if settled {
+                                    note_answering_device(&server, &session, answering_client.as_deref());
                                     let mut ids = vec![session.clone()];
                                     if let Some(c) = canonical.filter(|c| !c.is_empty() && c != &session) {
                                         ids.push(c);
@@ -4377,7 +4392,10 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             // Never persist or announce card resolution here: only the actor loop persists it after the provider
                             // actually receives the decision (so actor exit while waiting on a full mailbox leaves the card open).
                             match dispatch_ws_provider_approval(&h.state, &h.cards, &h.commands, &h.deleted_signal, &id, v).await {
-                                WsApprovalHandoff::Dispatched => continue,
+                                WsApprovalHandoff::Dispatched => {
+                                    note_answering_device(&server, &session, answering_client.as_deref());
+                                    continue;
+                                }
                                 WsApprovalHandoff::Busy | WsApprovalHandoff::Stale => {
                                     let stale = json!({"type":"approval_stale","requestId":&id,"message":APPROVAL_NO_LONGER_VALID_MESSAGE});
                                     if ws.send(Message::Text(stale.to_string().into())).await.is_err() { return; }
@@ -5471,8 +5489,49 @@ impl Turn {
         }
         self.trace.lock().unwrap().observe(&traced);
     }
+    /// A sign-in notice the moment a call is refused for want of one (TS `chat.ts`, `noteMcpCall` and
+    /// `confirmMcpSignInLost`), a level-1 subagent's call included: a call to a server the last `init` listed as
+    /// `needs-auth` is told at once; an error that only looks like a lost sign-in is checked with the CLI first
+    /// (`mcp_reconnect`, then its status), and told only when the CLI says `needs-auth`. Never for an internal turn.
+    fn observe_mcp_call(&self, event: &Value) {
+        use crate::assistant::telegram::ports::{self, Lifecycle};
+        let (blocked, internal, session_id, controller) = {
+            let mut p = self.preview.lock().unwrap();
+            let blocked = p.mcp_calls.observe(event);
+            if blocked.refused.is_empty() && blocked.suspect.is_empty() {
+                return;
+            }
+            let internal = p.origin == Some(crate::assistant::full_mode::TurnOrigin::Internal);
+            (blocked, internal, p.canonical.clone().unwrap_or_else(|| self.id.clone()), p.claude_control.clone())
+        };
+        if internal {
+            return;
+        }
+        if !blocked.refused.is_empty() {
+            if let Some(p) = ports::get() {
+                let _ = p.lifecycle.send(Lifecycle::McpSignInNeeded { session_id: session_id.clone(), servers: blocked.refused });
+            }
+        }
+        for name in blocked.suspect {
+            let (preview, controller, session_id) = (self.preview.clone(), controller.clone(), session_id.clone());
+            tokio::spawn(async move {
+                if reconnect_mcp_server(controller, &name).await.as_deref() != Some("needs-auth") {
+                    return;
+                }
+                let servers = preview.lock().unwrap().mcp_calls.confirm(&name);
+                if !servers.is_empty() {
+                    if let Some(p) = ports::get() {
+                        let _ = p.lifecycle.send(Lifecycle::McpSignInNeeded { session_id, servers });
+                    }
+                }
+            });
+        }
+    }
     fn emit_with(&self, mut event: Value, trace: bool) {
         use crate::assistant::telegram::ports::{self,Lifecycle};
+        if matches!(event["type"].as_str(), Some("tool_use" | "tool_result")) {
+            self.observe_mcp_call(&event);
+        }
         // The provider's events go into the trace as the reference's provider yields them: not the browser-only
         // signals, not the answer to a card (a server row of its own), and Claude's `turn_started` only where the
         // reference learns it, from the CLI (`execute`).
@@ -6832,22 +6891,15 @@ impl Turn {
                         }
                         self.emit(json!({"type":"mcp_status","needsAuth":needs_auth}));
                         if let Some(servers)=f["mcp_servers"].as_array(){
-                            // A server that was connected and now needs a sign-in stopped working mid-session (`serversThatLostSignIn`).
+                            // Only what the calls see: no notice at init for a server that lost its sign-in (TS dropped
+                            // `serversThatLostSignIn`); a notice comes when the chat calls one of its tools and is refused.
                             let mut connected:Vec<String>=Vec::new();
                             for name in servers.iter().filter(|e|e["status"]=="connected").filter_map(|e|e["name"].as_str()).filter(|n|!n.is_empty()){
                                 if !connected.iter().any(|c|c==name){connected.push(name.to_owned());}
                             }
-                            let (lost,session_id,internal)={
-                                let mut preview=self.preview.lock().unwrap();
-                                let lost:Vec<String>=needs_auth.iter().filter(|n|preview.mcp_connected.iter().any(|c|c==*n)).map(|n|n.to_string()).collect();
-                                preview.mcp_connected=connected;
-                                (lost,preview.canonical.clone().unwrap_or_else(||self.id.clone()),preview.origin==Some(crate::assistant::full_mode::TurnOrigin::Internal))
-                            };
-                            if !lost.is_empty() && !internal{
-                                if let Some(ports)=crate::assistant::telegram::ports::get(){
-                                    let _=ports.lifecycle.send(crate::assistant::telegram::ports::Lifecycle::McpSignInNeeded{session_id,servers:lost});
-                                }
-                            }
+                            let mut preview=self.preview.lock().unwrap();
+                            preview.mcp_calls.needs_auth=needs_auth.iter().map(|n|n.to_string()).collect();
+                            preview.mcp_calls.connected=connected;
                         }
                         {
                             // The reference's SDK answers the CLI's prompt hook as soon as it reads it, ahead of the
