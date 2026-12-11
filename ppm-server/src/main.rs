@@ -398,6 +398,10 @@ async fn run() -> storage::Result<()> {
     if !token_door {
         live_home_guard::check_server_start(&home, &db_file)?;
     }
+    // The port is taken BEFORE the database is opened (and migrated): a CLI that finds the port refused and no
+    // endpoint file writes the database itself, so a server still migrating with its port free would be written
+    // under. Bound first, the port reads as held (connects queue in the backlog) until the endpoint is published.
+    let bound = if token_door { None } else { Some(tokio::net::TcpListener::bind(bind_addr).await?) };
     let db = storage::open_db_file(&home, &db_file, None)?;
     let token: String = db.query_row("SELECT token FROM auth", [], |r| r.get(0))?;
     if token_door {
@@ -409,7 +413,7 @@ async fn run() -> storage::Result<()> {
     chat::sdk_host::init(chat::sdk_host::switch_in(&db), home.clone());
     chat::sdk_host::start_if_on();
     install_parts::start_if_needed(home.clone());
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let listener = bound.expect("bound above unless the token door, which returned");
     let port = listener.local_addr()?.port();
     let public_port = std::env::var("PPM_PUBLIC_PORT")
         .ok()
@@ -2705,5 +2709,20 @@ mod shutdown_panic_tests {
         );
         assert_eq!(next["cleanStop"], serde_json::json!(false));
         assert_eq!(next["kind"], serde_json::json!("crash"));
+    }
+}
+
+/// ppm/10: the server takes its port before it opens (and migrates) its database. A CLI that sees the port refused and
+/// no endpoint file writes the database itself, so the other order leaves a window in which a starting server is
+/// written under. A source test, because the order cannot be observed from a unit: the real binary would have to be
+/// stopped mid-migration.
+#[cfg(test)]
+mod serve_order_tests {
+    #[test]
+    fn the_port_is_bound_before_the_database_is_opened() {
+        let src = include_str!("main.rs");
+        let bind = src.find("TcpListener::bind(bind_addr)").expect("the server binds its port");
+        let open = src.find("storage::open_db_file(&home, &db_file, None)").expect("the server opens its database");
+        assert!(bind < open, "bind (at {bind}) must come before the database is opened (at {open})");
     }
 }
