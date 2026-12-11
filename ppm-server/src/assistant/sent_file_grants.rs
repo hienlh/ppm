@@ -174,6 +174,7 @@ mod tests {
         assert!(g.for_sessions(&["s1"]).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_grant_is_kept_as_the_real_path_and_a_symlink_is_never_granted() {
         let tmp = tempfile::tempdir().unwrap();
@@ -189,6 +190,7 @@ mod tests {
         assert_eq!(g.for_sessions(&["s1"]), [sent]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_ppm_folder_reached_through_a_link_still_grants_its_saved_file() {
         // macOS: `/tmp` → `/private/tmp`. The re-check after resolving compares real paths.
