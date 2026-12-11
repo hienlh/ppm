@@ -62,6 +62,20 @@ setup-027)
   ok "0.27 runs under systemd on $PORT with a project and a tunnel"
   ;;
 
+setup-027-unmanaged)
+  # 0.27 started by hand with no service manager: `ppm start` detaches its supervisor, which upgrades by starting its
+  # own entry again and waiting for status.json to name the new supervisor.
+  ppm init -y >/tmp/init.log 2>&1 || { quiet </tmp/init.log | tail -5; fail "ppm init"; }
+  mkdir -p ~/.ppm/bin && install -m 755 /t11/fake-cloudflared ~/.ppm/bin/cloudflared
+  ppm projects add /home/u/proj --name t11proj 2>&1 | quiet >/dev/null
+  ppm config set update_channel beta >/dev/null 2>&1 || fail "ppm config set update_channel beta"
+  env -u INVOCATION_ID ppm start -p "$PORT" 2>&1 | quiet >/tmp/start.log
+  wait_health || { cat /tmp/start.log; fail "0.27 did not answer on $PORT after ppm start"; }
+  for _ in $(seq 30); do ppm status 2>&1 | grep -q 'Share:.*trycloudflare' && break; sleep 1; done
+  ppm status 2>&1 | grep -q 'Share:.*trycloudflare' || fail "0.27's tunnel did not come up"
+  ok "0.27 runs from ppm start (no service manager) on $PORT with a project and a tunnel"
+  ;;
+
 upgrade-in-app)
   # Exactly what a user runs: 0.27's own `ppm upgrade`, which installs with the command 0.27 chooses.
   ppm upgrade 2>&1 | quiet >/tmp/upgrade.log
@@ -97,10 +111,17 @@ expect-ts-027)
 expect-rust)
   wait_health 120 || fail "nothing answers on $PORT"
   sleep 5
-  exe=$(unit_exec)
-  case "$exe" in *supervisor.ts* | *"bun "*) fail "the unit still runs 0.27's entry: $exe" ;; esac
-  case "$exe" in *"/@hienlh/ppm-linux-x64/ppm __supervise__ $PORT 0.0.0.0 --share") ;; *) fail "the unit runs: $exe" ;; esac
-  ok "unit now runs ${exe%% *}"
+  if [ "${2:-}" = unmanaged ]; then
+    sup=$(sed -n 's/.*"supervisorPid": *\([0-9]*\).*/\1/p' ~/.ppm/status.json)
+    exe=$(readlink "/proc/$sup/exe")
+    case "$exe" in */@hienlh/ppm-linux-x64/ppm) ;; *) fail "the supervisor (PID $sup) runs $exe" ;; esac
+    ok "the supervisor is now $exe"
+  else
+    exe=$(unit_exec)
+    case "$exe" in *supervisor.ts* | *"bun "*) fail "the unit still runs 0.27's entry: $exe" ;; esac
+    case "$exe" in *"/@hienlh/ppm-linux-x64/ppm __supervise__ $PORT 0.0.0.0 --share") ;; *) fail "the unit runs: $exe" ;; esac
+    ok "unit now runs ${exe%% *}"
+  fi
   v=$(ppm --version 2>/dev/null | tail -1)
   [ "$v" = "$T11_RS_VERSION" ] || fail "ppm --version is '$v'"
   ok "ppm --version $v"

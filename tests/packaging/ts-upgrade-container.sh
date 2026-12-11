@@ -11,13 +11,18 @@
 #    comes back as 0.27. This asserts that known 0.27 defect, so a fixed 0.27.x turns this scenario red.
 # C. then, as the release notes tell an npm user: `npm i -g @hienlh/ppm@next` and `ppm restart` (now this build's CLI,
 #    with 0.27's supervisor still running): the supervisor comes back as this build, as in A.
+# D. bun i -g 0.27 started with `ppm start` (no service manager) → 0.27's `ppm upgrade`: 0.27 starts its entry again
+#    (now this build's launcher) and hands over through status.json.
+#
+# A and D depend on the stubs scripts/npm-packages.ts puts in the main package (TS_EXIT_STUBS): without them 0.27's
+# supervisor hangs on its way out and nothing answers on the port.
 #
 # Each scenario runs in a fresh container of localhost/ppm-t11-systemd (built here from the local archlinux:latest,
 # offline), under app.slice with a memory cap; node and bun are this host's, mounted read-only. 0.27.0 and its whole
 # dependency tree are packed from PPM_TS_CHECKOUT (its tag's bun.lock, its node_modules and bun's cache) by
 # pack-ts-release.ts. Nothing reaches the real npm registry, the real ~/.ppm or the host's systemd.
 #
-#   PPM_RS_BINARY=<ordinary ppm-server> PPM_WEB_DIST=dist/web bash tests/packaging/ts-upgrade-container.sh [A|B|C ...]
+#   PPM_RS_BINARY=<ordinary ppm-server> PPM_WEB_DIST=dist/web bash tests/packaging/ts-upgrade-container.sh [A|B|C|D ...]
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 here="$repo/tests/packaging/ts-upgrade-container"
@@ -29,7 +34,7 @@ work=${PPM_T11_WORK:-"$HOME/.cache/ppm-t11"}
 memory=${PPM_T11_MEMORY:-6g}
 image=localhost/ppm-t11-systemd:1
 scenarios=("$@")
-[ ${#scenarios[@]} -gt 0 ] || scenarios=(A B)
+[ ${#scenarios[@]} -gt 0 ] || scenarios=(A C D)
 fail() { echo "FAIL: $*" >&2; exit 1; }
 [ -x "$binary" ] || fail "no binary: $binary"
 [ -f "$web/index.html" ] || fail "no web UI at $web (set PPM_WEB_DIST)"
@@ -117,7 +122,13 @@ for s in "${scenarios[@]}"; do
       echo "PASS C: npm i -g @hienlh/ppm@next + ppm restart → $rs_version, data kept, unit on the binary, no shim"
     fi
     ;;
-  *) fail "unknown scenario $s (A, B or C)" ;;
+  D)
+    boot t11-manual
+    step t11-manual install bun && step t11-manual setup-027-unmanaged && step t11-manual upgrade-in-app \
+      && step t11-manual expect-rust unmanaged && step t11-manual ppm-restart || fail "scenario D"
+    echo "PASS D: bun install, ppm start by hand → 0.27's ppm upgrade → $rs_version through 0.27's handoff, data kept"
+    ;;
+  *) fail "unknown scenario $s (A, B, C or D)" ;;
   esac
 done
 echo "PASS ts-upgrade-container ${scenarios[*]} ($ts_tag → $rs_version, offline, systemd user in a container)"

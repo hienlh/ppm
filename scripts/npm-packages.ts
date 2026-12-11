@@ -70,6 +70,29 @@ export const MAIN_OS = ["darwin", "linux"];
  */
 export const TS_ENTRY_FILES = ["src/services/supervisor.ts", "src/index.ts"];
 
+/**
+ * Modules TS 0.27's supervisor still `await import()`s on its way out of an upgrade, after npm or bun has replaced its
+ * package with this one: `cloud-ws.service.ts` just before `process.exit(0)` under systemd and launchd
+ * (`selfReplace`, b22b8718 supervisor.ts:2047), `ppm-instance-locks.ts` when it hands over without a service manager
+ * (:2105, and :1962 when that fails). In that process an import of a file that is gone never settles — neither
+ * resolves nor rejects, so its `catch {}` never runs — and 0.27 hangs with the port dead instead of exiting
+ * (ppm/95 T11, tests/packaging/ts-upgrade-container.sh A). Each stub exports what any 0.27 caller takes from it, as
+ * no-ops, and imports nothing: a stub that pulled in another missing file would hang the same way.
+ */
+export const TS_EXIT_STUBS: Record<string, string> = {
+  "src/services/cloud-ws.service.ts": `// Kept for PPM 0.27, whose supervisor imports this file while it exits to upgrade (scripts/npm-packages.ts).
+export function connect(_opts?: unknown): void {}
+export function disconnect(): void {}
+export function send(_msg?: unknown): void {}
+export function onCommand(_handler?: unknown): void {}
+export function isConnected(): boolean { return false; }
+`,
+  "src/services/ppm-instance-locks.ts": `// Kept for PPM 0.27, whose supervisor imports this file while it hands over to this build (scripts/npm-packages.ts).
+export function handOffSupervisorInstance(): void {}
+export async function reclaimSupervisorInstance(): Promise<null> { return null; }
+`,
+};
+
 export function readPackageName(): string {
   const src = readFileSync(join(repo, "ppm-server/src/ops/upgrade.rs"), "utf8");
   const m = src.match(/^pub const NPM_PACKAGE: &str = "([^"]+)";$/m);
@@ -409,6 +432,7 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
     mkdirSync(dirname(join(main, entry)), { recursive: true });
     writeFileSync(join(main, entry), tsEntryLauncher(name, platforms, entry));
   }
+  for (const [file, body] of Object.entries(TS_EXIT_STUBS)) writeFileSync(join(main, file), body);
   copyLegal(main);
   writeFileSync(join(main, "README.md"), README(name));
   writeFileSync(join(main, "package.json"), `${JSON.stringify({
