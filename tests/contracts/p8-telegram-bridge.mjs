@@ -150,7 +150,9 @@ async function scenario(label,port,token,peer,home,file){
   const withdrawn=JSON.stringify({by:"manager",withdrawn:{reason:"recheck"},at:100});
   const seed=new Database(home+"/"+file);
   seed.query("INSERT INTO manager_project_settings(project_key,telegram_detail) VALUES(?,'full'),(?, 'title')").run(demoPath,secretPath);
-  const ins=seed.query("INSERT INTO assistant_cards(id,kind,project_key,title,body,status,payload_json,answer_json,created_at,updated_at) VALUES(?,?,?,?,?,'dismissed',?,?,?,?)");
+  // A manager files every decision card from its chat, so each carries that chat's id: a card without one offers no OK
+  // in ppm-rs (docs/ts-sync.md, ppm/121), and c1's OK button is pressed below.
+  const ins=seed.query("INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,payload_json,answer_json,created_at,updated_at) VALUES(?,?,?,'seeded-manager',?,?,'dismissed',?,?,?,?)");
   ins.run(c1,"needs_decision",demoPath,"Review release notes","Please check the attached file.",JSON.stringify({projectName:"demo",files:[{id:fid,name:"report.txt",mime:"text/plain",kind:"text",size:15,sha256:"0".repeat(64)}]}),withdrawn,101,101);
   ins.run(c2,"urgent",demoPath,"Production alert","Disk almost full.",JSON.stringify({projectName:"demo"}),withdrawn,102,102);
   ins.run(c3,"needs_decision",demoPath,"Ship beta build?","All checks passed.",JSON.stringify({projectName:"demo"}),withdrawn,103,103);
