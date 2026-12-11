@@ -69,6 +69,17 @@ fn waits_on_user(card: &Value) -> bool {
         && WAITING_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or_default())
 }
 
+/// A card listed on the desk without its message: approvals and questions are listed by the relay that
+/// shows them (their request lives in the chat), and a card answered only in PPM has its own notice.
+fn desk_listable(card: &Value) -> bool {
+    let kind = card["kind"].as_str().unwrap_or_default();
+    let answer_in_ppm = card["payload"].get("answerInPpm").is_some_and(|v| !v.is_null() && *v != Value::Bool(false) && v.as_str() != Some(""));
+    waits_on_user(card) && kind != "approval" && kind != "question" && !answer_in_ppm
+}
+
+/// Kinds whose card, sent silently, rings once more if it is still open later.
+const REMINDED_KINDS: &[&str] = &["needs_decision", "rules_change"];
+
 /// Whether the card is sent as a notice rather than relayed with buttons (`isLinkOnlyCard`).
 pub fn is_link_only_card(card: &Value) -> bool {
     matches!(
@@ -560,7 +571,7 @@ impl Relay {
         &self,
         chat: &str,
         card: &Value,
-        message_id: i64,
+        message_id: Option<i64>,
         html: String,
         rows: Vec<Value>,
         group: Option<String>,
@@ -596,7 +607,7 @@ impl Relay {
                 title,
                 since: card["createdAt"].as_i64().unwrap_or_else(now_ms),
                 urgent: kind == "urgent",
-                message_id: Some(message_id),
+                message_id,
                 still_waiting,
                 view: Arc::new(move || Some((view_html.clone(), view_rows.clone()))),
                 groups: group.into_iter().collect(),
@@ -612,16 +623,14 @@ impl Relay {
         };
         for card in open_cards() {
             let id = card["id"].as_str().unwrap_or_default();
-            let kind = card["kind"].as_str().unwrap_or_default();
-            if !waits_on_user(&card) || kind == "approval" || kind == "question" {
+            if !desk_listable(&card) || desk.has(chat, &mcard_desk_key(id)) {
                 continue;
             }
-            if desk.has(chat, &mcard_desk_key(id)) {
+            // A card held for the end of quiet hours has no message yet, and is listed all the same.
+            let message_id = self.store.refs(id).into_iter().find(|(c, _)| c == chat).map(|(_, m)| m);
+            if message_id.is_none() && card["outbound"] != "held" {
                 continue;
             }
-            let Some((_, message_id)) = self.store.refs(id).into_iter().find(|(c, _)| c == chat) else {
-                continue;
-            };
             let detail = (self.detail_of)(&card);
             let base = self.base_for(&card);
             let url = self.chat_link.as_ref().and_then(|f| f(&card));
@@ -852,7 +861,7 @@ impl Relay {
                 }
             }
             // A decision sent silently gets one reminder if it is still open later.
-            if was_silent && card_sent["kind"] == "needs_decision" {
+            if was_silent && REMINDED_KINDS.contains(&card_sent["kind"].as_str().unwrap_or_default()) {
                 if let Some(ref rem) = reminders_sent {
                     let raw_title = card_sent["title"].as_str().unwrap_or("");
                     let title = match &scrubber_sent {
@@ -1005,6 +1014,31 @@ impl Relay {
 impl Sink for Relay {
     fn ready(&self) -> bool {
         !(self.recipients)().is_empty()
+    }
+
+    /// A card waiting on the user that quiet hours hold back: listed on every reachable chat's desk now,
+    /// with its own buttons but no message of its own yet. An edit of the desk rings nothing; when the
+    /// window ends its message goes out and that entry replaces this one (same key).
+    fn list_held(&self, card: &Value) {
+        let Some(ref desk) = self.desk else { return };
+        if !desk_listable(card) {
+            return;
+        }
+        let id = card["id"].as_str().unwrap_or_default();
+        let detail = (self.detail_of)(card);
+        let base = self.base_for(card);
+        let url = self.chat_link.as_ref().and_then(|f| f(card));
+        let rewritten = self.rewrite_card.as_ref().map(|f| f(card));
+        let shown = rewritten.as_ref().unwrap_or(card);
+        let extras = self.task_extras.as_ref().and_then(|f| f(card));
+        for chat in (self.recipients)() {
+            // Already there: sent meanwhile (the window ended), or listed by a restore.
+            if desk.has(&chat, &mcard_desk_key(id)) || self.is_open.as_ref().is_some_and(|f| !f(id)) {
+                continue;
+            }
+            let (html, rows, _) = self.message(&chat, shown, detail, url.as_deref(), base.as_deref(), extras.as_ref());
+            self.put_on_desk(&chat, card, None, html, rows, Some(group_of(id, &chat)));
+        }
     }
 
     fn send(&self, cards: &[Value], header: Option<&str>) {
@@ -1270,7 +1304,7 @@ impl Deps for LiveDeps {
     }
 
     fn unsent_waiting(&self) -> Option<Result<Vec<Value>, String>> {
-        let clause = "c.outbound IN ('pending','skipped') AND c.status='open' AND c.kind IN ('approval','question') AND COALESCE(json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.queued'),0)=0 ORDER BY c.created_at, c.rowid";
+        let clause = "c.outbound IN ('pending','skipped') AND c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget') AND COALESCE(json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.queued'),0)=0 ORDER BY c.created_at, c.rowid";
         Some(open(&self.s).and_then(|db| cards_where(&db, clause).map_err(|e| e.to_string())))
     }
 
