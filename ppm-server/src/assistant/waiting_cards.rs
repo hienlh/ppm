@@ -10,7 +10,6 @@ use super::report_tools::clean_card_title;
 use super::telegram::{deciding_input::deciding_input, questions};
 use serde_json::{json, Map, Value};
 
-pub const MCP_SIGN_IN_REASON: &str = "Sign in from the chat in PPM; the chat cannot use the server until then.";
 /// Why a card that takes a password typed into PPM is answered there and nowhere else.
 pub const PPM_ONLY_REASON: &str = "Answer it in the chat in PPM: it needs a password typed there, which is never asked for anywhere else.";
 /// The `approval_resolved` reason of a card nobody answered before its deadline.
@@ -55,6 +54,10 @@ pub trait CardOps {
     fn patch_payload(&self, id: &str, patch: Map<String, Value>, change: &'static str);
     /// Moves an open card to `resolved` with `answer`.
     fn resolve(&self, id: &str, answer: Value);
+    /// The open sign-in notice of an MCP server (`openMcpSignInCard`); none by default.
+    fn open_mcp_sign_in_card(&self, _server: &str) -> Option<Value> {
+        None
+    }
     /// Takes out of a mirrored request every vault value its chat's turn read (`turnSecretScrubber.scrubIn`).
     fn scrub(&self, value: Value, _session_id: &str) -> Value {
         value
@@ -153,28 +156,35 @@ pub fn mark_overdue(session_id: &str, request_id: &str, shown_at: i64, scheduled
     ops.patch_payload(row["id"].as_str().unwrap_or(""), patch, "overdue");
 }
 
-/// The request id an MCP sign-in card is kept under: one open card per project and server.
-pub fn mcp_sign_in_request_id(project_key: &str, server: &str) -> String {
-    format!("mcp-sign-in:{project_key}:{server}")
-}
-
-/// MCP servers that stopped working in a chat: one card each, unless one already waits.
+/// A chat called a tool of these MCP servers and was refused for want of a sign-in: a notice, one per server whichever
+/// project (`raiseMcpSignInCards`). A chat running into a server that already has an open notice joins that notice's
+/// chats. The notice waits on nobody: the user signs in when they need the server, or dismisses it.
 pub fn raise_mcp_sign_in(owner: Option<&CardOwner>, servers: &[String], ops: &dyn CardOps) {
+    use super::mcp_sign_in_notice::{chats, NOTICE_BODY, NOTICE_KIND};
     let Some(owner) = owner else { return };
+    let mut chat = json!({"sessionId": owner.session_id, "projectName": owner.project_name, "projectPath": owner.project_key});
+    if let Some((t, p)) = &owner.chat {
+        chat["title"] = json!(t);
+        chat["providerId"] = json!(p);
+    }
     for server in servers {
-        let request_id = mcp_sign_in_request_id(&owner.project_key, server);
-        if ops.open_request_card(None, &request_id).is_some() {
+        if let Some(open) = ops.open_mcp_sign_in_card(server) {
+            let mut list = chats(&open);
+            if !list.iter().any(|c| c["sessionId"] == owner.session_id.as_str()) {
+                list.push(chat.clone());
+                let mut patch = Map::new();
+                patch.insert("mcpChats".into(), json!(list));
+                ops.patch_payload(open["id"].as_str().unwrap_or(""), patch, "changed");
+            }
             continue;
         }
-        let title = clean_card_title(&format!("Sign in to {server}"), "MCP sign-in");
-        let mut payload = json!({
-            "requestId": request_id, "answerInPpm": "mcp_sign_in", "mcpServer": server,
-            "deciding": {"kind": "mcp_sign_in", "title": title, "facts": [], "text": "", "complete": false, "incompleteReason": MCP_SIGN_IN_REASON},
-        });
+        let title = clean_card_title(&format!("{server} needs a sign-in"), "MCP sign-in");
+        // PPM saw it itself: no manager wrote it, so the card carries no manager's provenance line.
+        let mut payload = json!({"mcpServer": server, "mcpChats": [chat.clone()], "detected": true});
         if let Some((t, p)) = &owner.chat {
             payload["chat"] = json!({"title": t, "providerId": p});
         }
-        ops.create(NewCard { kind: "approval", project_name: owner.project_name.clone(), project_key: owner.project_key.clone(), session_id: owner.session_id.clone(), title, body: String::new(), payload });
+        ops.create(NewCard { kind: NOTICE_KIND, project_name: owner.project_name.clone(), project_key: owner.project_key.clone(), session_id: owner.session_id.clone(), title, body: NOTICE_BODY.into(), payload });
     }
 }
 
@@ -282,6 +292,9 @@ pub(crate) mod tests {
                 .rev()
                 .find(|c| c["status"] == "open" && c["payload"]["requestId"] == request_id && session_id.is_none_or(|s| c["sessionId"] == s))
                 .cloned()
+        }
+        fn open_mcp_sign_in_card(&self, server: &str) -> Option<Value> {
+            self.cards.lock().unwrap().iter().find(|c| c["status"] == "open" && c["kind"] == "failed" && c["payload"]["mcpServer"] == server).cloned()
         }
         fn create(&self, card: NewCard) {
             let mut cards = self.cards.lock().unwrap();
@@ -423,10 +436,28 @@ pub(crate) mod tests {
         raise_mcp_sign_in(Some(&owner(false)), &["linear".into(), "slack".into()], &store);
         raise_mcp_sign_in(Some(&owner(false)), &["linear".into()], &store);
         let cards = store.cards.lock().unwrap().clone();
-        assert_eq!(cards.iter().map(|c| c["title"].as_str().unwrap()).collect::<Vec<_>>(), ["A database change waits for your approval", "Sign in to linear", "Sign in to slack"]);
+        assert_eq!(cards.iter().map(|c| c["title"].as_str().unwrap()).collect::<Vec<_>>(), ["A database change waits for your approval", "linear needs a sign-in", "slack needs a sign-in"]);
         assert_eq!(cards[0]["payload"]["deciding"]["incompleteReason"], PPM_ONLY_REASON);
-        assert_eq!(cards[1]["payload"]["requestId"], "mcp-sign-in:/work/app:linear");
-        assert_eq!(cards[1]["payload"]["answerInPpm"], "mcp_sign_in");
+        // A notice: a failed card PPM detected, waiting on nobody, one per server.
+        assert_eq!(cards[1]["kind"], "failed");
+        assert_eq!(cards[1]["payload"]["mcpServer"], "linear");
+        assert_eq!(cards[1]["payload"]["detected"], true);
+        assert!(cards[1]["payload"]["answerInPpm"].is_null() && cards[1]["payload"]["requestId"].is_null());
+        assert_eq!(cards[1]["payload"]["mcpChats"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_second_chat_running_into_the_same_server_joins_its_notice() {
+        let store = Store::default();
+        raise_mcp_sign_in(Some(&owner(false)), &["linear".into()], &store);
+        let other = CardOwner { session_id: "s2".into(), project_name: "web".into(), project_key: "/work/web".into(), ..owner(false) };
+        raise_mcp_sign_in(Some(&other), &["linear".into()], &store);
+        raise_mcp_sign_in(Some(&other), &["linear".into()], &store);
+        let cards = store.cards.lock().unwrap().clone();
+        assert_eq!(cards.len(), 1);
+        let chats = cards[0]["payload"]["mcpChats"].as_array().unwrap();
+        assert_eq!(chats.iter().map(|c| c["sessionId"].as_str().unwrap()).collect::<Vec<_>>(), ["s1", "s2"]);
+        assert_eq!(chats[1]["projectPath"], "/work/web");
     }
 
     #[test]

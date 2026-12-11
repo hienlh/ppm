@@ -137,6 +137,10 @@ impl CardOutbound {
         if truthy(&card["payload"]["queued"]) {
             return;
         }
+        // An MCP sign-in notice stays in PPM: signing in never waits on the user, so nothing rings for it.
+        if super::mcp_sign_in_notice::is_notice(card) {
+            return;
+        }
         let id = card["id"].as_str().unwrap_or("");
         let now = self.deps.clock().now();
         let Some(sink) = self.ready_sink() else { return self.deps.set_outbound(id, "skipped", now) };

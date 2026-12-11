@@ -5,6 +5,7 @@ use std::collections::HashMap;
 pub(crate) fn routes() -> Router<Server> {
     use axum::routing::post;
     Router::new().route("/api/assistant/cards",get(list)).route("/api/assistant/cards/open",get(open))
+        .route("/api/assistant/cards/mcp-sign-in",get(super::mcp_sign_in_notice::list_route))
         .route("/api/assistant/cards/{id}/rules-change",get(rules_change))
         .route("/api/assistant/cards/{id}/answer",post(answer))
         .route("/api/assistant/cards/{id}/ok",post(ok_route))

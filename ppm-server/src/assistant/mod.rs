@@ -79,6 +79,7 @@ mod card_ok;
 pub(crate) mod card_actions;
 pub(crate) mod card_forward;
 pub(crate) mod card_open_chat;
+pub(crate) mod mcp_sign_in_notice;
 pub(crate) mod open_for_user;
 pub(crate) mod user_devices;
 pub(crate) mod card_live;
