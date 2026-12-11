@@ -1,16 +1,19 @@
 //! The checker on this server (TS `child-check-env.ts`, `child-transcript-locator.ts`, the timer in
 //! `ppm-tasks-startup.ts`). It only looks at the child — its live state and its files — and only ever wakes the manager
-//! through the same door as "Tell manager now" (`tasks::wake`, an unattended `watch` turn charged to the wake budget) or
-//! posts an Assistant card.
+//! through the same door as "Tell manager now" (`tasks::wake`, an unattended `watch` turn charged to the wake budget),
+//! posts an Assistant card, or hands the PPM Assistant a line of news about a memory wait. It hears the chat lifecycle
+//! (failed turns, messages, wakes, cards, renames) for the chat alerts.
 //!
 //! Where a child's transcript is, found without blocking the server: a Claude chat's file is named after its project and
 //! id; a Codex chat's rollout is looked up among the account folders, fail-closed on the project's folder and never a
 //! child thread's. A miss is remembered for a retry interval, a hit until its file is gone.
+use super::chat_alerts::{ChatTarget, MemoryWaitNews};
 use super::runner::{Env, Fut, Location, Runner, SessionFacts, WakeAnswer, CHECK_TICK_MS};
-use crate::assistant::telegram::ports::Live as LiveState;
+use crate::assistant::telegram::ports::{self, Live as LiveState};
+use crate::memory_guard::waits::MemoryWait;
 use crate::tasks::wake::{self, DeliveryOutcome, Wake};
 use crate::{api, Server};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -183,6 +186,7 @@ impl Env for LiveEnv {
             .await;
             match stored {
                 Ok(Some(card)) => {
+                    log_info!("assistant-cards", "card {} needs_decision project={name}", card["id"].as_str().unwrap_or(""));
                     let waiting = crate::assistant::card_store::is_waiting(&card);
                     crate::assistant::card_store::announce(&s, &card, waiting, "created").await;
                 }
@@ -195,8 +199,22 @@ impl Env for LiveEnv {
     fn emit(&self, project_keys: Vec<String>) {
         let s = self.s.clone();
         tokio::spawn(async move {
+            // A project PPM no longer knows has nobody to refresh (the reference's `nameOf` answers null).
             let names = api::db(s.clone(), move |db| {
-                project_keys.iter().map(|k| wake::project_name_of(db, k)).collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+                let mut names = vec![];
+                for key in &project_keys {
+                    let known: Option<String> = db
+                        .query_row(
+                            "SELECT p.name FROM projects p WHERE p.path = coalesce((SELECT project_path FROM task_projects WHERE project_key = ?1), ?1)",
+                            [key],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if known.is_some() {
+                        names.push(wake::project_name_of(db, key)?);
+                    }
+                }
+                Ok(names)
             })
             .await
             .unwrap_or_default();
@@ -205,11 +223,50 @@ impl Env for LiveEnv {
             }
         });
     }
+
+    fn resolve(&self, session_id: &str) -> String {
+        self.s.chats.canonical_of(session_id)
+    }
+
+    fn chat_target(&self, session_id: &str) -> Fut<Option<ChatTarget>> {
+        let (s, id) = (self.s.clone(), session_id.to_owned());
+        Box::pin(async move { api::db(s, move |db| Ok(super::chat_target::live_chat_target(db, &id))).await.ok().flatten() })
+    }
+
+    fn memory_waits(&self) -> Vec<MemoryWait> {
+        self.s.memory_waits.list()
+    }
+
+    fn recently_woken(&self, session_id: &str) -> bool {
+        self.s.memory_waits.recently_woken(session_id, now_ms())
+    }
+
+    fn free_mb(&self) -> Option<i64> {
+        crate::metrics::read_system_commit().map(|c| c.free_mb)
+    }
+
+    fn tell_assistant(&self, news: Vec<MemoryWaitNews>) {
+        crate::assistant::memory_wait_news::add(news);
+    }
 }
 
-/// Starts the one timer that ticks every minute for every project.
+/// Starts the one timer that ticks every minute for every project, and the lifecycle listener of the chat alerts.
 pub(crate) fn start(s: Server) {
     let runner = Arc::new(Runner::new(LiveEnv::new(s)));
+    if let Some(ports) = ports::get() {
+        let (heard, mut rx) = (runner.clone(), ports.lifecycle.subscribe());
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => heard.on_lifecycle(&event),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        log_warn!("ppm-tasks", "the task checks missed {n} chat events");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
     tokio::spawn(async move {
         let mut every = tokio::time::interval(std::time::Duration::from_millis(CHECK_TICK_MS));
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

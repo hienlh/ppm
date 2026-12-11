@@ -71,6 +71,7 @@ pub(crate) enum Part {
     Org,
     Managers,
     Notebook,
+    Delegated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +88,7 @@ pub(crate) struct SentParts {
     pub org: Option<String>,
     pub managers: Option<String>,
     pub notebook: Option<String>,
+    pub delegated: Option<String>,
 }
 
 impl SentParts {
@@ -98,6 +100,7 @@ impl SentParts {
             (Part::Org, self.org.as_deref()),
             (Part::Managers, self.managers.as_deref()),
             (Part::Notebook, self.notebook.as_deref()),
+            (Part::Delegated, self.delegated.as_deref()),
         ]
         .into_iter()
         .filter_map(|(p, v)| v.filter(|s| !s.is_empty()).map(|s| (p, s)))
@@ -112,6 +115,7 @@ struct PartHashes {
     org: Option<String>,
     managers: Option<String>,
     notebook: Option<String>,
+    delegated: Option<String>,
 }
 
 impl PartHashes {
@@ -123,6 +127,7 @@ impl PartHashes {
             Part::Org => self.org.as_deref(),
             Part::Managers => self.managers.as_deref(),
             Part::Notebook => self.notebook.as_deref(),
+            Part::Delegated => self.delegated.as_deref(),
         }
     }
     fn set(&mut self, part: Part, value: Option<String>) {
@@ -133,6 +138,7 @@ impl PartHashes {
             Part::Org => self.org = value,
             Part::Managers => self.managers = value,
             Part::Notebook => self.notebook = value,
+            Part::Delegated => self.delegated = value,
         }
     }
     fn is_empty(&self) -> bool {
@@ -142,6 +148,7 @@ impl PartHashes {
             && self.org.is_none()
             && self.managers.is_none()
             && self.notebook.is_none()
+            && self.delegated.is_none()
     }
 }
 
@@ -551,7 +558,9 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     let raw_sid_db = input.session_id.to_owned();
     let now_ms = jiff::Timestamp::now().as_millisecond();
 
-    let (mut manager_entry, mut org_entry, task_news, mut managers_entry, mut notebook_entry) =
+    let project_db = input.project.to_owned();
+    let provider_db = input.provider_id.to_owned();
+    let (mut manager_entry, mut org_entry, mut delegated_entry, task_news, mut managers_entry, mut notebook_entry) =
         api::db(server.clone(), move |db| {
             let manager_entry = if !slash {
                 if let Some((ref proj_key, ref proj_path, ref proj_name)) = manager_row {
@@ -585,6 +594,15 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
 
             let org_entry = if !slash && org_on {
                 entries::org_rules_entry_for(db, &active_sid_db, has_org_before, org_on)
+            } else {
+                None
+            };
+
+            // A chat another chat handed work to is told how to stop a turn without leaving anyone waiting: PPM's own
+            // entry, re-sent like the manager's. Never the manager's own chat.
+            let delegated_entry = if ppm_tools && manager_row.is_none() && !slash {
+                let sessions = crate::chat::claude_spawn::sessions_on(db, &ai_clone, &project_db, &raw_sid_db, false, false);
+                entries::delegated_chat_entry_for(db, &raw_sid_db, &provider_db, &ai_clone, sessions)
             } else {
                 None
             };
@@ -681,10 +699,10 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                 None
             };
 
-            Ok((manager_entry, org_entry, task_news, managers_entry, notebook_entry))
+            Ok((manager_entry, org_entry, delegated_entry, task_news, managers_entry, notebook_entry))
         })
         .await
-        .unwrap_or((None, None, None, None, None));
+        .unwrap_or((None, None, None, None, None, None));
 
     if let Some(ref text) = manager_entry {
         if server.shared_context.unchanged(&key, Part::Manager, text) {
@@ -694,6 +712,11 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     if let Some(ref text) = org_entry {
         if server.shared_context.unchanged(&key, Part::Org, text) {
             org_entry = None;
+        }
+    }
+    if let Some(ref text) = delegated_entry {
+        if server.shared_context.unchanged(&key, Part::Delegated, text) {
+            delegated_entry = None;
         }
     }
     if let Some(ref text) = managers_entry {
@@ -754,10 +777,12 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     };
 
     // Exact reference entry order (`chat.service.ts:708`):
-    // managerEntry, orgEntry, taskNews, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes, specBlock
+    // managerEntry, orgEntry, delegatedEntry, taskNews, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes,
+    // specBlock
     let shared_context = join_entries(&[
         manager_entry.clone(),
         org_entry.clone(),
+        delegated_entry.clone(),
         task_news_text,
         shared.clone(),
         ui.clone(),
@@ -778,6 +803,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
             org: org_entry,
             managers: managers_entry,
             notebook: notebook_entry,
+            delegated: delegated_entry,
         },
         task_news_commit,
     }
@@ -795,6 +821,10 @@ pub(crate) async fn commit_turn(server: &Server, prepared: &PreparedTurn) {
         .await;
     }
 }
+
+#[cfg(test)]
+#[path = "delegated_tests.rs"]
+mod delegated_tests;
 
 #[cfg(test)]
 mod tests {

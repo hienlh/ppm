@@ -115,6 +115,7 @@ pub mod startup;
 pub mod restart_news;
 pub mod restart_scan;
 pub mod wake;
+pub(crate) mod memory_wait_news;
 pub mod watch;
 use crate::{
     api::{self, Failure, Reply},

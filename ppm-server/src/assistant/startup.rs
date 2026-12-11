@@ -765,6 +765,16 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         manager_signals::LateReplySource::for_queue(Arc::new(move |id| cl.chats.assistant_canonical(id)), &queue)
     };
     queue.add_source(late.clone());
+    // Memory waits that last, found by the handed-off work checker: one line each for the main session.
+    {
+        let (ms, cn, q) = (s.clone(), s.clone(), queue.clone());
+        super::memory_wait_news::SOURCE.bind(Some(super::memory_wait_news::Binding {
+            main_session: Arc::new(move || main_session(&ms)),
+            on_news: Arc::new(move |id| q.schedule(id)),
+            canon: Arc::new(move |id| cn.chats.assistant_canonical(id)),
+        }));
+        queue.add_source(super::memory_wait_news::SOURCE.clone());
+    }
     // The cards every chat waits on, mirrored for the Assistant: stored here, told in order by one task.
     let (told, mut to_tell) = tokio::sync::mpsc::unbounded_channel::<(Value, bool, &'static str)>();
     let announcer = {
@@ -912,6 +922,7 @@ pub fn stop() {
         task.abort();
     }
     manager_signals::install(None);
+    super::memory_wait_news::SOURCE.bind(None);
     for task in started.mirror.lock().unwrap().drain(..) {
         task.abort();
     }

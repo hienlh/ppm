@@ -1,50 +1,58 @@
 //! `child-check-runner.test.ts`: the checker replayed on a fake clock against a scratch database.
 use super::*;
+use serde_json::json;
 use std::io::Write;
 use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
 
-const MIN: i64 = 60_000;
-const KEY: &str = "/p/demo";
+pub(super) const MIN: i64 = 60_000;
+pub(super) const KEY: &str = "/p/demo";
 const BENCHMARK: &str = include_str!("testdata/benchmark-memory-wait.jsonl");
 
 fn at(iso: &str) -> i64 {
     iso.parse::<jiff::Timestamp>().unwrap().as_millisecond()
 }
-fn handoff() -> i64 {
+pub(super) fn handoff() -> i64 {
     at("2026-11-15T19:36:00Z")
 }
 fn last_progress() -> i64 {
     at("2026-11-15T19:37:11Z")
 }
 
-struct St {
-    live: Option<Live>,
-    exists: bool,
-    wakes: Vec<(i64, String, Vec<String>)>,
-    wake_answer: WakeAnswer,
-    cards: Vec<(String, String, Option<String>, Vec<Value>)>,
-    emitted: Vec<Vec<String>>,
-    subagents: Option<i64>,
-    looks: usize,
-    no_looking: bool,
+pub(super) struct St {
+    pub(super) live: Option<Live>,
+    pub(super) exists: bool,
+    pub(super) wakes: Vec<(i64, String, Vec<String>)>,
+    pub(super) wake_answer: WakeAnswer,
+    pub(super) cards: Vec<(String, String, Option<String>, Vec<Value>)>,
+    pub(super) emitted: Vec<Vec<String>>,
+    pub(super) subagents: Option<i64>,
+    pub(super) looks: usize,
+    pub(super) no_looking: bool,
+    /// Whose each chat is, for the chat alerts; a chat not named is unknown.
+    pub(super) targets: HashMap<String, ChatTarget>,
+    pub(super) waits: Vec<MemoryWait>,
+    pub(super) news: Vec<MemoryWaitNews>,
+    pub(super) woken: bool,
+    /// What the provider renamed a chat to.
+    pub(super) renamed: HashMap<String, String>,
 }
 
 #[derive(Clone)]
-struct Fake {
-    db: Arc<Mutex<Connection>>,
+pub(super) struct Fake {
+    pub(super) db: Arc<Mutex<Connection>>,
     clock: Arc<AtomicI64>,
     st: Arc<Mutex<St>>,
-    file: Arc<PathBuf>,
+    pub(super) file: Arc<PathBuf>,
     _dir: Arc<tempfile::TempDir>,
 }
 
-fn running() -> Option<Live> {
+pub(super) fn running() -> Option<Live> {
     Some(Live { running: true, card: false, provider_id: Some("claude".into()), turn_id: None })
 }
 
 impl Fake {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("../schema.sql")).unwrap();
         db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE projects(name TEXT,path TEXT,sort_order INTEGER DEFAULT 0);").unwrap();
@@ -67,25 +75,30 @@ impl Fake {
                 subagents: None,
                 looks: 0,
                 no_looking: false,
+                targets: HashMap::new(),
+                waits: vec![],
+                news: vec![],
+                woken: false,
+                renamed: HashMap::new(),
             })),
             file: Arc::new(file),
             _dir: Arc::new(dir),
         }
     }
-    fn set_clock(&self, t: i64) {
+    pub(super) fn set_clock(&self, t: i64) {
         self.clock.store(t, Ordering::SeqCst);
     }
-    fn advance(&self, ms: i64) {
+    pub(super) fn advance(&self, ms: i64) {
         self.clock.fetch_add(ms, Ordering::SeqCst);
     }
-    fn now_(&self) -> i64 {
+    pub(super) fn now_(&self) -> i64 {
         self.clock.load(Ordering::SeqCst)
     }
-    fn sql(&self, q: &str, p: impl rusqlite::Params) {
+    pub(super) fn sql(&self, q: &str, p: impl rusqlite::Params) {
         self.db.lock().unwrap().execute(q, p).unwrap();
     }
     /// A task handed off to `child` at the hand-off time.
-    fn handed_off(&self, child: &str, title: &str) -> String {
+    pub(super) fn handed_off(&self, child: &str, title: &str) -> String {
         let db = self.db.lock().unwrap();
         let n: i64 = db.query_row("SELECT coalesce(max(number),0)+1 FROM tasks", [], |r| r.get(0)).unwrap();
         let id = format!("0f1e2d3c-4b5a-4968-8776-6554433221{n:02}");
@@ -97,7 +110,7 @@ impl Fake {
         .unwrap();
         id
     }
-    fn row(&self, task: &str) -> Option<Value> {
+    pub(super) fn row(&self, task: &str) -> Option<Value> {
         self.db
             .lock()
             .unwrap()
@@ -112,11 +125,11 @@ impl Fake {
             .optional()
             .unwrap()
     }
-    fn append(&self, line: &str) {
+    pub(super) fn append(&self, line: &str) {
         let mut f = std::fs::OpenOptions::new().append(true).open(&*self.file).unwrap();
         writeln!(f, "{line}").unwrap();
     }
-    fn st(&self) -> std::sync::MutexGuard<'_, St> {
+    pub(super) fn st(&self) -> std::sync::MutexGuard<'_, St> {
         self.st.lock().unwrap()
     }
 }
@@ -157,9 +170,27 @@ impl Env for Fake {
     fn emit(&self, keys: Vec<String>) {
         self.st().emitted.push(keys);
     }
+    fn resolve(&self, id: &str) -> String {
+        self.st().renamed.get(id).cloned().unwrap_or_else(|| id.to_owned())
+    }
+    fn chat_target(&self, id: &str) -> Fut<Option<ChatTarget>> {
+        Box::pin(std::future::ready(self.st().targets.get(id).cloned()))
+    }
+    fn memory_waits(&self) -> Vec<MemoryWait> {
+        self.st().waits.clone()
+    }
+    fn recently_woken(&self, _id: &str) -> bool {
+        self.st().woken
+    }
+    fn free_mb(&self) -> Option<i64> {
+        Some(7 * 1024 + 512)
+    }
+    fn tell_assistant(&self, news: Vec<MemoryWaitNews>) {
+        self.st().news.extend(news);
+    }
 }
 
-fn tick(r: &Runner<Fake>) {
+pub(super) fn tick(r: &Runner<Fake>) {
     tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(r.tick());
 }
 

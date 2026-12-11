@@ -750,3 +750,74 @@ pub(crate) fn build_spec_context(v: &Value, via: &str, task_id: Option<&str>) ->
     out.push(SPEC_STATE_END.to_owned());
     out.join("\n")
 }
+
+// ---- Working for another chat (`delegated-chat-context-entry.ts`) ----
+//
+// 08/12/2026, chat trading 2a0c9d21: ended its turn with "Tell me when to continue" and no card. 09/12/2026, chat
+// 97762c36: a background `wait` killed at the CLI's 2-hour mark, then nineteen hours of silence. A chat another chat
+// handed work to is told how to stop a turn without leaving anyone waiting, naming only the tools it has.
+
+/// The Claude CLI kills a background command after this long.
+pub(crate) const CLI_BACKGROUND_LIMIT_MIN: u32 = 120;
+/// The longest a chat should let one background wait or poll run, well inside that limit.
+pub(crate) const BACKGROUND_WAIT_MAX_MIN: u32 = 90;
+pub(crate) const DELEGATED_CHAT_HEADING: &str = "Working for another chat (PPM):";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DelegatedChatTools {
+    pub send_to_session: bool,
+    pub memory_wait: bool,
+    pub schedule: bool,
+    /// The chat runs on the Claude CLI, whose 2-hour kill of background commands it is told about.
+    pub claude_cli: bool,
+}
+
+pub(crate) fn delegated_chat_entry(t: DelegatedChatTools) -> String {
+    let mut ways = vec!["show a question card (ask the user)"];
+    if t.send_to_session {
+        ways.push("message the chat that gave you the work with `send_to_session`");
+    }
+    if t.memory_wait {
+        ways.push("call `memory_wait`");
+    }
+    let mut decision = String::from("- Need a decision: ask with a question card");
+    if t.send_to_session {
+        decision.push_str(", or ask the chat that gave you the work through `send_to_session`");
+    }
+    decision.push('.');
+    if t.memory_wait {
+        decision.push_str(" Need free memory: call `memory_wait`, then end your turn; PPM wakes you.");
+    }
+    if t.schedule {
+        decision.push_str(" Need to come back later: create a session schedule for this chat.");
+    }
+    let mut lines = vec![
+        DELEGATED_CHAT_HEADING.to_owned(),
+        "Another chat handed you this work, and it does not read your replies: when your turn ends, nothing starts you again unless you arranged it or the user writes to you.".to_owned(),
+        format!("- Never end a turn waiting to be told to go on (\"tell me when…\", \"let me know when…\", \"should I continue?\") unless in that same turn you {}. A question left only in your reply reaches no one.", ways.join(", or ")),
+        decision,
+    ];
+    if t.claude_cli {
+        let longer = if t.memory_wait || t.schedule { ", and wait longer with the tools above instead" } else { "" };
+        lines.push(format!(
+            "- A background command (`wait`, `sleep`, a polling loop) is killed by the CLI after {} hours: keep each one to at most {BACKGROUND_WAIT_MAX_MIN} minutes{longer}. When one ends, answer its notification.",
+            CLI_BACKGROUND_LIMIT_MIN / 60
+        ));
+    }
+    lines.join("\n")
+}
+
+/// The entry for this chat's turn (`delegatedChatEntryFor`), or `None` when no other chat handed it work. `session_tools`
+/// says whether the turn carries PPM's session tools server.
+pub(crate) fn delegated_chat_entry_for(db: &rusqlite::Connection, session_id: &str, provider_id: &str, ai: &Value, session_tools: bool) -> Option<String> {
+    use crate::assistant::settings_entries::ppm_tool_on;
+    if !crate::tasks::child_check::chat_target::works_for_another_chat(db, session_id) {
+        return None;
+    }
+    Some(delegated_chat_entry(DelegatedChatTools {
+        send_to_session: session_tools && ppm_tool_on(ai, "send_to_session"),
+        memory_wait: session_tools && ppm_tool_on(ai, "memory_wait"),
+        schedule: session_tools && ppm_tool_on(ai, "session_schedule_create"),
+        claude_cli: provider_id == "claude", // provider-lint: allow(the reference tells only the Claude CLI's chats of its 2-hour background kill)
+    }))
+}

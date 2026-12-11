@@ -7,11 +7,17 @@
 //! - `stalled`: a turn runs and nothing new was written for a whole interval.
 //! - `finished_no_report`: no turn runs, the last one ended at least five minutes ago, and the task has no result; or the
 //!   chat never started (one interval after the hand-off), or it was deleted.
+//! - `waiting_memory`: no turn runs and the chat waits for free memory (`memory_wait`). PPM put it there and wakes it, so
+//!   it is not "went idle"; a wait that lasts is told by the chat alerts (`chat_alerts.rs`) instead. Never stored: the
+//!   column holds the four states the UI shows, so it is kept as `running` ([`State::stored`]) and the task is looked at
+//!   every tick.
 //!
 //! Alerts back off: one when a state starts, one more after three intervals if nothing changed, then silence until the
 //! state changes or progress resumes; never more than four per hand-off.
 
 pub(crate) const FINISHED_GRACE_MS: i64 = 5 * 60_000;
+/// The reason of a chat that worked after the hand-off and has been idle since.
+pub(crate) const WENT_IDLE: &str = "went idle";
 pub(crate) const MAX_ALERTS_PER_HANDOFF: i64 = 4;
 const REPEAT_AFTER_INTERVALS: i64 = 3;
 
@@ -21,6 +27,8 @@ pub(crate) enum State {
     Running,
     Stalled,
     FinishedNoReport,
+    /// Only ever decided, never stored (see [`State::stored`]).
+    WaitingMemory,
 }
 
 impl State {
@@ -30,7 +38,12 @@ impl State {
             State::Running => "running",
             State::Stalled => "stalled",
             State::FinishedNoReport => "finished_no_report",
+            State::WaitingMemory => "waiting_memory",
         }
+    }
+    /// The state a verdict is stored as (`task_child_checks.state` takes the four the UI shows).
+    pub(crate) fn stored(self) -> State {
+        if self == State::WaitingMemory { State::Running } else { self }
     }
     /// A state as `task_child_checks.state` holds it; an unknown one reads as `running`, the state that tells nobody.
     pub(crate) fn parse(s: &str) -> State {
@@ -52,6 +65,8 @@ pub(crate) struct Observation {
     pub exists: bool,
     pub card: bool,
     pub running: bool,
+    /// The chat waits for free memory (`memory_wait`).
+    pub memory_wait: bool,
     /// The last progress seen (a new line), `None` when none since the hand-off.
     pub last_progress_at: Option<i64>,
     /// The chat's last write to its transcript, `None` when it has none.
@@ -86,9 +101,12 @@ pub(crate) fn classify(o: &Observation) -> Verdict {
             v(State::Running, progress_since, "working")
         };
     }
+    if o.memory_wait {
+        return v(State::WaitingMemory, o.now, "waiting for free memory");
+    }
     if let Some(last) = o.last_activity_at.filter(|at| *at >= o.handed_off_at) {
         return if o.now - last >= FINISHED_GRACE_MS {
-            v(State::FinishedNoReport, progress_since, "went idle")
+            v(State::FinishedNoReport, progress_since, WENT_IDLE)
         } else {
             v(State::Running, progress_since, "just finished a turn")
         };

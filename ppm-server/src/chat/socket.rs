@@ -4861,6 +4861,21 @@ impl Turn {
             });
         }
     }
+    /// The lifecycle's `woken` for a background task of this chat that ended (`chat.ts`, `noteTaskEvent`).
+    fn announce_background_end(&self, task_id: &str, command: &str, status: &str) {
+        use crate::assistant::telegram::ports::{self, Lifecycle, WokenKind};
+        let Some(ports) = ports::get() else { return };
+        let session_id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+        let _ = ports.lifecycle.send(Lifecycle::Woken {
+            session_id,
+            kind: WokenKind::Background,
+            detail: background_end_detail(task_id, command, status),
+            queued: false,
+            sent_at: None,
+            project_name: self.project.clone(),
+            provider_id: self.provider.as_str().to_owned(),
+        });
+    }
     fn publish_user_message(&self,msg:&Value){
         use crate::assistant::{full_mode::{MessagePriority, TurnOrigin},telegram::ports::{self,Lifecycle}};
         let origin=TurnOrigin::of_message(msg);
@@ -6721,12 +6736,22 @@ impl Turn {
                         let status = task_status(&f);
                         let terminal = is_terminal_task_status(status);
                         note_task_event(&mut live_tasks, subtype, task_id, status);
-                        {
+                        let task_ended = {
                             let mut p = self.preview.lock().unwrap();
-                            note_task_event(&mut p.running_tasks, subtype, task_id, status);
+                            let changed = note_task_event(&mut p.running_tasks, subtype, task_id, status);
                             if subtype == "task_notification" && terminal && ended {
                                 p.background_followup_active = true;
                             }
+                            // The command, as the bar shows it, for the line its manager may read.
+                            task_id.filter(|t| changed && !p.running_tasks.contains(*t)).map(|t| {
+                                let command = p.shells.get(t).map(|s| s.command.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                                (t.to_owned(), command)
+                            })
+                        };
+                        // Its notification goes to the CLI, which should open a turn to answer it: a turn that never comes is
+                        // told to the chat's manager (`tasks::child_check::chat_alerts`).
+                        if let Some((t, command)) = task_ended {
+                            self.announce_background_end(&t, &command, status.unwrap_or("undefined"));
                         }
                         // TS: a task's end marks its shell stopped and ends its spy, and one the discovery missed is registered
                         // from the event's output file; the bar is sent on every event that names a task.
@@ -15037,6 +15062,31 @@ mod send_now_tests;
 #[cfg(all(test, unix))]
 #[path = "live_mode_tests.rs"]
 mod live_mode_tests;
+
+/// What a background task's end says about it (`chat.ts`): its command as the bar shows it, at most 80 UTF-16 units,
+/// else its task id.
+fn background_end_detail(task_id: &str, command: &str, status: &str) -> String {
+    let command: String = {
+        let units: Vec<u16> = command.encode_utf16().take(80).collect();
+        String::from_utf16_lossy(&units)
+    };
+    let what = if command.is_empty() { task_id.to_owned() } else { format!("`{command}`") };
+    format!("its background task {what} ended ({status})")
+}
+
+/// `chat-background-task-wake.test.ts`, the line it carries (which task events reach it is `note_task_event`'s).
+#[cfg(test)]
+mod background_wake_tests {
+    use super::background_end_detail;
+
+    #[test]
+    fn a_background_task_end_names_its_command_or_else_its_task_id() {
+        assert_eq!(background_end_detail("bg-task-1", "", "killed"), "its background task bg-task-1 ended (killed)");
+        assert_eq!(background_end_detail("bg-task-1", "sleep 7200", "killed"), "its background task `sleep 7200` ended (killed)");
+        let long = "x".repeat(100);
+        assert_eq!(background_end_detail("t", &long, "completed"), format!("its background task `{}` ended (completed)", "x".repeat(80)));
+    }
+}
 
 #[cfg(test)]
 mod worktree_fingerprint_tests {

@@ -153,6 +153,13 @@ pub enum Outcome {
     Failed,
 }
 
+/// What woke a chat (`Lifecycle::Woken`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WokenKind {
+    Memory,
+    Background,
+}
+
 #[derive(Clone, Debug)]
 pub enum Lifecycle {
     UserMessage { session_id: String, project_name: String, text: String, origin: String, trace_origin: Option<String>, image_count: usize },
@@ -170,6 +177,20 @@ pub enum Lifecycle {
         stop: Option<Value>,
     },
     Migrated { old_session_id: String, new_session_id: String },
+    /// The chat was handed news it should answer with a turn, with nobody at it: the memory guard's wake reached it
+    /// (`Memory`), or a background task it started ended (`Background`; the task's notification goes to the CLI, which
+    /// opens a turn for it). `detail` says which, in a few words. `queued`: the news waits behind a running turn, so that
+    /// turn's end does not answer it. `sent_at`: when the message was handed to the chat; a turn that ended after it,
+    /// before this event, was the one it queued behind.
+    Woken {
+        session_id: String,
+        kind: WokenKind,
+        detail: String,
+        queued: bool,
+        sent_at: Option<i64>,
+        project_name: String,
+        provider_id: String,
+    },
     ApprovalShown { session_id: String, request_id: String, card: Value },
     /// A card waits behind another of its chat (a provider card, or a session tool's card held in its broker).
     ApprovalQueued { session_id: String, card: Value },
