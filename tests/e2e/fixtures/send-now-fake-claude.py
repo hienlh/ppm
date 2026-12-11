@@ -4,7 +4,8 @@
 # runs together, one input joined by blank lines, as soon as the turn ends (CLI 2.1.332 `getTurnStartFoldCommands`).
 # A message holding HOLD runs until an interrupt; WAIT ends by itself after 1.5 s; SLOW says nothing for 2 s, as a
 # model does before its first token. Every input the model would read is
-# written to inputs.jsonl, every user frame the CLI is given to frames.jsonl, both beside this file.
+# written to inputs.jsonl, every user frame the CLI is given to frames.jsonl, every control request to controls.jsonl
+# and each start's arguments to argv.jsonl, all beside this file.
 import json, os, sys, threading
 here = os.path.dirname(os.path.abspath(__file__))
 lock = threading.RLock()
@@ -64,11 +65,13 @@ def drain(sid):
             send({"type": "command_lifecycle", "command_uuid": item["uuid"], "state": "started"})
         run_turn(sid, "\n\n".join(i["text"] for i in waiting), sum(i["images"] for i in waiting))
 
+log("argv.jsonl", sys.argv[1:])
 for line in sys.stdin:
     m = json.loads(line)
     with lock:
         if m.get("type") == "control_request":
             req = m["request"]
+            log("controls.jsonl", req)
             answer = {}
             if req.get("subtype") == "cancel_async_message":
                 before = len(state["queue"])

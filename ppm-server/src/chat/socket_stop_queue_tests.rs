@@ -36,6 +36,7 @@ fn turn_of(server: &Server, dir: &std::path::Path, sid: &str) -> (Turn, broadcas
             Box::new(Vec::new),
         ))),
         bash_spy_tasks: Default::default(),
+        mode_continue: None,
     };
     (turn, rx)
 }

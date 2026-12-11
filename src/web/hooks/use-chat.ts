@@ -241,6 +241,8 @@ interface UseChatReturn {
   currentTurnIdRef: { readonly current: string | null };
   /** `answersById` answers a question card by question id; the server converts it for the provider. */
   respondToApproval: (requestId: string, approved: boolean, answersById?: AnswersById, choice?: { scope?: "chat" | "project"; message?: string }, remember?: boolean) => void;
+  /** Sends the mode picker's choice at once (`set_permission_mode`): the chat takes it now, a running turn included. */
+  sendPermissionMode: (mode: string) => void;
   cancelStreaming: () => void;
   reconnect: () => void;
   refetchMessages: () => void;
@@ -1980,6 +1982,15 @@ export function useChat(
   }, [send]);
   const clearTakenBack = useCallback(() => setTakenBack(null), []);
 
+  /**
+   * The mode picker's choice, sent at once: the chat takes it now, a running turn included, rather
+   * than with the next message. A socket that is down drops it, and the next message carries the
+   * mode as before.
+   */
+  const sendPermissionMode = useCallback((mode: string) => {
+    send(JSON.stringify({ type: "set_permission_mode", mode }));
+  }, [send]);
+
   const cancelStreaming = useCallback(() => {
     attemptRef.current?.fail();
     if (phaseRef.current === "idle") return;
@@ -2263,6 +2274,7 @@ export function useChat(
     clearTakenBack,
     currentTurnIdRef,
     respondToApproval,
+    sendPermissionMode,
     cancelStreaming,
     reconnect,
     refetchMessages,

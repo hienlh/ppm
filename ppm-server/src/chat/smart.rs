@@ -91,12 +91,23 @@ pub(crate) struct SmartChat<'a> {
     pub provider: &'a str,
     pub project_path: &'a str,
     pub project_name: &'a str,
-    /// The mode the chat's running subprocess started in.
+    /// The mode the chat's running subprocess is in.
     pub mode: Option<&'a str>,
     /// A Design chat, whose own policy decides outside Bypass.
     pub design: bool,
     /// A chat an extension bound, whose tool policy decides.
     pub bound_by_extension: bool,
+}
+
+impl<'a> SmartChat<'a> {
+    /// The same chat in `mode`: a chat's mode can change while its subprocess runs (`live_mode.rs`), and Smart reads the
+    /// mode it is in now (TS `entry.liveMode`, which `followModeLive` moves).
+    pub(crate) fn in_mode<'b>(&self, mode: &'b str) -> SmartChat<'b>
+    where
+        'a: 'b,
+    {
+        SmartChat { mode: Some(mode), ..*self }
+    }
 }
 
 /// Codex cuts each field of a card's input at 8 KB and marks the cut: the rest was never checked.

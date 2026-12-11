@@ -47,11 +47,13 @@ pub(crate) struct Parked {
     pub(crate) cache_ttl_ms: i64,
     /// No tab was watching at the last look: the warm idle cap has been applied for this stretch.
     pub(crate) tabless: bool,
+    /// The mode its hooks read, shared with the turn that parked it, so a mode change while it waits reaches them.
+    pub(crate) live: Option<std::sync::Arc<super::live_mode::LiveMode>>,
 }
 
 impl Parked {
     pub(crate) fn new(conn: Connection, keep: Keep, fingerprint: String, args: Vec<String>, started: Instant, cache_ttl_ms: i64) -> Self {
-        Self { conn, keep, fingerprint, args, started, last_turn_ended_ms: jiff::Timestamp::now().as_millisecond(), cache_ttl_ms, tabless: false }
+        Self { conn, keep, fingerprint, args, started, last_turn_ended_ms: jiff::Timestamp::now().as_millisecond(), cache_ttl_ms, tabless: false, live: None }
     }
 
     pub(crate) fn started(&self) -> Instant {
@@ -120,9 +122,23 @@ impl SpawnPrint {
     pub(crate) fn new(args: &[&str], masked_paths: &[&str], facts: Value) -> Self {
         let mut shown = Vec::with_capacity(args.len());
         let mut skip_next = false;
+        // A switchable CLI's mode is switched by the turn that takes it (`live_mode::switch_idle_cli`), so it is not part
+        // of what must match.
+        let switchable = super::live_mode::switchable_args(args);
+        let mut mode_next = false;
         for arg in args {
             if skip_next {
                 skip_next = false;
+                continue;
+            }
+            if mode_next {
+                mode_next = false;
+                shown.push("<switchable>".to_owned());
+                continue;
+            }
+            if switchable && *arg == "--permission-mode" {
+                mode_next = true;
+                shown.push((*arg).to_owned());
                 continue;
             }
             // `--session-id` on the first turn and `--resume` after it start the same conversation.
@@ -204,7 +220,9 @@ pub(crate) fn mismatch_reason(old: &[String], new: &[String]) -> &'static str {
         "set_model"
     } else if value(old, "--effort") != value(new, "--effort") {
         "set_effort"
-    } else if value(old, "--permission-mode") != value(new, "--permission-mode") {
+    } else if value(old, "--permission-mode") != value(new, "--permission-mode")
+        && !(super::live_mode::switchable_args(old) && super::live_mode::switchable_args(new))
+    {
         "permission_mode"
     } else if thinking(old) != thinking(new) {
         "set_thinking"
@@ -314,6 +332,11 @@ mod tests {
         let other_facts = print(&["--include-partial-messages", "--resume", "s1", "--mcp-config", "/tmp/b", "--model", "m"], &["/tmp/b"], json!({"t": 2}), Some("k"));
         assert_ne!(a, other_facts);
         let no_config = print(&["--include-partial-messages", "--resume", "s1", "--model", "m"], &[], json!({"t": 1}), Some("k"));
+        // A switchable CLI's mode is not printed; a policy session's is.
+        let switchable = |m: &str| print(&["--resume", "s1", "--permission-mode", m, "--allow-dangerously-skip-permissions", "--model", "m"], &[], json!({"t": 1}), Some("k"));
+        assert_eq!(switchable("default"), switchable("bypassPermissions"));
+        let fixed = |m: &str| print(&["--resume", "s1", "--permission-mode", m, "--model", "m"], &[], json!({"t": 1}), Some("k"));
+        assert_ne!(fixed("default"), fixed("acceptEdits"));
         assert_ne!(a, no_config);
         let other_account = print(&["--include-partial-messages", "--resume", "s1", "--mcp-config", "/tmp/b", "--model", "m"], &["/tmp/b"], json!({"t": 1}), Some("j"));
         assert_ne!(a, other_account);
@@ -342,6 +365,10 @@ mod tests {
         assert_eq!(mismatch_reason(&old, &v(&["--model", "a", "--permission-mode", "default"])), "set_effort");
         assert_eq!(mismatch_reason(&old, &v(&["--model", "a", "--effort", "high", "--permission-mode", "plan"])), "permission_mode");
         assert_eq!(mismatch_reason(&old, &v(&["--model", "a", "--effort", "high", "--permission-mode", "default", "--max-turns", "5"])), "options_changed");
+        // A switchable CLI is switched by the turn that takes it: its mode is no reason.
+        let sw = |m: &str| v(&["--model", "a", "--permission-mode", m, "--allow-dangerously-skip-permissions", "--max-turns", "5"]);
+        assert_eq!(mismatch_reason(&sw("default"), &v(&["--model", "a", "--permission-mode", "plan", "--allow-dangerously-skip-permissions"])), "options_changed");
+        assert_eq!(mismatch_reason(&sw("default"), &sw("plan")), "options_changed");
     }
 
     #[test]

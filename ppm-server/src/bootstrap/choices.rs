@@ -459,7 +459,7 @@ async fn batch(s: Server, kind: &'static str, ids: Vec<String>, answers: Option<
         }
         for id in &moved {
             let canonical = s.chats.canonical_of(id);
-            s.chats.put_mode_in_force(&s, id, &canonical, "acceptEdits");
+            s.chats.put_mode_in_force(&s, id, &canonical, "acceptEdits", crate::chat::socket::ModeAnnounce::All).await;
         }
         if smart_on {
             let _ = s.events.send(json!({"type":"approvals:rules_changed"}).to_string());
@@ -503,7 +503,11 @@ async fn change(
                 crate::assistant::telegram::bridge::refresh_card_desk(&s);
             }
             // `applyChatPermissionMode` for every chat moved from Ask to Smart: its open tab is told, a live subprocess restarts.
-            for id in &moved { let canonical=s.chats.canonical_of(id); s.chats.put_mode_in_force(&s, id, &canonical, "acceptEdits"); }
+            // Off the database thread: a live subprocess is asked to take the mode, which waits on its answer.
+            let (s2,moved)=(s.clone(),moved.clone());
+            tokio::runtime::Handle::current().spawn(async move{
+                for id in &moved { let canonical=s2.chats.canonical_of(id); s2.chats.put_mode_in_force(&s2, id, &canonical, "acceptEdits", crate::chat::socket::ModeAnnounce::All).await; }
+            });
             if item["setting"]=="smart_approvals" && state["answer"]=="on" {
                 let _ = s.events.send(json!({"type":"approvals:rules_changed"}).to_string());
                 let _ = s.events.send(json!({"type":"settings:changed","section":"ai"}).to_string());

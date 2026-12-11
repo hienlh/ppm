@@ -692,8 +692,9 @@ pub(crate) fn end(server: &Server, session: &str, tool_use_id: &str) -> Vec<Path
 pub(crate) struct ShellCapture {
     server: Server,
     session: String,
-    /// The CLI was started with Bypass's hooks (no permission hook; the gate and the file-write hook answer).
-    bypass: bool,
+    /// Whether the CLI's calls are answered by Bypass's hooks right now (the gate and the file-write hook), not the
+    /// permission hook. Read per call: a chat's mode can change while its CLI runs (`chat/live_mode.rs`).
+    bypass: Box<dyn Fn() -> bool + Send + Sync>,
     asked: Mutex<HashMap<String, Asked>>,
 }
 
@@ -717,8 +718,9 @@ fn file_target(input: &Value) -> Option<PathBuf> {
 }
 
 impl ShellCapture {
-    pub(crate) fn new(server: Server, session: String, bypass: bool) -> Self {
-        Self { server, session, bypass, asked: Mutex::default() }
+    /// It follows the chat's live mode.
+    pub(crate) fn following(server: Server, session: String, live: std::sync::Arc<crate::chat::live_mode::LiveMode>) -> Self {
+        Self { server, session, bypass: Box::new(move || live.is_bypass()), asked: Mutex::default() }
     }
 
     /// A frame the CLI wrote: the PreToolUse request of the hook that lets a call run is remembered by request id —
@@ -733,7 +735,7 @@ impl ShellCapture {
             return;
         }
         let Some(id) = frame["request_id"].as_str() else { return };
-        let (shell_hook, file_hook) = if self.bypass { ("heavy-gate", "capture-write") } else { ("approve-write", "approve-write") };
+        let (shell_hook, file_hook) = if (self.bypass)() { ("heavy-gate", "capture-write") } else { ("approve-write", "approve-write") };
         let callback = frame["request"]["callback_id"].as_str().unwrap_or("");
         let asked = if callback == shell_hook {
             hook_call(input).map(|(_, call)| Asked::Shell(call))

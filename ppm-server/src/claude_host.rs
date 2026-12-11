@@ -13,6 +13,7 @@
 //! | `control_request` `side_question`                     | `query.control askSideQuestion [question, {history}]` |
 //! | `control_request` `stop_task`                         | `query.control stopTask [task_id]`                  |
 //! | `control_request` `cancel_async_message`              | `query.control cancelAsyncMessage [message_uuid]`   |
+//! | `control_request` `set_permission_mode`               | `query.control setPermissionMode [mode]`            |
 //! | `control_response` (to a `can_use_tool`/`hook_callback`) | `reply` to the host's `call`                     |
 //! | end of input                                          | `query.endInput`                                    |
 //!
@@ -318,6 +319,8 @@ fn control_op(q: &str, request: &Value) -> Option<(&'static str, Value, ReadBack
             json!({"q": q, "method": "cancelAsyncMessage", "args": [request["message_uuid"]]}),
             cancelled as ReadBack,
         ),
+        // TS `setLivePermissionMode`: `setPermissionMode(mode)`, which answers nothing (`chat/live_mode.rs`).
+        "set_permission_mode" => ("query.control", json!({"q": q, "method": "setPermissionMode", "args": [request["mode"]]}), nothing as ReadBack),
         // TS `readEffortStatus`: `getSettings()`, the effort the CLI really sends and the settings sources it read.
         "get_settings" => ("query.control", json!({"q": q, "method": "getSettings"}), value as ReadBack),
         "get_context_usage" => {
@@ -587,18 +590,20 @@ mod tests {
 
     #[test]
     fn hooks_keep_rust_s_callback_names_matchers_and_timeouts() {
-        let init = crate::basic::file_changes::capture::hooks(true, true);
+        let init = crate::basic::file_changes::capture::hooks(true);
         let hooks = host_hooks(&init);
         assert_eq!(hooks["PreToolUse"][0], json!({"matcher": "Write|Edit|MultiEdit|NotebookEdit", "callbacks": ["capture-write"]}));
         assert_eq!(hooks["PreToolUse"][1]["callbacks"], json!(["heavy-gate"]));
         assert!(hooks["PreToolUse"][1]["timeout"].is_u64());
         assert_eq!(hooks["PreToolUse"][2]["callbacks"], json!(["hard-limit"]));
+        // Every mode's permission hook too: a switchable CLI picks the chain per call.
+        assert_eq!(hooks["PreToolUse"][3], json!({"callbacks": ["approve-write"]}));
         // TS `buildToolHooks`: PostToolUse runs the shell hook, then the file-write hook.
         assert_eq!(hooks["PostToolUse"][0], json!({"matcher": "Bash|PowerShell", "callbacks": ["capture-shell"]}));
         assert_eq!(hooks["PostToolUse"][1]["callbacks"], json!(["capture-write"]));
         assert_eq!(hooks["PostToolUseFailure"], hooks["PostToolUse"]);
         assert_eq!(hooks["UserPromptSubmit"], json!([{"callbacks": ["prompt-turn"]}]), "TS buildToolHooks: no matcher");
-        let init = crate::basic::file_changes::capture::hooks(false, false);
+        let init = crate::basic::file_changes::capture::hooks(false);
         assert_eq!(host_hooks(&init)["PreToolUse"][1], json!({"callbacks": ["approve-write"]}));
     }
 
@@ -631,6 +636,9 @@ mod tests {
         assert_eq!((op, args["method"].as_str(), &args["args"]), ("query.control", Some("cancelAsyncMessage"), &json!(["m-1"])));
         assert_eq!(read(json!({"value": true})), json!({"cancelled": true}));
         assert_eq!(read(json!({"value": false})), json!({"cancelled": false}));
+        let (op, args, read) = control_op("q", &json!({"subtype": "set_permission_mode", "mode": "acceptEdits"})).unwrap();
+        assert_eq!((op, args["method"].as_str(), &args["args"]), ("query.control", Some("setPermissionMode"), &json!(["acceptEdits"])));
+        assert_eq!(read(json!({"value": null})), json!({}));
         let (_, args, read) = control_op("q", &json!({"subtype": "side_question", "question": "why"})).unwrap();
         assert_eq!(args["args"], json!(["why", {"history": []}]));
         assert_eq!(read(json!({"value": null})), json!({"response": null}));

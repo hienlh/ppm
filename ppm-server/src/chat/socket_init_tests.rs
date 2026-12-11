@@ -79,6 +79,7 @@ async fn frames_before_the_handshake_answer_neither_fail_the_turn_nor_get_lost()
             Box::new(Vec::new),
         ))),
         bash_spy_tasks: Default::default(),
+        mode_continue: None,
     };
     server.chats.0.lock().unwrap().insert(
         format!("demo/{sid}"),

@@ -31,6 +31,8 @@ pub const MAX_PROPOSAL_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_PROPOSAL_MODE: &str = "bypassPermissions";
 
 pub const SCRIPT_UNATTENDED_WARNING: &str = "Nobody watches this: the script runs on this machine as you — your files, your network, your accounts — every time it fires, and no one checks a run before it happens. Allow it only if you have read all of it.";
+/// A script schedule's mode is for the chats its `ctx.ai.chat` opens; one it sends to keeps its own.
+pub const SCRIPT_MODE_NOTE: &str = " — a chat that already exists keeps its own mode";
 pub const SCRIPT_REVIEW_IN_PPM: &str = "A script schedule runs code unattended, so it can only be allowed in PPM, where the whole script is shown. It can be denied from here.";
 const BYPASS_WARNING: &str = "Every run executes every tool without asking, with nobody watching.";
 
@@ -884,11 +886,11 @@ pub fn script_proposal_summary(
         ));
     }
     facts.push(fact(
-        "Its AI turns run in",
+        "Chats it opens run in",
         &format!(
-            "{}{}",
+            "{}{}{SCRIPT_MODE_NOTE}",
             mode_label(&p.permission_mode),
-            if p.mode_chosen { "" } else { " — the default, as in the Settings form" }
+            if p.mode_chosen { "" } else { " (the default, as in the Settings form)" }
         ),
         bypass.then_some("warning"),
     ));
@@ -1009,11 +1011,11 @@ pub fn schedule_toggle_summary(
         ));
     }
     if enabled && kind_raw != "session" {
-        facts.push(fact(
-            "Its AI turns run in",
-            mode_label(mode),
-            bypass.then_some("warning"),
-        ));
+        facts.push(if kind_raw == "script" {
+            fact("Chats it opens run in", &format!("{}{SCRIPT_MODE_NOTE}", mode_label(mode)), bypass.then_some("warning"))
+        } else {
+            fact("Its AI turns run in", mode_label(mode), bypass.then_some("warning"))
+        });
     }
     let mut summary = json!({
         "headline": format!("{} the {kind} schedule \"{name}\" in \"{project}\"", if enabled { "Turn on" } else { "Pause" }),

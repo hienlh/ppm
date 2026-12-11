@@ -201,6 +201,7 @@ const CONTROL_METHODS = new Set([
   "backgroundTasks",
   "stopTask",
   "cancelAsyncMessage",
+  "setPermissionMode",
 ]);
 
 type Open = {

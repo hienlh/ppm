@@ -102,6 +102,7 @@ async fn run_turn_in(project: &str, server: &Server, proj: &std::path::Path, dir
             Box::new(Vec::new),
         ))),
         bash_spy_tasks: Default::default(),
+        mode_continue: None,
     };
     server.chats.0.lock().unwrap().insert(
         format!("{project}/{sid}"),
@@ -346,7 +347,7 @@ fn set_limits_in_bypass(server: &Server, on: bool) {
 }
 
 #[tokio::test]
-async fn bypass_asks_only_about_hard_limits_through_a_hook_installed_last() {
+async fn bypass_asks_only_about_hard_limits_through_its_own_hook() {
     let (tmp, server, proj) = setup();
     set_limits_in_bypass(&server, true);
     let p = proj.to_string_lossy().into_owned();
@@ -362,8 +363,10 @@ async fn bypass_asks_only_about_hard_limits_through_a_hook_installed_last() {
     let run = run_turn(&server, &proj, &tmp.path().join("bypass"), &sid, "bypassPermissions", steps, &["r-rm"], json!({})).await;
 
     let pre = run.init["request"]["hooks"]["PreToolUse"].as_array().unwrap().clone();
-    assert_eq!(pre.last().unwrap(), &json!({"matcher":".*","hookCallbackIds":["hard-limit"],"timeout":2147483}), "{pre:?}");
-    assert_eq!(pre.len(), 3, "file capture, the heavy gate, then the hard limits: {pre:?}");
+    // A chat whose mode can change mid-turn gets every mode's hook; each stands aside in the mode it is not for.
+    let ids: Vec<&str> = pre.iter().map(|h| h["hookCallbackIds"][0].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["capture-write", "heavy-gate", "hard-limit", "approve-write"], "{pre:?}");
+    assert_eq!(pre[2], json!({"matcher":".*","hookCallbackIds":["hard-limit"],"timeout":2147483}));
 
     assert_eq!(run.answers["r-ls"], json!({}), "a call with no hard limit runs as Bypass always has");
     assert_eq!(run.answers["r-make"], json!({}), "Bypass never asks the judge");
@@ -386,13 +389,14 @@ async fn bypass_asks_only_about_hard_limits_through_a_hook_installed_last() {
 }
 
 #[tokio::test]
-async fn bypass_with_the_switch_off_installs_no_hook_and_one_left_running_stands_aside() {
+async fn bypass_with_the_switch_off_has_its_hard_limit_hook_stand_aside() {
     let (tmp, server, proj) = setup();
     let steps = json!([{"id":"r-rm","callback":"hard-limit","tool":"Bash","input":{"command":"rm -rf /"}}]);
     let sid = uuid::Uuid::new_v4().to_string();
     let run = run_turn(&server, &proj, &tmp.path().join("bypass-off"), &sid, "bypassPermissions", steps, &[], json!({})).await;
     let pre = run.init["request"]["hooks"]["PreToolUse"].as_array().unwrap().clone();
-    assert!(pre.iter().all(|h| h["hookCallbackIds"][0] != "hard-limit"), "{pre:?}");
-    assert_eq!(run.answers["r-rm"], json!({}), "turned off mid-chat, the hook asks for nothing");
+    // Installed whatever the switch says when the CLI starts (the mode can become Bypass later), read per call.
+    assert!(pre.iter().any(|h| h["hookCallbackIds"][0] == "hard-limit"), "{pre:?}");
+    assert_eq!(run.answers["r-rm"], json!({}), "with the switch off, the hook asks for nothing");
     assert!(run.cards.is_empty());
 }
