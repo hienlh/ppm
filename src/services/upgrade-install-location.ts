@@ -56,15 +56,28 @@ export function detectInstallMethod(loc: InstallLocation): InstallMethod {
 
 /**
  * The npm prefix that holds `packageRoot`: `<prefix>/lib/node_modules/@hienlh/ppm` on Linux and
- * macOS, `<prefix>\node_modules\@hienlh\ppm` on Windows. Null for any other layout.
+ * macOS, `<prefix>\node_modules\@hienlh\ppm` on Windows. Null for any other layout, and null
+ * unless the `ppm` launcher `npm i -g` writes is in that prefix (`<prefix>/bin/ppm`,
+ * `<prefix>\ppm.cmd`): a project dependency, a yarn global folder or a pnpm store has the same
+ * shape, and installing with npm there would write launchers into a folder npm does not own.
  */
-export function npmPrefixOf(packageRoot: string, platform: NodeJS.Platform): string | null {
+export function npmPrefixOf(
+  packageRoot: string,
+  platform: NodeJS.Platform,
+  exists: (p: string) => boolean = existsSync,
+): string | null {
   const parent = nodeModulesParent(packageRoot);
   if (parent === null) return null;
-  if (platform === "win32") return parent;
-  const parts = parent.split(/[\\/]+/);
   const s = sepOf(packageRoot);
-  return parts.at(-1) === "lib" ? parts.slice(0, -1).join(s) || s : null;
+  let prefix: string | null;
+  if (platform === "win32") prefix = parent;
+  else {
+    const parts = parent.split(/[\\/]+/);
+    prefix = parts.at(-1) === "lib" ? parts.slice(0, -1).join(s) || s : null;
+  }
+  if (prefix === null) return null;
+  const launcher = platform === "win32" ? `${prefix}${s}ppm.cmd` : `${prefix}${s}bin${s}ppm`;
+  return exists(launcher) ? prefix : null;
 }
 
 /** npm inside that prefix (`<prefix>/bin/npm`, `<prefix>\npm.cmd`), when it is there. */
