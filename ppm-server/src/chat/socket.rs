@@ -5960,6 +5960,16 @@ impl Turn {
             accepted_event["queued"] = json!(queued);
         }
         self.emit(accepted_event);
+        // A message that opens the turn now is shown on every device, as `take_queued` shows a queued one when it leaves
+        // the queue (TS `echoUserMessage`, `echoHandedOff`). Without it a message no tab typed (another chat's, the PPM
+        // Assistant's, a card answer) never appeared live: only the reply did. The tab that typed it drew its own copy
+        // and drops this one by its id.
+        if !queued && fresh && msg["_noEcho"] != true {
+            let images = msg["images"].as_array().map_or(0, Vec::len);
+            let mut echo=json!({"type":"user_message","content":accepted,"imageCount":images,"clientMessageId":client,"timestamp":jiff::Timestamp::now().to_string()});
+            if let Some(sender)=msg["_deviceSocket"].as_u64(){echo["_exceptSocket"]=json!(sender);}
+            self.emit(echo);
+        }
         if !queued {
             // After the event, as `take_queued` does.
             self.preview.lock().unwrap().taken = Some(client.to_owned());
