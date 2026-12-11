@@ -33,6 +33,10 @@ pub trait Backend: Send + Sync {
     /// The connected chats bound to this session now.
     fn chats_for(&self, session_id: &str) -> Vec<String>;
     fn bound(&self, chat_id: &str) -> Option<Bound>;
+    /// Whether two session ids name one chat once a migrated id is followed (`resolveMigratedSession`).
+    fn same_session(&self, a: &str, b: &str) -> bool {
+        a == b
+    }
     /// The chat's session; for a chat with none, the main Assistant session, else a new one.
     fn ensure_bound(&self, chat_id: &str) -> BoxFut<Result<Bound, String>>;
     fn new_session(&self, chat_id: &str, provider: Option<&str>) -> BoxFut<Result<Bound, String>>;
@@ -130,6 +134,10 @@ impl Backend for ServerBackend {
     }
     fn chats_for(&self, session_id: &str) -> Vec<String> {
         self.with(vec![], |db| Ok(binding::chats_bound_to(db, session_id)?.into_iter().filter(|c| access::can_send_to(db, c).unwrap_or(false)).collect()))
+    }
+    fn same_session(&self, a: &str, b: &str) -> bool {
+        use crate::assistant::hub_tools::resolve_migrated_in_db as resolve;
+        a == b || self.with(false, |c| Ok(resolve(c, a) == resolve(c, b)))
     }
     fn bound(&self, chat_id: &str) -> Option<Bound> {
         self.with(None, |db| Ok(binding::bound_session(db, chat_id)?.map(|b| Bound { session_id: b.session_id, provider_id: b.provider_id })))

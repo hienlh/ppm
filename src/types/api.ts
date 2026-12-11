@@ -50,6 +50,8 @@ export type ChatWsClientMessage =
   | { type: "set_permission_mode"; mode: string }
   | { type: "approval_response"; requestId: string; approved: boolean; reason?: string; data?: unknown; remember?: boolean }
   | { type: "kill_background_shell"; shellId: string }
+  /** What became of a next-message suggestion (`src/shared/next-message-suggestions.ts`). */
+  | { type: "suggestion_feedback"; id: string; action: "used" | "dismissed" }
   /** Stop one of the CLI's background tasks (`background_tasks`) directly, with no model turn. */
   | { type: "stop_background_task"; taskId: string }
   /** Take a queued message out of the queue; answered to the sender with `queue_taken_back`. */

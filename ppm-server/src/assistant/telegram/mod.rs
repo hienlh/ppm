@@ -40,6 +40,10 @@ pub mod reply_quote;
 pub mod send_queue;
 pub mod settings;
 pub mod state;
+pub mod suggestion_button;
+pub mod suggestion_parts;
+#[cfg(test)]
+mod suggestion_button_tests;
 pub mod task_actions;
 pub mod task_card;
 pub mod task_card_extras;

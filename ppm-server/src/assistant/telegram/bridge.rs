@@ -455,6 +455,7 @@ impl Bridge {
             m.set_describe_chat(Arc::new(move |session_id| {
                 super::wait_notes::describe_chat_from_server(&s_desc, session_id)
             }));
+            m.set_suggestions(super::suggestion_button::SuggestionButtons::live(s, queue.clone(), codes.clone()));
         }
         let handle = m.spawn(p.lifecycle.subscribe());
         (m, handle)
