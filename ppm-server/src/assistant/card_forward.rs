@@ -53,6 +53,72 @@ pub trait ForwardEnv: Send + Sync {
     fn expect_followup(&self, _input: Expect) -> Option<FollowupHandle> {
         None
     }
+    /// Whether this process can wake a project's manager for an OK on the handed-off work checker's card.
+    fn can_wake_checker(&self) -> bool {
+        false
+    }
+    /// One wake of the project's manager the user asked for (TS `wakeManager` with the user as actor and
+    /// `overBudgetOnce`), carrying `lines` before its news, announced under `client_message_id`.
+    fn checker_wake(&self, _project_key: &str, _lines: Vec<String>, _client_message_id: String) -> BoxFut<CheckerWake> {
+        Box::pin(async { CheckerWake::Refused { reason: "no_chat", error: None } })
+    }
+}
+
+/// How a wake for a checker card went (TS `DeliverOutcome`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CheckerWake {
+    Sent { session_id: String, delivered: String },
+    /// `reason`: `no_session`, `budget`, `busy`, `no_chat`, `nothing` or `error`.
+    Refused { reason: &'static str, error: Option<String> },
+}
+
+fn refused_text(reason: &str) -> &'static str {
+    match reason {
+        "no_session" => "this project has no manager chat any more",
+        "budget" => "PPM has sent this project's manager its most wakes for the hour or the day",
+        "busy" => "the manager chat is busy",
+        "no_chat" => "no chat layer runs in this process",
+        "nothing" => "there was nothing to send",
+        _ => "the send failed",
+    }
+}
+
+/// The user's OK on a card the handed-off work checker raised (TS `checker-card-ok.ts`). The checker posts such a card
+/// only when it could not wake the manager, so the OK means "tell the manager now": the card's findings go to it as one
+/// wake the user asked for, which first lifts the project's pause and goes even past the hourly and daily caps, once. The
+/// rest is what forwarding the user's words does, minus the Assistant's note: the wake goes out under a `card-` client id
+/// (an OK queued behind a running turn stays pending until a turn opens with it), the pair counts start again, and the
+/// session trace records who pressed it, where.
+pub async fn wake_for_checker_card(card: &Value, actor: &super::card_actions::Actor, env: &dyn ForwardEnv) -> Forwarded {
+    let Some(key) = card["projectKey"].as_str().filter(|k| !k.is_empty()) else {
+        return Forwarded::Failed("This card names no project".into());
+    };
+    let client_message_id = format!("card-{}", uuid::Uuid::new_v4());
+    let lines = crate::tasks::child_check::findings::checker_card_wake_lines(card, &actor.channel);
+    let (session_id, delivered) = match env.checker_wake(key, lines, client_message_id.clone()).await {
+        CheckerWake::Sent { session_id, delivered } => (session_id, delivered),
+        CheckerWake::Refused { reason, error: Some(error) } => return Forwarded::Failed(format!("{} ({error})", refused_text(reason))),
+        CheckerWake::Refused { reason, error: None } => return Forwarded::Failed(refused_text(reason).to_owned()),
+    };
+    env.user_wrote(&session_id);
+    let provider = env.manager_target(card).await.map(|t| t.provider_id).unwrap_or_else(|| "claude".into());
+    let mut payload = json!({"cardId":card["id"],"channel":actor.channel,"ok":true,"wake":true});
+    if let Some(d) = &actor.device_id {
+        payload["deviceId"] = json!(d);
+    }
+    if let Some(f) = &actor.fetch_site {
+        payload["fetchSite"] = json!(f);
+    }
+    if let Some(t) = &actor.telegram_chat_id {
+        payload["telegramChatId"] = json!(t);
+    }
+    env.trace(&session_id, &provider, payload);
+    Forwarded::Manager {
+        project_name: card["projectName"].as_str().unwrap_or("").to_owned(),
+        session_id,
+        delivered: Some(delivered),
+        client_message_id: Some(client_message_id),
+    }
 }
 
 pub fn kind_name(kind: &str) -> &'static str {
@@ -228,6 +294,13 @@ impl Forward for LiveForward {
     fn forward(&self, card: &Value, text: &str, how: How) -> BoxFut<Forwarded> {
         let (env, card, text) = (self.0.clone(), card.clone(), text.to_owned());
         Box::pin(async move { forward_user_words(&card, &text, how, env.as_ref()).await })
+    }
+    fn has_checker_wake(&self) -> bool {
+        self.0.can_wake_checker()
+    }
+    fn wake_for_checker(&self, card: &Value, actor: &super::card_actions::Actor) -> Option<BoxFut<Forwarded>> {
+        let (env, card, actor) = (self.0.clone(), card.clone(), actor.clone());
+        Some(Box::pin(async move { wake_for_checker_card(&card, &actor, env.as_ref()).await }))
     }
 }
 
@@ -412,6 +485,18 @@ mod tests {
         fn discard_images(&self, paths: &[PathBuf]) {
             self.push(json!({"discard":paths.iter().map(|p|p.to_string_lossy()).collect::<Vec<_>>()}));
         }
+        fn can_wake_checker(&self) -> bool {
+            true
+        }
+        fn checker_wake(&self, project_key: &str, lines: Vec<String>, client_message_id: String) -> BoxFut<CheckerWake> {
+            self.push(json!({"checkerWake":{"projectKey":project_key,"lines":lines,"clientMessageId":client_message_id}}));
+            let answer = match self.env()["checkerWake"]["reason"].as_str() {
+                Some("no_session") => CheckerWake::Refused { reason: "no_session", error: None },
+                Some(_) => CheckerWake::Refused { reason: "budget", error: self.env()["checkerWake"]["error"].as_str().map(str::to_owned) },
+                None => CheckerWake::Sent { session_id: "mgr".into(), delivered: "queued".into() },
+            };
+            Box::pin(async move { answer })
+        }
     }
 
     fn how_of(c: &Value) -> How {
@@ -562,5 +647,55 @@ mod tests {
         let (gone, _, result, _) = forward_following(4, Some(json!({"channel": "ppm"}))).await;
         assert!(matches!(result, Forwarded::Failed(_)));
         assert_eq!(gone.size(), 0);
+    }
+
+    /// The checker's card as the checker posts it (`child_check::findings::card_text`), as the card store renders it.
+    fn checker_card() -> Value {
+        json!({"id":"9890e988-7843-4ab1-ba98-f4078a430b36","kind":"needs_decision","projectName":"ppm","projectKey":"/p/ppm","sessionId":"mgr",
+            "title":"2 handed-off tasks need a look",
+            "body":"ppm/96 \"Chat chéo P4\" — chat \"ppm/96 chat\" (f432dfef): finished without a result (went idle)\nppm/102 \"E2E bản Tailscale\" — chat \"ppm/102 chat\" (0bd52e03): stalled, no new output for 40 min\n\nPPM did not wake the manager: its send budget is used up for now.",
+            "payload":{"detected":true,"tasks":[
+                {"taskId":"0f1e2d3c-4b5a-4968-8776-655443322110","sessionId":"f432dfef","ref":"ppm/96","title":"Chat chéo P4"},
+                {"taskId":"1f1e2d3c-4b5a-4968-8776-655443322111","sessionId":"0bd52e03","ref":"ppm/102","title":"E2E bản Tailscale"}]}})
+    }
+
+    #[tokio::test]
+    async fn an_ok_on_a_checker_card_wakes_the_manager_with_its_findings_and_records_the_press() {
+        let fake = Fake { case: json!({"env":{"target":{"providerId":"codex"}}}), calls: Mutex::new(vec![]), tracker: None };
+        let phone = Actor { channel: "telegram".into(), telegram_chat_id: Some("42".into()), ..Actor::default() };
+        let result = wake_for_checker_card(&checker_card(), &phone, &fake).await;
+        let calls = fake.calls.lock().unwrap().clone();
+        let wake = &calls[0]["checkerWake"];
+        let id = wake["clientMessageId"].as_str().unwrap().to_owned();
+        // Sent under a card- id, so a queued wake stays pending until a turn opens with it.
+        assert!(id.starts_with("card-") && id.len() == 41, "{id}");
+        assert_eq!(result, Forwarded::Manager { project_name: "ppm".into(), session_id: "mgr".into(), delivered: Some("queued".into()), client_message_id: Some(id) });
+        assert_eq!(wake["projectKey"], "/p/ppm");
+        let lines: Vec<&str> = wake["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        assert!(lines[0].contains("pressed OK on Telegram on PPM's card 9890e988-7843-4ab1-ba98-f4078a430b36"));
+        assert_eq!(lines[1], "- ppm/96 \"Chat chéo P4\" — chat \"ppm/96 chat\" (f432dfef): finished without a result (went idle)");
+        assert!(!lines.join("\n").contains("send budget"));
+        // The same bookkeeping as any answer forwarded to the manager: pair counts reset, the press traced.
+        assert_eq!(calls[1], json!({"userWrote":"mgr"}));
+        assert_eq!(
+            calls[3],
+            json!({"trace":{"session":"mgr","provider":"codex","payload":{"cardId":"9890e988-7843-4ab1-ba98-f4078a430b36","channel":"telegram","ok":true,"wake":true,"telegramChatId":"42"}}})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_wake_says_why_and_records_nothing() {
+        let web = Actor { channel: "ppm".into(), device_id: Some("dev-1".into()), ..Actor::default() };
+        let fake = Fake { case: json!({"env":{"checkerWake":{"reason":"no_session"}}}), calls: Mutex::new(vec![]), tracker: None };
+        assert_eq!(wake_for_checker_card(&checker_card(), &web, &fake).await, Forwarded::Failed("this project has no manager chat any more".into()));
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+        let fake = Fake { case: json!({"env":{"checkerWake":{"reason":"budget","error":"used"}}}), calls: Mutex::new(vec![]), tracker: None };
+        assert_eq!(
+            wake_for_checker_card(&checker_card(), &web, &fake).await,
+            Forwarded::Failed("PPM has sent this project's manager its most wakes for the hour or the day (used)".into())
+        );
+        let mut nameless = checker_card();
+        nameless["projectKey"] = Value::Null;
+        assert_eq!(wake_for_checker_card(&nameless, &web, &fake).await, Forwarded::Failed("This card names no project".into()));
     }
 }

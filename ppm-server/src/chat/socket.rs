@@ -3764,6 +3764,7 @@ pub(crate) async fn send_project_turn_with_mode(
     session: String,
     text: String,
     unattended: bool,
+    client_message_id: Option<String>,
 ) -> Result<&'static str, api::Failure> {
     let handle = open_session(
         s,
@@ -3786,7 +3787,7 @@ pub(crate) async fn send_project_turn_with_mode(
     }
     let mut payload = json!({
         "type": "message",
-        "clientMessageId": uuid::Uuid::new_v4().to_string(),
+        "clientMessageId": client_message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         "content": text,
         "priority": "later",
         "_systemTurn": true,
