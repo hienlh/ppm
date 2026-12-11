@@ -40,8 +40,8 @@ So TS clashes such as local 84-86 under main's 87-88, or the feed moving to 91 o
 | Group | Main commits | What it is | Missing in ppm-rs | Batch | Status |
 |---|---|---|---|---|---|
 | A | ppm/162: 0ce7177bc, 2c1fe1d10, 89b842c3e, 508c725fd, 64efdba60, 69097dbc5 | New install asks nothing about new features; an upgrade answers on one screen; no familiarity question; the Cloudflare question only while a tunnel runs; migration 89 `install_milestones` | — (`voice-replies-2026-12` intro waits for H) | 1a | ported (`p89-1a-intros`; paired `run-p89-feature-intros.sh`) |
-| B | ppm/170: 9594d6847, 1fdb15101, 791976de7 | The Assistant's Telegram bot takes documents and reads the sent file with no card | server only | 1b | open |
-| C | ppm/171: f5b0bc1c2, 5be4b1810; 9adc07422 | A card's files go to Telegram as a group, audio plays in place; the card desk lists held cards | server only | 1b | open |
+| B | ppm/170: 9594d6847, 1fdb15101, 791976de7 | The Assistant's Telegram bot takes documents and reads the sent file with no card | server only | 1b | ported (`p89-1b`; the read grant is in `assistant/sent_file_grants.rs`) |
+| C | ppm/171: f5b0bc1c2, 5be4b1810; 9adc07422 | A card's files go to Telegram as a group, audio plays in place; the card desk lists held cards | server only | 1b | ported (`p89-1b`) for card files and the desk; card photos (`assistant-telegram-card-photos.ts`) were never ported to ppm-rs and stay out |
 | D | ppm/167 (21 commits, 1db13b669..55874137c) | Deferred and withdrawn cards: a manager chat never stands still on a card | `GET /api/sessions-collab/deferred`; withdrawal and overdue logic in the chat socket | 2 | open |
 | E | ppm/175: 3d73c58b6, 39d72fb17 | Remote Desktop waits out a secure screen | server (Windows) | 1d | open |
 | F | ppm/173 | Touch viewer chosen by input | web only, comes with the web sync | web | in `ts-web` `514cf1c2` |
