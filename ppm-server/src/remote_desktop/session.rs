@@ -1003,7 +1003,12 @@ impl RemoteDesktopSession {
             task.abort();
             return;
         }
-        st.secure_wait = Some(task.abort_handle());
+        // The decision to wait and this line take the lock twice: a quality change landing in
+        // between starts an ffmpeg Windows refuses, whose exit starts a second wait. Only one
+        // may poll, or the screen closing would resume twice (two grabbers on one display).
+        if let Some(older) = st.secure_wait.replace(task.abort_handle()) {
+            older.abort();
+        }
     }
 
     #[cfg(any(windows, test))]
@@ -2016,6 +2021,26 @@ mod tests {
         assert!(!st.switching_capture);
     }
 
+    /// Review nit: a second wait (a refused ffmpeg started between the decision and the record)
+    /// replaces the first, which stops polling.
+    #[tokio::test]
+    async fn a_second_secure_wait_stops_the_first() {
+        use super::super::secure_screen::InputDesktopState;
+        let sess = test_session(quiet_ws(), 0);
+        let (first_tx, mut first_rx) = mpsc::unbounded_channel::<()>();
+        sess.start_secure_wait(
+            move || {
+                let _ = first_tx.send(());
+                InputDesktopState::Secure
+            },
+            Duration::from_millis(20),
+        );
+        sess.start_secure_wait(|| InputDesktopState::Secure, Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(first_rx.try_recv().is_err(), "the replaced wait never polls");
+        let _ = sess.close("client-stop");
+    }
+
     #[tokio::test]
     async fn the_viewer_is_told_of_a_secure_screen_and_closing_ends_the_wait() {
         use super::super::secure_screen::InputDesktopState;
@@ -2028,11 +2053,10 @@ mod tests {
             closed: Arc::new(AtomicBool::new(false)),
         };
         let sess = test_session(ws, 0);
-        let reads = Arc::new(AtomicUsize::new(0));
-        let counted = reads.clone();
+        let (read_tx, mut read_rx) = mpsc::unbounded_channel::<()>();
         sess.start_secure_wait(
             move || {
-                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = read_tx.send(());
                 InputDesktopState::Secure
             },
             Duration::from_millis(20),
@@ -2043,16 +2067,20 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        assert_eq!(reads.load(Ordering::SeqCst), 0, "the first look is a poll away");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let polled = reads.load(Ordering::SeqCst);
-        assert!(polled >= 3, "polled {polled} times while the screen is up");
+        assert!(read_rx.try_recv().is_err(), "the first look is a poll away");
+        for n in 0..3 {
+            tokio::time::timeout(Duration::from_secs(10), read_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("poll {n} never came"));
+        }
         assert!(sess.state.lock().unwrap().secure_wait.is_some(), "a secure screen keeps waiting");
 
         let _ = sess.close("client-stop");
         assert!(sess.state.lock().unwrap().secure_wait.is_none());
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(reads.load(Ordering::SeqCst), polled, "a closed session stops polling");
+        while read_rx.try_recv().is_ok() {}
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(read_rx.try_recv().is_err(), "a closed session stops polling");
     }
 
     /// TS 3d73c58b6: the synced web sends the pinned rung only inside `auth`, so it must reach
