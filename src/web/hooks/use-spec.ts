@@ -3,6 +3,7 @@
  * run — anything PPM records) and on `file:changed` under its folder (the AI writing a document).
  */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError } from "@/lib/api-client";
 import { specsApi } from "@/lib/api-specs";
 import type { SpecView } from "../../shared/spec-view";
 import type { SpecSummary } from "../../shared/spec-types";
@@ -48,6 +49,8 @@ function useSpecEvents(projectName: string, onChange: (slug: string | null) => v
 export function useSpec(projectName: string, slug: string | null) {
   const [spec, setSpec] = useState<SpecView | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The server said there is no such spec (404): a chat still bound to one whose folder is gone.
+  const [missing, setMissing] = useState(false);
   const seq = useRef(0);
 
   const refresh = useCallback(async () => {
@@ -55,15 +58,15 @@ export function useSpec(projectName: string, slug: string | null) {
     const mine = ++seq.current;
     try {
       const v = await specsApi.get(projectName, slug);
-      if (mine === seq.current) { setSpec(v); setError(null); }
+      if (mine === seq.current) { setSpec(v); setError(null); setMissing(false); }
     } catch (e) {
-      if (mine === seq.current) setError((e as Error).message);
+      if (mine === seq.current) { setError((e as Error).message); setMissing(e instanceof ApiError && e.status === 404); }
     }
   }, [projectName, slug]);
 
-  useEffect(() => { setSpec(null); void refresh(); }, [refresh]);
+  useEffect(() => { setSpec(null); setMissing(false); void refresh(); }, [refresh]);
   useSpecEvents(projectName, (changed) => { if (!changed || changed === slug) void refresh(); });
-  return { spec, error, refresh, setSpec };
+  return { spec, error, missing, refresh, setSpec };
 }
 
 /** The spec a chat is bound to, looked up once per session (and again when a spec is created). */
@@ -85,7 +88,8 @@ export function useSessionSpec(projectName: string, sessionId: string | null | u
   }, [projectName, sessionId]);
   useEffect(() => { void refresh(); }, [refresh]);
   // `spec_create` from the chat binds it mid-way; the event names the new spec.
-  useSpecEvents(projectName, () => { if (!binding) void refresh(); });
+  // A bound chat whose spec is gone starts a new one in place, so another slug's event counts too.
+  useSpecEvents(projectName, (slug) => { if (!binding || (slug && slug !== binding.slug)) void refresh(); });
   return binding;
 }
 

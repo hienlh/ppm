@@ -277,6 +277,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   }, [tabId]);
   const specBinding = useSessionSpec(designSlug ? "" : projectName, sessionId);
   const specState = useSpec(projectName, specBinding?.slug ?? null);
+  // A binding to a spec whose folder no longer exists is no spec: no pane, no chip, and Start here is offered again.
+  const specGone = specBinding ? specState.missing : false;
   const isMobileLayout = useIsMobile();
   const [specPaneOpen, setSpecPaneOpen] = useState(() => !isMobileLayout);
   // Opening a spec from the sidebar shows its pane even when this chat was already open with it closed.
@@ -309,8 +311,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     boundChecks: specState.spec?.checks ?? null,
     onTogglePane: () => setSpecPaneOpen((v) => !v),
     paneOpen: specPaneOpen,
-    onStartHere: sessionId && !designSlug && specBinding === null ? startSpecHere : undefined,
-  }), [specStart, setSpecStart, sessionId, designSlug, specState.spec?.title, specState.spec?.checks, specPaneOpen, specBinding, startSpecHere]);
+    onStartHere: sessionId && !designSlug && (specBinding === null || specGone) ? startSpecHere : undefined,
+  }), [specStart, setSpecStart, sessionId, designSlug, specState.spec?.title, specState.spec?.checks, specPaneOpen, specBinding, specGone, startSpecHere]);
 
   /**
    * Every sessionless chat tab (new, `/clear`, a design's chat, a reload mid-resolution)
@@ -1580,7 +1582,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     [designSlug, minimalMode],
   );
   specTitleRef.current = sessionTitle ?? "";
-  const specPane = specBinding && specPaneOpen ? (
+  const specPane = specBinding && !specGone && specPaneOpen ? (
     // Beside the chat only when the tab is wide enough for both; a narrower tab (a tablet held
     // upright, a split panel) puts it above the chat, which keeps the composer full width.
     <div className={isMobileLayout
