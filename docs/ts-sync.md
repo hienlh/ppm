@@ -59,3 +59,11 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 | `bootstrap/intros.json` | no `voice-replies-2026-12` entry | has it | Voice replies are not ported; asking about them would turn on nothing | ppm/89 Batch 3 adds it |
 | `ai.chat_memory_max_gb`, `src/shared/memory-guard.ts` `chatMemoryMaxGB`, the "Memory cap per chat" field in `memory-guard-settings.tsx` | a per-chat memory cap on Linux (16 GB) | none | One chat's test run could take the whole machine; see `docs/deviations.md` | ppm/107 (`p107-chat-mem-cap`) |
 | `GET /api/speech/tts/status` and the other voice-reply routes | `speech/tts_stub.rs`: `supported: false`, writes answer 501 | the real engine | Same: the UI shows "Not available" instead of failing on HTML | ppm/89 Batch 3 replaces it |
+
+## Known gaps shared with TS
+
+Found by the 1b security review (084e8298). Each fails closed or needs a caller that does not exist yet; fix them in TS first, then port.
+
+- `is_stored_telegram_file_path` (`assistant/telegram/documents.rs`) is a name check only. A composer upload named `tg-x.pdf` is stored as `0123abcd-tg-x.pdf` and passes it. Today every path that reaches `SentFileGrants::grant` comes from `fetch_document`, and card replies with files refuse any actor that is not `telegram`. A new caller must not trust the name alone.
+- A read grant is taken back only when `chat.submit` errors. A message accepted as queued and later withdrawn (`drop_withdrawn`) or dropped with its chat keeps its grant in that one session until restart. TS `assistant-sent-file-grants.ts` does the same.
+- TS `forSessions` also looks up `sessionIdAliases`; ppm-rs relies on `SentFileGrants::migrated` moving the grant at each Codex rename. A grant left under an old id would only make the read ask again.
