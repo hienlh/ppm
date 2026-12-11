@@ -409,7 +409,7 @@ mod tests {
     use crate::{
         cli::slice_d::cmdr,
         ops::{
-            cli_hello::start_cli_hello_listener,
+            cli_hello::{start_cli_hello_listener, unmark_edge_forwarded_port},
             endpoint_file::{publish_server_endpoint_for_pid, PublishEndpointInfo},
             upgrade::VERSION,
         },
@@ -595,6 +595,8 @@ mod tests {
         assert_eq!(calls[0].2.as_deref(), Some("Bearer test-token"));
         assert_eq!(calls[0].3.as_deref(), Some("1"));
         handle.abort();
+        // The hello listener marked the port; forget it, or a later test bound to the same number finds it marked (ppm/114).
+        unmark_edge_forwarded_port(port);
     }
 
     #[tokio::test]
@@ -749,5 +751,6 @@ mod tests {
             "Task 1 is back to not started."
         );
         handle.abort();
+        unmark_edge_forwarded_port(port);
     }
 }
