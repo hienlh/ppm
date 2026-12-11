@@ -9,6 +9,23 @@ ppm-rs follows `hienlh/ppm` `main` through `local/test` in `~/Projects/ppm`: mai
 - `web_base`: `ts-web` at `514cf1c2` (TS-Ref `62d8b6e2b`). It holds the TS web UI as TS has it; `p89-ts-sync` merged it at `5cffe229`. This web may reach `main` only after Batch 1a: see `plans/261209-ppm89-route-gate.md`.
 - Server reference: TS `76b70b9d1` (local/test 2026-12-02, which contains main up to `18a54bb24`, v0.27.0-beta.2) for most families. A few families are still at `b22b8718`; see the coverage docs.
 
+## Known reds in the paired gate until local/test catches up
+
+Batch S (`p89-s`, merged into `de7258c3`) ports TS work that is on main (`400dbbd78` … `1824e9b41`, inside `main_synced`) but not on local/test `62d8b6e2b`, which `p1` and `run-p89-feature-intros.sh` pin as their TS reference. Until local/test is rebased past `1824e9b41`, the merger's gate shows **13 known reds** on any tree that contains S:
+
+- `run-p89-feature-intros.sh`: 6 of 81 fail (75 pass).
+- `p1`: 7 of 75 fail (68 pass): `GET /api/feature-intros` twice, `GET /api/settings/ai` twice, `PUT /api/settings/ai` three times.
+
+Every differing field is the `open-for-user-2026-12` intro (in `pending`, `newInSettings`, `newInSettingsAnswers`) or `ai.ppm_tools.open_for_user`, or a list length or position that follows from them. Any other difference in these two suites is a real red.
+
+How this was shown on `de7258c3` (2026-12-11, logs in `~/.cache/ppm-merger/p112s/`):
+
+1. Main `466b24a8` (no S) against the same pin: p89-intros 81/81, p1 75/75.
+2. `de7258c3` against the pin, with p1 printing both bodies on a failure: only the fields above differ.
+3. `de7258c3` with `PPM_TS_REF=bf4c50172` (origin/main): every `open_for_user` field matches. What still differs is either local/test's own work, which ppm-rs carries (the `ppm-memory-2026-11` and `editor-gutter-changes-2026-11` intros, `memory_*` in `ai.ppm_tools`, `ui_prefs.gutterChanges`, Smart and Remembered approvals settled without a question, the spec routes), or open groups not yet ported (P: `next-message-suggestions-2026-12` and `ai.next_message_suggestions`; K: `devBuild` in `GET /api/upgrade`).
+
+Cherry-picking S's TS commits onto `62d8b6e2b` conflicts at `400dbbd78` (7 files), so there is no local reference with S until the next local/test rebase. When local/test moves past `1824e9b41`, move both pins to it and delete this section.
+
 ## How a sync runs
 
 1. **TS**: rebase local/test onto origin/main (kit in `~/.local/share/ppm-rebase/runs/<date>/`, brief in `BRIEF.md`). Check suites against a clean main baseline, then switch.
