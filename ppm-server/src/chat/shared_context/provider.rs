@@ -18,6 +18,9 @@ const MAX_CONTEXT_CHARS: isize = 12_000;
 const CODEX_NATIVE_MAX_MEMORIES: usize = 24;
 const CODEX_NATIVE_MAX_CHARS: isize = 24_000;
 const MAX_SQLITE_DB_BYTES: u64 = 50 * 1024 * 1024;
+/// Antigravity loads workspace rules from all four folders at once; `.agent/` is the Antigravity app's original
+/// location, so older projects keep their rules there (TS 54bc0676b).
+const AGY_RULE_DIRS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
 pub(crate) const DEFAULT_MEMORY_LIST_MAX_CHARS: usize = 6_000;
 
 /// Exact `<ppm_journal_guide>` block (`src/services/journal/journal-guide.ts`).
@@ -1711,7 +1714,9 @@ pub(crate) fn build_shared_provider_context(
     if recipient != Some("antigravity") {
         if let Some(ref root) = project_root {
             sources.push(Source::file(Arc::clone(root), "GEMINI.md"));
-            sources.push(Source::dir(Arc::clone(root), PathBuf::from(".agents").join("rules")));
+            for dir in AGY_RULE_DIRS {
+                sources.push(Source::dir(Arc::clone(root), PathBuf::from(dir).join("rules")));
+            }
         }
     }
 
@@ -1729,7 +1734,9 @@ pub(crate) fn build_shared_provider_context(
     if options.include_antigravity_sources && recipient != Some("antigravity") {
         if let Some(ref root) = project_root {
             sources.push(Source::file(Arc::clone(root), "GEMINI.md"));
-            sources.push(Source::dir(Arc::clone(root), PathBuf::from(".agents").join("rules")));
+            for dir in AGY_RULE_DIRS {
+                sources.push(Source::dir(Arc::clone(root), PathBuf::from(dir).join("rules")));
+            }
         }
         if let Some(root) = confine::ConfinedRoot::open(&home.join(".gemini").join("antigravity").join("knowledge")) {
             sources.push(Source::index_dir(root, "."));
