@@ -208,6 +208,13 @@ pub fn move_card_to_bottom(queue: &SendQueue, chat_id: &str, card: MovableCard, 
     Box::pin(async move { rx.await.unwrap_or(MoveResult::Failed) })
 }
 
+/// TS `safely`: a hook that panics is logged, never lets the move's task die with the old message half retired.
+fn safely(key: &str, hook: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)).is_err() {
+        log_warn!("telegram", "card {key}: the hook after retiring its old message panicked");
+    }
+}
+
 /// Deletes the old message; when Telegram refuses, it says the card moved down and keeps no buttons.
 fn retire_old(chat_id: &str, key: &str, old_id: i64, retired: RetiredHook, rekeyed: Arc<AtomicBool>) -> Task {
     // (attempts, delete refused)
@@ -229,11 +236,11 @@ fn retire_old(chat_id: &str, key: &str, old_id: i64, retired: RetiredHook, rekey
                 let del = client.delete_message(&chat, old_id).await;
                 match &del {
                     Ok(_) => {
-                        retired(old_id, true);
+                        safely(&key, || retired(old_id, true));
                         return Outcome::Done;
                     }
                     Err(f) if already_gone(&f.description) => {
-                        retired(old_id, true);
+                        safely(&key, || retired(old_id, true));
                         return Outcome::Done;
                     }
                     Err(f) => {
@@ -261,7 +268,7 @@ fn retire_old(chat_id: &str, key: &str, old_id: i64, retired: RetiredHook, rekey
                 }
                 Outcome::Done => {}
             }
-            retired(old_id, false);
+            safely(&key, || retired(old_id, false));
             Outcome::Done
         });
         fut

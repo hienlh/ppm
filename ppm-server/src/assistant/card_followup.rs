@@ -189,6 +189,14 @@ fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
+/// Runs blocking SQLite work; on a multi-thread runtime tokio first moves this worker's other tasks away.
+fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
 /// The card store on this server's database; a follow-up tells every PPM screen but not the card listeners.
 struct LiveCards(Server);
 
@@ -196,16 +204,19 @@ impl LiveCards {
     /// Changes what is under a card, then shows every PPM tab the card as it is now (what is under it changed, not
     /// whether it waits). A round that cannot be written must never stop the reply being sent or followed.
     fn edit(&self, id: &str, write: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<bool>) -> bool {
-        let Ok(db) = crate::storage::open_known(&self.0.home, Some(self.0.db_id)) else { return false };
-        match write(&db) {
-            Ok(true) => {}
-            Ok(false) => return false,
-            Err(e) => {
-                log_warn!("assistant", "card {id}: the reply's round was not kept: {e}");
-                return false;
+        let card = blocking(|| {
+            let db = crate::storage::open_known(&self.0.home, Some(self.0.db_id)).ok()?;
+            match write(&db) {
+                Ok(true) => Some(card_store::read(&db, id).ok().flatten()),
+                Ok(false) => None,
+                Err(e) => {
+                    log_warn!("assistant", "card {id}: the reply's round was not kept: {e}");
+                    None
+                }
             }
-        }
-        if let (Some(card), Ok(handle)) = (card_store::read(&db, id).ok().flatten(), tokio::runtime::Handle::try_current()) {
+        });
+        let Some(card) = card else { return false };
+        if let (Some(card), Ok(handle)) = (card, tokio::runtime::Handle::try_current()) {
             let s = self.0.clone();
             handle.spawn(async move { card_store::announce_screens(&s, &card, false).await });
         }
@@ -215,8 +226,10 @@ impl LiveCards {
 
 impl CardDeps for LiveCards {
     fn get(&self, id: &str) -> Option<Value> {
-        let db = crate::storage::open_known(&self.0.home, Some(self.0.db_id)).ok()?;
-        card_store::read(&db, id).ok().flatten()
+        blocking(|| {
+            let db = crate::storage::open_known(&self.0.home, Some(self.0.db_id)).ok()?;
+            card_store::read(&db, id).ok().flatten()
+        })
     }
 
     fn set_follow_up(&self, id: &str, follow_up: &Value) -> bool {

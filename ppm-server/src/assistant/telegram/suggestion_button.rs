@@ -110,7 +110,14 @@ impl SuggestionButtons {
             queue,
             codes,
             source: Arc::new(live_source),
-            on: Arc::new(move || crate::suggestions::live::settings_now(&s).is_some_and(|x| x.enabled && x.telegram)),
+            on: Arc::new(move || {
+                // A blocking SQLite read: on a multi-thread runtime, let tokio move this worker's other tasks away first.
+                let read = || crate::suggestions::live::settings_now(&s).is_some_and(|x| x.enabled && x.telegram);
+                match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+                    Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(read),
+                    _ => read(),
+                }
+            }),
             turn_id_of: Arc::new(|session_id| super::ports::get()?.control.live_state(session_id)?.turn_id),
         })
     }
