@@ -144,7 +144,7 @@ pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
         "answer":answer,"outbound":string("outbound")?,"provenance":provenance,"createdAt":row.get::<_,i64>("created_at")?,
         "updatedAt":row.get::<_,i64>("updated_at")?});
     if let Some(f)=follow.filter(|v|v["text"].is_string() && v["truncated"].is_boolean() && v["at"].is_number()){result["followUp"]=f;}
-    if super::card_ok::card_ok_offered(&result){result["okOffered"]=json!(true);}
+    if super::card_ok::card_ok_shown(&result){result["okOffered"]=json!(true);}
     Ok(result)
 }
 
