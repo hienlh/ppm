@@ -127,7 +127,13 @@ impl CliContext {
         // database: a read-only command finds no file and would answer from nothing. Not while 0.27 still runs, so
         // `ppm stop` and `ppm status` work then; the supervisor imports once the upgrade has stopped it.
         if storage::ts_adopt::ts_still_running(&home).is_none() {
-            storage::ts_adopt::adopt_if_needed(&home, &db_file).map_err(|e| e.to_string())?;
+            match storage::ts_adopt::adopt_if_needed(&home, &db_file) {
+                Ok(_) => {}
+                // Data too old to take over: the supervisor waits on it, and `ppm status`, `start`, `restart` and
+                // `stop` read status.json and say what to do. A command that opens the database is refused there.
+                Err(e) if e.downcast_ref::<storage::ts_adopt::TooOld>().is_some() => {}
+                Err(e) => return Err(e.to_string()),
+            }
         }
         Ok(Self {
             home,
