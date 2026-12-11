@@ -75,9 +75,9 @@ pub(crate) struct DbEnv<'a>(pub(crate) &'a Connection);
 
 /// A chat by any id it has gone by: its id now, its project's folder, its provider and the title the app shows.
 pub(crate) fn session_info(db: &Connection, id: &str) -> Option<ChatInfo> {
-    let (orig, now, path, codex, chosen, title): (String, String, String, bool, Option<String>, String) = db
+    let (orig, now, path, chosen, title): (String, String, String, Option<String>, String) = db
         .query_row(
-            "SELECT s.id, coalesce(c.thread_id, s.id), p.path, c.id IS NOT NULL, t.title, s.title
+            "SELECT s.id, coalesce(c.thread_id, s.id), p.path, t.title, s.title
                FROM chat_sessions s
                JOIN projects p ON p.name = s.project
                LEFT JOIN codex_sessions c ON c.id = s.id
@@ -85,12 +85,12 @@ pub(crate) fn session_info(db: &Connection, id: &str) -> Option<ChatInfo> {
               WHERE (s.id = ?1 OR c.thread_id = ?1) AND s.id NOT IN (SELECT id FROM internal_chats)
               LIMIT 1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .ok()
         .flatten()?;
-    let provider = if codex { "codex" } else { crate::basic::sessions::row_provider(db, &orig) };
+    let provider = crate::basic::sessions::row_provider(db, &orig);
     let title = chosen.filter(|t| !t.is_empty()).or_else(|| Some(title).filter(|t| !t.is_empty())).unwrap_or_else(|| "Chat".into());
     Some(ChatInfo { session_id: now, project_key: path, provider_id: provider.into(), title })
 }
