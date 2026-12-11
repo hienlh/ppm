@@ -2,12 +2,21 @@
  * Upgrade service — asks the npm registry which version this machine's update channel follows,
  * compares it with the local version, detects the install method, runs the install command.
  */
-import { resolve, dirname } from "node:path";
+import { resolve, dirname, delimiter } from "node:path";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { VERSION } from "../version.ts";
 import { isCompiledBinary } from "./autostart-generator.ts";
 import { getPpmDir } from "./ppm-dir.ts";
 import { applyBinaryUpgrade } from "./binary-upgrade-apply.ts";
+import { bunGlobalPackageRoot, PACKAGE_ROOT } from "./dev-build/dev-build-marker.ts";
+import {
+  detectInstallMethod,
+  npmInPrefix,
+  npmPrefixOf,
+  pathWithInstallerDir,
+  type InstallLocation,
+  type InstallMethod,
+} from "./upgrade-install-location.ts";
 import { createLogger } from "./logger.ts";
 import { getConfigValue } from "./db.service.ts";
 import { compareSemver } from "../shared/semver.ts";
@@ -44,13 +53,22 @@ export interface UpdateCheck {
   channel: UpdateChannel;
 }
 
-export type InstallMethod = "bun" | "npm" | "binary";
+export type { InstallMethod };
 
-/** Detect how PPM was installed */
-export function getInstallMethod(): InstallMethod {
-  if (isCompiledBinary()) return "binary";
-  if (process.execPath.includes("bun")) return "bun";
-  return "npm";
+/** Where this copy runs from, as `detectInstallMethod` reads it. */
+export function currentInstallLocation(): InstallLocation {
+  return {
+    packageRoot: PACKAGE_ROOT,
+    bunGlobalRoot: bunGlobalPackageRoot(),
+    execPath: process.execPath,
+    compiled: isCompiledBinary(),
+    platform: process.platform,
+  };
+}
+
+/** How PPM was installed: by where its package sits, not by the runtime (`upgrade-install-location.ts`). */
+export function getInstallMethod(loc: InstallLocation = currentInstallLocation()): InstallMethod {
+  return detectInstallMethod(loc);
 }
 
 /** Ask the npm registry for the version this machine's channel follows. */
@@ -164,7 +182,7 @@ export const getLatestPublishedVersion = createLatestVersionCheck();
 function resolveNpmBin(): string {
   const binDir = dirname(process.execPath);
   const candidate = resolve(binDir, process.platform === "win32" ? "npm.cmd" : "npm");
-  return existsSync(candidate) ? candidate : "npm";
+  return existsSync(candidate) ? candidate : (Bun.which("npm") ?? "npm");
 }
 
 let upgradeInProgress = false;
@@ -176,11 +194,28 @@ let upgradeInProgress = false;
  *  bun gets `--no-cache`: it resolves versions from a cached package manifest
  *  and, right after a release, that manifest predates the version the update
  *  check just found — `bun install -g pkg@new` then fails with "No version
- *  matching … (but package exists)" until the cache happens to expire. */
-export function buildUpgradeCommand(method: "bun" | "npm", pkg: string): string[] {
-  return method === "bun"
-    ? [process.execPath, "install", "-g", "--no-cache", pkg]
-    : [resolveNpmBin(), "install", "-g", pkg];
+ *  matching … (but package exists)" until the cache happens to expire.
+ *
+ *  npm installs into the prefix this copy runs from (`--prefix`), with that prefix's own npm when
+ *  it has one: the unit and the `ppm` on PATH point there, and another npm found first on PATH
+ *  (or its configured prefix) would put the new version beside it instead. */
+export function buildUpgradeCommand(
+  method: "bun" | "npm",
+  pkg: string,
+  opts?: { packageRoot?: string; platform?: NodeJS.Platform; exists?: (p: string) => boolean },
+): string[] {
+  if (method === "bun") return [process.execPath, "install", "-g", "--no-cache", pkg];
+  const platform = opts?.platform ?? process.platform;
+  const prefix = npmPrefixOf(opts?.packageRoot ?? PACKAGE_ROOT, platform);
+  if (prefix === null) return [resolveNpmBin(), "install", "-g", pkg];
+  return [npmInPrefix(prefix, platform, opts?.exists) ?? resolveNpmBin(), "install", "-g", "--prefix", prefix, pkg];
+}
+
+/** The environment the install runs in: the installer's folder first on PATH, under the key the
+ *  environment already uses (Windows spells it `Path`, and a second `PATH` key beside it is ambiguous). */
+export function upgradeSpawnEnv(installer: string, env: NodeJS.ProcessEnv = process.env): Record<string, string | undefined> {
+  const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+  return { ...env, [key]: pathWithInstallerDir(installer, env[key], delimiter) };
 }
 
 /** Install the latest version. bun/npm reinstall globally; binary installs
@@ -189,6 +224,8 @@ export function buildUpgradeCommand(method: "bun" | "npm", pkg: string): string[
 export async function applyUpgrade(deps?: {
   checkFn?: () => Promise<Pick<UpdateCheck, "available" | "current" | "latest">>;
   spawnFn?: typeof Bun.spawn;
+  /** Where this copy is installed; tests stand one up in a temporary folder. */
+  location?: InstallLocation;
 }): Promise<{
   success: boolean;
   error?: string;
@@ -200,7 +237,8 @@ export async function applyUpgrade(deps?: {
 
   const checkFn = deps?.checkFn ?? (() => checkForUpdate());
   const spawnFn = deps?.spawnFn ?? Bun.spawn;
-  const method = getInstallMethod();
+  const location = deps?.location ?? currentInstallLocation();
+  const method = getInstallMethod(location);
 
   if (method === "binary") {
     upgradeInProgress = true;
@@ -218,11 +256,11 @@ export async function applyUpgrade(deps?: {
 
   upgradeInProgress = true;
   const pkg = `@hienlh/ppm@${update.latest}`;
-  const cmd = buildUpgradeCommand(method, pkg);
+  const cmd = buildUpgradeCommand(method, pkg, { packageRoot: location.packageRoot, platform: location.platform });
 
   try {
     const startedAt = Date.now();
-    const proc = spawnFn({ cmd, stdout: "pipe", stderr: "pipe" });
+    const proc = spawnFn({ cmd, stdout: "pipe", stderr: "pipe", env: upgradeSpawnEnv(cmd[0]!) });
     const exitCode = await proc.exited;
     if (exitCode !== 0) {
       const stderr = await new Response(proc.stderr).text();
