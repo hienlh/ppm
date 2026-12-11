@@ -68,6 +68,22 @@ pub fn redact_log_text(text: &str) -> String {
     UUID.replace_all(&out, |c: &Captures| c[1].to_string()).into_owned()
 }
 
+/// TS `redactLogText(text, { home: true, email: true, chats: false, projects: [] })`: chat ids are kept whole.
+pub(crate) fn redact_log_text_keeping_chats(text: &str) -> String {
+    let out = redact_secrets_only(text);
+    let out = HOME.replace_all(&out, "~").into_owned();
+    EMAIL.replace_all(&out, "<email>").into_owned()
+}
+
+/// Whether any of TS `SECRET_RULES.shaped` / `.named` finds a secret in `text` (`re.test(text)` rule by rule).
+pub(crate) fn holds_secret(text: &str) -> bool {
+    SHAPED.iter().chain(NAMED.iter()).any(|rule| {
+        rule.captures_iter(text).any(|c| {
+            !rule.as_str().contains("cookie") || COOKIE_LOOK.is_match(c.get(2).map(|m| m.as_str()).unwrap_or(""))
+        })
+    })
+}
+
 fn escape_js_regex(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {

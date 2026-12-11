@@ -37,13 +37,18 @@ fn key(item: &Value) -> Option<(&str, &str)> {
         "telegram_card_desk" => ("clawbot", "card_desk"),
         "agent_org" => ("agent_org", "enabled"),
         "smart_approvals" => ("smart_approvals", "enabled"),
+        "next_message_suggestions" => ("ai", NEXT_MESSAGE_SUGGESTIONS),
         _ => return None,
     })
 }
+/// The one switch kept a level down: `ai.next_message_suggestions.enabled` (TS `answerFromSetting`/`writeSettingAnswer`).
+const NEXT_MESSAGE_SUGGESTIONS: &str = "next_message_suggestions";
 fn effective(db: &rusqlite::Connection, item: &Value) -> Result<Option<bool>, api::Failure> {
     if let Some((k, f)) = key(item) {
         let v = read(db, k)?;
-        return Ok(if f == "permission_mode" {
+        return Ok(if f == NEXT_MESSAGE_SUGGESTIONS {
+            v[f]["enabled"].as_bool()
+        } else if f == "permission_mode" {
             match v[f].as_str() {
                 Some("full") => Some(true),
                 Some("ask") => Some(false),
@@ -69,6 +74,14 @@ fn set(db: &rusqlite::Connection, item: &Value, on: bool) -> Result<Vec<String>,
     }
     if let Some((k, f)) = key(item) {
         let mut value = read(db, k)?;
+        if f == NEXT_MESSAGE_SUGGESTIONS {
+            if !value[f].is_object() {
+                value[f] = json!({});
+            }
+            value[f]["enabled"] = json!(on);
+            save(db, k, &value)?;
+            return Ok(vec![]);
+        }
         value[f] = if f == "permission_mode" {
             json!(if on { "full" } else { "ask" })
         } else {

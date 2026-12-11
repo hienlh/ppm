@@ -22,6 +22,40 @@ pub fn routes() -> Router<Server> {
         .route("/api/settings/storage", get(storage))
         .route("/api/settings/session-trace", put(session_trace))
         .route("/api/settings/config-key", put(config_key))
+        .route("/api/settings/next-message-suggestions", get(suggestions_get).put(suggestions_put))
+}
+
+// ---- next-message suggestions
+
+/// TS `nextMessageSuggestionsResponse`: the settings resolved, and what suggestions spent today.
+fn suggestions_reply(s: &Server, ai: &Value) -> Value {
+    json!({"settings": crate::suggestions::from_ai(ai).to_json(), "spentTodayUsd": crate::suggestions::live::spent_today(s)})
+}
+
+/// `GET /api/settings/next-message-suggestions`.
+async fn suggestions_get(State(s): State<Server>) -> Reply {
+    let ai = db(s.clone(), |c| Ok(store::get(c, "ai")?.unwrap_or(Value::Null)))
+        .await
+        .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.1))?;
+    Ok(ok(suggestions_reply(&s, &ai)))
+}
+
+/// `PUT /api/settings/next-message-suggestions`: any subset of the settings; unknown fields are refused. Stored as the
+/// fields someone set, not resolved: a saved budget must not write `enabled: false`, which the feature introduction
+/// would read as the user's answer to its question.
+async fn suggestions_put(State(s): State<Server>, body: Bytes) -> Reply {
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let patch = crate::suggestions::validate_patch(&body).map_err(|e| bad(&e))?;
+    let ai = db(s.clone(), move |c| {
+        let mut ai = store::get(c, "ai")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
+        let mut current = ai["next_message_suggestions"].as_object().cloned().unwrap_or_default();
+        current.extend(patch);
+        ai["next_message_suggestions"] = Value::Object(current);
+        store::put(c, "ai", &ai)?;
+        Ok(ai)
+    })
+    .await?;
+    Ok(ok(suggestions_reply(&s, &ai)))
 }
 
 /// A JavaScript number as JSON: whole values print without a fraction.

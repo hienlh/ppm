@@ -1,8 +1,8 @@
-//! Claude's guess at the next prompt (`promptSuggestions: true`) through a scripted CLI. The CLI writes it after the
+//! Claude's guess at the next prompt (`promptSuggestions`) through a scripted CLI. The CLI writes it after the
 //! turn's `result` (sdk.d.ts: "arrives after the `result` message; consumers must keep iterating the stream after
 //! `result`"), so it reaches the chat either from the parked CLI between turns or from a turn loop still reading for a
-//! background task. TS (`claude-agent-sdk.ts` "prompt_suggestion", `ws/chat.ts`) turns each non-blank one into
-//! `{type: "prompt_suggestion", suggestion: <trimmed>}` and broadcasts it; the browser clears it itself.
+//! background task. TS (`claude-agent-sdk.ts` "prompt_suggestion", `ws/chat.ts`) hands each non-blank one, untrimmed,
+//! to the next-message suggestions (`nativeSuggestion`), which decide whether anyone sees it: no browser gets it as is.
 
 use super::*;
 use std::os::unix::fs::PermissionsExt;
@@ -44,6 +44,7 @@ struct Rig {
     preview: Arc<Mutex<Preview>>,
     task: tokio::task::JoinHandle<()>,
     _commands: mpsc::Sender<Value>,
+    sid: String,
 }
 
 /// Runs one turn against `cli`, then waits for commands with the CLI parked, as the chat actor does between turns.
@@ -135,7 +136,7 @@ async fn run_turn(cli: &str, host_turns: bool) -> Rig {
         // Between turns: what the chat actor's idle loop does while a parked CLI is held.
         let _ = turn.next_idle_command(&mut inbox).await;
     });
-    Rig { _tmp: tmp, events: events_rx, preview, task, _commands: cmd_tx }
+    Rig { _tmp: tmp, events: events_rx, preview, task, _commands: cmd_tx, sid: sid.clone() }
 }
 
 /// Every event until `dones` turns have ended and then 1.5 s of quiet (the suggestion follows the last `done`).
@@ -158,20 +159,21 @@ async fn collect(rig: &mut Rig, dones: usize) -> Vec<Value> {
     }
 }
 
-fn suggestions(seen: &[Value]) -> Vec<&Value> {
-    seen.iter().filter(|e| e["type"] == "prompt_suggestion").collect()
+/// What reached a browser as Claude's suggestion (nothing should), and what was handed to the suggestions for `sid`.
+fn suggestions<'a>(seen: &'a [Value], sid: &str) -> (Vec<&'a Value>, Vec<String>) {
+    let shown = seen.iter().filter(|e| e["type"] == "prompt_suggestion").collect();
+    let handed = crate::suggestions::live::NATIVE_SEEN.lock().unwrap().iter().filter(|(s, _)| s == sid).map(|(_, t)| t.clone()).collect();
+    (shown, handed)
 }
 
-/// The common case: the turn ends, the CLI is parked, and the suggestion it writes then reaches the chat, trimmed; a
+/// The common case: the turn ends, the CLI is parked, and the suggestion it writes then is handed over as written; a
 /// blank one is dropped, and the CLI stays parked (a suggestion is not the CLI starting work of its own).
 async fn a_suggestion_after_the_turn_reaches_the_chat(host_turns: bool) {
     let mut rig = run_turn(&fake_cli("assistant('a-1', 'done')\nresult()\nsuggest('   ')\nsuggest('  Run the tests  ')"), host_turns).await;
     let seen = collect(&mut rig, 1).await;
-    let done_at = seen.iter().position(|e| e["type"] == "done").unwrap();
-    let got = suggestions(&seen);
-    assert_eq!(got, vec![&json!({"type": "prompt_suggestion", "suggestion": "Run the tests"})], "{seen:?}");
-    let at = seen.iter().position(|e| e["type"] == "prompt_suggestion").unwrap();
-    assert!(at > done_at, "after the turn's done: {seen:?}");
+    let (shown, handed) = suggestions(&seen, &rig.sid);
+    assert!(shown.is_empty(), "no browser gets Claude's suggestion as it comes: {seen:?}");
+    assert_eq!(handed, vec!["  Run the tests  ".to_owned()]);
     assert!(rig.preview.lock().unwrap().warm, "the parked CLI was kept, not torn down as idle output");
     assert!(!rig.task.is_finished(), "still waiting for the next command with the CLI parked");
     rig.task.abort();
@@ -188,7 +190,7 @@ async fn a_suggestion_reaches_the_chat_with_host_turns() {
     a_suggestion_after_the_turn_reaches_the_chat(true).await;
 }
 
-/// A background task keeps the turn loop reading after the `result`: the suggestion is shown from there too.
+/// A background task keeps the turn loop reading after the `result`: the suggestion is handed over from there too.
 #[tokio::test]
 async fn a_suggestion_written_while_a_background_task_runs_reaches_the_chat() {
     let script = "send({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'session_id': sid})\n\
@@ -200,10 +202,8 @@ assistant('a-2', 'it finished')\n\
 result()";
     let mut rig = run_turn(&fake_cli(script), false).await;
     let seen = collect(&mut rig, 2).await;
-    let dones: Vec<usize> = seen.iter().enumerate().filter(|(_, e)| e["type"] == "done").map(|(i, _)| i).collect();
-    let got = suggestions(&seen);
-    assert_eq!(got, vec![&json!({"type": "prompt_suggestion", "suggestion": "Check the build"})], "{seen:?}");
-    let at = seen.iter().position(|e| e["type"] == "prompt_suggestion").unwrap();
-    assert!(dones[0] < at && at < dones[1], "between the two turn ends: {seen:?}");
+    let (shown, handed) = suggestions(&seen, &rig.sid);
+    assert!(shown.is_empty(), "{seen:?}");
+    assert_eq!(handed, vec!["Check the build".to_owned()]);
     rig.task.abort();
 }

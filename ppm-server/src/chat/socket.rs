@@ -507,6 +507,36 @@ impl Chats {
         }
         None
     }
+    /// What next-message suggestions read of a live chat (TS `liveState`, `hasBackgroundWork` and the chat's `liveMode`):
+    /// the live facts, whether background work runs (a task, or a background shell not stopped), and the permission mode
+    /// its turns run in now.
+    pub(crate) fn suggestion_live(&self,id:&str)->Option<(crate::suggestions::service::LiveFacts,bool,Option<String>)>{
+        for handle in &self.handles(){
+            let state=handle.state.lock().unwrap();
+            let preview=handle.preview.lock().unwrap();
+            if state["sessionId"]!=id && preview.canonical.as_deref()!=Some(id){continue}
+            let facts=crate::suggestions::service::LiveFacts{
+                running:state["phase"]!="idle",card:!state["pendingApproval"].is_null(),
+                queued_cards:handle.cards.lock().unwrap().queued_count(),
+                turn_id:preview.turn_id.clone(),provider_id:Some(handle.provider.as_str().into()),
+            };
+            let background=!preview.running_tasks.is_empty()||preview.shells.list().iter().any(|s|s["status"]!="stopped");
+            let mode=preview.live_mode.clone().or_else(||state["permissionMode"].as_str().map(str::to_owned));
+            return Some((facts,background,mode));
+        }
+        None
+    }
+    /// Sends `event` to the browsers of the live chat `id` (original or canonical) without keeping it for a reconnect
+    /// (TS `broadcast`: a suggestion reaches a reconnecting tab through `session_state.suggestion` instead).
+    pub(crate) fn publish_unbuffered(&self,id:&str,event:Value){
+        for handle in &self.handles(){
+            let matches={
+                let state=handle.state.lock().unwrap();
+                state["sessionId"]==id || handle.preview.lock().unwrap().canonical.as_deref()==Some(id)
+            };
+            if matches{let _=handle.events.send(event);return}
+        }
+    }
     /// [`Self::live_card`] as card listeners see it, and since when it is on the screen (TS `liveState().cardShownAt`).
     pub(crate) fn live_card_since(&self,id:&str)->Option<(Value,Option<i64>)>{
         for handle in &self.handles(){
@@ -1634,11 +1664,14 @@ async fn reconnect_mcp_server(controller: Option<crate::claude::Controller>, nam
     all["mcpServers"].as_array()?.iter().find(|s| s["name"] == name)?["status"].as_str().map(str::to_owned)
 }
 
-/// TS `claude-agent-sdk.ts` ("prompt_suggestion"): the CLI's guess at the next prompt (`promptSuggestions`), written
-/// after a turn's `result`, as the event `ws/chat.ts` broadcasts; a blank or missing one is none.
-fn prompt_suggestion_event(frame: &Value) -> Option<Value> {
-    let suggestion = crate::basic::appearance::js_trim(frame["suggestion"].as_str()?);
-    (!suggestion.is_empty()).then(|| json!({"type":"prompt_suggestion","suggestion":suggestion}))
+/// TS `claude-agent-sdk.ts` ("prompt_suggestion") and `ws/chat.ts`: Claude's own guess at the next message (opt-in
+/// `promptSuggestions`), written after a turn's `result`. It is not turn content and never reaches a browser as it
+/// comes: the next-message suggestions decide whether anyone sees it. A blank or missing one is none.
+fn hand_prompt_suggestion(session_id: &str, frame: &Value) {
+    let Some(text) = frame["suggestion"].as_str() else { return };
+    if !crate::basic::appearance::js_trim(text).is_empty() {
+        crate::suggestions::live::native(session_id, text);
+    }
 }
 
 /// Extracts `msg.status ?? msg.patch?.status` matching `claude-agent-sdk.ts:2218`.
@@ -4005,6 +4038,8 @@ impl Drop for DeviceRegistration{
     fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.canonical_of(&self.1),self.2);}
 }
 async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Provider, assistant: bool) {
+    // The next-message suggestion on screen, only while the chat is idle (TS `suggestionForGreeting`).
+    initial["suggestion"] = crate::suggestions::live::for_greeting(initial["sessionId"].as_str().unwrap_or_default(), initial["phase"] == "idle");
     // The session's "AI-approved" marks (`aiApprovedMarks`); none when the trace cannot be read.
     let session = initial["sessionId"].as_str().unwrap_or_default().to_owned();
     let home = server.home.clone();
@@ -4376,6 +4411,11 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                         // The mode picker: the chat takes the mode now, a running turn included, rather than with the next
                         // message. The user's own pick, so it needs no card, as a message carrying it never did. Only a
                         // person's tab picks a chat's mode, and a PPM Assistant chat runs under its own setting.
+                        // What became of a next-message suggestion (`used` / `dismissed`), for the back-off.
+                        Some("suggestion_feedback")=>{
+                            crate::suggestions::live::feedback(&v);
+                            continue;
+                        }
                         Some("set_permission_mode")=>{
                             let Some(mode)=v["mode"].as_str().filter(|m|super::permission_mode::is_chat_permission_mode(m)).map(str::to_owned) else {continue};
                             if non_viewer || has_query_origin || assistant {continue;}
@@ -4391,7 +4431,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             enrich_initial_state(&server,&mut state,h.provider,assistant).await;
                             add_effort_status(&server,&h,&mut state).await;
                             let mut reply=json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
-                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","aiApproved","turnBindings","boundPermissionMode"]{
+                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","suggestion","aiApproved","turnBindings","boundPermissionMode"]{
                                 if let Some(value)=state.get(key){reply[key]=value.clone();}
                             }
                             if reply["phase"]!="idle"{reply["turnStop"]=Value::Null;}
@@ -5882,7 +5922,7 @@ impl Turn {
         let claude_env = super::claude_spawn::child_env(&self.server, &self.project);
         // What else the CLI is started with: its environment, what its MCP config files hold and its handshake.
         // A switchable CLI gets every mode's hooks, each standing aside in the modes it is not for, read per call.
-        let hooks_init = crate::basic::file_changes::capture::hooks(switchable);
+        let hooks_init = crate::suggestions::live::with_native_suggestions(crate::basic::file_changes::capture::hooks(switchable), &ai);
         let print_of=|args:&[String]|{
             let refs:Vec<&str>=args.iter().map(String::as_str).collect();
             let print_args=fingerprint_args(&refs,&limit,&provider_limit);
@@ -7362,9 +7402,10 @@ impl Turn {
                         },_=>{}
                     }}},
                     // Arrives after the turn's `result`: read here while a background task keeps the loop going, and
-                    // from the parked CLI otherwise (`next_idle_command`). Shown, never a turn.
+                    // from the parked CLI otherwise (`next_idle_command`). Handed to the suggestions, never a turn.
                     Some("prompt_suggestion")=>{
-                        if let Some(ev)=prompt_suggestion_event(&f){self.emit(ev);}
+                        let sid=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
+                        hand_prompt_suggestion(&sid,&f);
                     }
                     Some("result")=>{
                         // TS (`claude-agent-sdk.ts`, "ignoring empty task-notification result"): a CLI closes a
@@ -7893,9 +7934,8 @@ impl Turn {
                     Idle::Gone(why) => self.release_warm_claude(why, false),
                     Idle::Tick => self.check_warm_claude(),
                     Idle::Frame(frame) => {
-                        if let Some(ev) = prompt_suggestion_event(&frame) {
-                            self.emit(ev);
-                        }
+                        let sid = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+                        hand_prompt_suggestion(&sid, &frame);
                         self.check_warm_claude();
                     }
                 }

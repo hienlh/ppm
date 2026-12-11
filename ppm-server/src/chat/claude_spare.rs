@@ -348,7 +348,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
     let login = crate::accounts::CliLogin { token: token.clone(), ..Default::default() };
     // The hooks an ordinary chat's turn sends (`socket.rs`): every mode's, since its mode can change while it runs. The
     // spare's own mode is not part of what the turn must match: the turn switches it (`live_mode::switch_idle_cli`).
-    let hooks_init = crate::basic::file_changes::capture::hooks(true);
+    let hooks_init = crate::suggestions::live::with_native_suggestions(crate::basic::file_changes::capture::hooks(true), &ai);
     let digest = {
         let args: Vec<&str> = plan.args.iter().map(String::as_str).collect();
         let paths: Vec<String> = plan.config_paths().into_iter().map(str::to_owned).collect();
@@ -395,6 +395,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
             user_servers,
             limit: &limit,
             one_m: None,
+            prompt_suggestions: crate::suggestions::live::claude_native_on(&ai),
         });
         match options {
             Ok(options) => Some(options),
