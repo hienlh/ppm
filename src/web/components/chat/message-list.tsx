@@ -29,6 +29,7 @@ import { GALLERY_ROOT_ATTR } from "@/lib/image-gallery";
 import { cn } from "@/lib/utils";
 import { MessageRows } from "./message-rows";
 import { PendingApprovalCard } from "./message-approval-cards";
+import { READER_EXPANDS_EVENT } from "./approval-card-long-content";
 import { HistoryWindowPendingPrompts } from "./history-window-pending-prompts";
 import { lastLocalSendId, pendingAsyncQuestion } from "@/lib/history-window-live-signals";
 import { ChatHistoryWindow, type HistoryWindowHandle, type MergeAnchor } from "./chat-history-window";
@@ -418,6 +419,16 @@ export function MessageList({
       el.removeEventListener("scroll", onScroll);
     };
   }, [scrollEl, stopScroll, scrollToBottom]);
+
+  // A long block in a card opened to be read (Show all) grows below the reader: stop following, or
+  // the growth would carry the view to its last line, away from the first one they asked to read.
+  useEffect(() => {
+    const el = scrollEl;
+    if (!el) return;
+    const onExpand = () => stopScroll();
+    el.addEventListener(READER_EXPANDS_EVENT, onExpand);
+    return () => el.removeEventListener(READER_EXPANDS_EVENT, onExpand);
+  }, [scrollEl, stopScroll]);
 
   const handleReply = useCallback((message: ChatMessage) => {
     if (!sessionId || !providerId) return;
