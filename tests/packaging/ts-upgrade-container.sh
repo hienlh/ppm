@@ -15,6 +15,10 @@
 #    (now this build's launcher) and hands over through status.json.
 # E. as A from PPM_TS_OLD_TAG (v0.26.52, the last 0.26 stable and the oldest schema this build imports): 0.26 has no
 #    update channels and only ever asks for `latest`, so this build is published as `latest` there, as a stable 0.28.
+# F. bun i -g PPM_TS_TOO_OLD_TAG (v0.26.30, schema v79, older than this build imports) → its `ppm upgrade` to this
+#    build as `latest`: the supervisor waits instead of exiting (no restart loop, no import, no tunnel), saying so on
+#    the port and in `ppm status`; then the user follows its two steps as printed (`bun i -g @hienlh/ppm@0.27`, which
+#    ends the wait by itself, then this build and `ppm restart`) and lands here with 0.27's schema imported.
 #
 # A, D and E depend on the stubs scripts/npm-packages.ts puts in the main package (TS_IMPORT_STANDINS): without them the TS
 # supervisor hangs on its way out and nothing answers on the port.
@@ -34,11 +38,12 @@ web=${PPM_WEB_DIST:-"$repo/dist/web"}
 ts_checkout=${PPM_TS_CHECKOUT:-"$repo/../ppm"}
 ts_tag=${PPM_TS_TAG:-v0.27.0}
 old_tag=${PPM_TS_OLD_TAG:-v0.26.52}
+too_old_tag=${PPM_TS_TOO_OLD_TAG:-v0.26.30}
 work=${PPM_T11_WORK:-"$HOME/.cache/ppm-t11"}
 memory=${PPM_T11_MEMORY:-6g}
 image=localhost/ppm-t11-systemd:1
 scenarios=("$@")
-[ ${#scenarios[@]} -gt 0 ] || scenarios=(A C D E)
+[ ${#scenarios[@]} -gt 0 ] || scenarios=(A C D E F)
 fail() { echo "FAIL: $*" >&2; exit 1; }
 [ -x "$binary" ] || fail "no binary: $binary"
 [ -f "$web/index.html" ] || fail "no web UI at $web (set PPM_WEB_DIST)"
@@ -64,16 +69,28 @@ done
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=registry.npmjs.org -addext subjectAltName=DNS:registry.npmjs.org \
   -keyout "$work/rs/peer.key" -out "$work/rs/peer.pem" 2>/dev/null
 
-# --- per TS release: a registry holding it, its tree and this build; and what the container mounts at /t11. A release
-# with update channels (0.27) is offered this build under `next`, one without (0.26) under `latest`. Sets reg, t11,
-# ts_version, ts_schema and ts_channel for the containers booted after it. ---
+# --- per TS release: a registry holding it, its tree and this build (plus, for F, the release named second and its
+# tree); and what the container mounts at /t11. A release with update channels (0.27) is offered this build under
+# `next`, one without (0.26) under `latest`. Sets reg, t11, ts_version, ts_schema and ts_channel for the containers
+# booted after it. ---
+pack_release() {
+  local dir="$work/registry-$1"
+  if [ ! -f "$dir/.packed" ]; then
+    rm -rf "$dir" && mkdir -p "$dir"
+    bun "$repo/tests/packaging/pack-ts-release.ts" "$ts_checkout" "$1" "$dir" || fail "packing $1"
+    touch "$dir/.packed"
+  fi
+}
 prepare_release() {
-  local tag=$1
+  local tag=$1 also=${2:-}
+  pack_release "$tag"
   reg="$work/registry-$tag"
-  if [ ! -f "$reg/.packed" ]; then
+  if [ -n "$also" ]; then
+    pack_release "$also"
+    reg="$work/registry-$tag+$also"
     rm -rf "$reg" && mkdir -p "$reg"
-    bun "$repo/tests/packaging/pack-ts-release.ts" "$ts_checkout" "$tag" "$reg" || fail "packing $tag"
-    touch "$reg/.packed"
+    cp -l "$work/registry-$also"/*.tgz "$reg/"
+    cp -lf "$work/registry-$tag"/*.tgz "$reg/"
   fi
   rm -f "$reg"/hienlh-ppm-0.28* "$reg"/hienlh-ppm-linux-x64-*
   cp "$work/rs/tgz"/*.tgz "$reg/"
@@ -163,7 +180,15 @@ for s in "${scenarios[@]}"; do
       && step t11-old expect-rust && step t11-old second-restart || fail "scenario E"
     echo "PASS E: bun install of $ts_version (schema v$ts_schema, no channels) → its ppm upgrade to $rs_version as latest, data kept"
     ;;
-  *) fail "unknown scenario $s (A, B, C, D or E)" ;;
+  F)
+    prepare_release "$too_old_tag" "$ts_tag"
+    boot t11-too-old
+    step t11-too-old install bun && step t11-too-old setup-027 && step t11-too-old upgrade-in-app \
+      && step t11-too-old expect-waiting && step t11-too-old follow-waiting && step t11-too-old ppm-restart \
+      && step t11-too-old expect-rust systemd 90 && step t11-too-old second-restart || fail "scenario F"
+    echo "PASS F: $ts_version (schema v$ts_schema) → $rs_version waits instead of looping; bun i -g @hienlh/ppm@0.27 ends the wait, then $rs_version takes over 0.27's data"
+    ;;
+  *) fail "unknown scenario $s (A, B, C, D, E or F)" ;;
   esac
 done
-echo "PASS ts-upgrade-container ${scenarios[*]} ($ts_tag, $old_tag → $rs_version, offline, systemd user in a container)"
+echo "PASS ts-upgrade-container ${scenarios[*]} ($ts_tag, $old_tag, $too_old_tag → $rs_version, offline, systemd user in a container)"

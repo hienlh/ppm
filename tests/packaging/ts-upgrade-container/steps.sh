@@ -111,6 +111,8 @@ expect-ts-027)
   ;;
 
 expect-rust)
+  # [unmanaged|systemd] [schema of the database imported, when not the starting release's]
+  schema=${3:-${T11_TS_SCHEMA:-90}}
   wait_health 120 || fail "nothing answers on $PORT"
   sleep 5
   if [ "${2:-}" = unmanaged ]; then
@@ -133,12 +135,64 @@ expect-rust)
   ok "ppm status: health ok, tunnel https://t11-stand-in.trycloudflare.com"
   ppm projects list 2>&1 | grep -q 't11proj.*/home/u/proj' || fail "the project is gone"
   if [ -n "${T11_CHANNEL:-}" ]; then
-    [ "$(ppm config get update_channel 2>/dev/null | tail -1)" = "$T11_CHANNEL" ] || fail "update_channel is not $T11_CHANNEL any more"
+    ppm config get update_channel 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -qx "update_channel = $T11_CHANNEL" \
+      || fail "update_channel is not $T11_CHANNEL any more: $(ppm config get update_channel 2>&1 | tail -1)"
   fi
   ok "project and update_channel kept"
-  [ -f ~/.ppm/ppm-rs.db ] && ls ~/.ppm/ppm.db.bak-v"${T11_TS_SCHEMA:-90}"-* >/dev/null 2>&1 && [ ! -e ~/.ppm/ppm.db ] && [ -f ~/.ppm/ts-handover.json ] \
+  [ -f ~/.ppm/ppm-rs.db ] && ls ~/.ppm/ppm.db.bak-v"$schema"-* >/dev/null 2>&1 && [ ! -e ~/.ppm/ppm.db ] && [ -f ~/.ppm/ts-handover.json ] \
     || { ls ~/.ppm; fail "data home not as expected after the takeover"; }
   ok "$TS's database imported into ppm-rs.db and kept as $(cd ~/.ppm && ls ppm.db.bak-v* | head -1)"
+  ;;
+
+expect-waiting)
+  # This build refused data too old to import: it waits, holding the port, instead of exiting into a restart loop.
+  code=
+  for _ in $(seq 120); do
+    code=$(curl -s -o /tmp/health.json -w '%{http_code}' "http://127.0.0.1:$PORT/api/health" 2>/dev/null)
+    [ "$code" = 503 ] && grep -q '"status":"waiting"' /tmp/health.json && break
+    sleep 1
+  done
+  [ "$code" = 503 ] || fail "health answers $code, not the waiting 503"
+  grep -q 'schema v'"$T11_TS_SCHEMA" /tmp/health.json && grep -q '@hienlh/ppm@0.27' /tmp/health.json \
+    || { cat /tmp/health.json; fail "the waiting answer does not name the schema and the 0.27 step"; }
+  ok "health: 503 waiting, naming schema v$T11_TS_SCHEMA and the 0.27 step"
+  r1=$(systemctl --user show ppm.service -p NRestarts --value)
+  sleep 12
+  r2=$(systemctl --user show ppm.service -p NRestarts --value)
+  [ "$(systemctl --user show ppm.service -p ActiveState --value)" = active ] && [ "$r1" = "$r2" ] \
+    || fail "the unit is $(systemctl --user show ppm.service -p ActiveState --value), restarts $r1 → $r2"
+  exe=$(readlink "/proc/$(main_pid)/exe")
+  case "$exe" in */@hienlh/ppm-linux-x64/ppm) ;; *) fail "MainPID runs $exe" ;; esac
+  ok "unit active on $exe, no restart in 12 s (NRestarts $r2)"
+  curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'cannot start yet' || fail "the page does not say why"
+  ppm status >/tmp/status.txt 2>&1
+  grep -q 'WAITING' /tmp/status.txt && grep -q 'npm i -g @hienlh/ppm@0.27' /tmp/status.txt && grep -q "@hienlh/ppm@$T11_RS_VERSION" /tmp/status.txt \
+    || { cat /tmp/status.txt; fail "ppm status does not show the wait and its steps"; }
+  ok "page and ppm status show the wait and both steps"
+  timeout 30 ppm restart >/tmp/restart-wait.log 2>&1 && fail "ppm restart succeeded while waiting"
+  grep -q 'waiting' /tmp/restart-wait.log || { cat /tmp/restart-wait.log; fail "ppm restart does not say PPM waits"; }
+  ok "ppm restart refuses and prints the steps"
+  pgrep -x cloudflared >/dev/null && fail "a tunnel runs while waiting"
+  [ -f ~/.ppm/ppm.db ] && [ ! -e ~/.ppm/ppm-rs.db ] && ! ls ~/.ppm/ppm.db.bak-* >/dev/null 2>&1 \
+    || { ls ~/.ppm; fail "the data was touched while waiting"; }
+  v=$(/opt/bun -e 'const {Database}=require("bun:sqlite"); const d=new Database(process.argv[1],{readonly:true}); console.log(d.query("PRAGMA user_version").get().user_version)' ~/.ppm/ppm.db)
+  [ "$v" = "$T11_TS_SCHEMA" ] || fail "ppm.db is at v$v"
+  ok "no tunnel; ppm.db untouched at v$v, no ppm-rs.db"
+  ;;
+
+follow-waiting)
+  # The steps the wait prints, as written there, for a bun install: the latest 0.27, which PPM restarts into by itself.
+  bun i -g @hienlh/ppm@0.27 >/tmp/install-027.log 2>&1 || { tail -20 /tmp/install-027.log; fail "bun i -g @hienlh/ppm@0.27"; }
+  for _ in $(seq 120); do
+    health >/dev/null && case "$(ppm --version 2>/dev/null | tail -1)" in 0.27.*) break ;; esac
+    sleep 1
+  done
+  health >/dev/null || fail "0.27 did not come up after the wait ended"
+  v=$(ppm --version 2>/dev/null | tail -1)
+  case "$v" in 0.27.*) ;; *) fail "ppm --version after bun i -g @hienlh/ppm@0.27 is $v" ;; esac
+  ok "bun i -g @hienlh/ppm@0.27: the wait ended by itself and PPM $v runs"
+  bun i -g "@hienlh/ppm@$T11_RS_VERSION" >/tmp/install-rs.log 2>&1 || { tail -20 /tmp/install-rs.log; fail "bun i -g @hienlh/ppm@$T11_RS_VERSION"; }
+  ok "bun i -g @hienlh/ppm@$T11_RS_VERSION"
   ;;
 
 second-restart)
