@@ -745,7 +745,7 @@ async fn ask_claude_haiku(
     prompt: &str,
     timeout_ms: u64,
 ) -> Result<String, String> {
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let cli = crate::app_files::claude_cli();
     ask_claude_haiku_with_cli(s, Path::new(&cli), system_prompt, prompt, timeout_ms).await
 }
 

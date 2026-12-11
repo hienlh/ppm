@@ -782,7 +782,7 @@ pub(super) async fn check_added_lines(
         serde_json::to_string(approved).unwrap_or_else(|_| "\"\"".into()),
         serde_json::to_string(&added_json).unwrap_or_else(|_| "[]".into()),
     );
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let cli = crate::app_files::claude_cli();
     let login = crate::accounts::CliLogin {
         token: account.as_ref().map(|(_, token)| token.clone()),
         ..Default::default()
@@ -899,7 +899,7 @@ pub(super) async fn check_for_duties(
         serde_json::to_string(approved).unwrap_or_else(|_| "\"\"".into()),
         serde_json::to_string(&added_json).unwrap_or_else(|_| "[]".into()),
     );
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let cli = crate::app_files::claude_cli();
     let login = crate::accounts::CliLogin {
         token: account.as_ref().map(|(_, token)| token.clone()),
         ..Default::default()

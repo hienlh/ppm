@@ -365,7 +365,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         .digest(token.as_deref())
     };
     let ttl = super::claude_warm::credential_cache_ttl_ms(provider, token.as_deref());
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let cli = crate::app_files::claude_cli();
     // `ai.claude_sdk_host`: the spare is a query on the SDK host, with the options its turn would open (`prewarm`).
     let host_options = if super::sdk_host::enabled() {
         let env = super::claude_env::query_env(super::claude_env::EnvInputs {

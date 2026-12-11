@@ -5833,7 +5833,7 @@ impl Turn {
     }
     async fn execute(&mut self, msg: Value, accepted: bool, rx: &mut CommandInbox) -> io::Result<()> {
         #[allow(unused_mut)]
-        let mut cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+        let mut cli = crate::app_files::claude_cli();
         #[cfg(test)]
         if let Some(fake) = test_cli_for(&self.cwd) {
             cli = fake;

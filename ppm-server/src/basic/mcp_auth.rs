@@ -47,7 +47,7 @@ const STATUS_READ: Duration = Duration::from_secs(30);
 type Control = Arc<tokio::sync::Mutex<Option<Connection>>>;
 
 fn cli() -> std::ffi::OsString {
-    std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into())
+    crate::app_files::claude_cli()
 }
 
 fn home_dir() -> String {

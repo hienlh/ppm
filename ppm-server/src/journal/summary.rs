@@ -54,7 +54,7 @@ async fn write(
     system: &str,
     prompt: String,
 ) -> Result<String, String> {
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let cli = crate::app_files::claude_cli();
     write_with_cli(s, FsPath::new(&cli), key, name, day, system, prompt).await
 }
 

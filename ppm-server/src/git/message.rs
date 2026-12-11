@@ -56,7 +56,7 @@ pub(super) async fn generate(
     Path(name): Path<String>,
     Query(q): Query<Params>,
 ) -> Reply {
-    let claude_cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let claude_cli = crate::app_files::claude_cli();
     let codex_cli = crate::codex::cli::cli().unwrap_or_default();
     generate_with_clis(s, name, q, &claude_cli, &codex_cli).await
 }

@@ -14,7 +14,7 @@ pub fn routes() -> Router<Server> {
 }
 
 async fn cli_commands(cwd: &FsPath) -> std::io::Result<Value> {
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let cli = crate::app_files::claude_cli();
     if crate::chat::sdk_host::enabled() {
         // TS `fetchFromSdk`: `supportedCommands()` on a prompt-less query, then its input ends.
         let options = crate::chat::sdk_host::supported_commands_options(&cli, cwd);

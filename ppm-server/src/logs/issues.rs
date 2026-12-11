@@ -367,7 +367,7 @@ pub async fn ask_claude(s: &crate::Server, system: &str, prompt: &str) -> Result
     let picked = crate::accounts::claude_one_shot_login(s.clone()).await?;
     let cwd = s.home.join("one-shot");
     std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let cli = crate::app_files::claude_cli();
     let login = crate::accounts::CliLogin {
         token: picked.as_ref().map(|(_, token)| token.clone()),
         ..Default::default()
