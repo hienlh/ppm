@@ -191,8 +191,8 @@ for s in "${scenarios[@]}"; do
     prepare_release "$too_old_tag" "$ts_tag"
     boot t11-too-old
     step t11-too-old install bun && step t11-too-old setup-027 && step t11-too-old upgrade-in-app \
-      && step t11-too-old expect-waiting && step t11-too-old follow-waiting && step t11-too-old ppm-restart \
-      && step t11-too-old expect-rust systemd 90 && step t11-too-old second-restart || fail "scenario F"
+      && step t11-too-old expect-waiting && step t11-too-old follow-waiting bun && step t11-too-old ppm-restart \
+      && step t11-too-old expect-rust systemd 90 && step t11-too-old expect-handover && step t11-too-old second-restart || fail "scenario F"
     echo "PASS F: $ts_version (schema v$ts_schema) → $rs_version waits instead of looping; bun i -g @hienlh/ppm@0.27 ends the wait, then $rs_version takes over 0.27's data"
     ;;
   F-npm)
