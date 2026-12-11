@@ -5980,14 +5980,22 @@ impl Turn {
                     // Whatever the old CLI was waiting on or about to do went with it.
                     self.held_cards.extend(pending.drain().map(|(id,_)|id));
                     grace=None;background_request=None;interrupted_for_queue=false;
+                    // What the old CLI was running when it went (TS 04e64dcd1, 1f1b0d8a2): PPM's own turn, a turn it opened
+                    // by itself for a task notification (no message of PPM's waits for that one: sending PPM's last again
+                    // would answer it a second time, hours late, and leave the notification unanswered), or none at all
+                    // (a background agent's request refused after the turn had ended), when nothing is pushed.
+                    let resend=rebuild_push(progressed,ended,notification_turn||self.preview.lock().unwrap().background_followup_active);
                     // The new CLI runs a real turn now (the prompt again, or the nudge to carry on), so an empty
                     // task-notification result it writes first is an orphan's, whatever turn the old CLI was in.
                     notification_turn=false;
                     // Once an assistant message is in the transcript, sending the prompt again would
                     // start the turn over, so the CLI is asked to carry on instead.
-                    if host_turns{super::prompt_turn_binder::forget(&self.id);if !progressed{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&last_frame),Some(&last_client));}}
-                    if progressed {conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?;}
-                    else {conn.send(&retry_frame(&last_frame)).await?;}
+                    if host_turns{super::prompt_turn_binder::forget(&self.id);if resend==RebuildPush::Prompt{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&last_frame),Some(&last_client));}}
+                    match resend {
+                        RebuildPush::Nudge=>conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?,
+                        RebuildPush::Prompt=>conn.send(&retry_frame(&last_frame)).await?,
+                        RebuildPush::Nothing=>{}
+                    }
                     // Follow-ups pushed into the old CLI open no turn in the new one: the latest was sent
                     // again above (or, after output, nothing was), and its turn is the one now running.
                     if let Some((next_id,next))=steered.pop_back(){
@@ -6046,6 +6054,18 @@ impl Turn {
                     // while the CLI's own follow-up turn has not written yet. TS's `abortQuery` ends that stream and the
                     // work with it, the follow-up unanswered; the next message starts a new CLI.
                     Some("release_idle") if ended || self.preview.lock().unwrap().background_followup_active=>{
+                        // A turn the CLI opened by itself is cut here: it ends as failed, said in the chat and kept in the
+                        // trace before the abort (TS 1161b27fc `announceReleasedMidTurn`), rather than simply vanishing.
+                        if self.preview.lock().unwrap().background_followup_active {
+                            let reason=v["reason"].as_str().unwrap_or("release_idle");
+                            let message=released_mid_turn_message(reason);
+                            log_warn!("chat","session={} released subprocess ({reason}) mid-turn: the CLI's own turn was running",self.id);
+                            self.last_error=Some(message.clone());
+                            self.emit(json!({"type":"error","message":message}));
+                            self.record_provider_stop(&message,None).await?;
+                            let stop=self.state.lock().unwrap()["turnStop"].clone();
+                            self.publish_end("error_during_execution",Some(stop));
+                        }
                         if conn.through_host(){super::prompt_turn_binder::forget(&self.id);}
                         conn.cancel().await?;
                         {
@@ -7177,8 +7197,43 @@ impl Turn {
 }
 /// The end of a CLI's output is no error when PPM ended its SDK host on purpose and the turn had been answered: only
 /// background work, or the CLI's own follow-up turn that has not written yet, was left to read.
+/// What the chat is told when PPM ends a Claude CLI while a turn it opened by itself still ran (TS 1161b27fc).
+fn released_mid_turn_message(reason:&str)->String{
+    format!("PPM stopped this chat's Claude process ({reason}) while a turn was still running, so that turn did not finish.\nSend a message to continue.")
+}
+
+/// What a CLI rebuilt mid-session (a refused token, a switched account) is sent.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RebuildPush{
+    /// PPM's message again: its turn had written nothing yet.
+    Prompt,
+    /// The continuation nudge: the turn had output, or the CLI had opened it by itself.
+    Nudge,
+    /// No turn was running, so none is opened.
+    Nothing,
+}
+
+fn rebuild_push(progressed:bool,ended:bool,cli_opened_turn:bool)->RebuildPush{
+    if cli_opened_turn||progressed{RebuildPush::Nudge}
+    else if ended{RebuildPush::Nothing}
+    else{RebuildPush::Prompt}
+}
+
 fn ends_without_error(host_ended_on_purpose:bool,answered:bool,background_followup_active:bool)->bool{
     host_ended_on_purpose&&(answered||background_followup_active)
+}
+
+#[cfg(test)]
+#[test]
+fn a_rebuilt_cli_resumes_the_turn_it_was_running_and_opens_none_otherwise() {
+    // PPM's own turn with nothing written yet: its message again.
+    assert_eq!(rebuild_push(false,false,false),RebuildPush::Prompt);
+    // PPM's own turn with output: carry on.
+    assert_eq!(rebuild_push(true,false,false),RebuildPush::Nudge);
+    // A turn the CLI opened for a task notification (TS 04e64dcd1): never PPM's earlier, answered message.
+    assert_eq!(rebuild_push(false,false,true),RebuildPush::Nudge);
+    // No turn running, a background agent's request refused after the end (TS 1f1b0d8a2): nothing is opened.
+    assert_eq!(rebuild_push(false,true,false),RebuildPush::Nothing);
 }
 async fn run(
     server:Server,
