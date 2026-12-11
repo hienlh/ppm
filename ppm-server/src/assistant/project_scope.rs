@@ -32,11 +32,10 @@ pub(crate) fn valid_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// `<CLAUDE_CONFIG_DIR or ~/.claude>/projects`. Windows has no `HOME` (a PPM started by Task Scheduler sees only
+/// `USERPROFILE`), so this goes through `claude_config_dir`, which falls back to it.
 fn claude_projects_root() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
-        .map(|base| base.join("projects"))
+    crate::platform::claude_config_dir().map(|base| base.join("projects"))
 }
 
 fn encode_claude_slug_ts(path: &str) -> String {
@@ -218,6 +217,27 @@ pub(crate) fn registered_problem(db: &Connection, name: &str) -> Option<String> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Windows has no `HOME`: a PPM started by Task Scheduler sees only `USERPROFILE`, and the Claude projects folder
+    /// must still be found there, or no chat of any project is one (`chat_read_messages` refused the manager chat).
+    #[test]
+    fn the_claude_folder_is_found_from_userprofile_when_there_is_no_home() {
+        use std::ffi::OsStr;
+        let found = crate::platform::resolve_claude_config_dir(None, None, Some(OsStr::new("C:\\Users\\PC")));
+        assert_eq!(found, Some(PathBuf::from("C:\\Users\\PC").join(".claude")));
+        assert_eq!(crate::platform::resolve_claude_config_dir(None, Some(OsStr::new("")), Some(OsStr::new("/u"))), Some(PathBuf::from("/u/.claude")));
+    }
+
+    /// A Windows project path names its transcripts' folder `C--Users-PC-ppm`, as Claude Code writes it.
+    #[test]
+    fn a_windows_project_path_finds_its_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("C--Users-PC-ppm");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("7f12d5c2-5a3f-4e56-b7fe-161770508ed7.jsonl"), "{}\n").unwrap();
+        assert!(claude_transcript_path_in(root.path(), "7f12d5c2-5a3f-4e56-b7fe-161770508ed7", "C:\\Users\\PC\\ppm").is_some());
+        assert!(claude_transcript_path_in(root.path(), "7f12d5c2-5a3f-4e56-b7fe-161770508ed7", "C:\\Users\\PC\\other").is_none());
+    }
 
     fn list() -> Vec<Listed> {
         vec![Listed { name: "app".into(), path: "/w/app".into() }, Listed { name: "__assistant__".into(), path: "/x".into() }]

@@ -8,10 +8,8 @@ use std::{
 };
 
 fn projects(s: &Server) -> Result<Option<Project>, api::Failure> {
-    let base = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|s| PathBuf::from(s).join(".claude")))
+    // `HOME`, else `USERPROFILE` (Windows has no `HOME`).
+    let base = crate::platform::claude_config_dir()
         .ok_or_else(|| api::bad("Claude config directory unavailable"))?;
     match Project::open(
         base.join("projects"),

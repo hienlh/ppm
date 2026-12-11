@@ -54,9 +54,7 @@ pub(super) async fn read(
         if !owned{return Err(missing());}
         let filename=format!("{session}.jsonl");
         let root=std::env::var_os("CLAUDE_PROJECTS_DIR").map(PathBuf::from).or_else(||
-            std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)
-                .or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".claude")))
-                .map(|p|p.join("projects")));
+            crate::platform::claude_config_dir().map(|p|p.join("projects")));
         if let Some(dirs)=root.and_then(|p|std::fs::read_dir(p).ok()){
             for entry in dirs.flatten(){
                 if entry.file_type().is_ok_and(|t|t.is_dir()){

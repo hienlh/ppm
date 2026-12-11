@@ -114,10 +114,8 @@ fn known(c: &Connection, home: &std::path::Path, id: &str) -> rusqlite::Result<O
 }
 
 fn claude_root() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
-        .map(|d| d.join("projects"))
+    // `HOME`, else `USERPROFILE` (Windows has no `HOME`).
+    crate::platform::claude_config_dir().map(|d| d.join("projects"))
 }
 
 pub(crate) struct Transcript {

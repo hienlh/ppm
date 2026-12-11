@@ -76,11 +76,8 @@ pub(super) fn session_id_ok(id: &str) -> bool {
 
 /// Claude Code's projects folder: `$CLAUDE_CONFIG_DIR`, else `~/.claude`, then `projects`. Read per call.
 pub(super) fn claude_projects_root() -> PathBuf {
-    let base = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude"));
-    base.join("projects")
+    // `HOME`, else `USERPROFILE` (Windows has no `HOME`).
+    crate::platform::claude_config_dir().unwrap_or_else(|| PathBuf::from(".claude")).join("projects")
 }
 
 /// `resolveSessionDir`'s slug: every `/ \ : .` becomes `-`.
