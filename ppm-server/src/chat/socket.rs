@@ -4354,7 +4354,12 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
             output=rx.recv()=>match output{
                 // A frame the replay just sent already holds is not sent again.
                 Ok(v) if v["streamSeq"].as_u64().is_some_and(|seq|seq<=replayed_through)=>{}
-                Ok(v)=>if ws.send(Message::Text(v.to_string().into())).await.is_err(){return},
+                // The echo of a message goes to every device but the one that typed it (TS `echoUserMessage`'s `except`).
+                Ok(v) if v["_exceptSocket"].as_u64()==Some(socket_id)=>{}
+                Ok(mut v)=>{
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_exceptSocket");}
+                    if ws.send(Message::Text(v.to_string().into())).await.is_err(){return}
+                },
                 Err(_)=>return
             }
         }
@@ -5459,6 +5464,16 @@ impl Turn {
             accepted_event["queued"] = json!(queued);
         }
         self.emit(accepted_event);
+        // A message that opens the turn now is shown on every device, as `take_queued` shows a queued one when it leaves
+        // the queue (TS `echoUserMessage`, `echoHandedOff`). Without it a message no tab typed (another chat's, the PPM
+        // Assistant's, a card answer) never appeared live: only the reply did. The tab that typed it drew its own copy
+        // and drops this one by its id.
+        if !queued && fresh && msg["_noEcho"] != true {
+            let images = msg["images"].as_array().map_or(0, Vec::len);
+            let mut echo=json!({"type":"user_message","content":accepted,"imageCount":images,"clientMessageId":client,"timestamp":jiff::Timestamp::now().to_string()});
+            if let Some(sender)=msg["_deviceSocket"].as_u64(){echo["_exceptSocket"]=json!(sender);}
+            self.emit(echo);
+        }
         if !queued {
             // After the event, as `take_queued` does.
             self.preview.lock().unwrap().taken = Some(client.to_owned());

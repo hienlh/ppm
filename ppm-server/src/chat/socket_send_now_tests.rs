@@ -386,3 +386,21 @@ async fn claude_send_now_mid_turn_pushes_each_paused_and_typed_message_once() {
     }
     assert!(f.chat.state()["queue"].as_array().is_none_or(Vec::is_empty), "nothing is left queued: {}", f.chat.state());
 }
+
+/// A message no tab typed (another chat's `send_to_session`, the PPM Assistant's, a card answer) that opens a turn is
+/// shown on every device at once (TS `echoHandedOff`), as one leaving the queue already was: the manager chat used to
+/// show only the reply. A message a tab typed is echoed to the others and not back to it (TS `echoUserMessage`'s
+/// `except`), which the socket reads from `_exceptSocket`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_opens_a_turn_is_shown_on_every_device() {
+    let mut f = fixture("claude").await;
+    f.send(json!({"type":"message","content":"WAIT from another chat","permissionMode":"bypassPermissions","clientMessageId":"c-session"}));
+    let echo = f.until("the other chat's message shown", |e| e["type"] == "user_message" && e["clientMessageId"] == "c-session").await;
+    assert_eq!(echo["content"], "WAIT from another chat");
+    assert!(echo.get("_exceptSocket").is_none(), "no device typed it, so every one draws it: {echo}");
+    f.until("that turn's done", |e| e["type"] == "done").await;
+
+    f.send(json!({"type":"message","content":"WAIT typed in a tab","permissionMode":"bypassPermissions","clientMessageId":"c-typed","_fromUserSocket":true,"_deviceSocket":7}));
+    let echo = f.until("the typed message echoed", |e| e["type"] == "user_message" && e["clientMessageId"] == "c-typed").await;
+    assert_eq!(echo["_exceptSocket"], 7, "the tab that typed it drew its own copy: {echo}");
+}
