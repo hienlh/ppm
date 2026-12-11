@@ -108,7 +108,7 @@ fn root_help_text(aliases: &[(String, String)], to_stderr: bool) -> String {
     )
 }
 
-fn print_banner() {
+pub(crate) fn print_banner() {
     println!("  PPM v{VERSION}\n");
 }
 

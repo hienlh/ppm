@@ -291,7 +291,7 @@ async function testLinux() {
   const tsUnitPath = join(tsHome, ".config/systemd/user/ppm.service");
   const rsUnitPath = join(rsHome, ".config/systemd/user/ppm.service");
   const tsMetaPath = join(tsHome, ".ppm/autostart.json");
-  const rsMetaPath = join(rsHome, ".ppm-rs/autostart.json");
+  const rsMetaPath = join(rsHome, ".ppm/autostart.json");
 
   assert(
     tsEn.exitCode === 0 && existsSync(tsUnitPath) && existsSync(tsMetaPath),
@@ -306,7 +306,7 @@ async function testLinux() {
 
   if (existsSync(tsUnitPath) && existsSync(rsUnitPath)) {
     const tsNorm = normalizeText(readFileSync(tsUnitPath, "utf-8"), tsHome, ".ppm");
-    const rsNorm = normalizeText(readFileSync(rsUnitPath, "utf-8"), rsHome, ".ppm-rs");
+    const rsNorm = normalizeText(readFileSync(rsUnitPath, "utf-8"), rsHome, ".ppm");
     assert(
       tsNorm === rsNorm &&
         rsNorm.includes("Type=notify") &&
@@ -474,7 +474,7 @@ async function testDarwin() {
   const tsPlist = join(tsHome, "Library/LaunchAgents/com.hienlh.ppm.plist");
   const rsPlist = join(rsHome, "Library/LaunchAgents/com.hienlh.ppm.plist");
   const tsMeta = join(tsHome, ".ppm/autostart.json");
-  const rsMeta = join(rsHome, ".ppm-rs/autostart.json");
+  const rsMeta = join(rsHome, ".ppm/autostart.json");
 
   assert(
     tsEn.exitCode === 0 && existsSync(tsPlist) && existsSync(tsMeta),
@@ -489,7 +489,7 @@ async function testDarwin() {
 
   if (existsSync(tsPlist) && existsSync(rsPlist)) {
     const tsNorm = normalizeText(readFileSync(tsPlist, "utf-8"), tsHome, ".ppm").replaceAll(tsBin, "<BIN>");
-    const rsNorm = normalizeText(readFileSync(rsPlist, "utf-8"), rsHome, ".ppm-rs").replaceAll(rsBin, "<BIN>");
+    const rsNorm = normalizeText(readFileSync(rsPlist, "utf-8"), rsHome, ".ppm").replaceAll(rsBin, "<BIN>");
     assert(
       tsNorm === rsNorm &&
         rsNorm.includes("<string>com.hienlh.ppm</string>") &&
@@ -604,11 +604,11 @@ async function testWindows() {
   });
 
   const tsVbs = join(tsHome, ".ppm/run-ppm.vbs");
-  const rsVbs = join(rsHome, ".ppm-rs/run-ppm.vbs");
+  const rsVbs = join(rsHome, ".ppm/run-ppm.vbs");
   const tsXml = join(tsHome, ".ppm/ppm-task.xml");
-  const rsXml = join(rsHome, ".ppm-rs/ppm-task.xml");
+  const rsXml = join(rsHome, ".ppm/ppm-task.xml");
   const tsMeta = join(tsHome, ".ppm/autostart.json");
-  const rsMeta = join(rsHome, ".ppm-rs/autostart.json");
+  const rsMeta = join(rsHome, ".ppm/autostart.json");
 
   assert(
     tsEn.exitCode === 0 && existsSync(tsVbs) && existsSync(tsXml) && existsSync(tsMeta),
@@ -650,7 +650,7 @@ async function testWindows() {
     const tsDec = decodeUtf16LeWithBom(readFileSync(tsXml));
     const rsDec = decodeUtf16LeWithBom(readFileSync(rsXml));
     const tsNorm = normalizeText(tsDec.text, tsHome, ".ppm");
-    const rsNorm = normalizeText(rsDec.text, rsHome, ".ppm-rs");
+    const rsNorm = normalizeText(rsDec.text, rsHome, ".ppm");
     assert(
       tsDec.hasBom &&
         rsDec.hasBom &&
@@ -675,7 +675,7 @@ async function testWindows() {
   const normCalls = (calls, home, subdir) =>
     calls.map((c) => c.replaceAll(`${home}/${subdir}`, "<DATA_DIR>"));
   const tsCalls = normCalls(readCalls(tsLog), tsHome, ".ppm");
-  const rsCalls = normCalls(readCalls(rsLog), rsHome, ".ppm-rs");
+  const rsCalls = normCalls(readCalls(rsLog), rsHome, ".ppm");
   const tsMetaObj = existsSync(tsMeta) ? JSON.parse(readFileSync(tsMeta, "utf-8")) : null;
   const rsMetaObj = existsSync(rsMeta) ? JSON.parse(readFileSync(rsMeta, "utf-8")) : null;
   assert(
@@ -700,8 +700,8 @@ async function testWindows() {
       rsSt1.json &&
       tsSt2.json &&
       rsSt2.json &&
-      deepEq(normWinStatus(tsSt1.json, tsHome, ".ppm"), normWinStatus(rsSt1.json, rsHome, ".ppm-rs")) &&
-      deepEq(normWinStatus(tsSt2.json, tsHome, ".ppm"), normWinStatus(rsSt2.json, rsHome, ".ppm-rs")) &&
+      deepEq(normWinStatus(tsSt1.json, tsHome, ".ppm"), normWinStatus(rsSt1.json, rsHome, ".ppm")) &&
+      deepEq(normWinStatus(tsSt2.json, tsHome, ".ppm"), normWinStatus(rsSt2.json, rsHome, ".ppm")) &&
       rsSt1.json.enabled === true &&
       rsSt1.json.running === false &&
       rsSt1.json.platform === "windows (Task Scheduler)" &&
@@ -885,11 +885,61 @@ async function testEnablePortFromConfig() {
   );
 }
 
+// ─── 6. What the CLI prints (ppm/95 T10a, C3): TS 0.27's own `ppm autostart …` against this build's, byte for byte ──
+// The cases above call TS's service functions; this one runs both CLIs as a user does, on this (Linux) host with the
+// fake systemctl/loginctl, and compares stdout, stderr and the exit code once the scratch homes are named alike.
+async function testCliText() {
+  const tsHome = join(SCRATCH, "cli-ts");
+  const rsHome = join(SCRATCH, "cli-rs");
+  const tsBin = join(SCRATCH, "bin-cli-ts");
+  const rsBin = join(SCRATCH, "bin-cli-rs");
+  mkdirSync(tsHome, { recursive: true });
+  mkdirSync(rsHome, { recursive: true });
+  writeFakeBinDir(tsBin, join(SCRATCH, "calls-cli-ts.log"));
+  writeFakeBinDir(rsBin, join(SCRATCH, "calls-cli-rs.log"));
+  const run = (which, args, extra = {}) => {
+    const home = which === "ts" ? tsHome : rsHome;
+    const env = {
+      HOME: home,
+      USER: "tester",
+      PATH: `${which === "ts" ? tsBin : rsBin}:/tools:/usr/bin`,
+      PPM_RS_PORT: "0",
+      ...extra,
+    };
+    const cmd = which === "ts" ? [BUN, "/oracle/src/index.ts", "autostart", ...args] : [RS_BIN, "autostart", ...args];
+    const r = runCmd(cmd, env);
+    // TS's logger writes its own lines to stderr (`[config] Loaded from SQLite`); they are log output, not the
+    // command's text, and this build logs to ppm.log instead.
+    const stderr = r.stderr.replace(/^\[[a-z-]+\] .*\n/gm, "");
+    return { code: r.exitCode, stdout: normalizeText(r.stdout, home, ".ppm"), stderr: normalizeText(stderr, home, ".ppm") };
+  };
+  const same = (label, args, extra = {}, streams = ["stdout"]) => {
+    const ts = run("ts", args, extra);
+    const rs = run("rs", args, extra);
+    const fields = ["code", ...streams];
+    assert(
+      fields.every((f) => ts[f] === rs[f]),
+      `cli text: ${label}: TS == Rust (${fields.join(", ")})`,
+      `TS=${JSON.stringify(ts)} RS=${JSON.stringify(rs)}`,
+    );
+    return ts;
+  };
+
+  const en = same("enable -p 8413 -s", ["enable", "-p", "8413", "-s"]);
+  assert(en.code === 0 && en.stdout.includes("  ✓  Auto-start enabled\n"), "cli text: enable succeeded", JSON.stringify(en));
+  same("status", ["status"]);
+  same("disable", ["disable"]);
+  same("status after disable", ["status"]);
+  const failed = same("enable when systemctl enable fails", ["enable", "-p", "8413"], { FAKE_SYSTEMCTL_MODE: "fail-enable" }, ["stdout", "stderr"]);
+  assert(failed.code === 1 && failed.stderr.startsWith("  ✗  Failed to enable auto-start: "), "cli text: a failed enable says so", JSON.stringify(failed));
+}
+
 await testLinux();
 await testDarwin();
 await testWindows();
 await testIsolationGuard();
 await testEnablePortFromConfig();
+await testCliText();
 
 console.log(`p15-autostart: ${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

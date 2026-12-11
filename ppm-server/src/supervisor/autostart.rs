@@ -1191,6 +1191,12 @@ pub fn run_autostart_cli(args: &[String], chosen_profile: Option<&str>) -> stora
         .ok_or("Auto-start not supported on this platform")?;
     let user_home = user_home_dir()?;
 
+    // TS prints `  PPM v<version>` before every command's action unless it asked for `--json` (Commander's
+    // `preAction` hook); `check-stale` is this build's own and prints JSON only.
+    if !as_json && matches!(sub, "enable" | "disable" | "status") {
+        crate::cli::print_banner();
+    }
+
     match sub {
         "enable" => {
             let profile = match crate::cli::profile_argv::command_profile(profile.as_deref(), chosen_profile) {
@@ -1216,20 +1222,35 @@ pub fn run_autostart_cli(args: &[String], chosen_profile: Option<&str>) -> stora
                 profile,
                 minimal,
             };
-            let result = enable_autostart(&user_home, &exe_path, platform, &cfg, skip_start)?;
+            if !as_json {
+                println!("  Registering auto-start...\n");
+            }
+            let result = match enable_autostart(&user_home, &exe_path, platform, &cfg, skip_start) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("  ✗  Failed to enable auto-start: {e}\n");
+                    std::process::exit(1);
+                }
+            };
             if as_json {
                 println!("{}", json!({ "ok": true, "result": result }));
             } else {
-                println!("  ✓  {result}");
+                print!("{}", enabled_text(&result, cfg.port, cfg.share, platform));
             }
             Ok(())
         }
         "disable" => {
-            let msg = disable_autostart(&user_home, platform)?;
+            let msg = match disable_autostart(&user_home, platform) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("  ✗  Failed to disable auto-start: {e}\n");
+                    std::process::exit(1);
+                }
+            };
             if as_json {
                 println!("{}", json!({ "ok": true, "result": msg }));
             } else {
-                println!("  ✓  {msg}");
+                println!("  ✓  {msg}\n");
             }
             Ok(())
         }
@@ -1238,13 +1259,7 @@ pub fn run_autostart_cli(args: &[String], chosen_profile: Option<&str>) -> stora
             if as_json {
                 println!("{}", serde_json::to_string(&st)?);
             } else {
-                println!("  Platform:  {}", st.platform);
-                println!("  Enabled:   {}", if st.enabled { "yes" } else { "no" });
-                println!("  Running:   {}", if st.running { "yes" } else { "no" });
-                if let Some(ref p) = st.service_path {
-                    println!("  Service:   {p}");
-                }
-                println!("  Details:   {}", st.details);
+                print!("{}", status_text(&st));
             }
             Ok(())
         }
@@ -1266,6 +1281,44 @@ pub fn run_autostart_cli(args: &[String], chosen_profile: Option<&str>) -> stora
         }
         other => Err(format!("Unknown autostart subcommand: {other}").into()),
     }
+}
+
+/// What `ppm autostart enable` prints once registered, as TS 0.27's `autostart.ts` does (the "Registering" line and
+/// the banner come before). `service` is what the registration answered: the unit/plist/task path, or why an
+/// isolated home was skipped.
+fn enabled_text(service: &str, port: u16, share: bool, platform: AutoStartPlatform) -> String {
+    let mut out = format!("  ✓  Auto-start enabled\n     Service: {service}\n     Port: {port}\n");
+    if share {
+        out.push_str("     Tunnel: enabled\n");
+    }
+    out.push_str("\n  PPM will start automatically on boot.\n");
+    match platform {
+        AutoStartPlatform::Darwin => out.push_str(
+            "\n  Note: On macOS Ventura+, you may need to allow PPM in\n  System Settings > General > Login Items.\n",
+        ),
+        AutoStartPlatform::Linux => out.push_str(
+            "\n  Note: 'loginctl enable-linger' was called to allow\n  boot-time start without login.\n",
+        ),
+        AutoStartPlatform::Win32 => {}
+    }
+    out.push('\n');
+    out
+}
+
+/// What `ppm autostart status` prints without `--json`, as TS 0.27 does.
+fn status_text(st: &AutoStartStatus) -> String {
+    let yes = |b: bool| if b { "yes" } else { "no" };
+    let mut out = format!(
+        "\n  Auto-start status\n\n  Platform:  {}\n  Enabled:   {}\n  Running:   {}\n",
+        st.platform,
+        yes(st.enabled),
+        yes(st.running)
+    );
+    if let Some(p) = &st.service_path {
+        out.push_str(&format!("  Service:   {p}\n"));
+    }
+    out.push_str(&format!("  Details:   {}\n\n", st.details));
+    out
 }
 
 /// The port and host `autostart enable` registers: the flags, else what the chosen profile's database is configured
@@ -1348,6 +1401,37 @@ mod tests {
         fs::write(&plist, &ts_plist).unwrap();
         assert!(autostart_runs_ts_entry(dir.path(), AutoStartPlatform::Darwin));
         assert!(!autostart_runs_ts_entry(dir.path(), AutoStartPlatform::Win32));
+    }
+
+    /// What `autostart enable` and `status` print, as TS 0.27's `autostart.ts` writes it on each platform (ppm/95 C3;
+    /// the Linux text is also compared byte for byte with TS's own CLI in tests/contracts/p15-autostart.mjs).
+    #[test]
+    fn enable_and_status_print_what_ts_prints() {
+        assert_eq!(
+            enabled_text("/h/Library/LaunchAgents/com.hienlh.ppm.plist", 8413, false, AutoStartPlatform::Darwin),
+            "  ✓  Auto-start enabled\n     Service: /h/Library/LaunchAgents/com.hienlh.ppm.plist\n     Port: 8413\n\
+             \n  PPM will start automatically on boot.\n\
+             \n  Note: On macOS Ventura+, you may need to allow PPM in\n  System Settings > General > Login Items.\n\n"
+        );
+        assert_eq!(
+            enabled_text("C:\\x\\run-ppm.vbs", 8080, true, AutoStartPlatform::Win32),
+            "  ✓  Auto-start enabled\n     Service: C:\\x\\run-ppm.vbs\n     Port: 8080\n     Tunnel: enabled\n\
+             \n  PPM will start automatically on boot.\n\n"
+        );
+        assert!(enabled_text("/u", 1, false, AutoStartPlatform::Linux)
+            .ends_with("\n  Note: 'loginctl enable-linger' was called to allow\n  boot-time start without login.\n\n"));
+        let st = AutoStartStatus {
+            enabled: true,
+            running: false,
+            platform: "darwin (launchd)".into(),
+            service_path: None,
+            details: "Plist exists but not loaded".into(),
+        };
+        assert_eq!(
+            status_text(&st),
+            "\n  Auto-start status\n\n  Platform:  darwin (launchd)\n  Enabled:   yes\n  Running:   no\n\
+             \x20 Details:   Plist exists but not loaded\n\n"
+        );
     }
 
     /// `autostart enable` without `--port` registers the port the server is configured with, as TS does, never 8080
