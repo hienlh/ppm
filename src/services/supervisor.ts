@@ -2044,7 +2044,7 @@ async function selfReplace(why: "upgrade" | "memory recycle" = "upgrade"): Promi
       if (dbBackupDelayTimer) clearTimeout(dbBackupDelayTimer);
       if (cloudMonitorTimer) clearInterval(cloudMonitorTimer);
       // Disconnect Cloud WS so new supervisor can reconnect cleanly
-      try { const { disconnect } = await import("./cloud-ws.service.ts"); disconnect(); } catch {}
+      try { cloudWs?.disconnect(); } catch {}
       // Don't kill the tunnel — it lives in its own systemd-run scope / detached
       // session, so it survives teardown and the restarted supervisor adopts it
       // (status.json still says "upgrading", which preserves the public URL).
@@ -2172,10 +2172,36 @@ async function selfReplace(why: "upgrade" | "memory recycle" = "upgrade"): Promi
 
 // ─── Cloud WS integration ─────────────────────────────────────────────
 
+type CloudWsModule = typeof import("./cloud-ws.service.ts");
+
+/**
+ * The Cloud WS module once something has loaded it. Only `connectCloud` and the cloud monitor load
+ * it; the upgrade and shutdown paths use this handle and never import afresh. By then npm or bun
+ * may have replaced the package under the running process, and on Bun 1.3.x a second import of a
+ * file that existed at start and is gone now never settles (the first one rejects). A supervisor
+ * upgraded within a minute of starting, before the monitor had loaded the module, imported it
+ * twice there (`notifyStateChange`, then the disconnect before `process.exit`) and hung instead of
+ * exiting for systemd or launchd to restart it on the new version. Not loaded means not connected.
+ */
+let cloudWs: CloudWsModule | null = null;
+/**
+ * The one import, kept whether it worked or not: a failed import is never tried again, because on
+ * Bun 1.3.x that second try is the one that never settles (the cloud monitor would then stick a
+ * callback each minute). A supervisor that could not load the module runs without Cloud.
+ */
+let cloudWsLoad: Promise<CloudWsModule> | null = null;
+
+function loadCloudWs(): Promise<CloudWsModule> {
+  cloudWsLoad ??= import("./cloud-ws.service.ts").then((m) => (cloudWs = m));
+  return cloudWsLoad;
+}
+
 /** Notify Cloud of supervisor state change via WS */
 async function notifyStateChange(from: string, to: string, reason: string) {
   try {
-    const { send, isConnected } = await import("./cloud-ws.service.ts");
+    const ws = cloudWs;
+    if (!ws) return; // never loaded: nothing is connected
+    const { send, isConnected } = ws;
     if (isConnected()) {
       send({
         type: "state_change",
@@ -2198,7 +2224,7 @@ async function connectCloud(opts: { port: number }, serverArgs: string[], logFd:
     const device = getCloudDevice();
     if (!device) return false; // not linked to cloud
 
-    const { connect, onCommand } = await import("./cloud-ws.service.ts");
+    const { connect, onCommand } = await loadCloudWs();
     const { VERSION } = await import("../version.ts");
     // Import getConfigValue for fresh SQLite reads — supervisor's in-memory configService
     // is a separate process singleton and won't see changes made by the server process.
@@ -2246,7 +2272,7 @@ async function connectCloud(opts: { port: number }, serverArgs: string[], logFd:
 
     // Handle commands from Cloud
     onCommand(async (cmd) => {
-      const { send } = await import("./cloud-ws.service.ts");
+      const { send } = await loadCloudWs();
       const sendResult = (success: boolean, error?: string, data?: Record<string, unknown>) => {
         send({
           type: "command_result",
@@ -2357,7 +2383,7 @@ function startCloudMonitor(opts: { port: number }, serverArgs: string[], logFd: 
     try {
       const { getCloudDevice } = await import("./cloud.service.ts");
       const device = getCloudDevice();
-      const { isConnected } = await import("./cloud-ws.service.ts");
+      const { isConnected } = await loadCloudWs();
 
       if (device && !cloudConnected) {
         // Device linked but WS not connected — connect now
@@ -2367,14 +2393,14 @@ function startCloudMonitor(opts: { port: number }, serverArgs: string[], logFd: 
         // Device linked, we attempted connection but WS is dead — reconnect. Debug: during an
         // outage this fires every minute, and cloud-ws already reported the disconnect.
         log("DEBUG", "Cloud monitor: WS not connected — reconnecting");
-        const { disconnect } = await import("./cloud-ws.service.ts");
+        const { disconnect } = await loadCloudWs();
         disconnect();
         cloudConnected = false;
         await connectCloud(opts, serverArgs, logFd);
       } else if (!device && cloudConnected) {
         // Device unlinked — disconnect
         log("INFO", "Cloud monitor: device unlinked, disconnecting from cloud");
-        const { disconnect } = await import("./cloud-ws.service.ts");
+        const { disconnect } = await loadCloudWs();
         disconnect();
         cloudConnected = false;
       }
@@ -2433,10 +2459,8 @@ export function shutdown() {
   // Unblock if paused
   triggerResume();
 
-  // Disconnect Cloud WS
-  import("./cloud-ws.service.ts")
-    .then(({ disconnect }) => disconnect())
-    .catch(() => {});
+  // Disconnect Cloud WS (only one loaded already can be connected; see `cloudWs`)
+  try { cloudWs?.disconnect(); } catch {}
 
   if (healthTimer) clearInterval(healthTimer);
   if (tunnelProbeTimer) clearInterval(tunnelProbeTimer);
