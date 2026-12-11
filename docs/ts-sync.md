@@ -47,7 +47,7 @@ So TS clashes such as local 84-86 under main's 87-88, or the feed moving to 91 o
 | F | ppm/173 | Touch viewer chosen by input | web only, comes with the web sync | web | in `ts-web` `514cf1c2` |
 | G | ppm/109 (~150 commits), ppm/176, ppm/177 | Console Host (Windows service, relay, viewer) | `PUT /api/console-host/files`, `ws/console-host-relay`, the relay and the service; `build:console-host-ui` | 4 (last, Opus) | **later**, not skipped |
 | H | ppm/161, 179, 180 (~30 commits) | Voice replies: sherpa-onnx TTS, Listen / Auto-listen, streamed sentences, Telegram voice | `/api/speech/tts/{status,install,uninstall,preview}`, `/api/speech/voice-reply-settings` (GET/PUT), `/api/speech/voice-replies` (GET, `/speak`, `/stream/:id`) | 3 | open |
-| small | a0f3b7b19, 2f5e290b0, 8f8f74782, f79a204d9 | session-review sees a file a shell command moves into place on Linux; Assistant Web Browser wording; the tour counts a chat once its provider resolves | server | 1c | open |
+| small | a0f3b7b19, 2f5e290b0, 8f8f74782, f79a204d9 | session-review sees a file a shell command moves into place on Linux; Assistant Web Browser wording; the tour counts a chat once its provider resolves | server | 1c | already in ppm-rs: `filesystem_now` in `basic/file_changes/shell.rs` (0abad62c), the wording in `settings_refused.rs` (266bb849, same text as 62d8b6e2b), the tour fix in `src/web` from `ts-web` |
 
 ## Deliberate differences from TS
 
