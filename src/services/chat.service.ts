@@ -54,6 +54,8 @@ import { assistantMcpAccessFor, assistantMcpTokens } from "./assistant-mcp/assis
 import { ensureAssistantWorkDir } from "./assistant/assistant-work-dir.ts";
 import { TraceRun, traceAbort, traceApproval, traceFollowUp } from "./session-trace/trace-recorder.ts";
 import type { TraceOrigin } from "../shared/session-trace.ts";
+import { userReplyLanguage } from "./assistant/user-reply-language.ts";
+import { languageReminderEntry, needsLanguageReminder } from "./assistant/user-reply-language-detect.ts";
 import { stopChatSessionProcesses } from "./chat-session-processes/session-processes.service.ts";
 import { extensionCliHint } from "./extension-cli-hint.ts";
 import { createLogger } from "./logger.ts";
@@ -398,7 +400,7 @@ class ChatService {
     }
     let outcome: "completed" | "consumer_closed" | "failed" = "consumer_closed";
     try {
-      yield* this.streamRun(run, turn, providerId, sessionId, message, sendOpts);
+      yield* this.streamRun(run, turn, providerId, sessionId, message, sendOpts, origin);
       outcome = "completed";
     } catch (e) {
       run.fail(e);
@@ -449,6 +451,7 @@ class ChatService {
     sessionId: string,
     message: string,
     opts: SendMessageOpts,
+    origin?: TraceOrigin,
   ): AsyncIterable<ChatEvent> {
     const provider = providerRegistry.get(providerId);
     if (!provider) {
@@ -458,7 +461,7 @@ class ChatService {
       yield event;
       return;
     }
-    const { opts: prepared, sent, told } = await this.prepareSend(providerId, sessionId, message, opts);
+    const { opts: prepared, sent, told } = await this.prepareSend(providerId, sessionId, message, opts, origin);
     run.contextAdded(prepared.sharedContext, provider.supportsSharedContext ? "provider" : "message");
     this.rememberSharedContext(providerId, sessionId, sent);
     told?.();
@@ -525,6 +528,7 @@ class ChatService {
     sessionId: string,
     message: string,
     opts?: SendMessageOpts,
+    origin?: TraceOrigin,
   ): Promise<{ opts: SendMessageOpts; sent: SentContext; told?: () => void }> {
     if (!providerRegistry.get(providerId)) throw new Error(`Provider "${providerId}" not found`);
     // An extension's binding is only ever server-built too: a caller's copy is dropped here and
@@ -649,6 +653,13 @@ class ChatService {
     // and after an error, like every entry in this block.
     // The org chart's switch, read once: the manager's entry and the org entry of this turn must agree on it.
     const orgOn = (await import("./org/org-settings.ts")).isOrgEnabled();
+    // The user's own words to a chat that works for them teach PPM which language they write in,
+    // before the manager's entry is built, so a new language is named in this very turn's rules.
+    const replyLanguage = (manager || design.assistantSession) && !slash ? userReplyLanguage.observe(origin, message) : null;
+    // A turn another chat, a schedule or PPM started: the manager is reminded in this message, not
+    // only in its rules entry, which a long chat leaves hundreds of thousands of tokens behind.
+    const languageReminder = manager && !slash && replyLanguage && needsLanguageReminder(origin, message)
+      ? languageReminderEntry(replyLanguage) : undefined;
     let managerEntry: string | undefined;
     if (manager && !slash) {
       const { managerRulesEntryFor } = await import("./assistant-managers/manager-rules.service.ts");
@@ -705,7 +716,7 @@ class ChatService {
       )
       : undefined;
     // Every entry is server-built: a caller's own `sharedContext` is dropped here.
-    const sharedContext = joinSharedContextEntries(managerEntry, orgEntry, delegatedEntry, taskNews?.text, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes);
+    const sharedContext = joinSharedContextEntries(managerEntry, orgEntry, delegatedEntry, taskNews?.text, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes, languageReminder);
     return {
       opts: {
         ...design, ...bound, ...(tabToolsMcp ? { tabToolsMcp } : {}), ...(dbToolsMcp ? { dbToolsMcp } : {}),
@@ -869,7 +880,7 @@ class ChatService {
     if (!streaming.pushMessage) return false;
     const { origin, ...sendOpts } = opts ?? {};
     message = fromOrigin(message, origin);
-    const { opts: prepared, sent, told } = await this.prepareSend(providerId, sessionId, message, sendOpts);
+    const { opts: prepared, sent, told } = await this.prepareSend(providerId, sessionId, message, sendOpts, origin);
     if (provider.hasStreamingSession && !provider.hasStreamingSession(sessionId)) {
       log.warn(`session=${sessionId} follow-up not pushed: the stream closed before it could take it`);
       return false;
