@@ -1,0 +1,136 @@
+#!/bin/bash
+# The user's side of ts-upgrade-container.sh: run as `u` inside the container, one step per call, each printing
+# `ok …` lines and failing with `FAIL: …`. A user who installed node (/opt/node, nvm-like) and bun (~/.bun/bin) by hand,
+# whose npm installs globally into ~/.npm-global, and whose npm and bun both read the fake registry from their config.
+#
+#   steps.sh <step> [args]     T11_RS_VERSION names the 0.28 version under test
+set -u
+PORT=18750
+export PATH=/home/u/.npm-global/bin:/home/u/.bun/bin:/opt/node/bin:/usr/bin
+export NODE_EXTRA_CA_CERTS=/t11/peer.pem XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+fail() { echo "FAIL: $*"; exit 1; }
+ok() { echo "ok $*"; }
+# Output with the access password and token lines left out: they are the container's own, but never printed.
+quiet() { grep -v -i -E 'token|password|\[4[07]m' || true; }
+health() { curl -fsS "http://127.0.0.1:$PORT/api/health" 2>/dev/null; }
+wait_health() {
+  for _ in $(seq "${1:-90}"); do health >/dev/null && return 0; sleep 1; done
+  return 1
+}
+unit_exec() { systemctl --user cat ppm.service 2>/dev/null | sed -n 's/^ExecStart=//p'; }
+main_pid() { systemctl --user show ppm.service -p MainPID --value; }
+
+case "$1" in
+prepare)
+  mkdir -p ~/.bun/bin ~/.npm-global ~/.config/environment.d ~/proj
+  cp /opt/bun ~/.bun/bin/bun
+  printf 'registry=http://127.0.0.1:18741/\nprefix=/home/u/.npm-global\n' >~/.npmrc
+  printf '[install]\nregistry = "http://127.0.0.1:18741/"\n' >~/.bunfig.toml
+  # The service manager's environment, which is the one 0.27's server checks for updates with.
+  printf 'NODE_EXTRA_CA_CERTS=/t11/peer.pem\n' >~/.config/environment.d/t11.conf
+  systemctl --user daemon-reexec
+  echo "# t11" >~/proj/README.md
+  ok "user prepared"
+  ;;
+
+install)
+  # 0.27 as each kind of user installed it. npm's own resolution of 0.27's tree loops on its peer dependencies
+  # against a registry that holds one version per package (glide-data-grid wants react ≤18, 0.27 has 19), so its
+  # install takes --legacy-peer-deps; 0.27 is published already and this is only the starting point.
+  case "$2" in
+  npm) npm i -g --legacy-peer-deps --no-audit --no-fund @hienlh/ppm@0.27.0 >/tmp/install.log 2>&1 || { tail -20 /tmp/install.log; fail "npm install of 0.27.0"; } ;;
+  bun) bun i -g @hienlh/ppm@0.27.0 >/tmp/install.log 2>&1 || { tail -20 /tmp/install.log; fail "bun install of 0.27.0"; } ;;
+  *) fail "install npm|bun" ;;
+  esac
+  v=$(ppm --version 2>/dev/null | tail -1)
+  [ "$v" = 0.27.0 ] || fail "ppm --version after the $2 install is '$v'"
+  ok "0.27.0 installed with $2 ($(readlink -f "$(command -v ppm)"))"
+  ;;
+
+setup-027)
+  ppm init -y >/tmp/init.log 2>&1 || { quiet </tmp/init.log | tail -5; fail "ppm init"; }
+  mkdir -p ~/.ppm/bin && install -m 755 /t11/fake-cloudflared ~/.ppm/bin/cloudflared
+  ppm projects add /home/u/proj --name t11proj 2>&1 | quiet >/dev/null
+  ppm config set update_channel beta >/dev/null 2>&1 || fail "ppm config set update_channel beta"
+  ppm autostart enable -p "$PORT" -s 2>&1 | quiet >/tmp/autostart.log
+  grep -q "Auto-start enabled" /tmp/autostart.log || { cat /tmp/autostart.log; fail "ppm autostart enable"; }
+  wait_health || fail "0.27 did not answer on $PORT after autostart enable"
+  case "$(unit_exec)" in *"/src/services/supervisor.ts __supervise__ $PORT 0.0.0.0 --share") ;; *) fail "0.27's unit runs: $(unit_exec)" ;; esac
+  for _ in $(seq 30); do ppm status 2>&1 | grep -q 'Share:.*trycloudflare' && break; sleep 1; done
+  ppm status 2>&1 | grep -q 'Share:.*trycloudflare' || fail "0.27's tunnel did not come up"
+  ppm projects list 2>&1 | grep -q t11proj || fail "0.27 does not list the project"
+  ok "0.27 runs under systemd on $PORT with a project and a tunnel"
+  ;;
+
+upgrade-in-app)
+  # Exactly what a user runs: 0.27's own `ppm upgrade`, which installs with the command 0.27 chooses.
+  ppm upgrade 2>&1 | quiet >/tmp/upgrade.log
+  grep -q "Upgraded to v$T11_RS_VERSION" /tmp/upgrade.log || { cat /tmp/upgrade.log; fail "ppm upgrade did not install $T11_RS_VERSION"; }
+  sed -n 's/^\[upgrade\] //p' /tmp/upgrade.log | sed 's/^/   /'
+  ok "0.27's ppm upgrade reports v$T11_RS_VERSION installed"
+  ;;
+
+npm-install-next)
+  # What a user who installed with npm runs by hand: no flag added.
+  npm i -g @hienlh/ppm@next >/tmp/npm-next.log 2>&1 || { tail -20 /tmp/npm-next.log; fail "npm i -g @hienlh/ppm@next"; }
+  [ "$(ppm --version 2>/dev/null | tail -1)" = "$T11_RS_VERSION" ] || fail "ppm --version after npm i -g is not $T11_RS_VERSION"
+  ok "npm i -g @hienlh/ppm@next installed $T11_RS_VERSION ($(tail -n 3 /tmp/npm-next.log | head -n 1))"
+  ;;
+
+ppm-restart)
+  timeout 150 ppm restart 2>&1 | quiet >/tmp/restart.log
+  code=${PIPESTATUS[0]}
+  sed 's/^/   /' /tmp/restart.log | grep -v '^ *$'
+  [ "$code" = 0 ] || fail "ppm restart exited $code"
+  ok "ppm restart"
+  ;;
+
+expect-ts-027)
+  wait_health || fail "nothing answers on $PORT"
+  sleep 5
+  v=$(ppm --version 2>/dev/null | tail -1)
+  ok "after the restart the unit still runs: $(unit_exec)"
+  ok "ppm --version: $v; bun's global folder holds $(sed -n 's/.*"version": "\(.*\)".*/\1/p' ~/.bun/install/global/node_modules/@hienlh/ppm/package.json 2>/dev/null | head -1)"
+  [ "$v" = 0.27.0 ] || fail "expected 0.27.0 to be back (the 0.27 defect), got $v"
+  ;;
+
+expect-rust)
+  wait_health 120 || fail "nothing answers on $PORT"
+  sleep 5
+  exe=$(unit_exec)
+  case "$exe" in *supervisor.ts* | *"bun "*) fail "the unit still runs 0.27's entry: $exe" ;; esac
+  case "$exe" in *"/@hienlh/ppm-linux-x64/ppm __supervise__ $PORT 0.0.0.0 --share") ;; *) fail "the unit runs: $exe" ;; esac
+  ok "unit now runs ${exe%% *}"
+  v=$(ppm --version 2>/dev/null | tail -1)
+  [ "$v" = "$T11_RS_VERSION" ] || fail "ppm --version is '$v'"
+  ok "ppm --version $v"
+  ppm status 2>&1 | grep -E '^ *(Supervisor|Server|Health|Tunnel|Share):' >/tmp/status.txt
+  grep -q 'Health: *ok' /tmp/status.txt || { cat /tmp/status.txt; fail "ppm status health"; }
+  grep -q 'Share: *https://t11-stand-in.trycloudflare.com' /tmp/status.txt || { cat /tmp/status.txt; fail "ppm status shows no tunnel"; }
+  ok "ppm status: health ok, tunnel https://t11-stand-in.trycloudflare.com"
+  ppm projects list 2>&1 | grep -q 't11proj.*/home/u/proj' || fail "the project is gone"
+  [ "$(ppm config get update_channel 2>/dev/null | tail -1)" = beta ] || fail "update_channel is not beta any more"
+  ok "project and update_channel kept"
+  [ -f ~/.ppm/ppm-rs.db ] && ls ~/.ppm/ppm.db.bak-v90-* >/dev/null 2>&1 && [ ! -e ~/.ppm/ppm.db ] && [ -f ~/.ppm/ts-handover.json ] \
+    || { ls ~/.ppm; fail "data home not as expected after the takeover"; }
+  ok "0.27's database imported into ppm-rs.db and kept as $(cd ~/.ppm && ls ppm.db.bak-v90-* | head -1)"
+  ;;
+
+second-restart)
+  before=$(main_pid)
+  systemctl --user restart ppm.service || fail "systemctl --user restart ppm"
+  wait_health 120 || fail "nothing answers after the second restart"
+  sleep 3
+  m=$(main_pid)
+  exe=$(readlink "/proc/$m/exe")
+  case "$exe" in */@hienlh/ppm-linux-x64/ppm) ;; *) fail "MainPID $m runs $exe" ;; esac
+  others=$(ps -eo pid=,args= | grep -E '[b]un ' | grep -v -E 'extension-host|/t11/' || true)
+  [ -z "$others" ] || fail "a bun process outside the extension host after the second restart: $others"
+  ok "second restart: MainPID $before → $m is $exe itself, no shim"
+  timeout 120 ppm restart >/tmp/restart2.log 2>&1 || { cat /tmp/restart2.log; fail "ppm restart under this build"; }
+  grep -q 'Restart complete' /tmp/restart2.log || fail "ppm restart under this build did not complete"
+  ok "ppm restart under this build"
+  ;;
+
+*) fail "unknown step $1" ;;
+esac
