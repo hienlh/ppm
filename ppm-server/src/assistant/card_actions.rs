@@ -262,7 +262,7 @@ fn answer_in_ppm_error(why: &str) -> &'static str {
         "db_execute" | "vault" => "Answer this in the chat in PPM: it needs a password typed there.",
         "design" => "Answer this in the design in PPM: a Design chat is answered where its canvas is.",
         "review_in_ppm" => "Allow this in the chat in PPM, where the whole script is shown; it can be denied there too.",
-        _ => "Sign in from the chat in PPM.",
+        _ => "Sign in from the chat in PPM, or skip the card.",
     }
 }
 
@@ -422,10 +422,16 @@ const DISMISSABLE_CARD_KINDS: [&str; 5] = ["needs_decision", "urgent", "done", "
 /// The user dismissing a report or a decision they will not answer.
 pub async fn dismiss_card<C: Cards, E: Env>(id: &str, cards: &C, env: &E) -> Result<Changed, Fail> {
     let card = open_card(cards, id).await?;
-    if !DISMISSABLE_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or("")) {
+    let sign_in = super::mcp_sign_in_notice::is_notice(&card);
+    if !DISMISSABLE_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or("")) && !sign_in {
         return Err(fail(400, "This card cannot be dismissed"));
     }
-    match cards.transition(id, "dismissed", Some(json!({"by":"user","channel":"ppm","at":env.now()}))).await {
+    let mut answer = json!({"by":"user","channel":"ppm","at":env.now()});
+    // A sign-in card holds no chat up: skipping it leaves its chats going on without the server.
+    if let Some(server) = card["payload"]["mcpServer"].as_str().filter(|_| sign_in) {
+        answer["note"] = json!(format!("Skipped: the chats go on without {server}"));
+    }
+    match cards.transition(id, "dismissed", Some(answer)).await {
         Transition { ok: true, card: Some(card) } => Ok(Changed { card, stale: false }),
         moved => Err(Fail { status: 409, error: "already_answered".into(), card: moved.card, question: None }),
     }

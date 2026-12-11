@@ -184,6 +184,10 @@ impl CardOps for LiveCards {
         .flatten()
     }
 
+    fn open_mcp_sign_in_card(&self, server: &str) -> Option<Value> {
+        super::mcp_sign_in_notice::open_notice(&*open(&self.s).ok()?, server)
+    }
+
     fn create(&self, card: NewCard) {
         let Ok(db) = open(&self.s) else { return };
         let (id, now) = (uuid::Uuid::new_v4().to_string(), now_ms());

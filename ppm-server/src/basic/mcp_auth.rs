@@ -482,13 +482,24 @@ fn authorized() -> &'static tokio::sync::broadcast::Sender<String> {
     AUTHORIZED.get_or_init(|| tokio::sync::broadcast::channel(64).0)
 }
 
-/// `registerMcpSignInSync`: every sign-in that finishes is reconnected in the open chats that list the server.
+/// The MCP servers a chat in `cwd` would see (`mcpStatusProbe.status`, cached five minutes).
+pub(crate) async fn servers_in(s: &Server, cwd: &str) -> Result<Vec<Value>, String> {
+    let (server, cwd_owned) = (s.clone(), cwd.to_owned());
+    status_probe().status_with(cwd, false, move || async move { probe_once(&server, &cwd_owned).await }).await
+}
+
+/// `registerMcpSignInSync`: every sign-in that finishes is reconnected in the open chats that list the server, and its
+/// sign-in notices are settled. Also starts the notices' sweep (`mcp_sign_in_notice::start`).
 pub fn start_chat_sync(server: Server) {
     let mut done = authorized().subscribe();
+    crate::assistant::mcp_sign_in_notice::start(server.clone());
     tokio::spawn(async move {
         loop {
             match done.recv().await {
-                Ok(name) => server.chats.mcp_signed_in(&name),
+                Ok(name) => {
+                    server.chats.mcp_signed_in(&name);
+                    crate::assistant::mcp_sign_in_notice::signed_in(&server, &name).await;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
