@@ -413,7 +413,9 @@ impl Bridge {
         let inbound = inbound.clone();
         Arc::new(move |update: Value| inbound.dispatch(update))
     };
-    let poller = Poller::new(client.clone(), store.clone(), dispatch, scale);
+    // One reader per bot on this machine (TS 5884e0be4); without a server (tests) nothing is shared to guard.
+    let lease = s.map(|s| super::poller::ReadLease::new(&s.home, client.bot_id()));
+    let poller = Poller::new(client.clone(), store.clone(), dispatch, scale, lease);
     *poller_slot.lock().unwrap() = Some(poller.clone());
 
     recover_interrupted(&queue, &store);

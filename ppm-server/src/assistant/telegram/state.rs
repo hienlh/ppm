@@ -2,6 +2,11 @@
 //! so no migration): `offset` (the first update not yet handed on; Telegram forgets an update once a poll asks past
 //! it), and per chat the messages it was still writing (`render`) and the cards whose buttons were live (`cards`).
 //! After a restart nothing finishes them, so they are marked cut off rather than left looking alive.
+//!
+//! Two more lists keep a message from running twice (TS 5884e0be4): `handled`, the updates at or past `offset` that
+//! were handed on already (the offset cannot pass them while an older one still waits, so after a restart Telegram
+//! returns them again; dropped once the offset passes them), and `messages`, `<chat>:<message id>` of the last
+//! messages handed on, so the same message arriving under another update id is not handled twice either.
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -10,6 +15,10 @@ use std::{
 
 pub const ROW: &str = "assistant_telegram_state";
 const MAX_IDS_PER_CHAT: usize = 200;
+/// Handed-on updates kept past the offset; past this the oldest go (the offset passes them soon).
+pub const MAX_HANDLED_UPDATES: usize = 500;
+/// Handed-on messages remembered by chat and message id.
+pub const MAX_HANDLED_MESSAGES: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -29,6 +38,23 @@ pub struct State {
     pub bot_id: Option<String>,
     pub offset: i64,
     pub chats: BTreeMap<String, ChatMessages>,
+    /// Update ids at or past `offset` already handed on, ascending.
+    pub handled: Vec<i64>,
+    /// `<chat>:<message id>` of the messages handed on most recently, oldest first.
+    pub messages: Vec<String>,
+}
+
+/// The key a message is remembered by, or `None` for an update that carries no new message (an edit, a button).
+pub fn message_key_of(update: &Value) -> Option<String> {
+    let m = update.get("message")?;
+    Some(format!("{}:{}", m["chat"]["id"].as_i64()?, m["message_id"].as_i64()?))
+}
+
+fn is_message_key(k: &str) -> bool {
+    let Some((chat, id)) = k.split_once(':') else { return false };
+    let chat = chat.strip_prefix('-').unwrap_or(chat);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(chat) && digits(id)
 }
 
 fn ids(v: &Value) -> Vec<i64> {
@@ -56,7 +82,21 @@ pub fn read(raw: Option<&str>, bot_id: Option<&str>) -> State {
         chats.insert(chat.clone(), ChatMessages { render: ids(&v["render"]), cards: ids(&v["cards"]) });
     }
     let offset = parsed["offset"].as_i64().filter(|n| *n >= 0).unwrap_or(0);
-    State { bot_id: bot_id.or(stored).map(str::to_owned), offset, chats }
+    let mut handled: Vec<i64> =
+        parsed["handled"].as_array().into_iter().flatten().filter_map(Value::as_i64).filter(|n| *n >= offset).collect();
+    handled.sort_unstable();
+    handled.dedup();
+    handled.drain(..handled.len().saturating_sub(MAX_HANDLED_UPDATES));
+    let mut messages: Vec<String> = parsed["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|k| is_message_key(k))
+        .map(str::to_owned)
+        .collect();
+    messages.drain(..messages.len().saturating_sub(MAX_HANDLED_MESSAGES));
+    State { bot_id: bot_id.or(stored).map(str::to_owned), offset, chats, handled, messages }
 }
 
 impl State {
@@ -66,6 +106,12 @@ impl State {
         let mut v = json!({"offset":self.offset,"chats":chats});
         if let Some(b) = &self.bot_id {
             v["botId"] = json!(b);
+        }
+        if !self.handled.is_empty() {
+            v["handled"] = json!(self.handled);
+        }
+        if !self.messages.is_empty() {
+            v["messages"] = json!(self.messages);
         }
         v
     }
@@ -89,8 +135,32 @@ impl Store {
         let mut s = self.state.lock().unwrap();
         if s.offset != offset {
             s.offset = offset;
+            // The offset confirms everything before it to Telegram: nothing there comes back to skip.
+            s.handled.retain(|id| *id >= offset);
             (self.save)(s.to_json());
         }
+    }
+    /// Whether this update, or the message it carries, was handed on already (before a restart too).
+    pub fn was_handled(&self, update: &Value) -> bool {
+        let s = self.state.lock().unwrap();
+        update["update_id"].as_i64().is_some_and(|id| s.handled.contains(&id))
+            || message_key_of(update).is_some_and(|k| s.messages.contains(&k))
+    }
+    /// The update was handed on: never hand it on again. Both lists are bounded.
+    pub fn mark_handled(&self, update_id: i64, message_key: Option<String>) {
+        let mut s = self.state.lock().unwrap();
+        if update_id >= s.offset && !s.handled.contains(&update_id) {
+            s.handled.push(update_id);
+            s.handled.sort_unstable();
+            let cut = s.handled.len().saturating_sub(MAX_HANDLED_UPDATES);
+            s.handled.drain(..cut);
+        }
+        if let Some(k) = message_key.filter(|k| !s.messages.contains(k)) {
+            s.messages.push(k);
+            let cut = s.messages.len().saturating_sub(MAX_HANDLED_MESSAGES);
+            s.messages.drain(..cut);
+        }
+        (self.save)(s.to_json());
     }
     pub fn add(&self, chat: &str, kind: Kind, id: i64) {
         let mut s = self.state.lock().unwrap();
@@ -145,6 +215,39 @@ mod tests {
         assert_eq!(read(Some(raw), Some("8")), State { bot_id: Some("8".into()), ..Default::default() });
         assert_eq!(read(Some("{nope"), None), State::default());
         assert_eq!(read(None, Some("7")).offset, 0);
+    }
+    #[test]
+    fn skips_a_message_already_handed_on_that_arrives_under_another_update_id() {
+        let store = Store::new(State { offset: 10, ..Default::default() }, Arc::new(|_| {}));
+        store.mark_handled(12, Some("42:7".into()));
+        let again = json!({"update_id":30,"message":{"message_id":7,"chat":{"id":42,"type":"private"},"date":0,"text":"x"}});
+        assert!(store.was_handled(&again));
+        let mut other = again.clone();
+        other["message"]["message_id"] = json!(8);
+        assert!(!store.was_handled(&other));
+        // An edit carries the same message id and is not a repeat of the message.
+        assert!(!store.was_handled(&json!({"update_id":31,"edited_message":again["message"]})));
+        assert!(store.was_handled(&json!({"update_id":12})));
+    }
+    #[test]
+    fn both_lists_stay_bounded_and_handled_ids_go_once_the_offset_passes_them() {
+        let saved = Arc::new(Mutex::new(Value::Null));
+        let sink = saved.clone();
+        let store = Store::new(State::default(), Arc::new(move |v| *sink.lock().unwrap() = v));
+        for i in 0..1200 {
+            store.mark_handled(i, Some(format!("42:{i}")));
+        }
+        let row = || read(Some(&saved.lock().unwrap().to_string()), None);
+        let s = row();
+        assert_eq!(s.handled.len(), MAX_HANDLED_UPDATES);
+        assert_eq!(s.handled[0], 1200 - MAX_HANDLED_UPDATES as i64);
+        assert_eq!(s.messages.len(), MAX_HANDLED_MESSAGES);
+        assert_eq!(s.messages.last().unwrap(), "42:1199");
+        store.set_offset(1190);
+        assert_eq!(row().handled, (1190..1200).collect::<Vec<_>>());
+        // A row written by hand (or corrupted) is cleaned on read.
+        let s = read(Some(r#"{"offset":5,"chats":{},"handled":[1,9,9,"x",7],"messages":["42:1","bad",3,"-5:2"]}"#), None);
+        assert_eq!((s.handled, s.messages), (vec![7, 9], vec!["42:1".to_owned(), "-5:2".to_owned()]));
     }
     #[test]
     fn every_change_is_saved_and_a_finished_chat_is_dropped() {
