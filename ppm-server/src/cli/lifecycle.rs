@@ -369,6 +369,13 @@ async fn restart_from_ts(ctx: &CliContext, ts_pid: u32, reason: &crate::assistan
         tokio::time::sleep(Duration::from_millis(500)).await;
         let data = state::read_status(&ctx.home);
         let pid_of = |key: &str| data[key].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|p| *p > 0);
+        // 0.27 handed over to a supervisor that found data too old to import: it waits, and says what to do.
+        if data["state"].as_str() == Some("waiting")
+            && pid_of("supervisorPid").is_some_and(|sup| sup != ts_pid && supervisor::is_pid_running(sup))
+        {
+            print_waiting(&data);
+            std::process::exit(1);
+        }
         let (Some(sup), Some(srv)) = (pid_of("supervisorPid"), pid_of("pid")) else { continue };
         if sup != ts_pid
             && supervisor::is_pid_running(sup)

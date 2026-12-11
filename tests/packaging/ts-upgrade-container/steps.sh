@@ -87,10 +87,11 @@ upgrade-in-app)
   ;;
 
 npm-install-next)
-  # What a user who installed with npm runs by hand: no flag added.
-  npm i -g @hienlh/ppm@next >/tmp/npm-next.log 2>&1 || { tail -20 /tmp/npm-next.log; fail "npm i -g @hienlh/ppm@next"; }
+  # What a user who installed with npm runs by hand: no flag added. [dist-tag, `next` by default]
+  tag=${2:-next}
+  npm i -g "@hienlh/ppm@$tag" >/tmp/npm-next.log 2>&1 || { tail -20 /tmp/npm-next.log; fail "npm i -g @hienlh/ppm@$tag"; }
   [ "$(ppm --version 2>/dev/null | tail -1)" = "$T11_RS_VERSION" ] || fail "ppm --version after npm i -g is not $T11_RS_VERSION"
-  ok "npm i -g @hienlh/ppm@next installed $T11_RS_VERSION ($(tail -n 3 /tmp/npm-next.log | head -n 1))"
+  ok "npm i -g @hienlh/ppm@$tag installed $T11_RS_VERSION ($(tail -n 3 /tmp/npm-next.log | head -n 1))"
   ;;
 
 ppm-restart)
@@ -99,6 +100,18 @@ ppm-restart)
   sed 's/^/   /' /tmp/restart.log | grep -v '^ *$'
   [ "$code" = 0 ] || fail "ppm restart exited $code"
   ok "ppm restart"
+  ;;
+
+ppm-restart-waits)
+  # `ppm restart` (this build's CLI) with the TS supervisor running, on data too old to import: the new supervisor
+  # waits, and the command says so at once rather than timing out.
+  timeout 150 ppm restart >/tmp/restart.log 2>&1
+  code=$?
+  sed 's/^/   /' /tmp/restart.log | quiet | grep -v '^ *$' | head -6
+  [ "$code" = 1 ] || fail "ppm restart exited $code, not 1"
+  grep -q 'waiting' /tmp/restart.log && grep -q '@hienlh/ppm@0.27' /tmp/restart.log \
+    || fail "ppm restart does not say PPM waits"
+  ok "ppm restart reports the wait and its steps"
   ;;
 
 expect-ts-027)
@@ -156,14 +169,24 @@ expect-waiting)
   grep -q 'schema v'"$T11_TS_SCHEMA" /tmp/health.json && grep -q '@hienlh/ppm@0.27' /tmp/health.json \
     || { cat /tmp/health.json; fail "the waiting answer does not name the schema and the 0.27 step"; }
   ok "health: 503 waiting, naming schema v$T11_TS_SCHEMA and the 0.27 step"
-  r1=$(systemctl --user show ppm.service -p NRestarts --value)
-  sleep 12
-  r2=$(systemctl --user show ppm.service -p NRestarts --value)
-  [ "$(systemctl --user show ppm.service -p ActiveState --value)" = active ] && [ "$r1" = "$r2" ] \
-    || fail "the unit is $(systemctl --user show ppm.service -p ActiveState --value), restarts $r1 → $r2"
-  exe=$(readlink "/proc/$(main_pid)/exe")
-  case "$exe" in */@hienlh/ppm-linux-x64/ppm) ;; *) fail "MainPID runs $exe" ;; esac
-  ok "unit active on $exe, no restart in 12 s (NRestarts $r2)"
+  if [ "${2:-}" = unmanaged ]; then
+    s1=$(sed -n 's/.*"supervisorPid": *\([0-9]*\).*/\1/p' ~/.ppm/status.json)
+    sleep 12
+    s2=$(sed -n 's/.*"supervisorPid": *\([0-9]*\).*/\1/p' ~/.ppm/status.json)
+    [ -n "$s1" ] && [ "$s1" = "$s2" ] && kill -0 "$s1" 2>/dev/null || fail "the waiting supervisor changed or died: $s1 → $s2"
+    exe=$(readlink "/proc/$s1/exe")
+    case "$exe" in */@hienlh/ppm-linux-x64/ppm) ;; *) fail "the waiting supervisor runs $exe" ;; esac
+    ok "supervisor $s1 waits on $exe, the same process after 12 s"
+  else
+    r1=$(systemctl --user show ppm.service -p NRestarts --value)
+    sleep 12
+    r2=$(systemctl --user show ppm.service -p NRestarts --value)
+    [ "$(systemctl --user show ppm.service -p ActiveState --value)" = active ] && [ "$r1" = "$r2" ] \
+      || fail "the unit is $(systemctl --user show ppm.service -p ActiveState --value), restarts $r1 → $r2"
+    exe=$(readlink "/proc/$(main_pid)/exe")
+    case "$exe" in */@hienlh/ppm-linux-x64/ppm) ;; *) fail "MainPID runs $exe" ;; esac
+    ok "unit active on $exe, no restart in 12 s (NRestarts $r2)"
+  fi
   curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'cannot start yet' || fail "the page does not say why"
   ppm status >/tmp/status.txt 2>&1
   grep -q 'WAITING' /tmp/status.txt && grep -q 'npm i -g @hienlh/ppm@0.27' /tmp/status.txt && grep -q "@hienlh/ppm@$T11_RS_VERSION" /tmp/status.txt \
@@ -181,18 +204,53 @@ expect-waiting)
   ;;
 
 follow-waiting)
-  # The steps the wait prints, as written there, for a bun install: the latest 0.27, which PPM restarts into by itself.
-  bun i -g @hienlh/ppm@0.27 >/tmp/install-027.log 2>&1 || { tail -20 /tmp/install-027.log; fail "bun i -g @hienlh/ppm@0.27"; }
+  # The steps the wait prints, as written there: the latest 0.27, which PPM restarts into by itself under a service
+  # manager (with none, the wait ends and the user runs `ppm start`, as printed), then this build.
+  # <bun|npm> [unmanaged]. npm's install of 0.27 takes --legacy-peer-deps against this registry (see `install`).
+  case "$2" in
+  bun) install_027() { bun i -g @hienlh/ppm@0.27; }; install_rs() { bun i -g "@hienlh/ppm@$T11_RS_VERSION"; } ;;
+  npm) install_027() { npm i -g --legacy-peer-deps @hienlh/ppm@0.27; }; install_rs() { npm i -g "@hienlh/ppm@$T11_RS_VERSION"; } ;;
+  *) fail "follow-waiting bun|npm" ;;
+  esac
+  waiting=$(sed -n 's/.*"supervisorPid": *\([0-9]*\).*/\1/p' ~/.ppm/status.json)
+  install_027 >/tmp/install-027.log 2>&1 || { tail -20 /tmp/install-027.log; fail "$2 i -g @hienlh/ppm@0.27"; }
+  if [ "${3:-}" = unmanaged ]; then
+    for _ in $(seq 60); do kill -0 "$waiting" 2>/dev/null || break; sleep 1; done
+    kill -0 "$waiting" 2>/dev/null && fail "the waiting supervisor $waiting did not exit after 0.27 was installed"
+    ok "the wait ended by itself (supervisor $waiting exited)"
+    env -u INVOCATION_ID ppm start -p "$PORT" 2>&1 | quiet >/tmp/start-027.log
+  fi
   for _ in $(seq 120); do
     health >/dev/null && case "$(ppm --version 2>/dev/null | tail -1)" in 0.27.*) break ;; esac
     sleep 1
   done
   health >/dev/null || fail "0.27 did not come up after the wait ended"
   v=$(ppm --version 2>/dev/null | tail -1)
-  case "$v" in 0.27.*) ;; *) fail "ppm --version after bun i -g @hienlh/ppm@0.27 is $v" ;; esac
-  ok "bun i -g @hienlh/ppm@0.27: the wait ended by itself and PPM $v runs"
-  bun i -g "@hienlh/ppm@$T11_RS_VERSION" >/tmp/install-rs.log 2>&1 || { tail -20 /tmp/install-rs.log; fail "bun i -g @hienlh/ppm@$T11_RS_VERSION"; }
-  ok "bun i -g @hienlh/ppm@$T11_RS_VERSION"
+  case "$v" in 0.27.*) ;; *) fail "ppm --version after $2 i -g @hienlh/ppm@0.27 is $v" ;; esac
+  for _ in $(seq 30); do ppm status 2>&1 | grep -q 'Share:.*trycloudflare' && break; sleep 1; done
+  ppm status 2>&1 | grep -q 'Share:.*trycloudflare' || fail "0.27's tunnel did not come up"
+  ok "$2 i -g @hienlh/ppm@0.27: PPM $v runs, with its tunnel"
+  date +%s%3N >~/.t11-027-back
+  install_rs >/tmp/install-rs.log 2>&1 || { tail -20 /tmp/install-rs.log; fail "$2 i -g @hienlh/ppm@$T11_RS_VERSION"; }
+  ok "$2 i -g @hienlh/ppm@$T11_RS_VERSION"
+  ;;
+
+expect-handover)
+  # The start after 0.27 ran again took over from it as the first start did: the record is this start's, and 0.27's
+  # edge and tunnel are gone (one cloudflared, this build's). [unmanaged: and it handed over from 0.27's supervisor]
+  [ -f ~/.ppm/ts-handover.json ] || fail "no ts-handover.json"
+  grep -E '^ +"(Stopped|Told|PPM)' ~/.ppm/ts-handover.json | sed 's/^ */   /'
+  at=$(sed -n 's/^ *"at": *\([0-9]*\).*/\1/p' ~/.ppm/ts-handover.json)
+  [ -n "$at" ] && [ "$at" -gt "$(cat ~/.t11-027-back)" ] \
+    || fail "ts-handover.json was written at $at, before 0.27 ran again ($(cat ~/.t11-027-back)): the takeover was skipped"
+  grep -q "Stopped PPM 0.27's" ~/.ppm/ts-handover.json || fail "the takeover stopped none of 0.27's processes"
+  if [ "${2:-}" = unmanaged ]; then
+    grep -q "Told PPM 0.27's supervisor" ~/.ppm/ts-handover.json || fail "no handoff from 0.27's supervisor"
+  fi
+  n=$(pgrep -x cloudflared | wc -l)
+  [ "$n" = 1 ] || { ps -eo pid=,args= | grep '[c]loudflared'; fail "$n cloudflared processes, not 1"; }
+  ps -eo args= | grep -E '[b]un .*__(edge|share_host)__' && fail "0.27's edge or share host still runs"
+  ok "the takeover ran again: 0.27's processes stopped, one tunnel"
   ;;
 
 second-restart)

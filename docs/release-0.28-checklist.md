@@ -1,7 +1,7 @@
 # 0.28 release: what the automated upgrade test does not cover (for Hiển)
 
 `tests/packaging/ts-upgrade-container.sh` (ppm/95 T11) runs the upgrade from TS to this build end to end. It uses a Linux
-container with a real systemd user manager, a fake npm registry and no network. Scenarios A–E pass on linux-x64 (see the
+container with a real systemd user manager, a fake npm registry and no network. Scenarios A–G pass on linux-x64 (see the
 script's header). This list holds what that test cannot check. Each item is something to look at when building and
 publishing 0.28.
 
@@ -22,8 +22,11 @@ publishing 0.28.
   - It does not exit into a restart loop. The supervisor waits, holding PPM's port.
   - `/api/health` answers 503, the browser shows a page with both steps, and `ppm status` / `ppm start` /
     `ppm restart` print the same steps. Nothing is changed, and no tunnel runs.
-  - Once `@hienlh/ppm@0.27` is installed over it, it exits by itself and the service manager starts 0.27.
-  - Scenario F of the container test covers this from 0.26.30.
+  - Once `@hienlh/ppm@0.27` is installed over it (with bun or npm), it exits by itself and the service manager starts
+    0.27; with no service manager, the user runs `ppm start`, as the page says.
+  - The next start of 0.28 hands over from that 0.27 and stops its edge and tunnel, as a direct upgrade from 0.27 does.
+  - The container test covers this from 0.26.30: scenario F (bun, systemd), F-npm (npm, systemd) and G (bun,
+    `ppm start`).
 
 ## Decisions still open (anh)
 

@@ -92,6 +92,16 @@ pub fn take_over(rs_home: &Path) -> Result<Vec<String>, String> {
     }
 }
 
+/// Forgets that the takeover ran in `rs_home`, so the next start runs it again. For a start that took over and then
+/// found the data too old to import (`too_old`): the user is told to run PPM 0.27 again, and 0.27's next supervisor,
+/// edge and tunnel have to be handed over from and stopped like the first ones.
+pub(crate) fn forget(rs_home: &Path) -> std::io::Result<()> {
+    match fs::remove_file(rs_home.join(DONE_MARKER)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// A test run (ppm/100's guard: `cargo test`, a contract suite, a binary still in cargo's target folder) never stops
 /// 0.27's edge and tunnels or rewrites its unit in the user's real `~/.ppm`: the takeover is skipped with this log
 /// line, and the start goes on as if 0.27 had never been there.
@@ -629,6 +639,30 @@ mod tests {
         fs::write(&status_path, serde_json::json!({ "edgePid": second.pid() }).to_string()).unwrap();
         assert_eq!(take_over_once(&h).unwrap(), Vec::<String>::new());
         assert!(super::super::is_pid_running(second.pid()));
+    }
+
+    /// A start that took over and then waited on data too old to import forgets it, so the start after PPM 0.27 has
+    /// run again stops that run's edge too.
+    #[test]
+    fn a_forgotten_takeover_runs_again_at_the_next_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = handover(tmp.path());
+        fs::create_dir_all(&h.ts_home).unwrap();
+        fs::create_dir_all(&h.rs_home).unwrap();
+        let status_path = h.ts_home.join("status.json");
+        let mut first = ts_mode("__edge__");
+        fs::write(&status_path, serde_json::json!({ "edgePid": first.pid() }).to_string()).unwrap();
+        take_over_once(&h).unwrap();
+        assert!(first.reaped() && h.rs_home.join(DONE_MARKER).exists());
+
+        forget(&h.rs_home).unwrap();
+        assert!(!h.rs_home.join(DONE_MARKER).exists());
+        forget(&h.rs_home).expect("nothing to forget is not an error");
+        let mut second = ts_mode("__edge__");
+        fs::write(&status_path, serde_json::json!({ "edgePid": second.pid() }).to_string()).unwrap();
+        let lines = take_over_once(&h).unwrap();
+        assert!(second.reaped(), "{lines:?}");
+        assert_eq!(lines, vec![format!("Stopped PPM 0.27's edge forwarder (PID {})", second.pid())]);
     }
 
     #[test]
