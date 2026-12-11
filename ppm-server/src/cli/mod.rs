@@ -195,7 +195,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "status" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -211,7 +211,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "start" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -221,7 +221,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "stop" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -231,7 +231,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "down" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -241,7 +241,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "restart" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -299,7 +299,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "logs" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            let ctx = match CliContext::for_lifecycle(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
@@ -681,6 +681,20 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
         let mut out = tracked;
         out["healthy"] = json!(healthy);
         println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| out.to_string()));
+        return;
+    }
+
+    // A supervisor waiting on data too old to take over (`supervisor::too_old`): no server, the reason says what to do.
+    if supervisor_alive && state.as_deref() == Some("waiting") {
+        println!("\n  PPM daemon status\n");
+        if let Some(spid) = supervisor_pid {
+            println!("  Supervisor: waiting (PID: {spid})");
+        }
+        println!("  State:   WAITING — PPM did not start\n");
+        for line in pause_reason.as_deref().unwrap_or("unknown reason").lines() {
+            println!("  {line}");
+        }
+        println!();
         return;
     }
 

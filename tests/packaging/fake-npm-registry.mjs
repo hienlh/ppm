@@ -34,6 +34,13 @@ for (const file of readdirSync(dir).filter((f) => f.endsWith(".tgz"))) {
   doc["dist-tags"].latest = manifest.version;
   packuments.set(manifest.name, doc);
 }
+// FAKE_REGISTRY_DIST_TAGS names a JSON file `{ "<package>": { "<tag>": "<version>" } }` that replaces the tags of the
+// packages it lists, as a release published with `--tag next` leaves `latest` on the previous stable.
+if (process.env.FAKE_REGISTRY_DIST_TAGS) {
+  for (const [name, tags] of Object.entries(JSON.parse(readFileSync(process.env.FAKE_REGISTRY_DIST_TAGS, "utf8")))) {
+    if (packuments.has(name)) packuments.get(name)["dist-tags"] = tags;
+  }
+}
 
 Bun.serve({
   hostname: "127.0.0.1",
