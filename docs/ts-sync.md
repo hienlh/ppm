@@ -113,6 +113,9 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 - V1 (cd406d0f): the suggestion and wake listeners read `ports::Lifecycle` from a `broadcast(512)`; on `Lagged` a `TurnEnded` can be lost, which for the wake tracker reads as an unanswered wake.
 - V1: `post_card` still writes its card row with a manual `INSERT` instead of the card store's writer.
 - V1: `background_end_detail` decodes with `from_utf16_lossy`, so a lone surrogate becomes U+FFFD in the detail line.
+- J (ba3a8bfe): `FollowupResult.to_value` leaves out `clientMessageId` only so the recorded golden traces still match; re-record them and put it back.
+- J: the desk's `moved_to` map (old message → new, 1000 kept) lives in memory, so after a restart a reply to a card's old message is no longer rerouted to where it moved.
+- J: a desk press waits up to 3 s (`MOVE_TOAST_WAIT_MS`) for the move before answering the button, as TS does.
 - P (0818fb21): a `Lagged` on the lifecycle bus can lose a `turn_started`/`user_message`, so a suggestion is not withdrawn; the web clears it by phase and a Telegram press checks running and turn id, so only the display is affected.
 - P: after a Codex rename, the native-suggestion timer clears `awaiting_native` under the old id, leaving the new id's entry until the next withdraw. TS has the same bug.
 - P: `mirror.rs` `TurnEnded` builds a `renderer()` (with `check_trust`/`answer_turn`) even when there is neither final text nor footer, then skips it. Harmless, wasted work.
