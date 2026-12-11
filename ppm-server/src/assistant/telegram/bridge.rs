@@ -1398,3 +1398,24 @@ mod tests {
         counter.shutdown.notify_waiters();
     }
 }
+
+/// A link to a chat or a file of PPM, sent to a Telegram chat the bridge serves (`open_for_user` when the user answered
+/// a manager from Telegram). An https link is a button; any other (a `http://localhost` one) is written out, since
+/// Telegram refuses such a URL on a button. False when the bridge is not running.
+pub fn send_link(chat_id: &str, label: &str, url: &str) -> bool {
+    use super::send_queue::{send_message_task, Message, SendTaskOptions};
+    let run = BRIDGE.run.lock().unwrap();
+    let Some(r) = run.as_ref() else {
+        return false;
+    };
+    let esc = crate::notifications::format::escape_html;
+    let (html, markup) = if url.starts_with("https://") {
+        (esc(label), Some(serde_json::json!({"inline_keyboard":[[{"text":label,"url":url}]]})))
+    } else {
+        (format!("{}: {}", esc(label), esc(url)), None)
+    };
+    let fallback_html = markup.is_some().then(|| format!("{}: {}", esc(label), esc(url)));
+    let message = Message { html, markup, fallback_html, reply_to: None };
+    r.queue.enqueue(chat_id, send_message_task(&r.queue, chat_id, message, SendTaskOptions::new("open for user")));
+    true
+}

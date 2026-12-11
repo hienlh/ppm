@@ -172,6 +172,15 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
         });
     }
     env.user_wrote(&delivered.session_id);
+    // Where the user wrote from (a PPM tab, a Telegram chat), so a manager's `open_for_user` opens on that device; an
+    // answer from somewhere PPM cannot reach (an older tab) leaves no earlier device standing in for it.
+    let device = super::user_devices::device_of_actor(
+        actor.channel == "telegram",
+        actor.client_id.as_deref(),
+        actor.telegram_chat_id.as_deref(),
+        jiff::Timestamp::now().as_millisecond(),
+    );
+    super::user_devices::DEVICES.note_or_forget(&delivered.session_id, device);
     let mut trace = json!({"cardId":card_id,"channel":actor.channel,"ok":how.ok});
     if let Some((id, _)) = &how.choice {
         trace["choice"] = json!(id);
@@ -417,6 +426,7 @@ mod tests {
         let actor = Actor {
             channel: a["channel"].as_str().unwrap_or("ppm").into(),
             device_id: a["deviceId"].as_str().map(str::to_owned),
+            client_id: a["clientId"].as_str().map(str::to_owned),
             fetch_site: a["fetchSite"].as_str().map(str::to_owned),
             telegram_chat_id: a["telegramChatId"].as_str().map(str::to_owned),
             telegram_reply_to: a["telegramReplyTo"].as_i64(),

@@ -1,3 +1,4 @@
+pub(crate) mod open;
 mod smooth;
 pub(crate) mod stage;
 use crate::Server;
@@ -5,7 +6,7 @@ use axum::{
     extract::{Path, Query, Request, State},
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use serde::Deserialize;
@@ -20,6 +21,7 @@ pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/card-files/{id}", get(bytes))
         .route("/api/card-files/{id}/info", get(info))
+        .route("/api/card-files/{id}/open", post(open_route))
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -74,6 +76,46 @@ async fn info(State(s): State<Server>, Path(id): Path<String>) -> Response {
     }
     crate::api::ok(serde_json::json!({"file":meta,"createdAt":meta.created_at,"smooth":state}))
         .into_response()
+}
+
+/// What Read opens in an ordinary editor tab (`open.rs`): the file itself while it is still there and the editor may read
+/// it, else PPM's copy placed in the uploads folder. Behind the header token like `/info`.
+async fn open_route(State(s): State<Server>, Path(id): Path<String>) -> Response {
+    let gone = || {
+        (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"ok":false,"error":"This file is no longer kept (files stay 30 days)"})))
+            .into_response()
+    };
+    let failed = || {
+        (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"ok":false,"error":"This file could not be opened"})))
+            .into_response()
+    };
+    if !valid_id(&id) {
+        return gone();
+    }
+    let projects = crate::api::db(s.clone(), |db| {
+        let mut q = db.prepare("SELECT name,path FROM projects")?;
+        let rows = q
+            .query_map([], |r| Ok(crate::assistant::project_scope::Listed { name: r.get(0)?, path: r.get(1)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+    .await;
+    let Ok(projects) = projects else { return failed() };
+    let (home, guard) = (s.home.clone(), s.protected.clone());
+    let opened = tokio::task::spawn_blocking(move || {
+        let file = open::stored_record(&home, &id)?;
+        let user_home = crate::platform::user_home_dir().unwrap_or_default();
+        let env = open::OpenEnv { home: &home, user_home: &user_home, guard: Some(guard), projects };
+        Some(open::open_target(&env, &file))
+    })
+    .await;
+    match opened {
+        Ok(None) => gone(),
+        Ok(Some(Ok(target))) => {
+            crate::api::ok(serde_json::json!({"filePath":target.file_path,"projectName":target.project_name})).into_response()
+        }
+        _ => failed(),
+    }
 }
 
 fn disposition(name: &str, attachment: bool) -> String {

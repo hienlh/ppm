@@ -1613,6 +1613,12 @@ fn execute_report_tx(
     if let Some(task) = about_task {
         payload.insert("aboutTask".into(), task);
     }
+    // The chat the decision is about, so the card can open it; never the manager's own chat.
+    if let Some(chat) = args.get("chat").and_then(Value::as_str) {
+        if let Some(named) = super::card_open_chat::about_chat(&tx, &caller.project_key, &caller.session_id, chat) {
+            payload.insert("aboutChat".into(), json!({ "sessionId": named }));
+        }
+    }
     if !replaces.is_empty() {
         payload.insert("supersedes".into(), Value::Array(replaces));
     }

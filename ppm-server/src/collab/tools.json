@@ -495,7 +495,7 @@
         },
         "chat": {
           "type": "string",
-          "description": "needs_decision and urgent only: the session id of the chat this decision is about, when it is one of this project's chats. If that chat is waiting on an approval or a question, the user already has its card and this report is not filed."
+          "description": "needs_decision and urgent only: the session id of the chat this decision is about, when it is one of this project's chats. If that chat is waiting on an approval or a question, the user already has its card and this report is not filed; otherwise the card offers the user an Open chat for that chat."
         },
         "supersedes": {
           "type": "array",
@@ -572,6 +572,27 @@
       "readOnlyHint": false,
       "destructiveHint": false,
       "openWorldHint": false
+    }
+  },
+  {
+    "name": "open_for_user",
+    "title": "Open a chat or file for the user",
+    "description": "Only for a project's manager chat. Opens one thing for the user, on the screen they last answered you or wrote to you from: a chat of this project (`chat`, its session id) or a file inside this project (`file`, a path relative to the project or absolute inside it). Use it when the user asks you to open, show or bring up a chat or a file (\"mở chat đang làm cái này\", \"open that file\"). If they answered from Telegram, they get a link there instead. It cannot open URLs, terminals, folders or anything of another project, and it does not read the screen. Answers `opened`, `link_sent`, or `no-device` when the user has not answered you from any device in the last 15 minutes (then tell them where it is instead). At most 6 a minute.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "The session id of a chat of this project. Not with `file`."
+        },
+        "file": {
+          "type": "string",
+          "maxLength": 4096,
+          "description": "A file inside this project. Not with `chat`."
+        }
+      },
+      "additionalProperties": false
     }
   },
   {

@@ -93,6 +93,7 @@ fn actor_of(headers:&axum::http::HeaderMap,body:&Value)->card_actions::Actor{
     let site=headers.get("sec-fetch-site").and_then(|v|v.to_str().ok()).filter(|v|(1..=20).contains(&v.len()) && v.bytes().all(|b|b.is_ascii_lowercase()||b==b'-'));
     let mut actor=card_actions::Actor::ppm();
     actor.device_id=device.map(str::to_owned);
+    actor.client_id=super::user_devices::client_id_from(body["clientId"].as_str());
     actor.fetch_site=site.map(str::to_owned);
     actor
 }
@@ -167,6 +168,7 @@ async fn query(s:Server,q:Filters,open:bool)->Reply{
             let mut stmt=db.prepare(&format!("{select} WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget') ORDER BY c.created_at,c.kind,c.rowid"))?;
             let mut cards=stmt.query_map([],render)?.collect::<rusqlite::Result<Vec<_>>>()?;
             if let Some(project)=project{cards.retain(|c|c["projectName"]==project);}
+            for card in &mut cards{super::card_open_chat::attach(db,card);}
             return Ok(api::ok(json!({"cards":cards})));
         }else{
             let mut stmt=db.prepare(&format!("{select} WHERE (?1 IS NULL OR c.created_at<?1) AND (?2 IS NULL OR p.name=?2) ORDER BY c.created_at DESC,c.rowid DESC LIMIT ?3"))?;
@@ -175,6 +177,7 @@ async fn query(s:Server,q:Filters,open:bool)->Reply{
         };
         let more=cards.len()>limit;
         cards.truncate(limit);
+        for card in &mut cards{super::card_open_chat::attach(db,card);}
         Ok(api::ok(json!({"nextBefore":if more{cards.last().map(|c|&c["createdAt"])}else{None},"cards":cards})))
     }).await
 }

@@ -7,6 +7,7 @@ ppm-rs follows `hienlh/ppm` `main` through `local/test` in `~/Projects/ppm`: mai
 - `main_synced`: `677f457df` — origin/main 2026-12-07 (v0.27.0-beta.4). Every main commit up to here is ported, or listed under Open below with its batch.
 - `local_test_synced`: `62d8b6e2b` — local/test rebased onto `677f457df` (2026-12-09; previous tip kept as `backup/local-test-20261209-prerebase` = `378c46f64`).
 - `web_base`: `ts-web` at `514cf1c2` (TS-Ref `62d8b6e2b`). It holds the TS web UI as TS has it; `p89-ts-sync` merged it at `5cffe229`. This web may reach `main` only after Batch 1a: see `plans/261209-ppm89-route-gate.md`.
+- `web_main_synced`: `2f33397f9` — TS main 2026-12-11 (ppm/260), taken on `rust-port/beta2-web` (ppm/261). Taken as main's own change `677f457df..2f33397f9` on the vendored paths, cherry-picked three-way onto ppm-rs's web (branch `ts-web-main`), **not** as a `ts-web` vendor of main: main has none of local/test's own screens (journal, specs, memory, chat queue, bookmarks, side questions, worktree chip), and a straight vendor of main deletes all 82 of their files. Until local/test is rebased past `2f33397f9`, the next web sync repeats this: base = ppm-rs's tree with the vendored paths at the last `web_main_synced`, theirs = the same at the new main.
 - Server reference: TS `76b70b9d1` (local/test 2026-12-02, which contains main up to `18a54bb24`, v0.27.0-beta.2) for most families. A few families are still at `b22b8718`; see the coverage docs.
 
 ## How a sync runs
@@ -58,6 +59,8 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 | `src/shared/web-browser-settings.ts` `AUTO_FPS_CAP` | 60 | 30 (b22b8718) | Auto pacing may reach 60 fps on a connection that carries it | ppm/90 (`p90-browser-input`) |
 | `bootstrap/intros.json` | no `voice-replies-2026-12` entry | has it | Voice replies are not ported; asking about them would turn on nothing | ppm/89 Batch 3 adds it |
 | `ai.chat_memory_max_gb`, `src/shared/memory-guard.ts` `chatMemoryMaxGB`, the "Memory cap per chat" field in `memory-guard-settings.tsx` | a per-chat memory cap on Linux (16 GB) | none | One chat's test run could take the whole machine; see `docs/deviations.md` | ppm/107 (`p107-chat-mem-cap`) |
+| `bootstrap/intros.json` | no `next-message-suggestions-2026-12` entry | has it | Next-message suggestions (a Haiku call per answer, `suggestion_feedback`) are not ported; the composer shows Claude Code's own `prompt_suggestion` through the same ghost text and phone chip instead (`chat-tab.tsx`, `CLAUDE_PROMPT_SUGGESTION_ID`) | — |
+| `src/web/components/chat/message-input.tsx`, `use-chat.ts` | the chat queue (`queue_take_back`, `queue_send_now`, Ctrl+Enter = send now) and local/test's approval card (Allow for this chat, Deny with a message) | main's follow-up priority picker and plain Deny | local/test's screens, kept over main's in the three-way web merge | ppm/261 |
 | `GET /api/speech/tts/status` and the other voice-reply routes | `speech/tts_stub.rs`: `supported: false`, writes answer 501 | the real engine | Same: the UI shows "Not available" instead of failing on HTML | ppm/89 Batch 3 replaces it |
 
 ## Known gaps shared with TS

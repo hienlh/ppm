@@ -171,16 +171,20 @@ pub fn set_follow_up(db: &Connection, id: &str, follow_up: &Value, now: i64) -> 
 pub async fn announce_screens(s: &Server, card: &Value, waiting_moved: bool) {
     let counts = crate::api::db(s.clone(), {
         let s = s.clone();
+        let mut shown = card.clone();
         move |db| {
+            // A screen shows the card's "Open chat" as PPM works it out now.
+            super::card_open_chat::attach(db, &mut shown);
             let counts = waiting_counts(db)?;
             let managers = if waiting_moved { Some(managers::summaries(db, &s)?) } else { None };
-            Ok((counts, managers))
+            Ok((shown, counts, managers))
         }
     })
     .await;
     let events = &s.events;
-    let _ = events.send(json!({"type":"assistant:card","card":card}).to_string());
-    if let Ok((counts, managers)) = counts {
+    let shown = counts.as_ref().map_or(card, |(shown, _, _)| shown);
+    let _ = events.send(json!({"type":"assistant:card","card":shown}).to_string());
+    if let Ok((_, counts, managers)) = counts {
         let _ = events.send(json!({"type":"assistant:waiting_changed","total":counts["total"],"byProject":counts["byProject"]}).to_string());
         if let Some(list) = managers {
             let _ = events.send(json!({"type":"assistant:managers_changed","managers":list}).to_string());

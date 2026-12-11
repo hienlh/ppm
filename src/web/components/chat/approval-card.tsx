@@ -228,12 +228,12 @@ export function ApprovalCard({
           </div>
         ) : (
           <div className="flex flex-wrap gap-2">
-          <button
-            onClick={() => onRespond(approval.requestId, true)}
-            className={cn(APPROVAL_BUTTON, "bg-success text-white hover:bg-success/80")}
-          >
-            Allow
-          </button>
+            <button
+              onClick={() => onRespond(approval.requestId, true)}
+              className={cn(APPROVAL_BUTTON, "bg-success text-white hover:bg-success/80")}
+            >
+              Allow
+            </button>
             {rule && (
               <button
                 onClick={() => onRespond(approval.requestId, true, { scope: "chat" })}

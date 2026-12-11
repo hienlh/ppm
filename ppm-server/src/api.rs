@@ -475,6 +475,10 @@ pub async fn socket(
         let mut agents_tick=tokio::time::interval(std::time::Duration::from_millis(250));
         agents_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut auth_seen:Option<(bool,std::time::Instant)>=None;
+        // The browser tab, by the per-tab id its chat sockets carry: a manager's `open_for_user` reaches the tab the user
+        // answered from (`user_devices.rs`). A routing hint, never a credential.
+        let client=crate::assistant::user_devices::client_id_from(raw.as_deref().and_then(|q|url::form_urlencoded::parse(q.as_bytes()).find(|(k,_)|k=="clientId")).map(|(_,v)|v.into_owned()).as_deref());
+        let mut tab=client.clone().map(|c|crate::assistant::user_devices::TABS.register(c,first_token(raw.as_deref())));
         if ws.send(Message::Text(global_ready_frame().into())).await.is_err(){return;}
         'socket: loop{tokio::select!{
             _=agents_tick.tick(), if !agents.is_empty() => {
@@ -491,6 +495,10 @@ pub async fn socket(
                 for f in frames { if ws.send(Message::Text(f.into())).await.is_err(){break 'socket;} }
             },
             event=events.recv()=>match event{Ok(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},Err(_)=>break},
+            ask=async{match tab.as_mut(){Some((_,rx))=>rx.recv().await,None=>std::future::pending().await}}=>match ask{
+                Some(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},
+                None=>tab=None,
+            },
             _=tail_tick.tick(), if tail.is_some() => {
                 // `/ws/global` checks its token at upgrade only: check again before every push.
                 if !s.token.is(first_token(raw.as_deref()).as_deref()) { tail=None; continue; }
@@ -500,6 +508,11 @@ pub async fn socket(
             msg=ws.recv()=>match msg{Some(Ok(Message::Text(t)))=>{if let Ok(msg)=serde_json::from_str::<Value>(&t) {
                     match msg["type"].as_str() {
                         Some("presence:input") => s.presence.record(),
+                        // A tab answering a manager's `open_for_user`: settles only a request sent to this very tab, and
+                        // only while its token is still the current one.
+                        Some("user_open_result") => if s.token.is(first_token(raw.as_deref()).as_deref()) || !auth_enabled(&s).await {
+                            crate::assistant::user_devices::BROKER.settle(client.as_deref(),&msg);
+                        },
                         Some("watch") => {
                             let name=msg["projectName"].as_str().unwrap_or("");
                             if watch.as_ref().map(|(current,_)| current.as_str()) != Some(name) {
