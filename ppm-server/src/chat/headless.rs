@@ -67,10 +67,10 @@ fn encode_blocks(msg: &mut Value) {
 }
 
 /// The REST door's turn: the caller is the shared `rest` bucket, and a refusal carries the status the route answers with.
-pub(crate) async fn send_rest(s: Server, project: String, id: String, codex: bool, mut msg: Value) -> Result<bool, api::Failure> {
+pub(crate) async fn send_rest(s: Server, project: String, id: String, provider: &str, mut msg: Value) -> Result<bool, api::Failure> {
     use axum::http::StatusCode;
     const OWNER: &str = "rest";
-    let handle = socket::open(s.clone(), project, id.clone(), codex).await?;
+    let handle = socket::open(s.clone(), project, id.clone(), provider).await?;
     encode_blocks(&mut msg);
     msg["type"] = json!("message");
     msg["_extension"] = json!(OWNER);
@@ -85,7 +85,7 @@ pub(crate) async fn send_rest(s: Server, project: String, id: String, codex: boo
         return Err(api::Failure(status, text));
     }
     let admitted: Result<bool, api::Failure> = async {
-        prepare_picks(&s, &id, codex, &mut msg).await?;
+        prepare_picks(&s, &id, provider, &mut msg).await?;
         handle.submit_admitted(msg).await.map_err(|e| {
             let text = e.to_string();
             let status = if text == socket::BUSY_STARTING { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::CONFLICT };
@@ -114,13 +114,15 @@ fn picks_differ(db: &rusqlite::Connection, id: &str, msg: &Value) -> rusqlite::R
 }
 
 /// TS `startHeadlessTurn` before delivery. A Claude chat's actor judges other picks as the message reaches it
-/// (`_picksDiffer`: refused while its CLI cannot take them) and keeps them only once the message is let in; a Codex chat
-/// keeps them now.
-async fn prepare_picks(s: &Server, id: &str, codex: bool, msg: &mut Value) -> Result<(), api::Failure> {
+/// (`_picksDiffer`: refused while its CLI cannot take them) and keeps them only once the message is let in; a chat on
+/// any other provider keeps them now.
+async fn prepare_picks(s: &Server, id: &str, provider: &str, msg: &mut Value) -> Result<(), api::Failure> {
     let row = id.to_owned();
+    // provider-lint: allow(TS chat-headless-turn.ts:82 `entry.providerId === "claude" && overridesDiffer`: only a Claude subprocess keeps the picks it was built with)
+    let claude = provider == "claude";
     let picks = json!({"model":msg["model"],"effort":msg["effort"],"thinking":msg["thinking"]});
     let differ = api::db(s.clone(), move |db| {
-        if codex {
+        if !claude {
             super::session_picks::store_from_message(db, &row, &picks)?;
             return Ok(false);
         }
@@ -189,12 +191,13 @@ pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
     }
     let id = session.clone();
     let caller = owner.clone();
-    let (id,project,codex)=api::db(s.clone(),move|db|{
-        let row=db.query_row("SELECT s.id,s.project,c.id IS NOT NULL,e.owner FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN extension_sessions e ON e.id=s.id AND NOT e.closed WHERE s.id=?1 OR c.thread_id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?,r.get::<_,Option<String>>(3)?))).optional()?.ok_or(api::bad("Session not found"))?;
-        if row.3.as_deref()!=Some(&caller) || row.1=="__assistant__" {return Err(api::bad("Session was not created by this extension"));}
-        Ok((row.0,row.1,row.2))
+    let (id,project,provider)=api::db(s.clone(),move|db|{
+        let row=db.query_row("SELECT s.id,s.project,e.owner FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN extension_sessions e ON e.id=s.id AND NOT e.closed WHERE s.id=?1 OR c.thread_id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).optional()?.ok_or(api::bad("Session not found"))?;
+        if row.2.as_deref()!=Some(&caller) || row.1=="__assistant__" {return Err(api::bad("Session was not created by this extension"));}
+        let provider=crate::basic::sessions::row_provider(db,&row.0);
+        Ok((row.0,row.1,provider))
     }).await.map_err(|e|e.1)?;
-    let handle = socket::open(s.clone(), project, id.clone(), codex)
+    let handle = socket::open(s.clone(), project, id.clone(), provider)
         .await
         .map_err(|e| e.1)?;
     let mut msg = json!({"type":"message","content":text,"_extension":owner,"clientMessageId":uuid::Uuid::new_v4().to_string()});
@@ -219,7 +222,7 @@ pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
     // socket keeps a message's, once its place is taken and its picks are let in (`prepare_picks`).
     s.headless.reserve(&owner, &id)?;
     let admitted: storage::Result<bool> = async {
-        prepare_picks(&s, &id, codex, &mut msg).await.map_err(|e| e.1)?;
+        prepare_picks(&s, &id, provider, &mut msg).await.map_err(|e| e.1)?;
         handle.submit_admitted(msg).await
     }
     .await;

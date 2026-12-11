@@ -54,25 +54,31 @@ pub(super) fn check_provider_available(provider: &str, clis: &ProviderClis) -> R
     }
 }
 
-pub(super) fn insert_provider_session(
+pub(crate) fn insert_provider_session(
     tx: &rusqlite::Connection,
     project: &str,
     title: &str,
     provider: &str,
 ) -> rusqlite::Result<(String, String)> {
-    let (id, created) = insert_session(tx, project, title, provider == "codex")?;
+    let (id, created) = insert_session(tx, project, title, false)?;
+    record_provider(tx, &id, provider)?;
+    Ok((id, created))
+}
+
+/// The rows that say which provider a new chat runs on (`row_provider` reads them back); Claude has none.
+pub(crate) fn record_provider(tx: &rusqlite::Connection, id: &str, provider: &str) -> rusqlite::Result<()> {
+    if provider == "codex" {
+        tx.execute("INSERT INTO codex_sessions(id) VALUES(?)", [id])?;
+    }
     if matches!(provider, "mock" | "cursor" | "antigravity") {
-        tx.execute(
-            "INSERT INTO other_chat_providers(id,provider) VALUES(?,?)",
-            rusqlite::params![id, provider],
-        )?;
+        tx.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?,?)", rusqlite::params![id, provider])?;
     }
     if provider == "cursor" {
-        tx.execute("INSERT INTO cursor_sessions(id) VALUES(?)", [&id])?;
+        tx.execute("INSERT INTO cursor_sessions(id) VALUES(?)", [id])?;
     } else if provider == "antigravity" {
-        tx.execute("INSERT INTO antigravity_sessions(id) VALUES(?)", [&id])?;
+        tx.execute("INSERT INTO antigravity_sessions(id) VALUES(?)", [id])?;
     }
-    Ok((id, created))
+    Ok(())
 }
 
 fn pick_mock_response() -> &'static str {

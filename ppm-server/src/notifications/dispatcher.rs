@@ -389,28 +389,5 @@ pub(crate) fn provider_of(db: &rusqlite::Connection, session: &str) -> Option<St
     if session.is_empty() {
         return None;
     }
-    let exists = |sql: &str| db.query_row(sql, [session], |r| r.get::<_, bool>(0)).unwrap_or(false);
-    if exists("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)") {
-        return Some("codex".into());
-    }
-    if let Ok(Some(other)) = db.query_row(
-        "SELECT o.provider FROM other_chat_providers o
-         LEFT JOIN antigravity_sessions a ON a.id = o.id
-         LEFT JOIN cursor_sessions c ON c.id = o.id
-         WHERE o.id = ?1 OR a.acp_id = ?1 OR c.cli_id = ?1",
-        [session],
-        |r| r.get::<_, String>(0),
-    )
-    .map(Some)
-    .or_else(|e| match e {
-        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-        other => Err(other),
-    }) {
-        return Some(other);
-    }
-    if exists("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1)") {
-        Some("claude".into())
-    } else {
-        None
-    }
+    crate::basic::sessions::chat_provider(db, session).map(str::to_owned)
 }

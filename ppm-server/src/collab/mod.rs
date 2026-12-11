@@ -276,17 +276,17 @@ pub(crate) async fn status(
                 errors.push(format!("{}: That is a PPM Assistant chat; the session tools never message the Assistant.", raw.chars().take(64).collect::<String>()));
                 continue;
             }
-            let session=db.query_row("SELECT s.id,coalesce(c.thread_id,s.id),s.project,c.id IS NOT NULL,t.title FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id) WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[&raw],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
+            let session=db.query_row("SELECT s.id,coalesce(c.thread_id,s.id),s.project,t.title FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id) WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[&raw],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
             let reason=match session {
                 None=>"No PPM session with that id is known in this project. Sessions PPM did not open (one running in a terminal, say) cannot be messaged.",
-                Some((ref orig,_,_,_,_)) if orig==&caller=>"That is your own session; a session cannot message itself.",
-                Some((_,_,None,_,_))=>"That is a PPM Assistant chat; the session tools never message the Assistant.",
-                Some((_,_,Some(ref owner),_,_)) if is_assistant && !db.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE name=?1)",[owner],|r|r.get::<_,bool>(0))?=>"That chat's project is not registered in PPM.",
-                Some((_,_,Some(ref owner),_,_)) if !is_assistant && owner!=&project=>"That session belongs to another project; the session tools reach your own project only.",
-                Some((orig,id,Some(owner),codex,title))=>{
+                Some((ref orig,_,_,_)) if orig==&caller=>"That is your own session; a session cannot message itself.",
+                Some((_,_,None,_))=>"That is a PPM Assistant chat; the session tools never message the Assistant.",
+                Some((_,_,Some(ref owner),_)) if is_assistant && !db.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE name=?1)",[owner],|r|r.get::<_,bool>(0))?=>"That chat's project is not registered in PPM.",
+                Some((_,_,Some(ref owner),_)) if !is_assistant && owner!=&project=>"That session belongs to another project; the session tools reach your own project only.",
+                Some((orig,id,Some(owner),title))=>{
                     let (parent,depth)=db.query_row("WITH RECURSIVE ancestry(id,n) AS (SELECT ?1,0 UNION ALL SELECT p.parent,n+1 FROM ancestry a JOIN chat_spawns p ON p.child=a.id WHERE n<64) SELECT (SELECT coalesce(c.thread_id,a.id) FROM ancestry a LEFT JOIN codex_sessions c ON c.id=a.id WHERE n=1),max(n) FROM ancestry",[&orig],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,i64>(1)?)))?;
                     let phase=s.chats.collab_status(&owner,&orig);
-                    sessions.push(json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":if codex{"codex"}else{crate::basic::sessions::row_provider(db,&orig)},"model":phase["model"],"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":s.collab_unread.count(&orig,&caller,consume),"updatedAt":phase["updatedAt"]}));
+                    sessions.push(json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":crate::basic::sessions::recorded_provider(db,&orig)?,"model":if phase["model"].is_null(){crate::chat::session_picks::stored(db,&orig).ok().and_then(|(m,_)|m).map(serde_json::Value::from).unwrap_or(serde_json::Value::Null)}else{phase["model"].clone()},"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":s.collab_unread.count(&orig,&caller,consume),"updatedAt":phase["updatedAt"]}));
                     continue
                 }
             };

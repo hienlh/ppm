@@ -84,7 +84,7 @@ pub(super) fn resolve_caller(db: &Connection, project: &str, id: &str, ai: &Valu
         let Some((original, current_id, prov, title)) = row else {
             return Err(api::bad("No PPM session with that id is known in this project. Sessions PPM did not open (one running in a terminal, say) cannot be messaged."));
         };
-        let provider = if prov == "codex" { "codex" } else { "claude" };
+        let provider = crate::basic::sessions::provider_named(&prov);
         let title = if title.is_empty() {
             format!("Session {}", current_id.chars().take(8).collect::<String>())
         } else {
@@ -113,7 +113,7 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
     }
     let row = db
         .query_row(
-            "SELECT s.id,coalesce(c.thread_id,s.id),s.project,p.path,c.id IS NOT NULL,t.title,m.mode,EXISTS(SELECT 1 FROM session_designs d WHERE d.session_id=s.id)
+            "SELECT s.id,coalesce(c.thread_id,s.id),s.project,p.path,t.title,m.mode,EXISTS(SELECT 1 FROM session_designs d WHERE d.session_id=s.id)
              FROM chat_sessions s
              LEFT JOIN projects p ON p.name=s.project
              LEFT JOIN codex_sessions c ON c.id=s.id
@@ -127,15 +127,14 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
-                    r.get::<_, bool>(4)?,
+                    r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, bool>(7)?,
+                    r.get::<_, bool>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((original, id, owner, owner_path, codex, title, stored_mode, design)) = row else {
+    let Some((original, id, owner, owner_path, title, stored_mode, design)) = row else {
         return Err(api::bad("No PPM session with that id is known in this project. Sessions PPM did not open (one running in a terminal, say) cannot be messaged."));
     };
     let Some(owner) = owner else {
@@ -152,7 +151,7 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
     } else {
         owner_path.unwrap_or_default()
     };
-    let provider = if codex { "codex" } else { crate::basic::sessions::row_provider(db, &original) };
+    let provider = crate::basic::sessions::row_provider(db, &original);
     let title =
         title.unwrap_or_else(|| format!("Session {}", id.chars().take(8).collect::<String>()));
     // `effectivePermissionMode`: the chat's own mode, else its project's mode for new chats, else the provider's.

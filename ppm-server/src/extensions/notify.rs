@@ -198,10 +198,8 @@ pub fn prepare(s: &Context, p: &Value, manifest: &Value) -> Result<crate::notifi
     if let Some(session) = p["sessionId"].as_str() {
         if provider.is_none() {
             let db = crate::storage::open_known(&s.home, Some(s.db_id)).map_err(|e| refused("BAD_REQUEST", &e.to_string()))?;
-            let codex = db
-                .query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1)", [session], |r| r.get::<_, bool>(0))
-                .unwrap_or(false);
-            provider = Some(if codex { "codex" } else { "claude" }.into());
+            // TS `resolveSession`: the recorded provider, else the default one.
+            provider = Some(crate::basic::sessions::chat_provider(&db, session).unwrap_or("claude").into());
         }
     }
     let explicit = match p.get("open") {

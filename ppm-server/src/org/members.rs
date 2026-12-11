@@ -227,7 +227,7 @@ async fn create(s: Server, b: Value, new_chat: bool) -> Result<(StatusCode, Json
         return Err(api::bad("firstMessage must be text"));
     }
     if b.get("providerId").is_some()
-        && !matches!(b["providerId"].as_str(), Some("claude" | "codex"))
+        && !matches!(b["providerId"].as_str(), Some("claude" | "codex" | "antigravity" | "cursor"))
     {
         return Err(api::bad("providerId is not a provider PPM knows"));
     }
@@ -244,15 +244,15 @@ async fn create(s: Server, b: Value, new_chat: bool) -> Result<(StatusCode, Json
         let (id,provider)=if new_chat{
             let title=label(&b["title"],60,TITLE)?;
             let provider=b["providerId"].as_str().unwrap();
-            (crate::chat::sessions::insert_session(&tx,&name,&title,provider=="codex")?.0,provider.to_string())
+            (crate::schedules::insert_provider_session(&tx,&name,&title,provider)?.0,provider.to_string())
         }else{
             let sid=b["sessionId"].as_str().unwrap();
-            let facts:Option<(String,bool,bool)>=tx.query_row("SELECT s.project,c.id IS NOT NULL,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[sid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-            let (owner,codex,design)=facts.ok_or_else(||missing(format!("No chat with that id in {name}")))?;
+            let facts:Option<(String,bool)>=tx.query_row("SELECT s.project,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[sid],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let (owner,design)=facts.ok_or_else(||missing(format!("No chat with that id in {name}")))?;
             if owner=="__assistant__"{return Err(api::bad("A PPM Assistant session cannot be an agent"));}
             if design{return Err(api::bad("A design chat cannot be an agent"));}
             if owner!=name{return Err(api::bad(format!("That chat belongs to another project, not {name}")));}
-            (canonical(&tx,sid)?,if codex{"codex"}else{"claude"}.into())
+            let id=canonical(&tx,sid)?;let provider=crate::basic::sessions::recorded_provider(&tx,&id)?;(id,provider)
         };
         if row(&tx,&id).is_ok(){return Err(conflict("That chat is already an agent"));}
         capacity(&tx,&key,&name)?;

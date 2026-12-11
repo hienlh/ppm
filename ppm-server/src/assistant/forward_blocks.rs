@@ -511,6 +511,7 @@ pub fn encode_digest_ask_blocks(
     let provider = match from_provider_id {
         "codex" => "codex",
         "antigravity" => "antigravity",
+        "cursor" => "cursor",
         _ => "claude",
     };
     let title = normalize_from_session_title(from_title);

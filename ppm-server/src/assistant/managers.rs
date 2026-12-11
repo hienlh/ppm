@@ -76,6 +76,21 @@ fn project_path(db: &Connection, name: &str) -> Result<String, Failure> {
     .optional()?
     .ok_or_else(|| missing(format!("No project named \"{name}\"")))
 }
+/// The one provider a manager chat may run on (TS `MANAGER_PROVIDER_ID`): any other, Antigravity and Cursor included, is refused.
+pub(crate) const MANAGER_PROVIDER_ID: &str = "claude";
+
+/// `(owner project, provider, is a design chat)` of the chat PPM holds a row for, found by its own id or its Codex thread id.
+pub(crate) fn manager_chat_facts(db: &Connection, id: &str) -> Result<Option<(String, &'static str, bool)>, Failure> {
+    let found: Option<(String, String, bool)> = db
+        .query_row(
+            "SELECT s.id,s.project,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(found.map(|(row, owner, design)| (owner, crate::basic::sessions::row_provider(db, &row), design)))
+}
+
 pub(crate) fn check_assign_in_db(
     db: &Connection,
     project: &str,
@@ -92,19 +107,13 @@ pub(crate) fn check_assign_in_db(
     if is_asst {
         return Err(api::bad("A PPM Assistant session cannot be a manager chat"));
     }
-    let info: Option<(String, bool, bool)> = db
-        .query_row(
-            "SELECT s.project,c.id IS NOT NULL,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
+    let info = manager_chat_facts(db, id)?;
     match info {
         Some((owner, _, _)) if owner == "__assistant__" => {
             Err(api::bad("A PPM Assistant session cannot be a manager chat"))
         }
         Some((_, _, true)) => Err(api::bad("A design chat cannot be a manager chat")),
-        Some((_, true, _)) => Err(api::bad("Manager chats run on Claude for now")),
+        Some((_, provider, _)) if provider != MANAGER_PROVIDER_ID => Err(api::bad("Manager chats run on Claude for now")),
         Some((owner, _, _)) if owner != project => Err(api::bad(format!(
             "That chat belongs to another project, not {project}"
         ))),
@@ -120,13 +129,13 @@ pub(crate) fn check_assign_in_db(
 }
 
 fn validate_chat(db: &Connection, project: &str, id: &str) -> Result<(), Failure> {
-    let info:Option<(String,bool,bool)>=db.query_row("SELECT s.project,c.id IS NOT NULL,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let info = manager_chat_facts(db, id)?;
     match info {
         Some((owner, _, _)) if owner == "__assistant__" => {
             Err(api::bad("A PPM Assistant session cannot be a manager chat"))
         }
         Some((_, _, true)) => Err(api::bad("A design chat cannot be a manager chat")),
-        Some((_, true, _)) => Err(api::bad("Manager chats run on Claude for now")),
+        Some((_, provider, _)) if provider != MANAGER_PROVIDER_ID => Err(api::bad("Manager chats run on Claude for now")),
         Some((owner, _, _)) if owner != project => Err(api::bad(format!(
             "That chat belongs to another project, not {project}"
         ))),

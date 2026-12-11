@@ -246,38 +246,25 @@ fn load_metadata(c: &Connection, ids: &[String]) -> rusqlite::Result<HashMap<Str
         let direct: Option<(Option<String>, Option<String>, Option<String>)> = c
             .query_row(
                 "SELECT s.project, s.title,
-                        CASE
-                          WHEN c.id IS NOT NULL THEN 'codex'
-                          WHEN a.id IS NOT NULL THEN 'antigravity'
-                          WHEN u.id IS NOT NULL THEN 'cursor'
-                          ELSE o.provider
-                        END
+                        s.id
                    FROM chat_sessions s
-                   LEFT JOIN codex_sessions c ON c.id = s.id
-                   LEFT JOIN antigravity_sessions a ON a.id = s.id
-                   LEFT JOIN cursor_sessions u ON u.id = s.id
-                   LEFT JOIN other_chat_providers o ON o.id = s.id
                   WHERE s.id = ?1 AND s.id NOT IN (SELECT id FROM internal_chats)",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .optional()?;
+            .optional()?
+            // The third column is the row id: the provider is the one PPM recorded for it, as recorded.
+            .map(|(project, title, row): (Option<String>, Option<String>, Option<String>)| {
+                row.map(|row| super::sessions::recorded_provider(c, &row)).transpose().map(|provider| (project, title, provider))
+            })
+            .transpose()?;
 
         let via_provider = if direct.is_none() {
             super::sessions::row_of_provider_id(c, id).and_then(|orig_id| {
                 c.query_row(
                     "SELECT s.project, s.title,
-                            CASE
-                              WHEN c.id IS NOT NULL THEN 'codex'
-                              WHEN a.id IS NOT NULL THEN 'antigravity'
-                              WHEN u.id IS NOT NULL THEN 'cursor'
-                              ELSE o.provider
-                            END
+                            s.id
                        FROM chat_sessions s
-                       LEFT JOIN codex_sessions c ON c.id = s.id
-                       LEFT JOIN antigravity_sessions a ON a.id = s.id
-                       LEFT JOIN cursor_sessions u ON u.id = s.id
-                       LEFT JOIN other_chat_providers o ON o.id = s.id
                       WHERE s.id = ?1 AND s.id NOT IN (SELECT id FROM internal_chats)",
                     [&orig_id],
                     |r| {
@@ -292,6 +279,10 @@ fn load_metadata(c: &Connection, ids: &[String]) -> rusqlite::Result<HashMap<Str
                 .optional()
                 .ok()
                 .flatten()
+                .and_then(|(orig, project, title, row): (String, Option<String>, Option<String>, Option<String>)| {
+                    let provider = row.map(|row| super::sessions::recorded_provider(c, &row)).transpose().ok()?;
+                    Some((orig, project, title, provider))
+                })
             })
         } else {
             None

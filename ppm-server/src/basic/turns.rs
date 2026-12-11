@@ -531,7 +531,7 @@ pub(crate) fn session_file(project_path: &str, id: &str) -> Result<PathBuf, Turn
 
 fn resolve(project: &str, project_path: &str, query: &HashMap<String, String>, id: &str) -> Result<Session, TurnError> {
     let provider = query.get("providerId").map(String::as_str).unwrap_or("claude");
-    if provider != "claude" && provider != "codex" {
+    if provider != "claude" && provider != "codex" { // provider-lint: allow(TS session-turn-index.service.ts:60 the turn index reads Claude and Codex chats only; any other provider is "Unknown provider")
         return Err(invalid(&format!("Unknown provider: {provider}")));
     }
     if !session_id_ok(id) {
@@ -552,7 +552,7 @@ pub(super) fn session_id_ok(id: &str) -> bool {
 
 /// A Codex chat goes to `turns_codex`, once the provider is known to be one the index reads.
 fn is_codex(raw: Option<&str>) -> bool {
-    super::query_first(raw).get("providerId").is_some_and(|p| p == "codex")
+    super::query_first(raw).get("providerId").is_some_and(|p| p == "codex") // provider-lint: allow(TS session-turn-index.service.ts:96 the turn index has two readers, Claude's and Codex's, and `resolve` has already refused every other provider)
 }
 
 pub(crate) fn title_of(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<String>> {

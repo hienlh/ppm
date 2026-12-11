@@ -80,33 +80,79 @@ pub(crate) fn row_of_provider_id(c: &Connection, id: &str) -> Option<String> {
     PROVIDER_ID_MAPS.iter().find_map(|(table, column)| c.query_row(&format!("SELECT id FROM {table} WHERE {column}=?1"), [id], |r| r.get(0)).ok())
 }
 
-/// The provider a chat row runs on, as `open_session_inner` picks it: a Codex, Antigravity or Cursor row, else the
-/// provider `other_chat_providers` names (`mock`), else Claude. Every door that reports a chat's provider reads it here,
-/// so none can answer "claude" for a chat the opener runs on another provider.
+/// What `row_provider` answers for a chat whose recorded provider this build does not run: the TS import keeps a
+/// provider name it does not know as it found it (`import/chat_sessions.rs`), and TS itself finds no registered provider
+/// of that name and refuses the chat. Never "claude": a chat PPM cannot place is not a Claude chat.
+pub(crate) const UNKNOWN_PROVIDER: &str = "unknown";
+
+/// The provider PPM recorded for a chat row, as recorded: `codex`, `antigravity` or `cursor` from their tables, else the
+/// name `other_chat_providers` holds (`mock`, or a provider this build does not run), else `claude` when no table names
+/// the row. A database error is the caller's to see, never read as "no row".
+pub(crate) fn recorded_provider(c: &Connection, row: &str) -> rusqlite::Result<String> {
+    let has = |sql: &str| c.query_row(sql, [row], |r| r.get::<_, bool>(0));
+    if has("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1)")? {
+        return Ok("codex".into());
+    }
+    if has("SELECT EXISTS(SELECT 1 FROM antigravity_sessions WHERE id=?1)")? {
+        return Ok("antigravity".into());
+    }
+    if has("SELECT EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?1)")? {
+        return Ok("cursor".into());
+    }
+    let other: Option<String> = c.query_row("SELECT provider FROM other_chat_providers WHERE id=?1", [row], |r| r.get(0)).optional()?;
+    Ok(other.unwrap_or_else(|| "claude".into()))
+}
+
+/// A recorded provider name as one this build knows, or `UNKNOWN_PROVIDER`.
+pub(crate) fn known_provider(name: &str) -> &'static str {
+    match name {
+        "claude" => "claude",
+        "codex" => "codex",
+        "antigravity" => "antigravity",
+        "cursor" => "cursor",
+        "mock" => "mock",
+        _ => UNKNOWN_PROVIDER,
+    }
+}
+
+/// The provider a chat row runs on, as `open_session_inner` picks it (`recorded_provider`, as a name this build knows).
+/// Every door that reports a chat's provider reads it here or in `recorded_provider`, so none can answer "claude" for a
+/// chat the opener runs on another provider. A provider this build does not run, or a database that cannot say, is
+/// `UNKNOWN_PROVIDER`: the opener refuses such a chat.
 pub(crate) fn row_provider(c: &Connection, row: &str) -> &'static str {
-    let has = |sql: &str| c.query_row(sql, [row], |r| r.get::<_, bool>(0)).unwrap_or(false);
-    if has("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1)") {
-        return "codex";
+    recorded_provider(c, row).map_or(UNKNOWN_PROVIDER, |name| known_provider(&name))
+}
+
+/// The provider of a chat named by its row id or by a provider's own id (a Codex thread, an Antigravity ACP id, a
+/// Cursor CLI id); `None` when the database knows no such chat. An Assistant session that has no chat row says it
+/// itself (`assistant_sessions.provider`). The one door for code that holds an id of either kind: it cannot answer
+/// "claude" for an Antigravity or Cursor chat the way a two-way test on `codex_sessions` does.
+pub(crate) fn chat_provider(c: &Connection, id: &str) -> Option<&'static str> {
+    let (row, _, _) = row_id(c, id).ok().flatten()?;
+    let own: Option<String> = c.query_row("SELECT provider FROM assistant_sessions WHERE id=?1", [&row], |r| r.get(0)).optional().ok().flatten();
+    let in_chats: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1)", [&row], |r| r.get(0)).unwrap_or(false);
+    if in_chats {
+        return Some(row_provider(c, &row));
     }
-    if has("SELECT EXISTS(SELECT 1 FROM antigravity_sessions WHERE id=?1)") {
-        return "antigravity";
-    }
-    if has("SELECT EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?1)") {
-        return "cursor";
-    }
-    match c.query_row("SELECT provider FROM other_chat_providers WHERE id=?1", [row], |r| r.get::<_, String>(0)).optional().ok().flatten().as_deref() {
-        Some("antigravity") => "antigravity",
-        Some("cursor") => "cursor",
-        Some("mock") => "mock",
+    Some(provider_named(own.as_deref().unwrap_or("")))
+}
+
+/// A provider name PPM stored beside a chat (`assistant_sessions.provider`), as the name of one of the providers a chat runs on.
+pub(crate) fn provider_named(name: &str) -> &'static str {
+    match name {
+        "codex" => "codex",
+        "antigravity" => "antigravity",
+        "cursor" => "cursor",
+        "mock" => "mock",
         _ => "claude",
     }
 }
 
 /// The row id a session is known by here: its own, or the one whose Codex/Antigravity/Cursor provider id it names.
 fn row_id(c: &Connection, id: &str) -> rusqlite::Result<Option<(String, bool, String)>> {
-    if let Some(found) = c
+    if let Some((row, project)) = c
         .query_row(
-            "SELECT s.id, c.id IS NOT NULL, coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)
+            "SELECT s.id, coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)
          FROM chat_sessions s
          LEFT JOIN codex_sessions c ON c.id=s.id
          LEFT JOIN antigravity_sessions a ON a.id=s.id
@@ -114,11 +160,12 @@ fn row_id(c: &Connection, id: &str) -> rusqlite::Result<Option<(String, bool, St
          WHERE s.id=?1 OR c.thread_id=?1 OR a.acp_id=?1 OR u.cli_id=?1
          LIMIT 1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .optional()?
     {
-        return Ok(Some(found));
+        let codex = row_provider(c, &row) == "codex";
+        return Ok(Some((row, codex, project)));
     }
     c.query_row(
         "SELECT id, provider='codex', '__assistant__' FROM assistant_sessions WHERE id=?1 LIMIT 1",
@@ -937,7 +984,7 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
         let old: Vec<(String, String)> = {
             let mut st = c.prepare(
                 "SELECT s.id, coalesce(x.thread_id,s.id), julianday('now') - julianday(s.created) FROM chat_sessions s LEFT JOIN codex_sessions x ON x.id=s.id
-                 WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND ?2=CASE WHEN x.id IS NULL THEN 'claude' ELSE 'codex' END
+                 WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1
                    AND NOT EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id IN (s.id, x.thread_id))
                    AND NOT EXISTS(SELECT 1 FROM chat_branches b WHERE b.parent=s.id OR b.parent=x.thread_id)
                    AND NOT EXISTS(SELECT 1 FROM manager_chats m WHERE m.session_id IN (s.id, x.thread_id))
@@ -945,9 +992,11 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
                    AND NOT EXISTS(SELECT 1 FROM assistant_main am WHERE am.session_id IN (s.id, x.thread_id))",
             )?;
             let rows = st
-                .query_map(params![name, provider], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<f64>>(2)?)))?
+                .query_map(params![name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<f64>>(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
                 .into_iter()
+                // The provider a chat runs on is `row_provider`'s to say, not a two-way guess in the query.
+                .filter(|(row, _, _)| row_provider(c, row) == provider)
                 // The reference ages a chat by when its conversation file last changed; a chat with no file yet by its creation.
                 .filter(|(row, shown, since_created)| {
                     let modified = super::transcript_of(&path, shown)
@@ -1294,5 +1343,81 @@ mod internal_door_tests {
         for id in f.internal() {
             assert!(!out.contains(id), "{out}");
         }
+    }
+}
+
+#[cfg(test)]
+mod provider_door_tests {
+    use super::*;
+
+    fn db() -> (tempfile::TempDir, crate::storage::Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo','/tmp/demo',0)", []).unwrap();
+        (dir, db)
+    }
+
+    fn chat(db: &Connection, id: &str, provider: &str) {
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,?,?,'2026-01-01T00:00:00Z')", [id, "demo", "t"]).unwrap();
+        crate::schedules::record_provider(db, id, provider).unwrap();
+    }
+
+    /// An Antigravity or Cursor chat is never "claude": by its row id and by the provider's own id alike (ppm/70).
+    #[test]
+    fn chat_provider_names_every_provider_by_row_or_by_its_own_id() {
+        let (_d, db) = db();
+        for p in ["claude", "codex", "antigravity", "cursor", "mock"] {
+            chat(&db, &format!("row-{p}"), p);
+            assert_eq!(chat_provider(&db, &format!("row-{p}")), Some(provider_named(p)), "{p}");
+        }
+        db.execute("UPDATE codex_sessions SET thread_id='thr-1' WHERE id='row-codex'", []).unwrap();
+        db.execute("UPDATE antigravity_sessions SET acp_id='acp-1' WHERE id='row-antigravity'", []).unwrap();
+        db.execute("UPDATE cursor_sessions SET cli_id='cur-1' WHERE id='row-cursor'", []).unwrap();
+        assert_eq!(chat_provider(&db, "thr-1"), Some("codex"));
+        assert_eq!(chat_provider(&db, "acp-1"), Some("antigravity"));
+        assert_eq!(chat_provider(&db, "cur-1"), Some("cursor"));
+        assert_eq!(chat_provider(&db, "nobody"), None);
+    }
+
+    /// `record_provider` writes what `row_provider` reads back, for every provider a chat can be created on.
+    #[test]
+    fn record_provider_round_trips_through_row_provider() {
+        let (_d, db) = db();
+        for p in ["claude", "codex", "antigravity", "cursor", "mock"] {
+            chat(&db, &format!("rt-{p}"), p);
+            assert_eq!(row_provider(&db, &format!("rt-{p}")), p);
+        }
+    }
+
+    /// A manager chat is Claude's alone; an Antigravity chat is named as such, so the check can refuse it.
+    #[test]
+    fn manager_facts_report_the_real_provider() {
+        let (_d, db) = db();
+        chat(&db, "m-ag", "antigravity");
+        chat(&db, "m-cl", "claude");
+        assert_eq!(crate::assistant::managers::manager_chat_facts(&db, "m-ag").unwrap().unwrap().1, "antigravity");
+        assert_eq!(crate::assistant::managers::manager_chat_facts(&db, "m-cl").unwrap().unwrap().1, "claude");
+    }
+
+    /// A provider name this build does not run is reported as recorded and dispatched as unknown, never as Claude;
+    /// a database that cannot say is an error for `recorded_provider` and unknown for `row_provider`.
+    #[test]
+    fn an_unknown_provider_is_never_claude() {
+        let (_d, db) = db();
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('g1','demo','t','2026-01-01T00:00:00Z')", []).unwrap();
+        db.execute("INSERT INTO other_chat_providers(id,provider) VALUES('g1','gemini')", []).unwrap();
+        assert_eq!(recorded_provider(&db, "g1").unwrap(), "gemini");
+        assert_eq!(row_provider(&db, "g1"), UNKNOWN_PROVIDER);
+        assert_eq!(chat_provider(&db, "g1"), Some(UNKNOWN_PROVIDER));
+        db.execute_batch("DROP TABLE other_chat_providers;").unwrap();
+        assert!(recorded_provider(&db, "g1").is_err());
+        assert_eq!(row_provider(&db, "g1"), UNKNOWN_PROVIDER);
+    }
+
+    /// The Assistant's digest ask names a Cursor sender as Cursor, not as Claude.
+    #[test]
+    fn digest_ask_blocks_name_a_cursor_sender() {
+        let out = crate::assistant::forward_blocks::encode_digest_ask_blocks("hi", "s1", "cursor", "t", 0);
+        assert!(out.contains("another AI (cursor, session s1)"), "{out}");
     }
 }

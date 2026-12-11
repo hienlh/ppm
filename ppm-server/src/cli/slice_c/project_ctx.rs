@@ -300,9 +300,6 @@ pub(crate) fn resolve_chat_target(
     if let Some(db) = open_db_readonly_if_present(ctx)? {
         let has_chat = table_exists(&db, "chat_sessions")?;
         let has_codex = table_exists(&db, "codex_sessions")?;
-        let has_ag = table_exists(&db, "antigravity_sessions")?;
-        let has_cursor = table_exists(&db, "cursor_sessions")?;
-        let has_other = table_exists(&db, "other_chat_providers")?;
         let has_meta = table_exists(&db, "session_metadata")?;
 
         // 1. Exact lookup first (canonical id or provider alias).
@@ -448,48 +445,9 @@ pub(crate) fn resolve_chat_target(
             }
         }
 
-        // Determine provider_id if not yet populated.
+        // Determine provider_id if not yet populated: `row_provider` is the one door that reads it from the tables.
         if provider_id.is_none() {
-            if has_codex
-                && db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",
-                        [&id],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .unwrap_or(false)
-            {
-                provider_id = Some("codex".into());
-            } else if has_ag
-                && db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM antigravity_sessions WHERE id=?1 OR acp_id=?1)",
-                        [&id],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .unwrap_or(false)
-            {
-                provider_id = Some("antigravity".into());
-            } else if has_cursor
-                && db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?1 OR cli_id=?1)",
-                        [&id],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .unwrap_or(false)
-            {
-                provider_id = Some("cursor".into());
-            } else if has_other {
-                provider_id = db
-                    .query_row(
-                        "SELECT provider FROM other_chat_providers WHERE id=?1",
-                        [&id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()
-                    .unwrap_or(None);
-            }
+            provider_id = crate::basic::sessions::chat_provider(&db, &id).map(str::to_owned);
         }
     }
 

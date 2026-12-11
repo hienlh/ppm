@@ -225,11 +225,16 @@ impl TranscriptConfig {
         if self.config.is_empty() { Value::Null } else { Value::Object(self.config) }
     }
 }
+/// A chat's messages as its own provider reads them (TS `getMessages`): Codex's rollout, Antigravity's and Cursor's stores, else Claude's transcript.
 pub(crate) fn load_project_messages(s: &Server, path: &str, id: &str, provider_id: &str) -> Result<Vec<Value>, api::Failure> {
-    if provider_id == "codex" {
-        super::rollout::read(s, path, id)
-    } else {
-        transcript(s, path, id)
+    match provider_id {
+        "codex" => super::rollout::read(s, path, id),
+        "antigravity" => {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).map_err(|e| api::Failure(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            crate::antigravity::history::load_history(&db, &s.home, id)
+        }
+        "cursor" => crate::cursor::load_history(id, Some(path)),
+        _ => transcript(s, path, id),
     }
 }
 
@@ -246,8 +251,8 @@ pub(crate) fn page_messages(all: &[Value], limit: usize, before: Option<usize>) 
     (start, total, &all[start..end])
 }
 
-pub(crate) fn last_assistant(s:&Server,path:&str,id:&str,codex:bool)->Result<Value,api::Failure>{
-    let messages=if codex { super::rollout::read(s,path,id)? } else { transcript(s,path,id)? };
+pub(crate) fn last_assistant(s:&Server,path:&str,id:&str,provider:&str)->Result<Value,api::Failure>{
+    let messages=load_project_messages(s,path,id,provider)?;
     Ok(messages.into_iter().rev().find(|m|m["role"]=="assistant" && m["content"].as_str().is_some_and(|text|!text.is_empty())).map(|m|m["content"].clone()).unwrap_or(Value::Null))
 }
 async fn read(
@@ -261,10 +266,13 @@ async fn read(
         // versions the chat by what it resolved to; the provider rows below only say which provider reads it, by whether any
         // row of this project names it (a renamed chat has two: the one renamed to it and its own).
         let live=crate::basic::sessions::resolve_live_id(db,&id)?;
-        let named=|sql:&str|->rusqlite::Result<bool>{db.query_row(sql,rusqlite::params![project,live],|r|r.get(0))};
-        let codex_row=named("SELECT EXISTS(SELECT 1 FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND (c.id=?2 OR c.thread_id=?2))")?;
-        let ag_row=named("SELECT EXISTS(SELECT 1 FROM antigravity_sessions a JOIN chat_sessions s ON s.id=a.id WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND (a.id=?2 OR a.acp_id=?2))")?;
-        let cur_row=named("SELECT EXISTS(SELECT 1 FROM cursor_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND (c.id=?2 OR c.cli_id=?2))")?;
+        // The provider of every row of this project that names the chat, by its own id or by its provider's id.
+        let kinds:Vec<&str>={
+            let mut st=db.prepare("SELECT s.id FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN antigravity_sessions a ON a.id=s.id LEFT JOIN cursor_sessions u ON u.id=s.id WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND (s.id=?2 OR c.thread_id=?2 OR a.acp_id=?2 OR u.cli_id=?2)")?;
+            let rows=st.query_map(rusqlite::params![project,live],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.iter().map(|row|crate::basic::sessions::row_provider(db,row)).collect()
+        };
+        let (codex_row,ag_row,cur_row)=(kinds.contains(&"codex"),kinds.contains(&"antigravity"),kinds.contains(&"cursor"));
         let assistant_codex = project == crate::assistant::sessions::PROJECT
             && db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE id IN (?1,?2) AND provider='codex')",

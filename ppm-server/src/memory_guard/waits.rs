@@ -452,37 +452,18 @@ pub async fn call_memory_wait_tool(
 ) -> Result<Value, api::Failure> {
     let sess_lookup = session.clone();
     let (canonical_session, provider_id) = api::db(s.clone(), move |db| {
-        if let Some(tid) = db
+        // The chat's own provider (`row_provider`); a Codex chat goes by its thread id, every other by the id it was asked for.
+        let provider = crate::basic::sessions::chat_provider(db, &sess_lookup).unwrap_or("claude");
+        let canonical = db
             .query_row(
                 "SELECT coalesce(thread_id, id) FROM codex_sessions WHERE id=?1 OR thread_id=?1",
                 [&sess_lookup],
                 |r| r.get::<_, String>(0),
             )
             .optional()?
-        {
-            return Ok((tid, "codex".to_owned()));
-        }
-        let is_ag: bool = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM antigravity_sessions WHERE id=?1 OR acp_id=?1)",
-                [&sess_lookup],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if is_ag {
-            return Ok((sess_lookup, "antigravity".to_owned()));
-        }
-        let is_cursor: bool = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?1 OR cli_id=?1)",
-                [&sess_lookup],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if is_cursor {
-            return Ok((sess_lookup, "cursor".to_owned()));
-        }
-        Ok((sess_lookup, "claude".to_owned()))
+            .filter(|_| provider == "codex") // provider-lint: allow(a Codex chat goes by its thread id, any other provider by the id it was asked for; the provider itself comes from row_provider)
+            .unwrap_or(sess_lookup);
+        Ok((canonical, provider.to_owned()))
     })
     .await?;
 

@@ -544,7 +544,7 @@ async fn internal_chats_open_only_through_the_folder_opener() {
     assert!(server.chats.handle(&format!("{internal}/{sid}")).is_none());
     // Neither a project nor the Assistant owns it.
     assert!(open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.is_err());
-    assert!(open_assistant(server.clone(), sid.clone(), false).await.is_err());
+    assert!(open_assistant(server.clone(), sid.clone(), "claude").await.is_err());
     // The folder opener refuses a project's chat, and opens the internal one.
     let project_chat = new_chat(&server);
     assert!(open_in_folder(server.clone(), project_chat, OpenPolicy::Folder(loose.clone()), "x".into()).await.is_err());
@@ -1103,4 +1103,27 @@ fn only_a_purposeful_host_end_after_the_answer_is_quiet() {
     assert!(ends_without_error(true, false, true));
     assert!(!ends_without_error(true, false, false), "mid-answer: the turn was cut");
     assert!(!ends_without_error(false, true, true), "a crash or a hang is a failure");
+}
+
+/// A chat recorded on a provider this build does not run (the TS import keeps such a name as it found it) is refused,
+/// as TS finds no registered provider of that name, and never opened as a Claude chat under that id (ppm/70).
+#[tokio::test]
+async fn a_chat_on_a_provider_this_build_does_not_run_is_refused_never_opened_as_claude() {
+    let st = setup(json!([]));
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?1,'gemini')", [&sid]).unwrap();
+    }
+    let refused = |r: Result<Handle, api::Failure>| match r {
+        Ok(_) => panic!("opened a gemini chat"),
+        Err(e) => e.1,
+    };
+    for policy in [OpenPolicy::Any, OpenPolicy::ExistingProject { allow_design: false }] {
+        let why = refused(open_session(server.clone(), "demo".into(), sid.clone(), Provider::Claude, policy).await);
+        assert_eq!(why, "Chat transport for provider \"gemini\" is unavailable");
+    }
+    assert!(open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.is_err());
+    assert!(server.chats.handle(&format!("demo/{sid}")).is_none());
 }

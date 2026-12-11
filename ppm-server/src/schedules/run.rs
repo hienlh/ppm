@@ -187,6 +187,7 @@ async fn session_for(
     api::db(s.clone(), move |db| {
         let id = schedule["id"].as_i64().unwrap_or(0);
         let provider = schedule["provider_id"].as_str().unwrap_or("claude");
+        // provider-lint: allow(the schedule's own `provider_id` column, never a chat lookup; only Codex names its session at thread/start, so its id is saved after drive_codex returns — TS scheduler-runner.ts passes schedule.provider_id through to chatService unchanged)
         let codex = provider == "codex";
         let path = schedule["project_path"].as_str().unwrap_or("");
         let key = super::view::folder_key(path);

@@ -203,13 +203,7 @@ pub(super) fn resolve_chat_session(
                     nullif((SELECT title FROM session_titles WHERE session_id = s.id), ''),
                     nullif(s.title, '')
                 ),
-                CASE
-                    WHEN c.id IS NOT NULL THEN 'codex'
-                    WHEN ag.id IS NOT NULL THEN 'antigravity'
-                    WHEN cur.id IS NOT NULL THEN 'cursor'
-                    WHEN o.provider IS NOT NULL AND o.provider <> '' THEN o.provider
-                    ELSE 'claude'
-                END,
+                s.id,
                 EXISTS(
                     SELECT 1 FROM session_designs d
                     WHERE d.session_id = s.id
@@ -220,7 +214,6 @@ pub(super) fn resolve_chat_session(
          LEFT JOIN codex_sessions c ON c.id = s.id
          LEFT JOIN antigravity_sessions ag ON ag.id = s.id
          LEFT JOIN cursor_sessions cur ON cur.id = s.id
-         LEFT JOIN other_chat_providers o ON o.id = s.id
          WHERE s.id = ?1 OR c.thread_id = ?1 OR ag.acp_id = ?1 OR cur.cli_id = ?1
          LIMIT 1",
         [id],
@@ -231,7 +224,7 @@ pub(super) fn resolve_chat_session(
                 project: r.get(2)?,
                 project_path: r.get(3)?,
                 title: r.get(4)?,
-                provider_id: r.get(5)?,
+                provider_id: crate::basic::sessions::recorded_provider(db, &r.get::<_, String>(5)?)?,
                 is_design: r.get(6)?,
             })
         },
