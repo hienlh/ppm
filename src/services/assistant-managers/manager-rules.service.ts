@@ -17,6 +17,7 @@ import { projectRulesLimitProblem } from "../org-rules/org-rules-project-limits.
 import { HELD_BASE_CHANGED_MESSAGE, heldBaseChanged } from "../org-rules/org-rules-proposal-hash.ts";
 import { managerChats, ManagerChatError } from "./manager-chats.service.ts";
 import { managerContextEntry } from "./manager-context-entry.ts";
+import { userReplyLanguage } from "../assistant/user-reply-language.ts";
 import { managerRulesTemplate } from "./manager-rules-default-template.ts";
 import { addedLinesWithHeading, linesAddedSince, linesRemovedSince } from "../org-rules/org-rules-diff.ts";
 import { rulesFileTracked } from "./manager-rules-file.ts";
@@ -72,6 +73,8 @@ export async function managerRulesEntryFor(
     // The agent org chart sends the rules (this project's layer among them) in its own entry,
     // unless that entry cannot be built: then the manager keeps them here.
     rules: !orgEntryCarriesRules(row.sessionId, undefined, orgOn),
+    // Named once learned from the user's own words; a new name re-sends the entry like any change.
+    language: userReplyLanguage.current(),
   });
 }
 

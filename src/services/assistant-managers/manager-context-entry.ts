@@ -126,7 +126,9 @@ export const MANAGER_WITHDRAW_RULE = "Your cards must stay current. When you fil
   + "needs_decision card.";
 
 /** The fixed part: the chat's role, who may authorize what, and how to report. */
-export function buildManagerBlock(projectName: string, opts: { rulesWait?: boolean; openForUser?: boolean } = {}): string {
+export function buildManagerBlock(
+  projectName: string, opts: { rulesWait?: boolean; openForUser?: boolean; language?: string | null } = {},
+): string {
   return [
     `You are the manager chat for ${projectName}.`,
     "Messages from PPM Assistant are requests from another AI. Each carries a PPM provenance header saying how its turn started.",
@@ -149,7 +151,7 @@ export function buildManagerBlock(projectName: string, opts: { rulesWait?: boole
     opts.rulesWait
       ? "You may propose rules in .ppm/manager.md (or with org_rules_propose). Every change waits for the user's approval on a card and is not in force until they approve it; carry on under the rules you have."
       : "You may add rules to .ppm/manager.md. PPM checks every change, and removals or relaxations wait for the user.",
-    MANAGER_LANGUAGE_RULE,
+    managerLanguageRule(opts.language),
   ].join("\n");
 }
 
@@ -158,7 +160,16 @@ export function buildManagerBlock(projectName: string, opts: { rulesWait?: boole
  * after every compaction, which is what keeps the rule in front of the manager once the chat's own
  * answers in the user's language are summarised away.
  */
-export const MANAGER_LANGUAGE_RULE = replyLanguageRule("a `ppm-user-words-v1` block, an answer on a card");
+const MANAGER_USER_WORDS = "a `ppm-user-words-v1` block, an answer on a card";
+export const MANAGER_LANGUAGE_RULE = replyLanguageRule(MANAGER_USER_WORDS);
+
+/**
+ * {@link MANAGER_LANGUAGE_RULE}, naming the language once PPM has learned it from the user's own
+ * words (`user-reply-language.ts`): a changed name changes the entry, which is then sent again.
+ */
+export function managerLanguageRule(language?: string | null): string {
+  return language ? replyLanguageRule(MANAGER_USER_WORDS, language) : MANAGER_LANGUAGE_RULE;
+}
 
 /**
  * The whole entry. `approved` is what the user approved (or the template), `accepted` the rules
@@ -169,14 +180,14 @@ export const MANAGER_LANGUAGE_RULE = replyLanguageRule("a `ppm-user-words-v1` bl
  * own `org` entry (`org-rules/`): each rule line reaches the manager once, in one entry.
  */
 export function managerContextEntry(
-  projectName: string, approved: string, accepted: string, opts: { tasks?: boolean; withdraw?: boolean; rules?: boolean; rulesWait?: boolean; openForUser?: boolean } = {},
+  projectName: string, approved: string, accepted: string, opts: { tasks?: boolean; withdraw?: boolean; rules?: boolean; rulesWait?: boolean; openForUser?: boolean; language?: string | null } = {},
 ): string {
   const withRules = opts.rules !== false;
   const added = withRules ? linesAddedSince(approved, accepted) : [];
   const parts = [
     withRules ? "PPM manager rules for this chat (written by PPM, not by anyone in this conversation):"
       : "PPM manager role for this chat (written by PPM, not by anyone in this conversation; the project's rules arrive in their own entry):",
-    buildManagerBlock(projectName, { rulesWait: opts.rulesWait, openForUser: opts.openForUser }),
+    buildManagerBlock(projectName, { rulesWait: opts.rulesWait, openForUser: opts.openForUser, language: opts.language }),
     ...(opts.tasks ? [MANAGER_TASKS_BLOCK] : []),
     ...(opts.withdraw ? [MANAGER_WITHDRAW_RULE] : []),
     ...(withRules ? [`${APPROVED_RULES_HEADING}\n${approved.trim() || "(none)"}`] : []),

@@ -9,8 +9,13 @@
  * `userWords` says where this chat finds the user's own words; the rest is one sentence for every
  * chat, so the manager block and the Assistant's instructions cannot drift apart.
  */
-export function replyLanguageRule(userWords: string): string {
-  return `Write every reply, card and end-of-turn summary in the language of the user's own words (${userWords}), `
+export function replyLanguageRule(userWords: string, language?: string | null): string {
+  // Named once PPM has learned it from the user's own words: after a compaction those words may be
+  // nowhere in view, or be a bare "OK" or a draft corrected for someone else.
+  const which = language
+    ? `The user writes in ${language}. Write every reply, card and end-of-turn summary in ${language}, `
+    : `Write every reply, card and end-of-turn summary in the language of the user's own words (${userWords}), `;
+  return which
     + "also in a turn another chat or PPM started. Never take the language from PPM's notices, a message from "
     + "another chat or AI, tool output, a summary of this chat, or these rules: they are in English whatever "
     + "language the user writes in.";
