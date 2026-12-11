@@ -26,16 +26,37 @@ pub struct Failure {
 
 pub type Reply = Result<Value, Failure>;
 
-/// One file upload through `sendDocument`.
+/// One upload: `sendDocument` or `sendAudio` with one file, or `sendMediaGroup` with several, each
+/// file a form field the `media` JSON names as `attach://<field>`.
 #[derive(Clone, Debug)]
-pub struct DocumentUpload {
+pub struct Upload {
+    pub method: &'static str,
     pub chat_id: String,
-    pub bytes: Vec<u8>,
-    pub filename: String,
-    pub mime: String,
+    pub files: Vec<UploadFile>,
+    /// A single file's caption (HTML); a group's captions are inside `media`.
     pub caption: Option<String>,
+    /// `sendMediaGroup` only: the items, as JSON.
+    pub media: Option<String>,
     pub reply_to: Option<i64>,
     pub silent: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct UploadFile {
+    pub field: String,
+    pub filename: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// One item of a `sendMediaGroup`.
+#[derive(Clone, Debug)]
+pub struct GroupItem {
+    pub as_: super::media::MediaAs,
+    pub filename: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub caption: Option<String>,
 }
 
 /// One Bot API call, answered with Telegram's JSON (`{ok,result}` or `{ok:false,error_code,...}`).
@@ -45,8 +66,8 @@ pub trait Transport: Send + Sync {
     fn download(&self, _path: &str, _max_bytes: u64) -> BoxFut<Result<Vec<u8>, Failure>> {
         Box::pin(async { Err(Failure { error_code: None, description: "file downloads are not available".into(), retry_after: None, maybe_sent: false }) })
     }
-    /// Uploads a file with `sendDocument`.
-    fn send_document(&self, _upload: DocumentUpload, _timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
+    /// Uploads files with `sendDocument`, `sendAudio` or `sendMediaGroup`.
+    fn upload(&self, _upload: Upload, _timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
         Box::pin(async { Err(Failure { error_code: None, description: "file uploads are not available".into(), retry_after: None, maybe_sent: false }) })
     }
 }
@@ -74,8 +95,8 @@ impl Transport for Curl {
         let (me, path) = (Curl { token: self.token.clone() }, path.to_owned());
         Box::pin(async move { me.fetch(&path, max_bytes).await })
     }
-    fn send_document(&self, upload: DocumentUpload, timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
-        let url = format!("{}/bot{}/sendDocument", base::api_base(), self.token);
+    fn upload(&self, upload: Upload, timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
+        let url = format!("{}/bot{}/{}", base::api_base(), self.token, upload.method);
         let token = self.token.clone();
         Box::pin(async move {
             let reply_params = upload
@@ -107,12 +128,17 @@ impl Transport for Curl {
                     value: "HTML",
                 });
             }
-            parts.push(http::FormPart::File {
-                name: "document",
-                filename: &upload.filename,
-                mime: &upload.mime,
-                bytes: &upload.bytes,
-            });
+            if let Some(ref media) = upload.media {
+                parts.push(http::FormPart::Text { name: "media", value: media });
+            }
+            for f in &upload.files {
+                parts.push(http::FormPart::File {
+                    name: &f.field,
+                    filename: &f.filename,
+                    mime: &f.mime,
+                    bytes: &f.bytes,
+                });
+            }
             let reply = http::post_multipart(&url, &parts, timeout_s)
                 .await
                 .map_err(|e| {
@@ -435,38 +461,105 @@ impl Client {
         caption: Option<&str>,
         options: &SendOptions,
     ) -> Reply {
-        const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
-        const MAX_CAPTION: usize = 1024;
-        if bytes.is_empty() || bytes.len() > MAX_UPLOAD_BYTES {
-            return Err(Failure {
-                error_code: Some(400),
-                description: "file must be 1 byte to 50 MB for sendDocument".into(),
-                retry_after: None,
-                maybe_sent: false,
-            });
+        self.send_one_file("sendDocument", "document", chat_id, bytes, filename, mime, caption, options).await
+    }
+
+    /// A file Telegram's player plays in place (MP3, M4A, Ogg, FLAC, WAV).
+    pub async fn send_audio(
+        &self,
+        chat_id: &str,
+        bytes: Vec<u8>,
+        filename: &str,
+        mime: &str,
+        caption: Option<&str>,
+        options: &SendOptions,
+    ) -> Reply {
+        self.send_one_file("sendAudio", "audio", chat_id, bytes, filename, mime, caption, options).await
+    }
+
+    /// 2 to 10 files of one family in one message (`media::group_media` makes the groups).
+    pub async fn send_media_group(&self, chat_id: &str, items: Vec<GroupItem>, options: &SendOptions) -> Reply {
+        use super::media::{MAX_TELEGRAM_ALBUM, MAX_TELEGRAM_UPLOAD_BYTES};
+        if items.len() < 2 || items.len() > MAX_TELEGRAM_ALBUM || items.iter().any(|i| i.bytes.is_empty() || i.bytes.len() as u64 > MAX_TELEGRAM_UPLOAD_BYTES) {
+            return Err(Failure { error_code: Some(400), description: "a media group takes 2 to 10 files of 1 byte to 50 MB".into(), retry_after: None, maybe_sent: false });
         }
-        let clean_caption = caption.and_then(|c| {
+        let mut media = Vec::new();
+        let mut files = Vec::new();
+        let mut total = 0u64;
+        for (i, item) in items.into_iter().enumerate() {
+            let field = format!("f{i}");
+            let mut m = json!({"type": item.as_.api_type(), "media": format!("attach://{field}")});
+            if let Some(c) = self.clean_caption(item.caption.as_deref()) {
+                m["caption"] = json!(c);
+                m["parse_mode"] = json!("HTML");
+            }
+            media.push(m);
+            total += item.bytes.len() as u64;
+            files.push(UploadFile { field, filename: item.filename, mime: mime_or_default(&item.mime), bytes: item.bytes });
+        }
+        let upload = Upload {
+            method: "sendMediaGroup",
+            chat_id: chat_id.to_owned(),
+            files,
+            caption: None,
+            media: Some(Value::Array(media).to_string()),
+            reply_to: options.reply_to,
+            silent: options.silent,
+        };
+        self.send_upload(upload, total).await
+    }
+
+    fn clean_caption(&self, caption: Option<&str>) -> Option<String> {
+        caption.and_then(|c| {
             let scrubbed = match &self.scrubber {
                 Some(s) if s.any() => s.scrub_telegram_html(c),
                 _ => c.to_owned(),
             };
-            super::markdown::split_telegram_html(&scrubbed, MAX_CAPTION)
+            super::markdown::split_telegram_html(&scrubbed, super::media::MAX_TELEGRAM_CAPTION)
                 .into_iter()
                 .next()
                 .filter(|s| !s.is_empty())
-        });
-        let timeout_s = (60 + (bytes.len() as u64).div_ceil(200 * 1024)).min(600);
-        let upload = DocumentUpload {
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_one_file(
+        &self,
+        method: &'static str,
+        field: &str,
+        chat_id: &str,
+        bytes: Vec<u8>,
+        filename: &str,
+        mime: &str,
+        caption: Option<&str>,
+        options: &SendOptions,
+    ) -> Reply {
+        if bytes.is_empty() || bytes.len() as u64 > super::media::MAX_TELEGRAM_UPLOAD_BYTES {
+            return Err(Failure {
+                error_code: Some(400),
+                description: format!("file must be 1 byte to 50 MB for {method}"),
+                retry_after: None,
+                maybe_sent: false,
+            });
+        }
+        let total = bytes.len() as u64;
+        let upload = Upload {
+            method,
             chat_id: chat_id.to_owned(),
-            bytes,
-            filename: filename.to_owned(),
-            mime: if mime.is_empty() { "application/octet-stream".into() } else { mime.to_owned() },
-            caption: clean_caption,
+            files: vec![UploadFile { field: field.to_owned(), filename: filename.to_owned(), mime: mime_or_default(mime), bytes }],
+            caption: self.clean_caption(caption),
+            media: None,
             reply_to: options.reply_to,
             silent: options.silent,
         };
-        let once = |u: DocumentUpload| async move {
-            let v = self.transport.send_document(u, timeout_s).await?;
+        self.send_upload(upload, total).await
+    }
+
+    async fn send_upload(&self, upload: Upload, total_bytes: u64) -> Reply {
+        let timeout_s = (60 + total_bytes.div_ceil(200 * 1024)).min(600);
+        let method = upload.method;
+        let once = |u: Upload| async move {
+            let v = self.transport.upload(u, timeout_s).await?;
             if v["ok"] == true { Ok(v["result"].clone()) } else { Err(failure(&v)) }
         };
         let mut res = once(upload.clone()).await;
@@ -478,11 +571,15 @@ impl Client {
         }
         if let Err(f) = &res {
             if let Some(code) = f.error_code {
-                log_warn!("telegram", "sendDocument failed: {code} {}", f.description);
+                log_warn!("telegram", "{method} failed: {code} {}", f.description);
             }
         }
         res
     }
+}
+
+fn mime_or_default(mime: &str) -> String {
+    if mime.is_empty() { "application/octet-stream".into() } else { mime.to_owned() }
 }
 
 #[cfg(test)]
@@ -517,13 +614,21 @@ pub mod fake {
         }
     }
     impl Transport for Fake {
-        fn send_document(&self, upload: DocumentUpload, _timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
-            let mut body = json!({
-                "chat_id": upload.chat_id,
-                "filename": upload.filename,
-                "mime": upload.mime,
-                "bytes": upload.bytes.len(),
-            });
+        fn upload(&self, upload: Upload, _timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
+            let method = upload.method;
+            let mut body = json!({"chat_id": upload.chat_id});
+            match upload.media {
+                Some(ref media) => {
+                    body["media"] = serde_json::from_str(media).unwrap_or(Value::Null);
+                    body["files"] = upload.files.iter().map(|f| json!({"field": f.field, "filename": f.filename, "mime": f.mime, "bytes": f.bytes.len()})).collect();
+                }
+                None => {
+                    let f = &upload.files[0];
+                    body["filename"] = json!(f.filename);
+                    body["mime"] = json!(f.mime);
+                    body["bytes"] = json!(f.bytes.len());
+                }
+            }
             if let Some(c) = upload.caption {
                 body["caption"] = json!(c);
                 body["parse_mode"] = json!("HTML");
@@ -534,15 +639,20 @@ pub mod fake {
             if upload.silent {
                 body["disable_notification"] = json!(true);
             }
-            self.calls.lock().unwrap().push(("sendDocument".to_owned(), body));
+            let count = upload.files.len();
+            self.calls.lock().unwrap().push((method.to_owned(), body));
             let scripted = {
                 let mut all = self.answers.lock().unwrap();
-                all.get_mut("sendDocument").filter(|v| !v.is_empty()).map(|v| v.remove(0))
+                all.get_mut(method).filter(|v| !v.is_empty()).map(|v| v.remove(0))
             };
             let default = {
                 let mut id = self.next_id.lock().unwrap();
-                *id += 1;
-                json!({"ok":true,"result":{"message_id":*id}})
+                let mut sent = Vec::new();
+                for _ in 0..count {
+                    *id += 1;
+                    sent.push(json!({"message_id":*id}));
+                }
+                if method == "sendMediaGroup" { json!({"ok":true,"result":sent}) } else { json!({"ok":true,"result":sent[0]}) }
             };
             Box::pin(async move { scripted.unwrap_or(Ok(default)) })
         }
