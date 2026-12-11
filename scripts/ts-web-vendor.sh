@@ -51,6 +51,12 @@ present=()
 for p in "${VENDOR_PATHS[@]}"; do
   if git -C "$ts_repo" cat-file -e "$sha:$p" 2>/dev/null; then present+=("$p"); fi
 done
+# With no path left, `git archive` would export the whole repository, and the vendor commit would replace the web
+# with it. A ref with no src/web is not a TS PPM checkout, so stop there.
+if [ ${#present[@]} -eq 0 ] || ! git -C "$ts_repo" cat-file -e "$sha:src/web" 2>/dev/null; then
+  echo "$ts_repo at $short has no src/web: not a TS PPM ref, nothing vendored" >&2
+  exit 1
+fi
 git -C "$ts_repo" archive "$sha" -- "${present[@]}" | tar -x -C "$tmp/tree"
 
 export GIT_INDEX_FILE="$tmp/index"

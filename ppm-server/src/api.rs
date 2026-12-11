@@ -226,6 +226,11 @@ pub async fn setting(State(s): State<Server>, Path(key): Path<String>) -> Reply 
     })
     .await
 }
+/// The first frame of every `/ws/global` socket. It carries the server's version, as `ws/global.ts` does, so a
+/// page left open across an upgrade can tell it runs an older bundle (`src/web/lib/stale-web-version.ts`).
+fn global_ready_frame() -> String {
+    json!({"type":"global_ready","version":crate::ops::upgrade::VERSION}).to_string()
+}
 fn valid_ui_pref(key: &str, v: &Value) -> Option<bool> {
     let valid = match key {
         "wordWrap"
@@ -470,7 +475,7 @@ pub async fn socket(
         let mut agents_tick=tokio::time::interval(std::time::Duration::from_millis(250));
         agents_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut auth_seen:Option<(bool,std::time::Instant)>=None;
-        if ws.send(Message::Text(json!({"type":"global_ready"}).to_string().into())).await.is_err(){return;}
+        if ws.send(Message::Text(global_ready_frame().into())).await.is_err(){return;}
         'socket: loop{tokio::select!{
             _=agents_tick.tick(), if !agents.is_empty() => {
                 // The reference re-checks the socket's token before every push (`tokenStillValid`); a stale one
@@ -709,5 +714,13 @@ mod token_tests {
         assert!(!live.is_empty());
         assert!(live.is(Some("rotated-secret")));
         assert!(!live.is(Some("wrong")));
+    }
+
+    #[test]
+    fn global_ready_names_the_version_the_web_bundle_is_built_from() {
+        let frame: Value = serde_json::from_str(&global_ready_frame()).unwrap();
+        assert_eq!(frame["type"], "global_ready");
+        // vite.config.ts builds `__PPM_WEB_VERSION__` from package.json; `upgrade.rs` tests that it equals the crate's.
+        assert_eq!(frame["version"], env!("CARGO_PKG_VERSION"));
     }
 }
