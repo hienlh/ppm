@@ -14,26 +14,49 @@ const LIMIT:u64=5*1024*1024;
 #[derive(Clone,Debug,PartialEq)]
 pub(crate) enum Source { Bytes(Vec<u8>), Absent, TooLarge }
 
-/// The CLI's hooks for a chat. `hard_limits`: Bypass's one check (`hardLimitHook`), installed last
-/// and only while "Always-ask limits also in Bypass" is on when the CLI starts. A shell call's bracket
-/// (`shell.rs`) starts from the hook that answers its PreToolUse and ends at `capture-shell`.
-pub(crate) fn hooks(bypass:bool,hard_limits:bool)->Value {
+/// The CLI's hooks for a chat, the same in every mode: a chat's mode can change while its CLI runs (`set_permission_mode`)
+/// and the CLI's hooks are fixed when it starts, so each handler asks the mode the CLI is in *per call* (`socket.rs`) and
+/// stands aside when it is not its mode's. The CLI runs the hooks that match a call in parallel:
+///
+/// - `capture-write`: the file-write capture, in every mode.
+/// - `heavy-gate`: Bypass's heavy-command gate; answers `{}` outside Bypass, where the permission hook holds the command.
+/// - `approve-write`: the permission hook; answers `{}` in Bypass.
+/// - `hard-limit`: Bypass's one check (`hardLimitHook`), installed last; answers `{}` outside Bypass and while "Always-ask
+///   limits also in Bypass" is off.
+///
+/// A shell call's bracket (`shell.rs`) starts from the hook that answers its PreToolUse and ends at `capture-shell`.
+pub(crate) fn hooks()->Value {
     let matcher=json!({"matcher":"Write|Edit|MultiEdit|NotebookEdit","hookCallbackIds":["capture-write"]});
     let shell=json!({"matcher":super::shell::SHELL_TOOLS_MATCHER,"hookCallbackIds":[super::shell::END_CALLBACK]});
-    let mut pre=vec![matcher.clone()];
-    if bypass {
-        pre.push(json!({
+    let pre=vec![
+        matcher.clone(),
+        json!({
             "matcher":super::shell::SHELL_TOOLS_MATCHER,
             "hookCallbackIds":["heavy-gate"],
             "timeout":crate::memory_guard::heavy_gate::SHELL_GATE_HOOK_TIMEOUT_SECONDS
-        }));
-        if hard_limits {
-            pre.push(json!({"matcher":".*","hookCallbackIds":["hard-limit"],"timeout":PERMISSION_HOOK_TIMEOUT_SECONDS}));
-        }
-    } else {
-        pre.push(json!({"hookCallbackIds":["approve-write"]}));
-    }
+        }),
+        json!({"hookCallbackIds":["approve-write"]}),
+        json!({"matcher":".*","hookCallbackIds":["hard-limit"],"timeout":PERMISSION_HOOK_TIMEOUT_SECONDS}),
+    ];
     json!({"subtype":"initialize","hooks":{"PreToolUse":pre,"PostToolUse":[shell.clone(),matcher.clone()],"PostToolUseFailure":[shell,matcher]}})
+}
+
+#[cfg(test)]
+mod hooks_tests {
+    use super::*;
+
+    /// A chat's mode changes while its CLI runs, and the hooks are fixed when it starts: every handler is registered whatever
+    /// mode the CLI started in, hard limits last, and each one stands aside by the live mode (`socket.rs`).
+    #[test]
+    fn the_hooks_do_not_depend_on_the_mode_the_cli_started_in() {
+        let init=hooks();
+        let pre=init["hooks"]["PreToolUse"].as_array().unwrap();
+        let ids:Vec<&str>=pre.iter().map(|h|h["hookCallbackIds"][0].as_str().unwrap()).collect();
+        assert_eq!(ids,["capture-write","heavy-gate","approve-write","hard-limit"]);
+        assert_eq!(pre.last().unwrap(),&json!({"matcher":".*","hookCallbackIds":["hard-limit"],"timeout":PERMISSION_HOOK_TIMEOUT_SECONDS}));
+        assert_eq!(pre[1]["timeout"],crate::memory_guard::heavy_gate::SHELL_GATE_HOOK_TIMEOUT_SECONDS);
+        assert_eq!(init,hooks(),"nothing about the chat goes into them, so a kept CLI never differs by its hooks");
+    }
 }
 
 /// A baseline record and a history state for bytes (`recordFrom` / `stateOf`).

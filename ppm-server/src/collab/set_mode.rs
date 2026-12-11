@@ -124,7 +124,7 @@ pub(crate) async fn call(s: Server, project: String, caller: String, args: Value
             }),
             false,
         ),
-        Change::Changed { session_id, from, to, allowed_by, restart, .. } => {
+        Change::Changed { session_id, from, to, allowed_by, restart, live, waiting_for_agent, .. } => {
             let mut out = json!({
                 "ok": true, "session_id": session_id, "provider": target.provider_id, "title": target.title,
                 "project": target.project_name, "from": from, "to": to, "changed": true,
@@ -133,7 +133,9 @@ pub(crate) async fn call(s: Server, project: String, caller: String, args: Value
             if allowed_by == "project" {
                 out["bypass_allowed_for_project"] = json!(true);
             }
-            out["takes_effect"] = json!(if restart == "after-turn" { "next_turn" } else { "next_message" });
+            // `now`, `after_pause`, `after_agent`, `next_message` (nothing was running, or an idle session was restarted) or
+            // `next_turn` (it could not switch live, so the running turn finishes in the old mode).
+            out["takes_effect"] = json!(crate::chat::live_mode::takes_effect_label(restart, live, waiting_for_agent));
             out["message"] = json!(message);
             json_result(&out, false)
         }

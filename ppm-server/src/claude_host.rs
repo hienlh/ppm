@@ -11,6 +11,7 @@
 //! | `control_request` `background_tasks`                  | `query.control backgroundTasks [tool_use_id]`       |
 //! | `control_request` `get_context_usage`                 | `query.control getContextUsage [{…}]`               |
 //! | `control_request` `side_question`                     | `query.control askSideQuestion [question, {history}]` |
+//! | `control_request` `set_permission_mode`               | `query.control setPermissionMode [mode]`            |
 //! | `control_request` `stop_task`                         | `query.control stopTask [task_id]`                  |
 //! | `control_request` `cancel_async_message`              | `query.control cancelAsyncMessage [message_uuid]`   |
 //! | `control_response` (to a `can_use_tool`/`hook_callback`) | `reply` to the host's `call`                     |
@@ -310,6 +311,9 @@ fn control_op(q: &str, request: &Value) -> Option<(&'static str, Value, ReadBack
             json!({"q": q, "method": "backgroundTasks", "args": request.get("tool_use_id").filter(|v| !v.is_null()).into_iter().collect::<Vec<_>>()}),
             backgrounded as ReadBack,
         ),
+        // TS `setLivePermissionMode`: `setPermissionMode(mode)` switches the running CLI, a turn in progress included; it
+        // answers nothing, and a CLI that refuses (a switch to Bypass it was not started allowing) fails the call.
+        "set_permission_mode" => ("query.control", json!({"q": q, "method": "setPermissionMode", "args": [request["mode"]]}), nothing as ReadBack),
         // TS `stopBackgroundTask`: `stopTask(taskId)`, which answers nothing; the CLI reports the task's end itself.
         "stop_task" => ("query.control", json!({"q": q, "method": "stopTask", "args": [request["task_id"]]}), nothing as ReadBack),
         // TS `cancelQueuedMessage`: `cancelAsyncMessage(queueId)`, true only when the CLI had not started reading it.
@@ -587,19 +591,19 @@ mod tests {
 
     #[test]
     fn hooks_keep_rust_s_callback_names_matchers_and_timeouts() {
-        let init = crate::basic::file_changes::capture::hooks(true, true);
+        // The same hooks in every mode: a chat's mode can change while its CLI runs, and the handlers ask the live mode.
+        let init = crate::basic::file_changes::capture::hooks();
         let hooks = host_hooks(&init);
         assert_eq!(hooks["PreToolUse"][0], json!({"matcher": "Write|Edit|MultiEdit|NotebookEdit", "callbacks": ["capture-write"]}));
         assert_eq!(hooks["PreToolUse"][1]["callbacks"], json!(["heavy-gate"]));
         assert!(hooks["PreToolUse"][1]["timeout"].is_u64());
-        assert_eq!(hooks["PreToolUse"][2]["callbacks"], json!(["hard-limit"]));
+        assert_eq!(hooks["PreToolUse"][2], json!({"callbacks": ["approve-write"]}));
+        assert_eq!(hooks["PreToolUse"][3]["callbacks"], json!(["hard-limit"]));
         // TS `buildToolHooks`: PostToolUse runs the shell hook, then the file-write hook.
         assert_eq!(hooks["PostToolUse"][0], json!({"matcher": "Bash|PowerShell", "callbacks": ["capture-shell"]}));
         assert_eq!(hooks["PostToolUse"][1]["callbacks"], json!(["capture-write"]));
         assert_eq!(hooks["PostToolUseFailure"], hooks["PostToolUse"]);
         assert_eq!(hooks["UserPromptSubmit"], json!([{"callbacks": ["prompt-turn"]}]), "TS buildToolHooks: no matcher");
-        let init = crate::basic::file_changes::capture::hooks(false, false);
-        assert_eq!(host_hooks(&init)["PreToolUse"][1], json!({"callbacks": ["approve-write"]}));
     }
 
     #[test]
@@ -624,6 +628,9 @@ mod tests {
         let (_, args, read) = control_op("q", &json!({"subtype": "get_context_usage", "detail": "full"})).unwrap();
         assert_eq!(args["args"], json!([{"detail": "full"}]));
         assert_eq!(read(json!({"value": {"categories": []}})), json!({"categories": []}));
+        let (op, args, read) = control_op("q", &json!({"subtype": "set_permission_mode", "mode": "bypassPermissions"})).unwrap();
+        assert_eq!((op, args["method"].as_str(), &args["args"]), ("query.control", Some("setPermissionMode"), &json!(["bypassPermissions"])));
+        assert_eq!(read(json!({"value": null})), json!({}), "the SDK answers nothing");
         let (op, args, read) = control_op("q", &json!({"subtype": "stop_task", "task_id": "bg-1"})).unwrap();
         assert_eq!((op, args["method"].as_str(), &args["args"]), ("query.control", Some("stopTask"), &json!(["bg-1"])));
         assert_eq!(read(json!({"value": null})), json!({}));

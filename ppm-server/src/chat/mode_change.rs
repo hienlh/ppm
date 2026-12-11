@@ -55,7 +55,18 @@ pub(crate) struct Target {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Change {
     Unchanged { session_id: String, mode: String },
-    Changed { session_id: String, from: String, to: &'static str, raised: bool, allowed_by: &'static str, restart: &'static str },
+    Changed {
+        session_id: String,
+        from: String,
+        to: &'static str,
+        raised: bool,
+        allowed_by: &'static str,
+        restart: &'static str,
+        /// The running subprocess took the mode without a restart (`AppliedChatMode.live`).
+        live: Option<super::live_mode::TakesEffect>,
+        /// With `SafePoint`: a spawned agent runs, and the turn keeps its old mode until it finishes.
+        waiting_for_agent: bool,
+    },
     Refused { refusal: &'static str, message: String, from: Option<String>, to: Option<String> },
 }
 
@@ -65,6 +76,8 @@ fn bypass_for_project(project: &str) -> String {
     format!("Chats in {project} can be moved to Bypass without asking again. Revoke it in the project's menu → Permissions.")
 }
 const BYPASS_WARNING: &str = "Bypass runs every tool without asking: whatever this chat does next will not ask you first.";
+/// When an allowed change applies, as the card states it (`TAKES_EFFECT`).
+const TAKES_EFFECT: &str = "At once, a running turn included: from its next step (a Codex chat is paused between two steps, once no command is running, and goes on; while it runs an agent, after the agent finishes)";
 
 /// `modeChangeSummary`: what the raise card shows, built from what the server checked.
 pub(crate) fn summary(target: &Target, mode: &str, asked_by: AskedBy, reason: Option<&str>, from: &str) -> Value {
@@ -74,7 +87,7 @@ pub(crate) fn summary(target: &Target, mode: &str, asked_by: AskedBy, reason: Op
         json!({"label": "Now", "value": label(from)}),
         json!({"label": "After", "value": label(mode)}),
         json!({"label": "Asked by", "value": asked_by.label()}),
-        json!({"label": "Takes effect", "value": "From the chat's next turn; a turn already running finishes in its current mode"}),
+        json!({"label": "Takes effect", "value": TAKES_EFFECT}),
     ];
     if mode == "bypassPermissions" {
         facts.push(json!({"label": "After this", "value": bypass_for_project(&target.project_name)}));
@@ -208,8 +221,17 @@ pub(crate) async fn change(
         let project = target.project_name.clone();
         api::db(s.clone(), move |db| Ok(super::permission_mode::record_project_bypass_approval(db, &project)?)).await?;
     }
-    let (session_id, restart) = s.chats.apply_permission_mode(s, &target.session_id, mode).await?;
-    Ok(Change::Changed { session_id, from, to: mode, raised, allowed_by, restart })
+    let applied = s.chats.apply_permission_mode(s, &target.session_id, mode).await?;
+    Ok(Change::Changed {
+        session_id: applied.session_id,
+        from,
+        to: mode,
+        raised,
+        allowed_by,
+        restart: applied.restart,
+        live: applied.live,
+        waiting_for_agent: applied.waiting_for_agent,
+    })
 }
 
 /// `describeModeChange`: one line saying what happened, for the AI's tool result and the command's output.
@@ -217,10 +239,14 @@ pub(crate) fn describe(result: &Change, title: &str) -> String {
     match result {
         Change::Refused { message, .. } => message.clone(),
         Change::Unchanged { mode, .. } => format!("\"{title}\" already runs in {}; nothing changed.", label(mode)),
-        Change::Changed { from, to, allowed_by, restart, .. } => {
-            let when = match *restart {
-                "after-turn" => "Its running turn finishes in the old mode; the new one applies from its next turn.",
-                "now" => "Its idle session was restarted, so its next message starts in the new mode.",
+        Change::Changed { from, to, allowed_by, restart, live, waiting_for_agent, .. } => {
+            use super::live_mode::TakesEffect;
+            let when = match (*live, *waiting_for_agent, *restart) {
+                (Some(TakesEffect::NextToolCall), _, _) => "It applies at once: the chat's next step, in the running turn too, runs in the new mode.",
+                (Some(TakesEffect::SafePoint), true, _) => "The chat is running an agent: its turn keeps the old mode until the agent finishes, then stops and PPM continues the chat in the new mode.",
+                (Some(TakesEffect::SafePoint), false, _) => "It applies at once: the running turn stops between two steps, once no command is running, and PPM continues the chat in the new mode.",
+                (_, _, "after-turn") => "Its running turn finishes in the old mode; the new one applies from its next turn.",
+                (_, _, "now") => "Its idle session was restarted, so its next message starts in the new mode.",
                 _ => "Its next message starts in the new mode.",
             };
             let who = match *allowed_by {
@@ -359,7 +385,7 @@ async fn set_mode(
             "sessionId": session_id, "title": found.title, "changed": false, "from": mode, "to": mode, "raised": false,
             "allowedBy": "none", "restart": "none", "message": message,
         }),
-        Change::Changed { session_id, from, to, raised, allowed_by, restart } => json!({
+        Change::Changed { session_id, from, to, raised, allowed_by, restart, .. } => json!({
             "sessionId": session_id, "title": found.title, "changed": true, "from": from, "to": to, "raised": raised,
             "allowedBy": allowed_by, "restart": restart, "message": message,
         }),
@@ -388,5 +414,51 @@ mod tests {
         assert_eq!(title(&db), "c1", "an empty title is no title (`||`)");
         db.execute("UPDATE session_titles SET title='Renamed'", []).unwrap();
         assert_eq!(title(&db), "Renamed");
+    }
+
+    fn changed(restart: &'static str, live: Option<super::super::live_mode::TakesEffect>, waiting_for_agent: bool) -> Change {
+        Change::Changed {
+            session_id: "c1".into(),
+            from: "default".into(),
+            to: "bypassPermissions",
+            raised: true,
+            allowed_by: "card",
+            restart,
+            live,
+            waiting_for_agent,
+        }
+    }
+
+    /// What each way a change took effect tells the caller, in the reference's words.
+    #[test]
+    fn the_change_says_how_it_took_effect() {
+        use super::super::live_mode::TakesEffect;
+        let said = |c: Change| describe(&c, "Chat");
+        assert!(said(changed("none", Some(TakesEffect::NextToolCall), false)).contains("applies at once: the chat's next step, in the running turn too"));
+        assert!(said(changed("none", Some(TakesEffect::SafePoint), false)).contains("stops between two steps, once no command is running"));
+        let waiting = said(changed("none", Some(TakesEffect::SafePoint), true));
+        assert!(waiting.contains("running an agent") && waiting.contains("until the agent finishes"), "{waiting}");
+        assert!(said(changed("after-turn", None, false)).contains("finishes in the old mode"), "the fallback restart");
+        assert!(said(changed("now", None, false)).contains("idle session was restarted"));
+        assert!(said(changed("none", Some(TakesEffect::NextTurn), false)).contains("Its next message starts in the new mode."));
+        assert!(said(changed("none", None, false)).contains("(the user allowed it)"));
+    }
+
+    /// The card no longer promises the next turn: it states that a running turn is included.
+    #[test]
+    fn the_raise_card_states_that_the_change_takes_effect_at_once() {
+        let target = Target {
+            session_id: "c1".into(),
+            provider_id: "claude".into(),
+            title: "Chat".into(),
+            project_name: "demo".into(),
+            assistant: false,
+            bound_by_extension: false,
+        };
+        let card = summary(&target, "bypassPermissions", AskedBy::Cli, None, "default");
+        let fact = card["facts"].as_array().unwrap().iter().find(|f| f["label"] == "Takes effect").unwrap();
+        let value = fact["value"].as_str().unwrap();
+        assert!(value.starts_with("At once, a running turn included"), "{value}");
+        assert!(!value.contains("finishes in its current mode"), "{value}");
     }
 }

@@ -146,6 +146,12 @@ pub(crate) fn settings_scope_args(assistant: bool, extension_policy: bool) -> &'
     }
 }
 
+/// `LivePermissionMode.switchable`: the chat's mode may change while its CLI runs. A PPM Assistant chat's mode is its
+/// policy's and so is an extension-bound chat's: both fixed when the CLI starts.
+pub(crate) fn mode_switchable(restricted: bool, extension_policy: bool) -> bool {
+    !restricted && !extension_policy
+}
+
 pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     let Inputs { server, project, id, started, mode, model, effort, binding, extension_turn, restricted, design, sessions_on, tabs_on, ai, assistant_cfg, limit, ppm_tools, worktree } = i;
     let provider = &ai["providers"]["claude"];
@@ -161,6 +167,13 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     ];
     // The thinking flags the reference's SDK puts on the CLI's command line from `thinking` (`host_options`), in its
     // order: without `--thinking-display` the CLI asks for `display: "updates"` and its `thinking_delta`s come back empty.
+    // A chat's mode can change while its CLI runs (`set_permission_mode`). The CLI refuses a switch to Bypass unless it was
+    // started allowing it ("Cannot set permission mode to bypassPermissions because the session was not launched with
+    // --dangerously-skip-permissions", measured), so such a CLI is started with the allowance: it permits the switch and
+    // makes none. The Assistant and a chat an extension bound by tool policy never switch.
+    if mode_switchable(restricted, policy.is_some()) {
+        args.push("--allow-dangerously-skip-permissions");
+    }
     let thinking_flags = thinking_args(&thinking_config(provider));
     args.extend(thinking_flags.iter().map(String::as_str));
     if let Some(effort) = effort {
@@ -381,7 +394,8 @@ pub(crate) fn host_options(plan: &Plan, i: OptionInputs<'_>) -> io::Result<Value
         o.insert("strictMcpConfig".into(), json!(true));
     }
     o.insert("permissionMode".into(), json!(i.mode));
-    o.insert("allowDangerouslySkipPermissions".into(), json!(i.mode == "bypassPermissions"));
+    // `allowDangerouslySkipPermissions: bypass || modeSwitchable` (see `plan`).
+    o.insert("allowDangerouslySkipPermissions".into(), json!(i.mode == "bypassPermissions" || mode_switchable(i.restricted, i.extension_policy)));
     if let Some(model) = model {
         o.insert("model".into(), json!(model));
     }
@@ -612,5 +626,20 @@ mod print_tests {
         assert_eq!(digest(true, "p", &full), digest(true, "p", &full_off));
         // Any other chat's appended prompt is still part of what it was started with.
         assert_ne!(digest(false, "a", &Value::Null), digest(false, "b", &Value::Null));
+    }
+}
+
+#[cfg(test)]
+mod switchable_tests {
+    use super::*;
+
+    /// Only a chat whose mode its policy does not fix may be switched: the Assistant's and an extension-bound chat's CLI is
+    /// started without the allowance to move into Bypass.
+    #[test]
+    fn a_policy_chat_is_never_switchable() {
+        assert!(mode_switchable(false, false));
+        assert!(!mode_switchable(true, false), "the PPM Assistant");
+        assert!(!mode_switchable(false, true), "an extension tool policy");
+        assert!(!mode_switchable(true, true));
     }
 }
