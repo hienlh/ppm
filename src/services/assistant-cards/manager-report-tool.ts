@@ -15,6 +15,7 @@ import type { NewCard } from "./assistant-cards.service.ts";
 import { describeOpenCards, describeWithdrawals, withdrawReason, withdrawRefs, type WithdrawItem } from "./card-withdraw.ts";
 import { REPORT_WITHDRAW_TOOL, WITHDRAW_CARDS_MAX } from "../../shared/card-withdraw.ts";
 import { normalizeReportArgs } from "./manager-report-args.ts";
+import { DRAFT_LINK_MAX, safeHttpsUrl } from "../../shared/card-draft-link.ts";
 
 /**
  * `report_to_assistant`: how a project's manager chat tells the user something through PPM
@@ -141,6 +142,10 @@ export const DIGEST_ITEMS_REQUIRED = "A digest needs `items`: one short line eac
 export const DIGEST_BODY_REFUSED = "`body` does not go with digest: only `items` reach the digest card. Put each line "
   + `in \`items\` (at most ${DIGEST_ITEMS_MAX}, ${DIGEST_ITEM_MAX} characters each) and call again without \`body\`.`;
 export const DIGEST_NOT_ASKED = "No morning digest was asked of this chat; use done, failed, needs_decision or urgent.";
+/** Told to a manager whose `draft_link` was left off the card. */
+export const DRAFT_LINK_IGNORED_NOTE = "`draft_link` was not an https URL, so the card shows the recipient without a link. "
+  + "Pass the permalink of the thread, PR, issue or ticket, starting with https://.";
+export const DRAFT_LINK_WITHOUT_DRAFT_NOTE = "`draft_link` goes with `draft`: it was left off this card.";
 /** Told to a manager whose report is word for word one still open on the user's card. */
 export const SAME_REPORT_NOTE = "The same report is already on the user's card, still open; it was not filed again.";
 export const DIGEST_CLOSED = "The morning digest was already put together. Report this as done or needs_decision instead.";
@@ -210,7 +215,8 @@ export function reportFieldError(raw: unknown): string | null {
 
 /** Checks fields already read by `normalizeReportArgs`. */
 function fieldError(args: Record<string, unknown>): string | null {
-  const allowed = new Set(["kind", "title", "body", "draft", "draft_to", "items", "images", "files", "options", "chat", "supersedes", "task"]);
+  // `draft_link` is never refused: one that is not an https URL is left off the card (see fileReport).
+  const allowed = new Set(["kind", "title", "body", "draft", "draft_to", "draft_link", "items", "images", "files", "options", "chat", "supersedes", "task"]);
   const extra = Object.keys(args).find((k) => !allowed.has(k));
   if (extra) return `Unknown field \`${extra.slice(0, 40)}\`.`;
   if (!REPORT_KINDS.includes(args.kind as ReportKind)) return `\`kind\` must be one of ${REPORT_KINDS.join(", ")}.`;
@@ -433,12 +439,17 @@ export function fileReport(env: ReportEnv, caller: ReportCaller, raw: unknown): 
 
   const rawDraft = isObj(args.draft) ? args.draft as { to: string; text: string } : null;
   let draft: CardDraft | undefined;
+  // Where the draft replies into, as a link on the card's "to" line; never a reason to refuse.
+  const draftLink = rawDraft ? safeHttpsUrl(args.draft_link) : null;
+  const linkNote = args.draft_link === undefined || draftLink ? undefined
+    : rawDraft ? DRAFT_LINK_IGNORED_NOTE : DRAFT_LINK_WITHOUT_DRAFT_NOTE;
   if (rawDraft) {
     // Markers broken, nothing else changed: the text the user approves is the text that is sent.
     const to = draftOnly(rawDraft.to.trim());
     const text = draftOnly(rawDraft.text);
-    draft = { to, text, sha256: draftSha256(to, text) };
+    draft = { to, text, sha256: draftSha256(to, text), ...(draftLink ? { link: draftLink } : {}) };
   }
+  if (linkNote) note = note ? `${note} ${linkNote}` : linkNote;
   const options = Array.isArray(args.options) ? cleanOptions(args.options) : undefined;
   // Choices written as text get no button; PPM never builds one from them, since a wrong guess
   // would let a press approve something the manager did not offer.
@@ -469,7 +480,7 @@ ${typeof args.body === "string" ? args.body : ""}`);
   const identical = env.openIdentical(caller.sessionId, newCard);
   if (identical) {
     logMerged(caller, kind, identical.id);
-    return finish({ ok: true, cardId: identical.id, kind, note: SAME_REPORT_NOTE }, identical.title);
+    return finish({ ok: true, cardId: identical.id, kind, note: linkNote ? `${SAME_REPORT_NOTE} ${linkNote}` : SAME_REPORT_NOTE }, identical.title);
   }
   const card = env.create(newCard);
   if (options && card.okOffered !== true) {
@@ -547,9 +558,16 @@ export function reportToolDefinition() {
         draft: {
           type: "string",
           description: "needs_decision and urgent only: the message you would send if the user says OK, as plain text, "
-            + `at most ${DRAFT_TEXT_MAX} characters. Sent exactly as written. Needs \`draft_to\`.`,
+            + `at most ${DRAFT_TEXT_MAX} characters. Sent exactly as written. Needs \`draft_to\`; add \`draft_link\` when it `
+            + "replies into a thread, PR, issue or ticket.",
         },
         draft_to: { type: "string", description: `Who \`draft\` goes to (a person, a channel, a Jira issue), at most ${DRAFT_TO_MAX} characters.` },
+        draft_link: {
+          type: "string",
+          description: "With `draft`: when the draft replies into a Slack thread, a pull request, a GitHub issue or a Jira "
+            + "ticket, the permalink of that place (https://…), so the user can open it from the card before saying OK. "
+            + `Only an https URL is taken, at most ${DRAFT_LINK_MAX} characters; anything else is left off the card.`,
+        },
         options: {
           type: "array",
           minItems: CARD_OPTIONS_MIN,

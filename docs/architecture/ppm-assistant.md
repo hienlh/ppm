@@ -1458,7 +1458,14 @@ in `assistant_cards` (migration 65) and announced on `/ws/global` as `assistant:
   as one string of ids: a Claude tool call copies any field that is not string-typed into its JSON
   as the model wrote it, so the old object and array fields produced calls the CLI could not parse
   whenever a model wrote a bare message or id (`manager-report-args.ts`, which still reads the old
-  shapes). Every report card
+  shapes). An optional `draft_link` is the permalink of the thread, PR, issue or ticket the draft
+  replies into: only an `https:` URL with a host and no credentials is kept (`safeHttpsUrl` in
+  `src/shared/card-draft-link.ts`), anything else is left off with a note to the manager, never a
+  refusal, and it is not part of the hash. The card's "to" line (web and Telegram) opens that link
+  in a new tab; with none, an https URL written in `draft_to` is linked instead (`draftToParts`).
+  Telegram keeps a link whose address redaction would touch as plain text. PPM does not build a
+  Slack permalink from a channel id and ts, since it does not know the workspace's domain.
+  Every report card
   carries a server-written line, "Written by the {project} manager AI" (or "Marked urgent by…").
   A body (and the manager's answer to a reply) is Markdown: the browser draws it with the chat's
   renderer in its card mode (`MarkdownRenderer card`: no raw HTML, the Assistant's no-fetch rules,

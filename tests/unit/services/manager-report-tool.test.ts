@@ -5,7 +5,8 @@
  */
 import { describe, expect, it } from "bun:test";
 import {
-  DIGEST_BODY_REFUSED, DIGEST_ITEMS_REQUIRED, DIGEST_NOT_ASKED, digestTakenNote, draftSha256, fileReport, SAME_REPORT_NOTE, sameReport, type ReportEnv,
+  DIGEST_BODY_REFUSED, DIGEST_ITEMS_REQUIRED, DIGEST_NOT_ASKED, DRAFT_LINK_IGNORED_NOTE, DRAFT_LINK_WITHOUT_DRAFT_NOTE, digestTakenNote,
+  draftSha256, fileReport, reportToolDefinition, SAME_REPORT_NOTE, sameReport, type ReportEnv,
 } from "../../../src/services/assistant-cards/manager-report-tool.ts";
 import type { NewCard } from "../../../src/services/assistant-cards/assistant-cards.service.ts";
 import type { AssistantCard, AssistantCardKind } from "../../../src/shared/assistant-cards.ts";
@@ -169,6 +170,51 @@ describe("draft as text", () => {
     expect(fileReport(env, caller, { kind: "urgent", title: "Now", supersedes: " " }).ok).toBe(true);
     expect(fileReport(env, caller, { kind: "urgent", title: "Later", draft_to: "" }).ok).toBe(true);
     expect(made).toHaveLength(2);
+  });
+});
+
+// The thread, PR or ticket a draft replies into, so the user can open it from the card: an https
+// link or nothing, and never a reason to refuse the report.
+describe("draft_link", () => {
+  const SLACK = "https://nxsys.slack.com/archives/C01ABCD/p1733900000123456";
+  const report = (extra: Record<string, unknown>) => ({ kind: "needs_decision", title: "Reply in the thread?", draft: "Fixed, deploying now.", draft_to: "#culi-devs thread", ...extra });
+
+  it("keeps an https permalink on the draft, outside its hash", () => {
+    const { env, made } = fakeEnv();
+    const r = fileReport(env, caller, report({ draft_link: ` ${SLACK} ` }));
+    expect(r).toEqual({ ok: true, cardId: "card-1", kind: "needs_decision" });
+    const draft = made[0]!.payload!.draft!;
+    expect(draft.link).toBe(SLACK);
+    expect(draft.sha256).toBe(draftSha256("#culi-devs thread", "Fixed, deploying now."));
+  });
+
+  it("files the card without a link, and says so, when `draft_link` is not an https URL", () => {
+    for (const bad of ["javascript:alert(1)", "http://example.com/x", "C01ABCD/1733900000.123456", 7]) {
+      const { env, made } = fakeEnv();
+      const r = fileReport(env, caller, report({ draft_link: bad }));
+      expect(r.ok).toBe(true);
+      if (r.ok) expect(r.note).toBe(DRAFT_LINK_IGNORED_NOTE);
+      expect(made[0]!.payload!.draft!.link).toBeUndefined();
+    }
+  });
+
+  it("drops a `draft_link` with no draft, and reads a blank one as left out", () => {
+    const lone = fakeEnv();
+    const r = fileReport(lone.env, caller, { kind: "done", title: "Shipped", draft_link: SLACK });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.note).toBe(DRAFT_LINK_WITHOUT_DRAFT_NOTE);
+    expect(lone.made[0]!.payload).toEqual({});
+    const blank = fakeEnv();
+    const b = fileReport(blank.env, caller, report({ draft_link: "  " }));
+    expect(b).toEqual({ ok: true, cardId: "card-1", kind: "needs_decision" });
+    expect(blank.made[0]!.payload!.draft!.link).toBeUndefined();
+  });
+
+  it("is listed in the tool's schema with what to pass", () => {
+    const schema = reportToolDefinition().inputSchema.properties as Record<string, { description?: string }>;
+    expect(schema.draft_link?.description).toContain("permalink");
+    expect(schema.draft_link?.description).toContain("Slack thread");
+    expect(schema.draft_link?.description).toContain("https");
   });
 });
 

@@ -109,7 +109,7 @@ function whole(card: AssistantCard, deps: CardLookupDeps, hidden: boolean, zone?
   if (!hidden) {
     if (card.body) shown.body = clip(card.body, BODY_MAX);
     if (p.options?.length) shown.choices = p.options.map((o) => ({ id: o.id, label: o.label, ...(o.description ? { description: o.description } : {}) }));
-    if (p.draft) shown.draft = { to: p.draft.to, text: clip(p.draft.text, DRAFT_MAX) };
+    if (p.draft) shown.draft = { to: p.draft.to, ...(p.draft.link ? { link: p.draft.link } : {}), text: clip(p.draft.text, DRAFT_MAX) };
   }
   const answer = answerFacts(card, hidden, zone);
   if (answer) shown.answer = answer;

@@ -16,7 +16,8 @@
  * buttons of a card that offers choices (one per choice, numbered as the text lists them);
  * "Approve change" meets the same bar on the rules diff. None ever stands for text the user did not see.
  */
-import { cardTaskClosedText, cardWithdrawal, type AssistantCard, type CardFile, type CardOption } from "../../shared/assistant-cards.ts";
+import { cardTaskClosedText, cardWithdrawal, type AssistantCard, type CardDraft, type CardFile, type CardOption } from "../../shared/assistant-cards.ts";
+import { draftToParts } from "../../shared/card-draft-link.ts";
 import { TELEGRAM_UPLOAD_MAX_BYTES, cardFileAppPath, formatFileSize } from "../../shared/card-files.ts";
 import {
   DIGEST_NO_ANSWER, DIGEST_NOTHING_NEW, DIGEST_RESURFACED_HEADING, DIGEST_VOICE_LEARNED_HINT, digestVoiceLearnedHeading,
@@ -75,6 +76,19 @@ function clean(text: string, counter: { hidden: number }): string {
 
 /** The same treatment for any other manager-written line bound for Telegram. */
 export const cleanTelegramText = clean;
+
+/**
+ * A draft's recipient as Telegram HTML, the place it replies into as a link (`draftToParts`). The
+ * address is escaped for the attribute; one that redaction would touch stays plain text, so a
+ * secret in a URL never reaches Telegram inside a link either.
+ */
+export function draftToHtml(draft: Pick<CardDraft, "to" | "link">, counter: { hidden: number }): string {
+  return draftToParts({ ...draft, to: oneLine(draft.to) }).map((part) => {
+    const text = clean(part.text, counter);
+    if (!part.href || redactSecretsForTelegram(part.href).hidden > 0) return text;
+    return `<a href="${escapeTelegramHtml(part.href)}">${text}</a>`;
+  }).join("");
+}
 
 /**
  * A card's body as Telegram HTML. Cut as shown (hidden characters revealed first) before it is
@@ -297,7 +311,7 @@ function renderCard(card: CardForTelegram, detail: CardDetail, offerWhole: boole
     const draft = card.payload.draft;
     if (full && draft) {
       const text = card.okOffered ? draft.text : preview(draft.text);
-      lines.push(`<b>To:</b> ${clean(oneLine(draft.to), counter)}`, `<pre>${clean(text, counter)}</pre>`);
+      lines.push(`<b>To:</b> ${draftToHtml(draft, counter)}`, `<pre>${clean(text, counter)}</pre>`);
       if (!card.okOffered) lines.push(`⚠️ ${escapeTelegramHtml(TOO_LONG_NOTE)}`);
     }
     if (full && options.length) {
