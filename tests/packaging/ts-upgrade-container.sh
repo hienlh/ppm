@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# The upgrade from PPM 0.27 (TS) to this build as a user lives it (ppm/95 T11), end to end, in a Linux container with a
+# real systemd user manager and no network: the released 0.27.0 installed globally from a fake npm registry, autostart
+# on, a project and a tunnel (a stand-in cloudflared); then the 0.28 packages scripts/npm-packages.ts lays out from
+# PPM_RS_BINARY are published to that registry under `next`, and the machine is upgraded the way 0.27 lets it be.
+#
+# A. bun i -g 0.27 → 0.27's own `ppm upgrade`: the supervisor comes back as this build, which imports 0.27's data,
+#    rewrites the unit to run its binary and keeps the tunnel; a second restart runs the binary with no shim.
+# B. npm i -g 0.27 → 0.27's own `ppm upgrade`: 0.27 runs under bun (`#!/usr/bin/env bun`), takes itself for a bun
+#    install (`getInstallMethod`) and installs 0.28 with `bun install -g`, beside the npm package the unit runs, so it
+#    comes back as 0.27. This asserts that known 0.27 defect, so a fixed 0.27.x turns this scenario red.
+# C. then, as the release notes tell an npm user: `npm i -g @hienlh/ppm@next` and `ppm restart` (now this build's CLI,
+#    with 0.27's supervisor still running): the supervisor comes back as this build, as in A.
+#
+# Each scenario runs in a fresh container of localhost/ppm-t11-systemd (built here from the local archlinux:latest,
+# offline), under app.slice with a memory cap; node and bun are this host's, mounted read-only. 0.27.0 and its whole
+# dependency tree are packed from PPM_TS_CHECKOUT (its tag's bun.lock, its node_modules and bun's cache) by
+# pack-ts-release.ts. Nothing reaches the real npm registry, the real ~/.ppm or the host's systemd.
+#
+#   PPM_RS_BINARY=<ordinary ppm-server> PPM_WEB_DIST=dist/web bash tests/packaging/ts-upgrade-container.sh [A|B|C ...]
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+here="$repo/tests/packaging/ts-upgrade-container"
+binary=${PPM_RS_BINARY:-"$repo/target/debug/ppm-server"}
+web=${PPM_WEB_DIST:-"$repo/dist/web"}
+ts_checkout=${PPM_TS_CHECKOUT:-"$repo/../ppm"}
+ts_tag=${PPM_TS_TAG:-v0.27.0}
+work=${PPM_T11_WORK:-"$HOME/.cache/ppm-t11"}
+memory=${PPM_T11_MEMORY:-6g}
+image=localhost/ppm-t11-systemd:1
+scenarios=("$@")
+[ ${#scenarios[@]} -gt 0 ] || scenarios=(A B)
+fail() { echo "FAIL: $*" >&2; exit 1; }
+[ -x "$binary" ] || fail "no binary: $binary"
+[ -f "$web/index.html" ] || fail "no web UI at $web (set PPM_WEB_DIST)"
+if grep -aqF PPM_RS_TEST_NPM_PACKAGE "$binary"; then fail "a contract-tests build; give an ordinary one: $binary"; fi
+[ "$(uname -m)" = x86_64 ] || fail "the container scenario is written for linux-x64"
+command -v podman >/dev/null || fail "podman is needed"
+node_home=$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")
+bun_bin=$(readlink -f "$(command -v bun)")
+mkdir -p "$work"
+
+# --- the image: Arch with systemd as PID 1, a user `u` lingering, dbus-daemon in place of dbus-broker (which fails
+# in a rootless container), userdbd off (it cannot resolve the user there) ---
+podman image exists "$image" || podman build --network=none -q -t "$image" -f "$here/Containerfile" "$here" >/dev/null
+
+# --- the registry: 0.27.0 and its tree (packed once per tag), then this build's packages ---
+reg="$work/registry"
+if [ ! -f "$reg/.packed-$ts_tag" ]; then
+  rm -rf "$reg" && mkdir -p "$reg"
+  bun "$repo/tests/packaging/pack-ts-release.ts" "$ts_checkout" "$ts_tag" "$reg" || fail "packing $ts_tag"
+  touch "$reg/.packed-$ts_tag"
+fi
+rm -f "$reg"/hienlh-ppm-0.28* "$reg"/hienlh-ppm-linux-x64-*
+rm -rf "$work/rs" && mkdir -p "$work/rs"
+bun "$repo/scripts/npm-packages.ts" --bin "linux-x64=$binary" --web "$web" --out "$work/rs/out" >"$work/rs/pack.log" 2>&1 \
+  || { cat "$work/rs/pack.log"; fail "laying out this build's packages"; }
+rs_version=$(node -p 'require(process.argv[1]).version' "$work/rs/out/packages/ppm/package.json")
+for p in ppm ppm-linux-x64; do
+  (cd "$work/rs/out/packages/$p" && npm pack --offline --ignore-scripts --pack-destination "$reg" >/dev/null 2>&1) || fail "packing $p"
+done
+ts_version=${ts_tag#v}
+
+# --- what the container mounts at /t11 ---
+t11="$work/t11"
+rm -rf "$t11" && mkdir -p "$t11"
+cp "$here"/{root-setup.sh,steps.sh,fake-cloudflared} "$repo/tests/packaging/fake-npm-registry.mjs" "$repo/tests/packaging/npm-dist-tags-peer.mjs" "$t11/"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=registry.npmjs.org -addext subjectAltName=DNS:registry.npmjs.org \
+  -keyout "$t11/peer.key" -out "$t11/peer.pem" 2>/dev/null
+printf '{"latest":"%s","next":"%s"}\n' "$ts_version" "$rs_version" >"$t11/dist-tags.json"
+printf '{"@hienlh/ppm":{"latest":"%s","next":"%s"}}\n' "$ts_version" "$rs_version" >"$t11/registry-tags.json"
+chmod -R a+rX "$t11"
+
+containers=()
+cleanup() { for c in "${containers[@]}"; do podman rm -f "$c" >/dev/null 2>&1 || true; done; }
+[ -n "${PPM_T11_KEEP:-}" ] || trap cleanup EXIT
+
+boot() {
+  local name=$1
+  podman rm -f "$name" >/dev/null 2>&1 || true
+  podman run -d --name "$name" --network=none --systemd=always --cgroup-parent=app.slice --memory="$memory" \
+    -v "$node_home:/opt/node:ro" -v "$bun_bin:/opt/bun:ro" -v "$reg:/reg:ro" -v "$t11:/t11:ro" \
+    "$image" /usr/lib/systemd/systemd >/dev/null
+  containers+=("$name")
+  for _ in $(seq 60); do
+    podman exec "$name" systemctl is-active -q user@1000.service 2>/dev/null && break
+    sleep 1
+  done
+  podman exec "$name" bash /t11/root-setup.sh || fail "$name: registry did not start"
+  step "$name" prepare
+}
+step() {
+  local name=$1
+  shift
+  podman exec -u u -e T11_RS_VERSION="$rs_version" "$name" bash /t11/steps.sh "$@" | sed "s/^/[$name] /"
+  return "${PIPESTATUS[0]}"
+}
+
+for s in "${scenarios[@]}"; do
+  case "$s" in
+  A)
+    boot t11-bun
+    step t11-bun install bun && step t11-bun setup-027 && step t11-bun upgrade-in-app \
+      && step t11-bun expect-rust && step t11-bun second-restart || fail "scenario A"
+    echo "PASS A: bun install → 0.27's ppm upgrade → $rs_version, data kept, unit on the binary, no shim on the next restart"
+    ;;
+  B | C)
+    if [[ " ${containers[*]} " != *" t11-npm "* ]]; then
+      boot t11-npm
+      step t11-npm install npm && step t11-npm setup-027 && step t11-npm upgrade-in-app && step t11-npm expect-ts-027 \
+        || fail "scenario B"
+      echo "PASS B: npm install → 0.27's ppm upgrade installs $rs_version with bun and comes back as 0.27.0 (0.27 defect)"
+    fi
+    if [ "$s" = C ]; then
+      step t11-npm npm-install-next && step t11-npm ppm-restart && step t11-npm expect-rust && step t11-npm second-restart \
+        || fail "scenario C"
+      echo "PASS C: npm i -g @hienlh/ppm@next + ppm restart → $rs_version, data kept, unit on the binary, no shim"
+    fi
+    ;;
+  *) fail "unknown scenario $s (A, B or C)" ;;
+  esac
+done
+echo "PASS ts-upgrade-container ${scenarios[*]} ($ts_tag → $rs_version, offline, systemd user in a container)"
