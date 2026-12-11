@@ -7,6 +7,9 @@
  * A message's words pick the turn:
  * - `call-vanta`       init reports vanta `needs-auth`, then the chat calls one of vanta's tools;
  * - `configured-only`  init reports vanta `needs-auth`, and the chat calls nothing of it;
+ * - `call-linear-401`  a call to connected linear comes back 401; reconnecting it reports `needs-auth`;
+ * - `call-github-401`  a call to connected github comes back 401; reconnecting it reports `connected`;
+ * - `db-password`      PPM's own ppm-db answers "password authentication failed";
  * anything else answers in one line.
  *
  * Test routes (`/__mcp-test/…`):
@@ -45,7 +48,9 @@ configService.set("port", port);
 configService.set("ai", {
   default_provider: "claude", new_chat_provider_mode: "default", share_provider_context: false,
   providers: { claude: { type: "mock", permission_mode: "bypassPermissions" } },
-});
+  // The container's memory is not the host's: the sweep's memory guard is off here.
+  memory_block_free_gb: 0,
+} as never);
 await (await import("./answer-feature-intros")).answerFeatureIntrosAtStartup();
 
 // No CLI is ever started to ask a project what it configures: the e2e says.
@@ -64,7 +69,13 @@ type ChatEvent = import("../../../src/providers/provider.interface").ChatEvent;
 type ProviderMessage = import("../../../src/providers/provider.interface").ChatMessage;
 
 const turns: { message: string; sessionId: string; ended?: number }[] = [];
-const SERVERS = [{ name: "vanta", status: "needs-auth" }, { name: "linear", status: "connected" }];
+const SERVERS = [
+  { name: "vanta", status: "needs-auth" }, { name: "linear", status: "connected" },
+  { name: "github", status: "connected" }, { name: "ppm-db", status: "connected" },
+];
+/** What a server reports once the chat's CLI reconnects it. */
+const AFTER_RECONNECT: Record<string, string> = { linear: "needs-auth", github: "connected", "ppm-db": "connected" };
+const reconnects: string[] = [];
 
 class SignInScriptMock extends MockProvider {
   readonly history = new Map<string, ProviderMessage[]>();
@@ -74,6 +85,10 @@ class SignInScriptMock extends MockProvider {
     super();
     this.id = "claude";
     this.name = "Claude";
+  }
+  async reconnectMcpServer(_sessionId: string, serverName: string): Promise<string | null> {
+    reconnects.push(serverName);
+    return AFTER_RECONNECT[serverName] ?? null;
   }
   override async getMessages(sessionId: string): Promise<ProviderMessage[]> {
     return this.history.get(sessionId) ?? [];
@@ -90,6 +105,13 @@ class SignInScriptMock extends MockProvider {
       events.push({ type: "tool_use", tool: "mcp__vanta__authenticate", input: {}, toolUseId } as ChatEvent);
       events.push({ type: "tool_result", output: "vanta needs authentication: open https://example.invalid/authorize to sign in.", toolUseId } as ChatEvent);
       events.push({ type: "text", content: "I could not reach Vanta: it is not signed in." } as ChatEvent);
+    } else if (/call-linear-401|call-github-401|db-password/.test(message)) {
+      const toolUseId = `toolu_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+      const tool = message.includes("linear") ? "mcp__linear__get_issue" : message.includes("github") ? "mcp__github__get_repo" : "mcp__ppm-db__db_query";
+      const output = message.includes("db-password") ? 'password authentication failed for user "app"' : "HTTP 401 Unauthorized";
+      events.push({ type: "tool_use", tool, input: {}, toolUseId } as ChatEvent);
+      events.push({ type: "tool_result", output, isError: true, toolUseId } as ChatEvent);
+      events.push({ type: "text", content: "That call failed." } as ChatEvent);
     } else {
       events.push({ type: "text", content: `Answered "${message}" without any MCP server.` } as ChatEvent);
     }
@@ -118,7 +140,7 @@ const json = (body: unknown, status = 200) => Response.json(body, { status });
 
 async function testRoute(url: URL, method: string): Promise<Response> {
   const path = url.pathname.slice("/__mcp-test/".length);
-  if (path === "state" && method === "GET") return json({ turns });
+  if (path === "state" && method === "GET") return json({ turns, reconnects });
   if (path === "seed-legacy" && method === "POST") {
     const { assistantCards } = await import("../../../src/services/assistant-cards/assistant-cards.service");
     const projectName = url.searchParams.get("project") ?? "";

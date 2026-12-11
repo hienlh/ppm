@@ -39,10 +39,10 @@ export function McpSignInBar({ needsAuth, notices = [], projectName }: McpSignIn
   const shown = mcpSignInBarServers(needsAuth, notices, hidden);
 
   const hide = () => {
-    const noticed = notices.filter((n) => shown.includes(n.server));
-    const rest = shown.filter((name) => !noticed.some((n) => n.server === name));
-    if (rest.length) dismissMcpSignIn(rest);
-    for (const n of noticed) {
+    // Every server shown goes on the hidden list, and the notices behind any of them are
+    // dismissed: either alone would leave the bar up while the toast says it is hidden.
+    dismissMcpSignIn(shown);
+    for (const n of notices.filter((x) => shown.includes(x.server))) {
       dismissAssistantCard(n.cardId)
         .then((res) => applyMcpSignInNoticeResult(res.card))
         .catch(() => { /* answered elsewhere: the card event says so */ });

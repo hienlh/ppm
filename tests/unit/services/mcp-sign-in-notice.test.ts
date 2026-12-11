@@ -14,7 +14,7 @@ import {
   MCP_NOT_CONFIGURED_NOTE, mcpWorksAgainNote, sweepMcpSignInCards, type McpSignInSweepDeps,
 } from "../../../src/services/assistant-cards/mcp-sign-in-card-sweep.ts";
 import { getCardRow, type CardRow } from "../../../src/services/assistant-cards/assistant-cards-db.ts";
-import { mcpBlockedServers, type McpCallState } from "../../../src/server/ws/chat-mcp-blocked-calls.ts";
+import { confirmMcpSignInRefusal, isPpmOwnMcpServer, mcpBlockedServers, type McpCallState } from "../../../src/server/ws/chat-mcp-blocked-calls.ts";
 import {
   cardDismissable, isMcpSignInCard, looksLikeMcpAuthFailure, mcpSignInBarServers, mcpServerOfTool, mcpSignInCardsForChat, mcpSignInChats, mcpToolPrefixes,
 } from "../../../src/shared/mcp-sign-in-card.ts";
@@ -71,6 +71,8 @@ describe("the notice's rules", () => {
   it("reads an unauthorized answer as a missing sign-in, and an ordinary error as nothing", () => {
     expect(looksLikeMcpAuthFailure("Error: HTTP 401 Unauthorized")).toBe(true);
     expect(looksLikeMcpAuthFailure("invalid_token: the access token expired")).toBe(true);
+    expect(looksLikeMcpAuthFailure("Slack error: invalid_auth")).toBe(true);
+    expect(looksLikeMcpAuthFailure("Request had invalid authentication credentials: UNAUTHENTICATED")).toBe(true);
     expect(looksLikeMcpAuthFailure("Error at line 401: unexpected token")).toBe(false);
     expect(looksLikeMcpAuthFailure("Test 'NX-12' not found")).toBe(false);
   });
@@ -85,26 +87,41 @@ describe("the notice's rules", () => {
 });
 
 describe("telling a chat's call was refused", () => {
+  const none = { refused: [], suspect: [] };
   it("says nothing for a server that is only configured, however long it needs a sign-in", () => {
     const state: McpCallState = { mcpNeedsAuth: ["vanta"], mcpConnected: ["linear"] };
-    expect(mcpBlockedServers(state, { type: "tool_use", tool: "Bash", toolUseId: "t1" })).toEqual([]);
-    expect(mcpBlockedServers(state, { type: "tool_use", tool: "mcp__linear__list", toolUseId: "t2" })).toEqual([]);
-    expect(mcpBlockedServers(state, { type: "tool_result", toolUseId: "t2", isError: false, output: "ok" })).toEqual([]);
+    expect(mcpBlockedServers(state, { type: "tool_use", tool: "Bash", toolUseId: "t1" })).toEqual(none);
+    expect(mcpBlockedServers(state, { type: "tool_use", tool: "mcp__linear__list", toolUseId: "t2" })).toEqual(none);
+    expect(mcpBlockedServers(state, { type: "tool_result", toolUseId: "t2", isError: false, output: "ok" })).toEqual(none);
   });
 
   it("tells a call to a server that needs a sign-in, once per chat", () => {
     const state: McpCallState = { mcpNeedsAuth: ["vanta"] };
-    expect(mcpBlockedServers(state, { type: "tool_use", tool: "mcp__vanta__authenticate", toolUseId: "t1" })).toEqual(["vanta"]);
-    expect(mcpBlockedServers(state, { type: "tool_use", tool: "mcp__vanta__list", toolUseId: "t2" })).toEqual([]);
+    expect(mcpBlockedServers(state, { type: "tool_use", tool: "mcp__vanta__authenticate", toolUseId: "t1" })).toEqual({ refused: ["vanta"], suspect: [] });
+    expect(mcpBlockedServers(state, { type: "tool_use", tool: "mcp__vanta__list", toolUseId: "t2" })).toEqual(none);
   });
 
-  it("tells a connected server's call that came back unauthorized, and not one that failed otherwise", () => {
+  it("only suspects a connected server's unauthorized-looking error, once, for the CLI to confirm", () => {
     const state: McpCallState = { mcpConnected: ["vanta", "linear"] };
     mcpBlockedServers(state, { type: "tool_use", tool: "mcp__linear__get", toolUseId: "a" });
-    expect(mcpBlockedServers(state, { type: "tool_result", toolUseId: "a", isError: true, output: "Issue not found" })).toEqual([]);
+    expect(mcpBlockedServers(state, { type: "tool_result", toolUseId: "a", isError: true, output: "Issue not found" })).toEqual(none);
     mcpBlockedServers(state, { type: "tool_use", tool: "mcp__vanta__list", toolUseId: "b" });
-    expect(mcpBlockedServers(state, { type: "tool_result", toolUseId: "b", isError: true, output: "401 Unauthorized" })).toEqual(["vanta"]);
+    expect(mcpBlockedServers(state, { type: "tool_result", toolUseId: "b", isError: true, output: "401 Unauthorized" })).toEqual({ refused: [], suspect: ["vanta"] });
+    mcpBlockedServers(state, { type: "tool_use", tool: "mcp__vanta__list", toolUseId: "c" });
+    expect(mcpBlockedServers(state, { type: "tool_result", toolUseId: "c", isError: true, output: "401 Unauthorized" })).toEqual(none);
     expect(state.mcpCallsInFlight?.size).toBe(0);
+    // Confirmed by the CLI: told once.
+    expect(confirmMcpSignInRefusal(state, "vanta")).toEqual(["vanta"]);
+    expect(confirmMcpSignInRefusal(state, "vanta")).toEqual([]);
+  });
+
+  it("never suspects PPM's own servers, whose errors can read like a lost sign-in", () => {
+    const state: McpCallState = { mcpConnected: ["ppm-db"], mcpNeedsAuth: ["ppm-tabs"] };
+    mcpBlockedServers(state, { type: "tool_use", tool: "mcp__ppm-db__db_query", toolUseId: "q" });
+    expect(mcpBlockedServers(state, { type: "tool_result", toolUseId: "q", isError: true, output: "password authentication failed for user \"app\"" })).toEqual(none);
+    expect(mcpBlockedServers(state, { type: "tool_use", tool: "mcp__ppm-tabs__open_file", toolUseId: "o" })).toEqual(none);
+    expect(isPpmOwnMcpServer("ppm-db")).toBe(true);
+    expect(isPpmOwnMcpServer("vanta")).toBe(false);
   });
 });
 
@@ -144,12 +161,13 @@ describe("when PPM starts", () => {
 
 describe("the configuration sweep", () => {
   type States = Record<string, Array<{ name: string; status: string }> | "error">;
-  function sweepDeps(rows: CardRow[], states: States) {
+  function sweepDeps(rows: CardRow[], states: States, rowsNow?: CardRow[]) {
     const closed: Array<{ id: string; note: string }> = [];
     const kept: Array<{ id: string; chats: McpSignInChat[] }> = [];
     const asked: string[] = [];
     const d: McpSignInSweepDeps = {
       openSignInCards: () => rows,
+      current: (id) => (rowsNow ?? rows).find((r) => r.id === id) ?? null,
       projectPathOf: (chat) => chat.projectPath ?? null,
       serversIn: async (path) => {
         asked.push(path);
@@ -162,7 +180,7 @@ describe("the configuration sweep", () => {
     };
     return { d, closed, kept, asked };
   }
-  const row = (id: string, chats: McpSignInChat[]) => ({ id, kind: "failed", sessionId: chats[0]!.sessionId, payload: { mcpServer: "vanta", mcpChats: chats } }) as unknown as CardRow;
+  const row = (id: string, chats: McpSignInChat[]) => ({ id, kind: "failed", status: "open", sessionId: chats[0]!.sessionId, payload: { mcpServer: "vanta", mcpChats: chats } }) as unknown as CardRow;
   const nx = { sessionId: "e876", projectName: "Nxsys", projectPath: "D:/nxsys" };
   const personal = { sessionId: "d7ea", projectName: "Personal", projectPath: "D:/personal" };
   const affiliate = { sessionId: "85a9", projectName: "affiliate-video", projectPath: "D:/affiliate" };
@@ -183,6 +201,20 @@ describe("the configuration sweep", () => {
     const h = sweepDeps([row("a", [nx])], { "D:/nxsys": [{ name: "vanta", status: "connected" }] });
     await sweepMcpSignInCards(h.d);
     expect(h.closed).toEqual([{ id: "a", note: mcpWorksAgainNote("vanta") }]);
+  });
+
+  it("keeps a chat that joined the notice while the projects were being asked", async () => {
+    const h = sweepDeps([row("a", [personal])], { "D:/personal": [] }, [row("a", [personal, nx])]);
+    expect(await sweepMcpSignInCards(h.d)).toEqual({ closed: 0, trimmed: 1 });
+    expect(h.closed).toEqual([]);
+    expect(h.kept).toEqual([{ id: "a", chats: [nx] }]);
+  });
+
+  it("asks no project while free memory is low, and closes nothing", async () => {
+    const h = sweepDeps([row("a", [personal])], { "D:/personal": [] });
+    h.d.memoryLow = async () => true;
+    expect(await sweepMcpSignInCards(h.d)).toEqual({ closed: 0, trimmed: 0 });
+    expect(h.asked).toEqual([]);
   });
 
   it("leaves a notice alone when its project cannot be asked, and asks each project once", async () => {

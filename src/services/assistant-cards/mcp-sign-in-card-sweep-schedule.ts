@@ -12,7 +12,9 @@ import { isLegacyMcpSignInCard, isMcpSignInCard, MCP_SIGN_IN_NOTICE_KIND } from 
 import type { McpSignInChat } from "../../shared/assistant-cards.ts";
 import { assistantClock } from "../assistant-wake/assistant-clock.ts";
 import { assistantCards, type AssistantCards } from "./assistant-cards.service.ts";
-import { listOpenCardRows, type CardRow } from "./assistant-cards-db.ts";
+import { getCardRow, listOpenCardRows, type CardRow } from "./assistant-cards-db.ts";
+import { commitExhausted, readSystemCommit } from "../system-commit.ts";
+import { belowFreeGB, memoryGuardSettings } from "../../shared/memory-guard.ts";
 import { sweepMcpSignInCards, type McpSignInSweepDeps } from "./mcp-sign-in-card-sweep.ts";
 
 const log = createLogger("assistant-cards");
@@ -38,12 +40,16 @@ export function closeLegacyMcpSignInCards(cards: Pick<AssistantCards, "transitio
 }
 
 /**
- * A chat's folder: the one it was recorded with, else (a card made before chats were recorded)
- * the project the card was filed under, else the project of that name.
+ * A chat's folder: the one it was recorded with while PPM still lists that project, else (a card
+ * made before chats were recorded) the project the card was filed under, else the project of that
+ * name. Null once PPM lists none of them: a project that was removed configures nothing.
  */
 function projectPathOf(chat: McpSignInChat, card: CardRow): string | null {
-  if (chat.projectPath) return chat.projectPath;
   const projects = configService.get("projects");
+  if (chat.projectPath) {
+    const key = projectKey(chat.projectPath);
+    return projects.find((p) => projectKey(p.path) === key)?.path ?? null;
+  }
   if (card.projectKey && chat.sessionId === card.sessionId) {
     const filed = projects.find((p) => projectKey(p.path) === card.projectKey);
     if (filed) return filed.path;
@@ -51,10 +57,19 @@ function projectPathOf(chat: McpSignInChat, card: CardRow): string | null {
   return projects.find((p) => p.name === chat.projectName)?.path ?? null;
 }
 
+/** Free commit under the user's block threshold (Settings → AI Provider): no probe starts then. */
+async function memoryLow(): Promise<boolean> {
+  const commit = await readSystemCommit();
+  if (!commit) return false;
+  return commitExhausted(commit) || belowFreeGB(commit.freeMB, memoryGuardSettings(configService.get("ai")).blockFreeGB);
+}
+
 const liveDeps: McpSignInSweepDeps = {
   openSignInCards,
+  current: getCardRow,
   projectPathOf,
   serversIn: (path) => mcpStatusProbe.status(path),
+  memoryLow,
   close: (id, note) => { assistantCards.transition(id, "resolved", { by: "ppm", channel: "ppm", at: assistantClock.now(), note }); },
   keepChats: (id, chats) => { assistantCards.patchPayload(id, { mcpChats: chats }, "changed"); },
 };

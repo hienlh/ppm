@@ -72,12 +72,14 @@ export function mcpServerOfTool(tool: unknown, servers: Iterable<string> | undef
 }
 
 /**
- * Whether an MCP tool's error says the server wants a sign-in: an expired or revoked token answers
- * a call with a 401 while the server still counts as connected.
+ * Whether an MCP tool's error reads like a lost sign-in: an expired or revoked token answers a call
+ * with a 401 while the server still counts as connected. Words only — a database's "password
+ * authentication failed" matches too — so a match is only a reason to ask the CLI
+ * (`chat-mcp-blocked-calls.ts`), never a notice by itself.
  */
 export function looksLikeMcpAuthFailure(text: unknown): boolean {
   if (typeof text !== "string") return false;
-  return /\b401\b[^\n]{0,40}\b(?:unauthori|auth)|unauthori[sz]ed|needs[- ]auth|not (?:signed in|authenticated)|authentication (?:required|failed)|invalid[_ ]token|token (?:has )?expired|re-?authenticate/i.test(text.slice(0, 4000));
+  return /\b401\b[^\n]{0,40}\b(?:unauthori|auth)|unauthori[sz]ed|unauthenticated|needs[- ]auth|not (?:signed in|authenticated)|not_authed|invalid_auth|authentication (?:required|failed)|invalid[_ ]token|bad credentials|token (?:has )?expired|re-?authenticate/i.test(text.slice(0, 4000));
 }
 
 /**

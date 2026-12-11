@@ -22,10 +22,17 @@ export const mcpWorksAgainNote = (server: string): string => `${server} works ag
 export interface McpSignInSweepDeps {
   /** The sign-in cards still open. */
   openSignInCards(): CardRow[];
+  /** The card as it is now: asking the projects takes a while, and chats may join it meanwhile. */
+  current(cardId: string): CardRow | null;
   /** The folder a chat of `card` runs in; null when PPM no longer lists its project. */
   projectPathOf(chat: McpSignInChat, card: CardRow): string | null;
   /** The MCP servers a chat in `projectPath` would see. Throws when it cannot be asked. */
   serversIn(projectPath: string): Promise<McpServerState[]>;
+  /**
+   * Whether free memory is too low to start another probe (each starts a Claude CLI with every
+   * MCP server of the project); a project not asked is left as it is. Never when left out.
+   */
+  memoryLow?(): Promise<boolean>;
   close(cardId: string, note: string): void;
   /** Keeps only `chats` on the card. */
   keepChats(cardId: string, chats: McpSignInChat[]): void;
@@ -44,14 +51,16 @@ function verdictFor(server: string, servers: McpServerState[] | null): Verdict {
 /** How many cards it closed and how many it trimmed. */
 export async function sweepMcpSignInCards(deps: McpSignInSweepDeps): Promise<{ closed: number; trimmed: number }> {
   const cards = deps.openSignInCards().filter((row) => row.payload.mcpServer);
-  // One question per project, however many cards and chats name it; null when it could not be asked.
-  const asked = new Map<string, Promise<McpServerState[] | null>>();
-  const serversIn = (path: string) => {
-    let answer = asked.get(path);
-    if (!answer) {
-      answer = deps.serversIn(path).catch(() => null);
-      asked.set(path, answer);
-    }
+  // One question per project, however many cards and chats name it, and one at a time: each
+  // starts a CLI. Null when it could not be asked (no answer, or too little memory to ask).
+  const asked = new Map<string, McpServerState[] | null>();
+  const serversIn = async (path: string): Promise<McpServerState[] | null> => {
+    if (asked.has(path)) return asked.get(path)!;
+    let answer: McpServerState[] | null = null;
+    try {
+      if (!(await deps.memoryLow?.())) answer = await deps.serversIn(path);
+    } catch { /* unknown: the chats stay */ }
+    asked.set(path, answer);
     return answer;
   };
 
@@ -61,15 +70,19 @@ export async function sweepMcpSignInCards(deps: McpSignInSweepDeps): Promise<{ c
     const server = card.payload.mcpServer!;
     const chats = mcpSignInChats(card);
     if (!chats.length) continue;
-    const verdicts = await Promise.all(chats.map(async (chat): Promise<Verdict> => {
+    const gone = new Map<string, Verdict>();
+    for (const chat of chats) {
       const path = deps.projectPathOf(chat, card);
-      if (!path) return "not_configured";
-      return verdictFor(server, await serversIn(path));
-    }));
-    const kept = chats.filter((_, i) => verdicts[i] === "keep");
-    if (kept.length === chats.length) continue;
+      const verdict = path ? verdictFor(server, await serversIn(path)) : "not_configured";
+      if (verdict !== "keep") gone.set(chat.sessionId, verdict);
+    }
+    if (gone.size === 0) continue;
+    // Read again: a chat that joined while the projects were asked was not judged, so it stays.
+    const now = deps.current(card.id);
+    if (!now || now.status !== "open") continue;
+    const kept = mcpSignInChats(now).filter((c) => !gone.has(c.sessionId));
     if (kept.length === 0) {
-      deps.close(card.id, verdicts.includes("works") ? mcpWorksAgainNote(server) : MCP_NOT_CONFIGURED_NOTE);
+      deps.close(card.id, [...gone.values()].includes("works") ? mcpWorksAgainNote(server) : MCP_NOT_CONFIGURED_NOTE);
       closed++;
     } else {
       deps.keepChats(card.id, kept);

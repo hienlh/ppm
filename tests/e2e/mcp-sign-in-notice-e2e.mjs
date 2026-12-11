@@ -9,6 +9,9 @@
  * 4. A second chat in another project joins the same notice; the configuration sweep drops it once
  *    that project no longer configures the server.
  * 5. Dismiss on the Assistant's notice closes it, and the chat's bar follows.
+ * 6. An error that only reads like a lost sign-in makes a notice only once the chat's CLI, asked to
+ *    reconnect the server, reports `needs-auth`; PPM's own servers are never asked. X on the bar
+ *    then hides the bar and dismisses the notice behind it.
  *
  * Screenshots of the chat bar and the notice at desktop width and at 390px.
  *
@@ -107,6 +110,12 @@ try {
   check(chipBox.h === 28 && hideBox.h === 24, "desktop bar buttons are 28px and the icon button 24px", `${JSON.stringify(chipBox)} ${JSON.stringify(hideBox)}`);
   await page.screenshot({ path: join(SHOTS, "mcp-sign-in-desktop-chat-bar.png") });
 
+  await send(page, "db-password check");
+  await send(page, "call-github-401 check");
+  const st = await api("/__mcp-test/state");
+  check(!st.reconnects.includes("ppm-db") && st.reconnects.includes("github"), "PPM's own server is never asked; a 401 elsewhere is checked with the CLI", JSON.stringify(st.reconnects));
+  check((await notices()).length === 1, "neither a database password error nor a 401 the CLI does not confirm makes a notice");
+
   await send(page, "call-vanta again");
   const n2 = await notices();
   check(n2.length === 1 && (n2[0].payload.mcpChats ?? []).length === 1, "a second refusal in the same chat adds nothing");
@@ -162,6 +171,20 @@ try {
   await openChatTab(page, NX);
   await sleep(1500);
   check(await page.locator('[data-mcp-sign-in-bar] [data-mcp-server="vanta"]').count() === 0, "once dismissed, the hidden server leaves the chat's bar");
+
+  // 6. A 401 the CLI confirms makes a notice; X on the bar hides it and dismisses the notice.
+  await closeAllTabs(page);
+  await openChatTab(page, NX);
+  await page.locator("textarea:visible").first().waitFor({ timeout: 30000 });
+  await send(page, "call-linear-401 now");
+  await until("the linear notice", async () => (await notices()).some((c) => c.payload.mcpServer === "linear"), { timeout: 15000 });
+  check(true, "a 401 the chat's CLI confirms as needs-auth makes a notice");
+  const linearChip = page.locator('[data-mcp-sign-in-bar] [data-mcp-server="linear"]');
+  await linearChip.waitFor({ timeout: 15000 });
+  await page.locator('[data-mcp-sign-in-bar] button[aria-label="Hide these servers"]').click();
+  await until("the linear notice to be dismissed", async () => !(await notices()).some((c) => c.payload.mcpServer === "linear"), { timeout: 15000 });
+  await sleep(500);
+  check(await page.locator("[data-mcp-sign-in-bar]").count() === 0, "X on the bar hides it and dismisses the notice behind it");
   await phone.close();
 } catch (e) {
   failures++;
