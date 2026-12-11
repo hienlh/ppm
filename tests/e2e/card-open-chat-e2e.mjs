@@ -265,11 +265,11 @@ try {
 
   // 6. Typing to the manager from the desktop tab makes the desktop the device again (no card answered).
   await page.goto(`${base}/project/alpha/chat/claude/${manager}`);
-  const box = page.locator('textarea[aria-label="Message"]:visible').first();
-  await box.waitFor({ timeout: 30000 });
+  const composer = page.locator('textarea[aria-label="Message"]:visible').first();
+  await composer.waitFor({ timeout: 30000 });
   since = (await requests()).length;
-  await box.fill(`open the readme for me\n${tool("open_for_user", { file: "README.md" })}`);
-  await box.press("Enter");
+  await composer.fill(`open the readme for me\n${tool("open_for_user", { file: "README.md" })}`);
+  await composer.press("Enter");
   const typed = await waitFor("open_for_user after typing answered", () => resultOf("open_for_user", since));
   assert.equal(parsed(typed).status, "opened", typed.text);
   await page.getByText("The alpha manager opened README.md.").first().waitFor({ timeout: 15000 });
