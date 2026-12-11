@@ -5870,7 +5870,7 @@ impl Turn {
                     Ok(())=>{log_info!("chat", "session={} the kept CLI was switched to {mode} for this turn",self.id);Some(parked)}
                     Err(e)=>{
                         log_warn!("chat", "session={} the kept CLI could not be switched to {mode} ({e}); starting one in it",self.id);
-                        self.preview.lock().unwrap().claude_control=None;
+                        {let mut p=self.preview.lock().unwrap();p.claude_control=None;p.claude_live=None;}
                         parked.close(&self.id,"permission_mode");
                         None
                     }
@@ -8335,7 +8335,10 @@ impl Turn {
                         pending.clear();
                         smart_waiting.clear();
                         stopped=true;
-                        rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
+                        // A stop already sent for a mode change ends the turn: a second one could only come back as an error.
+                        if !mode_stop.as_ref().is_some_and(|(_,sent)|*sent) {
+                            rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
+                        }
                     }
                     Some("message"|"queue_send_now")=>{
                         use crate::assistant::full_mode::MessagePriority;
@@ -8403,7 +8406,10 @@ impl Turn {
                             self.preview.lock().unwrap().pending_live_mode=Some(new_mode.clone());
                             log_info!("chat", "session={} permission mode is now {new_mode}; stopping the running turn at a safe point",self.id);
                             stop_at_safe_point!();
-                            if mode_stop.as_ref().is_some_and(|(_,sent)|*sent) {
+                            if stopped {
+                                // The user's Stop ends this turn with no continue: the mode is the next message's.
+                                json!({"took":"next_turn"})
+                            } else if mode_stop.as_ref().is_some_and(|(_,sent)|*sent) {
                                 json!({"took":"safe_point"})
                             } else if super::live_mode::agent_running(running_tools.iter()) {
                                 // A spawned agent holds the safe point back for as long as it runs: said as it is.

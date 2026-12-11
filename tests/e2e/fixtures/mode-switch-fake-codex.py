@@ -4,6 +4,7 @@
 # - TOOL: starts a command (`cmd-1`) that finishes 1.5 s later; the turn stays open until `turn/interrupt`;
 # - ASK: asks to approve a file change (`edit-1`, request id 900) and stays open until `turn/interrupt`;
 # - anything else: ends at once.
+# A held turn whose text also holds SLOW ends 1 s after its `turn/interrupt` rather than at once.
 # Writes nothing under any Codex home.
 import json, os, sys, threading, uuid
 here = os.path.dirname(os.path.abspath(__file__))
@@ -12,6 +13,7 @@ if "--version" in sys.argv:
     sys.exit(0)
 thread = None
 held = None
+slow = False
 lock = threading.Lock()
 def emit(o):
     with lock:
@@ -50,6 +52,7 @@ for line in sys.stdin:
         write("inputs.jsonl", {"text": text})
         emit({"id": rid, "result": {"turn": {"id": turn, "status": "inProgress", "items": []}}})
         notice("turn/started", {"turn": {"id": turn, "status": "inProgress", "items": []}})
+        slow = "SLOW" in text
         if "TOOL" in text:
             held = turn
             command(turn, "inProgress")
@@ -63,7 +66,10 @@ for line in sys.stdin:
     elif method == "turn/interrupt":
         emit({"id": rid, "result": {}})
         if held:
-            complete(held, "interrupted")
+            if slow:
+                threading.Timer(1.0, complete, (held, "interrupted")).start()
+            else:
+                complete(held, "interrupted")
             held = None
     elif method == "account/read":
         emit({"id": rid, "result": {"account": {"type": "apiKey"}, "requiresOpenaiAuth": False}})

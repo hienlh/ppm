@@ -48,12 +48,12 @@ fn duration_text(ms: u64) -> String {
     }
 }
 
-/// `startChatTurn`: one message sent into the chat, read to the turn's end.
 /// The mode `ctx.ai.chat`'s message carries: the schedule's for a chat it opens, none for one that exists.
 fn turn_mode(schedule: &Value, is_new: bool) -> Option<String> {
     schedule["permission_mode"].as_str().filter(|_| is_new).map(str::to_owned)
 }
 
+/// `startChatTurn`: one message sent into the chat, read to the turn's end.
 fn start_turn(chat: DeliveryChat, session: String, content: String, mode: Option<String>, timeout_ms: u64) -> Turn {
     let (sent_tx, sent_rx) = oneshot::channel();
     let done = tokio::spawn(async move {

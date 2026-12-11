@@ -80,6 +80,16 @@ impl Fixture {
     async fn change_mode(&self, mode: &str) -> ModeInForce {
         self.server.chats.apply_permission_mode(&self.server, &self.sid, mode).await.unwrap().1
     }
+    /// The `error` events left unread.
+    fn errors(&mut self) -> Vec<Value> {
+        let mut found = Vec::new();
+        while let Ok(ev) = self.events.try_recv() {
+            if ev["type"] == "error" {
+                found.push(ev);
+            }
+        }
+        found
+    }
     async fn idle(&mut self) {
         for _ in 0..400 {
             if self.chat.state()["phase"] == "idle" {
@@ -134,6 +144,27 @@ async fn a_kept_claude_cli_in_another_mode_is_switched_before_the_next_turn_goes
     let switched = f.lines("controls.jsonl").into_iter().filter(|c| c["subtype"] == "set_permission_mode").collect::<Vec<_>>();
     assert_eq!(switched.len(), 1, "{switched:?}");
     assert_eq!(switched[0]["mode"], "plan");
+    f.until("done", |e| e["type"] == "done").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parked_claude_cli_is_switched_when_the_mode_changes_and_runs_the_next_turn() {
+    let mut f = fixture("claude").await;
+    f.send("first", "default", "c-1");
+    f.until_lines("inputs.jsonl", "the first turn", 1, |_| true).await;
+    f.idle().await;
+    // The picker while the chat is idle: no message goes with it.
+    let applied = f.change_mode("plan").await;
+    assert_eq!(applied.restart, "none");
+    assert!(took(&applied).is_some(), "{:?}", applied.live);
+    let switched = f.until_lines("controls.jsonl", "the switch", 1, |c| c["subtype"] == "set_permission_mode").await;
+    assert_eq!(switched[0]["mode"], "plan");
+    assert_eq!(f.lines("argv.jsonl").len(), 1, "switched, not started again");
+    f.send("second", "plan", "c-2");
+    let inputs = f.until_lines("inputs.jsonl", "the second turn", 2, |_| true).await;
+    assert_eq!(inputs[0]["pid"], inputs[1]["pid"], "the parked CLI ran the second turn");
+    let switches = f.lines("controls.jsonl").into_iter().filter(|c| c["subtype"] == "set_permission_mode").count();
+    assert_eq!(switches, 1, "already in the turn's mode: not switched again");
     f.until("done", |e| e["type"] == "done").await;
 }
 
@@ -203,4 +234,47 @@ async fn an_idle_codex_chat_takes_the_mode_for_its_next_turn() {
     assert_eq!((applied.restart, took(&applied)), ("none", Some((TakesEffect::NextTurn, false))));
     let changed = super::super::live_mode::takes_effect_label(applied.restart, applied.live.as_ref());
     assert_eq!(changed, "next_message");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_before_the_safe_point_ends_the_turn_with_no_continue() {
+    let mut f = fixture("codex").await;
+    f.send("TOOL run it", "bypassPermissions", "c-1");
+    f.until("the command", |e| e["type"] == "tool_use").await;
+    assert_eq!(took(&f.change_mode("default").await), Some((TakesEffect::SafePoint, false)));
+    f.chat.submit(json!({"type":"cancel","_fromUserSocket":true})).unwrap();
+    f.idle().await;
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert_eq!(f.requests("turn/interrupt").len(), 1, "one stop, the user's");
+    assert_eq!(f.lines("inputs.jsonl").len(), 1, "no continue after the user's Stop");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_after_the_mode_stop_was_sent_sends_no_second_interrupt() {
+    let mut f = fixture("codex").await;
+    f.send("ASK SLOW may I", "default", "c-1");
+    f.until("the card", |e| e["type"] == "approval_request").await;
+    assert_eq!(took(&f.change_mode("plan").await), Some((TakesEffect::SafePoint, false)));
+    f.until_lines("requests.jsonl", "the mode's stop", 1, |r| r["method"] == "turn/interrupt").await;
+    f.chat.submit(json!({"type":"cancel","_fromUserSocket":true})).unwrap();
+    f.idle().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(f.requests("turn/interrupt").len(), 1, "the turn was already stopping");
+    assert_eq!(f.lines("inputs.jsonl").len(), 1, "no continue after the user's Stop");
+    assert!(f.errors().is_empty(), "no error line");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mode_change_after_the_users_stop_applies_to_the_next_message() {
+    let mut f = fixture("codex").await;
+    f.send("TOOL SLOW run it", "bypassPermissions", "c-1");
+    f.until("the command", |e| e["type"] == "tool_use").await;
+    f.chat.submit(json!({"type":"cancel","_fromUserSocket":true})).unwrap();
+    f.until_lines("requests.jsonl", "the user's stop", 1, |r| r["method"] == "turn/interrupt").await;
+    let applied = f.change_mode("default").await;
+    assert_eq!((applied.restart, took(&applied)), ("none", Some((TakesEffect::NextTurn, false))));
+    f.idle().await;
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert_eq!(f.requests("turn/interrupt").len(), 1);
+    assert_eq!(f.lines("inputs.jsonl").len(), 1, "no continue");
 }
