@@ -115,7 +115,7 @@ impl Env for LiveEnv {
 /// Tells a chat, as a message from PPM, how one of its deferred cards ended. The turn it opens is PPM's, with nobody in it.
 async fn send_ppm_notice(s: &Server, project: &str, session: &str, provider: &str, message: &str) -> Result<(), String> {
     let chat = if project == crate::assistant::sessions::PROJECT {
-        socket::open_assistant(s.clone(), session.to_owned(), provider == "codex").await // provider-lint: allow(the PPM Assistant runs on Claude or Codex only)
+        socket::open_assistant(s.clone(), session.to_owned(), provider).await
     } else {
         // The chat's own row id: a provider may have renamed it since the card was made.
         let (p, id) = (project.to_owned(), session.to_owned());
