@@ -45,7 +45,7 @@ pub fn card_ok_offered(card: &Value) -> bool {
     }
     // The whole card as Telegram would get it, OK offered: the formatter sends the preview instead, without the OK or
     // the choices, when that would not fit one message.
-    let whole = format_manager_card(CardView { card, ok_offered: true, file_link_base: None }, Detail::Full);
+    let whole = format_manager_card(CardView { card, ok_offered: true, file_link_base: None, no_manager: false }, Detail::Full);
     whole.buttons.iter().any(|b| matches!(b.op, Op::Ok | Op::Choose))
 }
 
@@ -112,7 +112,7 @@ mod tests {
             let candidate = Value::Object(candidate);
             let ok_offered = card_ok_offered(&candidate);
             let base = input["fileLinkBase"].as_str();
-            let view = CardView { card: &candidate, ok_offered, file_link_base: base };
+            let view = CardView { card: &candidate, ok_offered, file_link_base: base, no_manager: false };
             cards.push(json!({"i": i, "name": input.get("name").cloned().unwrap_or(Value::Null), "okOffered": ok_offered,
                 "full": shown(format_manager_card(view, Detail::Full)), "title": shown(format_manager_card(view, Detail::Title))}));
         }

@@ -436,7 +436,7 @@ impl Relay {
     }
 
     fn view<'a>(card: &'a Value, file_link_base: Option<&'a str>) -> CardView<'a> {
-        CardView { card, ok_offered: card["okOffered"] == true, file_link_base }
+        CardView { card, ok_offered: card["okOffered"] == true, file_link_base, no_manager: !crate::assistant::card_actions::replies_to_manager(card) }
     }
 
     fn superseded_thread(&self, card: &Value, chat: &str) -> Option<(i64, bool)> {
