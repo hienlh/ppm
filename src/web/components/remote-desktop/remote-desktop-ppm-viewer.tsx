@@ -56,14 +56,14 @@ export function PpmRemoteViewer({ onClose, container }: PpmRemoteViewerProps) {
       settings={settings}
       host={host}
       onUseTouchControls={screenSwitch.switchToTouch}
-      overlays={container === "sheet" ? <SheetCloseButton onClose={onClose} /> : undefined}
+      controlsEnd={container === "sheet" ? <SheetCloseButton onClose={onClose} /> : undefined}
     />
   );
 }
 
-/** Top right, just under the toolbar's own buttons (the stats sit top left, the input-blocked bar
- *  top centre). A small icon button (rule 3 of `docs/design-guidelines.md`): the sheet shows the
- *  desktop screen only at `md` and up. */
+/** In the viewer's strip, beside the toolbar's own buttons, never over the picture. A small icon
+ *  button (rule 3 of `docs/design-guidelines.md`): the sheet shows the desktop screen only at `md`
+ *  and up. */
 function SheetCloseButton({ onClose }: { onClose: () => void }) {
   return (
     <button
@@ -71,7 +71,7 @@ function SheetCloseButton({ onClose }: { onClose: () => void }) {
       onClick={onClose}
       aria-label="Close"
       title="Close"
-      className="absolute right-1 top-9 z-40 flex h-6 min-w-[26px] items-center justify-center rounded bg-black/40 text-white/70 outline-none hover:bg-black/60 hover:text-white"
+      className="flex h-6 min-w-[26px] shrink-0 items-center justify-center rounded bg-white/5 text-white/70 outline-none hover:bg-white/15 hover:text-white"
       data-testid="remote-desktop-sheet-close"
     >
       <X className="size-3.5" />

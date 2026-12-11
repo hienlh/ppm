@@ -2,6 +2,7 @@ import { useCallback, useEffect } from "react";
 import { create } from "zustand";
 import { api } from "@/lib/api-client";
 import { useGitRepo } from "@/hooks/use-git-repo";
+import { isNotAGitRepoError } from "@/lib/git-repo-scope";
 import type { GitStatus } from "../../types/git";
 
 /** Git status letter for file tree decorations */
@@ -147,6 +148,7 @@ export async function refreshGitStatus(
   projectName: string,
   gitUrl: (suffix: string) => string,
   rebaseStatus: (status: GitStatus) => GitStatus,
+  onNotRepo?: () => void,
 ): Promise<void> {
   const { setCount, setFileStatuses, setMeta } = useGitStatusStore.getState();
   try {
@@ -159,8 +161,10 @@ export async function refreshGitStatus(
     // the repository's terms — which for a subfolder is one directory short.
     setFileStatuses(projectName, rebaseStatus(data));
     setMeta(projectName, data);
-  } catch {
-    // Silently ignore — badge just keeps last-known value
+  } catch (e) {
+    // The badge keeps its last-known value. "Not a git repository" is the one
+    // answer that will not change by asking again, so the caller stops asking.
+    if (isNotAGitRepoError(e)) onNotRepo?.();
   }
 }
 
@@ -181,15 +185,17 @@ export function useGitChangesPoller(
   skip?: boolean,
 ) {
   // The project folder is not always the repository — see `use-git-repo`.
-  const { repo, gitUrl, rebaseStatus } = useGitRepo(projectName);
+  const { repo, noRepo, gitUrl, rebaseStatus, reportNotRepo } = useGitRepo(projectName);
 
   const poll = useCallback(async () => {
-    if (!projectName || !repo) return;
-    await refreshGitStatus(projectName, gitUrl, rebaseStatus);
-  }, [projectName, repo, gitUrl, rebaseStatus]);
+    if (!projectName || !repo || noRepo) return;
+    await refreshGitStatus(projectName, gitUrl, rebaseStatus, () => reportNotRepo(repo));
+  }, [projectName, repo, noRepo, gitUrl, rebaseStatus, reportNotRepo]);
 
   useEffect(() => {
-    if (skip) return;
+    // No interval at all for a folder git refused: one that only returns early
+    // would still wake the tab every ten seconds for nothing.
+    if (skip || noRepo) return;
     poll();
     const interval = setInterval(poll, 10_000);
     let soon: ReturnType<typeof setTimeout> | undefined;
@@ -204,5 +210,5 @@ export function useGitChangesPoller(
       clearTimeout(soon);
       window.removeEventListener("git:changed", ours);
     };
-  }, [poll, skip, projectName]);
+  }, [poll, skip, noRepo, projectName]);
 }

@@ -12,7 +12,7 @@
  *    With the service on and both of its paths unusable the answer is `blocked` with the
  *    reason, rather than quietly bypassing the service.
  */
-import type { ConsoleHostOpenPath, ConsoleHostServiceState } from "../../../shared/console-host";
+import { isStablePasskeyHost, type ConsoleHostOpenPath, type ConsoleHostServiceState } from "../../../shared/console-host";
 
 export interface PathChoiceInput {
   /** False on hosts with no service yet (Linux, macOS). */
@@ -59,14 +59,4 @@ export function choosePath(i: PathChoiceInput): PathChoice {
   return { path: "relay", reason: "relay", fallback: false };
 }
 
-/**
- * Whether a passkey can stay bound to this hostname. A quick tunnel's name changes every start,
- * so a passkey made on it is lost the next time; an IP address cannot be a WebAuthn RP ID.
- */
-export function isStablePasskeyHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  if (!h || h === "localhost") return false;
-  if (h.endsWith(".trycloudflare.com")) return false;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(":")) return false;
-  return h.includes(".");
-}
+export { isStablePasskeyHost };

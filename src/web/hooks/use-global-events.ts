@@ -16,6 +16,7 @@ import { DEFERRED_APPROVALS_CHANGED_EVENT } from "../../shared/deferred-approval
 import { resyncManagerChats } from "./use-manager-chats";
 import { resyncAssistantCards } from "@/stores/assistant-cards-store";
 import { resyncOpenCards } from "@/stores/assistant-open-cards-store";
+import { resyncMcpSignInNotices } from "@/stores/mcp-sign-in-notices-store";
 import { resyncAssistantWaiting } from "@/stores/assistant-waiting-store";
 import { resyncPpmTasks } from "@/stores/ppm-tasks-store";
 import { refreshOrgLive, resyncOrg } from "@/stores/org-store";
@@ -29,6 +30,9 @@ import { EXTENSIONS_CHANGED_EVENT } from "../../shared/extensions-events";
 import { handleExtensionsChanged } from "@/lib/extensions-live-refresh";
 import { handleSettingsChanged } from "@/lib/settings-live-refresh";
 import { checkServerVersion } from "@/lib/stale-web-version";
+import { getChatClientId } from "@/lib/chat-client-id";
+import { CHAT_CLIENT_ID_PARAM } from "../../shared/chat-client-id";
+import { USER_OPEN_EVENT } from "../../shared/open-for-user";
 
 /** How often the client pings — well under the server's own idle timeout, so a live but
  *  silent socket never gets reaped as dead. */
@@ -121,7 +125,9 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
     if (!enabled) return;
 
     const token = getAuthToken();
-    const client = new WsClient(`/ws/global${token ? `?token=${encodeURIComponent(token)}` : ""}`, {
+    // The tab's own id, the one its chat sockets carry: a manager's `open_for_user` reaches this tab by it.
+    const query = new URLSearchParams({ ...(token ? { token } : {}), [CHAT_CLIENT_ID_PARAM]: getChatClientId() });
+    const client = new WsClient(`/ws/global?${query.toString()}`, {
       idleTimeoutMs: IDLE_TIMEOUT_MS,
     });
     clientRef.current = client;
@@ -153,10 +159,17 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
         resyncManagerChats();
         resyncAssistantCards();
         resyncOpenCards();
+        resyncMcpSignInNotices();
         resyncAssistantWaiting();
         resyncPpmTasks();
         resyncOrg();
         notifyGlobalReady();
+        return;
+      }
+
+      // A manager asking to open its project's chat or file here, where the user last answered it.
+      if (type === USER_OPEN_EVENT) {
+        void import("@/lib/answer-user-open").then(({ answerUserOpen }) => answerUserOpen(data, (json) => client.send(json)));
         return;
       }
 

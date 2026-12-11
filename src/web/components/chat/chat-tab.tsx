@@ -39,6 +39,7 @@ import { useScrollEdgeFades } from "@/hooks/use-scroll-edge-fades";
 import { ActivityChip } from "./activity-chip";
 import { AgentSessionProvider, normalizeProviderId } from "./agent-session-context";
 import { McpSignInBar } from "@/components/mcp-auth/mcp-sign-in-bar";
+import { useMcpSignInNoticesFor } from "@/stores/mcp-sign-in-notices-store";
 import { ManagerChatWaitingCards } from "@/components/assistant/manager-chat-waiting-cards";
 import { DeferredApprovalsBar } from "./deferred-approvals-bar";
 import { SessionChangesChip } from "./session-changes-chip";
@@ -58,6 +59,10 @@ import { QueuedMessagesStack } from "./queued-messages-stack";
 import { SlashCommandPicker, type SlashItem } from "./slash-command-picker";
 import { FilePicker } from "./file-picker";
 import { ChatFooterTools } from "./chat-footer-tools";
+import { ComposerSuggestionChip } from "./composer-suggestion-chip";
+import { suggestionToShow, type ChatSuggestion } from "@/lib/next-message-suggestion";
+
+import { useIsMobile } from "@/hooks/use-is-mobile";
 import { buildMessageWithAttachments } from "./build-message-with-attachments";
 import { NewChatProviderGate, useNewChatPreparation } from "./new-chat-provider-gate";
 import { UserBubble } from "./message-user-bubble";
@@ -79,9 +84,11 @@ import type { Session, SessionInfo } from "../../../types/chat";
 import { specsApi, specStartBody, specStartFromMetadata, type SpecStartChoice } from "@/lib/api-specs";
 import { SPEC_PANE_EVENT, takeSpecPaneRequest } from "@/lib/open-spec-chat";
 import { useSessionSpec, useSpec } from "@/hooks/use-spec";
-import { useIsMobile } from "@/hooks/use-is-mobile";
 import { SpecWorkflowChip, SpecWorkflowContext, SpecWorkflowMenuSection, type SpecWorkflowState } from "@/components/spec/spec-workflow";
 import { SpecPane } from "@/components/spec/spec-pane";
+
+/** Id prefix for Claude Code's own `prompt_suggestion`, which PPM's suggestion record knows nothing about. */
+const CLAUDE_PROMPT_SUGGESTION_ID = "claude-prompt:";
 
 /** A fork a host has taken over: the forked session, and the message to resend in it. */
 export interface ChatForkRequest {
@@ -219,11 +226,15 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   }, [tabId]);
   /** The chat a hand-picked mode was chosen for, so a reconnect greeting does not undo it. */
   const modePickedForSession = useRef<string | null | undefined>(undefined);
+  /** `useChat`'s sender for the pick, set once the hook below has run. */
+  const sendPermissionModeRef = useRef<((mode: string) => void) | null>(null);
   const handleModeChange = useCallback((mode: string) => {
     permissionChosenByUser.current = true;
     modePickedForSession.current = sessionId;
     setPermissionMode(mode);
     if (tabId) patchTabMetadata(tabId, { permissionMode: mode, permissionModeSource: "user" });
+    // A chat that exists takes the mode now, its running turn included; a draft carries it on its first message.
+    if (sessionId) sendPermissionModeRef.current?.(mode);
   }, [tabId, sessionId]);
   useEffect(() => {
     if (!preparation?.pending && !sessionId && metadata?.providerId) {
@@ -622,6 +633,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     turnSettings,
     sendMessage,
     respondToApproval,
+    sendPermissionMode,
     cancelStreaming,
     reconnect,
     refetchMessages,
@@ -642,7 +654,12 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     sendQueuedNow,
     takenBack,
     clearTakenBack,
+    suggestion,
+    sendSuggestionFeedback,
   } = useChat(sessionId, providerId, projectName, handleSessionMigrated, observeAttempt, replyTransportOptions);
+  sendPermissionModeRef.current = sendPermissionMode;
+  // Servers a call of this chat was refused for: its sign-in bar names them even when hidden there.
+  const mcpSignInNotices = useMcpSignInNoticesFor(assistant ? null : sessionId);
 
   // The chat's stored mode replaces whatever this tab carries, so the chip shows the mode the
   // chat really runs in and the next send repeats it rather than overwriting it. The metadata
@@ -832,6 +849,44 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
    * composer was prefilled with, and a value that does not change applies nothing.
    */
   const [restore, setRestore] = useState<{ text: string; nonce: number; replace?: boolean } | null>(null);
+
+  // The next-message suggestion: ghost text in the desktop box, a chip in the context row on a
+  // phone. Shown while the chat is idle and the box is empty, and never again once this tab used
+  // or turned it down — feedback for one suggestion goes out once (the ref guards double events).
+  const isMobile = useIsMobile();
+  const [composerEmpty, setComposerEmpty] = useState(true);
+  const [handledSuggestionId, setHandledSuggestionId] = useState<string | null>(null);
+  const handledSuggestionRef = useRef<string | null>(null);
+  // Claude Code's own guess at the next prompt (`prompt_suggestion`) stands in when no PPM
+  // suggestion came. It has no server record, so no feedback is sent for it.
+  const claudePromptSuggestion = useMemo<ChatSuggestion | null>(
+    () => (providerId === "claude" && promptSuggestion ? { id: `${CLAUDE_PROMPT_SUGGESTION_ID}${promptSuggestion}`, text: promptSuggestion } : null),
+    [providerId, promptSuggestion],
+  );
+  const shownSuggestion = suggestionToShow({
+    suggestion: suggestion ?? claudePromptSuggestion,
+    handledId: handledSuggestionId,
+    idle: phase === "idle",
+    composerEmpty,
+    disabled: firstSendPending || !!composerOverride,
+  });
+  const settleSuggestion = useCallback((id: string, action: "used" | "dismissed" | null) => {
+    if (handledSuggestionRef.current === id) return;
+    handledSuggestionRef.current = id;
+    setHandledSuggestionId(id);
+    if (action && !id.startsWith(CLAUDE_PROMPT_SUGGESTION_ID)) sendSuggestionFeedback(id, action);
+  }, [sendSuggestionFeedback]);
+  const handleSuggestionUsed = useCallback((id: string) => settleSuggestion(id, "used"), [settleSuggestion]);
+  const handleSuggestionDismissed = useCallback((id: string) => settleSuggestion(id, "dismissed"), [settleSuggestion]);
+  /** The phone chip: the text goes into the box through the same path a returned message takes. */
+  const takeSuggestionFromChip = useCallback(() => {
+    if (!shownSuggestion) return;
+    settleSuggestion(shownSuggestion.id, "used");
+    setRestore({ text: shownSuggestion.text, nonce: Date.now(), replace: true });
+  }, [shownSuggestion, settleSuggestion]);
+  const hideSuggestionAfterTurnOff = useCallback(() => {
+    if (shownSuggestion) settleSuggestion(shownSuggestion.id, null);
+  }, [shownSuggestion, settleSuggestion]);
 
   /**
    * Give an unsent message back to the user.
@@ -1654,7 +1709,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
       />
 
       {/* MCP servers this session cannot use until someone signs in (a project-scoped flow) */}
-      {!assistant && <McpSignInBar key={sessionId ?? "draft"} needsAuth={mcpNeedsAuth} projectName={projectName || undefined} />}
+      {!assistant && <McpSignInBar key={sessionId ?? "draft"} needsAuth={mcpNeedsAuth} notices={mcpSignInNotices} projectName={projectName || undefined} />}
 
       {/* The footer: one context row — what runs beside this chat (agents and linked sessions),
           what it changed, its schedules, the connection when it has trouble; usage, History and ··· on the right — then the composer.
@@ -1671,6 +1726,9 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             data-footer-chips=""
             className="footer-chips scrollbar-none -my-2.5 flex min-w-0 items-center gap-1.5 overflow-x-auto overflow-y-hidden overscroll-x-contain py-2.5 @max-[420px]/chat:gap-1 max-md:gap-1"
           >
+            {isMobile && shownSuggestion && (
+              <ComposerSuggestionChip text={shownSuggestion.text} onUse={takeSuggestionFromChip} onTurnedOff={hideSuggestionAfterTurnOff} />
+            )}
             {contextChip}
             {tasksSummary && <ManagerTasksChip summary={tasksSummary} />}
             <ActivityChip
@@ -1858,7 +1916,10 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             promptCache={promptCache}
             offline={connectionStage !== "hidden"}
             idlePlaceholder={phase === "idle" && turnStop && isSessionMissingStop(turnStop) ? "Message to start fresh…" : undefined}
-            suggestion={providerId === "claude" ? promptSuggestion : null}
+            suggestion={shownSuggestion}
+            onSuggestionUsed={handleSuggestionUsed}
+            onSuggestionDismissed={handleSuggestionDismissed}
+            onEmptyChange={setComposerEmpty}
             workflowSlot={workflowChip}
             modeMenuFooter={workflowMenu}
           />

@@ -5,6 +5,7 @@
  */
 import { api, ApiError } from "@/lib/api-client";
 import { getDeviceId } from "@/lib/device-id";
+import { getChatClientId } from "@/lib/chat-client-id";
 import type { AssistantCard, AssistantCardsPage, AssistantWaiting } from "../../shared/assistant-cards";
 import type { CardVoiceReply } from "@/lib/card-voice-reply";
 import type { RulesChangeReview } from "../../shared/rules-change-review";
@@ -24,10 +25,15 @@ export function fetchAssistantCards(q: { before?: number; limit?: number; projec
 export const fetchOpenAssistantCards = (): Promise<{ cards: AssistantCard[] }> =>
   api.get<{ cards: AssistantCard[] }>("/api/assistant/cards/open");
 
-export const fetchAssistantWaiting = (): Promise<AssistantWaiting> => api.get<AssistantWaiting>("/api/assistant/waiting");
+/** The open MCP sign-in notices: no waiting card, but a chat's sign-in bar shows them. */
+export const fetchMcpSignInNotices = (): Promise<{ cards: AssistantCard[] }> =>
+  api.get<{ cards: AssistantCard[] }>("/api/assistant/cards/mcp-sign-in");
+
+export const fetchAssistantWaiting =(): Promise<AssistantWaiting> => api.get<AssistantWaiting>("/api/assistant/waiting");
 
 export function answerAssistantCard(id: string, body: { decision?: "allow" | "deny"; answersById?: Record<string, string[]>; remember?: boolean }) {
-  return api.post<{ card: AssistantCard; stale?: true }>(`/api/assistant/cards/${encodeURIComponent(id)}/answer`, body);
+  // The tab's id: a manager's `open_for_user` opens on the tab its card was answered from.
+  return api.post<{ card: AssistantCard; stale?: true }>(`/api/assistant/cards/${encodeURIComponent(id)}/answer`, { ...body, clientId: getChatClientId() });
 }
 
 export const dismissAssistantCard = (id: string) =>
@@ -40,12 +46,12 @@ export const restoreAssistantCard = (id: string) =>
 /** The user's OK on a needs-decision card, for the exact draft it showed (its hash), or none. */
 export const okAssistantCard = (id: string, draftSha256: string | null) =>
   api.post<{ card: AssistantCard; to: "manager" | "assistant"; projectName?: string }>(
-    `/api/assistant/cards/${encodeURIComponent(id)}/ok`, { draftSha256, deviceId: getDeviceId() });
+    `/api/assistant/cards/${encodeURIComponent(id)}/ok`, { draftSha256, deviceId: getDeviceId(), clientId: getChatClientId() });
 
 /** The user's press on one of a card's choices, named by its id; the server reads the label from the card. */
 export const chooseAssistantCardOption = (id: string, optionId: string) =>
   api.post<{ card: AssistantCard; to: "manager" | "assistant"; projectName?: string }>(
-    `/api/assistant/cards/${encodeURIComponent(id)}/choose`, { optionId, deviceId: getDeviceId() });
+    `/api/assistant/cards/${encodeURIComponent(id)}/choose`, { optionId, deviceId: getDeviceId(), clientId: getChatClientId() });
 
 /**
  * The user's own words to a card's manager chat; `force` after the user confirmed a stale card
@@ -61,7 +67,7 @@ export const replyToAssistantCard = (
 ) =>
   api.post<{ card: AssistantCard; to: "manager" | "assistant"; projectName?: string }>(
     `/api/assistant/cards/${encodeURIComponent(id)}/reply`, {
-      text, ...(force ? { force: true } : {}), ...(opts.confirmAge ? { confirmAge: true } : {}), deviceId: getDeviceId(),
+      text, ...(force ? { force: true } : {}), ...(opts.confirmAge ? { confirmAge: true } : {}), deviceId: getDeviceId(), clientId: getChatClientId(),
       ...(images.length ? { images: images.map(({ data, mediaType }) => ({ data, mediaType })) } : {}),
       ...(opts.voice ? { voice: opts.voice } : {}),
     });

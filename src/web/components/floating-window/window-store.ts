@@ -16,6 +16,9 @@ import {
 } from "./window-geometry";
 import { loadWindowRects, saveWindowRects } from "./window-persistence";
 import { isPipOnlyWindow } from "./window-pip-registry";
+import { loadWindowPanels } from "@/stores/window-panel-persistence";
+import { windowIdFromPanelId } from "@/stores/panel-utils";
+import { ASSISTANT_DOCK_TAB_ID, floatingWindowCount, isAssistantDockWindow, migrateAssistantWindows, readAssistantPlacement } from "@/lib/assistant-dock-window";
 import type { WindowKind, WindowRuntimeState, WindowShownState, WindowVisualState } from "./window-store-types";
 
 export type { WindowKind, WindowRuntimeState, WindowShownState, WindowVisualState };
@@ -97,9 +100,10 @@ export const useWindowStore = create<WindowStore>((set, get) => ({
     const ordered = sortedByRank(windows);
 
     // At the cap the layer would leave its z band, so the oldest window is raised instead
-    // of silently dropping the request.
-    if (ordered.length >= MAX_WINDOWS) {
-      const oldest = ordered[0]!;
+    // of silently dropping the request. The side panel is not in the layer: it neither counts
+    // nor is ever the one raised.
+    if (!isAssistantDockWindow({ kind, payload }) && floatingWindowCount(ordered) >= MAX_WINDOWS) {
+      const oldest = ordered.find((w) => !isAssistantDockWindow(w))!;
       get().restore(oldest.id);
       return oldest.id;
     }
@@ -177,7 +181,8 @@ export const useWindowStore = create<WindowStore>((set, get) => ({
   minimizeAll: () => {
     const { windows } = get();
     const next: Record<string, WindowRuntimeState> = {};
-    for (const win of Object.values(windows)) next[win.id] = withState(win, "minimized");
+    // The side panel is not a window on screen to clear away: it keeps its own shown/hidden state.
+    for (const win of Object.values(windows)) next[win.id] = isAssistantDockWindow(win) ? win : withState(win, "minimized");
     set({ windows: next });
     persist(next);
   },
@@ -220,7 +225,13 @@ export const useWindowStore = create<WindowStore>((set, get) => ({
 
   restoreAll: (bounds) => {
     if (get().restored) return;
-    const saved = loadWindowRects(bounds).slice(0, MAX_WINDOWS);
+    // A floating Assistant window saved by an older version comes back as the side panel. Decided
+    // here, before the layer draws anything: switching a window to the panel after its body had
+    // mounted would unmount that body, and its cleanup hands the tab back to the grid.
+    // The cap counts floating windows only, so the side panel rides along beyond it.
+    const migrated = migrateAssistantWindows(loadWindowRects(bounds), assistantWindowIds(), readAssistantPlacement());
+    let floating = 0;
+    const saved = migrated.filter((w) => isAssistantDockWindow(w) || ++floating <= MAX_WINDOWS);
     const windows = densify(
       saved.map((w, rank) => ({
         id: w.id,
@@ -248,12 +259,23 @@ export function windowsInRankOrder(windows: Record<string, WindowRuntimeState>):
  * rank so it comes back where it was in the stack, but it is never the one in front.
  */
 export function frontWindowId(windows: Record<string, WindowRuntimeState>): string | null {
-  // A window that only carries a tab into picture-in-picture is never on screen either.
-  const shown = sortedByRank(windows).filter((w) => w.state !== "minimized" && !isPipOnlyWindow(w.id));
+  // A window that only carries a tab into picture-in-picture is never on screen either, and the
+  // Assistant's side panel is drawn by the app shell, not as a window in the stack.
+  const shown = sortedByRank(windows).filter((w) => w.state !== "minimized" && !isPipOnlyWindow(w.id) && !isAssistantDockWindow(w));
   return shown[shown.length - 1]?.id ?? null;
 }
 
 /** Windows in the order they were opened — the order the dock lists them in. */
 export function windowsInOpenOrder(windows: Record<string, WindowRuntimeState>): WindowRuntimeState[] {
   return Object.values(windows).sort((a, b) => a.opened - b.opened);
+}
+
+/** The windows whose saved panel holds the Assistant's tab. */
+function assistantWindowIds(): Set<string> {
+  const ids = new Set<string>();
+  for (const [panelId, panel] of Object.entries(loadWindowPanels())) {
+    const windowId = windowIdFromPanelId(panelId);
+    if (windowId && panel.tabs.some((t) => t.id === ASSISTANT_DOCK_TAB_ID)) ids.add(windowId);
+  }
+  return ids;
 }

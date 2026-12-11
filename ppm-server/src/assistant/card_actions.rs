@@ -39,6 +39,8 @@ pub struct Actor {
     /// `ppm` or `telegram`.
     pub channel: String,
     pub device_id: Option<String>,
+    /// The PPM browser tab the user answered from (`?clientId=`): where `open_for_user` opens.
+    pub client_id: Option<String>,
     pub fetch_site: Option<String>,
     pub telegram_chat_id: Option<String>,
     /// The card's message in that Telegram chat the user replied to.
@@ -363,6 +365,10 @@ pub async fn answer_card<C: Cards, E: Env, H: Chats>(id: &str, body: &Value, car
     let at = env.now();
     let conflict = |moved: Transition| Fail { status: 409, error: "already_answered".into(), card: moved.card, question: None };
     if outcome == "answered" {
+        // The tab the user answered from is the device a manager's `open_for_user` opens on — for the chat whose card
+        // this is (a manager's own card names the manager; a mirror, its own chat). A tab with no id is no device.
+        let device = super::user_devices::device_of_actor(false, b["clientId"].as_str(), None, jiff::Timestamp::now().as_millisecond());
+        super::user_devices::DEVICES.note_or_forget(session_id, device);
         let moved = cards.transition(id, "answered", Some(json!({"by":"user","channel":"ppm","at":at,"approved":answer["approved"]}))).await;
         return match moved {
             Transition { ok: true, card: Some(card) } => Ok(Changed { card, stale: false }),
@@ -921,6 +927,7 @@ mod tests {
         Actor {
             channel: v["channel"].as_str().unwrap_or("ppm").into(),
             device_id: v["deviceId"].as_str().map(str::to_owned),
+            client_id: None,
             fetch_site: v["fetchSite"].as_str().map(str::to_owned),
             telegram_chat_id: v["telegramChatId"].as_str().map(str::to_owned),
             telegram_reply_to: v["telegramReplyTo"].as_i64(),

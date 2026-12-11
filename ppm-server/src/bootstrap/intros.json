@@ -151,5 +151,15 @@
     "uiPref": "gutterChanges",
     "since": "2026-11",
     "recommended": "off"
+  },
+  {
+    "id": "open-for-user-2026-12",
+    "title": "Manager chats open a chat or file for you",
+    "body": "When you ask a project's manager chat to open something (\"open the chat working on this\"), it opens that project's chat or file on the screen you last answered it from, or sends you the link on Telegram if you answered there. It cannot open URLs, terminals or anything of another project, and it does not read your screen.",
+    "tools": [
+      "open_for_user"
+    ],
+    "since": "2026-12",
+    "recommended": "on"
   }
 ]

@@ -16,13 +16,14 @@ import type { Path } from "../transport/sealed-channel-format";
 import { localStoragePinStore, type ServicePinStore } from "../transport/service-key-pins";
 import { useConsoleHostConnection } from "./use-console-host-connection";
 import { consoleStatsExtra } from "./console-host-stats";
-import { ConsoleHostRelayCode } from "./console-host-relay-code";
+import { ADD_DEVICE_LABEL, ConsoleHostRelayCode } from "./console-host-relay-code";
 import { ConsoleHostEscape, escapeReasonFor, type ConsoleHostEscapeRoutes, type EscapeReason } from "./console-host-escape";
-import { KeyRound } from "@/lib/icons";
-import { ConsoleHostGate } from "./console-host-gate";
-import { ConsoleHostSessionBar, cappedControlHint, isCappedSession } from "./console-host-session-bar";
+import { MonitorSmartphone } from "@/lib/icons";
+import { ConsoleHostGate, embeddingOrigin } from "./console-host-gate";
+import { addDevicePpmOrigin } from "./console-host-add-device";
+import { ConsoleHostSessionControls, ConsoleHostSessionNotices, cappedControlHint, isCappedSession } from "./console-host-session-bar";
 import { useClickGuard, useFullscreenKeyboardLock } from "./use-click-guard";
-import { ConsoleHostFileDrop, type ConsoleHostFileHandlers } from "./console-host-file-drop";
+import { ConsoleHostFileButtons, ConsoleHostFileDrop, type ConsoleHostFileHandlers } from "./console-host-file-drop";
 import { ConsoleHostActionConfirm, needsActionConfirm, sensitiveActionLabel } from "./console-host-action-confirm";
 
 export type ConsoleHostViewerSettings = RemoteViewerSettings & {
@@ -48,13 +49,19 @@ export interface ConsoleHostViewerProps {
   files?: ConsoleHostFileHandlers;
   /** Extra controls over the picture. */
   overlays?: ReactNode;
+  /** The page puts a bar of its own above the viewer that already pads for the notch, so the
+   *  phone screen's control strip must not pad for it again. */
+  belowBar?: boolean;
   /** Where a capped session can send someone for what it may not do (PPM's status of the
    *  console host). Absent: only getting Tailscale is offered. */
   escapeRoutes?: ConsoleHostEscapeRoutes;
+  /** The PPM address a new device should open with an "Add a device" code. Left out, it is worked
+   *  out from where the viewer runs (`addDevicePpmOrigin`). */
+  addDeviceOrigin?: string | null;
 }
 
 export function ConsoleHostViewer({
-  url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays, escapeRoutes,
+  url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays, escapeRoutes, belowBar = false, addDeviceOrigin,
 }: ConsoleHostViewerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -94,6 +101,13 @@ export function ConsoleHostViewer({
 
   const caps = ch.session?.caps;
   const capped = isCappedSession(ch.session);
+  // "Add a device": a session with full rights (direct or relay, never the tunnel door) may let
+  // another device in through PPM, when the service says it gives codes. An older service says
+  // `enrollCode: false` on the relay, so its viewers never see a button that would be refused.
+  const addDevice = (path === "direct" || path === "relay") && caps?.enrollCode ? ch.requestRelayCode : undefined;
+  // The PPM the new device should open; read once, the page's own address does not change.
+  const [ppmOrigin] = useState(() => addDeviceOrigin !== undefined ? addDeviceOrigin
+    : addDevicePpmOrigin({ path, embedded, pageOrigin: location.origin, embeddingOrigin: embeddingOrigin() }));
   const host: RemoteViewerHost = {
     display: ch.display,
     codecs: [],
@@ -109,11 +123,9 @@ export function ConsoleHostViewer({
     clipboardFix: null,
     statsExtra: consoleStatsExtra(ch.stats, ch.rttMs),
     menuNote: ch.passkeyId ? `This device's passkey: ${ch.passkeyId}` : null,
-    // Only a direct session may ask for a relay code, and only when the service says it gives them.
-    // A session with full rights may let another device in through PPM; an older service says
-    // `enrollCode: false` on the relay, so its viewers never see a button that would be refused.
-    menuActions: (path === "direct" || path === "relay") && caps?.enrollCode
-      ? [{ id: "relay-code", label: "Code for PPM (relay)", icon: <KeyRound className="size-3.5" />, onSelect: ch.requestRelayCode }]
+    // Also in the menu, under the same name as the strip's button.
+    menuActions: addDevice
+      ? [{ id: "relay-code", label: ADD_DEVICE_LABEL, icon: <MonitorSmartphone className="size-3.5" />, onSelect: addDevice }]
       : [],
   };
 
@@ -127,7 +139,11 @@ export function ConsoleHostViewer({
           onScan={ch.scan}
           onEnroll={ch.enroll}
           onReconnect={ch.reconnect}
+          reclaimOffer={ch.reclaimOffer}
+          reclaiming={ch.reclaiming}
+          onReclaim={ch.reclaim}
           preferScan={embedded}
+          tailscaleOrigin={escapeRoutes?.directOrigin}
         />
       </div>
     );
@@ -141,30 +157,40 @@ export function ConsoleHostViewer({
   const actionConfirmOffered = confirmOffered
     && needsActionConfirm(path, ch.surface) && !confirmOpen && !ch.confirm.needed;
   const sas = caps?.sas ? () => { lastAction.current = { kind: "sas", at: Date.now() }; ch.sas(); } : undefined;
-  const bar = (
-    <ConsoleHostSessionBar
+  // In the strip above the picture: nothing that stays on screen may cover the host's own
+  // controls (its Start button and taskbar at the bottom, a window's buttons in a corner).
+  const controls = (
+    <ConsoleHostSessionControls
       path={path}
       surface={ch.surface}
       controlEnabled={ch.controlEnabled}
       onSetControl={ch.setControlEnabled}
       onSas={sas}
       onLock={(caps as { lock?: boolean } | undefined)?.lock === true ? ch.lock : undefined}
+      compact={mobile}
+      onApproveAction={actionConfirmOffered ? () => ch.requestConfirm("click") : undefined}
+      controlHint={cappedControlHint(capped, ch.surface)}
+      onControlBlocked={() => setEscape({ kind: escapeReasonFor(ch.surface), at: Date.now() })}
+      onAddDevice={addDevice}
+    />
+  );
+  const fileButtons = files ? <ConsoleHostFileButtons {...files} compact={mobile} /> : null;
+  const notices = (
+    <ConsoleHostSessionNotices
+      path={path}
       // needs-direct gets the panel with a way out instead of the short notice.
       blocked={blocked && blocked.reason !== "needs-direct" ? blocked : null}
       needsConfirm={guard.needsConfirm}
       onConfirm={guard.confirm}
       obscured={guard.obscured}
-      compact={mobile}
-      onApproveAction={actionConfirmOffered ? () => ch.requestConfirm("click") : undefined}
-      controlHint={cappedControlHint(capped, ch.surface)}
-      onControlBlocked={() => setEscape({ kind: escapeReasonFor(ch.surface), at: Date.now() })}
+      placement={mobile ? "inline" : "overlay"}
     />
   );
 
   const needed = ch.confirm.needed;
   const extra = (
     <>
-      {bar}
+      {!mobile && notices}
       {/* Only a service that offers per-action confirmation (`caps.confirm`) ever gets a prompt. */}
       {needed && confirmOffered && (
         <ConsoleHostActionConfirm
@@ -174,8 +200,9 @@ export function ConsoleHostViewer({
           compact={mobile}
         />
       )}
-      {files && <ConsoleHostFileDrop {...files} compact={mobile} />}
-      <ConsoleHostRelayCode state={ch.relayCode} onRetry={ch.requestRelayCode} onScan={ch.scanForRelayCode} onClose={ch.dismissRelayCode} compact={mobile} />
+      {files && <ConsoleHostFileDrop onSendFiles={files.onSendFiles} />}
+      {/* Keyed by the code: a new one starts with no "Copied" left over from the last. */}
+      <ConsoleHostRelayCode key={ch.relayCode.status === "ready" ? ch.relayCode.code : "pending"} state={ch.relayCode} onRetry={ch.requestRelayCode} onScan={ch.scanForRelayCode} onClose={ch.dismissRelayCode} ppmOrigin={ppmOrigin} compact={mobile} />
       {escape && <ConsoleHostEscape reason={escape} path={path} routes={escapeRoutes} onClose={() => setEscape(null)} compact={mobile} />}
       {overlays}
     </>
@@ -207,6 +234,8 @@ export function ConsoleHostViewer({
           inputEnabled={inputEnabled}
           onSas={sas}
           overlays={extra}
+          controlsTop={<>{controls}{fileButtons}{notices}</>}
+          controlsTopSafeArea={!belowBar}
           onUseDesktopControls={screenSwitch.switchToDesktop}
         />
       ) : (
@@ -217,6 +246,8 @@ export function ConsoleHostViewer({
           host={host}
           inputEnabled={inputEnabled}
           overlays={extra}
+          controlsStart={controls}
+          controlsEnd={fileButtons}
           onUseTouchControls={screenSwitch.switchToTouch}
         />
       )}

@@ -1,6 +1,8 @@
 /**
  * The newest runs of one schedule in the Schedules window: outcome, when, how long and what it
- * cost, with the run's chat one click away and its error or output a click below. Rows are sized
+ * cost, with the run itself one click away in its chat (at its own turn when that was recorded)
+ * and its error or output a click below. A run with no chat (a script tick) has no open button at
+ * all rather than one that leads nowhere. Rows are sized
  * by the chip standard (`control-size.ts`), not the 44px of the older Settings list.
  */
 import { useState } from "react";
@@ -10,6 +12,7 @@ import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { parseStamp } from "../../../shared/schedule-attention";
 import { relativeAgo } from "@/lib/schedules/schedules-view";
+import { runChatTarget, type RunChatTarget } from "@/lib/schedules/schedule-chat-targets";
 import type { ScheduleRun } from "../../../types/scheduler";
 import { ICON_BUTTON, RunStatusLine } from "./schedules-ui";
 
@@ -24,10 +27,10 @@ function duration(run: ScheduleRun): string {
 const TONE = { done: "ok", error: "bad", running: "running", skipped: "none" } as const;
 const WORD = { done: "Done", error: "Failed", running: "Running", skipped: "Skipped" } as const;
 
-export function ScheduleRecentRuns({ scheduleId, now, onOpenChat }: {
+export function ScheduleRecentRuns({ scheduleId, now, onOpenRun }: {
   scheduleId: number;
   now: number;
-  onOpenChat?: (sessionId: string) => void;
+  onOpenRun?: (target: RunChatTarget) => void;
 }) {
   const { runs, loading } = useScheduleRuns(scheduleId);
   const [open, setOpen] = useState<number | null>(null);
@@ -36,7 +39,8 @@ export function ScheduleRecentRuns({ scheduleId, now, onOpenChat }: {
   return (
     <ul className="flex flex-col">
       {runs.slice(0, SHOWN).map((run) => {
-        const chat = run.rotated_to_session_id ?? run.session_id;
+        const target = runChatTarget(run);
+        const openTitle = target?.turnId ? "Open this run in its chat" : "Open this run's chat (where in it was not recorded)";
         const details = run.error ?? run.output_truncated;
         return (
           <li key={run.id} data-run={run.id} className="border-b border-border-soft last:border-b-0">
@@ -48,8 +52,9 @@ export function ScheduleRecentRuns({ scheduleId, now, onOpenChat }: {
                   {relativeAgo(parseStamp(run.started_at), now)} · {duration(run)}{run.cost_usd != null ? ` · $${run.cost_usd.toFixed(2)}` : ""}
                 </span>
               </button>
-              {chat && onOpenChat && (
-                <button type="button" aria-label="Open this run's chat" title="Open this run's chat" className={ICON_BUTTON} onClick={() => onOpenChat(chat)}>
+              {target && onOpenRun && (
+                <button type="button" data-open-run={run.id} data-run-turn={target.turnId ?? ""} aria-label={openTitle} title={openTitle}
+                  className={ICON_BUTTON} onClick={() => onOpenRun(target)}>
                   <ExternalLink />
                 </button>
               )}

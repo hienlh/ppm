@@ -16,6 +16,7 @@ import { CardFiles } from "../card-files";
 import { CardReplacesLine, CardTaskClosedLine } from "../card-withdrawal-parts";
 import { CardDraft } from "../card-draft";
 import { CardHandedOffTasks, TaskCodeText } from "../card-task-items";
+import { CardWorkingChat } from "../card-working-chat";
 import { DecisionReplyField, type ReplyValue } from "./decision-reply-field";
 import { SET_BUTTON, toneButtons } from "./decision-set-buttons";
 import { cardVoiceTarget } from "@/hooks/use-card-voice-reply";
@@ -111,6 +112,7 @@ export function DecisionSetCard({
       <CardImages images={card.payload.images} />
       <CardFiles files={card.payload.files} />
       {card.payload.tasks && <CardHandedOffTasks projectName={card.projectName} tasks={card.payload.tasks} />}
+      <CardWorkingChat card={card} />
       {draft && <CardDraft draft={draft} />}
       <CardReplacesLine card={card} />
       <CardTaskClosedLine card={card} />

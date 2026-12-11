@@ -9,6 +9,7 @@
 import {
   isObj, joinParts, jsonAnswer, labelFor, oneLine, plural, posInt, str, type PpmToolContext, type PpmToolSummary,
 } from "./ppm-tool-summary-types";
+import { cardRefList } from "../../shared/card-withdraw";
 
 /** A search hit: `- <session id> · <provider> · …`, one per title or content match. */
 const SEARCH_HIT = /^- \S+ · \S+ · /;
@@ -90,7 +91,7 @@ function report(ctx: PpmToolContext): PpmToolSummary {
   // Cards it replaced: counted from the answer when there is one, else from what was asked.
   const replaced = Array.isArray(answer?.withdrawn)
     ? answer.withdrawn.filter((w) => isObj(w) && w.outcome === "withdrawn").length
-    : Array.isArray(ctx.args.supersedes) ? ctx.args.supersedes.length : 0;
+    : cardRefList(ctx.args.supersedes)?.length ?? 0;
   // Files the manager attached, from what was asked: the answer does not list them.
   const files = Array.isArray(ctx.args.files) ? ctx.args.files.filter((f) => typeof f === "string").length : 0;
   return {
@@ -105,7 +106,7 @@ function report(ctx: PpmToolContext): PpmToolSummary {
  */
 function withdraw(ctx: PpmToolContext): PpmToolSummary {
   const answer = jsonAnswer(ctx.text);
-  const asked = Array.isArray(ctx.args.cards) ? ctx.args.cards.length : 0;
+  const asked = cardRefList(ctx.args.cards)?.length ?? 0;
   if (!asked) {
     const listed = Array.isArray(answer?.listed) ? answer.listed.length : undefined;
     return {
@@ -221,7 +222,11 @@ function setMode(ctx: PpmToolContext): PpmToolSummary {
       ctx.ok && answer?.bypass_allowed_for_project === true ? "Bypass allowed for this project" : undefined,
       refused,
     ),
+    // `now` needs no badge: that is what a mode change does. A Codex chat is paused between two
+    // steps first; the fallback waits for the running turn to end.
     ...(ctx.ok && answer?.takes_effect === "next_turn" ? { badge: "next turn" } : {}),
+    ...(ctx.ok && answer?.takes_effect === "after_pause" ? { badge: "after a pause" } : {}),
+    ...(ctx.ok && answer?.takes_effect === "after_agent" ? { badge: "after its agent" } : {}),
     ...session,
   };
 }
@@ -247,6 +252,34 @@ function memoryWait(ctx: PpmToolContext): PpmToolSummary {
   }
 }
 
+/**
+ * `open_for_user`: what a manager opened on the user's screen (a chat by its title, a file by its
+ * path) and what came of it — opened, a link sent on Telegram, no device, or why it was refused.
+ * The chat it named can be opened from the card. A refusal or an answer it cannot read falls back
+ * to what was asked.
+ */
+function openForUser(ctx: PpmToolContext): PpmToolSummary {
+  const answer = jsonAnswer(ctx.text);
+  const file = str(ctx.args.file) ?? str(answer?.file);
+  const chat = str(answer?.chat) ?? str(ctx.args.chat);
+  const title = str(answer?.title);
+  const what = file ? oneLine(file, 70) : title ? `“${oneLine(title, 60)}”` : chat ? oneLine(chat, 40) : undefined;
+  const session = !file && chat ? { session: { sessionId: chat } } : {};
+  const noun = file ? "file" : "chat";
+  switch (str(answer?.status)) {
+    case "opened": return { label: `Opened ${noun} for you`, detail: what, ...session };
+    case "link_sent": return { label: "Sent link on Telegram", detail: what, ...session };
+    case "no-device": return { label: "No device to open on", detail: what, ...session };
+    case "refused":
+    case "failed":
+    case "timeout": {
+      const why = str(answer?.message);
+      return { label: `Could not open ${noun}`, detail: joinParts(what, why && oneLine(why, 120)) };
+    }
+    default: return { label: labelFor(ctx, `Open ${noun} for you`, `Opened ${noun} for you`), detail: what, ...session };
+  }
+}
+
 export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
   switch (ctx.tool) {
     case "ui_open_file_browser": return openFileBrowser(ctx);
@@ -257,6 +290,7 @@ export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
     case "report_withdraw": return withdraw(ctx);
     case "session_set_mode": return setMode(ctx);
     case "memory_wait": return memoryWait(ctx);
+    case "open_for_user": return openForUser(ctx);
     default: return ctx.tool.startsWith("session_schedule_") ? schedule(ctx) : null;
   }
 }

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useCallback, useState } from "react";
+import { useKeybindingsStore } from "@/stores/keybindings-store";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { withWsAuth } from "@/lib/ws-auth";
 import { FitAddon } from "@xterm/addon-fit";
@@ -392,6 +393,11 @@ export function useTerminal(
     term.loadAddon(fitAddon);
     term.loadAddon(webLinksAddon);
     term.open(container);
+
+    // The Assistant's show/hide key works in a terminal too. Ctrl+J is a line feed to a shell, so
+    // xterm must not see it at all: returning false makes it skip the key (nothing reaches the
+    // shell) and leaves the event to bubble to the app's own key handler.
+    term.attachCustomKeyEventHandler((e) => !(e.type === "keydown" && useKeybindingsStore.getState().matchesEvent(e, "open-assistant")));
 
     // WebGL renderer draws block/box-drawing glyphs geometrically (gap-free),
     // so QR codes render seamlessly like a native terminal. The DOM renderer

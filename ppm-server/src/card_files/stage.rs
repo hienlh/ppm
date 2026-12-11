@@ -94,6 +94,10 @@ pub struct StoredCardFile {
     pub project_path: String,
     #[serde(rename = "createdAt")]
     pub created_at: String,
+    /// The real path the copy was made from, so Read can open the file itself while it is still there (`open.rs`). Never
+    /// sent to the browser; absent on copies made before it was recorded.
+    #[serde(rename = "sourcePath", default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
 }
 
 impl StoredCardFile {
@@ -442,6 +446,7 @@ pub fn store_card_file(
         created_at: jiff::Timestamp::now()
             .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string(),
+        source_path: Some(real_path.to_string_lossy().into_owned()),
     };
     let bin_path = dir.join(format!("{id}.bin"));
     let meta_path = dir.join(format!("{id}.json"));
@@ -467,6 +472,8 @@ pub fn remove_card_file(home: &Path, id: &str) {
     for suffix in ["bin", "json", "telegram.mp4", "smooth.mp4", "smooth.json"] {
         let _ = fs::remove_file(dir.join(format!("{id}.{suffix}")));
     }
+    // The copy Read opened in the editor, if any (`card_files/open.rs`).
+    let _ = fs::remove_dir_all(super::open::view_dir(home, id));
 }
 
 pub fn prune_card_files(home: &Path, now_ms: i64) {

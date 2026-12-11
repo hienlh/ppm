@@ -13,9 +13,8 @@ import { cardRefusal, dismissAssistantCard } from "@/lib/assistant-cards-api";
 import { applyAssistantCard } from "@/stores/assistant-cards-store";
 import { useCardReplyStore } from "@/stores/assistant-card-reply-store";
 import { useCardReplyHost, type CardReplyHost } from "./card-reply-host";
-import {
-  DISMISSABLE_CARD_KINDS, MANAGER_REPLY_CARD_KINDS, type AssistantCard,
-} from "../../../../shared/assistant-cards";
+import { MANAGER_REPLY_CARD_KINDS, type AssistantCard } from "../../../../shared/assistant-cards";
+import { cardDismissable } from "../../../../shared/mcp-sign-in-card";
 import { openCardManagerChat } from "./use-card-action";
 
 export interface CardMenuItem {
@@ -32,7 +31,7 @@ export function cardMenuItems(card: AssistantCard, host?: CardReplyHost): CardMe
     items.push({ label: "Reply", run: () => replyTo(card) });
   }
   if (hasManager && !host?.inManagerChat) items.push({ label: "Open manager chat", run: () => openCardManagerChat(card) });
-  if (card.status === "open" && DISMISSABLE_CARD_KINDS.includes(card.kind)) {
+  if (card.status === "open" && cardDismissable(card)) {
     items.push({
       label: "Dismiss",
       destructive: true,

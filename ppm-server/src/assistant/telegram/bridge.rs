@@ -594,7 +594,9 @@ impl Bridge {
                     Some(Arc::new(move |card: &Value| {
                         let has_tasks = card["payload"]["tasks"].as_array().is_some_and(|a| !a.is_empty());
                         let has_changes = card["payload"]["taskChanges"].as_array().is_some_and(|a| !a.is_empty());
-                        if !has_tasks && !has_changes {
+                        // A report naming the chat doing its work gets an Open chat for it (`card_open_chat.rs`).
+                        let names_chat = card["payload"]["aboutChat"].is_object() || card["payload"]["aboutTask"].is_object();
+                        if !has_tasks && !has_changes && !names_chat {
                             return None;
                         }
                         let db = crate::storage::open_known(&ts.home, Some(ts.db_id)).ok()?;
@@ -1397,4 +1399,27 @@ mod tests {
         assert!(counter.peak.load(Ordering::SeqCst) <= 1, "peak active getUpdates must stay <= 1");
         counter.shutdown.notify_waiters();
     }
+}
+
+/// A link to a chat or a file of PPM, sent to a Telegram chat the bridge serves (`open_for_user` when the user answered
+/// a manager from Telegram). An https link is a button; any other (a `http://localhost` one) is written out, since
+/// Telegram refuses such a URL on a button. False when the bridge is not running.
+pub fn send_link(chat_id: &str, label: &str, url: &str) -> bool {
+    use super::send_queue::{send_message_task, Message, SendTaskOptions};
+    let run = BRIDGE.run.lock().unwrap();
+    // The bridge runs, and still serves this chat (`canSendTo`): a chat disconnected since would drop the link unsent.
+    let Some(r) = run.as_ref().filter(|r| r.backend.can_send(chat_id)) else {
+        return false;
+    };
+    let esc = crate::notifications::format::escape_html;
+    let link = super::followup_format::place_link(url, label);
+    let html = link.inline.clone().unwrap_or_else(|| format!("<b>{}</b>", esc(label)));
+    let markup = link.button.as_ref().map(|(text, url)| serde_json::json!({"inline_keyboard":[[{"text":text,"url":url}]]}));
+    let fallback_html = markup.is_some().then(|| format!("{}: {}", esc(label), esc(url)));
+    let message = Message { html, markup, fallback_html, reply_to: None };
+    // A send that may have arrived is not tried again (`ifMaybeSent: "drop"`): a link twice is worse than once.
+    let mut opts = SendTaskOptions::new("open for user");
+    opts.resend_once = false;
+    r.queue.enqueue(chat_id, send_message_task(&r.queue, chat_id, message, opts));
+    true
 }

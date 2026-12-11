@@ -45,9 +45,9 @@ export function TelegramQuietHeadButton() {
       aria-pressed={on}
       title={label}
       data-telegram-quiet={on ? "on" : "off"}
-      className="grid size-11 place-items-center rounded-lg text-text-secondary hover:bg-surface-elevated md:size-8"
+      className="grid size-[22px] place-items-center rounded-md text-text-secondary hover:bg-surface-elevated md:size-6"
     >
-      {on ? <BellOff className="size-[18px] md:size-4" /> : <Bell className="size-[18px] md:size-4" />}
+      {on ? <BellOff className="size-4" /> : <Bell className="size-4" />}
     </button>
   );
 }

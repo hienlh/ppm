@@ -19,6 +19,8 @@ import { ReleaseNotesEntry } from "@/components/release-notes/release-notes-entr
 import { ReleaseNotesView } from "@/components/release-notes/release-notes-view";
 import { openReleaseNotesWindow } from "@/components/release-notes/open-release-notes";
 import { clearCachesAndReload } from "@/lib/reload-app";
+import { parseDevBuild, type DevBuild } from "../../../shared/dev-build";
+import { DevBuildNote, devBuildLabel, devBuildTitle } from "./dev-build-note";
 
 const POLL_INTERVAL_MS = 60_000;
 const DISMISS_KEY_PREFIX = "ppm-upgrade-dismissed-";
@@ -51,6 +53,8 @@ interface UpgradeStatus {
   installMethod: string;
   /** This machine's update channel; absent from a server older than channels (stable). */
   channel?: string;
+  /** Set when this PPM is a dev build (`ppm upgrade --from-local`); absent from older servers. */
+  devBuild?: unknown;
 }
 
 interface UpgradeResult {
@@ -97,6 +101,7 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
   const version = useSettingsStore((s) => s.version);
   const [currentVersion, setCurrentVersion] = useState<string | null>(null);
   const [availableVersion, setAvailableVersion] = useState<string | null>(null);
+  const [devBuild, setDevBuild] = useState<DevBuild | null>(null);
   const [open, setOpen] = useState(false);
   const [upgrading, setUpgrading] = useState(false);
   const [complete, setComplete] = useState(false);
@@ -120,6 +125,7 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
     try {
       const data = await api.get<UpgradeStatus>(force ? "/api/upgrade?refresh=1" : "/api/upgrade");
       setCurrentVersion(data.currentVersion);
+      setDevBuild(parseDevBuild(data.devBuild));
       setChannelFromStatus(data.channel);
       if (data.availableVersion) {
         setAvailableVersion(data.availableVersion);
@@ -296,11 +302,12 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
     <div className="relative shrink-0">
       <button
         onClick={() => current && setOpen((v) => !v)}
-        title={hasUpdate ? `Update available: v${effectiveAvailable}` : `PPM v${current} — release notes`}
+        title={hasUpdate ? `Update available: v${effectiveAvailable}` : devBuild ? devBuildTitle(devBuild) : `PPM v${current} — release notes`}
+        data-testid="version-chip"
         className={cn(
           // A phone shows it in the drawer's footer, at the chip row's 26px.
           "flex items-center gap-1 px-1 rounded-sm transition-colors", PHONE_TEXT_CONTROL_HEIGHT,
-          hasUpdate ? "text-success hover:brightness-110" : "hover:text-text",
+          hasUpdate ? "text-success hover:brightness-110" : devBuild ? "text-warning-ink hover:text-text" : "hover:text-text",
         )}
       >
         {hasUpdate && <ArrowUpCircle className="size-3" />}
@@ -308,6 +315,8 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
           {/* Dropped on a status bar under 48rem (its `@container`); the icon and colour still say "update". */}
           {hasUpdate && <span className="@max-3xl:hidden">New version · </span>}
           v{hasUpdate ? effectiveAvailable : current}
+          {/* A dev build says so even while an update is offered: the version alone would read as a release. */}
+          {devBuild && <span className="font-mono"> · {devBuildLabel(devBuild)}</span>}
         </span>
       </button>
 
@@ -329,14 +338,16 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
               </span>
               <div className="min-w-0 flex-1">
                 <div className="text-[13px] font-semibold text-text leading-tight">
-                  {betaUpdate ? "Beta available" : hasUpdate ? "Update available" : "Release notes"}
+                  {betaUpdate ? "Beta available" : hasUpdate ? "Update available" : devBuild ? "Dev build" : "Release notes"}
                 </div>
                 <div className="text-[11px] text-text-3 font-mono mt-0.5">
                   {hasUpdate ? `v${current} → v${effectiveAvailable}` : `PPM v${current}`}
+                  {devBuild && ` · ${devBuildLabel(devBuild)}`}
                 </div>
               </div>
             </div>
             <div className="max-h-56 overflow-y-auto overflow-x-hidden px-3 py-2.5 text-[12px] text-text-2 leading-relaxed break-words">
+              {devBuild && <DevBuildNote build={devBuild} />}
               {notesLoading ? (
                 <span className="flex items-center gap-2 text-text-3">
                   <Loader2 className="size-3.5 animate-spin" /> Loading release notes…

@@ -114,7 +114,8 @@ pub fn card_for_telegram(db: &Connection, card: &Value) -> Value {
     out
 }
 
-/// Computes `Open chat` links and candidate `Undo` history IDs for a task-related Assistant card.
+/// Computes `Open chat` links and candidate `Undo` history IDs for a task-related Assistant card. A manager's report that
+/// names the chat doing its work (`openChat`) gets its Open chat first.
 pub fn task_card_extras(
     db: &Connection,
     card: &Value,
@@ -122,16 +123,32 @@ pub fn task_card_extras(
 ) -> Option<TaskCardExtras> {
     let handed = card["payload"]["tasks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let changes = card["payload"]["taskChanges"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    if handed.is_empty() && changes.is_empty() {
+    let project_name = card["projectName"].as_str().filter(|s| !s.is_empty());
+    let working = project_name.and_then(|_| {
+        card.get("openChat")
+            .filter(|v| v.is_object())
+            .cloned()
+            .or_else(|| crate::assistant::card_open_chat::resolve(&crate::assistant::card_open_chat::DbEnv(db), card))
+    });
+    if handed.is_empty() && changes.is_empty() && working.is_none() {
         return None;
     }
     let mut chats: Vec<(String, String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let working_id = working.as_ref().and_then(|w| w["sessionId"].as_str()).map(str::to_owned);
+    if let (Some(w), Some(project), Some(sid)) = (&working, project_name, &working_id) {
+        chats.push((w["title"].as_str().unwrap_or("Chat").to_owned(), project.to_owned(), sid.clone()));
+    }
+    // The working chat already has its button: a task worked on in that same chat adds no second one.
+    let is_working = |sid: &str| working_id.as_deref() == Some(sid);
     for t in handed {
         let (Some(tid), Some(sid)) = (t["taskId"].as_str(), t["sessionId"].as_str()) else {
             continue;
         };
         if !seen.insert(tid.to_owned()) {
+            continue;
+        }
+        if is_working(sid) {
             continue;
         }
         let project = raw_task_brief(db, tid)
@@ -155,7 +172,7 @@ pub fn task_card_extras(
         let session_id = working
             .filter(|s| !s.is_empty())
             .or_else(|| store::manager_chat(db, &pk).map(|m| m.session_id));
-        if let Some(sid) = session_id {
+        if let Some(sid) = session_id.filter(|s| !is_working(s)) {
             let project = store::project_name_for_key(db, &pk);
             chats.push((format_task_ref(number, &project), project, sid));
         }
@@ -330,6 +347,23 @@ pub fn press_task_card_undo(
 mod tests {
     use super::*;
     use crate::assistant::telegram::buttons::Take;
+
+    #[test]
+    fn a_report_naming_its_working_chat_gets_an_open_chat_with_no_task() {
+        let db = Connection::open_in_memory().unwrap();
+        let card = json!({"kind":"needs_decision","projectName":"alpha","projectKey":"/alpha","sessionId":"mgr",
+            "payload":{"aboutChat":{"sessionId":"worker"}},
+            "openChat":{"sessionId":"worker","providerId":"claude","title":"Fix the login","via":"chat"}});
+        let link = |project: &str, _: Option<&str>, sid: &str| Some(format!("http://localhost:8080/project/{project}?openChat={sid}"));
+        let extras = task_card_extras(&db, &card, &link).expect("an Open chat");
+        let text = format!("{:?}", extras.links);
+        assert_eq!(extras.links.len(), 1, "{text}");
+        assert!(text.contains("Open chat · Fix the login") && text.contains("openChat=worker"), "{text}");
+        let mut plain = card.clone();
+        plain.as_object_mut().unwrap().remove("openChat");
+        plain["payload"] = json!({});
+        assert!(task_card_extras(&db, &plain, &link).is_none());
+    }
 
     fn labels(rows: &[Value]) -> Vec<String> {
         rows.iter()

@@ -1,6 +1,8 @@
 /**
- * The desktop viewer's toolbar, modelled on RustDesk's: icon buttons that open grouped menus,
- * floating over the video rather than taking layout from it.
+ * The desktop viewer's toolbar, modelled on RustDesk's: icon buttons that open grouped menus. It
+ * sits in the viewer's control strip above the picture (`remote-viewer-desktop.tsx`), never over the
+ * picture: floating over the video it covered the host's own controls (the Windows Start button in
+ * a small window), and a click there went to the toolbar instead of the host.
  *
  * Structure follows RustDesk's `remote_toolbar.dart` — a **Monitor** menu (only meaningful on a
  * multi-display host, so it renders nothing on a single-monitor one, exactly as RustDesk's
@@ -17,6 +19,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Circle, EyeOff, Gauge, Image, Monitor, Minus, Plus, Settings2, Square } from "@/lib/icons";
 import { cn } from "@/lib/utils";
+import { ICON_CONTROL_SIZE } from "@/lib/control-size";
 import {
   DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem,
   DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator,
@@ -119,8 +122,9 @@ export interface RemoteDesktopToolbarProps {
   menuNote?: string | null;
 }
 
-const BUTTON = "flex size-7 shrink-0 items-center justify-center rounded bg-black/40 text-white/70 "
-  + "outline-none hover:bg-black/60 hover:text-white data-[state=open]:bg-black/70 data-[state=open]:text-white";
+// Rule 3 of docs/design-guidelines.md: an icon button is 24px on desktop, 22px on a phone.
+const BUTTON = cn(ICON_CONTROL_SIZE, "flex shrink-0 items-center justify-center rounded bg-white/5 text-white/70 "
+  + "outline-none hover:bg-white/15 hover:text-white data-[state=open]:bg-white/20 data-[state=open]:text-white");
 
 export function RemoteDesktopToolbar({
   displays, currentDisplayId, onSelectDisplay,
@@ -156,7 +160,7 @@ export function RemoteDesktopToolbar({
 
   return (
     <div
-      className="absolute right-1 top-1 z-40 flex items-center gap-1"
+      className="flex shrink-0 items-center gap-1"
       data-testid="remote-desktop-toolbar"
     >
       {/* Nothing to choose between on a single-display host. */}
@@ -405,7 +409,7 @@ export function RemoteDesktopToolbar({
           onClick={() => onSetPrivacyOn(false)}
           title="Privacy mode is on — click to release the host"
           aria-label="Turn privacy mode off"
-          className="flex h-7 shrink-0 items-center gap-1 rounded bg-amber-500/85 px-1.5 text-[10px] font-medium text-black hover:bg-amber-400"
+          className={cn(ICON_CONTROL_SIZE, "flex shrink-0 items-center gap-1 rounded bg-amber-500/85 px-1.5 text-[10px] font-medium text-black hover:bg-amber-400")}
           data-testid="remote-desktop-privacy-indicator"
         >
           <EyeOff className="size-3" /> Host locked
@@ -418,7 +422,7 @@ export function RemoteDesktopToolbar({
           onClick={onToggleRecording}
           title="Stop recording"
           aria-label="Stop recording"
-          className="flex h-7 shrink-0 items-center gap-1 rounded bg-red-600/80 px-1.5 text-[10px] font-medium tabular-nums text-white hover:bg-red-600"
+          className={cn(ICON_CONTROL_SIZE, "flex shrink-0 items-center gap-1 rounded bg-red-600/80 px-1.5 text-[10px] font-medium tabular-nums text-white hover:bg-red-600")}
           data-testid="remote-desktop-recording-indicator"
         >
           <span className="size-1.5 animate-pulse rounded-full bg-white" />

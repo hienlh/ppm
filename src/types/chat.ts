@@ -165,6 +165,24 @@ export interface WatchEventNotice {
   at: number;
 }
 
+/**
+ * How a chat's new permission mode reached its live subprocess (`AIProvider.setLivePermissionMode`).
+ * `next_tool_call`: the running CLI took it and decides the turn's next call in it (Claude).
+ * `safe_point`: the provider stops the running turn between two tool calls, never while one runs,
+ * and then emits `mode_continue` so the chat goes on in the new mode (Codex, whose policy is fixed
+ * per turn). `next_turn`: nothing was running; the next turn starts in it.
+ */
+export type LiveModeSwitch =
+  | {
+    ok: true; takesEffect: "next_tool_call" | "safe_point" | "next_turn";
+    /**
+     * `safe_point` only: a spawned agent is running, so no safe point comes until it finishes, and
+     * the turn keeps its old policy until then (an interrupt could cut the agent's own command).
+     */
+    waitingFor?: "agent";
+  }
+  | { ok: false; reason: string };
+
 export interface AIProvider {
   id: string;
   name: string;
@@ -229,6 +247,18 @@ export interface AIProvider {
   getUsage?(sessionId?: string, pickedAccountId?: string): Promise<UsageInfo>;
   /** True when a live streaming subprocess exists for this session */
   hasStreamingSession?(sessionId: string): boolean;
+  /**
+   * Put a new permission mode in force in the session's live subprocess without restarting it.
+   * `ok: false` when it cannot (no subprocess, a policy session, a CLI that refuses), and the chat
+   * then restarts the subprocess at its next idle moment. Absent for a provider that cannot do it.
+   */
+  setLivePermissionMode?(sessionId: string, mode: string): Promise<LiveModeSwitch>;
+  /**
+   * Whether the session's subprocess is running a turn, including one it opened by itself (a
+   * background task's notification) that the chat's phase shows only once its first content
+   * arrives. Nothing may release the subprocess as idle while this holds.
+   */
+  isTurnInFlight?(sessionId: string): boolean;
   /**
    * Whether a message pushed under `clientMessageId` still waits to open its turn. False once it
    * opened one, and once it is gone without opening any (the subprocess was stopped with it in
@@ -537,6 +567,8 @@ export type ResultSubtype =
 export type ChatEvent =
   | { type: "queue_lifecycle"; id: string; state: import("../shared/chat-queue").QueueLifecycleState }
   | { type: "text"; content: string; parentToolUseId?: string; arrivalSeq?: number }
+  /** Claude's own guess at the person's next message (opt-in `promptSuggestions`), after the turn's `done`. */
+  | { type: "prompt_suggestion"; text: string }
   | { type: "thinking"; content: string; parentToolUseId?: string; arrivalSeq?: number }
   | {
       type: "tool_use"; tool: string; input: unknown; toolUseId?: string; parentToolUseId?: string; children?: ChatEvent[];
@@ -584,6 +616,22 @@ export type ChatEvent =
   | { type: "system"; subtype: string }
   /** A provider asks for a turn it starts itself, with this as the user's message (Antigravity, after a background task). */
   | { type: "provider_continue"; content: string }
+  /**
+   * The provider stopped the running turn at a safe point to put a new permission mode in force
+   * (`LiveModeSwitch` `safe_point`); the chat goes on in `mode` with a continue message of its own,
+   * unless a message the user queued already does. Sent after the stopped turn's `done`.
+   */
+  | { type: "mode_continue"; mode: string }
+  /**
+   * The provider answered one of its own approval requests itself — declined, because the turn was
+   * stopped for a new permission mode before the call ran — so the chat takes the card away.
+   */
+  | { type: "approval_withdrawn"; requestId: string }
+  /**
+   * A `safe_point` mode is now in force: the turn that kept the old policy is over (stopped for the
+   * mode, or ended by itself first). Until this the chat's live mode stays the old one.
+   */
+  | { type: "mode_applied"; mode: string }
   | { type: "team_detected"; teamName: string }
   | { type: "team_updated"; teamName: string; team: unknown }
   | { type: "team_inbox"; teamName: string; agent: string; messages: unknown[] }

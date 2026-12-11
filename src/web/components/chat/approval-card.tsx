@@ -6,6 +6,7 @@ import { useAssistantDisplayName } from "@/stores/assistant-name-store";
 import type { CardRememberOffer } from "../../../shared/remembered-approvals";
 import { HARD_LIMIT_LABELS, type HardLimitHit } from "../../../shared/hard-limit-category";
 import { RememberApprovalControl } from "./remember-approval-control";
+import { ApprovalActions, CappedBlock } from "./approval-card-long-content";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 
@@ -47,7 +48,11 @@ export interface ApprovalCardChoice {
   message?: string;
 }
 
-const WRAPPED_BLOCK = "text-xs font-mono whitespace-pre-wrap break-words bg-background rounded p-2 border border-border max-h-80 overflow-y-auto select-text";
+const WRAPPED_BLOCK = "text-xs font-mono whitespace-pre-wrap break-words bg-background rounded p-2 border border-border select-text";
+/** A long block scrolls inside this height until the reader expands it (`CappedBlock`). */
+const BLOCK_CAP = "max-h-80 overflow-y-auto";
+/** A fact this long, or on several lines (a description), gets a few lines of its own and expands. */
+const LONG_FACT_CHARS = 160;
 
 /** Said whenever what is about to run holds a character `RevealedText` had to mark. */
 export const HIDDEN_CHARACTERS_WARNING = "Contains invisible or text-direction characters, shown as ⟨U+…⟩. They are part of what runs.";
@@ -87,7 +92,11 @@ export function SummaryBody({ summary }: { summary: ApprovalSummary }) {
             // A label can repeat (one "Sends to chat" per chat), so the position keys it.
             <div key={`${i}-${f.label}`} className="contents">
               <dt className="text-text-secondary">{f.label}</dt>
-              <dd className={f.tone === "warning" ? "font-medium text-warning break-words" : "text-text-primary break-words"}><RevealedText text={f.value} /></dd>
+              <dd className={f.tone === "warning" ? "font-medium text-warning break-words" : "text-text-primary break-words"}>
+                {f.value.length > LONG_FACT_CHARS || f.value.includes("\n")
+                  ? <CappedBlock as="div" text={f.value} className="whitespace-pre-wrap" capClassName="max-h-24 overflow-y-auto"><RevealedText text={f.value} /></CappedBlock>
+                  : <RevealedText text={f.value} />}
+              </dd>
             </div>
           ))}
         </dl>
@@ -98,9 +107,13 @@ export function SummaryBody({ summary }: { summary: ApprovalSummary }) {
             {summary.body.label}
             {summary.statementCount != null && ` · ${summary.statementCount} statement${summary.statementCount === 1 ? "" : "s"}`}
           </div>
-          <pre className={`${WRAPPED_BLOCK} ${summary.body.format === "text" ? "font-sans text-text-primary" : "text-text-primary"}`}>
+          <CappedBlock
+            text={summary.body.text}
+            className={`${WRAPPED_BLOCK} ${summary.body.format === "text" ? "font-sans text-text-primary" : "text-text-primary"}`}
+            capClassName={BLOCK_CAP}
+          >
             <RevealedText text={summary.body.text} />
-          </pre>
+          </CappedBlock>
         </div>
       )}
       {hidden && <WarningLine>{HIDDEN_CHARACTERS_WARNING}</WarningLine>}
@@ -140,9 +153,9 @@ function RawInputBody({ tool, input }: { tool: string; input: unknown }) {
       <div className="text-xs text-text-primary">
         <span className="font-medium">{tool}</span>
       </div>
-      <pre className={`${WRAPPED_BLOCK} ${shell ? "text-text-primary" : "text-text-secondary"}`}>
+      <CappedBlock text={text} className={`${WRAPPED_BLOCK} ${shell ? "text-text-primary" : "text-text-secondary"}`} capClassName={BLOCK_CAP}>
         <RevealedText text={text} />
-      </pre>
+      </CappedBlock>
       {shell && shell.facts.length > 0 && (
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
           {shell.facts.map((f) => (
@@ -188,69 +201,71 @@ export function ApprovalCard({
         </div>
       )}
       {summary ? <SummaryBody summary={summary} /> : <RawInputBody tool={approval.tool} input={approval.input} />}
-      {denying ? (
-        <div className="space-y-2" data-approval-deny="">
-          <textarea
-            autoFocus
-            value={instead}
-            onChange={(e) => setInstead(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); deny(); }
-              if (e.key === "Escape") { e.preventDefault(); setDenying(false); }
-            }}
-            rows={2}
-            placeholder="Tell Claude what to do instead (optional)"
-            aria-label="Tell Claude what to do instead"
-            className="w-full resize-y rounded border border-border bg-background p-2 text-xs text-text-primary placeholder:text-text-secondary focus:outline-none focus:ring-1 focus:ring-primary"
-          />
+      <ApprovalActions>
+        {denying ? (
+          <div className="space-y-2" data-approval-deny="">
+            <textarea
+              autoFocus
+              value={instead}
+              onChange={(e) => setInstead(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); deny(); }
+                if (e.key === "Escape") { e.preventDefault(); setDenying(false); }
+              }}
+              rows={2}
+              placeholder="Tell Claude what to do instead (optional)"
+              aria-label="Tell Claude what to do instead"
+              className="w-full resize-y rounded border border-border bg-background p-2 text-xs text-text-primary placeholder:text-text-secondary focus:outline-none focus:ring-1 focus:ring-primary"
+            />
+            <div className="flex flex-wrap gap-2">
+              <button onClick={deny} className={cn(APPROVAL_BUTTON, "bg-error text-white hover:bg-error/80")}>
+                {instead.trim() ? "Deny and send" : "Deny"}
+              </button>
+              <button onClick={() => setDenying(false)} className={cn(APPROVAL_BUTTON, "border border-border text-text-secondary hover:text-text-primary")}>
+                Back
+              </button>
+            </div>
+          </div>
+        ) : (
           <div className="flex flex-wrap gap-2">
-            <button onClick={deny} className={cn(APPROVAL_BUTTON, "bg-error text-white hover:bg-error/80")}>
-              {instead.trim() ? "Deny and send" : "Deny"}
+            <button
+              onClick={() => onRespond(approval.requestId, true)}
+              className={cn(APPROVAL_BUTTON, "bg-success text-white hover:bg-success/80")}
+            >
+              Allow
             </button>
-            <button onClick={() => setDenying(false)} className={cn(APPROVAL_BUTTON, "border border-border text-text-secondary hover:text-text-primary")}>
-              Back
+            {rule && (
+              <button
+                onClick={() => onRespond(approval.requestId, true, { scope: "chat" })}
+                title={`Allow ${rule.label} without asking again in this chat`}
+                data-approval-scope="chat"
+                className={cn(APPROVAL_BUTTON, "border border-success/60 text-success hover:bg-success/10")}
+              >
+                Allow {rule.label} for this chat
+              </button>
+            )}
+            {rule?.project && (
+              <button
+                onClick={() => onRespond(approval.requestId, true, { scope: "project" })}
+                title={`Allow ${rule.label} without asking, in every chat of this project. Remove it in Settings → AI Provider.`}
+                data-approval-scope="project"
+                className={cn(APPROVAL_BUTTON, "border border-success/60 text-success hover:bg-success/10")}
+              >
+                Always in this project
+              </button>
+            )}
+            <button
+              onClick={() => (rule ? setDenying(true) : onRespond(approval.requestId, false))}
+              className={cn(APPROVAL_BUTTON, "bg-error text-white hover:bg-error/80")}
+            >
+              {rule ? "Deny…" : "Deny"}
             </button>
           </div>
-        </div>
-      ) : (
-        <div className="flex flex-wrap gap-2">
-          <button
-            onClick={() => onRespond(approval.requestId, true)}
-            className={cn(APPROVAL_BUTTON, "bg-success text-white hover:bg-success/80")}
-          >
-            Allow
-          </button>
-          {rule && (
-            <button
-              onClick={() => onRespond(approval.requestId, true, { scope: "chat" })}
-              title={`Allow ${rule.label} without asking again in this chat`}
-              data-approval-scope="chat"
-              className={cn(APPROVAL_BUTTON, "border border-success/60 text-success hover:bg-success/10")}
-            >
-              Allow {rule.label} for this chat
-            </button>
-          )}
-          {rule?.project && (
-            <button
-              onClick={() => onRespond(approval.requestId, true, { scope: "project" })}
-              title={`Allow ${rule.label} without asking, in every chat of this project. Remove it in Settings → AI Provider.`}
-              data-approval-scope="project"
-              className={cn(APPROVAL_BUTTON, "border border-success/60 text-success hover:bg-success/10")}
-            >
-              Always in this project
-            </button>
-          )}
-          <button
-            onClick={() => (rule ? setDenying(true) : onRespond(approval.requestId, false))}
-            className={cn(APPROVAL_BUTTON, "bg-error text-white hover:bg-error/80")}
-          >
-            {rule ? "Deny…" : "Deny"}
-          </button>
-        </div>
-      )}
-      {approval.remember && !denying && (
-        <RememberApprovalControl offer={approval.remember} onRemember={() => onRespond(approval.requestId, true, undefined, true)} />
-      )}
+        )}
+        {approval.remember && !denying && (
+          <RememberApprovalControl offer={approval.remember} onRemember={() => onRespond(approval.requestId, true, undefined, true)} />
+        )}
+      </ApprovalActions>
     </div>
   );
 }

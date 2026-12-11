@@ -291,7 +291,7 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
           alert={assistantWaiting}
           featureBadge="assistant"
           active={assistantShown}
-          onClick={toggleAssistant}
+          onClick={() => toggleAssistant()}
         />
         {/* The agent team chart, only while the feature is on; the red count is chats waiting on the user. */}
         {orgEnabled && (
