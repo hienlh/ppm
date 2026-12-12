@@ -54,7 +54,7 @@ export function TelegramBotTokenField({
   };
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-2" data-settings-field={endpoint.includes("clawbot") ? "assistant.telegram.bot_token" : "telegram.bot_token"}>
       <label htmlFor={inputId} className="text-xs text-muted-foreground">
         {configured ? "Bot token — paste a new one to replace it" : "Bot token"}
       </label>

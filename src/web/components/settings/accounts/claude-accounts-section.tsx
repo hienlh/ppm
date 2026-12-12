@@ -99,7 +99,7 @@ export function ClaudeAccountsSection() {
         refreshing={refreshing}
         disabled={initialLoading}
         actions={<>
-          <Button size="sm" className="cursor-pointer gap-1.5" onClick={() => { setSignInAgainFor(undefined); setDialog("add"); }}>
+          <Button size="sm" className="cursor-pointer gap-1.5" onClick={() => { setSignInAgainFor(undefined); setDialog("add"); }} data-settings-field="accounts.sign_in">
             <Plus className="size-4" /> Add account
           </Button>
           <Button size="sm" variant="outline" className="cursor-pointer gap-1.5" onClick={() => { setExportPreselect(null); setDialog("export"); }}>

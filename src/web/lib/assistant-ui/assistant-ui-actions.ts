@@ -1,4 +1,5 @@
 import { usePanelStore } from "@/stores/panel-store";
+import { focusSettingsField, isSettingsField } from "@/lib/settings-field-focus";
 import { useProjectStore, type ProjectInfo } from "@/stores/project-store";
 import { DOCK_PANEL_ID, isWindowPanelId, windowIdFromPanelId } from "@/stores/panel-utils";
 import { isPanelOnScreen, projectOwningPanel } from "@/stores/singleton-tab-relocation";
@@ -121,6 +122,7 @@ export function openAssistantTab(args: Record<string, unknown>, chat: AssistantC
     const section = target.section === undefined ? undefined : resolveSettingsLink(target.section);
     if (target.section !== undefined && !section) throw new Error(`Settings has no section "${String(target.section).slice(0, 40)}".`);
     openSettings(section);
+    if (isSettingsField(target.field)) void focusSettingsField(target.field);
     // A desktop shows Settings as a window of its own, a phone as a tab.
     const inWindow = Object.values(useWindowStore.getState().windows).some((w) => w.kind === "settings");
     if (inWindow && !usePanelStore.getState().isMobile()) return result(null, previous, { window: "settings" });

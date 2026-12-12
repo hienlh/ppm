@@ -120,7 +120,7 @@ export function AssistantGeneralSettings() {
           onCopy={(content) => patch({ instructions: appendToInstructions(draft.instructions, content) })} />
       </div>
 
-      <div className="space-y-2">
+      <div className="space-y-2" data-settings-field="assistant.mcp_servers">
         <SectionHeader title="MCP servers">
           Tool servers for Assistant sessions only. Every tool they offer asks you before it runs.
           Variable and header values stay on this machine and are never shown again.

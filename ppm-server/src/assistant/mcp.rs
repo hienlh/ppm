@@ -330,10 +330,11 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
             let args=p["arguments"].clone();
             let history=p["name"]=="settings_history";
             let voice=(s.clone(),args.clone());
+            let links=s.clone();
             match api::db(s,move|db|Ok(if !settings_tools::tools_on(db){Err(settings_tools::OFF.to_owned())}
                 else if history{settings_tools::history(db,&args)}else{settings_tools::get(db,&args).map(|mut v|{super::settings_voice::add_to_answer(&mut v,&voice.1,&voice.0.speech,&voice.0.home);v})})).await {
-                Ok(Ok(value))=>text_result(&bounded_json(value,history.then_some("changes")),false),
-                Ok(Err(error))=>text_result(&error,true),
+                Ok(Ok(value))=>text_result(&super::settings_write::absolute_settings_links(&links,&bounded_json(value,history.then_some("changes"))),false),
+                Ok(Err(error))=>text_result(&super::settings_write::absolute_settings_links(&links,&error),true),
                 Err(_)=>return Json(err(id,-32603,"Internal error")).into_response(),
             }
         }
@@ -341,7 +342,7 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
             // Held open until the user answers the card (or Full mode answers it), however long that takes.
             match super::settings_write::call(&s,&caller,p["name"]=="settings_undo",p["arguments"].clone()).await{
                 Ok(value)=>text_result(&bounded_json(value,None),false),
-                Err(super::settings_write::Refusal::Text(error))=>text_result(&error,true),
+                Err(super::settings_write::Refusal::Text(error))=>text_result(&super::settings_write::absolute_settings_links(&s,&error),true),
                 Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),
             }
         }

@@ -76,7 +76,7 @@ export function ReviewLinksPane() {
   const ppmHostname = status.ppmTunnel.named ? status.ppmTunnel.hostname : null;
 
   return (
-    <div className="space-y-6" data-testid="review-links-pane">
+    <div className="space-y-6" data-testid="review-links-pane" data-settings-field="share_host.token">
       <p className="text-sm leading-relaxed text-muted-foreground">
         Share design review links without making PPM public. Reviewers get an address of its own that
         opens the review pages and nothing else: no editor, chats, files or sign-in page answer there.

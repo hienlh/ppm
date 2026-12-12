@@ -189,7 +189,7 @@ export function MemoryEmbeddingSource({ embedding, onChanged }: {
   const wordsOnly = !ready || !!reason;
 
   return (
-    <section className="space-y-3">
+    <section className="space-y-3" data-settings-field="memory.embedding.url memory.embedding.model ai.memory.embedding.api_key">
       <div>
         <p className="text-sm font-medium">Search by meaning</p>
         <p className="text-xs text-muted-foreground">

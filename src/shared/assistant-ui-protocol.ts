@@ -96,7 +96,8 @@ export type AssistantOpenTabTarget =
   /** Relative to the project's folder, or absolute when the file is outside it (`projectName` null). */
   | { kind: "file"; filePath: string; projectName: string | null; line?: number }
   | { kind: "git"; view: "review" | "log" }
-  | { kind: "settings"; section?: string };
+  /** `field`: one setting to scroll to and ring (`data-settings-field`). */
+  | { kind: "settings"; section?: string; field?: string };
 
 export interface AssistantOpenTabArgs {
   project: string;

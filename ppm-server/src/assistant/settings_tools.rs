@@ -5,7 +5,7 @@
 //! An `Err(text)` is the tool's error answer, worded for the agent. A secret is never read: its answer is whether
 //! one is stored, and the link to its field.
 use super::settings_apply::{self as apply, UndoOpts};
-use super::settings_catalog::{change_tier, check_value, enum_values, format_value, same_value, settings_link_path, Entry, Lookup, Refused, Spec, Tier};
+use super::settings_catalog::{change_tier, check_value, enum_values, format_value, offer_user, same_value, settings_field, settings_field_link, settings_link_path, Entry, Lookup, Refused, Spec, Tier};
 use super::settings_entries::{all_settings, lookup};
 use super::settings_log::{self as log, NewChange};
 use super::settings_refused::{REFUSED_SETTINGS, UNCOVERED_CATEGORIES};
@@ -97,10 +97,12 @@ fn describe_refused(db: &Connection, r: &Refused) -> Value {
         out["secret"] = json!(true);
         out["set"] = json!(is_set(db));
     }
-    match r.use_instead {
-        Some(tool) => out["useInstead"] = json!(tool),
-        None => out["openInPpm"] = json!(settings_link_path(r.category)),
+    if let Some(tool) = r.use_instead {
+        out["useInstead"] = json!(tool);
     }
+    // The exact field, for the user to change themselves: a link (Telegram) or the same spot opened on their screen.
+    out["openInPpm"] = json!(settings_field_link(r.category, r.key));
+    out["openOnScreen"] = json!({"tool":"ui_open_tab","kind":"settings","target":{"section":r.category,"field":settings_field(r.key)}});
     out
 }
 
@@ -316,8 +318,7 @@ pub fn plan_set(db: &Connection, args: &Value) -> Result<SetPlan, String> {
         seen.push(key.to_owned());
         let entry = match lookup(db, key) {
             Lookup::Refused(r) => {
-                let point = if r.use_instead.is_some() { String::new() } else { format!(" Point the user to {}.", settings_link_path(r.category)) };
-                return Err(format!("\"{key}\" is not changed by the Assistant: {}{point} Nothing was changed.", r.reason));
+                return Err(format!("\"{key}\" is not changed by the Assistant: {} {} Nothing was changed.", r.reason, offer_user(r.category, r.key)));
             }
             Lookup::Unknown => return Err(format!("\"{}\" is not a setting the Assistant changes. Call settings_get to see the keys. Nothing was changed.", key.chars().take(60).collect::<String>())),
             Lookup::Setting(entry) => entry,
@@ -347,7 +348,7 @@ pub fn plan_set(db: &Connection, args: &Value) -> Result<SetPlan, String> {
                 continue;
             }
             if let Some(why) = target.never.and_then(|never| never(&part_val)) {
-                return Err(format!("{}: {why} Point the user to {}. Nothing was changed.", target.label, settings_link_path(target.category)));
+                return Err(format!("{}: {why} {} Nothing was changed.", target.label, offer_user(target.category, &target.key)));
             }
             if let Some(ref validate) = target.validate {
                 if let Some(refused) = validate(db, &part_val, &before) {
@@ -514,7 +515,8 @@ mod tests {
         assert!(!text.contains("hunter2-secret-value"), "a secret value never appears");
         let token = general["notChangeableHere"].as_array().unwrap().iter().find(|s| s["key"] == "auth.token").unwrap();
         assert_eq!((token["secret"].clone(), token["set"].clone()), (json!(true), json!(true)));
-        assert_eq!(token["openInPpm"], "/?openSettings=general");
+        assert_eq!(token["openInPpm"], "/?openSettings=general&settingsField=auth.token");
+        assert_eq!(token["openOnScreen"]["target"], json!({"section":"general","field":"auth.token"}));
 
         let keys = get(&db, &json!({"keys":["auth.enabled","port","tunnel.enabled","nope"]})).unwrap();
         let by: std::collections::HashMap<&str, &Value> = keys["settings"].as_array().unwrap().iter().map(|s| (s["key"].as_str().unwrap(), s)).collect();
@@ -532,8 +534,13 @@ mod tests {
         let db = db();
         let plan = |changes: Value| plan_set(&db, &json!({"changes":changes}));
         assert!(plan(json!([])).is_err());
-        assert_eq!(plan(json!([{"key":"auth.token","value":"x"}])).err().unwrap(), "\"auth.token\" is not changed by the Assistant: It is a secret: the Assistant never reads or writes it. The user types it into PPM. Point the user to /?openSettings=general. Nothing was changed.");
-        assert!(plan(json!([{"key":"tunnel.enabled","value":true}])).err().unwrap().ends_with("switching it on is the user's alone. Nothing was changed."));
+        let token = plan(json!([{"key":"auth.token","value":"x"}])).err().unwrap();
+        assert!(token.starts_with("\"auth.token\" is not changed by the Assistant: It is a secret: the Assistant never reads or writes it."), "{token}");
+        assert!(token.contains("do not try another way") && token.contains("/?openSettings=general&settingsField=auth.token"), "{token}");
+        assert!(token.ends_with("Nothing was changed."));
+        let key = plan(json!([{"key":"ai.providers.claude.api_key","value":"x"}])).err().unwrap();
+        assert!(key.contains("/?openSettings=ai-provider&settingsField=ai.providers.api_key"), "a pattern key links its field: {key}");
+        assert!(plan(json!([{"key":"tunnel.enabled","value":true}])).err().unwrap().contains("settingsField=tunnel.enabled"));
         assert!(plan(json!([{"key":"zzz","value":1}])).err().unwrap().contains("is not a setting the Assistant changes"));
         assert_eq!(plan(json!([{"key":"log_level","value":"loud"}])).err().unwrap(), "log_level must be one of: debug, info, warn, error, fatal. Nothing was changed.");
         assert_eq!(plan(json!([{"key":"log_level","value":"warn"},{"key":"log_level","value":"info"}])).err().unwrap(), "\"log_level\" is named twice.");
@@ -564,6 +571,7 @@ mod tests {
         row(&db, "auth", json!({"enabled":true}));
         let refused = plan_set(&db, &json!({"changes":[{"key":"auth.enabled","value":false}]})).err().unwrap();
         assert!(refused.starts_with("General → Require login: Only the user switches PPM's login off"), "{refused}");
+        assert!(refused.contains("/?openSettings=general&settingsField=auth.enabled") && refused.contains("ui_open_tab"), "{refused}");
         assert!(refused.ends_with("Nothing was changed."));
 
         row(&db, "auth", json!({"enabled":false}));

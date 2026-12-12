@@ -70,7 +70,7 @@ export function FirebasePushCard() {
   const canSave = configured ? !!(googleServices.trim() || serviceAccount.trim()) : !!(googleServices.trim() && serviceAccount.trim());
 
   return (
-    <div className="space-y-3 rounded-lg border border-border p-4">
+    <div className="space-y-3 rounded-lg border border-border p-4" data-settings-field="fcm">
       <div className="space-y-1">
         <p className="text-sm font-medium">Firebase (Android app)</p>
         <p className="text-xs leading-relaxed text-muted-foreground">

@@ -67,7 +67,7 @@ export function RememberedApprovalsSection() {
         card suggests it. Pushes, deploys, deletions, database changes, the vault and anything that leaves the machine are
         never remembered, and no AI can make or change a rule.
       </SectionHeader>
-      <div className="rounded-lg border border-border">
+      <div className="rounded-lg border border-border" data-settings-field="remembered_approvals">
         <SwitchRow
           label="Allow & remember"
           note={state?.enabled
@@ -78,7 +78,7 @@ export function RememberedApprovalsSection() {
           onChange={(enabled) => void run(() => api.put("/api/approval-rules/enabled", { enabled }))}
         />
       </div>
-      <div className="rounded-lg border border-border" data-testid="hard-limits-in-bypass">
+      <div className="rounded-lg border border-border" data-testid="hard-limits-in-bypass" data-settings-field="hard_limits_in_bypass">
         <SwitchRow
           label="Always-ask limits also in Bypass"
           note={state?.hardLimitsInBypass

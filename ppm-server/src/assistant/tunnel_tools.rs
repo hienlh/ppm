@@ -722,11 +722,11 @@ fn reload_note(reload: &str) -> &'static str {
     }
 }
 
-pub(crate) const PUBLIC_LINK_ON_REFUSED: &str = "Only the user switches PPM's public link on: it puts PPM on an address anyone can reach. Point the user to Settings → Remote Access → Public link. Nothing was changed.";
+pub(crate) const PUBLIC_LINK_ON_REFUSED: &str = "Only the user switches PPM's public link on: it puts PPM on an address anyone can reach.";
 
 /// Why `public_link_set` will not make this change: switching the link on is the user's alone; off is allowed (and asks).
-pub(crate) fn public_link_refusal(enabled: bool) -> Option<&'static str> {
-    enabled.then_some(PUBLIC_LINK_ON_REFUSED)
+pub(crate) fn public_link_refusal(enabled: bool) -> Option<String> {
+    enabled.then(|| format!("{PUBLIC_LINK_ON_REFUSED} {} Nothing was changed.", super::settings_catalog::offer_user("remote-access", "tunnel.enabled")))
 }
 
 async fn public_link_set(
@@ -758,7 +758,7 @@ async fn public_link_set(
     // The user's decision of 12/12/2026: putting PPM on a public address is the user's alone; the Assistant only takes
     // it off. The checks below stay for the day that changes.
     if let Some(refused) = public_link_refusal(enabled) {
-        return Err(Refusal::Text(refused.into()));
+        return Err(Refusal::Text(super::settings_write::absolute_settings_links(s, &refused)));
     }
     if enabled && !named_tunnel_core::auth_enabled(s).await {
         return Err(Refusal::Text(
@@ -823,7 +823,8 @@ mod tests {
     /// The user's decision of 12/12/2026: the Assistant never switches the public link on; it may switch it off.
     #[test]
     fn the_public_link_is_only_ever_switched_off() {
-        assert_eq!(public_link_refusal(true), Some(PUBLIC_LINK_ON_REFUSED));
+        let refused = public_link_refusal(true).unwrap();
+        assert!(refused.starts_with(PUBLIC_LINK_ON_REFUSED) && refused.contains("/?openSettings=remote-access&settingsField=tunnel.enabled"), "{refused}");
         assert_eq!(public_link_refusal(false), None);
         let tool: Vec<Value> = serde_json::from_str(include_str!("tunnel-tools.json")).unwrap();
         let desc = tool.iter().find(|t| t["name"] == "public_link_set").unwrap()["description"].as_str().unwrap().to_owned();

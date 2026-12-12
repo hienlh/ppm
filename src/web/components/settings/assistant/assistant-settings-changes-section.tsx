@@ -103,7 +103,7 @@ export function AssistantSettingsChangesSection() {
   if (!view) return <div className="flex justify-center py-8 text-muted-foreground"><Loader2 className="size-4 animate-spin" /></div>;
 
   return (
-    <div className="@container space-y-4" data-testid="assistant-settings-changes">
+    <div className="@container space-y-4" data-testid="assistant-settings-changes" data-settings-field="assistant.settings_tools">
       <SettingsCard icon={History} title="Settings the Assistant changes">
         <SettingLine
           label="Let the Assistant change settings"
