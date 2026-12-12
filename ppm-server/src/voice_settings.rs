@@ -383,6 +383,11 @@ fn clean_fix(raw: &Value) -> Value {
     Value::Object(out)
 }
 
+/// A Whisper language setting: `auto` or a two-letter code (TS `isVoiceLanguage`).
+pub(crate) fn is_voice_language(v: &str) -> bool {
+    v == "auto" || (v.len() == 2 && v.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
 /// The stored row in a shape every reader can trust; anything missing takes its default.
 pub(crate) fn normalize(raw: &Value) -> Value {
     let empty = Value::Object(Map::new());
@@ -395,6 +400,14 @@ pub(crate) fn normalize(raw: &Value) -> Value {
     }
     c.insert("words".into(), json!(clean_word_list(&v["words"], GLOBAL_WORDS)));
     c.insert("projects".into(), clean_projects(&v["projects"]));
+    // What Whisper listens for. A row saved before the setting existed always sent `vi` and keeps it; with no row at
+    // all (a new install, TS `DEFAULT_CONFIG`) it starts on `auto`.
+    let language = match v["language"].as_str().filter(|l| is_voice_language(l)) {
+        Some(l) => l,
+        None if is_obj(raw) => "vi",
+        None => "auto",
+    };
+    c.insert("language".into(), json!(language));
     if let Some(b) = v["enabled"].as_bool() {
         c.insert("enabled".into(), json!(b));
     }
@@ -458,6 +471,7 @@ struct Patch {
     cleanup: Option<bool>,
     fix: Vec<(&'static str, &'static str)>,
     words: Option<Vec<String>>,
+    language: Option<String>,
     project: Option<String>,
     project_words: Option<Vec<String>>,
     remove_learned: Option<Vec<String>>,
@@ -507,6 +521,12 @@ fn parse_patch(db: &Connection, body: &Value) -> Result<Patch, String> {
                 _ => return Err("transcriptFix values must be \"haiku\" or \"hints\"".into()),
             };
             patch.fix.push((s, choice));
+        }
+    }
+    if let Some(value) = b.get("language") {
+        match value.as_str().filter(|l| is_voice_language(l)) {
+            Some(l) => patch.language = Some(l.to_owned()),
+            None => return Err("language must be \"auto\" or a two-letter code".into()),
         }
     }
     for key in ["words", "projectWords", "removeLearned", "restoreBlocked", "skipLearning"] {
@@ -574,6 +594,9 @@ fn apply(config: &mut Value, patch: &Patch, now: &str) {
     }
     if let Some(words) = &patch.words {
         config["words"] = json!(clean_word_list(&json!(words), GLOBAL_WORDS));
+    }
+    if let Some(language) = &patch.language {
+        config["language"] = json!(language);
     }
     let Some(project) = &patch.project else { return };
     if patch.project_words.is_none() && patch.remove_learned.is_none() && patch.restore_blocked.is_none() && patch.skip_learning.is_none() {
@@ -1095,6 +1118,7 @@ fn view(s: &Server, db: &Connection, project: Option<&str>) -> Value {
         "learnFromChat": config["learn_from_chat"],
         "weeklySummary": config["weekly_summary"],
         "vietnameseFixes": config["vietnamese_fixes"],
+        "language": config["language"],
         "words": config["words"],
         "projectWords": own["words"],
         "projectLearned": list(&own, "learned").iter().filter(|l| !is_faded(l, now)).collect::<Vec<_>>(),
@@ -1183,6 +1207,21 @@ fn enable_in_db(db: &mut Connection) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whisper_listens_for_auto_on_a_new_install_and_vi_on_an_old_row() {
+        assert_eq!(normalize(&Value::Null)["language"], "auto");
+        assert_eq!(normalize(&json!({"words": []}))["language"], "vi");
+        assert_eq!(normalize(&json!({"language": "en"}))["language"], "en");
+        assert_eq!(normalize(&json!({"language": "english"}))["language"], "vi");
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open_known(dir.path(), None).unwrap();
+        assert_eq!(parse_patch(&db, &json!({"language": "de"})).unwrap().language.as_deref(), Some("de"));
+        assert_eq!(parse_patch(&db, &json!({"language": "Deutsch"})).err().as_deref(), Some("language must be \"auto\" or a two-letter code"));
+        let mut config = normalize(&json!({}));
+        apply(&mut config, &parse_patch(&db, &json!({"language": "auto"})).unwrap(), "2026-12-12T00:00:00.000Z");
+        assert_eq!(config["language"], "auto");
+    }
 
     #[test]
     fn enable_from_telegram_preserves_existing_settings_and_settles_feature_intros() {
