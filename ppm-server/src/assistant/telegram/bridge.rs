@@ -68,6 +68,8 @@ struct Running {
     reminders: Arc<CardReminders>,
     watch_relay: Option<(Arc<WatchRelay>, tokio::task::JoinHandle<()>)>,
     db_notices: Option<(Arc<DbNotices>, tokio::task::JoinHandle<()>)>,
+    /// Voice replies of Telegram turns, sent there as voice notes.
+    voice_replies: tokio::task::JoinHandle<()>,
     state: state::Store,
     codes: Arc<Codes<super::inbound::Action>>,
     client: Arc<Client>,
@@ -397,6 +399,7 @@ impl Bridge {
     *poller_slot.lock().unwrap() = Some(poller.clone());
 
     recover_interrupted(&queue, &store);
+    let voice_replies = super::voice_reply::spawn(queue.clone(), backend.clone());
     {
         let (client, backend) = (client.clone(), backend.clone());
         tokio::spawn(async move {
@@ -756,6 +759,7 @@ impl Bridge {
             reminders,
             watch_relay,
             db_notices,
+            voice_replies,
             state: store,
             codes,
             client,
@@ -787,6 +791,7 @@ impl Bridge {
             handle.abort();
             dn.stop();
         }
+        run.voice_replies.abort();
         card_followup::detach_sink(run.followups.as_ref());
         run.reminders.clear();
         run.desk.stop();

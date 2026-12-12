@@ -8,7 +8,7 @@ use super::{
     backend::Backend,
     cards_desk::CardsDesk,
     client::strip_html,
-    own_answers::{record_answer_message, rename_answer_session, AnswerTurn},
+    own_answers::{note_answer_turn, record_answer_message, rename_answer_session, AnswerTurn},
     ports::{ChatControl, Lifecycle, Outcome as TurnOutcome},
     redact::redact_for_telegram,
     send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
@@ -401,7 +401,11 @@ impl Inner {
     fn answer_turn(&self, session_id: &str) -> AnswerTurn {
         let mut map = self.answer_turns.lock().unwrap();
         map.entry(session_id.to_owned())
-            .or_insert_with(|| AnswerTurn::new(session_id, true))
+            .or_insert_with(|| {
+                let turn = AnswerTurn::new(session_id, true);
+                note_answer_turn(&turn);
+                turn
+            })
             .clone()
     }
 
