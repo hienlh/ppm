@@ -128,6 +128,8 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 - P (0818fb21): a `Lagged` on the lifecycle bus can lose a `turn_started`/`user_message`, so a suggestion is not withdrawn; the web clears it by phase and a Telegram press checks running and turn id, so only the display is affected.
 - P: after a Codex rename, the native-suggestion timer clears `awaiting_native` under the old id, leaving the new id's entry until the next withdraw. TS has the same bug.
 - P: `mirror.rs` `TurnEnded` builds a `renderer()` (with `check_trust`/`answer_turn`) even when there is neither final text nor footer, then skips it. Harmless, wasted work.
+- ppm/125 (`accounts/oauth.rs`): TS `postRefreshGrant` retries a 429/5xx/network failure with backoff; ppm-rs does not port that, so the force-refresh path taken when a chat gets a 401 fails at the first 429 (the 5-minute usage sweep tries again, and a 429 marks nothing).
+- ppm/125 (`accounts/oauth.rs` `is_rejection`): `invalid_request` is matched as a substring, as TS does, so it also matches `invalid_request_error`.
 
 ## Known gaps shared with TS
 
