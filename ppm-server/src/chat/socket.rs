@@ -2082,6 +2082,63 @@ fn retry_frame(frame: &Value) -> Value {
     frame
 }
 
+/// What a CLI restarted for a retry is sent (TS `buildRetryMsg`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryPrompt {
+    /// The prompt again: the turn it opened has written nothing yet.
+    Again,
+    /// "Continue from where you left off.": the turn has output, or the CLI opened it by itself.
+    Nudge,
+    /// No turn was running: the new CLI waits for the next real message.
+    Nothing,
+}
+
+/// `progressed`: the turn already has output in the transcript. `cli_opened`: the running turn is one the CLI opened by
+/// itself for a task notification, with no message of PPM's waiting on it. `no_turn`: the turn had ended, and nothing
+/// PPM pushed waits to open another.
+fn retry_prompt(progressed: bool, cli_opened: bool, no_turn: bool) -> RetryPrompt {
+    if progressed || cli_opened {
+        RetryPrompt::Nudge
+    } else if no_turn {
+        RetryPrompt::Nothing
+    } else {
+        RetryPrompt::Again
+    }
+}
+
+/// The error a release shows when it cut a turn that was still running (TS `announceReleasedMidTurn`).
+fn released_mid_turn_message(reason: &str) -> String {
+    format!("PPM stopped this chat's Claude process ({reason}) while a turn was still running, so that turn did not finish.\nSend a message to continue.")
+}
+
+#[cfg(test)]
+mod retry_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_the_cli_opened_is_resumed_with_the_nudge_never_the_older_message() {
+        // ppm/237: a 401 in the turn a task notification opened re-sent the answered message as a new instruction.
+        assert_eq!(retry_prompt(false, true, false), RetryPrompt::Nudge);
+        assert_eq!(retry_prompt(true, false, false), RetryPrompt::Nudge);
+        assert_eq!(retry_prompt(false, false, false), RetryPrompt::Again);
+    }
+
+    #[test]
+    fn a_retry_with_no_turn_running_sends_nothing() {
+        assert_eq!(retry_prompt(false, false, true), RetryPrompt::Nothing);
+        // Output already in the transcript still gets the nudge, whatever else holds.
+        assert_eq!(retry_prompt(true, false, true), RetryPrompt::Nudge);
+    }
+
+    #[test]
+    fn a_release_that_cuts_a_turn_says_why_and_how_to_go_on() {
+        assert_eq!(
+            released_mid_turn_message("set_model"),
+            "PPM stopped this chat's Claude process (set_model) while a turn was still running, so that turn did not finish.\nSend a message to continue."
+        );
+    }
+}
+
 /// TS's answer to a `queue_take_back` it cannot honour: no such entry, or the AI started reading it.
 fn take_back_refused(id: &str) -> Value {
     json!({"type":"queue_taken_back","id":id,"error":"The AI has already started reading it"})
@@ -6406,9 +6463,18 @@ impl Turn {
                     notification_turn=false;
                     // Once an assistant message is in the transcript, sending the prompt again would
                     // start the turn over, so the CLI is asked to carry on instead.
-                    if host_turns{super::prompt_turn_binder::forget(&self.id);if !progressed{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&last_frame),Some(&last_client));}}
-                    if progressed {conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?;}
-                    else {conn.send(&retry_frame(&last_frame)).await?;}
+                    // A turn the CLI opened by itself (a background task's notification) is resumed with the nudge: its
+                    // prompt is already in the transcript the new CLI loads, while `last_frame` is an older message whose
+                    // turn ended long ago, and sending it again runs a stale instruction as a new one (ppm/237). With no
+                    // turn running at all (a background agent's request refused after the turn ended) nothing is sent:
+                    // a nudge would open a turn nobody asked for, and the new CLI waits for the next real message.
+                    let retry=retry_prompt(progressed,notification_turn&&steered.is_empty(),ended&&steered.is_empty());
+                    if host_turns{super::prompt_turn_binder::forget(&self.id);if retry==RetryPrompt::Again{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&last_frame),Some(&last_client));}}
+                    match retry{
+                        RetryPrompt::Nudge=>conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?,
+                        RetryPrompt::Again=>conn.send(&retry_frame(&last_frame)).await?,
+                        RetryPrompt::Nothing=>{}
+                    }
                     // Follow-ups pushed into the old CLI open no turn in the new one: the latest was sent
                     // again above (or, after output, nothing was), and its turn is the one now running.
                     if let Some((next_id,next))=steered.pop_back(){
@@ -6468,6 +6534,18 @@ impl Turn {
                     // work with it, the follow-up unanswered; the next message starts a new CLI.
                     Some("release_idle") if ended || self.preview.lock().unwrap().background_followup_active=>{
                         if conn.through_host(){super::prompt_turn_binder::forget(&self.id);}
+                        // Not `ended`: the CLI is running the turn it opened for a task notification. That turn ends
+                        // here as failed, with an error the chat shows and the trace keeps, so a tab opened later and
+                        // the chat's listeners (its manager, Telegram) hear it; it used to vanish without a word (ppm/237).
+                        let cut_turn=!ended;
+                        if cut_turn{
+                            let reason=v["reason"].as_str().unwrap_or("release_idle");
+                            log_warn!("chat","session={} released subprocess ({reason}) mid-turn",self.id);
+                            let message=released_mid_turn_message(reason);
+                            self.last_error=Some(message.clone());
+                            self.emit(json!({"type":"error","message":message}));
+                            self.record_provider_stop(&message,None).await?;
+                        }
                         conn.cancel().await?;
                         {
                             let mut p=self.preview.lock().unwrap();
@@ -6476,6 +6554,10 @@ impl Turn {
                         }
                         if let Some(spy) = nested_spy.as_mut() {
                             for child in spy.stop_all() { self.emit(child); }
+                        }
+                        if cut_turn{
+                            let session=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
+                            self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":"error_during_execution"}));
                         }
                         return Ok(());
                     }
