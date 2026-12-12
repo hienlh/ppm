@@ -532,7 +532,9 @@ pub fn resolve_task_ref(
         let Some(scope_path) = project_path else {
             return Err("That task belongs to another project than this chat".into());
         };
-        if scope_path != project_key {
+        // The chat names its folder as TS keys it (lower-cased on Windows); the task row holds the project's path.
+        let key = crate::chat::remembered_approvals::project_key;
+        if key(scope_path) != key(&project_key) {
             return Err("That task belongs to another project than this chat".into());
         }
     }

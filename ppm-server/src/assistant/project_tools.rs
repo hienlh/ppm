@@ -84,7 +84,7 @@ impl Ctx<'_> {
     async fn manager_session(&self, path: &str) -> Option<String> {
         let path = path.to_owned();
         api::db(self.s.clone(), move |db| {
-            Ok(db.query_row("SELECT session_id FROM manager_chats WHERE project_key=?1", [crate::chat::remembered_approvals::project_key(&path)], |r| r.get::<_, String>(0)).ok())
+            Ok(db.query_row("SELECT session_id FROM manager_chats WHERE project_key=?1", [path], |r| r.get::<_, String>(0)).ok())
         })
         .await
         .ok()

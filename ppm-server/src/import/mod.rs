@@ -933,6 +933,8 @@ pub(crate) fn build_db(
     connections_mcp::run(&ctx, report)?;
     crate::import_ext::run(&ctx, report)?;
     import_usage_history(&ctx, report)?;
+    // TS keys projects lower-cased on Windows; this server keys them by the project's path.
+    storage::normalize_project_keys(&tx)?;
 
     let fk_errors: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
     if fk_errors > 0 {
