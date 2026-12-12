@@ -456,7 +456,9 @@ async fn drive_codex(
             turn_params["model"] = json!(model);
         }
         if let Some(ref effort) = codex_effort {
-            turn_params["effort"] = json!(effort);
+            // A level saved before the model lost it goes as the nearest one the model takes.
+            let model = codex_model.as_deref().unwrap_or("");
+            turn_params["effort"] = json!(crate::chat::codex_catalog::fit_effort_cached(s, model, effort));
         }
 
         let start = rpc
