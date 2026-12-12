@@ -677,6 +677,8 @@ async fn finish_delete_side_effects(
         events.shared_context.forget_session_all_providers(sid);
     }
     crate::tab_tools::delete_turn_grants(&events.home, &deleted_ids);
+    // Their voice replies' audio and index go with them.
+    crate::speech::voice_reply::index::delete_all(&events.home, &deleted_ids);
     if !manager_projects.is_empty() {
         crate::assistant::announce_managers_for(events, manager_projects).await;
     }
@@ -1026,6 +1028,8 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
         events.shared_context.forget_session_all_providers(sid);
     }
     crate::tab_tools::delete_turn_grants(&events.home, &deleted_ids);
+    // Their voice replies' audio and index go with them.
+    crate::speech::voice_reply::index::delete_all(&events.home, &deleted_ids);
     if removed_schedules > 0 {
         crate::schedules::announce(&events);
         events.schedules.rearm();

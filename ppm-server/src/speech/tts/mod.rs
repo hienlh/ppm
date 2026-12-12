@@ -1,6 +1,7 @@
 //! Voice replies (TS `src/services/text-to-speech/` and `routes/speech-voice-reply.ts`): an answer read aloud on this
 //! host with sherpa-onnx and Supertonic 3. This part is the engine, its install, the `voice_reply` settings row and
-//! Settings → Voice's routes (status, Install, Remove, Listen). Reading a chat's answers (`/voice-replies*`) comes next.
+//! Settings → Voice's routes (status, Install, Remove, Listen), and Listen on a chat's answers (`/voice-replies*`, made
+//! by [`crate::speech::voice_reply`]). A reply is answered when it is whole; the pieces as they are read come with H3.
 pub(crate) mod catalog;
 pub(crate) mod ffi;
 pub(crate) mod install;
@@ -13,7 +14,7 @@ pub(crate) mod synth;
 use super::err_resp;
 use crate::{api, Server};
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -160,9 +161,54 @@ async fn post_preview(State(s): State<Server>, body: Bytes) -> Response {
     }
 }
 
-/// Reading a chat's answers aloud is the next part of voice replies; until then these answer in TS's shape.
-fn not_yet() -> Response {
-    err_resp(StatusCode::NOT_IMPLEMENTED, "Reading answers aloud is not available in this build yet")
+/// The most an answer sent to Listen may hold (UTF-16 units, as TS counts): the text key is worked out from all of it.
+const MAX_ANSWER_BODY_CHARS: usize = 400_000;
+
+/// `GET /api/speech/voice-replies?session=<id>`: the session's voice replies by key, for the chat's players.
+async fn get_voice_replies(State(s): State<Server>, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let session = q.get("session").cloned().unwrap_or_default();
+    if session.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "session is required");
+    }
+    let home = s.home.clone();
+    let stored = tokio::task::spawn_blocking(move || crate::speech::voice_reply::index::read(&home, &session)).await.unwrap_or_default();
+    api::ok(json!(stored)).into_response()
+}
+
+/// A turn id Listen may key a reply by (TS `/^[\w:.-]{1,200}$/`).
+fn turn_id_ok(id: &str) -> bool {
+    (1..=200).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-'))
+}
+
+/// `POST /api/speech/voice-replies/speak { session, text, turnId? }` → `{ entry, keys }`: Listen pressed on an answer.
+/// The reply already made for it is answered at once; otherwise it is read now and answered when stored.
+async fn post_speak(State(s): State<Server>, body: Bytes) -> Response {
+    use crate::speech::voice_reply::{events, index, speak};
+    let body = body_object(&body);
+    let session = body["session"].as_str().unwrap_or("").to_owned();
+    let text = body["text"].as_str().unwrap_or("").to_owned();
+    if !index::is_session_id(&session) {
+        return err_resp(StatusCode::BAD_REQUEST, "session is required");
+    }
+    if text.chars().all(events::is_js_space) {
+        return err_resp(StatusCode::BAD_REQUEST, "text is required");
+    }
+    if text.encode_utf16().count() > MAX_ANSWER_BODY_CHARS {
+        return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "This answer is too long to read aloud");
+    }
+    let turn_id = body["turnId"].as_str().filter(|t| turn_id_ok(t)).map(str::to_owned);
+    if !install::installed(&s.home) {
+        return err_resp(StatusCode::CONFLICT, "Voice replies are not installed on this host");
+    }
+    let keys = events::keys_of(&text, None, turn_id.as_deref());
+    let job = speak::Job { session_id: session, answer: text, keys: keys.clone(), source: "ws", anchor: None, requested: true };
+    match speak::make(&s, job, Default::default()).await {
+        Ok((entry, _)) => api::ok(json!({"entry": entry, "keys": keys})).into_response(),
+        Err(speak::Failed::NothingToRead) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, "There is nothing in this answer the voice can read"),
+        Err(speak::Failed::NotRead(_)) => {
+            err_resp(StatusCode::SERVICE_UNAVAILABLE, "The answer could not be read aloud (the machine is short of memory, or the speech process failed)")
+        }
+    }
 }
 
 pub(super) fn routes() -> Router<Server> {
@@ -172,6 +218,6 @@ pub(super) fn routes() -> Router<Server> {
         .route("/api/speech/tts/uninstall", post(post_uninstall))
         .route("/api/speech/tts/preview", post(post_preview))
         .route("/api/speech/voice-reply-settings", get(get_settings).put(put_settings))
-        .route("/api/speech/voice-replies", get(|| async { api::ok(json!({})).into_response() }))
-        .route("/api/speech/voice-replies/speak", post(|| async { not_yet() }))
+        .route("/api/speech/voice-replies", get(get_voice_replies))
+        .route("/api/speech/voice-replies/speak", post(post_speak))
 }

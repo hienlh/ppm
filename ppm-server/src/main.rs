@@ -607,7 +607,7 @@ async fn run() -> storage::Result<()> {
     );
     assistant::provenance::start((*root).clone());
     speech::voice_chat_learning::start((*root).clone());
-    speech::tts::start((*root).clone());
+    speech::voice_reply::follower::start((*root).clone());
     suggestions::start((*root).clone());
     assistant::card_followup::start((*root).clone());
     // ppm/154: rough runs reviewed once their chat has been quiet (only with Learn from rough runs on).

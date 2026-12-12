@@ -3,6 +3,8 @@
 //! ([`index`]), announced on `/ws/global` and, for a Telegram turn, sent there as a voice note.
 pub(crate) mod audio;
 pub(crate) mod events;
+pub(crate) mod follower;
 pub(crate) mod index;
 pub(crate) mod lang_memo;
+pub(crate) mod speak;
 pub(crate) mod spoken;
