@@ -324,8 +324,8 @@ export interface AssistantCardPayload {
    */
   aboutChat?: { sessionId: string };
   /**
-   * A waiting card whose `aboutTask` was closed since: the card still waits (only its author or the
-   * user closes it), and says so. Cleared when the task is opened again.
+   * A card whose `aboutTask` was closed since: the card stays open (only its author or the user
+   * closes it), and says so. Cleared when the task is opened again.
    */
   taskClosed?: { closedAs: "done" | "dropped" | null; at: number };
 }
@@ -433,6 +433,17 @@ export function isNoReplyText(text: string | null | undefined): boolean {
 /** The withdrawal on a card its author took back; null for any other card. */
 export function cardWithdrawal(card: { status: AssistantCardStatus; answer: AssistantCardAnswer | null }): CardWithdrawal | null {
   return card.status === "dismissed" && card.answer?.withdrawn ? card.answer.withdrawn : null;
+}
+
+/**
+ * "Task ppm/76 was closed (done)." on an open card whose task closed since it was filed, as every
+ * surface says it; null when there is nothing to say. A card that has ended says nothing of it.
+ */
+export function cardTaskClosedText(card: { status?: AssistantCardStatus; payload: Pick<AssistantCardPayload, "taskClosed" | "aboutTask"> }): string | null {
+  const closed = card.payload.taskClosed;
+  const task = card.payload.aboutTask;
+  if ((card.status ?? "open") !== "open" || !closed || !task) return null;
+  return `Task ${task.ref} was closed${closed.closedAs ? ` (${closed.closedAs})` : ""}.`;
 }
 
 /** The server-written line on a report card the PPM Assistant wrote itself. */

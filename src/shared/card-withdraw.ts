@@ -14,3 +14,32 @@ export const CARD_TOOLS = [REPORT_WITHDRAW_TOOL] as const;
 
 /** Most cards one call names. */
 export const WITHDRAW_CARDS_MAX = 5;
+
+/**
+ * The card ids a tool field names, as a list, or null when it names none in a shape we read.
+ * `report_to_assistant`'s `supersedes` is a string field: a Claude tool call writes a
+ * string-typed value verbatim and quotes it for the model, but splices any other value into the
+ * call's JSON as written, so a schema saying "array" let a model that wrote one bare id
+ * (`"supersedes": 916285e9-…`) produce input that never parsed. So a string is the field's form —
+ * one id, several separated by commas or spaces, or the text of a JSON array — and a real array
+ * (an older chat's schema, Codex) is still read.
+ */
+export function cardRefList(raw: unknown): string[] | null {
+  if (Array.isArray(raw)) return raw.every((r) => typeof r === "string") ? raw as string[] : null;
+  if (typeof raw !== "string") return null;
+  const text = raw.trim();
+  if (text.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return Array.isArray(parsed) && parsed.every((r) => typeof r === "string") ? parsed as string[] : null;
+    } catch { /* not JSON: read it as a list of ids below */ }
+  }
+  const tokens = text.replace(/^\[|\]$/g, "").split(/[\s,;]+/).map((r) => r.replace(/^["'`]+|["'`]+$/g, "")).filter(Boolean);
+  // A card is named by its id or an 8+ character prefix of it: when some words look like that,
+  // the rest are prose around them ("916285e9 — the question changed"), not more cards.
+  const ids = tokens.filter((t) => CARD_REF_SHAPE.test(t));
+  return [...new Set(ids.length ? ids : tokens)];
+}
+
+/** What a card id or an id prefix looks like (`card-withdraw.ts` resolves them). */
+const CARD_REF_SHAPE = /^[0-9a-f][0-9a-f-]{7,35}$/i;
