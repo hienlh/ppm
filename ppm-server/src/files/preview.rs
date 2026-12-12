@@ -66,6 +66,12 @@ pub(crate) fn allowed(path: &FsPath) -> bool {
                 | "vtt"
         )
 }
+/// Whether serving `dir`'s files to anyone holding a preview link would expose far more than the page: the home folder,
+/// one of its ancestors, or a filesystem root. The link needs no login, so previewing `~/index.html` used to make every
+/// file under `~` with an allowed extension readable for an hour by whoever had it.
+fn scope_too_wide(dir: &FsPath, home: Option<&FsPath>) -> bool {
+    dir.parent().is_none() || home.is_some_and(|h| h.starts_with(dir))
+}
 fn html(path: &FsPath) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
@@ -88,7 +94,8 @@ pub(crate) async fn issue(
         .transpose()?;
     let storage = s.clone();
     api::db(s, move |db| {
-        let file = if FsPath::new(&name).is_absolute() || name.starts_with('~') {
+        let system_file = FsPath::new(&name).is_absolute() || name.starts_with('~');
+        let file = if system_file {
             let path = system::resolve(&name)?;
             Project::system(&storage.home, storage.protected.clone())?.file(&path.to_string_lossy())
         } else {
@@ -138,11 +145,16 @@ pub(crate) async fn issue(
         if sessions.len() >= 128 {
             sessions.pop_front();
         }
-        sessions.push_back((
-            token.clone(),
-            path.parent().ok_or_else(denied)?.to_owned(),
-            now + Duration::from_secs(3600),
-        ));
+        let root = path.parent().ok_or_else(denied)?.to_owned();
+        if system_file {
+            let home = crate::platform::user_home_dir().and_then(|h| std::fs::canonicalize(h).ok());
+            // Both in the same spelling (on Windows, `\\?\` verbatim paths).
+            let scope = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            if scope_too_wide(&scope, home.as_deref()) {
+                return Err(bad("Move this page into a folder of its own, or into a project, to preview it"));
+            }
+        }
+        sessions.push_back((token.clone(), root, now + Duration::from_secs(3600)));
         Ok(api::ok(
             json!({"url":format!("{PREFIX}/{token}/{}",utf8_percent_encode(leaf, COMPONENT))}),
         ))
@@ -286,6 +298,16 @@ pub(crate) fn head_offset(text:&str)->usize {
 
 #[cfg(test)]
 mod tests {
+    /// A preview link opens its page's folder to anyone holding it: never the home folder, above it, or a root.
+    #[test]
+    fn a_preview_never_scopes_the_home_folder_its_ancestors_or_a_root() {
+        let home = std::path::PathBuf::from("/home/u");
+        assert!(super::scope_too_wide(std::path::Path::new("/home/u"), Some(&home)));
+        assert!(super::scope_too_wide(std::path::Path::new("/home"), Some(&home)));
+        assert!(super::scope_too_wide(std::path::Path::new("/"), Some(&home)));
+        assert!(!super::scope_too_wide(std::path::Path::new("/home/u/site"), Some(&home)));
+        assert!(!super::scope_too_wide(std::path::Path::new("/srv/www"), None));
+    }
     use super::*;
     use axum::body::to_bytes;
 
