@@ -77,6 +77,14 @@ pub(super) fn collect_tree_members(
 
 // ---- macOS libproc identity & start-time verified signaling ----
 
+/// When `pid` started, in milliseconds since the epoch, as the kernel records it (`proc_pidinfo`); `None` when the
+/// process is gone or cannot be read. What lets `ppm stop` tell a recorded pid from an unrelated process that reused it.
+#[cfg(target_os = "macos")]
+pub(crate) fn started_at_ms(pid: u32) -> Option<i64> {
+    let start = macos::start_time(i32::try_from(pid).ok()?)?;
+    Some(i64::try_from(start.sec).ok()?.checked_mul(1000)? + i64::try_from(start.usec / 1000).ok()?)
+}
+
 #[cfg(target_os = "macos")]
 pub(super) mod macos {
     use super::{ProcRow, ProcStart};
