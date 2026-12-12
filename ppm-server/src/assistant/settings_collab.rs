@@ -15,6 +15,11 @@ const CATEGORY: &str = "tools";
 const PREFIX: &str = "Tools → Session collaboration → ";
 const LOOSER: &str = "It lets chats send each other more messages without asking you";
 const LOOSER_WHEN: &str = "when it loosens the limit";
+const OPENS_CHATS: &str = "It lets chats open and run more chats without asking you";
+
+fn raised(before: &Value, after: &Value) -> bool {
+    matches!((before.as_i64(), after.as_i64()), (Some(b), Some(a)) if a > b)
+}
 /// Pairs listed besides the ones with a number set: the most recent that have talked.
 const MAX_LISTED_PAIRS: i64 = 100;
 const TITLE_CHARS: usize = 40;
@@ -66,6 +71,23 @@ pub(super) fn collab_rows(db: &Connection) -> Vec<Entry> {
             .when(|before, after| matches!((before.as_i64(), after.as_i64()), (Some(b), Some(a)) if a > b), "when it raises the number")
             .reason(LOOSER)
             .noted("Applies to every pair whose project or pair has no number of its own."),
+        Base::direct("collab.ask_before_create", CATEGORY, format!("{PREFIX}Ask before a chat opens another chat"), Spec::Boolean)
+            .with(
+                |db| json!(ai(db)["session_collab"]["askBeforeCreate"] != false),
+                |_, v| put("/api/settings/ai", json!({"session_collab":{"askBeforeCreate":v}})),
+            )
+            .when(|_, after| after == &json!(false), "when it stops asking")
+            .reason(OPENS_CHATS),
+        Base::direct("collab.max_depth", CATEGORY, format!("{PREFIX}How deep chats may open chats"), Spec::Int { min: 1, max: 5, unit: Some("levels") })
+            .with(|db| json!(crate::collab::collab_setting(&ai(db), "maxDepth")), |_, v| put("/api/settings/ai", json!({"session_collab":{"maxDepth":v}})))
+            .when(raised, "when it raises the number")
+            .reason(OPENS_CHATS),
+        Base::direct("collab.max_running_spawned", CATEGORY, format!("{PREFIX}Chats one chat may have running at once"), Spec::Int { min: 1, max: 20, unit: Some("chats") })
+            .with(|db| json!(crate::collab::collab_setting(&ai(db), "maxRunningSpawned")), |_, v| put("/api/settings/ai", json!({"session_collab":{"maxRunningSpawned":v}})))
+            .when(raised, "when it raises the number")
+            .reason(OPENS_CHATS),
+        Base::direct("collab.wait_timeout_minutes", CATEGORY, format!("{PREFIX}How long a chat waits for another's reply"), Spec::Int { min: 1, max: 60, unit: Some("minutes") })
+            .with(|db| json!(crate::collab::collab_setting(&ai(db), "waitTimeoutMinutes")), |_, v| put("/api/settings/ai", json!({"session_collab":{"waitTimeoutMinutes":v}}))),
     ];
     let global_now = global(&settings);
     let projects: Vec<String> = db
@@ -206,5 +228,19 @@ mod tests {
         assert_eq!(change_tier(&pair, &Value::Null, &json!(8)), Tier::Card);
         assert_eq!(change_tier(&pair, &Value::Null, &json!(2)), Tier::Direct);
         assert_eq!(change_tier(&pair, &json!(2), &Value::Null), Tier::Card);
+        // The rest of the block: anything that lets chats open more chats unasked asks with a card.
+        let ask = entry(&db, "collab.ask_before_create");
+        assert_eq!((ask.read)(&db), json!(true));
+        assert_eq!(change_tier(&ask, &json!(true), &json!(false)), Tier::Card);
+        assert_eq!(change_tier(&ask, &json!(false), &json!(true)), Tier::Direct);
+        for key in ["collab.max_depth", "collab.max_running_spawned"] {
+            let e = entry(&db, key);
+            assert_eq!(change_tier(&e, &json!(2), &json!(3)), Tier::Card, "{key}");
+            assert_eq!(change_tier(&e, &json!(3), &json!(2)), Tier::Direct, "{key}");
+        }
+        let wait = entry(&db, "collab.wait_timeout_minutes");
+        assert_eq!((wait.read)(&db), json!(10));
+        assert_eq!(change_tier(&wait, &json!(10), &json!(60)), Tier::Direct);
+        assert_eq!((wait.write)(&db, &json!(15)).body, json!({"session_collab":{"waitTimeoutMinutes":15}}));
     }
 }

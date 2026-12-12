@@ -329,8 +329,9 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
         Some("tools/call") if matches!(p["name"].as_str(),Some("settings_get"|"settings_history"))=>{
             let args=p["arguments"].clone();
             let history=p["name"]=="settings_history";
+            let voice=(s.clone(),args.clone());
             match api::db(s,move|db|Ok(if !settings_tools::tools_on(db){Err(settings_tools::OFF.to_owned())}
-                else if history{settings_tools::history(db,&args)}else{settings_tools::get(db,&args)})).await {
+                else if history{settings_tools::history(db,&args)}else{settings_tools::get(db,&args).map(|mut v|{super::settings_voice::add_to_answer(&mut v,&voice.1,&voice.0.speech,&voice.0.home);v})})).await {
                 Ok(Ok(value))=>text_result(&bounded_json(value,history.then_some("changes")),false),
                 Ok(Err(error))=>text_result(&error,true),
                 Err(_)=>return Json(err(id,-32603,"Internal error")).into_response(),
