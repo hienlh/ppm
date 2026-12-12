@@ -176,6 +176,8 @@ impl CardFollowups {
             let text = d.result.text.clone();
             let overflow = d.result.overflow;
             let stopped = d.result.stopped;
+            // The user's words as the card keeps them (vault-scrubbed), quoted above the answer.
+            let reply = d.stored["reply"].as_str().map(str::to_owned);
             let project = project.clone();
             let url = url.clone();
             Arc::new(move || {
@@ -184,6 +186,7 @@ impl CardFollowups {
                 input.project_name = project.as_deref();
                 input.url = url.as_deref();
                 input.stopped = stopped;
+                input.reply = reply.as_deref();
                 format_card_followup(&input)
             })
         };
@@ -318,6 +321,7 @@ mod tests {
         CardFollowupDelivery {
             result: FollowupResult {
                 card_id: "c1".into(),
+                client_message_id: None,
                 origin,
                 session_id: "S".into(),
                 text: text.into(),

@@ -100,9 +100,26 @@ pub fn cas(db: &mut Connection, id: &str, from: &str, to: &str, answer: Option<&
 
 pub(crate) fn cas_in(tx: &rusqlite::Transaction<'_>, id: &str, from: &str, to: &str, answer: Option<&Value>, now: i64) -> rusqlite::Result<Moved> {
     let Some(before) = read(&tx, id)? else { return Ok(Moved { ok: false, card: None, waiting_moved: false }) };
+    // The rounds of reply and answer under the card outlive a change of status (a card opened again because one reply's
+    // words never arrived still shows the others): carried into the new answer.
+    let old: Value = tx
+        .query_row("SELECT answer_json FROM assistant_cards WHERE id=? AND status=?", params![id, from], |r| r.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let mut stored = answer.cloned().unwrap_or(Value::Null);
+    for key in ["followUps", "followUp"] {
+        if let Some(kept) = old.get(key).filter(|v| !v.is_null()) {
+            if !stored.is_object() {
+                stored = json!({});
+            }
+            stored[key] = kept.clone();
+        }
+    }
     let changed = tx.execute(
         "UPDATE assistant_cards SET status=?,answer_json=?,updated_at=? WHERE id=? AND status=?",
-        params![to, answer.map(Value::to_string), now, id, from],
+        params![to, (!stored.is_null()).then(|| stored.to_string()), now, id, from],
     )?;
     if changed == 0 {
         return Ok(Moved { ok: false, card: read(&tx, id)?, waiting_moved: false });
@@ -156,14 +173,101 @@ pub async fn announce(s: &Server, card: &Value, waiting_moved: bool, change: &'s
     let _ = changes().send(CardChange { card: card.clone(), change });
 }
 
-/// Puts the manager's answer to a reply under a card that no longer waits — answered by that reply, or closed before it and
-/// replied to anyway. A card with no answer (a done report) gets the follow-up alone: no answer is made up for it. False for
-/// an open card or one that is gone.
+/// The rounds of reply and answer a card keeps, newest last; older ones are only in the chat (TS `CARD_FOLLOWUP_ROUNDS_MAX`).
+pub const CARD_FOLLOWUP_ROUNDS_MAX: usize = 10;
+
+/// Keeps a round of reply and answer under a card that no longer waits — answered by that reply, or closed before it and
+/// replied to anyway. A round with an `id` already kept is replaced in place (its answer came, or it ended without one), so
+/// rounds stay in the order the replies were sent; any other is added after them, and only the newest
+/// `CARD_FOLLOWUP_ROUNDS_MAX` are kept. An answered round (no `state`) is also the card's `followUp`. A card with no answer
+/// (a done report) gets the rounds alone: no answer is made up for it. False for an open card or one that is gone.
 pub fn set_follow_up(db: &Connection, id: &str, follow_up: &Value, now: i64) -> rusqlite::Result<bool> {
-    Ok(db.execute(
-        "UPDATE assistant_cards SET answer_json=json_set(COALESCE(answer_json,'{}'),'$.followUp',json(?)),updated_at=? WHERE id=? AND status!='open'",
-        params![follow_up.to_string(), now, id],
-    )? > 0)
+    edit_rounds(db, id, now, |mut rounds| {
+        let round_id = follow_up["id"].as_str().filter(|s| !s.is_empty());
+        match round_id.and_then(|rid| rounds.iter().position(|r| r["id"] == rid)) {
+            Some(i) => rounds[i] = follow_up.clone(),
+            None => rounds.push(follow_up.clone()),
+        }
+        Some((rounds, follow_up["state"].is_null().then(|| follow_up.clone())))
+    })
+}
+
+/// Takes a round off a card (its words never reached the manager chat); false when there was none.
+pub fn drop_follow_up_round(db: &Connection, id: &str, round_id: &str, now: i64) -> rusqlite::Result<bool> {
+    edit_rounds(db, id, now, |rounds| {
+        let before = rounds.len();
+        let left: Vec<Value> = rounds.into_iter().filter(|r| r["id"] != round_id).collect();
+        (left.len() != before).then_some((left, None))
+    })
+}
+
+/// Rounds still `waiting` on any card: nothing follows them once the process that sent them is gone (the tracker is in
+/// memory), so at start they are said to have had no answer back. Returns how many cards changed.
+pub fn settle_orphan_waiting_rounds(db: &Connection, now: i64) -> rusqlite::Result<usize> {
+    let ids: Vec<String> = db
+        .prepare("SELECT id FROM assistant_cards WHERE status!='open' AND answer_json LIKE '%\"state\":\"waiting\"%'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut settled = 0;
+    for id in ids {
+        let changed = edit_rounds(db, &id, now, |rounds| {
+            if !rounds.iter().any(|r| r["state"] == "waiting") {
+                return None;
+            }
+            let rounds = rounds
+                .into_iter()
+                .map(|mut r| {
+                    if r["state"] == "waiting" {
+                        r["state"] = json!("unanswered");
+                    }
+                    r
+                })
+                .collect();
+            Some((rounds, None))
+        })?;
+        settled += usize::from(changed);
+    }
+    Ok(settled)
+}
+
+/// The newest `CARD_FOLLOWUP_ROUNDS_MAX` rounds. A round still waiting is the last to go: its answer is on its way, and
+/// dropped it would come back at the end, out of order, pushing out another.
+fn cap_rounds(mut rounds: Vec<Value>) -> Vec<Value> {
+    while rounds.len() > CARD_FOLLOWUP_ROUNDS_MAX {
+        let at = rounds.iter().position(|r| r["state"] != "waiting").unwrap_or(0);
+        rounds.remove(at);
+    }
+    rounds
+}
+
+/// Reads a card's rounds, lets `edit` change them (and name the latest answered one), and writes them back in one
+/// transaction, so two rounds landing together are both kept. `edit` returns None to change nothing.
+fn edit_rounds(
+    db: &Connection,
+    id: &str,
+    now: i64,
+    edit: impl FnOnce(Vec<Value>) -> Option<(Vec<Value>, Option<Value>)>,
+) -> rusqlite::Result<bool> {
+    let tx = db.unchecked_transaction()?;
+    let stored: Option<Option<String>> =
+        tx.query_row("SELECT answer_json FROM assistant_cards WHERE id=? AND status!='open'", [id], |r| r.get(0)).optional()?;
+    let Some(stored) = stored else { return Ok(false) };
+    let answer: Value = stored.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let rounds = super::cards::rounds_of(answer.get("followUps"), answer.get("followUp"));
+    let Some((rounds, latest)) = edit(rounds) else { return Ok(false) };
+    let rounds = Value::Array(cap_rounds(rounds)).to_string();
+    let changed = match latest {
+        Some(latest) => tx.execute(
+            "UPDATE assistant_cards SET answer_json=json_set(COALESCE(answer_json,'{}'),'$.followUps',json(?),'$.followUp',json(?)),updated_at=? WHERE id=? AND status!='open'",
+            params![rounds, latest.to_string(), now, id],
+        )?,
+        None => tx.execute(
+            "UPDATE assistant_cards SET answer_json=json_set(COALESCE(answer_json,'{}'),'$.followUps',json(?)),updated_at=? WHERE id=? AND status!='open'",
+            params![rounds, now, id],
+        )?,
+    };
+    tx.commit()?;
+    Ok(changed > 0)
 }
 
 /// What `announce` tells every PPM screen, without the card listeners: a follow-up changes nothing about whether the card
@@ -626,5 +730,103 @@ pub(crate) mod tests {
         assert!(list_user_answered(&db, 10).is_err());
         // A prefix that cannot be an id is still an empty result, not a failure.
         assert!(list_with_id_prefix(&db, "zz", 5).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod follow_up_round_tests {
+    use super::*;
+
+    fn card(db: &Connection, id: &str, status: &str, answer: Option<&str>) {
+        db.execute(
+            "INSERT INTO assistant_cards(id,kind,title,body,status,answer_json,outbound,wake,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![id, "needs_decision", "T", "B", status, answer, "sent", "none", 1, 1],
+        )
+        .unwrap();
+    }
+
+    fn round(id: &str, state: Option<&str>, at: i64) -> Value {
+        let mut r = json!({"id": id, "text": if state.is_some() { "" } else { "answer" }, "truncated": false, "at": at, "reply": format!("reply {id}")});
+        if let Some(s) = state {
+            r["state"] = json!(s);
+        }
+        r
+    }
+
+    fn ids(db: &Connection, id: &str) -> Vec<String> {
+        let c = read(db, id).unwrap().unwrap();
+        c["followUps"].as_array().map(|a| a.iter().map(|r| r["id"].as_str().unwrap_or_default().to_owned()).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_card_keeps_its_newest_ten_rounds_and_a_waiting_one_goes_last() {
+        let db = memory_db();
+        card(&db, "c", "answered", Some(r#"{"by":"user","channel":"ppm","at":1}"#));
+        set_follow_up(&db, "c", &round("w", Some("waiting"), 1), 2).unwrap();
+        for i in 0..11 {
+            set_follow_up(&db, "c", &round(&format!("r{i}"), None, 10 + i), 20).unwrap();
+        }
+        let kept = ids(&db, "c");
+        assert_eq!(kept.len(), CARD_FOLLOWUP_ROUNDS_MAX);
+        assert_eq!(kept[0], "w", "the waiting round stays, in its place");
+        assert_eq!(kept[1], "r2", "the oldest answered ones went");
+        assert_eq!(read(&db, "c").unwrap().unwrap()["followUp"]["id"], "r10", "the latest answer");
+
+        // Its answer comes: replaced in place, not added at the end.
+        set_follow_up(&db, "c", &round("w", None, 50), 51).unwrap();
+        let c = read(&db, "c").unwrap().unwrap();
+        assert_eq!(c["followUps"][0]["text"], "answer");
+        assert!(c["followUps"][0].get("state").is_none());
+        assert_eq!(c["followUp"]["id"], "w");
+
+        assert!(drop_follow_up_round(&db, "c", "w", 60).unwrap());
+        assert!(!drop_follow_up_round(&db, "c", "w", 61).unwrap(), "nothing left to take off");
+        assert!(!ids(&db, "c").contains(&"w".to_owned()));
+    }
+
+    #[test]
+    fn an_older_card_with_one_follow_up_reads_it_as_its_one_round() {
+        let db = memory_db();
+        let old = json!({"text": "Yes.", "truncated": false, "at": 9, "reply": "go?"});
+        card(&db, "c", "answered", Some(&json!({"by": "user", "channel": "ppm", "at": 1, "followUp": old}).to_string()));
+        assert_eq!(read(&db, "c").unwrap().unwrap()["followUps"], json!([old]));
+        set_follow_up(&db, "c", &round("n", None, 20), 21).unwrap();
+        assert_eq!(ids(&db, "c"), ["", "n"], "the old answer stays first");
+    }
+
+    #[test]
+    fn the_rounds_outlive_a_change_of_status() {
+        let mut db = memory_db();
+        card(&db, "c", "answered", Some(r#"{"by":"user","channel":"ppm","at":1}"#));
+        set_follow_up(&db, "c", &round("a", None, 5), 6).unwrap();
+        // Opened again because a reply's words never arrived: the card still shows the other rounds.
+        let moved = reopen(&mut db, "c", Some("send it again"), 7).unwrap();
+        assert!(moved.ok);
+        let c = read(&db, "c").unwrap().unwrap();
+        assert_eq!(c["status"], "open");
+        assert_eq!(c["followUps"][0]["id"], "a");
+        assert_eq!(c["answer"]["note"], "send it again");
+        // And answered again: kept beside the new answer.
+        assert!(cas(&mut db, "c", "open", "answered", Some(&json!({"by": "user", "channel": "ppm", "at": 8})), 8).unwrap().ok);
+        let c = read(&db, "c").unwrap().unwrap();
+        assert_eq!(c["followUp"]["id"], "a");
+        assert_eq!(c["answer"]["by"], "user");
+        assert!(c["answer"].get("followUps").is_none(), "the rounds are shown beside the answer, not in it");
+    }
+
+    #[test]
+    fn rounds_left_waiting_by_a_restart_are_said_to_have_had_no_answer() {
+        let db = memory_db();
+        card(&db, "c", "answered", Some(r#"{"by":"user","channel":"ppm","at":1}"#));
+        card(&db, "d", "dismissed", None);
+        set_follow_up(&db, "c", &round("w", Some("waiting"), 1), 2).unwrap();
+        set_follow_up(&db, "c", &round("x", None, 3), 4).unwrap();
+        set_follow_up(&db, "d", &round("y", Some("stopped"), 3), 4).unwrap();
+        assert_eq!(settle_orphan_waiting_rounds(&db, 10).unwrap(), 1);
+        let c = read(&db, "c").unwrap().unwrap();
+        assert_eq!(c["followUps"][0]["state"], "unanswered");
+        assert!(c["followUps"][1].get("state").is_none());
+        assert_eq!(read(&db, "d").unwrap().unwrap()["followUps"][0]["state"], "stopped");
+        assert_eq!(settle_orphan_waiting_rounds(&db, 11).unwrap(), 0);
     }
 }

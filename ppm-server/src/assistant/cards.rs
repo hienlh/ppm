@@ -147,6 +147,7 @@ pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
         else{Some(format!("Written by the {name} manager AI"))};
     let mut answer:Value=optional("answer_json")?.and_then(|s|serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
     let follow=answer.as_object_mut().and_then(|o|o.remove("followUp"));
+    let kept_rounds=answer.as_object_mut().and_then(|o|o.remove("followUps"));
     if !answer["by"].is_string(){answer=Value::Null;}
     let title=string("title")?;
     let body=string("body")?;
@@ -154,9 +155,22 @@ pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
         "sessionId":optional("session_id")?,"title":title,"body":body,"payload":payload,"status":string("status")?,
         "answer":answer,"outbound":string("outbound")?,"provenance":provenance,"createdAt":row.get::<_,i64>("created_at")?,
         "updatedAt":row.get::<_,i64>("updated_at")?});
-    if let Some(f)=follow.filter(|v|v["text"].is_string() && v["truncated"].is_boolean() && v["at"].is_number()){result["followUp"]=f;}
+    let follow=follow.filter(is_round);
+    let rounds=rounds_of(kept_rounds.as_ref(),follow.as_ref());
+    if let Some(f)=follow{result["followUp"]=f;}
+    if !rounds.is_empty(){result["followUps"]=Value::Array(rounds);}
     if super::card_ok::card_ok_offered(&result){result["okOffered"]=json!(true);}
     Ok(result)
+}
+
+/// A round of reply and answer as stored: its answer's text (empty while it waits), whether that was cut, and when.
+pub(crate) fn is_round(v:&Value)->bool{v["text"].is_string() && v["truncated"].is_boolean() && v["at"].is_number()}
+
+/// The rounds of reply and answer a card keeps, oldest first (TS `parseFollowUps`): `followUps`, else the one `followUp` a
+/// card answered before rounds were kept has, which is then its one round.
+pub(crate) fn rounds_of(rounds:Option<&Value>,latest:Option<&Value>)->Vec<Value>{
+    let rounds:Vec<Value>=rounds.and_then(Value::as_array).map(|a|a.iter().filter(|r|is_round(r)).cloned().collect()).unwrap_or_default();
+    if rounds.is_empty(){latest.filter(|f|is_round(f)).cloned().into_iter().collect()}else{rounds}
 }
 
 type Filters=HashMap<String,String>;
