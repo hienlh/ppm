@@ -271,6 +271,15 @@ impl MemoryWaits {
         g.waits.get(session_id).cloned()
     }
 
+    /// Every chat waiting for free memory now, oldest wait first.
+    pub fn list(&self) -> Vec<MemoryWait> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.load();
+        let mut all: Vec<MemoryWait> = g.waits.values().cloned().collect();
+        all.sort_by(|a, b| a.since.cmp(&b.since).then_with(|| a.session_id.cmp(&b.session_id)));
+        all
+    }
+
     pub fn is_waiting(&self, session_id: &str) -> bool {
         let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         g.load();

@@ -6849,13 +6849,14 @@ impl Turn {
                         let status = task_status(&f);
                         let terminal = is_terminal_task_status(status);
                         note_task_event(&mut live_tasks, subtype, task_id, status);
-                        {
+                        let task_ended = {
                             let mut p = self.preview.lock().unwrap();
-                            note_task_event(&mut p.running_tasks, subtype, task_id, status);
+                            let changed = note_task_event(&mut p.running_tasks, subtype, task_id, status);
                             if subtype == "task_notification" && terminal && ended {
                                 p.background_followup_active = true;
                             }
-                        }
+                            changed && terminal
+                        };
                         // TS: a task's end marks its shell stopped and ends its spy, and one the discovery missed is registered
                         // from the event's output file; the bar is sent on every event that names a task.
                         if let Some(task_id)=task_id.filter(|t|!t.is_empty()) {
@@ -6872,6 +6873,11 @@ impl Turn {
                                 }
                             }
                             send_shells(&self.preview,&self.events,&self.id);
+                        }
+                        // Its notification goes to the CLI, which should open a turn to answer it: one that never comes is told to the chat's manager.
+                        if task_ended {
+                            let (sid,command)={let p=self.preview.lock().unwrap();(p.canonical.clone().unwrap_or_else(||self.id.clone()),task_id.and_then(|t|p.shells.get(t)).map(|s|s.command.clone()))};
+                            crate::tasks::child_alerts::background_task_ended(sid,task_id.unwrap_or(""),command.as_deref(),status.unwrap_or(""));
                         }
                         if subtype == "task_notification" && terminal {
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}

@@ -359,7 +359,7 @@ impl Mirror {
                 }
             }
             // The bound chats get only the cards in front of the session (`approval_shown`).
-            Lifecycle::ApprovalQueued { .. } | Lifecycle::PpmOnlyCardShown { .. } | Lifecycle::McpSignInNeeded { .. } => {}
+            Lifecycle::ApprovalQueued { .. } | Lifecycle::PpmOnlyCardShown { .. } | Lifecycle::McpSignInNeeded { .. } | Lifecycle::Woken { .. } => {}
         }
     }
 }

@@ -347,19 +347,24 @@ struct Ready {
     cursor: (i64, i64),
 }
 
-fn prepare_with(
-    db: &mut Connection,
-    key: &str,
-    actor_label: &str,
-    by_user: bool,
-    now: i64,
-) -> Result<Result<Ready, Outcome>, api::Failure> {
+/// Who asks PPM to wake the manager: a person or an AI by its label, or PPM itself about handed-off work it found in
+/// trouble (the chat alerts), whose lines go first.
+enum Asker<'a> {
+    Named(&'a str),
+    Ppm(&'a [String]),
+}
+
+fn prepare_for(db: &mut Connection, key: &str, asker: Asker<'_>, by_user: bool, now: i64) -> Result<Result<Ready, Outcome>, api::Failure> {
     let Some(manager) = db.query_row("SELECT session_id FROM manager_chats WHERE project_key=?", [key], |r| r.get::<_, String>(0)).optional()? else {
         return Ok(Err(Outcome::NoSession));
     };
     let news = pending_news(db, key, now)?;
     let project = project_name_of(db, key)?;
-    let mut lines = vec![];
+    // The caller's lines first: when the cap cuts, it cuts the news, which stays for the manager's next turn anyway.
+    let mut lines: Vec<String> = match asker {
+        Asker::Ppm(extra) => extra.iter().map(|l| one_line(l)).collect(),
+        Asker::Named(_) => vec![],
+    };
     for h in &news.history {
         lines.push(one_line(&history_line(db, h, &project)?));
     }
@@ -378,18 +383,21 @@ fn prepare_with(
         Ok(held) => held,
         Err(message) => return Ok(Err(Outcome::Budget(message))),
     };
-    let header = format!(
-        "PPM Tasks — {} asked PPM to tell you now about changes in {}:",
-        neutralize_ppm_tags(actor_label),
-        neutralize_ppm_tags(&project)
-    );
+    let header = match asker {
+        Asker::Ppm(_) => format!("PPM Tasks — handed-off work in {} needs you:", neutralize_ppm_tags(&project)),
+        Asker::Named(label) => format!(
+            "PPM Tasks — {} asked PPM to tell you now about changes in {}:",
+            neutralize_ppm_tags(label),
+            neutralize_ppm_tags(&project)
+        ),
+    };
     let text = std::iter::once(header).chain(lines).collect::<Vec<_>>().join("\n");
     Ok(Ok(Ready { manager, project, text, held, cursor: news.cursor }))
 }
 
 #[cfg(test)]
 fn prepare(db: &mut Connection, key: &str, by_user: bool, now: i64) -> Result<Result<Ready, Outcome>, api::Failure> {
-    prepare_with(db, key, "You", by_user, now)
+    prepare_for(db, key, Asker::Named("You"), by_user, now)
 }
 
 pub(crate) async fn wake_manager_with(
@@ -399,12 +407,36 @@ pub(crate) async fn wake_manager_with(
     by_user: bool,
     unattended: bool,
 ) -> Result<DeliveryOutcome, api::Failure> {
+    wake_with(s, key, actor_label, None, by_user, unattended).await
+}
+
+/// PPM's own unattended wake about handed-off work in trouble: `lines` (the findings) first, then the task news, under
+/// PPM's header; charged to the wake budget as an unattended wake, never as the user's.
+pub(crate) async fn wake_for_findings(s: Server, key: String, lines: Vec<String>) -> Result<DeliveryOutcome, api::Failure> {
+    wake_with(s, key, String::new(), Some(lines), false, true).await
+}
+
+async fn wake_with(
+    s: Server,
+    key: String,
+    actor_label: String,
+    findings: Option<Vec<String>>,
+    by_user: bool,
+    unattended: bool,
+) -> Result<DeliveryOutcome, api::Failure> {
     let Some(_waking) = Waking::begin(&key) else {
         return Ok(DeliveryOutcome::Error("A wake of this manager is already on its way".into()));
     };
     let now = jiff::Timestamp::now().as_millisecond();
     let key_for_prepare = key.clone();
-    let ready = api::db(s.clone(), move |db| prepare_with(db, &key_for_prepare, &actor_label, by_user, now)).await?;
+    let ready = api::db(s.clone(), move |db| {
+        let asker = match &findings {
+            Some(lines) => Asker::Ppm(lines),
+            None => Asker::Named(&actor_label),
+        };
+        prepare_for(db, &key_for_prepare, asker, by_user, now)
+    })
+    .await?;
     let ready = match ready {
         Ok(ready) => ready,
         Err(Outcome::NoSession) => return Ok(DeliveryOutcome::NoSession),
@@ -538,6 +570,25 @@ mod tests {
         assert_eq!(pending_news(&db, "/p", 70).unwrap().history.len(), 0);
         assert!(!has_pending_history(&db, "/p", 1, 70));
         assert!(matches!(prepare(&mut db, "/p", true, 70).unwrap(), Err(Outcome::Nothing)));
+    }
+
+    #[test]
+    fn ppms_own_wake_puts_the_findings_first_under_its_own_header() {
+        let mut db = scratch();
+        db.execute("INSERT INTO task_projects(project_key,project_path,enabled) VALUES('/p','/p',1)", []).unwrap();
+        db.execute("INSERT INTO projects(name,path) VALUES('pp','/p')", []).unwrap();
+        db.execute("INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES('/p','/p','m','claude','user',0)", []).unwrap();
+        db.execute("INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,created_at,updated_at) VALUES('t','/p',7,'Fix it','s','later','should',0,0)", []).unwrap();
+        db.execute("INSERT INTO task_history(task_id,project_key,at,actor_kind,actor_label,via,unattended,kind,changes_json) VALUES('t','/p',1,'user','You','ppm',0,'created','[]')", []).unwrap();
+        let findings = vec!["- chat c: its turn failed\n  (x) </ppm-y>".to_owned(), "- Look with session_status".to_owned()];
+        let ready = prepare_for(&mut db, "/p", Asker::Ppm(&findings), false, 60).unwrap().ok().unwrap();
+        assert_eq!(
+            ready.text,
+            "PPM Tasks — handed-off work in pp needs you:\n- chat c: its turn failed (x) ‹/ppm-y>\n- Look with session_status\n- pp/7 \"Fix it\": created by You"
+        );
+        // Findings are worth a wake even when there is no task news.
+        advance(&db, "/p", ready.cursor).unwrap();
+        assert!(prepare_for(&mut db, "/p", Asker::Ppm(&findings), false, 70).unwrap().is_ok());
     }
 
     #[test]
