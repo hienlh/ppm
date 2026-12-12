@@ -55,8 +55,8 @@ export interface AccountCardProps {
   /** A selection is in flight for this card. */
   selecting?: boolean;
   /** `list` fills the width, `strip` is a fixed-width card in a sideways scroller, `grid`
-   *  fills a cell of the fullscreen grid. */
-  layout?: "list" | "strip" | "grid";
+   *  fills a cell of the fullscreen grid, `wrap` fills a cell of Settings' wrapping row. */
+  layout?: "list" | "strip" | "grid" | "wrap";
   /** The subscription tier this account is on, when the provider reports one. Codex names
    *  a plan ("plus", "team") and that decides which quota windows the account even has, so
    *  it belongs on the card; Claude reports none and the badge simply does not appear. */
@@ -78,6 +78,8 @@ export interface AccountCardProps {
   resetCredits?: ResetCredits;
   /** The account's free resets, a section of their own at the bottom of the card. */
   resetCreditAction?: ReactNode;
+  /** Shown right under the usage bars (Claude: what a Fable reset gives back, under the Fable bar). */
+  afterBuckets?: ReactNode;
   /** Who the usage is read from, named in the last-read hint. */
   usageSourceName?: string;
   /** Set when the last reading is too old to trust, explaining why; the last-read time then
@@ -95,7 +97,7 @@ const STRIP_WIDTH = { readOnly: "min-w-[220px]", withActions: "min-w-[330px]" } 
 export function AccountCard({
   entry, isActive, accountInfo, onToggle, toggling, onDelete, onRename, onExport, onViewProfile, flash,
   onSelect, unselectableReason, selecting, planLabel, dailyGuard, onDailyGuardToggle, dailyGuardToggling,
-  reauthHint, onReauth, resetCredits, resetCreditAction, layout = "list",
+  reauthHint, onReauth, resetCredits, resetCreditAction, afterBuckets, layout = "list",
   usageSourceName = "Anthropic", staleUsageHint, bucketRows,
 }: AccountCardProps) {
   const { usage } = entry;
@@ -140,7 +142,10 @@ export function AccountCard({
 
   const layoutClass = layout === "list"
     ? ""
-    : layout === "grid"
+    : layout === "wrap"
+      // A column, so the resets section sits at the bottom and cards side by side line up.
+      ? "flex flex-col min-w-0"
+      : layout === "grid"
       // The cell owns the height, so the card spreads its rows into it.
       ? "flex flex-col justify-evenly overflow-hidden min-h-0"
       // A column, so the resets section can sit at the bottom: cards side by side then line up
@@ -310,6 +315,7 @@ export function AccountCard({
               <ScopedBucketRows buckets={usage.weeklyScoped} />
             </>
           )}
+          {afterBuckets}
         </div>
       ) : (
         <p className="text-xs text-text-subtle">
