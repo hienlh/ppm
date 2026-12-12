@@ -93,7 +93,7 @@ export function CodexAccountsSection() {
                   key={a.id}
                   dense
                   // Matches the Claude card that also carries a control beside the name.
-                  className={`flex flex-col min-w-[300px] shrink-0 snap-start${a.signedOut ? " opacity-60" : ""}`}
+                  className={`flex flex-col min-w-0${a.signedOut ? " opacity-60" : ""}`}
                   data-testid="account-card"
                   data-account-id={a.id}
                 >

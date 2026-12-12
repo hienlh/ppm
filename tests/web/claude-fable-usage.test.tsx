@@ -1,7 +1,7 @@
 /**
- * Settings → Accounts → Claude: the Fable line beside an account's free resets. It shows Fable's own weekly use and
- * reset time, and how much of the weekly limit a Fable reset gives back (the grant's
- * `percentUsed.seven_day_overage_included`), or says it cannot tell when the usage read has no such number.
+ * Settings → Accounts → Claude: the line under an account's "Weekly (Fable)" bar. It says how much of the weekly limit
+ * a Fable reset gives back (the grant's `percentUsed.seven_day_overage_included`), or that it cannot tell when the
+ * usage read has no such number. The bar itself shows Fable's use and reset, so the line does not repeat them.
  */
 import { afterAll, describe, expect, it } from "bun:test";
 import { installDom, mount, uninstallDom } from "./helpers/react-dom";
@@ -40,18 +40,18 @@ describe("fableUsage", () => {
 });
 
 describe("ClaudeFableUsageLine", () => {
-  it("shows the percentage, the reset and the give-back", async () => {
+  it("says only what a Fable reset gives back, not the bar's numbers again", async () => {
     const { container, unmount } = await mount(<ClaudeFableUsageLine usage={{ weeklyScoped: [bucket], limitResets: resets(grant(1, { seven_day_overage_included: 31 })) }} />);
-    const text = container.querySelector('[data-testid="fable-usage"]')?.textContent ?? "";
-    expect(text).toContain("42% used");
-    expect(text).toContain("resets");
-    expect(container.querySelector('[data-testid="fable-reset-gives-back"]')?.textContent).toBe("A Fable reset gives back ~31% of your weekly limit.");
+    expect(container.textContent).toBe("A Fable reset gives back ~31% of your weekly limit.");
+    expect(container.textContent).not.toContain("42%");
     await unmount();
   });
 
-  it("renders nothing for an account with no Fable", async () => {
-    const { container, unmount } = await mount(<ClaudeFableUsageLine usage={{}} />);
-    expect(container.querySelector('[data-testid="fable-usage"]')).toBeNull();
-    await unmount();
+  it("renders nothing for an account with no Fable reset", async () => {
+    for (const usage of [{}, { weeklyScoped: [bucket] }]) {
+      const { container, unmount } = await mount(<ClaudeFableUsageLine usage={usage} />);
+      expect(container.querySelector('[data-testid="fable-reset-gives-back"]')).toBeNull();
+      await unmount();
+    }
   });
 });

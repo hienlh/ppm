@@ -87,9 +87,9 @@ export function AccountsPaneMessage({ message, onDismiss }: {
  */
 export function AccountCardRow({ children }: { children: React.ReactNode }) {
   return (
-    // Negative margin then padding: cards scroll edge to edge while still clearing the
-    // pane's own padding at rest. Snap so a swipe lands on a card rather than between two.
-    <div className="flex gap-2 overflow-x-auto pb-1 -mx-1 px-1 snap-x snap-mandatory scrollbar-thin">
+    // Cards wrap onto as many rows as the pane needs, each at least 21rem (one full-width column
+    // on a phone). A sideways scroller cut the second card off at the pane's edge, mid-word.
+    <div className="grid gap-2 grid-cols-[repeat(auto-fill,minmax(min(100%,21rem),1fr))]">
       {children}
     </div>
   );

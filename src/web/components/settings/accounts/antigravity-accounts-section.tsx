@@ -367,7 +367,7 @@ export function AntigravityAccountsSection() {
                 <AccountCardShell
                   key={a.id}
                   dense
-                  className="min-w-[320px] shrink-0 snap-start"
+                  className="min-w-0"
                   data-testid="account-card"
                   data-account-id={a.id}
                 >

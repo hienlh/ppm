@@ -4,8 +4,9 @@
 // one whose Fable reset reports what Fable used of the week, one whose reset does not. Their tokens are not OAuth
 // tokens, so the server never asks Anthropic about them: nothing leaves the machine.
 //
-// It checks that each card shows Fable's own use and reset time beside its free resets, and either "gives back ~31%"
-// or that it cannot tell. Pictures go to the out dir, desktop and a 390px phone.
+// It checks that each card shows its "Weekly (Fable)" bar with, right under it, either "gives back ~31%" or that it
+// cannot tell, and that no card runs past the Settings pane (they used to sit in a sideways scroller that cut the
+// second one off mid-word). Pictures go to the out dir, desktop and a 390px phone.
 //
 //   PPM_RS_BINARY=<ppm-server> PPM_RS_WEB=<web build> PLAYWRIGHT_MODULE=<playwright-core>/index.mjs CHROME=<chrome> \
 //   PORT=<free odd port> node tests/e2e/claude-fable-usage-e2e.mjs <out dir>
@@ -105,15 +106,42 @@ const shoot = async (name, viewport) => {
   const page = await ctx.newPage();
   page.on("pageerror", (e) => console.log("[page error]", e.message));
   await page.goto(base + "/?openSettings=accounts");
-  const lines = page.locator('[data-testid="fable-usage"]:visible');
+  const lines = page.locator('[data-testid="fable-reset-gives-back"]:visible');
   await lines.first().waitFor({ timeout: 20_000 });
-  assert.equal(await lines.count(), 2, "one Fable line per account");
+  assert.equal(await lines.count(), 2, "one line per account");
   const texts = await lines.allTextContents();
-  assert.ok(texts.some((t) => t.includes("42% used") && t.includes("resets") && t.includes("A Fable reset gives back ~31% of your weekly limit.")), texts.join(" | "));
-  assert.ok(texts.some((t) => t.includes("7% used") && t.includes("Can't tell how much a Fable reset gives back")), texts.join(" | "));
+  assert.deepEqual(texts.sort(), [
+    "A Fable reset gives back ~31% of your weekly limit.",
+    "Can't tell how much a Fable reset gives back: the usage read has no number for it.",
+  ]);
+  assert.equal(await page.getByText("Weekly (Fable)").count(), 2, "the bar the line sits under");
+  // Every card ends inside the pane that holds it, and the line follows the Fable bar directly.
+  const layout = await page.evaluate(() => [...document.querySelectorAll('[data-testid="fable-reset-gives-back"]')].map((line) => {
+    const row = line.closest(".grid");
+    const card = [...row.children].find((c) => c.contains(line));
+    const r = card.getBoundingClientRect(), box = row.getBoundingClientRect();
+    return { inside: r.left >= box.left - 1 && r.right <= box.right + 1, overflow: row.scrollWidth - row.clientWidth, before: line.previousElementSibling?.textContent ?? "" };
+  }));
+  for (const l of layout) {
+    assert.ok(l.inside && l.overflow <= 0, JSON.stringify(layout));
+    assert.ok(l.before.includes("Weekly (Fable)"), "under the Fable bar: " + JSON.stringify(layout));
+  }
+  // A scratch server runs outside an install, so the bundled Git Graph extension's files are not beside it and it
+  // toasts that it could not start. Not what this picture is about: close the toast with its own button.
+  const toast = page.locator("[data-sonner-toast]", { hasText: "failed to activate" });
+  await toast.first().waitFor({ timeout: 5_000 }).catch(() => {});
+  for (const t of await toast.all()) await t.locator("[data-close-button], button[aria-label='Close toast']").first().click({ timeout: 2_000 }).catch(() => {});
+  await toast.first().waitFor({ state: "detached", timeout: 3_000 }).catch(() => {});
   await lines.first().scrollIntoViewIfNeeded();
   await page.screenshot({ path: join(out, name), fullPage: false });
   console.log("shot", name);
+  if (viewport.width > 600) {
+    // The pane scrolls inside the Settings window: a second picture shows the other account's line.
+    await lines.last().scrollIntoViewIfNeeded();
+    const second = name.replace(".png", "-2.png");
+    await page.screenshot({ path: join(out, second), fullPage: false });
+    console.log("shot", second);
+  }
   await ctx.close();
 };
 await shoot("fable-usage-desktop.png", { width: 1440, height: 900 });
