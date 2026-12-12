@@ -1083,6 +1083,11 @@ impl Chats {
         };
         self.0.lock().unwrap().insert(format!("{project}/{session_id}"), handle);
     }
+    /// A browser watching a chat a test registered: what PPM's own cards need before they show.
+    #[cfg(test)]
+    pub(crate) fn test_watch(&self, project: &str, session_id: &str) -> broadcast::Receiver<Value> {
+        self.handle(&format!("{project}/{session_id}")).expect("a registered chat").events.subscribe()
+    }
     /// Who opened the running turn of any live chat matching `id` (original or canonical).
     pub(crate) fn any_turn_origin(&self, id: &str) -> Option<crate::assistant::full_mode::TurnOrigin> {
         if let Some(origin) = self.turn_origin("__assistant__", id) {
@@ -5780,6 +5785,14 @@ impl Turn {
     fn trace_auto_answer(&self, request_id: &str, reason: &str) {
         self.trace.lock().unwrap().server(json!({"type":"approval_resolved","requestId":request_id,"approved":true,"reason":reason}));
     }
+    /// TS `chat.ts` (0136cd5d1): a turn PPM opened on its own with nobody in it (a watch report, a deferred card's
+    /// outcome) asks the user nothing. A card there would ring on Telegram with nobody having asked, one tap from
+    /// acting on another chat's words. The provider hears a plain denial before Smart, a remembered rule or a card;
+    /// the turn's context already told the model why.
+    fn refuse_unattended_card(&self, tool: &str) {
+        let tool: String = tool.chars().take(60).collect();
+        log_info!("chat", "session={} approval for {tool} refused without asking: {}", self.id, crate::assistant::full_mode::UNATTENDED_REFUSAL);
+    }
     /// A card, whose request is already in the trace when `trace` is false (Smart traced it first).
     fn approval_with(&self, mut event:Value, extension:bool, trace:bool) {
         let unattended=extension && self.events.receiver_count()==0;
@@ -8224,6 +8237,12 @@ impl Turn {
                                     }
                                 }
                             }
+                            if turn_origin.is_unattended() {
+                                self.refuse_unattended_card(tool_name);
+                                let message = if tool_name == "AskUserQuestion" { "User skipped the question" } else { "Denied by user" };
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"deny","message":message}}})).await?;
+                                continue;
+                            }
                             let internal = turn_origin == crate::assistant::full_mode::TurnOrigin::Internal;
                             let legacy_rule = if !restricted && !internal && tool_name != "AskUserQuestion" {
                                 if self.server.chat_approval_rules.saved_approval(
@@ -8426,6 +8445,11 @@ impl Turn {
                             let mut ev = json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"]});
                             if let Some(ref r) = legacy_rule {
                                 ev["rule"] = json!({"label": r.label, "project": !cwd_str.is_empty()});
+                            }
+                            if turn_origin.is_unattended() {
+                                self.refuse_unattended_card(tool_name);
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"User denied tool execution"}}}})).await?;
+                                continue;
                             }
                             // PPM's approval pipeline (`ws/chat.ts`). Smart approvals first: what the fixed
                             // rules and the chat's mode say before any card. A watch turn and an extension's
@@ -10091,17 +10115,21 @@ impl Turn {
                                 let key=uuid::Uuid::new_v4().to_string();
                                 if let Some(item)=p["itemId"].as_str().filter(|item|!item.is_empty()){approval_items.insert(key.clone(),item.to_owned());}
                                 let mut ev = json!({"type":"approval_request","requestId":key,"tool":tool_label,"input":card_input});
+                                if codex_turn_origin.is_unattended() {
+                                    self.refuse_unattended_card(tool_label);
+                                    rpc.send(&json!({"id":f["id"],"result":answer.result(false)})).await?;
+                                    continue;
+                                }
                                 // PPM's approval pipeline (`ws/chat.ts`), as for Claude: Smart first, then a
-                                // remembered rule, then the wider read check or the judge, then the card. A
-                                // watch turn and an extension's turn nobody watches are refused before Smart in
-                                // the reference, so Smart never runs a call for them.
+                                // remembered rule, then the wider read check or the judge, then the card. An
+                                // extension's turn nobody watches gets no Smart answer either: its card is
+                                // declined at once.
                                 let smart = if is_assistant {
                                     None
                                 } else {
                                     super::smart::smart_decision_for(&self.server, &smart_chat, tool_label, &card_input)
                                 };
-                                let acting = !codex_turn_origin.is_unattended()
-                                    && !(is_extension_turn && self.events.receiver_count() == 0);
+                                let acting = !(is_extension_turn && self.events.receiver_count() == 0);
                                 if acting {
                                     if let Some(crate::smart_approval::decision::SmartDecision::Allow { source, reason }) = &smart {
                                         rpc.send(&json!({"id":f["id"],"result":answer.result(true)})).await?;
@@ -10969,6 +10997,7 @@ impl Turn {
         let mut pending_perms: HashMap<String, PendingAgyApproval> = HashMap::new();
         let cwd_str = self.cwd.to_string_lossy().into_owned();
         let is_extension_turn = msg["_extension"].is_string();
+        let unattended_turn = crate::assistant::full_mode::TurnOrigin::of_message(&msg).is_unattended();
         let is_assistant = self.project == "__assistant__";
 
         self.emit(json!({"type": "turn_started", "turnId": turn_id, "clientMessageId": client_id}));
@@ -11052,6 +11081,13 @@ impl Turn {
                                 continue;
                             }
                             let (tool, input) = acp_tool_card(&params["toolCall"]);
+                            if unattended_turn {
+                                self.refuse_unattended_card(&tool);
+                                if live.client.rpc.respond(req_id, permission_outcome(&options, false)).await.is_err() {
+                                    keep_alive = false;
+                                }
+                                continue;
+                            }
                             let key = uuid::Uuid::new_v4().to_string();
                             if !is_assistant && tool != "AskUserQuestion" {
                                 if let Some(matched) = super::remembered_approvals::rule_for(
