@@ -30,6 +30,7 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/settings/design"),
     ("PUT", "/api/notifications/settings"),
     ("PUT", "/api/speech/voice-settings"),
+    ("PUT", "/api/speech/voice-reply-settings"),
     ("PUT", "/api/assistant/settings"),
     ("PUT", "/api/accounts/settings"),
     ("POST", "/api/speech/install"),
