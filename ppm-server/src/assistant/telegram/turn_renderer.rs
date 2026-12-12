@@ -38,6 +38,9 @@ pub struct Deps {
     pub on_delivered: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Every message this renderer sends (drafts and final pages), so `own_answers` records them.
     pub on_message: Option<Arc<dyn Fn(i64) + Send + Sync>>,
+    /// The final answer is on the phone and this is its last page's message: where a button under the answer goes (the
+    /// next-message suggestion). Called once, before `on_delivered`.
+    pub on_final: Option<Arc<dyn Fn(i64) + Send + Sync>>,
     pub now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// Checks absolute paths in the final answer before formatting so they become `/files?path=` links.
     pub prime_paths: Option<Arc<dyn Fn(String) -> super::ports::BoxFut<()> + Send + Sync>>,
@@ -75,6 +78,8 @@ struct St {
     /// A draft page went out without a sound: a final answer that must ring cannot be an edit of it.
     silent_draft: bool,
     attempts: u32,
+    /// The message the final answer's last new page went out in, once it has.
+    last_final_id: Option<i64>,
 }
 
 struct Inner {
@@ -86,6 +91,15 @@ struct Inner {
 
 #[derive(Clone)]
 pub struct Renderer(Arc<Inner>);
+
+/// [`Renderer::downgrade`].
+pub struct WeakRenderer(std::sync::Weak<Inner>);
+
+impl WeakRenderer {
+    pub fn upgrade(&self) -> Option<Renderer> {
+        self.0.upgrade().map(Renderer)
+    }
+}
 
 fn random_key() -> String {
     let mut b = [0u8; 8];
@@ -100,6 +114,14 @@ impl Renderer {
     }
     pub fn is_finished(&self) -> bool {
         self.0.st.lock().unwrap().finished
+    }
+    /// The same renderer (a clone shares it).
+    pub fn same(&self, other: &Renderer) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    /// A handle that does not keep the renderer alive, for a callback the renderer itself holds.
+    pub fn downgrade(&self) -> WeakRenderer {
+        WeakRenderer(Arc::downgrade(&self.0))
     }
     pub fn start(&self) {
         self.draft();
@@ -330,9 +352,20 @@ impl Inner {
                 Err(f) => return outcome_of(&Err(f), attempts),
             }
         }
-        let ids = self.st.lock().unwrap().ids.clone();
-        for id in ids {
-            self.deps.state.remove(&self.deps.chat_id, Kind::Render, id);
+        let (ids, last_final_id) = {
+            let st = self.st.lock().unwrap();
+            (st.ids.clone(), st.last_final_id)
+        };
+        for id in &ids {
+            self.deps.state.remove(&self.deps.chat_id, Kind::Render, *id);
+        }
+        // The last page is a new message when one went out, else the draft it was edited into.
+        let last_id = if pages.len() > in_place { last_final_id } else { pages.len().checked_sub(1).and_then(|i| ids.get(i).copied()) };
+        if let (Some(id), Some(on_final)) = (last_id, &self.deps.on_final) {
+            // A listener's failure is not the answer's.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_final(id))).is_err() {
+                log_warn!("telegram", "the final page's listener failed");
+            }
         }
         if let Some(done) = &self.deps.on_delivered {
             done();
@@ -350,6 +383,9 @@ impl Inner {
                 if let Some(id) = sent["message_id"].as_i64() {
                     if let Some(cb) = &self.deps.on_message {
                         cb(id);
+                    }
+                    if !remember {
+                        self.st.lock().unwrap().last_final_id = Some(id);
                     }
                     if remember {
                         let mut st = self.st.lock().unwrap();
@@ -412,6 +448,7 @@ mod tests {
                 show_tool_calls: Arc::new(|| true),
                 on_delivered: Some(Arc::new(move || *delivered.lock().unwrap() += 1)),
                 on_message: None,
+                on_final: None,
                 now_ms: Arc::new(move || clock.load(Ordering::Relaxed)),
                 prime_paths: None,
                 silent,
@@ -455,6 +492,40 @@ mod tests {
             assert_eq!(texts[0], "working …");
             assert_eq!(texts[1], "working");
             assert_eq!(r.fake.sent("deleteMessage").len(), 1);
+        }
+    }
+    /// Where a button under the answer goes: the draft edited into the answer, or the new message it went out as.
+    #[tokio::test]
+    async fn the_final_answer_names_the_message_its_last_page_is_in() {
+        for long in [false, true] {
+            let r = rig();
+            let finals = Arc::new(Mutex::new(Vec::new()));
+            let sink = finals.clone();
+            let clock = r.clock.clone();
+            let t = Renderer::new(Deps {
+                queue: r.queue.clone(),
+                state: r.store.clone(),
+                chat_id: "5".into(),
+                origin: "telegram".into(),
+                show_tool_calls: Arc::new(|| true),
+                on_delivered: None,
+                on_message: None,
+                on_final: Some(Arc::new(move |id| sink.lock().unwrap().push(id))),
+                now_ms: Arc::new(move || clock.load(Ordering::Relaxed)),
+                prime_paths: None,
+                silent: None,
+            });
+            t.text("working");
+            r.queue.when_idle().await;
+            if long {
+                r.clock.store(LONG_TURN_MS + 1, Ordering::Relaxed);
+            }
+            t.finish("");
+            r.queue.when_idle().await;
+            // The fake numbers its messages from 101: the draft, then (for a long turn) the answer as a new message.
+            let sent = r.fake.texts().len() as i64;
+            assert_eq!(sent, if long { 2 } else { 1 });
+            assert_eq!(*finals.lock().unwrap(), vec![100 + sent], "long={long}");
         }
     }
     #[tokio::test]
@@ -515,6 +586,7 @@ mod tests {
             show_tool_calls: Arc::new(|| true),
             on_delivered: None,
             on_message: None,
+            on_final: None,
             now_ms: Arc::new(|| 0),
             prime_paths: Some(Arc::new(move |_md| {
                 let p = path_for_prime.clone();

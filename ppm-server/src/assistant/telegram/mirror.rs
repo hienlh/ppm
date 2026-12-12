@@ -13,7 +13,8 @@ use super::{
     redact::redact_for_telegram,
     send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
     state::Store,
-    turn_renderer::{Deps as RenderDeps, Renderer},
+    suggestion_button::SuggestionButtons,
+    turn_renderer::{Deps as RenderDeps, Renderer, WeakRenderer},
     wait_notes::{AssistantTelegramWaitNotes, WaitNotesDeps, WAIT_NOTE_AFTER_MS},
     wake_gate::{Held, WakeTurnGate, MANAGER_NEWS_LINE, WATCH_NEWS_LINE},
 };
@@ -77,6 +78,8 @@ struct Inner {
     prime_paths: Mutex<Option<Arc<dyn Fn(String) -> super::ports::BoxFut<()> + Send + Sync>>>,
     /// Whether the user is at PPM; none leaves every line and turn loud.
     silence: Mutex<Option<Silence>>,
+    /// The next-message suggestion under each answer's last page; none until the bridge hands it over.
+    suggestions: Mutex<Option<SuggestionButtons>>,
 }
 
 impl Mirror {
@@ -103,6 +106,7 @@ impl Mirror {
             desk: Mutex::default(),
             prime_paths: Mutex::default(),
             silence: Mutex::default(),
+            suggestions: Mutex::default(),
         });
         let weak: Weak<Inner> = Arc::downgrade(&inner);
         let wait_notes = AssistantTelegramWaitNotes::new(WaitNotesDeps {
@@ -130,6 +134,19 @@ impl Mirror {
     /// Path-link primer called before formatting each final answer.
     pub fn set_prime_paths(&self, prime: Arc<dyn Fn(String) -> super::ports::BoxFut<()> + Send + Sync>) {
         *self.0.prime_paths.lock().unwrap() = Some(prime);
+    }
+
+    /// The next-message suggestion's button under each answer; starts listening to the suggestion service.
+    pub fn set_suggestions(&self, buttons: SuggestionButtons) {
+        buttons.subscribe();
+        *self.0.suggestions.lock().unwrap() = Some(buttons);
+    }
+
+    /// The bridge stops: the suggestion service is no longer listened to.
+    pub fn detach(&self) {
+        if let Some(buttons) = self.0.suggestions.lock().unwrap().take() {
+            buttons.detach();
+        }
     }
 
     /// Whether the user is at PPM, so mirrored lines and turns go out silently while they are.
@@ -179,6 +196,9 @@ impl Mirror {
         }
         self.0.turns.lock().unwrap().retain(|(_, c), _| c != chat_id);
         self.0.chats.lock().unwrap().clear();
+        if let Some(buttons) = self.0.suggestions.lock().unwrap().as_ref() {
+            buttons.forget_chat(chat_id);
+        }
     }
 
     pub fn handle(&self, event: Lifecycle) {
@@ -293,6 +313,11 @@ impl Mirror {
                         Some(held) => inner.release_wake(&session_id, held),
                         None => {
                             inner.answer_turns.lock().unwrap().remove(&session_id);
+                            // A turn ended with nothing on the phone: no earlier answer takes a later suggestion.
+                            let buttons = inner.suggestions.lock().unwrap().clone();
+                            if let Some(buttons) = buttons {
+                                buttons.turn_ended(&session_id, &[]);
+                            }
                             return;
                         }
                     }
@@ -302,6 +327,7 @@ impl Mirror {
                     TurnOutcome::Stopped => "⏹ Stopped.".to_owned(),
                     TurnOutcome::Done => String::new(),
                 };
+                let mut finishing: Vec<(String, Renderer)> = Vec::new();
                 for chat in inner.chats_for(&session_id) {
                     let key = (session_id.clone(), chat.clone());
                     let existing = inner.turns.lock().unwrap().remove(&key);
@@ -310,11 +336,9 @@ impl Mirror {
                         // The answer arrived whole (nothing streamed): write it as a turn of its own.
                         None => {
                             let Some(text) = final_text.as_deref().filter(|t| !t.trim().is_empty()) else {
-                                if footer.is_empty() {
-                                    continue;
+                                if !footer.is_empty() {
+                                    finishing.push((chat.clone(), inner.renderer(&session_id, &chat, origin.as_deref())));
                                 }
-                                let r = inner.renderer(&session_id, &chat, origin.as_deref());
-                                r.finish(&footer);
                                 continue;
                             };
                             let r = inner.renderer(&session_id, &chat, origin.as_deref());
@@ -322,6 +346,14 @@ impl Mirror {
                             r
                         }
                     };
+                    finishing.push((chat, renderer));
+                }
+                // Told before the answers are finished, so a last page sent at once still finds its turn.
+                let buttons = inner.suggestions.lock().unwrap().clone();
+                if let Some(buttons) = buttons {
+                    buttons.turn_ended(&session_id, &finishing);
+                }
+                for (_, renderer) in &finishing {
                     renderer.finish(&footer);
                 }
                 // The final pages go out after this, recorded against the turn as it was judged during it.
@@ -331,6 +363,9 @@ impl Mirror {
                 inner.wake_gate.lock().unwrap().rename(&old_session_id, &new_session_id);
                 if let Some(wn) = inner.wait_notes.get() {
                     wn.renamed(&old_session_id, &new_session_id);
+                }
+                if let Some(buttons) = inner.suggestions.lock().unwrap().as_ref() {
+                    buttons.renamed(&old_session_id, &new_session_id);
                 }
                 rename_answer_session(&old_session_id, &new_session_id);
                 {
@@ -459,7 +494,17 @@ impl Inner {
         self.check_trust(session_id);
         let chat_for_msg = chat.to_owned();
         let turn_for_msg = turn;
-        Renderer::new(RenderDeps {
+        // The renderer tells the suggestion's button where its answer's last page went; it holds itself only weakly.
+        let me: Arc<OnceLock<WeakRenderer>> = Arc::default();
+        let on_final: Option<Arc<dyn Fn(i64) + Send + Sync>> = self.suggestions.lock().unwrap().clone().map(|buttons| {
+            let (me, chat) = (me.clone(), chat.to_owned());
+            Arc::new(move |message_id| {
+                if let Some(renderer) = me.get().and_then(WeakRenderer::upgrade) {
+                    buttons.page_sent(&chat, &renderer, message_id);
+                }
+            }) as Arc<dyn Fn(i64) + Send + Sync>
+        });
+        let renderer = Renderer::new(RenderDeps {
             queue: self.queue.clone(),
             state: self.store.clone(),
             chat_id: chat.to_owned(),
@@ -469,10 +514,13 @@ impl Inner {
             on_message: Some(Arc::new(move |msg_id| {
                 record_answer_message(&chat_for_msg, msg_id, turn_for_msg.clone());
             })),
+            on_final,
             now_ms: self.now_ms.clone(),
             prime_paths: self.prime_paths.lock().unwrap().clone(),
             silent: turn_silence(origin, silence.as_ref()),
-        })
+        });
+        let _ = me.set(renderer.downgrade());
+        renderer
     }
 
     /// Opens the turn's draft ("…") in every bound chat that has none running yet, for a turn started by `origin`.
