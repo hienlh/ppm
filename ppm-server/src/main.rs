@@ -257,6 +257,7 @@ pub(crate) fn process_uptime_secs() -> f64 {
 }
 
 fn main() -> storage::Result<()> {
+    platform::ensure_home_env();
     let _ = PROCESS_STARTED.set(std::time::Instant::now());
     plog::install_panic_hook();
     supervisor::sd_notify::capture_shim_launch();

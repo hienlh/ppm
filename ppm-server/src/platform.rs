@@ -224,6 +224,33 @@ pub(crate) fn claude_config_dir() -> Option<PathBuf> {
     resolve_claude_config_dir(cfg.as_deref(), home.as_deref(), userprofile.as_deref())
 }
 
+/// Gives the process a `HOME` on Windows when it has none. Only shells such as Git Bash set it, so
+/// a PPM started through WMI or the task scheduler had none, and every reader that takes `HOME`
+/// alone (`~/.claude` teams, definitions, effort, Codex rollouts…) failed: `/api/teams` answered
+/// 500 and the web stayed blank. Runs first thing in `main`, before any thread exists, so
+/// `set_var` races nothing; children (supervisor → server → CLIs) inherit the value.
+pub(crate) fn ensure_home_env() {
+    #[cfg(windows)]
+    if let Some(home) = home_from_userprofile(
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+    ) {
+        std::env::set_var("HOME", home);
+    }
+}
+
+/// The `HOME` to set: `USERPROFILE` when `HOME` is unset or empty, else nothing.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn home_from_userprofile(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    if home.as_ref().is_some_and(|h| !h.is_empty()) {
+        return None;
+    }
+    userprofile.filter(|u| !u.is_empty())
+}
+
 /// Returns the user's home directory (`HOME`, falling back to `USERPROFILE` on Windows).
 pub(crate) fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -3516,6 +3543,20 @@ fn windows_create_dir_all_private(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_is_filled_from_userprofile_only_when_missing() {
+        use std::ffi::OsString;
+        let up = || Some(OsString::from(r"C:\Users\PC"));
+        // A process started through WMI or the task scheduler: no HOME at all.
+        assert_eq!(home_from_userprofile(None, up()), up());
+        assert_eq!(home_from_userprofile(Some(OsString::new()), up()), up());
+        // A HOME the user or Git Bash set is never replaced.
+        assert_eq!(home_from_userprofile(Some(OsString::from("/c/Users/PC")), up()), None);
+        // Nothing to fill it from: leave it unset rather than set it empty.
+        assert_eq!(home_from_userprofile(None, None), None);
+        assert_eq!(home_from_userprofile(None, Some(OsString::new())), None);
+    }
 
     #[test]
     fn process_id_and_liveness_work_cross_platform() {
