@@ -1016,9 +1016,10 @@ impl CardsDesk {
             }),
             MOVE_TOAST_WAIT_MS,
         );
+        // Only the timer firing means late: a timer dropped unfired closes the channel, which is no answer.
         let toast = tokio::select! {
             r = move_result(rx) => r.toast(),
-            _ = late_rx => CARD_MOVING_TOAST,
+            Ok(()) = late_rx => CARD_MOVING_TOAST,
         };
         cancel();
         toast.into()
