@@ -1299,9 +1299,12 @@ mod tests {
         fs::create_dir_all(&ppm_home).unwrap();
         let s = crate::test_server(&ppm_home);
 
-        let slot = dir.path().join("slot.sqlite");
-        let aside = dir.path().join("slot_aside.sqlite");
-        let decoy = dir.path().join("decoy.sqlite");
+        // The swap below opens `slot` itself with the NOFOLLOW flags of a pinned open, which name the native (real)
+        // path in production; through macOS's linked temp folder SQLite would refuse it before any swap happened.
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let slot = base.join("slot.sqlite");
+        let aside = base.join("slot_aside.sqlite");
+        let decoy = base.join("decoy.sqlite");
         seed_delete_mode_db(&slot, "real");
         seed_delete_mode_db(&decoy, "decoy");
         let native = fs::canonicalize(&slot).unwrap();
