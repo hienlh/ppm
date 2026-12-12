@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod gpu;
 pub mod install;
+pub mod ogg_opus;
 pub mod transcribe;
 pub mod tts;
 pub mod voice;

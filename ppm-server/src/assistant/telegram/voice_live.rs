@@ -347,6 +347,14 @@ impl Speech {
         if is_wav(audio) {
             return Ok(audio.to_vec());
         }
+        // A Telegram voice note (Ogg/Opus) is decoded in-process, so voice needs no ffmpeg on the host.
+        if crate::speech::ogg_opus::is_ogg_opus(audio) {
+            let audio = audio.to_vec();
+            return tokio::task::spawn_blocking(move || crate::speech::ogg_opus::to_wav(&audio, DECODE_LIMIT_SEC as u64))
+                .await
+                .map_err(|e| err("unreadable_audio", e.to_string()))?
+                .map_err(|e| err("unreadable_audio", format!("This voice note could not be read: {e}")));
+        }
         let Some(ffmpeg) = self.ffmpeg_binary() else {
             return Err(err("ffmpeg_missing", "Reading this audio needs ffmpeg on the PPM host (a WAV recording does not)"));
         };
