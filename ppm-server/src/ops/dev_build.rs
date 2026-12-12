@@ -325,7 +325,15 @@ fn resolve_target(env: &DevEnv) -> Result<Target, String> {
 /// runs. The OS releases it when the process ends, however it ends, so no lock is ever left behind to take over; and
 /// the file is never deleted, because a command that deleted it would let the next one lock a new file beside one still
 /// held. The pid written into it only names the holder in the refusal.
-struct Lock(#[allow(dead_code)] fs::File);
+struct Lock(fs::File);
+
+impl Drop for Lock {
+    /// Released by hand, not by the close: a child another thread forks holds a copy of the descriptor until its
+    /// own exec, and an flock lasts while any copy does, so a close alone left the next command refused.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 impl Lock {
     fn take(home: &Path) -> Result<Lock, String> {
