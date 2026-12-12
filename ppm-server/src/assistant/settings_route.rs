@@ -40,6 +40,7 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/antigravity-accounts/strategy"),
     ("POST", "/api/speech/install"),
     ("POST", "/api/speech/uninstall"),
+    ("POST", "/api/speech/gpu"),
     ("POST", "/api/lsp/install"),
     ("POST", "/api/lsp/uninstall"),
     ("POST", "/api/remote-desktop/relay/install"),
