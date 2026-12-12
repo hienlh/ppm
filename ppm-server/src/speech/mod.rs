@@ -40,6 +40,8 @@ pub struct SpeechState {
     pub install: Arc<Mutex<InstallSlot>>,
     pub probing: Arc<AtomicBool>,
     pub nvidia_cache: Arc<tokio::sync::Mutex<Option<(Instant, Option<gpu::NvidiaGpu>)>>>,
+    /// The voice reply engine's install, running or last finished.
+    pub(crate) tts_job: tts::install::JobSlot,
 }
 
 pub fn routes() -> Router<Server> {

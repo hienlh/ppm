@@ -1,139 +1,189 @@
-//! Installs the voice reply engine (TS `text-to-speech/tts-install.service.ts`): the sherpa-onnx library for this
-//! platform, then the model, each downloaded onto a `.part` file and kept only if its SHA-256 matches, unpacked into a
-//! staging folder beside its target, and swapped in whole. Nothing replaces a working install until the new files have
-//! read one word aloud. The model is under OpenRAIL-M, whose use restrictions must bind the person using it (section
-//! 4(a)): an install without `acceptLicense` is refused before anything downloads, and the agreement is written down.
-use super::catalog::{self, TtsAsset, MODEL_ID};
-use super::{paths, runner};
+//! Installs the voice reply engine (TS `tts-install.service.ts`): the sherpa-onnx library for this platform, then one
+//! model, each downloaded onto a `.part` file and kept only if its SHA-256 matches
+//! ([`download_verified`](crate::speech::install::download_verified)), unpacked into a staging folder beside its target,
+//! and swapped in whole. Nothing replaces a working install until the new files have read one word aloud.
+//!
+//! The model is licensed under OpenRAIL-M, whose use restrictions must bind the person using it (section 4(a)), so an
+//! install without `acceptLicense` is refused before anything downloads, and the agreement is written to
+//! `license-accepted.json`.
+use super::catalog::{self, Asset};
+use super::runner::{self, RunOptions};
+use super::synth::Request;
+use serde::Serialize;
 use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-/// The running or last install (`TtsInstallJob`); the UI polls the status for it.
-static JOB: Mutex<Option<Value>> = Mutex::new(None);
-
-pub fn job() -> Option<Value> {
-    JOB.lock().unwrap().clone()
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Job {
+    pub model_id: String,
+    /// `library`, `model` or `verify`.
+    pub phase: &'static str,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub done: bool,
+    pub error: Option<String>,
 }
 
-fn set_job(f: impl FnOnce(&mut Value)) {
-    if let Some(j) = JOB.lock().unwrap().as_mut() {
-        f(j);
+/// The install running or last finished in this server.
+pub(crate) type JobSlot = Arc<Mutex<Option<Job>>>;
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Refused {
+    /// The license was not accepted (TS `LicenseNotAcceptedError`).
+    License(String),
+    Other(String),
+}
+impl Refused {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Refused::License(m) | Refused::Other(m) => m,
+        }
     }
 }
 
-fn running() -> bool {
-    JOB.lock().unwrap().as_ref().is_some_and(|j| j["done"] != true)
+/// Test seams: archives other than the pinned ones, and the speech process.
+#[derive(Default, Clone)]
+pub(crate) struct InstallOptions {
+    pub platform: Option<&'static str>,
+    pub lib_asset: Option<Asset>,
+    pub model_asset: Option<Asset>,
+    pub synth_command: Option<Vec<OsString>>,
+    pub which: Option<fn(&str) -> bool>,
 }
 
-pub fn read_acceptance(home: &Path) -> Value {
-    std::fs::read_to_string(paths::license_file(home))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .filter(|v| v["license"].is_string())
-        .unwrap_or(Value::Null)
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(program).is_file()))
 }
 
-/// `getTtsStatus`: what Settings → Voice shows.
-pub fn status(home: &Path) -> Value {
-    let lib = catalog::lib_asset_for(&catalog::this_platform());
-    let lib_dir = paths::lib_dir(home);
-    let lib_there = paths::library_installed(&lib_dir);
-    let model_there = paths::supertonic_installed(&paths::model_dir(home));
-    let download = lib.as_ref().filter(|_| !lib_there).map_or(0, |a| a.bytes) + if model_there { 0 } else { catalog::model_asset().bytes };
-    json!({
-        "supported": lib.is_some(),
-        "installed": lib.is_some() && lib_there && model_there,
-        "modelId": MODEL_ID,
-        "downloadBytes": download,
-        "license": catalog::license(),
-        "licenseAccepted": read_acceptance(home),
-        "job": job(),
-        "missingTool": missing_archive_tool(),
-    })
-}
-
-fn on_path(bin: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else { return false };
-    std::env::split_paths(&path).any(|d| d.join(bin).is_file())
-}
-
-/// The program the archives cannot be unpacked without: bsdtar (Windows 10+, macOS) reads bzip2 itself, GNU tar runs
-/// `bzip2`, which a minimal Linux install often lacks.
-pub fn missing_archive_tool() -> Option<&'static str> {
-    if cfg!(any(windows, target_os = "macos")) || on_path("bzip2") {
+/// The program the archives cannot be unpacked without, if this host lacks it. bsdtar (Windows 10+, macOS) reads bzip2
+/// itself; GNU tar runs `bzip2`, which a minimal Linux install often does not have.
+pub(crate) fn missing_archive_tool(platform: &str, which: fn(&str) -> bool) -> Option<&'static str> {
+    if platform == "win32" || platform == "darwin" || which("bzip2") {
         None
     } else {
         Some("bzip2")
     }
 }
 
-/// Windows' own `tar.exe` by full path: a GNU tar earlier on `PATH` (Git for Windows puts one there) reads `C:\…` as a
-/// remote host named `C`.
-fn tar_command() -> PathBuf {
-    if cfg!(windows) {
-        let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-        let own = root.join("System32").join("tar.exe");
-        if own.is_file() {
+/// The `tar` to unpack with. On Windows it is Windows' own `tar.exe` by full path: a GNU tar earlier on `PATH` (Git for
+/// Windows puts one there) reads `C:\…` as a remote host named `C` and fails.
+pub(crate) fn tar_command(platform: &str, system_root: Option<&str>) -> PathBuf {
+    if platform == "win32" {
+        let own = Path::new(system_root.unwrap_or("C:\\Windows")).join("System32").join("tar.exe");
+        if own.exists() {
             return own;
         }
     }
     PathBuf::from("tar")
 }
 
-async fn extract(archive: &Path, dest: &Path) -> Result<(), String> {
-    let out = tokio::process::Command::new(tar_command())
-        .arg("-xjf").arg(archive).arg("-C").arg(dest)
-        .stdin(std::process::Stdio::null()).output().await
-        .map_err(|e| format!("could not unpack {}: {e}", archive.display()))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let err = String::from_utf8_lossy(&out.stderr);
-    Err(format!("could not unpack {} (tar exit {}): {}", archive.file_name().unwrap_or_default().to_string_lossy(), out.status.code().unwrap_or(-1), err.trim().chars().take(200).collect::<String>()))
+fn read_acceptance(home: &Path) -> Value {
+    std::fs::read_to_string(catalog::license_file(home))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(|v| v["license"].is_string())
+        .unwrap_or(Value::Null)
 }
 
-/// Replace `target` with `staged` whole; the old folder comes back if the rename fails.
-fn swap_in(staged: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn installed(home: &Path) -> bool {
+    catalog::lib_asset_for(crate::speech::catalog::current_platform(), crate::speech::catalog::current_arch()).is_some()
+        && catalog::library_installed(&catalog::lib_dir(home))
+        && catalog::supertonic_installed(&catalog::model_dir(home))
+}
+
+/// TS `getTtsStatus`.
+pub(crate) fn status(home: &Path, slot: &JobSlot, platform: &str, arch: &str) -> Value {
+    let lib = catalog::lib_asset_for(platform, arch);
+    let lib_in = catalog::library_installed(&catalog::lib_dir(home));
+    let model_in = catalog::supertonic_installed(&catalog::model_dir(home));
+    let download = lib.as_ref().filter(|_| !lib_in).map_or(0, |a| a.bytes) + if model_in { 0 } else { catalog::model_asset().bytes };
+    json!({
+        "supported": lib.is_some(),
+        "installed": lib.is_some() && lib_in && model_in,
+        "modelId": catalog::MODEL_ID,
+        "downloadBytes": download,
+        "license": {"id": catalog::LICENSE_ID, "name": catalog::LICENSE_NAME, "url": catalog::LICENSE_URL},
+        "licenseAccepted": read_acceptance(home),
+        "job": slot.lock().unwrap().clone(),
+        "missingTool": missing_archive_tool(platform, on_path),
+    })
+}
+
+async fn extract(tar: &Path, archive: &Path, dest: &Path) -> Result<(), String> {
+    let out = tokio::process::Command::new(tar)
+        .arg("-xjf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dest)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("could not run tar: {e}"))?;
+    if !out.status.success() {
+        let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let stderr: String = String::from_utf8_lossy(&out.stderr).trim().chars().take(200).collect();
+        return Err(format!("could not unpack {name} (tar exit {}): {stderr}", out.status.code().unwrap_or(-1)));
+    }
+    Ok(())
+}
+
+/// Replaces `target` with `staged` whole; the old folder comes back if the rename fails.
+fn swap_in(staged: &Path, target: &Path) -> Result<(), String> {
     let old = PathBuf::from(format!("{}.old", target.display()));
     let _ = std::fs::remove_dir_all(&old);
     if target.exists() {
-        std::fs::rename(target, &old)?;
+        std::fs::rename(target, &old).map_err(|e| e.to_string())?;
     }
     if let Err(e) = std::fs::rename(staged, target) {
         if old.exists() {
             let _ = std::fs::rename(&old, target);
         }
-        return Err(e);
+        return Err(e.to_string());
     }
     let _ = std::fs::remove_dir_all(&old);
     Ok(())
 }
 
-/// Downloads `asset`, unpacks it into a fresh staging folder and returns the folder its root became. Refuses an
-/// archive whose root is not the one pinned.
-async fn fetch_and_unpack(home: &Path, asset: &TtsAsset, staging: &Path) -> Result<PathBuf, String> {
-    let tmp = paths::tmp_dir(home);
+fn set_job(slot: &JobSlot, f: impl FnOnce(&mut Job)) {
+    if let Some(job) = slot.lock().unwrap().as_mut() {
+        f(job);
+    }
+}
+
+/// Downloads `asset`, unpacks it into a fresh staging folder and returns the folder the archive's root became. Refuses
+/// an archive whose root is not the one pinned.
+async fn fetch_and_unpack(home: &Path, asset: &Asset, staging: &Path, slot: &JobSlot, tar: &Path) -> Result<PathBuf, String> {
+    let tmp = catalog::tmp_dir(home);
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let archive = tmp.join(&asset.file);
-    set_job(|j| {
-        j["receivedBytes"] = json!(0);
-        j["totalBytes"] = json!(asset.bytes);
+    let total = asset.bytes;
+    set_job(slot, |j| {
+        j.received_bytes = 0;
+        j.total_bytes = total;
     });
     let result = async {
-        let total = asset.bytes;
-        crate::speech::install::download_verified(&asset.url, &archive, asset.sha256, |got, of| {
-            set_job(|j| {
-                j["receivedBytes"] = json!(got);
-                j["totalBytes"] = json!(if of > 0 { of } else { total });
+        let progress = slot.clone();
+        crate::speech::install::download_verified(&asset.url, &archive, &asset.sha256, move |received, t| {
+            set_job(&progress, |j| {
+                j.received_bytes = received;
+                j.total_bytes = if t > 0 { t } else { total };
             })
         })
         .await?;
         let _ = std::fs::remove_dir_all(staging);
         std::fs::create_dir_all(staging).map_err(|e| e.to_string())?;
-        extract(&archive, staging).await?;
-        let entries: Vec<_> = std::fs::read_dir(staging).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name()).collect();
-        if entries.len() != 1 || entries[0] != std::ffi::OsStr::new(&asset.root) {
+        extract(tar, &archive, staging).await?;
+        let entries: Vec<String> = std::fs::read_dir(staging)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        if entries != [asset.root.clone()] {
             return Err(format!("unexpected archive layout in {}", asset.file));
         }
         Ok(staging.join(&asset.root))
@@ -143,118 +193,317 @@ async fn fetch_and_unpack(home: &Path, asset: &TtsAsset, staging: &Path) -> Resu
     result
 }
 
-async fn run_install(home: PathBuf, lib: TtsAsset) -> Result<(), String> {
-    std::fs::create_dir_all(paths::models_dir(&home)).map_err(|e| e.to_string())?;
-    let (lib_target, model_target) = (paths::lib_dir(&home), paths::model_dir(&home));
+async fn run_install(home: &Path, lib: &Asset, model: &Asset, slot: &JobSlot, opts: &InstallOptions, tar: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(catalog::models_dir(home)).map_err(|e| e.to_string())?;
+    let (lib_target, model_target) = (catalog::lib_dir(home), catalog::model_dir(home));
     let lib_staging = PathBuf::from(format!("{}.new", lib_target.display()));
     let model_staging = PathBuf::from(format!("{}.new", model_target.display()));
     let unpack = |p: &Path| PathBuf::from(format!("{}-unpack", p.display()));
     let result = async {
         let mut lib_dir = lib_target.clone();
-        if !paths::library_installed(&lib_dir) {
-            set_job(|j| j["phase"] = json!("library"));
-            let root = fetch_and_unpack(&home, &lib, &unpack(&lib_staging)).await?;
+        if !catalog::library_installed(&lib_target) {
+            set_job(slot, |j| j.phase = "library");
+            let root = fetch_and_unpack(home, lib, &unpack(&lib_staging), slot, tar).await?;
             // The archive's `lib/` holds the libraries; nothing else is kept.
             let _ = std::fs::remove_dir_all(&lib_staging);
-            std::fs::rename(root.join("lib"), &lib_staging).map_err(|e| e.to_string())?;
-            if !paths::library_installed(&lib_staging) {
+            std::fs::rename(root.join("lib"), &lib_staging).map_err(|_| "the sherpa-onnx library is missing from the download".to_string())?;
+            if !catalog::library_installed(&lib_staging) {
                 return Err("the sherpa-onnx library is missing from the download".into());
             }
             lib_dir = lib_staging.clone();
         }
         let mut model_dir = model_target.clone();
-        if !paths::supertonic_installed(&model_dir) {
-            set_job(|j| j["phase"] = json!("model"));
-            let root = fetch_and_unpack(&home, &catalog::model_asset(), &unpack(&model_staging)).await?;
+        if !catalog::supertonic_installed(&model_target) {
+            set_job(slot, |j| j.phase = "model");
+            let root = fetch_and_unpack(home, model, &unpack(&model_staging), slot, tar).await?;
             let _ = std::fs::remove_dir_all(&model_staging);
             std::fs::rename(&root, &model_staging).map_err(|e| e.to_string())?;
-            if !paths::supertonic_installed(&model_staging) {
+            if !catalog::supertonic_installed(&model_staging) {
                 return Err("the model files are missing from the download".into());
             }
             model_dir = model_staging.clone();
         }
         // Read one word before anything is swapped in: a library this host cannot load fails here.
-        set_job(|j| j["phase"] = json!("verify"));
-        let tmp = paths::tmp_dir(&home);
-        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-        let probe = tmp.join(format!("verify-{}.wav", jiff::Timestamp::now().as_millisecond()));
-        let res = runner::run(
-            runner::SynthRequest { lib_dir: lib_dir.clone(), model_dir: model_dir.clone(), text: "OK.".into(), lang: "en".into(), sid: 0, speed: 1.0, steps: 2, num_threads: 2, out_path: probe.clone(), stream: false },
-            None,
-        )
-        .await;
+        set_job(slot, |j| j.phase = "verify");
+        std::fs::create_dir_all(catalog::tmp_dir(home)).map_err(|e| e.to_string())?;
+        let probe = catalog::tmp_dir(home).join(format!("verify-{}.wav", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let req = Request {
+            lib_dir: lib_dir.clone(),
+            model_dir: model_dir.clone(),
+            text: "OK.".into(),
+            lang: "en".into(),
+            sid: 0,
+            speed: 1.0,
+            steps: 2,
+            num_threads: 2,
+            out_path: probe.clone(),
+            stream: false,
+            max_chunk_chars: None,
+        };
+        let res = runner::run(&req, RunOptions { command: opts.synth_command.clone(), ..Default::default() }).await;
         let _ = std::fs::remove_file(&probe);
-        res.map_err(|e| format!("the downloaded engine does not run on this machine: {e}"))?;
+        if let Some(e) = res.error() {
+            return Err(format!("the downloaded engine does not run on this machine: {e}"));
+        }
         if lib_dir == lib_staging {
-            swap_in(&lib_staging, &lib_target).map_err(|e| e.to_string())?;
+            swap_in(&lib_staging, &lib_target)?;
         }
         if model_dir == model_staging {
-            swap_in(&model_staging, &model_target).map_err(|e| e.to_string())?;
+            swap_in(&model_staging, &model_target)?;
         }
         Ok(())
     }
     .await;
-    for d in [lib_staging.clone(), unpack(&lib_staging), model_staging.clone(), unpack(&model_staging)] {
+    for d in [&lib_staging, &unpack(&lib_staging), &model_staging, &unpack(&model_staging)] {
         let _ = std::fs::remove_dir_all(d);
     }
     result
 }
 
-/// Starts an install in the background and returns at once. `Err` when the license was not accepted, the platform
-/// has no library, a tool is missing, or a job runs.
-pub fn start(home: &Path, model_id: &str, accept_license: bool) -> Result<(), String> {
-    if running() {
-        return Err("An install is already running".into());
+/// Starts an install in the background and returns at once; the UI polls [`status`]. Refused when the license was not
+/// accepted, when the platform has no library or lacks bzip2, or while a job runs.
+pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license: bool, opts: InstallOptions) -> Result<Job, Refused> {
+    if slot.lock().unwrap().as_ref().is_some_and(|j| !j.done) {
+        return Err(Refused::Other("An install is already running".into()));
     }
-    if model_id != MODEL_ID {
-        return Err(format!("unknown voice model: {model_id}"));
+    if model_id != catalog::MODEL_ID {
+        return Err(Refused::Other(format!("unknown voice model: {model_id}")));
     }
     if !accept_license {
-        return Err(format!("The voice model's license ({}) has to be accepted before it is downloaded", catalog::license()["name"].as_str().unwrap_or("")));
+        return Err(Refused::License(format!("The voice model's license ({}) has to be accepted before it is downloaded", catalog::LICENSE_NAME)));
     }
-    if let Some(tool) = missing_archive_tool() {
-        return Err(format!("Installing needs {tool} on this host (for example: sudo apt install {tool})"));
+    let platform = opts.platform.unwrap_or(crate::speech::catalog::current_platform());
+    if let Some(missing) = missing_archive_tool(platform, opts.which.unwrap_or(on_path)) {
+        return Err(Refused::Other(format!("Installing needs {missing} on this host (for example: sudo apt install {missing})")));
     }
-    let platform = catalog::this_platform();
-    let lib = catalog::lib_asset_for(&platform).ok_or_else(|| format!("sherpa-onnx publishes no library for {platform}"))?;
-    std::fs::create_dir_all(paths::tts_dir(home)).map_err(|e| e.to_string())?;
-    let acceptance = json!({"model": MODEL_ID, "license": catalog::license()["id"], "at": jiff::Timestamp::now().to_string()});
-    std::fs::write(paths::license_file(home), acceptance.to_string()).map_err(|e| e.to_string())?;
-    *JOB.lock().unwrap() = Some(json!({"modelId": model_id, "phase": "library", "receivedBytes": 0, "totalBytes": 0, "done": false, "error": null}));
-    log_info!("tts", "voice reply install started: {MODEL_ID} with sherpa-onnx ({})", lib.file);
-    let home = home.to_path_buf();
+    let lib = match opts.lib_asset.clone().or_else(|| catalog::lib_asset_for(platform, crate::speech::catalog::current_arch())) {
+        Some(l) => l,
+        None => return Err(Refused::Other(format!("sherpa-onnx publishes no library for {platform}/{}", crate::speech::catalog::current_arch()))),
+    };
+    let model = opts.model_asset.clone().unwrap_or_else(catalog::model_asset);
+    std::fs::create_dir_all(catalog::tts_dir(home)).map_err(|e| Refused::Other(e.to_string()))?;
+    let at = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let acceptance = json!({"model": catalog::MODEL_ID, "license": catalog::LICENSE_ID, "at": at});
+    std::fs::write(catalog::license_file(home), acceptance.to_string()).map_err(|e| Refused::Other(e.to_string()))?;
+    let job = Job { model_id: model_id.into(), phase: "library", received_bytes: 0, total_bytes: 0, done: false, error: None };
+    *slot.lock().unwrap() = Some(job.clone());
+    plog!(Info, "tts", "", "voice reply install started: {} with sherpa-onnx ({})", catalog::MODEL_ID, lib.file);
+    let (home, slot) = (home.to_path_buf(), slot.clone());
+    let tar = tar_command(platform, std::env::var("SystemRoot").ok().as_deref());
     tokio::spawn(async move {
         let started = std::time::Instant::now();
-        match run_install(home, lib).await {
-            Ok(()) => {
-                set_job(|j| j["done"] = json!(true));
-                log_info!("tts", "voice reply engine installed ({MODEL_ID}) in {:.1} s", started.elapsed().as_secs_f64());
-            }
-            Err(e) => {
-                let phase = job().map(|j| j["phase"].clone()).unwrap_or(Value::Null);
-                set_job(|j| {
-                    j["error"] = json!(e);
-                    j["done"] = json!(true);
-                });
-                log_error!("tts", "voice reply install failed (phase={phase}): {e}");
-            }
+        let result = run_install(&home, &lib, &model, &slot, &opts, &tar).await;
+        let phase = slot.lock().unwrap().as_ref().map_or("", |j| j.phase);
+        match &result {
+            Ok(()) => plog!(Info, "tts", "", "voice reply engine installed ({}) in {:.1} s", catalog::MODEL_ID, started.elapsed().as_secs_f64()),
+            Err(e) => plog!(Error, "tts", "", "voice reply install failed (phase={phase}): {e}"),
         }
+        set_job(&slot, |j| {
+            j.error = result.err();
+            j.done = true;
+        });
     });
-    Ok(())
+    Ok(job)
 }
 
 /// Removes everything voice replies downloaded, the license agreement included.
-pub fn uninstall(home: &Path) -> Result<(), String> {
-    if running() {
+pub(crate) fn uninstall(home: &Path, slot: &JobSlot) -> Result<(), String> {
+    if slot.lock().unwrap().as_ref().is_some_and(|j| !j.done) {
         return Err("An install is running".into());
     }
     if runner::busy() {
         return Err("A reply is being read aloud; try again in a moment".into());
     }
-    let dir = paths::tts_dir(home);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+    match std::fs::remove_dir_all(catalog::tts_dir(home)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
     }
-    *JOB.lock().unwrap() = None;
+    *slot.lock().unwrap() = None;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serves `files` by path over plain HTTP on loopback, as GitHub's release downloads would.
+    async fn serve(files: HashMap<String, Vec<u8>>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let files = Arc::new(files);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let files = files.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let reply = match files.get(&path) {
+                        Some(body) => [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes(), body.clone()].concat(),
+                        None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    };
+                    let _ = sock.write_all(&reply).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A `.tar.bz2` holding `root/` with `files` in it.
+    fn archive(dir: &Path, root: &str, files: &[&str]) -> Vec<u8> {
+        let src = dir.join(format!("src-{root}"));
+        for f in files {
+            let p = src.join(root).join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        }
+        let out = dir.join(format!("{root}.tar.bz2"));
+        let ok = std::process::Command::new("tar").arg("-cjf").arg(&out).arg("-C").arg(&src).arg(root).status().unwrap();
+        assert!(ok.success());
+        std::fs::read(out).unwrap()
+    }
+
+    fn asset(base: &str, root: &str, bytes: &[u8]) -> Asset {
+        Asset { file: format!("{root}.tar.bz2"), url: format!("{base}/{root}.tar.bz2"), sha256: format!("{:x}", Sha256::digest(bytes)), bytes: bytes.len() as u64, root: root.into() }
+    }
+
+    fn synth(dir: &Path, answer: &str) -> Vec<OsString> {
+        let path = dir.join(format!("synth-{}.sh", answer.len()));
+        crate::test_fake_script::write_fake_script(&path, &format!("#!/bin/sh\ncat > /dev/null\necho '{answer}'\n"));
+        vec![path.into_os_string()]
+    }
+
+    async fn finished(slot: &JobSlot) -> Job {
+        for _ in 0..400 {
+            if let Some(j) = slot.lock().unwrap().clone().filter(|j| j.done) {
+                return j;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("the install never finished: {:?}", slot.lock().unwrap());
+    }
+
+    async fn setup(dir: &Path) -> (Asset, Asset) {
+        let lib_name = catalog::library_name(crate::speech::catalog::current_platform());
+        let lib_bytes = archive(dir, "sherpa-lib", &[&format!("lib/{lib_name}"), "lib/libonnxruntime.so", "bin/sherpa-onnx-offline-tts"]);
+        let model_bytes = archive(dir, "supertonic", &catalog::SUPERTONIC_FILES);
+        let base = serve(HashMap::from([("/sherpa-lib.tar.bz2".into(), lib_bytes.clone()), ("/supertonic.tar.bz2".into(), model_bytes.clone())])).await;
+        (asset(&base, "sherpa-lib", &lib_bytes), asset(&base, "supertonic", &model_bytes))
+    }
+
+    #[tokio::test]
+    async fn an_install_downloads_checks_unpacks_reads_one_word_and_then_swaps_in() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let (lib, model) = setup(dir.path()).await;
+        let slot = JobSlot::default();
+        let opts = InstallOptions {
+            lib_asset: Some(lib),
+            model_asset: Some(model),
+            synth_command: Some(synth(dir.path(), r#"{"ok":true,"durationSec":0.4,"sampleRate":44100,"loadMs":1,"synthMs":1}"#)),
+            which: Some(|_| true),
+            ..Default::default()
+        };
+        assert_eq!(start(&home, &slot, catalog::MODEL_ID, false, opts.clone()).unwrap_err().message(), "The voice model's license (BigScience OpenRAIL-M) has to be accepted before it is downloaded");
+        assert!(!catalog::license_file(&home).exists(), "nothing is written before the license is accepted");
+        start(&home, &slot, catalog::MODEL_ID, true, opts.clone()).unwrap();
+        let job = finished(&slot).await;
+        assert_eq!(job.error, None);
+        assert_eq!(job.phase, "verify");
+        assert!(catalog::library_installed(&catalog::lib_dir(&home)));
+        assert!(catalog::lib_dir(&home).join("libonnxruntime.so").exists());
+        assert!(!catalog::tts_dir(&home).join("bin").exists() && !catalog::lib_dir(&home).join("bin").exists(), "only lib/ is kept");
+        assert!(catalog::supertonic_installed(&catalog::model_dir(&home)));
+        let names: Vec<String> = std::fs::read_dir(catalog::tts_dir(&home)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(names.iter().all(|n| ["lib", "models", "tmp", "license-accepted.json"].contains(&n.as_str())), "{names:?}");
+        assert!(std::fs::read_dir(catalog::tmp_dir(&home)).unwrap().next().is_none(), "no archive or probe is left");
+        let accepted: Value = serde_json::from_str(&std::fs::read_to_string(catalog::license_file(&home)).unwrap()).unwrap();
+        assert_eq!((accepted["model"].as_str(), accepted["license"].as_str()), (Some("supertonic-3"), Some("openrail-m-2022-08-18")));
+        let st = status(&home, &slot, "linux", "x64");
+        assert_eq!((st["installed"].clone(), st["downloadBytes"].clone()), (json!(true), json!(0)));
+
+        uninstall(&home, &slot).unwrap();
+        assert!(!catalog::tts_dir(&home).exists());
+        assert_eq!(status(&home, &slot, "linux", "x64")["job"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_does_not_run_here_is_never_swapped_in() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let (lib, model) = setup(dir.path()).await;
+        let slot = JobSlot::default();
+        let opts = InstallOptions {
+            lib_asset: Some(lib),
+            model_asset: Some(model),
+            synth_command: Some(synth(dir.path(), r#"{"ok":false,"error":"could not load libsherpa-onnx-c-api.so: GLIBC_2.38 not found"}"#)),
+            which: Some(|_| true),
+            ..Default::default()
+        };
+        start(&home, &slot, catalog::MODEL_ID, true, opts).unwrap();
+        let job = finished(&slot).await;
+        assert_eq!(job.error.as_deref(), Some("the downloaded engine does not run on this machine: could not load libsherpa-onnx-c-api.so: GLIBC_2.38 not found"));
+        assert!(!catalog::lib_dir(&home).exists() && !catalog::model_dir(&home).exists());
+        let left: Vec<String> = std::fs::read_dir(catalog::models_dir(&home)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(left.is_empty(), "no staging folder is left: {left:?}");
+        assert_eq!(status(&home, &slot, "linux", "x64")["installed"], false);
+    }
+
+    #[tokio::test]
+    async fn a_download_that_does_not_match_its_checksum_installs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let (mut lib, model) = setup(dir.path()).await;
+        lib.sha256 = "0".repeat(64);
+        let slot = JobSlot::default();
+        let opts = InstallOptions { lib_asset: Some(lib), model_asset: Some(model), synth_command: Some(synth(dir.path(), "{}")), which: Some(|_| true), ..Default::default() };
+        start(&home, &slot, catalog::MODEL_ID, true, opts).unwrap();
+        let job = finished(&slot).await;
+        assert_eq!(job.phase, "library");
+        assert!(job.error.unwrap().contains("checksum"), "the download is refused for its hash");
+        assert!(!catalog::lib_dir(&home).exists());
+    }
+
+    #[test]
+    fn a_host_without_bzip2_is_told_before_anything_downloads() {
+        assert_eq!(missing_archive_tool("linux", |_| false), Some("bzip2"));
+        assert_eq!(missing_archive_tool("linux", |_| true), None);
+        assert_eq!(missing_archive_tool("darwin", |_| false), None);
+        assert_eq!(missing_archive_tool("win32", |_| false), None);
+        let dir = tempfile::tempdir().unwrap();
+        let slot = JobSlot::default();
+        let opts = InstallOptions { which: Some(|_| false), platform: Some("linux"), ..Default::default() };
+        assert_eq!(start(dir.path(), &slot, catalog::MODEL_ID, true, opts).unwrap_err().message(), "Installing needs bzip2 on this host (for example: sudo apt install bzip2)");
+        assert_eq!(*slot.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn windows_unpacks_with_its_own_tar_and_others_with_the_one_on_path() {
+        assert_eq!(tar_command("linux", None), PathBuf::from("tar"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("System32")).unwrap();
+        std::fs::write(dir.path().join("System32").join("tar.exe"), b"").unwrap();
+        assert_eq!(tar_command("win32", dir.path().to_str()), dir.path().join("System32").join("tar.exe"));
+    }
+
+    #[tokio::test]
+    async fn status_names_what_a_fresh_install_downloads_and_an_install_refuses_a_second_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = JobSlot::default();
+        let st = status(dir.path(), &slot, "linux", "x64");
+        assert_eq!(st["supported"], true);
+        assert_eq!(st["downloadBytes"], 10_072_252 + 128_774_318u64);
+        assert_eq!(st["licenseAccepted"], Value::Null);
+        assert_eq!(status(dir.path(), &slot, "freebsd", "x64")["supported"], false);
+        *slot.lock().unwrap() = Some(Job { model_id: "supertonic-3".into(), phase: "model", received_bytes: 1, total_bytes: 2, done: false, error: None });
+        assert_eq!(start(dir.path(), &slot, catalog::MODEL_ID, true, InstallOptions::default()).unwrap_err().message(), "An install is already running");
+        assert_eq!(uninstall(dir.path(), &slot).unwrap_err(), "An install is running");
+    }
 }

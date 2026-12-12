@@ -1,0 +1,109 @@
+//! The `voice_reply` config row (TS `voice-reply-settings.ts`, `src/shared/voice-reply-settings.ts`): whether answers
+//! are read aloud, after which messages, in which voice, how fast and at which quality. Everything read from the row goes
+//! through [`normalize`], because the row is user data a CLI, an older build or a hand edit may have left in any shape.
+use rusqlite::Connection;
+use serde_json::{json, Map, Value};
+
+const KEY: &str = "voice_reply";
+pub(crate) const SPEED_MIN: f64 = 0.8;
+pub(crate) const SPEED_MAX: f64 = 1.3;
+/// Voices the model has (Supertonic 3's ten presets).
+const VOICES: i64 = 10;
+
+/// `high` = 8 flow-matching steps (~7 s per 30 s of speech), `fast` = 5 (~3.6 s).
+pub(crate) fn steps(config: &Value) -> i32 {
+    if config["quality"] == "fast" { 5 } else { 8 }
+}
+
+/// JS `Math.round` (halves toward +∞).
+fn js_round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+/// The stored row in a shape every reader can trust; anything missing or out of range takes its default.
+pub(crate) fn normalize(raw: &Value) -> Value {
+    let empty = Map::new();
+    let v = raw.as_object().unwrap_or(&empty);
+    let sid = v
+        .get("sid")
+        .and_then(Value::as_f64)
+        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < VOICES as f64)
+        .map(|n| n as i64)
+        .unwrap_or(0);
+    let speed = v
+        .get("speed")
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .map(|n| js_round(n.clamp(SPEED_MIN, SPEED_MAX) * 100.0) / 100.0)
+        .unwrap_or(1.0);
+    let mut out = json!({
+        "when": if v.get("when").and_then(Value::as_str) == Some("always") { "always" } else { "voice" },
+        "sid": sid,
+        "speed": speed,
+        "quality": if v.get("quality").and_then(Value::as_str) == Some("fast") { "fast" } else { "high" },
+    });
+    if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
+        out["enabled"] = json!(enabled);
+    }
+    out
+}
+
+pub(crate) fn read(db: &Connection) -> Value {
+    normalize(&crate::notifications::read(db, KEY).unwrap_or(Value::Null))
+}
+
+/// The fields of a `PUT` body that may change the row; anything else in it is ignored.
+pub(crate) fn patch_of(body: &Value) -> Map<String, Value> {
+    let mut patch = Map::new();
+    if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+        patch.insert("enabled".into(), json!(enabled));
+    }
+    for key in ["when", "sid", "speed", "quality"] {
+        if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
+            patch.insert(key.into(), v.clone());
+        }
+    }
+    patch
+}
+
+/// Merges `patch` over the stored row and saves it; unknown or out-of-range values fall back.
+pub(crate) fn update(db: &Connection, patch: &Map<String, Value>) -> rusqlite::Result<Value> {
+    let mut merged = read(db);
+    for (k, v) in patch {
+        merged[k] = v.clone();
+    }
+    let next = normalize(&merged);
+    crate::notifications::write(db, KEY, &next)?;
+    Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_in_any_shape_reads_back_valid() {
+        assert_eq!(normalize(&Value::Null), json!({"when": "voice", "sid": 0, "speed": 1.0, "quality": "high"}));
+        assert_eq!(
+            normalize(&json!({"enabled": true, "when": "always", "sid": 7, "speed": 1.234, "quality": "fast"})),
+            json!({"enabled": true, "when": "always", "sid": 7, "speed": 1.23, "quality": "fast"})
+        );
+        assert_eq!(normalize(&json!({"sid": 10, "speed": 9})), json!({"when": "voice", "sid": 0, "speed": 1.3, "quality": "high"}));
+        assert_eq!(normalize(&json!({"sid": 2.5, "speed": 0.1, "enabled": "yes"}))["sid"], 0);
+        assert_eq!(normalize(&json!({"speed": 0.1}))["speed"], 0.8);
+        assert_eq!(normalize(&json!({"speed": 1.005}))["speed"], 1.0);
+        assert_eq!(steps(&json!({"quality": "fast"})), 5);
+        assert_eq!(steps(&json!({})), 8);
+    }
+
+    #[test]
+    fn an_update_merges_over_the_row_and_survives_a_reread() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+        let first = update(&db, &patch_of(&json!({"enabled": true, "sid": 3, "bogus": 1}))).unwrap();
+        assert_eq!(first, json!({"enabled": true, "when": "voice", "sid": 3, "speed": 1.0, "quality": "high"}));
+        let second = update(&db, &patch_of(&json!({"speed": 1.2, "enabled": null}))).unwrap();
+        assert_eq!(second, json!({"enabled": true, "when": "voice", "sid": 3, "speed": 1.2, "quality": "high"}));
+        assert_eq!(read(&db), second);
+    }
+}

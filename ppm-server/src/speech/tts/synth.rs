@@ -1,0 +1,275 @@
+//! One reply's speech as a process of its own: `<bin> __tts_synth__` (TS `tts-synth-process.ts` and
+//! `tts-synth-protocol.ts`), spawned once per reply by [`super::runner`]. It reads one [`Request`] as JSON from stdin,
+//! loads the model, writes a WAV, prints one [`Response`] line and exits. A streaming request also prints each piece as
+//! soon as the model has read it ([`ChunkLine`]), before that last line.
+//!
+//! A process per reply rather than one kept warm, because a kept one is slower: measured on an i7-14700KF, the first
+//! generation in a process took 8.5 s for 37.6 s of speech and every later one 12.7 s, while loading the model costs
+//! 0.5-0.8 s. Exiting also hands back the ~450 MB the model and ONNX Runtime hold.
+//!
+//! The pieces come from one `generate` call (Supertonic reads up to `max_len` characters at a time and reports each
+//! piece through the progress callback). Each piece has its long silences cut and its edges trimmed to
+//! [`CHUNK_EDGE_SEC`], so pieces played back to back meet at a natural pause; the WAV is those same pieces.
+//!
+//! Nothing here may reach the config store or the database: the request arrives resolved.
+use super::pauses::{pcm16, tighten_pauses, wav16, DEFAULT_PAUSES};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+
+pub(crate) const SENTINEL: &str = "__tts_synth__";
+/// Supertonic's own pause between sentences, the CLI's default.
+const SILENCE_SCALE: f32 = 0.2;
+/// Piece length for a streamed reply: about one sentence, so the first is ready in well under a second.
+pub(crate) const STREAM_MAX_CHUNK_CHARS: u32 = 120;
+/// Silence kept at each edge of a piece: two edges make the pause between sentences.
+pub(crate) const CHUNK_EDGE_SEC: f32 = 0.15;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Request {
+    /// Folder holding the sherpa-onnx C API library and onnxruntime.
+    pub lib_dir: PathBuf,
+    /// Folder holding the seven Supertonic files.
+    pub model_dir: PathBuf,
+    pub text: String,
+    /// A Supertonic language code.
+    pub lang: String,
+    pub sid: i32,
+    pub speed: f32,
+    pub steps: i32,
+    pub num_threads: i32,
+    /// Where the WAV is written.
+    pub out_path: PathBuf,
+    /// Also print each piece as soon as it is read, so the first sentence can play while the rest is still made.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stream: bool,
+    /// Longest piece Supertonic reads in one pass (its `max_len`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chunk_chars: Option<u32>,
+}
+
+/// One piece of speech: 16-bit little-endian mono PCM in base64, at `sr` Hz, silences already trimmed.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChunkLine {
+    pub chunk: String,
+    pub sr: u32,
+    /// Milliseconds since the process started reading the text.
+    pub at_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub(crate) enum Response {
+    Done {
+        ok: monostate::True,
+        #[serde(rename = "durationSec")]
+        duration_sec: f64,
+        #[serde(rename = "sampleRate")]
+        sample_rate: u32,
+        #[serde(rename = "loadMs")]
+        load_ms: u64,
+        #[serde(rename = "synthMs")]
+        synth_ms: u64,
+        #[serde(rename = "firstChunkMs", default, skip_serializing_if = "Option::is_none")]
+        first_chunk_ms: Option<u64>,
+    },
+    Failed {
+        ok: monostate::False,
+        error: String,
+    },
+}
+
+impl Response {
+    pub(crate) fn failed(error: impl Into<String>) -> Self {
+        Self::Failed { ok: monostate::False, error: error.into() }
+    }
+    pub(crate) fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed { error, .. } => Some(error),
+            Self::Done { .. } => None,
+        }
+    }
+}
+
+/// The `true`/`false` literals of the protocol's `ok` field, so the two answers deserialize apart.
+pub(crate) mod monostate {
+    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct True;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct False;
+    impl Serialize for True {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bool(true)
+        }
+    }
+    impl Serialize for False {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bool(false)
+        }
+    }
+    impl<'de> Deserialize<'de> for True {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            if bool::deserialize(d)? { Ok(True) } else { Err(D::Error::custom("expected true")) }
+        }
+    }
+    impl<'de> Deserialize<'de> for False {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            if bool::deserialize(d)? { Err(D::Error::custom("expected false")) } else { Ok(False) }
+        }
+    }
+}
+
+/// Writes one line to stdout now (no buffering: during the native call nothing else would flush it).
+fn print_line(line: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(line.as_bytes())?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+/// Reads `req` aloud with the library, writing the WAV and printing pieces through `print`.
+pub(crate) fn run(req: &Request, print: &mut dyn FnMut(&str) -> Result<(), String>) -> Response {
+    let t0 = Instant::now();
+    let tts = match super::ffi::Supertonic::open(&req.lib_dir, &req.model_dir, req.num_threads, SILENCE_SCALE) {
+        Ok(t) => t,
+        Err(e) => return Response::failed(e),
+    };
+    if req.sid < 0 || req.sid >= tts.num_speakers {
+        return Response::failed(format!("voice {} is not one of the model's {}", req.sid, tts.num_speakers));
+    }
+    let t1 = Instant::now();
+    // Short pieces only where they buy something: a streamed reply's first sentence.
+    let max_len = req.max_chunk_chars.or(req.stream.then_some(STREAM_MAX_CHUNK_CHARS));
+    let mut extra = serde_json::json!({ "lang": req.lang });
+    if let Some(n) = max_len {
+        extra["max_len"] = n.into();
+    }
+    let extra = extra.to_string();
+    let rate = tts.sample_rate;
+    let mut pieces: Vec<Vec<f32>> = Vec::new();
+    let mut first_chunk_ms: Option<u64> = None;
+    // A failure inside the callback stops the reading (it answers false) and is reported once the call is back, so a
+    // cut-off reply is never stored as a whole one.
+    let mut piece_error: Option<String> = None;
+    let mut on_piece = |samples: &[f32]| -> bool {
+        if piece_error.is_some() {
+            return false;
+        }
+        let piece = tighten_pauses(samples, rate, super::pauses::PauseOptions { edge_sec: CHUNK_EDGE_SEC, ..DEFAULT_PAUSES });
+        if piece.is_empty() {
+            return true;
+        }
+        let at_ms = t1.elapsed().as_millis() as u64;
+        first_chunk_ms.get_or_insert(at_ms);
+        if req.stream {
+            let line = ChunkLine { chunk: base64::engine::general_purpose::STANDARD.encode(pcm16(&piece)), sr: rate, at_ms };
+            if let Err(e) = print(&serde_json::to_string(&line).unwrap()) {
+                piece_error = Some(e);
+                return false;
+            }
+        }
+        pieces.push(piece);
+        true
+    };
+    let generation = super::ffi::Generation { sid: req.sid, speed: req.speed, num_steps: req.steps, extra: &extra, silence_scale: SILENCE_SCALE };
+    let generated = tts.generate(&req.text, &generation, Some(&mut on_piece));
+    if let Some(e) = piece_error {
+        return Response::failed(e);
+    }
+    let (whole, whole_rate) = match generated {
+        Ok(g) => g,
+        Err(e) => return Response::failed(e),
+    };
+    let t2 = Instant::now();
+    let rate = if whole_rate > 0 { whole_rate } else { rate };
+    // No piece reported (a sherpa-onnx that does not call back): the whole result, cut as before.
+    if pieces.is_empty() && !whole.is_empty() {
+        pieces.push(tighten_pauses(&whole, rate, DEFAULT_PAUSES));
+    }
+    let all: Vec<f32> = pieces.concat();
+    if all.is_empty() || rate == 0 {
+        return Response::failed("the model produced no audio");
+    }
+    if let Err(e) = std::fs::write(&req.out_path, wav16(&all, rate)) {
+        return Response::failed(format!("could not write {}: {e}", req.out_path.display()));
+    }
+    Response::Done {
+        ok: monostate::True,
+        duration_sec: all.len() as f64 / rate as f64,
+        sample_rate: rate,
+        load_ms: (t1 - t0).as_millis() as u64,
+        synth_ms: (t2 - t1).as_millis() as u64,
+        first_chunk_ms,
+    }
+}
+
+/// `<bin> __tts_synth__`: one request on stdin, one answer line on stdout, exit 0 on success.
+pub(crate) fn main() -> ! {
+    let mut input = String::new();
+    let res = match std::io::Read::read_to_string(&mut std::io::stdin(), &mut input) {
+        Err(e) => Response::failed(format!("could not read the request: {e}")),
+        Ok(_) => match serde_json::from_str::<Request>(&input) {
+            Err(e) => Response::failed(format!("not a speech request: {e}")),
+            Ok(req) => run(&req, &mut |line| print_line(line).map_err(|e| format!("stdout: {e}"))),
+        },
+    };
+    let ok = res.error().is_none();
+    let _ = print_line(&serde_json::to_string(&res).unwrap());
+    std::process::exit(if ok { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_read_as_ts_writes_them() {
+        let done: Response = serde_json::from_str(r#"{"ok":true,"durationSec":1.5,"sampleRate":44100,"loadMs":600,"synthMs":900}"#).unwrap();
+        assert_eq!(done.error(), None);
+        let failed: Response = serde_json::from_str(r#"{"ok":false,"error":"no"}"#).unwrap();
+        assert_eq!(failed.error(), Some("no"));
+        assert_eq!(serde_json::to_value(Response::failed("x")).unwrap(), serde_json::json!({"ok": false, "error": "x"}));
+        let req = Request {
+            lib_dir: "/l".into(),
+            model_dir: "/m".into(),
+            text: "Dạ anh".into(),
+            lang: "vi".into(),
+            sid: 0,
+            speed: 1.0,
+            steps: 8,
+            num_threads: 4,
+            out_path: "/o.wav".into(),
+            stream: false,
+            max_chunk_chars: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({"libDir":"/l","modelDir":"/m","text":"Dạ anh","lang":"vi","sid":0,"speed":1.0,"steps":8,"numThreads":4,"outPath":"/o.wav"})
+        );
+    }
+
+    #[test]
+    fn a_library_that_will_not_load_is_a_failed_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = Request {
+            lib_dir: dir.path().into(),
+            model_dir: dir.path().into(),
+            text: "OK.".into(),
+            lang: "en".into(),
+            sid: 0,
+            speed: 1.0,
+            steps: 2,
+            num_threads: 1,
+            out_path: dir.path().join("o.wav"),
+            stream: false,
+            max_chunk_chars: None,
+        };
+        let res = run(&req, &mut |_| Ok(()));
+        assert!(res.error().unwrap().starts_with("could not load "), "{res:?}");
+    }
+}
