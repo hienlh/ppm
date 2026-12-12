@@ -24,6 +24,7 @@ import { AccountProfilePanel } from "./account-profile-panel";
 import { AccountDeleteConfirm } from "./account-delete-confirm";
 import { AccountRenameDialog } from "./account-rename-dialog";
 import { AccountCard } from "./account-card";
+import { ClaudeFableUsageLine } from "./claude-fable-usage-line";
 import { ClaudeLimitResetsButton } from "./claude-limit-resets-button";
 import { AddAccountDialog } from "./account-add-dialog";
 import { ExportAccountsDialog } from "./account-export-dialog";
@@ -156,11 +157,14 @@ export function ClaudeAccountsSection() {
                 onReauth={() => { setSignInAgainFor({ id: entry.accountId, label: entry.accountLabel ?? entry.accountId.slice(0, 8) }); setDialog("add"); }}
                 flash={flashIds.has(entry.accountId)}
                 resetCreditAction={(
-                  <ClaudeLimitResetsButton
-                    account={{ id: entry.accountId, label: entry.accountLabel ?? entry.accountId.slice(0, 8) }}
-                    resets={entry.usage.limitResets}
-                    onDone={(m) => { setMessage(m); void reload(); }}
-                  />
+                  <div className="space-y-2">
+                    <ClaudeFableUsageLine usage={entry.usage} />
+                    <ClaudeLimitResetsButton
+                      account={{ id: entry.accountId, label: entry.accountLabel ?? entry.accountId.slice(0, 8) }}
+                      resets={entry.usage.limitResets}
+                      onDone={(m) => { setMessage(m); void reload(); }}
+                    />
+                  </div>
                 )}
               />
             ))}

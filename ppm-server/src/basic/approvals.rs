@@ -5,7 +5,7 @@ use crate::Server;
 use axum::{
     body::Bytes,
     extract::{Path, State},
-    routing::{delete, get, put},
+    routing::{delete, get, post, put},
     Router,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -20,6 +20,7 @@ pub fn routes() -> Router<Server> {
             put(set_hard_limits_in_bypass),
         )
         .route("/api/approval-rules/{id}", delete(remove))
+        .route("/api/approval-rules/{id}/restore", post(restore))
         .route("/api/settings/approval-rules", get(project_rules).delete(remove_project_rule))
 }
 
@@ -100,17 +101,67 @@ async fn set_enabled(State(s): State<Server>, body: Bytes) -> Reply {
     Ok(reply)
 }
 
-fn rule_id(id: &str) -> bool {
+pub(crate) fn rule_id(id: &str) -> bool {
     id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
+/// How long a removed rule is kept so it can be put back (the PPM Assistant's Undo): as long as its change log.
+const REMOVED_KEPT_MS: i64 = crate::assistant::settings_log::RETENTION_DAYS * 24 * 60 * 60_000;
+
+pub(crate) const RULE_COLUMNS: &str = "id, project_key, project_name, kind, pattern, label, created_at, created_via, last_used_at, use_count";
+
+/// Removes a rule, keeping a copy in `approval_rules_removed` so it can be put back.
 async fn remove(State(s): State<Server>, Path(id): Path<String>) -> Reply {
     let events = s.clone();
     let reply = db(s, move |c| {
-        if !rule_id(&id) || c.execute("DELETE FROM approval_rules WHERE id=?1", params![id])? == 0 {
+        if !rule_id(&id) {
             return Err(not_found("No such rule"));
         }
+        let now = crate::notifications::now_ms();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM approval_rules_removed WHERE removed_at < ?1", [now - REMOVED_KEPT_MS])?;
+        tx.execute(
+            &format!("INSERT OR REPLACE INTO approval_rules_removed({RULE_COLUMNS}, removed_at) SELECT {RULE_COLUMNS}, ?2 FROM approval_rules WHERE id=?1"),
+            params![id, now],
+        )?;
+        if tx.execute("DELETE FROM approval_rules WHERE id=?1", params![id])? == 0 {
+            return Err(not_found("No such rule"));
+        }
+        tx.commit()?;
         Ok(ok(json!({ "removed": id })))
+    })
+    .await?;
+    tell(&events);
+    Ok(reply)
+}
+
+/// Puts a removed rule back as it was (its uses and last use included). Only the PPM Assistant's Undo or a change the
+/// user allowed on its card calls this: a rule is never made from nothing here.
+async fn restore(State(s): State<Server>, Path(id): Path<String>) -> Reply {
+    let events = s.clone();
+    let reply = db(s, move |c| {
+        if !rule_id(&id) {
+            return Err(not_found("No such rule"));
+        }
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM approval_rules WHERE id=?1)", [&id], |r| r.get::<_, bool>(0))? {
+            return Ok(ok(json!({ "restored": id })));
+        }
+        let restored = tx.execute(
+            &format!("INSERT OR IGNORE INTO approval_rules({RULE_COLUMNS}) SELECT {RULE_COLUMNS} FROM approval_rules_removed WHERE id=?1"),
+            [&id],
+        )?;
+        if restored == 0 {
+            let removed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM approval_rules_removed WHERE id=?1)", [&id], |r| r.get(0))?;
+            return Err(if removed {
+                Failure(axum::http::StatusCode::CONFLICT, "A rule for the same kind of request was made again since; that one stays".into())
+            } else {
+                not_found("No such rule was removed recently")
+            });
+        }
+        tx.execute("DELETE FROM approval_rules_removed WHERE id=?1", [&id])?;
+        tx.commit()?;
+        Ok(ok(json!({ "restored": id })))
     })
     .await?;
     tell(&events);
@@ -140,4 +191,51 @@ async fn remove_project_rule(State(s): State<Server>, body: Bytes) -> Reply {
         return Err(not_found("No such rule"));
     }
     Ok(ok(json!({ "removed": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::{Request, StatusCode}};
+    use tower::ServiceExt;
+
+    const ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    fn insert(server: &Server, id: &str, pattern: &str) {
+        let c = crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)).unwrap();
+        c.execute(
+            "INSERT INTO approval_rules(id,project_key,project_name,kind,pattern,label,created_at,created_via,use_count) VALUES(?1,'/p','ppm','bash',?2,'Run it',1,'ws',4)",
+            params![id, pattern],
+        )
+        .unwrap();
+    }
+
+    async fn call(app: &Router, method: &str, path: &str) -> StatusCode {
+        let req = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    /// A removed rule is kept, and putting it back restores it as it was, uses included; a rule made again for the
+    /// same request meanwhile is left in place and the old one is not put back over it.
+    #[tokio::test]
+    async fn a_removed_rule_can_be_put_back_once_and_never_over_a_newer_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let app = routes().with_state(server.clone());
+        insert(&server, ID, "git status");
+        assert_eq!(call(&app, "DELETE", &format!("/api/approval-rules/{ID}")).await, StatusCode::OK);
+        assert_eq!(call(&app, "DELETE", &format!("/api/approval-rules/{ID}")).await, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "POST", &format!("/api/approval-rules/{ID}/restore")).await, StatusCode::OK);
+        let c = crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)).unwrap();
+        let uses: i64 = c.query_row("SELECT use_count FROM approval_rules WHERE id=?1", [ID], |r| r.get(0)).unwrap();
+        assert_eq!(uses, 4);
+        let kept: i64 = c.query_row("SELECT count(*) FROM approval_rules_removed", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 0, "a rule put back is no longer listed as removed");
+        assert_eq!(call(&app, "POST", &format!("/api/approval-rules/{ID}/restore")).await, StatusCode::OK, "already in force");
+
+        assert_eq!(call(&app, "DELETE", &format!("/api/approval-rules/{ID}")).await, StatusCode::OK);
+        insert(&server, "7c9e6679-7425-40de-944b-e07fc1f90ae7", "git status");
+        assert_eq!(call(&app, "POST", &format!("/api/approval-rules/{ID}/restore")).await, StatusCode::CONFLICT);
+        assert_eq!(call(&app, "POST", "/api/approval-rules/1e9b2a6c-0000-4000-8000-000000000000/restore").await, StatusCode::NOT_FOUND);
+    }
 }

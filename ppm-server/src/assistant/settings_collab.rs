@@ -1,0 +1,210 @@
+//! The catalog rows for the limit on automatic messages between two chats (`crate::collab::pair_limit`): its switch,
+//! the number every pair gets, a number per registered project and one per pair of chats that has talked or has a
+//! number set. Each writes through `PUT /api/settings/ai`, as the Tools pane does.
+//!
+//! Protection: a change that loosens the limit (switching it off, raising a number, 0 = no limit, or dropping a
+//! project's or pair's number when what it falls back to is looser) asks with a card even in Full mode; a change that
+//! tightens it is made without one in Full mode and asks in Ask mode.
+use super::settings_catalog::{Entry, Spec};
+use super::settings_entries::{ai, put, Base};
+use crate::collab::pair_limit::{self, rank, MAX};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+const CATEGORY: &str = "tools";
+const PREFIX: &str = "Tools → Session collaboration → ";
+const LOOSER: &str = "It lets chats send each other more messages without asking you";
+const LOOSER_WHEN: &str = "when it loosens the limit";
+/// Pairs listed besides the ones with a number set: the most recent that have talked.
+const MAX_LISTED_PAIRS: i64 = 100;
+const TITLE_CHARS: usize = 40;
+
+/// A project's or pair's number as a limit: `null` takes `inherited`, 0 is no limit.
+fn effective(v: &Value, inherited: Option<i64>) -> Option<i64> {
+    match v.as_i64() {
+        None => inherited,
+        Some(0) => None,
+        Some(n) => Some(n),
+    }
+}
+
+/// The card rule of a project or pair row: asks when what applies after is looser than what applies before.
+fn looser_than(inherited: Option<i64>) -> impl Fn(&Value, &Value) -> bool + Send + Sync + 'static {
+    move |before, after| rank(effective(after, inherited)) > rank(effective(before, inherited))
+}
+
+/// The global number every pair gets (`None` would mean the switch is off, which the rows below do not look at).
+fn global(ai: &Value) -> Option<i64> {
+    Some(crate::collab::collab_setting(ai, "maxAutoMessagesPerPair"))
+}
+
+fn optional_number(unset: &'static str) -> Spec {
+    Spec::OptionalInt { min: 0, max: MAX, unit: Some("messages (0 = no limit)"), unset }
+}
+
+fn short(title: &str) -> String {
+    let t = title.trim();
+    if t.chars().count() <= TITLE_CHARS { t.to_owned() } else { format!("{}…", t.chars().take(TITLE_CHARS).collect::<String>()) }
+}
+
+pub(super) fn collab_rows(db: &Connection) -> Vec<Entry> {
+    let settings = ai(db);
+    let mut out = vec![
+        Base::direct("collab.pair_limit_on", CATEGORY, format!("{PREFIX}Limit automatic messages between two chats"), Spec::Boolean)
+            .with(
+                |db| json!(pair_limit::limit_on(&ai(db))),
+                |_, v| put("/api/settings/ai", json!({"session_collab":{"pairLimitOn":v}})),
+            )
+            .when(|_, after| after == &json!(false), "when it switches the limit off")
+            .reason(LOOSER)
+            .noted("Off: no pair of chats is ever stopped, whatever number a project or pair has."),
+        Base::direct("collab.max_auto_messages_per_pair", CATEGORY, format!("{PREFIX}Automatic messages per pair of chats"), Spec::Int { min: 1, max: MAX, unit: Some("messages") })
+            .with(
+                |db| json!(crate::collab::collab_setting(&ai(db), "maxAutoMessagesPerPair")),
+                |_, v| put("/api/settings/ai", json!({"session_collab":{"maxAutoMessagesPerPair":v}})),
+            )
+            .when(|before, after| matches!((before.as_i64(), after.as_i64()), (Some(b), Some(a)) if a > b), "when it raises the number")
+            .reason(LOOSER)
+            .noted("Applies to every pair whose project or pair has no number of its own."),
+    ];
+    let global_now = global(&settings);
+    let projects: Vec<String> = db
+        .prepare("SELECT name FROM projects ORDER BY sort_order, name")
+        .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0))?.collect())
+        .unwrap_or_default();
+    for name in projects {
+        let read_name = name.clone();
+        let write_name = name.clone();
+        out.push(
+            Base::direct(format!("collab.projects.{name}.max_auto_messages_per_pair"), CATEGORY, format!("{PREFIX}Automatic messages per pair in project \"{}\"", short(&name)), optional_number("Same as the global number"))
+                .with(
+                    move |db| pair_limit::project_override(&ai(db), &read_name).map(Value::from).unwrap_or(Value::Null),
+                    move |_, v| put("/api/settings/ai", json!({"session_collab":{"projectPairLimits":{write_name.clone():v}}})),
+                )
+                .when(looser_than(global_now), LOOSER_WHEN)
+                .reason(LOOSER),
+        );
+    }
+    for (key, project, title_a, title_b) in listed_pairs(db, &settings) {
+        let inherited = pair_limit::project_override(&settings, &project).map(|n| (n > 0).then_some(n)).unwrap_or(global_now);
+        let (read_key, write_key) = (key.clone(), key.clone());
+        out.push(
+            Base::direct(
+                format!("collab.pairs.{key}.max_auto_messages_per_pair"),
+                CATEGORY,
+                format!("{PREFIX}Automatic messages between \"{}\" and \"{}\"", short(&title_a), short(&title_b)),
+                optional_number("Same as its project's number"),
+            )
+            .with(
+                move |db| pair_limit::pair_override(&ai(db), &read_key).map(Value::from).unwrap_or(Value::Null),
+                move |_, v| put("/api/settings/ai", json!({"session_collab":{"pairLimits":{write_key.clone():v}}})),
+            )
+            .when(looser_than(inherited), LOOSER_WHEN)
+            .reason(LOOSER),
+        );
+    }
+    out
+}
+
+/// `(pair key, project, title, title)` for every pair with a number set, then the most recent pairs that have talked.
+fn listed_pairs(db: &Connection, settings: &Value) -> Vec<(String, String, String, String)> {
+    let mut keys: Vec<String> = settings["session_collab"]["pairLimits"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    let talked: Vec<String> = db
+        .prepare("SELECT first || '|' || second FROM collab_budget ORDER BY rowid DESC LIMIT ?1")
+        .and_then(|mut st| st.query_map([MAX_LISTED_PAIRS], |r| r.get::<_, String>(0))?.collect())
+        .unwrap_or_default();
+    for k in talked {
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    keys.into_iter()
+        .filter_map(|key| {
+            let (a, b) = key.split_once('|')?;
+            let (pa, ta) = session_row(db, a);
+            let (pb, tb) = session_row(db, b);
+            Some((key.clone(), pa.or(pb).unwrap_or_default(), ta, tb))
+        })
+        .collect()
+}
+
+/// A session's project and title, or its id when the session is gone.
+fn session_row(db: &Connection, id: &str) -> (Option<String>, String) {
+    db.query_row(
+        "SELECT c.project, coalesce(t.title, c.title) FROM chat_sessions c LEFT JOIN session_titles t ON t.session_id=c.id WHERE c.id=?1",
+        [id],
+        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+    )
+    .map(|(p, t)| (p, t.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| id.to_owned())))
+    .unwrap_or_else(|_| (None, id.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assistant::settings_catalog::{change_tier, Tier};
+    use crate::assistant::settings_entries::lookup;
+    use crate::assistant::settings_catalog::Lookup;
+
+    fn scratch(ai: Value) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE projects(name TEXT, path TEXT, sort_order INTEGER);
+             CREATE TABLE chat_sessions(id TEXT PRIMARY KEY, project TEXT, title TEXT);
+             CREATE TABLE session_titles(session_id TEXT PRIMARY KEY, title TEXT);
+             CREATE TABLE collab_budget(first TEXT NOT NULL,second TEXT NOT NULL,used INTEGER NOT NULL DEFAULT 0,extra INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(first,second));
+             INSERT INTO projects VALUES('web','/w',0);
+             INSERT INTO chat_sessions VALUES('a','web','Builder'),('b','web','Reviewer');
+             INSERT INTO collab_budget(first,second,used) VALUES('a','b',7);",
+        )
+        .unwrap();
+        db.execute("INSERT INTO settings(key,value) VALUES('ai',?1)", [ai.to_string()]).unwrap();
+        db
+    }
+
+    fn entry(db: &Connection, key: &str) -> Box<Entry> {
+        match lookup(db, key) {
+            Lookup::Setting(e) => e,
+            _ => panic!("{key} is not a setting"),
+        }
+    }
+
+    #[test]
+    fn the_rows_read_and_write_what_the_tools_pane_stores() {
+        let db = scratch(json!({"session_collab":{"maxAutoMessagesPerPair":20,"projectPairLimits":{"web":5}}}));
+        assert_eq!((entry(&db, "collab.pair_limit_on").read)(&db), json!(true));
+        assert_eq!((entry(&db, "collab.max_auto_messages_per_pair").read)(&db), json!(20));
+        let project = entry(&db, "collab.projects.web.max_auto_messages_per_pair");
+        assert_eq!((project.read)(&db), json!(5));
+        assert_eq!((project.write)(&db, &Value::Null).body, json!({"session_collab":{"projectPairLimits":{"web":null}}}));
+        let pair = entry(&db, "collab.pairs.a|b.max_auto_messages_per_pair");
+        assert_eq!(pair.label, "Tools → Session collaboration → Automatic messages between \"Builder\" and \"Reviewer\"");
+        assert_eq!((pair.read)(&db), Value::Null);
+        assert_eq!((pair.write)(&db, &json!(3)).path, "/api/settings/ai");
+        assert!(matches!(lookup(&db, "collab.pairs.x|y.max_auto_messages_per_pair"), Lookup::Unknown), "a pair that never talked is not listed");
+    }
+
+    #[test]
+    fn loosening_asks_with_a_card_and_tightening_does_not() {
+        let db = scratch(json!({"session_collab":{"maxAutoMessagesPerPair":20,"projectPairLimits":{"web":5}}}));
+        let switch = entry(&db, "collab.pair_limit_on");
+        assert_eq!(change_tier(&switch, &json!(true), &json!(false)), Tier::Card);
+        assert_eq!(change_tier(&switch, &json!(false), &json!(true)), Tier::Direct);
+        let global = entry(&db, "collab.max_auto_messages_per_pair");
+        assert_eq!(change_tier(&global, &json!(20), &json!(30)), Tier::Card);
+        assert_eq!(change_tier(&global, &json!(20), &json!(10)), Tier::Direct);
+        let project = entry(&db, "collab.projects.web.max_auto_messages_per_pair");
+        assert_eq!(change_tier(&project, &json!(5), &json!(3)), Tier::Direct);
+        assert_eq!(change_tier(&project, &json!(5), &json!(0)), Tier::Card, "0 is no limit");
+        assert_eq!(change_tier(&project, &json!(5), &Value::Null), Tier::Card, "back to the global 20 is looser than 5");
+        assert_eq!(change_tier(&project, &Value::Null, &json!(30)), Tier::Card, "30 is looser than the global 20");
+        assert_eq!(change_tier(&project, &Value::Null, &json!(10)), Tier::Direct);
+        assert_eq!(change_tier(&project, &json!(0), &json!(50)), Tier::Direct, "any number is tighter than none");
+        // The pair falls back to its project's 5.
+        let pair = entry(&db, "collab.pairs.a|b.max_auto_messages_per_pair");
+        assert_eq!(change_tier(&pair, &Value::Null, &json!(8)), Tier::Card);
+        assert_eq!(change_tier(&pair, &Value::Null, &json!(2)), Tier::Direct);
+        assert_eq!(change_tier(&pair, &json!(2), &Value::Null), Tier::Card);
+    }
+}

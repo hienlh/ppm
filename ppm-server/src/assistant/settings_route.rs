@@ -51,6 +51,15 @@ fn route_allowed(method: &str, path: &str) -> bool {
     if SETTINGS_ROUTES.iter().any(|(m, p)| *m == method && *p == path) {
         return true;
     }
+    // One remembered approval: removed, or put back as it was. Never made: rules come only from a press on a card.
+    if let Some(rest) = path.strip_prefix("/api/approval-rules/") {
+        let rule_id = crate::basic::approvals::rule_id;
+        return match method {
+            "DELETE" => rule_id(rest),
+            "POST" => rest.strip_suffix("/restore").is_some_and(rule_id),
+            _ => false,
+        };
+    }
     let Some(rest) = path.strip_prefix("/api/db/drivers/") else {
         return false;
     };
@@ -210,6 +219,16 @@ mod tests {
         assert!(check("POST", "/api/remote-desktop/relay/install", Some(&json!({}))).is_ok());
         assert!(check("POST", "/api/remote-desktop/relay/uninstall", Some(&json!({}))).is_ok());
         assert!(check("DELETE", "/api/db/drivers/mysql", Some(&json!({}))).is_err());
+        let rule = "/api/approval-rules/0f8fad5b-d9cb-469f-a165-70867728950e";
+        assert_eq!(check("DELETE", rule, None).unwrap(), None);
+        assert!(check("POST", &format!("{rule}/restore"), Some(&json!({}))).is_ok());
+        for (method, path) in [
+            ("POST", "/api/approval-rules/0f8fad5b-d9cb-469f-a165-70867728950e"), ("PUT", "/api/approval-rules/enabled"),
+            ("DELETE", "/api/approval-rules/../settings"), ("POST", "/api/approval-rules/x/restore"), ("PUT", "/api/approval-rules/hard-limits-in-bypass"),
+        ] {
+            let refused = check(method, path, Some(&json!({}))).unwrap_err();
+            assert_eq!((refused.status, refused.code.as_deref()), (403, Some(ROUTE_NOT_ALLOWED)), "{method} {path}");
+        }
         for (method, path) in [
             ("PUT", "/api/settings/auth/password"), ("PUT", "/api/settings/proxy"), ("GET", "/api/settings/theme"), ("POST", "/api/settings/theme"),
             ("PUT", "/api/settings/theme?x=1"), ("PUT", "/api/settings/mcp"), ("PUT", "/api/settings/keybindings"), ("PUT", "/api/settings/ui-prefs"),

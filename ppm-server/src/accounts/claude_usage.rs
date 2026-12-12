@@ -315,6 +315,10 @@ pub(crate) async fn fetch_for_token(token: &str) -> Result<(Value, chrono::DateT
         let mins = ((epoch(resets).unwrap_or(0) - now.timestamp_millis()).max(0) + 59999) / 60000;
         usage[target] = json!({"utilization":b["utilization"].as_f64().unwrap_or(0.)/100.,"resetsAt":resets,"resetsInMinutes":(hours==5).then_some(mins),"resetsInHours":(hours>5).then_some((mins as f64/60.*100.).round()/100.),"windowHours":hours});
     }
+    let scoped = super::claude_fable::scoped_buckets(&raw, now.timestamp_millis());
+    if !scoped.is_empty() {
+        usage["weeklyScoped"] = json!(scoped);
+    }
     if let Some(v) = grants(&raw) {
         usage["limitResets"] = v
     }
@@ -373,12 +377,24 @@ pub(super) async fn history(
     api::db(s,move|db|{let mut stmt=db.prepare("SELECT id,recorded_at,usage FROM managed_usage WHERE account_id=? AND recorded_at>datetime('now',?) ORDER BY id")?;
         let mut rows=stmt.query(rusqlite::params![id,format!("-{hours} hours")])?;let mut arr=Vec::new();
         while let Some(row)=rows.next()?{let u:Value=serde_json::from_str(&row.get::<_,String>(2)?)?;
-            let mut r=json!({"id":row.get::<_,i64>(0)?,"account_id":id,"recorded_at":row.get::<_,String>(1)?,"provider":"claude","extra_json":u.get("limitResets").map(|v|json!({"limitResets":v}).to_string())});
+            let mut r=json!({"id":row.get::<_,i64>(0)?,"account_id":id,"recorded_at":row.get::<_,String>(1)?,"provider":"claude","extra_json":history_extra(&u)});
             for(k,p)in[("session","five_hour"),("weekly","weekly"),("weeklyOpus","weekly_opus"),("weeklySonnet","weekly_sonnet")]{r[format!("{p}_util")]=u[k]["utilization"].clone();r[format!("{p}_resets_at")]=u[k]["resetsAt"].clone();}
             arr.push(r);
         }Ok(api::ok(json!(arr)))
     }).await
 }
+/// The extra JSON of a history row, as TS's `serializeUsageExtra` writes it: the per-model limits and the resets.
+fn history_extra(u: &Value) -> Option<String> {
+    let mut extra = json!({});
+    if let Some(scoped) = u["weeklyScoped"].as_array().filter(|s| !s.is_empty()) {
+        extra["scoped"] = json!(scoped.iter().map(|b| json!({"label":b["label"],"utilization":b["utilization"],"resetsAt":b["resetsAt"]})).collect::<Vec<_>>());
+    }
+    if let Some(v) = u.get("limitResets") {
+        extra["limitResets"] = v.clone();
+    }
+    (extra.as_object().is_some_and(|o| !o.is_empty())).then(|| extra.to_string())
+}
+
 pub(super) async fn reset(
     State(s): State<Server>,
     Path(id): Path<String>,

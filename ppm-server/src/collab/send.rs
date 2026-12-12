@@ -270,7 +270,7 @@ pub(crate) async fn call(
     let scope = project.clone();
     let target_lookup = target.clone();
     let waits = s.collab_waits.clone();
-    let (from, to, limit, minutes, replying, allowed, is_manager) = api::db(s.clone(), move |db| {
+    let (from, to, (limit, pair_limit), minutes, replying, allowed, is_manager) = api::db(s.clone(), move |db| {
         let ai = crate::chat::prepare::config(db)?;
         let from = resolve_caller(db, &scope, &caller, &ai)?;
         if !valid(&target_lookup) {
@@ -295,7 +295,8 @@ pub(crate) async fn call(
             db.query_row("SELECT EXISTS(SELECT 1 FROM collab_directions WHERE sender=? AND target=? AND approved_mode=?)",params![from.original,to.original,to.mode],|r|r.get::<_,bool>(0))?
         };
         let is_manager = is_assistant && is_project_manager(db, &to.project_path, &to.original, &to.id, cfg!(windows))?;
-        Ok((from, to, super::collab_setting(&ai, "maxAutoMessagesPerPair"), super::collab_setting(&ai, "waitTimeoutMinutes") as u64, replying, allowed, is_manager))
+        let pair = super::pair_limit::resolve(&ai, &to.project, &from.original, &to.original);
+        Ok((from, to, (super::collab_setting(&ai, "maxAutoMessagesPerPair"), pair), super::collab_setting(&ai, "waitTimeoutMinutes") as u64, replying, allowed, is_manager))
     })
     .await?;
     let key = if from.original < to.original {
@@ -357,7 +358,17 @@ pub(crate) async fn call(
             }
         }
         let mut grant = 0;
-        loop {
+        // No limit for this pair (switched off, or 0 for its project or pair): counted all the same, never stopped.
+        if pair_limit.is_none() {
+            let ids = key.clone();
+            api::db(s.clone(), move |db| {
+                db.execute("INSERT INTO collab_budget(first,second,used) VALUES(?1,?2,1) ON CONFLICT(first,second) DO UPDATE SET used=used+1", params![ids[0], ids[1]])?;
+                Ok(())
+            })
+            .await?;
+        }
+        let limit = pair_limit.unwrap_or(0);
+        while pair_limit.is_some() {
             let ids = key.clone();
             let count=api::db(s.clone(),move|db|{
                 let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;

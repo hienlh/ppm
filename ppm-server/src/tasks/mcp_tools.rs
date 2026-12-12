@@ -2740,6 +2740,58 @@ mod tests {
         assert!(txt.contains("report_withdraw"), "{txt}");
     }
 
+    /// A Windows database imported from TS: the project's Tasks switch is on under TS's lower-cased key, and this server
+    /// wrote an empty row (switched off) under the project's path. The manager chat sees no `ppm_task_*` tool until the
+    /// re-keying merges the two, and then sees every one of them but the Assistant's own.
+    #[tokio::test]
+    async fn manager_lists_every_task_tool_once_a_ts_imported_tasks_row_is_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let alpha_path = server.home.join("Alpha").to_string_lossy().into_owned();
+        let ts_key = alpha_path.to_lowercase();
+        assert_ne!(ts_key, alpha_path);
+        seed_project(&server, "alpha", &alpha_path, Some("mgr-1"));
+        {
+            let db = super::super::store::open_db(&server).unwrap();
+            db.execute("UPDATE task_projects SET enabled=0 WHERE project_key=?", [&alpha_path]).unwrap();
+            db.execute(
+                "INSERT INTO task_projects(project_key,project_path,enabled,enabled_by,next_number) VALUES(?,?,1,'manager_assign',42)",
+                params![ts_key, alpha_path],
+            )
+            .unwrap();
+        }
+        server.sessions_tokens.insert_test("tok-mgr", "alpha", "mgr-1");
+        let app = tasks::routes()
+            .route("/api/sessions-mcp", post(mcp::sessions))
+            .with_state(server.clone());
+        let listed = |res: &Value| -> Vec<String> {
+            res["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let (_, before) = post_mcp(&app, "tok-mgr", json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})).await;
+        let before = listed(&before);
+        assert!(!before.iter().any(|n| n == PPM_TASK_LIST_TOOL), "unmerged rows must reproduce the bug: {before:?}");
+
+        {
+            let db = super::super::store::open_db(&server).unwrap();
+            assert_eq!(crate::storage::normalize_project_keys_for(&db, true).unwrap(), 1);
+        }
+        let (_, after) = post_mcp(&app, "tok-mgr", json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})).await;
+        let after = listed(&after);
+        for tool in ALL_PPM_TASK_TOOLS {
+            if *tool == PPM_TASK_NOTIFY_MANAGER_TOOL {
+                assert!(!after.iter().any(|n| n == tool), "manager must not see {tool}");
+            } else {
+                assert!(after.iter().any(|n| n == tool), "manager missing {tool}: {after:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn tools_list_hides_notify_manager_from_non_assistant_and_shows_all_10_for_assistant() {
         let dir = tempfile::tempdir().unwrap();

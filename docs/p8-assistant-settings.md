@@ -52,6 +52,23 @@ tools::unchanged_answer() -> Value
 
 `settings_refused.rs` is the reference's refused list: the password, tokens, ports, hosts, bot tokens, ntfy server, Firebase, provider API keys and commands, MCP servers, the settings switch itself, tunnels, the vault, remembered approvals, account sign-ins. A refused key wins over any entry. A secret is answered as `{secret:true,set:bool}` plus a link to its pane, never its value.
 
+### Automatic messages between chats, and remembered approvals (Rust only)
+
+The TypeScript catalog has neither; they were added on Rust for the Assistant (ppm/261 T1).
+
+| Key | Value | Writes | Card |
+|---|---|---|---|
+| `collab.pair_limit_on` | on/off | `PUT /api/settings/ai` `session_collab.pairLimitOn` | Off always asks; on needs no card in Full mode. |
+| `collab.max_auto_messages_per_pair` | 1..200 | `session_collab.maxAutoMessagesPerPair` | Raising always asks; lowering needs no card in Full mode. |
+| `collab.projects.<project>.max_auto_messages_per_pair` | 0..200 or `null` | `session_collab.projectPairLimits` | Asks whenever what applies afterwards is looser. |
+| `collab.pairs.<id>\|<id>.max_auto_messages_per_pair` | 0..200 or `null` | `session_collab.pairLimits` | As above, measured against the pair's project. |
+| `approvals.rules.<rule id>` | on while the rule exists | `DELETE /api/approval-rules/:id`, `POST /api/approval-rules/:id/restore` | Removing needs no card in Full mode; putting one back always asks. |
+
+- A pair's limit is its own number, else its project's, else the global one; 0 means no limit, and with the switch off nothing is limited (`collab::pair_limit::resolve`). Messages are still counted while unlimited. The PPM Assistant's own messages to managers keep their separate budget, and the Tasks wake budget still reads the global number only.
+- Pair rows list every pair with a number set plus the 100 pairs that talked most recently. `null` ("Same as …") drops a project's or pair's number; an undo back to `null` is allowed (`Spec::OptionalInt`).
+- A removed rule is copied to `approval_rules_removed` for 90 days, whoever removed it, so an undo can put it back with its use count. Restoring never overwrites a rule made since for the same request (409). No tool makes a rule: `remembered_approvals` (the switch, new rules) and `hard_limits_in_bypass` stay refused.
+- The route allowlist takes exactly those two rule routes, with a rule id of 36 hex digits and dashes.
+
 ## Deviations and gaps
 
 - **Entries exist only while their pane's route is part of this build.** Not in the Rust catalog yet, each a data entry plus its route: `voice.*` (no `/api/speech/voice-settings`), `voice.learned.*` and `voice.learning.*`, `query_audit.*` (no `/api/settings/query-audit`), `accounts.strategy` (no `/api/accounts/settings`), `ai.ppm_tools.*` (the per-tool switches and the feature-intro semantics of `ppmToolOn` are not ported). `SETTINGS_ROUTES` already lists those routes, so adding the pane makes the entry reachable.

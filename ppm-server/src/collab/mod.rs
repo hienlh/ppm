@@ -3,6 +3,7 @@ pub(crate) mod org_tools;
 pub(crate) mod schedules;
 pub(crate) mod set_mode;
 pub(crate) mod unread;
+pub(crate) mod pair_limit;
 pub(crate) use assistant_guards::AssistantSendGuards;
 pub(crate) use create::SpawnSlots;
 pub(crate) mod create;

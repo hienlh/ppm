@@ -79,7 +79,7 @@ pub static REFUSED_SETTINGS: &[Refused] = &[
     secret("tunnel.namedTunnelToken", "remote-access", "Remote Access → Named tunnel token", tunnel_token),
     secret("share_host.token", "remote-access", "Remote Access → Review address token", share_host_token),
     refused("vault", "vault", "Vault", "The vault has its own tools and password cards (`vault_list`, `vault_read`, `vault_propose`); its tiers and passwords are the user's alone."),
-    refused("remembered_approvals", "approvals", "Approvals → Allow & remember", "Which requests are approved without a card is the user's alone: rules are made by pressing on a card and removed in Settings → Approvals."),
+    refused("remembered_approvals", "approvals", "Approvals → Allow & remember (switch, new rules)", "Whether requests are approved without a card, and which, is the user's alone: the switch is in Settings → Approvals and a rule is made only by pressing Allow & remember on a card. The Assistant can list rules and remove one (`approvals.rules.<id>`)."),
     refused("hard_limits_in_bypass", "approvals", "Approvals → Always-ask limits also in Bypass", "Which requests a Bypass chat asks about is the user's alone: the user changes it in Settings → Approvals."),
     refused("accounts.sign_in", "accounts", "Accounts → Sign in, add, remove, export, import", "Signing in needs the user, and an export holds the accounts' tokens."),
 ];
