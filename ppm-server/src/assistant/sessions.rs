@@ -207,6 +207,7 @@ pub(crate) async fn remove(s: Server, id: String, raw: Option<String>) -> Reply 
     }
     for sid in &deleted_ids {
         events.chats.delete_session(PROJECT, sid).await;
+        crate::speech::tts::index::delete(&events.home, sid);
         events.assistant_tokens.revoke(sid);
         events
             .vault

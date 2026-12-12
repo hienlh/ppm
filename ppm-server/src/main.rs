@@ -563,6 +563,7 @@ async fn run() -> storage::Result<()> {
     );
     assistant::provenance::start((*root).clone());
     speech::voice_chat_learning::start((*root).clone());
+    speech::tts::start((*root).clone());
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
     // Deferred cards (a script schedule waiting to be allowed in PPM): armed again, overdue ones expire.

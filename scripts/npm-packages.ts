@@ -262,6 +262,8 @@ const APP_ENTRIES = [
   // resolves it at run time from node_modules up the tree, where npm installs the main package's dependency.
   "scripts/sdk-host/main.ts",
   "scripts/sdk-host/session-worker.ts",
+  // Voice replies: one process per reply reads the text aloud with sherpa-onnx over bun:ffi (speech/tts/runner.rs).
+  "scripts/tts-synth/main.ts",
 ];
 /** The SDK the host must load, pinned exactly; the main package depends on it. */
 export const SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk";

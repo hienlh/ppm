@@ -35,7 +35,7 @@ pub enum Outcome {
     Failed(String),
 }
 
-type Run = Arc<dyn Fn(Arc<Client>) -> BoxFut<Outcome> + Send + Sync>;
+pub(crate) type Run = Arc<dyn Fn(Arc<Client>) -> BoxFut<Outcome> + Send + Sync>;
 type Dropped = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]

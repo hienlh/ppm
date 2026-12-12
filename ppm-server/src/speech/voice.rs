@@ -739,7 +739,7 @@ fn haiku_request(system_prompt: &str, prompt: &str, timeout_ms: u64) -> Value {
     json!({"model":HAIKU_MODEL,"noThinking":true,"system":system_prompt,"prompt":prompt,"timeoutMs":timeout_ms})
 }
 
-async fn ask_claude_haiku(
+pub(crate) async fn ask_claude_haiku(
     s: &Server,
     system_prompt: &str,
     prompt: &str,
@@ -2884,6 +2884,10 @@ pub async fn process_voice_message(
         .as_deref()
         .filter(|l| valid_lang(l))
         .unwrap_or("vi");
+    // The voice reply to this message reads its answer in the same language (TS `rememberSpokenLanguage`).
+    if let Some(session) = input.session_id.as_deref().filter(|_| lang != "auto") {
+        crate::speech::tts::spoken::remember_spoken_language(session, lang, jiff::Timestamp::now().as_millisecond());
+    }
     let prompt_list = voice_settings::prompt_words(&lists.whisper);
     let prompt_str = prompt_list.join(", ");
     let cleanup_on = cfg["transcript_fix"][input.surface] == "haiku";
