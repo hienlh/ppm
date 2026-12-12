@@ -604,7 +604,44 @@ fn normalize_project_keys_for(db: &Connection, windows: bool) -> rusqlite::Resul
             [],
         )?;
     }
+    if tables.iter().any(|t| t == "task_projects") {
+        changed += merge_task_project_rows(db)?;
+    }
+    for table in tables.iter().filter(|t| !LOWER_CASED_KEY_TABLES.contains(&t.as_str())) {
+        let t = table.replace('"', "\"\"");
+        let left: i64 = db.query_row(
+            &format!("SELECT count(*) FROM \"{t}\" WHERE project_key NOT IN (SELECT path FROM projects) AND EXISTS(SELECT 1 FROM projects p WHERE lower(p.path)=\"{t}\".project_key)"),
+            [],
+            |r| r.get(0),
+        )?;
+        if left > 0 {
+            log_warn!("storage", "{left} row(s) of {table} keep a lower-cased project folder: a row under the project's path was already there");
+        }
+    }
     Ok(changed)
+}
+
+/// A project's Tasks row imported from TS (lower-cased key) beside the one this server wrote under the project's path
+/// after the switch: left apart, the project kept the second, whose switch is off and whose numbering starts again at 1,
+/// so a manager chat had no `ppm_task_*` tools and a new task could take an old one's number. The path row takes the
+/// switch if either had it on and the higher next number; the imported row then goes.
+fn merge_task_project_rows(db: &Connection) -> rusqlite::Result<usize> {
+    let merged = db.execute(
+        "UPDATE task_projects AS t SET
+            enabled_by=CASE WHEN t.enabled=0 AND l.enabled=1 THEN l.enabled_by ELSE t.enabled_by END,
+            enabled_changed_at=CASE WHEN t.enabled=0 AND l.enabled=1 THEN l.enabled_changed_at ELSE t.enabled_changed_at END,
+            enabled=max(t.enabled,l.enabled),
+            next_number=max(t.next_number,l.next_number)
+          FROM task_projects AS l JOIN projects p ON lower(p.path)=l.project_key
+          WHERE t.project_key=p.path AND l.project_key<>p.path",
+        [],
+    )?;
+    db.execute(
+        "DELETE FROM task_projects WHERE project_key NOT IN (SELECT path FROM projects)
+           AND EXISTS(SELECT 1 FROM projects p JOIN task_projects k ON k.project_key=p.path WHERE lower(p.path)=task_projects.project_key)",
+        [],
+    )?;
+    Ok(merged)
 }
 
 #[cfg(test)]
@@ -617,21 +654,23 @@ mod tests {
         db.execute_batch(
             r"CREATE TABLE projects(name TEXT, path TEXT);
               CREATE TABLE manager_chats(project_key TEXT PRIMARY KEY, session_id TEXT);
-              CREATE TABLE task_projects(project_key TEXT PRIMARY KEY, enabled INTEGER);
+              CREATE TABLE task_projects(project_key TEXT PRIMARY KEY, enabled INTEGER, enabled_by TEXT, enabled_changed_at INTEGER, next_number INTEGER);
               CREATE TABLE approval_rules(id TEXT, project_key TEXT);
-              INSERT INTO projects VALUES('ppm','C:\Users\PC\ppm');
+              INSERT INTO projects VALUES('ppm','C:\Users\PC\ppm'),('web','C:\Web');
               INSERT INTO manager_chats VALUES('c:\users\pc\ppm','mgr'),('c:\gone','old');
-              INSERT INTO task_projects VALUES('c:\users\pc\ppm',1),('C:\Users\PC\ppm',0);
+              INSERT INTO task_projects VALUES('c:\users\pc\ppm',1,'manager_assign',5,42),('C:\Users\PC\ppm',0,NULL,NULL,1),('c:\web',1,'user',7,3);
               INSERT INTO approval_rules VALUES('r','c:\users\pc\ppm');",
         )
         .unwrap();
         assert_eq!(super::normalize_project_keys_for(&db, false).unwrap(), 0);
-        assert_eq!(super::normalize_project_keys_for(&db, true).unwrap(), 1);
+        // The manager row and web's Tasks row move; ppm's imported Tasks row merges into the one already there.
+        assert_eq!(super::normalize_project_keys_for(&db, true).unwrap(), 3);
         let one = |sql: &str| db.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
         assert_eq!(one("SELECT project_key FROM manager_chats WHERE session_id='mgr'"), r"C:\Users\PC\ppm");
         assert_eq!(one("SELECT project_key FROM manager_chats WHERE session_id='old'"), r"c:\gone");
-        // The row this server already wrote under the path wins; the imported one is left rather than collide.
-        assert_eq!(one("SELECT count(*) || '' FROM task_projects"), "2");
+        // The row this server wrote under the path since the switch keeps the imported switch and numbering.
+        assert_eq!(one("SELECT group_concat(project_key || '|' || enabled || '|' || enabled_by || '|' || enabled_changed_at || '|' || next_number, ';') FROM (SELECT * FROM task_projects ORDER BY project_key)"),
+            r"C:\Users\PC\ppm|1|manager_assign|5|42;C:\Web|1|user|7|3");
         assert_eq!(one("SELECT project_key FROM approval_rules"), r"c:\users\pc\ppm");
         assert_eq!(super::normalize_project_keys_for(&db, true).unwrap(), 0, "running again changes nothing");
     }
