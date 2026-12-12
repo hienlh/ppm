@@ -39,6 +39,8 @@ pub struct Upload {
     pub media: Option<String>,
     pub reply_to: Option<i64>,
     pub silent: bool,
+    /// `sendVoice` only: the length in whole seconds, so the client draws it before downloading anything.
+    pub duration: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +104,7 @@ impl Transport for Curl {
             let reply_params = upload
                 .reply_to
                 .map(|id| json!({"message_id": id, "allow_sending_without_reply": true}).to_string());
+            let duration = upload.duration.map(|d| d.to_string());
             let mut parts = vec![http::FormPart::Text {
                 name: "chat_id",
                 value: &upload.chat_id,
@@ -130,6 +133,9 @@ impl Transport for Curl {
             }
             if let Some(ref media) = upload.media {
                 parts.push(http::FormPart::Text { name: "media", value: media });
+            }
+            if let Some(ref d) = duration {
+                parts.push(http::FormPart::Text { name: "duration", value: d });
             }
             for f in &upload.files {
                 parts.push(http::FormPart::File {
@@ -476,18 +482,6 @@ impl Client {
         self.send_one_file("sendDocument", "document", chat_id, bytes, filename, mime, caption, options).await
     }
 
-    /// A voice note (Ogg/Opus): Telegram shows it with its waveform, as a recording (`sendVoice`).
-    pub async fn send_voice(
-        &self,
-        chat_id: &str,
-        bytes: Vec<u8>,
-        filename: &str,
-        caption: Option<&str>,
-        options: &SendOptions,
-    ) -> Reply {
-        self.send_one_file("sendVoice", "voice", chat_id, bytes, filename, "audio/ogg", caption, options).await
-    }
-
     /// A file Telegram's player plays in place (MP3, M4A, Ogg, FLAC, WAV).
     pub async fn send_audio(
         &self,
@@ -499,6 +493,35 @@ impl Client {
         options: &SendOptions,
     ) -> Reply {
         self.send_one_file("sendAudio", "audio", chat_id, bytes, filename, mime, caption, options).await
+    }
+
+    /// A voice note (`sendVoice`): Ogg/Opus, which Telegram shows with a waveform and a play button. `duration_sec`
+    /// lets the client draw the length before it downloads anything.
+    pub async fn send_voice(
+        &self,
+        chat_id: &str,
+        bytes: Vec<u8>,
+        filename: &str,
+        duration_sec: Option<f64>,
+        caption: Option<&str>,
+        options: &SendOptions,
+    ) -> Reply {
+        if bytes.is_empty() || bytes.len() as u64 > super::media::MAX_TELEGRAM_UPLOAD_BYTES {
+            return Err(Failure { error_code: Some(400), description: "voice note must be 1 byte to 50 MB".into(), retry_after: None, maybe_sent: false });
+        }
+        let total = bytes.len() as u64;
+        let upload = Upload {
+            method: "sendVoice",
+            chat_id: chat_id.to_owned(),
+            files: vec![UploadFile { field: "voice".into(), filename: filename.to_owned(), mime: "audio/ogg".into(), bytes }],
+            caption: self.clean_caption(caption),
+            media: None,
+            reply_to: options.reply_to,
+            silent: options.silent,
+            // JS `Math.max(1, Math.round(d))`.
+            duration: duration_sec.filter(|d| d.is_finite()).map(|d| ((d + 0.5).floor() as i64).max(1) as u64),
+        };
+        self.send_upload(upload, total).await
     }
 
     /// 2 to 10 files of one family in one message (`media::group_media` makes the groups).
@@ -529,6 +552,7 @@ impl Client {
             media: Some(Value::Array(media).to_string()),
             reply_to: options.reply_to,
             silent: options.silent,
+            duration: None,
         };
         self.send_upload(upload, total).await
     }
@@ -575,6 +599,7 @@ impl Client {
             media: None,
             reply_to: options.reply_to,
             silent: options.silent,
+            duration: None,
         };
         self.send_upload(upload, total).await
     }
@@ -662,6 +687,9 @@ pub mod fake {
             }
             if upload.silent {
                 body["disable_notification"] = json!(true);
+            }
+            if let Some(d) = upload.duration {
+                body["duration"] = json!(d);
             }
             let count = upload.files.len();
             self.calls.lock().unwrap().push((method.to_owned(), body));

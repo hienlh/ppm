@@ -86,6 +86,17 @@ pub(crate) struct Ready {
     pub requested: bool,
 }
 
+/// Every stored reply, for whoever forwards it: `/ws/global` and the Telegram bridge (TS `voice-reply-bus.ts`).
+static BUS: std::sync::LazyLock<tokio::sync::broadcast::Sender<Ready>> = std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(64).0);
+
+pub(crate) fn subscribe() -> tokio::sync::broadcast::Receiver<Ready> {
+    BUS.subscribe()
+}
+
+pub(crate) fn emit(ready: Ready) {
+    let _ = BUS.send(ready);
+}
+
 impl Ready {
     /// The `/ws/global` message browsers get: the event without its anchor.
     pub(crate) fn browser_message(&self) -> serde_json::Value {

@@ -68,6 +68,8 @@ struct Running {
     reminders: Arc<CardReminders>,
     watch_relay: Option<(Arc<WatchRelay>, tokio::task::JoinHandle<()>)>,
     db_notices: Option<(Arc<DbNotices>, tokio::task::JoinHandle<()>)>,
+    /// Voice replies of Telegram turns, sent there as voice notes.
+    voice_replies: tokio::task::JoinHandle<()>,
     state: state::Store,
     codes: Arc<Codes<super::inbound::Action>>,
     client: Arc<Client>,
@@ -474,6 +476,7 @@ impl Bridge {
     *poller_slot.lock().unwrap() = Some(poller.clone());
 
     recover_interrupted(&queue, &store);
+    let voice_replies = super::voice_reply::spawn(queue.clone(), backend.clone());
     {
         let (client, backend) = (client.clone(), backend.clone());
         tokio::spawn(async move {
@@ -844,6 +847,7 @@ impl Bridge {
             reminders,
             watch_relay,
             db_notices,
+            voice_replies,
             state: store,
             codes,
             client,
@@ -876,6 +880,7 @@ impl Bridge {
             handle.abort();
             dn.stop();
         }
+        run.voice_replies.abort();
         card_followup::detach_sink(run.followups.as_ref());
         run.reminders.clear();
         run.desk.stop();
@@ -1464,48 +1469,6 @@ mod tests {
         assert!(counter.peak.load(Ordering::SeqCst) <= 1, "peak active getUpdates must stay <= 1");
         counter.shutdown.notify_waiters();
     }
-}
-
-/// A voice reply (TS `assistant-telegram-voice-reply.ts`): the Assistant's answer read aloud, sent as a voice note to a
-/// chat the bridge serves for that session, behind the answer's own messages in that chat's lane. Silent, since the written answer already
-/// rang the phone; marked as AI speech in its caption. Never sent again when Telegram may already have it (`maybe_sent`,
-/// a 5xx): a lost voice note costs nothing, the text is there. False when the bridge is not running or not serving it.
-pub fn send_voice_reply_to_session(session_id: &str, bytes: Vec<u8>, filename: &str, caption: &str) -> usize {
-    let chats = {
-        let run = BRIDGE.run.lock().unwrap();
-        let Some(r) = run.as_ref() else { return 0 };
-        r.backend.chats_for(session_id).into_iter().filter(|c| r.backend.can_send(c)).collect::<Vec<_>>()
-    };
-    chats.iter().filter(|c| send_voice_reply(c, bytes.clone(), filename, caption)).count()
-}
-
-fn send_voice_reply(chat_id: &str, bytes: Vec<u8>, filename: &str, caption: &str) -> bool {
-    use super::send_queue::{outcome_of, Outcome, Task};
-    let run = BRIDGE.run.lock().unwrap();
-    let Some(r) = run.as_ref().filter(|r| r.backend.can_send(chat_id)) else {
-        return false;
-    };
-    let (chat, bytes, filename, caption) = (chat_id.to_owned(), Arc::new(bytes), filename.to_owned(), caption.to_owned());
-    let attempts = Arc::new(Mutex::new(0u32));
-    let task_run: super::send_queue::Run = Arc::new(move |client: Arc<Client>| {
-        let (chat, bytes, filename, caption, attempts) = (chat.clone(), bytes.clone(), filename.clone(), caption.clone(), attempts.clone());
-        Box::pin(async move {
-            let n = {
-                let mut a = attempts.lock().unwrap();
-                *a += 1;
-                *a
-            };
-            let opts = super::client::SendOptions { reply_markup: None, reply_to: None, silent: true };
-            match client.send_voice(&chat, (*bytes).clone(), &filename, Some(&caption), &opts).await {
-                Ok(_) => Outcome::Done,
-                Err(f) if f.maybe_sent => Outcome::Failed("may already have arrived; not sent again".into()),
-                Err(f) if f.error_code.is_some_and(|c| c >= 500) => Outcome::Failed(format!("{}; not sent again", f.error_code.unwrap_or(0))),
-                Err(f) => outcome_of(&Err(f), n),
-            }
-        })
-    });
-    r.queue.enqueue(chat_id, Task { key: None, final_: false, label: "voice reply".into(), run: task_run, on_dropped: None });
-    true
 }
 
 /// A link to a chat or a file of PPM, sent to a Telegram chat the bridge serves (`open_for_user` when the user answered
