@@ -4,7 +4,7 @@ pub mod catalog;
 pub mod gpu;
 pub mod install;
 pub mod transcribe;
-mod tts_stub;
+pub mod tts;
 pub mod voice;
 pub mod voice_chat_learning;
 pub mod voice_hints;
@@ -39,6 +39,8 @@ pub struct SpeechState {
     pub install: Arc<Mutex<InstallSlot>>,
     pub probing: Arc<AtomicBool>,
     pub nvidia_cache: Arc<tokio::sync::Mutex<Option<(Instant, Option<gpu::NvidiaGpu>)>>>,
+    /// The voice reply engine's install, running or last finished.
+    pub(crate) tts_job: tts::install::JobSlot,
 }
 
 pub fn routes() -> Router<Server> {
@@ -57,7 +59,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/speech/gpu/check", post(post_gpu_check))
         .route("/api/speech/voice-learn", post(voice::post_voice_learn))
         .merge(audio_routes)
-        .merge(tts_stub::routes())
+        .merge(tts::routes())
 }
 
 fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
