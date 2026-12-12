@@ -175,13 +175,21 @@ impl Env for LiveEnv {
         Box::pin(async move {
             let payload = json!({"detected":true,"tasks":tasks,"projectName":name});
             let stored = api::db(s.clone(), move |db| {
-                let (id, now) = (uuid::Uuid::new_v4().to_string(), now_ms());
-                db.execute(
-                    "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
-                     VALUES(?1,'needs_decision',?2,?3,?4,?5,?6,'open','none',?7,?7)",
-                    rusqlite::params![id, key, manager, title, body, payload.to_string(), now],
+                use crate::assistant::card_store::{insert, read, NewCardRow};
+                let id = insert(
+                    db,
+                    &NewCardRow {
+                        kind: "needs_decision",
+                        project_key: Some(&key),
+                        session_id: manager.as_deref(),
+                        title: &title,
+                        body: &body,
+                        payload: &payload,
+                        wake: "none",
+                        at: now_ms(),
+                    },
                 )?;
-                Ok(crate::assistant::card_store::read(db, &id)?)
+                Ok(read(db, &id)?)
             })
             .await;
             match stored {
