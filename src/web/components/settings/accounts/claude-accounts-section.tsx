@@ -143,7 +143,7 @@ export function ClaudeAccountsSection() {
           <AccountCardRow>
             {usages.map((entry) => (
               <AccountCard
-                layout="strip"
+                layout="wrap"
                 key={entry.accountId}
                 entry={entry}
                 isActive={entry.accountId === activeAccountId}
@@ -156,15 +156,13 @@ export function ClaudeAccountsSection() {
                 onViewProfile={(profile, accountId) => setProfileView({ profile, accountId })}
                 onReauth={() => { setSignInAgainFor({ id: entry.accountId, label: entry.accountLabel ?? entry.accountId.slice(0, 8) }); setDialog("add"); }}
                 flash={flashIds.has(entry.accountId)}
+                afterBuckets={<ClaudeFableUsageLine usage={entry.usage} />}
                 resetCreditAction={(
-                  <div className="space-y-2">
-                    <ClaudeFableUsageLine usage={entry.usage} />
-                    <ClaudeLimitResetsButton
-                      account={{ id: entry.accountId, label: entry.accountLabel ?? entry.accountId.slice(0, 8) }}
-                      resets={entry.usage.limitResets}
-                      onDone={(m) => { setMessage(m); void reload(); }}
-                    />
-                  </div>
+                  <ClaudeLimitResetsButton
+                    account={{ id: entry.accountId, label: entry.accountLabel ?? entry.accountId.slice(0, 8) }}
+                    resets={entry.usage.limitResets}
+                    onDone={(m) => { setMessage(m); void reload(); }}
+                  />
                 )}
               />
             ))}
