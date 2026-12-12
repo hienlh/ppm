@@ -319,8 +319,8 @@ pub(crate) async fn call_attention(s: &Server, args: &Value) -> Result<Value, St
         let mut notes: Vec<String> = Vec::new();
         let mut assistant_cards: Vec<Value> = Vec::new();
         {
-            let select = "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget') ORDER BY c.created_at,c.kind,c.rowid";
-            match db.prepare(select).and_then(|mut st| st.query_map([], cards::render)?.collect::<rusqlite::Result<Vec<_>>>()) {
+            let select = crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget') ORDER BY c.created_at,c.kind,c.rowid");
+            match db.prepare(&select).and_then(|mut st| st.query_map([], cards::render)?.collect::<rusqlite::Result<Vec<_>>>()) {
                 Ok(open) => {
                     for card in open {
                         if let Some(ref filter) = project_filter {

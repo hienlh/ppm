@@ -936,7 +936,7 @@ fn find_card_by_ref(db: &Connection, reference: &str) -> Result<Value, &'static 
     }
     let lower = id.to_lowercase();
     let mut stmt = db
-        .prepare("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.id LIKE ? ORDER BY c.created_at LIMIT 5")
+        .prepare(&crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.id LIKE ? ORDER BY c.created_at LIMIT 5"))
         .map_err(|_| "not_found")?;
     let rows: Vec<Value> = stmt
         .query_map([format!("{lower}%")], super::cards::render)
@@ -981,9 +981,9 @@ fn open_cards_of_manager(
     except: Option<&str>,
 ) -> rusqlite::Result<Vec<Value>> {
     let mut stmt = db.prepare(
-        "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
+        &crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
           WHERE c.status='open' AND c.project_key=?1 AND c.kind IN ('needs_decision','urgent','done','failed')
-          ORDER BY c.created_at, c.rowid",
+          ORDER BY c.created_at, c.rowid"),
     )?;
     let rows = stmt
         .query_map([project_key], super::cards::render)?
@@ -1147,12 +1147,12 @@ fn find_open_chat_mirror(
     chat_id: &str,
 ) -> rusqlite::Result<Option<Value>> {
     db.query_row(
-        "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
+        &crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
           WHERE c.status='open' AND c.kind IN ('approval','question')
             AND c.project_key=?1
             AND c.session_id IN (?2, (SELECT thread_id FROM codex_sessions WHERE id=?2))
             AND json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.chat') IS NOT NULL
-          ORDER BY c.created_at DESC LIMIT 1",
+          ORDER BY c.created_at DESC LIMIT 1"),
         params![project_key, chat_id],
         super::cards::render,
     )
@@ -1611,9 +1611,9 @@ fn execute_report_tx(
         let since = ws.unwrap_or(now - HOUR_MS);
         let same_urgent: Option<Value> = tx
             .query_row(
-                "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
+                &crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
                   WHERE c.status='open' AND c.kind='urgent' AND c.session_id=?1 AND c.title=?2 AND c.created_at>=?3
-                  ORDER BY c.created_at DESC LIMIT 1",
+                  ORDER BY c.created_at DESC LIMIT 1"),
                 params![caller.session_id, title, since],
                 super::cards::render,
             )
@@ -1774,9 +1774,9 @@ fn execute_report_tx(
     // Check open identical report.
     let target_key = same_report_key(&kind, &title, &body, &payload_val);
     let mut stmt = tx.prepare(
-        "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
+        &crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
           WHERE c.status='open' AND c.kind=?1 AND c.session_id=?2 AND c.title=?3 AND c.body=?4
-          ORDER BY c.created_at DESC",
+          ORDER BY c.created_at DESC"),
     )?;
     let existing: Vec<Value> = stmt
         .query_map(params![kind, caller.session_id, title, body], super::cards::render)?

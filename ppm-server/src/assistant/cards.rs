@@ -174,7 +174,7 @@ async fn query(s:Server,q:Filters,open:bool)->Reply{
     let project=q.get("project").cloned();
     if project.as_ref().is_some_and(|s|s.is_empty()||s.encode_utf16().count()>200){return Err(api::bad("project is a project's name"));}
     api::db(s,move|db|{
-        let select="SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key";
+        let select=crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key");
         let mut cards=if open{
             let mut stmt=db.prepare(&format!("{select} WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget') ORDER BY c.created_at,c.kind,c.rowid"))?;
             let mut cards=stmt.query_map([],render)?.collect::<rusqlite::Result<Vec<_>>>()?;
