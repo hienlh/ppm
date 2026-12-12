@@ -49,6 +49,7 @@ pub(crate) mod settings_entries;
 pub(crate) mod settings_collab;
 pub(crate) mod settings_approval_rules;
 pub(crate) mod settings_voice;
+pub(crate) mod settings_voice_gpu;
 pub(crate) mod settings_ai_more;
 pub(crate) mod settings_accounts;
 pub(crate) mod settings_assistant_more;
