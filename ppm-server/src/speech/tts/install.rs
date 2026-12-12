@@ -245,6 +245,8 @@ async fn run_install(home: &Path, lib: &Asset, model: &Asset, slot: &JobSlot, op
         if let Some(e) = res.error() {
             return Err(format!("the downloaded engine does not run on this machine: {e}"));
         }
+        // Library first, then the model. Should the model's swap fail, the new library stays with the model already
+        // there: both come from the same pin (catalog.rs), so the pair still reads, and the next install tries again.
         if lib_dir == lib_staging {
             swap_in(&lib_staging, &lib_target)?;
         }
@@ -263,7 +265,9 @@ async fn run_install(home: &Path, lib: &Asset, model: &Asset, slot: &JobSlot, op
 /// Starts an install in the background and returns at once; the UI polls [`status`]. Refused when the license was not
 /// accepted, when the platform has no library or lacks bzip2, or while a job runs.
 pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license: bool, opts: InstallOptions) -> Result<Job, Refused> {
-    if slot.lock().unwrap().as_ref().is_some_and(|j| !j.done) {
+    // Held from the check until the job is in place, so two installs asked for at once cannot both start.
+    let mut held = slot.lock().unwrap();
+    if held.as_ref().is_some_and(|j| !j.done) {
         return Err(Refused::Other("An install is already running".into()));
     }
     if model_id != catalog::MODEL_ID {
@@ -286,7 +290,8 @@ pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license:
     let acceptance = json!({"model": catalog::MODEL_ID, "license": catalog::LICENSE_ID, "at": at});
     std::fs::write(catalog::license_file(home), acceptance.to_string()).map_err(|e| Refused::Other(e.to_string()))?;
     let job = Job { model_id: model_id.into(), phase: "library", received_bytes: 0, total_bytes: 0, done: false, error: None };
-    *slot.lock().unwrap() = Some(job.clone());
+    *held = Some(job.clone());
+    drop(held);
     plog!(Info, "tts", "", "voice reply install started: {} with sherpa-onnx ({})", catalog::MODEL_ID, lib.file);
     let (home, slot) = (home.to_path_buf(), slot.clone());
     let tar = tar_command(platform, std::env::var("SystemRoot").ok().as_deref());
@@ -308,10 +313,14 @@ pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license:
 
 /// Removes everything voice replies downloaded, the license agreement included.
 pub(crate) fn uninstall(home: &Path, slot: &JobSlot) -> Result<(), String> {
-    if slot.lock().unwrap().as_ref().is_some_and(|j| !j.done) {
+    // Both held until the files are gone: no install starts, and no reading loads the library, while they are removed.
+    // A reading asked for meanwhile waits for the queue and then finds nothing installed.
+    let mut held = slot.lock().unwrap();
+    if held.as_ref().is_some_and(|j| !j.done) {
         return Err("An install is running".into());
     }
-    if runner::busy() {
+    let queue = runner::hold_queue();
+    if runner::busy() || queue.is_none() {
         return Err("A reply is being read aloud; try again in a moment".into());
     }
     match std::fs::remove_dir_all(catalog::tts_dir(home)) {
@@ -319,7 +328,7 @@ pub(crate) fn uninstall(home: &Path, slot: &JobSlot) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
-    *slot.lock().unwrap() = None;
+    *held = None;
     Ok(())
 }
 
@@ -428,6 +437,11 @@ mod tests {
         let st = status(&home, &slot, "linux", "x64");
         assert_eq!((st["installed"].clone(), st["downloadBytes"].clone()), (json!(true), json!(0)));
 
+        // A reading holding the queue keeps the files: nothing is deleted under a library being loaded.
+        let reading = runner::hold_queue().unwrap();
+        assert_eq!(uninstall(&home, &slot).unwrap_err(), "A reply is being read aloud; try again in a moment");
+        assert!(catalog::library_installed(&catalog::lib_dir(&home)));
+        drop(reading);
         uninstall(&home, &slot).unwrap();
         assert!(!catalog::tts_dir(&home).exists());
         assert_eq!(status(&home, &slot, "linux", "x64")["job"], Value::Null);
