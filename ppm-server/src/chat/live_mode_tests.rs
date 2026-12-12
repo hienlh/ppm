@@ -8,6 +8,47 @@ use std::time::Duration;
 const FAKE_CLAUDE: &str = include_str!("../../../tests/e2e/fixtures/send-now-fake-claude.py");
 const FAKE_CODEX: &str = include_str!("../../../tests/e2e/fixtures/mode-switch-fake-codex.py");
 
+/// Antigravity (ACP): a prompt holding `ASK` asks `session/request_permission` for `make build` and ends its turn once
+/// answered (or on `session/cancel`); every message PPM sends is written to `requests.jsonl`.
+const FAKE_AGY_PERMISSION: &str = r#"#!/usr/bin/python3
+import json, os, sys, uuid
+here = os.path.dirname(os.path.abspath(__file__))
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+held = None
+for line in sys.stdin:
+    m = json.loads(line)
+    with open(os.path.join(here, "requests.jsonl"), "a") as f:
+        f.write(json.dumps(m) + "\n")
+    rid, method, p = m.get("id"), m.get("method"), m.get("params") or {}
+    if method is None and rid == "perm-1":
+        if held is not None:
+            send({"jsonrpc": "2.0", "id": held, "result": {"stopReason": "end_turn"}}); held = None
+        continue
+    if method == "session/cancel":
+        if held is not None:
+            send({"jsonrpc": "2.0", "id": held, "result": {"stopReason": "cancelled"}}); held = None
+        continue
+    if rid is None or method is None:
+        continue
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}, "agentInfo": {"name": "fake", "version": "1"}}})
+    elif method in ("session/new", "session/load"):
+        sid = p.get("sessionId") or str(uuid.uuid4())
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid, "models": {"currentModelId": "fake", "availableModels": [{"modelId": "fake", "name": "Fake"}]}, "modes": {"currentModeId": "default"}}})
+    elif method == "session/prompt":
+        text = "\n".join(b.get("text", "") for b in (p.get("prompt") or []) if b.get("type") == "text")
+        if "ASK" in text:
+            held = rid
+            send({"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": {"sessionId": p.get("sessionId"),
+                "toolCall": {"toolCallId": "t-1", "title": "make build", "kind": "execute", "rawInput": {"command": "make build"}},
+                "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"}, {"optionId": "no", "name": "Reject", "kind": "reject_once"}]}})
+        else:
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    else:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#;
+
 struct Fixture {
     _tmp: tempfile::TempDir,
     server: Server,
@@ -18,6 +59,10 @@ struct Fixture {
 }
 
 async fn fixture(provider: &str) -> Fixture {
+    fixture_with(provider, if provider == "codex" { FAKE_CODEX } else { FAKE_CLAUDE }).await
+}
+
+async fn fixture_with(provider: &str, script: &str) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("demo");
     std::fs::create_dir_all(&proj).unwrap();
@@ -25,10 +70,13 @@ async fn fixture(provider: &str) -> Fixture {
     let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
     db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy()]).unwrap();
     let sid = crate::chat::sessions::insert_session(&db, "demo", "t", provider == "codex").unwrap().0;
+    if provider == "antigravity" {
+        db.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?1,?2)", rusqlite::params![sid, provider]).unwrap();
+    }
     let cli_dir = tmp.path().join("cli");
     std::fs::create_dir_all(&cli_dir).unwrap();
     let cli = cli_dir.join("fake-cli.py");
-    crate::test_fake_script::write_fake_script(&cli, &if provider == "codex" { FAKE_CODEX } else { FAKE_CLAUDE });
+    crate::test_fake_script::write_fake_script(&cli, script);
     set_test_cli(&proj, cli.as_os_str());
     let chat = open_for_delivery_provider(server.clone(), "demo".into(), sid.clone(), provider).await.unwrap();
     let events = chat.events();
@@ -356,6 +404,38 @@ async fn a_codex_turn_the_user_opened_still_shows_its_approval_card() {
     f.until("the card", |e| e["type"] == "approval_request").await;
     assert!(!f.chat.state()["pendingApproval"].is_null());
     assert!(f.lines("requests.jsonl").iter().all(|r| !(r["id"] == 900 && r.get("method").is_none())), "answered before the user");
+    f.chat.submit(json!({"type":"cancel"})).unwrap();
+    f.idle().await;
+}
+
+/// The permission answer the fake Antigravity CLI was sent, once it was sent.
+fn agy_answer(f: &Fixture) -> Option<Value> {
+    f.lines("requests.jsonl").into_iter().find(|r| r["id"] == "perm-1" && r.get("method").is_none()).map(|r| r["result"].clone())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_antigravity_turn_ppm_opened_with_nobody_in_it_rejects_its_permission_without_a_card() {
+    let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+    f.chat
+        .submit(json!({"type":"message","content":"ASK may I","permissionMode":"default","clientMessageId":"c-1","_systemTurn":true,"_unattendedTurn":true}))
+        .unwrap();
+    let answer = f.until_lines("requests.jsonl", "the rejection", 1, |r| r["id"] == "perm-1" && r.get("method").is_none()).await;
+    assert_eq!(answer[0]["result"], json!({"outcome":{"outcome":"selected","optionId":"no"}}));
+    f.idle().await;
+    let mut seen = Vec::new();
+    while let Ok(ev) = f.events.try_recv() {
+        seen.push(ev);
+    }
+    assert!(seen.iter().all(|e| e["type"] != "approval_request"), "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_antigravity_turn_the_user_opened_still_shows_its_permission_card() {
+    let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+    f.send("ASK may I", "default", "c-1");
+    f.until("the card", |e| e["type"] == "approval_request").await;
+    assert!(!f.chat.state()["pendingApproval"].is_null());
+    assert_eq!(agy_answer(&f), None, "answered before the user");
     f.chat.submit(json!({"type":"cancel"})).unwrap();
     f.idle().await;
 }

@@ -363,6 +363,43 @@ async fn a_turn_the_user_or_ppm_opened_still_shows_provider_cards() {
     }
 }
 
+/// A command and a question through `can_use_tool` alone (no hook), so its own refusal is what is checked. In a project
+/// chat the PreToolUse hook is the gate, so `can_use_tool` lets every tool but a question through; only the Assistant's
+/// chat decides a command there.
+fn can_use_tool_steps() -> Value {
+    let question = json!({"questions":[{"question":"Which one?","header":"Pick","multiSelect":false,"options":[{"label":"A","description":"a"},{"label":"B","description":"b"}]}]});
+    json!([
+        {"id":"c-make","canUseTool":true,"tool":"Bash","input":{"command":"make build"}},
+        {"id":"c-ask","canUseTool":true,"tool":"AskUserQuestion","input":question},
+    ])
+}
+
+#[tokio::test]
+async fn can_use_tool_in_a_turn_ppm_opened_with_nobody_in_it_denies_without_a_card() {
+    let (tmp, server, proj) = setup();
+    let flags = json!({"_systemTurn": true, "_unattendedTurn": true, "_fromUserSocket": false});
+    let run = run_turn(&server, &proj, &tmp.path().join("cu-chat"), &uuid::Uuid::new_v4().to_string(), "default", can_use_tool_steps(), &[], flags.clone()).await;
+    assert!(run.cards.is_empty(), "{:?}", run.cards);
+    assert_eq!(run.responses["c-make"], json!({"behavior":"allow","updatedInput":{"command":"make build"}}), "the hook is the gate here");
+    assert_eq!(run.responses["c-ask"], json!({"behavior":"deny","message":"User skipped the question"}));
+    let assistant = run_turn_in("__assistant__", &server, &proj, &tmp.path().join("cu-assistant"), &uuid::Uuid::new_v4().to_string(), "default", can_use_tool_steps(), &[], flags).await;
+    assert!(assistant.cards.is_empty(), "{:?}", assistant.cards);
+    assert_eq!(assistant.responses["c-make"], json!({"behavior":"deny","message":"Denied by user"}));
+    assert_eq!(assistant.responses["c-ask"], json!({"behavior":"deny","message":"User skipped the question"}));
+    assert!(run.auto.is_empty() && assistant.auto.is_empty());
+}
+
+#[tokio::test]
+async fn can_use_tool_in_a_turn_the_user_opened_still_shows_its_cards() {
+    let (tmp, server, proj) = setup();
+    let run = run_turn(&server, &proj, &tmp.path().join("cu-chat"), &uuid::Uuid::new_v4().to_string(), "default", can_use_tool_steps(), &[], json!({})).await;
+    let ids: Vec<&str> = run.cards.iter().filter_map(|c| c["requestId"].as_str()).collect();
+    assert_eq!(ids, vec!["c-ask"]);
+    let assistant = run_turn_in("__assistant__", &server, &proj, &tmp.path().join("cu-assistant"), &uuid::Uuid::new_v4().to_string(), "default", can_use_tool_steps(), &[], json!({})).await;
+    let ids: Vec<&str> = assistant.cards.iter().filter_map(|c| c["requestId"].as_str()).collect();
+    assert_eq!(ids, vec!["c-make", "c-ask"]);
+}
+
 #[tokio::test]
 async fn a_turn_records_the_mode_its_subprocess_started_in_and_the_assistants_is_always_default() {
     let (tmp, server, proj) = setup();
