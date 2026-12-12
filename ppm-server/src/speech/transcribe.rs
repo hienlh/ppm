@@ -30,6 +30,16 @@ pub struct TranscribeResult {
     pub ran_on: &'static str,
     pub backend: Option<String>,
     pub fell_back: bool,
+    /// With `language` "auto": the two-letter code Whisper said it heard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+/// `result.language` of whisper-cli's `-oj` output, when it is a two-letter code (TS `readDetectedLanguage`).
+pub fn read_detected_language(json_path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(json_path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v["result"]["language"].as_str().filter(|l| l.len() == 2 && l.bytes().all(|b| b.is_ascii_lowercase())).map(str::to_owned)
 }
 
 async fn supports_carry_prompt(binary: &str) -> bool {
@@ -76,6 +86,7 @@ fn build_args(
     prompt: Option<&str>,
     carry_prompt: bool,
     no_gpu: bool,
+    json_base: Option<&Path>,
 ) -> Vec<String> {
     let hint: String = prompt
         .unwrap_or("")
@@ -110,6 +121,13 @@ fn build_args(
     }
     if no_gpu {
         args.push("-ng".to_string());
+    }
+    // Also writes `<json_base>.json`, whose `result.language` says which language Whisper heard; the text on stdout
+    // is unchanged.
+    if let Some(base) = json_base {
+        args.push("-oj".to_string());
+        args.push("-of".to_string());
+        args.push(base.to_string_lossy().into_owned());
     }
     args
 }
@@ -210,6 +228,7 @@ async fn run_locked(
     let model_path = whisper_model_dir(home).join(model.file);
     let vad_path = vad_model_path(home);
 
+    let json_base = (language == "auto").then(|| wav_path.with_extension(""));
     let mut fell_back = false;
     let started = Instant::now();
     let run_res = async {
@@ -223,6 +242,7 @@ async fn run_locked(
                 prompt,
                 carry_prompt,
                 !use_gpu,
+                json_base.as_deref(),
             ),
         )
         .await?;
@@ -245,6 +265,7 @@ async fn run_locked(
                     prompt,
                     carry_prompt,
                     true,
+                    json_base.as_deref(),
                 ),
             )
             .await?;
@@ -273,10 +294,42 @@ async fn run_locked(
             ran_on,
             backend,
             fell_back,
+            language: json_base.as_ref().and_then(|b| read_detected_language(&b.with_extension("json"))),
         })
     }
     .await;
 
     let _ = std::fs::remove_file(&wav_path);
+    let _ = std::fs::remove_file(wav_path.with_extension("json"));
     run_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_also_asks_whisper_for_the_language_it_heard() {
+        let args = build_args(Path::new("/t/a.wav"), Path::new("/m/model.bin"), Path::new("/m/vad.bin"), "auto", None, false, true, Some(Path::new("/t/a")));
+        assert_eq!(args[4..6], ["-l".to_string(), "auto".to_string()]);
+        assert_eq!(args[args.len() - 4..], ["-ng", "-oj", "-of", "/t/a"].map(String::from));
+        let plain = build_args(Path::new("/t/a.wav"), Path::new("/m/model.bin"), Path::new("/m/vad.bin"), "vi", None, false, false, None);
+        assert!(!plain.iter().any(|a| a == "-oj"));
+    }
+
+    #[test]
+    fn only_a_two_letter_code_counts_as_the_heard_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.json");
+        for (body, want) in [
+            (r#"{"result":{"language":"en"}}"#, Some("en")),
+            (r#"{"result":{"language":"english"}}"#, None),
+            (r#"{"result":{}}"#, None),
+            ("not json", None),
+        ] {
+            std::fs::write(&file, body).unwrap();
+            assert_eq!(read_detected_language(&file).as_deref(), want, "{body}");
+        }
+        assert_eq!(read_detected_language(&dir.path().join("missing.json")), None);
+    }
 }
