@@ -191,9 +191,9 @@ So, today:
   of free commit, which is the 14 GB peak plus the 10 GB floor. It also runs the build inside a Windows job object
   capped at 18 GB, so a build that grows past the cap fails instead of starving PPM and the chats. In practice that
   means at night, or with the Docker VM stopped. It is not faster than the Mac's cross-build; it frees the Mac.
-- **What would actually shorten a release** is a second machine with the memory for a fat-LTO link running beside
-  the Mac: the Linux runners of `build.yml` once Actions billing works again (linux-x64 then leaves the Mac, saving
-  about 38 minutes), or anh's 32 GB Mac running `PPM_DARWIN_PARALLEL=1`. Neither was measured here.
+- **Releases stay on the Mac** (anh, 2026-12-12): darwin one architecture after the other, `release-fast` for test and
+  hotfix builds. Only a machine with the memory for a second fat-LTO link beside the Mac's would shorten a release
+  further; a 32 GB Mac can try `PPM_DARWIN_PARALLEL=1`, which was not measured here.
 
 ### What changed
 
