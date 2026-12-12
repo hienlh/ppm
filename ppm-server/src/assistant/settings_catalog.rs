@@ -71,6 +71,8 @@ pub struct Entry {
     pub warn: Option<fn(&Value) -> Option<String>>,
     /// Said with the value: when it takes effect, what else it touches.
     pub note: Option<&'static str>,
+    /// A value the Assistant may never set, with why: refused by settings_set and by settings_undo alike.
+    pub never: Option<fn(&Value) -> Option<&'static str>>,
 }
 
 /// A setting the Assistant may name but never change (or read, for a secret).
@@ -264,7 +266,7 @@ mod tests {
     fn entry(spec: Spec) -> Entry {
         Entry {
             key: "k".into(), category: "c", label: "L".into(), tier: Tier::Direct, card_reason: None, card_when: None, card_when_text: None, spec,
-            read: Box::new(|_| Value::Null), write: Box::new(|_, _| WriteCall { method: "PUT", path: String::new(), body: Value::Null }), expand: None, validate: None, warn: None, note: None,
+            read: Box::new(|_| Value::Null), write: Box::new(|_, _| WriteCall { method: "PUT", path: String::new(), body: Value::Null }), expand: None, validate: None, warn: None, note: None, never: None,
         }
     }
 

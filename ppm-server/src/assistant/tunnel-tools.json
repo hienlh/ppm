@@ -75,7 +75,7 @@
   {
     "name": "public_link_set",
     "title": "Switch PPM's public link on or off",
-    "description": "Switch PPM's own public address (its Cloudflare tunnel) on or off. On: anyone with the address reaches PPM's login page, so it is refused while PPM's login is off. Off: everyone using PPM through that address loses access. Refused on a PPM running a non-default database profile, which shares its folder with another PPM. Asks the user first; takes a few seconds to apply, so check tunnels_status after.",
+    "description": "Switch PPM's own public address (its Cloudflare tunnel) off. Switching it on is refused: putting PPM on an address anyone can reach is the user's alone (Settings → Remote Access → Public link). Off: everyone using PPM through that address loses access. Refused on a PPM running a non-default database profile, which shares its folder with another PPM. Asks the user first; takes a few seconds to apply, so check tunnels_status after.",
     "inputSchema": {
       "type": "object",
       "properties": {

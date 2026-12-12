@@ -722,6 +722,13 @@ fn reload_note(reload: &str) -> &'static str {
     }
 }
 
+pub(crate) const PUBLIC_LINK_ON_REFUSED: &str = "Only the user switches PPM's public link on: it puts PPM on an address anyone can reach. Point the user to Settings → Remote Access → Public link. Nothing was changed.";
+
+/// Why `public_link_set` will not make this change: switching the link on is the user's alone; off is allowed (and asks).
+pub(crate) fn public_link_refusal(enabled: bool) -> Option<&'static str> {
+    enabled.then_some(PUBLIC_LINK_ON_REFUSED)
+}
+
 async fn public_link_set(
     s: &Server,
     session: &str,
@@ -747,6 +754,11 @@ async fn public_link_set(
             "active": link.active,
             "url": link.url,
         }));
+    }
+    // The user's decision of 12/12/2026: putting PPM on a public address is the user's alone; the Assistant only takes
+    // it off. The checks below stay for the day that changes.
+    if let Some(refused) = public_link_refusal(enabled) {
+        return Err(Refusal::Text(refused.into()));
     }
     if enabled && !named_tunnel_core::auth_enabled(s).await {
         return Err(Refusal::Text(
@@ -807,6 +819,16 @@ async fn public_link_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user's decision of 12/12/2026: the Assistant never switches the public link on; it may switch it off.
+    #[test]
+    fn the_public_link_is_only_ever_switched_off() {
+        assert_eq!(public_link_refusal(true), Some(PUBLIC_LINK_ON_REFUSED));
+        assert_eq!(public_link_refusal(false), None);
+        let tool: Vec<Value> = serde_json::from_str(include_str!("tunnel-tools.json")).unwrap();
+        let desc = tool.iter().find(|t| t["name"] == "public_link_set").unwrap()["description"].as_str().unwrap().to_owned();
+        assert!(desc.contains("Switching it on is refused"), "{desc}");
+    }
 
     #[test]
     fn tunnel_routes_all_pass_rule_validation() {

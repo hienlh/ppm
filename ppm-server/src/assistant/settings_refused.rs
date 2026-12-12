@@ -73,7 +73,7 @@ pub static REFUSED_SETTINGS: &[Refused] = &[
     refused("ai.providers.*.base_url", "ai-provider", "AI Provider → Base URL", "It decides where a provider's requests, and the account's token, are sent: the user changes it in Settings → AI Provider."),
     refused("ai.mcp_servers", "ai-provider", "AI Provider → MCP servers for chats", "An MCP server is a program every chat runs, with its own secrets: the user adds it in Settings."),
     Refused {
-        key: "tunnel.enabled", category: "remote-access", label: "Remote Access → Public link", reason: "Use the `public_link_set` tool, which asks every time.",
+        key: "tunnel.enabled", category: "remote-access", label: "Remote Access → Public link", reason: "Use the `public_link_set` tool to switch it off, which asks every time; switching it on is the user's alone.",
         is_set: None, use_instead: Some("public_link_set"),
     },
     refused("tunnel.named", "remote-access", "Remote Access → Own domain, Tailscale, review links", "They need a Cloudflare or Tailscale sign-in only the user can do, in Settings → Remote Access."),
