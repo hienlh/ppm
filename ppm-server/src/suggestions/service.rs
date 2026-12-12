@@ -294,7 +294,7 @@ impl Service {
             if let Err(reason) = verdict {
                 return self.skip(st, sid, reason);
             }
-            if settings.claude_native && chat_provider == "claude" {
+            if settings.claude_native && chat_provider == "claude" { // provider-lint: allow(native suggestions come only from the Claude CLI)
                 if let Some((text, _)) = early.filter(|(_, at)| (self.now)() - at <= NATIVE_WAIT_MS) {
                     return self.offer(st, fx, sid, turn_id, &text, Source::Native);
                 }

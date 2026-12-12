@@ -97,7 +97,7 @@ impl Port for LivePort {
         match provider_id {
             "claude" => Some(Arc::new(ClaudeOneShot(self.0.clone()))),
             "codex" => Some(Arc::new(CodexOneShot(self.0.clone()))),
-            _ => None,
+            _ => None, // provider-lint: allow(only Claude and Codex have a one-shot runner; any other provider gets no suggestion)
         }
     }
 }
