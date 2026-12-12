@@ -684,7 +684,18 @@ async fn models(State(s): State<Server>, Path(id): Path<String>) -> Reply {
     if id == "antigravity" {
         return Ok(ok(json!(crate::antigravity::models::fetch_models_live(&s, None).await)));
     }
+    if id == "codex" {
+        return Ok(ok(json!(codex_models(&s).await)));
+    }
     Ok(ok(json!([])))
+}
+
+/// The Codex models Settings offers (the PPM Assistant's Codex model among them). No project here: the list is read
+/// where the server runs (TS `listModels`, `process.cwd()`) and shares the chat picker's five-minute cache, which is
+/// one list for the whole server.
+async fn codex_models(s: &Server) -> Vec<Value> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| s.home.to_path_buf());
+    crate::chat::codex_catalog::model_rows(s, &cwd).await
 }
 
 async fn effort(State(s): State<Server>, Path(id): Path<String>, RawQuery(query): RawQuery) -> Reply {
@@ -726,6 +737,18 @@ mod tests {
             redact_truncate(&long, 200),
             format!("{}… [truncated 50 chars]", "a".repeat(200))
         );
+    }
+
+    /// Settings → PPM Assistant → Codex model lists what the chat picker lists, from the same cache, instead of nothing.
+    #[tokio::test]
+    async fn settings_offers_the_codex_models_the_chat_picker_has() {
+        use crate::chat::codex_catalog::Loaded;
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let rows = vec![json!({"value": "gpt-6.1-sol", "label": "GPT-6.1-Sol", "isDefault": true, "supportedEfforts": ["low", "medium", "high", "xhigh", "max"]})];
+        let seeded = rows.clone();
+        s.codex_models.list(move || async move { Loaded::Read(seeded) }).await;
+        assert_eq!(codex_models(&s).await, rows);
     }
 
     #[tokio::test]
