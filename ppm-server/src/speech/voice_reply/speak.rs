@@ -103,6 +103,11 @@ pub(crate) fn start(s: &Server, job: Job, seams: Seams) -> (Arc<stream::Stream>,
 }
 
 async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<Entry, Failed> {
+    // Looked up again inside the stream: a reading of this answer that ended between the caller's lookup and this
+    // stream's start has stored its reply by now, and reading it a second time would cost a Haiku call and a file.
+    if let Some(entry) = existing(s, &job.session_id, &job.keys).await {
+        return Ok(entry);
+    }
     let started = std::time::Instant::now();
     let settings = api::db(s.clone(), |db| Ok(crate::speech::tts::settings::read(db))).await.map_err(|e| Failed::NotRead(e.1))?;
     let hint = lang_memo::language_of(&job.session_id, jiff::Timestamp::now().as_millisecond());
@@ -175,6 +180,32 @@ async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_reply_stored_after_the_callers_lookup_is_answered_without_reading_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path().join("home"));
+        let session = uuid::Uuid::new_v4().to_string();
+        let answer = "Hello, this is the answer.";
+        let keys = events::keys_of(answer, None, Some("t-1"));
+        let stored = Entry {
+            path: crate::assistant::telegram::documents::uploads_dir(&s.home).join("abcd1234-voice-reply.ogg").to_string_lossy().into_owned(),
+            duration_sec: 1.5,
+            lang: "en".into(),
+            sid: 0,
+            created_at: "2026-12-12T00:00:00.000Z".into(),
+        };
+        index::record(&s.home, &session, &keys[1..], &stored).unwrap();
+        // Neither the model nor the speech process may be asked: both fail loudly if they are.
+        let seams = Seams {
+            audio: AudioOptions { synth_command: Some(vec!["/nonexistent/synth".into()]), ffmpeg: Some(None), skip_memory_check: true },
+            ask: Some(Arc::new(|_, _| panic!("the answer was read a second time"))),
+        };
+        let job = Job { session_id: session, answer: answer.into(), keys: keys.clone(), source: "ws", anchor: None, requested: true };
+        let (stream, new) = start(&s, job, seams);
+        assert!(new);
+        assert_eq!(stream.wait().await, Outcome::Made(Made { entry: stored, keys }));
+    }
 
     #[test]
     fn speech_gets_at_most_twelve_thousand_characters_cut_between_them() {
