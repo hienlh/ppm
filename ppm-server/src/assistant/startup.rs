@@ -172,11 +172,11 @@ impl CardOps for LiveCards {
             serde_json::to_string(&ids).unwrap_or_default()
         });
         db.query_row(
-            "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
+            &crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
               WHERE c.status='open' AND c.kind IN ('approval','question')
                 AND json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.requestId')=?1
                 AND (?2 IS NULL OR c.session_id IN (SELECT value FROM json_each(?2)))
-              ORDER BY c.created_at DESC LIMIT 1",
+              ORDER BY c.created_at DESC LIMIT 1"),
             rusqlite::params![request_id, sessions],
             super::cards::render,
         )
@@ -437,9 +437,9 @@ impl CardWakeSource {
     fn pending_rows(&self) -> Vec<PendingCardRow> {
         let Ok(db) = open(&self.s) else { return vec![] };
         let Ok(mut stmt) = db.prepare(
-            "SELECT c.id, c.kind, coalesce(p.name, 'a project'), c.session_id, c.title, c.body, c.payload_json, c.created_at
+            &crate::chat::remembered_approvals::key_join("SELECT c.id, c.kind, coalesce(p.name, 'a project'), c.session_id, c.title, c.body, c.payload_json, c.created_at
                FROM assistant_cards c LEFT JOIN projects p ON p.path = c.project_key
-              WHERE c.wake = 'pending' ORDER BY c.created_at",
+              WHERE c.wake = 'pending' ORDER BY c.created_at"),
         ) else {
             return vec![];
         };

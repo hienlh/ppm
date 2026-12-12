@@ -81,13 +81,13 @@ pub fn list_session_after(db: &Connection, session: &str, after: i64, limit: usi
 }
 
 fn cards_where(db: &Connection, clause: &str, args: impl rusqlite::Params) -> rusqlite::Result<Vec<Value>> {
-    let mut stmt = db.prepare(&format!("{SELECT} WHERE {clause}"))?;
+    let mut stmt = db.prepare(&format!("{} WHERE {clause}", crate::chat::remembered_approvals::key_join(SELECT)))?;
     let rows = stmt.query_map(args, render)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
 pub fn read(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
-    db.query_row(&format!("{SELECT} WHERE c.id=?"), [id], render).optional()
+    db.query_row(&format!("{} WHERE c.id=?", crate::chat::remembered_approvals::key_join(SELECT)), [id], render).optional()
 }
 
 /// Moves a card from `from` to `to`, storing `answer` (null clears it).

@@ -684,6 +684,10 @@ fn key_join_for(sql: &str, windows: bool) -> std::borrow::Cow<'_, str> {
     }
     sql.replace("p.path=m.project_key", "lower(p.path)=lower(m.project_key)")
         .replace("p.path = m.project_key", "lower(p.path) = lower(m.project_key)")
+        // A card's `project_key` is the same key: unmatched, a card named its project by its folder path, and a rules
+        // card's Telegram buttons could not say which project they decide.
+        .replace("p.path=c.project_key", "lower(p.path)=lower(c.project_key)")
+        .replace("p.path = c.project_key", "lower(p.path) = lower(c.project_key)")
         // A project looked up by a key: only call it with a key, never with a path as the user spelled it.
         .replace("FROM projects WHERE path=?", "FROM projects WHERE lower(path)=lower(?)")
         .into()

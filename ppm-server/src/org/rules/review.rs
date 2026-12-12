@@ -223,11 +223,11 @@ pub(crate) fn sweep_stale_rules_cards_in_db(
 ) -> rusqlite::Result<Vec<(Value, bool)>> {
     let cards: Vec<Value> = {
         let mut stmt = db.prepare(
-            "SELECT c.*, p.name AS project_name
+            &crate::chat::remembered_approvals::key_join("SELECT c.*, p.name AS project_name
                FROM assistant_cards c
                LEFT JOIN projects p ON p.path = c.project_key
               WHERE c.status = 'open' AND c.kind = 'rules_change'
-              ORDER BY c.created_at, c.rowid",
+              ORDER BY c.created_at, c.rowid"),
         )?;
         let rows = stmt
             .query_map([], crate::assistant::cards::render)?

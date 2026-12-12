@@ -46,9 +46,9 @@ pub(crate) fn summaries(db: &Connection, server: &Server) -> Result<Vec<Value>, 
            LEFT JOIN claude_started_sessions started ON started.id=m.session_id
            LEFT JOIN chat_permission_modes pm ON pm.id=m.session_id ORDER BY m.assigned_at")
     )?;
-    let mut counts = db.prepare("SELECT count(*) FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
+    let mut counts = db.prepare(&crate::chat::remembered_approvals::key_join("SELECT count(*) FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
         WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget')
-          AND coalesce(p.name,json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.projectName'))=?")?;
+          AND coalesce(p.name,json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.projectName'))=?"))?;
     let mut rows = stmt.query([])?;
     let mut managers = Vec::new();
     while let Some(r) = rows.next()? {
