@@ -538,7 +538,7 @@ impl WatchService {
             }
             // The reference's watch hears only `approval_shown`: a queued card, a password card or a lost MCP sign-in is
             // not relayed.
-            Lifecycle::Stream { .. } | Lifecycle::ApprovalResolved { .. } | Lifecycle::ApprovalQueued { .. } | Lifecycle::PpmOnlyCardShown { .. } | Lifecycle::McpSignInNeeded { .. } => {}
+            Lifecycle::Stream { .. } | Lifecycle::ApprovalResolved { .. } | Lifecycle::ApprovalQueued { .. } | Lifecycle::PpmOnlyCardShown { .. } | Lifecycle::McpSignInNeeded { .. } | Lifecycle::Woken { .. } => {}
         }
     }
 

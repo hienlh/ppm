@@ -179,6 +179,19 @@ pub enum Lifecycle {
     McpSignInNeeded { session_id: String, servers: Vec<String> },
     /// `by`: who answered (`telegram`, `assistant`, `ws`…); `answers`: a question card's answers, in question order.
     ApprovalResolved { session_id: String, request_id: String, approved: bool, reason: String, by: Option<String>, answers: Option<Value> },
+    /// The chat was handed news it should answer with a turn, with nobody at it: the memory guard's wake reached it, or
+    /// a background task it started ended (its notification goes to the CLI, which opens a turn for it). `detail` says
+    /// which, in a few words. `queued`: the news waits behind a running turn, so that turn's end does not answer it.
+    /// `sent_at`: when the message was handed to the chat; a turn that ended after it, before this event, was the one
+    /// it queued behind.
+    Woken { session_id: String, by: WokenBy, detail: String, queued: bool, sent_at: Option<i64> },
+}
+
+/// What woke a chat (`Lifecycle::Woken`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WokenBy {
+    Memory,
+    Background,
 }
 
 #[derive(Clone)]

@@ -73,21 +73,21 @@ impl MemoryGuard {
         for d in wakes {
             let msg = memory_wake_message(&d, free_mb);
             let s = server.clone();
-            let project = d.wait.project_name.clone();
-            let session = d.wait.session_id.clone();
-            let provider = d.wait.provider_id.clone();
-            let why = d.why.as_str();
-            let asked = d.wait.free_gb;
             tokio::spawn(async move {
-                match crate::chat::socket::wake_for_memory(s, project, session.clone(), provider, msg)
-                    .await
-                {
-                    Ok(_) => log_info!("memory-guard", "session={session} woken ({why}) after waiting for {asked} GB free"
-                    ),
-                    Err(e) => log_warn!("memory-guard", "session={session} could not be woken ({why}): {}",
-                        e.1
-                    ),
-                }
+                let sent_at = jiff::Timestamp::now().as_millisecond();
+                let sent = crate::chat::socket::wake_for_memory(
+                    s.clone(),
+                    d.wait.project_name.clone(),
+                    d.wait.session_id.clone(),
+                    d.wait.provider_id.clone(),
+                    msg,
+                );
+                let publish = |event| {
+                    if let Some(ports) = crate::assistant::telegram::ports::get() {
+                        let _ = ports.lifecycle.send(event);
+                    }
+                };
+                send_memory_wake(sent, &d, |id| s.chats.canonical_of(id), sent_at, publish).await;
             });
         }
 
@@ -159,6 +159,84 @@ impl MemoryGuard {
             )
             .await;
         });
+    }
+}
+
+/// Waits for a woken chat's message to go in (`sent`: true when it waits behind a running turn) and, once the chat has
+/// it, says so with `publish` (`Woken`, under the id the chat goes by now), so a wake no turn ever answers is told to its
+/// manager. A message that did not reach the chat is only logged.
+pub(crate) async fn send_memory_wake(
+    sent: impl std::future::Future<Output = Result<bool, api::Failure>>,
+    d: &waits::WakeDecision,
+    canon: impl Fn(&str) -> String,
+    sent_at: i64,
+    publish: impl Fn(crate::assistant::telegram::ports::Lifecycle),
+) {
+    let w = &d.wait;
+    let why = d.why.as_str();
+    match sent.await {
+        Ok(queued) => {
+            log_info!("memory-guard", "session={} woken ({why}) after waiting for {} GB free", w.session_id, w.free_gb);
+            let asked = config::fmt_gb_number(w.free_gb);
+            let detail = match d.why {
+                waits::WakeWhy::Free => format!("memory came back ({asked} GB free asked)"),
+                waits::WakeWhy::Expired => format!("its memory wait ran out ({asked} GB free asked)"),
+            };
+            publish(crate::assistant::telegram::ports::Lifecycle::Woken {
+                session_id: canon(&w.session_id),
+                by: crate::assistant::telegram::ports::WokenBy::Memory,
+                detail,
+                queued,
+                sent_at: Some(sent_at),
+            });
+        }
+        Err(e) => log_warn!("memory-guard", "session={} could not be woken ({why}): {}", w.session_id, e.1),
+    }
+}
+
+#[cfg(test)]
+mod wake_announce_tests {
+    use super::*;
+    use crate::assistant::telegram::ports::{Lifecycle, WokenBy};
+    use std::sync::Mutex;
+    use waits::{MemoryWait, WakeDecision, WakeWhy};
+
+    fn decision(why: WakeWhy) -> WakeDecision {
+        WakeDecision {
+            why,
+            wait: MemoryWait { session_id: "child-chat-1".into(), project_name: "demo".into(), provider_id: "claude".into(), free_gb: 12.0, note: None, since: 0, expires_at: 1 },
+        }
+    }
+
+    async fn heard_after(answer: Result<bool, api::Failure>, why: WakeWhy) -> Vec<Lifecycle> {
+        let heard = Mutex::new(Vec::new());
+        send_memory_wake(async { answer }, &decision(why), |_| "child-chat-2".to_owned(), 1234, |e| heard.lock().unwrap().push(e)).await;
+        heard.into_inner().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_reached_the_chat_is_said_under_the_id_the_chat_goes_by_now() {
+        let heard = heard_after(Ok(false), WakeWhy::Free).await;
+        assert_eq!(heard.len(), 1);
+        let Lifecycle::Woken { session_id, by, detail, queued, sent_at } = &heard[0] else { panic!("{heard:?}") };
+        assert_eq!(session_id, "child-chat-2");
+        assert_eq!(*by, WokenBy::Memory);
+        assert_eq!(detail, "memory came back (12 GB free asked)");
+        assert!(!queued);
+        assert_eq!(*sent_at, Some(1234));
+    }
+
+    #[tokio::test]
+    async fn says_when_it_waits_behind_a_running_turn_and_when_the_wait_ran_out_instead() {
+        let heard = heard_after(Ok(true), WakeWhy::Expired).await;
+        let Lifecycle::Woken { detail, queued, .. } = &heard[0] else { panic!("{heard:?}") };
+        assert!(queued);
+        assert_eq!(detail, "its memory wait ran out (12 GB free asked)");
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_did_not_reach_the_chat_is_not_said() {
+        assert!(heard_after(Err(api::bad("no such chat")), WakeWhy::Free).await.is_empty());
     }
 }
 
