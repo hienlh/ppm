@@ -171,6 +171,9 @@ impl FollowupResult {
             "newCards": self.new_cards.iter().map(|c| json!({"id": c.id, "title": c.title})).collect::<Vec<_>>(),
             "repliedAt": self.replied_at, "text": self.text, "overflow": self.overflow,
         });
+        if let Some(id) = &self.client_message_id {
+            v["clientMessageId"] = json!(id);
+        }
         if self.stopped {
             v["stopped"] = json!(true);
         }

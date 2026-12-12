@@ -79,6 +79,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "telegram",
         "chatId": "42",
@@ -149,6 +150,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -227,6 +229,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -427,6 +430,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -500,6 +504,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -617,6 +622,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -707,6 +713,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -755,6 +762,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "telegram",
         "chatId": "5"
@@ -799,6 +807,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -867,6 +876,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -945,6 +955,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "telegram",
         "chatId": "5",
@@ -1000,6 +1011,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -1065,6 +1077,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -1143,6 +1156,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -1229,6 +1243,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -1343,6 +1358,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -1517,6 +1533,7 @@
      "delivered": [
       {
        "cardId": "c3",
+       "clientMessageId": "f3",
        "origin": {
         "channel": "ppm"
        },
@@ -1619,6 +1636,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -1667,6 +1685,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -1715,6 +1734,7 @@
      "delivered": [
       {
        "cardId": "c1",
+       "clientMessageId": "card-1",
        "origin": {
         "channel": "ppm"
        },
@@ -1734,4 +1754,3 @@
   }
  ]
 }
-
