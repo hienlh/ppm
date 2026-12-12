@@ -22,6 +22,7 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/settings/config-key"),
     ("PUT", "/api/settings/theme"),
     ("PUT", "/api/settings/ai"),
+    ("PUT", "/api/settings/next-message-suggestions"),
     ("PUT", "/api/settings/session-trace"),
     ("PUT", "/api/settings/query-audit"),
     ("PATCH", "/api/settings/files"),
@@ -126,6 +127,7 @@ fn app(s: &Server) -> Router {
         .merge(crate::basic::routes())
         .merge(crate::notifications::routes())
         .merge(crate::chat::prepare::routes())
+        .merge(crate::suggestions::routes())
         .merge(crate::files::routes())
         .merge(crate::assistant::routes())
         .merge(crate::network::routes())

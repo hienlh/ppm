@@ -22,6 +22,8 @@ pub enum Spec {
     Int { min: i64, max: i64, unit: Option<&'static str> },
     /// A whole number, or `null` for "not set here": `unset` says what then applies ("Same as the global limit").
     OptionalInt { min: i64, max: i64, unit: Option<&'static str>, unset: &'static str },
+    /// A number with up to two decimals (an amount in US dollars). With `unset`, `null` is also a value.
+    Decimal { min: f64, max: f64, unit: Option<&'static str>, unset: Option<&'static str> },
     /// A 24-hour "HH:MM".
     Time,
     Text { max_length: usize, multiline: bool },
@@ -128,6 +130,13 @@ pub fn check_value(entry: &Entry, raw: &Value) -> Result<Value, String> {
             Some(n) => Ok(json!(n)),
             None => bad(format!("a whole number from {min} to {max}")),
         },
+        Spec::Decimal { min, max, unset, .. } => match raw {
+            Value::Null if unset.is_some() => Ok(Value::Null),
+            _ => match raw.as_f64().filter(|n| n.is_finite() && n >= min && n <= max && ((n * 100.0).round() - n * 100.0).abs() < 1e-6) {
+                Some(n) => Ok(json!(n)),
+                None => bad(format!("a number from {min} to {max} with at most two decimals{}", if unset.is_some() { ", or null" } else { "" })),
+            },
+        },
         Spec::OptionalInt { min, max, .. } => match raw {
             Value::Null => Ok(Value::Null),
             _ => match integer(raw).filter(|n| n >= min && n <= max) {
@@ -207,11 +216,12 @@ pub fn format_value(entry: &Entry, value: &Value) -> String {
     if value.is_null() {
         return match &entry.spec {
             Spec::OptionalInt { unset, .. } => (*unset).into(),
+            Spec::Decimal { unset: Some(unset), .. } => (*unset).into(),
             _ => "Not set".into(),
         };
     }
     match &entry.spec {
-        Spec::OptionalInt { unit, .. } => format!("{}{}", js_text(value), unit.map(|u| format!(" {u}")).unwrap_or_default()),
+        Spec::OptionalInt { unit, .. } | Spec::Decimal { unit, .. } => format!("{}{}", js_text(value), unit.map(|u| format!(" {u}")).unwrap_or_default()),
         Spec::Boolean => if truthy(value) { "On" } else { "Off" }.into(),
         Spec::Enum { labels, .. } => {
             let s = js_text(value);
@@ -316,6 +326,19 @@ mod tests {
         assert_eq!(change_tier(&e, &json!(false), &json!(true)), Tier::Direct);
         e.tier = Tier::Card;
         assert_eq!(change_tier(&e, &json!(false), &json!(true)), Tier::Card);
+    }
+
+    #[test]
+    fn a_decimal_keeps_two_places_and_takes_null_only_when_it_may_be_unset() {
+        let budget = entry(Spec::Decimal { min: 0.0, max: 50.0, unit: Some("USD"), unset: Some("No budget") });
+        assert_eq!(check_value(&budget, &json!(0.25)), Ok(json!(0.25)));
+        assert_eq!(check_value(&budget, &Value::Null), Ok(Value::Null));
+        assert!(check_value(&budget, &json!(0.125)).is_err());
+        assert!(check_value(&budget, &json!(51)).is_err());
+        assert_eq!(format_value(&budget, &Value::Null), "No budget");
+        assert_eq!(format_value(&budget, &json!(1.5)), "1.5 USD");
+        let strict = entry(Spec::Decimal { min: 0.0, max: 5.0, unit: None, unset: None });
+        assert!(check_value(&strict, &Value::Null).is_err());
     }
 
     #[test]

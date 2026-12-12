@@ -42,7 +42,7 @@ pub fn undo_block_for(db: &Connection, row: &Value) -> Option<Value> {
         return not_undoable("This setting can no longer be changed from here.");
     };
     // "Not set here" is a value an optional number goes back to (a project's own limit dropped again).
-    if row["before"].is_null() && !matches!(entry.spec, Spec::OptionalInt { .. }) {
+    if row["before"].is_null() && !matches!(entry.spec, Spec::OptionalInt { .. } | Spec::Decimal { unset: Some(_), .. }) {
         return not_undoable("It had no value before this change.");
     }
     if check_value(&entry, &row["before"]).is_err() {

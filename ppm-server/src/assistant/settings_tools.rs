@@ -49,6 +49,17 @@ fn allowed(entry: &Entry) -> Value {
             }
             json!({"wholeNumber": w})
         }
+        Spec::Decimal { min, max, unit, unset } => {
+            let mut w = json!({"min":min,"max":max,"decimals":2});
+            if let Some(u) = unit {
+                w["unit"] = json!(u);
+            }
+            let mut o = json!({"number": w});
+            if let Some(u) = unset {
+                o["orNull"] = json!(u);
+            }
+            o
+        }
         Spec::OptionalInt { min, max, unit, unset } => {
             let mut w = json!({"min":min,"max":max});
             if let Some(u) = unit {

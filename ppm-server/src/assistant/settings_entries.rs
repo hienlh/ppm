@@ -732,6 +732,7 @@ pub fn all_settings(db: &Connection) -> Vec<Entry> {
     out.extend(voice_word_rows(db));
     out.extend(ai_rows(db));
     out.extend(super::settings_collab::collab_rows(db));
+    out.extend(super::settings_ai_more::ai_more_rows(db));
     out.extend(super::settings_approval_rules::approval_rule_rows(db));
     out
 }
