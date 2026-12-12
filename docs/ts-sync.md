@@ -117,7 +117,7 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 
 ## Follow-ups from reviews
 
-- V1 (cd406d0f): the suggestion and wake listeners read `ports::Lifecycle` from a `broadcast(512)`; on `Lagged` a `TurnEnded` can be lost, which for the wake tracker reads as an unanswered wake.
+- V1 (cd406d0f): the suggestion and wake listeners read `ports::Lifecycle` from a `broadcast(512)`; on `Lagged` a `TurnEnded` can be lost, which for the wake tracker reads as an unanswered wake. Fixed for the wake tracker (`p89-fu`): on a lag, `WakeDebts::lagged` drops each untold debt of a chat with no turn running (its answer may be among the lost events) and keeps a running chat's, which that turn's end then pays. A wake no turn answers across a lag is therefore not told. The suggestion side is the P item below.
 - V1: `post_card` still writes its card row with a manual `INSERT` instead of the card store's writer.
 - V1: `background_end_detail` decodes with `from_utf16_lossy`, so a lone surrogate becomes U+FFFD in the detail line.
 - J (ba3a8bfe): `FollowupResult.to_value` leaves out `clientMessageId` only so the recorded golden traces still match; re-record them and put it back.

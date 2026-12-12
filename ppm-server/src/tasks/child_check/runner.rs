@@ -279,6 +279,13 @@ impl<E: Env> Runner<E> {
         }
     }
 
+    /// The lifecycle listener missed events: wakes whose answer may have been among them are not told. Returns how many
+    /// were dropped.
+    pub(crate) fn on_lagged(&self) -> usize {
+        let running = |id: &str| self.env.live(id).is_some_and(|l| l.running);
+        self.alerts.lock().unwrap().lagged(&running)
+    }
+
     fn busy(&self, session_id: &str) -> bool {
         self.env.live(session_id).is_some_and(|l| l.running || l.card)
     }

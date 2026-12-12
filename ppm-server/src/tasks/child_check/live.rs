@@ -260,7 +260,8 @@ pub(crate) fn start(s: Server) {
                 match rx.recv().await {
                     Ok(event) => heard.on_lifecycle(&event),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        log_warn!("ppm-tasks", "the task checks missed {n} chat events");
+                        let dropped = heard.on_lagged();
+                        log_warn!("ppm-tasks", "the task checks missed {n} chat events; {dropped} unanswered wakes dropped");
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
