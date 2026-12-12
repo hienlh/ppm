@@ -7,19 +7,24 @@ of 0.27's `ppm.db` the first time it starts. 0.27's database is then renamed to 
 `PPM_RS_HOME` still names a folder only ppm-rs uses (this machine's `~/.ppm-rs`), with the names it always had
 (`ppm-rs.db`, `ppm.<profile>.db`). Nothing below happens there.
 
+Only `ppm start` (and the supervisor it starts) moves 0.27's data in (ppm/262). Any other `ppm` command, and any
+other process opening the database, in a folder whose data has not moved yet stops with "run `ppm start` to move
+your 0.27 data" and changes nothing: no import, no empty database beside `ppm.db`. So a trial binary, a script or a
+shell with no `PPM_HOME` never takes over the real `~/.ppm` by accident.
+
 Trying this build from a 0.27 chat: 0.27's Assistant shell sets `PPM_HOME` to the folder 0.27 runs in, so a `ppm`
-of this build typed there works on the real `~/.ppm`. While 0.27 runs it refuses to import ("stop it first"); once
-0.27 is stopped, it imports and renames `ppm.db` as below. Set `PPM_RS_HOME` (or a scratch `PPM_HOME`) to try it
-without touching 0.27's data.
+of this build typed there works on the real `~/.ppm`. Its commands refuse as above; `ppm start` refuses to import
+while 0.27 runs ("stop it first"), and once 0.27 is stopped it imports and renames `ppm.db` as below. Set
+`PPM_RS_HOME` (or a scratch `PPM_HOME`) to try it without touching 0.27's data.
 
 Code: `ppm-server/src/import/adopt.rs` (`storage::ts_adopt`). Test against the real TS builds:
 `tests/packaging/ts-adopt-real.sh <ppm-server binary>`.
 
 ## What the first start does
 
-It runs before anything opens this version's database: from the supervisor at start (logged in `ppm.log`), from any
-`ppm` command (except while 0.27 still runs, so `ppm stop` and `ppm status` work then), and from any first open of
-the database.
+It runs before anything opens this version's database, and only from `ppm start`: in the command itself (unless 0.27
+still runs) and in the supervisor it starts, which first stops 0.27 (logged in `ppm.log`). Every other command
+refuses until then, except `ppm stop` and `ppm status` while 0.27 still runs.
 
 1. If `ppm-rs.db` exists, or `ppm.db` does not (a new install), there is nothing to do.
 2. If PPM 0.27's server or supervisor still runs (its `status.json`), it stops with "stop it first". The upgrade

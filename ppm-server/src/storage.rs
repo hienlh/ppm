@@ -411,11 +411,12 @@ impl Drop for Db {
 }
 
 pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Db> {
-    // In TS's folder, a first open must find TS's database adopted before SQLite creates an empty one beside it, and
-    // must stop when TS's database is back beside an adopted one (`ts_adopt`). Two `stat`s once adopted.
+    // In TS's folder, an open never imports (ppm/262: only `ppm start` and its supervisor do): it refuses before
+    // SQLite creates an empty database beside TS's unadopted one, and when TS's database is back beside an adopted
+    // one (`ts_adopt`). Two `stat`s once adopted.
     if home_kind() == HomeKind::TsHome {
         if let (Some(home), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-            ts_adopt::adopt_if_needed(home, name)?;
+            ts_adopt::refuse_unless_adopted(home, name)?;
         }
     }
     let known_match = validate_db_path(path, known)?;

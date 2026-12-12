@@ -119,15 +119,29 @@ pub struct CliContext {
 }
 
 impl CliContext {
+    /// The context of any command but `ppm start`. 0.27's data not yet moved stops it (ppm/262): a read-only command
+    /// would answer from nothing, and only `ppm start` may import. Not while 0.27 still runs, so `ppm stop` and
+    /// `ppm status` work then; a command that opens the database is refused by that open instead.
     pub fn from_profile(profile: Option<String>, strict_instance: Option<String>) -> Result<Self, String> {
+        Self::build(profile, strict_instance, false)
+    }
+
+    /// `ppm start`'s context: the one command that imports 0.27's data, before anything reads this version's
+    /// database. Not while 0.27 still runs: the supervisor imports once its takeover has stopped it.
+    pub fn from_profile_importing(profile: Option<String>, strict_instance: Option<String>) -> Result<Self, String> {
+        Self::build(profile, strict_instance, true)
+    }
+
+    fn build(profile: Option<String>, strict_instance: Option<String>, may_import: bool) -> Result<Self, String> {
         let home = storage::data_home_path().map_err(|e| e.to_string())?;
         let db_file = storage::db_file_name(profile.as_deref()).map_err(|e| e.to_string())?;
         let db_path = home.join(&db_file);
-        // The first `ppm` command after the upgrade from 0.27 imports its data before anything reads this version's
-        // database: a read-only command finds no file and would answer from nothing. Not while 0.27 still runs, so
-        // `ppm stop` and `ppm status` work then; the supervisor imports once the upgrade has stopped it.
         if storage::ts_adopt::ts_still_running(&home).is_none() {
-            storage::ts_adopt::adopt_if_needed(&home, &db_file).map_err(|e| e.to_string())?;
+            if may_import {
+                storage::ts_adopt::adopt_if_needed(&home, &db_file).map_err(|e| e.to_string())?;
+            } else {
+                storage::ts_adopt::refuse_unless_adopted(&home, &db_file).map_err(|e| e.to_string())?;
+            }
         }
         Ok(Self {
             home,

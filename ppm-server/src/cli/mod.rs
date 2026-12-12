@@ -211,7 +211,8 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "start" => {
-            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+            // The one command that may move 0.27's data in (ppm/262).
+            let ctx = match CliContext::from_profile_importing(profile, parsed.instance) {
                 Ok(c) => c,
                 Err(e) => fail(&e),
             };
