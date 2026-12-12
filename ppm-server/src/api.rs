@@ -704,6 +704,33 @@ mod repos_tests {
 // Until a manager is assigned or Tasks explicitly enabled, project task lists stay disabled.
 
 #[cfg(test)]
+mod ui_prefs_tests {
+    use super::*;
+
+    async fn put(server: &Server, body: Value) -> Value {
+        let Json(answer) = prefs(State(server.clone()), axum::body::Bytes::from(body.to_string())).await.expect("PUT ui-prefs");
+        answer
+    }
+
+    /// TS ded6733d1 (`mergeRecentOpen`): each device sends the whole `recentOpen` map it read when it loaded,
+    /// so a stale map must not erase what another device opened since. The newest time per project is kept.
+    #[tokio::test]
+    async fn recent_open_keeps_every_devices_newest_open_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        put(&server, json!({"recentOpen": {"ppm": 200, "nesku": 300, "velox": 100}})).await;
+        let answer = put(&server, json!({"recentOpen": {"ppm": 150, "velox": 400, "nxsys-workspace": 250}})).await;
+        let want = json!({"ppm": 200, "nesku": 300, "velox": 400, "nxsys-workspace": 250});
+        assert_eq!(answer["data"]["recentOpen"], want);
+        let Json(stored) = setting(State(server.clone()), Path("ui-prefs".into())).await.expect("GET ui-prefs");
+        assert_eq!(stored["data"]["recentOpen"], want, "the stored map, read back");
+        // Another preference written alone leaves the merged map as it was.
+        let answer = put(&server, json!({"projectSortMode": "recent"})).await;
+        assert_eq!(answer["data"]["recentOpen"], want);
+    }
+}
+
+#[cfg(test)]
 mod token_tests {
     use super::*;
 
