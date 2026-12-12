@@ -519,3 +519,25 @@ fn a_pre_compact_read_rewritten_in_place_reads_it_again_or_gives_up() {
     });
     assert_eq!(read_pre_compact(&tmp, &ppm, &path, None), Err("Transcript changed while it was read".into()));
 }
+
+/// The child check looks for a rollout it has not found every minute: with no file named for the thread, each look reads
+/// every header, so a kept index reads a rollout again only once its size or modification time moved.
+#[test]
+fn an_indexed_search_reads_a_rollout_header_again_only_once_the_file_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sessions");
+    let header = |id: &str| json!({"type": "session_meta", "payload": {"id": id, "cwd": "/w"}});
+    // Named for no thread, so only the header says whose it is.
+    let path = write_rollout(&dir, "rollout-2026-12-12T10-00-00-other.jsonl", &[header("t-wont")], "");
+    let index = Arc::new(Mutex::new(HeaderIndex::default()));
+    assert_eq!(find_rollout_indexed(&dir, "t-want", "/w", &index), None);
+    // Same size and time, another header of the same length: the kept one answers, so the file was not read again.
+    let at = std::fs::metadata(&path).unwrap().modified().unwrap();
+    write_rollout(&dir, "rollout-2026-12-12T10-00-00-other.jsonl", &[header("t-want")], "");
+    File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+    assert_eq!(find_rollout_indexed(&dir, "t-want", "/w", &index), None);
+    assert_eq!(find_rollout(&dir, "t-want", "/w"), Some(path.clone()), "without the index the header is read");
+    // Its time moved: read again.
+    File::options().write(true).open(&path).unwrap().set_modified(at + std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(find_rollout_indexed(&dir, "t-want", "/w", &index), Some(path));
+}
