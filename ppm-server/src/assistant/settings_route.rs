@@ -67,6 +67,9 @@ fn route_allowed(method: &str, path: &str) -> bool {
     if crate::assistant::settings_misc::route_allowed(method, path) {
         return true;
     }
+    if crate::assistant::settings_actions::route_allowed(method, path) {
+        return true;
+    }
     // One remembered approval: removed, or put back as it was. Never made: rules come only from a press on a card.
     if let Some(rest) = path.strip_prefix("/api/approval-rules/") {
         let rule_id = crate::basic::approvals::rule_id;
@@ -155,6 +158,7 @@ fn app(s: &Server) -> Router {
         .merge(crate::accounts::routes())
         .merge(crate::antigravity::routes())
         .merge(crate::memory::routes())
+        .merge(crate::design_crud::routes())
         // Declared in main.rs, not in a module router: the same handler, reached here only for the catalog's keys.
         .route("/api/settings/ui-prefs", axum::routing::put(crate::api::prefs))
         .merge(crate::voice_settings::routes())

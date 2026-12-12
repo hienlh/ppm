@@ -188,5 +188,81 @@
       "readOnlyHint": true,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "settings_run",
+    "title": "Run a one-off Settings action",
+    "description": "Press one of Settings' one-off buttons: sync PPM memory now, send a test notification (telegram, ntfy or push), check the GPU for Whisper, clear the query log, spend a Claude account's free limit reset (accountId, grantId from settings_get area accounts) or a Codex account's reset credit, or add, edit or remove a project's design app. Clearing the query log, spending a reset and removing a design app always show the user a card, Full mode included; the rest show one only in Ask mode. Recorded in settings_history, but an action cannot be undone.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "memory_sync",
+            "notification_test",
+            "gpu_check",
+            "query_log_clear",
+            "claude_limit_reset",
+            "codex_reset_credit",
+            "design_app_add",
+            "design_app_edit",
+            "design_app_remove"
+          ]
+        },
+        "channel": {
+          "type": "string",
+          "enum": [
+            "telegram",
+            "ntfy",
+            "push"
+          ],
+          "description": "notification_test: which channel."
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "notification_test push: one device; all devices when left out."
+        },
+        "accountId": {
+          "type": "string",
+          "description": "claude_limit_reset, codex_reset_credit: the account's id."
+        },
+        "grantId": {
+          "type": "string",
+          "description": "claude_limit_reset: the grant to spend."
+        },
+        "project": {
+          "type": "string",
+          "description": "design_app_*: the project's name."
+        },
+        "appId": {
+          "type": "string",
+          "description": "design_app_edit, design_app_remove: the app's id."
+        },
+        "label": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string",
+          "description": "The app's folder inside the project."
+        },
+        "deleteFiles": {
+          "type": "boolean",
+          "description": "design_app_remove: also delete the app's files."
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
   }
 ]

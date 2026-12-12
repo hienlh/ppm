@@ -80,7 +80,7 @@ export interface SettingsToolChange {
 }
 
 export interface SettingsToolResult {
-  outcome: "changed" | "unchanged" | "stale" | "installing" | "installed" | "uninstalled" | "undone";
+  outcome: "changed" | "unchanged" | "stale" | "installing" | "installed" | "uninstalled" | "undone" | "done";
   /** How the change was allowed (absent when nothing changed). */
   approval?: SettingChangeApproval;
   changes: SettingsToolChange[];
