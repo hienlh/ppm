@@ -1,18 +1,21 @@
 //! One answer made into a stored voice reply, shared by Listen (`POST /voice-replies/speak`) and Auto-listen
-//! ([`super::follower`]): the spoken version of the text, the speech process, the index under every key, and the
-//! `voice-reply:ready` announcement to browsers and the Telegram bridge.
+//! ([`super::follower`]): the spoken version of the text, the speech process read piece by piece into a
+//! [`stream`](super::stream), the index under every key, and the `voice-reply:started` / `voice-reply:ready`
+//! announcements to browsers and the Telegram bridge.
 //!
-//! One reading per answer at a time: Listen pressed while Auto-listen is reading the same answer waits for it and gets
-//! the reply it made (TS shares one reply stream per answer; the pieces as they are read come with H3).
+//! One reading per answer at a time: Listen pressed while Auto-listen is reading the same answer follows its stream.
 use super::audio::{self, AudioOptions, SynthInput};
 use super::events::{self, Entry, Ready};
+use super::stream::{self, Made, Outcome, Sink};
 use super::{index, lang_memo, spoken};
 use crate::{api, Server};
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use serde_json::json;
+use std::sync::Arc;
 
 /// Text of one answer handed to speech: far more than a spoken summary ever needs.
 pub(crate) const MAX_ANSWER_CHARS: usize = 12_000;
+
+pub(crate) const STARTED_EVENT: &str = "voice-reply:started";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Job {
@@ -42,8 +45,6 @@ pub(crate) struct Seams {
     pub ask: Option<Arc<dyn Fn(String, String) -> Result<String, String> + Send + Sync>>,
 }
 
-static IN_FLIGHT: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
-
 /// The text a reply is read from, cut to [`MAX_ANSWER_CHARS`] on a character boundary.
 pub(crate) fn speech_part(answer: &str) -> &str {
     match answer.char_indices().nth(MAX_ANSWER_CHARS) {
@@ -62,29 +63,46 @@ pub(crate) fn announce(s: &Server, ready: Ready) {
     events::emit(ready);
 }
 
-/// Makes the reply, or answers the one already stored under any of the job's keys (`Ok((entry, false))`). `true` when
-/// this call made it.
-pub(crate) async fn make(s: &Server, job: Job, seams: Seams) -> Result<(Entry, bool), Failed> {
-    let slot_key = format!("{}\u{0}{}", job.session_id, events::key_for_text(&job.answer));
-    let slot = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).entry(slot_key.clone()).or_default().clone();
-    let result = {
-        let _one = slot.lock().await;
-        make_alone(s, &job, seams).await
-    };
-    let mut all = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    // Nobody else holds it: done with this answer.
-    if all.get(&slot_key).is_some_and(|held| Arc::strong_count(held) <= 2) {
-        all.remove(&slot_key);
-    }
-    result
+/// The reply already stored for this answer under any of its keys.
+pub(crate) async fn existing(s: &Server, session_id: &str, keys: &[String]) -> Option<Entry> {
+    let (home, sid, keys) = (s.home.clone(), session_id.to_owned(), keys.to_vec());
+    tokio::task::spawn_blocking(move || index::existing(&home, &sid, &keys)).await.ok().flatten()
 }
 
-async fn make_alone(s: &Server, job: &Job, seams: Seams) -> Result<(Entry, bool), Failed> {
-    let (home, sid, keys) = (s.home.clone(), job.session_id.clone(), job.keys.clone());
-    let have = tokio::task::spawn_blocking(move || index::existing(&home, &sid, &keys)).await.ok().flatten();
-    if let Some(entry) = have {
-        return Ok((entry, false));
+/// What a follower is told when a reading fails. Listen says why; a reply made by itself has nobody to tell (TS returns
+/// `null` from its reading and the stream says the generic line).
+fn failure(job: &Job, failed: Failed) -> Outcome {
+    let (status, message) = match failed {
+        Failed::NothingToRead if job.requested => (422, "There is nothing in this answer the voice can read"),
+        Failed::NotRead(_) if job.requested => (503, "The answer could not be read aloud (the machine is short of memory, or the speech process failed)"),
+        _ => (503, "The answer could not be read aloud"),
+    };
+    Outcome::Failed { status, message: message.into() }
+}
+
+/// The stream reading this answer: the one already running (Auto-listen, another device), or a new one. Browsers are
+/// told a new one has started (`voice-reply:started`), so the tab that asked plays the first sentence as soon as it is
+/// read. `true` when this call started it.
+pub(crate) fn start(s: &Server, job: Job, seams: Seams) -> (Arc<stream::Stream>, bool) {
+    let text_key = events::key_for_text(&job.answer);
+    let (server, reading) = (s.clone(), job.clone());
+    let (stream, is_new) = stream::start(&job.session_id, &text_key, move |sink| async move {
+        match read_aloud(&server, &reading, seams, sink).await {
+            Ok(entry) => Outcome::Made(Made { entry, keys: reading.keys.clone() }),
+            Err(failed) => failure(&reading, failed),
+        }
+    });
+    if is_new {
+        let mut started = json!({"type": STARTED_EVENT, "sessionId": job.session_id, "streamId": stream.id, "keys": job.keys});
+        if job.requested {
+            started["requested"] = json!(true);
+        }
+        let _ = s.events.send(started.to_string());
     }
+    (stream, is_new)
+}
+
+async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<Entry, Failed> {
     let started = std::time::Instant::now();
     let settings = api::db(s.clone(), |db| Ok(crate::speech::tts::settings::read(db))).await.map_err(|e| Failed::NotRead(e.1))?;
     let hint = lang_memo::language_of(&job.session_id, jiff::Timestamp::now().as_millisecond());
@@ -106,7 +124,13 @@ async fn make_alone(s: &Server, job: &Job, seams: Seams) -> Result<(Entry, bool)
         speed: settings["speed"].as_f64().unwrap_or(1.0),
         steps: crate::speech::tts::settings::steps(&settings),
     };
-    let made = audio::synthesize(&s.home, &input, seams.audio).await.map_err(Failed::NotRead)?;
+    let first_audio_ms = Arc::new(std::sync::OnceLock::<u128>::new());
+    let first = first_audio_ms.clone();
+    let on_chunk: crate::speech::tts::runner::OnChunk = Box::new(move |pcm, sample_rate| {
+        first.get_or_init(|| started.elapsed().as_millis());
+        sink.chunk(pcm, sample_rate);
+    });
+    let made = audio::synthesize(&s.home, &input, seams.audio, Some(on_chunk)).await.map_err(Failed::NotRead)?;
     let entry = Entry {
         path: made.path.to_string_lossy().into_owned(),
         duration_sec: (made.duration_sec * 10.0).round() / 10.0,
@@ -121,11 +145,12 @@ async fn make_alone(s: &Server, job: &Job, seams: Seams) -> Result<(Entry, bool)
         Err(e) => plog!(Warn, "voice-reply", "", "voice reply not indexed: {e}"),
     }
     // Times and the route only: what was said never goes into the log.
+    let first = first_audio_ms.get().map_or_else(|| "?".to_owned(), |ms| ms.to_string());
     plog!(
         Info,
         "voice-reply",
         "",
-        "voice reply ready in {} ms (text {built_ms} ms via {}, speech {} ms, {} s, {})",
+        "voice reply ready in {} ms (first audio {first} ms; text {built_ms} ms via {}, speech {} ms, {} s, {})",
         started.elapsed().as_millis(),
         spoken.via,
         made.synth_ms,
@@ -144,7 +169,7 @@ async fn make_alone(s: &Server, job: &Job, seams: Seams) -> Result<(Entry, bool)
             requested: job.requested,
         },
     );
-    Ok((entry, true))
+    Ok(entry)
 }
 
 #[cfg(test)]

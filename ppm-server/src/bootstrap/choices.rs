@@ -38,6 +38,7 @@ fn key(item: &Value) -> Option<(&str, &str)> {
         "agent_org" => ("agent_org", "enabled"),
         "smart_approvals" => ("smart_approvals", "enabled"),
         "next_message_suggestions" => ("ai", NEXT_MESSAGE_SUGGESTIONS),
+        "voice_replies" => ("voice_reply", "enabled"),
         _ => return None,
     })
 }
@@ -174,9 +175,10 @@ const VOICE_MESSAGES_INTRO: &str = "voice-messages-2026-11";
 fn still_open(state: &Value) -> bool {
     state["answer"].is_null() && state["skips"].as_u64().unwrap_or(0) < MAX_SKIPS
 }
-/// `introAskable`: self-learning means nothing until voice messages are on (or are asked on the same screen).
+/// `introAskable`: self-learning and Auto-listen (`VOICE_DEPENDENT_SETTINGS`) mean nothing until voice messages are on
+/// (or are asked on the same screen).
 fn askable(tx: &rusqlite::Connection, item: &Value, states: &Value) -> Result<bool, api::Failure> {
-    if item["setting"] != "voice_self_learning" {
+    if !matches!(item["setting"].as_str(), Some("voice_self_learning" | "voice_replies")) {
         return Ok(true);
     }
     Ok(read(tx, "voice_message")?["enabled"] == true || still_open(&states[VOICE_MESSAGES_INTRO]))
@@ -668,6 +670,26 @@ mod tests {
         tx.commit().unwrap();
         // Settings has no `voice_message.enabled` row, so the question is still hidden.
         assert!(!ids(&view_in(&mut db).unwrap()["pending"]).contains(&learning.to_owned()));
+    }
+
+    #[test]
+    fn auto_listen_waits_for_voice_messages_and_its_switch_in_settings_answers_it() {
+        let (_dir, mut db) = fresh();
+        add_chat(&db);
+        let replies = "voice-replies-2026-12".to_owned();
+        assert!(ids(&view_in(&mut db).unwrap()["pending"]).contains(&replies), "asked beside voice messages");
+        save(&db, "feature_intros", &json!({"voice-messages-2026-11": {"answer": "off", "skips": 0, "via": "tour"}})).unwrap();
+        assert!(!ids(&view_in(&mut db).unwrap()["pending"]).contains(&replies), "nothing to read aloud without voice messages");
+        save(&db, "voice_message", &json!({"enabled": true})).unwrap();
+        assert!(ids(&view_in(&mut db).unwrap()["pending"]).contains(&replies));
+        // The Settings → Voice switch (PUT /voice-reply-settings) is the answer.
+        save(&db, "voice_reply", &json!({"enabled": true, "when": "voice"})).unwrap();
+        assert!(settle_decided_in_settings(&mut db).unwrap());
+        let states = read(&db, "feature_intros").unwrap();
+        assert_eq!((states[&replies]["answer"].as_str(), states[&replies]["via"].as_str()), (Some("on"), Some("settings")));
+        // Its own answer writes only the switch.
+        set(&db, catalog().iter().find(|i| i["id"] == replies.as_str()).unwrap(), false).unwrap();
+        assert_eq!(read(&db, "voice_reply").unwrap(), json!({"enabled": false, "when": "voice"}));
     }
 
     fn strs(v: &[&str]) -> Vec<String> {

@@ -74,7 +74,8 @@ pub(crate) struct AudioOptions {
 
 /// Reads `input` aloud with the installed model and stores the result in `uploads/`. `Err` (and a log line) when it
 /// cannot: low memory, the speech process failed.
-pub(crate) async fn synthesize(home: &Path, input: &SynthInput<'_>, opts: AudioOptions) -> Result<Audio, String> {
+/// `on_chunk` gets each piece as soon as it is read (16-bit PCM): the reply starts playing before it is all made.
+pub(crate) async fn synthesize(home: &Path, input: &SynthInput<'_>, opts: AudioOptions, on_chunk: Option<runner::OnChunk>) -> Result<Audio, String> {
     if !opts.skip_memory_check && tokio::task::spawn_blocking(crate::speech::tts::memory_too_low).await.unwrap_or(false) {
         plog!(Warn, "voice-reply", "", "voice reply skipped: the machine is out of memory");
         return Err("the machine is out of memory".into());
@@ -93,11 +94,11 @@ pub(crate) async fn synthesize(home: &Path, input: &SynthInput<'_>, opts: AudioO
         steps: input.steps,
         num_threads: 4,
         out_path: wav.clone(),
-        stream: false,
+        stream: on_chunk.is_some(),
         max_chunk_chars: None,
     };
     let result = async {
-        let res = runner::run(&req, runner::RunOptions { command: opts.synth_command.clone(), ..Default::default() }).await;
+        let res = runner::run(&req, runner::RunOptions { command: opts.synth_command.clone(), on_chunk, ..Default::default() }).await;
         let (duration_sec, synth_ms) = match res {
             synth::Response::Done { duration_sec, synth_ms, .. } => (duration_sec, synth_ms),
             synth::Response::Failed { error, .. } => {
@@ -155,7 +156,7 @@ mod tests {
             ffmpeg: Some(None),
             skip_memory_check: true,
         };
-        let audio = synthesize(&home, &input(), opts).await.unwrap();
+        let audio = synthesize(&home, &input(), opts, None).await.unwrap();
         assert_eq!((audio.mime, audio.duration_sec, audio.synth_ms), ("audio/wav", 1.25, 7));
         assert!(audio.path.starts_with(crate::assistant::telegram::documents::uploads_dir(&home)));
         assert!(crate::assistant::card_actions::is_stored_voice_path(&audio.path.to_string_lossy()), "{}", audio.path.display());
@@ -176,13 +177,13 @@ mod tests {
             ffmpeg: Some(Some(ffmpeg.to_string_lossy().into_owned())),
             skip_memory_check: true,
         };
-        let audio = synthesize(&home, &input(), opts).await.unwrap();
+        let audio = synthesize(&home, &input(), opts, None).await.unwrap();
         assert_eq!(audio.mime, "audio/ogg");
         assert!(audio.path.to_string_lossy().ends_with("-voice-reply.ogg"));
         assert_eq!(std::fs::read(&audio.path).unwrap(), b"OggS");
 
         let failed = AudioOptions { synth_command: Some(fake_synth(dir.path(), r#"{"ok":false,"error":"no model"}"#)), ffmpeg: Some(None), skip_memory_check: true };
-        assert_eq!(synthesize(&home, &input(), failed).await, Err("no model".into()));
+        assert_eq!(synthesize(&home, &input(), failed, None).await, Err("no model".into()));
         let stored = std::fs::read_dir(crate::assistant::telegram::documents::uploads_dir(&home)).unwrap().count();
         assert_eq!(stored, 1, "only the first reply is stored");
     }
