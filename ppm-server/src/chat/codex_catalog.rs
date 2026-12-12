@@ -119,18 +119,39 @@ pub(crate) async fn model_rows(s:&Server,path:&FsPath)->Vec<Value>{
         match read_models(&path,home.as_deref()).await{Ok(models)=>Loaded::Read(models),Err(_)=>Loaded::Kept}
     }).await
 }
+/// The effort levels PPM's pickers offer, in their order. Codex may name more (`ultra` on the gpt-6 line); a level
+/// PPM cannot send is left out rather than shown.
+const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// One `model/list` entry as a picker row (TS `parseModelList`), plus the effort levels the model takes
+/// (`supportedReasoningEfforts`), so a picker offers that model's levels only. None for a hidden or unnamed model.
+fn model_row(item: &Value) -> Option<Value> {
+    let id = item["id"].as_str().filter(|s| !s.is_empty())?;
+    if item["hidden"] == true {
+        return None;
+    }
+    let mut row = json!({"value": id, "label": item["displayName"].as_str().filter(|s| !s.is_empty()).unwrap_or(id)});
+    if item["isDefault"] == true {
+        row["isDefault"] = json!(true);
+    }
+    if let Some(efforts) = item["supportedReasoningEfforts"].as_array() {
+        // Each entry is `{reasoningEffort, description}`; a bare string is taken as well.
+        let named: Vec<&str> = efforts.iter().filter_map(|e| e["reasoningEffort"].as_str().or(e.as_str())).collect();
+        let levels: Vec<&str> = EFFORT_LEVELS.iter().copied().filter(|l| named.contains(l)).collect();
+        if !levels.is_empty() {
+            row["supportedEfforts"] = json!(levels);
+        }
+    }
+    Some(row)
+}
+
 async fn read_models(path:&FsPath,home:Option<&FsPath>)->std::io::Result<Vec<Value>>{
     let mut client=Client::open_scoped(path,home,None,None,None,None,None).await?;
     let result=async {
         let mut out=vec![];let mut cursor=Value::Null;let mut seen=HashSet::new();
         loop{
             let page=client.request("model/list",json!({"cursor":cursor})).await?;
-            for item in page["data"].as_array().into_iter().flatten(){
-                let Some(id)=item["id"].as_str().filter(|s|!s.is_empty())else{continue};
-                if item["hidden"]==true{continue;}
-                let mut row=json!({"value":id,"label":item["displayName"].as_str().filter(|s|!s.is_empty()).unwrap_or(id)});
-                if item["isDefault"]==true{row["isDefault"]=json!(true);}out.push(row);
-            }
+            out.extend(page["data"].as_array().into_iter().flatten().filter_map(model_row));
             let Some(next)=page["nextCursor"].as_str().filter(|v|!v.is_empty())else{break};
             if !seen.insert(next.to_owned()){break;}
             cursor=json!(next);
@@ -202,6 +223,34 @@ fn icon(path: &FsPath, s: &Server) -> Option<String> {
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     ))
+}
+
+#[cfg(test)]
+mod model_row_tests {
+    use super::*;
+
+    /// Entries as codex-cli 0.163.0's `model/list` answers them (trimmed).
+    #[test]
+    fn a_model_row_carries_the_levels_the_model_takes_that_ppm_can_send() {
+        let sol = json!({
+            "id": "gpt-6.1-sol", "model": "gpt-6.1-sol", "displayName": "GPT-6.1-Sol", "isDefault": true, "hidden": false,
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"},
+                {"reasoningEffort": "xhigh"}, {"reasoningEffort": "max"}, {"reasoningEffort": "ultra"}
+            ],
+            "defaultReasoningEffort": "low"
+        });
+        assert_eq!(
+            model_row(&sol),
+            Some(json!({"value": "gpt-6.1-sol", "label": "GPT-6.1-Sol", "isDefault": true, "supportedEfforts": ["low", "medium", "high", "xhigh", "max"]}))
+        );
+        let older = json!({"id": "gpt-5.5", "displayName": "GPT-5.5", "supportedReasoningEfforts": [
+            {"reasoningEffort": "xhigh"}, {"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}
+        ]});
+        assert_eq!(model_row(&older).unwrap()["supportedEfforts"], json!(["low", "medium", "high", "xhigh"]), "no Max where the model has none");
+        assert!(model_row(&json!({"id": "codex-auto-review", "hidden": true})).is_none());
+        assert_eq!(model_row(&json!({"id": "plain"})), Some(json!({"value": "plain", "label": "plain"})), "no levels named, none claimed");
+    }
 }
 
 #[cfg(test)]

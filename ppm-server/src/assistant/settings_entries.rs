@@ -911,6 +911,27 @@ mod tests {
         assert_eq!(cleared["providers"]["claude"], json!({"effort":"high"}));
     }
 
+    /// `settings_get` / `settings_set` reach the PPM Assistant's Codex model and effort: the newest Codex model
+    /// (codex-cli 0.163.0's default, `gpt-6.1-sol`) is set and read back like any other.
+    #[test]
+    fn the_assistants_codex_model_and_effort_are_read_and_set() {
+        let db = scratch();
+        let model = entry(&db, "assistant.providers.codex.model");
+        assert!(check_value(&model, &json!("gpt-6.1-sol")).is_ok());
+        let body = (model.write)(&db, &json!("gpt-6.1-sol")).body;
+        assert_eq!(body["providers"]["codex"]["model"], "gpt-6.1-sol");
+        store(&db, "assistant", body.clone());
+        assert_eq!((entry(&db, "assistant.providers.codex.model").read)(&db), json!("gpt-6.1-sol"));
+
+        let effort = entry(&db, "assistant.providers.codex.effort");
+        assert!(check_value(&effort, &json!("max")).is_ok());
+        assert!(check_value(&effort, &json!("ultra")).is_err(), "a level PPM cannot send is refused");
+        let body = (effort.write)(&db, &json!("max")).body;
+        assert_eq!(body["providers"]["codex"], json!({"model": "gpt-6.1-sol", "effort": "max"}));
+        store(&db, "assistant", body);
+        assert_eq!((entry(&db, "assistant.providers.codex.effort").read)(&db), json!("max"));
+    }
+
     #[test]
     fn tiers_follow_the_reference() {
         let db = scratch();
