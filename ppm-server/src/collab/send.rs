@@ -4,6 +4,18 @@ use rusqlite::TransactionBehavior;
 use serde_json::Value;
 use std::time::Duration;
 
+/// Whether `original`/`id` is the manager chat of the project at `project_path`. On Windows a manager imported from TS
+/// may still carry TS's lower-cased key (`c:\users\pc\ppm`) while `projects` spells the path with its case: missing it
+/// made every PPM Assistant message to that manager an approval card, which a restart news turn cannot wait on.
+fn is_project_manager(db: &rusqlite::Connection, project_path: &str, original: &str, id: &str, windows: bool) -> rusqlite::Result<bool> {
+    let sql = if windows {
+        "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE (project_key=?1 OR lower(project_key)=lower(?1)) AND session_id IN (?2,?3))"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?1 AND session_id IN (?2,?3))"
+    };
+    db.query_row(sql, params![project_path, original, id], |r| r.get::<_, bool>(0))
+}
+
 fn restart_news_text_for(assistant: &str, project: &str) -> Vec<String> {
     let Some(started) = crate::assistant::startup::started() else {
         return vec![];
@@ -282,12 +294,7 @@ pub(crate) async fn call(
         } else {
             db.query_row("SELECT EXISTS(SELECT 1 FROM collab_directions WHERE sender=? AND target=? AND approved_mode=?)",params![from.original,to.original,to.mode],|r|r.get::<_,bool>(0))?
         };
-        let is_manager = is_assistant
-            && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?1 AND session_id IN (?2,?3))",
-                params![to.project_path, to.original, to.id],
-                |r| r.get::<_, bool>(0),
-            )?;
+        let is_manager = is_assistant && is_project_manager(db, &to.project_path, &to.original, &to.id, cfg!(windows))?;
         Ok((from, to, super::collab_setting(&ai, "maxAutoMessagesPerPair"), super::collab_setting(&ai, "waitTimeoutMinutes") as u64, replying, allowed, is_manager))
     })
     .await?;
@@ -518,6 +525,24 @@ pub(crate) async fn call(
         result["project"] = json!(to.project);
     }
     Ok(text_result(&serde_json::to_string_pretty(&result)?, false))
+}
+
+#[cfg(test)]
+mod manager_target_tests {
+    /// The restart of 12/12 02:01Z: the PPM Assistant's message to the ppm manager, whose row TS keyed in lower case,
+    /// was taken for a message to an ordinary chat and turned into an approval card.
+    #[test]
+    fn a_manager_keyed_in_lower_case_by_ts_is_the_projects_manager_on_windows() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(r"CREATE TABLE manager_chats(project_key TEXT PRIMARY KEY, session_id TEXT); INSERT INTO manager_chats VALUES('c:\users\pc\ppm','mgr');")
+            .unwrap();
+        let is = |path: &str, id: &str, windows: bool| super::is_project_manager(&db, path, id, id, windows).unwrap();
+        assert!(is(r"C:\Users\PC\ppm", "mgr", true));
+        assert!(is(r"c:\users\pc\ppm", "mgr", false), "an exact key still matches everywhere");
+        assert!(!is(r"C:\Users\PC\ppm", "mgr", false), "off Windows a path's case is part of it");
+        assert!(!is(r"C:\Users\PC\ppm", "child", true), "another chat of the project is not its manager");
+        assert!(!is(r"C:\Users\PC\other", "mgr", true));
+    }
 }
 
 #[cfg(test)]

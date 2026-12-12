@@ -741,7 +741,18 @@ impl ScanDeps for LiveDeps<'_> {
             .unwrap_or(false)
     }
     fn manager_of(&self, path: &str) -> Option<String> {
-        let id: Option<String> = self.db.query_row("SELECT session_id FROM manager_chats WHERE project_path=?1", [path], |r| r.get(0)).optional().ok().flatten();
+        // By key, as every other manager lookup: a manager imported from TS on Windows keeps TS's lower-cased
+        // `project_path`, and only its `project_key` is rewritten to the project's path.
+        let id: Option<String> = self
+            .db
+            .query_row(
+                "SELECT session_id FROM manager_chats WHERE project_key=?1 OR project_path=?1 ORDER BY project_key=?1 DESC LIMIT 1",
+                [path],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
         id.map(|id| canonical(self.db, &id))
     }
     fn parent_of(&self, session: &str) -> Option<String> {
@@ -910,6 +921,24 @@ mod tests {
         let trace = trace_db(&[json!(["root", "t", 5, "agent", "ws", "codex", "text", {}])], 1000);
         trace.execute("INSERT INTO trace_aliases VALUES('thread','root',0)", []).unwrap();
         assert!(!still_cut_off(&main, &trace, "thread", 1000));
+    }
+
+    /// A manager imported from TS on Windows: its key is the project's path, its `project_path` still TS's spelling.
+    #[test]
+    fn the_news_finds_a_manager_by_its_key_when_its_path_is_spelled_otherwise() {
+        let main = Connection::open_in_memory().unwrap();
+        main.execute_batch(
+            r"CREATE TABLE codex_sessions(id TEXT PRIMARY KEY, thread_id TEXT UNIQUE);
+              CREATE TABLE antigravity_sessions(id TEXT PRIMARY KEY, acp_id TEXT);
+              CREATE TABLE cursor_sessions(id TEXT PRIMARY KEY, cli_id TEXT);
+              CREATE TABLE manager_chats(project_key TEXT PRIMARY KEY, project_path TEXT, session_id TEXT);
+              INSERT INTO manager_chats VALUES('C:\Users\PC\ppm','c:\users\pc\ppm','mgr'),('/work/shop','/work/shop','shop-mgr');",
+        )
+        .unwrap();
+        let deps = LiveDeps { db: &main, open_cards: HashMap::new(), provider: Box::new(|_| None), probe: None };
+        assert_eq!(deps.manager_of(r"C:\Users\PC\ppm").as_deref(), Some("mgr"));
+        assert_eq!(deps.manager_of("/work/shop").as_deref(), Some("shop-mgr"));
+        assert_eq!(deps.manager_of("/work/other"), None);
     }
 
     #[test]
