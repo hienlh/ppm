@@ -1,5 +1,6 @@
 import { usePanelStore } from "@/stores/panel-store";
 import { useProjectStore } from "@/stores/project-store";
+import { showProjectWorkspace } from "./show-project-workspace";
 import { absoluteProjectPath, relativeProjectPath } from "@/stores/file-store";
 import { fsApi } from "@/lib/fs-api";
 import { openExplorer } from "@/components/os-explorer/open-explorer";
@@ -50,15 +51,8 @@ const PREVIEW_SETTLE_MS = 1_500;
 
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-/** The workspace the chat belongs to, the way a notification for it brings it up. */
-function showChatWorkspace(projectName: string | undefined): void {
-  if (!projectName || usePanelStore.getState().currentProject === projectName) return;
-  const project = useProjectStore.getState().projects.find((p) => p.name === projectName);
-  if (!project) return;
-  useProjectStore.getState().setActiveProject(project);
-  // Right away rather than on the app's effect, so the tab lands in this project's layout.
-  usePanelStore.getState().switchProject(projectName);
-}
+/** The workspace the chat belongs to. */
+const showChatWorkspace = showProjectWorkspace;
 
 /** Where a tab goes beside the chat, in the chat's workspace, which is brought up first. */
 function placeBesideChat(chat: AiTabChat, isTarget: (tab: PlacementTab) => boolean): AiTabPlacement {

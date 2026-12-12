@@ -428,7 +428,7 @@ mod tests {
         use crate::accounts::CliLogin;
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        std::fs::write(&cli, r#"#!/usr/bin/env python3
+        crate::test_fake_script::write_fake_script(&cli, &r#"#!/usr/bin/env python3
 import json, sys
 for line in sys.stdin:
     f = json.loads(line)
@@ -442,9 +442,7 @@ for line in sys.stdin:
         print(json.dumps({"type": "assistant", "message": {"content": []}}), flush=True)
     elif sub == "die":
         sys.exit(0)
-"#).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
         let park = || {
             let conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
             Parked::new(conn, Keep::new(), "print".into(), Vec::new(), Instant::now(), 1000)

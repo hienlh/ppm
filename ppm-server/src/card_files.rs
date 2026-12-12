@@ -1,11 +1,11 @@
-mod smooth;
+pub(crate) mod open;
 pub(crate) mod stage;
 use crate::Server;
 use axum::{
     extract::{Path, Query, Request, State},
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use serde::Deserialize;
@@ -20,6 +20,7 @@ pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/card-files/{id}", get(bytes))
         .route("/api/card-files/{id}/info", get(info))
+        .route("/api/card-files/{id}/open", post(open_file))
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -58,22 +59,60 @@ pub(crate) fn stored(dir: &std::path::Path, id: &str) -> Option<(Metadata, File)
     Some((meta, regular(dir.join(format!("{id}.bin")))?))
 }
 
+fn gone() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        axum::Json(serde_json::json!({"ok":false,"error":"This file is no longer kept (files stay 30 days)"})),
+    )
+        .into_response()
+}
+
+/// What the viewer needs to know about a file: its card view, never where it came from.
 async fn info(State(s): State<Server>, Path(id): Path<String>) -> Response {
     let dir = s.home.join("card-files");
-    let result = tokio::task::spawn_blocking(move || {
-        let (meta, file) = stored(&dir, &id)?;
-        let state = smooth::state(&dir, &meta);
-        Some((dir, meta, file, state))
+    let result = tokio::task::spawn_blocking(move || stored(&dir, &id).map(|(meta, _)| meta)).await;
+    let Ok(Some(meta)) = result else {
+        return gone();
+    };
+    crate::api::ok(serde_json::json!({"file":meta,"createdAt":meta.created_at})).into_response()
+}
+
+/// What Read opens in an ordinary editor tab (`open.rs`). Behind the header token like `/info`: `?token=` is
+/// taken only on the bytes route (`api.rs`), which a `<video src>` needs.
+async fn open_file(State(s): State<Server>, Path(id): Path<String>) -> Response {
+    if !valid_id(&id) {
+        return gone();
+    }
+    let projects = crate::api::db(s.clone(), |db| {
+        let mut q = db.prepare("SELECT name, path FROM projects")?;
+        let rows = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, PathBuf::from(r.get::<_, String>(1)?))))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     })
     .await;
-    let Ok(Some((dir, meta, file, state))) = result else {
-        return (StatusCode::NOT_FOUND,axum::Json(serde_json::json!({"ok":false,"error":"This file is no longer kept (files stay 30 days)"}))).into_response();
+    let Ok(projects) = projects else {
+        return gone();
     };
-    if state == "pending" {
-        smooth::start(dir, meta.id.clone(), file);
+    let (home, protected) = (s.home.clone(), s.protected.clone());
+    let result = tokio::task::spawn_blocking(move || {
+        let stored = stage::read_stored(&home, &id)?;
+        let user_home = crate::platform::user_home_dir().unwrap_or_default();
+        let rules = crate::assistant::tab_target::Rules::new(&home, &user_home, Some(protected));
+        let places = crate::assistant::private_paths::Places::live(&home);
+        let sources = open::SourceRules { rules: &rules, user_home: &user_home, places: &places, projects: &projects };
+        Some(open::open_target(&home, &stored, &sources))
+    })
+    .await;
+    match result {
+        Ok(Some(Ok(target))) => crate::api::ok(serde_json::json!(target)).into_response(),
+        Ok(None) => gone(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({"ok":false,"error":"This file could not be opened"})),
+        )
+            .into_response(),
     }
-    crate::api::ok(serde_json::json!({"file":meta,"createdAt":meta.created_at,"smooth":state}))
-        .into_response()
 }
 
 fn disposition(name: &str, attachment: bool) -> String {
@@ -111,20 +150,7 @@ async fn bytes(
         return missing();
     }
     let dir = s.home.join("card-files");
-    let smooth = q.get("variant").is_some_and(|v| v == "smooth");
-    let data = tokio::task::spawn_blocking(move || {
-        let (meta, original) = stored(&dir, &id)?;
-        let file = if smooth {
-            if meta.kind != "video" {
-                return None;
-            }
-            regular(dir.join(format!("{id}.smooth.mp4")))?
-        } else {
-            original
-        };
-        Some((meta, file))
-    })
-    .await;
+    let data = tokio::task::spawn_blocking(move || stored(&dir, &id)).await;
     let Ok(Some((meta, file))) = data else {
         return missing();
     };
@@ -139,28 +165,8 @@ async fn bytes(
             | "video/quicktime"
             | "application/pdf"
     );
-    let mime = if smooth {
-        "video/mp4"
-    } else if allowed {
-        &meta.mime
-    } else {
-        "application/octet-stream"
-    };
-    let name = if smooth {
-        format!(
-            "{} (smooth).mp4",
-            meta.name
-                .rsplit_once('.')
-                .filter(|(_, ext)| !ext.is_empty())
-                .map_or(meta.name.as_str(), |(base, _)| base)
-        )
-    } else {
-        meta.name
-    };
-    let cd = disposition(
-        &name,
-        !smooth && (!allowed || q.get("download").is_some_and(|v| v == "1")),
-    );
+    let mime = if allowed { &meta.mime } else { "application/octet-stream" };
+    let cd = disposition(&meta.name, !allowed || q.get("download").is_some_and(|v| v == "1"));
     let Ok(serve_path) = crate::platform::fd_access_path(&file) else {
         return missing();
     };

@@ -1,15 +1,19 @@
-import { Download, File, FileText, Image, Play } from "@/lib/icons";
+import { AppWindow, Download, File, FileText, Image, Play, Table } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
-import { useCardFileViewer } from "@/stores/card-file-viewer-store";
 import { formatFileSize, type CardFile } from "../../../../shared/card-files";
-import { cardFileUrl } from "./card-file-viewer";
+import { cardFileOpenLabel, cardFileView } from "@/lib/card-file-view";
+import { cardFileUrl } from "./card-file-url";
+import { openCardFile } from "./open-card-file";
 
 /**
  * The files a manager put on a report card (`payload.files`): one row each with its name, size,
- * Open and Download. Open shows the original full screen (`card-file-viewer.tsx`, the same page a
- * Telegram card links to): a video streams with Range, so an 83 MB clip starts at once. A small
- * picture also shows a thumbnail on the card.
+ * its view button and Download. The view button (Read, Play, View, Open) opens the file in an
+ * ordinary editor tab (`openCardFile`, the same tab a Telegram card's link opens): the file itself
+ * while it is still there, else PPM's copy. On a desktop the window button beside it opens that tab
+ * in a floating window, so the cards and other chats stay in view while it is read. Which files
+ * offer a view is `cardFileView` (`lib/card-file-view.ts`). A small picture also shows a thumbnail
+ * on the card.
  *
  * Every byte comes from `/api/card-files/<id>` behind the login. `<img>`, `<video>` and a download
  * link cannot send the token as a header, so it rides in the query string on that one route,
@@ -30,21 +34,29 @@ const KIND_ICON = { image: Image, video: Play, pdf: FileText, other: File } as c
 const THUMBNAIL_BYTES = 8 * 1024 * 1024;
 
 function CardFileRow({ file }: { file: CardFile }) {
-  const open = useCardFileViewer((s) => s.open);
-  const Icon = KIND_ICON[file.kind];
+  const open = (inWindow = false) => void openCardFile({ id: file.id, inWindow });
+  const view = cardFileView(file);
+  const Icon = view.mode === "sheet" ? Table : view.mode === "markdown" || view.mode === "code" || view.mode === "document" ? FileText : KIND_ICON[file.kind];
   const thumbnail = file.kind === "image" && file.size <= THUMBNAIL_BYTES;
-  const openLabel = file.kind === "video" ? "Play" : file.kind === "pdf" ? "View" : "Open";
+  const openLabel = cardFileOpenLabel(view.mode);
   return (
     <li className="overflow-hidden rounded-md border border-border bg-panel-2" data-card-file={file.kind}>
       <div className="flex min-w-0 items-center gap-2 px-2.5 py-1.5">
         <Icon className="size-4 shrink-0 text-text-secondary" />
         <div className="min-w-0 flex-1">
           <div className="truncate text-sm text-text-primary" title={file.name}>{file.name}</div>
-          <div className="text-xs text-text-subtle">{formatFileSize(file.size)}</div>
+          <div className="text-xs text-text-subtle">{formatFileSize(file.size)}{view.tooLarge ? " · too large to read here" : ""}</div>
         </div>
-        {file.kind !== "other" && (
-          <Button variant="outline" size="sm" className={TEXT_BUTTON} onClick={() => open(file.id)} data-card-file-open>
+        {view.mode !== "none" && (
+          <Button variant="outline" size="sm" className={TEXT_BUTTON} onClick={() => open()} data-card-file-open>
             {file.kind === "video" && <Play className="size-3.5" />}{openLabel}
+          </Button>
+        )}
+        {/* The window layer exists from `md` up; a phone opens the tab. */}
+        {view.mode !== "none" && (
+          <Button variant="outline" size="icon-xs" className="max-md:hidden" onClick={() => open(true)}
+            aria-label={`Open ${file.name} in a window`} title="Open in a window" data-card-file-window>
+            <AppWindow className="size-3.5" />
           </Button>
         )}
         <Button asChild variant="outline" size="sm" className={TEXT_BUTTON}>
@@ -54,7 +66,7 @@ function CardFileRow({ file }: { file: CardFile }) {
         </Button>
       </div>
       {thumbnail && (
-        <button type="button" className="block w-full border-t border-border-soft bg-background" onClick={() => open(file.id)} aria-label={`Open ${file.name}`}>
+        <button type="button" className="block w-full border-t border-border-soft bg-background" onClick={() => open()} aria-label={`Open ${file.name}`}>
           <img src={cardFileUrl(file.id)} alt={file.name} loading="lazy" className="max-h-56 w-full object-contain" />
         </button>
       )}

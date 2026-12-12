@@ -7,9 +7,6 @@
  *
  * Four devices: a desktop with nothing open, a desktop with a project, extensions, a database
  * and the table editor in front, a phone, and a touch-only tablet as wide as a desktop.
- *
- * From TS bf4c50172 as is, except PPM Assistant's row: ppm-rs has no `open-assistant` key (Ctrl+J) until
- * batch I/U ports the Assistant side panel, so the row has no shortcut yet.
  */
 import { afterAll, afterEach, expect, it, spyOn } from "bun:test";
 import { installDom, uninstallDom, mount } from "./helpers/react-dom";
@@ -120,7 +117,7 @@ const EXPECTED: Record<string, { rows: Row[]; chips: string[] }> = {
   "an empty desktop": {
     rows: [
       { label: "New AI Chat", shortcut: "Ctrl+L" },
-      { label: "PPM Assistant" /* TS: shortcut "Ctrl+J", batch I/U (open-assistant key) */ },
+      { label: "PPM Assistant", shortcut: "Ctrl+J" },
       { label: "New File", shortcut: "Ctrl+N" },
       { label: "New DB Query" },
       { label: "New Terminal" },
@@ -151,7 +148,7 @@ const EXPECTED: Record<string, { rows: Row[]; chips: string[] }> = {
   "a busy desktop": {
     rows: [
       { label: "New AI Chat", shortcut: "Ctrl+L" },
-      { label: "PPM Assistant" /* TS: shortcut "Ctrl+J", batch I/U (open-assistant key) */ },
+      { label: "PPM Assistant", shortcut: "Ctrl+J" },
       { label: "New File", shortcut: "Ctrl+N" },
       { label: "New DB Query" },
       { label: "New Terminal" },
@@ -190,7 +187,7 @@ const EXPECTED: Record<string, { rows: Row[]; chips: string[] }> = {
   "a phone": {
     rows: [
       { label: "New AI Chat", shortcut: "Ctrl+L" },
-      { label: "PPM Assistant" /* TS: shortcut "Ctrl+J", batch I/U (open-assistant key) */ },
+      { label: "PPM Assistant", shortcut: "Ctrl+J" },
       { label: "New File", shortcut: "Ctrl+N" },
       { label: "New DB Query" },
       { label: "New Terminal" },
@@ -224,7 +221,7 @@ const EXPECTED: Record<string, { rows: Row[]; chips: string[] }> = {
   "a touch-only tablet": {
     rows: [
       { label: "New AI Chat", shortcut: "Ctrl+L" },
-      { label: "PPM Assistant" /* TS: shortcut "Ctrl+J", batch I/U (open-assistant key) */ },
+      { label: "PPM Assistant", shortcut: "Ctrl+J" },
       { label: "New File", shortcut: "Ctrl+N" },
       { label: "New DB Query" },
       { label: "New Terminal" },

@@ -74,7 +74,7 @@ const SINGLETON_TYPES = new Set<TabType>(["settings", "git-log", "assistant"]);
 const ONE_PER_WORKSPACE_TYPES = new Set<TabType>(["database", "db-structure", "db-sql"]);
 
 /** Tab types removed in a prior version — filter them out when loading persisted state */
-const OBSOLETE_TAB_TYPES = new Set(["projects", "git-status", "git-graph"]);
+const OBSOLETE_TAB_TYPES = new Set(["projects", "git-status", "git-graph", "card-file"]);
 
 /**
  * A loaded layout repaired for this device: obsolete and foreign tabs dropped, tabs in

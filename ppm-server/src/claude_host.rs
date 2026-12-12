@@ -750,14 +750,12 @@ mod tests {
     #[cfg(unix)]
     impl FakeCli {
         async fn start() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
             let dir = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(dir.path().join("ppm")).unwrap();
             std::fs::create_dir_all(dir.path().join("project")).unwrap();
             let fake = root.join("ppm-sdk-host/tests/fake-claude-cli.ts");
-            std::fs::write(dir.path().join("claude"), format!("#!/bin/sh\nexec bun '{}' \"$@\"\n", fake.display())).unwrap();
-            std::fs::set_permissions(dir.path().join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_fake_script::write_fake_script(&dir.path().join("claude"), &format!("#!/bin/sh\nexec bun '{}' \"$@\"\n", fake.display()));
             let host = SdkHost::start(ppm_sdk_host::Config::new(root.join("scripts/sdk-host/main.ts"), dir.path().join("ppm")));
             let mut states = host.states();
             tokio::time::timeout(std::time::Duration::from_secs(30), async {

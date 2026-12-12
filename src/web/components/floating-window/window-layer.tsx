@@ -2,6 +2,7 @@ import { isMinimalTab } from "@/lib/minimal-mode";
 import { useSettingsStore } from "@/stores/settings-store";
 import { usePanelStore } from "@/stores/panel-store";
 import { windowPanelId } from "@/stores/panel-utils";
+import { isAssistantDockWindow } from "@/lib/assistant-dock-window";
 /**
  * Host for all floating windows, sized to the app's content area.
  *
@@ -69,7 +70,8 @@ function DesktopWindowLayer() {
   // node moved between the press and its release makes the browser drop the click, so the
   // button did nothing — the Assistant's settings gear and "Open in project", every time another
   // window was in front.
-  const ordered = windowsInOpenOrder(windows).filter((win) => !minimalMode || win.kind === "settings" || win.kind === "agent-session" || (win.kind === "tab-host" && panels[windowPanelId(win.id)]?.tabs.some((tab) => (isMinimalTab(tab.type)))));
+  // The Assistant's side panel is a window the app shell draws as a column (`AssistantSideDock`).
+  const ordered = windowsInOpenOrder(windows).filter((win) => !isAssistantDockWindow(win)).filter((win) => !minimalMode || win.kind === "settings" || win.kind === "agent-session" || (win.kind === "tab-host" && panels[windowPanelId(win.id)]?.tabs.some((tab) => (isMinimalTab(tab.type)))));
   const frontId = frontWindowId(windows);
 
   return (

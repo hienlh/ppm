@@ -3,7 +3,6 @@
 //! next turn goes into it, and a Codex turn stops at its first safe point and goes on in the new mode.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 const FAKE_CLAUDE: &str = include_str!("../../../tests/e2e/fixtures/send-now-fake-claude.py");
@@ -29,8 +28,7 @@ async fn fixture(provider: &str) -> Fixture {
     let cli_dir = tmp.path().join("cli");
     std::fs::create_dir_all(&cli_dir).unwrap();
     let cli = cli_dir.join("fake-cli.py");
-    std::fs::write(&cli, if provider == "codex" { FAKE_CODEX } else { FAKE_CLAUDE }).unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_fake_script::write_fake_script(&cli, &if provider == "codex" { FAKE_CODEX } else { FAKE_CLAUDE });
     set_test_cli(&proj, cli.as_os_str());
     let chat = open_for_delivery_provider(server.clone(), "demo".into(), sid.clone(), provider).await.unwrap();
     let events = chat.events();

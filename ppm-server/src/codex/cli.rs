@@ -294,9 +294,7 @@ mod tests {
         let ok = exe(tmp.path(), "codex", "9.9.9", 0o755);
         assert_eq!(version(&ok), "codex-cli 9.9.9");
         let quiet = tmp.path().join("quiet");
-        std::fs::write(&quiet, "#!/bin/sh\nexit 0\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&quiet, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fake_script::write_fake_script(&quiet, &"#!/bin/sh\nexit 0\n");
         assert_eq!(version(&quiet), "--version printed nothing");
     }
 }

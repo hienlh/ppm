@@ -162,6 +162,9 @@ impl Drop for UninstallGuard<'_> {
     }
 }
 
+/// What uninstall answers while a transcription holds `WHISPER_LOCK`.
+const WHISPER_BUSY: &str = "Whisper is running; try again in a moment";
+
 /// Remove everything PPM downloaded. When `expected_model` is `Some(id)`, verifies under the
 /// install/transcription mutation guard that `id` is still the sole installed catalog model before
 /// removing `whisper/`, so an approval card naming an earlier model cannot delete a replacement.
@@ -176,7 +179,7 @@ pub fn uninstall_whisper_expected(
             return Err("An install is running".into());
         }
         let Ok(held) = WHISPER_LOCK.try_lock() else {
-            return Err("Whisper is running; try again in a moment".into());
+            return Err(WHISPER_BUSY.into());
         };
         slot.uninstalling = true;
         held
@@ -669,6 +672,21 @@ async fn run_install(
     Ok(())
 }
 
+/// `uninstall_whisper_expected` for a test: another test running Whisper at the same moment holds the process-wide
+/// `WHISPER_LOCK`, and uninstall then answers "try again in a moment", so it is tried again, on that answer only.
+#[cfg(test)]
+pub(crate) fn uninstall_when_whisper_free(state: &SpeechState, home: &Path, expected_model: Option<&str>) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match uninstall_whisper_expected(state, home, expected_model) {
+            Err(e) if e == WHISPER_BUSY && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,20 +851,11 @@ mod tests {
         let counter = home.join("help-count");
         std::fs::write(&gate, "1").unwrap();
         let cli = bin_dir.join("whisper-cli");
-        std::fs::write(
-            &cli,
-            format!(
+        crate::test_fake_script::write_fake_script(&cli, &format!(
                 "#!/bin/sh\necho x >> '{}'\nwhile [ -f '{}' ]; do sleep 0.02; done\nexit 0\n",
                 counter.display(),
                 gate.display()
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            ));
         let base_model = model_by_id(DEFAULT_MODEL_ID).unwrap();
         std::fs::File::create(model_dir.join(base_model.file))
             .unwrap()
@@ -908,7 +917,7 @@ mod tests {
         assert_eq!(invocations, 1, "only one background installer must have run");
 
         // Uninstall succeeds once install is done and resets install status
-        uninstall_whisper_expected(&state, home, None).expect("uninstall after completion");
+        uninstall_when_whisper_free(&state, home, None).expect("uninstall after completion");
         assert!(get_whisper_status(&state, home)["install"].is_null());
     }
 
@@ -925,8 +934,7 @@ mod tests {
         std::fs::create_dir_all(&model_dir).unwrap();
 
         let cli = bin_dir.join("whisper-cli");
-        std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fake_script::write_fake_script(&cli, &"#!/bin/sh\nexit 0\n");
         let base_model = model_by_id(DEFAULT_MODEL_ID).unwrap();
         std::fs::File::create(model_dir.join(base_model.file))
             .unwrap()
@@ -965,7 +973,7 @@ mod tests {
         }
         let restore = RestorePerm(locked_dir.clone());
 
-        let err = uninstall_whisper_expected(&state, home, None).expect_err("uninstall must fail on EACCES");
+        let err = uninstall_when_whisper_free(&state, home, None).expect_err("uninstall must fail on EACCES");
         assert!(err.contains("Failed to remove"), "unexpected err: {err}");
         assert!(!is_busy(&state), "busy flag must be released on failure");
         let st_after_fail = get_whisper_status(&state, home);
@@ -975,7 +983,7 @@ mod tests {
 
         // Restoring permissions lets the retry succeed and clear install status.
         drop(restore);
-        uninstall_whisper_expected(&state, home, None).expect("retry uninstall must succeed");
+        uninstall_when_whisper_free(&state, home, None).expect("retry uninstall must succeed");
         assert!(!whisper_dir(home).exists(), "whisper dir should be removed");
         assert!(get_whisper_status(&state, home)["install"].is_null());
     }

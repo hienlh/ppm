@@ -2060,7 +2060,6 @@ mod tests {
     /// A stand-in npm in `<prefix>/bin` that runs `script` (sh) after recording its arguments.
     #[cfg(unix)]
     fn fake_npm_install(dir: &Path, script: &str) -> (NpmInstall, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let prefix = dir.join("prefix");
         let pkg = prefix.join("lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-linux-x64");
         fs::create_dir_all(&pkg).unwrap();
@@ -2069,12 +2068,7 @@ mod tests {
         fs::create_dir_all(prefix.join("bin")).unwrap();
         let npm = prefix.join("bin/npm");
         let manifest = pkg.join("package.json");
-        fs::write(
-            &npm,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nM='{}'\n{script}\n", dir.join("args").display(), manifest.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fake_script::write_fake_script(&npm, &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nM='{}'\n{script}\n", dir.join("args").display(), manifest.display()));
         let exe = pkg.join("ppm");
         assert_eq!(npm_install_for(&exe, "@hienlh/ppm", "linux-x64"), Some(NpmInstall::Npm { prefix: prefix.clone() }));
         (NpmInstall::Npm { prefix }, exe)

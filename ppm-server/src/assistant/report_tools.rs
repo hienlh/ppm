@@ -12,7 +12,7 @@ use super::{
 use crate::{
     api::{self, Failure},
     card_files::stage::{
-        discard_staged_files, stage_report_files, start_smooth_copies, CardFile, StagedFiles,
+        discard_staged_files, stage_report_files, CardFile, StagedFiles,
         REPORT_FILES_MAX, REPORT_FILE_PATH_MAX,
     },
     mcp_http::text_result,
@@ -1199,10 +1199,21 @@ pub(crate) async fn call_report(
         let scrubber = s.vault.scrubber.clone();
         let dirs = allowed_dirs.clone();
         let paths_clone = file_paths.clone();
+        let protected = s.protected.clone();
+        let project_name = caller.project_name.clone();
         Some(
             tokio::task::spawn_blocking(move || {
                 let places = Places::live(&home);
-                stage_report_files(&home, &paths_clone, &project_path, &dirs, &places, &scrubber)
+                let user_home = crate::platform::user_home_dir().unwrap_or_default();
+                let rules = crate::assistant::tab_target::Rules::new(&home, &user_home, Some(protected));
+                let projects = [(project_name, project_path.clone())];
+                let sources = crate::card_files::open::SourceRules {
+                    rules: &rules,
+                    user_home: &user_home,
+                    places: &places,
+                    projects: &projects,
+                };
+                stage_report_files(&home, &paths_clone, &project_path, &dirs, &places, Some(&sources), &scrubber)
             })
             .await
             .map_err(|e| Failure(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
@@ -1256,11 +1267,11 @@ async fn finalize_report_db_result(
 ) -> Result<ReportOutcome, Failure> {
     match db_res {
         Ok(outcome) => {
-            finalize_staged_files(home, staged, &outcome.taken_files, true).await;
+            finalize_staged_files(home, staged, &outcome.taken_files).await;
             Ok(outcome)
         }
         Err(err) => {
-            finalize_staged_files(home, staged, &HashSet::new(), false).await;
+            finalize_staged_files(home, staged, &HashSet::new()).await;
             Err(err)
         }
     }
@@ -1277,7 +1288,6 @@ async fn finalize_staged_files(
     home: &std::sync::Arc<std::path::PathBuf>,
     staged: Option<StagedFiles>,
     taken: &HashSet<String>,
-    start_smooth: bool,
 ) {
     let Some(st) = staged else {
         return;
@@ -1291,10 +1301,6 @@ async fn finalize_staged_files(
     if !unused.is_empty() {
         let home = home.clone();
         let _ = tokio::task::spawn_blocking(move || discard_staged_files(&home, &unused)).await;
-    }
-    if start_smooth && !taken.is_empty() {
-        let taken_list: Vec<String> = taken.iter().cloned().collect();
-        start_smooth_copies(home, &taken_list);
     }
 }
 
@@ -2311,6 +2317,7 @@ mod tests {
             proj,
             &[caller.project_path.clone()],
             &Places::live(&home),
+            None,
             &crate::vault::scrubber::TurnSecretScrubber::default(),
         );
         assert_eq!(staged.copied.len(), 1);
@@ -2347,6 +2354,7 @@ mod tests {
             proj,
             &[caller.project_path.clone()],
             &Places::live(&home),
+            None,
             &crate::vault::scrubber::TurnSecretScrubber::default(),
         );
         let fid_b = staged_b.copied[0].clone();
