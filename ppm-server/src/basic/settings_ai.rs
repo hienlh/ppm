@@ -671,6 +671,11 @@ async fn models(State(s): State<Server>, Path(id): Path<String>) -> Reply {
     if !registered(&s, &id) {
         return Err(unknown(&id));
     }
+    model_list(&s, &id).await
+}
+
+/// The models of a registered provider (the Settings → AI Provider model picker).
+async fn model_list(s: &Server, id: &str) -> Reply {
     if id == "claude" {
         return Ok(ok(serde_json::from_str(include_str!("claude-models.json")).unwrap_or(Value::Null)));
     }
@@ -678,7 +683,12 @@ async fn models(State(s): State<Server>, Path(id): Path<String>) -> Reply {
         return Ok(ok(json!(crate::cursor::list_models().await)));
     }
     if id == "antigravity" {
-        return Ok(ok(json!(crate::antigravity::models::fetch_models_live(&s, None).await)));
+        return Ok(ok(json!(crate::antigravity::models::fetch_models_live(s, None).await)));
+    }
+    if id == "codex" {
+        // TS `CodexProvider.loadModels` starts its app-server in `process.cwd()`; no project is involved here.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| s.home.to_path_buf());
+        return Ok(ok(json!(crate::chat::codex_catalog::model_rows(s, &cwd).await)));
     }
     Ok(ok(json!([])))
 }
@@ -702,6 +712,25 @@ async fn antigravity() -> Reply {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// p123: Settings → AI Provider → Codex → Model showed only "Auto (default)" because this route answered `[]` for
+    /// Codex, while the chat's model chip (`/api/project/<p>/chat/providers/codex/models`) listed the models. Both read
+    /// the one cached `model/list` result (TS `CodexProvider.listModels`).
+    #[tokio::test]
+    async fn settings_lists_the_codex_models_the_chat_model_chip_lists() {
+        use crate::chat::codex_catalog::Loaded;
+        let home = tempfile::tempdir().unwrap();
+        let s = crate::test_server(home.path());
+        let rows = vec![
+            json!({"value": "gpt-6.2-sol", "label": "GPT-6.2-Sol", "isDefault": true}),
+            json!({"value": "gpt-6.2-astra", "label": "GPT-6.2-Astra"}),
+        ];
+        let seeded = rows.clone();
+        s.codex_models.list(move || async move { Loaded::Read(seeded) }).await;
+
+        let reply = model_list(&s, "codex").await.unwrap();
+        assert_eq!(reply.0["data"], json!(rows));
+    }
 
     #[test]
     fn stderr_reason_picks_error_line_or_last_and_redacts_secrets() {
