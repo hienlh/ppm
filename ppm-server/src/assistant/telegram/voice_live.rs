@@ -276,8 +276,10 @@ pub struct Speech {
 /// One whisper-cli at a time: two at once would each load the model and fight for the same cores.
 pub(crate) static WHISPER_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
 
+/// A program on `PATH`, as a shell finds it: on Windows that is `ffmpeg.exe` for `ffmpeg` (`PATHEXT`). Joining the
+/// bare name found nothing there, so every Telegram voice note was refused as "needs ffmpeg" on a host that had it.
 fn which(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file()))
+    crate::media_h264::which_in_path(name, None).map(PathBuf::from)
 }
 
 impl Speech {
