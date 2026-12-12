@@ -125,7 +125,7 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 - J: a desk press waits up to 3 s (`MOVE_TOAST_WAIT_MS`) for the move before answering the button, as TS does.
 - P (0818fb21): a `Lagged` on the lifecycle bus can lose a `turn_started`/`user_message`, so a suggestion is not withdrawn; the web clears it by phase and a Telegram press checks running and turn id, so only the display is affected.
 - P: after a Codex rename, the native-suggestion timer clears `awaiting_native` under the old id, leaving the new id's entry until the next withdraw. TS has the same bug.
-- P: `mirror.rs` `TurnEnded` builds a `renderer()` (with `check_trust`/`answer_turn`) even when there is neither final text nor footer, then skips it. Harmless, wasted work.
+- P: `mirror.rs` `TurnEnded` builds a `renderer()` (with `check_trust`/`answer_turn`) even when there is neither final text nor footer, then skips it. Harmless, wasted work. Not quite harmless: building it noted a fresh, empty answer turn as the session's newest, so a voice reply anchored after such a turn end found no message to reply under. Fixed (`p89-fu`): the chat is skipped before a renderer is built.
 
 ## Known gaps shared with TS
 

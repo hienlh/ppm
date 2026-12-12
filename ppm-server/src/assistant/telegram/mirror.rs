@@ -316,11 +316,13 @@ impl Mirror {
                         Some(r) => r,
                         // The answer arrived whole (nothing streamed): write it as a turn of its own.
                         None => {
+                            let text = final_text.as_deref().filter(|t| !t.trim().is_empty());
+                            if text.is_none() && footer.is_empty() {
+                                continue;
+                            }
                             let r = inner.renderer(&session_id, &chat, origin.as_deref());
-                            match final_text.as_deref().filter(|t| !t.trim().is_empty()) {
-                                Some(text) => r.text(text),
-                                None if footer.is_empty() => continue,
-                                None => {}
+                            if let Some(text) = text {
+                                r.text(text);
                             }
                             r
                         }
@@ -633,6 +635,33 @@ mod tests {
             let expect = if footer.is_empty() { "Hello there\n🔧 <code>chat_search</code>".to_owned() } else { format!("Hello there\n🔧 <code>chat_search</code>\n\n{footer}") };
             assert_eq!(last, expect);
         }
+    }
+
+    /// A turn that ends with nothing to write (no stream, no final text, no footer) opens no answer turn of its own, so
+    /// the session's newest answer stays the last one it sent (what a voice reply anchors to).
+    #[tokio::test]
+    async fn a_turn_with_nothing_to_write_leaves_the_sessions_last_answer_its_newest() {
+        let r = rig();
+        let sid = "s-empty-end";
+        let end = |final_text: Option<&str>| Lifecycle::TurnEnded {
+            session_id: sid.into(),
+            outcome: TurnOutcome::Done,
+            final_text: final_text.map(str::to_owned),
+            error: None,
+            cancelled_by: None,
+            turn_still_running: false,
+            origin: Some("telegram".into()),
+            stop: None,
+        };
+        r.mirror.handle(end(Some("the real answer")));
+        r.queue.when_idle().await;
+        assert_eq!(r.fake.texts(), ["the real answer"]);
+        r.mirror.handle(end(None));
+        r.queue.when_idle().await;
+        assert_eq!(r.fake.texts(), ["the real answer"], "nothing written for the empty turn");
+        let anchor = super::super::own_answers::anchor_answer_turn(sid, 0);
+        assert!(anchor.is_some());
+        assert!(super::super::own_answers::anchored_answer_message("5", anchor.as_deref()).is_some(), "the newest answer is still the real one");
     }
 
     #[tokio::test]
