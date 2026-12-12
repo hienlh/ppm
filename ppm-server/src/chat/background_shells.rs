@@ -79,6 +79,11 @@ impl Shells {
         changed
     }
 
+    /// A shell not yet stopped: background work a suggestion must not talk over (TS `hasBackgroundWork`).
+    pub(crate) fn any_live(&self) -> bool {
+        self.0.iter().any(|s| s.status != "stopped")
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

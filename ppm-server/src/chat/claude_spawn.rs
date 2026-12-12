@@ -307,6 +307,19 @@ pub(crate) struct OptionInputs<'a> {
     pub(crate) limit: &'a str,
     /// The turn's own `oneMContext` (TS `opts.oneMContext ?? config.context_1m`); None follows the provider's setting.
     pub(crate) one_m: Option<bool>,
+    /// Claude's own next-message suggestions (`claudeNativeSuggestionsOn`): opt-in, read when the CLI starts.
+    pub(crate) prompt_suggestions: bool,
+}
+
+/// What a chat's Claude CLI is initialized with: the file-change hooks, and Claude's own next-message suggestions when
+/// they are switched on (the SDK's `promptSuggestions`, which it sends in `initialize`). Read when the CLI starts and
+/// never again: once on, every turn of that CLI pays for one.
+pub(crate) fn chat_init(ai: &Value) -> Value {
+    let mut init = crate::basic::file_changes::capture::hooks();
+    if crate::suggestions::settings::claude_native_on(ai) {
+        init["promptSuggestions"] = json!(true);
+    }
+    init
 }
 
 /// TS `buildQueryOptions` (`claude-agent-sdk.ts:1070-1151`) as the call site fills it (`:1879-1896`), for `query.open`.
@@ -415,7 +428,10 @@ pub(crate) fn host_options(plan: &Plan, i: OptionInputs<'_>) -> io::Result<Value
         o.insert("betas".into(), json!(["context-1m-2025-08-07"]));
     }
     o.insert("includePartialMessages".into(), json!(true));
-    o.insert("promptSuggestions".into(), json!(true));
+    // Claude's own next-message suggestions, opt-in: once on, every turn of this subprocess pays for one.
+    if i.prompt_suggestions {
+        o.insert("promptSuggestions".into(), json!(true));
+    }
     if let Some(name) = &plan.worktree {
         o.insert("extraArgs".into(), json!({"worktree": name}));
     }
@@ -475,6 +491,7 @@ pub(crate) fn turn_host_options<'a>(plan: &'a Plan, t: TurnHost<'a>) -> Boxed<'a
             user_servers,
             limit: t.limit,
             one_m: t.one_m,
+            prompt_suggestions: crate::suggestions::settings::claude_native_on(t.ai),
         })
     })
 }

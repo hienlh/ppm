@@ -64,6 +64,7 @@ mod jira;
 mod media_h264;
 mod android;
 mod speech;
+mod suggestions;
 mod remote_desktop;
 mod static_files;
 mod app_files;
@@ -106,6 +107,8 @@ pub struct Server {
     collab_slots:collab::Slots,
     collab_calls:collab::Calls,
     collab_send_guards:collab::AssistantSendGuards,
+    /// Next-message suggestions: empty until `suggestions::start`.
+    pub(crate) suggestions:suggestions::Suggestions,
     sessions_tokens:specs::mcp::Tokens,
     tab_tokens:tab_tools::Tokens,
     assistant_tokens:assistant::mcp::Tokens,
@@ -424,6 +427,7 @@ async fn run() -> storage::Result<()> {
         collab_slots:Default::default(),
         collab_calls:Default::default(),
         collab_send_guards:Default::default(),
+        suggestions:Default::default(),
         sessions_tokens:Default::default(),
         tab_tokens:Default::default(),
         assistant_tokens:Default::default(),
@@ -564,6 +568,7 @@ async fn run() -> storage::Result<()> {
     assistant::provenance::start((*root).clone());
     speech::voice_chat_learning::start((*root).clone());
     speech::tts::start((*root).clone());
+    suggestions::start((*root).clone());
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
     // Chats a manager handed work to that stopped where nothing will start them again: told to that manager.
@@ -804,6 +809,7 @@ pub(crate) fn build_app(state: Server, instance: String, minimal_mode: bool) -> 
         .merge(metrics::routes())
         .merge(voice_settings::routes())
         .merge(speech::routes())
+        .merge(suggestions::routes())
         .merge(vault::routes())
         .merge(jira::routes())
         .route("/api/loopback/callback", axum::routing::post(loopback::callback))
@@ -1059,6 +1065,7 @@ pub(crate) fn open_offline_server(
         collab_slots: Default::default(),
         collab_calls: Default::default(),
         collab_send_guards: Default::default(),
+        suggestions: Default::default(),
         sessions_tokens: Default::default(),
         tab_tokens: Default::default(),
         assistant_tokens: Default::default(),
@@ -1183,6 +1190,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         collab_slots: Default::default(),
         collab_calls: Default::default(),
         collab_send_guards: Default::default(),
+        suggestions: Default::default(),
         sessions_tokens: Default::default(),
         tab_tokens: Default::default(),
         assistant_tokens: Default::default(),

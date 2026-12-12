@@ -520,6 +520,38 @@ impl Chats {
         }
         None
     }
+    /// What next-message suggestions read of a live chat (TS `liveState` + `hasBackgroundWork` + `entry.liveMode`).
+    pub(crate) fn suggestion_live(&self, id: &str) -> Option<crate::suggestions::LiveFacts> {
+        for handle in &self.handles() {
+            let state = handle.state.lock().unwrap();
+            let preview = handle.preview.lock().unwrap();
+            if state["sessionId"] != id && preview.canonical.as_deref() != Some(id) {
+                continue;
+            }
+            return Some(crate::suggestions::LiveFacts {
+                running: state["phase"] != "idle",
+                card: !state["pendingApproval"].is_null(),
+                queued_cards: handle.cards.lock().unwrap().queued_count(),
+                turn_id: preview.turn_id.clone(),
+                provider_id: handle.provider.as_str().into(),
+                background_work: !preview.running_tasks.is_empty() || preview.background_followup_active || preview.shells.any_live(),
+                live_mode: preview.live_mode.clone().or_else(|| preview.cli_mode.map(str::to_owned)),
+            });
+        }
+        None
+    }
+    /// An event for every browser showing the chat, outside the turn's numbered replay (TS `broadcast`): a reconnecting
+    /// tab gets the current suggestion from its greeting instead.
+    pub(crate) fn publish_unbuffered(&self, id: &str, event: Value) {
+        for handle in self.handles() {
+            // One lock at a time, as `canonical_of` takes them.
+            let named = handle.state.lock().unwrap()["sessionId"] == id;
+            if named || handle.preview.lock().unwrap().canonical.as_deref() == Some(id) {
+                let _ = handle.events.send(event);
+                return;
+            }
+        }
+    }
     /// [`Self::live_card`] as card listeners see it, and since when it is on the screen (TS `liveState().cardShownAt`).
     pub(crate) fn live_card_since(&self,id:&str)->Option<(Value,Option<i64>)>{
         for handle in &self.handles(){
@@ -1774,10 +1806,10 @@ async fn reconnect_mcp_server(controller: Option<crate::claude::Controller>, nam
 }
 
 /// TS `claude-agent-sdk.ts` ("prompt_suggestion"): the CLI's guess at the next prompt (`promptSuggestions`), written
-/// after a turn's `result`, as the event `ws/chat.ts` broadcasts; a blank or missing one is none.
-fn prompt_suggestion_event(frame: &Value) -> Option<Value> {
+/// after a turn's `result`; a blank or missing one is none.
+fn prompt_suggestion_text(frame: &Value) -> Option<String> {
     let suggestion = crate::basic::appearance::js_trim(frame["suggestion"].as_str()?);
-    (!suggestion.is_empty()).then(|| json!({"type":"prompt_suggestion","suggestion":suggestion}))
+    (!suggestion.is_empty()).then(|| suggestion.to_owned())
 }
 
 /// Extracts `msg.status ?? msg.patch?.status` matching `claude-agent-sdk.ts:2218`.
@@ -4089,6 +4121,8 @@ impl Drop for DeviceRegistration{
 async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Provider, assistant: bool) {
     // The session's "AI-approved" marks (`aiApprovedMarks`); none when the trace cannot be read.
     let session = initial["sessionId"].as_str().unwrap_or_default().to_owned();
+    // The next-message suggestion on screen, only while the chat is idle (`suggestionForGreeting`).
+    initial["suggestion"] = server.suggestions.greeting(&server.chats.canonical_of(&session), initial["phase"] == "idle");
     let home = server.home.clone();
     let marks = tokio::task::spawn_blocking(move || crate::session_trace::ai_approved_marks(&home, &session).map_err(|e| (session, e))).await;
     initial["aiApproved"] = match marks {
@@ -4471,7 +4505,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             enrich_initial_state(&server,&mut state,h.provider,assistant).await;
                             add_effort_status(&server,&h,&mut state).await;
                             let mut reply=json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
-                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","aiApproved","turnBindings","boundPermissionMode"]{
+                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","suggestion","aiApproved","turnBindings","boundPermissionMode"]{
                                 if let Some(value)=state.get(key){reply[key]=value.clone();}
                             }
                             if reply["phase"]!="idle"{reply["turnStop"]=Value::Null;}
@@ -4559,6 +4593,11 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 };
                                 let _=h2.events.send(super::live_tasks::frame(&session2,&tasks));
                             });
+                            continue;
+                        }
+                        Some("suggestion_feedback")=>{
+                            // What became of a next-message suggestion, for the back-off; nothing for the provider.
+                            if let (Some(id),Some(action))=(v["id"].as_str(),v["action"].as_str()){server.suggestions.feedback(id,action);}
                             continue;
                         }
                         Some("set_permission_mode")=>{
@@ -4993,6 +5032,14 @@ impl Turn {
                 session_id,project_name:self.project.clone(),text,origin:lifecycle_origin,trace_origin,
                 image_count:msg["images"].as_array().map_or(0,Vec::len),
             });
+        }
+    }
+    /// Claude's own next-message suggestion (opt-in, TS `nativeSuggestion`): not turn content, and only the suggestion
+    /// service decides whether anyone sees it, so it is never sent to the browser as it came.
+    fn native_suggestion(&self, frame: &Value) {
+        if let Some(text) = prompt_suggestion_text(frame) {
+            let session_id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+            self.server.suggestions.native(&session_id, &text);
         }
     }
     /// An extension message's wall-clock budget: its deadline and length (`timeoutMs`, 30 min by default).
@@ -6038,7 +6085,7 @@ impl Turn {
         let claude_env = super::claude_spawn::child_env(&self.server, &self.project);
         // What else the CLI is started with: its environment, what its MCP config files hold and its handshake. The hooks are the
         // same in every mode: each handler asks the mode the CLI is in per call, which can change while it runs.
-        let hooks_init = crate::basic::file_changes::capture::hooks();
+        let hooks_init = super::claude_spawn::chat_init(&ai);
         let print_of=|args:&[String]|{
             let refs:Vec<&str>=args.iter().map(String::as_str).collect();
             let print_args=fingerprint_args(&refs,&limit,&provider_limit);
@@ -7487,10 +7534,8 @@ impl Turn {
                         },_=>{}
                     }}},
                     // Arrives after the turn's `result`: read here while a background task keeps the loop going, and
-                    // from the parked CLI otherwise (`next_idle_command`). Shown, never a turn.
-                    Some("prompt_suggestion")=>{
-                        if let Some(ev)=prompt_suggestion_event(&f){self.emit(ev);}
-                    }
+                    // from the parked CLI otherwise (`next_idle_command`). Never a turn.
+                    Some("prompt_suggestion")=>self.native_suggestion(&f),
                     Some("result")=>{
                         // TS (`claude-agent-sdk.ts`, "ignoring empty task-notification result"): a CLI closes a
                         // background delivery that ran no turn with a result of its own, above all the orphaned tasks a
@@ -7979,9 +8024,7 @@ impl Turn {
                     Idle::Gone(why) => self.release_warm_claude(why, false),
                     Idle::Tick => self.check_warm_claude(),
                     Idle::Frame(frame) => {
-                        if let Some(ev) = prompt_suggestion_event(&frame) {
-                            self.emit(ev);
-                        }
+                        self.native_suggestion(&frame);
                         self.check_warm_claude();
                     }
                 }
