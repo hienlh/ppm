@@ -169,10 +169,14 @@ static VERSION_CACHE: OnceLock<LatestVersionCache> = OnceLock::new();
 static REGISTRY_FAILING: AtomicBool = AtomicBool::new(false);
 static EXEC_PATH: OnceLock<PathBuf> = OnceLock::new();
 static UPGRADE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+/// The dev build this server started as (`ppm upgrade --from-local`), read once: the files under it can be replaced
+/// while it runs, and it keeps reporting the build it actually runs until the supervisor restarts it.
+static RUNNING_DEV_BUILD: OnceLock<Option<super::dev_build::DevBuild>> = OnceLock::new();
 
 pub fn routes() -> Router<Server> {
     if let Ok(exe) = std::env::current_exe() {
         let _ = EXEC_PATH.set(exe.clone());
+        let _ = RUNNING_DEV_BUILD.set(super::dev_build::running_dev_build(&exe));
         cleanup_stale_binary_upgrade_artifacts(&exe, cfg!(windows));
     }
     let upgrade = Router::new()
@@ -605,7 +609,7 @@ impl NpmInstall {
     /// same location: npm to the same `--prefix`, bun to the same `BUN_INSTALL`, so a second npm or bun found on
     /// `PATH` cannot install somewhere else and leave this one as it is. The package manager is the one beside the
     /// install when there is one, because an autostart unit's `PATH` often lacks it. Program, arguments, environment.
-    fn command(&self, spec: &str) -> (PathBuf, Vec<String>, Vec<(String, String)>) {
+    pub(crate) fn command(&self, spec: &str) -> (PathBuf, Vec<String>, Vec<(String, String)>) {
         match self {
             NpmInstall::Npm { prefix } => {
                 let (bin, npm) = if cfg!(windows) {
@@ -641,9 +645,26 @@ impl NpmInstall {
         }
     }
 
+    /// `command(spec)` with `--force` before the spec: a dev build keeps its release's version, so to the package
+    /// manager that release is already installed (`ops/dev_build.rs` rollback).
+    pub(crate) fn command_forced(&self, spec: &str) -> (PathBuf, Vec<String>, Vec<(String, String)>) {
+        let (program, mut args, env) = self.command(spec);
+        let at = args.len() - 1;
+        args.insert(at, "--force".into());
+        (program, args, env)
+    }
+
     /// `command(spec)` as a person would type it into a shell (bun's `BUN_INSTALL` in front; npm's `PATH` left out).
     pub(crate) fn shown(&self, spec: &str) -> String {
-        let (program, args, env) = self.command(spec);
+        self.shown_command(self.command(spec))
+    }
+
+    /// `command_forced(spec)` as a person would type it.
+    pub(crate) fn shown_forced(&self, spec: &str) -> String {
+        self.shown_command(self.command_forced(spec))
+    }
+
+    fn shown_command(&self, (program, args, env): (PathBuf, Vec<String>, Vec<(String, String)>)) -> String {
         let prefix = match self {
             NpmInstall::Npm { .. } => Vec::new(),
             NpmInstall::Bun { .. } => env.iter().map(|(k, v)| format!("{k}={}", shell_word(v))).collect(),
@@ -715,7 +736,7 @@ fn this_npm_install(package: &str) -> Option<(NpmInstall, PathBuf)> {
 }
 
 /// The version in the platform package's `package.json` beside `exe`.
-fn installed_platform_version(exe: &Path) -> Option<String> {
+pub(crate) fn installed_platform_version(exe: &Path) -> Option<String> {
     let raw = fs::read(exe.parent()?.join("package.json")).ok()?;
     let manifest: Value = serde_json::from_slice(&raw).ok()?;
     manifest["version"].as_str().map(str::to_owned)
@@ -894,6 +915,8 @@ async fn status(State(s): State<Server>, Query(q): Query<HashMap<String, String>
         "availableVersion": available,
         "installMethod": this_npm_install(NPM_PACKAGE).map_or("binary", |(install, _)| install.method()),
         "channel": channel.as_str(),
+        // Set only on a build installed by `ppm upgrade --from-local`: which commit runs.
+        "devBuild": RUNNING_DEV_BUILD.get().cloned().flatten(),
     }))
 }
 
@@ -984,7 +1007,7 @@ pub(crate) fn locate_payload_root(extract_root: &Path, bin_name: &str) -> Result
     ))
 }
 
-fn remove_path_any_checked(path: &Path) -> Result<(), String> {
+pub(crate) fn remove_path_any_checked(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.is_dir() {

@@ -7,6 +7,7 @@ pub mod console_host_pipe;
 pub mod console_host_relay;
 pub mod console_host_status;
 pub mod debug_crash;
+pub mod dev_build;
 pub mod endpoint_file;
 pub mod memory_diagnostics;
 pub(crate) mod folder_users;
