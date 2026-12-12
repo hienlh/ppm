@@ -126,6 +126,11 @@ pub fn get(db: &Connection, args: &Value) -> Result<Value, String> {
         if let Some(u) = uncovered {
             out["elsewhere"] = json!(u.reason);
         }
+        if area == "accounts" {
+            // Read-only: each Claude account's limits as last read, Fable's own weekly limit and what a Fable reset
+            // gives back included, so the Assistant can say whether spending one is worth it.
+            out["claudeUsage"] = crate::accounts::claude_fable::accounts_usage(db);
+        }
         return Ok(out);
     }
     let mut areas: Vec<(String, i64, i64)> = vec![];
