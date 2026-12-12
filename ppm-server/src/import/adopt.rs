@@ -96,13 +96,59 @@ fn record_name(rust_db: &str) -> String {
 }
 
 /// Adopts TS's database in `home` for the ppm-rs database `rust_db` when this process runs in a TS folder
-/// (`storage::HomeKind::TsHome`); does nothing in a ppm-rs-only folder (`PPM_RS_HOME`). Cheap when there is nothing
-/// to do (two `stat`s), so every first open of a database calls it (`storage::open_at`).
+/// (`storage::HomeKind::TsHome`); does nothing in a ppm-rs-only folder (`PPM_RS_HOME`). Only `ppm start` and the
+/// supervisor it starts call this (ppm/262); everything else calls `refuse_unless_adopted`.
 pub fn adopt_if_needed(home: &Path, rust_db: &str) -> Result<Adopted> {
     if storage::home_kind() != storage::HomeKind::TsHome {
         return Ok(Adopted::Nothing);
     }
     adopt(home, rust_db, &|h| ts_still_running(h))
+}
+
+/// What a process other than `ppm start` and its supervisor answers when 0.27's data in `home` has not been moved
+/// yet (ppm/262): only those two import, so a stray command (a trial binary, a script, a shell with no `PPM_HOME`)
+/// never takes over the user's real folder.
+pub fn not_adopted_message(home: &Path) -> String {
+    format!(
+        "PPM 0.27's data in {} has not been moved to this version yet: run `ppm start` to move your 0.27 data. Nothing \
+         was changed.",
+        home.display()
+    )
+}
+
+/// Refuses, changing nothing on disk, when `home` holds 0.27's data not yet adopted for `rust_db` or an adoption
+/// still to finish. Every database open and every CLI command but `ppm start` calls this instead of
+/// `adopt_if_needed`. Does nothing outside a TS folder.
+pub fn refuse_unless_adopted(home: &Path, rust_db: &str) -> Result<()> {
+    if storage::home_kind() != storage::HomeKind::TsHome {
+        return Ok(());
+    }
+    refuse_in(home, rust_db)
+}
+
+/// `refuse_unless_adopted` for any folder (tests).
+pub(crate) fn refuse_in(home: &Path, rust_db: &str) -> Result<()> {
+    if adoption_pending(home, rust_db)? {
+        return Err(not_adopted_message(home).into());
+    }
+    Ok(())
+}
+
+/// Whether `adopt` would import or finish an import for `rust_db` in `home`, read without a lock and without
+/// touching a file. TS's database beside a finished ppm-rs one is the same refusal `adopt` gives.
+pub(crate) fn adoption_pending(home: &Path, rust_db: &str) -> Result<bool> {
+    let Some(ts_db) = ts_db_name_for(rust_db) else { return Ok(false) };
+    let unfinished = read_record(&home.join(record_name(rust_db)))?.is_some_and(|r| r.state != "done");
+    if unfinished {
+        return Ok(true);
+    }
+    if !exists(&home.join(&ts_db)) {
+        return Ok(false);
+    }
+    if exists(&home.join(rust_db)) {
+        return Err(both_present(home, rust_db, &ts_db).into());
+    }
+    Ok(true)
 }
 
 /// `adopt_if_needed` for any folder, with the "is 0.27 running" check passed in (tests).
@@ -635,6 +681,53 @@ mod tests {
             assert!(!names(h).iter().any(|n| n.contains(".importing-")), "{:?}", names(h));
             assert!(matches!(adopt(h, "ppm-rs.db", &not_running).unwrap(), Adopted::Nothing));
         }
+    }
+
+    /// ppm/262: anything but `ppm start` (a CLI command, any database open) in a folder 0.27's data has not left yet
+    /// refuses, says to run `ppm start`, and changes nothing on disk: no import, no empty database, no lock file.
+    #[test]
+    fn anything_but_ppm_start_refuses_an_unadopted_folder_and_changes_nothing() {
+        let home = ts_home(90);
+        let h = home.path();
+        let before = snapshot(h);
+        let before_names = names(h);
+        let err = refuse_in(h, "ppm-rs.db").unwrap_err().to_string();
+        assert!(err.contains("run `ppm start` to move your 0.27 data") && err.contains("Nothing was changed"), "{err}");
+        assert_eq!(snapshot(h), before, "every file byte for byte");
+        assert_eq!(names(h), before_names, "no ppm-rs.db, no lock, no backup");
+
+        // `ppm start` imports; after that nothing is refused.
+        assert!(matches!(adopt(h, "ppm-rs.db", &not_running).unwrap(), Adopted::Imported { .. }));
+        refuse_in(h, "ppm-rs.db").unwrap();
+        // A ppm-rs-only folder, or one with no 0.27 data, is never refused.
+        let empty = tempfile::tempdir().unwrap();
+        refuse_in(empty.path(), "ppm-rs.db").unwrap();
+    }
+
+    /// 0.27 still running blocks `ppm start`'s import and every other command alike, before anything is written.
+    #[test]
+    fn a_running_027_blocks_the_import_and_every_other_command() {
+        let home = ts_home(90);
+        let h = home.path();
+        let before = snapshot(h);
+        let running = |_: &Path| Some("PPM 0.27's server is still running (PID 42)".to_owned());
+        assert!(adopt(h, "ppm-rs.db", &running).unwrap_err().to_string().contains("PID 42"));
+        assert!(refuse_in(h, "ppm-rs.db").unwrap_err().to_string().contains("run `ppm start`"));
+        assert_eq!(snapshot(h), before);
+    }
+
+    /// An existing ppm-rs.db is never overwritten: beside TS's database both `ppm start` and every other command stop,
+    /// and its bytes are unchanged.
+    #[test]
+    fn an_existing_ppm_rs_db_is_never_overwritten() {
+        let home = ts_home(90);
+        let h = home.path();
+        fs::write(h.join("ppm-rs.db"), b"this build's own database").unwrap();
+        let before = snapshot(h);
+        assert!(adopt(h, "ppm-rs.db", &not_running).unwrap_err().to_string().contains("both ppm.db"));
+        assert!(refuse_in(h, "ppm-rs.db").unwrap_err().to_string().contains("both ppm.db"));
+        assert_eq!(fs::read(h.join("ppm-rs.db")).unwrap(), b"this build's own database");
+        assert_eq!(snapshot(h), before);
     }
 
     #[test]

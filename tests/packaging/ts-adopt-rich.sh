@@ -148,7 +148,9 @@ other = {k: v for k, v in (d.get("skipped") or {}).items() if k != "config_obsol
 if d.get("warnings") or other:
     sys.exit("warnings=%s skipped=%s" % (d.get("warnings"), d.get("skipped")))' || fail "$tag: import-snapshot reported problems"
 
-    # 4. This build adopts the folder.
+    # 4. This build adopts the folder: only `ppm start` does (ppm/262), and the server it starts is stopped again.
+    out=$(run_in "$home" "$bin" start -p "3${schema}8" 2>&1) || fail "$tag: ppm start failed: $out"
+    run_in "$home" "$bin" stop >/dev/null 2>&1 || true
     out=$(run_in "$home" "$bin" projects list --json 2>&1) || fail "$tag: ppm-rs projects list failed: $out"
     [ -f "$home/ppm-rs.db" ] && [ -f "$home/ppm.db.bak-v$schema-$date" ] || fail "$tag: not adopted ($(ls -a "$home" | tr '\n' ' '))"
     rs="$home/ppm-rs.db"

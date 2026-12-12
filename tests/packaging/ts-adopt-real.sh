@@ -3,8 +3,9 @@
 #
 # For each published TS schema — v0.26.52 (v88), v0.27.0-beta.4 (v89), v0.27.0 (v90) — in a scratch PPM_HOME:
 #   1. TS's own CLI creates its database and adds a project and a config value (no server runs);
-#   2. this build's CLI reads the projects, which adopts TS's database: the project is there, `ppm-rs.db` exists,
-#      `ppm.db` is now `ppm.db.bak-v<schema>-<date>`, byte for byte what TS left;
+#   2. this build's CLI refuses to read the projects and changes nothing (ppm/262); `ppm start` adopts TS's
+#      database: the project is there, `ppm-rs.db` exists, `ppm.db` is now `ppm.db.bak-v<schema>-<date>`, byte for
+#      byte what TS left;
 #   3. the way back (docs/upgrade-from-0.27.md): this build's database moved aside, the backup renamed back, and
 #      TS's CLI of the same version reads its project and config value again;
 #   4. the failed case: a database too old (schema forced to v87) is refused and nothing in the folder changes;
@@ -25,6 +26,15 @@ plain() { sed 's/\x1b\[[0-9;]*m//g; s/^port = //'; }
 
 # A clean environment: nothing of the caller's PPM (PPM_RS_HOME, PPM_PROFILE, an instance id) leaks in.
 run_in() { home=$1; shift; env -i HOME="$work/user" PATH="$PATH" PPM_HOME="$home" "$@"; }
+# Only `ppm start` moves 0.27's data in (ppm/262): any other command refuses and changes nothing. `start` imports
+# before it starts the server in the background, so the server is stopped again at once.
+adopt_by_start() {
+    a_home=$1; a_port=$2
+    a_out=$(run_in "$a_home" "$bin" start -p "$a_port" 2>&1); a_rc=$?
+    run_in "$a_home" "$bin" stop >/dev/null 2>&1 || true
+    echo "$a_out"
+    return $a_rc
+}
 
 for pair in v0.26.52:88 v0.27.0-beta.4:89 v0.27.0:90; do
     tag=${pair%%:*}
@@ -43,6 +53,12 @@ for pair in v0.26.52:88 v0.27.0-beta.4:89 v0.27.0:90; do
     [ "$got" = "$schema" ] || fail "$tag: TS built schema v$got, expected v$schema"
     before=$(cat "$home/ppm.db" | sha256sum)
 
+    listing=$(ls -a "$home" | tr '\n' ' ')
+    if out=$(run_in "$home" "$bin" projects list --json 2>&1); then fail "$tag: a CLI command ran before ppm start: $out"; fi
+    echo "$out" | grep -q 'run `ppm start`' || fail "$tag: the refusal does not say to run ppm start: $out"
+    [ "$(ls -a "$home" | tr '\n' ' ')" = "$listing" ] && [ "$(cat "$home/ppm.db" | sha256sum)" = "$before" ] \
+        || fail "$tag: a refused CLI command changed the folder: $(ls -a "$home" | tr '\n' ' ')"
+    out=$(adopt_by_start "$home" "3${schema}7") || fail "$tag: ppm start failed: $out"
     out=$(run_in "$home" "$bin" projects list --json 2>&1) || fail "$tag: ppm-rs projects list failed: $out"
     echo "$out" | grep -q "\"alpha-$schema\"" || fail "$tag: the project is not in ppm-rs: $out"
     [ -f "$home/ppm-rs.db" ] || fail "$tag: no ppm-rs.db"
@@ -70,7 +86,7 @@ cp "$work/home-90/.ppm/ppm.db" "$home/ppm.db"
 sqlite3 "$home/ppm.db" 'PRAGMA user_version=87'
 state() { (cd "$home" && ls -a | grep -v '\.adopt\.lock$' && cat ppm.db) | sha256sum; }
 before=$(state)
-if out=$(run_in "$home" "$bin" projects list --json 2>&1); then fail "a v87 database was accepted: $out"; fi
+if out=$(adopt_by_start "$home" 3877); then fail "a v87 database was accepted: $out"; fi
 echo "$out" | grep -q '0.26.52' || fail "the refusal does not say what to do: $out"
 [ "$(state)" = "$before" ] || fail "a refused import changed the folder: $(ls -a "$home" | tr '\n' ' ')"
 [ ! -e "$home/ppm-rs.db" ] || fail "a refused import left ppm-rs.db"
