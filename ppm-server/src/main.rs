@@ -564,6 +564,8 @@ async fn run() -> storage::Result<()> {
     speech::voice_chat_learning::start((*root).clone());
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
+    // Chats a manager handed work to that stopped where nothing will start them again: told to that manager.
+    tasks::child_alerts::start((*root).clone());
     // Deferred cards (a script schedule waiting to be allowed in PPM): armed again, overdue ones expire.
     collab::deferred_live::start(&root);
     specs::manager_hold::start((*root).clone());

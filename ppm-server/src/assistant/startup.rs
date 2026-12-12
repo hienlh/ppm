@@ -758,6 +758,21 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         now: Arc::new(now_ms),
         enabled: Some(Arc::new(enabled)),
     }));
+    // Memory waits that last, found by the chat alerts: one line each for the main session.
+    let news_source = super::memory_wait_news::source();
+    news_source.bind(Some({
+        let (ms, cs, weak) = (s.clone(), s.clone(), queue.downgrade());
+        super::memory_wait_news::Binding {
+            main_session: Arc::new(move || main_session(&ms)),
+            canon: Arc::new(move |id| cs.chats.assistant_canonical(id)),
+            on_news: Arc::new(move |id| {
+                if let Some(queue) = weak.upgrade() {
+                    queue.schedule(id);
+                }
+            }),
+        }
+    }));
+    queue.add_source(news_source);
     queue.add_source(CardWakeSource::new(s.clone()));
     // Late replies (`createLateReplySource`): a manager answering a message nobody waited for, news for the asker.
     let late = {
@@ -889,6 +904,7 @@ pub fn stop() {
         task.abort();
     }
     manager_signals::install(None);
+    super::memory_wait_news::source().bind(None);
     for task in started.mirror.lock().unwrap().drain(..) {
         task.abort();
     }

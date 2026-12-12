@@ -1,3 +1,4 @@
+pub(crate) mod child_alerts;
 mod config;
 mod decide;
 mod detail;
