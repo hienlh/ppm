@@ -1899,7 +1899,11 @@ export function useChat(
           imagePaths: opts?.imagePaths,
           replyTo: opts?.replyTo,
           ...(turnRefs ? { turnRefs } : {}),
+          // The task chips go with a queued message as with any other: the composer clears them on send.
+          ...(taskRefs ? { taskRefs } : {}),
           ...turnSettings(),
+          // What this device shows, read now: the Assistant reads it with the message whenever it joins.
+          ...(isAssistantProject(projectNameRef.current) ? { uiSummary: readUiSummary() } : {}),
         }));
         return;
       }
