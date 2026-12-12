@@ -28,8 +28,9 @@ use std::{
 pub(crate) const TTL_MS: i64 = 24 * 60 * 60_000;
 /// Deferred cards one chat may have waiting at once; one more is refused until one is answered.
 pub(crate) const MAX_PER_CHAT: usize = 3;
-/// Decided cards are kept this long, so a late press is told the card was already answered.
-const KEEP_DECIDED_MS: i64 = 7 * 24 * 60 * 60_000;
+/// Decided cards are kept this long, so a late press is told the card was already answered. A record younger than this
+/// is never cleared, which is how a cleared record is told from a lost one.
+pub(crate) const KEEP_DECIDED_MS: i64 = 7 * 24 * 60 * 60_000;
 /// Deferred card ids are UUIDs with this prefix, so a request id names its kind of card.
 pub(crate) const ID_PREFIX: &str = "deferred-";
 /// Broadcast on `/ws/global` when a chat's deferred cards change; the chat re-reads its list.
@@ -127,7 +128,9 @@ pub(crate) fn file_for(dir: &Path, db_file: &str) -> PathBuf {
 
 /// Where the records live.
 pub(crate) trait Store: Send + Sync {
-    fn load(&self) -> Vec<Record>;
+    /// Errs only when the records could not be read this time (a read error other than a missing file); a file read
+    /// whole that holds no usable list is not an error, its cards are gone.
+    fn load(&self) -> Result<Vec<Record>, String>;
     /// Errs when the records could not be written: a caller that must not go on unsaved stops.
     fn save(&self, records: &[Record]) -> Result<(), String>;
 }
@@ -138,8 +141,8 @@ pub(crate) trait Store: Send + Sync {
 pub(crate) struct MemoryStore(pub Mutex<Vec<Record>>);
 #[cfg(test)]
 impl Store for MemoryStore {
-    fn load(&self) -> Vec<Record> {
-        self.0.lock().unwrap().clone()
+    fn load(&self) -> Result<Vec<Record>, String> {
+        Ok(self.0.lock().unwrap().clone())
     }
     fn save(&self, records: &[Record]) -> Result<(), String> {
         *self.0.lock().unwrap() = records.to_vec();
@@ -147,8 +150,9 @@ impl Store for MemoryStore {
     }
 }
 
-/// Records in `path`. A file that cannot be read whole is set aside as `<file>.corrupt-<ms>` (never overwritten, so its
-/// cards can still be recovered by hand) and read as empty rather than failing a tool call. Writes go to a temp file that
+/// Records in `path`. A missing file is no cards. A file that is read but cannot be parsed whole is set aside as
+/// `<file>.corrupt-<ms>` (never overwritten, so its cards can still be recovered by hand) and read as empty rather than
+/// failing a tool call. A file that cannot be read at all is an error, and nothing is set aside. Writes go to a temp file that
 /// is flushed to disk before it replaces the old one, so a power cut leaves the old file or the new one, never an empty one.
 pub(crate) struct FileStore(pub PathBuf);
 impl FileStore {
@@ -162,24 +166,28 @@ impl FileStore {
     }
 }
 impl Store for FileStore {
-    fn load(&self) -> Vec<Record> {
-        let Ok(text) = std::fs::read_to_string(&self.0) else { return Vec::new() };
+    fn load(&self) -> Result<Vec<Record>, String> {
+        let text = match std::fs::read_to_string(&self.0) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("{} could not be read: {e}", self.0.display())),
+        };
         let parsed: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(e) => {
                 self.set_aside(&format!("unreadable ({e}), starting empty"), true);
-                return Vec::new();
+                return Ok(Vec::new());
             }
         };
         let Some(list) = parsed["records"].as_array() else {
             self.set_aside("holds no list of cards, starting empty", true);
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let records: Vec<Record> = list.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
         if records.len() < list.len() {
             self.set_aside(&format!("had {} unreadable card(s), which are dropped", list.len() - records.len()), false);
         }
-        records
+        Ok(records)
     }
     fn save(&self, records: &[Record]) -> Result<(), String> {
         let dir = self.0.parent().ok_or("no folder")?;
@@ -256,6 +264,9 @@ pub(crate) enum Answered {
 struct State {
     records: Vec<Record>,
     loaded: bool,
+    /// Why the records could not be read at load. Until the next start nothing is written over the file (it may still
+    /// hold every card), and no card is reported as gone.
+    unreadable: Option<String>,
     timers: HashMap<String, tokio::task::AbortHandle>,
     /// Cards being carried out: a second press while the first runs is refused.
     in_flight: HashSet<String>,
@@ -275,7 +286,13 @@ impl Deferred {
         let mut state = self.0.lock().unwrap();
         if !state.loaded {
             state.loaded = true;
-            state.records = env.store().load();
+            match env.store().load() {
+                Ok(records) => state.records = records,
+                Err(e) => {
+                    plog!(Warn, "deferred-approvals", "", "deferred cards not read, so none is closed or saved until the next start: {e}");
+                    state.unreadable = Some(e);
+                }
+            }
         }
         f(&mut state)
     }
@@ -284,7 +301,12 @@ impl Deferred {
     fn persist(state: &mut State, env: &dyn Env, strict: bool) -> Result<(), String> {
         let now = env.now();
         state.records.retain(|r| r.status == Status::Waiting || now - r.decided_at.unwrap_or(r.created_at) < KEEP_DECIDED_MS);
-        match env.store().save(&state.records) {
+        let saved = match &state.unreadable {
+            // Writing what this run holds would replace a file it could not read, and every card in it.
+            Some(why) => Err(format!("the cards file was not read ({why})")),
+            None => env.store().save(&state.records),
+        };
+        match saved {
             Err(e) if strict => Err(e),
             Err(e) => {
                 plog!(Warn, "deferred-approvals", "", "deferred cards not saved: {e}");
@@ -490,10 +512,14 @@ impl Deferred {
         }
     }
 
-    /// Whether the store knows card `id`, and whether it still waits: `None` once its record is gone (the file lost,
-    /// restored from a copy without it, or set aside as unreadable).
-    pub(crate) fn known(&self, env: &dyn Env, id: &str) -> Option<bool> {
-        self.with(env, |state| state.records.iter().find(|r| r.id == id).map(|r| r.status == Status::Waiting))
+    /// Whether the store knows card `id`, and whether it still waits: `Ok(None)` once its record is gone (cleared a week
+    /// after it was decided, the file lost, restored from a copy without it, or set aside as unparsable), `Err` when the
+    /// store could not be read, which says nothing about the card.
+    pub(crate) fn known(&self, env: &dyn Env, id: &str) -> Result<Option<bool>, String> {
+        self.with(env, |state| match &state.unreadable {
+            Some(why) => Err(why.clone()),
+            None => Ok(state.records.iter().find(|r| r.id == id).map(|r| r.status == Status::Waiting)),
+        })
     }
     /// The waiting card, or None once it no longer waits.
     #[cfg(test)]
@@ -725,7 +751,7 @@ mod tests {
         fail: Arc<std::sync::atomic::AtomicBool>,
     }
     impl Store for FailingExecuting {
-        fn load(&self) -> Vec<Record> {
+        fn load(&self) -> Result<Vec<Record>, String> {
             self.inner.load()
         }
         fn save(&self, records: &[Record]) -> Result<(), String> {
@@ -786,12 +812,66 @@ mod tests {
         assert_eq!(after.ran.load(Ordering::SeqCst), 0);
     }
 
+    /// Reads fail while `fail` is set; every write is counted.
+    struct Flaky {
+        inner: Arc<MemoryStore>,
+        fail: bool,
+        saves: Arc<AtomicUsize>,
+    }
+    impl Store for Flaky {
+        fn load(&self) -> Result<Vec<Record>, String> {
+            if self.fail { Err("Input/output error (os error 5)".into()) } else { self.inner.load() }
+        }
+        fn save(&self, records: &[Record]) -> Result<(), String> {
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            self.inner.save(records)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_that_cannot_be_read_calls_no_card_gone_and_is_not_written_over() {
+        let inner = Arc::new(MemoryStore::default());
+        let saves = Arc::new(AtomicUsize::new(0));
+        let first = Fake::new(Box::new(Flaky { inner: inner.clone(), fail: false, saves: saves.clone() }), T0);
+        let id = made(Deferred::default().propose(first.clone(), card("chat-1", "a")));
+
+        // The next start cannot read the file: no card is known either way, and nothing this run does replaces it.
+        let blind = Fake::new(Box::new(Flaky { inner: inner.clone(), fail: true, saves: saves.clone() }), T0 + 1_000);
+        let d = Deferred::default();
+        d.start(blind.clone());
+        assert!(d.known(blind.as_ref(), &id).unwrap_err().contains("os error 5"));
+        assert!(d.known(blind.as_ref(), "deferred-never-made").is_err());
+        let before = saves.load(Ordering::SeqCst);
+        made(d.propose(blind.clone(), card("chat-2", "b")));
+        assert_eq!(saves.load(Ordering::SeqCst), before, "a run that could not read the file never writes it");
+        assert_eq!(inner.load().unwrap().len(), 1);
+
+        // The start after that reads it again, and the card still waits.
+        let back = Fake::new(Box::new(Flaky { inner: inner.clone(), fail: false, saves }), T0 + 2_000);
+        let d = Deferred::default();
+        d.start(back.clone());
+        assert_eq!(d.known(back.as_ref(), &id), Ok(Some(true)));
+        assert_eq!(d.known(back.as_ref(), "deferred-never-made"), Ok(None));
+    }
+
+    #[test]
+    fn a_missing_file_is_no_cards_and_one_that_cannot_be_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(FileStore(dir.path().join("deferred-approvals.json")).load().unwrap().len(), 0);
+        // A folder where the file should be cannot be read (EISDIR): an error, and nothing is set aside.
+        let folder = dir.path().join("deferred-approvals.dev.json");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(FileStore(folder.clone()).load().is_err());
+        assert!(folder.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn an_unreadable_file_is_set_aside_and_read_as_empty() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("deferred-approvals.json");
         std::fs::write(&file, "{not json").unwrap();
-        assert!(FileStore(file.clone()).load().is_empty());
+        assert!(FileStore(file.clone()).load().unwrap().is_empty());
         assert!(!file.exists());
         let aside: Vec<_> = std::fs::read_dir(dir.path()).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert!(aside.iter().any(|n| n.starts_with("deferred-approvals.json.corrupt-")), "{aside:?}");
