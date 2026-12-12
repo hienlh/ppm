@@ -154,6 +154,20 @@ async function answer(what, path, body) {
   return json;
 }
 const words = "Ok và nhớ chắc chắn là rs phải có đủ tính năng mới nhất trên main ts rồi nha";
+/** The round under card `id` that keeps the user's `reply` (ppm/211), or undefined. */
+const roundOf = async (id, reply) =>
+  ((await call("GET", "/api/assistant/cards"))[1]?.data?.cards ?? []).find((c) => c.id === id)?.followUps?.find((r) => r.reply === reply);
+/** The reply is on the card as soon as it is sent, then the manager's answer fills that same round. */
+async function roundAnswered(id, reply, answer) {
+  const shown = await waitFor("the reply shown on the card", () => roundOf(id, reply), 15000);
+  assert.ok(["waiting", undefined].includes(shown.state), `a round just sent: ${JSON.stringify(shown)}`);
+  const done = await waitFor("its answer in the same round", async () => {
+    const r = await roundOf(id, reply);
+    return r && !r.state && r.text ? r : null;
+  }, 150000);
+  assert.equal(done.text, answer, JSON.stringify(done));
+  assert.ok(typeof done.id === "string" && done.id.length > 0, "the round names the reply it answers");
+}
 const reached = (text) => waitFor("the manager read: " + text.slice(0, 30), async () => (await requests()).some((r) => (r.prompt ?? "").includes(text) || r.newText.includes(text)), 150000);
 
 try {
@@ -173,7 +187,8 @@ try {
   await waitFor("manager running", async () => (await phase()) !== "idle", 20000);
   await answer("reply while busy", `/api/assistant/cards/${busy.id}/reply`, { text: words, deviceId: "dev-e2e", clientId: "tab-e2e-0001" });
   await reached(words);
-  console.log("PASS 3 the user's own words while the manager works");
+  await roundAnswered(busy.id, words, "long turn over");
+  console.log("PASS 3 the user's own words while the manager works, kept on the card with its answer");
 
   // 4. The same words while it is idle.
   await waitFor("manager idle again", async () => (await phase()) === "idle", 90000);
@@ -181,7 +196,8 @@ try {
   const again = words + " (lần 2)";
   await answer("reply while idle", `/api/assistant/cards/${idle.id}/reply`, { text: again, deviceId: "dev-e2e", clientId: "tab-e2e-0001" });
   await reached(again);
-  console.log("PASS 4 the user's own words while the manager is idle");
+  await roundAnswered(idle.id, again, "DONE");
+  console.log("PASS 4 the user's own words while the manager is idle, kept on the card with its answer");
 } catch (e) {
   await requests().then((r) => writeFileSync(join(out, "api-requests.json"), JSON.stringify(r, null, 1))).catch(() => {});
   throw e;

@@ -23,6 +23,10 @@ use super::{
     redact::redact_for_telegram,
     reply_quote::{quote_telegram_message, to_reply_reference, BotSource, TelegramQuote},
     send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
+    suggestion_parts::{
+        markup_task, suggestion_echo_html, suggestion_stale, without_button, PressService, SuggestionPress, SUGGESTION_OUT_OF_DATE,
+        SUGGESTION_SENT,
+    },
     task_actions::TelegramTasks,
     task_card_extras,
     task_common::{TaskOp, TaskPress},
@@ -82,6 +86,8 @@ pub enum Action {
     Task(TaskPress),
     /// A button on `/team` (the agent org chart deck).
     Team(TeamPress),
+    /// The next-message suggestion under an Assistant answer (`suggestion_button.rs`).
+    Suggestion(SuggestionPress),
 }
 
 /// The PPM Tasks pieces wired into the Telegram inbound router.
@@ -171,6 +177,8 @@ pub struct Inbound {
     /// Replies to the pinned card desk held while asking which card the user meant.
     held_replies: Option<DeskHeldReplies>,
     next_album_id: AtomicU64,
+    /// What a pressed next-message suggestion asks of the suggestion service.
+    suggestions: std::sync::OnceLock<Arc<dyn PressService>>,
 }
 
 enum ThroughDesk {
@@ -286,8 +294,14 @@ impl Inbound {
                 photo_sent_at: Mutex::default(),
                 held_replies,
                 next_album_id: AtomicU64::new(1),
+                suggestions: std::sync::OnceLock::new(),
             }
         })
+    }
+
+    /// The next-message suggestion service its buttons answer to; until set, a pressed suggestion is out of date.
+    pub fn set_suggestions(&self, service: Arc<dyn PressService>) {
+        let _ = self.suggestions.set(service);
     }
 
     // What the voice messages borrow from the router: its clock, its client and queue, its lanes and its delivery.
@@ -1471,12 +1485,15 @@ impl Inbound {
             let _ = client.answer_callback_query(id, Some(&toast)).await;
             return;
         }
+        if let Action::Suggestion(press) = &action {
+            return self.press_suggestion(chat, press, &group, cq).await;
+        }
         self.deps.codes.drop_group(&group);
         if let Some(message_id) = cq["message"]["message_id"].as_i64() {
             self.remove_buttons(chat, message_id);
         }
         match action {
-            Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) | Action::Task(_) | Action::Team(_) => {}
+            Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) | Action::Task(_) | Action::Team(_) | Action::Suggestion(_) => {}
             Action::VoiceEnable => {
                 let toast = match self.deps.voice.enable() {
                     Ok(()) => "Voice messages are on. Send the voice message again.",
@@ -1530,6 +1547,31 @@ impl Inbound {
                 }
             }
         }
+    }
+
+    /// The next-message suggestion under an answer: sent as if typed here, unless the chat moved on since it was offered.
+    /// Either way its button goes (only its row: the answer keeps any other).
+    async fn press_suggestion(&self, chat: &str, press: &SuggestionPress, group: &str, cq: &Value) {
+        let id = cq["id"].as_str().unwrap_or_default();
+        self.deps.codes.drop_group(group);
+        if let Some(message_id) = cq["message"]["message_id"].as_i64() {
+            let rest = without_button(cq["message"]["reply_markup"]["inline_keyboard"].as_array(), cq["data"].as_str());
+            self.deps.queue.enqueue(chat, markup_task(chat, message_id, rest, "remove suggestion button", true));
+        }
+        let service = self.suggestions.get().cloned();
+        let bound = self.deps.backend.bound(chat).map(|b| b.session_id);
+        let live = ports::get().and_then(|p| p.control.live_state(&press.session_id));
+        if suggestion_stale(press, bound.as_deref(), service.as_deref(), live.as_ref()) {
+            let _ = self.deps.client.answer_callback_query(id, Some(SUGGESTION_OUT_OF_DATE)).await;
+            return;
+        }
+        if let Some(service) = &service {
+            service.used(&press.suggestion_id);
+        }
+        let _ = self.deps.client.answer_callback_query(id, Some(SUGGESTION_SENT)).await;
+        // A typed message shows itself in the chat; a pressed one is said here, above the answer's draft.
+        self.reply(chat, suggestion_echo_html(&press.text), None);
+        self.deliver(chat, press.text.clone(), Vec::new(), None, Vec::new()).await;
     }
 
     fn remove_buttons(&self, chat: &str, message_id: i64) {

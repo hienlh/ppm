@@ -520,6 +520,38 @@ impl Chats {
         }
         None
     }
+    /// What next-message suggestions read of a live chat (TS `liveState` + `hasBackgroundWork` + `entry.liveMode`).
+    pub(crate) fn suggestion_live(&self, id: &str) -> Option<crate::suggestions::LiveFacts> {
+        for handle in &self.handles() {
+            let state = handle.state.lock().unwrap();
+            let preview = handle.preview.lock().unwrap();
+            if state["sessionId"] != id && preview.canonical.as_deref() != Some(id) {
+                continue;
+            }
+            return Some(crate::suggestions::LiveFacts {
+                running: state["phase"] != "idle",
+                card: !state["pendingApproval"].is_null(),
+                queued_cards: handle.cards.lock().unwrap().queued_count(),
+                turn_id: preview.turn_id.clone(),
+                provider_id: handle.provider.as_str().into(),
+                background_work: !preview.running_tasks.is_empty() || preview.background_followup_active || preview.shells.any_live(),
+                live_mode: preview.live_mode.clone().or_else(|| preview.cli_mode.map(str::to_owned)),
+            });
+        }
+        None
+    }
+    /// An event for every browser showing the chat, outside the turn's numbered replay (TS `broadcast`): a reconnecting
+    /// tab gets the current suggestion from its greeting instead.
+    pub(crate) fn publish_unbuffered(&self, id: &str, event: Value) {
+        for handle in self.handles() {
+            // One lock at a time, as `canonical_of` takes them.
+            let named = handle.state.lock().unwrap()["sessionId"] == id;
+            if named || handle.preview.lock().unwrap().canonical.as_deref() == Some(id) {
+                let _ = handle.events.send(event);
+                return;
+            }
+        }
+    }
     /// [`Self::live_card`] as card listeners see it, and since when it is on the screen (TS `liveState().cardShownAt`).
     pub(crate) fn live_card_since(&self,id:&str)->Option<(Value,Option<i64>)>{
         for handle in &self.handles(){
@@ -1774,10 +1806,10 @@ async fn reconnect_mcp_server(controller: Option<crate::claude::Controller>, nam
 }
 
 /// TS `claude-agent-sdk.ts` ("prompt_suggestion"): the CLI's guess at the next prompt (`promptSuggestions`), written
-/// after a turn's `result`, as the event `ws/chat.ts` broadcasts; a blank or missing one is none.
-fn prompt_suggestion_event(frame: &Value) -> Option<Value> {
+/// after a turn's `result`; a blank or missing one is none.
+fn prompt_suggestion_text(frame: &Value) -> Option<String> {
     let suggestion = crate::basic::appearance::js_trim(frame["suggestion"].as_str()?);
-    (!suggestion.is_empty()).then(|| json!({"type":"prompt_suggestion","suggestion":suggestion}))
+    (!suggestion.is_empty()).then(|| suggestion.to_owned())
 }
 
 /// Extracts `msg.status ?? msg.patch?.status` matching `claude-agent-sdk.ts:2218`.
@@ -2080,6 +2112,63 @@ fn retry_frame(frame: &Value) -> Value {
         fields.remove("priority");
     }
     frame
+}
+
+/// What a CLI restarted for a retry is sent (TS `buildRetryMsg`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryPrompt {
+    /// The prompt again: the turn it opened has written nothing yet.
+    Again,
+    /// "Continue from where you left off.": the turn has output, or the CLI opened it by itself.
+    Nudge,
+    /// No turn was running: the new CLI waits for the next real message.
+    Nothing,
+}
+
+/// `progressed`: the turn already has output in the transcript. `cli_opened`: the running turn is one the CLI opened by
+/// itself for a task notification, with no message of PPM's waiting on it. `no_turn`: the turn had ended, and nothing
+/// PPM pushed waits to open another.
+fn retry_prompt(progressed: bool, cli_opened: bool, no_turn: bool) -> RetryPrompt {
+    if progressed || cli_opened {
+        RetryPrompt::Nudge
+    } else if no_turn {
+        RetryPrompt::Nothing
+    } else {
+        RetryPrompt::Again
+    }
+}
+
+/// The error a release shows when it cut a turn that was still running (TS `announceReleasedMidTurn`).
+fn released_mid_turn_message(reason: &str) -> String {
+    format!("PPM stopped this chat's Claude process ({reason}) while a turn was still running, so that turn did not finish.\nSend a message to continue.")
+}
+
+#[cfg(test)]
+mod retry_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_the_cli_opened_is_resumed_with_the_nudge_never_the_older_message() {
+        // ppm/237: a 401 in the turn a task notification opened re-sent the answered message as a new instruction.
+        assert_eq!(retry_prompt(false, true, false), RetryPrompt::Nudge);
+        assert_eq!(retry_prompt(true, false, false), RetryPrompt::Nudge);
+        assert_eq!(retry_prompt(false, false, false), RetryPrompt::Again);
+    }
+
+    #[test]
+    fn a_retry_with_no_turn_running_sends_nothing() {
+        assert_eq!(retry_prompt(false, false, true), RetryPrompt::Nothing);
+        // Output already in the transcript still gets the nudge, whatever else holds.
+        assert_eq!(retry_prompt(true, false, true), RetryPrompt::Nudge);
+    }
+
+    #[test]
+    fn a_release_that_cuts_a_turn_says_why_and_how_to_go_on() {
+        assert_eq!(
+            released_mid_turn_message("set_model"),
+            "PPM stopped this chat's Claude process (set_model) while a turn was still running, so that turn did not finish.\nSend a message to continue."
+        );
+    }
 }
 
 /// TS's answer to a `queue_take_back` it cannot honour: no such entry, or the AI started reading it.
@@ -4089,6 +4178,8 @@ impl Drop for DeviceRegistration{
 async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Provider, assistant: bool) {
     // The session's "AI-approved" marks (`aiApprovedMarks`); none when the trace cannot be read.
     let session = initial["sessionId"].as_str().unwrap_or_default().to_owned();
+    // The next-message suggestion on screen, only while the chat is idle (`suggestionForGreeting`).
+    initial["suggestion"] = server.suggestions.greeting(&server.chats.canonical_of(&session), initial["phase"] == "idle");
     let home = server.home.clone();
     let marks = tokio::task::spawn_blocking(move || crate::session_trace::ai_approved_marks(&home, &session).map_err(|e| (session, e))).await;
     initial["aiApproved"] = match marks {
@@ -4471,7 +4562,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             enrich_initial_state(&server,&mut state,h.provider,assistant).await;
                             add_effort_status(&server,&h,&mut state).await;
                             let mut reply=json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
-                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","aiApproved","turnBindings","boundPermissionMode"]{
+                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","suggestion","aiApproved","turnBindings","boundPermissionMode"]{
                                 if let Some(value)=state.get(key){reply[key]=value.clone();}
                             }
                             if reply["phase"]!="idle"{reply["turnStop"]=Value::Null;}
@@ -4559,6 +4650,11 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 };
                                 let _=h2.events.send(super::live_tasks::frame(&session2,&tasks));
                             });
+                            continue;
+                        }
+                        Some("suggestion_feedback")=>{
+                            // What became of a next-message suggestion, for the back-off; nothing for the provider.
+                            if let (Some(id),Some(action))=(v["id"].as_str(),v["action"].as_str()){server.suggestions.feedback(id,action);}
                             continue;
                         }
                         Some("set_permission_mode")=>{
@@ -4993,6 +5089,14 @@ impl Turn {
                 session_id,project_name:self.project.clone(),text,origin:lifecycle_origin,trace_origin,
                 image_count:msg["images"].as_array().map_or(0,Vec::len),
             });
+        }
+    }
+    /// Claude's own next-message suggestion (opt-in, TS `nativeSuggestion`): not turn content, and only the suggestion
+    /// service decides whether anyone sees it, so it is never sent to the browser as it came.
+    fn native_suggestion(&self, frame: &Value) {
+        if let Some(text) = prompt_suggestion_text(frame) {
+            let session_id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+            self.server.suggestions.native(&session_id, &text);
         }
     }
     /// An extension message's wall-clock budget: its deadline and length (`timeoutMs`, 30 min by default).
@@ -6038,7 +6142,7 @@ impl Turn {
         let claude_env = super::claude_spawn::child_env(&self.server, &self.project);
         // What else the CLI is started with: its environment, what its MCP config files hold and its handshake. The hooks are the
         // same in every mode: each handler asks the mode the CLI is in per call, which can change while it runs.
-        let hooks_init = crate::basic::file_changes::capture::hooks();
+        let hooks_init = super::claude_spawn::chat_init(&ai);
         let print_of=|args:&[String]|{
             let refs:Vec<&str>=args.iter().map(String::as_str).collect();
             let print_args=fingerprint_args(&refs,&limit,&provider_limit);
@@ -6406,9 +6510,18 @@ impl Turn {
                     notification_turn=false;
                     // Once an assistant message is in the transcript, sending the prompt again would
                     // start the turn over, so the CLI is asked to carry on instead.
-                    if host_turns{super::prompt_turn_binder::forget(&self.id);if !progressed{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&last_frame),Some(&last_client));}}
-                    if progressed {conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?;}
-                    else {conn.send(&retry_frame(&last_frame)).await?;}
+                    // A turn the CLI opened by itself (a background task's notification) is resumed with the nudge: its
+                    // prompt is already in the transcript the new CLI loads, while `last_frame` is an older message whose
+                    // turn ended long ago, and sending it again runs a stale instruction as a new one (ppm/237). With no
+                    // turn running at all (a background agent's request refused after the turn ended) nothing is sent:
+                    // a nudge would open a turn nobody asked for, and the new CLI waits for the next real message.
+                    let retry=retry_prompt(progressed,notification_turn&&steered.is_empty(),ended&&steered.is_empty());
+                    if host_turns{super::prompt_turn_binder::forget(&self.id);if retry==RetryPrompt::Again{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&last_frame),Some(&last_client));}}
+                    match retry{
+                        RetryPrompt::Nudge=>conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?,
+                        RetryPrompt::Again=>conn.send(&retry_frame(&last_frame)).await?,
+                        RetryPrompt::Nothing=>{}
+                    }
                     // Follow-ups pushed into the old CLI open no turn in the new one: the latest was sent
                     // again above (or, after output, nothing was), and its turn is the one now running.
                     if let Some((next_id,next))=steered.pop_back(){
@@ -6468,6 +6581,18 @@ impl Turn {
                     // work with it, the follow-up unanswered; the next message starts a new CLI.
                     Some("release_idle") if ended || self.preview.lock().unwrap().background_followup_active=>{
                         if conn.through_host(){super::prompt_turn_binder::forget(&self.id);}
+                        // Not `ended`: the CLI is running the turn it opened for a task notification. That turn ends
+                        // here as failed, with an error the chat shows and the trace keeps, so a tab opened later and
+                        // the chat's listeners (its manager, Telegram) hear it; it used to vanish without a word (ppm/237).
+                        let cut_turn=!ended;
+                        if cut_turn{
+                            let reason=v["reason"].as_str().unwrap_or("release_idle");
+                            log_warn!("chat","session={} released subprocess ({reason}) mid-turn",self.id);
+                            let message=released_mid_turn_message(reason);
+                            self.last_error=Some(message.clone());
+                            self.emit(json!({"type":"error","message":message}));
+                            self.record_provider_stop(&message,None).await?;
+                        }
                         conn.cancel().await?;
                         {
                             let mut p=self.preview.lock().unwrap();
@@ -6476,6 +6601,10 @@ impl Turn {
                         }
                         if let Some(spy) = nested_spy.as_mut() {
                             for child in spy.stop_all() { self.emit(child); }
+                        }
+                        if cut_turn{
+                            let session=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
+                            self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":"error_during_execution"}));
                         }
                         return Ok(());
                     }
@@ -7487,10 +7616,8 @@ impl Turn {
                         },_=>{}
                     }}},
                     // Arrives after the turn's `result`: read here while a background task keeps the loop going, and
-                    // from the parked CLI otherwise (`next_idle_command`). Shown, never a turn.
-                    Some("prompt_suggestion")=>{
-                        if let Some(ev)=prompt_suggestion_event(&f){self.emit(ev);}
-                    }
+                    // from the parked CLI otherwise (`next_idle_command`). Never a turn.
+                    Some("prompt_suggestion")=>self.native_suggestion(&f),
                     Some("result")=>{
                         // TS (`claude-agent-sdk.ts`, "ignoring empty task-notification result"): a CLI closes a
                         // background delivery that ran no turn with a result of its own, above all the orphaned tasks a
@@ -7979,9 +8106,7 @@ impl Turn {
                     Idle::Gone(why) => self.release_warm_claude(why, false),
                     Idle::Tick => self.check_warm_claude(),
                     Idle::Frame(frame) => {
-                        if let Some(ev) = prompt_suggestion_event(&frame) {
-                            self.emit(ev);
-                        }
+                        self.native_suggestion(&frame);
                         self.check_warm_claude();
                     }
                 }

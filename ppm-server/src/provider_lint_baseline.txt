@@ -4,7 +4,7 @@ assistant/chat_control.rs|bool-to-provider|deliver_user_words|1|ppm/70: route th
 assistant/chat_control.rs|provider-two-way-compare|send_user_message|1|ppm/70: route through basic::sessions::row_provider
 assistant/chat_control.rs|provider-two-way-compare|send_wake|1|ppm/70: route through basic::sessions::row_provider
 assistant/chat_control.rs|sql-marker-exists|deliver_user_words|1|ppm/70: route through basic::sessions::row_provider
-assistant/forward_blocks.rs|claude-default-fallback|encode_digest_ask_blocks|1|ppm/70: route through basic::sessions::row_provider
+assistant/forward_blocks.rs|claude-default-fallback|with_from_assistant_block|1|ppm/70: route through basic::sessions::row_provider
 assistant/hub_tools.rs|bool-to-provider|recorded_meta_in_db|1|ppm/70: route through basic::sessions::row_provider
 assistant/hub_tools.rs|sql-marker-left-join-null-test|recorded_meta_in_db|1|ppm/70: route through basic::sessions::row_provider
 assistant/managers.rs|sql-marker-left-join-null-test|check_assign_in_db|1|ppm/70: route through basic::sessions::row_provider

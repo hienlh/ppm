@@ -258,7 +258,7 @@ async fn waiting(State(s): State<Server>) -> Reply {
     api::db(s,|db|Ok(api::ok(waiting_counts(db)?))).await
 }
 fn waiting_counts(db:&Connection)->Result<Value,Failure>{
-        let mut stmt=db.prepare("SELECT coalesce(p.name, json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.projectName')), count(*) FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget') GROUP BY 1")?;
+        let mut stmt=db.prepare(&crate::chat::remembered_approvals::key_join("SELECT coalesce(p.name, json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.projectName')), count(*) FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget') GROUP BY 1"))?;
         let mut by_project=serde_json::Map::new();
         let mut total=0;
         for row in stmt.query_map([],|r| Ok((r.get::<_,Option<String>>(0)?,r.get::<_,i64>(1)?)))? {

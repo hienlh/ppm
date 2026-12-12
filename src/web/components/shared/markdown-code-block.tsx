@@ -7,6 +7,7 @@ import { highlightToHtml, highlightSync, getActiveShikiTheme } from "@/theme/ada
 import { copyToClipboard } from "@/lib/clipboard";
 import { runInTerminal } from "@/lib/run-in-terminal";
 import { isShellCodeBlock } from "@/lib/shell-block-detect";
+import { sendToTerminalShown } from "@/lib/code-block-send-to-terminal";
 import { CodeBlockRunOutput, useCodeBlockRun } from "./code-block-run-output";
 
 /**
@@ -86,6 +87,8 @@ export function MdPre({ children, node, ...rest }: any) {
 
   const isBash = isShellCodeBlock(lang, text);
   const canRun = !minimalMode && isBash && !!projectName && !assistantContent && !isStreaming;
+  // Types the command without running it, as TS main does, streaming or not.
+  const canSend = sendToTerminalShown({ lang, text, minimalMode, projectName, assistantContent: !!assistantContent });
 
   // Highlight once the block is done streaming; render raw code until then to
   // avoid re-highlighting on every token (and Shiki being async).
@@ -103,6 +106,9 @@ export function MdPre({ children, node, ...rest }: any) {
       {codeActions && (
         <div className="code-actions absolute top-1 right-1 flex gap-1">
           <ActionBtn title="Copy" icon={<CopyIcon />} activeIcon={<CheckIcon />} onClick={() => void copyToClipboard(text)} />
+          {canSend && (
+            <ActionBtn title="Send to terminal" icon={<SendToTerminalIcon />} onClick={() => runInTerminal(text, projectName)} />
+          )}
           {canRun && (
             <>
               <ActionBtn title="Run (output below)" icon={<PlayIcon />} onClick={() => void blockRun.run(text)} />
@@ -241,6 +247,13 @@ const CheckIcon = () => (
 const PlayIcon = () => (
   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <polygon points="6 4 20 12 6 20 6 4" />
+  </svg>
+);
+
+/** A prompt with a cursor: typed, not run (Run in terminal has the plain prompt). */
+const SendToTerminalIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <polyline points="4 17 10 11 4 5" /><line x1="14" y1="7" x2="14" y2="19" />
   </svg>
 );
 

@@ -18,6 +18,8 @@ tower-http = { version = "0.6", features = ["fs"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tempfile = "3"
 base64 = "0.22"
+# Ogg/Opus voice notes decoded in-process: pure Rust, no C and no ffmpeg on the host.
+opus-pure = "0.2.6"
 ignore = "0.4"
 globset = "0.4"
 ppm-walk = { path = "../ppm-walk" }

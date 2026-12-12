@@ -1171,7 +1171,7 @@ fn assistant_settings(db: &Connection) -> rusqlite::Result<Value> {
 }
 
 fn cards_where(db: &Connection, clause: &str) -> rusqlite::Result<Vec<Value>> {
-    let mut stmt = db.prepare(&format!("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE {clause}"))?;
+    let mut stmt = db.prepare(&crate::chat::remembered_approvals::key_join(&format!("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE {clause}")))?;
     let rows = stmt.query_map([], crate::assistant::cards::render)?.collect();
     rows
 }

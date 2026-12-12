@@ -61,6 +61,24 @@ pub(crate) fn redact_secrets_only(text: &str) -> String {
     out
 }
 
+/// Whether any secret rule (`SECRET_RULES.shaped` + `.named`) matches `text`, the cookie rule only where its lookahead
+/// holds: a check that tells text holding a key from text that holds none.
+pub(crate) fn has_secret(text: &str) -> bool {
+    SHAPED.iter().chain(NAMED.iter()).any(|rule| {
+        rule.captures_iter(text).any(|c| {
+            !rule.as_str().contains("cookie") || COOKIE_LOOK.is_match(c.get(2).map(|m| m.as_str()).unwrap_or(""))
+        })
+    })
+}
+
+/// Secrets, home paths and emails taken out, chat ids left as they are (TS `redactLogText(text, { home: true, email: true,
+/// chats: false, projects: [] })`).
+pub(crate) fn redact_log_text_keep_chats(text: &str) -> String {
+    let out = redact_secrets_only(text);
+    let out = HOME.replace_all(&out, "~").into_owned();
+    EMAIL.replace_all(&out, "<email>").into_owned()
+}
+
 pub fn redact_log_text(text: &str) -> String {
     let mut out = redact_secrets_only(text);
     out = HOME.replace_all(&out, "~").into_owned();

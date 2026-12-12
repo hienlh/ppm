@@ -276,8 +276,10 @@ pub struct Speech {
 /// One whisper-cli at a time: two at once would each load the model and fight for the same cores.
 pub(crate) static WHISPER_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
 
+/// A program on `PATH`, as a shell finds it: on Windows that is `ffmpeg.exe` for `ffmpeg` (`PATHEXT`). Joining the
+/// bare name found nothing there, so every Telegram voice note was refused as "needs ffmpeg" on a host that had it.
 fn which(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file()))
+    crate::media_h264::which_in_path(name, None).map(PathBuf::from)
 }
 
 impl Speech {
@@ -344,6 +346,14 @@ impl Speech {
     pub async fn to_wav(&self, audio: &[u8]) -> Result<Vec<u8>, VoiceError> {
         if is_wav(audio) {
             return Ok(audio.to_vec());
+        }
+        // A Telegram voice note (Ogg/Opus) is decoded in-process, so voice needs no ffmpeg on the host.
+        if crate::speech::ogg_opus::is_ogg_opus(audio) {
+            let audio = audio.to_vec();
+            return tokio::task::spawn_blocking(move || crate::speech::ogg_opus::to_wav(&audio, DECODE_LIMIT_SEC as u64))
+                .await
+                .map_err(|e| err("unreadable_audio", e.to_string()))?
+                .map_err(|e| err("unreadable_audio", format!("This voice note could not be read: {e}")));
         }
         let Some(ffmpeg) = self.ffmpeg_binary() else {
             return Err(err("ffmpeg_missing", "Reading this audio needs ffmpeg on the PPM host (a WAV recording does not)"));

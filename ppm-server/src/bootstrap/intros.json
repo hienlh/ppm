@@ -161,5 +161,14 @@
     ],
     "since": "2026-12",
     "recommended": "on"
+  },
+  {
+    "id": "next-message-suggestions-2026-12",
+    "title": "Suggested next message",
+    "body": "After an answer to something you typed, PPM suggests what you will probably send next: grey text in the message box that Tab or → puts in (it never sends on its own), a chip on a phone, a button on the PPM Assistant's Telegram. Each suggestion is one short Claude Haiku call on your account, capped at $0.50 a day; the cap and the model are in Settings → AI Provider.",
+    "tools": [],
+    "setting": "next_message_suggestions",
+    "since": "2026-12",
+    "recommended": "off"
   }
 ]
