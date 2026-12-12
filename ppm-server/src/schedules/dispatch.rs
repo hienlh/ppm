@@ -58,6 +58,8 @@ struct Flight {
     phase: Phase,
     run_id: Option<i64>,
     opened: bool,
+    /// The turn the message opened (`turn_started`'s id), kept on the run so the Schedules window opens it there.
+    turn_id: Option<String>,
     worked: bool,
     early_end: Option<End>,
     check: Option<AbortHandle>,
@@ -293,7 +295,7 @@ pub async fn pump(s: &Server, asked: String) {
         if g.flights.contains_key(&session) {
             return;
         }
-        g.flights.insert(session.clone(), Flight { schedule: schedule.clone(), chat: chat.clone(), client: client.clone(), phase: Phase::Sending, run_id: None, opened: false, worked: false, early_end: None, check: None, idle_checks: 0 });
+        g.flights.insert(session.clone(), Flight { schedule: schedule.clone(), chat: chat.clone(), client: client.clone(), phase: Phase::Sending, run_id: None, opened: false, turn_id: None, worked: false, early_end: None, check: None, idle_checks: 0 });
     }
     let reference = run_block::reference(&schedule, now_ms());
     let text = run_block::neutralize_ppm_tags(schedule["prompt"].as_str().unwrap_or(""));
@@ -369,7 +371,7 @@ fn ensure_watcher(s: &Server, session: &str, chat: &DeliveryChat) {
                         }
                     }
                 }
-                Some("turn_started") => on_turn_started(&s, &session, event["clientMessageId"].as_str()).await,
+                Some("turn_started") => on_turn_started(&s, &session, event["clientMessageId"].as_str(), event["turnId"].as_str()).await,
                 Some("text") | Some("tool_use") => {
                     let shows = event["type"] == "tool_use" || event["content"].as_str().is_some_and(|c| !c.trim().is_empty());
                     if shows {
@@ -417,17 +419,29 @@ fn ensure_watcher(s: &Server, session: &str, chat: &DeliveryChat) {
     });
 }
 
-async fn on_turn_started(s: &Server, session: &str, client: Option<&str>) {
-    let begin_now = {
+async fn on_turn_started(s: &Server, session: &str, client: Option<&str>, turn_id: Option<&str>) {
+    let (begin_now, record) = {
         let mut g = s.schedules.dispatch().0.lock().unwrap();
         match (g.flights.get_mut(session), client) {
             (Some(f), Some(c)) if f.client == c => {
                 f.opened = true;
-                f.phase == Phase::Queued
+                let mut record = None;
+                if let Some(t) = turn_id.filter(|t| !t.is_empty() && f.turn_id.is_none()) {
+                    f.turn_id = Some(t.to_owned());
+                    // The run may already be recorded: a message the chat took at once starts before its turn is named.
+                    record = f.run_id.map(|run| (run, t.to_owned()));
+                }
+                (f.phase == Phase::Queued, record)
             }
-            _ => false,
+            _ => (false, None),
         }
     };
+    if let Some((run, turn)) = record {
+        if let Err(e) = api::db(s.clone(), move |db| Ok(store::set_run_turn(db, run, &turn)?)).await {
+            log_warn!("scheduler", "could not record the turn of run {run}: {}", e.1);
+        }
+        announce(s);
+    }
     if begin_now {
         begin(s, session).await;
     }
@@ -570,6 +584,7 @@ async fn begin(s: &Server, session: &str) {
     watch(s, session, FLIGHT_CHECK);
     let _ = recurring;
     let (id, sid) = (schedule["id"].as_i64().unwrap_or(0), session.to_owned());
+    let turn = s.schedules.dispatch().0.lock().unwrap().flights.get(session).and_then(|f| f.turn_id.clone());
     // Read again: the schedule may have been edited or deleted while its message went in.
     let run_id = q(s, move |db| {
         let Some(current) = store::get(db, id)? else { return Ok(None) };
@@ -577,7 +592,11 @@ async fn begin(s: &Server, session: &str) {
             db.execute("UPDATE schedules SET pending_since=NULL, updated_at=datetime('now') WHERE id=?", [id])?;
         }
         db.execute("UPDATE schedules SET last_run_at=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![store::iso_now(), id])?;
-        Ok(Some(store::insert_run(db, id, Some(&sid), "running")?))
+        let run = store::insert_run(db, id, Some(&sid), "running")?;
+        if let Some(turn) = turn.as_deref() {
+            store::set_run_turn(db, run, turn)?;
+        }
+        Ok(Some(run))
     })
     .await
     .flatten();
@@ -907,6 +926,7 @@ mod tests {
                     phase: Phase::Started,
                     run_id: Some(7),
                     opened: true,
+                    turn_id: None,
                     worked: false,
                     early_end: None,
                     check: None,

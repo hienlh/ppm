@@ -211,6 +211,10 @@ pub fn overviews(db: &Connection, home: &Path, live: &Live, rows: Vec<Value>) ->
         }
         if let Some(owner) = row["created_by_session_id"].as_str().filter(|o| !o.is_empty()) {
             v.insert("owner_title".into(), json!(title(owner)));
+            // An owner may be a Codex chat of a schedule saved under the default provider, or the Assistant chat that
+            // proposed it: either opens wrongly as the schedule's own provider in the schedule's project.
+            v.insert("owner_provider_id".into(), json!(owner_provider(db, owner)));
+            v.insert("owner_is_assistant".into(), json!(owner_is_assistant(db, owner)));
         }
         let key = folder_key(row["project_path"].as_str().unwrap_or(""));
         let project = projects.iter().find(|(_, p)| folder_key(p) == key).map(|(n, _)| n.clone());
@@ -275,11 +279,26 @@ pub fn resolve_project(db: &Connection, name_or_path: &str) -> Option<(String, S
 pub fn plain_view(db: &Connection, home: &Path, live: &Live, row: Value) -> rusqlite::Result<Value> {
     let mut v = overviews(db, home, live, vec![row])?.remove(0);
     if let Some(o) = v.as_object_mut() {
-        for k in ["last_run", "project_name", "effective_permission_mode", "next_fires", "task", "target_title", "owner_title"] {
+        for k in ["last_run", "project_name", "effective_permission_mode", "next_fires", "task", "target_title", "owner_title", "owner_provider_id", "owner_is_assistant"] {
             o.remove(k);
         }
     }
     Ok(v)
+}
+
+/// The owning chat's provider (`getSessionProvider`).
+fn owner_provider(db: &Connection, owner: &str) -> &'static str {
+    crate::basic::sessions::row_provider(db, owner)
+}
+
+/// The owning chat is a PPM Assistant chat, which opens in the Assistant rather than in a project (`isAssistantSession`).
+fn owner_is_assistant(db: &Connection, owner: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1)",
+        [owner],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -301,6 +320,24 @@ mod tests {
     fn effective(db: &Connection, chats: Option<HashMap<String, ChatTargetState>>, row: &Value) -> Value {
         let live = Live { chats, ..Default::default() };
         Modes::new(db, &live).effective(row)
+    }
+
+    /// `schedules-overview.ts` (TS f383e6933): the owner chat's provider and whether it is the Assistant's, so the
+    /// Schedules window opens it where it lives; and a run keeps the turn it opened (`schedule_runs.turn_id`).
+    #[test]
+    fn the_owner_chat_is_named_by_provider_and_a_run_keeps_its_turn() {
+        let (_dir, db) = db();
+        assert_eq!(owner_provider(&db, "c1"), "claude");
+        assert!(!owner_is_assistant(&db, "c1"));
+        db.execute("INSERT INTO assistant_sessions(id,provider,title,created) VALUES('as1','claude','PPM Assistant','2026-12-02')", []).unwrap();
+        assert!(owner_is_assistant(&db, "as1"));
+
+        db.execute("INSERT INTO schedules(name,kind,cron_expr,project_path,provider_id,prompt) VALUES('s','session','0 * * * *','/tmp/demo','claude','hi')", []).unwrap();
+        let id = db.last_insert_rowid();
+        let run = store::insert_run(&db, id, Some("c1"), "running").unwrap();
+        assert!(store::runs(&db, id, 5).unwrap()[0]["turn_id"].is_null(), "older runs keep no turn");
+        store::set_run_turn(&db, run, "turn-7").unwrap();
+        assert_eq!(store::runs(&db, id, 5).unwrap()[0]["turn_id"], "turn-7");
     }
 
     #[test]

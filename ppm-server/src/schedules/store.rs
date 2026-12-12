@@ -45,6 +45,12 @@ pub fn insert_run(db: &Connection, schedule: i64, session: Option<&str>, status:
     Ok(db.last_insert_rowid())
 }
 
+/// The provider named the turn a run opened (`recordRunTurn`): the Schedules window opens the run there.
+pub fn set_run_turn(db: &Connection, run: i64, turn_id: &str) -> rusqlite::Result<()> {
+    db.execute("UPDATE schedule_runs SET turn_id=? WHERE id=?", rusqlite::params![turn_id, run])?;
+    Ok(())
+}
+
 /// One run of one schedule: `None` when the run is not there or belongs to another schedule.
 pub fn run_of(db: &Connection, schedule: i64, run: i64) -> rusqlite::Result<Option<Value>> {
     db.query_row("SELECT * FROM schedule_runs WHERE id=? AND schedule_id=?", rusqlite::params![run, schedule], row_json).optional()

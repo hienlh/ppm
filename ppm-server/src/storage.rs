@@ -516,6 +516,11 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     }
     db.execute_batch(include_str!("group_chat/schema.sql"))?;
     db.execute_batch(include_str!("schedules/schema.sql"))?;
+    // Which turn of its chat a schedule run was (`turn_started`'s id), so the Schedules window can open the run where
+    // it is in the chat. Older runs keep NULL and open the chat at its end.
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('schedule_runs') WHERE name='turn_id')", [], |r| r.get::<_, bool>(0))? {
+        db.execute("ALTER TABLE schedule_runs ADD COLUMN turn_id TEXT", [])?;
+    }
     // TS `setSessionThinking` upserts for any id, with no chat row required: the first build of this table
     // referenced `chat_sessions`, so a database created then is rebuilt without that reference (ppm/31).
     if db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('chat_thinking_budgets'))", [], |r| r.get::<_, bool>(0))? {
