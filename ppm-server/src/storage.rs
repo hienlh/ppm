@@ -586,7 +586,7 @@ pub(crate) fn normalize_project_keys(db: &Connection) -> rusqlite::Result<usize>
     normalize_project_keys_for(db, cfg!(windows))
 }
 
-fn normalize_project_keys_for(db: &Connection, windows: bool) -> rusqlite::Result<usize> {
+pub(crate) fn normalize_project_keys_for(db: &Connection, windows: bool) -> rusqlite::Result<usize> {
     if !windows {
         return Ok(0);
     }
