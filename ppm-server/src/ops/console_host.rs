@@ -1,17 +1,13 @@
-//! Linux/non-Windows `/api/console-host/*` routes matching TS `76b70b9d1`
-//! (`src/server/routes/console-host.ts`, `console-host-status.ts`, `console-host-path-stats.ts`,
-//! `console-host-files.ts`).
-//!
-//! On non-Windows hosts the Windows Console Host service does not exist, so:
-//! - `GET /api/console-host/status` reports `{ supported: false, service: "absent", paths }`;
-//! - `POST /api/console-host/path-used` validates and persists opening-path counts in
-//!   `<home>/console-host-paths.json`;
-//! - `POST /api/console-host/off` returns `502` (`"the service is not running"`);
-//! - `GET /api/console-host/copied-files` reports `{ supported: false, files: [] }`;
-//! - `POST /api/console-host/restart-machine` applies the same origin/AI-chat/confirm guards and
-//!   returns `502` (`"restarting from PPM is only offered on Windows"`);
-//! - `PUT /api/console-host/files?name=` streams a file sent from a Remote Desktop viewer into the
-//!   user's Downloads (TS `saveToDownloads`, 62d8b6e2b), numbered when the name is taken.
+//! `/api/console-host/*` (TS `src/server/routes/console-host.ts`; `console-host-path-stats.ts` at `76b70b9d1`,
+//! the rest at 62d8b6e2b):
+//! - `GET /status`: the service's `hello` + `status` through its control pipe (`console_host_service`), with how
+//!   recent openings went; `{ supported: false, service: "absent", paths }` where no service can exist (off Windows);
+//! - `POST /off`: the emergency off through the control pipe; `502` with why when it is not running or not answering;
+//! - `POST /path-used`: validates and persists opening-path counts in `<home>/console-host-paths.json`;
+//! - `PUT /files?name=`: a file sent from a viewer, streamed into the user's Downloads (TS `saveToDownloads`),
+//!   numbered when the name is taken;
+//! - `GET /copied-files`: the clipboard's file list on Windows, `{ supported: false, files: [] }` elsewhere;
+//! - `POST /restart-machine`: the origin/AI-chat/confirm guards, then `shutdown /r` on Windows, a `502` elsewhere.
 use crate::{api::ok, Server};
 use axum::{
     body::{Body, Bytes},
@@ -186,19 +182,19 @@ async fn status(State(s): State<Server>) -> Response {
     let paths = tokio::task::spawn_blocking(move || read_path_stats(&home))
         .await
         .unwrap_or_else(|_| empty_stats());
-    ok(json!({
-        "supported": false,
-        "service": "absent",
-        "paths": paths,
-    }))
-    .into_response()
+    let mut body = crate::ops::console_host_service::status().await;
+    body["paths"] = paths;
+    ok(body).into_response()
 }
 
 async fn off(headers: HeaderMap) -> Response {
     if let Some(refused) = cross_origin(&headers) {
         return refused;
     }
-    err_json(StatusCode::BAD_GATEWAY, "the service is not running")
+    match crate::ops::console_host_service::turn_off().await {
+        Ok(()) => ok(json!({ "off": true })).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 async fn path_used(State(s): State<Server>, headers: HeaderMap, raw: Bytes) -> Response {
@@ -296,11 +292,7 @@ async fn put_files(State(s): State<Server>, headers: HeaderMap, RawQuery(query):
 }
 
 async fn copied_files() -> Response {
-    ok(json!({
-        "supported": false,
-        "files": [],
-    }))
-    .into_response()
+    ok(crate::ops::console_host_service::read_copied_files().await).into_response()
 }
 
 fn restart_refusal(headers: &HeaderMap, body: Option<&Value>) -> Option<(StatusCode, &'static str)> {
@@ -335,10 +327,10 @@ async fn restart_machine(headers: HeaderMap, raw: Bytes) -> Response {
     if let Some((status, error)) = restart_refusal(&headers, body.as_ref()) {
         return err_json(status, error);
     }
-    err_json(
-        StatusCode::BAD_GATEWAY,
-        "restarting from PPM is only offered on Windows",
-    )
+    match crate::ops::console_host_service::restart_machine().await {
+        Ok(()) => ok(json!({ "restarting": true, "inSeconds": 5 })).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 #[cfg(test)]

@@ -72,11 +72,17 @@ fn failure(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<
 
 // ---- running a program
 
-struct Run {
-    stdout: String,
+pub(crate) struct Run {
+    pub(crate) stdout: String,
     stderr: String,
-    code: Option<i32>,
-    timed_out: bool,
+    pub(crate) code: Option<i32>,
+    pub(crate) timed_out: bool,
+}
+
+/// `defaultRunner` for the Console Host's clipboard read and restart (`ops::console_host_service`).
+#[cfg(windows)]
+pub(crate) async fn run_program(argv: &[&str], timeout_ms: u64) -> Run {
+    run(argv, timeout_ms).await
 }
 
 /// The reference's `defaultRunner`: a missing program is a failed run, never an exception.

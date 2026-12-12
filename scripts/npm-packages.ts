@@ -9,7 +9,8 @@
 //                             one optionalDependency per platform built, so npm installs only the matching one;
 //                             and the Claude Agent SDK, pinned exactly, as a dependency the SDK host loads
 //   <NPM_PACKAGE>-<platform>  `os`/`cpu` set; ppm[.exe], ppm-walk[.exe] and web/ — the layout the updater
-//                             (`ops/upgrade.rs` `apply_binary_upgrade`) unpacks and swaps — and app/: the
+//                             (`ops/upgrade.rs` `apply_binary_upgrade`) unpacks and swaps — the Console Host's
+//                             signed viewer page as console-host/ui/ in the win32 package only, and app/: the
 //                             extension host, its worker, the converters and the SDK host bundled to `.js`, and
 //                             the extensions
 //                             PPM ships (`packages/ext-git-graph`), which the server finds beside its binary
@@ -411,6 +412,13 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
     }
     cpSync(opts.web, join(dir, "web"), { recursive: true });
     cpSync(app, join(dir, "app"), { recursive: true });
+    if (os === "win32") {
+      // The Console Host's signed viewer page, as TS's release carries it (`console-host/ui`): an administrator
+      // installs it with the service's `update.ps1 -Ui`. Vendored from the TS pin (`native/ppm-console-host/ui-pin.json`).
+      requireFile(join(repo, "native/ppm-console-host/ui/manifest.json.minisig"), "native/ppm-console-host/ui/manifest.json.minisig");
+      cpSync(join(repo, "native/ppm-console-host/ui"), join(dir, "console-host", "ui"), { recursive: true });
+      files.push("console-host");
+    }
     copyLegal(dir);
     writeFileSync(join(dir, "package.json"), `${JSON.stringify({
       name: `${name}-${p}`,

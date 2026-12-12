@@ -420,7 +420,7 @@ fn fs_verb(method: &str, path: &Path, content: &Value) -> Result<Value, String> 
 
 /// `Buffer.from(text, "base64")`: either alphabet, anything else skipped, stops at `=`, a lone last
 /// character dropped, stray low bits ignored. It never throws.
-fn node_base64(text: &str) -> Vec<u8> {
+pub(crate) fn node_base64(text: &str) -> Vec<u8> {
     use base64::engine::{general_purpose::GeneralPurpose, DecodePaddingMode, GeneralPurposeConfig};
     use base64::Engine;
     let mut digits: String = text
