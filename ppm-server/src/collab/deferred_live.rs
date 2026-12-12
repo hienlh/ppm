@@ -296,7 +296,13 @@ pub(crate) fn start(s: &Server) {
 /// that no longer waits is closed: one the store knows as decided was told already and just closes, while one it no
 /// longer knows lost its record, and the chat that proposed it was promised a message, so `tell` hears of it. A mirror
 /// moves from `open` by compare-and-set, so a second start finds it closed and tells nobody again.
-fn close_stale_mirrors(s: &Server, known: impl Fn(&str) -> Option<bool>, tell: impl Fn(LostCard)) {
+///
+/// Two cases are not a lost record. A store that could not be read says nothing about any card, so every mirror stays
+/// open for the next start to check. And a record is cleared a week after its card was decided
+/// ([`deferred::KEEP_DECIDED_MS`]), never sooner, so a mirror that old whose record is gone belongs to a card decided
+/// long ago: it closes with no message (its chat was told when it was decided). Past that week a record lost before
+/// its card was decided looks the same, and is treated the same way; that card stopped waiting days ago either way.
+fn close_stale_mirrors(s: &Server, known: impl Fn(&str) -> Result<Option<bool>, String>, tell: impl Fn(LostCard)) {
     let closed = crate::storage::open_known(&s.home, Some(s.db_id))
         .map_err(|e| e.to_string())
         .and_then(|mut db| close_stale_mirrors_in(&mut db, crate::notifications::now_ms(), known).map_err(|e| e.to_string()));
@@ -317,29 +323,31 @@ fn close_stale_mirrors(s: &Server, known: impl Fn(&str) -> Option<bool>, tell: i
 fn close_stale_mirrors_in(
     db: &mut rusqlite::Connection,
     now: i64,
-    known: impl Fn(&str) -> Option<bool>,
+    known: impl Fn(&str) -> Result<Option<bool>, String>,
 ) -> rusqlite::Result<(Vec<(Value, bool)>, Vec<LostCard>)> {
-    let rows: Vec<(String, Option<String>, String, Option<String>)> = {
-        let mut q = db.prepare("SELECT id, session_id, title, payload_json FROM assistant_cards WHERE status='open' AND kind='approval' ORDER BY created_at, rowid")?;
-        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows: Vec<(String, Option<String>, String, Option<String>, i64)> = {
+        let mut q = db.prepare("SELECT id, session_id, title, payload_json, created_at FROM assistant_cards WHERE status='open' AND kind='approval' ORDER BY created_at, rowid")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
     let (mut closed, mut lost_cards) = (Vec::new(), Vec::new());
-    for (id, session, title, payload) in rows {
+    for (id, session, title, payload, created_at) in rows {
         let payload: Value = payload.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or(Value::Null);
         let Some(request) = payload["requestId"].as_str().filter(|r| !r.is_empty()) else { continue };
         if payload["answerInPpm"] != "review_in_ppm" {
             continue;
         }
-        let lost = match known(request) {
-            Some(true) => continue,
-            Some(false) => false,
-            None => true,
-        };
-        let note = if lost {
-            "This card's record was lost, so it no longer waits and nothing will be created from it."
-        } else {
-            "This card ended while PPM was down."
+        let (lost, note) = match known(request) {
+            Err(e) => {
+                plog!(Warn, "deferred-approvals", "", "card {id}: mirror of deferred card {request} left open, its store was not read: {e}");
+                continue;
+            }
+            Ok(Some(true)) => continue,
+            Ok(Some(false)) => (false, "This card ended while PPM was down."),
+            Ok(None) if now - created_at >= deferred::KEEP_DECIDED_MS => {
+                (false, "This card was decided over a week ago and its record has since been cleared.")
+            }
+            Ok(None) => (true, "This card's record was lost, so it no longer waits and nothing will be created from it."),
         };
         let answer = json!({"by": "ppm", "channel": "ppm", "at": now, "note": note});
         let moved = crate::assistant::card_store::cas(db, &id, "open", "resolved", Some(&answer), now)?;
@@ -371,10 +379,13 @@ mod tests {
     use super::*;
 
     fn mirror(db: &rusqlite::Connection, id: &str, request: &str, session: &str) {
+        mirror_at(db, id, request, session, crate::notifications::now_ms() - 60_000);
+    }
+    fn mirror_at(db: &rusqlite::Connection, id: &str, request: &str, session: &str, created_at: i64) {
         let payload = json!({"requestId": request, "answerInPpm": "review_in_ppm", "projectName": "web", "chat": {"title": "Manager", "providerId": "codex"}});
         db.execute(
-            "INSERT INTO assistant_cards(id,kind,session_id,title,body,payload_json,status,wake,created_at,updated_at) VALUES(?1,'approval',?2,'Create the script schedule \"Watch\"','',?3,'open','none',1,1)",
-            rusqlite::params![id, session, payload.to_string()],
+            "INSERT INTO assistant_cards(id,kind,session_id,title,body,payload_json,status,wake,created_at,updated_at) VALUES(?1,'approval',?2,'Create the script schedule \"Watch\"','',?3,'open','none',?4,?4)",
+            rusqlite::params![id, session, payload.to_string(), created_at],
         )
         .unwrap();
     }
@@ -394,9 +405,9 @@ mod tests {
         mirror(&db, "card-ended", "deferred-ended", "chat-ended-1");
         mirror(&db, "card-waiting", "deferred-waiting", "chat-waiting-1");
         let known = |id: &str| match id {
-            "deferred-ended" => Some(false),
-            "deferred-waiting" => Some(true),
-            _ => None,
+            "deferred-ended" => Ok(Some(false)),
+            "deferred-waiting" => Ok(Some(true)),
+            _ => Ok(None),
         };
         let told = std::sync::Mutex::new(Vec::new());
         for _ in 0..2 {
@@ -413,5 +424,37 @@ mod tests {
         assert_eq!((ended.as_str(), ended_answer["note"].as_str()), ("resolved", Some("This card ended while PPM was down.")));
         assert_eq!(status(&db, "card-waiting").0, "open", "a card still waiting keeps its mirror");
     }
-}
 
+    #[tokio::test]
+    async fn a_store_that_could_not_be_read_leaves_every_mirror_open_and_tells_nobody() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        mirror(&db, "card-a", "deferred-a", "chat-a");
+        mirror_at(&db, "card-old", "deferred-old", "chat-old", 1);
+        let told = std::sync::Mutex::new(Vec::new());
+        close_stale_mirrors(&s, |_| Err("Input/output error (os error 5)".into()), |lost| told.lock().unwrap().push(lost));
+        assert!(told.into_inner().unwrap().is_empty());
+        assert_eq!(status(&db, "card-a").0, "open");
+        assert_eq!(status(&db, "card-old").0, "open");
+    }
+
+    #[tokio::test]
+    async fn a_mirror_older_than_a_decided_records_keep_closes_as_cleared_not_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        let now = crate::notifications::now_ms();
+        mirror_at(&db, "card-old", "deferred-old", "chat-old", now - deferred::KEEP_DECIDED_MS - 60_000);
+        // Six days old: its record cannot have been cleared yet, so its absence is a loss.
+        mirror_at(&db, "card-recent", "deferred-recent", "chat-recent", now - deferred::KEEP_DECIDED_MS + 24 * 60 * 60_000);
+        let told = std::sync::Mutex::new(Vec::new());
+        close_stale_mirrors(&s, |_| Ok(None), |lost| told.lock().unwrap().push(lost));
+        let told = told.into_inner().unwrap();
+        assert_eq!(told.iter().map(|t| t.session.as_str()).collect::<Vec<_>>(), vec!["chat-recent"]);
+        let (old, old_answer) = status(&db, "card-old");
+        assert_eq!((old.as_str(), old_answer["note"].as_str()), ("resolved", Some("This card was decided over a week ago and its record has since been cleared.")));
+        let (recent, recent_answer) = status(&db, "card-recent");
+        assert_eq!((recent.as_str(), recent_answer["note"].as_str()), ("resolved", Some("This card's record was lost, so it no longer waits and nothing will be created from it.")));
+    }
+}
