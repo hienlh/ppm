@@ -702,8 +702,16 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             if let Ok((mut s, _)) = listener.accept().await {
+                // Read the whole request, body included: closing with the offer still unread makes macOS reset
+                // the connection, and the proxy then reads that reset instead of the answer.
+                let mut got = Vec::new();
                 let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf).await;
+                while !got.windows(9).any(|w| w == b"s=offer\r\n") {
+                    match s.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                }
                 let answer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=answer\r\n";
                 let resp = format!(
                     "HTTP/1.1 201 Created\r\nContent-Type: application/sdp\r\nLocation: http://127.0.0.1:{port}/secret-session\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",

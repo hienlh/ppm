@@ -672,6 +672,20 @@ async fn run_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Uninstalls, waiting while another test's transcription holds the process-wide Whisper lock: tests run in
+    /// parallel and share that lock, and refusing while it is held is the behaviour under test elsewhere.
+    async fn uninstall_when_whisper_free(state: &SpeechState, home: &Path) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            match uninstall_whisper_expected(state, home, None) {
+                Err(e) if e.starts_with("Whisper is running") && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                other => return other,
+            }
+        }
+    }
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -908,7 +922,7 @@ mod tests {
         assert_eq!(invocations, 1, "only one background installer must have run");
 
         // Uninstall succeeds once install is done and resets install status
-        uninstall_whisper_expected(&state, home, None).expect("uninstall after completion");
+        uninstall_when_whisper_free(&state, home).await.expect("uninstall after completion");
         assert!(get_whisper_status(&state, home)["install"].is_null());
     }
 
@@ -965,7 +979,7 @@ mod tests {
         }
         let restore = RestorePerm(locked_dir.clone());
 
-        let err = uninstall_whisper_expected(&state, home, None).expect_err("uninstall must fail on EACCES");
+        let err = uninstall_when_whisper_free(&state, home).await.expect_err("uninstall must fail on EACCES");
         assert!(err.contains("Failed to remove"), "unexpected err: {err}");
         assert!(!is_busy(&state), "busy flag must be released on failure");
         let st_after_fail = get_whisper_status(&state, home);
@@ -975,7 +989,7 @@ mod tests {
 
         // Restoring permissions lets the retry succeed and clear install status.
         drop(restore);
-        uninstall_whisper_expected(&state, home, None).expect("retry uninstall must succeed");
+        uninstall_when_whisper_free(&state, home).await.expect("retry uninstall must succeed");
         assert!(!whisper_dir(home).exists(), "whisper dir should be removed");
         assert!(get_whisper_status(&state, home)["install"].is_null());
     }
