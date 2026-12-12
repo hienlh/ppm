@@ -204,6 +204,12 @@ impl Mirror {
                 inner.check_trust(&session_id);
                 if origin != "ws" {
                     // A message from Telegram is already on the phone; schedules and sessions speak through their answer.
+                    // The answer's draft ("…") opens now, as TS's `onUserMessage` does: the phone shows the Assistant at
+                    // work while it thinks or runs tools, instead of nothing until its first words.
+                    if origin != "watch" {
+                        // A watch's wake turn stays silent until it has news (WakeTurnGate), so it opens no draft.
+                        inner.open_renderers(&session_id, &origin);
+                    }
                     return;
                 }
                 let stripped = crate::speech::voice_hints::strip_trailing_user_blocks(&text);
@@ -216,6 +222,7 @@ impl Mirror {
                 for chat in chats {
                     inner.enqueue_line(&chat, line.clone(), "ws");
                 }
+                inner.open_renderers(&session_id, &origin);
             }
             Lifecycle::Stream { session_id, event } => {
                 // A subagent's words are not the answer.
@@ -468,6 +475,20 @@ impl Inner {
         })
     }
 
+    /// Opens the turn's draft ("…") in every bound chat that has none running yet, for a turn started by `origin`.
+    fn open_renderers(&self, session_id: &str, origin: &str) {
+        for chat in self.chats_for(session_id) {
+            let key = (session_id.to_owned(), chat.clone());
+            let mut turns = self.turns.lock().unwrap();
+            if turns.get(&key).is_some_and(|r| !r.is_finished()) {
+                continue;
+            }
+            let r = self.renderer(session_id, &chat, Some(origin));
+            r.start();
+            turns.insert(key, r);
+        }
+    }
+
     /// Runs `f` on the session's renderer in every bound chat, opening one where the turn has none yet.
     fn each_renderer(&self, session_id: &str, f: impl Fn(&Renderer)) {
         let origin = self.control.turn_origin(session_id);
@@ -557,28 +578,50 @@ mod tests {
         Lifecycle::Stream { session_id: "s1".into(), event: json!({"type":"text","content":t}) }
     }
 
-    #[tokio::test]
-    async fn typed_in_ppm_shows_a_line_and_telegram_and_schedules_show_none() {
-        let r = rig();
-        for origin in ["ws", "telegram", "schedule", "watch"] {
-            r.mirror.handle(Lifecycle::UserMessage {
-                session_id: "s1".into(),
-                project_name: "__assistant__".into(),
-                text: "deploy <b>it</b>".into(),
-                origin: origin.into(),
-                trace_origin: None,
-                image_count: 2,
-            });
+    fn user(origin: &str) -> Lifecycle {
+        Lifecycle::UserMessage {
+            session_id: "s1".into(),
+            project_name: "__assistant__".into(),
+            text: "deploy <b>it</b>".into(),
+            origin: origin.into(),
+            trace_origin: None,
+            image_count: 2,
         }
+    }
+
+    #[tokio::test]
+    async fn typed_in_ppm_shows_a_line_then_the_answers_draft() {
+        let r = rig();
+        r.mirror.handle(user("ws"));
         r.queue.when_idle().await;
-        // Watch line is held by WakeTurnGate until the turn speaks something other than `[no reply]`.
-        assert_eq!(r.fake.texts(), ["🖥 <i>(PPM)</i> deploy it <i>[+2 images]</i>"]);
+        assert_eq!(r.fake.texts(), ["🖥 <i>(PPM)</i> deploy it <i>[+2 images]</i>", "…"]);
+    }
+
+    #[tokio::test]
+    async fn a_message_from_telegram_or_a_schedule_shows_no_line_but_opens_the_draft_at_once() {
+        for origin in ["telegram", "schedule"] {
+            let r = rig();
+            r.mirror.handle(user(origin));
+            r.queue.when_idle().await;
+            assert_eq!(r.fake.texts(), ["…"], "{origin}: the phone sees the Assistant at work before its first words");
+            r.mirror.handle(text("Done."));
+            r.mirror.handle(ended(TurnOutcome::Done, None, false, Some(origin)));
+            r.queue.when_idle().await;
+            assert_eq!(r.fake.texts(), ["…"], "{origin}: the answer replaces the draft in the same message");
+            assert_eq!(r.fake.sent("editMessageText").last().unwrap()["text"], "Done.");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_watch_turn_opens_nothing_until_it_has_news() {
+        let r = rig();
+        r.mirror.handle(user("watch"));
+        r.queue.when_idle().await;
+        // Held by WakeTurnGate until the turn speaks something other than `[no reply]`.
+        assert!(r.fake.texts().is_empty());
         r.mirror.handle(text("Actual news"));
         r.queue.when_idle().await;
-        assert_eq!(
-            r.fake.texts(),
-            ["🖥 <i>(PPM)</i> deploy it <i>[+2 images]</i>", "🔔 PPM: news about a watched chat", "Actual news …"]
-        );
+        assert_eq!(r.fake.texts(), ["🔔 PPM: news about a watched chat", "Actual news …"]);
     }
 
     #[tokio::test]
@@ -702,29 +745,40 @@ mod tests {
             in_ppm: Arc::new(move || p_ref.load(Ordering::SeqCst)),
         });
 
-        // ws line is silent whenever switch is on (even if in_ppm is false); watch line follows in_ppm once released.
-        r.mirror.handle(Lifecycle::UserMessage { session_id: "s1".into(), project_name: "__assistant__".into(), text: "from ppm".into(), origin: "ws".into(), trace_origin: None, image_count: 0 });
+        // A watch's news follows in_ppm() once released (a separate turn, before anything typed in PPM).
         r.mirror.handle(Lifecycle::UserMessage { session_id: "s1".into(), project_name: "__assistant__".into(), text: "news".into(), origin: "watch".into(), trace_origin: None, image_count: 0 });
         r.mirror.handle(text("watch update"));
         r.queue.when_idle().await;
         r.mirror.handle(ended(TurnOutcome::Done, None, false, Some("watch")));
         r.queue.when_idle().await;
         let sends = r.fake.sent("sendMessage");
-        assert_eq!(sends.len(), 4);
-        assert_eq!(sends[0]["disable_notification"], true, "ws mirrored line follows enabled()");
-        assert!(sends[1].get("disable_notification").is_none(), "watch line follows in_ppm()");
+        assert!(!sends.is_empty());
+        assert!(sends[0].get("disable_notification").is_none(), "watch line follows in_ppm()");
+        let n = sends.len();
 
-        // ws turn: silent draft (enabled=true), then loud new final when user left PPM (in_ppm=false).
+        // A message typed in PPM: its line and the answer's draft are silent whenever the switch is on (even if
+        // in_ppm is false).
+        r.mirror.handle(Lifecycle::UserMessage { session_id: "s1".into(), project_name: "__assistant__".into(), text: "from ppm".into(), origin: "ws".into(), trace_origin: None, image_count: 0 });
+        r.queue.when_idle().await;
+        let sends = r.fake.sent("sendMessage");
+        assert_eq!(sends.len(), n + 2);
+        assert_eq!(sends[n]["disable_notification"], true, "ws mirrored line follows enabled()");
+        assert_eq!(sends[n + 1]["text"], "…", "the answer's draft opens with the message");
+        assert_eq!(sends[n + 1]["disable_notification"], true, "ws draft silent");
+
+        // That ws turn: the draft fills in silently, then a loud new final when the user has left PPM (in_ppm=false).
+        let deletes = r.fake.sent("deleteMessage").len();
         *r.control.0.lock().unwrap() = Some("ws".into());
         r.mirror.handle(text("ws reply"));
         r.queue.when_idle().await;
         r.mirror.handle(ended(TurnOutcome::Done, None, false, Some("ws")));
         r.queue.when_idle().await;
         let sends = r.fake.sent("sendMessage");
-        assert_eq!(sends.len(), 6);
-        assert_eq!(sends[4]["disable_notification"], true, "ws draft silent");
-        assert!(sends[5].get("disable_notification").is_none(), "ws final loud when away");
-        assert_eq!(r.fake.sent("deleteMessage").len(), 2);
+        assert_eq!(sends.len(), n + 3);
+        assert!(sends[n + 2].get("disable_notification").is_none(), "ws final loud when away");
+        assert_eq!(r.fake.sent("deleteMessage").len(), deletes + 1, "the silent draft gives way to the loud final");
+        let n = sends.len();
+        let deletes = deletes + 1;
 
         // telegram turn stays loud even when enabled=true && in_ppm=true.
         in_ppm.store(true, Ordering::SeqCst);
@@ -734,8 +788,8 @@ mod tests {
         r.mirror.handle(ended(TurnOutcome::Done, None, false, Some("telegram")));
         r.queue.when_idle().await;
         let sends = r.fake.sent("sendMessage");
-        assert_eq!(sends.len(), 7);
-        assert!(sends[6].get("disable_notification").is_none(), "telegram turn is never silent");
+        assert_eq!(sends.len(), n + 1);
+        assert!(sends[n].get("disable_notification").is_none(), "telegram turn is never silent");
 
         // unknown origin (None) follows in_ppm(): silent while at PPM, edits in place.
         *r.control.0.lock().unwrap() = None;
@@ -744,9 +798,9 @@ mod tests {
         r.mirror.handle(ended(TurnOutcome::Done, None, false, None));
         r.queue.when_idle().await;
         let sends = r.fake.sent("sendMessage");
-        assert_eq!(sends.len(), 8);
-        assert_eq!(sends[7]["disable_notification"], true);
-        assert_eq!(r.fake.sent("deleteMessage").len(), 2, "silent unknown-origin turn edits in place");
+        assert_eq!(sends.len(), n + 2);
+        assert_eq!(sends[n + 1]["disable_notification"], true);
+        assert_eq!(r.fake.sent("deleteMessage").len(), deletes, "silent unknown-origin turn edits in place");
     }
 
     #[tokio::test]
