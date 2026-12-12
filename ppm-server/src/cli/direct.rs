@@ -143,6 +143,14 @@ mod tests {
         let home = dir.path().join("ppm-home");
         let repo = dir.path().join("demo-proj");
         fs::create_dir_all(&repo).unwrap();
+        // The database's own port, free: the default 8080 may hold a real PPM (the Mac this suite runs on has one),
+        // and the client refuses to write while anything answers on the configured port.
+        fs::create_dir_all(&home).unwrap();
+        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        crate::storage::open(&home)
+            .unwrap()
+            .execute("INSERT INTO settings(key,value) VALUES('port',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [free.to_string()])
+            .unwrap();
 
         // 1. Offline add via fallback when no server runs.
         let ctx = CliContext {

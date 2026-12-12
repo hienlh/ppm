@@ -2096,7 +2096,9 @@ mod tests {
         // A lifecycle script still running under the package manager: it must not outlive the stop.
         let (install, exe) = fake_npm_install(dir.path(), "sleep 30 & echo $! > \"$M.child\"; wait");
         let started = Instant::now();
-        let err = upgrade_npm_install_within(&install, &exe, "@hienlh/ppm", "0.28.1", Duration::from_millis(300))
+        // Long enough for the fake npm to start: macOS checks a freshly written executable on its first run, which
+        // measured 300-420 ms on the build Mac (40 ms on the second run), so a 300 ms limit stopped it unstarted.
+        let err = upgrade_npm_install_within(&install, &exe, "@hienlh/ppm", "0.28.1", Duration::from_millis(3000))
             .await
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(10), "the limit was not kept");
@@ -2104,7 +2106,7 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "Install failed: npm did not finish in 300 ms and was stopped, which can leave the install half \
+                "Install failed: npm did not finish in 3000 ms and was stopped, which can leave the install half \
                  written. Run it again by hand: `{} install -g --prefix {} --no-audit --no-fund @hienlh/ppm@0.28.1`",
                 shell_word(&prefix.join("bin/npm").to_string_lossy()),
                 shell_word(&prefix.to_string_lossy())

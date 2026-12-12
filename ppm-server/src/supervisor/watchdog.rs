@@ -470,9 +470,15 @@ fn inspect_process_image_and_start(pid: u32) -> ProcessLookup {
         if s.is_empty() {
             ProcessLookup::NotFound
         } else {
+            // macOS reports when the process started, so a recorded pid that another process took over since the
+            // record is not ours (`is_recorded_process`); without it `ppm stop` stopped whatever held the pid now.
+            #[cfg(target_os = "macos")]
+            let started_at = crate::terminal::proc_id::started_at_ms(pid);
+            #[cfg(not(target_os = "macos"))]
+            let started_at = None;
             ProcessLookup::Found {
                 image: normalize_image_name(&s),
-                started_at: None,
+                started_at,
             }
         }
     }
