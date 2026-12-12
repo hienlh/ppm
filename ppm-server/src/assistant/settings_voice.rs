@@ -8,6 +8,8 @@
 //!   and the chat box and Telegram send `vi`.
 //! - `ffmpeg`: whether ffmpeg is found, which Telegram voice notes (Ogg) and recordings other than WAV need. Never the
 //!   path itself: it would name the user's home folder.
+//! - `gpu`: the build installed, the backend whisper.cpp chose when probed, the "Use GPU" switch
+//!   (`voice.whisper.use_gpu`) and the last GPU failure (`settings_voice_gpu::gpu_block`).
 //! - `lastRun`: the last voice message's timings (`speech::voice::last_timings`: Whisper, clean-up, conversion and total
 //!   milliseconds, GPU or CPU, when); null until the first one since PPM started.
 use serde_json::{json, Value};
@@ -39,6 +41,7 @@ pub(crate) fn add_to_answer(answer: &mut Value, args: &Value, speech: &crate::sp
     let status = crate::speech::install::get_whisper_status(speech, home);
     let ffmpeg = crate::media_h264::find_ffmpeg_binary(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }).is_some();
     answer["whisper"] = whisper_block(&status, ffmpeg, crate::speech::voice::last_timings());
+    answer["whisper"]["gpu"] = super::settings_voice_gpu::gpu_block(home);
 }
 
 const VOICE: &str = "voice";
