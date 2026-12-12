@@ -46,6 +46,11 @@ pub(crate) fn busy() -> bool {
     RUNNING.load(Ordering::SeqCst) > 0
 }
 
+/// The queue's turn taken without waiting, `None` while a reading runs. Holding it keeps any reading from starting.
+pub(crate) fn hold_queue() -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    QUEUE.try_lock().ok()
+}
+
 struct Running;
 impl Running {
     fn start() -> Self {
