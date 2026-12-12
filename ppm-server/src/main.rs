@@ -900,6 +900,7 @@ pub(crate) fn build_app(state: Server, instance: String, minimal_mode: bool) -> 
         .route("/ws/web-browser", get(web_browser::ws_upgrade))
         .route("/ws/android", get(android::ws_upgrade))
         .route("/ws/remote-desktop", get(remote_desktop::ws_upgrade))
+        .route("/ws/console-host-relay", get(ops::console_host_relay::ws_upgrade))
         .route("/ws/global", get(api::socket))
         .fallback(static_files::unmatched_req)
         .method_not_allowed_fallback(static_files::unmatched_req)
@@ -1908,6 +1909,26 @@ mod router_fallback_tests {
                 assert_eq!(handshake(addr, &format!("{path}?{query}")).await, upgraded, "auth off: {path}?{query}");
             }
         }
+    }
+
+    /// `/ws/console-host-relay` off Windows: the general guard answers a wrong token first, then the relay's own check says
+    /// there is no service here, with authentication on or off (TS `relayUpgradeRefusal`).
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn the_console_host_relay_is_not_offered_off_windows() {
+        let (_dir, server, app) = fixture_app();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(handshake(addr, "/ws/console-host-relay").await, "HTTP/1.1 401 Unauthorized");
+        assert_eq!(handshake(addr, "/ws/console-host-relay?token=test-token").await, "HTTP/1.1 404 Not Found");
+        server
+            ._db_anchor
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO settings(key,value) VALUES('auth','{\"enabled\":false}')", [])
+            .unwrap();
+        assert_eq!(handshake(addr, "/ws/console-host-relay").await, "HTTP/1.1 404 Not Found");
     }
 
     #[tokio::test]

@@ -24,7 +24,6 @@ const CONTROL_TIMEOUT: Duration = Duration::from_millis(3_000);
 pub(crate) struct Pipes {
     /// False where no service exists yet: everything falls back to the old Remote Desktop.
     pub supported: bool,
-    #[allow(dead_code)] // the relay (ppm/89 G3)
     pub relay: String,
     pub control: String,
 }
@@ -95,19 +94,20 @@ async fn exchange(cmd: &str, path: &str) -> Result<Map<String, Value>, Fail> {
         if n == 0 {
             return if got.is_empty() { Err(Fail::BadAnswer) } else { parse_answer(&String::from_utf8_lossy(&got)) };
         }
+        let seen = got.len();
         got.extend_from_slice(&buf[..n]);
         if got.len() > MAX_ANSWER_BYTES {
             return Err(Fail::BadAnswer);
         }
-        let text = String::from_utf8_lossy(&got);
-        if let Some(nl) = text.find('\n') {
-            return parse_answer(&text[..nl]);
+        // A newline byte is never part of another UTF-8 character, so only the new bytes need looking at.
+        if let Some(nl) = got[seen..].iter().position(|&b| b == b'\n') {
+            return parse_answer(&String::from_utf8_lossy(&got[..seen + nl]));
         }
     }
 }
 
 #[cfg(windows)]
-async fn connect(path: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, Fail> {
+pub(crate) async fn connect(path: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, Fail> {
     use tokio::net::windows::named_pipe::ClientOptions;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PIPE_BUSY: i32 = 231;
@@ -123,7 +123,7 @@ async fn connect(path: &str) -> Result<tokio::net::windows::named_pipe::NamedPip
 }
 
 #[cfg(unix)]
-async fn connect(path: &str) -> Result<tokio::net::UnixStream, Fail> {
+pub(crate) async fn connect(path: &str) -> Result<tokio::net::UnixStream, Fail> {
     match tokio::net::UnixStream::connect(path).await {
         Ok(stream) => Ok(stream),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Fail::Absent),
