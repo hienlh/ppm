@@ -141,7 +141,7 @@ fn project(db: &Connection, name: &str) -> Result<String, Failure> {
 }
 fn project_name(db: &Connection, key: &str) -> Result<String, Failure> {
     Ok(db
-        .query_row("SELECT name FROM projects WHERE path=?", [key], |r| {
+        .query_row(&crate::chat::remembered_approvals::key_join("SELECT name FROM projects WHERE path=?"), [key], |r| {
             r.get(0)
         })
         .optional()?

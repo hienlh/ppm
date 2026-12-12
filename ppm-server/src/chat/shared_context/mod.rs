@@ -382,16 +382,16 @@ fn load_initial_db_data(
     // Check manager chat across aliases (`session_id` and `canonical`).
     let manager_row = db
         .query_row(
-            "SELECT m.project_key, m.project_path, coalesce(p.name, '') \
+            &crate::chat::remembered_approvals::key_join("SELECT m.project_key, m.project_path, coalesce(p.name, '') \
                FROM manager_chats m LEFT JOIN projects p ON p.path = m.project_key \
-              WHERE m.session_id = ?1 OR m.session_id = ?2 LIMIT 1",
+              WHERE m.session_id = ?1 OR m.session_id = ?2 LIMIT 1"),
             rusqlite::params![session_id, canonical],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
         )
         .optional()?
         .map(|(k, p, n)| {
             let name = if n.is_empty() {
-                p.rsplit('/').find(|s| !s.is_empty()).unwrap_or("").to_owned()
+                p.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or("").to_owned()
             } else {
                 n
             };
@@ -600,12 +600,12 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
             let managers_entry = if is_assistant && !slash {
                 let listings = db
                     .prepare(
-                        "SELECT coalesce(p.name, ''), m.project_path, m.session_id, \
+                        &crate::chat::remembered_approvals::key_join("SELECT coalesce(p.name, ''), m.project_path, m.session_id, \
                                 coalesce(nullif(t.title, ''), nullif(c.title, '')) \
                            FROM manager_chats m \
                            LEFT JOIN projects p ON p.path = m.project_key \
                            LEFT JOIN session_titles t ON t.session_id = m.session_id \
-                           LEFT JOIN chat_sessions c ON c.id = m.session_id",
+                           LEFT JOIN chat_sessions c ON c.id = m.session_id"),
                     )
                     .ok()
                     .and_then(|mut stmt| {
@@ -637,7 +637,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                                         title
                                     };
                                     let project_name = if name.is_empty() {
-                                        path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("").to_owned()
+                                        path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or("").to_owned()
                                     } else {
                                         name
                                     };

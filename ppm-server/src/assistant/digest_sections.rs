@@ -27,7 +27,7 @@ fn saved_zone(db: &Connection) -> String {
 }
 
 fn project_name_for_key(db: &Connection, project_key: &str) -> String {
-    db.query_row("SELECT name FROM projects WHERE path=?", [project_key], |r| r.get::<_, String>(0))
+    db.query_row(&crate::chat::remembered_approvals::key_join("SELECT name FROM projects WHERE path=?"), [project_key], |r| r.get::<_, String>(0))
         .optional()
         .ok()
         .flatten()

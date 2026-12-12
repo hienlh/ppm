@@ -84,7 +84,7 @@ pub fn open_db(s: &Server) -> Result<crate::storage::Db, String> {
 
 pub fn project_name_for_key(db: &Connection, project_key: &str) -> String {
     if let Ok(Some(name)) = db
-        .query_row("SELECT name FROM projects WHERE path=?", [project_key], |r| r.get::<_, String>(0))
+        .query_row(&crate::chat::remembered_approvals::key_join("SELECT name FROM projects WHERE path=?"), [project_key], |r| r.get::<_, String>(0))
         .optional()
     {
         if !name.is_empty() {
@@ -192,7 +192,7 @@ pub fn list_open_ids(db: &Connection, project_key: Option<&str>, today: &str, li
     let scope = match project_key {
         Some(key) => {
             match db
-                .query_row("SELECT name FROM projects WHERE path=?", [key], |r| r.get::<_, String>(0))
+                .query_row(&crate::chat::remembered_approvals::key_join("SELECT name FROM projects WHERE path=?"), [key], |r| r.get::<_, String>(0))
                 .optional()
                 .ok()
                 .flatten()
