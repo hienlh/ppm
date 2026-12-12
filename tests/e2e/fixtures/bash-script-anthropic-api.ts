@@ -30,6 +30,9 @@ export interface ScriptedRequest {
   answeredWith?: { name: string; input: Record<string, unknown> };
   /** The text of the request's last message, when the user sent it (what a turn PPM starts carries). */
   prompt?: string;
+  /** Every text the request carries after the model's last answer, tool results and system reminders included: a
+   *  message typed while a tool ran reaches the model there, as the CLI's queued-command attachment. */
+  newText?: string;
 }
 export interface BashScriptApi {
   url: string;
@@ -145,6 +148,8 @@ export function startBashScriptApi(): BashScriptApi {
       if (path.endsWith("/count_tokens")) return Response.json({ input_tokens: 10 });
       if (path !== "/v1/messages" || req.method !== "POST") return Response.json({});
       const body: any = await req.json();
+      // Debug aid: BASH_SCRIPT_API_DUMP=<dir> keeps every request body as sent, numbered.
+      if (process.env.BASH_SCRIPT_API_DUMP) await Bun.write(`${process.env.BASH_SCRIPT_API_DUMP}/${String(requests.length).padStart(3, "0")}.json`, JSON.stringify(body, null, 1));
       const messages: any[] = body.messages ?? [];
       const lastUser = [...messages].reverse().find((m) => m?.role === "user");
       const lastText = textOf(lastUser?.content);
@@ -165,6 +170,9 @@ export function startBashScriptApi(): BashScriptApi {
           .map((b: any) => ({ toolUseId: String(b.tool_use_id ?? ""), isError: b.is_error === true, text: resultText(b.content) })),
       };
       if (messages.at(-1)?.role === "user") record.prompt = textOf(messages.at(-1)?.content);
+      const lastAnswer = messages.map((m) => m?.role).lastIndexOf("assistant");
+      const deep = (c: unknown): string => typeof c === "string" ? c : Array.isArray(c) ? c.map((b: any) => (b?.text ?? "") + deep(b?.content)).join("\n") : "";
+      record.newText = messages.slice(lastAnswer + 1).map((m) => deep(m?.content)).join("\n");
       requests.push(record);
       if (textOf(messages.at(-1)?.content).includes("wait for extension cancel fixture")) {
         await Bun.sleep(8000);

@@ -42,8 +42,9 @@ process.on("exit", stop);
 const fake = spawn("bun", ["-e", `
   const {startBashScriptApi}=await import(${JSON.stringify(join(repo, "tests/e2e/fixtures/bash-script-anthropic-api.ts"))});
   const a=startBashScriptApi();
-  const side=Bun.serve({hostname:"127.0.0.1",port:0,fetch:()=>Response.json(a.requests.map((r)=>({prompt:r.prompt??null,results:r.results,call:r.answeredWith??null})))});
-  console.log(a.url+" "+side.url.href);`], { stdio: ["ignore", "pipe", "inherit"] });
+  const side=Bun.serve({hostname:"127.0.0.1",port:0,fetch:()=>Response.json(a.requests.map((r)=>({prompt:r.prompt??null,newText:r.newText??"",results:r.results,call:r.answeredWith??null})))});
+  console.log(a.url+" "+side.url.href);`], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, BASH_SCRIPT_API_DUMP: join(out, "api-bodies") } });
+mkdirSync(join(out, "api-bodies"), { recursive: true });
 children.push(fake);
 const [apiUrl, sideUrl] = await new Promise((ok, no) => {
   let buf = "";
@@ -153,7 +154,7 @@ async function answer(what, path, body) {
   return json;
 }
 const words = "Ok và nhớ chắc chắn là rs phải có đủ tính năng mới nhất trên main ts rồi nha";
-const reached = (text) => waitFor("the manager read: " + text.slice(0, 30), async () => (await requests()).some((r) => (r.prompt ?? "").includes(text)), 150000);
+const reached = (text) => waitFor("the manager read: " + text.slice(0, 30), async () => (await requests()).some((r) => (r.prompt ?? "").includes(text) || r.newText.includes(text)), 150000);
 
 try {
   // 1. OK on a card with no options, the manager idle.
