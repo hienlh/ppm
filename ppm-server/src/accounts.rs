@@ -291,7 +291,13 @@ async fn sweep_claude_accounts(s:&Server){
     for row in rows{
         let Some(id)=row["id"].as_str()else{continue};
         if row["reauthRequired"]==true{continue}
-        if row["expiresAt"].as_i64().is_some_and(|t|t<=chrono::Utc::now().timestamp()+60) && oauth::refresh(s.clone(),id.into(),false).await.is_err(){continue}
+        if row["expiresAt"].as_i64().is_some_and(|t|t<=chrono::Utc::now().timestamp()+60) {
+            // `oauth::refresh` says why in its own line; this one says what the sweep did about it.
+            if let Err(e)=oauth::refresh(s.clone(),id.into(),false).await{
+                log_info!("usage", "{}: token expired and could not be renewed, skipped this pass ({})",row["label"].as_str().unwrap_or(id),e.1.chars().take(120).collect::<String>());
+                continue;
+            }
+        }
         // TS `shouldSkipClaudeAccount`: a token still cooling down after a 429 is not asked.
         if let Some(token)=claude_usage::access_token(s.clone(),id.to_owned()).await{
             if let Some(left)=claude_usage::cooling_down(&token){
