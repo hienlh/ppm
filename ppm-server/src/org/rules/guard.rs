@@ -940,9 +940,9 @@ pub(crate) async fn check_manager_rules(s: &Server, session_id: &str) {
     let target = api::db(s.clone(), move |db| {
         let row: Option<(String, String, String)> = db
             .query_row(
-                "SELECT m.project_key,m.project_path,coalesce(p.name,'')
+                &crate::chat::remembered_approvals::key_join("SELECT m.project_key,m.project_path,coalesce(p.name,'')
                    FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
-                  WHERE m.session_id=?1",
+                  WHERE m.session_id=?1"),
                 [&sid],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )

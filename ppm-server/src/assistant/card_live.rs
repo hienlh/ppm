@@ -132,7 +132,7 @@ impl ForwardEnv for Live {
             let (Some(session), Some(key)) = (card["sessionId"].as_str().map(str::to_owned), card["projectKey"].as_str().map(str::to_owned)) else { return None };
             let name = card["projectName"].as_str().map(str::to_owned);
             api::db(s, move |db| {
-                let project: Option<(String, String)> = rusqlite::OptionalExtension::optional(db.query_row("SELECT name,path FROM projects WHERE path=?", [&key], |r| Ok((r.get(0)?, r.get(1)?))))?;
+                let project: Option<(String, String)> = rusqlite::OptionalExtension::optional(db.query_row(&crate::chat::remembered_approvals::key_join("SELECT name,path FROM projects WHERE path=?"), [&key], |r| Ok((r.get(0)?, r.get(1)?))))?;
                 let manager: Option<(String, String)> = rusqlite::OptionalExtension::optional(db.query_row("SELECT project_path,provider_id FROM manager_chats WHERE project_key=?", [&key], |r| Ok((r.get(0)?, r.get(1)?))))?;
                 let path = project.as_ref().map(|p| p.1.clone()).or(manager.as_ref().map(|m| m.0.clone()));
                 Ok(path.map(|project_path| ForwardTarget {

@@ -302,6 +302,8 @@ fn row_lines(row: &TeamRow, n: usize, full: bool, rules: u64) -> Vec<String> {
 }
 
 fn team_detail(db: &Connection, project_path: &str) -> &'static str {
+    let key = crate::chat::remembered_approvals::project_key(project_path);
+    let project_path = key.as_str();
     let row: Option<String> = db
         .query_row("SELECT telegram_detail FROM manager_chats WHERE project_key=?1", [project_path], |r| r.get(0))
         .optional()

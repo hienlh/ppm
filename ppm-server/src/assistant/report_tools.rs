@@ -284,9 +284,9 @@ struct ManagerRow {
 
 fn manager_for_session(db: &Connection, session_id: &str) -> rusqlite::Result<Option<ManagerRow>> {
     db.query_row(
-        "SELECT m.session_id, m.project_key, m.project_path, coalesce(p.name, '')
+        &crate::chat::remembered_approvals::key_join("SELECT m.session_id, m.project_key, m.project_path, coalesce(p.name, '')
            FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
-          WHERE m.session_id=?1 OR m.session_id=(SELECT thread_id FROM codex_sessions WHERE id=?1)",
+          WHERE m.session_id=?1 OR m.session_id=(SELECT thread_id FROM codex_sessions WHERE id=?1)"),
         [session_id],
         |r| {
             let sid: String = r.get(0)?;
@@ -294,7 +294,7 @@ fn manager_for_session(db: &Connection, session_id: &str) -> rusqlite::Result<Op
             let path: String = r.get(2)?;
             let name: String = r.get(3)?;
             let project_name = if name.is_empty() {
-                path.rsplit('/')
+                path.rsplit(['/', '\\'])
                     .find(|p| !p.is_empty())
                     .unwrap_or("project")
                     .to_owned()

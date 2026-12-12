@@ -670,6 +670,53 @@ pub(crate) fn project_key(project_path: &str) -> String {
     if cfg!(windows) { s.to_ascii_lowercase() } else { s }
 }
 
+/// `sql` with its `projects p` ↔ `manager_chats m` join comparing in [`project_key`]'s spelling. A key is lower-cased on
+/// Windows (as TS `projectKey` stores it), so `p.path = m.project_key` never matched there: the manager chat read as no
+/// manager chat, and its project's name fell back to the folder path. SQLite's `lower` folds ASCII only, as
+/// `project_key` does.
+pub(crate) fn key_join(sql: &str) -> std::borrow::Cow<'_, str> {
+    key_join_for(sql, cfg!(windows))
+}
+
+fn key_join_for(sql: &str, windows: bool) -> std::borrow::Cow<'_, str> {
+    if !windows {
+        return sql.into();
+    }
+    sql.replace("p.path=m.project_key", "lower(p.path)=m.project_key")
+        .replace("p.path = m.project_key", "lower(p.path) = m.project_key")
+        // A project looked up by a key: only call it with a key, never with a path as the user spelled it.
+        .replace("FROM projects WHERE path=?", "FROM projects WHERE lower(path)=?")
+        .into()
+}
+
+#[cfg(test)]
+mod key_join_tests {
+    use super::*;
+
+    /// A manager chat imported from TS on Windows keeps `c:\users\pc\ppm` as its key while the project's path is
+    /// `C:\Users\PC\ppm`: the join finds the project's name, and on Linux paths stay case-sensitive.
+    #[test]
+    fn the_manager_join_finds_a_windows_project_by_its_lower_cased_key() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r"CREATE TABLE projects(name TEXT, path TEXT);
+              CREATE TABLE manager_chats(project_key TEXT, session_id TEXT);
+              INSERT INTO projects VALUES('ppm','C:\Users\PC\ppm');
+              INSERT INTO manager_chats VALUES('c:\users\pc\ppm','mgr');",
+        )
+        .unwrap();
+        let sql = "SELECT coalesce(p.name,'') FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key";
+        let name = |windows| db.query_row(&key_join_for(sql, windows), [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(name(true), "ppm");
+        assert_eq!(name(false), "");
+        assert_eq!(key_join_for("a p.path = m.project_key b", true), "a lower(p.path) = m.project_key b");
+        let by_key = "SELECT name FROM projects WHERE path=?";
+        let name_of = |windows| db.query_row(&key_join_for(by_key, windows), [r"c:\users\pc\ppm"], |r| r.get::<_, String>(0)).ok();
+        assert_eq!(name_of(true).as_deref(), Some("ppm"));
+        assert_eq!(name_of(false), None);
+    }
+}
+
 // ---- SQLite store & service (exact port of remembered-approvals-db.ts + .service.ts) ----
 
 #[derive(Clone, Debug, PartialEq, Eq)]

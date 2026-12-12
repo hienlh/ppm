@@ -37,14 +37,14 @@ async fn list(State(s): State<Server>) -> Reply {
 pub(crate) fn summaries(db: &Connection, server: &Server) -> Result<Vec<Value>, Failure> {
     let config = crate::chat::prepare::config(db)?;
     let mut stmt = db.prepare(
-        "SELECT p.name,m.project_path,m.session_id,m.provider_id,
+        &crate::chat::remembered_approvals::key_join("SELECT p.name,m.project_path,m.session_id,m.provider_id,
                 coalesce(nullif(t.title,''),CASE WHEN started.id IS NOT NULL THEN nullif(c.title,'') END),pm.mode,m.digest,
                 m.telegram_detail,m.approves,m.rules_pending_hash IS NOT NULL,m.assigned_at
            FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
            LEFT JOIN session_titles t ON t.session_id=m.session_id
            LEFT JOIN chat_sessions c ON c.id=m.session_id
            LEFT JOIN claude_started_sessions started ON started.id=m.session_id
-           LEFT JOIN chat_permission_modes pm ON pm.id=m.session_id ORDER BY m.assigned_at"
+           LEFT JOIN chat_permission_modes pm ON pm.id=m.session_id ORDER BY m.assigned_at")
     )?;
     let mut counts = db.prepare("SELECT count(*) FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
         WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget')
@@ -53,7 +53,7 @@ pub(crate) fn summaries(db: &Connection, server: &Server) -> Result<Vec<Value>, 
     let mut managers = Vec::new();
     while let Some(r) = rows.next()? {
         let path: String = r.get(1)?;
-        let name = r.get::<_,Option<String>>(0)?.unwrap_or_else(||path.rsplit('/').find(|p|!p.is_empty()).unwrap_or("").to_owned());
+        let name = r.get::<_,Option<String>>(0)?.unwrap_or_else(||path.rsplit(['/', '\\']).find(|p|!p.is_empty()).unwrap_or("").to_owned());
         let id: String = r.get(2)?;
         let provider: String = r.get(3)?;
         let mode = r.get::<_,Option<String>>(5)?.unwrap_or_else(||config["providers"][&provider]["permission_mode"].as_str().unwrap_or("bypassPermissions").to_owned());
@@ -174,7 +174,7 @@ pub(crate) fn current_or_retired_project(db: &Connection, project: &str) -> Resu
         Ok(match project_path(db,project) {
             Ok(path)=>path,
             Err(Failure(StatusCode::NOT_FOUND,_))=>{
-                let mut query=db.prepare("SELECT m.project_key,m.project_path FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key WHERE p.path IS NULL ORDER BY m.rowid")?;
+                let mut query=db.prepare(&crate::chat::remembered_approvals::key_join("SELECT m.project_key,m.project_path FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key WHERE p.path IS NULL ORDER BY m.rowid"))?;
                 let mut rows=query.query([])?;
                 let mut key=None;
                 while let Some(row)=rows.next()? {
@@ -295,9 +295,9 @@ async fn assign_by_assistant_expected_with_root(
         let mut touched = vec![project_for_tx.clone()];
         let other_projects: Vec<(String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT m.project_key, coalesce(p.name, '')
+                &crate::chat::remembered_approvals::key_join("SELECT m.project_key, coalesce(p.name, '')
                    FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
-                  WHERE m.session_id=?1 AND m.project_key<>?2",
+                  WHERE m.session_id=?1 AND m.project_key<>?2"),
             )?;
             let rows = stmt
                 .query_map(params![&sid_for_tx, &key_for_tx], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -307,7 +307,7 @@ async fn assign_by_assistant_expected_with_root(
         for (other_key, other_name) in other_projects {
             retire_row(&tx, &other_key)?;
             let name = if other_name.is_empty() {
-                other_key.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned()
+                other_key.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or("").to_owned()
             } else {
                 other_name
             };
@@ -415,9 +415,9 @@ async fn set_manager_as(s: Server, project: String, existing: Option<String>, ti
         let mut touched = vec![project.clone()];
         let other_projects: Vec<(String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT m.project_key, coalesce(p.name, '')
+                &crate::chat::remembered_approvals::key_join("SELECT m.project_key, coalesce(p.name, '')
                    FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
-                  WHERE m.session_id=?1 AND m.project_key<>?2",
+                  WHERE m.session_id=?1 AND m.project_key<>?2"),
             )?;
             let rows = stmt
                 .query_map(params![&id, &key], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -427,7 +427,7 @@ async fn set_manager_as(s: Server, project: String, existing: Option<String>, ti
         for (other_key, other_name) in other_projects {
             retire_row(&tx, &other_key)?;
             let name = if other_name.is_empty() {
-                other_key.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned()
+                other_key.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or("").to_owned()
             } else {
                 other_name
             };
@@ -487,9 +487,9 @@ pub(crate) fn forget_session_in_db(db: &Connection, ids: &[String]) -> Result<Ve
     let mut touched = Vec::new();
     for id in ids {
         let mut stmt = db.prepare(
-            "SELECT m.project_key, m.project_path, p.name
+            &crate::chat::remembered_approvals::key_join("SELECT m.project_key, m.project_path, p.name
                FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
-              WHERE m.session_id=?",
+              WHERE m.session_id=?"),
         )?;
         let rows: Vec<(String, String, Option<String>)> = stmt
             .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -498,7 +498,7 @@ pub(crate) fn forget_session_in_db(db: &Connection, ids: &[String]) -> Result<Ve
         for (key, path, name) in rows {
             if retire_row(db, &key)? {
                 let project = name.unwrap_or_else(|| {
-                    path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned()
+                    path.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or("").to_owned()
                 });
                 if !project.is_empty() && !touched.contains(&project) {
                     touched.push(project);
@@ -530,13 +530,13 @@ pub(crate) async fn announce_if_manager(s: &Server, session_id: &str) {
     let project = api::db(s.clone(), move |db| {
         let row: Option<(String, Option<String>)> = db
             .query_row(
-                "SELECT m.project_path, p.name FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key WHERE m.session_id=?",
+                &crate::chat::remembered_approvals::key_join("SELECT m.project_path, p.name FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key WHERE m.session_id=?"),
                 [&sid],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         Ok(row.map(|(path, name)| {
-            name.unwrap_or_else(|| path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned())
+            name.unwrap_or_else(|| path.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or("").to_owned())
         }))
     })
     .await;

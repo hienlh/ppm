@@ -94,14 +94,14 @@ fn manager_project(s: &Server, id: &str) -> Option<CardOwner> {
     let now = s.chats.canonical_of(id);
     let (name, key, path, session): (String, String, String, String) = db
         .query_row(
-            "SELECT coalesce(p.name,''),m.project_key,m.project_path,m.session_id FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
-              WHERE m.session_id IN (?1,?2) LIMIT 1",
+            &crate::chat::remembered_approvals::key_join("SELECT coalesce(p.name,''),m.project_key,m.project_path,m.session_id FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
+              WHERE m.session_id IN (?1,?2) LIMIT 1"),
             [id, now.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .ok()??;
-    let project_name = if name.is_empty() { path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned() } else { name };
+    let project_name = if name.is_empty() { path.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or("").to_owned() } else { name };
     Some(CardOwner { project_name, project_key: key, session_id: session, chat: None, design: None })
 }
 
@@ -321,15 +321,15 @@ fn watch_deps(s: &Server, control: Arc<dyn ChatControl>) -> watch::Deps {
 fn digest_managers(s: &Server) -> Vec<Manager> {
     let Ok(db) = open(s) else { return vec![] };
     let Ok(mut stmt) = db.prepare(
-        "SELECT m.project_key,coalesce(p.name,''),m.project_path,m.session_id,m.provider_id,m.digest,m.telegram_detail
-           FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key ORDER BY m.assigned_at",
+        &crate::chat::remembered_approvals::key_join("SELECT m.project_key,coalesce(p.name,''),m.project_path,m.session_id,m.provider_id,m.digest,m.telegram_detail
+           FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key ORDER BY m.assigned_at"),
     ) else {
         return vec![];
     };
     let rows = stmt
         .query_map([], |r| {
             let (key, name, path): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
-            let name = if name.is_empty() { path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned() } else { name };
+            let name = if name.is_empty() { path.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or("").to_owned() } else { name };
             Ok(Manager { project_key: key, project_name: name, project_path: path, session_id: r.get(3)?, provider_id: r.get(4)?, digest: r.get(5)?, title_only: r.get::<_, String>(6)? == "title" })
         })
         .map(|rows| rows.flatten().collect())

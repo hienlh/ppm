@@ -114,11 +114,11 @@ fn manager_ref_for_in_db(
     for candidate in aliases {
         let row = db
             .query_row(
-                "SELECT m.session_id, p.name, p.path, m.project_key, m.approves
+                &crate::chat::remembered_approvals::key_join("SELECT m.session_id, p.name, p.path, m.project_key, m.approves
                    FROM manager_chats m
                    JOIN projects p ON p.path = m.project_key
                   WHERE m.session_id = ?1
-                  LIMIT 1",
+                  LIMIT 1"),
                 [&candidate],
                 |r| {
                     Ok(ManagerRef {

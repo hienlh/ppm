@@ -220,7 +220,7 @@ fn chat_mode_in_db(db: &Connection, session_id: &str) -> String {
 fn manager_of_in_db(db: &Connection, project_path: &str) -> Option<(String, String)> {
     db.query_row(
         "SELECT session_id,provider_id FROM manager_chats WHERE project_key=?1",
-        [project_path],
+        [crate::chat::remembered_approvals::project_key(project_path)],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .optional()

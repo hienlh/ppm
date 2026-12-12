@@ -196,11 +196,11 @@ pub(crate) fn approving_manager_for_path(
     project_path: &str,
 ) -> Option<(String, String)> {
     db.query_row(
-        "SELECT m.session_id, p.name
+        &crate::chat::remembered_approvals::key_join("SELECT m.session_id, p.name
            FROM manager_chats m
            JOIN projects p ON p.path = m.project_key
           WHERE m.project_key = ?1 AND m.approves = 1
-          LIMIT 1",
+          LIMIT 1"),
         [project_path],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     )
@@ -212,10 +212,10 @@ pub(crate) fn approving_manager_for_path(
 /// Whether the project named `project_name` has a manager chat the user allowed to manage specs.
 pub(crate) fn manager_reviews_project_in_db(db: &Connection, project_name: &str) -> bool {
     db.query_row(
-        "SELECT 1 FROM manager_chats m
+        &crate::chat::remembered_approvals::key_join("SELECT 1 FROM manager_chats m
            JOIN projects p ON p.path = m.project_key
           WHERE p.name = ?1 AND m.approves = 1
-          LIMIT 1",
+          LIMIT 1"),
         [project_name],
         |_| Ok(()),
     )
