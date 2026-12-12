@@ -5,6 +5,7 @@
 import { useState } from "react";
 import { ChevronDown, Filter } from "@/lib/icons";
 import { cn } from "@/lib/utils";
+import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger,
@@ -26,7 +27,8 @@ function Pill({ filter, ...rest }: { filter: string | null } & React.ButtonHTMLA
   return (
     <button type="button" aria-label={`Filter: ${filter ?? "All"}`} data-assistant-filter="" className="flex shrink-0 items-center" {...rest}>
       <span className={cn(
-        "flex h-[26px] items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs",
+        TEXT_CONTROL_HEIGHT,
+        "flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs",
         "border-accent-wash-border bg-accent-wash text-primary",
       )}>
         <Filter className="size-3" />

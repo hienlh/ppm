@@ -14,6 +14,7 @@ import { countDockTabs } from "@/components/layout/dock-tabs";
 import { BranchPicker } from "@/components/git/branch-picker";
 import { DbRowsStatus } from "@/components/database/db-rows-status";
 import { WindowDock } from "@/components/floating-window/window-dock";
+import { AssistantStatusPill } from "@/components/assistant/assistant-status-pill";
 import { DOCK_PANEL_ID } from "@/stores/panel-utils";
 import { cn } from "@/lib/utils";
 
@@ -50,6 +51,7 @@ export const StatusBar = memo(function StatusBar() {
       <WindowDock />
       {/* Never shrinks: squeezed, CPU/MEM was its only shrinkable item and wrapped onto two lines. */}
       <div className="flex items-center gap-3 shrink-0">
+        <AssistantStatusPill />
         {/* Screen-awake marker — only while a wake lock is actually held. */}
         <WakeLockStatusBarItem />
         {/* CPU/MEM moved here from the sidebar resource strip. */}

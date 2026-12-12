@@ -19,7 +19,7 @@ import { canonicalSessionId, useChatJumpStore } from "@/stores/chat-jump-store";
 import { TURN_ID_RE } from "../../shared/session-turn-ids";
 import { fileBrowserPathFromLocation } from "../../shared/file-browser-target";
 import { cardFileIdFromLocation } from "../../shared/card-files";
-import { useCardFileViewer } from "@/stores/card-file-viewer-store";
+import { openCardFile } from "@/components/assistant/cards/open-card-file";
 import { useRulesChangeViewer } from "@/stores/rules-change-viewer-store";
 import { rulesChangeCardIdFromLocation } from "../../shared/rules-change-review";
 import { openFileBrowserAt } from "@/lib/file-browser-locate";
@@ -351,13 +351,13 @@ export function openFileBrowserFromAddress(path: string): void {
 }
 
 /**
- * Opens the viewer of the report-card file a `/card-file/<id>` address names (the link on a
- * Telegram card). The server answers only for a file it copied onto a card, behind the login; the
- * address names no workspace, so it is dropped once the viewer is open.
+ * Opens the report-card file a `/card-file/<id>` address names (the link on a Telegram card) in its
+ * tab. The server answers only for a file it copied onto a card, behind the login; the address
+ * names no workspace, so it is dropped once the tab is open.
  */
 export function openCardFileFromAddress(id: string): void {
   window.history.replaceState(null, "", "/");
-  useCardFileViewer.getState().open(id);
+  onceWindowLayerIsReady(() => void openCardFile({ id }));
 }
 
 /**

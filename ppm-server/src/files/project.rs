@@ -38,6 +38,16 @@ pub(crate) fn denied_part(name: &OsStr) -> bool {
     }
 }
 
+/// A card file's view copy that cannot be opened: missing is a 404, anything else (a link on the way, not a
+/// regular file) is refused.
+fn view_error(e: io::Error, name: &str) -> Failure {
+    if e.kind() == io::ErrorKind::NotFound {
+        io_error(e, name)
+    } else {
+        forbidden(name)
+    }
+}
+
 fn io_error(e: io::Error, name: &str) -> Failure {
     let code = match e.kind() {
         io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
@@ -236,7 +246,19 @@ impl Project {
         self.confine_targets = true;
         self
     }
+    /// The card file view copy `name` spells, on the system root only (`card_view.rs`).
+    pub(crate) fn card_view(&self, name: &str) -> Option<super::card_view::CardView> {
+        (!self.project_scope).then(|| super::card_view::card_view(&self.private, name)).flatten()
+    }
     pub fn file(&self, name: &str) -> Result<File> {
+        if let Some(view) = self.card_view(name) {
+            let f = view.file().map_err(|e| view_error(e, name))?;
+            let meta = f.metadata().map_err(|e| io_error(e, name))?;
+            if self.protected.refuses(&meta).map_err(|_| forbidden(name))? {
+                return Err(forbidden(name));
+            }
+            return Ok(f);
+        }
         let f = self.followed(&self.root, &self.relative(name)?, OFlags::RDONLY, name)?;
         let meta = f.metadata().map_err(|e| io_error(e, name))?;
         if meta.is_dir() {
@@ -330,6 +352,11 @@ impl Project {
         }
     }
     pub fn write(&self, name: &str, mut content: impl Read) -> Result<()> {
+        if let Some(view) = self.card_view(name) {
+            return view
+                .replace(content, |f| self.protected.refuses(&f.metadata()?))
+                .map_err(|e| view_error(e, name));
+        }
         let (parent, leaf) = self.parent(name, true)?;
         let is_link = fs::statat(&parent, &leaf, fs::AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|st| fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Symlink);
@@ -848,7 +875,19 @@ impl Project {
         self.confine_targets = true;
         self
     }
+    /// The card file view copy `name` spells, on the system root only (`card_view.rs`).
+    pub(crate) fn card_view(&self, name: &str) -> Option<super::card_view::CardView> {
+        (!self.project_scope).then(|| super::card_view::card_view(&self.private, name)).flatten()
+    }
     pub fn file(&self, name: &str) -> Result<File> {
+        if let Some(view) = self.card_view(name) {
+            let f = view.file().map_err(|e| view_error(e, name))?;
+            let meta = f.metadata().map_err(|e| io_error(e, name))?;
+            if self.protected.refuses(&meta).map_err(|_| forbidden(name))? {
+                return Err(forbidden(name));
+            }
+            return Ok(f);
+        }
         let f = self.followed(&self.root, &self.relative(name)?, OFlags::RDONLY, name)?;
         let meta = f.metadata().map_err(|e| io_error(e, name))?;
         if meta.is_dir() {
@@ -961,6 +1000,11 @@ impl Project {
         }
     }
     pub fn write(&self, name: &str, mut content: impl Read) -> Result<()> {
+        if let Some(view) = self.card_view(name) {
+            return view
+                .replace(content, |f| self.protected.refuses(&f.metadata()?))
+                .map_err(|e| view_error(e, name));
+        }
         let (parent, leaf) = self.parent(name, true)?;
         let is_link = fs::statat(&parent, &leaf, fs::AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|st| fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Symlink);
@@ -2228,7 +2272,18 @@ impl Project {
         self
     }
 
+    /// The card file view copy `name` spells, on the system root only (`card_view.rs`).
+    pub(crate) fn card_view(&self, name: &str) -> Option<super::card_view::CardView> {
+        (!self.project_scope).then(|| super::card_view::card_view(&self.private, name)).flatten()
+    }
     pub fn file(&self, name: &str) -> Result<File> {
+        if let Some(view) = self.card_view(name) {
+            let f = view.file().map_err(|e| view_error(e, name))?;
+            if self.protected.refuses_file(&f).map_err(|_| forbidden(name))? {
+                return Err(forbidden(name));
+            }
+            return Ok(f);
+        }
         let f = self.followed(self.root.as_ref(), &self.relative(name)?, false, false, name)?;
         let meta = f.metadata().map_err(|e| io_error(e, name))?;
         if meta.is_dir() {
@@ -2357,6 +2412,11 @@ impl Project {
 
     pub fn write(&self, name: &str, mut content: impl Read) -> Result<()> {
         check_windows_reserved_path(name)?;
+        if let Some(view) = self.card_view(name) {
+            return view
+                .replace(content, |f| self.protected.refuses_file(f))
+                .map_err(|e| view_error(e, name));
+        }
         let (parent, leaf) = self.parent(name, true)?;
         let leaf_str = leaf.to_str().ok_or_else(|| forbidden(name))?;
         let is_link = matches!(

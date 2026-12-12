@@ -186,7 +186,8 @@ async fn write(State(s): State<Server>, Body(v, _): Body<Value, crate::body::FsC
     };
     let bytes = content.as_bytes().to_owned();
     with_path(s, path.to_owned(), move |root, path| {
-        if let Some(p) = path.parent() {
+        // A card file's view copy is checked step by step by `write` itself; its folder is in the PPM home.
+        if let Some(p) = path.parent().filter(|_| root.card_view(&path.to_string_lossy()).is_none()) {
             root.directory(&p.to_string_lossy())?;
         }
         root.write(&path.to_string_lossy(), &bytes[..])?;

@@ -12,6 +12,7 @@ mod tree;
 mod upload;
 mod workbook;
 pub(crate) mod media;
+pub(crate) mod card_view;
 pub(crate) mod watch;
 use crate::{
     api::{self, bad, Failure, Reply},

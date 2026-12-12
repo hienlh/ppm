@@ -1,6 +1,8 @@
 /**
  * The strip under the Assistant's head: "Filter", a divider, then one chip per project's manager
- * chat with its waiting count. It scrolls sideways when the projects do not fit.
+ * chat with its waiting count. It scrolls sideways when the projects do not fit. Its vertical
+ * padding is the chat footer's context row's (6px on a phone, 8px on a desktop), so a chip never
+ * touches the lines above and below it.
  */
 import { useManagerChats } from "@/hooks/use-manager-chats";
 import { useAssistantWaitingByProject } from "@/stores/assistant-waiting-store";
@@ -14,7 +16,7 @@ export function ManagerChipRow() {
   const filter = useAssistantCardsStore((s) => s.filter);
   return (
     <div
-      className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border px-3 [scrollbar-width:none] md:py-2"
+      className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border px-3 py-1.5 [scrollbar-width:none] md:py-2"
       role="toolbar"
       aria-label="Manager chats"
       data-manager-chip-row=""

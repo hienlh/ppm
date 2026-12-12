@@ -1,6 +1,6 @@
 //! Checks and copies files attached to a manager report (`report_to_assistant { files }`), matching
 //! TS `shared/card-files.ts`, `card-file-path-check.ts`, `card-files-store.ts`, and `card-file-staging.ts`.
-use super::{smooth, valid_id};
+use super::{open::SourceRules, valid_id};
 use crate::assistant::{
     private_paths::{self, Places},
     telegram::card_format::format_file_size,
@@ -94,6 +94,10 @@ pub struct StoredCardFile {
     pub project_path: String,
     #[serde(rename = "createdAt")]
     pub created_at: String,
+    /// Where the manager's file was when the card took it, so Read can open the file itself
+    /// (`open.rs`). Recorded only for a path the editor's rules allowed then; never sent to a client.
+    #[serde(rename = "sourcePath", default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
 }
 
 impl StoredCardFile {
@@ -350,6 +354,7 @@ pub fn store_card_file(
     real_path: &Path,
     name: &str,
     project_path: &Path,
+    source_path: Option<String>,
     scrubber: &TurnSecretScrubber,
 ) -> Result<StoredCardFile, String> {
     let dir = home.join("card-files");
@@ -442,6 +447,7 @@ pub fn store_card_file(
         created_at: jiff::Timestamp::now()
             .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string(),
+        source_path,
     };
     let bin_path = dir.join(format!("{id}.bin"));
     let meta_path = dir.join(format!("{id}.json"));
@@ -459,14 +465,25 @@ pub fn store_card_file(
     Ok(stored)
 }
 
+/// A card file's record as stored, `sourcePath` included (`/info` answers the public part only).
+pub(crate) fn read_stored(home: &Path, id: &str) -> Option<StoredCardFile> {
+    let dir = home.join("card-files");
+    let (_, _) = super::stored(&dir, id)?;
+    let meta = super::regular(dir.join(format!("{id}.json")))?;
+    let stored: StoredCardFile = serde_json::from_reader(meta.take(1024 * 1024)).ok()?;
+    (stored.id == id).then_some(stored)
+}
+
 pub fn remove_card_file(home: &Path, id: &str) {
     if !valid_id(id) {
         return;
     }
     let dir = home.join("card-files");
+    // `smooth.*`: the Smooth copies older builds made (TS b008b2d23 dropped them), swept with their file.
     for suffix in ["bin", "json", "telegram.mp4", "smooth.mp4", "smooth.json"] {
         let _ = fs::remove_file(dir.join(format!("{id}.{suffix}")));
     }
+    crate::files::card_view::remove_view_copy(home, id);
 }
 
 pub fn prune_card_files(home: &Path, now_ms: i64) {
@@ -524,6 +541,7 @@ pub fn stage_report_files(
     project_path: &Path,
     allowed_dirs: &[String],
     places: &Places,
+    sources: Option<&SourceRules>,
     scrubber: &TurnSecretScrubber,
 ) -> StagedFiles {
     prune_card_files(home, jiff::Timestamp::now().as_millisecond());
@@ -545,7 +563,11 @@ pub fn stage_report_files(
             by_path.insert(path.clone(), Ok(existing.clone()));
             continue;
         }
-        match store_card_file(home, &checked.real_path, &checked.name, project_path, scrubber) {
+        // Kept only when the editor's rules would open it now; Read checks again when it is pressed.
+        let source = sources
+            .filter(|rules| rules.target(&checked.real_path).is_some())
+            .map(|_| checked.real_path.to_string_lossy().into_owned());
+        match store_card_file(home, &checked.real_path, &checked.name, project_path, source, scrubber) {
             Ok(stored) => {
                 copied.push(stored.id.clone());
                 let file = stored.public();
@@ -566,17 +588,6 @@ pub fn discard_staged_files(home: &Path, ids: &[String]) {
     for id in ids {
         if seen.insert(id) {
             remove_card_file(home, id);
-        }
-    }
-}
-
-pub fn start_smooth_copies(home: &Path, ids: &[String]) {
-    let dir = home.join("card-files");
-    for id in ids {
-        if let Some((meta, file)) = super::stored(&dir, id) {
-            if smooth::state(&dir, &meta) == "pending" {
-                smooth::start(dir.clone(), meta.id, file);
-            }
         }
     }
 }
@@ -709,6 +720,7 @@ mod tests {
             &project,
             &[],
             &places,
+            None,
             &scrubber,
         );
         assert_eq!(staged.copied.len(), 1);
@@ -725,6 +737,7 @@ mod tests {
             &project,
             &[],
             &places,
+            None,
             &scrubber,
         );
         assert!(leaked.copied.is_empty());

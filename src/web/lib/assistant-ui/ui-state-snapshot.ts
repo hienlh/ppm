@@ -1,6 +1,7 @@
 import { DOCK_PANEL_ID, visibleTabs, windowPanelId, type DockState, type Panel } from "@/stores/panel-utils";
 import type { Tab } from "@/stores/tab-store";
 import type { WindowRuntimeState } from "@/components/floating-window/window-store-types";
+import { isAssistantDockWindow } from "@/lib/assistant-dock-window";
 
 /**
  * What the PPM Assistant's `ui_get_state` reads: the layout this device shows, as plain data.
@@ -166,7 +167,8 @@ export function buildUiStateSnapshot(input: UiStateInput): UiStateSnapshot {
   const dock = input.panels[DOCK_PANEL_ID];
   if (dock) panels.push(snapshotPanel(dock, "dock", input));
   const ordered = [...input.windows].sort((a, b) => a.rank - b.rank);
-  const shown = ordered.filter((w) => w.state !== "minimized");
+  // The Assistant's side panel is a column beside the editor, never the window in front.
+  const shown = ordered.filter((w) => w.state !== "minimized" && !isAssistantDockWindow(w));
   const frontId = shown[shown.length - 1]?.id ?? null;
   const windows: SnapshotWindow[] = ordered.map((win) => {
     const panelId = windowPanelId(win.id);
