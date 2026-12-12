@@ -71,7 +71,7 @@ pub(crate) fn delegated_chat_entry_for(db: &Connection, session_id: &str, provid
         send_to_session: session_tools && ppm_tool_on(ai, "send_to_session"),
         memory_wait: session_tools && ppm_tool_on(ai, "memory_wait"),
         schedule: session_tools && ppm_tool_on(ai, "session_schedule_create"),
-        claude_cli: provider_id == "claude",
+        claude_cli: provider_id == "claude", // provider-lint: allow(the turn's own provider; only the Claude CLI kills long background commands)
     }))
 }
 
