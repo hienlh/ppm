@@ -675,6 +675,7 @@ impl WakeSource for RestartNewsSource {
 
 // ── Startup (`restart-news-lifecycle.ts`) ─────────────────────────────────────
 
+#[derive(Clone, Debug, Default)]
 pub struct Scans {
     pub cut_off: Scan,
     pub background: Scan,

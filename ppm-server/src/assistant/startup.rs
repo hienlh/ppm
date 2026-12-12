@@ -13,6 +13,7 @@ use super::{
     card_followup, digest_cards, digest_sections, forward_blocks,
     manager_signals::{self, ManagerSignals, SignalDeps},
     waiting_cards::{self, CardOps, CardOwner, NewCard},
+    restart_manager_notice,
     restart_news::{self, RowStore, Scans, SourceDeps},
     restart_scan,
     sessions,
@@ -682,6 +683,66 @@ fn scan_restart(s: &Server, start: &restart_news::ServerStart) -> Result<Scans, 
     Ok(Scans { cut_off, background })
 }
 
+/// How long after a start PPM waits before telling the managers: the chat engine is up by then, and a chat that started
+/// working again in the meantime is left out.
+const RESTART_NOTICE_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The restart safety net (`restart_manager_notice`): each project's manager chat is told, in the PPM Assistant's name,
+/// which of its chats this restart cut off, so resuming them does not hang on the Assistant's restart news turn.
+fn tell_managers_after_restart(s: Server, restart: Value, scans: Scans) {
+    if scans.cut_off.chats.is_empty() && scans.background.chats.is_empty() {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    rt.spawn(async move {
+        tokio::time::sleep(RESTART_NOTICE_DELAY).await;
+        let Some(from) = main_session(&s) else {
+            log_warn!("restart-news", "no PPM Assistant session to tell the managers about the restart in the name of");
+            return;
+        };
+        let from_provider = provider_of(&s, &from).unwrap_or_else(|| "claude".into());
+        let from_title = title_of(&s, &from).unwrap_or_else(|| "PPM Assistant".into());
+        let cut: Vec<Value> = scans.cut_off.chats.iter().filter(|c| still_cut_off(&s, c)).cloned().collect();
+        let managers: Vec<restart_manager_notice::ManagerRef> = digest_managers(&s)
+            .into_iter()
+            .map(|m| restart_manager_notice::ManagerRef { project_name: m.project_name, session_id: m.session_id, provider_id: m.provider_id })
+            .collect();
+        for n in restart_manager_notice::build_notices(&restart, &cut, &scans.background.chats, &managers) {
+            let content = restart_manager_notice::encode(&n, &from, &from_provider, &from_title, now_ms());
+            match deliver_in_assistants_name(&s, &n.project_name, &n.session_id, &n.provider_id, &from, &from_title, content).await {
+                Ok(()) => log_info!("restart-news", "told the manager chat of {} about {} chat(s) the restart cut off", n.project_name, n.restart_chats.len()),
+                Err(e) => log_warn!("restart-news", "could not tell the manager chat of {} about the restart: {e}", n.project_name),
+            }
+        }
+    });
+}
+
+/// Puts `content` (already carrying its provenance and from-session blocks) into a manager chat as a message from the
+/// PPM Assistant, behind any turn running there, the way the morning digest's ask goes in.
+async fn deliver_in_assistants_name(s: &Server, project_name: &str, session_id: &str, provider_id: &str, from: &str, from_title: &str, content: String) -> Result<(), String> {
+    let chat = socket::open_for_delivery_provider(s.clone(), project_name.to_owned(), session_id.to_owned(), provider_id).await.map_err(|e| e.1)?;
+    let running_before = chat.live().running;
+    chat.submit(json!({
+        "type": "message",
+        "clientMessageId": format!("session-{}", uuid::Uuid::new_v4()),
+        "content": content,
+        "images": [],
+        "priority": "later",
+        "_origin": "session",
+    }))
+    .map_err(|e| e.to_string())?;
+    let mut notice = json!({
+        "kind": "assistant",
+        "sessionId": from,
+        "title": forward_blocks::normalize_from_session_title(from_title).chars().take(160).collect::<String>(),
+    });
+    if running_before {
+        notice["queued"] = json!(true);
+    }
+    s.collab_waits.incoming(session_id, notice);
+    Ok(())
+}
+
 /// Whether a listed chat still waits when the news goes out; a database that cannot be read leaves it listed.
 fn still_cut_off(s: &Server, chat: &Value) -> bool {
     let (Ok(db), Ok(trace)) = (open(s), crate::session_trace::open(&s.home)) else { return true };
@@ -736,7 +797,17 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         restart_news::take_ordered_stop(&home, previous.pid, previous.started_at, now)
     });
     // The previous run's start bounds both scans: older unfinished work is not this restart's doing.
-    restart_news::queue_start(&start, &*news_row, &enabled, |st| scan_restart(&s, st));
+    let found: Mutex<Option<Scans>> = Mutex::new(None);
+    let queued = restart_news::queue_start(&start, &*news_row, &enabled, |st| {
+        let scans = scan_restart(&s, st);
+        if let Ok(sc) = &scans {
+            *found.lock().unwrap() = Some(sc.clone());
+        }
+        scans
+    });
+    if let Some(scans) = found.into_inner().unwrap().filter(|_| queued) {
+        tell_managers_after_restart(s.clone(), start.restart.clone(), scans);
+    }
 
     // Order of the reference: watch, restart news, wake queue, digest.
     watch.start(lifecycle.subscribe());

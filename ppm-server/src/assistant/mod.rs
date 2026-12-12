@@ -110,6 +110,7 @@ pub mod digest;
 pub mod startup;
 pub mod restart_news;
 pub mod restart_scan;
+pub(crate) mod restart_manager_notice;
 pub mod wake;
 pub mod watch;
 use crate::{
