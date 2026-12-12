@@ -132,7 +132,7 @@ impl ForwardEnv for Live {
             let (Some(session), Some(key)) = (card["sessionId"].as_str().map(str::to_owned), card["projectKey"].as_str().map(str::to_owned)) else { return None };
             let name = card["projectName"].as_str().map(str::to_owned);
             api::db(s, move |db| {
-                let project: Option<(String, String)> = rusqlite::OptionalExtension::optional(db.query_row("SELECT name,path FROM projects WHERE path=?", [&key], |r| Ok((r.get(0)?, r.get(1)?))))?;
+                let project = project_for_key(db, &key)?;
                 let manager: Option<(String, String)> = rusqlite::OptionalExtension::optional(db.query_row("SELECT project_path,provider_id FROM manager_chats WHERE project_key=?", [&key], |r| Ok((r.get(0)?, r.get(1)?))))?;
                 let path = project.as_ref().map(|p| p.1.clone()).or(manager.as_ref().map(|m| m.0.clone()));
                 Ok(path.map(|project_path| ForwardTarget {
@@ -217,5 +217,59 @@ impl ForwardEnv for Live {
 
     fn expect_followup(&self, input: Expect) -> Option<FollowupHandle> {
         Some(card_followup::tracker()?.expect(input))
+    }
+}
+
+
+/// The registered project a card's key names: its name and its path as `projects` spells it. TS's `projectKey` lowers
+/// the case of a Windows path, so a manager imported from TS keeps `c:\\users\\pc\\ppm` while `projects` says
+/// `C:\\Users\\PC\\ppm`. An exact match wins; otherwise the one project whose path differs only in case or in its
+/// separators. Without this, answering such a manager's card found no project, the delivery refused the words, and the
+/// route answered 502.
+pub(crate) fn project_for_key(db: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<(String, String)>> {
+    use rusqlite::OptionalExtension;
+    if let Some(found) = db.query_row("SELECT name,path FROM projects WHERE path=?", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional()? {
+        return Ok(Some(found));
+    }
+    let fold = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let wanted = fold(key);
+    let mut q = db.prepare("SELECT name,path FROM projects")?;
+    let all = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut same: Vec<(String, String)> = all.into_iter().filter(|(_, path)| fold(path) == wanted).collect();
+    Ok(if same.len() == 1 { same.pop() } else { None })
+}
+
+#[cfg(test)]
+mod project_for_key_tests {
+    use super::project_for_key;
+
+    fn db() -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE projects(name TEXT, path TEXT);
+             INSERT INTO projects VALUES('ppm','C:\\Users\\PC\\ppm'),('web','/Users/me/Web'),('a','/x/Dup'),('b','/x/dup');",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn a_key_imported_from_ts_finds_its_project_whatever_its_case() {
+        let db = db();
+        let found = |k: &str| project_for_key(&db, k).unwrap().map(|(n, _)| n);
+        assert_eq!(found("C:\\Users\\PC\\ppm").as_deref(), Some("ppm"));
+        assert_eq!(found("c:\\users\\pc\\ppm").as_deref(), Some("ppm"));
+        assert_eq!(found("c:/users/pc/ppm/").as_deref(), Some("ppm"));
+        assert_eq!(found("/users/me/web").as_deref(), Some("web"));
+        // The path answered is the one `projects` keeps, which the delivery compares against.
+        assert_eq!(project_for_key(&db, "c:\\users\\pc\\ppm").unwrap().unwrap().1, "C:\\Users\\PC\\ppm");
+    }
+
+    #[test]
+    fn an_exact_key_wins_and_a_case_only_tie_names_no_project() {
+        let db = db();
+        assert_eq!(project_for_key(&db, "/x/dup").unwrap().map(|(n, _)| n).as_deref(), Some("b"));
+        assert_eq!(project_for_key(&db, "/X/DUP").unwrap(), None);
+        assert_eq!(project_for_key(&db, "/nowhere").unwrap(), None);
     }
 }
