@@ -206,9 +206,9 @@ free after beta.2.
 
 | Step | Before | After |
 |---|---|---|
-| darwin-arm64, fat LTO | 36.4 (Mac, alone) | together with darwin-x64: *to measure*, estimated ~40 for both |
+| darwin-arm64, fat LTO | 36.4 (Mac, alone; beta.2: 42.6) | together with darwin-x64: *to measure*, estimated ~40 for both |
 | darwin-x64, fat LTO | 30.9 (Mac, after arm64) | (above) |
-| linux-x64, fat LTO, zigbuild | 68.7 (Mac; 38 min of CPU, so it spent half its time waiting) | Mac, after the darwin pair or beside one darwin build: *to measure* |
+| linux-x64, fat LTO, zigbuild | 68.7 (Mac; 38 min of CPU, so it spent half its time waiting; beta.2 with the Mac to itself: 38.1, peak 6.9 GB) | Mac, after the darwin pair or beside one darwin build: *to measure* |
 | web + pack + dry-run | 1.5, then 0.9 again with x64 | unchanged |
 | **Release, wall clock** | **139** (17:01 to 19:20 UTC) | *to measure*, estimated 90–110 |
 | win32-x64 hotfix/test build | Mac cross, no LTO: median 10.4, range 6.2–23.7 over 11 builds (longer runs shared the Mac with other cargo) | HIEN-PC native `release-fast`: **12.0** (*measured*, `-j 8`, 14 GB peak); or the Mac cross as before |
