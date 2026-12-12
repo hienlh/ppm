@@ -129,7 +129,7 @@ async fn create_manager(
         let parent = super::send::resolve_caller(db, &scope, &caller, &ai)?;
         let (target_project, target_path) = resolve_target_project(db, &scope, req_project.as_ref())?;
         if let Some(existing) = db
-            .query_row("SELECT session_id FROM manager_chats WHERE project_key=?1", [crate::chat::remembered_approvals::project_key(&target_path)], |r| r.get::<_, String>(0))
+            .query_row("SELECT session_id FROM manager_chats WHERE project_key=?1", [&target_path], |r| r.get::<_, String>(0))
             .optional()?
         {
             return Err(api::bad(format!(
@@ -167,7 +167,7 @@ async fn create_manager(
     let already: Option<String> = api::db(s.clone(), move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(existing) = tx
-            .query_row("SELECT session_id FROM manager_chats WHERE project_key=?1", [crate::chat::remembered_approvals::project_key(&p_path)], |r| r.get::<_, String>(0))
+            .query_row("SELECT session_id FROM manager_chats WHERE project_key=?1", [&p_path], |r| r.get::<_, String>(0))
             .optional()?
         {
             return Ok(Some(existing));

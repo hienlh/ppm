@@ -682,10 +682,10 @@ fn key_join_for(sql: &str, windows: bool) -> std::borrow::Cow<'_, str> {
     if !windows {
         return sql.into();
     }
-    sql.replace("p.path=m.project_key", "lower(p.path)=m.project_key")
-        .replace("p.path = m.project_key", "lower(p.path) = m.project_key")
+    sql.replace("p.path=m.project_key", "lower(p.path)=lower(m.project_key)")
+        .replace("p.path = m.project_key", "lower(p.path) = lower(m.project_key)")
         // A project looked up by a key: only call it with a key, never with a path as the user spelled it.
-        .replace("FROM projects WHERE path=?", "FROM projects WHERE lower(path)=?")
+        .replace("FROM projects WHERE path=?", "FROM projects WHERE lower(path)=lower(?)")
         .into()
 }
 
@@ -709,7 +709,7 @@ mod key_join_tests {
         let name = |windows| db.query_row(&key_join_for(sql, windows), [], |r| r.get::<_, String>(0)).unwrap();
         assert_eq!(name(true), "ppm");
         assert_eq!(name(false), "");
-        assert_eq!(key_join_for("a p.path = m.project_key b", true), "a lower(p.path) = m.project_key b");
+        assert_eq!(key_join_for("a p.path = m.project_key b", true), "a lower(p.path) = lower(m.project_key) b");
         let by_key = "SELECT name FROM projects WHERE path=?";
         let name_of = |windows| db.query_row(&key_join_for(by_key, windows), [r"c:\users\pc\ppm"], |r| r.get::<_, String>(0)).ok();
         assert_eq!(name_of(true).as_deref(), Some("ppm"));

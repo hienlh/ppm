@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -555,14 +555,87 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
              COMMIT;",
         )?;
     }
+    // Version 5: a Windows database imported from TS keyed its projects in TS's lower-cased spelling.
+    if version < 5 {
+        let changed = normalize_project_keys(&db)?;
+        if changed > 0 {
+            log_info!("storage", "{changed} row(s) keyed by a lower-cased project folder now use the project's own path");
+        }
+    }
     if version < SCHEMA_VERSION {
         db.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
     }
     Ok(db)
 }
 
+/// Tables keyed by `project_key` that hold TS's lower-cased spelling on purpose (`remembered_approvals::project_key`).
+const LOWER_CASED_KEY_TABLES: [&str; 2] = ["approval_rules", "approval_pattern_tallies"];
+
+/// TS keys a project by its folder lower-cased on Windows (`projectKey`); this server keys it by the project's path as
+/// registered, and compares `project_key` with that path everywhere. A Windows database imported from TS therefore
+/// matched nothing: the manager chat read as no manager chat, its tasks and Tasks switch were not found, and cards named
+/// the project by its folder. Every such key that is some registered project's path lower-cased becomes that path. A
+/// row whose new key would collide with one already there is left as it was. Off Windows nothing is lower-cased, so
+/// nothing changes. Answers how many rows changed.
+pub(crate) fn normalize_project_keys(db: &Connection) -> rusqlite::Result<usize> {
+    normalize_project_keys_for(db, cfg!(windows))
+}
+
+fn normalize_project_keys_for(db: &Connection, windows: bool) -> rusqlite::Result<usize> {
+    if !windows {
+        return Ok(0);
+    }
+    let tables: Vec<String> = db
+        .prepare(
+            "SELECT m.name FROM sqlite_master m WHERE m.type='table'
+               AND EXISTS(SELECT 1 FROM pragma_table_info(m.name) WHERE name='project_key')",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut changed = 0;
+    for table in tables.iter().filter(|t| !LOWER_CASED_KEY_TABLES.contains(&t.as_str())) {
+        let t = table.replace('"', "\"\"");
+        changed += db.execute(
+            &format!(
+                "UPDATE OR IGNORE \"{t}\" SET project_key=(SELECT p.path FROM projects p WHERE lower(p.path)=\"{t}\".project_key)
+                  WHERE project_key NOT IN (SELECT path FROM projects)
+                    AND EXISTS(SELECT 1 FROM projects p WHERE lower(p.path)=\"{t}\".project_key)"
+            ),
+            [],
+        )?;
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
+    /// A manager chat, a task and a Tasks switch imported from TS on Windows keyed `c:\users\pc\ppm` now carry the
+    /// project's path; a remembered approval keeps TS's spelling, and a key naming no project is left alone.
+    #[test]
+    fn windows_keys_imported_from_ts_become_the_project_path() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r"CREATE TABLE projects(name TEXT, path TEXT);
+              CREATE TABLE manager_chats(project_key TEXT PRIMARY KEY, session_id TEXT);
+              CREATE TABLE task_projects(project_key TEXT PRIMARY KEY, enabled INTEGER);
+              CREATE TABLE approval_rules(id TEXT, project_key TEXT);
+              INSERT INTO projects VALUES('ppm','C:\Users\PC\ppm');
+              INSERT INTO manager_chats VALUES('c:\users\pc\ppm','mgr'),('c:\gone','old');
+              INSERT INTO task_projects VALUES('c:\users\pc\ppm',1),('C:\Users\PC\ppm',0);
+              INSERT INTO approval_rules VALUES('r','c:\users\pc\ppm');",
+        )
+        .unwrap();
+        assert_eq!(super::normalize_project_keys_for(&db, false).unwrap(), 0);
+        assert_eq!(super::normalize_project_keys_for(&db, true).unwrap(), 1);
+        let one = |sql: &str| db.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(one("SELECT project_key FROM manager_chats WHERE session_id='mgr'"), r"C:\Users\PC\ppm");
+        assert_eq!(one("SELECT project_key FROM manager_chats WHERE session_id='old'"), r"c:\gone");
+        // The row this server already wrote under the path wins; the imported one is left rather than collide.
+        assert_eq!(one("SELECT count(*) || '' FROM task_projects"), "2");
+        assert_eq!(one("SELECT project_key FROM approval_rules"), r"c:\users\pc\ppm");
+        assert_eq!(super::normalize_project_keys_for(&db, true).unwrap(), 0, "running again changes nothing");
+    }
+
 
     #[test]
     fn a_verbatim_drive_or_unc_path_loses_its_prefix_and_nothing_else_changes() {

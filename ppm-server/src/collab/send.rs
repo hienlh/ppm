@@ -285,7 +285,7 @@ pub(crate) async fn call(
         let is_manager = is_assistant
             && db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?1 AND session_id IN (?2,?3))",
-                params![crate::chat::remembered_approvals::project_key(&to.project_path), to.original, to.id],
+                params![to.project_path, to.original, to.id],
                 |r| r.get::<_, bool>(0),
             )?;
         Ok((from, to, super::collab_setting(&ai, "maxAutoMessagesPerPair"), super::collab_setting(&ai, "waitTimeoutMinutes") as u64, replying, allowed, is_manager))
