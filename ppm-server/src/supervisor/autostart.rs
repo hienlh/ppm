@@ -415,7 +415,41 @@ pub fn generate_vbs_wrapper(cmd: &[String]) -> String {
     )
 }
 
+/// The task's principal: the account Windows names for this process's token, else the environment's guess.
+///
+/// The environment cannot be trusted for it. Over SSH on a machine in a workgroup, `USERDOMAIN` holds the workgroup
+/// ("WORKGROUP") rather than the computer name, and schtasks refuses `WORKGROUP\user` ("No mapping between account
+/// names and security IDs"): the account is `<COMPUTERNAME>\user` (TS `windows-account-name.ts`, ppm/236).
 pub fn get_current_windows_user_id() -> String {
+    windows_account_name().unwrap_or_else(env_windows_user_id)
+}
+
+/// `GetUserNameExW(NameSamCompatible)`: `MACHINE\user` or `DOMAIN\user`, the same at the console and over SSH. `None`
+/// off Windows and whenever the call fails.
+#[cfg(windows)]
+fn windows_account_name() -> Option<String> {
+    const NAME_SAM_COMPATIBLE: i32 = 2;
+    #[link(name = "secur32")]
+    extern "system" {
+        fn GetUserNameExW(name_format: i32, name_buffer: *mut u16, size: *mut u32) -> u8;
+    }
+    // A SAM-compatible name is at most 15 (NetBIOS) + 1 + 256 characters.
+    let mut buf = [0u16; 512];
+    let mut size = buf.len() as u32;
+    if unsafe { GetUserNameExW(NAME_SAM_COMPATIBLE, buf.as_mut_ptr(), &mut size) } == 0 {
+        return None;
+    }
+    // On success `size` is the length without the terminating null.
+    let name = String::from_utf16(buf.get(..size as usize)?).ok()?;
+    name.contains('\\').then_some(name)
+}
+
+#[cfg(not(windows))]
+fn windows_account_name() -> Option<String> {
+    None
+}
+
+fn env_windows_user_id() -> String {
     let user = env::var("USERNAME").ok();
     let domain = env::var("USERDOMAIN").ok();
     let computer = env::var("COMPUTERNAME").ok();
@@ -941,7 +975,9 @@ fn enable_windows(
     let vbs_str = vbs_path.to_string_lossy().into_owned();
     let xml_str = xml_path.to_string_lossy().into_owned();
 
-    fs::write(&vbs_path, generate_vbs_wrapper(&build_watchdog_command(exe_path)))?;
+    // Windows Script Host reads a file without a BOM in the ANSI code page: a path with a character outside it
+    // (`C:\Users\Hiền`, `O’Brien`) reached wscript mangled and the task never started PPM, silently (TS ppm/236).
+    fs::write(&vbs_path, encode_utf16le_bom(&generate_vbs_wrapper(&build_watchdog_command(exe_path))))?;
     // Task Scheduler requires UTF-16LE with BOM (0xFF 0xFE).
     let xml = generate_task_xml(&vbs_str, &get_current_windows_user_id());
     fs::write(&xml_path, encode_utf16le_bom(&xml))?;
