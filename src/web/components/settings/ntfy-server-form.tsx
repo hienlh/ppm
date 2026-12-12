@@ -75,7 +75,7 @@ export function NtfyServerForm({ status, onSaved, onRemove }: {
   };
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-2" data-settings-field="ntfy.server ntfy.token">
       <form
         className="space-y-3"
         onSubmit={(e) => {

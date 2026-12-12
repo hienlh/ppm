@@ -90,6 +90,16 @@ The user's decisions of 12/12/2026 (card 31960288):
 
 Refused besides the earlier list: `ai.providers.*.base_url`, `memory.embedding.url`, `memory.embedding.model`.
 
+#### When the Assistant is refused: hand the user the exact field
+
+The user decided on 12/12/2026 (card e4233e96) that the refused groups stay refused, and that every refusal must give the user a one-tap way to do it themselves.
+- Every refusal names the field: a refused key in `settings_set`, a `never` value in `settings_set` or `settings_undo`, a refused key in `settings_get`, and `public_link_set` switching the link on. `offer_user` writes the text. It tells the agent not to try another way, and gives it two things to offer:
+  - `openInPpm`: the link `/?openSettings=<pane>&settingsField=<key>`.
+  - `openOnScreen`: `ui_open_tab` with `target {section, field}`.
+- The MCP endpoint puts PPM's public address in front of the link (`absolute_settings_links`): the tunnel, else the Tailscale Service, else localhost, never the LAN address. This is the same choice notifications make, so the link also opens from Telegram.
+- In the browser, `settings-deep-link.ts` reads `settingsField`, and `settings-field-focus.ts` scrolls to the element whose `data-settings-field` lists that key and rings it. The key is the catalog key with `*` segments dropped, lower-cased.
+- `tests/web/settings-field-link.test.ts` fails when a refused key has no field to land on and is not on its short pane-only list. `tests/e2e/settings-field-link-e2e.mjs` checks the landing in a browser, on desktop and at 390px.
+
 Still out of reach, by kind:
 - **One-off actions, not values:** sync memory now, send a test notification, clear the query log, check the GPU, spend a Claude limit reset or a Codex reset credit.
 - **Records rather than settings:** design apps, persona forms of address, manager rules (they have their own approval flow), Telegram pairing.

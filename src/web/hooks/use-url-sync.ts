@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { focusSettingsField } from "@/lib/settings-field-focus";
 import { useTabStore, type Tab, type TabType } from "@/stores/tab-store";
 import { deriveTabId } from "@/stores/panel-utils";
 import { tabSessionId } from "@/lib/tab-session-id";
@@ -321,7 +322,10 @@ export function openSettingsFromAddress(link: SettingsDeepLink): void {
   if (!category) return;
   const tab = ASSISTANT_SETTINGS_TABS.find((t) => t.id === link.assistantTab);
   if (category === "assistant" && tab) useAssistantSettingsTab.getState().setTab(tab.id);
-  onceWindowLayerIsReady(() => openSettings(category));
+  onceWindowLayerIsReady(() => {
+    openSettings(category);
+    if (link.field) void focusSettingsField(link.field);
+  });
 }
 
 /**

@@ -47,7 +47,7 @@ pub fn undo_block_for(db: &Connection, row: &Value) -> Option<Value> {
         return not_undoable("It had no value before this change.");
     }
     if let Some(why) = entry.never.and_then(|never| never(&row["before"])) {
-        return not_undoable(why);
+        return not_undoable(format!("{why} {}", super::settings_catalog::offer_user(entry.category, &entry.key)).as_str());
     }
     if check_value(&entry, &row["before"]).is_err() {
         return not_undoable("The old value is no longer a valid one.");
