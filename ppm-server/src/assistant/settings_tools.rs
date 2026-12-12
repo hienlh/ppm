@@ -49,6 +49,13 @@ fn allowed(entry: &Entry) -> Value {
             }
             json!({"wholeNumber": w})
         }
+        Spec::OptionalInt { min, max, unit, unset } => {
+            let mut w = json!({"min":min,"max":max});
+            if let Some(u) = unit {
+                w["unit"] = json!(u);
+            }
+            json!({"wholeNumber": w, "orNull": unset})
+        }
         Spec::Text { max_length, multiline } => json!({"text":{"maxLength":max_length,"multiline":multiline}}),
         Spec::StringList { max_items, .. } => json!({"listOfStrings":{"maxItems":max_items}}),
         Spec::IdList { max_items } => json!({"listOfIds":{"maxItems":max_items}}),
@@ -118,6 +125,11 @@ pub fn get(db: &Connection, args: &Value) -> Result<Value, String> {
         }
         if let Some(u) = uncovered {
             out["elsewhere"] = json!(u.reason);
+        }
+        if area == "accounts" {
+            // Read-only: each Claude account's limits as last read, Fable's own weekly limit and what a Fable reset
+            // gives back included, so the Assistant can say whether spending one is worth it.
+            out["claudeUsage"] = crate::accounts::claude_fable::accounts_usage(db);
         }
         return Ok(out);
     }

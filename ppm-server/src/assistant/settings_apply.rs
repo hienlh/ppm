@@ -1,7 +1,7 @@
 //! Writing one setting through its pane's route, and undoing a change the Assistant made. Shared by the tools (which
 //! ask first), the Changes tab and Telegram (where the user's own press is the approval). Every write is
 //! compare-and-set: what was shown is read again just before, and a value that moved in between is left alone.
-use super::settings_catalog::{check_value, format_value, same_value, Lookup, WriteCall};
+use super::settings_catalog::{check_value, format_value, same_value, Lookup, Spec, WriteCall};
 use super::settings_entries::lookup;
 use super::settings_log::{self as log, NewChange};
 use super::settings_route::{CallRoute, RouteResult};
@@ -38,12 +38,13 @@ pub fn undo_block_for(db: &Connection, row: &Value) -> Option<Value> {
         Some("uninstall") => return not_undoable("Install it again instead."),
         _ => {}
     }
-    if row["before"].is_null() {
-        return not_undoable("It had no value before this change.");
-    }
     let Lookup::Setting(entry) = lookup(db, row["key"].as_str().unwrap_or("")) else {
         return not_undoable("This setting can no longer be changed from here.");
     };
+    // "Not set here" is a value an optional number goes back to (a project's own limit dropped again).
+    if row["before"].is_null() && !matches!(entry.spec, Spec::OptionalInt { .. }) {
+        return not_undoable("It had no value before this change.");
+    }
     if check_value(&entry, &row["before"]).is_err() {
         return not_undoable("The old value is no longer a valid one.");
     }

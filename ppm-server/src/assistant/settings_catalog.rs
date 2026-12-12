@@ -20,6 +20,8 @@ pub enum Spec {
     Boolean,
     Enum { values: Vec<String>, labels: &'static [(&'static str, &'static str)] },
     Int { min: i64, max: i64, unit: Option<&'static str> },
+    /// A whole number, or `null` for "not set here": `unset` says what then applies ("Same as the global limit").
+    OptionalInt { min: i64, max: i64, unit: Option<&'static str>, unset: &'static str },
     /// A 24-hour "HH:MM".
     Time,
     Text { max_length: usize, multiline: bool },
@@ -38,6 +40,8 @@ pub struct WriteCall {
 pub type Read = Box<dyn Fn(&Connection) -> Value + Send + Sync>;
 pub type Write = Box<dyn Fn(&Connection, &Value) -> WriteCall + Send + Sync>;
 pub type Validate = Box<dyn Fn(&Connection, &Value, &Value) -> Option<String> + Send + Sync>;
+/// Whether going from `before` to `after` needs a card. A closure, so a row built per call can hold what it inherits.
+pub type CardWhen = std::sync::Arc<dyn Fn(&Value, &Value) -> bool + Send + Sync>;
 
 pub struct Entry {
     /// Stable id the agent names: `notifications.telegram`.
@@ -50,7 +54,7 @@ pub struct Entry {
     /// Why it asks even in Full mode (for `Card`, or a change `card_when` picks).
     pub card_reason: Option<&'static str>,
     /// For a `Direct` setting that asks in one direction only: whether going from `before` to `after` needs a card.
-    pub card_when: Option<fn(&Value, &Value) -> bool>,
+    pub card_when: Option<CardWhen>,
     pub card_when_text: Option<&'static str>,
     pub spec: Spec,
     /// The value now, as the pane would show it.
@@ -95,7 +99,7 @@ pub fn change_tier(entry: &Entry, before: &Value, after: &Value) -> Tier {
     if entry.tier == Tier::Card {
         return Tier::Card;
     }
-    if entry.card_when.is_some_and(|f| f(before, after)) {
+    if entry.card_when.as_ref().is_some_and(|f| f(before, after)) {
         Tier::Card
     } else {
         Tier::Direct
@@ -123,6 +127,13 @@ pub fn check_value(entry: &Entry, raw: &Value) -> Result<Value, String> {
         Spec::Int { min, max, .. } => match integer(raw).filter(|n| n >= min && n <= max) {
             Some(n) => Ok(json!(n)),
             None => bad(format!("a whole number from {min} to {max}")),
+        },
+        Spec::OptionalInt { min, max, .. } => match raw {
+            Value::Null => Ok(Value::Null),
+            _ => match integer(raw).filter(|n| n >= min && n <= max) {
+                Some(n) => Ok(json!(n)),
+                None => bad(format!("a whole number from {min} to {max}, or null")),
+            },
         },
         Spec::Time => match raw.as_str().filter(|s| is_clock_time(s)) {
             Some(_) => Ok(raw.clone()),
@@ -194,9 +205,13 @@ fn truthy(v: &Value) -> bool {
 /// A value as a person reads it on a card, in history and on Telegram.
 pub fn format_value(entry: &Entry, value: &Value) -> String {
     if value.is_null() {
-        return "Not set".into();
+        return match &entry.spec {
+            Spec::OptionalInt { unset, .. } => (*unset).into(),
+            _ => "Not set".into(),
+        };
     }
     match &entry.spec {
+        Spec::OptionalInt { unit, .. } => format!("{}{}", js_text(value), unit.map(|u| format!(" {u}")).unwrap_or_default()),
         Spec::Boolean => if truthy(value) { "On" } else { "Off" }.into(),
         Spec::Enum { labels, .. } => {
             let s = js_text(value);
@@ -296,10 +311,21 @@ mod tests {
     #[test]
     fn a_direction_can_ask_for_a_card() {
         let mut e = entry(Spec::Boolean);
-        e.card_when = Some(|_, after| after == &json!(false));
+        e.card_when = Some(std::sync::Arc::new(|_: &Value, after: &Value| after == &json!(false)));
         assert_eq!(change_tier(&e, &json!(true), &json!(false)), Tier::Card);
         assert_eq!(change_tier(&e, &json!(false), &json!(true)), Tier::Direct);
         e.tier = Tier::Card;
         assert_eq!(change_tier(&e, &json!(false), &json!(true)), Tier::Card);
+    }
+
+    #[test]
+    fn an_optional_number_takes_null_and_names_what_then_applies() {
+        let e = entry(Spec::OptionalInt { min: 0, max: 200, unit: Some("messages"), unset: "Same as the global limit" });
+        assert_eq!(check_value(&e, &Value::Null), Ok(Value::Null));
+        assert_eq!(check_value(&e, &json!(5.0)), Ok(json!(5)));
+        assert_eq!(check_value(&e, &json!(201)).unwrap_err(), "k must be a whole number from 0 to 200, or null");
+        assert!(check_value(&e, &json!("5")).is_err());
+        assert_eq!(format_value(&e, &Value::Null), "Same as the global limit");
+        assert_eq!(format_value(&e, &json!(0)), "0 messages");
     }
 }
