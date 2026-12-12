@@ -346,6 +346,9 @@ pub fn plan_set(db: &Connection, args: &Value) -> Result<SetPlan, String> {
             if same_value(&before, &part_val) {
                 continue;
             }
+            if let Some(why) = target.never.and_then(|never| never(&part_val)) {
+                return Err(format!("{}: {why} Point the user to {}. Nothing was changed.", target.label, settings_link_path(target.category)));
+            }
             if let Some(ref validate) = target.validate {
                 if let Some(refused) = validate(db, &part_val, &before) {
                     return Err(format!("{}: {refused} Nothing was changed.", target.label));
@@ -530,7 +533,7 @@ mod tests {
         let plan = |changes: Value| plan_set(&db, &json!({"changes":changes}));
         assert!(plan(json!([])).is_err());
         assert_eq!(plan(json!([{"key":"auth.token","value":"x"}])).err().unwrap(), "\"auth.token\" is not changed by the Assistant: It is a secret: the Assistant never reads or writes it. The user types it into PPM. Point the user to /?openSettings=general. Nothing was changed.");
-        assert!(plan(json!([{"key":"tunnel.enabled","value":true}])).err().unwrap().ends_with("which asks every time. Nothing was changed."));
+        assert!(plan(json!([{"key":"tunnel.enabled","value":true}])).err().unwrap().ends_with("switching it on is the user's alone. Nothing was changed."));
         assert!(plan(json!([{"key":"zzz","value":1}])).err().unwrap().contains("is not a setting the Assistant changes"));
         assert_eq!(plan(json!([{"key":"log_level","value":"loud"}])).err().unwrap(), "log_level must be one of: debug, info, warn, error, fatal. Nothing was changed.");
         assert_eq!(plan(json!([{"key":"log_level","value":"warn"},{"key":"log_level","value":"info"}])).err().unwrap(), "\"log_level\" is named twice.");
@@ -552,6 +555,32 @@ mod tests {
         let SetPlan::Ready(p) = plan(json!([{"key":"session_trace.retention_days","value":10}])).unwrap() else { panic!("ready") };
         assert!(p.always_ask.as_deref().unwrap().starts_with("It can delete older history for good"));
         assert!(p.summary["warning"].as_str().unwrap().starts_with("A lower limit deletes"));
+    }
+
+    /// The user's decision of 12/12/2026: the Assistant may switch PPM's login on, never off, set or undo alike.
+    #[test]
+    fn the_login_is_never_switched_off_by_a_set_or_an_undo() {
+        let db = db();
+        row(&db, "auth", json!({"enabled":true}));
+        let refused = plan_set(&db, &json!({"changes":[{"key":"auth.enabled","value":false}]})).err().unwrap();
+        assert!(refused.starts_with("General → Require login: Only the user switches PPM's login off"), "{refused}");
+        assert!(refused.ends_with("Nothing was changed."));
+
+        row(&db, "auth", json!({"enabled":false}));
+        let SetPlan::Ready(on) = plan_set(&db, &json!({"changes":[{"key":"auth.enabled","value":true}]})).unwrap() else { panic!("ready") };
+        assert!(on.always_ask.is_some(), "switching it on still asks with a card");
+        row(&db, "auth", json!({"enabled":true}));
+        let made = log::record(
+            &db,
+            &NewChange {
+                session_id: None, origin: "ppm", approval: "card", kind: "setting", key: "auth.enabled".into(), label: "General → Require login".into(),
+                before: json!(false), after: json!(true), before_text: Some("Off".into()), after_text: Some("On".into()), note: None, undoes: None,
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let undo = plan_undo(&db, &json!({"changeId": made["id"]})).err().unwrap();
+        assert!(undo.starts_with("Only the user switches PPM's login off"), "{undo}");
     }
 
     #[test]
