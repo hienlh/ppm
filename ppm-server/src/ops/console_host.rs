@@ -178,6 +178,11 @@ pub(crate) fn record_path_used(
     Ok(stats)
 }
 
+/// What the Console Host service reports on a host where it does not run (`getConsoleHostStatus`).
+pub(crate) fn service_status() -> Value {
+    json!({ "supported": false, "service": "absent" })
+}
+
 async fn status(State(s): State<Server>) -> Response {
     let home = s.home.clone();
     let paths = tokio::task::spawn_blocking(move || read_path_stats(&home))

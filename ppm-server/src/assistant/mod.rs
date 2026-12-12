@@ -1,5 +1,6 @@
 pub(crate) mod settings;
 pub(crate) mod persona;
+pub(crate) mod remote_desktop_links;
 pub(crate) mod reply_language;
 mod reply_language_detect;
 pub(crate) mod mcp_tokens;

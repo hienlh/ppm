@@ -314,6 +314,11 @@ async fn ppm_status(s: &Server) -> Result<String, String> {
         "supervisor": supervisor,
         "runtime": { "bun": Value::Null, "node": Value::Null },
         "platform": { "os": platform_os(), "arch": platform_arch(), "release": platform_release() },
+        // The two addresses Remote Desktop opens at, never a code or a password (`console-host-links.ts`).
+        "remoteDesktop": super::remote_desktop_links::remote_desktop_links(
+            &crate::ops::console_host::service_status(),
+            s.network.tunnel_service.get_tunnel_url(&s.home).as_deref(),
+        ),
     });
     Ok(bounded_json_32k(payload, None))
 }
