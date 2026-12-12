@@ -87,6 +87,10 @@ pub struct Relayed {
     pub title_only: Option<String>,
     /// Called with the message id once the card is on the phone (replies to it are matched by it).
     pub on_sent: Option<Arc<dyn Fn(i64) + Send + Sync>>,
+    /// The pinned desk sent the card again at the bottom as `new`: replies to it are matched by it now.
+    pub on_moved: Option<Arc<dyn Fn(i64, i64) + Send + Sync>>,
+    /// The old message after that move: deleted (true), or left saying the card moved down (false).
+    pub on_retired: Option<Arc<dyn Fn(i64, bool) + Send + Sync>>,
     /// A project's manager chat: its turn is stopped on this card, so the headline says so.
     pub manager: bool,
     /// Never silent: the user asked for it on the phone (`/status`).
@@ -98,6 +102,8 @@ struct How {
     question_headline: String,
     title_only: Option<String>,
     on_sent: Option<Arc<dyn Fn(i64) + Send + Sync>>,
+    on_moved: Option<Arc<dyn Fn(i64, i64) + Send + Sync>>,
+    on_retired: Option<Arc<dyn Fn(i64, bool) + Send + Sync>>,
     asked_on_phone: bool,
     project: Option<String>,
     provider: Option<String>,
@@ -295,6 +301,8 @@ impl ApprovalCards {
                 question_headline: format!("{name} asks"),
                 title_only: None,
                 on_sent: None,
+                on_moved: None,
+                on_retired: None,
                 asked_on_phone: false,
                 project: None,
                 provider: None,
@@ -321,6 +329,8 @@ impl ApprovalCards {
                 question_headline,
                 title_only: r.title_only,
                 on_sent: r.on_sent,
+                on_moved: r.on_moved,
+                on_retired: r.on_retired,
                 asked_on_phone: r.asked_on_phone,
                 project: Some(r.target_project),
                 provider: r.target_provider,
@@ -471,6 +481,7 @@ impl ApprovalCards {
         }
         let (me, c, chat_s, on_sent, req_s, group_sent, key_sent) =
             (self.clone(), card.clone(), chat.to_owned(), how.on_sent.clone(), request_id.clone(), group.clone(), key.clone());
+        let (on_moved, on_retired) = (how.on_moved.clone(), how.on_retired.clone());
         opts.on_sent = Some(Arc::new(move |message_id, was_silent| {
             let (done, moved, is_q) = {
                 let mut s = c.lock().unwrap();
@@ -505,6 +516,27 @@ impl ApprovalCards {
                 if let Some(desk) = &me.0.deps.desk {
                     let (me_w, c_w, k_w) = (me.clone(), c.clone(), key_sent.clone());
                     let c_v = c.clone();
+                    // Sent again at the bottom of the chat: every later edit, end line and reply uses the new message.
+                    let (me_m, c_m, chat_m, on_moved) = (me.clone(), c.clone(), chat_s.clone(), on_moved.clone());
+                    let moved: Arc<dyn Fn(i64, i64) + Send + Sync> = Arc::new(move |old_id, new_id| {
+                        c_m.lock().unwrap().message_id = Some(new_id);
+                        me_m.0.deps.state.add(&chat_m, Kind::Cards, new_id);
+                        if let Some(rem) = &me_m.0.deps.reminders {
+                            rem.moved(&chat_m, old_id, new_id);
+                        }
+                        if let Some(f) = &on_moved {
+                            f(old_id, new_id);
+                        }
+                    });
+                    // The old message leaves the saved list only once it is gone or has no buttons left:
+                    // a restart in between still clears its buttons.
+                    let (me_r, chat_r, on_retired) = (me.clone(), chat_s.clone(), on_retired.clone());
+                    let retired: Arc<dyn Fn(i64, bool) + Send + Sync> = Arc::new(move |old_id, deleted| {
+                        me_r.0.deps.state.remove(&chat_r, Kind::Cards, old_id);
+                        if let Some(f) = &on_retired {
+                            f(old_id, deleted);
+                        }
+                    });
                     desk.put(
                         &chat_s,
                         DeskEntry {
@@ -522,6 +554,8 @@ impl ApprovalCards {
                             view: Arc::new(move || Some(c_v.lock().unwrap().view())),
                             groups: vec![group_sent.clone()],
                             answers: d_answers.clone(),
+                            moved: Some(moved),
+                            retired: Some(retired),
                         },
                     );
                 }
@@ -931,10 +965,11 @@ impl ApprovalCards {
         let run = Arc::new(move |client: Arc<super::client::Client>| {
             let (c, attempts, chat) = (c.clone(), attempts.clone(), chat_run.clone());
             Box::pin(async move {
-                let (done, html, rows) = {
+                // Read when it runs: the pinned desk may have moved the card to a new message meanwhile.
+                let (done, html, rows, message_id) = {
                     let s = c.lock().unwrap();
                     let (html, rows) = s.view();
-                    (s.done, html, rows)
+                    (s.done, html, rows, s.message_id.unwrap_or(message_id))
                 };
                 if done {
                     return Outcome::Done;
@@ -1381,6 +1416,8 @@ mod tests {
             card: bash("r1", "rm -rf /"),
             title_only: Some("Deploy to production".into()),
             on_sent: Some(Arc::new(move |id| *log.lock().unwrap() = Some(id))),
+            on_moved: None,
+            on_retired: None,
             manager: true,
             asked_on_phone: false,
         });

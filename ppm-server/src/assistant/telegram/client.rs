@@ -398,6 +398,18 @@ impl Client {
         self.transport.download(path, max_bytes).await
     }
 
+    /// Copies messages of this chat to its bottom, in order, without uploading anything again (an
+    /// album stays an album). The answer is the new messages' ids in the same order; a message that
+    /// could not be copied (deleted meanwhile) is left out, so there may be fewer.
+    pub async fn copy_messages(&self, chat_id: &str, message_ids: &[i64], silent: bool) -> Result<Vec<i64>, Failure> {
+        let mut body = json!({"chat_id":chat_id,"from_chat_id":chat_id,"message_ids":message_ids});
+        if silent {
+            body["disable_notification"] = json!(true);
+        }
+        let v = self.call("copyMessages", body, self.options.send_timeout_s).await?;
+        Ok(v.as_array().into_iter().flatten().filter_map(|m| m["message_id"].as_i64()).collect())
+    }
+
     pub async fn delete_message(&self, chat_id: &str, message_id: i64) -> Reply {
         self.call("deleteMessage", json!({"chat_id":chat_id,"message_id":message_id}), self.options.request_timeout_s).await
     }
@@ -680,6 +692,7 @@ pub mod fake {
         }
         fn call(&self, method: &str, body: Value, _timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
             let asked_file = (method == "getFile").then(|| body["file_id"].as_str().unwrap_or("").to_owned());
+            let copy_count = (method == "copyMessages").then(|| body["message_ids"].as_array().map_or(0, Vec::len));
             self.calls.lock().unwrap().push((method.to_owned(), body));
             let scripted = {
                 let mut all = self.answers.lock().unwrap();
@@ -696,6 +709,15 @@ pub mod fake {
                 let mut id = self.next_id.lock().unwrap();
                 *id += 1;
                 json!({"ok":true,"result":{"message_id":*id}})
+            } else if let Some(n) = copy_count {
+                let mut id = self.next_id.lock().unwrap();
+                let copies: Vec<Value> = (0..n)
+                    .map(|_| {
+                        *id += 1;
+                        json!({"message_id":*id})
+                    })
+                    .collect();
+                json!({"ok":true,"result":copies})
             } else {
                 json!({"ok":true,"result":true})
             };

@@ -536,6 +536,13 @@ impl DbNotices {
                     if let Some(ref desk) = desk {
                         let (still_fn, s, r) = (still_fn.clone(), appr_sess.clone(), req_id.clone());
                         let (hv, rv) = (html_v.clone(), rows_v.clone());
+                        // Sent again at the bottom of the chat: its reminder replies to the new message.
+                        let (rem_m, chat_m) = (reminders.clone(), chat_id_s.clone());
+                        let moved: Arc<dyn Fn(i64, i64) + Send + Sync> = Arc::new(move |old_id, new_id| {
+                            if let Some(rem) = &rem_m {
+                                rem.moved(&chat_m, old_id, new_id);
+                            }
+                        });
                         desk.put(
                             &chat_id_s,
                             DeskEntry {
@@ -550,6 +557,8 @@ impl DbNotices {
                                 view: Arc::new(move || Some((hv.clone(), rv.clone()))),
                                 groups: vec![],
                                 answers: vec![],
+                                moved: Some(moved),
+                                retired: None,
                             },
                         );
                     }

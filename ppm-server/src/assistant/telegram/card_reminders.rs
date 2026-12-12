@@ -163,6 +163,21 @@ impl CardReminders {
         self.arm(&chat_id, due_at);
     }
 
+    /// The card was sent again as `new_id` (the pinned desk moved it to the bottom of the chat): its
+    /// reminder, if one is still due, replies to the new message, and the new message is never
+    /// reminded twice.
+    pub fn moved(&self, chat_id: &str, old_id: i64, new_id: i64) {
+        let (old_key, new_key) = (format!("{chat_id}:{old_id}"), format!("{chat_id}:{new_id}"));
+        let mut st = self.state.lock().unwrap();
+        if st.seen.insert(new_key.clone()) {
+            st.seen_order.push_back(new_key.clone());
+        }
+        let Some(chat) = st.due.get_mut(chat_id) else { return };
+        let Some(mut due) = chat.remove(&old_key) else { return };
+        due.req.message_id = new_id;
+        chat.insert(new_key, due);
+    }
+
     /// Drops every pending reminder (the bridge stopped).
     pub fn clear(&self) {
         let cancels: Vec<Cancel> = {

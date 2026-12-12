@@ -644,9 +644,20 @@ impl Inbound {
         let (Some(replied), Some(ref desk)) = (m.get("reply_to_message").filter(|v| v.is_object()), &self.deps.desk) else {
             return ThroughDesk::Message(m.clone());
         };
-        let Some(replied_id) = replied["message_id"].as_i64() else {
+        let Some(old_id) = replied["message_id"].as_i64() else {
             return ThroughDesk::Message(m.clone());
         };
+        // A reply to a card's old message (sent while the card moved down, or to one Telegram would not
+        // delete) is a reply to the card where it is now.
+        let rerouted = desk.moved_message(chat, old_id).map(|to| {
+            log_info!("telegram", "Telegram chat {chat}: reply to card message {old_id} goes to {to}, where the card moved");
+            let mut copy = m.clone();
+            copy["reply_to_message"]["message_id"] = json!(to);
+            copy
+        });
+        let m = rerouted.as_ref().unwrap_or(m);
+        let replied = &m["reply_to_message"];
+        let replied_id = replied["message_id"].as_i64().unwrap_or(old_id);
         let input = DeskReplyInput {
             sent_at: m["date"].as_i64().unwrap_or(0) * 1000,
             text: m["text"].as_str().or(m["caption"].as_str()).unwrap_or("").to_owned(),
@@ -1439,12 +1450,10 @@ impl Inbound {
                 }
                 return;
             }
-            let toast = self
-                .deps
-                .desk
-                .as_ref()
-                .map(|d| d.press(chat, press, &group))
-                .unwrap_or_else(|| "This button is no longer valid.".into());
+            let toast = match self.deps.desk.as_ref() {
+                Some(d) => d.press(chat, press, &group).await,
+                None => "This button is no longer valid.".into(),
+            };
             let _ = client.answer_callback_query(id, Some(&toast)).await;
             return;
         }
@@ -2211,6 +2220,130 @@ pub mod tests {
                 "from": {"id": 5},
                 "text": "Atlas",
                 "reply_to_message": {"message_id": new_desk_msg_id}
+            }
+        }));
+        inbound.settle().await;
+        queue.when_idle().await;
+        assert_eq!(
+            *control.answered.lock().unwrap(),
+            [("s1".to_owned(), "qd1".to_owned(), json!({"approved": true, "answersById": {"q1": ["Atlas"]}}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn bring_the_card_down_moves_a_question_card_and_a_reply_to_its_old_message_still_answers_it() {
+        use super::super::card_move::CARD_MOVED_TOAST;
+        use super::super::cards_desk::{CardsDesk, CardsDeskDeps, DeskTiming, MemoryDeskStore};
+        use crate::assistant::telegram::card_relay::SystemClock;
+
+        let _g = PORTS_LOCK.lock().await;
+        let fake = Fake::new();
+        let backend = Arc::new(FakeBackend { allowed_user: Mutex::new(Some(5)), ..Default::default() });
+        let control = Arc::new(FakeControl::default());
+        super::super::ports::install(Ports { control: control.clone(), lifecycle: tokio::sync::broadcast::channel::<Lifecycle>(8).0 });
+        let c = Arc::new(client(&fake));
+        let can = backend.clone();
+        let queue = SendQueue::new(c.clone(), super::super::send_queue::Options { can_send: Arc::new(move |chat| can.can_send(chat)), scale: |_| Duration::ZERO });
+        let codes = Arc::new(Codes::system_clock());
+        let desk = CardsDesk::new(CardsDeskDeps {
+            queue: queue.clone(),
+            codes: codes.clone(),
+            store: Arc::new(MemoryDeskStore::default()),
+            enabled: Arc::new(|| true),
+            clock: Arc::new(SystemClock),
+            restore: None,
+            timing: DeskTiming { debounce_ms: 0, max_wait_ms: 0, remove_delay_ms: 0, min_gap_ms: 0 },
+            scrubber: None,
+        });
+        let real_now = Arc::new(|| jiff::Timestamp::now().as_millisecond());
+        let approvals = ApprovalCards::for_backend_with(
+            queue.clone(),
+            codes.clone(),
+            super::super::state::Store::new(super::super::state::State::default(), Arc::new(|_| {})),
+            backend.clone(),
+            real_now.clone(),
+            None,
+            Some(desk.clone()),
+            None,
+            None,
+            None,
+        );
+        let inbound = Inbound::new(Deps {
+            approvals: approvals.clone(),
+            desk: Some(desk.clone()),
+            tasks: None,
+            team: None,
+            client: c,
+            token: "1:x".into(),
+            queue: queue.clone(),
+            backend: backend.clone(),
+            codes,
+            delivered: Arc::new(|_| {}),
+            now_ms: real_now,
+            scale: |_| Duration::ZERO,
+            voice: Arc::new(super::super::voice::NoVoice),
+            cards: Arc::new(CardReplies::none()),
+            scrubber: None,
+            uploads: None,
+        });
+        approvals.shown(
+            "5",
+            "s1",
+            &json!({
+                "requestId": "qd1",
+                "tool": "AskUserQuestion",
+                "input": {},
+                "isQuestion": true,
+                "questions": [{"id": "q1", "question": "Pick name?", "options": [], "multiSelect": false, "allowsFreeText": true}]
+            }),
+        );
+        queue.when_idle().await;
+        let desk_id = desk.message_of("5").expect("desk message");
+        let old_id = desk.card_message("5", "card:qd1").expect("card message");
+        // The desk's newest draw holds the live "Bring the card down here" code.
+        let drawn = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, b)| (m == "sendMessage" || m == "editMessageText") && b["text"].as_str().unwrap_or("").contains("Waiting for you"))
+            .last()
+            .map(|(_, b)| b.clone())
+            .expect("desk drawn");
+        let jump = drawn["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|r| r.as_array().unwrap().clone())
+            .find(|b| b["text"] == "⬇️ Bring the card down here")
+            .expect("jump button");
+
+        inbound.dispatch(json!({
+            "update_id": 1,
+            "callback_query": {
+                "id": "cb1",
+                "from": {"id": 5},
+                "message": {"message_id": desk_id, "chat": {"id": 5, "type": "private"}},
+                "data": jump["callback_data"]
+            }
+        }));
+        inbound.settle().await;
+        queue.when_idle().await;
+        assert!(fake.sent("answerCallbackQuery").iter().any(|b| b["text"] == CARD_MOVED_TOAST), "{:?}", fake.sent("answerCallbackQuery"));
+        let new_id = desk.card_message("5", "card:qd1").expect("still listed");
+        assert_ne!(new_id, old_id, "the card is at a new message");
+        assert!(fake.sent("deleteMessage").iter().any(|b| b["message_id"] == old_id), "the old message goes");
+
+        // A reply to the old message, written before it was deleted, still answers the card.
+        inbound.dispatch(json!({
+            "update_id": 2,
+            "message": {
+                "message_id": 30,
+                "date": jiff::Timestamp::now().as_second(),
+                "chat": {"id": 5, "type": "private"},
+                "from": {"id": 5},
+                "text": "Atlas",
+                "reply_to_message": {"message_id": old_id}
             }
         }));
         inbound.settle().await;

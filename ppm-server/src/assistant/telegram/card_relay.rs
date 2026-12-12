@@ -50,6 +50,35 @@ use std::{
 /// Copies of one card the store keeps, oldest dropped first; follow-up messages are kept apart (a handful).
 const MAX_REFS: usize = 20;
 const MAX_FOLLOWUP_REFS: usize = 5;
+/// A card's pictures and files kept per card: an album holds ten, and a card has a few groups.
+const MAX_MEDIA_REFS: usize = 60;
+
+/// The card's copies, its old messages after moves, its pictures and files, and the manager's
+/// answers, each capped on its own (TS `capRefs`), so a move never pushes an answer out.
+fn cap_refs(refs: Vec<Value>) -> Vec<Value> {
+    let keep = |v: Vec<Value>, max: usize| -> Vec<Value> {
+        let extra = v.len().saturating_sub(max);
+        v.into_iter().skip(extra).collect()
+    };
+    let follow = |r: &Value| r["followUp"] == true;
+    let (mut copies, mut moved, mut media, mut answers) = (vec![], vec![], vec![], vec![]);
+    for r in refs {
+        if !follow(&r) {
+            copies.push(r);
+        } else if r["movedFrom"] == true {
+            moved.push(r);
+        } else if r["media"] == true {
+            media.push(r);
+        } else {
+            answers.push(r);
+        }
+    }
+    [keep(copies, MAX_REFS), keep(moved, MAX_REFS), keep(media, MAX_MEDIA_REFS), keep(answers, MAX_FOLLOWUP_REFS)].concat()
+}
+
+fn same_message(r: &Value, chat: &str, message_id: i64) -> bool {
+    r["chatId"] == chat && r["messageId"] == message_id
+}
 
 pub const WAITING_CARD_KINDS: &[&str] = &[
     "needs_decision",
@@ -162,6 +191,19 @@ pub trait RelayStore: Send + Sync {
     fn refs(&self, card_id: &str) -> Vec<(String, i64)>;
     /// Telegram refused the card for good: on record, not assumed sent.
     fn failed(&self, card_id: &str, why: &str);
+    /// The pinned desk sent the card again at the bottom of `chat` as `new_id`: `new_id` becomes one of
+    /// its copies, and `old_id` is kept as a follow-up (`movedFrom`), so a reply to the old message
+    /// still reaches the card, across a restart too, while it is never rewritten as the card.
+    fn move_ref(&self, _card_id: &str, _chat: &str, _old_id: i64, _new_id: i64) {}
+    /// The message is gone from the chat (deleted after the card moved): nothing can reply to it any more.
+    fn drop_ref(&self, _card_id: &str, _chat: &str, _message_id: i64) {}
+    /// The card's pictures and files in `chat` are now `message_ids` (sent, or copied under the card
+    /// after a move), in the order they show; `replace` drops the chat's earlier ones.
+    fn set_media_refs(&self, _card_id: &str, _chat: &str, _message_ids: &[i64], _replace: bool) {}
+    /// The card's pictures and files in `chat`, oldest first.
+    fn media_refs(&self, _card_id: &str, _chat: &str) -> Vec<i64> {
+        vec![]
+    }
 }
 
 pub struct Relay {
@@ -296,7 +338,87 @@ fn file_head(path: &std::path::Path) -> Vec<u8> {
 /// The task sending one batch (TS `mediaBatchTask`). A batch whose upload may have arrived is sent
 /// once more and never a third time; an audio group Telegram refuses outright (400) goes again at
 /// once as documents; anything else is retried as any message is. A file no longer readable is left out.
-fn media_batch_task(chat: &str, batch: Batch, label: String, reply_slot: Arc<Mutex<Option<i64>>>) -> Task {
+/// The messages a card's pictures or files became in a chat, as each group is sent.
+type OnMediaSent = Option<Arc<dyn Fn(&[i64]) + Send + Sync>>;
+
+type MovedHook = Arc<dyn Fn(i64, i64) + Send + Sync>;
+type RetiredHook = Arc<dyn Fn(i64, bool) + Send + Sync>;
+
+/// Records the files a card's message came with in a chat, so they can follow it when it moves.
+fn note_media(store: Arc<dyn RelayStore>, card_id: String, chat: String) -> OnMediaSent {
+    Some(Arc::new(move |ids: &[i64]| store.set_media_refs(&card_id, &chat, ids, false)))
+}
+
+/// What follows a manager card when the pinned desk moves it to the bottom of the chat: the new
+/// message is a copy of the card (rewritten when it ends), the old one a follow-up until it is gone so
+/// a reply to it still reaches the card, its reminder replies to the new one, and its files are copied
+/// under it. The old message leaves the refs once Telegram has deleted it.
+fn manager_card_move_hooks(
+    store: Arc<dyn RelayStore>,
+    reminders: Option<Arc<CardReminders>>,
+    queue: SendQueue,
+    card_id: &str,
+    chat: &str,
+) -> (MovedHook, RetiredHook) {
+    let (store_m, id_m, chat_m) = (store.clone(), card_id.to_owned(), chat.to_owned());
+    let moved: MovedHook = Arc::new(move |old_id, new_id| {
+        store_m.move_ref(&id_m, &chat_m, old_id, new_id);
+        if let Some(rem) = &reminders {
+            rem.moved(&chat_m, old_id, new_id);
+        }
+        move_media(&queue, store_m.clone(), &id_m, &chat_m);
+    });
+    let (id_r, chat_r) = (card_id.to_owned(), chat.to_owned());
+    let retired: RetiredHook = Arc::new(move |old_id, deleted| {
+        if deleted {
+            store.drop_ref(&id_r, &chat_r, old_id);
+        }
+    });
+    (moved, retired)
+}
+
+/// The card moved to the bottom of the chat: its files are copied under it (no new upload; an album
+/// stays an album), recorded in their place, and the old ones deleted once the copies are there.
+fn move_media(queue: &SendQueue, store: Arc<dyn RelayStore>, card_id: &str, chat: &str) {
+    // Telegram copies a batch only in increasing order (the order they show in the chat).
+    let mut old = store.media_refs(card_id, chat);
+    old.sort_unstable();
+    if old.is_empty() {
+        return;
+    }
+    let attempts = Arc::new(Mutex::new(0u32));
+    let (card_id, chat_t) = (card_id.to_owned(), chat.to_owned());
+    let run: super::send_queue::Run = Arc::new(move |client: Arc<Client>| {
+        let (store, card_id, chat, old, attempts) = (store.clone(), card_id.clone(), chat_t.clone(), old.clone(), attempts.clone());
+        Box::pin(async move {
+            let copies = match client.copy_messages(&chat, &old, true).await {
+                Ok(c) => c,
+                Err(f) => {
+                    let n = {
+                        let mut a = attempts.lock().unwrap();
+                        *a += 1;
+                        *a
+                    };
+                    let outcome = outcome_of(&Err(f), n);
+                    if let Outcome::Failed(why) = &outcome {
+                        log_warn!("telegram", "card {card_id} in chat {chat}: pictures and files not moved ({why}); they stay where they were");
+                    }
+                    return outcome;
+                }
+            };
+            store.set_media_refs(&card_id, &chat, &copies, true);
+            for id in old {
+                if let Err(f) = client.delete_message(&chat, id).await {
+                    log_info!("telegram", "card {card_id} in chat {chat}: old picture/file {id} not deleted ({})", f.description);
+                }
+            }
+            Outcome::Done
+        })
+    });
+    queue.enqueue(chat, Task { key: None, final_: true, label: "card move: pictures and files".into(), run, on_dropped: None });
+}
+
+fn media_batch_task(chat: &str, batch: Batch, label: String, reply_slot: Arc<Mutex<Option<i64>>>, on_sent: OnMediaSent) -> Task {
     // (attempts, maybe delivered once, audio sent as documents)
     let state = Arc::new(Mutex::new((0u32, false, false)));
     let chat = chat.to_owned();
@@ -306,7 +428,7 @@ fn media_batch_task(chat: &str, batch: Batch, label: String, reply_slot: Arc<Mut
         final_: true,
         label,
         run: Arc::new(move |client: Arc<Client>| {
-            let (chat, batch, reply_slot, state, label) = (chat.clone(), batch.clone(), reply_slot.clone(), state.clone(), log_label.clone());
+            let (chat, batch, reply_slot, state, label, on_sent) = (chat.clone(), batch.clone(), reply_slot.clone(), state.clone(), log_label.clone(), on_sent.clone());
             Box::pin(async move {
                 loop {
                     let (attempts, as_documents) = {
@@ -346,7 +468,17 @@ fn media_batch_task(chat: &str, batch: Batch, label: String, reply_slot: Arc<Mut
                         }
                     };
                     match res {
-                        Ok(_) => return Outcome::Done,
+                        Ok(sent) => {
+                            // An album answers with every message it became, one file with its own.
+                            let ids: Vec<i64> = match sent.as_array() {
+                                Some(all) => all.iter().filter_map(|m| m["message_id"].as_i64()).collect(),
+                                None => sent["message_id"].as_i64().into_iter().collect(),
+                            };
+                            if let (Some(f), false) = (&on_sent, ids.is_empty()) {
+                                f(&ids);
+                            }
+                            return Outcome::Done;
+                        }
                         Err(f) if f.maybe_sent => {
                             let again = std::mem::replace(&mut state.lock().unwrap().1, true);
                             if again {
@@ -371,7 +503,7 @@ fn media_batch_task(chat: &str, batch: Batch, label: String, reply_slot: Arc<Mut
 /// A card's file tasks, in the order they are queued (TS `cardFileSends`): one per group of the files
 /// that can go (`media::group_media`: audio together, everything else as documents, which reach the
 /// phone byte for byte), then one message naming those too large. A copy already pruned is left out.
-fn card_file_tasks(chat: &str, home: &std::path::Path, kind: &str, files: &[Value], reply_slot: Arc<Mutex<Option<i64>>>, linked: bool) -> Vec<Task> {
+fn card_file_tasks(chat: &str, home: &std::path::Path, kind: &str, files: &[Value], reply_slot: Arc<Mutex<Option<i64>>>, linked: bool, on_sent: OnMediaSent) -> Vec<Task> {
     let total = files.len();
     let mut items = Vec::new();
     let mut refused: Vec<(&Value, &str)> = Vec::new();
@@ -402,10 +534,10 @@ fn card_file_tasks(chat: &str, home: &std::path::Path, kind: &str, files: &[Valu
     let label = format!("{kind} card files");
     let mut tasks: Vec<Task> = group_media(items, |i| (i.as_, i.size))
         .into_iter()
-        .map(|group| media_batch_task(chat, Batch::Media(group), label.clone(), reply_slot.clone()))
+        .map(|group| media_batch_task(chat, Batch::Media(group), label.clone(), reply_slot.clone(), on_sent.clone()))
         .collect();
     if !refused.is_empty() {
-        tasks.push(media_batch_task(chat, Batch::Text(too_large_html(&refused, linked)), label, reply_slot));
+        tasks.push(media_batch_task(chat, Batch::Text(too_large_html(&refused, linked)), label, reply_slot, on_sent));
     }
     tasks
 }
@@ -598,6 +730,7 @@ impl Relay {
             .collect();
         let view_html = html;
         let view_rows = rows;
+        let (moved, retired) = manager_card_move_hooks(self.store.clone(), self.reminders.clone(), self.queue.clone(), &id, chat);
         desk.put(
             chat,
             DeskEntry {
@@ -612,6 +745,8 @@ impl Relay {
                 view: Arc::new(move || Some((view_html.clone(), view_rows.clone()))),
                 groups: group.into_iter().collect(),
                 answers,
+                moved: Some(moved),
+                retired: Some(retired),
             },
         );
     }
@@ -670,6 +805,7 @@ impl Relay {
             let card_c = card.clone();
             let html_d = html.clone();
             let rows_d = rows.clone();
+            let (reminders_m, queue_m) = (self.reminders.clone(), self.queue.clone());
             opts.on_sent = Some(Arc::new(move |message_id, _| {
                 store.add_ref(&id_s, &chat_s, message_id);
                 if waits_on_user(&card_c) {
@@ -688,6 +824,7 @@ impl Relay {
                             None => Arc::new(|| true),
                         };
                         let (vh, vr) = (html_d.clone(), rows_d.clone());
+                        let (moved, retired) = manager_card_move_hooks(store.clone(), reminders_m.clone(), queue_m.clone(), &id_s, &chat_s);
                         desk.put(
                             &chat_s,
                             DeskEntry {
@@ -702,6 +839,8 @@ impl Relay {
                                 view: Arc::new(move || Some((vh.clone(), vr.clone()))),
                                 groups: vec![],
                                 answers: vec![],
+                                moved: Some(moved),
+                                retired: Some(retired),
                             },
                         );
                     }
@@ -772,6 +911,15 @@ impl Relay {
             let on_sent: Arc<dyn Fn(i64) + Send + Sync> = Arc::new(move |message_id| {
                 store.add_ref(&id_rec, &chat_rec, message_id);
             });
+            // Sent again at the bottom by the pinned desk: replies to it are matched by the new message.
+            let (store_m, id_m, chat_m) = (self.store.clone(), id.clone(), chat.to_owned());
+            let on_moved: Arc<dyn Fn(i64, i64) + Send + Sync> = Arc::new(move |old_id, new_id| store_m.move_ref(&id_m, &chat_m, old_id, new_id));
+            let (store_r, id_r, chat_r) = (self.store.clone(), id.clone(), chat.to_owned());
+            let on_retired: Arc<dyn Fn(i64, bool) + Send + Sync> = Arc::new(move |old_id, deleted| {
+                if deleted {
+                    store_r.drop_ref(&id_r, &chat_r, old_id);
+                }
+            });
             relay_card(
                 chat,
                 Relayed {
@@ -783,6 +931,8 @@ impl Relay {
                     title_only: (detail == Detail::Title)
                         .then(|| card["title"].as_str().unwrap_or("").to_owned()),
                     on_sent: Some(on_sent),
+                    on_moved: Some(on_moved),
+                    on_retired: Some(on_retired),
                     manager: chat_obj.is_none(),
                     asked_on_phone: false,
                 },
@@ -813,6 +963,7 @@ impl Relay {
         let url_sent = url.clone();
         let rendered_for_desk = desk_rendered.clone();
         let group_desk = group.clone();
+        let queue_sent = self.queue.clone();
         opts.on_sent = Some(Arc::new(move |message_id, was_silent| {
             *msg_slot.lock().unwrap() = Some(message_id);
             store.add_ref(&id_sent, &chat_s, message_id);
@@ -842,6 +993,7 @@ impl Relay {
                         .unwrap()
                         .clone()
                         .unwrap_or_default();
+                    let (moved, retired) = manager_card_move_hooks(store.clone(), reminders_sent.clone(), queue_sent.clone(), &id_sent, &chat_s);
                     desk.put(
                         &chat_s,
                         DeskEntry {
@@ -856,6 +1008,8 @@ impl Relay {
                             view: Arc::new(move || Some((vh.clone(), vr.clone()))),
                             groups: vec![group_desk.clone()],
                             answers,
+                            moved: Some(moved),
+                            retired: Some(retired),
                         },
                     );
                 }
@@ -1003,7 +1157,8 @@ impl Relay {
                 self.home.as_ref(),
                 card["payload"]["files"].as_array().filter(|f| !f.is_empty()),
             ) {
-                for task in card_file_tasks(chat, home, &kind, files, card_msg_id.clone(), base.is_some()) {
+                let keep_media = note_media(self.store.clone(), id.clone(), chat.to_owned());
+                for task in card_file_tasks(chat, home, &kind, files, card_msg_id.clone(), base.is_some(), keep_media) {
                     self.queue.enqueue(chat, task);
                 }
             }
@@ -1185,9 +1340,32 @@ impl RelayStore for LiveStore {
     }
 
     fn refs(&self, card_id: &str) -> Vec<(String, i64)> {
-        let stored = open(&self.0).ok().and_then(|db| db.query_row("SELECT telegram_refs_json FROM assistant_cards WHERE id=?", [card_id], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten());
-        let all: Vec<Value> = stored.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
-        all.iter().filter(|r| r["followUp"] != true).filter_map(|r| Some((r["chatId"].as_str()?.to_owned(), r["messageId"].as_i64()?))).collect()
+        self.stored_refs(card_id).iter().filter(|r| r["followUp"] != true).filter_map(|r| Some((r["chatId"].as_str()?.to_owned(), r["messageId"].as_i64()?))).collect()
+    }
+
+    fn move_ref(&self, card_id: &str, chat: &str, old_id: i64, new_id: i64) {
+        self.edit_refs(card_id, "record where it moved", true, |refs| {
+            refs.retain(|r| !same_message(r, chat, old_id) && !same_message(r, chat, new_id));
+            refs.push(json!({"chatId": chat, "messageId": new_id}));
+            refs.push(json!({"chatId": chat, "messageId": old_id, "followUp": true, "movedFrom": true}));
+        });
+    }
+
+    fn drop_ref(&self, card_id: &str, chat: &str, message_id: i64) {
+        self.edit_refs(card_id, "forget a deleted message", false, |refs| refs.retain(|r| !same_message(r, chat, message_id)));
+    }
+
+    fn set_media_refs(&self, card_id: &str, chat: &str, message_ids: &[i64], replace: bool) {
+        self.edit_refs(card_id, "record its pictures and files", true, |refs| {
+            refs.retain(|r| {
+                !(r["chatId"] == chat && (message_ids.iter().any(|id| r["messageId"] == *id) || (replace && r["media"] == true)))
+            });
+            refs.extend(message_ids.iter().map(|id| json!({"chatId": chat, "messageId": id, "followUp": true, "media": true})));
+        });
+    }
+
+    fn media_refs(&self, card_id: &str, chat: &str) -> Vec<i64> {
+        self.stored_refs(card_id).iter().filter(|r| r["chatId"] == chat && r["media"] == true).filter_map(|r| r["messageId"].as_i64()).collect()
     }
 
     fn failed(&self, card_id: &str, why: &str) {
@@ -1218,26 +1396,32 @@ impl LiveStore {
     /// Records a message of the card; `follow_up` marks the manager's answer to a reply, which is kept apart from the
     /// card's own copies and is never one to answer under.
     pub fn record(&self, card_id: &str, chat: &str, message_id: i64, follow_up: bool) {
+        self.edit_refs(card_id, "record its message", true, |refs| {
+            refs.retain(|r| !same_message(r, chat, message_id));
+            refs.push(if follow_up { json!({"chatId": chat, "messageId": message_id, "followUp": true}) } else { json!({"chatId": chat, "messageId": message_id}) });
+        });
+    }
+
+    /// The card's stored refs, rewritten by `edit` in one transaction (capped per kind when `cap`).
+    fn edit_refs(&self, card_id: &str, what: &str, cap: bool, edit: impl FnOnce(&mut Vec<Value>)) {
         let result = open(&self.0).and_then(|mut db| {
             let tx = db.transaction().map_err(|e| e.to_string())?;
             let stored: Option<Option<String>> = tx.query_row("SELECT telegram_refs_json FROM assistant_cards WHERE id=?", [card_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
             let Some(stored) = stored else { return Ok(()) };
             let mut refs: Vec<Value> = stored.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
-            refs.retain(|r| !(r["chatId"] == chat && r["messageId"] == message_id));
-            refs.push(if follow_up { json!({"chatId": chat, "messageId": message_id, "followUp": true}) } else { json!({"chatId": chat, "messageId": message_id}) });
-            let (follow, copies): (Vec<Value>, Vec<Value>) = refs.into_iter().partition(|r| r["followUp"] == true);
-            let keep = |mut v: Vec<Value>, max: usize| {
-                let extra = v.len().saturating_sub(max);
-                v.drain(..extra);
-                v
-            };
-            let all: Vec<Value> = keep(copies, MAX_REFS).into_iter().chain(keep(follow, MAX_FOLLOWUP_REFS)).collect();
+            edit(&mut refs);
+            let all = if cap { cap_refs(refs) } else { refs };
             tx.execute("UPDATE assistant_cards SET telegram_refs_json=? WHERE id=?", params![Value::Array(all).to_string(), card_id]).map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())
         });
         if let Err(e) = result {
-            log_warn!("telegram", "card {card_id}: could not record its message: {e}");
+            log_warn!("telegram", "card {card_id}: could not {what}: {e}");
         }
+    }
+
+    fn stored_refs(&self, card_id: &str) -> Vec<Value> {
+        let stored = open(&self.0).ok().and_then(|db| db.query_row("SELECT telegram_refs_json FROM assistant_cards WHERE id=?", [card_id], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten());
+        stored.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default()
     }
 }
 
@@ -1989,6 +2173,102 @@ mod tests {
             r.store.failed.lock().unwrap().last().map(String::as_str),
             Some("c-drop-unasked: 400 Bad Request: dropped before ask")
         );
+    }
+
+    #[test]
+    fn a_moved_card_keeps_its_old_message_as_a_follow_up_and_its_files_follow_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        open(&s)
+            .unwrap()
+            .execute("INSERT INTO assistant_cards(id,kind,title,status,created_at,updated_at) VALUES('c1','needs_decision','T','open',10,10)", [])
+            .unwrap();
+        let store = LiveStore(s.clone());
+        store.add_ref("c1", "5", 70);
+        store.record("c1", "5", 90, true);
+        store.set_media_refs("c1", "5", &[71, 72], false);
+        store.set_media_refs("c1", "5", &[73], false);
+        assert_eq!(store.media_refs("c1", "5"), vec![71, 72, 73]);
+        assert!(store.media_refs("c1", "6").is_empty());
+        assert_eq!(store.refs("c1"), vec![("5".to_owned(), 70)], "files and follow-ups are never the card's copies");
+
+        store.move_ref("c1", "5", 70, 120);
+        assert_eq!(store.refs("c1"), vec![("5".to_owned(), 120)], "the new message is the card now");
+        let raw = store.stored_refs("c1");
+        assert!(raw.iter().any(|r| r["messageId"] == 70 && r["followUp"] == true && r["movedFrom"] == true), "{raw:?}");
+        assert!(raw.iter().any(|r| r["messageId"] == 90 && r["followUp"] == true && r.get("movedFrom").is_none()), "the manager's answer stays");
+
+        store.set_media_refs("c1", "5", &[121, 122, 123], true);
+        assert_eq!(store.media_refs("c1", "5"), vec![121, 122, 123], "copies replace the old files");
+
+        store.drop_ref("c1", "5", 70);
+        assert!(!store.stored_refs("c1").iter().any(|r| r["messageId"] == 70));
+    }
+
+    #[test]
+    fn cap_refs_caps_each_kind_on_its_own() {
+        let mut refs = vec![];
+        for i in 0..25 {
+            refs.push(json!({"chatId": "5", "messageId": i}));
+            refs.push(json!({"chatId": "5", "messageId": 100 + i, "followUp": true}));
+            refs.push(json!({"chatId": "5", "messageId": 200 + i, "followUp": true, "movedFrom": true}));
+        }
+        for i in 0..70 {
+            refs.push(json!({"chatId": "5", "messageId": 300 + i, "followUp": true, "media": true}));
+        }
+        let kept = cap_refs(refs);
+        let count = |f: &dyn Fn(&Value) -> bool| kept.iter().filter(|r| f(r)).count();
+        assert_eq!(count(&|r| r["followUp"] != true), MAX_REFS);
+        assert_eq!(count(&|r| r["movedFrom"] == true), MAX_REFS);
+        assert_eq!(count(&|r| r["media"] == true), MAX_MEDIA_REFS);
+        assert_eq!(count(&|r| r["followUp"] == true && r.get("movedFrom").is_none() && r.get("media").is_none()), MAX_FOLLOWUP_REFS);
+        assert_eq!(kept.iter().find(|r| r["media"] == true).unwrap()["messageId"], 310, "the oldest go first");
+    }
+
+    #[tokio::test]
+    async fn a_moved_manager_cards_files_are_copied_under_it_then_the_old_ones_deleted() {
+        #[derive(Default)]
+        struct MediaStore {
+            media: Mutex<Vec<i64>>,
+            moved: Mutex<Vec<(i64, i64)>>,
+        }
+        impl RelayStore for MediaStore {
+            fn add_ref(&self, _: &str, _: &str, _: i64) {}
+            fn refs(&self, _: &str) -> Vec<(String, i64)> {
+                vec![]
+            }
+            fn failed(&self, _: &str, _: &str) {}
+            fn move_ref(&self, _: &str, _: &str, old_id: i64, new_id: i64) {
+                self.moved.lock().unwrap().push((old_id, new_id));
+            }
+            fn set_media_refs(&self, _: &str, _: &str, ids: &[i64], replace: bool) {
+                let mut m = self.media.lock().unwrap();
+                if replace {
+                    m.clear();
+                }
+                m.extend_from_slice(ids);
+            }
+            fn media_refs(&self, _: &str, _: &str) -> Vec<i64> {
+                self.media.lock().unwrap().clone()
+            }
+        }
+        let fake = Fake::new();
+        let queue = SendQueue::new(Arc::new(client(&fake)), Options { can_send: Arc::new(|_| true), scale: |_| Duration::ZERO });
+        let store = Arc::new(MediaStore::default());
+        store.set_media_refs("c1", "5", &[42, 41], false);
+        let (moved, _retired) = manager_card_move_hooks(store.clone(), None, queue.clone(), "c1", "5");
+        moved(70, 120);
+        queue.when_idle().await;
+        assert_eq!(*store.moved.lock().unwrap(), vec![(70, 120)]);
+        let copy = fake.sent("copyMessages");
+        assert_eq!(copy.len(), 1);
+        assert_eq!(copy[0]["message_ids"], json!([41, 42]), "copied in the order they show");
+        assert_eq!(copy[0]["disable_notification"], true);
+        let copies = store.media_refs("c1", "5");
+        assert_eq!(copies.len(), 2);
+        assert!(copies.iter().all(|id| *id > 100), "{copies:?}");
+        let deleted: Vec<i64> = fake.sent("deleteMessage").iter().filter_map(|b| b["message_id"].as_i64()).collect();
+        assert_eq!(deleted, vec![41, 42]);
     }
 
     #[test]

@@ -148,57 +148,106 @@ fn weekday_text(field: &str) -> Option<String> {
     Some(days.join(", "))
 }
 
-/// Exact port of `src/shared/cron-in-words.ts::describeCron`.
-pub(crate) fn describe_cron(expr: &str) -> String {
-    let fields: Vec<&str> = expr.split_whitespace().collect();
-    if fields.len() != 5 {
-        return expr.to_owned();
+/// A step field (`*/N`) as N, or None; a step of 1 is every unit, the same as a star. Only a step
+/// that divides its range (60 seconds or minutes, 24 hours) fires every N units: `*/45` minutes
+/// fires at :00 and :45, then :00 again 15 minutes later, so it gets no words.
+fn cron_step(field: &str, range: u64) -> Option<u64> {
+    let n: u64 = field.strip_prefix("*/").filter(|s| is_digits(s))?.parse().ok()?;
+    (n > 0 && n < range && range % n == 0).then_some(n)
+}
+
+fn every(n: u64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("Every {one}")
+    } else {
+        format!("Every {n} {many}")
     }
-    let (min, hour, dom, mon, dow) = (fields[0], fields[1], fields[2], fields[3], fields[4]);
-    if hour == "*" && dom == "*" && mon == "*" && dow == "*" {
+}
+
+/// The minute-and-above fields in words. `sec` is the seconds field of a 6-field cron when it is a
+/// plain number other than 0, so a time reads 08:00:30 rather than losing its seconds; None for a
+/// 5-field cron or second 0.
+fn describe_fields(min: &str, hour: &str, dom: &str, mon: &str, dow: &str, sec: Option<&str>) -> Option<String> {
+    let ss = sec.map(|s| format!(":{}", pad2(s))).unwrap_or_default();
+    // "at second 30", read as a number the way the TS's `Number(sec)` does ("05" is 5).
+    let at_second = |s: &str| format!("at second {}", s.parse::<u64>().unwrap_or(0));
+    let rest = dom == "*" && mon == "*" && dow == "*";
+    if hour == "*" && rest {
         if min == "*" {
-            return "Every minute".into();
+            return Some(match sec {
+                None => "Every minute".into(),
+                Some(s) => format!("Every minute, {}", at_second(s)),
+            });
         }
-        if let Some(step) = min.strip_prefix("*/").filter(|s| is_digits(s)) {
-            return format!("Every {step} minutes");
+        if let Some(n) = cron_step(min, 60) {
+            let words = every(n, "minute", "minutes");
+            return Some(match sec {
+                None => words,
+                Some(s) => format!("{words}, {}", at_second(s)),
+            });
         }
         if is_digits(min) {
-            return format!("Hourly at :{}", pad2(min));
+            return Some(format!("Hourly at :{}{ss}", pad2(min)));
         }
-        return expr.to_owned();
+        return None;
+    }
+    if let Some(n) = cron_step(hour, 24) {
+        if rest && is_digits(min) {
+            return Some(format!("{} at :{}{ss}", every(n, "hour", "hours"), pad2(min)));
+        }
     }
     if !is_digits(min) || !is_digits(hour) {
-        return expr.to_owned();
+        return None;
     }
-    let at = format!("{}:{}", pad2(hour), pad2(min));
+    let at = format!("{}:{}{ss}", pad2(hour), pad2(min));
     if dom == "*" && mon == "*" {
         if dow == "*" {
-            return format!("Daily at {at}");
+            return Some(format!("Daily at {at}"));
         }
-        if let Some(days) = weekday_text(dow) {
-            let mut chars = days.chars();
-            let cap = match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => String::new(),
-            };
-            return format!("{cap} at {at}");
-        }
-        return expr.to_owned();
+        let days = weekday_text(dow)?;
+        let mut chars = days.chars();
+        let cap = match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => String::new(),
+        };
+        return Some(format!("{cap} at {at}"));
     }
     if dow != "*" || !is_digits(dom) {
-        return expr.to_owned();
+        return None;
     }
     if mon == "*" {
-        return format!("Monthly on day {dom} at {at}");
+        return Some(format!("Monthly on day {dom} at {at}"));
     }
-    if is_digits(mon) {
-        if let Ok(m) = mon.parse::<usize>() {
-            if (1..=12).contains(&m) {
-                return format!("{} {dom} at {at}", MONTHS[m - 1]);
-            }
+    let m = mon.parse::<usize>().ok().filter(|m| is_digits(mon) && (1..=12).contains(m))?;
+    Some(format!("{} {dom} at {at}", MONTHS[m - 1]))
+}
+
+/// Exact port of `src/shared/cron-in-words.ts::describeCron`: a cron in words for the common
+/// shapes ("Daily at 08:00", "Every 15 minutes"), the expression itself for anything else. Takes
+/// the 5-field form and the 6-field one a script schedule may use, whose first field is the second.
+pub(crate) fn describe_cron(expr: &str) -> String {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() == 5 {
+        return describe_fields(fields[0], fields[1], fields[2], fields[3], fields[4], None)
+            .unwrap_or_else(|| expr.to_owned());
+    }
+    if fields.len() != 6 {
+        return expr.to_owned();
+    }
+    let (sec, min, hour, dom, mon, dow) = (fields[0], fields[1], fields[2], fields[3], fields[4], fields[5]);
+    // Sub-minute: only "every second" and "every N seconds" read better than the expression.
+    if min == "*" && hour == "*" && dom == "*" && mon == "*" && dow == "*" {
+        if sec == "*" {
+            return "Every second".into();
+        }
+        if let Some(n) = cron_step(sec, 60) {
+            return every(n, "second", "seconds");
         }
     }
-    expr.to_owned()
+    let Some(s) = sec.parse::<u64>().ok().filter(|s| is_digits(sec) && *s <= 59) else {
+        return expr.to_owned();
+    };
+    describe_fields(min, hour, dom, mon, dow, (s != 0).then_some(sec)).unwrap_or_else(|| expr.to_owned())
 }
 
 // ---- collab-schedule-created-notice.ts & collab-schedule-notice-limit.ts ----
@@ -1046,7 +1095,61 @@ mod tests {
         assert_eq!(describe_cron("0 9 * * 1-3"), "Mon–Wed at 09:00");
         assert_eq!(describe_cron("0 9 1 * *"), "Monthly on day 1 at 09:00");
         assert_eq!(describe_cron("30 14 28 2 *"), "Feb 28 at 14:30");
-        assert_eq!(describe_cron("0 */5 * * * *"), "0 */5 * * * *");
+    }
+
+    /// The table of `tests/unit/shared/cron-in-words.test.ts`, so both sides word a schedule alike.
+    #[test]
+    fn describe_cron_five_fields_matches_ts_table() {
+        for (expr, words) in [
+            ("* * * * *", "Every minute"),
+            ("*/1 * * * *", "Every minute"),
+            ("*/15 * * * *", "Every 15 minutes"),
+            ("5 * * * *", "Hourly at :05"),
+            ("0 */2 * * *", "Every 2 hours at :00"),
+            ("0 8 * * *", "Daily at 08:00"),
+            ("30 9 * * 1-5", "Weekdays at 09:30"),
+            ("0 10 * * 0,6", "Weekends at 10:00"),
+            ("0 9 * * 1,3", "Mon, Wed at 09:00"),
+            ("0 7 1 * *", "Monthly on day 1 at 07:00"),
+            ("0 8 15 11 *", "Nov 15 at 08:00"),
+        ] {
+            assert_eq!(describe_cron(expr), words, "{expr}");
+        }
+        for expr in ["0 8-17/2 * * *", "0,30 * * * *", "*/0 * * * *", "0 8 * * 1-9"] {
+            assert_eq!(describe_cron(expr), expr);
+        }
+        // A step that does not divide its range does not fire evenly, so it gets no words.
+        for expr in ["*/45 * * * *", "*/7 * * * *", "0 */5 * * *", "*/60 * * * *"] {
+            assert_eq!(describe_cron(expr), expr);
+        }
+    }
+
+    #[test]
+    fn describe_cron_six_fields_reads_the_seconds_first() {
+        for (expr, words) in [
+            ("0 */3 * * * *", "Every 3 minutes"),
+            ("0 * * * * *", "Every minute"),
+            ("* * * * * *", "Every second"),
+            ("*/10 * * * * *", "Every 10 seconds"),
+            ("*/1 * * * * *", "Every second"),
+            ("30 * * * * *", "Every minute, at second 30"),
+            ("15 */5 * * * *", "Every 5 minutes, at second 15"),
+            ("0 5 * * * *", "Hourly at :05"),
+            ("30 5 * * * *", "Hourly at :05:30"),
+            ("0 0 */6 * * *", "Every 6 hours at :00"),
+            ("0 0 8 * * *", "Daily at 08:00"),
+            ("30 0 8 * * *", "Daily at 08:00:30"),
+            ("0 30 9 * * 1-5", "Weekdays at 09:30"),
+            ("0 0 7 1 * *", "Monthly on day 1 at 07:00"),
+        ] {
+            assert_eq!(describe_cron(expr), words, "{expr}");
+        }
+        for expr in ["*/5 0 * * * *", "0,30 * * * * *", "60 * * * * *", "0 0 8-17/2 * * *", "*/7 * * * * *", "0 */45 * * * *"] {
+            assert_eq!(describe_cron(expr), expr);
+        }
+        assert_eq!(describe_cron("  0 */3 * * * *  "), "Every 3 minutes");
+        assert_eq!(describe_cron("0 0 8 * * * 2027"), "0 0 8 * * * 2027");
+        assert_eq!(describe_cron("@daily"), "@daily");
     }
 
     #[test]
