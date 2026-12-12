@@ -347,7 +347,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
     let env = spawn::child_env(&server, &project);
     let login = crate::accounts::CliLogin { token: token.clone(), ..Default::default() };
     // The hooks a turn would send (`socket.rs`): the same in every mode.
-    let hooks_init = crate::basic::file_changes::capture::hooks();
+    let hooks_init = spawn::chat_init(&ai);
     let digest = {
         let args: Vec<&str> = plan.args.iter().map(String::as_str).collect();
         let paths: Vec<String> = plan.config_paths().into_iter().map(str::to_owned).collect();
@@ -394,6 +394,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
             user_servers,
             limit: &limit,
             one_m: None,
+            prompt_suggestions: crate::suggestions::settings::claude_native_on(&ai),
         });
         match options {
             Ok(options) => Some(options),

@@ -224,6 +224,45 @@ fn describe_chat(s: &Server, session_id: &str) -> DescribedChat {
     DescribedChat { project, provider_id, title }
 }
 
+/// The next-message suggestion's button under the Assistant's answers, reading the server's suggestion service.
+fn suggestion_buttons(s: &Server, queue: SendQueue, codes: Arc<Codes<super::inbound::Action>>) -> super::suggestion_button::SuggestionButtons {
+    let (current, subscribe, unsubscribe) = (s.suggestions.clone(), s.suggestions.clone(), s.suggestions.clone());
+    let settings_server = s.clone();
+    super::suggestion_button::SuggestionButtons::new(super::suggestion_button::ButtonDeps {
+        queue,
+        codes,
+        current: Arc::new(move |sid| current.get().and_then(|svc| svc.current(sid))),
+        settings: Arc::new(move || {
+            let settings = crate::suggestions::runtime::settings_of(&settings_server);
+            (settings.enabled, settings.telegram)
+        }),
+        turn_id_of: Arc::new(|sid| ports::get().and_then(|p| p.control.live_state(sid)).and_then(|l| l.turn_id)),
+        subscribe: Arc::new(move |listener| subscribe.get().map(|svc| svc.on_news(listener))),
+        unsubscribe: Arc::new(move |id| {
+            if let Some(svc) = unsubscribe.get() {
+                svc.off_news(id);
+            }
+        }),
+    })
+}
+
+/// What a pressed suggestion asks of the running server's suggestion service.
+struct LivePress(Server);
+
+impl super::suggestion_parts::PressService for LivePress {
+    fn current_id(&self, session_id: &str) -> Option<String> {
+        self.0.suggestions.get().and_then(|svc| svc.current(session_id)).map(|s| s.id)
+    }
+    fn used(&self, suggestion_id: &str) {
+        self.0.suggestions.feedback(suggestion_id, "used");
+    }
+    fn same_session(&self, a: &str, b: &str) -> bool {
+        crate::storage::open_known(&self.0.home, Some(self.0.db_id)).is_ok_and(|db| {
+            crate::assistant::hub_tools::resolve_migrated_in_db(&db, a) == crate::assistant::hub_tools::resolve_migrated_in_db(&db, b)
+        })
+    }
+}
+
 /// Start with these parts; tests pass their own backend and client.
 pub struct Parts {
     pub token: String,
@@ -477,6 +516,8 @@ impl Bridge {
             m.set_describe_chat(Arc::new(move |session_id| {
                 super::wait_notes::describe_chat_from_server(&s_desc, session_id)
             }));
+            m.set_suggestions(suggestion_buttons(s, queue.clone(), codes.clone()));
+            inbound.set_suggestions(Arc::new(LivePress(s.clone())));
         }
         let handle = m.spawn(p.lifecycle.subscribe());
         (m, handle)
@@ -829,7 +870,8 @@ impl Bridge {
         run.inbound.stop();
         run.poller.stop();
         run.queue.stop();
-        if let Some((_, handle)) = &run.mirror {
+        if let Some((m, handle)) = &run.mirror {
+            m.detach();
             handle.abort();
         }
         let _ = run.loop_handle.await;
