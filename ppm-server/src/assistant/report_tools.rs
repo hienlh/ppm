@@ -283,33 +283,23 @@ struct ManagerRow {
 }
 
 fn manager_for_session(db: &Connection, session_id: &str) -> rusqlite::Result<Option<ManagerRow>> {
-    db.query_row(
-        &crate::chat::remembered_approvals::key_join("SELECT m.session_id, m.project_key, m.project_path, coalesce(p.name, '')
-           FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
-          WHERE m.session_id=?1 OR m.session_id=(SELECT thread_id FROM codex_sessions WHERE id=?1)"),
-        [session_id],
-        |r| {
-            let sid: String = r.get(0)?;
-            let key: String = r.get(1)?;
-            let path: String = r.get(2)?;
-            let name: String = r.get(3)?;
-            let project_name = if name.is_empty() {
-                path.rsplit(['/', '\\'])
-                    .find(|p| !p.is_empty())
-                    .unwrap_or("project")
-                    .to_owned()
-            } else {
-                name
-            };
-            Ok(ManagerRow {
-                session_id: sid,
-                project_key: key,
-                project_path: path,
-                project_name,
-            })
-        },
-    )
-    .optional()
+    let row: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT m.session_id, m.project_key, m.project_path FROM manager_chats m
+              WHERE m.session_id=?1 OR m.session_id=(SELECT thread_id FROM codex_sessions WHERE id=?1)",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((session_id, project_key, project_path)) = row else { return Ok(None) };
+    // The project by its key, whatever its case: a manager imported from TS on Windows keeps a lower-case key
+    // (`card_live::project_for_key`). Its folder's last name only when PPM lists no such project, on either separator,
+    // never the whole Windows path.
+    let project_name = match super::card_live::project_for_key(db, &project_key)? {
+        Some((name, _)) => name,
+        None => project_path.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or("project").to_owned(),
+    };
+    Ok(Some(ManagerRow { session_id, project_key, project_path, project_name }))
 }
 
 pub fn withdraw_reason(raw: Option<&Value>) -> Result<String, String> {
@@ -2698,5 +2688,37 @@ mod tests {
             symlink(&target_png, shots.join(format!("{sym_png_id}.png"))).unwrap();
             assert!(read_shot(dir.path(), &sym_png_id, project).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod manager_name_tests {
+    use super::manager_for_session;
+
+    fn db(key: &str, path: &str) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r"CREATE TABLE projects(name TEXT, path TEXT);
+             CREATE TABLE codex_sessions(id TEXT, thread_id TEXT);
+             CREATE TABLE manager_chats(project_key TEXT, project_path TEXT, session_id TEXT);
+             INSERT INTO projects VALUES('ppm','C:\Users\PC\ppm');",
+        )
+        .unwrap();
+        db.execute("INSERT INTO manager_chats VALUES(?1,?2,'mgr')", [key, path]).unwrap();
+        db
+    }
+
+    #[test]
+    fn a_manager_imported_from_ts_on_windows_names_its_project_not_its_path() {
+        // TS's projectKey lowers the case of a Windows path; the importer keeps the row as TS wrote it.
+        let row = manager_for_session(&db(r"c:\users\pc\ppm", r"C:\Users\PC\ppm"), "mgr").unwrap().unwrap();
+        assert_eq!(row.project_name, "ppm");
+        assert_eq!(row.project_key, r"c:\users\pc\ppm");
+    }
+
+    #[test]
+    fn a_manager_of_an_unlisted_project_is_named_after_its_folder_on_either_separator() {
+        assert_eq!(manager_for_session(&db(r"d:\work\gone", r"D:\work\gone"), "mgr").unwrap().unwrap().project_name, "gone");
+        assert_eq!(manager_for_session(&db("/srv/old", "/srv/old/"), "mgr").unwrap().unwrap().project_name, "old");
     }
 }
