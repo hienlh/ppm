@@ -263,8 +263,155 @@ pub(crate) async fn list(State(s): State<Server>, Query(q): Query<HashMap<String
     Ok(api::ok(json!({"cards": s.deferred.list_for_ids(env.as_ref(), &ids)})))
 }
 
-/// Server start: deferred cards are armed again (overdue ones expire, and their chats are told).
+/// What a chat is told when the record of its deferred card is gone (the file lost, restored or unreadable).
+pub(crate) const LOST_CARD_NOTICE: &str = "its record was lost (PPM could not read it back), so it no longer waits and nothing will be created from it. Propose it again if it is still wanted.";
+
+/// A chat whose deferred card lost its record, and what it is told.
+#[derive(Debug, PartialEq)]
+struct LostCard {
+    project: String,
+    session: String,
+    provider: String,
+    message: String,
+}
+
+/// Server start: deferred cards are armed again (overdue ones expire, and their chats are told), then the Assistant's
+/// mirrors of cards that no longer wait are closed (TS `startDeferredApprovals`).
 pub(crate) fn start(s: &Server) {
-    s.deferred.start(LiveEnv::arc(s));
+    let env = LiveEnv::arc(s);
+    s.deferred.start(env.clone());
+    let server = s.clone();
+    close_stale_mirrors(s, |id| s.deferred.known(env.as_ref(), id), move |lost| {
+        let s = server.clone();
+        tokio::spawn(async move {
+            if let Err(e) = send_ppm_notice(&s, &lost.project, &lost.session, &lost.provider, &lost.message).await {
+                plog!(Warn, "deferred-approvals", "", "session {}: could not be told its deferred card's record is gone: {e}", lost.session);
+            }
+        });
+    });
+}
+
+/// TS `startDeferredApprovals` (847114cfa, cdd6ad077). The cards file is not in `ppm backup` and an unreadable one is set
+/// aside, so a card can be lost; its Assistant mirror would then wait forever on the desk. Each mirror of a deferred card
+/// that no longer waits is closed: one the store knows as decided was told already and just closes, while one it no
+/// longer knows lost its record, and the chat that proposed it was promised a message, so `tell` hears of it. A mirror
+/// moves from `open` by compare-and-set, so a second start finds it closed and tells nobody again.
+fn close_stale_mirrors(s: &Server, known: impl Fn(&str) -> Option<bool>, tell: impl Fn(LostCard)) {
+    let closed = crate::storage::open_known(&s.home, Some(s.db_id))
+        .map_err(|e| e.to_string())
+        .and_then(|mut db| close_stale_mirrors_in(&mut db, crate::notifications::now_ms(), known).map_err(|e| e.to_string()));
+    let (closed, lost) = match closed {
+        Ok(found) => found,
+        Err(e) => {
+            plog!(Warn, "deferred-approvals", "", "mirrors of lost deferred cards not checked: {e}");
+            return;
+        }
+    };
+    for (card, waiting_moved) in closed {
+        let s = s.clone();
+        tokio::spawn(async move { crate::assistant::card_store::announce(&s, &card, waiting_moved, "changed").await });
+    }
+    lost.into_iter().for_each(tell);
+}
+
+fn close_stale_mirrors_in(
+    db: &mut rusqlite::Connection,
+    now: i64,
+    known: impl Fn(&str) -> Option<bool>,
+) -> rusqlite::Result<(Vec<(Value, bool)>, Vec<LostCard>)> {
+    let rows: Vec<(String, Option<String>, String, Option<String>)> = {
+        let mut q = db.prepare("SELECT id, session_id, title, payload_json FROM assistant_cards WHERE status='open' AND kind='approval' ORDER BY created_at, rowid")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let (mut closed, mut lost_cards) = (Vec::new(), Vec::new());
+    for (id, session, title, payload) in rows {
+        let payload: Value = payload.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or(Value::Null);
+        let Some(request) = payload["requestId"].as_str().filter(|r| !r.is_empty()) else { continue };
+        if payload["answerInPpm"] != "review_in_ppm" {
+            continue;
+        }
+        let lost = match known(request) {
+            Some(true) => continue,
+            Some(false) => false,
+            None => true,
+        };
+        let note = if lost {
+            "This card's record was lost, so it no longer waits and nothing will be created from it."
+        } else {
+            "This card ended while PPM was down."
+        };
+        let answer = json!({"by": "ppm", "channel": "ppm", "at": now, "note": note});
+        let moved = crate::assistant::card_store::cas(db, &id, "open", "resolved", Some(&answer), now)?;
+        if !moved.ok {
+            continue;
+        }
+        plog!(Info, "deferred-approvals", "", "card {id}: mirror of {} deferred card {request} closed", if lost { "lost" } else { "ended" });
+        if let Some(card) = moved.card {
+            closed.push((card, moved.waiting_moved));
+        }
+        let Some(session) = session.filter(|s| !s.is_empty() && lost) else { continue };
+        let provider = payload["chat"]["providerId"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| crate::notifications::dispatcher::provider_of(db, &session))
+            .unwrap_or_else(|| "claude".into());
+        lost_cards.push(LostCard {
+            project: payload["projectName"].as_str().unwrap_or("").to_owned(),
+            session,
+            provider,
+            message: format!("PPM, about the card you proposed earlier (\"{title}\"): {LOST_CARD_NOTICE}"),
+        });
+    }
+    Ok((closed, lost_cards))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mirror(db: &rusqlite::Connection, id: &str, request: &str, session: &str) {
+        let payload = json!({"requestId": request, "answerInPpm": "review_in_ppm", "projectName": "web", "chat": {"title": "Manager", "providerId": "codex"}});
+        db.execute(
+            "INSERT INTO assistant_cards(id,kind,session_id,title,body,payload_json,status,wake,created_at,updated_at) VALUES(?1,'approval',?2,'Create the script schedule \"Watch\"','',?3,'open','none',1,1)",
+            rusqlite::params![id, session, payload.to_string()],
+        )
+        .unwrap();
+    }
+    fn status(db: &rusqlite::Connection, id: &str) -> (String, Value) {
+        db.query_row("SELECT status, answer_json FROM assistant_cards WHERE id=?1", [id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.map(|a| serde_json::from_str(&a).unwrap()).unwrap_or(Value::Null)))
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_lost_cards_chat_is_told_once_however_often_ppm_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        mirror(&db, "card-lost", "deferred-lost", "chat-lost-1");
+        mirror(&db, "card-ended", "deferred-ended", "chat-ended-1");
+        mirror(&db, "card-waiting", "deferred-waiting", "chat-waiting-1");
+        let known = |id: &str| match id {
+            "deferred-ended" => Some(false),
+            "deferred-waiting" => Some(true),
+            _ => None,
+        };
+        let told = std::sync::Mutex::new(Vec::new());
+        for _ in 0..2 {
+            close_stale_mirrors(&s, known, |lost| told.lock().unwrap().push(lost));
+        }
+        let told = told.into_inner().unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].session, "chat-lost-1");
+        assert_eq!((told[0].project.as_str(), told[0].provider.as_str()), ("web", "codex"));
+        assert_eq!(told[0].message, format!(r#"PPM, about the card you proposed earlier ("Create the script schedule "Watch""): {LOST_CARD_NOTICE}"#));
+        let (lost, lost_answer) = status(&db, "card-lost");
+        assert_eq!((lost.as_str(), lost_answer["note"].as_str()), ("resolved", Some("This card's record was lost, so it no longer waits and nothing will be created from it.")));
+        let (ended, ended_answer) = status(&db, "card-ended");
+        assert_eq!((ended.as_str(), ended_answer["note"].as_str()), ("resolved", Some("This card ended while PPM was down.")));
+        assert_eq!(status(&db, "card-waiting").0, "open", "a card still waiting keeps its mirror");
+    }
 }
 

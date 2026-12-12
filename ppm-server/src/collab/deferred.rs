@@ -490,6 +490,11 @@ impl Deferred {
         }
     }
 
+    /// Whether the store knows card `id`, and whether it still waits: `None` once its record is gone (the file lost,
+    /// restored from a copy without it, or set aside as unreadable).
+    pub(crate) fn known(&self, env: &dyn Env, id: &str) -> Option<bool> {
+        self.with(env, |state| state.records.iter().find(|r| r.id == id).map(|r| r.status == Status::Waiting))
+    }
     /// The waiting card, or None once it no longer waits.
     #[cfg(test)]
     pub(crate) fn waiting(&self, env: &dyn Env, id: &str) -> Option<Value> {

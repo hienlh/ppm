@@ -294,6 +294,11 @@ impl VaultUnlockBroker {
         prefill: Option<String>,
         rate_tier: Option<LockedTier>,
     ) -> CardOutcome {
+        // TS `vault-unlock-broker.ts` (0136cd5d1): a turn PPM opened with nobody in it (a deferred card's outcome
+        // as much as a watch report) asks nobody, ahead of the one-card-per-chat and rate checks.
+        if s.chats.turn_origin(project, session_id).is_some_and(crate::assistant::full_mode::TurnOrigin::is_unattended) {
+            return CardOutcome::Refused(crate::assistant::full_mode::UNATTENDED_REFUSAL.into());
+        }
         if let Some(t) = rate_tier {
             if self.over_limit(session_id, t) {
                 return CardOutcome::Refused(format!(
@@ -1104,6 +1109,47 @@ mod tests {
 
     fn json_obj(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap()
+    }
+
+    /// A vault card asked for in a chat whose running turn `origin` opened, with a browser watching it; `ctx_origin`
+    /// is what `vault::tools::request_context` names that turn.
+    async fn propose_in(
+        origin: crate::assistant::full_mode::TurnOrigin,
+        ctx_origin: &str,
+    ) -> (tokio::task::JoinHandle<CardOutcome>, tokio::sync::broadcast::Receiver<Value>, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        s.chats.set_test_origin("demo", "chat-1", Some(origin));
+        let rx = s.chats.test_watch("demo", "chat-1");
+        let ctx = VaultRequestContext { origin: Some(ctx_origin.into()), session_title: None, assistant: false };
+        let task = tokio::spawn(async move {
+            let broker = VaultUnlockBroker::default();
+            broker.request_propose(&s, "demo", "chat-1", "API key".into(), "secret".into(), "secure".into(), None, ctx).await
+        });
+        (task, rx, tmp)
+    }
+
+    #[tokio::test]
+    async fn a_turn_ppm_opened_with_nobody_in_it_asks_nobody_to_save_or_open_the_vault() {
+        use crate::assistant::full_mode::{TurnOrigin, UNATTENDED_REFUSAL};
+        // A deferred card's outcome reaches the vault as `ppm_ui`, which the origin check lets through.
+        let (task, mut rx, _tmp) = propose_in(TurnOrigin::Unattended, "ppm_ui").await;
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task).await.expect("answered at once").unwrap();
+        assert!(matches!(&outcome, CardOutcome::Refused(m) if m == UNATTENDED_REFUSAL), "{outcome:?}");
+        assert!(rx.try_recv().is_err(), "no card was shown");
+    }
+
+    #[tokio::test]
+    async fn a_turn_the_user_or_ppm_opened_still_shows_the_vault_card() {
+        use crate::assistant::full_mode::TurnOrigin;
+        for (origin, ctx) in [(TurnOrigin::Ws, "ws"), (TurnOrigin::Telegram, "telegram"), (TurnOrigin::PpmUi, "ppm_ui")] {
+            let (task, mut rx, _tmp) = propose_in(origin, ctx).await;
+            let card = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("a card").unwrap();
+            assert_eq!(card["type"], "approval_request", "{origin:?}");
+            assert_eq!(card["tool"], VAULT_CARD_APPROVAL, "{origin:?}");
+            assert!(!task.is_finished(), "{origin:?}: the call waits for the user's answer");
+            task.abort();
+        }
     }
 
     #[tokio::test]

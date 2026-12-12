@@ -328,3 +328,34 @@ async fn only_a_change_from_outside_the_chat_s_tabs_is_announced_to_all_of_them(
         }
     }
 }
+
+/// TS `chat.ts` (0136cd5d1): the turn a deferred card's outcome opens has nobody in it, so Codex's own approval is
+/// declined there with no card; the same ask in a turn the user opened still shows one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_codex_turn_ppm_opened_with_nobody_in_it_declines_its_approval_without_a_card() {
+    let mut f = fixture("codex").await;
+    f.chat
+        .submit(json!({"type":"message","content":"ASK may I","permissionMode":"default","clientMessageId":"c-1","_systemTurn":true,"_unattendedTurn":true}))
+        .unwrap();
+    let answers = f.until_lines("requests.jsonl", "the decline", 1, |r| r["id"] == 900 && r.get("method").is_none()).await;
+    assert_eq!(answers[0]["result"]["decision"], "decline");
+    let mut seen = Vec::new();
+    while let Ok(ev) = f.events.try_recv() {
+        seen.push(ev);
+    }
+    assert!(seen.iter().all(|e| e["type"] != "approval_request"), "{seen:?}");
+    assert!(f.chat.state()["pendingApproval"].is_null());
+    f.chat.submit(json!({"type":"cancel"})).unwrap();
+    f.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_codex_turn_the_user_opened_still_shows_its_approval_card() {
+    let mut f = fixture("codex").await;
+    f.send("ASK may I", "default", "c-1");
+    f.until("the card", |e| e["type"] == "approval_request").await;
+    assert!(!f.chat.state()["pendingApproval"].is_null());
+    assert!(f.lines("requests.jsonl").iter().all(|r| !(r["id"] == 900 && r.get("method").is_none())), "answered before the user");
+    f.chat.submit(json!({"type":"cancel"})).unwrap();
+    f.idle().await;
+}

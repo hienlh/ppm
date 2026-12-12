@@ -619,6 +619,64 @@ mod card_withdrawal_tests {
         let _ = task.await;
     }
 
+    /// TS 8477662a5: a message PPM itself started (the morning digest, restart news: the Assistant's turn started by PPM)
+    /// never withdraws the card a manager waits on, which a user may be about to answer; the sender hears what it waits
+    /// behind. The same message from a turn the user started withdraws it.
+    #[tokio::test]
+    async fn a_message_ppm_itself_started_never_withdraws_the_managers_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let s = crate::test_server(dir.path());
+        let manager = "cccccccc-0000-4000-8000-000000000021";
+        let (by_ppm, by_user) = ("dddddddd-0000-4000-8000-000000000022", "eeeeeeee-0000-4000-8000-000000000023");
+        let path = proj.to_string_lossy().into_owned();
+        crate::api::db(s.clone(), move |db| {
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('proj',?1,0)", [&path])?;
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'proj','Manager','2026-12-09T00:00:00Z')", [manager])?;
+            db.execute(
+                "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?1,?1,?2,'claude','user',1)",
+                [&path, manager],
+            )?;
+            for id in [by_ppm, by_user] {
+                db.execute("INSERT INTO assistant_sessions(id,provider,title,created) VALUES(?1,'claude','Assistant','2026-12-09T00:00:00Z')", [id])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (mut commands, _state) = s.chats.insert_test_handle(&s, "proj", proj.clone(), manager, "thinking");
+        // The morning digest opens the first Assistant turn; the user opens the second.
+        s.assistant_provenance.note_message_known_assistant(by_ppm, "Morning digest", "ppm_ui", None);
+        s.assistant_provenance.note_message_known_assistant(by_user, "ask the manager how the build is going", "ws", None);
+        let assistant = crate::assistant::sessions::PROJECT;
+        let send = |from: &'static str, text: &'static str| {
+            let s2 = s.clone();
+            async move {
+                let out = super::call(s2, assistant.into(), from.into(), json!({"session_id": manager, "message": text})).await.unwrap();
+                assert_ne!(out["isError"], true, "{out}");
+                serde_json::from_str::<Value>(out["content"][0]["text"].as_str().unwrap()).unwrap()
+            }
+        };
+        let s2 = s.clone();
+        let task = tokio::spawn(async move {
+            super::super::approvals::request(&s2, "proj", manager, json!({"kind": "pair_limit", "target": "elsewhere"}), false).await
+        });
+        let card = pending(&s, manager).await;
+
+        let out = send(by_ppm, "Morning: anything I should ask the user?").await;
+        assert!(commands.try_recv().is_ok(), "the digest reached the manager");
+        assert!(s.collab_approvals.has(&card), "the card still waits: the digest is not a message anyone wrote");
+        assert_ne!(out["delivered"], "inserted", "{out}");
+        assert!(out["waitingBehindCard"].is_string(), "the sender hears what the message waits behind: {out}");
+        assert!(!task.is_finished());
+
+        let out = send(by_user, "How is the build going?").await;
+        assert!(commands.try_recv().is_ok());
+        assert!(!s.collab_approvals.has(&card), "a message the user's turn sent withdraws it: {out}");
+        assert!(matches!(task.await.unwrap(), super::super::approvals::Outcome::Refused { reason: "withdrawn", .. }));
+    }
+
     /// TS `deliverToSession`: a message queued behind the provider's own card (nothing withdraws it) tells the sender
     /// which card holds the chat and where the user can answer it, and is never reported `inserted`, even when a PPM
     /// card was withdrawn beside it.
