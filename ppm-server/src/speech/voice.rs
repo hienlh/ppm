@@ -739,7 +739,7 @@ fn haiku_request(system_prompt: &str, prompt: &str, timeout_ms: u64) -> Value {
     json!({"model":HAIKU_MODEL,"noThinking":true,"system":system_prompt,"prompt":prompt,"timeoutMs":timeout_ms})
 }
 
-async fn ask_claude_haiku(
+pub(crate) async fn ask_claude_haiku(
     s: &Server,
     system_prompt: &str,
     prompt: &str,

@@ -12,7 +12,7 @@ mod memory;
 mod open;
 mod open_branch_review;
 mod open_url;
-mod session_history;
+pub(crate) mod session_history;
 pub(crate) mod tabs;
 pub(crate) mod terminal;
 mod terminal_text;

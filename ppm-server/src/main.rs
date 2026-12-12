@@ -575,6 +575,7 @@ async fn run() -> storage::Result<()> {
     );
     assistant::provenance::start((*root).clone());
     speech::voice_chat_learning::start((*root).clone());
+    speech::voice_reply::follower::start((*root).clone());
     assistant::card_followup::start((*root).clone());
     // Next-message suggestions listen to every chat through the lifecycle bus (TS `startNextMessageSuggestions`).
     suggestions::live::start((*root).clone());

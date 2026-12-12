@@ -75,6 +75,13 @@ pub(crate) fn delete(home: &Path, session_id: &str) {
     let _ = std::fs::remove_file(path);
 }
 
+/// [`delete`] for each chat a delete removed (TS `chat.service.ts` `deleteSession`).
+pub(crate) fn delete_all(home: &Path, session_ids: &[String]) {
+    for id in session_ids {
+        delete(home, id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
