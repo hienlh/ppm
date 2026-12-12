@@ -74,6 +74,8 @@ mod smart_approval;
 #[cfg(test)]
 mod test_alloc;
 #[cfg(test)]
+mod test_fake_script;
+#[cfg(test)]
 mod provider_lint;
 #[cfg(any(windows, test))]
 pub(crate) mod win_proc_tree;

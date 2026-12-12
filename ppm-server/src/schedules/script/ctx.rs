@@ -308,7 +308,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_schedule_falls_back_to_claude_passing_effort_and_cost_usd() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let server = crate::test_server(dir.path());
@@ -338,10 +337,7 @@ for line in sys.stdin:
         break
 "#
         );
-        std::fs::write(&fake_claude, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_claude).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_claude, perms).unwrap();
+        crate::test_fake_script::write_fake_script(&fake_claude, &script);
 
         // 1. A Codex schedule routes ctx.ai.ask through Claude with effort, schema, and costUsd.
         let codex_schedule = json!({"id": 7, "provider_id": "codex"});

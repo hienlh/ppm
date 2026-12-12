@@ -2,7 +2,6 @@
 //! a card, what the card shows, the judge's verdicts and marks, and what the trace keeps.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 /// The fake CLI: after the handshake and the prompt, each step optionally streams a `tool_use`, then
 /// asks PreToolUse through its `callback` (`approve-write` unless named); every answer is appended to
@@ -60,8 +59,7 @@ async fn run_turn(server: &Server, proj: &std::path::Path, dir: &std::path::Path
 async fn run_turn_in(project: &str, server: &Server, proj: &std::path::Path, dir: &std::path::Path, sid: &str, mode: &str, steps: Value, deny: &[&str], flags: Value) -> Run {
     std::fs::create_dir_all(dir).unwrap();
     let cli_path = dir.join("fake-claude.py");
-    std::fs::write(&cli_path, FAKE_CLI).unwrap();
-    std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_fake_script::write_fake_script(&cli_path, &FAKE_CLI);
     std::fs::write(dir.join("steps.json"), steps.to_string()).unwrap();
 
     let (events_tx, mut events_rx) = broadcast::channel(256);

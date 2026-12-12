@@ -449,7 +449,7 @@ mod tests {
     fn fake() -> Fake {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        std::fs::write(&cli, r#"#!/usr/bin/env python3
+        crate::test_fake_script::write_fake_script(&cli, &r#"#!/usr/bin/env python3
 import json, os, sys, time
 open(os.path.join(os.path.dirname(sys.argv[0]), "starts"), "a").write(sys.argv[-1] + "\n")
 open(os.path.join(os.path.dirname(sys.argv[0]), "pid-" + sys.argv[-1]), "w").write(str(os.getpid()))
@@ -459,9 +459,7 @@ if "--die-soon" in sys.argv:
 for line in sys.stdin:
     if json.loads(line).get("request", {}).get("subtype") == "die":
         sys.exit(0)
-"#).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
         Fake { dir, cli }
     }
 

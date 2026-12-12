@@ -956,7 +956,7 @@ mod tests {
         let base_path = crate::speech::catalog::whisper_model_dir(&home)
             .join(crate::speech::catalog::model_by_id("base-q5_1").unwrap().file);
         std::fs::write(&base_path, b"extra-model").unwrap();
-        let multi_err = crate::speech::install::uninstall_whisper_expected(
+        let multi_err = crate::speech::install::uninstall_when_whisper_free(
             &server.speech,
             &home,
             Some("small-q5_1"),

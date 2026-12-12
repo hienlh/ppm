@@ -1186,7 +1186,6 @@ mod cross_platform_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     async fn wait_for_marker(path: &Path) -> serde_json::Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1241,10 +1240,7 @@ mod tests {
     }
 
     fn write_exec(path: &Path, body: &str) {
-        std::fs::write(path, body).unwrap();
-        let mut perm = std::fs::metadata(path).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(path, perm).unwrap();
+        crate::test_fake_script::write_fake_script(&path, &body);
     }
 
     #[tokio::test]

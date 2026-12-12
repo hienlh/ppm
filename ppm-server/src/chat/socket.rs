@@ -14549,7 +14549,6 @@ async fn a_failed_forced_decline_stops_claude_and_codex_but_antigravity_answers_
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn design_policy_ignores_remembered_approvals_across_pre_tool_use_and_can_use_tool() {
-    use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
     let proj_dir = tmp.path().join("demo");
@@ -14597,9 +14596,7 @@ async fn design_policy_ignores_remembered_approvals_across_pre_tool_use_and_can_
     // Fake Claude CLI that speaks stream-json control requests for BOTH PreToolUse (approve-write)
     // and can_use_tool on `Bash` (`make build`) plus `Bash` (`pwd`) via can_use_tool.
     let cli_path = tmp.path().join("fake-claude.py");
-    std::fs::write(
-        &cli_path,
-        r#"#!/usr/bin/env python3
+    crate::test_fake_script::write_fake_script(&cli_path, &r#"#!/usr/bin/env python3
 import json, sys
 
 def send(obj):
@@ -14653,10 +14650,7 @@ send({
 r3 = recv()
 assert r3["response"]["request_id"] == "req-cut-pwd", r3
 send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "ok"})
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+"#);
 
     async fn run_probe(
         server: &Server,

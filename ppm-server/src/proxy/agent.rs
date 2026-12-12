@@ -1817,7 +1817,6 @@ mod sdk_bridge_tests {
 #[cfg(all(test, unix))]
 mod agent_chat_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     const FAKE_CLI: &str = r#"#!/usr/bin/env python3
 import json, os, sys
@@ -1867,8 +1866,7 @@ while True:
         let cli_dir = tmp.path().join("cli");
         std::fs::create_dir_all(&cli_dir).unwrap();
         let cli = cli_dir.join("fake-claude.py");
-        std::fs::write(&cli, FAKE_CLI).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fake_script::write_fake_script(&cli, &FAKE_CLI);
         crate::chat::socket::set_test_cli(&workspace, cli.as_os_str());
         let marker = "ask\n\n<ppm-assistant-provenance-v1>\nkept\n</ppm-assistant-provenance-v1>";
         let mut streamed = String::new();

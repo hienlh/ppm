@@ -4,7 +4,6 @@
 //! at the end of the chain.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 /// Answers `initialize` and every control request, then plays one script per user message, picked by a token in it.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3
@@ -87,8 +86,7 @@ async fn rig(first: Value) -> Rig {
     let dir = tmp.path().join("cli");
     std::fs::create_dir_all(&dir).unwrap();
     let cli_path = dir.join("fake-claude.py");
-    std::fs::write(&cli_path, FAKE_CLI).unwrap();
-    std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_fake_script::write_fake_script(&cli_path, &FAKE_CLI);
 
     let sid = uuid::Uuid::new_v4().to_string();
     let (events_tx, events_rx) = broadcast::channel(512);

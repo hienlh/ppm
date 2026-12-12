@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::chat::internal_turn::{self, Origin, Request};
-use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 /// A CLI that stays up across turns. Each user message runs `steps.json` as PreToolUse hooks (request ids suffixed with
@@ -129,8 +128,7 @@ fn setup(steps: Value) -> Setup {
     let cli_dir = tmp.path().join("cli");
     std::fs::create_dir_all(&cli_dir).unwrap();
     let cli = cli_dir.join("fake-claude.py");
-    std::fs::write(&cli, FAKE_CLI).unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_fake_script::write_fake_script(&cli, &FAKE_CLI);
     std::fs::write(cli_dir.join("steps.json"), steps.to_string()).unwrap();
     set_test_cli(&proj, cli.as_os_str());
     set_test_cli(&tmp.path().join("loose"), cli.as_os_str());

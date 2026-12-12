@@ -823,24 +823,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn real_subprocess_probe_parses_version_stderr_and_timeout() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
 
         let ok_bin = dir.path().join("codex-ok");
-        std::fs::write(&ok_bin, "#!/bin/sh\necho 'codex 0.1.0'\nexit 0\n").unwrap();
-        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fake_script::write_fake_script(&ok_bin, &"#!/bin/sh\necho 'codex 0.1.0'\nexit 0\n");
         assert_eq!(
             run_codex_version_probe(ok_bin.as_os_str(), Duration::from_secs(5)).await,
             ProbeOutcome::Ok
         );
 
         let err_bin = dir.path().join("codex-err");
-        std::fs::write(
-            &err_bin,
-            "#!/bin/sh\necho 'Resolving...' >&2\necho 'error: ConnectionRefused token=abcdefghijkl1234' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&err_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fake_script::write_fake_script(&err_bin, &"#!/bin/sh\necho 'Resolving...' >&2\necho 'error: ConnectionRefused token=abcdefghijkl1234' >&2\nexit 1\n");
         assert_eq!(
             run_codex_version_probe(err_bin.as_os_str(), Duration::from_secs(5)).await,
             ProbeOutcome::Failed {
@@ -850,8 +843,7 @@ mod tests {
         );
 
         let slow_bin = dir.path().join("codex-slow");
-        std::fs::write(&slow_bin, "#!/bin/sh\nexec sleep 10\n").unwrap();
-        std::fs::set_permissions(&slow_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fake_script::write_fake_script(&slow_bin, &"#!/bin/sh\nexec sleep 10\n");
         match run_codex_version_probe(slow_bin.as_os_str(), Duration::from_millis(100)).await {
             ProbeOutcome::Failed { reason, retryable } => {
                 assert!(retryable);

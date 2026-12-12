@@ -959,7 +959,7 @@ mod tests {
     async fn initialize_hands_on_frames_written_before_its_answer_and_reports_the_clis_refusal() {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        std::fs::write(&cli, r#"#!/usr/bin/env python3
+        crate::test_fake_script::write_fake_script(&cli, &r#"#!/usr/bin/env python3
 import json, sys
 def send(obj):
     print(json.dumps(obj), flush=True)
@@ -978,9 +978,7 @@ for line in sys.stdin:
         send({"type": "control_response", "response": {"subtype": "success", "request_id": f["request_id"], "response": {"commands": []}}})
     else:
         send({"type": "system", "subtype": "after", "seen": r.get("subtype")})
-"#).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
         let quick = std::time::Duration::from_secs(10);
 
         let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
@@ -1009,7 +1007,7 @@ for line in sys.stdin:
     async fn initialize_gives_up_on_a_cli_that_never_answers_or_floods_and_scrubs_its_refusal() {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        std::fs::write(&cli, r#"#!/usr/bin/env python3
+        crate::test_fake_script::write_fake_script(&cli, &r#"#!/usr/bin/env python3
 import json, sys
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -1031,9 +1029,7 @@ for line in sys.stdin:
     elif mode == "secret":
         error = "Invalid key sk-ant-api03-" + "A" * 40 + "\nAuthorization: Bearer abcdefghijklmnopqrstu\n" + "y" * 1000
         send({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": error}})
-"#).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
         let start = |mode: &str| (Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap(), json!({"subtype":"initialize","mode":mode}));
 
         for mode in ["silent", "wrong-id"] {
@@ -1076,7 +1072,7 @@ for line in sys.stdin:
     async fn initialize_does_not_count_a_running_startup_hook_until_its_allowance_is_used_up() {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        std::fs::write(&cli, r#"#!/usr/bin/env python3
+        crate::test_fake_script::write_fake_script(&cli, &r#"#!/usr/bin/env python3
 import json, sys, time
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -1111,9 +1107,7 @@ for line in sys.stdin:
         hook("hook_started", "SessionStart", "h1")
     elif mode == "other-hook":
         hook("hook_started", "PreToolUse", "h2")
-"#).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
         let start = |mode: &str| (Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap(), json!({"subtype":"initialize","mode":mode}));
         let limit = Duration::from_millis(700);
 
@@ -1174,15 +1168,13 @@ for line in sys.stdin:
     async fn initialize_out_of_time_stops_at_the_next_frame_even_with_frames_waiting() {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        std::fs::write(&cli, r#"#!/usr/bin/env python3
+        crate::test_fake_script::write_fake_script(&cli, &r#"#!/usr/bin/env python3
 import sys
 sys.stdout.write('{"type":"system","subtype":"x"}\n' * 1001)
 sys.stdout.flush()
 for line in sys.stdin:
     pass
-"#).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
         let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
         // 1001 × 32 bytes fits in the pipe, so every read below is ready at once.
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1198,7 +1190,7 @@ for line in sys.stdin:
     async fn controller_answers_reach_their_waiter_and_never_the_turn_loop() {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        std::fs::write(&cli, r#"#!/usr/bin/env python3
+        crate::test_fake_script::write_fake_script(&cli, &r#"#!/usr/bin/env python3
 import json, sys
 for line in sys.stdin:
     f = json.loads(line)
@@ -1216,9 +1208,7 @@ for line in sys.stdin:
         print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": f["request_id"], "response": {}}}), flush=True)
     elif f.get("type") == "control_cancel_request":
         print(json.dumps({"type": "system", "subtype": "cancelled", "id": f["request_id"]}), flush=True)
-"#).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
         let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
         conn.initialize().await.unwrap();
         let control = conn.controller();
@@ -1265,7 +1255,7 @@ for line in sys.stdin:
     async fn waiters_fail_when_the_cli_exits_or_its_connection_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        std::fs::write(&cli, r#"#!/usr/bin/env python3
+        crate::test_fake_script::write_fake_script(&cli, &r#"#!/usr/bin/env python3
 import json, sys
 for line in sys.stdin:
     f = json.loads(line)
@@ -1274,9 +1264,7 @@ for line in sys.stdin:
         sys.exit(0)
     if sub == "initialize":
         print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": f["request_id"], "response": {}}}), flush=True)
-"#).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
         let quick = std::time::Duration::from_secs(5);
 
         // The CLI takes a request and exits: the reader sees the end and the waiter fails at once.
@@ -1421,12 +1409,7 @@ for line in sys.stdin:
 "#,
                 log = log.to_str().unwrap()
             );
-            std::fs::write(&path, script).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            crate::test_fake_script::write_fake_script(&path, &script);
             Self { path, log }
         }
 
