@@ -7,205 +7,24 @@
 //! A turn that opened a card answered with it: the card is kept as the answer (`newCards`) and the turn's text is dropped,
 //! since it says what the card says. The text kept on the card is cut to `CARD_FOLLOWUP_MAX_CHARS`; what goes to Telegram is
 //! further redacted and subject to the project's detail level there, exactly as the card was.
+//!
+//! Every reply is a round under the card (`followUps`, ppm/211): kept the moment it is sent (`state: "waiting"`), its answer
+//! put into the same round when it comes, so the card shows each of the user's replies above the answer to it.
 use super::{
     card_followup_tracker::*,
     card_store,
     telegram::ports::{self, Lifecycle, Outcome},
 };
 use crate::Server;
-use icu_normalizer::ComposingNormalizerBorrowed;
-use regex::Regex;
 use serde_json::{json, Value};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// Characters kept of the user's reply under a card it answered (`CardFollowUp.reply`, TS `plain-text-preview.ts`).
-const CARD_REPLY_PREVIEW_CHARS: usize = 160;
-const WORD_BOUNDARY_SLACK: usize = 24;
-const PREVIEW_INPUT_FACTOR: usize = 16;
-
-fn strip_emphasis(input: &str, marker: char) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == marker {
-            let prev_ok = i == 0 || (!chars[i - 1].is_alphanumeric() && chars[i - 1] != marker);
-            let next_ok = i + 1 < chars.len() && !chars[i + 1].is_whitespace() && chars[i + 1] != marker;
-            if prev_ok && next_ok {
-                if let Some(rel) = chars[i + 1..].iter().position(|&ch| ch == marker) {
-                    let j = i + 1 + rel;
-                    let inner_end_ok = j > i + 1 && !chars[j - 1].is_whitespace();
-                    let after_ok = j + 1 >= chars.len() || !chars[j + 1].is_alphanumeric();
-                    if inner_end_ok && after_ok {
-                        for &ch in &chars[i + 1..j] {
-                            out.push(ch);
-                        }
-                        i = j + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
-}
-
-/// Markdown as one line of plain text: no markup, no line breaks, whitespace collapsed (TS `markdownToPlainText`).
-fn markdown_to_plain_text(markdown: &str) -> String {
-    struct Rules {
-        escaped: Regex,
-        fence: Regex,
-        hr: Regex,
-        table_rule: Regex,
-        inline_code: Regex,
-        heading: Regex,
-        quote: Regex,
-        list_mark: Regex,
-        image: Regex,
-        link: Regex,
-        ref_link: Regex,
-        autolink: Regex,
-        html_tag: Regex,
-        strong_star: Regex,
-        strong_under: Regex,
-        strike: Regex,
-        pipe: Regex,
-        pipe_edge: Regex,
-        held: Regex,
-        ws: Regex,
-    }
-    static RULES: LazyLock<Rules> = LazyLock::new(|| Rules {
-        escaped: Regex::new(r"\\([\\`*_{}\[\]()#+\-.!>|~])").unwrap(),
-        fence: Regex::new(r"(?m)^[ \t]{0,3}(?:```|~~~).*$").unwrap(),
-        hr: Regex::new(r"(?m)^[ \t]{0,3}(?:[-*_][ \t]*){3,}$").unwrap(),
-        table_rule: Regex::new(r"(?m)^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)*\|?[ \t]*$").unwrap(),
-        inline_code: Regex::new(r"`+([^`\n]+)`+").unwrap(),
-        heading: Regex::new(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+").unwrap(),
-        quote: Regex::new(r"(?m)^[ \t]{0,3}(?:>[ \t]?)+").unwrap(),
-        list_mark: Regex::new(r"(?m)^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?").unwrap(),
-        image: Regex::new(r"!\[([^\]]*)\]\([^)]*\)").unwrap(),
-        link: Regex::new(r"\[([^\]]+)\]\([^)]*\)").unwrap(),
-        ref_link: Regex::new(r"\[([^\]]+)\]\[[^\]]*\]").unwrap(),
-        autolink: Regex::new(r"<((?:https?|mailto):[^>\s]+)>").unwrap(),
-        html_tag: Regex::new(r"</?[a-zA-Z][^>]*>").unwrap(),
-        strong_star: Regex::new(r"\*\*(\S(?:[\s\S]*?\S)?)\*\*").unwrap(),
-        strong_under: Regex::new(r"__(\S(?:[\s\S]*?\S)?)__").unwrap(),
-        strike: Regex::new(r"~~(\S(?:[\s\S]*?\S)?)~~").unwrap(),
-        pipe: Regex::new(r"[ \t]*\|[ \t]*").unwrap(),
-        pipe_edge: Regex::new(r"(?m)^ · | · $").unwrap(),
-        held: Regex::new("\u{0000}(\\d+)\u{0001}").unwrap(),
-        ws: Regex::new(r"\s+").unwrap(),
-    });
-    let r = &*RULES;
-    let mut held: Vec<String> = Vec::new();
-    let nfc = ComposingNormalizerBorrowed::new_nfc().normalize(markdown);
-    let mut t = nfc
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace(['\u{0000}', '\u{0001}'], "");
-    t = r
-        .escaped
-        .replace_all(&t, |caps: &regex::Captures<'_>| {
-            let idx = held.len();
-            held.push(caps[1].to_owned());
-            format!("\u{0000}{idx}\u{0001}")
-        })
-        .into_owned();
-    t = r.fence.replace_all(&t, "").into_owned();
-    t = r.hr.replace_all(&t, "").into_owned();
-    t = r.table_rule.replace_all(&t, "").into_owned();
-    t = r
-        .inline_code
-        .replace_all(&t, |caps: &regex::Captures<'_>| {
-            let idx = held.len();
-            held.push(caps[1].to_owned());
-            format!("\u{0000}{idx}\u{0001}")
-        })
-        .into_owned();
-    t = r.heading.replace_all(&t, "").into_owned();
-    t = r.quote.replace_all(&t, "").into_owned();
-    t = r.list_mark.replace_all(&t, "").into_owned();
-    t = r.image.replace_all(&t, "$1").into_owned();
-    t = r.link.replace_all(&t, "$1").into_owned();
-    t = r.ref_link.replace_all(&t, "$1").into_owned();
-    t = r.autolink.replace_all(&t, "$1").into_owned();
-    t = r.html_tag.replace_all(&t, " ").into_owned();
-    t = r.strong_star.replace_all(&t, "$1").into_owned();
-    t = r.strong_under.replace_all(&t, "$1").into_owned();
-    t = r.strike.replace_all(&t, "$1").into_owned();
-    t = strip_emphasis(&t, '*');
-    t = strip_emphasis(&t, '_');
-    t = r.pipe.replace_all(&t, " · ").into_owned();
-    t = r.pipe_edge.replace_all(&t, "").into_owned();
-    t = r
-        .held
-        .replace_all(&t, |caps: &regex::Captures<'_>| {
-            caps[1]
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| held.get(i))
-                .cloned()
-                .unwrap_or_default()
-        })
-        .into_owned();
-    r.ws.replace_all(&t, " ").trim().to_owned()
-}
-
-/// First `max` code points of `text`, cut near a word boundary with "…" (TS `cutPreview`).
-fn cut_preview(text: &str, max: usize) -> String {
-    static COMBINING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{M}$").unwrap());
-    static BOUNDARY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\s\p{P}]$").unwrap());
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
-        return text.to_owned();
-    }
-    let mut end = max.saturating_sub(1).max(1);
-    let mut buf = [0u8; 4];
-    while end > 1 && COMBINING.is_match(chars[end].encode_utf8(&mut buf)) {
-        end -= 1;
-    }
-    if !BOUNDARY.is_match(chars[end].encode_utf8(&mut buf)) {
-        if let Some(space) = chars[..=end].iter().rposition(|&c| c == ' ') {
-            if space > 0 && end - space <= WORD_BOUNDARY_SLACK {
-                end = space;
-            }
-        }
-    }
-    let head: String = chars[..end].iter().collect();
-    let trimmed = head
-        .trim_end()
-        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '…' | '·' | '-'));
-    format!("{trimmed}…")
-}
-
-/// Markdown as a preview line of at most `max` characters; empty when there is no text in it (TS `markdownPreview`).
-fn markdown_preview(markdown: &str, max: usize) -> String {
-    if markdown.is_empty() {
-        return String::new();
-    }
-    let limit = max.saturating_mul(PREVIEW_INPUT_FACTOR);
-    let mut units = 0usize;
-    let mut head = String::new();
-    for c in markdown.chars() {
-        let len = c.len_utf16();
-        if units + len > limit {
-            break;
-        }
-        units += len;
-        head.push(c);
-    }
-    cut_preview(&markdown_to_plain_text(&head), max)
-}
-
-/// A finished follow-up, with the card as it is now and what was kept on it.
+/// A finished follow-up, with the card as it is now and what was kept on it. The user's words travel only as `stored.reply`
+/// (scrubbed and cut), never as typed: `result.reply` is always none.
 #[derive(Clone, Debug)]
 pub struct CardFollowupDelivery {
     pub result: FollowupResult,
     pub card: Value,
-    #[cfg(test)]
     pub stored: Value,
 }
 
@@ -218,6 +37,8 @@ pub trait CardDeps: Send + Sync {
     fn get(&self, card_id: &str) -> Option<Value>;
     /// Keeps the follow-up on a card that no longer waits; false when it still waits (or is gone).
     fn set_follow_up(&self, card_id: &str, follow_up: &Value) -> bool;
+    /// Takes a reply's round off the card (its words never reached the manager chat); false when there was none.
+    fn drop_round(&self, card_id: &str, round_id: &str) -> bool;
     fn now(&self) -> i64;
     fn sink(&self) -> Option<Arc<dyn CardFollowupSink>>;
     /// A vault value the manager repeats is replaced before the card keeps it or it is handed on.
@@ -226,32 +47,73 @@ pub trait CardDeps: Send + Sync {
     }
 }
 
+/// The user's reply as the card keeps it: scrubbed, then cut with "…" (TS `keptReply`). None for images alone.
+pub fn kept_reply(deps: &dyn CardDeps, replied: Option<&str>) -> Option<String> {
+    let (text, truncated) = cut_followup_text(&deps.scrub(replied.unwrap_or_default()), CARD_FOLLOWUP_REPLY_MAX_CHARS, false);
+    let text = if truncated && !text.is_empty() { format!("{text}…") } else { text };
+    (!text.is_empty()).then_some(text)
+}
+
+/// The reply is being sent: the card shows it at once, waiting for its answer, so the user sees what they wrote before the
+/// manager has said anything. Scrubbed and cut as the answered round keeps it. A card that still waits (a reply that does
+/// not answer it) keeps no round, as it keeps no answer; a reply of images or files only has no words to show.
+pub fn record_waiting_reply(deps: &dyn CardDeps, input: &Waiting) {
+    let Some(reply) = kept_reply(deps, input.reply.as_deref()) else { return };
+    deps.set_follow_up(
+        &input.card_id,
+        &json!({"id": input.client_message_id, "state": "waiting", "text": "", "truncated": false, "at": input.replied_at, "reply": reply, "repliedAt": input.replied_at}),
+    );
+}
+
+/// The reply stopped being followed with no answer delivered. Words that never reached the manager chat (the send failed)
+/// are taken off the card again; any other reply stays, saying no answer came back to the card.
+pub fn record_dropped_reply(deps: &dyn CardDeps, input: &Dropped) {
+    if input.why == DropReason::Abandoned {
+        deps.drop_round(&input.card_id, &input.client_message_id);
+        return;
+    }
+    let Some(card) = deps.get(&input.card_id) else { return };
+    let Some(round) = card["followUps"].as_array().and_then(|rs| rs.iter().find(|r| r["id"] == input.client_message_id.as_str())) else { return };
+    if round["state"] != "waiting" {
+        return;
+    }
+    let mut round = round.clone();
+    round["state"] = json!("unanswered");
+    deps.set_follow_up(&input.card_id, &round);
+}
+
 /// Keeps the answer on the card, then hands it on; a sink that panics never reaches the chat.
 pub fn deliver_card_followup(deps: &dyn CardDeps, input: FollowupResult) {
-    // The user's words go no further than the preview kept on the card: nothing on the way out needs
-    // them, and they are not scrubbed until they are stored.
+    // The user's words go on only as the copy kept on the card, which is scrubbed: the words as typed stay here.
     let replied = input.reply.clone();
     let result = FollowupResult { reply: None, ..input };
     let Some(card) = deps.get(&result.card_id) else { return };
     let id = result.card_id.clone();
+    // The user's own reply, shown above the answer (on the card, and quoted on Telegram). PPM writes it into `ppm.db` and
+    // hands it on, so it is scrubbed like the answer, and whole before the cut.
+    let mut round = json!({"repliedAt": result.replied_at});
+    if let Some(client) = &result.client_message_id {
+        round["id"] = json!(client);
+    }
+    if let Some(reply) = kept_reply(deps, replied.as_deref()) {
+        round["reply"] = json!(reply);
+    }
     if result.stopped {
-        // Nothing to keep under the card: partial text is not an answer. A reply typed in PPM has the manager chat a click
-        // away; one typed on Telegram is told, since the user waits there.
+        // No answer to keep under the card: partial text is not an answer. The reply stays, saying the turn stopped. A reply
+        // typed in PPM has the manager chat a click away; one typed on Telegram is told, since the user waits there.
         log_info!("assistant", "card {id}: the manager's turn was stopped before it answered the user's {} reply", result.origin.channel());
+        if round.get("reply").is_some() {
+            let mut stopped = round.clone();
+            for (k, v) in [("state", json!("stopped")), ("text", json!("")), ("truncated", json!(false)), ("at", json!(deps.now()))] {
+                stopped[k] = v;
+            }
+            deps.set_follow_up(&id, &stopped);
+        }
         if result.origin.channel() != "telegram" || card["status"] == "open" {
             return;
         }
-        #[cfg(test)]
         let stored = json!({"text": "", "truncated": false, "at": deps.now()});
-        hand_on(
-            deps,
-            CardFollowupDelivery {
-                result,
-                card,
-                #[cfg(test)]
-                stored,
-            },
-        );
+        hand_on(deps, CardFollowupDelivery { result, card, stored });
         return;
     }
     // The manager's answer is the AI's own text: scrubbed before the card keeps it and before the cut, so the cut cannot
@@ -262,18 +124,13 @@ pub fn deliver_card_followup(deps: &dyn CardDeps, input: FollowupResult) {
     // one (and the bridge sends the card itself under the user's message).
     let answered_with_card = !new_cards.is_empty();
     let (kept, truncated) = if answered_with_card { (String::new(), false) } else { cut_followup_text(&text, CARD_FOLLOWUP_MAX_CHARS, result.overflow) };
-    // The start of the user's own reply, shown with the answer on a folded card. PPM writes it into
-    // `ppm.db`, so it is scrubbed like the answer, and whole before it is cut.
-    let reply_preview = replied
-        .as_deref()
-        .map(|r| markdown_preview(&deps.scrub(r), CARD_REPLY_PREVIEW_CHARS))
-        .filter(|s| !s.is_empty());
-    let mut stored = json!({"text": kept, "truncated": truncated, "at": deps.now()});
+    // Put into the reply's own round (kept while it waited), so the answer sits under its reply.
+    let mut stored = round;
+    for (k, v) in [("text", json!(kept)), ("truncated", json!(truncated)), ("at", json!(deps.now()))] {
+        stored[k] = v;
+    }
     if answered_with_card {
         stored["newCards"] = Value::Array(new_cards.iter().map(|c| json!({"id": c.id, "title": c.title})).collect());
-    }
-    if let Some(reply) = reply_preview {
-        stored["reply"] = json!(reply);
     }
     if !deps.set_follow_up(&id, &stored) {
         // The card waits again ("your answer did not reach the manager chat; send it again"): an answer on the phone would
@@ -288,15 +145,7 @@ pub fn deliver_card_followup(deps: &dyn CardDeps, input: FollowupResult) {
         log_info!("assistant", "card {id}: the manager answered the user's {} reply ({} chars{})", result.origin.channel(), text.chars().count(), if truncated { ", cut" } else { "" });
     }
     let card = deps.get(&id).unwrap_or(card);
-    hand_on(
-        deps,
-        CardFollowupDelivery {
-            result: FollowupResult { text, new_cards, ..result },
-            card,
-            #[cfg(test)]
-            stored,
-        },
-    );
+    hand_on(deps, CardFollowupDelivery { result: FollowupResult { text, new_cards, ..result }, card, stored });
 }
 
 fn hand_on(deps: &dyn CardDeps, delivery: CardFollowupDelivery) {
@@ -336,15 +185,11 @@ impl CardDeps for LiveCards {
     }
 
     fn set_follow_up(&self, id: &str, follow_up: &Value) -> bool {
-        let Ok(db) = crate::storage::open_known(&self.0.home, Some(self.0.db_id)) else { return false };
-        if !card_store::set_follow_up(&db, id, follow_up, now_ms()).unwrap_or(false) {
-            return false;
-        }
-        if let (Some(card), Ok(handle)) = (card_store::read(&db, id).ok().flatten(), tokio::runtime::Handle::try_current()) {
-            let s = self.0.clone();
-            handle.spawn(async move { card_store::announce_screens(&s, &card, false).await });
-        }
-        true
+        self.edit(id, |db| card_store::set_follow_up(db, id, follow_up, now_ms()))
+    }
+
+    fn drop_round(&self, id: &str, round_id: &str) -> bool {
+        self.edit(id, |db| card_store::drop_follow_up_round(db, id, round_id, now_ms()))
     }
 
     fn now(&self) -> i64 {
@@ -357,6 +202,27 @@ impl CardDeps for LiveCards {
 
     fn scrub(&self, text: &str) -> String {
         self.0.vault.scrubber.scrub(text, None)
+    }
+}
+
+impl LiveCards {
+    /// Changes what is under a card, then shows every PPM tab the card as it is now (whether it waits did not change). A
+    /// round that cannot be written never stops the reply being sent or followed: it is logged and dropped.
+    fn edit(&self, id: &str, write: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<bool>) -> bool {
+        let Ok(db) = crate::storage::open_known(&self.0.home, Some(self.0.db_id)) else { return false };
+        match write(&db) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) => {
+                log_warn!("assistant", "card {id}: the reply's round was not kept: {e}");
+                return false;
+            }
+        }
+        if let (Some(card), Ok(handle)) = (card_store::read(&db, id).ok().flatten(), tokio::runtime::Handle::try_current()) {
+            let s = self.0.clone();
+            handle.spawn(async move { card_store::announce_screens(&s, &card, false).await });
+        }
+        true
     }
 }
 
@@ -393,6 +259,18 @@ impl Deps for LiveTracker {
     fn deliver(&self, result: FollowupResult) {
         deliver_card_followup(&LiveCards(self.0.clone()), result);
     }
+
+    fn on_waiting(&self, reply: Waiting) {
+        record_waiting_reply(&LiveCards(self.0.clone()), &reply);
+    }
+
+    fn on_dropped(&self, reply: Dropped) {
+        record_dropped_reply(&LiveCards(self.0.clone()), &reply);
+    }
+
+    fn wants_drops(&self) -> bool {
+        true
+    }
 }
 
 static TRACKER: OnceLock<FollowupTracker> = OnceLock::new();
@@ -417,6 +295,12 @@ pub fn followup_outcome(outcome: &Outcome, cancelled_by: &Option<String>) -> Out
 /// Starts listening to the chat lifecycle and to new cards; the main process calls it once at startup, whether or not
 /// Telegram is on (a reply typed in PPM is followed too). Calling it again replaces the listeners.
 pub fn start(s: Server) {
+    // Whatever was still waiting when PPM last stopped is followed by nobody now.
+    match crate::storage::open_known(&s.home, Some(s.db_id)).and_then(|db| card_store::settle_orphan_waiting_rounds(&db, now_ms()).map_err(Into::into)) {
+        Ok(0) => {}
+        Ok(n) => log_info!("assistant", "{n} card(s) had a reply still waiting from before the restart; marked as not answered here"),
+        Err(e) => log_warn!("assistant", "waiting card replies were not settled: {e}"),
+    }
     let tracker = TRACKER.get_or_init(|| FollowupTracker::new(Arc::new(LiveTracker(s.clone())), Config::default())).clone();
     stop();
     let mut listeners = LISTENERS.lock().unwrap();
@@ -502,14 +386,30 @@ mod tests {
         fn get(&self, id: &str) -> Option<Value> {
             self.cards.lock().unwrap().get(id).cloned()
         }
+        /// The rounds as the store keeps them: replaced in place by id, else added; the latest answered one is `followUp`.
         fn set_follow_up(&self, id: &str, f: &Value) -> bool {
             let mut cards = self.cards.lock().unwrap();
-            let card = cards.get_mut(id).unwrap();
+            let Some(card) = cards.get_mut(id) else { return false };
             if card["status"] == "open" {
                 return false;
             }
-            card["followUp"] = f.clone();
+            let mut rounds = card["followUps"].as_array().cloned().unwrap_or_default();
+            match f["id"].as_str().and_then(|rid| rounds.iter().position(|r| r["id"] == rid)) {
+                Some(i) => rounds[i] = f.clone(),
+                None => rounds.push(f.clone()),
+            }
+            card["followUps"] = Value::Array(rounds);
+            if f["state"].is_null() {
+                card["followUp"] = f.clone();
+            }
             true
+        }
+        fn drop_round(&self, id: &str, round_id: &str) -> bool {
+            let mut cards = self.cards.lock().unwrap();
+            let Some(rounds) = cards.get_mut(id).and_then(|c| c["followUps"].as_array_mut()) else { return false };
+            let before = rounds.len();
+            rounds.retain(|r| r["id"] != round_id);
+            rounds.len() != before
         }
         fn now(&self) -> i64 {
             5_000
@@ -525,6 +425,7 @@ mod tests {
     fn result(text: &str) -> FollowupResult {
         FollowupResult {
             card_id: "c1".into(),
+            client_message_id: Some("m1".into()),
             origin: Origin::Telegram { chat_id: "42".into(), reply_to: Some(7), message_id: Some(9) },
             session_id: "S".into(),
             text: text.into(),
@@ -549,8 +450,9 @@ mod tests {
         let card = fake.get("c1").unwrap();
         assert_eq!(
             card["followUp"],
-            json!({"text": "Yes, go ahead.", "truncated": false, "at": 5000, "reply": "the user's words"})
+            json!({"id": "m1", "text": "Yes, go ahead.", "truncated": false, "at": 5000, "reply": "the user's words", "repliedAt": 1})
         );
+        assert_eq!(card["followUps"], json!([card["followUp"]]), "the one round, its reply above its answer");
         let sent = sink.0.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].result.text, "Yes, go ahead.");
@@ -569,28 +471,76 @@ mod tests {
         assert_eq!(fake.get("c1").unwrap()["followUp"]["text"], "token [hidden]");
         let stored_reply = fake.get("c1").unwrap()["followUp"]["reply"].as_str().unwrap().to_owned();
         assert!(!stored_reply.contains("VAULT"), "secret leaked into reply preview: {stored_reply}");
-        assert!(stored_reply.chars().count() <= CARD_REPLY_PREVIEW_CHARS);
+        assert!(stored_reply.ends_with("tail"), "a short reply is kept whole: {stored_reply}");
         assert_eq!(sink.0.lock().unwrap()[0].result.text, "token [hidden]");
         assert_eq!(sink.0.lock().unwrap()[0].result.reply, None);
     }
 
     #[test]
-    fn markdown_preview_strips_formatting_and_omits_empty_reply() {
-        assert_eq!(
-            markdown_preview("## Ship **now**\n- Check `snake_case_name` and 2*3*4\n- See [docs](https://example.com) and _notes_\n```js\nconst x = 1;\n```", 160),
-            "Ship now Check snake_case_name and 2*3*4 See docs and notes const x = 1;"
-        );
-        assert_eq!(markdown_preview("```txt\n```\n---", 160), "");
-        let long = "alpha beta gamma ".repeat(15);
-        let cut = markdown_preview(&long, 40);
-        assert!(cut.ends_with('…'));
-        assert!(cut.chars().count() <= 40);
-
+    fn the_reply_is_kept_whole_up_to_its_cap_and_a_reply_of_no_words_keeps_none() {
         let fake = Fake::with("answered", None);
+        let long = "word ".repeat(400);
+        let kept = kept_reply(&fake, Some(&long)).unwrap();
+        assert!(kept.ends_with('…'));
+        assert!(kept.chars().count() <= CARD_FOLLOWUP_REPLY_MAX_CHARS + 1);
+        assert_eq!(kept_reply(&fake, Some("## keep **markdown** as written")).as_deref(), Some("## keep **markdown** as written"));
+        assert_eq!(kept_reply(&fake, Some("   \n ")), None);
+        assert_eq!(kept_reply(&fake, None), None, "images alone");
+
         let mut r = result("Done.");
-        r.reply = Some("   \n---\n".into());
+        r.reply = Some("   \n".into());
         deliver_card_followup(&fake, r);
         assert!(fake.get("c1").unwrap()["followUp"].get("reply").is_none());
+    }
+
+    fn waiting(id: &str, words: Option<&str>, at: i64) -> Waiting {
+        Waiting { card_id: "c1".into(), client_message_id: id.into(), reply: words.map(str::to_owned), replied_at: at }
+    }
+
+    #[test]
+    fn a_reply_shows_at_once_and_its_answer_fills_the_same_round_in_reply_order() {
+        let fake = Fake::with("answered", None);
+        record_waiting_reply(&fake, &waiting("m1", Some("first VAULT-VALUE"), 1));
+        record_waiting_reply(&fake, &waiting("m2", Some("second"), 2));
+        let rounds = fake.get("c1").unwrap()["followUps"].clone();
+        assert_eq!(rounds[0], json!({"id": "m1", "state": "waiting", "text": "", "truncated": false, "at": 1, "reply": "first [hidden]", "repliedAt": 1}));
+        assert_eq!(rounds[1]["state"], "waiting");
+        assert!(fake.get("c1").unwrap().get("followUp").is_none(), "a waiting round is no answer");
+
+        // The second reply's answer comes first: each answer lands in its own round, which keep the order of the replies.
+        deliver_card_followup(&fake, FollowupResult { client_message_id: Some("m2".into()), reply: Some("second".into()), replied_at: 2, ..result("Two.") });
+        deliver_card_followup(&fake, FollowupResult { client_message_id: Some("m1".into()), reply: Some("first VAULT-VALUE".into()), ..result("One.") });
+        let card = fake.get("c1").unwrap();
+        let rounds = card["followUps"].as_array().unwrap();
+        assert_eq!(rounds.len(), 2);
+        assert_eq!((rounds[0]["id"].as_str(), rounds[0]["text"].as_str()), (Some("m1"), Some("One.")));
+        assert_eq!((rounds[1]["id"].as_str(), rounds[1]["text"].as_str()), (Some("m2"), Some("Two.")));
+        assert!(rounds.iter().all(|r| r.get("state").is_none()), "both answered");
+        assert_eq!(card["followUp"]["text"], "One.", "the latest answer to come");
+
+        // A reply of no words keeps no waiting round; a card that still waits keeps none either.
+        record_waiting_reply(&fake, &waiting("m3", None, 3));
+        assert_eq!(fake.get("c1").unwrap()["followUps"].as_array().unwrap().len(), 2);
+        let open = Fake::with("open", None);
+        record_waiting_reply(&open, &waiting("m1", Some("words"), 1));
+        assert!(open.get("c1").unwrap().get("followUps").is_none());
+    }
+
+    #[test]
+    fn a_reply_that_never_arrived_is_taken_off_and_one_with_no_answer_says_so() {
+        let fake = Fake::with("answered", None);
+        record_waiting_reply(&fake, &waiting("m1", Some("lost on the way"), 1));
+        record_waiting_reply(&fake, &waiting("m2", Some("no answer came"), 2));
+        record_dropped_reply(&fake, &Dropped { card_id: "c1".into(), client_message_id: "m1".into(), why: DropReason::Abandoned });
+        record_dropped_reply(&fake, &Dropped { card_id: "c1".into(), client_message_id: "m2".into(), why: DropReason::NoAnswer });
+        let rounds = fake.get("c1").unwrap()["followUps"].clone();
+        assert_eq!(rounds.as_array().unwrap().len(), 1, "words that never reached the manager are not shown as sent");
+        assert_eq!((rounds[0]["id"].as_str(), rounds[0]["state"].as_str()), (Some("m2"), Some("unanswered")));
+
+        // An answered round is never turned back into "no answer" by a late drop.
+        deliver_card_followup(&fake, FollowupResult { client_message_id: Some("m2".into()), ..result("Late answer.") });
+        record_dropped_reply(&fake, &Dropped { card_id: "c1".into(), client_message_id: "m2".into(), why: DropReason::Expired });
+        assert!(fake.get("c1").unwrap()["followUps"][0].get("state").is_none());
     }
 
     #[test]
@@ -611,7 +561,7 @@ mod tests {
         deliver_card_followup(&fake, r);
         assert_eq!(
             fake.get("c1").unwrap()["followUp"],
-            json!({"text": "", "truncated": false, "at": 5000, "newCards": [{"id": "n1", "title": "Decide [hidden]"}], "reply": "the user's words"})
+            json!({"id": "m1", "repliedAt": 1, "text": "", "truncated": false, "at": 5000, "newCards": [{"id": "n1", "title": "Decide [hidden]"}], "reply": "the user's words"})
         );
         let sent = sink.0.lock().unwrap();
         assert_eq!(sent[0].result.new_cards[0].title, "Decide [hidden]");
@@ -628,14 +578,17 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_turn_is_told_only_to_a_telegram_reply_and_never_kept() {
+    fn a_stopped_turn_is_told_only_to_a_telegram_reply_and_keeps_the_reply_as_stopped() {
         let stopped = |origin: Origin| FollowupResult { stopped: true, text: String::new(), origin, ..result("") };
         let sink_t = sink();
         let fake = Fake::with("answered", Some(sink_t.clone()));
         deliver_card_followup(&fake, stopped(Origin::Telegram { chat_id: "42".into(), reply_to: None, message_id: None }));
         assert_eq!(sink_t.0.lock().unwrap().len(), 1);
         assert_eq!(sink_t.0.lock().unwrap()[0].stored, json!({"text": "", "truncated": false, "at": 5000}));
-        assert!(fake.get("c1").unwrap().get("followUp").is_none(), "partial text is not an answer");
+        let card = fake.get("c1").unwrap();
+        assert!(card.get("followUp").is_none(), "partial text is not an answer");
+        assert_eq!(card["followUps"][0]["state"], "stopped", "the reply stays, saying the turn stopped");
+        assert_eq!(card["followUps"][0]["reply"], "the user's words");
 
         let sink_p = sink();
         deliver_card_followup(&Fake::with("answered", Some(sink_p.clone())), stopped(Origin::Ppm));
@@ -673,6 +626,7 @@ mod tests {
         assert!(card_store::set_follow_up(&db, "ans1", &follow, 10).unwrap());
         let done = card_store::read(&db, "done1").unwrap().unwrap();
         assert_eq!(done["followUp"], follow);
+        assert_eq!(done["followUps"], json!([follow]), "the one round");
         assert_eq!(done["answer"], Value::Null, "no answer is made up for a report that had none");
         assert_eq!(done["updatedAt"], 10);
         let answered = card_store::read(&db, "ans1").unwrap().unwrap();

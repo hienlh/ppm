@@ -22,6 +22,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 /// What the follow-up shows of an answer.
 pub const CARD_FOLLOWUP_MAX_CHARS: usize = 1500;
+/// Most of the user's own reply kept beside the manager's answer to it (the card in PPM, and the quote above the answer on
+/// Telegram); the reply itself went to the manager chat whole (TS `CARD_FOLLOWUP_REPLY_MAX_CHARS`).
+pub const CARD_FOLLOWUP_REPLY_MAX_CHARS: usize = 1000;
 /// How long after a turn ends an unnamed reply is judged, so a queued turn can start first.
 pub const FOLLOWUP_GRACE_MS: i64 = 3_000;
 /// A reply whose turn never came is forgotten after this (a manager turn may run for hours).
@@ -136,6 +139,8 @@ pub struct NewCard {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FollowupResult {
     pub card_id: String,
+    /// The id the reply was sent under: the round on the card this answer belongs to.
+    pub client_message_id: Option<String>,
     pub origin: Origin,
     /// The manager chat, as the turn's events named it.
     pub session_id: String,
@@ -190,6 +195,35 @@ impl Unanswered {
     }
 }
 
+/// Why no answer is delivered for a reply, for now or for good (TS `FollowupDropReason`): the send failed (`Abandoned`), its
+/// turn wrote nothing (`NoAnswer`), another turn ran first (`Unanswered`), or it aged out (`Expired`). A stopped turn is not
+/// one of these: it is delivered, with `stopped`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropReason {
+    Abandoned,
+    NoAnswer,
+    Unanswered,
+    Expired,
+}
+
+/// A reply being sent: the card can show it at once, waiting for its answer. The words as they were sent (not yet scrubbed
+/// or cut).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waiting {
+    pub card_id: String,
+    pub client_message_id: String,
+    pub reply: Option<String>,
+    pub replied_at: i64,
+}
+
+/// A reply no answer is delivered for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dropped {
+    pub card_id: String,
+    pub client_message_id: String,
+    pub why: DropReason,
+}
+
 /// A reply a card answers: made by the manager chat while the turn that read the reply runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnsweredReply {
@@ -211,6 +245,16 @@ pub trait Deps: Send + Sync + 'static {
         false
     }
     fn on_unanswered(&self, _reply: Unanswered) {}
+    /// A reply is being sent (called from `expect`, before the send). Must not block.
+    fn on_waiting(&self, _reply: Waiting) {}
+    /// No answer is delivered for a reply. Only `Unanswered` without `wants_unanswered` keeps the reply followed: its own turn
+    /// may still be named later, and its answer then comes through `deliver` all the same. Must not block.
+    fn on_dropped(&self, _reply: Dropped) {}
+    /// Whether drops are wanted: then a reply also ages out on a timer of its own, so one nobody answers is given up even
+    /// when no other reply comes to prune it.
+    fn wants_drops(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -371,6 +415,14 @@ struct Pending {
     at: i64,
     new_cards: Vec<NewCard>,
     reply: Option<String>,
+    /// Cancels the reply's age-out timer, once it no longer needs one.
+    cancel_expiry: Option<Cancel>,
+}
+
+impl Pending {
+    fn dropped(&self, why: DropReason) -> Dropped {
+        Dropped { card_id: self.card_id.clone(), client_message_id: self.client_message_id.clone(), why }
+    }
 }
 
 #[derive(Default)]
@@ -405,8 +457,10 @@ impl State {
     }
 
     fn forget(&mut self, id: &str, seq: u64) {
-        if self.live(id, seq) {
-            self.pending.retain(|p| !(p.client_message_id == id && p.seq == seq));
+        if let Some(at) = self.pending.iter().position(|p| p.client_message_id == id && p.seq == seq) {
+            if let Some(cancel) = self.pending.remove(at).cancel_expiry {
+                cancel();
+            }
             self.rewatch();
         }
     }
@@ -426,11 +480,19 @@ impl State {
             .collect()
     }
 
-    fn prune(&mut self, deps: &dyn Deps, config: &Config) {
+    /// Forgets the replies that aged out, and the oldest past `MAX_PENDING`; each is reported dropped.
+    fn prune(&mut self, deps: &dyn Deps, config: &Config, out: &mut Vec<Effect>) {
         let now = deps.now();
-        self.pending.retain(|p| now - p.at <= config.max_age_ms);
+        let (keep, mut gone): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.pending).into_iter().partition(|p| now - p.at <= config.max_age_ms);
+        self.pending = keep;
         while self.pending.len() > MAX_PENDING {
-            self.pending.remove(0);
+            gone.push(self.pending.remove(0));
+        }
+        for p in gone {
+            out.push(Effect::Dropped(p.dropped(DropReason::Expired)));
+            if let Some(cancel) = p.cancel_expiry {
+                cancel();
+            }
         }
         self.rewatch();
     }
@@ -440,6 +502,8 @@ impl State {
 enum Effect {
     Deliver(FollowupResult),
     Unanswered(Unanswered),
+    Waiting(Waiting),
+    Dropped(Dropped),
     /// Judge an unnamed reply after the grace.
     Judge { id: String, seq: u64, buffer: Buffer, ended_turn: Option<String> },
 }
@@ -485,6 +549,8 @@ impl Inner {
             match effect {
                 Effect::Deliver(r) => self.deps.deliver(r),
                 Effect::Unanswered(u) => self.deps.on_unanswered(u),
+                Effect::Waiting(w) => self.deps.on_waiting(w),
+                Effect::Dropped(d) => self.deps.on_dropped(d),
                 Effect::Judge { id, seq, buffer, ended_turn } => {
                     let me = self.clone();
                     // The timer's handle is not kept: a judged reply is dropped by `live` when it is gone.
@@ -496,8 +562,10 @@ impl Inner {
 
     fn finish(&self, st: &mut State, id: &str, seq: u64, buffer: &Buffer, session: &str, out: &mut Vec<Effect>) {
         let Some(p) = st.pending.iter().find(|p| p.client_message_id == id && p.seq == seq) else { return };
+        let no_answer = p.dropped(DropReason::NoAnswer);
         let mut result = FollowupResult {
             card_id: p.card_id.clone(),
+            client_message_id: Some(p.client_message_id.clone()),
             origin: p.origin.clone(),
             session_id: session.to_owned(),
             text: String::new(),
@@ -519,6 +587,7 @@ impl Inner {
         let text = buffer.text.trim_matches(js_space);
         // A turn that answered with a card and wrote nothing else still answered.
         if text.is_empty() && !has_cards && !self.config.deliver_empty {
+            out.push(Effect::Dropped(no_answer));
             return;
         }
         result.text = text.to_owned();
@@ -535,6 +604,23 @@ impl Inner {
         out.push(Effect::Judge { id: p.client_message_id.clone(), seq: p.seq, buffer, ended_turn });
     }
 
+    /// A reply's own age-out timer fired: given up if it is still followed and old enough on the clock.
+    fn expired(self: &Arc<Self>, id: &str, seq: u64) {
+        let dropped = {
+            let mut st = self.state.lock().unwrap();
+            let Some(p) = st.find(id, seq) else { return };
+            if self.deps.now() - p.at < self.config.max_age_ms {
+                return;
+            }
+            // This is the timer firing: nothing left to cancel.
+            p.cancel_expiry = None;
+            let dropped = p.dropped(DropReason::Expired);
+            st.forget(id, seq);
+            dropped
+        };
+        self.deps.on_dropped(dropped);
+    }
+
     fn judged(self: &Arc<Self>, id: &str, seq: u64, buffer: Buffer, ended_turn: Option<String>) {
         let mut out = Vec::new();
         {
@@ -549,8 +635,14 @@ impl Inner {
                 self.finish(&mut st, id, seq, &buffer, &session, &mut out);
             } else if self.deps.wants_unanswered() {
                 let (card_id, origin, at) = (p.card_id.clone(), p.origin.clone(), p.at);
+                let dropped = p.dropped(DropReason::Unanswered);
                 st.forget(id, seq);
                 out.push(Effect::Unanswered(Unanswered { card_id, origin, session_id: session, replied_at: at }));
+                out.push(Effect::Dropped(dropped));
+            } else {
+                // The reply keeps waiting for its own turn to be named (or to age out), but whoever shows it is told no
+                // answer is coming from the turn that just ended.
+                out.push(Effect::Dropped(p.dropped(DropReason::Unanswered)));
             }
         }
         self.run(out);
@@ -566,8 +658,9 @@ impl FollowupTracker {
     /// turn named — or even ended — before the send returns is still theirs.
     pub fn expect(&self, input: Expect) -> FollowupHandle {
         let inner = &self.0;
+        let mut out = Vec::new();
         let mut st = inner.state.lock().unwrap();
-        st.prune(&*inner.deps, &inner.config);
+        st.prune(&*inner.deps, &inner.config, &mut out);
         let reply = input.reply.as_deref().map(|r| prefix(r.trim_matches(js_space), FOLLOWUP_REPLY_KEEP).to_owned()).filter(|r| !r.is_empty());
         let seq = st.next_seq;
         st.next_seq += 1;
@@ -587,13 +680,30 @@ impl FollowupTracker {
             at: inner.deps.now(),
             new_cards: Vec::new(),
             reply,
+            cancel_expiry: None,
         };
+        let waiting = Waiting { card_id: p.card_id.clone(), client_message_id: p.client_message_id.clone(), reply: p.reply.clone(), replied_at: p.at };
         // A Map keeps the first position of a key it sets again.
         match st.pending.iter().position(|q| q.client_message_id == p.client_message_id) {
-            Some(at) => st.pending[at] = p,
+            Some(at) => {
+                if let Some(cancel) = std::mem::replace(&mut st.pending[at], p).cancel_expiry {
+                    cancel();
+                }
+            }
             None => st.pending.push(p),
         }
         st.rewatch();
+        // Aged out on a timer of its own, judged on the clock when it fires, not merely on firing.
+        if inner.deps.wants_drops() {
+            let (me, id) = (inner.clone(), input.client_message_id.clone());
+            let cancel = inner.deps.set_timer(Box::new(move || me.expired(&id, seq)), inner.config.max_age_ms);
+            if let Some(p) = st.find(&input.client_message_id, seq) {
+                p.cancel_expiry = Some(cancel);
+            }
+        }
+        out.push(Effect::Waiting(waiting));
+        drop(st);
+        inner.run(out);
         FollowupHandle { inner: inner.clone(), id: input.client_message_id, seq }
     }
 
@@ -757,6 +867,126 @@ impl FollowupHandle {
     }
 
     pub fn abandon(&self) {
-        self.inner.state.lock().unwrap().forget(&self.id, self.seq);
+        let dropped = {
+            let mut st = self.inner.state.lock().unwrap();
+            let Some(p) = st.find(&self.id, self.seq) else { return };
+            let dropped = p.dropped(DropReason::Abandoned);
+            st.forget(&self.id, self.seq);
+            dropped
+        };
+        self.inner.deps.on_dropped(dropped);
+    }
+}
+
+#[cfg(test)]
+mod waiting_and_dropped_tests {
+    use super::*;
+    use crate::assistant::telegram::ports::{Delivery, Outcome};
+
+    #[derive(Default)]
+    struct Fake {
+        t: Mutex<i64>,
+        timers: Mutex<Vec<(i64, Option<Box<dyn FnOnce() + Send>>, Arc<std::sync::atomic::AtomicBool>)>>,
+        waiting: Mutex<Vec<Waiting>>,
+        dropped: Mutex<Vec<Dropped>>,
+        delivered: Mutex<Vec<FollowupResult>>,
+    }
+
+    impl Deps for Fake {
+        fn canonical(&self, s: &str) -> String {
+            s.to_owned()
+        }
+        fn is_idle(&self, _: &str) -> bool {
+            true
+        }
+        fn turn_id(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn now(&self) -> i64 {
+            *self.t.lock().unwrap()
+        }
+        fn set_timer(&self, f: Box<dyn FnOnce() + Send>, ms: i64) -> Cancel {
+            let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            self.timers.lock().unwrap().push((self.now() + ms, Some(f), live.clone()));
+            Box::new(move || live.store(false, std::sync::atomic::Ordering::SeqCst))
+        }
+        fn deliver(&self, r: FollowupResult) {
+            self.delivered.lock().unwrap().push(r);
+        }
+        fn on_waiting(&self, w: Waiting) {
+            self.waiting.lock().unwrap().push(w);
+        }
+        fn on_dropped(&self, d: Dropped) {
+            self.dropped.lock().unwrap().push(d);
+        }
+        fn wants_drops(&self) -> bool {
+            true
+        }
+    }
+
+    impl Fake {
+        /// Moves the clock and fires every live timer that is due.
+        fn advance(&self, to: i64) {
+            *self.t.lock().unwrap() = to;
+            let due: Vec<Box<dyn FnOnce() + Send>> = self
+                .timers
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .filter(|(at, f, live)| *at <= to && f.is_some() && live.load(std::sync::atomic::Ordering::SeqCst))
+                .map(|(_, f, _)| f.take().unwrap())
+                .collect();
+            for f in due {
+                f();
+            }
+        }
+        fn reasons(&self) -> Vec<(String, DropReason)> {
+            self.dropped.lock().unwrap().iter().map(|d| (d.client_message_id.clone(), d.why)).collect()
+        }
+    }
+
+    fn expect(t: &FollowupTracker, id: &str, words: Option<&str>) -> FollowupHandle {
+        t.expect(Expect { card_id: "c1".into(), client_message_id: id.into(), origin: Origin::Ppm, session_id: "S".into(), reply: words.map(str::to_owned) })
+    }
+
+    #[test]
+    fn a_reply_is_shown_as_it_is_sent_and_its_answer_names_its_round() {
+        let fake = Arc::new(Fake::default());
+        let t = FollowupTracker::new(fake.clone(), Config::default());
+        let h = expect(&t, "m1", Some("  go ahead  "));
+        assert_eq!(*fake.waiting.lock().unwrap(), [Waiting { card_id: "c1".into(), client_message_id: "m1".into(), reply: Some("go ahead".into()), replied_at: 0 }]);
+        h.attach(Some(Delivery::Started));
+        t.on_stream("S", &json!({"type": "turn_started", "clientMessageId": "m1"}));
+        t.on_stream("S", &json!({"type": "text", "content": "Done."}));
+        t.on_turn_ended("S", TurnEnd { outcome: Some(Outcome::Done), ..TurnEnd::default() });
+        let delivered = fake.delivered.lock().unwrap();
+        assert_eq!(delivered[0].client_message_id.as_deref(), Some("m1"));
+        assert!(fake.dropped.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn no_answer_is_reported_for_a_failed_send_a_silent_turn_and_an_old_reply() {
+        let fake = Arc::new(Fake::default());
+        let t = FollowupTracker::new(fake.clone(), Config::default());
+
+        expect(&t, "lost", Some("words")).abandon();
+
+        let h = expect(&t, "silent", Some("words"));
+        h.attach(Some(Delivery::Started));
+        t.on_stream("S", &json!({"type": "turn_started", "clientMessageId": "silent"}));
+        t.on_turn_ended("S", TurnEnd { outcome: Some(Outcome::Done), ..TurnEnd::default() });
+
+        expect(&t, "old", Some("words")).attach(Some(Delivery::Queued));
+        fake.advance(FOLLOWUP_MAX_AGE_MS - 1);
+        assert_eq!(t.size(), 1, "not old enough yet");
+        fake.advance(FOLLOWUP_MAX_AGE_MS);
+        assert_eq!(t.size(), 0);
+        assert_eq!(
+            fake.reasons(),
+            [("lost".to_owned(), DropReason::Abandoned), ("silent".to_owned(), DropReason::NoAnswer), ("old".to_owned(), DropReason::Expired)]
+        );
+        // A forgotten reply's timer was cancelled: nothing more fires for it.
+        fake.advance(FOLLOWUP_MAX_AGE_MS * 3);
+        assert_eq!(fake.dropped.lock().unwrap().len(), 3);
     }
 }
