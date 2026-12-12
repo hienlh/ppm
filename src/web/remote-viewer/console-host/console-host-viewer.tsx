@@ -20,9 +20,9 @@ import { ConsoleHostRelayCode } from "./console-host-relay-code";
 import { ConsoleHostEscape, escapeReasonFor, type ConsoleHostEscapeRoutes, type EscapeReason } from "./console-host-escape";
 import { KeyRound } from "@/lib/icons";
 import { ConsoleHostGate } from "./console-host-gate";
-import { ConsoleHostSessionBar, cappedControlHint, isCappedSession } from "./console-host-session-bar";
+import { ConsoleHostSessionControls, ConsoleHostSessionNotices, cappedControlHint, isCappedSession } from "./console-host-session-bar";
 import { useClickGuard, useFullscreenKeyboardLock } from "./use-click-guard";
-import { ConsoleHostFileDrop, type ConsoleHostFileHandlers } from "./console-host-file-drop";
+import { ConsoleHostFileButtons, ConsoleHostFileDrop, type ConsoleHostFileHandlers } from "./console-host-file-drop";
 import { ConsoleHostActionConfirm, needsActionConfirm, sensitiveActionLabel } from "./console-host-action-confirm";
 
 export type ConsoleHostViewerSettings = RemoteViewerSettings & {
@@ -48,13 +48,16 @@ export interface ConsoleHostViewerProps {
   files?: ConsoleHostFileHandlers;
   /** Extra controls over the picture. */
   overlays?: ReactNode;
+  /** The page puts a bar of its own above the viewer that already pads for the notch, so the
+   *  phone screen's control strip must not pad for it again. */
+  belowBar?: boolean;
   /** Where a capped session can send someone for what it may not do (PPM's status of the
    *  console host). Absent: only getting Tailscale is offered. */
   escapeRoutes?: ConsoleHostEscapeRoutes;
 }
 
 export function ConsoleHostViewer({
-  url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays, escapeRoutes,
+  url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays, escapeRoutes, belowBar = false,
 }: ConsoleHostViewerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -141,30 +144,39 @@ export function ConsoleHostViewer({
   const actionConfirmOffered = confirmOffered
     && needsActionConfirm(path, ch.surface) && !confirmOpen && !ch.confirm.needed;
   const sas = caps?.sas ? () => { lastAction.current = { kind: "sas", at: Date.now() }; ch.sas(); } : undefined;
-  const bar = (
-    <ConsoleHostSessionBar
+  // In the strip above the picture: nothing that stays on screen may cover the host's own
+  // controls (its Start button and taskbar at the bottom, a window's buttons in a corner).
+  const controls = (
+    <ConsoleHostSessionControls
       path={path}
       surface={ch.surface}
       controlEnabled={ch.controlEnabled}
       onSetControl={ch.setControlEnabled}
       onSas={sas}
       onLock={(caps as { lock?: boolean } | undefined)?.lock === true ? ch.lock : undefined}
-      // needs-direct gets the panel with a way out instead of the short notice.
-      blocked={blocked && blocked.reason !== "needs-direct" ? blocked : null}
-      needsConfirm={guard.needsConfirm}
-      onConfirm={guard.confirm}
-      obscured={guard.obscured}
       compact={mobile}
       onApproveAction={actionConfirmOffered ? () => ch.requestConfirm("click") : undefined}
       controlHint={cappedControlHint(capped, ch.surface)}
       onControlBlocked={() => setEscape({ kind: escapeReasonFor(ch.surface), at: Date.now() })}
     />
   );
+  const fileButtons = files ? <ConsoleHostFileButtons {...files} compact={mobile} /> : null;
+  const notices = (
+    <ConsoleHostSessionNotices
+      path={path}
+      // needs-direct gets the panel with a way out instead of the short notice.
+      blocked={blocked && blocked.reason !== "needs-direct" ? blocked : null}
+      needsConfirm={guard.needsConfirm}
+      onConfirm={guard.confirm}
+      obscured={guard.obscured}
+      placement={mobile ? "inline" : "overlay"}
+    />
+  );
 
   const needed = ch.confirm.needed;
   const extra = (
     <>
-      {bar}
+      {!mobile && notices}
       {/* Only a service that offers per-action confirmation (`caps.confirm`) ever gets a prompt. */}
       {needed && confirmOffered && (
         <ConsoleHostActionConfirm
@@ -174,7 +186,7 @@ export function ConsoleHostViewer({
           compact={mobile}
         />
       )}
-      {files && <ConsoleHostFileDrop {...files} compact={mobile} />}
+      {files && <ConsoleHostFileDrop onSendFiles={files.onSendFiles} />}
       <ConsoleHostRelayCode state={ch.relayCode} onRetry={ch.requestRelayCode} onScan={ch.scanForRelayCode} onClose={ch.dismissRelayCode} compact={mobile} />
       {escape && <ConsoleHostEscape reason={escape} path={path} routes={escapeRoutes} onClose={() => setEscape(null)} compact={mobile} />}
       {overlays}
@@ -207,6 +219,8 @@ export function ConsoleHostViewer({
           inputEnabled={inputEnabled}
           onSas={sas}
           overlays={extra}
+          controlsTop={<>{controls}{fileButtons}{notices}</>}
+          controlsTopSafeArea={!belowBar}
           onUseDesktopControls={screenSwitch.switchToDesktop}
         />
       ) : (
@@ -217,6 +231,8 @@ export function ConsoleHostViewer({
           host={host}
           inputEnabled={inputEnabled}
           overlays={extra}
+          controlsStart={controls}
+          controlsEnd={fileButtons}
           onUseTouchControls={screenSwitch.switchToTouch}
         />
       )}

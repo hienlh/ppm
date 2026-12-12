@@ -3,6 +3,11 @@
  * and the custom-quality dialog. Shared by PPM's floating window and the console host's page;
  * each hands it a connection, its settings and what it knows about the host
  * (`remote-viewer-contract.ts`), so nothing here knows which transport carries the picture.
+ *
+ * Every control that stays on screen lives in the strip above the picture, never over it: the
+ * picture is the host's own screen, and a button floating on it hides and swallows clicks meant
+ * for the host's own controls (the Windows Start button, the taskbar, a window's close button in
+ * a corner). Only notices that come and go are drawn over the picture.
  */
 import { useMemo, useState, type ReactNode } from "react";
 import { RotateCw, MonitorX, Hand } from "@/lib/icons";
@@ -26,15 +31,18 @@ export interface RemoteViewerDesktopProps {
   host: RemoteViewerHost;
   /** False keeps the picture but sends no pointer or key: a view-only session. */
   inputEnabled?: boolean;
-  /** Rendered last inside the viewer's root, over the picture (badges, notices). */
+  /** Rendered last over the picture: things that come and go (notices, prompts, a drop target). */
   overlays?: ReactNode;
+  /** The host's own controls for the strip above the picture: left, and right before the toolbar. */
+  controlsStart?: ReactNode;
+  controlsEnd?: ReactNode;
   /** Switches this device to the touch screen; offered in the settings menu when given
    *  (`useViewerScreenSwitch` gives it only on a device with a touch screen). */
   onUseTouchControls?: () => void;
 }
 
 export function RemoteViewerDesktop({
-  canvasRef, connection, settings, host, inputEnabled = true, overlays, onUseTouchControls,
+  canvasRef, connection, settings, host, inputEnabled = true, overlays, controlsStart, controlsEnd, onUseTouchControls,
 }: RemoteViewerDesktopProps) {
   const {
     connState, decoderStatus, sendMessage, reconnect,
@@ -80,12 +88,66 @@ export function RemoteViewerDesktop({
 
   return (
     <div
-      className="relative flex h-full w-full items-center justify-center bg-black"
+      className="flex h-full w-full flex-col bg-black"
       data-testid="remote-desktop-window"
       data-conn-state={connState}
       // Focus inside owns the keyboard: PPM's shortcuts stand aside (src/web/lib/keyboard-owner.ts).
       data-keyboard-owner="remote-viewer"
     >
+      <div
+        className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-white/10 bg-neutral-900 px-1.5 py-1"
+        data-testid="remote-desktop-controls-bar"
+      >
+        {controlsStart}
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+          {controlsEnd}
+          <RemoteDesktopToolbar
+            displays={host.display.displays}
+            currentDisplayId={host.display.current?.id}
+            onSelectDisplay={host.display.select}
+            quality={quality}
+            qualityChoice={settings.qualityChoice}
+            onSetQuality={setQuality}
+            onOpenCustomQuality={() => setCustomQualityOpen(true)}
+            codecs={host.codecs}
+            codec={codec}
+            onSetCodec={setCodec}
+            hostModes={host.hostModes}
+            hostModeId={hostModeId}
+            hostOriginalModeId={hostOriginalModeId}
+            onSetHostMode={setHostMode}
+            canResizeHost={host.canResizeHost}
+            resolutionError={resolutionError}
+            viewStyle={viewStyle}
+            customScale={customScale}
+            onSetViewStyle={settings.setViewStyle}
+            onSetCustomScale={settings.setCustomScale}
+            showCursor={showCursor}
+            onSetShowCursor={setShowCursor}
+            cursorToggle={host.cursorToggle !== false}
+            menuActions={menuActions}
+            onPrivacyUnavailable={host.onPrivacyUnavailable}
+            menuNote={host.menuNote}
+            audioOn={audioOn}
+            audioReason={host.audioReason}
+            onSetAudioOn={setAudioOn}
+            privacyOn={privacyOn}
+            privacyReason={privacyError ?? host.privacyReason}
+            privacyCanBlank={host.privacyCanBlank}
+            onSetPrivacyOn={setPrivacyOn}
+            recording={recorder.recording}
+            recordingElapsedSec={recorder.elapsedSec}
+            recordingSupported={recorder.supported}
+            onToggleRecording={recorder.toggle}
+            onScreenshot={() => void saveCanvasScreenshot(canvasRef.current)}
+            clipboardEnabled={clipboardSync}
+            onSetClipboardEnabled={settings.setClipboardSync}
+            statsVisible={settings.statsVisible}
+            onToggleStats={settings.toggleStats}
+          />
+        </div>
+      </div>
+      <div className="relative flex min-h-0 w-full flex-1 items-center justify-center" data-testid="remote-desktop-picture-area">
       {/* The scroll container is a child rather than this root, because the overlays below are
           absolutely positioned against the root — inside a scroller they would scroll away with
           the picture. `m-auto` on the canvas rather than `justify-center` on the box: centring
@@ -107,50 +169,6 @@ export function RemoteViewerDesktop({
         getFrameCount={getFrameCount}
         getTotalBytes={getTotalBytes}
         extra={host.statsExtra}
-      />
-      <RemoteDesktopToolbar
-        displays={host.display.displays}
-        currentDisplayId={host.display.current?.id}
-        onSelectDisplay={host.display.select}
-        quality={quality}
-        qualityChoice={settings.qualityChoice}
-        onSetQuality={setQuality}
-        onOpenCustomQuality={() => setCustomQualityOpen(true)}
-        codecs={host.codecs}
-        codec={codec}
-        onSetCodec={setCodec}
-        hostModes={host.hostModes}
-        hostModeId={hostModeId}
-        hostOriginalModeId={hostOriginalModeId}
-        onSetHostMode={setHostMode}
-        canResizeHost={host.canResizeHost}
-        resolutionError={resolutionError}
-        viewStyle={viewStyle}
-        customScale={customScale}
-        onSetViewStyle={settings.setViewStyle}
-        onSetCustomScale={settings.setCustomScale}
-        showCursor={showCursor}
-        onSetShowCursor={setShowCursor}
-        cursorToggle={host.cursorToggle !== false}
-        menuActions={menuActions}
-        onPrivacyUnavailable={host.onPrivacyUnavailable}
-        menuNote={host.menuNote}
-        audioOn={audioOn}
-        audioReason={host.audioReason}
-        onSetAudioOn={setAudioOn}
-        privacyOn={privacyOn}
-        privacyReason={privacyError ?? host.privacyReason}
-        privacyCanBlank={host.privacyCanBlank}
-        onSetPrivacyOn={setPrivacyOn}
-        recording={recorder.recording}
-        recordingElapsedSec={recorder.elapsedSec}
-        recordingSupported={recorder.supported}
-        onToggleRecording={recorder.toggle}
-        onScreenshot={() => void saveCanvasScreenshot(canvasRef.current)}
-        clipboardEnabled={clipboardSync}
-        onSetClipboardEnabled={settings.setClipboardSync}
-        statsVisible={settings.statsVisible}
-        onToggleStats={settings.toggleStats}
       />
       <RemoteDesktopInputBlockedBar blocked={inputBlocked} />
       <RemoteDesktopSecureScreenPanel active={secureScreen} />
@@ -181,6 +199,7 @@ export function RemoteViewerDesktop({
           onReconnect={reconnect}
         />
       )}
+      </div>
     </div>
   );
 }

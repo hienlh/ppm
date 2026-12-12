@@ -1,7 +1,8 @@
 /**
- * The console host's own controls over the picture: which surface the console is on, which path
- * this session uses, view only vs control, Ctrl+Alt+Del and full screen — plus the notice for an
- * input the service refused and the one-tap confirmation the click guard asks for.
+ * The console host's own controls: which surface the console is on, which path this session uses,
+ * view only vs control, Ctrl+Alt+Del and full screen (`ConsoleHostSessionControls`, in the viewer's
+ * strip, never over the picture) — and the notices that come and go: an input the service refused,
+ * and the one-tap confirmation the click guard asks for (`ConsoleHostSessionNotices`).
  */
 import { useEffect, useState } from "react";
 import { Eye, Hand, Keyboard, Maximize, Minimize, ShieldAlert, ShieldCheck, Lock } from "@/lib/icons";
@@ -67,7 +68,7 @@ export function blockedText(b: ConsoleBlocked, path: Path = "direct"): string {
   }
 }
 
-export interface ConsoleHostSessionBarProps {
+export interface ConsoleHostSessionControlsProps {
   path: Path;
   surface: SurfaceKind;
   controlEnabled: boolean;
@@ -76,11 +77,7 @@ export interface ConsoleHostSessionBarProps {
   onLock?: () => void;
   /** Absent when the service offers no Ctrl+Alt+Del. */
   onSas?: () => void;
-  blocked: ConsoleBlocked | null;
-  needsConfirm: boolean;
-  onConfirm: () => void;
-  obscured: boolean;
-  /** The phone layout puts these below the stats overlay and leaves Ctrl+Alt+Del to the key bar. */
+  /** The phone layout leaves Ctrl+Alt+Del to the key bar and full screen to the browser. */
   compact?: boolean;
   /** Offered on the relay when the console shows a surface that needs a fingerprint per action. */
   onApproveAction?: () => void;
@@ -90,16 +87,10 @@ export interface ConsoleHostSessionBarProps {
   onControlBlocked?: () => void;
 }
 
-export function ConsoleHostSessionBar({
-  path, surface, controlEnabled, onSetControl, onSas, blocked, needsConfirm, onConfirm, obscured, compact, onApproveAction, controlHint, onControlBlocked, onLock,
-}: ConsoleHostSessionBarProps) {
-  const [showBlocked, setShowBlocked] = useState<ConsoleBlocked | null>(null);
-  useEffect(() => {
-    if (!blocked) return;
-    setShowBlocked(blocked);
-    const t = setTimeout(() => setShowBlocked(null), 5000);
-    return () => clearTimeout(t);
-  }, [blocked]);
+/** The row of controls, laid out by its parent (the viewer's strip above the picture). */
+export function ConsoleHostSessionControls({
+  path, surface, controlEnabled, onSetControl, onSas, compact, onApproveAction, controlHint, onControlBlocked, onLock,
+}: ConsoleHostSessionControlsProps) {
   const [fullscreen, setFullscreen] = useState(false);
   useEffect(() => {
     const on = () => setFullscreen(!!document.fullscreenElement);
@@ -108,78 +99,103 @@ export function ConsoleHostSessionBar({
   }, []);
 
   return (
+    <div className="flex flex-wrap items-center gap-1.5" data-testid="console-host-session-bar">
+      <span
+        className="inline-flex h-7 items-center rounded-full bg-white/10 px-2.5 text-[11.5px] text-white max-md:h-[26px] max-md:px-[5px]"
+        data-testid="console-host-surface"
+        data-surface={surface}
+      >
+        {SURFACE_LABEL[surface]} · {path === "direct" ? "Tailscale" : path === "tunnel" ? "Own address" : "Through PPM"}
+      </span>
+      <Button
+        variant={controlEnabled ? "default" : "secondary"}
+        className={cn(TEXT_BUTTON, controlHint && "opacity-50")}
+        // Dimmed rather than disabled: a tap still answers, with where it can be done instead.
+        onClick={() => (controlHint ? onControlBlocked?.() : onSetControl(!controlEnabled))}
+        aria-pressed={controlEnabled}
+        aria-disabled={controlHint ? true : undefined}
+        data-dimmed={controlHint ? "true" : undefined}
+        aria-describedby={controlHint ? "console-host-control-hint" : undefined}
+        data-testid="console-host-control-toggle"
+      >
+        {controlEnabled ? <Hand className="size-3.5" /> : <Eye className="size-3.5" />}
+        {controlEnabled ? "Control" : "View only"}
+      </Button>
+      {controlHint && (
+        <span
+          id="console-host-control-hint"
+          className={cn(
+            "inline-flex items-center bg-white/10 text-[11.5px] text-white",
+            // On a phone the file buttons share this strip: wrap rather than run under them.
+            compact ? "max-w-[11.5rem] rounded-lg px-[5px] py-1 leading-tight" : "h-7 rounded-full px-2.5",
+          )}
+          data-testid="console-host-control-hint"
+        >
+          {controlHint}
+        </span>
+      )}
+      {onApproveAction && (
+        <Button className={TEXT_BUTTON} onClick={onApproveAction} data-testid="console-host-approve-action">
+          <ShieldCheck className="size-3.5" /> Approve with fingerprint
+        </Button>
+      )}
+      {/* Win+L cannot be sent: Windows ignores it from injected input, so locking is its own
+          command. On the phone too, where there is no key bar entry for it. */}
+      {onLock && (
+        <Button variant="secondary" className={TEXT_BUTTON} onClick={onLock} data-testid="console-host-lock">
+          <Lock className="size-3.5" /> Lock
+        </Button>
+      )}
+      {onSas && !compact && (
+        <Button variant="secondary" className={TEXT_BUTTON} onClick={onSas} data-testid="console-host-sas">
+          <Keyboard className="size-3.5" /> Ctrl+Alt+Del
+        </Button>
+      )}
+      {!compact && document.fullscreenEnabled && (
+        <Button
+          variant="secondary"
+          className={TEXT_BUTTON}
+          onClick={() => void (fullscreen ? document.exitFullscreen() : document.documentElement.requestFullscreen())}
+        >
+          {fullscreen ? <Minimize className="size-3.5" /> : <Maximize className="size-3.5" />}
+          {fullscreen ? "Exit full screen" : "Full screen"}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+export interface ConsoleHostSessionNoticesProps {
+  path: Path;
+  blocked: ConsoleBlocked | null;
+  needsConfirm: boolean;
+  onConfirm: () => void;
+  obscured: boolean;
+  /** `overlay`: over the picture's top left (desktop, where the picture must not move for a
+   *  notice). `inline`: in the phone's strip, which grows for as long as one is shown. */
+  placement: "overlay" | "inline";
+}
+
+/** Notices that come and go. Over the picture only while one is shown, and never on its bottom
+ *  edge, where the host's taskbar is. */
+export function ConsoleHostSessionNotices({ path, blocked, needsConfirm, onConfirm, obscured, placement }: ConsoleHostSessionNoticesProps) {
+  const [showBlocked, setShowBlocked] = useState<ConsoleBlocked | null>(null);
+  useEffect(() => {
+    if (!blocked) return;
+    setShowBlocked(blocked);
+    const t = setTimeout(() => setShowBlocked(null), 5000);
+    return () => clearTimeout(t);
+  }, [blocked]);
+  if (!needsConfirm && !obscured && !showBlocked) return null;
+
+  return (
     <div
       className={cn(
-        // Desktop: bottom-left, clear of the toolbar (top-right) and the stats (top-left).
-        // Phone: the top, since the bottom belongs to the toolbar and the on-screen keyboard.
-        "pointer-events-none absolute inset-x-0 z-40 flex gap-1.5 px-2",
-        compact ? "top-[calc(env(safe-area-inset-top,0px)+0.5rem)] flex-col items-start" : "bottom-2 flex-col-reverse items-start",
+        "flex flex-col items-start gap-1.5",
+        placement === "overlay" ? "pointer-events-none absolute left-2 top-2 z-40 max-w-[calc(100%-1rem)]" : "w-full",
       )}
-      data-testid="console-host-session-bar"
+      data-testid="console-host-session-notices"
     >
-      <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
-        <span
-          className="inline-flex h-7 items-center rounded-full bg-black/70 px-2.5 text-[11.5px] text-white max-md:h-[26px] max-md:px-[5px]"
-          data-testid="console-host-surface"
-          data-surface={surface}
-        >
-          {SURFACE_LABEL[surface]} · {path === "direct" ? "Tailscale" : path === "tunnel" ? "Own address" : "Through PPM"}
-        </span>
-        <Button
-          variant={controlEnabled ? "default" : "secondary"}
-          className={cn(TEXT_BUTTON, controlHint && "opacity-50")}
-          // Dimmed rather than disabled: a tap still answers, with where it can be done instead.
-          onClick={() => (controlHint ? onControlBlocked?.() : onSetControl(!controlEnabled))}
-          aria-pressed={controlEnabled}
-          aria-disabled={controlHint ? true : undefined}
-          data-dimmed={controlHint ? "true" : undefined}
-          aria-describedby={controlHint ? "console-host-control-hint" : undefined}
-          data-testid="console-host-control-toggle"
-        >
-          {controlEnabled ? <Hand className="size-3.5" /> : <Eye className="size-3.5" />}
-          {controlEnabled ? "Control" : "View only"}
-        </Button>
-        {controlHint && (
-          <span
-            id="console-host-control-hint"
-            className={cn(
-              "inline-flex items-center bg-black/70 text-[11.5px] text-white",
-              // On a phone the file buttons sit at the right of this row: wrap rather than run under them.
-              compact ? "max-w-[11.5rem] rounded-lg px-[5px] py-1 leading-tight" : "h-7 rounded-full px-2.5",
-            )}
-            data-testid="console-host-control-hint"
-          >
-            {controlHint}
-          </span>
-        )}
-        {onApproveAction && (
-          <Button className={TEXT_BUTTON} onClick={onApproveAction} data-testid="console-host-approve-action">
-            <ShieldCheck className="size-3.5" /> Approve with fingerprint
-          </Button>
-        )}
-        {/* Win+L cannot be sent: Windows ignores it from injected input, so locking is its own
-            command. On the phone too, where there is no key bar entry for it. */}
-        {onLock && (
-          <Button variant="secondary" className={TEXT_BUTTON} onClick={onLock} data-testid="console-host-lock">
-            <Lock className="size-3.5" /> Lock
-          </Button>
-        )}
-        {onSas && !compact && (
-          <Button variant="secondary" className={TEXT_BUTTON} onClick={onSas} data-testid="console-host-sas">
-            <Keyboard className="size-3.5" /> Ctrl+Alt+Del
-          </Button>
-        )}
-        {!compact && document.fullscreenEnabled && (
-          <Button
-            variant="secondary"
-            className={TEXT_BUTTON}
-            onClick={() => void (fullscreen ? document.exitFullscreen() : document.documentElement.requestFullscreen())}
-          >
-            {fullscreen ? <Minimize className="size-3.5" /> : <Maximize className="size-3.5" />}
-            {fullscreen ? "Exit full screen" : "Full screen"}
-          </Button>
-        )}
-      </div>
       {needsConfirm && (
         <div className="pointer-events-auto flex max-w-md items-center gap-2 rounded-lg bg-amber-500/95 px-3 py-2 text-xs text-black" data-testid="console-host-uac-confirm">
           <ShieldAlert className="size-4 shrink-0" />

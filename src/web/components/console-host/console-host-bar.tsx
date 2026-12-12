@@ -10,7 +10,7 @@
  * PPM's tooltips are hidden while the frame is on screen.
  */
 import { useState } from "react";
-import { Download, Power, X } from "@/lib/icons";
+import { Download, ExternalLink, Power, X } from "@/lib/icons";
 import { ICON_CONTROL_SIZE } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { CopiedFilesDialog, RestartMachineDialog } from "./console-host-machine-dialogs";
@@ -19,7 +19,7 @@ export interface BarNote { text: string; tone: "info" | "error" }
 
 const ICON_BUTTON = cn(ICON_CONTROL_SIZE, "inline-flex shrink-0 items-center justify-center rounded-md hover:bg-white/10");
 
-export function ConsoleHostBar({ label, actions, note, filesOpen, onFilesOpenChange, onClose }: {
+export function ConsoleHostBar({ label, actions, note, filesOpen, onFilesOpenChange, onClose, onOpenWindow }: {
   label: string;
   /** Files and restart, once a session can be opened (they make no sense before that). */
   actions: boolean;
@@ -29,6 +29,8 @@ export function ConsoleHostBar({ label, actions, note, filesOpen, onFilesOpenCha
   onFilesOpenChange: (open: boolean) => void;
   /** Shown on the phone, where the box has no window title bar to close it from. */
   onClose?: () => void;
+  /** Moves the session to a browser window of its own (absent in that window itself). */
+  onOpenWindow?: () => void;
 }) {
   const [restartOpen, setRestartOpen] = useState(false);
   return (
@@ -54,6 +56,12 @@ export function ConsoleHostBar({ label, actions, note, filesOpen, onFilesOpenCha
             <Power className="size-4" />
           </button>
         </>
+      )}
+      {onOpenWindow && (
+        <button type="button" className={ICON_BUTTON} title="Open in new window" aria-label="Open in new window"
+          data-testid="console-host-open-new-window" onClick={onOpenWindow}>
+          <ExternalLink className="size-4" />
+        </button>
       )}
       {onClose && (
         <button type="button" aria-label="Close Remote Desktop" title="Close" data-testid="console-host-close" onClick={onClose}
