@@ -169,6 +169,24 @@ pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
+/// `path` with its folder replaced by the folder's real path and its file name kept as written, for a file opened with
+/// `SQLITE_OPEN_NOFOLLOW`. SQLite refuses that flag for a path through *any* symlinked folder (macOS `/tmp` and
+/// `/var/folders` are links into `/private`, a data folder may sit on a linked volume), while the guard it stands for is
+/// about the file itself being a link. Resolving the folder first keeps that guard: the file name is not followed, so
+/// a link in the file's place is still refused. On Windows (no such SQLite check, and `canonicalize` answers verbatim
+/// `\\?\` paths) and for a folder that cannot be resolved, `path` is returned as it is.
+pub(crate) fn with_resolved_parent(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+        if !dir.as_os_str().is_empty() {
+            if let Ok(real) = fs::canonicalize(dir) {
+                return real.join(name);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 fn same_path(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -701,7 +719,10 @@ mod tests {
         // ppm/98 ignored a PPM_HOME naming the real `~/.ppm` or PPM_LIVE_HOME, to keep this build in `~/.ppm-rs`.
         // Since ppm/100 the build without PPM_RS_HOME *is* the one that runs in TS's folder, so neither is ignored.
         let user = tempfile::tempdir().unwrap();
-        let u = user.path();
+        // The home folder by its real path, as `user_home` answers it: macOS's temp folder sits behind `/var`, a link,
+        // and PPM_RS_HOME refuses any linked folder on purpose.
+        let real = without_verbatim_prefix(fs::canonicalize(user.path()).unwrap());
+        let u = real.as_path();
         let os = |p: &Path| Some(p.as_os_str().to_owned());
         assert_eq!(resolve_data_home_from(None, os(&u.join(".ppm")), u).unwrap(), (u.join(".ppm"), HomeKind::TsHome));
         assert_eq!(resolve_data_home_from(None, None, u).unwrap(), (u.join(".ppm"), HomeKind::TsHome));
@@ -722,7 +743,9 @@ mod tests {
     #[test]
     fn the_data_folder_is_ppm_rs_home_else_ppm_home_else_dot_ppm_and_names_follow_its_kind() {
         let user = tempfile::tempdir().unwrap();
-        let u = user.path();
+        // The real path, as `user_home` answers it (macOS's temp folder sits behind `/var`, a link).
+        let real = without_verbatim_prefix(fs::canonicalize(user.path()).unwrap());
+        let u = real.as_path();
         let os = |p: &Path| Some(p.as_os_str().to_owned());
         // PPM_RS_HOME wins and keeps every name as it was; it may still never sit under a `.ppm`.
         let rs = u.join(".ppm-rs");
@@ -757,6 +780,23 @@ mod tests {
         assert_eq!(profile_of_db_file("ppm-rs.db"), None);
         // Tests never fix the process's kind.
         assert_eq!(home_kind(), HomeKind::RsHome);
+    }
+
+    /// A file under a linked folder is named through the folder's real path; a link in the file's own place is kept as
+    /// written, so `SQLITE_OPEN_NOFOLLOW` still refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_is_resolved_and_a_linked_file_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(dir.path()).unwrap().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(with_resolved_parent(&link.join("a.db")), real.join("a.db"));
+        fs::write(real.join("target.db"), b"").unwrap();
+        std::os::unix::fs::symlink(real.join("target.db"), real.join("leaf.db")).unwrap();
+        assert_eq!(with_resolved_parent(&link.join("leaf.db")), real.join("leaf.db"), "the file name is not followed");
+        assert_eq!(with_resolved_parent(&dir.path().join("missing/a.db")), dir.path().join("missing/a.db"));
     }
 
     #[test]

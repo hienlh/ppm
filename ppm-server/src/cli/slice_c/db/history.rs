@@ -40,6 +40,8 @@ pub(super) fn history(client: &mut CliClient, m: &Matches) {
 /// The newest `limit` statements of connection `id` (optionally holding `search`, any case), secrets masked. A missing file
 /// is no statements; a link in its place is refused, as the server refuses it.
 pub(super) fn read_history(path: &Path, id: i64, limit: i64, search: Option<&str>) -> Result<Vec<Value>, String> {
+    // Its folder by its real path, as the server writes it: NOFOLLOW refuses a path through any linked folder.
+    let path = &crate::storage::with_resolved_parent(path);
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.to_string()),
@@ -157,6 +159,18 @@ mod tests {
         // --search is literal, any case; % and _ are letters there.
         assert_eq!(read_history(&path, 7, 20, Some("ORDERS_")).unwrap().len(), 1);
         assert!(read_history(&path, 7, 20, Some("orders%")).unwrap().is_empty());
+    }
+
+    /// A PPM folder reached through a link (`PPM_HOME` under macOS's `/tmp`, a linked volume) is read, while a link
+    /// in the log's own place is still refused.
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_read_through_a_linked_folder() {
+        let seeded = seeded();
+        let outer = tempfile::tempdir().unwrap();
+        let link = outer.path().join("ppm-link");
+        std::os::unix::fs::symlink(seeded.path(), &link).unwrap();
+        assert_eq!(read_history(&link.join("query-audit.db"), 7, 20, None).unwrap().len(), 3);
     }
 
     #[test]

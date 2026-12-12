@@ -57,8 +57,13 @@ pub(super) struct Entry<'a> {
     pub result: Option<&'a Value>,
 }
 pub(super) fn open(home: &Path) -> Result<Connection, Failure> {
+    // The PPM folder by its real path: NOFOLLOW below is for the files, and a folder reached through a link
+    // (`PPM_HOME` under macOS's `/tmp`) left the audit silently empty.
+    let path = crate::storage::with_resolved_parent(&home.join("query-audit.db"));
     for suffix in ["", "-shm", "-wal", "-journal"] {
-        let candidate = home.join(format!("query-audit.db{suffix}"));
+        let mut name = path.clone().into_os_string();
+        name.push(suffix);
+        let candidate = std::path::PathBuf::from(name);
         match crate::storage::platform_win::file_stat_nofollow(&candidate) {
             Ok(st) if !st.is_file || st.is_reparse || st.nlink != 1 => {
                 return Err(bad("Unsafe audit database path"))
@@ -68,7 +73,7 @@ pub(super) fn open(home: &Path) -> Result<Connection, Failure> {
         }
     }
     let db = Connection::open_with_flags(
-        home.join("query-audit.db"),
+        &path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -217,4 +222,38 @@ pub(super) fn record_saved(home:&Path,id:i64,name:&str,e:Entry)->Result<(),Failu
 pub(super) fn record_ai(home:&Path,id:i64,name:&str,kind:&str,e:Entry)->Result<(),Failure>{
     let caller=Caller{actor:"agent",ip:None,ua:Some("ppm-db-tools".into())};
     insert(home,&Subject{id:Some(id),name,db_type:kind},&caller,&e)
+}
+
+#[cfg(all(test, unix))]
+mod linked_folder_tests {
+    use super::*;
+
+    fn entry() -> Entry<'static> {
+        Entry { sql: "SELECT 1", source: "ai", operation: "select", params: None, status: "ok", error: None, count: Some(1), duration: 3, result: None }
+    }
+
+    /// A PPM folder reached through a link (`PPM_HOME` under macOS's `/tmp`, a folder on a linked volume) is audited
+    /// in its real place: the agent's statement lands in `query_log` instead of nowhere.
+    #[test]
+    fn a_ppm_folder_behind_a_link_is_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        record_ai(&link, 9, "main", "sqlite", entry()).unwrap();
+        let db = Connection::open(real.join("query-audit.db")).unwrap();
+        let n: i64 = db.query_row("SELECT count(*) FROM query_log WHERE actor='agent' AND connection_id=9", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+
+    /// The log itself being a link is still refused, wherever the folder is.
+    #[test]
+    fn an_audit_file_that_is_a_link_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("elsewhere.db"), b"").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere.db"), dir.path().join("query-audit.db")).unwrap();
+        let err = open(dir.path()).err().expect("a linked audit file must be refused");
+        assert_eq!(err.1, "Unsafe audit database path");
+    }
 }
