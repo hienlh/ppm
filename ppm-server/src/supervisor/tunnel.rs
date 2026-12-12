@@ -1044,10 +1044,8 @@ impl TunnelController {
             st.tunnel_adopted = true;
             st.adopted_pid
         } else {
-            sup.log(
-                "WARN",
-                "Tunnel adoption failed/skipped \u{2014} spawning FRESH tunnel (public URL will change)",
-            );
+            let (level, line) = fresh_tunnel_log(ppm_cfg_snapshot.as_ref().map(|c| c.mode.as_str()));
+            sup.log(level, line);
             self.kill_stale_tunnel(sup).await;
             None
         };
@@ -2244,9 +2242,32 @@ impl TunnelController {
     }
 }
 
+/// What the supervisor logs when it starts a tunnel instead of taking over the previous instance's (`ppm stop --kill`
+/// stops cloudflared too, as every binary swap on Windows does). A named tunnel answers on the same hostname a second
+/// later, so that is ordinary news; only a quick tunnel's address really changes, which is worth a warning.
+fn fresh_tunnel_log(mode: Option<&str>) -> (&'static str, &'static str) {
+    if mode == Some("named") {
+        ("INFO", "Tunnel not taken over from the previous instance \u{2014} restarting the named tunnel (URL kept)")
+    } else {
+        ("WARN", "Tunnel adoption failed/skipped \u{2014} spawning FRESH tunnel (public URL will change)")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_named_tunnel_is_news_and_only_a_quick_one_warns_that_its_url_changes() {
+        let (level, line) = fresh_tunnel_log(Some("named"));
+        assert_eq!(level, "INFO");
+        assert!(line.contains("URL kept") && !line.contains("will change"), "{line}");
+        for mode in [None, Some("quick")] {
+            let (level, line) = fresh_tunnel_log(mode);
+            assert_eq!(level, "WARN");
+            assert!(line.contains("public URL will change"), "{line}");
+        }
+    }
 
     #[test]
     fn the_supervisor_reads_the_same_profile_database_as_the_server_in_either_kind_of_folder() {
