@@ -1638,6 +1638,10 @@ pub(crate) fn read_codex_native_memory(project_path: &str, codex_homes: &[PathBu
 }
 
 /// Explicit instruction sources only (`buildSharedProviderContext` in `provider-shared-context.ts`).
+/// Antigravity loads workspace rules from all four folders at once; `.agent/` is the Antigravity app's original location,
+/// so older projects keep their rules there.
+const ANTIGRAVITY_RULE_DIRS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
+
 pub(crate) fn build_shared_provider_context(
     project_path: &Path,
     options: SharedProviderContextOptions<'_>,
@@ -1711,7 +1715,9 @@ pub(crate) fn build_shared_provider_context(
     if recipient != Some("antigravity") {
         if let Some(ref root) = project_root {
             sources.push(Source::file(Arc::clone(root), "GEMINI.md"));
-            sources.push(Source::dir(Arc::clone(root), PathBuf::from(".agents").join("rules")));
+            for dir in ANTIGRAVITY_RULE_DIRS {
+                sources.push(Source::dir(Arc::clone(root), PathBuf::from(dir).join("rules")));
+            }
         }
     }
 
@@ -1729,7 +1735,9 @@ pub(crate) fn build_shared_provider_context(
     if options.include_antigravity_sources && recipient != Some("antigravity") {
         if let Some(ref root) = project_root {
             sources.push(Source::file(Arc::clone(root), "GEMINI.md"));
-            sources.push(Source::dir(Arc::clone(root), PathBuf::from(".agents").join("rules")));
+            for dir in ANTIGRAVITY_RULE_DIRS {
+                sources.push(Source::dir(Arc::clone(root), PathBuf::from(dir).join("rules")));
+            }
         }
         if let Some(root) = confine::ConfinedRoot::open(&home.join(".gemini").join("antigravity").join("knowledge")) {
             sources.push(Source::index_dir(root, "."));
@@ -2175,6 +2183,39 @@ pub(crate) fn read_memory_list(
 
 #[cfg(test)]
 mod tests {
+    /// `provider-shared-context.test.ts` (TS #106): Antigravity rules in each folder agy loads reach other providers,
+    /// and never Antigravity itself.
+    #[test]
+    fn antigravity_rules_from_every_folder_agy_loads_reach_other_providers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (proj, home) = (tmp.path().join("proj"), tmp.path().join("home"));
+        std::fs::create_dir_all(&home).unwrap();
+        for dir in ANTIGRAVITY_RULE_DIRS {
+            std::fs::create_dir_all(proj.join(dir).join("rules")).unwrap();
+            std::fs::write(proj.join(dir).join("rules").join("style.md"), format!("AGY_RULE_IN_{dir}")).unwrap();
+        }
+        let context = |recipient| {
+            build_shared_provider_context(
+                &proj,
+                SharedProviderContextOptions {
+                    user_home: Some(&home),
+                    codex_homes: Some(&[]),
+                    extra_codex_homes: &[],
+                    recipient_provider_id: Some(recipient),
+                    ppm_memory: false,
+                    include_antigravity_sources: false,
+                },
+            )
+        };
+        for recipient in ["claude", "codex"] {
+            let got = context(recipient);
+            for dir in ANTIGRAVITY_RULE_DIRS {
+                assert!(got.contains(&format!("AGY_RULE_IN_{dir}")), "{recipient} misses {dir}");
+            }
+        }
+        assert!(!context("antigravity").contains("AGY_RULE_IN_"));
+    }
+
     use super::*;
 
     /// A memory with `<` followed by a multi-byte character within ten bytes panicked the server's worker
