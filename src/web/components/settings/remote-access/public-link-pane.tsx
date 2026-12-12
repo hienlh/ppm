@@ -121,7 +121,7 @@ export function PublicLinkPane() {
   const fellBack = mode === "named" && nt?.liveMode === "quick";
 
   return (
-    <div className="space-y-6" data-testid="public-link-pane">
+    <div className="space-y-6" data-testid="public-link-pane" data-settings-field="tunnel.enabled tunnel.named tunnel.namedtunneltoken">
       <p className="text-sm leading-relaxed text-muted-foreground">
         Open PPM from anywhere through a public https link, served by Cloudflare. Anyone who has the
         link reaches PPM's sign-in page, so keep the password on. For a link only your own devices can

@@ -48,7 +48,7 @@ export function ChangePasswordSection() {
 
   if (!open) {
     return (
-      <section className="space-y-2">
+      <section className="space-y-2" data-settings-field="auth.password">
         <h3 className="text-xs font-medium text-muted-foreground">Security</h3>
         <Button
           variant="outline"
@@ -64,7 +64,7 @@ export function ChangePasswordSection() {
   }
 
   return (
-    <section className="space-y-2">
+    <section className="space-y-2" data-settings-field="auth.password">
       <h3 className="text-xs font-medium text-muted-foreground">Change Password</h3>
       <div className="space-y-2">
         {currentRequired && (

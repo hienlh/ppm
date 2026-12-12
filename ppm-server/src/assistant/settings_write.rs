@@ -39,6 +39,17 @@ pub(crate) fn not_approved_with(action: &str, verdict: &Verdict, details: &Value
     Refusal::NotApproved(out)
 }
 
+/// Puts PPM's public address in front of every settings link a refusal or `settings_get` hands out, so the user can
+/// open the exact field from Telegram too: the tunnel, else the Tailscale Service, else localhost, never the LAN
+/// address (as notifications build theirs, `notifications::cached_link_base`).
+pub(crate) fn absolute_settings_links(s: &Server, text: &str) -> String {
+    with_base(&crate::notifications::cached_link_base(s), text)
+}
+
+fn with_base(base: &str, text: &str) -> String {
+    text.replace("/?openSettings=", &format!("{}/?openSettings=", base.trim_end_matches('/')))
+}
+
 /// `settings_set` (`undo` false) or `settings_undo`, for the Assistant session `session`.
 pub(crate) async fn call(s: &Server, session: &str, undo: bool, args: Value) -> Answer {
     let on = api::db(s.clone(), |db| Ok(tools::tools_on(db))).await.unwrap_or(false);
@@ -73,4 +84,17 @@ pub(crate) async fn call(s: &Server, session: &str, undo: bool, args: Value) -> 
         return Err(not_approved(&format!("change {}", labels.join(", ")), &verdict));
     };
     tools::apply_set(s, &route, &ctx, &plan, auto).await.map_err(Refusal::Text)
+}
+
+#[cfg(test)]
+mod link_tests {
+    #[test]
+    fn a_settings_link_gets_the_public_address_in_front() {
+        let text = "Hand the user this link to the exact field: /?openSettings=general&settingsField=auth.password.";
+        assert_eq!(
+            super::with_base("https://ppm.example.org/", text),
+            "Hand the user this link to the exact field: https://ppm.example.org/?openSettings=general&settingsField=auth.password."
+        );
+        assert_eq!(super::with_base("http://localhost:8080", "no link"), "no link");
+    }
 }

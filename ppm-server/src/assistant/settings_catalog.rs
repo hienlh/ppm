@@ -247,6 +247,26 @@ pub fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// The field a key stands for on its pane (`data-settings-field`): the key with any `*` segment dropped, lower-cased.
+pub fn settings_field(key: &str) -> String {
+    key.split('.').filter(|s| *s != "*").collect::<Vec<_>>().join(".").to_ascii_lowercase()
+}
+
+/// The address that opens a pane at one field (`/?openSettings=<pane>&settingsField=<field>`). The MCP endpoint
+/// puts PPM's public address in front of it (`absolute_settings_links`) so it also opens from Telegram.
+pub fn settings_field_link(category: &str, key: &str) -> String {
+    format!("/?openSettings={category}&settingsField={}", settings_field(key))
+}
+
+/// What a refusal tells the agent to do instead: hand the user the exact spot, never look for another way.
+pub fn offer_user(category: &str, key: &str) -> String {
+    format!(
+        "This is the user's to do, not yours: do not try another way. Hand the user this link to the exact field: {}. If they are at PPM, you may instead open it on their screen with ui_open_tab {{\"kind\":\"settings\",\"section\":\"{category}\",\"field\":\"{}\"}}.",
+        settings_field_link(category, key),
+        settings_field(key)
+    )
+}
+
 /// Where in PPM a category's pane opens: the link a refusal and a card point at.
 pub fn settings_link_path(category: &str) -> String {
     format!("/?openSettings={category}")

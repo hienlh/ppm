@@ -474,7 +474,7 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
         {/* SDK-specific fields */}
         {isSdkProvider && (
           <>
-            <div className={fieldGap}>
+            <div className={fieldGap} data-settings-field="ai.providers.base_url">
               <Label htmlFor="ai-base-url" className={compact ? labelSize : undefined}>Base URL</Label>
               <Input
                 key={`baseurl-${activeTab}-${revision}`}
@@ -490,7 +490,7 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
               />
             </div>
 
-            <div className={fieldGap}>
+            <div className={fieldGap} data-settings-field="ai.providers.api_key">
               <Label htmlFor="ai-api-key" className={compact ? labelSize : undefined}>API Key / Token</Label>
               <Input
                 key={`apikey-${activeTab}-${revision}`}

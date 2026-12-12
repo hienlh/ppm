@@ -179,10 +179,20 @@ pub(crate) async fn resolve_open_tab_target(env: &dyn Env, project: &Listed, kin
         _ => match t.get("section") {
             None | Some(Value::Null) => Ok(json!({"kind": "settings"})),
             Some(Value::String(s)) if s.is_empty() => Ok(json!({"kind": "settings"})),
-            Some(Value::String(s)) if section_id(s) => Ok(json!({"kind": "settings", "section": s})),
+            Some(Value::String(s)) if section_id(s) => match t.get("field").filter(|v| !v.is_null()) {
+                None => Ok(json!({"kind": "settings", "section": s})),
+                Some(Value::String(f)) if field_id(f) => Ok(json!({"kind": "settings", "section": s, "field": f})),
+                Some(_) => Err("`target.field` is not a Settings field key.".into()),
+            },
             Some(_) => Err("`target.section` is not a Settings section id.".into()),
         },
     }
+}
+
+/// A field key a refusal names (`settings_link`): `/^[a-z][a-z0-9_.-]{0,79}$/`, as the device checks it.
+pub(crate) fn field_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=80).contains(&b.len()) && b[0].is_ascii_lowercase() && b[1..].iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-'))
 }
 
 /// `/^[a-z][a-z-]{0,39}$/`
@@ -272,6 +282,11 @@ mod tests {
         assert_eq!(open(&env, json!("settings"), json!({})).await.unwrap(), json!({"kind": "settings"}));
         assert_eq!(open(&env, json!("settings"), json!({"section": ""})).await.unwrap(), json!({"kind": "settings"}));
         assert_eq!(open(&env, json!("settings"), json!({"section": "ai-provider"})).await.unwrap(), json!({"kind": "settings", "section": "ai-provider"}));
+        assert_eq!(
+            open(&env, json!("settings"), json!({"section": "general", "field": "auth.password"})).await.unwrap(),
+            json!({"kind": "settings", "section": "general", "field": "auth.password"})
+        );
+        assert!(open(&env, json!("settings"), json!({"section": "general", "field": "Auth\"x"})).await.is_err());
         for bad in [json!("AI"), json!("1ab"), json!("a_b"), json!("a".repeat(41)), json!(5)] {
             assert_eq!(open(&env, json!("settings"), json!({"section": bad})).await.unwrap_err(), "`target.section` is not a Settings section id.");
         }
