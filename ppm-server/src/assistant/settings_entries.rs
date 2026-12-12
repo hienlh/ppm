@@ -317,7 +317,7 @@ fn core() -> Vec<Entry> {
 /// The Assistant's settings with one field changed, as its own route takes them: the fields it requires are
 /// sent as stored, and every field it keeps by itself is left out unless this change touched it, so a switch
 /// flipped elsewhere meanwhile is not put back and nothing else is announced.
-fn write_assistant(db: &Connection, change: impl FnOnce(&mut Value)) -> WriteCall {
+pub(super) fn write_assistant(db: &Connection, change: impl FnOnce(&mut Value)) -> WriteCall {
     let before = assistant_settings(db).unwrap_or(Value::Null);
     let mut next = before.clone();
     change(&mut next);
@@ -766,6 +766,7 @@ pub fn all_settings(db: &Connection) -> Vec<Entry> {
     out.extend(super::settings_ai_more::ai_more_rows(db));
     out.extend(super::settings_voice::voice_more_rows(db));
     out.extend(super::settings_accounts::account_rows(db));
+    out.extend(super::settings_assistant_more::assistant_more_rows(db));
     out.extend(super::settings_approval_rules::approval_rule_rows(db));
     out
 }

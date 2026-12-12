@@ -32,6 +32,7 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/speech/voice-settings"),
     ("PUT", "/api/speech/voice-reply-settings"),
     ("PUT", "/api/assistant/settings"),
+    ("PUT", "/api/assistant/main-session"),
     ("PUT", "/api/accounts/settings"),
     ("PUT", "/api/codex-accounts/strategy"),
     ("PUT", "/api/antigravity-accounts/strategy"),
@@ -56,6 +57,9 @@ fn route_allowed(method: &str, path: &str) -> bool {
         return true;
     }
     if crate::assistant::settings_accounts::route_allowed(method, path) {
+        return true;
+    }
+    if method == "PATCH" && crate::assistant::settings_assistant_more::manager_path(path) {
         return true;
     }
     // One remembered approval: removed, or put back as it was. Never made: rules come only from a press on a card.
@@ -230,6 +234,9 @@ mod tests {
         assert!(check("DELETE", "/api/db/drivers/mysql", Some(&json!({}))).is_err());
         assert!(check("PATCH", "/api/accounts/8d2f0a3e-0000-4000-8000-000000000001", Some(&json!({"status":"active"}))).is_ok());
         assert!(check("PATCH", "/api/accounts/export", Some(&json!({}))).is_err(), "accounts: a reserved path is never an account");
+        assert!(check("PATCH", "/api/assistant/managers/web", Some(&json!({"digest":false}))).is_ok());
+        assert!(check("PUT", "/api/assistant/managers/web", Some(&json!({}))).is_err(), "assigning a manager is the manager tools' job");
+        assert!(check("PATCH", "/api/assistant/managers/web/rules", Some(&json!({}))).is_err());
         let rule = "/api/approval-rules/0f8fad5b-d9cb-469f-a165-70867728950e";
         assert_eq!(check("DELETE", rule, None).unwrap(), None);
         assert!(check("POST", &format!("{rule}/restore"), Some(&json!({}))).is_ok());
