@@ -50,6 +50,7 @@ pub(crate) mod settings_collab;
 pub(crate) mod settings_approval_rules;
 pub(crate) mod settings_voice;
 pub(crate) mod settings_ai_more;
+pub(crate) mod settings_accounts;
 #[allow(dead_code)]
 pub(crate) mod settings_refused;
 #[allow(dead_code)]

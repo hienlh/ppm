@@ -33,6 +33,8 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/speech/voice-reply-settings"),
     ("PUT", "/api/assistant/settings"),
     ("PUT", "/api/accounts/settings"),
+    ("PUT", "/api/codex-accounts/strategy"),
+    ("PUT", "/api/antigravity-accounts/strategy"),
     ("POST", "/api/speech/install"),
     ("POST", "/api/speech/uninstall"),
     ("POST", "/api/lsp/install"),
@@ -51,6 +53,9 @@ fn is_driver_id(id: &str) -> bool {
 
 fn route_allowed(method: &str, path: &str) -> bool {
     if SETTINGS_ROUTES.iter().any(|(m, p)| *m == method && *p == path) {
+        return true;
+    }
+    if crate::assistant::settings_accounts::route_allowed(method, path) {
         return true;
     }
     // One remembered approval: removed, or put back as it was. Never made: rules come only from a press on a card.
@@ -136,6 +141,7 @@ fn app(s: &Server) -> Router {
         .merge(crate::git::routes())
         .merge(crate::database::routes())
         .merge(crate::accounts::routes())
+        .merge(crate::antigravity::routes())
         .merge(crate::voice_settings::routes())
         .merge(crate::speech::routes())
         .merge(crate::lsp::install::routes())
@@ -222,6 +228,8 @@ mod tests {
         assert!(check("POST", "/api/remote-desktop/relay/install", Some(&json!({}))).is_ok());
         assert!(check("POST", "/api/remote-desktop/relay/uninstall", Some(&json!({}))).is_ok());
         assert!(check("DELETE", "/api/db/drivers/mysql", Some(&json!({}))).is_err());
+        assert!(check("PATCH", "/api/accounts/8d2f0a3e-0000-4000-8000-000000000001", Some(&json!({"status":"active"}))).is_ok());
+        assert!(check("PATCH", "/api/accounts/export", Some(&json!({}))).is_err(), "accounts: a reserved path is never an account");
         let rule = "/api/approval-rules/0f8fad5b-d9cb-469f-a165-70867728950e";
         assert_eq!(check("DELETE", rule, None).unwrap(), None);
         assert!(check("POST", &format!("{rule}/restore"), Some(&json!({}))).is_ok());
