@@ -225,6 +225,18 @@ pub(crate) struct UploadStage {
     dir: std::fs::File,
 }
 
+/// The temporary file an upload is written to, made as Bun's writer makes the final file in TS: mode 0o666 less the
+/// umask (tempfile's own default is 0600, which the published file would keep; rust-rewrite 8967d9ab3).
+fn upload_temp(dir: &FsPath) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    builder.tempfile_in(dir)
+}
+
 /// The checks `/api/fs/upload` makes before it reads a byte of the body. A taken name is a
 /// `409 Already exists` unless `overwrite`.
 pub(crate) async fn stage_upload(s: Server, input: String, overwrite: bool) -> Result<UploadStage, Failure> {
@@ -243,7 +255,7 @@ pub(crate) async fn stage_upload(s: Server, input: String, overwrite: bool) -> R
             Err(e) if e.0 != StatusCode::NOT_FOUND => return Err(e),
             _ => {}
         }
-        let temp = tempfile::NamedTempFile::new_in(descriptor_path(&dir))
+        let temp = upload_temp(&descriptor_path(&dir))
             .map_err(|e| bad(e.to_string()))?;
         Ok(UploadStage { dir, target, path: path.to_owned(), temp })
     })
@@ -394,5 +406,37 @@ mod tests {
         assert!(resolve_with_home("~", None, Some(up), false).is_err());
         // Missing both returns error on Windows too.
         assert!(resolve_with_home("~", None, None, true).is_err());
+    }
+
+    /// The process's umask, read without changing it (`umask(2)` can only be read by setting it).
+    #[cfg(target_os = "linux")]
+    fn umask() -> u32 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find_map(|l| l.strip_prefix("Umask:")).unwrap();
+        u32::from_str_radix(line.trim(), 8).unwrap()
+    }
+
+    /// Both upload doors publish a file the way Bun's writer creates one in TS: 0o666 less the umask, not tempfile's
+    /// 0600 (rust-rewrite 8967d9ab3, ppm/89 G1 review).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn uploaded_files_take_the_umask_mode_not_the_temporary_files_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        use tower::ServiceExt;
+        let home = tempfile::tempdir().unwrap();
+        let server = crate::test_server(home.path());
+        let dest = tempfile::tempdir().unwrap();
+        let want = 0o666 & !umask();
+        let mode = |p: &FsPath| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let target = dest.path().join("plain.bin");
+        let req = axum::http::Request::put(format!("/api/fs/upload?path={}", target.display())).body(axum::body::Body::from("abc")).unwrap();
+        let resp = routes().with_state(server.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(mode(&target), want, "/api/fs/upload");
+
+        let folder = dest.path().to_string_lossy().into_owned();
+        crate::ops::console_host_files::save_to(server, &folder, "sent.bin", axum::body::Body::from("abc")).await.unwrap();
+        assert_eq!(mode(&dest.path().join("sent.bin")), want, "PUT /api/console-host/files");
     }
 }
