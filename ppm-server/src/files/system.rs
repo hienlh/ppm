@@ -267,6 +267,70 @@ async fn upload(
         Err(e) => failure(bad(e.error.to_string())),
     }
 }
+/// TS `saveToDownloads`' publishing half (`console-host-files.ts`, 62d8b6e2b): streams `body` into `dir` under the
+/// first of `names` that does not exist (each checked as `uploadFile` checks a target, so a folder of that name is a
+/// refusal, not a reason to number), never over anything. The name is settled before the body is read, as in TS. A name
+/// taken between that check and the publish moves on to the next name; TS's `uploadFile` would answer EEXIST with the
+/// body already read, so its next attempt fails instead.
+pub(crate) async fn upload_numbered(s: Server, dir: String, names: Vec<String>, body: axum::body::Body) -> Response {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let full: Vec<String> = names.iter().map(|n| format!("{dir}{sep}{n}")).collect();
+    let stage = tokio::task::spawn_blocking(move || {
+        let root = Project::system(&s.home, s.protected)?;
+        for (i, input) in full.iter().enumerate() {
+            let path = resolve(input)?;
+            let name = path.to_string_lossy().into_owned();
+            match root.entry(&name) {
+                Ok((_, _, m)) if m.is_dir() => return Err(Failure(StatusCode::BAD_REQUEST, format!("{name} is a directory"))),
+                Ok(_) => continue,
+                Err(e) if e.0 != StatusCode::NOT_FOUND => return Err(e),
+                Err(_) => {}
+            }
+            let (dir, _) = root.parent(&name, true)?;
+            let tmp = tempfile::NamedTempFile::new_in(descriptor_path(&dir)).map_err(|e| bad(e.to_string()))?;
+            return Ok((dir, i, path, tmp));
+        }
+        Err(Failure(StatusCode::CONFLICT, "Too many files with that name in Downloads".into()))
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))
+    .and_then(|r| r);
+    let (dir, first, path, temp) = match stage {
+        Ok(stage) => stage,
+        Err(e) => return failure(e),
+    };
+    let (file, mut temp_path) = temp.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    let mut size = 0u64;
+    let mut stream = body.into_data_stream();
+    while let Some(frame) = stream.next().await {
+        let bytes = match frame {
+            Ok(bytes) => bytes,
+            Err(e) => return failure(bad(e.to_string())),
+        };
+        if let Err(e) = file.write_all(&bytes).await {
+            return failure(bad(e.to_string()));
+        }
+        size += bytes.len() as u64;
+    }
+    if let Err(e) = file.flush().await {
+        return failure(bad(e.to_string()));
+    }
+    drop(file);
+    for name in &names[first..] {
+        match temp_path.persist_noclobber(descriptor_path(&dir).join(name)) {
+            Ok(()) => {
+                let saved = path.with_file_name(name);
+                return (StatusCode::CREATED, api::ok(json!({"path":saved,"size":size}))).into_response();
+            }
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => temp_path = e.path,
+            Err(e) => return failure(bad(e.error.to_string())),
+        }
+    }
+    failure(Failure(StatusCode::CONFLICT, "Too many files with that name in Downloads".into()))
+}
 async fn token(State(s): State<Server>, Body(v, _): Body<Value, AsEmpty>) -> Response {
     let Some(path) = v["path"].as_str().filter(|p| !p.is_empty()) else {
         return bad("path is required").into_response();

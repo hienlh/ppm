@@ -1075,6 +1075,25 @@ where
     }
 }
 
+/// TS `downloadsFolder` (`console-host-files.ts`, 62d8b6e2b): the OS's own answer first (a redirected or localised
+/// Downloads), else `~/Downloads` when it is a folder. macOS has no lookup of its own in ppm-rs; TS's darwin list names
+/// `~/Downloads` too, which is the fallback here.
+pub(crate) async fn downloads_folder() -> Option<String> {
+    let home = host_homedir();
+    let mut warnings = Vec::new();
+    let known = match host_platform() {
+        "win32" => windows_known_folders(&mut warnings).await,
+        "linux" => linux_known_folders(&home, &mut warnings).await,
+        _ => Vec::new(),
+    };
+    let found = known.iter().find(|f| f["key"] == "downloads").and_then(|f| f["path"].as_str()).filter(|p| !p.is_empty());
+    if let Some(path) = found {
+        return Some(path.to_string());
+    }
+    let fallback = std::path::Path::new(&home).join("Downloads");
+    tokio::fs::metadata(&fallback).await.ok().filter(|m| m.is_dir()).map(|_| fallback.to_string_lossy().into_owned())
+}
+
 async fn build_host() -> Value {
     let platform = host_platform();
     let home = host_homedir();
