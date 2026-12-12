@@ -5,6 +5,7 @@ pub mod gpu;
 pub mod install;
 pub mod transcribe;
 pub mod tts;
+pub mod voice_reply;
 pub mod voice;
 pub mod voice_chat_learning;
 pub mod voice_hints;
