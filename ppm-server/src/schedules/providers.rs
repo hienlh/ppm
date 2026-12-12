@@ -126,6 +126,7 @@ pub(super) async fn drive_mock(schedule: &Value, target: &SessionTarget) -> Resu
         cost: None,
         context_pct: None,
         resolved_session_id: Some(target.session_id.clone()),
+        turn_id: None,
     })
 }
 
@@ -307,6 +308,7 @@ pub(super) async fn drive_cursor(
         cost: None,
         context_pct: None,
         resolved_session_id: Some(resolved),
+        turn_id: None,
     })
 }
 
@@ -439,6 +441,7 @@ pub(super) async fn drive_antigravity(
                 cost: None,
                 context_pct: None,
                 resolved_session_id: Some(target.session_id.clone()),
+                turn_id: None,
             });
         }
     };
@@ -776,6 +779,7 @@ pub(super) async fn drive_antigravity(
         cost: None,
         context_pct,
         resolved_session_id: Some(resolved),
+        turn_id: None,
     })
 }
 

@@ -54,6 +54,8 @@ pub(super) struct Outcome {
     pub(super) cost: Option<f64>,
     pub(super) context_pct: Option<f64>,
     pub(super) resolved_session_id: Option<String>,
+    /// The turn the run's prompt opened in its chat (`turn_started`), so the Schedules window opens the run there.
+    pub(super) turn_id: Option<String>,
 }
 
 pub(super) struct SessionTarget {
@@ -111,7 +113,7 @@ async fn execute_with_provider_clis(
         Ok(target) => drive_with_clis(s, schedule, run_id, &target, clis).await,
         Err(e) => Err(e),
     };
-    let (status, output, cost, error, pct, resolved_sid) = match outcome {
+    let (status, output, cost, error, pct, resolved_sid, turn_id) = match outcome {
         Ok(o) => (
             if o.error.is_some() { "error" } else { "done" },
             o.output,
@@ -119,8 +121,9 @@ async fn execute_with_provider_clis(
             o.error,
             o.context_pct,
             o.resolved_session_id,
+            o.turn_id,
         ),
-        Err(e) => ("error", String::new(), None, Some(e), None, None),
+        Err(e) => ("error", String::new(), None, Some(e), None, None, None),
     };
     plog!(Info, "scheduler", "", "Schedule {id} run {run_id} {status} in {}ms{}", started.elapsed().as_millis(), error.as_deref().map(|e| format!(": {}", e.chars().take(300).collect::<String>())).unwrap_or_default());
     let mut notify_schedule = schedule.clone();
@@ -137,8 +140,8 @@ async fn execute_with_provider_clis(
             None => None,
         };
         db.execute(
-            "UPDATE schedule_runs SET status=?, output_truncated=?, context_window_pct=?, cost_usd=?, error=?, rotated_to_session_id=?, ended_at=? WHERE id=?",
-            rusqlite::params![fields.0, (!fields.1.is_empty()).then_some(fields.1), pct, fields.2, fields.3, rotated, super::store::iso_now(), run_id],
+            "UPDATE schedule_runs SET status=?, output_truncated=?, context_window_pct=?, cost_usd=?, error=?, rotated_to_session_id=?, ended_at=?, turn_id=COALESCE(?, turn_id) WHERE id=?",
+            rusqlite::params![fields.0, (!fields.1.is_empty()).then_some(fields.1), pct, fields.2, fields.3, rotated, super::store::iso_now(), turn_id, run_id],
         )?;
         Ok(())
     })
@@ -300,6 +303,7 @@ async fn drive_claude(s: &Server, schedule: &Value, target: &SessionTarget) -> R
         cost: out.cost_usd,
         context_pct: out.context_window_pct,
         resolved_session_id: Some(session),
+        turn_id: out.turn_id.clone(),
     })
 }
 
@@ -576,6 +580,7 @@ async fn drive_codex(
         cost: None,
         context_pct,
         resolved_session_id: canonical,
+        turn_id: None,
     })
 }
 

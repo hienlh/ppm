@@ -76,6 +76,8 @@ impl Request {
 pub(crate) struct Outcome {
     /// The turn began (its `turn_started` came).
     pub started: bool,
+    /// That turn's id, when the provider named it.
+    pub turn_id: Option<String>,
     pub ok: bool,
     /// The top-level text after the turn's last tool call.
     pub text: String,
@@ -306,6 +308,7 @@ pub(crate) async fn run(
                 }
                 if event["type"] == "turn_started" && event["clientMessageId"] == client.as_str() {
                     out.started = true;
+                    out.turn_id = event["turnId"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
                     continue;
                 }
                 if is_output(event["type"].as_str().unwrap_or("")) {
