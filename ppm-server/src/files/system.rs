@@ -299,6 +299,11 @@ pub(crate) async fn upload_numbered(s: Server, dir: String, names: Vec<String>, 
     .and_then(|r| r);
     let (dir, first, path, temp) = match stage {
         Ok(stage) => stage,
+        // TS `fsErrorBody` keeps EISDIR, where `/api/fs`'s `failure` answers EINVAL. A guard refusal stays `failure`'s
+        // 403 "Access denied" (EDENIED), as on every `/api/fs` door; TS words a credential folder EPROTECTED.
+        Err(e) if e.0 == StatusCode::BAD_REQUEST && e.1.ends_with(" is a directory") => {
+            return (e.0, Json(json!({"ok":false,"error":e.1,"code":"EISDIR"}))).into_response()
+        }
         Err(e) => return failure(e),
     };
     let (file, mut temp_path) = temp.into_parts();

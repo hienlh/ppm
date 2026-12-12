@@ -285,6 +285,12 @@ async fn put_files(State(s): State<Server>, headers: HeaderMap, RawQuery(query):
     let Some(dir) = crate::basic::system_info::downloads_folder().await else {
         return fs_err(StatusCode::CONFLICT, "This machine has no Downloads folder PPM can find", "ENOENT");
     };
+    // Bun hands the handler no body at all for a request that carries none (`Content-Length: 0`, or neither it
+    // nor `Transfer-Encoding`), and `uploadFile` refuses that before it looks at any name.
+    let length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).map(str::trim);
+    if length == Some("0") || (length.is_none() && !headers.contains_key(header::TRANSFER_ENCODING)) {
+        return fs_err(StatusCode::BAD_REQUEST, "Missing request body", "EINVAL");
+    }
     let names = (0..1000).map(|n| numbered_name(&name, n)).collect();
     crate::files::system::upload_numbered(s, dir, names, body).await
 }
@@ -625,5 +631,27 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn put_files_refuses_an_empty_body_after_the_name_and_the_folder_like_bun() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = routes().with_state(crate::test_server(tmp.path()));
+        let req = |name: &str, len: Option<&str>| {
+            let mut b = Request::put(format!("/api/console-host/files?name={name}"));
+            if let Some(len) = len {
+                b = b.header(header::CONTENT_LENGTH, len);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+        let (st, body) = read_json(app.clone().oneshot(req("..", Some("0"))).await.unwrap()).await;
+        assert_eq!((st, body["error"].clone()), (StatusCode::BAD_REQUEST, json!("A file name is required")));
+        // The folder lookup runs on the real home here, so only the body refusal's shape is asserted when one exists.
+        let (st, body) = read_json(app.clone().oneshot(req("a.txt", None)).await.unwrap()).await;
+        assert!(
+            body == json!({"ok": false, "error": "Missing request body", "code": "EINVAL"})
+                || body == json!({"ok": false, "error": "This machine has no Downloads folder PPM can find", "code": "ENOENT"}),
+            "{st} {body}"
+        );
     }
 }
